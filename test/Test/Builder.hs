@@ -6545,7 +6545,7 @@ testBuilderAdmissionIO = do
     -- its own directory.
     refusing store = underAt (stDir store) (BuildersRefused refusal)
     building store drv = let config = refusing store in runRealising config (Realise.reBuild (realiseEffects config store) drv testDrvPath Set.empty)
-    checking store drv = let config = refusing store in runRealising config (Realise.reCheck (realiseEffects config store) drv testDrvPath (Set.singleton "out"))
+    checking store drv = let config = refusing store in runRealising config (Realise.reCheck (realiseEffects config store) drv testDrvPath (DerivationOutput "out" outSP "" "" :| []))
     refusedAs = Left (Realise.BuilderStopped Realise.InputRejectedFault (TE.encodeUtf8 (Realise.refusedBuildMessage testDrvPath "why" "what to do")))
     -- A test over a store of its own, as one test.
     inFreshStore name body = withTempStore (\store -> pure <$> runTestM name (body store))
