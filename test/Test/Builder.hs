@@ -88,9 +88,32 @@ import qualified Codec.Archive.Tar as Tar
 import qualified Codec.Archive.Tar.Entry as TarEntry
 import qualified Codec.Compression.GZip as GZip
 import Control.Concurrent (forkIO, threadDelay, throwTo)
-import Control.Concurrent.Async (AsyncCancelled (..), async, asyncThreadId, cancel, poll, wait, waitCatch, withAsync, withAsyncBound)
+import Control.Concurrent.Async
+  ( AsyncCancelled (..),
+    async,
+    asyncThreadId,
+    cancel,
+    poll,
+    wait,
+    waitCatch,
+    withAsync,
+    withAsyncBound,
+  )
 import Control.Concurrent.MVar (isEmptyMVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar)
-import Control.Exception (AsyncException (..), Exception, IOException, SomeException, bracket, bracket_, catches, finally, fromException, throwIO, toException, try)
+import Control.Exception
+  ( AsyncException (..),
+    Exception,
+    IOException,
+    SomeException,
+    bracket,
+    bracket_,
+    catches,
+    finally,
+    fromException,
+    throwIO,
+    toException,
+    try,
+  )
 import Control.Monad (guard, replicateM, replicateM_, unless, void, when, (>=>))
 import Control.Monad.Except (runExceptT)
 import Data.Bits (bit, complement, shiftL, shiftR, (.&.), (.|.))
@@ -119,7 +142,20 @@ import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.Traversable (for)
 import Data.Tuple (swap)
 import Data.Word (Word32, Word64, Word8)
-import Foreign.C.Error (Errno (..), eACCES, eAGAIN, eBADF, eINVAL, eIO, eLOOP, eMFILE, eNOENT, eNOTDIR, errnoToIOError, getErrno)
+import Foreign.C.Error
+  ( Errno (..),
+    eACCES,
+    eAGAIN,
+    eBADF,
+    eINVAL,
+    eIO,
+    eLOOP,
+    eMFILE,
+    eNOENT,
+    eNOTDIR,
+    errnoToIOError,
+    getErrno,
+  )
 import Foreign.C.String (withCString)
 import Foreign.C.Types (CChar, CInt (..), CLong (..), CSize (..), CULong (..))
 import Foreign.Marshal.Alloc (alloca, free)
@@ -127,51 +163,265 @@ import Foreign.Ptr (Ptr)
 import Foreign.Storable (peek)
 import GHC.Conc (BlockReason (..), ThreadStatus (..), threadStatus)
 import GHC.IO.Exception (IOException (ioe_description, ioe_errno))
-import HttpFixture (Reply (..), cacheInfoRequest, cacheInfoStating, httpResponse, withBinaryCache, withFetchurlServer, withHttpServer)
+import HttpFixture
+  ( Reply (..),
+    cacheInfoRequest,
+    cacheInfoStating,
+    httpResponse,
+    withBinaryCache,
+    withFetchurlServer,
+    withHttpServer,
+  )
 import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Types.Status as HTTP
-import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuildStop (..), BuilderAction (..), BuilderAdmission (..), BuilderEnding (..), BuilderInvocation (..), BuilderRefusal (..), BuilderSpawn (..), DerivationKind (..), EnvironmentShape (..), Placement (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildEnvironment, buildPath, buildWithDeps, builderActionOf, builderInvocation, builderRefusalFor, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, homeDirectoryMessage, homeRefusal, homelessShelter, hostEnvironment, hostStatusReading, orderByReferences, readDrvFromStore, realiseEffects, rewriteEnv, rewritePlaceholders, runRealising, scrubAmbient, spawnFor, stopReported, substitutablePaths, substituteFromCaches, substituteOffered, tryFetchUrlsWith, unionEnvs)
-import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, createBuildDir, withBuildDir)
+import Nix.Builder
+  ( AttrsDelivery (..),
+    BuildConfig (..),
+    BuildLayout (..),
+    BuildPlace (..),
+    BuildResult (..),
+    BuildStop (..),
+    BuilderAction (..),
+    BuilderAdmission (..),
+    BuilderEnding (..),
+    BuilderInvocation (..),
+    BuilderRefusal (..),
+    BuilderSpawn (..),
+    DerivationKind (..),
+    EnvironmentShape (..),
+    Placement (..),
+    ReferenceCycle (..),
+    StatusReading (..),
+    attrsDelivery,
+    buildDerivation,
+    buildEnvironment,
+    buildPath,
+    buildWithDeps,
+    builderActionOf,
+    builderInvocation,
+    builderRefusalFor,
+    closureUnder,
+    defaultBuildConfig,
+    endingOfStatus,
+    endingText,
+    execWrapperConfig,
+    execWrapperFor,
+    fetchUrlsFromEnv,
+    homeDirectoryMessage,
+    homeRefusal,
+    homelessShelter,
+    hostEnvironment,
+    hostStatusReading,
+    orderByReferences,
+    readDrvFromStore,
+    realiseEffects,
+    rewriteEnv,
+    rewritePlaceholders,
+    runRealising,
+    scrubAmbient,
+    spawnFor,
+    stopReported,
+    substitutablePaths,
+    substituteFromCaches,
+    substituteOffered,
+    tryFetchUrlsWith,
+    unionEnvs,
+  )
+import Nix.Builder.BuildDir
+  ( BuildEnding (..),
+    FailedBuilds (..),
+    WorkDir (..),
+    buildDirFor,
+    createBuildDir,
+    withBuildDir,
+  )
 import Nix.Builder.BuildUser (runAsInvoker, signalDescription)
-import Nix.Builder.Buildenv (Activity (..), DerivationsError (..), Element (..), builtinBuildenvBuilder, elementPackages, parseDerivations, runBuiltinBuildenv)
+import Nix.Builder.Buildenv
+  ( Activity (..),
+    DerivationsError (..),
+    Element (..),
+    builtinBuildenvBuilder,
+    elementPackages,
+    parseDerivations,
+    runBuiltinBuildenv,
+  )
 import qualified Nix.Builder.Cores as Cores
-import Nix.Builder.Log (emptyPendingLine, endBuildLog, errorOutput, feedBuildLog, keepLast, withLogTail)
+import Nix.Builder.Log
+  ( emptyPendingLine,
+    endBuildLog,
+    errorOutput,
+    feedBuildLog,
+    keepLast,
+    withLogTail,
+  )
 import Nix.Builder.LogMessage (BuilderLine (..), classifyBuilderLine)
 import qualified Nix.Builder.Sandbox as Sandbox
 import qualified Nix.Builder.Sandbox.Spawn as Spawn
-import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, entryComponents, envOmit, envSrcs, resolveLinkTarget, runBuiltinUnpack)
+import Nix.Builder.Unpack
+  ( UnpackLimits (..),
+    builtinUnpackBuilder,
+    defaultUnpackLimits,
+    entryComponents,
+    envOmit,
+    envSrcs,
+    resolveLinkTarget,
+    runBuiltinUnpack,
+  )
 import qualified Nix.Cli.Args as Cli
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
 import qualified Nix.Daemon.Protocol as Proto
 import qualified Nix.DependencyGraph as DepGraph
-import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), X86_64Level (..), currentPlatform, platformToText)
+import Nix.Derivation
+  ( Derivation (..),
+    DerivationOutput (..),
+    Platform (..),
+    X86_64Level (..),
+    currentPlatform,
+    platformToText,
+  )
 import Nix.Environment (argumentBytes)
 import Nix.Eval (NixValue (..))
 import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Hash (FileIngestionMethod (..), hashPlaceholder, makeFixedOutputPath, sha256Digest)
 import qualified Nix.Hash as Hash
-import Nix.HostPath (NarTargets (..), asciiPath, hostNarTargets, hostPathFromBytes, hostPathText, narLinkTarget)
-import Nix.Http (FetchRetryPolicy (..), Jitter (..), RateLimit (..), RetryAfter (..), RetryEffects (..), RetryHint (..), TransferError (..), attemptFailureMessage, defaultFetchRetryPolicy, errorResponse, fetchExceptionFailure, ioRetryEffects, noRetryHint, responseError, responseFailure, retryAfterHeader, retryAfterMs, retryDelayBounds, retryTransient, s3ErrorCode, transferBodyReader, transferFailureHandlers, userAgent, withUserAgent)
+import Nix.HostPath
+  ( NarTargets (..),
+    asciiPath,
+    hostNarTargets,
+    hostPathFromBytes,
+    hostPathText,
+    narLinkTarget,
+  )
+import Nix.Http
+  ( FetchRetryPolicy (..),
+    Jitter (..),
+    RateLimit (..),
+    RetryAfter (..),
+    RetryEffects (..),
+    RetryHint (..),
+    TransferError (..),
+    attemptFailureMessage,
+    defaultFetchRetryPolicy,
+    errorResponse,
+    fetchExceptionFailure,
+    ioRetryEffects,
+    noRetryHint,
+    responseError,
+    responseFailure,
+    retryAfterHeader,
+    retryAfterMs,
+    retryDelayBounds,
+    retryTransient,
+    s3ErrorCode,
+    transferBodyReader,
+    transferFailureHandlers,
+    userAgent,
+    withUserAgent,
+  )
 import Nix.Http.Manager (UnmarkedSocket (..))
 import Nix.Key (generateSecretKey, renderPublicKey, renderSecretKey, renderSignature, sigKeyName)
-import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), EscapeFilter (..), Level (..), Logger (..), filterLogLine, handleLogger, logError, logMessage, logWarning, logWarningBytes, plainLogger, withActivity)
+import Nix.Logger
+  ( ActivityStart (..),
+    BuildLogDisplay (..),
+    EscapeFilter (..),
+    Level (..),
+    Logger (..),
+    filterLogLine,
+    handleLogger,
+    logError,
+    logMessage,
+    logWarning,
+    logWarningBytes,
+    plainLogger,
+    withActivity,
+  )
 import qualified Nix.Profile.Generation as Gen
 import qualified Nix.Profile.Manifest as Manifest
-import Nix.Profile.Tree (BuildEnvFailure (..), Built (..), EntryKind (..), Listing (..), Node (..), Package (..), ReadFailure (..), Tree, TreeReader (..), Warning (..), buildEnvFailureText, buildProfile, propagatedTokens, warningText)
+import Nix.Profile.Tree
+  ( BuildEnvFailure (..),
+    Built (..),
+    EntryKind (..),
+    Listing (..),
+    Node (..),
+    Package (..),
+    ReadFailure (..),
+    Tree,
+    TreeReader (..),
+    Warning (..),
+    buildEnvFailureText,
+    buildProfile,
+    propagatedTokens,
+    warningText,
+  )
 import Nix.Push (PushCompression (..), mkNarInfo, preparePath, storePathBasename)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
-import Nix.Store (DeleteOutcome (..), Store (..), acquirePathLock, addToStore, canonicalizeMetadata, closeStore, collectGarbage, createTreeDirectory, deleteStorePaths, fingerprintNarInfo, freshCopyPath, gcRootsDir, isValid, openStore, pathLockFilePath, registrationFor, releasePathLock, replaceWithCopy, rewriteRegularFile, storeEntryName, tryAcquirePathLock, waitingForLockMessage, withNewTreeFile, writeDrv)
+import Nix.Store
+  ( DeleteOutcome (..),
+    Store (..),
+    acquirePathLock,
+    addToStore,
+    canonicalizeMetadata,
+    closeStore,
+    collectGarbage,
+    createTreeDirectory,
+    deleteStorePaths,
+    fingerprintNarInfo,
+    freshCopyPath,
+    gcRootsDir,
+    isValid,
+    openStore,
+    pathLockFilePath,
+    registrationFor,
+    releasePathLock,
+    replaceWithCopy,
+    rewriteRegularFile,
+    storeEntryName,
+    tryAcquirePathLock,
+    waitingForLockMessage,
+    withNewTreeFile,
+    writeDrv,
+  )
 import Nix.Store.Access (NamePrefix (..), createPrivateDirectory)
 import qualified Nix.Store.Access as Access
 import Nix.Store.CaseSensitive (volumeCaseHack)
-import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), metaDirName, queryDeriver, queryPathInfo, queryReferences, registerPaths)
+import Nix.Store.DB
+  ( PathInfo (..),
+    PathRegistration (..),
+    RegistrationTime (..),
+    Ultimate (..),
+    metaDirName,
+    queryDeriver,
+    queryPathInfo,
+    queryReferences,
+    registerPaths,
+  )
 import Nix.Store.EntryName (NameRules (..), hostNameRules)
 import qualified Nix.Store.ExecBit as ExecBit
-import Nix.Store.Inputs (Entry (..), Resolution (..), failAbsent, hopLimit, inputRoot, isAbsence, loopFailure, notInInputsReason, reachInput, reachInputIfPresent, resolveInput, resolveWith)
+import Nix.Store.Inputs
+  ( Entry (..),
+    Resolution (..),
+    failAbsent,
+    hopLimit,
+    inputRoot,
+    isAbsence,
+    loopFailure,
+    notInInputsReason,
+    reachInput,
+    reachInputIfPresent,
+    resolveInput,
+    resolveWith,
+  )
 import Nix.Store.Ops (StoreOps (..), StoreQueries (..), withLocalStore)
-import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
+import Nix.Store.Path
+  ( StoreDir (..),
+    StorePath,
+    defaultStoreDir,
+    parseStorePath,
+    storePathToFilePath,
+    storePathToText,
+  )
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Refusal (StoreRefusal (..), untracedRefusal)
 import qualified Nix.Substituter as Subst
@@ -181,24 +431,107 @@ import qualified NovaCache.Hash as CHash
 import qualified NovaCache.NAR as NAR
 import qualified NovaCache.NarInfo as NarInfo
 import qualified NovaCache.Signing as Signing
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getPermissions, getTemporaryDirectory)
+import System.Directory
+  ( createDirectoryIfMissing,
+    doesDirectoryExist,
+    getPermissions,
+    getTemporaryDirectory,
+  )
 import qualified System.Directory as Dir
 import qualified System.Directory.OsPath as OsDir
 import System.Environment (getEnvironment, getExecutablePath, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..), exitFailure)
 import System.FilePath (addTrailingPathSeparator, takeDirectory, takeFileName, (</>))
-import System.IO (Handle, IOMode (..), hClose, hFlush, hGetLine, hPutStrLn, openTempFile, stderr, stdout, withBinaryFile)
-import System.IO.Error (doesNotExistErrorType, ioeSetErrorString, isAlreadyExistsError, isDoesNotExistError, mkIOError, permissionErrorType, resourceVanishedErrorType, tryIOError)
+import System.IO
+  ( Handle,
+    IOMode (..),
+    hClose,
+    hFlush,
+    hGetLine,
+    hPutStrLn,
+    openTempFile,
+    stderr,
+    stdout,
+    withBinaryFile,
+  )
+import System.IO.Error
+  ( doesNotExistErrorType,
+    ioeSetErrorString,
+    isAlreadyExistsError,
+    isDoesNotExistError,
+    mkIOError,
+    permissionErrorType,
+    resourceVanishedErrorType,
+    tryIOError,
+  )
 import qualified System.Info as SI
 import System.OsPath (OsPath)
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.CharacterWidth (headerColumns, readWidthTables)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, assertRight, buildRecording, builderFailedMessage, bytesText, cannotCheckMessage, canonicalAs, checkNamed, deleteNamed, evalDerivationIO, evalNixIO, exitedMessage, exitedReason, failedText, findTestShell, forceRemoveIfExists, genFixturePath, genTextOf, hashMismatchMessage, hostToolsEnv, inputClosureOf, inputClosureWith, mkTestBuildDrv, narInfoRequest, narRequest, narSpecFileVector, narSpecStr, narSpecVector, offeredSubstitute, profileFixture, pureDepGraph, quotedAsCxx, runTest, runTestM, servedPaths, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, tarPathOrDie, testDrvPath, testLogger, textLogger, withEnvVar, withStalledFifo, withTempStore)
+import Test.Harness
+  ( TestResult (..),
+    andThen,
+    assertEqual,
+    assertLeft,
+    assertRight,
+    buildRecording,
+    builderFailedMessage,
+    bytesText,
+    cannotCheckMessage,
+    canonicalAs,
+    checkNamed,
+    deleteNamed,
+    evalDerivationIO,
+    evalNixIO,
+    exitedMessage,
+    exitedReason,
+    failedText,
+    findTestShell,
+    forceRemoveIfExists,
+    genFixturePath,
+    genTextOf,
+    hashMismatchMessage,
+    hostToolsEnv,
+    inputClosureOf,
+    inputClosureWith,
+    mkTestBuildDrv,
+    narInfoRequest,
+    narRequest,
+    narSpecFileVector,
+    narSpecStr,
+    narSpecVector,
+    offeredSubstitute,
+    profileFixture,
+    pureDepGraph,
+    quotedAsCxx,
+    runTest,
+    runTestM,
+    servedPaths,
+    signedTestNarInfo,
+    symlinksAvailable,
+    tarDir,
+    tarFile,
+    tarPathOrDie,
+    testDrvPath,
+    testLogger,
+    textLogger,
+    withEnvVar,
+    withStalledFifo,
+    withTempStore,
+  )
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
-import UserResources (continueProcess, newSession, processSession, withCoreDumpsAllowed, withHangupIgnored, withPseudoTerminal, withUnixListener)
+import UserResources
+  ( continueProcess,
+    newSession,
+    processSession,
+    withCoreDumpsAllowed,
+    withHangupIgnored,
+    withPseudoTerminal,
+    withUnixListener,
+  )
 
 -- ---------------------------------------------------------------------------
 -- Tests: Build orchestrator (Phase 3, Batch 7)

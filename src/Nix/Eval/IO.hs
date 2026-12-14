@@ -64,7 +64,27 @@ module Nix.Eval.IO
   )
 where
 
-import Control.Exception (Exception, ExceptionWithContext (..), Handler (..), IOException, SomeAsyncException, SomeException, bracket, bracket_, catch, catchNoPropagate, catches, displayException, fromException, onException, rethrowIO, throwIO, toException, try, tryJust)
+import Control.Exception
+  ( Exception,
+    ExceptionWithContext (..),
+    Handler (..),
+    IOException,
+    SomeAsyncException,
+    SomeException,
+    bracket,
+    bracket_,
+    catch,
+    catchNoPropagate,
+    catches,
+    displayException,
+    fromException,
+    onException,
+    rethrowIO,
+    throwIO,
+    toException,
+    try,
+    tryJust,
+  )
 import Control.Monad (foldM, forM, guard, mfilter, unless, void, when, (>=>))
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT)
 import Control.Monad.IO.Class (liftIO)
@@ -94,54 +114,256 @@ import Foreign.Ptr (Ptr, castPtr)
 import GHC.Exts (oneShot)
 import GHC.IO.Exception (IOErrorType (InappropriateType), ioe_errno, ioe_type)
 import Nix.Builder.Sandbox.Spawn (closesInheritedDescriptors)
-import Nix.Builtins (builtinEnv, builtinEnvWithScope, importedDrvToDerivation, isNixPathDownload, nixPathFlakeRef, parseNixPath, rootScopeNames, searchPathRoots)
+import Nix.Builtins
+  ( builtinEnv,
+    builtinEnvWithScope,
+    importedDrvToDerivation,
+    isNixPathDownload,
+    nixPathFlakeRef,
+    parseNixPath,
+    rootScopeNames,
+    searchPathRoots,
+  )
 import Nix.Derivation (Derivation (..), DerivationOutput (..), readStoredDerivation)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.ErrorText (errorReport)
-import Nix.Eval (deepForce, eval, evalBytecode, evalParsed, findInSearchPath, force, importedDerivationValue, parseFlakeEntry, sessionNames, throwRefusal)
+import Nix.Eval
+  ( deepForce,
+    eval,
+    evalBytecode,
+    evalParsed,
+    findInSearchPath,
+    force,
+    importedDerivationValue,
+    parseFlakeEntry,
+    sessionNames,
+    throwRefusal,
+  )
 import Nix.Eval.Arena (arenaDestroy, arenaInit)
 import Nix.Eval.AttrPath (selectAttrPath)
 import Nix.Eval.AutoCall (AutoArgs, autoCallFunction)
 import Nix.Eval.CData (MonadCData (..), runCData)
-import Nix.Eval.CFailure (CFailurePtr, FailureKind (..), cfailureAddLine, cfailureFind, cfailureNew, cfailureSerial)
+import Nix.Eval.CFailure
+  ( CFailurePtr,
+    FailureKind (..),
+    cfailureAddLine,
+    cfailureFind,
+    cfailureNew,
+    cfailureSerial,
+  )
 import Nix.Eval.CList (CList (..))
 import Nix.Eval.CRegion (Regions (..), inRegion, regionsRunning, withRegions)
 import Nix.Eval.CRoots (crootsAddEnv, crootsAddThunk, crootsMark, crootsRelease)
 import Nix.Eval.CStatus (arenaLive, cInvariantViolated)
-import Nix.Eval.CThunk (CThunkPtr, cthunkInnerAppliedCells, cthunkMarkBlackhole, cthunkMarkFailed, cthunkMarkPending, cthunkMarkReentered, cthunkPayload, cthunkPendingForm, cthunkReplaceComputed, cthunkReplaceFailed, cthunkRestoreApplication, cthunkSetComputedAttrs, cthunkSetComputedBool, cthunkSetComputedCtxStr, cthunkSetComputedFloat, cthunkSetComputedInt, cthunkSetComputedLambda, cthunkSetComputedList, cthunkSetComputedNull, cthunkSetComputedPath, cthunkSetComputedPrimop, cthunkSetComputedPrimopApp, cthunkSetComputedStr, cthunkSetInnerApplied, cthunkSetReentered, cthunkState)
+import Nix.Eval.CThunk
+  ( CThunkPtr,
+    cthunkInnerAppliedCells,
+    cthunkMarkBlackhole,
+    cthunkMarkFailed,
+    cthunkMarkPending,
+    cthunkMarkReentered,
+    cthunkPayload,
+    cthunkPendingForm,
+    cthunkReplaceComputed,
+    cthunkReplaceFailed,
+    cthunkRestoreApplication,
+    cthunkSetComputedAttrs,
+    cthunkSetComputedBool,
+    cthunkSetComputedCtxStr,
+    cthunkSetComputedFloat,
+    cthunkSetComputedInt,
+    cthunkSetComputedLambda,
+    cthunkSetComputedList,
+    cthunkSetComputedNull,
+    cthunkSetComputedPath,
+    cthunkSetComputedPrimop,
+    cthunkSetComputedPrimopApp,
+    cthunkSetComputedStr,
+    cthunkSetInnerApplied,
+    cthunkSetReentered,
+    cthunkState,
+  )
 import Nix.Eval.CallDepth (CallDepth, defaultMaxCallDepth, enterCallFrame, topLevelCallDepth)
 import Nix.Eval.CanonPath (canonBaseName, canonPathValue)
 import Nix.Eval.Context (contextRequest)
 import Nix.Eval.DirEntry (classifyPath, listedEntries, statedEntries)
-import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), ExprPath (..), LinkRead (..), SymlinkResolution (..), WalkStop (..), allowPathIn, bytesComponents, fileUrlPath, followExprLinks, forbiddenPathMessage, hostPathRules, isAbsolutePath, isAllowedPath, isAllowedPrefix, isWithinAllowedPath, joinUnder, noAllowedPaths, pathsRestricted, readTarget, symlinkedAncestor, uriAccess, walkPath)
-import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, firstInvalidPath, planRealisation, readableIn, referenceClosure)
-import Nix.Eval.SourceError (Reach (..), SourceAccess (..), absentPath, hostAncestorOpen, hostTraversal, notRegularFileMessage, openingFileMessage, prefixStatMessage, refusedSearch, sourceErrorMessage, symlinkedAncestorMessage, unsearchedMessage)
+import Nix.Eval.Policy
+  ( AllowedPaths,
+    EvalPolicy (..),
+    ExprPath (..),
+    LinkRead (..),
+    SymlinkResolution (..),
+    WalkStop (..),
+    allowPathIn,
+    bytesComponents,
+    fileUrlPath,
+    followExprLinks,
+    forbiddenPathMessage,
+    hostPathRules,
+    isAbsolutePath,
+    isAllowedPath,
+    isAllowedPrefix,
+    isWithinAllowedPath,
+    joinUnder,
+    noAllowedPaths,
+    pathsRestricted,
+    readTarget,
+    symlinkedAncestor,
+    uriAccess,
+    walkPath,
+  )
+import Nix.Eval.RealiseContext
+  ( ContextRefusal (..),
+    ContextRequest (..),
+    PendingOrigin (..),
+    Plan (..),
+    SessionMode (..),
+    contextRefusalMessage,
+    firstInvalidPath,
+    planRealisation,
+    readableIn,
+    referenceClosure,
+  )
+import Nix.Eval.SourceError
+  ( Reach (..),
+    SourceAccess (..),
+    absentPath,
+    hostAncestorOpen,
+    hostTraversal,
+    notRegularFileMessage,
+    openingFileMessage,
+    prefixStatMessage,
+    refusedSearch,
+    sourceErrorMessage,
+    symlinkedAncestorMessage,
+    unsearchedMessage,
+  )
 import Nix.Eval.SourceFile (readRegularFile)
-import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), Pending (..), PrimopCell (..), StringCell (..), Thunk (..), attrSetKeys, bytesToTextLossy, compileSource, evaluated, marshalLambda, mkThunkBc, pathCell, primopCell, raiseKeptFailure, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, warnMessageBytes, pattern PendingApply1Form, pattern PendingNoneForm, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkFailed, pattern ThunkPending)
+import Nix.Eval.Types
+  ( AttrSet (..),
+    Env (..),
+    MonadEval (..),
+    NixValue (..),
+    PathExistence (..),
+    Pending (..),
+    PrimopCell (..),
+    StringCell (..),
+    Thunk (..),
+    attrSetKeys,
+    bytesToTextLossy,
+    compileSource,
+    evaluated,
+    marshalLambda,
+    mkThunkBc,
+    pathCell,
+    primopCell,
+    raiseKeptFailure,
+    readComputed,
+    readPending,
+    storePathOrThrow,
+    stringCell,
+    warnMessage,
+    warnMessageBytes,
+    pattern PendingApply1Form,
+    pattern PendingNoneForm,
+    pattern ThunkBlackhole,
+    pattern ThunkComputed,
+    pattern ThunkFailed,
+    pattern ThunkPending,
+  )
 import Nix.ExperimentalFeature (noFeatures)
 import Nix.Expr.Types (Expr)
 import Nix.Fetch.Archive (FetchFailure (..), unpackArchive, unpackArchiveFile)
 import Nix.Fetch.Attrs (AttrValue (..), maybeStrAttr)
-import Nix.Fetch.Cache (Decision (..), DownloadCache (..), Entry (..), Key (..), decide, lookupEntry, notModifiedETag, recordEntry, withKeyUrl)
-import Nix.Fetch.Download (DownloadSource (..), downloadBytes, downloadBytesConditional, downloadFileConditional, isZipDownload, withUrlBodyConditional)
+import Nix.Fetch.Cache
+  ( Decision (..),
+    DownloadCache (..),
+    Entry (..),
+    Key (..),
+    decide,
+    lookupEntry,
+    notModifiedETag,
+    recordEntry,
+    withKeyUrl,
+  )
+import Nix.Fetch.Download
+  ( DownloadSource (..),
+    downloadBytes,
+    downloadBytesConditional,
+    downloadFileConditional,
+    isZipDownload,
+    withUrlBodyConditional,
+  )
 import Nix.Fetch.FileUrl (fileUrlRead, fileUrlRefusalDetail)
 import Nix.Fetch.Input (Input (..), InputContext (..), Scheme (..))
 import Nix.Fetch.Tree (Blob, Tree, treeNarBytes, treeNarHash, withTreeNarSource)
 import Nix.Fetch.Url (resolvePseudoUrl, runChecked)
 import Nix.Flake.Ref (FlakeRef (..))
-import Nix.Flake.Registry (RegistryEntry, RegistrySource (..), lookupInRegistries, readRegistry, showInput)
-import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, makeFixedOutputPathWithReferences, makeTextPath, parseNarHash, sha256Digest)
+import Nix.Flake.Registry
+  ( RegistryEntry,
+    RegistrySource (..),
+    lookupInRegistries,
+    readRegistry,
+    showInput,
+  )
+import Nix.Hash
+  ( FileIngestionMethod (..),
+    bytesToHexText,
+    makeFixedOutputPath,
+    makeFixedOutputPathWithReferences,
+    makeTextPath,
+    parseNarHash,
+    sha256Digest,
+  )
 import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes, hostPathText)
-import Nix.Http (Delivery (..), ETag, FetchRetryPolicy, Provenance (..), attemptFailureMessage, defaultFetchRetryPolicy, fileUrlFailure)
+import Nix.Http
+  ( Delivery (..),
+    ETag,
+    FetchRetryPolicy,
+    Provenance (..),
+    attemptFailureMessage,
+    defaultFetchRetryPolicy,
+    fileUrlFailure,
+  )
 import Nix.Logger (Logger (logAt))
-import Nix.Parser (Parse (..), ParsedSource, SourceError, SourceOrigin (..), parseNixInScope, parseNixWithScope, renderParseWarning, renderSourceError)
+import Nix.Parser
+  ( Parse (..),
+    ParsedSource,
+    SourceError,
+    SourceOrigin (..),
+    parseNixInScope,
+    parseNixWithScope,
+    renderParseWarning,
+    renderSourceError,
+  )
 import Nix.Realise (ordinaryFailureStatus)
 import Nix.Refusal (refusalText)
-import Nix.Store (ArchiveEnd (..), NarStreamFailure (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, newNarUnpackSink, sinkNarStream, unpackNarEntry, upstreamManagedRefusal)
+import Nix.Store
+  ( ArchiveEnd (..),
+    NarStreamFailure (..),
+    UpstreamHazard (..),
+    abortNarUnpack,
+    canonicalizeMetadata,
+    finishNarUnpack,
+    newNarUnpackSink,
+    sinkNarStream,
+    unpackNarEntry,
+    upstreamManagedRefusal,
+  )
 import Nix.Store.Access (createStoreDirectory)
 import Nix.Store.CaseSensitive (pathCaseHack, probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
-import Nix.Store.Ops (EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), madeAnotherPath, nothingToAdd, stopReported)
+import Nix.Store.Ops
+  ( EvalObjects (..),
+    EvalWrite (..),
+    EvalWrites (..),
+    MadeOps (..),
+    StoreOps (..),
+    StoreQueries (..),
+    madeAnotherPath,
+    nothingToAdd,
+    stopReported,
+  )
 import qualified Nix.Store.Path as SP
 import Nix.Store.Refusal (StoreRefusal)
 import qualified NovaCache.Base64 as B64
