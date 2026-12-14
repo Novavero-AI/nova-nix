@@ -98,9 +98,9 @@ cabal test
 
 See [CONTRIBUTING.md](https://github.com/Novavero-AI/nova-nix/blob/main/CONTRIBUTING.md).
 Planned work is on the [Nova roadmap](https://github.com/orgs/Novavero-AI/projects/1).
-Please report security issues privately through
-[GitHub's vulnerability reporting](https://github.com/Novavero-AI/nova-nix/security/advisories/new)
-rather than in a public issue.
+Report security issues privately through
+[GitHub's vulnerability reporting](https://github.com/Novavero-AI/nova-nix/security/advisories/new),
+not in a public issue.
 
 ## License
 

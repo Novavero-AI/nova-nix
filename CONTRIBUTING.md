@@ -1,89 +1,119 @@
 # Contributing to nova-nix
 
-nova-nix is a project of Novavero AI Inc. Issues and pull requests are
-welcome.
+Bug reports, questions and pull requests are welcome. Use
+[GitHub issues](https://github.com/Novavero-AI/nova-nix/issues) for bugs and
+questions. Planned work is on the
+[Nova roadmap](https://github.com/orgs/Novavero-AI/projects/1).
 
-## Ground rules
+## Reporting a bug
 
-- One change per pull request.
-- Run `cabal build --enable-tests --ghc-options="-Werror"`, then
-  `cabal test`, before you push. CI runs the same build and test suite.
-- A draft pull request runs no CI, and its CI passed and Parity checks fail, until it is marked ready for review.
-- Format with ormolu 0.9.0.0 and lint with hlint 3.10.
-- Source and docs files are ASCII only.
-- C in `cbits/` builds with `gcc -std=c99 -Wall -Wextra -pedantic -Werror`,
-  and CI runs the tests with it under ASan and UBSan.
-- Commands, flags and nix.conf settings are documented in
-  `cli/Nix/Cli/Reference.hs`. After changing them, regenerate
-  `docs/cli.json` with
-  `cabal run --enable-tests -v0 nova-nix-test -- --write-cli-json`.
-- `src/Nix/Logger/CharacterWidth.hs` is generated from
-  `test/data/widecharwidth/widechar_width.h`, widecharwidth's header as
-  Nix keeps it. After replacing the header, regenerate the module with
-  `cabal run --enable-tests -v0 nova-nix-test -- --write-character-widths`.
+Search the existing issues first. Include:
 
-## The locked nova-pkgs
+- the output of `nova-nix --version`, and your operating system
+- the command you ran, with the smallest expression or file that reproduces
+  the problem
+- the full output, and what you expected
 
-CI tests nova-nix against one revision of the
-[nova-pkgs](https://github.com/Novavero-AI/nova-pkgs) package set, the one
-`.github/nova-pkgs.json` locks: `rev`, the commit, and `hash`, the SRI hash
-nova-nix's `fetchTarball` gives the unpacked tree of the archive GitHub
-serves for it. `.github/nova-pkgs/fetch.sh` fetches that tree with the
-nova-nix under test. The Build and ASan/UBSan jobs run the set's
-`tests/run.sh` on it, Parity runs its `tests/parity.sh` on the row of Nix
-2.36.0, and Stage0 and E2E (Windows) run its Windows scripts.
+nova-nix aims to behave exactly as upstream Nix does. If the two differ,
+include the upstream version you compared against and its output.
 
-To move the lock, choose a nova-pkgs main commit whose Seed ladder run on
-main passed, never the head of a pull request, since a rebase merge gives
-that commit another hash. Set `rev`, put an empty string in `hash`, and run
+## Reporting a security issue
+
+Do not open a public issue for a vulnerability. Report it privately through
+[GitHub's vulnerability reporting](https://github.com/Novavero-AI/nova-nix/security/advisories/new).
+
+## Submitting a pull request
+
+Set up as [Building from source](README.md#building-from-source) describes,
+then run the checks CI runs before you push:
 
 ```console
-> bash .github/nova-pkgs/fetch.sh nova-nix "$(mktemp -d)" "$(mktemp -d)/pkgs"
+$ cabal build --enable-tests --ghc-options="-Werror"
+$ cabal test
+$ git ls-files '*.hs' | xargs ormolu --mode check
+$ hlint src cli app test
 ```
 
-whose error names the tree's hash as the one it got. Put that in `hash`.
+CI uses ormolu 0.9.0.0 and hlint 3.10, and fails on hlint warnings but not
+on suggestions.
 
-A fix that belongs to the package set lands in nova-pkgs first, and then the
-lock moves to it. So does a change to what a script's header states of its
-arguments or environment, with the matching change to the workflows.
+- Keep each pull request to one change.
+- CI builds and tests on Linux, macOS and Windows. Draft pull requests do
+  not run CI; mark yours ready for review to run it.
+- Document every exported name with Haddock. CI fails on a missing one and
+  on a reference that does not name exactly one identifier.
+- C code in `cbits/` and `sandbox/` must compile with
+  `gcc -std=c99 -Wall -Wextra -pedantic -Werror`. CI also runs the tests
+  under ASan and UBSan.
+- Give a new dependency PVP bounds, lower and upper.
+- Document a new command, flag or `nix.conf` setting in
+  `cli/Nix/Cli/Reference.hs`, which `--help` prints.
+- Keep files ASCII. CI checks `.hs`, `.c`, `.h`, `.nix`, `.sh`, `.cabal`,
+  `.md`, `.ps1` and `.rc` files.
+- CI checks workflow files with actionlint.
+- For a user-visible change, add a file to `changelog.d/` with one bullet: a
+  bold summary sentence, then the reason. A library API change adds a second
+  bullet that starts with `**Library API:**`.
+- CI also tests [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs) at the
+  commit `.github/nova-pkgs.json` pins. If your change needs a change in
+  nova-pkgs, that lands in nova-pkgs first, and the pin then moves to a
+  nova-pkgs commit whose Seed ladder run passed.
+- Pull requests are rebase-merged, so each commit lands on `main` as written.
+  Write commit subjects as `Area: summary`, with an area such as `Eval`,
+  `Store` or `CI`.
 
-## Commit messages
+## Matching upstream Nix
 
-The subject is `Area: summary`, such as `Eval:`, `Store:` or `CI:`. The body
-says why.
+Upstream Nix is the specification for everything a user can observe: values,
+store paths, output and error messages.
+[nova-nix and upstream Nix](docs/concepts/upstream-differences.md) describes
+what nova-nix is held to and where it differs.
 
-## Changelog
+- Where upstream releases disagree, follow the newest release the
+  [Parity workflow](.github/workflows/parity.yml) pins.
+- Check upstream's behavior by running that release or reading its source at
+  that tag.
+- A fix for a difference adds a case to the matching script or case file in
+  `.github/parity/`, which the Parity workflow runs against upstream. Each
+  script's header says what it needs. For example, with upstream's
+  `nix-instantiate` on `PATH`:
 
-A user-visible change gets a file in `changelog.d/`, named after it, with one
-bullet: a bold lead sentence, then why. A library API change adds a second
-bullet led by `**Library API:**`.
+  ```console
+  $ NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/eval-cases.sh
+  ```
 
-## Docs
+## Generated files
 
-Docs say what is true on main, link to the reference instead of repeating
-it, and carry no history, issue numbers or line numbers.
+The test suite fails if either of these is out of date. Edit the source,
+then regenerate:
 
-A page under `docs/` is one kind, and its folder says which:
-`get-started/` takes a newcomer from nothing to a first success, `guides/`
-gives the steps for one task, `reference/` states facts, and `concepts/` and
-`architecture/` explain how the parts work and why.
+- `docs/cli.json`, from `cli/Nix/Cli/Reference.hs`:
+  `cabal run --enable-tests -v0 nova-nix-test -- --write-cli-json`
+- `src/Nix/Logger/CharacterWidth.hs`, from
+  `test/data/widecharwidth/widechar_width.h`:
+  `cabal run --enable-tests -v0 nova-nix-test -- --write-character-widths`
 
-CI runs the `console` blocks of each page under `docs/get-started/` on its
-operating system, in order and in one shell, with the docs-page action in
-`.github/actions/docs-page`. A command starts with `> ` on a Windows page,
-which runs in Windows PowerShell, and with `$ ` on a macOS or Linux page,
-which runs in bash. The lines under a command are what it must print,
-exactly; a command whose output varies shows none. A code block whose fence
-names a file, as in `` ```c file="src/hello.c" ``, is saved to that path when
-the session reaches it.
+## Documentation
 
-A link to a page or file in this repository is relative. A link to another
-repository, and every link in the README, is its GitHub URL on main. A page
-that exists only on novavero.ai, such as the command-line reference, is
-linked by its site URL.
+- Docs describe `main` as it is and link to the reference rather than
+  repeat it. They carry no history, issue numbers or line numbers.
+- Pages under `docs/` are grouped by kind: `get-started/` for a first
+  success, `guides/` for one task, `reference/` for facts, and `concepts/`
+  and `architecture/` for how things work.
+- CI runs the `console` blocks of the pages under `docs/get-started/` with
+  the [docs-page action](.github/actions/docs-page/action.yml), so the output
+  shown under a command must match exactly. The Windows page uses `> `
+  prompts for Windows PowerShell, and the others `$ ` prompts for bash.
+- Links within the repository are relative. The README is also rendered on
+  Hackage, so its links are absolute GitHub URLs.
+
+## AI-assisted contributions
+
+AI-assisted contributions are welcome. You are responsible for everything
+you submit, however it was produced.
 
 ## License
 
-Contributions are licensed under Apache-2.0, as the project is (Section 5 of
-the license). You keep the copyright to your work. AI-assisted work is
-welcome; you are responsible for what you submit.
+By contributing, you agree that your contributions are licensed under the
+[Apache License 2.0](LICENSE). If you add material copied from another
+project, list it in [NOTICE](NOTICE) with its source and license.
