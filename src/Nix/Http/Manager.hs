@@ -490,12 +490,10 @@ streamSocket family protocol address =
 -- | A socket that could not be marked so that no program this process
 -- starts inherits it ('closeOnExec'), with the system's failure, shown in
 -- upstream's words.  The connection fails with it ('unmarkedSocket'), and
--- the transfer is not retried: upstream keeps its socket callback's
--- failure while curl goes on to the host's next address (@cf_socket_open@
--- in lib\/cf-socket.c and @cf_ip_ballers_run@ in lib\/cf-ip-happy.c at
--- curl 8.23.0), then fails the transfer with it, whatever curl made of
--- the connection, and never retries it (@cloexecCallback@ and @finish@ in
--- filetransfer.cc at 2.36.0).
+-- the transfer is not retried: upstream fails the transfer with the
+-- mark's failure, whatever the host's other addresses did, and never
+-- retries it (@cloexecCallback@ and @finish@ in filetransfer.cc at
+-- 2.36.0).
 newtype UnmarkedSocket = UnmarkedSocket IOException
   deriving (Show)
 

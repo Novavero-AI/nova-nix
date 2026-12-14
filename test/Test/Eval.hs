@@ -9257,12 +9257,15 @@ testCallDepth = do
       runTestM "an application a re-entry finished first takes its outer force's value" $ do
         tmpBase <- getTemporaryDirectory
         let storeDir = StoreDir (tmpBase </> "nova-nix-test-application-reentry")
-            marker = either (const "") (storePathToText defaultStoreDir) (makeTextPath "marker573" (sha256Digest "x") [])
-            source = "let p = \"" <> marker <> "\"; xs = map (x: if builtins.pathExists p then 1 else builtins.seq (builtins.toFile \"marker573\" \"x\") (builtins.elemAt xs 0 + 10)) [ 0 ]; in builtins.seq (builtins.elemAt xs 0) (builtins.elemAt xs 0)"
             cleanup = forceRemoveIfExists (unStoreDir storeDir)
-        bracket_ cleanup cleanup $ do
-          result <- evalNixIOStore storeDir "." source
-          pure (assertRight "reentry" result (assertEqual "reentry" (VInt 11))),
+        case makeTextPath "marker573" (sha256Digest "x") [] of
+          Left bad -> pure (Fail (badStorePathText bad))
+          Right markerPath -> do
+            let marker = storePathToText defaultStoreDir markerPath
+                source = "let p = \"" <> marker <> "\"; xs = map (x: if builtins.pathExists p then 1 else builtins.seq (builtins.toFile \"marker573\" \"x\") (builtins.elemAt xs 0 + 10)) [ 0 ]; in builtins.seq (builtins.elemAt xs 0) (builtins.elemAt xs 0)"
+            bracket_ cleanup cleanup $ do
+              result <- evalNixIOStore storeDir "." source
+              pure (assertRight "reentry" result (assertEqual "reentry" (VInt 11))),
       -- A sort by builtins.lessThan itself opens no frame per comparison
       -- (upstream's prim_sort bypass); a lambda comparator costs its call
       -- and the < inside it.

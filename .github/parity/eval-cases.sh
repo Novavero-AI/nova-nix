@@ -765,10 +765,13 @@ refusedAtPosition "a type error shows a map element being forced as a thunk" 'le
 # re-entry, toFile reporting that the path it has just written does not
 # exist: their file accessor keeps for the process what lstat found at a
 # path, and pathExists found it absent (posix-source-accessor.cc).
-# The path is the one toFile gives in /nix/store, so the row wants a store
-# that does not hold it yet, as a fresh runner's does not.
+# The path is the one toFile gives in /nix/store, so the row wants stores
+# that do not hold it yet: nova-nix's is the fixture's, made for the run,
+# and the path is deleted from upstream's after the row, so a second run
+# on that store answers as the first did.
 if upstreamAtLeast 2.36.0; then
   withNovaStore withFlags "--read-write-mode" check "an application a re-entry finished first takes its outer force's value" 'let p = "/nix/store/1mypdr8kvdgj61xa0hbaxm1mh9x69jn9-marker573"; xs = map (x: if builtins.pathExists p then 1 else builtins.seq (builtins.toFile "marker573" "x") (builtins.elemAt xs 0 + 10)) [ 0 ]; in builtins.seq (builtins.elemAt xs 0) xs'
+  deleted=$(nix-store --delete /nix/store/1mypdr8kvdgj61xa0hbaxm1mh9x69jn9-marker573 2>&1) || printf '%s\n' "$deleted" >&2
 fi
 echo
 
@@ -1832,9 +1835,9 @@ echo "== where let, if, with and assert are read =="
 # the four read.  As an operand, an argument, an element of a list or the
 # default of a select each is a syntax error: an if, a with or an assert
 # where it stands, and a let at the token after it, where only the brace of
-# the legacy let, a simple expression, goes.  Inside a let where the
-# expression would start with a dash, which reads as a flag on the command
-# line.
+# the legacy let, a simple expression, goes.  An expression that would
+# start with a dash is wrapped in a let, since nix-instantiate reads a
+# leading dash as a flag.
 check "an if in parentheses, as an operand" '1 + (if true then 1 else 2)'
 check "a let in parentheses, as an argument" '(x: x) (let x = 1; in x)'
 check "a with in parentheses, as an element of a list" 'builtins.toJSON [ (with { x = 1; }; x) ]'
