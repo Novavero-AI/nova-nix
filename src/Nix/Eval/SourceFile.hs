@@ -24,7 +24,7 @@ import qualified Data.ByteString as BS
 import GHC.IO.Device (IODeviceType (RegularFile))
 import GHC.IO.IOMode (IOMode (ReadMode))
 import System.IO (Handle, hClose)
-import System.IO.Error (ioeSetFileName, modifyIOError)
+import System.IO.Error (eofErrorType, ioeSetFileName, mkIOError, modifyIOError)
 
 #if defined(mingw32_HOST_OS)
 import Data.Bits ((.&.), (.|.))
@@ -62,9 +62,12 @@ import System.Posix.Internals (c_close, c_fstat, c_interruptible_open, o_NOCTTY,
 
 -- | The bytes of the file at a path, or 'Nothing' when what opens there is
 -- no regular file, a directory among them.  The open waits as a blocking
--- open waits: on a pipe, for a writer.  The size the open file's status
--- gives is read into one buffer, and a file that has grown since is read
--- on to its end.  A failed open or read raises its
+-- open waits: on a pipe, for a writer.  Exactly the size the open file's
+-- status gives is read into one buffer, so a regular file whose status
+-- gives size zero reads as empty, as upstream's accessor reads one;
+-- a file whose bytes end before that size, as a shrunk file's would,
+-- raises an 'Control.Exception.IOException' named @unexpected end-of-file@,
+-- as upstream's accessor raises one.  A failed open or read raises its
 -- 'Control.Exception.IOException', naming the path, as GHC's own open
 -- names it.
 readRegularFile :: FilePath -> IO (Maybe BS.ByteString)
@@ -136,8 +139,15 @@ readRegularFile path =
         else pure Nothing
 #endif
 
--- | A regular file's bytes through its handle: the size its status gave
--- read into one buffer, then what a file that has grown since holds past
--- it, to the end of the file.
+-- | A regular file's bytes through its handle: exactly the size its
+-- status gave read into one buffer.  A file whose bytes end before that
+-- size, as a shrunk file's would, raises an 'Control.Exception.IOException'
+-- typed as end-of-file and named @unexpected end-of-file@, as the
+-- @readFile@ of upstream 2.36.0's @PosixDirectorySourceAccessor@ raises
+-- one.
 readSized :: Int -> Handle -> IO BS.ByteString
-readSized size handle = (<>) <$> BS.hGet handle size <*> BS.hGetContents handle
+readSized size handle = do
+  bytes <- BS.hGet handle size
+  if BS.length bytes < size
+    then ioError (mkIOError eofErrorType "unexpected end-of-file" (Just handle) Nothing)
+    else pure bytes
