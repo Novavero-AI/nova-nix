@@ -302,8 +302,12 @@ data PathRules
   = -- | @/@ separates, and a target leading with it is absolute.
     PosixPaths
   | -- | @/@ and @\\@ separate, a target leading with either or with a
-    -- drive designator is absolute, and a drive designator met inside a
-    -- path starts it again at that drive.
+    -- drive designator is absolute, and a drive designator right after
+    -- a path's root starts it again at that drive (@C:\/D:\/...@, as a
+    -- rooted @\/D:\/...@ is spelled once the store's drive is put before
+    -- it): deeper in the path it is a name, as upstream keeps a drive
+    -- only at the start of a path (@canonPathInner@ in
+    -- file-path-impl.hh).
     WindowsPaths
   deriving (Eq, Show)
 
@@ -386,7 +390,8 @@ data WalkStop e = WalkRefused e | WalkLoops
 -- so far where upstream's @maybeLstat@ would be, and a link at that
 -- prefix, read with the reader given, has its target ('linkTarget')
 -- spliced in front of what remains.  The host's rules decide how a
--- target reads and where a rooted one starts ('restartedAt').  Under
+-- target reads and where a rooted one starts ('restartedAt'), and
+-- whether a component spelled like a drive is one ('PathRules').  Under
 -- 'ResolveAncestors' the last component's own link is left alone, as
 -- upstream consults @maybeLstat@ only while something remains to
 -- resolve.  For a path in the store the canonical store directory and
@@ -406,10 +411,12 @@ walkPath rules mode refusalAt readLink path = go symlinkFollowLimit [] (bytesCom
     go linksLeft done (component : rest)
       | component == "." = go linksLeft done rest
       | component == ".." = go linksLeft (parentReversed rules done) rest
-      -- A rooted value whose first component is a drive (@/C:/...@, as
-      -- @/. + "C:\\..."@ spells one) names that drive, so it starts the
-      -- path again there rather than nesting under the store's drive.
-      | WindowsPaths <- rules, isDriveBytes component, not (null done) = go linksLeft [] (component : rest)
+      -- A drive right after the root, where what is walked so far is the
+      -- root alone, names that drive, so the path starts again there: a
+      -- rooted value whose first component is a drive (/. + "C:\\..."),
+      -- once the store's drive is put before it.  Deeper in the path a
+      -- drive is a name.
+      | WindowsPaths <- rules, isDriveBytes component, [root] <- done, isDriveBytes root = go linksLeft [] (component : rest)
       | Left refusal <- refusalAt prefix (joined prefix) = pure (Left (WalkRefused refusal))
       | otherwise = do
           target <- if followsLinkAt prefix rest then readLink (joined prefix) else pure Nothing
@@ -510,7 +517,8 @@ data ExprPath = ExprPath
 -- ('storeRootPrefix').  A rooted target starts where a walk starts one
 -- ('restartedAt'), from the place the link was found at.  On Windows a
 -- drive is a root, with nothing above it and no link to read, and a
--- drive met inside a path starts the path again there, as in a walk.
+-- drive right after the root starts the path again there, as in a walk
+-- ('PathRules').
 followExprLinks ::
   (Monad m) =>
   PathRules ->
@@ -543,7 +551,7 @@ followExprLinks rules resolveDirectory readLink = go (1 :: Int) . lexically [] .
     step done component
       | component == "." = done
       | component == ".." = parentReversed rules done
-      | WindowsPaths <- rules, isDriveBytes component = [component]
+      | WindowsPaths <- rules, isDriveBytes component, [root] <- done, isDriveBytes root = [component]
       | otherwise = component : done
 
 -- | Upstream's bound on the rounds of 'followExprLinks', its

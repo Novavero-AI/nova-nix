@@ -60,6 +60,18 @@ unsigned long nn_file_create_sddl(const wchar_t *path, const wchar_t *sddl,
 unsigned long nn_entry_security(const wchar_t *path, void **descriptor,
                                 unsigned long *length, const char **failed);
 
+/* The attributes of the entry at path itself, a link read as itself and
+ * not followed, as GetFileInformationByHandle gives them, written to
+ * *attributes: FILE_ATTRIBUTE_REPARSE_POINT is set for any reparse point,
+ * a link among them.  Returns 0, or the Win32 error code of the call that
+ * failed, with *failed naming that call (a static string) and *attributes
+ * 0: ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND from CreateFileW when
+ * nothing has the name, and ERROR_INVALID_NAME when it is a name Windows
+ * cannot hold. */
+unsigned long nn_entry_attributes(const wchar_t *path,
+                                  unsigned long *attributes,
+                                  const char **failed);
+
 /* Whether this process's token is granted the access rights given
  * (winnt.h's FILE_LIST_DIRECTORY, FILE_ADD_FILE and the like, ORed) by the
  * owner and DACL of the directory at path, a link followed.  The rights

@@ -38,6 +38,7 @@ where
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as BS8
+import Data.List (intercalate)
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 import System.OsPath (OsPath, (</>))
@@ -93,26 +94,38 @@ asciiPath = OP.pack . map OP.unsafeFromChar
 
 -- | A path made absolute against a directory and collapsed, @.@ dropped
 -- and @..@ taking off what precedes it, without reading a link, as
--- upstream's @absPath@ makes one.  It works on the path's own units, so
--- a path no text can spell comes back as the same bytes.
+-- upstream's @absPath@ makes one.  The path's root, its drive on Windows
+-- and the separators that lead it, is where it starts, and every
+-- component after it is a name, one spelled like a drive among them:
+-- @C:\\a\\D:\\b@ is @D:@ inside @a@, not the drive, as upstream's
+-- @canonPath@ keeps a drive only at the start (@canonPathInner@ in
+-- file-path-impl.hh).  It works on the path's own units, so a path no
+-- text can spell comes back as the same bytes.
 absolutePath :: OsPath -> OsPath -> OsPath
-absolutePath base path = OP.joinPath (reverse (foldl' step [] (OP.splitDirectories joined)))
+absolutePath base path = root <> OP.pack (intercalate [OP.pathSeparator] (reverse (foldl' step [] (separated below))))
   where
     joined
       | OP.isAbsolute path = path
       | otherwise = base </> path
-    -- The components kept so far, last first.  A @..@ at the root stays
-    -- at the root.
+    -- A POSIX root is all separators, which 'OP.splitDrive' gives as the
+    -- drive; on Windows a rooted path with no drive (@\/nix\/store@) has
+    -- none, and its separator is its root.
+    (drive, afterDrive) = OP.splitDrive joined
+    (leading, below) = span OP.isPathSeparator (OP.unpack afterDrive)
+    root = drive <> OP.pack leading
+    -- The names between separators, none empty.
+    separated units = case break OP.isPathSeparator (dropWhile OP.isPathSeparator units) of
+      ([], _) -> []
+      (name, rest) -> name : separated rest
+    -- The names kept so far, last first.  A @..@ at the root stays at
+    -- the root, and one with nothing above it in a relative path is kept.
     step kept component
       | component == dot = kept
-      | component == dotDot, parent : rest <- kept, not (OP.isAbsolute parent), parent /= component = rest
-      | component == dotDot, root : _ <- kept, OP.isAbsolute root = kept
+      | component == dotDot, parent : rest <- kept, parent /= dotDot = rest
+      | component == dotDot, null kept, OP.hasTrailingPathSeparator root = kept
       | otherwise = component : kept
-
--- | The components naming a directory itself and its parent.
-dot, dotDot :: OsPath
-dot = asciiPath "."
-dotDot = asciiPath ".."
+    dot = OP.unpack (asciiPath ".")
+    dotDot = OP.unpack (asciiPath "..")
 
 -- | How a host's link targets are written in a NAR.
 data NarTargets

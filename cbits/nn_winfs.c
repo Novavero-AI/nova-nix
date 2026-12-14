@@ -212,6 +212,38 @@ unsigned long nn_entry_security(const wchar_t *path, void **descriptor,
   return error;
 }
 
+unsigned long nn_entry_attributes(const wchar_t *path,
+                                  unsigned long *attributes,
+                                  const char **failed) {
+  HANDLE entry;
+  BY_HANDLE_FILE_INFORMATION info;
+  DWORD error = ERROR_SUCCESS;
+
+  *attributes = 0;
+  *failed = NULL;
+  /* No right is asked for, since reading the attributes takes none, so
+   * no other open's sharing refuses this one.  FILE_FLAG_BACKUP_SEMANTICS
+   * lets a directory be opened at all, and FILE_FLAG_OPEN_REPARSE_POINT
+   * opens a link itself, not what it leads to. */
+  entry = CreateFileW(path, 0,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                      NULL, OPEN_EXISTING,
+                      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                      NULL);
+  if (entry == INVALID_HANDLE_VALUE) {
+    *failed = "CreateFileW";
+    return GetLastError();
+  }
+  if (GetFileInformationByHandle(entry, &info)) {
+    *attributes = info.dwFileAttributes;
+  } else {
+    *failed = "GetFileInformationByHandle";
+    error = GetLastError();
+  }
+  CloseHandle(entry);
+  return error;
+}
+
 /* Whether this process's token is granted access by the owner and DACL of
  * a descriptor, as AccessCheck decides.  AccessCheck takes an impersonation
  * token, so the process's is duplicated as one.  *granted is set only when
