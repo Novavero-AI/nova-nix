@@ -170,8 +170,30 @@ where
 import qualified Codec.Archive.Tar as Tar
 import qualified Codec.Archive.Tar.Entry as TarEntry
 import qualified Codec.Compression.GZip as GZip
-import Control.Exception (AsyncException (..), ErrorCall (..), IOException, bracket, bracket_, displayException, evaluate, finally, throwIO, try)
-import Control.Monad (filterM, foldM, forM, forM_, replicateM, replicateM_, unless, void, when, zipWithM)
+import Control.Exception
+  ( AsyncException (..),
+    ErrorCall (..),
+    IOException,
+    bracket,
+    bracket_,
+    displayException,
+    evaluate,
+    finally,
+    throwIO,
+    try,
+  )
+import Control.Monad
+  ( filterM,
+    foldM,
+    forM,
+    forM_,
+    replicateM,
+    replicateM_,
+    unless,
+    void,
+    when,
+    zipWithM,
+  )
 import DaemonLink (isolatedStoreEnvironment)
 import Data.Bits (shiftL, shiftR, (.|.))
 import Data.Bool (bool)
@@ -205,57 +227,258 @@ import Foreign.C.Error (Errno (..), eACCES, eLOOP, eNAMETOOLONG, eNOENT, eNOTDIR
 import Foreign.Ptr (Ptr, WordPtr, castPtr, nullPtr, ptrToWordPtr)
 import Foreign.Storable (peekElemOff)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
-import HttpFixture (FixtureRequest (..), Reply (..), httpResponse, httpResponseWith, withHttpServer, withRefusingPort, withRequestServer)
+import HttpFixture
+  ( FixtureRequest (..),
+    Reply (..),
+    httpResponse,
+    httpResponseWith,
+    withHttpServer,
+    withRefusingPort,
+    withRequestServer,
+  )
 import qualified Network.Socket as Socket
 import Nix.Builder (BuildResult (..), BuildStop (..), BuilderEnding (..), defaultBuildConfig)
-import Nix.Builtins (builtinEnv, isNixPathDownload, nixPathFlakeRef, parseNixPath, rootScopeNames, splitNixPath)
+import Nix.Builtins
+  ( builtinEnv,
+    isNixPathDownload,
+    nixPathFlakeRef,
+    parseNixPath,
+    rootScopeNames,
+    splitNixPath,
+  )
 import qualified Nix.Cli.Args as Cli
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..))
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
-import Nix.Eval (BuiltinArg (..), EvalPolicy (..), FetchCache (..), MonadEval (..), NixValue (..), StringContext (..), StringContextElement (..), Thunk (..), attrSetFromMap, attrSetLookup, attrSetNull, attrSetSize, checkGitRef, checkGitRev, checkGitUrl, closureDerivations, decodeFetchCache, deepForce, emptyContext, emptyEnv, encodeFetchCache, eval, evalParsed, evaluated, fetchCacheKey, force, gitRemote, gitUrlAttribute, listedBuiltins, mkStr, readThunkValue, runPureEval, sessionNames, typeName, unrestrictedPolicy)
+import Nix.Eval
+  ( BuiltinArg (..),
+    EvalPolicy (..),
+    FetchCache (..),
+    MonadEval (..),
+    NixValue (..),
+    StringContext (..),
+    StringContextElement (..),
+    Thunk (..),
+    attrSetFromMap,
+    attrSetLookup,
+    attrSetNull,
+    attrSetSize,
+    checkGitRef,
+    checkGitRev,
+    checkGitUrl,
+    closureDerivations,
+    decodeFetchCache,
+    deepForce,
+    emptyContext,
+    emptyEnv,
+    encodeFetchCache,
+    eval,
+    evalParsed,
+    evaluated,
+    fetchCacheKey,
+    force,
+    gitRemote,
+    gitUrlAttribute,
+    listedBuiltins,
+    mkStr,
+    readThunkValue,
+    runPureEval,
+    sessionNames,
+    typeName,
+    unrestrictedPolicy,
+  )
 import Nix.Eval.AllocSite (EnvSite (..), SetSite (..), envSiteName, setSiteName)
 import Nix.Eval.AttrPath (parseAttrPath, selectAttrPath)
 import Nix.Eval.AutoCall (autoCallFunction)
 import Nix.Eval.Builtin (builtinIndex, builtinName, builtinNamed)
 import qualified Nix.Eval.Builtin as Builtin
-import Nix.Eval.CAttrSet (cattrsetFreeze, cattrsetInsert, cattrsetNew, cattrsetSize, cattrsetUnion, cattrsetUpdate)
+import Nix.Eval.CAttrSet
+  ( cattrsetFreeze,
+    cattrsetInsert,
+    cattrsetNew,
+    cattrsetSize,
+    cattrsetUnion,
+    cattrsetUpdate,
+  )
 import Nix.Eval.CBytecode (cbcArg1, cbcArg2, cbcFlags, cbcString)
 import Nix.Eval.CData (CData, MonadCData (..), cdataIO, runCDataPure)
 import Nix.Eval.CEnv (cenvParent)
 import Nix.Eval.CFailure (FailureKind (..), cfailureNew)
-import Nix.Eval.CList (CList (..), clistDrop, clistFromThunks, clistIndex, clistLen, clistThunks, thunkListToCList)
+import Nix.Eval.CList
+  ( CList (..),
+    clistDrop,
+    clistFromThunks,
+    clistIndex,
+    clistLen,
+    clistThunks,
+    thunkListToCList,
+  )
 import Nix.Eval.CRoots (crootsAddThunk)
-import Nix.Eval.CStats (CRoot (..), Census (..), EnvSiteFigures (..), EnvSize (..), Figures (..), PerKind (..), SetSiteFigures (..), SiteCounts (..), countSites, envSitesCounted, renderCensus, setSitesCounted, takeCensus, valueRoots)
+import Nix.Eval.CStats
+  ( CRoot (..),
+    Census (..),
+    EnvSiteFigures (..),
+    EnvSize (..),
+    Figures (..),
+    PerKind (..),
+    SetSiteFigures (..),
+    SiteCounts (..),
+    countSites,
+    envSitesCounted,
+    renderCensus,
+    setSitesCounted,
+    takeCensus,
+    valueRoots,
+  )
 import Nix.Eval.CStatus (CStatusError (..), checkCount)
-import Nix.Eval.CThunk (CThunkPtr, cthunkMarkBlackhole, cthunkMarkFailed, cthunkMarkReentered, cthunkNewBlackhole, cthunkNewComputedAttrs, cthunkNewComputedInt, cthunkNewComputedList, cthunkNull, cthunkPayload, cthunkPrimop, cthunkReplaceComputed, cthunkSetInnerApplied, cthunkState)
+import Nix.Eval.CThunk
+  ( CThunkPtr,
+    cthunkMarkBlackhole,
+    cthunkMarkFailed,
+    cthunkMarkReentered,
+    cthunkNewBlackhole,
+    cthunkNewComputedAttrs,
+    cthunkNewComputedInt,
+    cthunkNewComputedList,
+    cthunkNull,
+    cthunkPayload,
+    cthunkPrimop,
+    cthunkReplaceComputed,
+    cthunkSetInnerApplied,
+    cthunkState,
+  )
 import Nix.Eval.CallDepth (topLevelCallDepth)
 import Nix.Eval.CanonPath (canonPath, canonPathValue)
-import Nix.Eval.Compile (BcBindings (..), BcShares (..), SiblingVar (..), compileExpr, compileParsed, foldBcShares, siblingShares)
+import Nix.Eval.Compile
+  ( BcBindings (..),
+    BcShares (..),
+    SiblingVar (..),
+    compileExpr,
+    compileParsed,
+    foldBcShares,
+    siblingShares,
+  )
 import Nix.Eval.Context (contextRequest)
 import qualified Nix.Eval.Context as Context
 import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), FormalDefault (..))
-import Nix.Eval.IO (EvalFailure (..), EvalState (..), SessionStore (..), allowEvalPath, evalBaseEnv, newEvalStateWith, nixPathSearchPath, renderEvalFailure, resolveSearchPathRoots, runEvalIO, runEvalIOTraced, sourceCopies)
+import Nix.Eval.IO
+  ( EvalFailure (..),
+    EvalState (..),
+    SessionStore (..),
+    allowEvalPath,
+    evalBaseEnv,
+    newEvalStateWith,
+    nixPathSearchPath,
+    renderEvalFailure,
+    resolveSearchPathRoots,
+    runEvalIO,
+    runEvalIOTraced,
+    sourceCopies,
+  )
 import Nix.Eval.Operator (ValueOp (..), evalBinary, evalUpdate)
 import Nix.Eval.OrderedKeys (OrderedKeys, insertKey, keysInOrder, noKeys)
-import Nix.Eval.Policy (ExprPath (..), ImportFromDerivation (..), LinkRead (..), LinkTarget (..), PathRules (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, followExprLinks, forbiddenPathMessage, hostPathRules, isAllowedPath, isAllowedUri, joinComponents, noAllowedPaths, pathComponents, storeRootPrefix, symlinkedAncestor, uriAccess, walkPath, windowsLinkTargetJoins)
+import Nix.Eval.Policy
+  ( ExprPath (..),
+    ImportFromDerivation (..),
+    LinkRead (..),
+    LinkTarget (..),
+    PathRules (..),
+    SymlinkResolution (..),
+    WalkStop (..),
+    allowPathIn,
+    fileUrlPath,
+    followExprLinks,
+    forbiddenPathMessage,
+    hostPathRules,
+    isAllowedPath,
+    isAllowedUri,
+    joinComponents,
+    noAllowedPaths,
+    pathComponents,
+    storeRootPrefix,
+    symlinkedAncestor,
+    uriAccess,
+    walkPath,
+    windowsLinkTargetJoins,
+  )
 import qualified Nix.Eval.Policy as Policy
 import Nix.Eval.Print (PrintOptions (..), printAmbiguous, printSymbol, printValue)
-import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, contextRefusalTraces, findFileRefusalMessage, planRealisation, referenceClosure)
-import Nix.Eval.SourceError (AncestorOpen (..), Reach (..), SourceAccess (..), Traversal (..), absentPath, ancestorOpen, hostTraversal, openingFileMessage, prefixStatMessage, sourceErrorMessage, symlinkedAncestorMessage, unsearchedMessage)
+import Nix.Eval.RealiseContext
+  ( ContextRefusal (..),
+    ContextRequest (..),
+    PendingOrigin (..),
+    Plan (..),
+    SessionMode (..),
+    contextRefusalMessage,
+    contextRefusalTraces,
+    findFileRefusalMessage,
+    planRealisation,
+    referenceClosure,
+  )
+import Nix.Eval.SourceError
+  ( AncestorOpen (..),
+    Reach (..),
+    SourceAccess (..),
+    Traversal (..),
+    absentPath,
+    ancestorOpen,
+    hostTraversal,
+    openingFileMessage,
+    prefixStatMessage,
+    sourceErrorMessage,
+    symlinkedAncestorMessage,
+    unsearchedMessage,
+  )
 import Nix.Eval.SourceFile (readRegularFile)
 import Nix.Eval.SourcePos (noPos)
 import Nix.Eval.StartupSymbols (startupSymbols)
 import Nix.Eval.StringInterp (joinCoercedList)
 import Nix.Eval.Symbol (Symbol (..), symbolCount, symbolIntern, symbolText)
-import Nix.Eval.Types (AttrSet (..), Env (..), Pending (..), attrSetFromEntries, attrSetFromSymbolEntriesSizedFor, attrSetKeys, attrSetRemoveKeys, attrSetToMap, buildCaptureEnv, bytesToTextLossy, cheapThunkBc, emptyAttrSet, emptyCList, envLookupResolved, envWithScopesRaw, mkApply2Thunk, mkApplyThunk, mkThunkBc, newEnv, newScopeEnv, pushLazyWithScope, raiseKeptFailure, readComputed, readPending, readThunkValueOrKind, tieFrame, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkFailed, pattern ThunkPending)
+import Nix.Eval.Types
+  ( AttrSet (..),
+    Env (..),
+    Pending (..),
+    attrSetFromEntries,
+    attrSetFromSymbolEntriesSizedFor,
+    attrSetKeys,
+    attrSetRemoveKeys,
+    attrSetToMap,
+    buildCaptureEnv,
+    bytesToTextLossy,
+    cheapThunkBc,
+    emptyAttrSet,
+    emptyCList,
+    envLookupResolved,
+    envWithScopesRaw,
+    mkApply2Thunk,
+    mkApplyThunk,
+    mkThunkBc,
+    newEnv,
+    newScopeEnv,
+    pushLazyWithScope,
+    raiseKeptFailure,
+    readComputed,
+    readPending,
+    readThunkValueOrKind,
+    tieFrame,
+    pattern ThunkBlackhole,
+    pattern ThunkComputed,
+    pattern ThunkFailed,
+    pattern ThunkPending,
+  )
 import qualified Nix.Eval.Types as EvalTypes
 import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Expr.Resolve (SymbolOrder (..), resolveVars, staticGlobalNames)
 import Nix.Expr.Types
 import Nix.Fetch.Cache (DownloadCache (..), Entry (..), Key (..), recordEntry)
-import Nix.Fetch.FileUrl (FileRead (..), FileUrlRefusal (..), fileOpenDetail, fileUrlRead, fileUrlRefusalDetail)
+import Nix.Fetch.FileUrl
+  ( FileRead (..),
+    FileUrlRefusal (..),
+    fileOpenDetail,
+    fileUrlRead,
+    fileUrlRefusalDetail,
+  )
 import Nix.Fetch.Url
   ( percentEncode,
     resolvePseudoUrl,
@@ -269,20 +492,63 @@ import Nix.Parser (Parse (..), parseNix, parseNixWithScope, parsedExpr, startupN
 import qualified Nix.Profile.Manifest as Manifest
 import Nix.Realise (BuildFault (..), ordinaryFailureStatus)
 import qualified Nix.Realise as Realise
-import Nix.Store (Store (..), closeStore, isValid, materializeEvalSources, openStore, registrationFor)
-import Nix.Store.CaseSensitive (CaseSensitivity (..), pathCaseHack, probeCaseSensitivity, processCaseHack, volumeCaseHack)
+import Nix.Store
+  ( Store (..),
+    closeStore,
+    isValid,
+    materializeEvalSources,
+    openStore,
+    registrationFor,
+  )
+import Nix.Store.CaseSensitive
+  ( CaseSensitivity (..),
+    pathCaseHack,
+    probeCaseSensitivity,
+    processCaseHack,
+    volumeCaseHack,
+  )
 import Nix.Store.DB (dbFileName, metaDirName, registerPath)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (executablePermissions, readOnlyPermissions, storeModificationTime)
-import Nix.Store.Ops (Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), evalWriteContents, localQueries, withLocalStore)
-import Nix.Store.Path (StoreDir (..), StorePath, badStorePathText, defaultStoreDir, defaultStoreDirText, isCanonicalStoreText, isInStoreText, parseStorePath, platformStoreDir, qualifyPathText, storePathToFilePath, storePathToText, windowsStoreDir)
+import Nix.Store.Ops
+  ( Derivers (..),
+    EvalObjects (..),
+    EvalWrite (..),
+    EvalWrites (..),
+    MadeOps (..),
+    StoreOps (..),
+    StoreQueries (..),
+    evalWriteContents,
+    localQueries,
+    withLocalStore,
+  )
+import Nix.Store.Path
+  ( StoreDir (..),
+    StorePath,
+    badStorePathText,
+    defaultStoreDir,
+    defaultStoreDirText,
+    isCanonicalStoreText,
+    isInStoreText,
+    parseStorePath,
+    platformStoreDir,
+    qualifyPathText,
+    storePathToFilePath,
+    storePathToText,
+    windowsStoreDir,
+  )
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Refusal (StoreRefusal (..), untracedRefusal)
 import NodeStatus (NodeStatus (..), nodeStatus)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.NAR as NAR
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getTemporaryDirectory, removeDirectoryRecursive)
+import System.Directory
+  ( createDirectoryIfMissing,
+    doesDirectoryExist,
+    getTemporaryDirectory,
+    removeDirectoryRecursive,
+  )
 import qualified System.Directory as Dir
 import qualified System.Directory.OsPath as OsDir
 import System.Environment (getExecutablePath, lookupEnv, setEnv, unsetEnv)
@@ -295,7 +561,80 @@ import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (startWaitMicros)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalErrorIO, assertEvalFail, assertLeft, assertParse, assertParseFail, assertRight, bytesText, canonicalAs, censusStoreHash, compiledBindings, decodeFormals, emits, envSpelling, evalAndBuild, evalDerivationIO, evalDerivationIOStore, evalNix, evalNixAsFile, evalNixIO, evalNixIOIn, evalNixIOReadOnly, evalNixIOStore, evalNixIOStoreDir, evalNixIOStoreReadOnly, evalNixInFile, evalNixWith, fetchedStorePath, findTestShell, fixtureGit, forceRemoveIfExists, hostToolsAttrs, inTestSession, jsonInFile, makeGitFixture, nixQuotedPath, positionJson, positionsFile, purePolicy, removeIfExists, repeatedMarker, restrictedPolicy, runTest, runTestIO, runTestIOReadOnly, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, setLayerRhsMax, setMaxLayers, sitesAdded, storePathStringValue, symlinksAvailable, testBaseDir, testEvalState, testLogger, testOrigin, testPos, testReadOnlyEvalState, testSessionStore, testVar, textLogger, unexpectedOps, upstreamBaseEnvNames, walkWatchdogMicros, withEnvVar, withGlobals)
+import Test.Harness
+  ( TestResult (..),
+    andThen,
+    assertEqual,
+    assertEval,
+    assertEvalError,
+    assertEvalErrorIO,
+    assertEvalFail,
+    assertLeft,
+    assertParse,
+    assertParseFail,
+    assertRight,
+    bytesText,
+    canonicalAs,
+    censusStoreHash,
+    compiledBindings,
+    decodeFormals,
+    emits,
+    envSpelling,
+    evalAndBuild,
+    evalDerivationIO,
+    evalDerivationIOStore,
+    evalNix,
+    evalNixAsFile,
+    evalNixIO,
+    evalNixIOIn,
+    evalNixIOReadOnly,
+    evalNixIOStore,
+    evalNixIOStoreDir,
+    evalNixIOStoreReadOnly,
+    evalNixInFile,
+    evalNixWith,
+    fetchedStorePath,
+    findTestShell,
+    fixtureGit,
+    forceRemoveIfExists,
+    hostToolsAttrs,
+    inTestSession,
+    jsonInFile,
+    makeGitFixture,
+    nixQuotedPath,
+    positionJson,
+    positionsFile,
+    purePolicy,
+    removeIfExists,
+    repeatedMarker,
+    restrictedPolicy,
+    runTest,
+    runTestIO,
+    runTestIOReadOnly,
+    runTestM,
+    selfHoldingDerivation,
+    selfHoldingPrinted,
+    selfHoldingPrintedStrict,
+    setLayerRhsMax,
+    setMaxLayers,
+    sitesAdded,
+    storePathStringValue,
+    symlinksAvailable,
+    testBaseDir,
+    testEvalState,
+    testLogger,
+    testOrigin,
+    testPos,
+    testReadOnlyEvalState,
+    testSessionStore,
+    testVar,
+    textLogger,
+    unexpectedOps,
+    upstreamBaseEnvNames,
+    walkWatchdogMicros,
+    withEnvVar,
+    withGlobals,
+  )
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------

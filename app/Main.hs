@@ -12,7 +12,15 @@
 module Main (main) where
 
 import Control.Applicative ((<|>))
-import Control.Exception (AsyncException (UserInterrupt), bracket, displayException, finally, handle, handleJust, try)
+import Control.Exception
+  ( AsyncException (UserInterrupt),
+    bracket,
+    displayException,
+    finally,
+    handle,
+    handleJust,
+    try,
+  )
 import Control.Monad (foldM_, forM_, mfilter, unless, void, when, (>=>))
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Data.Bifunctor (first)
@@ -37,37 +45,201 @@ import Data.Word (Word64)
 import Foreign.C.Error (Errno (..), ePIPE)
 import GHC.IO.Exception (IOException (..))
 import GHC.Profiling (requestHeapCensus)
-import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), BuilderSpawn (..), SubstitutionAccess (..), buildWithDeps, defaultBuildConfig, execWrapperConfig, execWrapperFor, stopContext, stopReported, substituteFromCaches)
+import Nix.Builder
+  ( BuildConfig (..),
+    BuildResult (..),
+    BuildStop (..),
+    BuilderSpawn (..),
+    SubstitutionAccess (..),
+    buildWithDeps,
+    defaultBuildConfig,
+    execWrapperConfig,
+    execWrapperFor,
+    stopContext,
+    stopReported,
+    substituteFromCaches,
+  )
 import Nix.Builder.Buildenv (Activity (..))
 import Nix.Builder.Sandbox (renderSandboxMode)
 import Nix.Builder.Sandbox.Spawn (filePathBytes)
-import Nix.Builder.Settings (configToCaches, machineDefaults, settingsBuildConfig, settingsFallback, settingsFetchRetry, settingsSubstitutes)
+import Nix.Builder.Settings
+  ( configToCaches,
+    machineDefaults,
+    settingsBuildConfig,
+    settingsFallback,
+    settingsFetchRetry,
+    settingsSubstitutes,
+  )
 import Nix.Builtins (parseSearchPathEntry, rootScopeNames)
-import Nix.Cli.Args (AutoArg (..), CliOpts (..), Command (..), DevEnvFormat (..), DevelopArgs (..), JsonLayout (..), ListFormat (..), OutLink, OutputKind (..), ProfileSelection (..), PurityFlag (..), PushArgs (..), RemoveMatcher (..), RemoveSelection (..), ShownDerivations (..), Target (..), TrustFormat (..), ValueOutput (..), evaluatesPurelyByDefault, numberedLink, outLinkFor, outputSelector, parseArgs, storeFlagOf)
+import Nix.Cli.Args
+  ( AutoArg (..),
+    CliOpts (..),
+    Command (..),
+    DevEnvFormat (..),
+    DevelopArgs (..),
+    JsonLayout (..),
+    ListFormat (..),
+    OutLink,
+    OutputKind (..),
+    ProfileSelection (..),
+    PurityFlag (..),
+    PushArgs (..),
+    RemoveMatcher (..),
+    RemoveSelection (..),
+    ShownDerivations (..),
+    Target (..),
+    TrustFormat (..),
+    ValueOutput (..),
+    evaluatesPurelyByDefault,
+    numberedLink,
+    outLinkFor,
+    outputSelector,
+    parseArgs,
+    storeFlagOf,
+  )
 import Nix.Cli.Console (StartingConsole, withStartingCodePage, withUtf8Console)
-import Nix.Cli.Reference (SystemConfDirSource (..), helpLines, renderIndentedJson, systemConfDirSource)
+import Nix.Cli.Reference
+  ( SystemConfDirSource (..),
+    helpLines,
+    renderIndentedJson,
+    systemConfDirSource,
+  )
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
-import Nix.Daemon.BuildAccounts (defaultSlotCount, groupName, parseSlotCount, passwordFilePath, slotName)
-import Nix.Daemon.ClientStore (DaemonAddress, DaemonStoreConfig (..), clientSettings, dialDaemon, withDaemonFixedOutputs, withDaemonPushSource, withDaemonStore)
+import Nix.Daemon.BuildAccounts
+  ( defaultSlotCount,
+    groupName,
+    parseSlotCount,
+    passwordFilePath,
+    slotName,
+  )
+import Nix.Daemon.ClientStore
+  ( DaemonAddress,
+    DaemonStoreConfig (..),
+    clientSettings,
+    dialDaemon,
+    withDaemonFixedOutputs,
+    withDaemonPushSource,
+    withDaemonStore,
+  )
 import Nix.Daemon.Connection (ServerConfig (..))
 import Nix.Daemon.Dial (addressPresence)
-import Nix.Daemon.Listen (DaemonOptions (..), ListenFailure (..), TrustOverride, authSettingsFor, closeListener, daemonSocketPath, openListener, serveListener)
+import Nix.Daemon.Listen
+  ( DaemonOptions (..),
+    ListenFailure (..),
+    TrustOverride,
+    authSettingsFor,
+    closeListener,
+    daemonSocketPath,
+    openListener,
+    serveListener,
+  )
 import Nix.Daemon.LocalStore (newServedStore, serveLocal)
 import Nix.Daemon.Ops (ClientSettings (..), builderAccountFor)
-import Nix.Daemon.Protocol (Verbosity (..), Version (..), featureRealisationWithPath, latestVersionNumber)
-import Nix.Daemon.Service (ServiceHost (..), hostLogger, reportRunning, serviceName, withServiceHost)
-import Nix.Daemon.ServiceInstall (Installation (..), Registration (..), Removal (..), installService, serviceAccount, uninstallService)
-import Nix.Daemon.StoreChoice (StoreChoice (..), StoreProbe (..), StoreTarget (..), chooseStore, parseStoreTarget, storeOverride, storeReference)
+import Nix.Daemon.Protocol
+  ( Verbosity (..),
+    Version (..),
+    featureRealisationWithPath,
+    latestVersionNumber,
+  )
+import Nix.Daemon.Service
+  ( ServiceHost (..),
+    hostLogger,
+    reportRunning,
+    serviceName,
+    withServiceHost,
+  )
+import Nix.Daemon.ServiceInstall
+  ( Installation (..),
+    Registration (..),
+    Removal (..),
+    installService,
+    serviceAccount,
+    uninstallService,
+  )
+import Nix.Daemon.StoreChoice
+  ( StoreChoice (..),
+    StoreProbe (..),
+    StoreTarget (..),
+    chooseStore,
+    parseStoreTarget,
+    storeOverride,
+    storeReference,
+  )
 import Nix.DependencyGraph (DepNode (..), buildDepGraphFrom)
-import Nix.Derivation (Derivation (..), DerivationOutput (..), DrvFile, drvFileATerm, drvFileDerivation, drvFilePath, toATerm)
+import Nix.Derivation
+  ( Derivation (..),
+    DerivationOutput (..),
+    DrvFile,
+    drvFileATerm,
+    drvFileDerivation,
+    drvFilePath,
+    toATerm,
+  )
 import Nix.Derivation.Json (derivationsJson)
-import Nix.Develop.Capture (CaptureFailure, OutputObject (..), captureDerivation, captureFailureMessage, environmentOutput, getEnvScriptName, getEnvScriptPath, noEnvironmentMessage)
-import Nix.Develop.Environment (BuildEnvironment, EnvironmentScript (..), Prompt (..), ScriptDirectories (..), ScriptFile (..), Shell (..), buildEnvironmentJson, environmentScript, parseBuildEnvironment, renderRcfile)
-import Nix.Develop.Shell (DevelopHost (..), EnvironmentChanges (..), developHost, nameMatchingFor, rcfileRemovalFor, shellArguments, shellEnvironment, shellModeFor, shellProgramFor)
+import Nix.Develop.Capture
+  ( CaptureFailure,
+    OutputObject (..),
+    captureDerivation,
+    captureFailureMessage,
+    environmentOutput,
+    getEnvScriptName,
+    getEnvScriptPath,
+    noEnvironmentMessage,
+  )
+import Nix.Develop.Environment
+  ( BuildEnvironment,
+    EnvironmentScript (..),
+    Prompt (..),
+    ScriptDirectories (..),
+    ScriptFile (..),
+    Shell (..),
+    buildEnvironmentJson,
+    environmentScript,
+    parseBuildEnvironment,
+    renderRcfile,
+  )
+import Nix.Develop.Shell
+  ( DevelopHost (..),
+    EnvironmentChanges (..),
+    developHost,
+    nameMatchingFor,
+    rcfileRemovalFor,
+    shellArguments,
+    shellEnvironment,
+    shellModeFor,
+    shellProgramFor,
+  )
 import Nix.Environment (EnvLookup (..), argumentBytes, lookupEnvBytes, readOnce)
 import Nix.ErrorText (errorPrefix, errorReport, reportUnder)
-import Nix.Eval (AttrSet, Env, EvalPolicy (..), MonadEval (..), NixValue (..), Thunk (..), XmlOutput (..), attrSetElems, attrSetLookup, closureDerivations, compileSource, deepForce, derivationAt, derivationRead, evalBytecode, evalParsed, evaluated, findInSearchPath, force, inputModuloHashes, readThunkValue, resultAsJson, resultAsString, resultAsXml, sessionNames, typeName)
+import Nix.Eval
+  ( AttrSet,
+    Env,
+    EvalPolicy (..),
+    MonadEval (..),
+    NixValue (..),
+    Thunk (..),
+    XmlOutput (..),
+    attrSetElems,
+    attrSetLookup,
+    closureDerivations,
+    compileSource,
+    deepForce,
+    derivationAt,
+    derivationRead,
+    evalBytecode,
+    evalParsed,
+    evaluated,
+    findInSearchPath,
+    force,
+    inputModuloHashes,
+    readThunkValue,
+    resultAsJson,
+    resultAsString,
+    resultAsXml,
+    sessionNames,
+    typeName,
+  )
 import Nix.Eval.AttrPath (selectAttrPath)
 import Nix.Eval.AutoCall (AutoArgs, autoCallFunction)
 import Nix.Eval.CRegion (Regions (..), regionFigures, renderRegionFigures)
@@ -76,8 +248,33 @@ import Nix.Eval.CStats (CRoot (..), countSites, renderCensus, takeCensus, valueR
 import Nix.Eval.CallDepth (topLevelCallDepth)
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.DerivedPath (DerivedTarget (..), singleDerivedTarget)
-import Nix.Eval.GetDrvs (PackageInfo, getDerivations, packageAttrs, queryDrvPath, queryOutputName, requireDrvPath)
-import Nix.Eval.IO (EvalFailure (..), EvalIO, EvalState (..), ImportTarget (..), SessionSettings (..), SessionStore (..), evalBaseEnv, evalSearchPath, nixPathValue, readImportTarget, renderEvalFailure, resolveImportTarget, resolveSearchPathRoots, runEvalIOTraced, sourceCopies, untracedFailure, withEvalSession)
+import Nix.Eval.GetDrvs
+  ( PackageInfo,
+    getDerivations,
+    packageAttrs,
+    queryDrvPath,
+    queryOutputName,
+    requireDrvPath,
+  )
+import Nix.Eval.IO
+  ( EvalFailure (..),
+    EvalIO,
+    EvalState (..),
+    ImportTarget (..),
+    SessionSettings (..),
+    SessionStore (..),
+    evalBaseEnv,
+    evalSearchPath,
+    nixPathValue,
+    readImportTarget,
+    renderEvalFailure,
+    resolveImportTarget,
+    resolveSearchPathRoots,
+    runEvalIOTraced,
+    sourceCopies,
+    untracedFailure,
+    withEvalSession,
+  )
 import Nix.Eval.Policy (ImportFromDerivation (..), hostPathRules)
 import Nix.Eval.Print (Forcing (..), printAmbiguous)
 import Nix.Eval.SourceError (notRegularFileMessage)
@@ -91,23 +288,149 @@ import Nix.Flake.Registry (RegistrySource (..), globalRegistrySource)
 import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
 import Nix.Json (Json, renderJson)
-import Nix.Key (generateSecretKey, keyRefusalMessage, parseSecretKey, renderPublicKey, renderSecretKey, signingKeys)
-import Nix.Logger (EscapeFilter (..), Level (..), Logger, ansiBold, ansiGreen, ansiNormal, ansiRed, escapeFilterFor, filterLogLine, handleLogger, indentedUnder, logTextAt, logWarning, logWarningBytes)
-import Nix.Parser (Parse (..), ParsedSource, SourceError, SourceOrigin (..), parseNixWithScope, renderParseWarning, renderSourceError)
-import Nix.Profile.Generation (Change (..), Changes (..), DatedGeneration (..), Generation (..), GenerationNumber (..), ProfileFailure (..), ProfileLinkPlace (..), RollbackTarget (..), WipeScope (..), absolutePath, checkProfileStore, currentEpochSeconds, cutoffBefore, findGenerations, generationDate, parseOlderThan, readGenerationNumber, readHome, readManifest, readProfileEnvironment, resolveDefaultProfile, switchGeneration, updateProfile, wipeHistory)
-import Nix.Profile.Manifest (Conflict (..), ConflictSide (..), Element (..), FlakeSource (..), Manifest (..), Matcher (..), Selection (..), Selector (..), addElement, changeLine, defaultPriority, elementIdentifier, emptyManifest, flakeAttribute, manifestChanges, manifestErrorText, manifestJson, regexMatcher, selectElements)
+import Nix.Key
+  ( generateSecretKey,
+    keyRefusalMessage,
+    parseSecretKey,
+    renderPublicKey,
+    renderSecretKey,
+    signingKeys,
+  )
+import Nix.Logger
+  ( EscapeFilter (..),
+    Level (..),
+    Logger,
+    ansiBold,
+    ansiGreen,
+    ansiNormal,
+    ansiRed,
+    escapeFilterFor,
+    filterLogLine,
+    handleLogger,
+    indentedUnder,
+    logTextAt,
+    logWarning,
+    logWarningBytes,
+  )
+import Nix.Parser
+  ( Parse (..),
+    ParsedSource,
+    SourceError,
+    SourceOrigin (..),
+    parseNixWithScope,
+    renderParseWarning,
+    renderSourceError,
+  )
+import Nix.Profile.Generation
+  ( Change (..),
+    Changes (..),
+    DatedGeneration (..),
+    Generation (..),
+    GenerationNumber (..),
+    ProfileFailure (..),
+    ProfileLinkPlace (..),
+    RollbackTarget (..),
+    WipeScope (..),
+    absolutePath,
+    checkProfileStore,
+    currentEpochSeconds,
+    cutoffBefore,
+    findGenerations,
+    generationDate,
+    parseOlderThan,
+    readGenerationNumber,
+    readHome,
+    readManifest,
+    readProfileEnvironment,
+    resolveDefaultProfile,
+    switchGeneration,
+    updateProfile,
+    wipeHistory,
+  )
+import Nix.Profile.Manifest
+  ( Conflict (..),
+    ConflictSide (..),
+    Element (..),
+    FlakeSource (..),
+    Manifest (..),
+    Matcher (..),
+    Selection (..),
+    Selector (..),
+    addElement,
+    changeLine,
+    defaultPriority,
+    elementIdentifier,
+    emptyManifest,
+    flakeAttribute,
+    manifestChanges,
+    manifestErrorText,
+    manifestJson,
+    regexMatcher,
+    selectElements,
+  )
 import Nix.Profile.Tree (buildEnvFailureText)
-import Nix.Push (PushCompression (..), PushConfig (..), PushSummary (..), defaultPartSize, isDerivationPath, loadKeyFile, outputPathsOnly, parsePushCompression, pushPaths, storePathBasename)
+import Nix.Push
+  ( PushCompression (..),
+    PushConfig (..),
+    PushSummary (..),
+    defaultPartSize,
+    isDerivationPath,
+    loadKeyFile,
+    outputPathsOnly,
+    parsePushCompression,
+    pushPaths,
+    storePathBasename,
+  )
 import Nix.Push.Directory (DirectoryPush (..), PushTarget (..), pushTarget, pushToDirectory)
 import Nix.Push.Source (PushSource (..), localPushSource)
 import Nix.Realise (BuildMode (..), ordinaryFailureStatus, statusExitCode)
-import Nix.SearchPath (LookupPathSources (..), NixPathFlag (..), lookupPathEntries, readDefaultNixPath)
+import Nix.SearchPath
+  ( LookupPathSources (..),
+    NixPathFlag (..),
+    lookupPathEntries,
+    readDefaultNixPath,
+  )
 import Nix.Signals (interruptOnTermination)
-import Nix.Store (DeleteOutcome (..), GcRoot (..), Store (..), UpstreamHazard (..), canonicalStoreDir, closeStore, collectGarbage, deleteStorePaths, findRoots, gcSummaryLine, isValid, openStore, resolveDeleteTarget, storeEntryNameText, upstreamManagedRefusal, useStoreFileMask)
+import Nix.Store
+  ( DeleteOutcome (..),
+    GcRoot (..),
+    Store (..),
+    UpstreamHazard (..),
+    canonicalStoreDir,
+    closeStore,
+    collectGarbage,
+    deleteStorePaths,
+    findRoots,
+    gcSummaryLine,
+    isValid,
+    openStore,
+    resolveDeleteTarget,
+    storeEntryNameText,
+    upstreamManagedRefusal,
+    useStoreFileMask,
+  )
 import Nix.Store.Access (checkServiceBinary, probeStoreWriting)
 import Nix.Store.DB (metaDirName)
-import Nix.Store.Ops (Derivers (..), EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore)
-import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, storePathToFilePath, storePathToText)
+import Nix.Store.Ops
+  ( Derivers (..),
+    EvalObjects (..),
+    StoreOps (..),
+    StoreQueries (..),
+    localQueries,
+    withLocalStore,
+  )
+import Nix.Store.Path
+  ( StoreDir (..),
+    StorePath (spName),
+    badStorePathText,
+    defaultStoreDir,
+    parseStorePath,
+    parseStorePathBaseName,
+    parseStorePathPrefix,
+    platformStoreDir,
+    storePathToFilePath,
+    storePathToText,
+  )
 import Nix.Store.Refusal (StoreRefusal (..), refusalReport)
 import Nix.Substituter (OpeningScope (..), newCacheOpenings)
 import Nix.Trust (fixedOutputInputs, renderTrustReport, trustReport, trustReportJson)
@@ -115,13 +438,36 @@ import Nix.Trust.Fetch (FixedOutputStore (..), fetchAndScan)
 import Nix.Trust.Scan (scanFetched)
 import qualified NovaCache.NAR as NAR
 import Paths_nova_nix (getDataDir, version)
-import System.Directory (Permissions (executable), canonicalizePath, doesDirectoryExist, doesFileExist, findExecutable, getCurrentDirectory, getFileSize, getPermissions, makeAbsolute, pathIsSymbolicLink)
+import System.Directory
+  ( Permissions (executable),
+    canonicalizePath,
+    doesDirectoryExist,
+    doesFileExist,
+    findExecutable,
+    getCurrentDirectory,
+    getFileSize,
+    getPermissions,
+    makeAbsolute,
+    pathIsSymbolicLink,
+  )
 import qualified System.Directory.OsPath as OsDir
 import System.Environment (getArgs, getExecutablePath, lookupEnv)
 import System.Exit (ExitCode (..), exitFailure, exitWith)
 import qualified System.File.OsPath as OsFile
 import System.FilePath (dropTrailingPathSeparator, takeDirectory, takeFileName, (</>))
-import System.IO (BufferMode (..), hFlush, hIsTerminalDevice, hPutStrLn, hSetBinaryMode, hSetBuffering, hSetEncoding, stderr, stdin, stdout, utf8)
+import System.IO
+  ( BufferMode (..),
+    hFlush,
+    hIsTerminalDevice,
+    hPutStrLn,
+    hSetBinaryMode,
+    hSetBuffering,
+    hSetEncoding,
+    stderr,
+    stdin,
+    stdout,
+    utf8,
+  )
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isUserError)
 import System.Mem (performMajorGC)
 import System.OsPath (OsPath)
