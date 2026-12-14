@@ -7810,7 +7810,13 @@ testReadRegularFileIO = do
           got <- try (readRegularFile (dir </> "nope"))
           pure $ case got of
             Left (err :: IOException) | isDoesNotExistError err && ioe_filename err == Just (dir </> "nope") -> Pass
-            other -> Fail ("expected the open to fail as absent, got: " <> T.pack (show other))
+            other -> Fail ("expected the open to fail as absent, got: " <> T.pack (show other)),
+        runTestM "a regular file whose fstat gives size zero reads as empty, as upstream's accessor reads /proc/self/stat as empty" $
+          if SI.os /= "linux"
+            then Pass <$ putStrLn "  SKIP  size-zero regular files holding bytes are Linux's /proc"
+            else do
+              got <- readRegularFile "/proc/self/stat"
+              pure (assertEqual "/proc/self/stat read as empty" (Just BS.empty) got)
       ]
   Dir.removePathForcibly dir
   pure results
