@@ -43,7 +43,7 @@ import Foreign.C.Error (Errno (..), eACCES, eLOOP, eNOTDIR, ePERM)
 import Foreign.C.Types (CInt (..))
 import GHC.IO.Exception (IOException (..))
 import Nix.Eval.Policy (joinComponents, pathComponents)
-import System.IO.Error (isDoesNotExistError)
+import System.IO.Error (isDoesNotExistError, isEOFError)
 import qualified System.Info
 
 -- | The access to a source path that failed.
@@ -55,10 +55,13 @@ data SourceAccess
     StatPath
   | -- | Opening a file and reading it: an absent path is
     -- @path '%s' does not exist@, as @UnionSourceAccessor@'s lstat finds it
-    -- (from 2.32.0), and anything else @opening '%s'@
-    -- (@PosixDirectorySourceAccessor::readFile@, from 2.35.0).  What opens
-    -- and is no regular file is no failure of the open but refused by the
-    -- reader that states it ('notRegularFileMessage').
+    -- (from 2.32.0), a read that hits end-of-file before the size the
+    -- file's status gave is @unexpected end-of-file reading from "%s"@
+    -- (@copyFdRange@ in file-descriptor.cc at 2.36.0), and anything else
+    -- @opening '%s'@ (@PosixDirectorySourceAccessor::readFile@, from
+    -- 2.35.0).  What opens and is no regular file is no failure of the
+    -- open but refused by the reader that states it
+    -- ('notRegularFileMessage').
     ReadFile
   | -- | Listing a directory: an absent path is @path '%s' does not exist@,
     -- as the lstat before it finds it (from 2.34.0), one that is no
@@ -76,6 +79,7 @@ sourceErrorMessage access path err = case access of
     | otherwise -> "getting status of '" <> path <> "': " <> reason
   ReadFile
     | absentPath err -> "path '" <> path <> "' does not exist"
+    | isEOFError err -> "unexpected end-of-file reading from \"" <> path <> "\""
     | otherwise -> "opening '" <> path <> "': " <> reason
   ReadDirectory
     | isDoesNotExistError err -> "path '" <> path <> "' does not exist"
