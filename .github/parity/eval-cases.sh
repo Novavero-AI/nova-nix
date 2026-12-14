@@ -1338,10 +1338,14 @@ fi
 # holds bytes reads as empty (Linux's /proc files report size zero and
 # hold bytes), and a status of a size the file falls short of fails with
 # upstream's end-of-file line (a sysfs attribute's status reports 4096
-# where the attribute holds fewer bytes).  The parity runners are Linux,
-# so both rows reach the paths every run.
-if upstreamAtLeast 2.36.0; then
+# where the attribute holds fewer bytes).  Each row runs where its file
+# is readable: a host with neither /proc nor /sys, as macOS and a
+# container without them, has both evaluators refuse the open and the
+# row passes without reaching either path.
+if upstreamAtLeast 2.36.0 && [ -r /proc/self/stat ]; then
   check "readFile of a Linux proc file whose status gives size zero" 'builtins.readFile /proc/self/stat'
+fi
+if upstreamAtLeast 2.36.0 && [ -r /sys/class/net/lo/mtu ]; then
   refused "readFile of a sysfs attribute whose status gives a size the file falls short of" 'builtins.readFile /sys/class/net/lo/mtu'
 fi
 echo
