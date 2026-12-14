@@ -1,0 +1,1 @@
+- **An answer of the filter of `builtins.path` or `builtins.filterSource` that is not a Boolean is refused in upstream's words, `expected a Boolean but found an integer: 1`, under the line of context `while evaluating the return value of the path filter function`.** It was refused as `builtins.path: the filter function must return a Boolean, got an integer`, with no such line.

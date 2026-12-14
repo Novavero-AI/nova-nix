@@ -25,8 +25,9 @@
 # trusting the signing key, under which the closure must become valid there
 # with the bytes and references nova-nix built.
 #
-# Before that, a secret key that does not read must be refused by
-# upstream's `nix key convert-secret-to-public` and by nova-nix's alike.
+# Last, so that a refusal in other words stops none of the rows before
+# it, a secret key that does not read must be refused by upstream's
+# `nix key convert-secret-to-public` and by nova-nix's alike.
 #
 # NOVA_NIX_BIN names the executable under test; nix-store and nix come from
 # PATH.  The secret keys stay in their files and are never printed.
@@ -79,32 +80,6 @@ upstreamRealise() {
 echo "upstream: $(nix-store --version 2>&1 | head -n1)"
 echo "nova-nix: $("$novaBin" --version 2>&1 | head -n1)"
 echo
-
-# A secret key whose base64 holds a character outside it is refused by
-# both with the same status, nothing on stdout, and the same reason, the
-# last line on stderr.  The reason shows no character between its quotes:
-# upstream formats the character with %c as an argument its error colours
-# (base64Decode in util.cc at 2.24.9, base64::decode in base-n.cc at
-# 2.36.0), which keeps the coloured argument's first character alone, the
-# escape, and its logger drops that.  The trace above the reason names the
-# key at 2.24.9 and no key at 2.34.9 and 2.36.0, so it is not compared.
-# The arguments are the side's command.
-keyRefusal() {
-  printf 'k:AAAA@AAA' | "$@" key convert-secret-to-public 2>"$scratch/key-refusal.log"
-  printf 'status %s\n' "$?"
-  tail -n1 "$scratch/key-refusal.log"
-}
-upstreamRefusal=$(keyRefusal nix --extra-experimental-features nix-command)
-case "$upstreamRefusal" in
-*"invalid character in Base64 string"*) ;;
-*) fail "upstream refused a key with a character outside base64 for another reason" "$scratch/key-refusal.log" ;;
-esac
-novaRefusal=$(keyRefusal "$novaBin")
-[ "$novaRefusal" = "$upstreamRefusal" ] || {
-  printf 'upstream:\n%s\nnova-nix:\n%s\n' "$upstreamRefusal" "$novaRefusal" >"$scratch/key-refusal.diff"
-  fail "nova-nix and upstream refuse a key with a character outside base64 differently" "$scratch/key-refusal.diff"
-}
-printf '  ok    a key with a character outside base64 is refused alike\n\n'
 
 # Two keys under one name, so the refusal under the second is the
 # signature's and not the name's.
@@ -371,3 +346,29 @@ if upstreamAtLeast 2.34.0; then
   fi
   printf "  ok    a Sig line that does not read, with a cache after it: both substitute from that cache\n"
 fi
+
+# A secret key whose base64 holds a character outside it is refused by
+# both with the same status, nothing on stdout, and the same reason, the
+# last line on stderr.  The reason shows no character between its quotes:
+# upstream formats the character with %c as an argument its error colours
+# (base64Decode in util.cc at 2.24.9, base64::decode in base-n.cc at
+# 2.36.0), which keeps the coloured argument's first character alone, the
+# escape, and its logger drops that.  The trace above the reason names the
+# key at 2.24.9 and no key at 2.34.9 and 2.36.0, so it is not compared.
+# The arguments are the side's command.
+keyRefusal() {
+  printf 'k:AAAA@AAA' | "$@" key convert-secret-to-public 2>"$scratch/key-refusal.log"
+  printf 'status %s\n' "$?"
+  tail -n1 "$scratch/key-refusal.log"
+}
+upstreamRefusal=$(keyRefusal nix --extra-experimental-features nix-command)
+case "$upstreamRefusal" in
+*"invalid character in Base64 string"*) ;;
+*) fail "upstream refused a key with a character outside base64 for another reason" "$scratch/key-refusal.log" ;;
+esac
+novaRefusal=$(keyRefusal "$novaBin")
+[ "$novaRefusal" = "$upstreamRefusal" ] || {
+  printf 'upstream:\n%s\nnova-nix:\n%s\n' "$upstreamRefusal" "$novaRefusal" >"$scratch/key-refusal.diff"
+  fail "nova-nix and upstream refuse a key with a character outside base64 differently" "$scratch/key-refusal.diff"
+}
+printf '  ok    a key with a character outside base64 is refused alike\n'

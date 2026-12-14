@@ -2133,5 +2133,5 @@ instance MonadEval PureEval where
       ThunkFailed -> raiseKeptFailure ptr
       _ {- PENDING -} -> readPending ptr >>= evalFn (Thunk ptr)
 
-  -- Writes no cell it did not allocate.
+  -- A pure evaluator keeps nothing a force computes.
   keepInnerApplication _ _ = pure ()
