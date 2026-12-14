@@ -146,8 +146,8 @@ readRegularFile path =
 -- typed as end-of-file, which 'Nix.Eval.SourceError.sourceErrorMessage'
 -- words as upstream 2.36.0's @copyFdRange@ words it
 -- (@unexpected end-of-file reading from \"%s\"@, in file-descriptor.cc).
--- 'mkIOError' stores its string argument in 'ioe_location' and leaves
--- 'ioe_description' empty; the evaluator reads 'ioe_description' for a
+-- 'mkIOError' stores its string argument in @ioe_location@ and leaves
+-- @ioe_description@ empty; the evaluator reads @ioe_description@ for a
 -- read's reason ('Nix.Eval.SourceError.failureReason'), so the location
 -- names the Haskell call site and the end-of-file text is given by the
 -- type, which 'Nix.Eval.SourceError.sourceErrorMessage' turns into
