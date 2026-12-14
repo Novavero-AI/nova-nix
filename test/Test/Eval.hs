@@ -8662,6 +8662,14 @@ testSearchPathEntriesIO = do
           [ "warning: Nix search path entry '" <> absentArchive <> "' cannot be downloaded, ignoring",
             "warning: Nix search path entry '" <> absentArchive <> "' does not exist, ignoring"
           ],
+        -- On Windows a name ending in a colon is one Windows cannot hold,
+        -- which names nothing there, as a name that is not there names
+        -- nothing on every host.
+        runTestIO
+          "pathExists of a name Windows cannot hold is false, as of one that is not there"
+          dir
+          ("builtins.pathExists " <> nixQuotedPath (dir </> "absent:"))
+          (VBool False),
         refusedWith
           "a flake: entry needs the flakes feature"
           "experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it"
@@ -15279,7 +15287,11 @@ testWalkPathRules = do
   sequence
     [ -- A rooted value whose first component is a drive, as
       -- /. + "C:\\..." spells one, qualified with the store's drive.
-      walks "a drive inside a Windows path starts it again at that drive" WindowsPaths [] "C:/C:/Users/RUNNER~1/b.sh" "C:/Users/RUNNER~1/b.sh",
+      walks "a drive right after a Windows path's root starts it again at that drive" WindowsPaths [] "C:/C:/Users/RUNNER~1/b.sh" "C:/Users/RUNNER~1/b.sh",
+      walks "a rooted Windows path whose first component is a drive names that drive" WindowsPaths [] "/C:/Users/RUNNER~1/b.sh" "C:/Users/RUNNER~1/b.sh",
+      -- Deeper in the path a drive is a name, as upstream keeps a drive
+      -- only at a path's start.
+      walks "a drive deeper in a Windows path is a name" WindowsPaths [] "D:/cwd/file:/localhost/C:/t.tar.gz" "D:/cwd/file:/localhost/C:/t.tar.gz",
       walks "a drive-lettered Windows path with no link walks to itself" WindowsPaths [] "C:/Users/RUNNER~1/b.sh" "C:/Users/RUNNER~1/b.sh",
       walks "on POSIX a component spelled like a drive is a name" PosixPaths [] "/C:/Users/b.sh" "/C:/Users/b.sh",
       -- Store text leads with a separator, and is absolute on every host,
@@ -15453,6 +15465,8 @@ testImportLinkRules = do
       -- /. + "C:\\dir\\f.nix" spells a rooted value with a drive, which
       -- the store's drive is then put before.
       follows "a rooted Windows value spelled with a drive names that drive" WindowsPaths [] "C:/C:/dir/f.nix" "C:/dir/f.nix" "C:/dir/f.nix",
+      -- Deeper in the path a drive is a name, as in a walk.
+      follows "a drive deeper in a Windows path is a name" WindowsPaths [] "C:/a/C:/dir/f.nix" "C:/a/C:/dir/f.nix" "C:/a/C:/dir/f.nix",
       -- Windows resolves a rooted target that names no drive on the drive
       -- the link is on, which is where it was found.
       follows "a rooted Windows target with no drive stays on the link's drive" WindowsPaths [("D:/a/l", "\\dir\\f")] "D:/a/l" "D:/dir/f" "D:/dir/f",

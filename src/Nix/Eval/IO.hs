@@ -186,7 +186,7 @@ import Nix.Eval.CThunk
 import Nix.Eval.CallDepth (CallDepth, defaultMaxCallDepth, enterCallFrame, topLevelCallDepth)
 import Nix.Eval.CanonPath (canonBaseName, canonPathValue)
 import Nix.Eval.Context (contextRequest)
-import Nix.Eval.DirEntry (classifyPath, listedEntries, statedEntries)
+import Nix.Eval.DirEntry (classifyPath, entryIsLink, listedEntries, statedEntries)
 import Nix.Eval.Policy
   ( AllowedPaths,
     EvalPolicy (..),
@@ -2533,16 +2533,14 @@ readableLink storeDir walked = walkedOsPath storeDir walked >>= maybe (pure Noth
 -- | Whether an entry is at a host path and whether it is a link, by an
 -- lstat, upstream's @maybeLstat@ (posix-source-accessor.cc, and
 -- @maybeFstatat@ in file-system-at.cc, at 2.36.0): 'Nothing' when
--- nothing is there ('absentPath'), and any other failure raised, as
--- upstream raises it.  'OsDir.pathIsSymbolicLink' is the lstat the
--- directory package exposes, and it raises for a missing path.
+-- nothing is there, and any other failure raised, as upstream raises it
+-- ('entryIsLink').  On Windows a name Windows cannot hold, which its
+-- CreateFileW refuses with @ERROR_INVALID_NAME@, names nothing there,
+-- as a name that is not there does: upstream ships no Windows release,
+-- and on every platform it ships the lookup of such a path finds
+-- nothing.
 hostLstat :: OP.OsPath -> IO (Maybe Bool)
-hostLstat path =
-  try (OsDir.pathIsSymbolicLink path) >>= \case
-    Right isLink -> pure (Just isLink)
-    Left err
-      | absentPath err -> pure Nothing
-      | otherwise -> throwIO err
+hostLstat = entryIsLink
 
 -- | 'hostLstat' with the link read where there is one: what a walk
 -- finds at a host path ('LinkRead'), or 'Nothing' when nothing is

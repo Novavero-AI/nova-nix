@@ -2,7 +2,9 @@
 {-# LANGUAGE LambdaCase #-}
 
 -- | The entries of a directory, each with the type upstream gives it:
--- @"regular"@, @"directory"@, @"symlink"@ or @"unknown"@, or none.
+-- @"regular"@, @"directory"@, @"symlink"@ or @"unknown"@, or none; and
+-- the lstat of a host path, whether an entry is there and whether it is
+-- a link ('entryIsLink').
 --
 -- Upstream types an entry two ways.  @builtins.readDir@ takes the type
 -- the listing gives each entry (@d_type@ from @readdir@ in
@@ -17,19 +19,37 @@ module Nix.Eval.DirEntry
   ( listedEntries,
     statedEntries,
     classifyPath,
+    entryIsLink,
   )
 where
 
 #if defined(mingw32_HOST_OS)
-import Control.Exception (catchJust)
+import Control.Exception (catchJust, throwIO, try)
 #else
-import Control.Exception (bracket, catchJust)
+import Control.Exception (bracket, catchJust, throwIO, try)
 #endif
 import Data.Text (Text)
-import Nix.Eval.SourceError (refusedSearch)
+import Nix.Eval.SourceError (absentPath, refusedSearch)
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
-#if !defined(mingw32_HOST_OS)
+import System.OsPath (OsPath)
+#if defined(mingw32_HOST_OS)
+import Data.Bits ((.&.))
+import Data.Maybe (fromMaybe)
+import Foreign.C.String (CString, CWString, peekCString, withCWString)
+import Foreign.C.Types (CULong (..))
+import Foreign.Marshal.Alloc (alloca)
+import Foreign.Marshal.Utils (maybePeek)
+import Foreign.Ptr (Ptr)
+import Foreign.Storable (peek)
+import Nix.Store.Access (errorInvalidName)
+import Nix.Store.Win32Path (win32FilePath)
+import System.IO.Error (ioeSetFileName, modifyIOError)
+import qualified System.OsPath as OP
+import System.Win32.File (fILE_ATTRIBUTE_REPARSE_POINT)
+import System.Win32.Types (ErrCode, failWith)
+#else
+import qualified System.Directory.OsPath as OsDir
 import System.Posix.Directory (closeDirStream, openDirStream)
 import System.Posix.Directory.Internals (DirType, dirEntName, dirEntType, isBlockDeviceType, isCharacterDeviceType, isDirectoryType, isNamedPipeType, isRegularFileType, isSocketType, isSymbolicLinkType, readDirStreamWith)
 import System.Posix.Files (getSymbolicLinkStatus, isDirectory, isRegularFile, isSymbolicLink)
@@ -121,4 +141,58 @@ classifyPath fp = nodeType <$> getSymbolicLinkStatus fp
       | isDirectory status = "directory"
       | isSymbolicLink status = "symlink"
       | otherwise = "unknown"
+#endif
+
+-- | Whether an entry is at a host path and whether it is a link, by an
+-- lstat of the path itself, a link not followed: 'Nothing' where nothing
+-- is there ('absentPath'), and any other failure raised.
+--
+-- On POSIX the lstat is the directory package's.  On Windows it is
+-- CreateFileW of the entry itself and its attributes
+-- (@nn_entry_attributes@ in cbits\/nn_winfs.c), which answer as the
+-- directory package's lstat answers, every reparse point a link, and give
+-- the Win32 error where they fail, which the directory package's error
+-- does not keep: it keeps only the errno base's table maps the error to,
+-- @EINVAL@ for every error the table does not hold, @ERROR_INVALID_NAME@
+-- among them.  A name Windows cannot hold (@ERROR_INVALID_NAME@) names
+-- nothing there.  Any other error is raised as the Win32 package raises
+-- one (@failWith@), and nothing is there by the rule POSIX follows
+-- ('absentPath'): for an error the table maps to @ENOENT@
+-- (@ERROR_FILE_NOT_FOUND@, @ERROR_PATH_NOT_FOUND@,
+-- @ERROR_INVALID_DRIVE@, @ERROR_NO_MORE_FILES@, @ERROR_BAD_NETPATH@,
+-- @ERROR_BAD_NET_NAME@, @ERROR_BAD_PATHNAME@ and
+-- @ERROR_FILENAME_EXCED_RANGE@, in Win32Utils.c of GHC 9.14.1), or to
+-- @ENOTDIR@, which the table maps none to.
+entryIsLink :: OsPath -> IO (Maybe Bool)
+#if defined(mingw32_HOST_OS)
+entryIsLink path = do
+  target <- OP.decodeFS path
+  try (modifyIOError (`ioeSetFileName` target) (attributesAt target)) >>= \case
+    Right found -> pure found
+    Left err
+      | absentPath err -> pure Nothing
+      | otherwise -> throwIO err
+  where
+    attributesAt target = do
+      named <- win32FilePath target
+      withCWString named $ \cNamed ->
+        alloca $ \attributesOut -> alloca $ \failedOut -> do
+          code <- c_nn_entry_attributes cNamed attributesOut failedOut
+          case code of
+            0 -> Just . (/= 0) . (.&. fILE_ATTRIBUTE_REPARSE_POINT) . fromIntegral <$> peek attributesOut
+            _
+              | code == errorInvalidName -> pure Nothing
+              | otherwise -> do
+                  call <- maybePeek peekCString =<< peek failedOut
+                  failWith (fromMaybe "nn_entry_attributes" call) code
+
+foreign import ccall unsafe "nn_winfs.h nn_entry_attributes"
+  c_nn_entry_attributes :: CWString -> Ptr CULong -> Ptr CString -> IO ErrCode
+#else
+entryIsLink path =
+  try (OsDir.pathIsSymbolicLink path) >>= \case
+    Right isLink -> pure (Just isLink)
+    Left err
+      | absentPath err -> pure Nothing
+      | otherwise -> throwIO err
 #endif

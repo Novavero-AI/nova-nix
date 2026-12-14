@@ -249,6 +249,7 @@ module Nix.Store.Access
     -- * Win32 numbers
     errorFileNotFound,
     errorPathNotFound,
+    errorInvalidName,
     fileAddFile,
     fileAddSubdirectory,
 
@@ -2005,6 +2006,12 @@ checkServiceBinary = pure . Right
 errorFileNotFound, errorPathNotFound :: Word32
 errorFileNotFound = 2
 errorPathNotFound = 3
+
+-- | @ERROR_INVALID_NAME@ (winerror.h), the error CreateFileW gives for a
+-- path holding a name Windows cannot hold, such as one ending in a
+-- colon.
+errorInvalidName :: Word32
+errorInvalidName = 123
 
 -- | @FILE_ADD_FILE@ and @FILE_ADD_SUBDIRECTORY@ (winnt.h), the rights to
 -- create a file in a directory and to create a directory in it.
