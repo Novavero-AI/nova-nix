@@ -38,6 +38,9 @@ CI uses ormolu 0.9.0.0 and hlint 3.10, and fails on hlint warnings but not
 on suggestions.
 
 - Keep each pull request to one change.
+- Comments say what the code does and why. A reference to another
+  project's source, which goes stale as that project changes, belongs in
+  the commit message or pull request, not in a comment.
 - CI builds and tests on Linux, macOS and Windows. Draft pull requests do
   not run CI; mark yours ready for review to run it.
 - Document every exported name with Haddock. CI fails on a missing one and
