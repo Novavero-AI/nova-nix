@@ -67,15 +67,13 @@ Users create there ([What is open](#what-is-open)).
 Windows decides what a process may open by its token. A build needs a
 token that starts processes, loads the system's DLLs and writes the store,
 and reaches nothing of the user's. Each token Windows can derive from the
-user's own fails one of those, as runs on Windows Server 2025 and Windows
-11 measured:
+user's own fails one of those:
 
 - **A restricted token**, with RESTRICTED (S-1-5-12) and a per-build SID
   as its restricting SIDs, starts no process. `CreateProcessW` fails with
-  access denied for every image tried, with a job and without, though the
-  kernel creates a process under the same token, so a read in
-  `CreateProcessW`'s user-mode work is refused. It also loads no DLL
-  outside the KnownDlls closure: System32's DLLs grant read to Users and
+  access denied, though the kernel creates a process under the same token,
+  so a read in `CreateProcessW`'s user-mode work is refused. It also loads
+  no DLL outside the KnownDlls closure: System32's DLLs grant read to Users and
   the two application-package groups, never to RESTRICTED, so
   `cryptbase.dll` fails, and MSYS2's runtime with it. The
   application-package SIDs cannot be restricting SIDs at all.
@@ -115,14 +113,14 @@ virtual service account can be granted. An S4U logon, which needs no
 password, would need `SeTcbPrivilege`, and so LocalSystem.
 `CreateProcessWithTokenW`, which has the Secondary Logon service start the
 process and so asks no `SeAssignPrimaryTokenPrivilege` of its caller, is
-no way around that: it put the build accounts' processes in their jobs and
-none of them ran. One thing a build account cannot do that the user can,
+no way around that, since it does not run a build account's process. One
+thing a build account cannot do that the user can,
 start a process with a new console of its own, is why a build runs under
 a pseudoconsole ([The pseudoconsole](#the-pseudoconsole)).
 
 ## How a build runs
 
-![The processes of one sandboxed build, as designed. The service, designed to run as NT SERVICE\nova-nix and played in CI by a test service, logs the build slot on and starts nova-nix-sandbox run as itself, handing it the slot's token. The helper starts conhost, the pseudoconsole's host, which runs as the service outside the build's job and the slot's logon. It starts the builder as the slot, nixbld1 in the design's naming, inside the slot's logon, on its window station, and inside the build's job; the builder and the processes it starts share the pseudoconsole. A process WMI starts for the build runs as the slot in session 0, in no job. The helper's sweep ends every process running as the slot, the builder, the processes it starts and the one WMI started, before the build and after it.](windows-sandbox-build.svg)
+![The processes of one sandboxed build, as designed. The service, which runs as NT SERVICE\nova-nix once daemon install has registered it and is played in CI by a test service, is designed to log the build slot on and start nova-nix-sandbox run as itself, handing it the slot's token. The helper starts conhost, the pseudoconsole's host, which runs as the service outside the build's job and the slot's logon. It starts the builder as the slot, nixbld1 in the design's naming, inside the slot's logon, on its window station, and inside the build's job; the builder and the processes it starts share the pseudoconsole. A process WMI starts for the build runs as the slot in session 0, in no job. The helper's sweep ends every process running as the slot, the builder, the processes it starts and the one WMI started, before the build and after it.](windows-sandbox-build.svg)
 
 The service runs as the virtual account `NT SERVICE\nova-nix` once
 `nova-nix daemon install` has registered it. As the design has it, the
@@ -195,8 +193,8 @@ While a build runs it may open its own station by name, though not for
 The helper makes no station, because it cannot: a virtual service account
 may not create a named window station, asking for an unnamed one returns
 its own, and it may not change the access list of its own, so no station
-it made could be opened to the slot. A desktop on the service's own
-station starts the builder, but user32 does not load there.
+it made could be opened to the slot. The service's own station is no
+alternative, since user32 does not load there.
 
 ### The image, opened as the slot
 
@@ -237,8 +235,8 @@ is in.
 
 A process started with a console of its own, as libiberty starts gcc's
 subprograms when gcc has none, ends at once with `0xC0000142` (a DLL's
-initialisation failed) under every build token tried, the build
-accounts' included, and starts under the user's own; why is not known. A
+initialisation failed) under a build account, though it starts under the
+user's own, for a cause not yet known ([What is open](#what-is-open)). A
 process attached to a console its parent owns shares it and starts. So
 the builder is attached to a pseudoconsole the helper owns, which every
 process the build starts shares; gcc compiles there, and MSYS2's bash
@@ -363,48 +361,35 @@ records.
 ## The build accounts the install makes
 
 `nova-nix daemon install` makes the group and the accounts of the slots,
-and `nova-nix daemon uninstall` removes what it made
-([`src/Nix/Daemon/BuildAccounts.hs`][build-accounts], whose header gives
-the steps in order). The daemon does not yet run a build as one of them
-([What is open](#what-is-open)). An install makes:
+and `nova-nix daemon uninstall` removes what it made. The header of
+[`src/Nix/Daemon/BuildAccounts.hs`][build-accounts] says what an install
+makes and how one goes wrong, and its `installPlan` and `uninstallPlan` give
+the steps in order; the
+[command-line reference](https://novavero.ai/docs/nova-nix/cli) says what
+each command checks and refuses. The daemon does not yet run a build as one
+of them ([What is open](#what-is-open)). An install makes:
 
 - **The group `nixbld`**, with the comment `nova-nix build accounts`. A
   machine with the group lays out a store directory nova-nix creates for
   build accounts ([The store's access lists](#the-stores-access-lists)).
-- **The accounts `nixbld1` to `nixbldN`**, as many as
-  `--build-accounts` sets. Each is a member of
-  `nixbld`, has a password that never expires and that the account cannot
-  change, has the comment `nova-nix build account`, and is kept off the
-  sign-in screen by a value of 0 named for it under
-  `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList`.
-  They are made with the Network Management API, so that no command line
-  holds anything of them. Windows puts each account in Users too, and every
-  logon carries Users and Authenticated Users, so a slot's token holds
-  both: what keeps a slot out of a place is an entry that names `nixbld`,
-  which a slot cannot shed.
-- **A password for each account**: `Aa1!` and then 32 bytes from the
-  system's generator in base64url without padding, the four characters
-  being one of each kind of character a password policy that asks for
-  complexity counts. The passwords are in the file `build-account-passwords`
-  in the store's state directory, `.nova-nix`, one line for each account:
-  its name, a tab and its password. The file is created owned by
-  Administrators, with a protected access list that gives SYSTEM and
-  Administrators full control and `NT SERVICE\nova-nix` read access, and no
-  other account anything. The list is the file's from the call that creates
-  it, so no other list has been the file's; the owner is named because a
-  file with none is owned by its creator, whose account would keep the
-  owner's right to change the list. The service has full control of the
-  state directory, so a name in it may be a link the service's account made.
-  The store's root is opened by its path, a directory above it is not
-  looked behind, and each directory below it down to the state directory is
-  opened as an entry of the one before, as itself: one that is a link or is
-  no directory is refused, and so is a store not on NTFS. The files of the
-  state directory are opened as entries of it, so a link in the place of one
-  is deleted or refused and never followed. The new file is written under
-  the name `build-account-passwords.new` and told by its volume serial
-  number and file ID; the rename that puts it in the password file's place
-  is made through a handle on it found to have that identity, to be a
-  regular file and to have one name, and one that is not is refused. No
+- **The accounts `nixbld1` to `nixbldN`**, as many as `--build-accounts`
+  sets, 32 by default. Each is a member of `nixbld` and is kept off the
+  sign-in screen. Windows puts each account in Users too, and every logon
+  carries Users and Authenticated Users, so a slot's token holds both: what
+  keeps a slot out of a place is an entry that names `nixbld`, which a slot
+  cannot shed.
+- **A password for each account**, random, in the file
+  `build-account-passwords` in the store's state directory, `.nova-nix`, one
+  line for each account: its name, a tab and its password. The file is
+  created owned by Administrators, with a protected access list that gives
+  SYSTEM and Administrators full control and `NT SERVICE\nova-nix` read
+  access, and no other account anything. The list is the file's from the call
+  that creates it, so no other list has been the file's; the owner is named
+  because a file with none is owned by its creator, whose account would keep
+  the owner's right to change the list. The service has full control of the
+  state directory, so a name in it may be a link the service's account made:
+  the install reaches the file through handles that follow no link, and
+  replaces it by a rename made through a handle on the file it wrote. No
   password is logged, put on a command line or written in a message.
 - **Four rights for the group**, set in the local security policy:
   `SeBatchLogonRight`, which a build's logon is, and
@@ -425,60 +410,25 @@ the steps in order). The daemon does not yet run a build as one of them
   `Windows\Temp` or of Public keeps the right to create that it inherited
   for Users from that directory, which a slot holds through Users.
 
-Everything that refuses is found before the first change. An install is
-refused on a Windows build older than 17763, that of Windows 10 version
-1809 and Windows Server 2019, the first whose rename and deletion can
-replace and remove a read-only file with its attribute left as it is; on a
-domain controller, whose accounts are the domain's; when a group or an
-account named `nixbld` or `nixbld` and a number within the count exists
-that nova-nix did not make (the comment is what says who made one, and the
-refusal says so); when one of the four directories is missing or is a file
-or a link; when the state directory is missing or is a link; and when what
-is at the password file's place is a directory, a link, a file with more
-than one name, a file that cannot be opened to read and delete (another
-process holds it open without sharing delete access), or a file that is
-not a password file nova-nix wrote: one longer than a password file is,
-one that cannot be read, one that is not accounts and their passwords, or
-one that Administrators do not own, which is the owner the installer's own
-descriptor gives the file, so that a file another account made is refused
-and what it holds is not used. A password file with the read-only
-attribute is replaced. The SID of each group and account is checked just
-before each change, so a group or an account that appears after the
-install looked is not taken for nova-nix's: its step fails and leaves it
-as it is.
-
-The new password file is written under a temporary name first and replaces
-the old one, a read-only one too, as the install's last change to the
-accounts. After the first change, a step that fails undoes itself and each
-step before it, the last first, and the failure says what could not be
-undone. A password an install set again is given back where the file it
-replaced held the old one; where it did not, the new password is kept in
-the password file and the failure says so. An account removed above a
-smaller count is not made again. A service registered by the install is
-deleted when its Event Log source cannot be made, and a failure after the
-install stopped a running service says the service is left stopped. Where
-an undo that names the group fails, the group is not deleted, so that no
-entry or right is left on the SID of a group that is gone, and the failure
-says the group was left and why.
-
-An uninstall removes what an install that stopped left at the temporary
-name, a file, a link or a directory, each as itself, the password file,
-the entries, the rights, the accounts that are nova-nix's and the group,
-in that order, and leaves a group or an account of these names that
-nova-nix did not make. It checks each account's SID before it acts, and
-finds the group's entry in a directory's list wherever it is. It takes
-every right the group holds, those of other parties too, since the group
-is deleted next; an install that fails takes back only the rights it
-granted. It does not read the password file, so no password is in its
-memory. A file it deletes goes at once where every other process that has
-it open shares delete access, and a read-only one is deleted as it is,
-with no attribute written. A file or an entry it cannot remove is reported
-while the rest goes on. It stops at the first other action that fails, and
-running it again carries on, as what is gone already is no failure. With
-no service and no `--store` the store is not known, so the password file
-is left in the store's state directory and the uninstall says so. It
-removes the value that hides each account, and leaves the registry keys
-the value was in. It removes nothing on a domain controller.
+Everything that refuses is found before the first change, and a step that
+fails undoes itself and each step before it, the last first, and the
+failure says what could not be undone. An install is refused on a Windows
+build older than 17763, that of Windows 10 version 1809 and Windows Server
+2019, the first whose rename and deletion can replace and remove a
+read-only file with its attribute left as it is; on a domain controller,
+whose accounts are the domain's; and where a group or an account of these
+names exists that nova-nix did not make: the comment is what says who made
+one, and the SID of each group and account is checked just before each
+change, so one that appears after the install looked is not taken for
+nova-nix's. An uninstall removes what an install that stopped left at the
+password file's temporary name, a file, a link or a directory, then the
+password file, the entries, the rights, the accounts and the group, and
+leaves a group or an account of these names that nova-nix did not make. It
+takes every right the group holds, those other parties gave it too, since
+the group is deleted next, and carries on from where an earlier run stopped
+when it is run again. With no service and no `--store` the store is
+not known, so the password file is left in the store's state directory and
+the uninstall says so.
 
 ## The network rule
 
@@ -490,9 +440,10 @@ any local account does.
 
 The slots are to come in two pools: `nixbld1` to `nixbldN` in `nixbld`
 for builds that are not fixed-output, and `nixfod1` to `nixfodN` in
-`nixfod` for fixed-output ones, N being the `max-jobs` slots so neither
-kind waits on the other's pool. The install makes the first pool
-([The build accounts the install makes](#the-build-accounts-the-install-makes))
+`nixfod` for fixed-output ones, so neither kind waits on the other's pool.
+The install makes the first pool, as many accounts as `--build-accounts`
+says, 32 by default and not tied to `max-jobs`
+([The build accounts the install makes](#the-build-accounts-the-install-makes)),
 and not the second. Both groups get the store's entries and the deny
 entries. The install is to add persistent Windows Filtering Platform
 block filters keyed on `nixbld`'s SID, at the ALE connect and
@@ -503,15 +454,15 @@ never touches the filtering engine. The rule is the account's, not the
 job's, so it holds whether the service runs or not, and is to hold for a
 process that left its build's job as well, until the sweep ends it.
 
-Measured: under such a filter on a slot's SID a build's TCP is refused,
-by address and by name, its UDP is dropped and its loopback stays open,
-and the same filter keyed on the slots' group blocks the same. Two gaps
-were measured too, with no fix tried. A `nixbld` build still reaches
-every loopback listener on the machine, other accounts' included, since a
-filter on the far end's account blocks nothing, where upstream's private
-network namespace gives a build a loopback of its own. And name
-resolution stays open: the DNS Client service resolves a name as itself,
-so a build learns addresses and can put data in the names it asks for.
+In a trial, such a filter on a slot's SID, or on the slots' group, refused
+a build's TCP, by address and by name, dropped its UDP and left its
+loopback open. Two gaps showed, with no fix tried. A `nixbld` build
+still reaches every loopback listener on the machine, other accounts'
+included, since a filter on the far end's account blocks nothing, where
+upstream's private network namespace gives a build a loopback of its own.
+And name resolution stays open: the DNS Client service resolves a name as
+itself, so a build learns addresses and can put data in the names it asks
+for.
 
 Rejected:
 
@@ -522,9 +473,8 @@ Rejected:
   service ends, even mid-build, and a persistent one has to be put back
   after a crash.
 - **Windows Firewall rules.** Their interfaces are for administrators,
-  which the service is not, a rule takes 74 to 91 ms to add and 441 to
-  505 ms to remove, and they act only while the firewall's profiles are
-  on.
+  which the service is not, and they act only while the firewall's
+  profiles are on.
 - **An AppContainer**, which denies the network unless a capability grants
   it, but runs no TinyCC image ([Why build accounts](#why-build-accounts)).
 
@@ -535,8 +485,9 @@ filters, which the install is to add and the uninstall to remove; a build
 through the daemon as a slot's account, until which the daemon runs no
 program, and no builtin that decodes data the client supplies, for a client
 it does not trust; the probe that the service and its slots are there; the
-pool a build's kind names; a Windows test that pins the fallback; a build of
-nova-pkgs in the sandbox; and the network rule.
+pool a build's kind names; a Windows test that pins the refusal under
+`sandbox-fallback = false`; a build of nova-pkgs in the sandbox; and the
+network rule.
 
 Not designed:
 

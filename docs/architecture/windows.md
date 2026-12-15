@@ -92,9 +92,11 @@ directory. The evaluation policy checks the spelling the read then
 opens, so the path checked is the path read.
 
 A builder gets its derivation's strings with `/nix/store/` rewritten to
-the store's directory, so it sees `C:\nix\store/<hash>-<name>`. Whatever
-spelling a build then writes into its outputs, references are found by
-the 32-character hash alone.
+the store's directory, so it sees an input as `C:\nix\store/<hash>-<name>`,
+a backslash and then a slash. The paths of its own outputs, in `$out` and
+in the placeholders, are `C:\nix\store\<hash>-<name>`, with backslashes
+throughout. Whatever spelling a build then writes into its outputs,
+references are found by the 32-character hash alone.
 
 Text crosses into Windows in UTF-16, and a Nix string is bytes. An
 environment variable or a command-line argument becomes the UTF-8 bytes
@@ -216,13 +218,15 @@ that closes both, and says which of it is built.
 ### Shells and bash
 
 nova-nix starts whatever program a derivation names and brings no shell
-of its own. nova-pkgs' standard environment runs busybox-w32's `sh` as
-its builder. Its setup script respells the store paths it hands on with
+of its own. nova-pkgs' standard environment runs every package's build
+with GNU Bash, whose builder is `bash.exe`; busybox-w32's `sh` runs only
+the seed and bootstrap environments, which come before Bash. The standard
+environment's setup script respells the store paths it hands on with
 forward slashes, since a backslash starts an escape in a `sed` script, a
-C string and a word `sh` reads twice, while busybox and the Windows API
-take `/` as well. nova-pkgs also builds GNU Bash for Windows, but with no
-`fork` its subshells and command substitutions fail, so the standard
-environment keeps busybox's `sh`, as
+C string and a word a shell reads twice, while busybox and the Windows API
+take `/` as well. Windows has no `fork`, so that Bash starts a program as
+a new process and runs a subshell or a command substitution in a copy of
+itself, as
 [the bootstrap guide](https://github.com/Novavero-AI/nova-pkgs/blob/main/docs/bootstrap.md#bash)
 explains.
 
@@ -230,8 +234,8 @@ explains.
 up, captured through upstream's `get-env.sh`, and then start a shell with
 it. On Windows that shell is the derivation's builder, the program the
 capture ran when it built the environment, and the builder must be `bash`
-or `bash.exe`, so a derivation built with busybox's `sh`, as nova-pkgs'
-standard environment is, is refused. So is a derivation for a system this
+or `bash.exe`, so a derivation whose builder is another program, such as
+busybox's `sh`, is refused. So is a derivation for a system this
 machine does not run itself, since the shell is started directly where a
 build would start its builder through a launcher. Windows has no exec, so
 `develop` starts the shell as a child, ignores Ctrl+C and Ctrl+Break while
@@ -248,12 +252,13 @@ and groups against `trusted-users` and `allowed-users`. Windows has no
 root, so `trusted-users` defaults to the machine's Administrators group,
 named by its SID. Whether a client belongs to `build-users-group` is read
 from its account, not from the token it presents, which it can shape.
+[The command-line reference](https://novavero.ai/docs/nova-nix/cli) says
+how those settings name accounts.
 
 The daemon creates the pipe's first instance, so it does not start where
-another process already has the pipe. The pipe refuses clients on other
-machines, and its access list lets Users read and write data but not
-create an instance, so while the daemon runs no other user can take a
-client in its place.
+another process already has the pipe, and the pipe's access list lets
+Users read and write data but not create an instance, so while the daemon
+runs no other user can take a client in its place.
 
 Where no daemon has the pipe, any user can create it. So a client reads
 the pipe's owner and integrity label before it sends anything, and
@@ -274,28 +279,30 @@ and runs as the virtual account `NT SERVICE\nova-nix`, and
 `nova-nix daemon uninstall` removes it. The install also makes the local
 group `nixbld` and the build accounts in it, which the uninstall removes
 ([The build accounts the install makes](windows-sandbox.md#the-build-accounts-the-install-makes)).
+[The command-line reference](https://novavero.ai/docs/nova-nix/cli) lists
+what each command checks, refuses and changes.
 
 The service keeps the store in place of the user who installed. The
 store's root is the directory that holds the store directory, `C:\nix` for
 the default store, or the store directory itself where it sits directly in a
-drive's root. The install replaces that user with the service in the owner
-and the access list of the root and of every node under it, and gives a
-node the user owned to Administrators, which an elevated administrator may
-assign where the service's SID is one only a process with the restore
-privilege may. A node another account owns keeps its owner. Every other
-entry of a node it changes stays, in a protected list of the node's own,
-and the service is then the one account that writes the store: a user who
-cannot write it reads it and has paths added to it through the service,
-and builds through it if `trusted-users` names them.
+drive's root. The install replaces that user with the service in the access
+list of the root and of every node under it. It gives a node the user owned
+to Administrators, not to the service, since an elevated administrator may
+assign Administrators as an owner where the service's SID is one only a
+process with the restore privilege may. A node another account owns keeps
+its owner. The service is then the one account that writes the store: a
+user who cannot write it reads it and has paths added to it through the
+service, and builds through it if `trusted-users` names them.
+
 Nothing above the root is changed. Each directory above it, the drive's
 root apart, must already be changeable by no account but the service,
 SYSTEM and Administrators, since an account that could change one could
 replace the root. The root holds the store directory alone, so that
-handing over everything in it hands over nothing else; any other entry is
-refused by name. The store must exist, which the install does not make: use
-the store once with nova-nix first. The root, the store directory and its
-state directory must pass the service's own check of a store as the install
-leaves them, so that an install cannot leave a store the service refuses.
+handing over everything in it hands over nothing else. The store must
+exist, which the install does not make: use the store once with nova-nix
+first. The root, the store directory and its state directory must pass the
+service's own check of a store as the install leaves them, so that an
+install cannot leave a store the service refuses.
 
 Each node is opened once, for reading its attributes and its owner and
 access list, for changing the last two, and for listing a directory, and
@@ -306,82 +313,58 @@ the call that changes the node alone, since the usual one passes the
 inheritable entries of an access list on to the node's existing children,
 which the walk writes itself. A directory's entries are opened by the file
 IDs it lists them with, so no path is resolved twice and a link swapped in
-during the walk is not followed; an entry listed and gone when it is opened
-is passed over, and one it is refused is a refusal. A link is handed over as
-itself and never followed. The install refuses a node it cannot open for
-that, naming it, a node with an entry that is not a plain allow entry, a
-file with a name in a directory outside the root, since its access is one
-for every name (a file whose every name is under the root is handed over), a
-store on a volume that is not NTFS, a Dev Drive among them, whose file IDs
-are 128 bits wide, and a run as SYSTEM, Administrators or the service
-itself. Every node is read and every refusal found before the first node is
-written, and the pass that writes holds to the directories the first pass
-found, so a name made outside the root in between is refused too. The
-service is registered last, so a refusal changes nothing. A run that fails
-while writing leaves nodes handed over, and running it again finishes them,
-since a node already handed over is left as it is. A service already
-installed is stopped before the first node is written.
+during the walk is not followed, which is why the store must be on NTFS: a
+Dev Drive's file IDs are 128 bits wide. A link is handed over as itself and
+never followed. A file has one security for all its names, so a file with a
+name in a directory outside the root is refused, since handing it over would
+hand over that name too. A node with an entry the install cannot carry over,
+or with no access list, is refused only where the install would have to
+change it: a node that names the user neither as its owner nor in its access
+list is left as it is. Every node is read and every refusal found before the
+first node is written, and the pass that writes holds to the directories the
+first pass found, so a name made outside the root in between is refused too.
+The service is registered last, so a refusal changes nothing, and a run that
+fails while writing leaves nodes handed over, which running it again
+finishes.
 
-The service runs the executable that `daemon install` is run from, found
-through any link to its final path, which is the path registered. The
-install refuses it unless it and each directory above it, the drive's root
-apart, are owned by SYSTEM, Administrators or TrustedInstaller, changeable
-by no other account, and readable and runnable by the service or a group its
-token holds (Users, Everyone, Authenticated Users or SERVICE), since an
-account that could replace it could replace the program that holds the
-store. nova-nix installed under Program Files meets that. A folder an
-elevated administrator makes can be owned by that administrator's own
-account, one under Program Files included, which is refused as any owner
-but those three is; the refusal says who owns it, or which account may
-change it and how, and a directory must be owned by Administrators or SYSTEM.
-The service makes the same check of its own executable each time it starts,
-and when it fails writes the refusal to the event log and stops with the
-service-specific exit code 3. A path with a percent sign in it is refused,
-since the Service Control Manager expands environment variable references in
-a service's command line.
+The install refuses the service's executable, and each directory above it
+but the drive's root, unless SYSTEM, Administrators or TrustedInstaller
+owns it, no other account can change it, and the service, or a group its
+token holds, can read and run it; one with no access list is refused too.
+An account that could replace it could replace the program that holds the
+store. nova-nix
+installed under Program Files meets that. A folder an elevated
+administrator makes can be owned by that administrator's own account, one
+under Program Files included, which is refused as any owner but those three
+is. The service makes the same check of its own executable each time it
+starts.
 
-The uninstall checks the store as the install does, stops the service,
-waiting up to 30 seconds, hands the store to the user who runs it, not
-whoever installed, because nothing records who that was, deletes the
-service and removes its Event Log source. A node the service owns becomes
-that user's, and a node another account owns keeps its owner. It hands back
-the store the service's command line names, or the one `--store` names,
-which is how a store is handed back once its service is gone. A store whose
-root does not exist has nothing to hand back, and the service is deleted all
-the same.
+The uninstall hands the store to the user who runs it, not whoever
+installed, because nothing records who that was. It makes the install's
+checks of the account that runs it, of the root's entries, of every node
+and of the volume, but not its checks of the directories above the root or
+of the service's own check of a store, since nothing is handed to the
+service; a root that does not exist has nothing to hand back. It hands back the
+store the service's command line names, or the one `--store` names, which
+is how a store is handed back once its service is gone.
 
 The service's token keeps SeChangeNotifyPrivilege and no other privilege;
-the daemon reads a client's identity from the pipe and acts as no client. A
-service that fails is started again after 5 seconds, then 30, then 60, also
-when it stopped with an error. The install registers the Event Log source with `EventCreate.exe`
-as its message file, which gives each event the text of its one string, so
-the event viewer shows the daemon's messages as written. An install over a
-service installed for the same store updates it, so that moving or
-upgrading nova-nix is one more install; one installed for another store is
-refused until it is uninstalled.
+the daemon reads a client's identity from the pipe and acts as no client.
 
 A build through the daemon runs as the daemon's own account, since
 Windows has no build users yet. So a client `trusted-users` does not name
 has no program run for it. A builtin runs in the daemon's own process as
 that account, where upstream runs one in a sandboxed child as a build user,
 so a builtin that decodes data the client supplies is refused to such a
-client as a program is, until builds run as build accounts: `builtin:unpack`,
-`builtin:fetchzip`, and `builtin:fetchurl` with `unpack` set. The daemon
-refuses a build or a build with results of a derivation whose builder is a
-program or one of those builtins at the point the build would run it, once
-the outputs are found neither valid nor substitutable, as upstream refuses a
-build it will not run: the build fails with `Cannot build` and the
-derivation, a reason that only a user in `trusted-users` may have the daemon
-run a builder, and a hint, and the connection goes on. A derivation that
-needs an input so refused fails as a derivation with a failed dependency
-does upstream. A check builds again, so it is refused. Such a client is
-served every output that is valid already or that a cache holds, a build
-whose builder is `builtin:fetchurl` without `unpack` or `builtin:buildenv`,
-the queries, the paths it adds, and a store path named as a path, which is
-substituted. Upstream's daemon builds for every client it admits, whatever
-its builds run as. Once builds run as the build accounts of
-[the Windows sandbox](windows-sandbox.md), an untrusted client's build is
-served here too.
+client as a program is, until builds run as build accounts. The daemon
+refuses such a build at the point it would run it, once the outputs are
+found neither valid nor substitutable, as upstream refuses a build it will
+not run, and serves such a client what is valid already or that a cache
+holds. [The command-line reference](https://novavero.ai/docs/nova-nix/cli)
+lists the builtins and what such a client is served. Upstream's daemon
+builds for every client it admits, whatever its builds run as. Once builds
+run as the build accounts of [the Windows sandbox](windows-sandbox.md), an
+untrusted client's build is served here too.
 
 ## How Windows is checked
 
@@ -392,9 +375,9 @@ itself: CI builds nova-nix there and runs its test suite, checks
 that a new store and its build directories are closed to other users and
 that a store under a directory another account could change is refused,
 runs the sandbox helper as build accounts under a test service, runs the
-daemon as a service that `sc start` and `sc stop` control, installs it as
-the service `daemon install` registers and checks the build accounts it
-makes, has a standard user read and add to the store through it and
+daemon as a service started and stopped through the Service Control
+Manager, installs it as the service `daemon install` registers and
+checks the build accounts it makes, has a standard user read and add to the store through it and
 uninstalls it, and with each
 change that lands builds the start of nova-pkgs' bootstrap chain,
 from its seed to `kaem`, on x64 and Arm, and GNU Hello on x64. A pull

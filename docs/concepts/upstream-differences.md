@@ -11,7 +11,8 @@ Upstream Nix is the specification for everything you can observe. nova-nix is
 held to it in five places:
 
 - **Expressions.** An expression gives the same value, or fails with the same
-  message, as it does in upstream Nix.
+  message, as it does in upstream Nix, unless it uses what
+  [nova-nix does not implement](#what-nova-nix-does-not-implement).
 - **Derivations and store paths.** A derivation has the `.drv` path and the
   output paths upstream Nix computes. A path's hash covers the hashes of the
   derivation's inputs, so one matching derivation path vouches for a whole
@@ -46,8 +47,8 @@ CI runs upstream Nix beside nova-nix. The
 [Parity workflow](../../.github/workflows/parity.yml) installs a pinned release
 of upstream Nix on Linux, the one place a real Nix exists to compare with, and
 has both programs evaluate the same pinned nixpkgs tree. It runs three
-pairings of a Nix release and a nixpkgs tree: the oldest held, the current
-stable channel, and the newest of both.
+pairings of a Nix release and a nixpkgs tree: the oldest held, the 26.05
+channel, and the newest of both.
 
 Its main check is [`drvpath-cases.txt`](../../.github/parity/drvpath-cases.txt),
 a list of packages from the pinned trees, a NixOS system, cross-compiled
@@ -114,7 +115,7 @@ Give nova-nix a store of its own with `--store`, or go through upstream's
 daemon, which owns that store. A store in another directory has the same store
 paths, but a build there can write that directory into its output, and then
 the output's bytes differ from upstream's at the same path. A program from
-cache.nixos.org loads its libraries from `/nix/store`, so it runs only from a
+cache.nixos.org keeps `/nix/store` inside it and finds its libraries only in a
 store there. The [store reference](../reference/store.md) has the details.
 
 ### Windows
@@ -136,14 +137,10 @@ everywhere else, with one exception noted below.
   the daemon listens on the named pipe `\\.\pipe\nova-nix-daemon`.
 - A builder runs as you, in a Win32 job object, with no sandbox.
 - The daemon runs no program, and no builtin that decodes data the client
-  supplies (`builtin:unpack`, `builtin:fetchzip`, `builtin:fetchurl` with
-  `unpack`), for a client `trusted-users` does not name, and fails a build that
-  would, because a build through it runs as the daemon's own account, and a
-  builtin runs in the daemon's process as that account, where upstream's runs
-  in a sandboxed child as a build user. It serves such a client outputs already
-  valid or substitutable and the builds of `builtin:fetchurl` without `unpack`
-  and `builtin:buildenv`. Upstream's daemon builds for every client it admits,
-  whatever its builds run as.
+  supplies, for a client `trusted-users` does not name, because a build through
+  it runs as the daemon's own account. Upstream's daemon builds for every
+  client it admits. The [command-line reference](https://novavero.ai/docs/nova-nix/cli)
+  says what such a client is served.
 
 The evaluator and the hashing of store paths are the same code on every
 platform, so the Linux checks cover what they compute. The exception is a
@@ -156,15 +153,15 @@ without building Hello when the cache lacks a rung a change altered.
 
 ### What nova-nix does not implement
 
-- Flakes, `nix-shell` and `nix-env`.
+- Flakes, `nix-shell` and `nix-env`, and `builtins.fetchMercurial`.
 - A sandbox on Windows, and on macOS unless `sandbox = true`. On Linux a build
   is sandboxed as upstream's is, without upstream's seccomp filter.
 - A multi-user install on Windows that builds as separate accounts: `nova-nix
   daemon install` registers the daemon as a service that starts at boot, keeps
   the store and makes the build accounts, but its builds do not yet run as
   them.
-- A URL as a target. A target is a file, a directory or a `<NAME>` the search
-  path finds.
+- A URL as a target. A target is a file, a directory, a `<NAME>` the search
+  path finds, `-` for standard input, or an expression given with `--expr`.
 - Automatic garbage collection, and roots for the files a running program has
   open.
 

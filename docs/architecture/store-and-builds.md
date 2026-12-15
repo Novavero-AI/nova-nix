@@ -102,7 +102,8 @@ needs one, reading each cache's `nix-cache-info` for its store directory
 and priority, and keeps what it found for the rest of the command, or of
 a daemon connection. A cache that cannot be opened is dropped with a
 warning, and what no other cache holds is built; one that opened and
-then fails stops the build, as [Realisation](#realisation) says.
+then fails is reported and the caches after it are asked, as
+[Realisation](#realisation) says.
 
 Two things vouch for what arrives. The narinfo, the file that describes
 a path, must carry a signature a trusted key verifies, unless its

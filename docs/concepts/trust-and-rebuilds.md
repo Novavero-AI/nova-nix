@@ -46,11 +46,13 @@ fetches itself is checked against the recipe's hash before it is registered.
 
 ## What a closure relies on
 
-Every closure bottoms out in fixed-output derivations: the fetches of sources
-and, in nova-pkgs, the seed. The hash in each recipe names its output
-whatever fetches or builds it. `nova-nix trust` evaluates a target and lists
-them, so you can see where code you did not build enters. Its report has five
-parts:
+Most of a closure ends in fixed-output derivations: the fetches of sources
+and, in nova-pkgs, the seed. The rest ends in what nothing inside it builds:
+a builder outside the closure, such as a program on the host, a builtin that
+nova-nix runs itself, and input sources, which can hold builders. The hash in each
+fixed-output recipe names its output whatever fetches or builds it. `nova-nix
+trust` evaluates a target and reports on them, so you can see where code you
+did not build enters. Its report has five parts:
 
 - The fixed-output inputs that a build runs as builders: a derivation's builder
   is inside the input's output, or inside a tree that a builtin such as
@@ -68,9 +70,10 @@ any other input with the same hash.
 The scan finds prebuilt code by its header: a PE image, an ELF or Mach-O file, a
 COFF object, or an ar archive, whose members it does not read. It looks in each
 fetched file, each file of a fetched tree, and each file of a tar archive,
-plain or compressed with gzip, bzip2, xz or zstd. An archive inside another, and
-an archive of a format such as zip, are reported as not read, never as free of
-prebuilt code.
+plain or compressed with gzip, bzip2, xz or zstd. An archive inside a tar
+archive is neither opened nor reported as not read. A fetched file, or a file
+of a fetched tree, in an archive format the scan does not open, such as zip, is
+reported as not read, never as free of prebuilt code.
 
 ```sh
 nova-nix trust --expr 'derivation { name = "greeting"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo hello > $out" ]; }'
@@ -110,18 +113,11 @@ that holds it, builds or downloads the derivation's inputs as in any build,
 and then builds the derivation itself again, beside its valid outputs. The
 rebuild is always built, never downloaded. It compares each output that is
 valid in the store with its rebuild, by NAR hash, and builds any other without
-comparing it. The rebuild registers nothing, and what it wrote is removed. An
-output it finds the same that is not yet ultimately trusted, as one nova-nix
-built is, such as one a cache supplied, is marked so and signed with the key in
-each file `secret-key-files` names, as upstream Nix does; a file there that
-cannot be read or holds no key then fails the check. When an output selected is
-not valid and no cache holds it, there is nothing to compare, and the check
-fails with `some outputs of 'DRV' are not valid, so checking is not possible`,
-where `DRV` is the derivation's path, before it looks at the inputs. The
-message is followed by upstream Nix 2.36.0's hint, word for word, which says
-that `--check` fails for a derivation that was not built before and cannot be
-substituted, and to remove the flag to build it. The hint also names upstream's
-`--rebuild` and `--repair`, which nova-nix does not have.
+comparing it. The rebuild registers nothing, and what it wrote is removed. When
+an output selected is not valid and no cache holds it, there is nothing to
+compare, and the check fails with `some outputs of 'DRV' are not valid, so
+checking is not possible`, where `DRV` is the derivation's path, followed by
+upstream's hint to remove the flag to build it.
 
 ```sh
 nova-nix build '<nova-pkgs>' -A hello --check
@@ -130,10 +126,10 @@ nova-nix build '<nova-pkgs>' -A hello --check
 On Windows that downloads GNU Hello from cache.novavero.ai if your store lacks
 it, downloads or builds what Hello is built from, then builds Hello again and
 fails if its output comes out different. A difference fails the command with
-status 104, so a caller can tell it from a build that broke. Through a daemon
-the status is 1, except from a daemon that speaks a protocol older than 1.26,
-which sends its own status. With `--keep-failed`, the rebuild stays beside the
-output as `PATH.check`, so you can compare the two.
+status 104, so a caller can tell it from a build that broke. The
+[command-line reference](https://novavero.ai/docs/nova-nix/cli) says how a
+daemon changes the status, what `--keep-failed` keeps for comparison, and how a
+passing check signs an output.
 
 When a check passes, the output in your store has the bytes that a build of that
 derivation produces on your machine from those inputs. For a path from a cache,
@@ -156,34 +152,15 @@ A pass leaves three things open:
 
 nova-pkgs builds its Windows toolchain on Windows from the 1,623-byte seed of
 [stage0-pe32](https://github.com/Novavero-AI/stage0-pe32), a 32-bit PE program
-that reads pairs of hexadecimal digits and writes the bytes they spell. The seed
-assembles `hex0` from its source. Each later rung is an ordinary derivation that
-nova-nix builds with the seed or with programs earlier rungs built: stage0's
-tools, GNU Mes, TinyCC, GCC 4.6.4, 10 and 16, and the native x86_64 GCC that
-its stdenv wraps.
-
-The derivation graph carries the claim. In the stdenv's closure, every builder
-is the output of an earlier rung, except hex0's, which is the seed, and the two
-builtins. Every leaf is a fixed-output fetch of the seed or of a source. So the
-`trust` report over that closure shows the seed, and hex0 with the seed's hash,
-as the inputs a build runs as builders. CI fails unless that holds, and unless
-every other prebuilt file in a source archive is a copy of the seed or is on a
-list of files that no build uses and that each build unpacking the archive
-removes.
-
-Beyond Windows and the nova-nix executable, a build in the stdenv's closure
-runs no program the ladder did not build except the seed. Of Windows, the build
-trusts its kernel and the DLLs the rungs import. The nova-nix executable
-evaluates the recipes, starts every builder, and runs `builtin:fetchurl` and
-`builtin:unpack` itself. CI audits the processes each build starts and fails on
-a program from outside the store, apart from the console host Windows starts for
-a program with no console. The Rust toolchain is the exception: `rustc` and
-`cargo` are upstream Rust's prebuilt binaries.
-
-CI builds every rung from the seed daily on x64 and on ARM64 Windows and
-compares each rung's NAR hash between the two, which shows that a rung does not
-depend on its host. Building the ladder yourself, with `substituters =` in
-`nix.conf`, takes hours and asks no binary cache.
+that reads pairs of hexadecimal digits and writes the bytes they spell. Each
+later rung is an ordinary derivation that nova-nix builds with the seed or with
+programs earlier rungs built, so the `trust` report over the stdenv's closure
+shows the seed, and hex0 with the seed's hash, as the inputs a build runs as
+builders, and CI fails unless that holds. Beyond Windows and the nova-nix
+executable, a build in that closure runs no program the ladder did not build
+except the seed; the Rust toolchain is the exception, since `rustc` and `cargo`
+are upstream Rust's prebuilt binaries. Building the ladder yourself, with
+`substituters =` in `nix.conf`, takes hours and asks no binary cache.
 
 The
 [bootstrap guide](https://github.com/Novavero-AI/nova-pkgs/blob/main/docs/bootstrap.md)

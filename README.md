@@ -62,10 +62,9 @@ The documentation is at [novavero.ai/docs](https://novavero.ai/docs/), in four
 parts:
 
 - **Get started:** a first build on each operating system.
-- **Guides:** building a Rust program on Windows, nova-nix in GitHub Actions,
-  installing by hand, running your own cache.
-- **Concepts:** how nova-nix works, and how the Windows toolchain is built
-  from its seed.
+- **Guides:** how to do one task with nova-nix.
+- **Concepts:** how nova-nix works, how it differs from upstream Nix, and
+  what its builds rest on.
 - **Reference:** every command, flag and setting, the store, configuration,
   and the Haskell library on [Hackage](https://hackage.haskell.org/package/nova-nix).
 

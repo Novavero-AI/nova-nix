@@ -16,17 +16,10 @@ setting replaces that default cache, so this line builds everything locally:
 substituters =
 ```
 
-A `trusted-public-keys` setting replaces the default key in the same way, and
-`extra-substituters` and `extra-trusted-public-keys` add to the defaults
-instead. `NIX_CONFIG` takes the same settings and applies over the files, and
-`--substituter URL` and `--trusted-key KEY` add a cache and a key for one
-command, on top of what is configured. `substitute = false`, or
-`--no-substitute` for one command, asks no cache whatever `substituters`
-holds, and `--substitute` turns substitution back on. A cache that cannot be
-opened is passed over with a warning and the build goes on locally; one that
-opened and then fails a query is reported and the caches after it are asked,
-and the failure of the last cache asked, or a download that no cache delivers,
-stops the build, unless `fallback` is on.
+[The command-line reference](https://novavero.ai/docs/nova-nix/cli) lists
+each setting that chooses caches and keys, its default, and the flag that adds
+to it for one command. [Realisation](../architecture/store-and-builds.md#realisation)
+says what happens when a cache fails.
 
 On Windows, write nix.conf as UTF-8 without a byte-order mark: after one,
 nova-nix ignores the first setting, or refuses the file when its first line is

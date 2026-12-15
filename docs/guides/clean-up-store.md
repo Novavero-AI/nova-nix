@@ -127,7 +127,8 @@ nova-nix store gc --store local
 ```
 
 In a store directory that upstream Nix also manages, such as `/nix/store`
-where upstream Nix is installed, both commands refuse as well.
+where upstream Nix is installed, collecting and deleting refuse as well, and
+`store gc --print-roots` still lists the roots.
 [The store](../reference/store.md) says why, and how to give nova-nix a store
 of its own.
 
