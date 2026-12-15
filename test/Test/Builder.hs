@@ -188,6 +188,7 @@ import Nix.Builder
     BuilderEnding (..),
     BuilderInvocation (..),
     BuilderRefusal (..),
+    BuilderRefusalReason (..),
     BuilderSpawn (..),
     DerivationKind (..),
     EnvironmentShape (..),
@@ -217,6 +218,7 @@ import Nix.Builder
     orderByReferences,
     readDrvFromStore,
     realiseEffects,
+    renderBuilderRefusal,
     rewriteEnv,
     rewritePlaceholders,
     runRealising,
@@ -7180,7 +7182,7 @@ testBuilderAdmissionIO = do
   pure (classified <> concat refusedBuilds <> adopted <> alreadyValid <> refusedCheck)
   where
     outSP = StorePath (T.replicate 31 "b" <> "f") "admission"
-    refusal = BuilderRefusal "why" "what to do"
+    refusal = BuilderRefusal (PlatformMismatch "why" "what to do" :| [])
     under = underAt (StoreDir "/nix/store")
     underAt storeDir admission = (defaultBuildConfig storeDir) {bcBuilderAdmission = admission}
     derivationWith builder attrs = (mkTestBuildDrv "sh" outSP "") {drvBuilder = builder, drvEnv = Map.fromList attrs}
@@ -7189,7 +7191,7 @@ testBuilderAdmissionIO = do
     refusing store = underAt (stDir store) (BuildersRefused refusal)
     building store drv = let config = refusing store in runRealising config (Realise.reBuild (realiseEffects config store) drv testDrvPath Set.empty)
     checking store drv = let config = refusing store in runRealising config (Realise.reCheck (realiseEffects config store) drv testDrvPath (DerivationOutput "out" outSP "" "" :| []))
-    refusedAs = Left (Realise.BuilderStopped Realise.InputRejectedFault (TE.encodeUtf8 (Realise.refusedBuildMessage testDrvPath "why" "what to do")))
+    refusedAs = Left (Realise.BuilderStopped Realise.InputRejectedFault (TE.encodeUtf8 (Realise.refusedBuildMessage testDrvPath (renderBuilderRefusal refusal))))
     -- A test over a store of its own, as one test.
     inFreshStore name body = withTempStore (\store -> pure <$> runTestM name (body store))
     -- The store with a logger that keeps each activity it is told of and
