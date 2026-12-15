@@ -314,6 +314,7 @@ import Nix.Hash
     parseNarHash,
     sha256Digest,
   )
+import Nix.Host (currentHost)
 import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes, hostPathText)
 import Nix.Http
   ( Delivery (..),
@@ -3176,7 +3177,7 @@ importSource rawPath = do
     Nothing -> do
       source <- readImportTarget target
       interned <- sessionNames
-      let parse = parseNixWithScope interned (rootScopeNames policy) (importDirectory target) (SourceFile (T.pack (importTargetName target))) source
+      let parse = parseNixWithScope currentHost interned (rootScopeNames policy) (importDirectory target) (SourceFile (T.pack (importTargetName target))) source
       wrapIO (modifyIORef' cacheRef (Map.insert (importTargetBytes target) (ImportParsed (parseResult parse))))
       importParsed parse >>= evaluatedImport target
 
@@ -3219,7 +3220,7 @@ scopedImportSource scope rawPath = do
   scopeNames <- attrSetKeys scope
   interned <- sessionNames
   let fileDir = takeDirectory (importTargetName target)
-  parsed <- importParsed (parseNixInScope interned (Set.fromList scopeNames) (rootScopeNames policy) fileDir (SourceFile (T.pack (importTargetName target))) source)
+  parsed <- importParsed (parseNixInScope currentHost interned (Set.fromList scopeNames) (rootScopeNames policy) fileDir (SourceFile (T.pack (importTargetName target))) source)
   -- No import cache for scoped imports (different scopes = different results)
   EvalIO
     ( local

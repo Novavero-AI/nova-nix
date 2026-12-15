@@ -45,14 +45,15 @@ import Nix.Eval.Types (AttrSet (..), Env (..), attrSetKeys)
 import Nix.Expr.Resolve (SymbolOrder (..), UnboundVariable (..), impureOnlyGlobalNames, resolveVars, staticGlobalNames)
 import Nix.Expr.Show (assertion, shownExpr)
 import Nix.Expr.Types
+import Nix.Host (Host (..))
 import Nix.Logger (Level (..), plainLogger)
-import Nix.Parser (Parse (..), ParseError (..), ParseWarning (..), SourceError (..), parseNix, parsedExpr, parsedNames, renderParseWarning, renderSourceError)
-import Nix.Parser.Lexer (Located (..), Token (..), tokenize)
+import Nix.Parser (Parse (..), ParseError (..), ParseWarning (..), SourceError (..), lfLineEndings, parseNix, parsedExpr, parsedNames, renderParseWarning, renderSourceError)
+import Nix.Parser.Lexer (Located (..), Token (..), positionAfter, tokenize)
 import Nix.Parser.ParseError (renderParseError)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getTemporaryDirectory, removeDirectoryRecursive)
 import System.FilePath ((</>))
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalFail, assertLeft, assertParse, assertParseFail, assertParseIn, assertRight, emits, evalNix, evalNixBytes, evalNixIO, evalNixIOIn, evalNixIOStoreDir, evalNixWith, jsonInFile, nixQuotedPath, positionJson, positionsFile, purePolicy, runTest, runTestIO, runTestM, testBaseDir, testOrigin, testPos, testSessionStore, testVar, textLogger, upstreamBaseEnvNames, walkWatchdogMicros)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalFail, assertLeft, assertParse, assertParseFail, assertParseIn, assertRight, emits, evalNix, evalNixBytes, evalNixBytesOn, evalNixIO, evalNixIOIn, evalNixIOStoreDir, evalNixWith, jsonInFile, nixQuotedPath, positionJson, positionsFile, purePolicy, runTest, runTestIO, runTestM, testBaseDir, testOrigin, testPos, testSessionStore, testVar, textLogger, upstreamBaseEnvNames, walkWatchdogMicros)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -70,13 +71,25 @@ syntaxErrorOf = syntaxErrorOfBytes . TE.encodeUtf8
 -- | A source's report where it fails to parse or bind, as
 -- 'renderSourceError' lays it out.
 reported :: BS.ByteString -> Either Text ()
-reported source = either (Left . renderSourceError) (const (Right ())) (parseResult (parseNix testBaseDir testOrigin source))
+reported source = either (Left . renderSourceError) (const (Right ())) (parseResult (parseNix PosixHost testBaseDir testOrigin source))
 
 -- | 'syntaxErrorOf' over source bytes, which need not be UTF-8.
 syntaxErrorOfBytes :: BS.ByteString -> Either Text ParseError
-syntaxErrorOfBytes source = case parseResult (parseNix testBaseDir testOrigin source) of
+syntaxErrorOfBytes = syntaxErrorOfBytesOn PosixHost
+
+-- | 'syntaxErrorOfBytes' for source read on a host.
+syntaxErrorOfBytesOn :: Host -> BS.ByteString -> Either Text ParseError
+syntaxErrorOfBytesOn host source = case parseResult (parseNix host testBaseDir testOrigin source) of
   Left (SyntaxError _ err _) -> Right err
   Left other -> Left ("expected a syntax error, got " <> T.pack (show other))
+  Right _ -> Left "parsed unexpectedly"
+
+-- | The source that a failure to parse or bind source bytes read on a host
+-- holds, which the failure's position is in.
+carriedSourceOn :: Host -> BS.ByteString -> Either Text BS.ByteString
+carriedSourceOn host source = case parseResult (parseNix host testBaseDir testOrigin source) of
+  Left (SyntaxError _ _ carried) -> Right carried
+  Left (UndefinedVariable _ carried) -> Right carried
   Right _ -> Left "parsed unexpectedly"
 
 -- ---------------------------------------------------------------------------
@@ -447,6 +460,10 @@ testLineEndings = do
       xAt label source expected =
         assertRight label (tokenize "<test>" source) $ \toks ->
           assertEqual label [expected] [(locLine tok, locCol tok) | tok <- toks, locToken tok == TokIdent "x"]
+      hosts = [minBound .. maxBound :: Host]
+      windowsReads label source expected = assertEqual label (Right (VStr expected emptyContext)) (evalNixBytesOn WindowsHost source)
+      errorAt err = (peLine err, peCol err, peMessage err)
+      parsedOn host source = show (parseNix host testBaseDir testOrigin source)
   sequence
     [ runTest "a line comment ends at a carriage return" $
         assertEval "comment" "# c\r1" (VInt 1),
@@ -480,6 +497,58 @@ testLineEndings = do
       runTest "the end of input after a line comment is past the comment" $
         assertRight "eof after comment" (syntaxErrorOf "(\n# c") $ \err ->
           assertEqual "position" (2, 4) (peLine err, peCol err),
+      -- On Windows a source's line endings read as LF ('lfLineEndings'),
+      -- so what an indented string holds and where an error stands are
+      -- those of the LF copy.  On any other host the source reaches the
+      -- lexer as it is, and an indented string keeps each CR, as upstream's
+      -- does.
+      runTest "on Windows an indented string with CRLF line endings holds its LF copy's string" $
+        windowsReads "crlf" "''\r\n  a\r\n  b\r\n''" "a\nb\n"
+          `andThen` windowsReads "lf" "''\n  a\n  b\n''" "a\nb\n",
+      runTest "on Windows an indented string with bare CR line endings holds its LF copy's string" $
+        windowsReads "cr" "''\r  a\r  b\r''" "a\nb\n",
+      runTest "on Windows an indented string's opener skips a CRLF and a bare CR as it skips an LF" $
+        windowsReads "crlf" "''\r\nabc''" "abc"
+          `andThen` windowsReads "spaces then crlf" "''  \r\nabc''" "abc"
+          `andThen` windowsReads "cr" "''\rabc''" "abc"
+          `andThen` windowsReads "lf" "''\nabc''" "abc",
+      runTest "a double-quoted string reads a CRLF and a bare CR as an LF on either host" $
+        assertEqual "hosts" [Right (VStr "a\nb\nc" emptyContext) | _ <- hosts] [evalNixBytesOn host "\"a\r\nb\rc\"" | host <- hosts],
+      runTest "on Windows a backslash before a CRLF in a double-quoted string escapes the LF" $
+        windowsReads "crlf" "\"a\\\r\nb\"" "a\nb",
+      runTest "on a POSIX host an indented string keeps each CR" $
+        assertEqual "crlf" (Right (VStr "a\r\nb\r\n" emptyContext)) (evalNixBytesOn PosixHost "''\n  a\r\n  b\r\n''")
+          `andThen` assertEqual "cr" (Right (VStr "a\r  b\r" emptyContext)) (evalNixBytesOn PosixHost "''\n  a\r  b\r''")
+          `andThen` assertEqual "opener" (Right (VStr "\r\nabc" emptyContext)) (evalNixBytesOn PosixHost "''\r\nabc''"),
+      runTest "on Windows an error after CRLF lines is where it is after the LF copy's lines" $
+        assertEqual "crlf" (Right (3, 7, "unexpected ';'")) (errorAt <$> syntaxErrorOfBytesOn WindowsHost "{\r\n  a = 1;\r\n  b = ;\r\n}\r\n")
+          `andThen` assertEqual "lf" (Right (3, 7, "unexpected ';'")) (errorAt <$> syntaxErrorOfBytesOn WindowsHost "{\n  a = 1;\n  b = ;\n}\n")
+          `andThen` assertEqual "bare cr" (Right (3, 7, "unexpected ';'")) (errorAt <$> syntaxErrorOfBytesOn WindowsHost "{\r  a = 1;\r  b = ;\r}\r")
+          `andThen` assertEqual "after an indented string" (Right (4, 3, "unexpected ';'")) (errorAt <$> syntaxErrorOfBytesOn WindowsHost "''\r\n  a\r\n''\r\n+ ;")
+          `andThen` assertEqual "lf copy after an indented string" (Right (4, 3, "unexpected ';'")) (errorAt <$> syntaxErrorOfBytesOn WindowsHost "''\n  a\n''\n+ ;"),
+      -- The source an error holds is the one its position is in.
+      runTest "on Windows an error in a source's tokens or variables holds the source's LF copy, and elsewhere the source as it was" $
+        assertEqual "syntax error" (Right "1 +\n;\n") (carriedSourceOn WindowsHost "1 +\r\n;\r\n")
+          `andThen` assertEqual "undefined variable" (Right "x\n+ 1\n") (carriedSourceOn WindowsHost "x\r\n+ 1\r\n")
+          `andThen` assertEqual "posix" (Right "1 +\r\n;\r\n") (carriedSourceOn PosixHost "1 +\r\n;\r\n"),
+      runTestM "on Windows a source parses as its LF copy does on any other system" $
+        quickCheckPasses $
+          QC.forAll genLineEndingSource $ \pieces ->
+            parsedOn WindowsHost (renderSource pieces) QC.=== parsedOn PosixHost (renderSource (map withLf pieces)),
+      runTestM "a source read as LF is its bytes with each CRLF and each bare CR made one LF" $
+        quickCheckPasses $
+          QC.forAllShrink genLineEndingBytes shrinkBytes $ \bytes ->
+            lfLineEndings bytes QC.=== BS.pack (lfByByte (BS.unpack bytes)),
+      -- A line ends at an LF, at a CRLF taken whole and at a bare CR, which
+      -- is how the lexer counts the lines of a position.
+      runTestM "a source read as LF has one LF for each line ending it had" $
+        quickCheckPasses $
+          QC.forAllShrink genLineEndingBytes shrinkBytes $ \bytes ->
+            let ends = lineEndsIn bytes
+             in QC.conjoin
+                  [ BS.count lineFeed (lfLineEndings bytes) QC.=== ends,
+                    fst (positionAfter bytes) QC.=== ends + 1
+                  ],
       runTestM "a source's tokens stand on the same lines whichever line endings it uses" $
         quickCheckPasses $
           QC.forAll genLineEndingSource $ \pieces ->
@@ -529,6 +598,39 @@ testLineEndings = do
     isStringContent _ = False
     withLf (SourceLineEnding _) = SourceLineEnding Lf
     withLf piece = piece
+
+-- | Bytes from an alphabet of a CR, an LF, a letter and a space, so that
+-- line endings are common, and a CR is often followed by an LF or by
+-- another CR.
+genLineEndingBytes :: QC.Gen BS.ByteString
+genLineEndingBytes = BS8.pack <$> QC.listOf (QC.elements ['\r', '\n', 'a', ' '])
+
+-- | Smaller byte strings to try when a property fails: the same bytes with
+-- some left out.
+shrinkBytes :: BS.ByteString -> [BS.ByteString]
+shrinkBytes = map BS.pack . QC.shrinkList (const []) . BS.unpack
+
+-- | What 'lfLineEndings' gives, one byte at a time: each CRLF and each bare
+-- CR one LF, and every other byte as it is.
+lfByByte :: [Word8] -> [Word8]
+lfByByte bytes = case bytes of
+  byte : next : rest | byte == carriageReturn && next == lineFeed -> lineFeed : lfByByte rest
+  byte : rest | byte == carriageReturn -> lineFeed : lfByByte rest
+  byte : rest -> byte : lfByByte rest
+  [] -> []
+
+-- | How many line endings a source has, as its positions count them: an
+-- LF, and a CR that no LF follows, so a CRLF is one.
+lineEndsIn :: BS.ByteString -> Int
+lineEndsIn source = length (filter endsLine (zip bytes (map Just (drop 1 bytes) ++ [Nothing])))
+  where
+    bytes = BS.unpack source
+    endsLine (byte, next) = byte == lineFeed || (byte == carriageReturn && next /= Just lineFeed)
+
+-- | The bytes a CR and an LF are.
+carriageReturn, lineFeed :: Word8
+carriageReturn = 0x0D
+lineFeed = 0x0A
 
 -- | A line ending of the kind upstream's position table splits at.
 data LineEnding = Lf | CrLf | Cr
@@ -708,7 +810,7 @@ testShownExpr = do
       resolved "a variable left to a with prints by its name" "s: with s; a" "(s: (with (0, 0); a))",
       resolved "the constants print as their names" "[ true false null ]" "[ (true) (false) (null) ]",
       runTest "an assert holds the paths of its condition as written, a relative one joined to the base directory" $
-        assertRight "parse" (parsedExpr <$> parseResult (parseNix testBaseDir testOrigin "assert ./a/${\"b\"} == ~/c; 1")) $ \case
+        assertRight "parse" (parsedExpr <$> parseResult (parseNix PosixHost testBaseDir testOrigin "assert ./a/${\"b\"} == ~/c; 1")) $ \case
           EAssert parts _ _ ->
             assertEqual
               "parts"
@@ -718,7 +820,7 @@ testShownExpr = do
       -- Each name a select's path computes, as the parser read it, which
       -- the resolver rewrites.
       runTest "a select holds each name its path computes as it prints, in the path's order" $
-        assertRight "parse" (parsedExpr <$> parseResult (parseNix testBaseDir testOrigin "x: { }.${x}.b.\"c${x}\".${\"d\"}")) $ \case
+        assertRight "parse" (parsedExpr <$> parseResult (parseNix PosixHost testBaseDir testOrigin "x: { }.${x}.b.\"c${x}\".${\"d\"}")) $ \case
           ELambda _ _ (ESelect _ path _) _ -> assertEqual "names" [[ShownText "x"], [ShownText "(\"c\" + x)"]] [parts | DynamicSegment parts _ <- path]
           other -> Fail ("expected a function of a select, got " <> T.pack (show other))
     ]
@@ -727,7 +829,7 @@ testShownExpr = do
     shown label expr expected = runTest label (assertEqual "parts" expected (shownExpr expr))
     resolved label source expected =
       runTest label $
-        assertRight "parse" (parsedExpr <$> parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 source))) $ \expr ->
+        assertRight "parse" (parsedExpr <$> parseResult (parseNix PosixHost testBaseDir testOrigin (TE.encodeUtf8 source))) $ \expr ->
           assertEqual "parts" [ShownText expected] (shownExpr expr)
 
 -- ---------------------------------------------------------------------------
@@ -1076,7 +1178,7 @@ testParserErrors = do
   putStrLn "parser/errors"
   sequence
     [ runTest "empty input" $
-        assertLeft "empty" (parseResult (parseNix testBaseDir testOrigin "")),
+        assertLeft "empty" (parseResult (parseNix PosixHost testBaseDir testOrigin "")),
       -- A duplicate is refused at its second definition, naming the
       -- attribute's whole path and its first definition, as upstream's
       -- dupAttr (parser-state.hh).
@@ -1142,17 +1244,17 @@ testParserErrors = do
           `andThen` assertEqual "before the set" (Right (1, 4, duplicateFormal "a")) (errorAt <$> syntaxErrorOf "x: a@{ a }: a")
           `andThen` assertEqual "after a duplicate formal" (Right (1, 9, duplicateFormal "b")) (errorAt <$> syntaxErrorOf "{ a, b, b }@a: 1"),
       runTest "unclosed paren" $
-        assertLeft "unclosed paren" (parseResult (parseNix testBaseDir testOrigin "(1")),
+        assertLeft "unclosed paren" (parseResult (parseNix PosixHost testBaseDir testOrigin "(1")),
       runTest "unclosed string" $
-        assertLeft "unclosed string" (parseResult (parseNix testBaseDir testOrigin "\"hello")),
+        assertLeft "unclosed string" (parseResult (parseNix PosixHost testBaseDir testOrigin "\"hello")),
       runTest "unclosed brace" $
-        assertLeft "unclosed brace" (parseResult (parseNix testBaseDir testOrigin "{ a = 1;")),
+        assertLeft "unclosed brace" (parseResult (parseNix PosixHost testBaseDir testOrigin "{ a = 1;")),
       runTest "missing semicolon" $
-        assertLeft "missing semi" (parseResult (parseNix testBaseDir testOrigin "{ a = 1 }")),
+        assertLeft "missing semi" (parseResult (parseNix PosixHost testBaseDir testOrigin "{ a = 1 }")),
       runTest "unclosed bracket" $
-        assertLeft "unclosed bracket" (parseResult (parseNix testBaseDir testOrigin "[ 1 2")),
+        assertLeft "unclosed bracket" (parseResult (parseNix PosixHost testBaseDir testOrigin "[ 1 2")),
       runTest "unexpected token" $
-        assertLeft "unexpected" (parseResult (parseNix testBaseDir testOrigin ")")),
+        assertLeft "unexpected" (parseResult (parseNix PosixHost testBaseDir testOrigin ")")),
       -- Upstream's error printer puts the position on a line of its own
       -- under the message (error.cc).
       runTest "a syntax error renders as its message, then its position" $
@@ -1395,14 +1497,14 @@ testParseWarnings = do
       -- Upstream writes the source's bytes into the warning as they are
       -- (ExprCall::warnIfCursedOr in nixexpr.cc).
       runTest "a warning quotes a byte that is not UTF-8 as it is" $
-        let warnings = parseWarnings (parseNix testBaseDir testOrigin "f \"\xFF\" or")
+        let warnings = parseWarnings (parseNix PosixHost testBaseDir testOrigin "f \"\xFF\" or")
          in assertEqual "warned" [called 3 "\"\xFF\" or"] warnings
               `andThen` assertEqual "rendered" [True] (map (("\n    (\"\xFF\" or)\n" `BS.isInfixOf`) . renderParseWarning) warnings)
     ]
   where
     called column = OrAsIdentifier (testPos 1 column)
-    warningsOf = parseWarnings . parseNix testBaseDir testOrigin . TE.encodeUtf8
-    warnedThenRefusedAt source = case parseNix testBaseDir testOrigin (TE.encodeUtf8 source) of
+    warningsOf = parseWarnings . parseNix PosixHost testBaseDir testOrigin . TE.encodeUtf8
+    warnedThenRefusedAt source = case parseNix PosixHost testBaseDir testOrigin (TE.encodeUtf8 source) of
       Parse warnings (Left (SyntaxError _ err _)) -> (warnings, Right (peLine err, peCol err))
       Parse warnings other -> (warnings, Left (T.pack (show other)))
 
@@ -1671,7 +1773,7 @@ testStringAttrKeys = do
   let quickCheckPasses property = do
         result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
-      parsedAs source = (\parsed -> (parsedNames parsed, parsedExpr parsed)) <$> parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 source))
+      parsedAs source = (\parsed -> (parsedNames parsed, parsedExpr parsed)) <$> parseResult (parseNix PosixHost testBaseDir testOrigin (TE.encodeUtf8 source))
       keyText = T.pack <$> QC.listOf (QC.arbitrary `QC.suchThat` (/= '\NUL'))
       errorAt err = (peLine err, peCol err, peMessage err)
       boundAt name = EAttrs False [NamedBinding (testPos 1 3) (StaticKey name) (ELit (NixInt 1))] NoCaptureInfo
@@ -1771,7 +1873,7 @@ testParserIntegration = do
   putStrLn "parser/integration"
   sequence
     [ runTest "shell.nix pattern" $
-        assertRight "shell.nix" (parsedExpr <$> parseResult (parseNix testBaseDir testOrigin "{ pkgs ? import <nixpkgs> {} }: pkgs.mkShell { buildInputs = [ pkgs.ghc ]; }")) $ \case
+        assertRight "shell.nix" (parsedExpr <$> parseResult (parseNix PosixHost testBaseDir testOrigin "{ pkgs ? import <nixpkgs> {} }: pkgs.mkShell { buildInputs = [ pkgs.ghc ]; }")) $ \case
           ELambda {} -> Pass
           other -> Fail ("expected ELambda, got: " <> T.pack (show other)),
       runTest "let with multiple bindings" $
@@ -1811,16 +1913,16 @@ testParserIntegration = do
               NoCaptureInfo
           ),
       runTest "indented string" $
-        assertRight "ind string" (parsedExpr <$> parseResult (parseNix testBaseDir testOrigin "''hello''")) $ \case
+        assertRight "ind string" (parsedExpr <$> parseResult (parseNix PosixHost testBaseDir testOrigin "''hello''")) $ \case
           EIndStr _ -> Pass
           other -> Fail ("expected EIndStr, got: " <> T.pack (show other)),
       runTest "indented string escape is its own part" $
-        assertRight "ind string esc" (parsedExpr <$> parseResult (parseNix testBaseDir testOrigin "''a'''b''")) $ \case
+        assertRight "ind string esc" (parsedExpr <$> parseResult (parseNix PosixHost testBaseDir testOrigin "''a'''b''")) $ \case
           EIndStr [StrLit "a", StrEsc "''", StrLit "b"] -> Pass
           other -> Fail ("expected literal, escape, literal, got: " <> T.pack (show other)),
       -- Positional let/rec resolution tests
       runTest "let inherit from outer lambda" $
-        assertRight "let-inherit-lambda" (parsedExpr <$> parseResult (parseNix testBaseDir testOrigin "x: let inherit x; in x")) $ \case
+        assertRight "let-inherit-lambda" (parsedExpr <$> parseResult (parseNix PosixHost testBaseDir testOrigin "x: let inherit x; in x")) $ \case
           -- x: let inherit x; in x
           -- The lambda formal x is at level 0, index 0.
           -- The let scope is level 0 (for the let body).
@@ -1961,7 +2063,7 @@ testStaticGlobalsSync = do
 -- | Assert that binding rejects a source for the named variable, before
 -- anything is evaluated.
 assertUnbound :: Text -> Text -> Text -> TestResult
-assertUnbound label source name = case parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 source)) of
+assertUnbound label source name = case parseResult (parseNix PosixHost testBaseDir testOrigin (TE.encodeUtf8 source)) of
   Left (UndefinedVariable (UnboundVariable _ unbound) _) -> assertEqual label name unbound
   Left (SyntaxError _ syntax _) -> Fail (label <> ": did not parse: " <> T.pack (show syntax))
   Right parsed -> Fail (label <> ": bound, got " <> T.pack (show (parsedExpr parsed)))
@@ -1969,14 +2071,14 @@ assertUnbound label source name = case parseResult (parseNix testBaseDir testOri
 -- | Assert that binding rejects a source for the named variable at the
 -- position given.
 assertUnboundAt :: Text -> Text -> SrcPos -> Text -> TestResult
-assertUnboundAt label source pos name = case parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 source)) of
+assertUnboundAt label source pos name = case parseResult (parseNix PosixHost testBaseDir testOrigin (TE.encodeUtf8 source)) of
   Left (UndefinedVariable (UnboundVariable at unbound) _) -> assertEqual label (Just pos, name) (at, unbound)
   Left (SyntaxError _ syntax _) -> Fail (label <> ": did not parse: " <> T.pack (show syntax))
   Right parsed -> Fail (label <> ": bound, got " <> T.pack (show (parsedExpr parsed)))
 
 -- | Assert that every variable in a source binds.
 assertBinds :: Text -> Text -> TestResult
-assertBinds label source = assertRight label (parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 source))) (const Pass)
+assertBinds label source = assertRight label (parseResult (parseNix PosixHost testBaseDir testOrigin (TE.encodeUtf8 source))) (const Pass)
 
 -- | Upstream rejects a variable no scope binds and no @with@ could supply
 -- while binding (nixexpr.cc, ExprVar::bindVars), wherever it sits; only a
@@ -2030,7 +2132,7 @@ testUndefinedVariables = do
         assertEqual
           "report"
           (Left "undefined variable 'y'\nat \x00ABstring\x00BB:3:7:\n     2|   a = 1;\n     3|   b = y;\n      |       ^\n     4| }")
-          (either (Left . renderSourceError) (const (Right ())) (parseResult (parseNix testBaseDir testOrigin "{\n  a = 1;\n  b = y;\n}"))),
+          (either (Left . renderSourceError) (const (Right ())) (parseResult (parseNix PosixHost testBaseDir testOrigin "{\n  a = 1;\n  b = y;\n}"))),
       -- Upstream binds a set's and a let's bindings by their names'
       -- symbols, the sources of inherit (...) first and dynamic names last,
       -- and a set pattern's defaults by their formals' symbols.  name is

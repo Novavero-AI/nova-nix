@@ -54,6 +54,9 @@ module Nix.Parser
     parseNixWithScope,
     parseNixInScope,
 
+    -- * Line endings
+    lfLineEndings,
+
     -- * Symbol tables
     InternedNames (..),
     startupNames,
@@ -83,6 +86,7 @@ import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
+import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as BL
 import Data.Containers.ListUtils (nubOrd)
 import Data.Function (on)
@@ -98,6 +102,7 @@ import Nix.Expr.ClosureTrim (trimClosures)
 import Nix.Expr.Print (printSrcPos)
 import Nix.Expr.Resolve (SymbolOrder (..), UnboundVariable (..), resolveRelativePaths, resolveVars, resolveVarsIn, staticGlobalNames, undefinedVariableMessage)
 import Nix.Expr.Types (Expr, SourceOrigin (..), SrcPos (..), sourceName)
+import Nix.Host (Host (..))
 import Nix.Parser.Expr (parseTopLevel)
 import Nix.Parser.Internal (InternedNames (..), ParseState (..), runParser, statePlace)
 import Nix.Parser.Lexer (positionAfter, tokenize)
@@ -176,8 +181,13 @@ renderSourceError (UndefinedVariable (UnboundVariable at name) source) =
 -- ('staticGlobalNames').
 --
 -- The input is the full file contents, as read from disk: a leading byte
--- order mark is read as 'sourceUtf8' describes, and every other byte is
--- lexed as it is, so a string literal's bytes are its value's.  The origin
+-- order mark is read as 'sourceUtf8' describes.  The host, which
+-- 'Nix.Host.currentHost' names for the system the source is read on, decides
+-- what follows.  On 'WindowsHost' each CRLF and each bare CR is read as
+-- an LF ('lfLineEndings'), so a file written with Windows line endings
+-- parses, evaluates and hashes as its LF copy does.  On 'PosixHost' every
+-- other byte is lexed as it is, so a string literal's bytes are its value's
+-- and an indented string keeps each CR, as upstream's does.  The origin
 -- names the source in error messages and decides what the positions
 -- recorded in it report: a 'SourceFile' position names the file, as
 -- upstream's do for a file it parses, and a 'SourceText' or 'SourceStdin'
@@ -193,8 +203,8 @@ renderSourceError (UndefinedVariable (UnboundVariable at name) source) =
 -- same reason.  Pass the directory holding the file; for source with no file
 -- behind it (@--expr@, standard input) pass the working directory, which is
 -- what upstream parses against.
-parseNix :: FilePath -> SourceOrigin -> ByteString -> Parse
-parseNix = parseNixWithScope (startupNames unrestrictedPolicy) staticGlobalNames
+parseNix :: Host -> FilePath -> SourceOrigin -> ByteString -> Parse
+parseNix host = parseNixWithScope host (startupNames unrestrictedPolicy) staticGlobalNames
 
 -- | 'parseNix' into the symbol table the evaluator holds as the parse
 -- begins, and against the names the environment the source is evaluated
@@ -206,20 +216,20 @@ parseNix = parseNixWithScope (startupNames unrestrictedPolicy) staticGlobalNames
 -- before.  The names are the root environment's under the policy in force
 -- ('Nix.Builtins.rootScopeNames').  Every one binds like a global, so a
 -- @with@ in the source cannot shadow it.
-parseNixWithScope :: InternedNames -> Set Text -> FilePath -> SourceOrigin -> ByteString -> Parse
-parseNixWithScope interned globals = parsedWith interned (`resolveVars` globals)
+parseNixWithScope :: Host -> InternedNames -> Set Text -> FilePath -> SourceOrigin -> ByteString -> Parse
+parseNixWithScope host interned globals = parsedWith host interned (`resolveVars` globals)
 
 -- | 'parseNixWithScope' with a @scopedImport@ scope's attributes over the
 -- root environment's names, which upstream binds in a static environment
 -- of their own over the base one ('resolveVarsIn').
-parseNixInScope :: InternedNames -> Set Text -> Set Text -> FilePath -> SourceOrigin -> ByteString -> Parse
-parseNixInScope interned scope globals = parsedWith interned (\order -> resolveVarsIn order scope globals)
+parseNixInScope :: Host -> InternedNames -> Set Text -> Set Text -> FilePath -> SourceOrigin -> ByteString -> Parse
+parseNixInScope host interned scope globals = parsedWith host interned (\order -> resolveVarsIn order scope globals)
 
 -- | Parse source bytes into the symbol table given and bind its variables
 -- with @resolve@, given the order of the names' symbols in that table once
 -- the parse has interned its own.
-parsedWith :: InternedNames -> (SymbolOrder -> Expr -> Either UnboundVariable Expr) -> FilePath -> SourceOrigin -> ByteString -> Parse
-parsedWith interned resolve baseDir origin source = case lexed of
+parsedWith :: Host -> InternedNames -> (SymbolOrder -> Expr -> Either UnboundVariable Expr) -> FilePath -> SourceOrigin -> ByteString -> Parse
+parsedWith host interned resolve baseDir origin source = case lexed of
   Left err -> Parse [] (Left err)
   Right (utf8, tokens) ->
     let st = ParseState {psTokens = tokens, psOrigin = origin, psSource = utf8, psInterned = interned, psNames = [], psWarnings = [], psFirstNoted = Map.empty}
@@ -231,7 +241,7 @@ parsedWith interned resolve baseDir origin source = case lexed of
   where
     syntaxError utf8 err = SyntaxError origin err utf8
     lexed = do
-      utf8 <- sourceUtf8 origin source
+      utf8 <- hostLineEndings host <$> sourceUtf8 origin source
       tokens <- first (syntaxError utf8) (tokenize (sourceName origin) utf8)
       pure (utf8, tokens)
 
@@ -244,7 +254,7 @@ startupNames policy = InternedNames (`Map.lookup` places)
     places = Map.fromList (zip (nubOrd (startupSymbols policy)) [1 :: Word32 ..])
 
 -- ---------------------------------------------------------------------------
--- Encoding detection
+-- Encoding and line endings
 -- ---------------------------------------------------------------------------
 
 -- | The source as the lexer reads it: UTF-8 bytes.  A leading byte order
@@ -271,6 +281,38 @@ utf16LeMark, utf16BeMark, utf8Mark :: ByteString
 utf16LeMark = BS.pack [0xFF, 0xFE]
 utf16BeMark = BS.pack [0xFE, 0xFF]
 utf8Mark = BS.pack [0xEF, 0xBB, 0xBF]
+
+-- | The source as the lexer reads it on a host: its line endings read as
+-- LFs on 'WindowsHost' ('lfLineEndings'), and untouched on 'PosixHost'.
+hostLineEndings :: Host -> ByteString -> ByteString
+hostLineEndings PosixHost = id
+hostLineEndings WindowsHost = lfLineEndings
+
+-- | A source with each CRLF and each bare CR read as one LF.  Windows
+-- editors and Git for Windows' @core.autocrlf@ write CRLF.  A lexer that
+-- keeps those CRs, as upstream's does in an indented string, gives a
+-- builder phase a CR at the end of every line, which bash refuses, and
+-- gives the file different derivation hashes from its LF copy.
+--
+-- The result holds no CR, so reading it again changes nothing, and it has
+-- one LF for each line ending the lexer counts a position by (an LF, a
+-- CRLF taken whole, and a bare CR).  A source with no CR is returned as it
+-- is, uncopied.
+lfLineEndings :: ByteString -> ByteString
+lfLineEndings source
+  | BC.elem '\r' source = BS.concat (chunks source)
+  | otherwise = source
+  where
+    -- The source up to each CR, then an LF where the CR is not already
+    -- the first half of a CRLF, whose LF the next chunk starts with.
+    chunks rest = case BC.elemIndex '\r' rest of
+      Nothing -> [rest]
+      Just at
+        | "\n" `BS.isPrefixOf` afterCr -> line : chunks afterCr
+        | otherwise -> line : "\n" : chunks afterCr
+        where
+          (line, fromCr) = BS.splitAt at rest
+          afterCr = BS.drop 1 fromCr
 
 -- | Which byte of a UTF-16 code unit comes first.
 data ByteOrder = LittleEndian | BigEndian

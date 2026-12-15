@@ -64,6 +64,7 @@ import Nix.Eval.Symbol (Symbol (..), invalidSymbolId, symbolCount, symbolIntern,
 import Nix.Eval.Types (AttrEntry (..), AttrSet (..), Env (..), attrSetAllPairs, attrSetFindName, attrSetFoldM, attrSetKeys, attrSetLookupSymbolEntry, attrSetMapWithKey, attrSetMemberSymbol, attrSetToMap, newEnv, readComputed, tieFrame, pattern ThunkComputed, pattern ValueBool, pattern ValueNull)
 import Nix.Expr.Show (assertion)
 import Nix.Expr.Types
+import Nix.Host (Host (..))
 import Nix.Parser (Parse (..), parseNix)
 import Nix.Store.Path.Internal (StorePath (..))
 import System.Directory (getTemporaryDirectory)
@@ -205,7 +206,7 @@ arenaGuardPaths =
       when live (throwIO (ErrorCall (what ++ " left the arena live")))
     -- A small program forced to its result.  It names nothing, so its
     -- first C call compiles it rather than interning a name.
-    evalNamelessProgram = case parseResult (parseNix "/tmp" (SourceText "<expr>") "5 * 2 + 1") of
+    evalNamelessProgram = case parseResult (parseNix PosixHost "/tmp" (SourceText "<expr>") "5 * 2 + 1") of
       Left err -> throwIO (ErrorCall (show err))
       Right parsed -> void (evaluate (runPureEval (evalParsed (builtinEnv unrestrictedPolicy 0 []) parsed)))
     -- Read through the IO accessors: a pure read of a constant is itself

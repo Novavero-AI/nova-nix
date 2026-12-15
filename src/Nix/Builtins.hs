@@ -60,6 +60,7 @@ import Nix.Eval.CThunk (cthunkNewBlackhole, cthunkPrimop, cthunkSetComputedAttrs
 import Nix.Eval.SourcePos (derivationWrapperOrigin)
 import Nix.Eval.Types (AttrSet (..), EvalPolicy (..), cheapThunk, clistFromThunks, mkStr, mkStrBytes, newScopeEnv)
 import Nix.Expr.Resolve (impureOnlyGlobalNames, staticGlobalNames)
+import Nix.Host (currentHost)
 import Nix.Parser (Parse (..), SourceOrigin (..), parseNixWithScope, parsedExpr)
 import Nix.Store.Path (defaultStoreDirText)
 
@@ -294,7 +295,7 @@ derivationWrapper = do
   scope <- derivationWrapperScope
   env <- attrSetFromMap SetRoot scope >>= newScopeEnv EnvRoot Nothing
   interned <- sessionNames
-  case parseResult (parseNixWithScope interned (Map.keysSet scope) "/" derivationWrapperOrigin derivationWrapperSource) of
+  case parseResult (parseNixWithScope currentHost interned (Map.keysSet scope) "/" derivationWrapperOrigin derivationWrapperSource) of
     Right parsed -> cheapThunk env (parsedExpr parsed)
     Left err -> cdataIO (cInvariantViolated "derivationWrapper" ("the derivation wrapper does not parse: " ++ show err))
 
@@ -352,7 +353,7 @@ importedDrvToDerivation = do
   scope <- derivationWrapperScope
   env <- attrSetFromMap SetRoot scope >>= newScopeEnv EnvRoot Nothing
   interned <- sessionNames
-  case parseResult (parseNixWithScope interned (Map.keysSet scope) "/" importedDrvOrigin importedDrvSource) of
+  case parseResult (parseNixWithScope currentHost interned (Map.keysSet scope) "/" importedDrvOrigin importedDrvSource) of
     Right parsed -> cheapThunk env (parsedExpr parsed)
     Left err -> cdataIO (cInvariantViolated "importedDrvToDerivation" ("imported-drv-to-derivation.nix does not parse: " ++ show err))
 

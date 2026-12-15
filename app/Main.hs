@@ -838,7 +838,7 @@ withCliSession opts config storeDir store dataDir baseDir regions action = do
 parseForEval :: CliOpts -> NixConfig -> FilePath -> SourceOrigin -> BS.ByteString -> IO (Either SourceError ParsedSource)
 parseForEval opts config baseDir origin source = do
   interned <- sessionNames
-  let Parse warnings result = parseNixWithScope interned (rootScopeNames (evalPolicyFor opts config)) baseDir origin source
+  let Parse warnings result = parseNixWithScope currentHost interned (rootScopeNames (evalPolicyFor opts config)) baseDir origin source
   logger <- cliLogger
   mapM_ (logWarningBytes logger . renderParseWarning) warnings
   pure result
