@@ -1,2 +1,0 @@
-- **A failed `push` says what failed in its own words, without `user error (...)` around them.** A refusal raised as a user error, such as the NAR serialiser's of a file of a type a NAR cannot hold, printed as `push failed: user error (file '...' has an unsupported type)`, and now prints as `push failed: file '...' has an unsupported type`.
-- **Library API:** `Nix.Push` exports `runPush`, which runs a push and words the exception that fails it.
