@@ -2430,7 +2430,7 @@ daemonInstallCommand given opts = do
     [ registered (insRegistration installation) <> " the service " <> serviceName <> ", which runs the daemon for the store " <> T.pack (unStoreDir storeDir) <> " as " <> serviceAccount <> ".",
       T.pack (show (insNodes installation)) <> " entries of the store were handed to the service.",
       "Set up the build accounts " <> accountRange (insAccounts installation) <> " in the group " <> groupName <> "; their passwords are in " <> T.pack (passwordFilePath (unStoreDir storeDir)) <> ".",
-      "It starts at boot; start it now with: sc start " <> serviceName
+      "It starts at boot; start it now with: Start-Service " <> serviceName
     ]
   where
     registered = \case
