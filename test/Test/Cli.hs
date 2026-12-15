@@ -976,7 +976,11 @@ testExecWrapperCLI = do
           (code, out, err) <- runCLIWith ("extra-platforms = " <> T.unpack system <> "\n") (["build"] ++ nativeTarget ++ ["--store", root </> "native", "--no-out-link"])
           case (code, reverse (filter (not . null) (lines out))) of
             (ExitSuccess, path : _)
-              | refusedCode /= ExitSuccess && ("no way to run a " <> system <> " builder") `T.isInfixOf` T.pack refusedErr -> assertEqual "native output" "native" <$> BS.readFile path
+              -- Upstream's wording at 2.36.0 names the required and
+              -- current systems on their own lines under 'Reason:
+              -- platform mismatch'; nova-nix emits this block through
+              -- 'renderBuilderRefusal' (see #1037).
+              | refusedCode /= ExitSuccess && "Reason: platform mismatch" `T.isInfixOf` T.pack refusedErr && ("Required system: '" <> system <> "'") `T.isInfixOf` T.pack refusedErr -> assertEqual "native output" "native" <$> BS.readFile path
               | otherwise -> pure (Fail ("expected a refusal with no setting, got " <> T.pack (show (refusedCode, refusedErr))))
             _ -> pure (Fail ("CLI failed: " <> T.pack (show code) <> "; stdout=" <> T.pack out <> "; stderr=" <> T.pack err))
         pure (builds ++ errors ++ [native])

@@ -132,6 +132,7 @@ module Nix.Builder
     spawnFor,
     builderActionOf,
     builderRefusalFor,
+    builderRefusalReasonsFor,
     renderBuilderRefusal,
     ReferenceCycle (..),
     orderByReferences,
@@ -3911,11 +3912,37 @@ realiseEffects config store =
 -- outputs' locks first ('refusedUnlessFinished'), as upstream's does before
 -- it finds it has no builder to run.
 builderRefusalFor :: BuildConfig -> Derivation -> Maybe BuilderRefusal
-builderRefusalFor config drv = case (bcBuilderAdmission config, builderActionOf drv) of
-  (BuildersRefused refusal, SpawnsProgram) -> Just refusal
-  (BuildersRefused refusal, DecodesInProcess) -> Just refusal
-  (BuildersRefused _, RunsInProcess) -> Nothing
-  (BuildersAdmitted, _) -> Nothing
+builderRefusalFor config drv = case builderRefusalReasonsFor config drv of
+  [] -> Nothing
+  (r : rs) -> Just (BuilderRefusal (r :| rs))
+
+-- | Every refusal reason that applies to running this derivation under
+-- this configuration, in upstream's order (admission first, then
+-- platform mismatch) so 'renderBuilderRefusal' emits them the way
+-- upstream's @reject@ does in
+-- @src/libstore/build/derivation-building-goal.cc@ at 2.36.0.
+-- Admission-level refusals come from 'bcBuilderAdmission' and apply
+-- to a derivation whose builder spawns a program or decodes data a
+-- client supplies ('SpawnsProgram', 'DecodesInProcess').
+-- Per-derivation refusals, like 'PlatformMismatch', apply only to a
+-- derivation whose builder spawns a program -- a builtin runs in this
+-- process, so its platform does not matter ('execWrapperFor' asks
+-- nothing of a builtin either).  Future phases of nova-nix #1037 add
+-- 'LocalBuildsDisabled' and 'MissingSystemFeatures' here, in
+-- upstream's order.
+builderRefusalReasonsFor :: BuildConfig -> Derivation -> [BuilderRefusalReason]
+builderRefusalReasonsFor config drv =
+  admissionReasons <> platformReasons
+  where
+    admissionReasons = case (bcBuilderAdmission config, action) of
+      (BuildersRefused refusal, SpawnsProgram) -> NE.toList (refusalReasons refusal)
+      (BuildersRefused refusal, DecodesInProcess) -> NE.toList (refusalReasons refusal)
+      _ -> []
+    platformReasons = case (execWrapperFor config drv, action) of
+      (SpawnUnsupported required, SpawnsProgram) ->
+        [PlatformMismatch required (platformToText currentPlatform)]
+      _ -> []
+    action = builderActionOf drv
 
 -- | A build refused before any builder was run, as the failure of the
 -- build that "Nix.Realise" reports it as.  The message's body is the
