@@ -100,9 +100,10 @@ then regenerate:
 
 - Docs describe `main` as it is and link to the reference rather than
   repeat it. They carry no history, issue numbers or line numbers.
-- Pages under `docs/` are grouped by kind: `get-started/` for a first
-  success, `guides/` for one task, `reference/` for facts, and `concepts/`
-  and `architecture/` for how things work.
+- Pages under `docs/` follow the [Diataxis](https://diataxis.fr/)
+  framework and are grouped by kind: `get-started/` for a first success,
+  `guides/` for one task, `reference/` for facts, and `concepts/` and
+  `architecture/` for how things work.
 - CI runs the `console` blocks of the pages under `docs/get-started/` with
   the [docs-page action](.github/actions/docs-page/action.yml), so the output
   shown under a command must match exactly. The Windows page uses `> `
