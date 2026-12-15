@@ -78,15 +78,15 @@ as `history` numbers them.
 Run the installer with `--uninstall` and `--remove-store`. That removes
 nova-nix, the lines the installer added to your startup files, the store and
 your profiles. It may ask for your password again, to
-delete the `nova-nix Store` volume:
+delete the `nova-nix Store` volume, and macOS then removes the empty `/nix` at
+its next restart:
 
 ```console
 $ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --uninstall --remove-store
 ```
 
 Leave out `--remove-store` to keep the store, so a later install finds
-everything you built or downloaded. macOS removes the empty `/nix` at its next
-restart.
+everything you built or downloaded.
 
 The `result` link the build left in the current folder leads into the store
 that is gone. `rm result` removes the link alone:
@@ -99,7 +99,10 @@ $ rm result
 
 - [The command-line reference](https://novavero.ai/docs/nova-nix/cli): every
   command and flag.
-- [nova-nix](https://github.com/Novavero-AI/nova-nix#readme): the store, the
-  `nix.conf` settings it reads, and what it does not do yet.
+- [The store](../reference/store.md): where it is and how to set it up.
+- [Configuration](../reference/configuration.md): the `nix.conf` settings
+  nova-nix reads.
+- [nova-nix and upstream Nix](../concepts/upstream-differences.md): what
+  nova-nix matches, and what it does not do yet.
 - [install-nova-nix](https://github.com/Novavero-AI/install-nova-nix#readme):
   other versions, upgrades, and installing in GitHub Actions.

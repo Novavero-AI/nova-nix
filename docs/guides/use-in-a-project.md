@@ -108,9 +108,11 @@ The placeholder is not optional. A `sha256` the store already holds is
 answered from the store without reading the URL, so a new commit under the old
 hash builds the old set.
 
-A commit of nova-pkgs can need a newer nova-nix than the one you run. The set
-then stops with `This version of Nix lacks builtins the Windows package set
-calls`, naming each builtin. [install-nova-nix](https://github.com/Novavero-AI/install-nova-nix#readme)
+A commit of nova-pkgs can need a newer nova-nix than the one you run. nova-pkgs
+checks for a list of builtins by name, and when nova-nix lacks any of them the
+set stops with `This version of Nix lacks builtins the Windows package set
+calls`, naming each builtin. A feature outside that list is not checked.
+[install-nova-nix](https://github.com/Novavero-AI/install-nova-nix#readme)
 installs other versions.
 
 ## Where to go next

@@ -16,7 +16,11 @@ says when each command does. Where upstream Nix is installed, give nova-nix
 another directory with `--store`. A build in a store other than
 `/nix/store` or `C:\nix\store` may write that store's directory into its
 output, as an output that records its own path does, and then the output
-differs from upstream's at the same store path.
+differs from upstream's at the same store path. A path substituted from a
+cache is unpacked as the cache built it, since nova-nix rewrites nothing in a
+NAR, so a program built for `/nix/store` (`C:/nix/store` for
+cache.novavero.ai) keeps that path inside it and finds what it refers to only
+in a store at that directory.
 
 A `nova-nix` command opens the store itself where its process can write it, and
 otherwise goes through a daemon, nova-nix's or upstream's, when one is there;
@@ -51,25 +55,23 @@ nova-nix daemon install
 ```
 
 The service `nova-nix` starts at boot and runs as `NT SERVICE\nova-nix`; start
-it now with `sc start nova-nix`. The install gives that account the store, so
+it now with `Start-Service nova-nix`. The install gives that account the store, so
 other users read it and add to it through the daemon's pipe and cannot write it
 themselves. It hands over the directory that holds the store directory, `C:\nix`
-for the default store, and everything in it. It refuses, before it changes
-anything, a file with a name outside the store's root, a store that is not
-on NTFS (a ReFS Dev Drive is not), a store that does not exist, a root that
-holds more than the store directory, and a copy of nova-nix that other users
-can change. `nova-nix daemon install --store
-DIR` installs it for the store `DIR`. `nova-nix daemon uninstall`, from an
-elevated terminal, removes the service and gives the store back to you, and
-with `--store DIR` gives back the store of a service that is already removed.
+for the default store, which must hold nothing else, and everything in it. The
+store must exist already, so use it once before installing, and be on NTFS (a
+ReFS Dev Drive is not). `nova-nix daemon install --store DIR` installs it for
+the store `DIR`. `nova-nix daemon uninstall`, from an elevated terminal,
+removes the service and gives the store back to you, and with `--store DIR` gives back the store of a service that is
+already removed. The [command-line reference](https://novavero.ai/docs/nova-nix/cli)
+says what each command checks, refuses and changes.
 
 The install also makes the local group `nixbld` and the accounts `nixbld1`,
 `nixbld2` and on in it, which builds are to run as; `--build-accounts` sets
 how many. Their passwords are in `.nova-nix\build-account-passwords` in the
 store directory, readable by Administrators, SYSTEM and the service alone. A
 domain controller, and a group or an account of those names that nova-nix did
-not make, are refused before anything changes, and `nova-nix daemon uninstall`
-leaves such a group or account alone. Builds do not yet run as these accounts
+not make, are refused before anything changes. Builds do not yet run as these accounts
 ([The Windows sandbox](../architecture/windows-sandbox.md#the-build-accounts-the-install-makes)).
 
 Expressions see store paths as `/nix/store/...` on Windows too, so a
@@ -104,4 +106,6 @@ error: /nix: createDirectory: permission denied (Read-only file system)
 ```
 
 In that case, give those commands a store in your home directory,
-`--store ~/nix/store`.
+`--store ~/nix/store`. A program substituted from cache.nixos.org keeps
+`/nix/store` inside it, so it finds what it refers to only in a store at
+`/nix/store`.

@@ -1,8 +1,9 @@
 # Architecture
 
 nova-nix is an implementation of Nix for Windows that also runs on Linux
-and macOS. It evaluates the same expressions as the C++ Nix most people
-run, computes the same derivations and store paths, and downloads from
+and macOS. On the expressions and derivations CI checks, over pinned pairs
+of Nix and nixpkgs, it evaluates the same values as the C++ Nix most people
+run and computes the same derivations and store paths, and it downloads from
 binary caches in the same format. The difference is inside: a Haskell
 program whose evaluator keeps its values in C, and on Windows a native
 program that needs neither WSL nor another Nix installation.
@@ -35,7 +36,9 @@ rest.*
 `nix.conf`, settles on a store directory, and runs the parts the command
 needs: `eval` stops at a value, and `build` goes on to realise it. The
 [command-line reference](https://novavero.ai/docs/nova-nix/cli)
-describes every command and flag, and `--help` prints the same text.
+describes every command and flag, with each command's description and
+examples. `--help` prints the commands' summaries, the flags and the
+settings from the same source.
 
 ## The parser
 

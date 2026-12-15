@@ -99,7 +99,10 @@ $ rm result
 
 - [The command-line reference](https://novavero.ai/docs/nova-nix/cli): every
   command and flag.
-- [nova-nix](https://github.com/Novavero-AI/nova-nix#readme): the store, the
-  `nix.conf` settings it reads, and what it does not do yet.
+- [The store](../reference/store.md): where it is and how to set it up.
+- [Configuration](../reference/configuration.md): the `nix.conf` settings
+  nova-nix reads.
+- [nova-nix and upstream Nix](../concepts/upstream-differences.md): what
+  nova-nix matches, and what it does not do yet.
 - [install-nova-nix](https://github.com/Novavero-AI/install-nova-nix#readme):
   other versions, upgrades, and installing in GitHub Actions.

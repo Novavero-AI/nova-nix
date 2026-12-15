@@ -143,12 +143,10 @@ what the cache holds, reads a narinfo back to check that the server signed it,
 and ends by printing how many paths it pushed and how many the cache already
 held.
 
-A narinfo `push` sends carries the signatures the store holds of its path, and
-the path's content address, as the narinfo upstream's `nix copy` writes does.
-The server keeps them and adds its own signature after them. A signature whose
-key name is not UTF-8 is the exception: `push` leaves it out of the narinfo,
-whichever kind of cache it writes to, and warns of it by the path, where
-upstream writes the name's bytes.
+A narinfo `push` sends carries the signatures the store holds of its path, as
+the narinfo upstream's `nix copy` writes does, and the server adds its own
+signature after them. [The command-line reference](https://novavero.ai/docs/nova-nix/cli)
+says what else a narinfo carries and which signatures `push` leaves out.
 
 ## Push to a directory
 

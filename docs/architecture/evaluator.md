@@ -306,8 +306,10 @@ hands them the filesystem. A command-line flag can turn `restrict-eval`
 on and import from derivation off, but not the reverse, so a machine
 configured for confinement stays confined whatever a command line says.
 Only pure evaluation has a flag that turns it off, `--impure`, as
-upstream's does, and only `derivation show` takes it: no other command
-evaluates purely unless asked to.
+upstream's does, and only `derivation show` takes it. Only `derivation show
+--expr` evaluates purely by default, as `nix derivation show` does; every
+other command, and `derivation show` of a file, `-` or `<NAME>`, evaluates
+purely only when asked to.
 
 ## Checked against upstream
 

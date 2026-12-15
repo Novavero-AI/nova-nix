@@ -16,9 +16,10 @@ old generations, and works on a profile other than the default.
 
 ## Add a package
 
-`profile add` takes the targets `build` takes, and a store path as well. A path
-in the store, or a link that leads into it such as the `./result` a build
-makes, adds that store path:
+`profile add` takes the target forms `build` takes, and a store path as well,
+but has no default target: it asks for one where `build` reads `.`. A path in
+the store, or a link that leads into it such as the `./result` a build makes,
+adds that store path:
 
 ```sh
 nova-nix profile add ./result
@@ -65,10 +66,11 @@ hold. It reports each package it removed on stderr:
 nova-nix profile remove hello
 ```
 
-`--regex PATTERN` removes the packages whose name a POSIX extended regular
-expression matches, ignoring case. The expression must match the whole name,
-so `gree.*` matches `greeting` and `gree` does not. `--all` removes every
-package:
+`--regex PATTERN` removes the packages whose identifier a POSIX extended
+regular expression matches, ignoring case. A package's identifier is the names
+of its store paths without their versions, such as `hello` for
+`hello-2.12`. The expression must match the whole identifier, so `gree.*`
+matches `greeting` and `gree` does not. `--all` removes every package:
 
 ```sh
 nova-nix profile remove --regex 'gree.*'
@@ -89,14 +91,11 @@ nova-nix profile history
 ```
 
 `history` prints each generation in order of number as `Version N (DATE):`,
-where `DATE` is the day in UTC the generation was made. After the first, the
-line reads `Version N (DATE) <- M:`, where `M` is the generation listed before
-it. Under each comes a line for every package that differs from generation
-`M`, as `NAME: OLD -> NEW`, or `No changes.`. `OLD` and `NEW` are the package's
-versions, with the empty-set sign for a generation that lacks the package and
-an epsilon for a version that is empty. The current generation's number is
-green when stdout takes colour, by the rules `profile history` has in
-[the command-line reference](https://novavero.ai/docs/nova-nix/cli).
+or `Version N (DATE) <- M:` after the first,
+and under each the packages that differ from the generation listed before it,
+one to a line as `NAME: OLD -> NEW`, or `No changes.`. The
+[command-line reference](https://novavero.ai/docs/nova-nix/cli) gives the full
+format, the colour included.
 
 ## Roll back
 
