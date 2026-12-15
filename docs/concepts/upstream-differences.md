@@ -121,8 +121,8 @@ store there. The [store reference](../reference/store.md) has the details.
 ### Windows
 
 The parity jobs run on Linux, so on Windows nova-nix's own choices are the
-behaviour. They leave evaluation alone, so a derivation has the paths it has
-everywhere else, with one exception noted below.
+behaviour. A derivation has the paths it has everywhere else, with two
+exceptions noted below.
 [Windows](../architecture/windows.md) describes each one.
 
 - The store is `C:\nix\store`. Paths are hashed as `/nix/store/...`, and the
@@ -143,13 +143,17 @@ everywhere else, with one exception noted below.
   says what such a client is served.
 
 The evaluator and the hashing of store paths are the same code on every
-platform, so the Linux checks cover what they compute. The exception is a
-source tree copied from outside the store that holds executable files: Windows
-reads each file nova-nix did not write as not executable, so the tree has a
-different path than on Linux. CI also builds and tests nova-nix on Windows, and
-runs nova-pkgs' own checks with it before a change lands: the chain from its
-seed to `kaem` on x64 and ARM64 Windows, and GNU Hello on x64, which passes
-without building Hello when the cache lacks a rung a change altered.
+platform, so the Linux checks cover what they compute. There are two
+exceptions. One is that on Windows Nix source reads its line endings, CRLF and
+a bare CR, as LF, so an expression saved with Windows line endings evaluates as
+its LF copy does, where on other systems an indented string keeps each CR. The
+other is a source tree copied from outside the store that holds executable
+files: Windows reads each file nova-nix did not write as not executable, so the
+tree has a different path than on Linux. CI also builds and tests nova-nix on
+Windows, and runs nova-pkgs' own checks with it before a change lands: the
+chain from its seed to `kaem` on x64 and ARM64 Windows, and GNU Hello on x64,
+which passes without building Hello when the cache lacks a rung a change
+altered.
 
 ### What nova-nix does not implement
 

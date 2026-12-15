@@ -25,7 +25,8 @@ Decoding the source as Unicode text first would change both: what a
 string can hold, and where an error points after a character that takes
 more than one byte. A source that starts with a UTF-8 or UTF-16
 byte-order mark, as Windows PowerShell's `>` writes one, is read in that
-encoding first.
+encoding first. On Windows every source's line endings, CRLF and a bare
+CR, then read as LF, as [Windows](windows.md#path-spellings) describes.
 
 The parser is hand-written recursive descent over slices of the source,
 which keeps what parsing allocates small. Beyond the tree, it does four

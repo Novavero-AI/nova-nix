@@ -1015,7 +1015,7 @@ genStrictCase = do
 -- cached for the recorded inputs, gives back the recorded derivation, at
 -- the drvPath and output paths derivationStrict returned.
 strictCaseAgrees :: StoreDir -> StrictCase -> IO QC.Property
-strictCaseAgrees storeDir (StrictCase name source) = case parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 source)) of
+strictCaseAgrees storeDir (StrictCase name source) = case parseResult (parseNix PosixHost testBaseDir testOrigin (TE.encodeUtf8 source)) of
   Left err -> pure (QC.counterexample (show err) False)
   Right parsed -> do
     st <- testEvalState storeDir testBaseDir

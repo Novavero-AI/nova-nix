@@ -11,10 +11,14 @@ reaches the daemon.
 Two properties hold through every choice below. A derivation evaluated
 on Windows has the store paths it has everywhere else, and a path
 unpacked on Windows serializes back to the exact NAR it came from, so
-its hash still checks. The first has one exception: a source tree
-copied from outside the store that holds executable files has a
-different path than on Linux, since each of its files reads as not
-executable ([The executable bit](#the-executable-bit)).
+its hash still checks. The first has two exceptions. Nix source reads
+its line endings as LF, so an expression saved with Windows line endings
+evaluates as its LF copy does, where on other systems an indented string
+keeps each CR, and a file it copies into the store or reads keeps its
+bytes ([below](#path-spellings)). And a source tree copied from
+outside the store that holds executable files has a different path than
+on Linux, since each of its files reads as not executable
+([The executable bit](#the-executable-bit)).
 
 The Windows packages come from
 [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs#readme), a package
@@ -102,12 +106,14 @@ Text crosses into Windows in UTF-16, and a Nix string is bytes. An
 environment variable or a command-line argument becomes the UTF-8 bytes
 of its UTF-16, and one holding an unpaired surrogate, which has no UTF-8
 form, is refused rather than approximated. A `.nix` file that begins
-with a UTF-16 or UTF-8 byte-order mark is read in that encoding. The
-store's own Win32 calls take paths in the `\\?\` form, so a path longer
-than `MAX_PATH` opens there as it does through GHC's file functions. The
-call that sets a directory's case sensitivity takes the path as given,
-and past `MAX_PATH` it fails, which falls back to the case-hack
-([below](#names-that-differ-only-by-case)).
+with a UTF-16 or UTF-8 byte-order mark is read in that encoding, and
+every source's line endings, CRLF or a bare CR, read as LF, so a file
+checked out with Windows line endings evaluates as its LF copy does.
+The store's own Win32 calls take paths in the `\\?\` form, so a
+path longer than `MAX_PATH` opens there as it does through GHC's file
+functions. The call that sets a directory's case sensitivity takes the
+path as given, and past `MAX_PATH` it fails, which falls back to the
+case-hack ([below](#names-that-differ-only-by-case)).
 
 ## What NTFS does not hold
 

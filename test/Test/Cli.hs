@@ -11,6 +11,7 @@ module Test.Cli
     testClosedStdoutCLI,
     testKeyCLI,
     testEvalOutputCLI,
+    testSourceLineEndingsCLI,
     testImportFromDerivationCLI,
     testEnsurePathCLI,
     testCheckCLI,
@@ -89,7 +90,7 @@ import Nix.Expr.Print (stringOrigin)
 import Nix.Expr.Types (SourceOrigin (..), SrcPos (..))
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeTextPath, sha256Digest)
 import qualified Nix.Hash as Hash
-import Nix.Host (Host (..))
+import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (asciiPath, hostPathFromBytes)
 import Nix.Json (Json (..), parseJson)
 import Nix.Key (ed25519SeedBytes)
@@ -1327,6 +1328,99 @@ testEvalOutputCLI = do
                   `andThen` assertEqual "a store path of the file" True ("-located.nix" `BS.isSuffixOf` written)
             ]
   pure (parses <> runs <> pathRuns)
+
+-- ---------------------------------------------------------------------------
+-- Tests: a source's line endings
+-- ---------------------------------------------------------------------------
+
+-- | A source whose lines end in CRLF through the real CLI, as a file, as
+-- standard input, as an import and through scopedImport.  On Windows it
+-- evaluates as its LF copy does: the same string, and the same derivation
+-- path for a derivation whose script is an indented string.  On any other system an
+-- indented string keeps each CR, as upstream's does, so the string differs
+-- and so does the derivation.
+testSourceLineEndingsCLI :: IO [Bool]
+testSourceLineEndingsCLI = do
+  putStrLn "cli/source-line-endings"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-cli-source-line-endings"
+      at = (root </>)
+  ambient <- isolatedStoreEnvironment root
+  exe <- builtExecutable
+  let isolatedEnv =
+        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
+          : ("XDG_CONFIG_HOME", root </> "config")
+          : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "NIX_PATH"]) ambient
+      -- Each source is its lines joined by the line ending under test.
+      stringLines = ["''", "  one", "  two", "''", ""]
+      derivationLines =
+        [ "derivation {",
+          "  name = \"phase\";",
+          "  system = \"x86_64-linux\";",
+          "  builder = \"/bin/sh\";",
+          "  args = [ \"-c\" ''",
+          "    echo one",
+          "    echo two",
+          "  '' ];",
+          "}",
+          ""
+        ]
+      withEndings = BS.intercalate
+      sources =
+        [ ("string-lf.nix", withEndings "\n" stringLines),
+          ("string-crlf.nix", withEndings "\r\n" stringLines),
+          ("derivation-lf.nix", withEndings "\n" derivationLines),
+          ("derivation-crlf.nix", withEndings "\r\n" derivationLines)
+        ]
+      run command flags target = runWithBytes exe isolatedEnv ([command, "--store", at "store"] ++ flags ++ target)
+      evalRaw = run "eval" ["--raw"]
+      instantiate = run "instantiate" []
+      importing name = ["--expr", "import " <> T.unpack (nixQuotedPath (at name))]
+      scopedImporting name = ["--expr", "builtins.scopedImport { } " <> T.unpack (nixQuotedPath (at name))]
+      -- What an indented string whose opener a CRLF follows holds where
+      -- the CR stays: the opener is no line of its own, so the first line
+      -- holds the CR alone, the least indentation is none, and no line is
+      -- stripped.
+      lfString = "one\ntwo\n"
+      crlfString = case currentHost of
+        WindowsHost -> lfString
+        PosixHost -> "\r\n  one\r\n  two\r\n"
+      wrote expected (code, out, _) = assertEqual "status and stdout" (ExitSuccess, expected) (code, out)
+      stdoutOf (_, out, _) = out
+      statusOf (code, _, _) = code
+  bracket_
+    (forceRemoveIfExists root >> createDirectoryIfMissing True root >> traverse_ (\(name, bytes) -> BS.writeFile (at name) bytes) sources)
+    (forceRemoveIfExists root)
+    $ do
+      lfFile <- evalRaw [at "string-lf.nix"] ""
+      crlfFile <- evalRaw [at "string-crlf.nix"] ""
+      crlfStdin <- evalRaw ["-"] (withEndings "\r\n" stringLines)
+      lfImport <- evalRaw (importing "string-lf.nix") ""
+      crlfImport <- evalRaw (importing "string-crlf.nix") ""
+      crlfScopedImport <- evalRaw (scopedImporting "string-crlf.nix") ""
+      lfDerivation <- instantiate [at "derivation-lf.nix"] ""
+      crlfDerivation <- instantiate [at "derivation-crlf.nix"] ""
+      lfImportedDerivation <- instantiate (importing "derivation-lf.nix") ""
+      crlfImportedDerivation <- instantiate (importing "derivation-crlf.nix") ""
+      sequence
+        [ runTest "a file with LF line endings evaluates as written, whatever the system" $
+            wrote lfString lfFile
+              `andThen` wrote lfString lfImport,
+          runTest "an indented string in a file, in standard input, in an import and in a scopedImport reads a CRLF as the system reads it" $
+            wrote crlfString crlfFile
+              `andThen` wrote crlfString crlfStdin
+              `andThen` wrote crlfString crlfImport
+              `andThen` wrote crlfString crlfScopedImport,
+          -- The derivation's script is an indented string across line
+          -- endings, so on Windows its path is the LF copy's, and elsewhere
+          -- it is not.
+          runTest "a derivation whose script is an indented string has its LF copy's path only where a CRLF reads as an LF" $
+            let derivations = [lfDerivation, crlfDerivation, lfImportedDerivation, crlfImportedDerivation]
+             in assertEqual "status" (ExitSuccess <$ derivations) (map statusOf derivations)
+                  `andThen` assertEqual "printed" (True <$ derivations) [".drv" `BS.isInfixOf` stdoutOf outcome | outcome <- derivations]
+                  `andThen` assertEqual "file" (currentHost == WindowsHost) (stdoutOf lfDerivation == stdoutOf crlfDerivation)
+                  `andThen` assertEqual "import" (currentHost == WindowsHost) (stdoutOf lfImportedDerivation == stdoutOf crlfImportedDerivation)
+        ]
 
 -- | The line of a failed build's report that says its builder exited with
 -- status 1, in the words of the platform the tests run on, before the
