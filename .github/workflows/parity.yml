@@ -66,8 +66,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The oldest pairing held, the current stable channel with the Nix
-        # it defaults to, and the newest of both.  Bump a row deliberately,
+        # The oldest pairing held, the 26.05 channel with the Nix it
+        # defaults to, and the newest of both.  Bump a row deliberately,
         # independently of changes to the evaluator, so that a red row
         # means nova-nix changed.  The derivation-show rows are the 2.34.9
         # and 2.36.0 ones, whose Nix prints the derivation JSON of format
