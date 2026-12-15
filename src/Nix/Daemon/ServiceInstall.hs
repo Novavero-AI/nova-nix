@@ -388,7 +388,7 @@ tryIO = try
 -- | What a failure of an install after it stopped the service adds: the
 -- service is not running, and is not started again.
 serviceLeftStopped :: Text
-serviceLeftStopped = "; the service " <> serviceName <> " is left stopped, and starts with: sc start " <> serviceName
+serviceLeftStopped = "; the service " <> serviceName <> " is left stopped, and starts with: Start-Service " <> serviceName
 
 -- | What an uninstall says where no store was named and none could be read
 -- from a service: the file of the build accounts' passwords is in the

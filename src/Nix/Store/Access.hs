@@ -1965,7 +1965,7 @@ installAdvice = "install nova-nix where only administrators can change it, such 
 -- the service's program.  A folder an administrator makes can be owned by
 -- that administrator's own account, one under Program Files too.
 ownerAdvice :: String
-ownerAdvice = "a path the program is run from must be owned by Administrators or SYSTEM, since its owner can change who may write it, and a folder an elevated administrator makes, one under Program Files included, can be owned by that administrator's own account instead; make Administrators its owner, or install nova-nix in a folder they own, and run daemon install from there"
+ownerAdvice = "a path the program is run from must be owned by " <> binaryOwnerNames <> ", since its owner can change who may write it, and a folder an elevated administrator makes, one under Program Files included, can be owned by that administrator's own account instead; make Administrators its owner, or install nova-nix in a folder they own, and run daemon install from there"
 
 -- | Why the file or directory at the path cannot be trusted to be the
 -- service's executable, or on the way to it, if it cannot.
