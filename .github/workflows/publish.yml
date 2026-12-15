@@ -273,15 +273,14 @@ jobs:
           See [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/v${VERSION}/CHANGELOG.md)
           for what changed in this release.
 
-          Each archive unpacks to one directory, which the
-          [README](https://github.com/${GITHUB_REPOSITORY}/blob/v${VERSION}/README.md#by-hand)
+          Each archive unpacks to one directory, which
+          [Install by hand](https://github.com/${GITHUB_REPOSITORY}/blob/v${VERSION}/docs/guides/install-by-hand.md)
           describes. Run \`bin/nova-nix\` from anywhere: no toolchain, and nothing
           to configure.
           The Windows package set is
-          [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs), which the
-          README's
-          [Build GNU Hello on Windows](https://github.com/${GITHUB_REPOSITORY}/blob/v${VERSION}/README.md#build-gnu-hello-on-windows)
-          section builds with the public cache.
+          [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs), and
+          [Get started on Windows](https://github.com/${GITHUB_REPOSITORY}/blob/v${VERSION}/docs/get-started/windows.md)
+          builds GNU Hello from it with the public cache.
 
           The Linux archive's \`libexec/nova-nix/sh\` is BusyBox, GPL-2.0;
           its source is the \`busybox\` source asset beside the archives.
