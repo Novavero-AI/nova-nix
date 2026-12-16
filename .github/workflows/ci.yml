@@ -2325,6 +2325,131 @@ jobs:
           suite=$(cabal list-bin test:nova-nix-test)
           sudo "$suite" --build-users-root "$NOVA_NIX_TEST_SANDBOX_HELPER" "$NOVA_NIX_TEST_BUSYBOX" /nova-nix-build-users nixbld
 
+      # A multi-user install: root's daemon keeps /nix/store at the default
+      # address, with the build users the step before made, and the runner's
+      # user, whom it does not trust, cannot write there.  The runner has no
+      # /nix, so the step makes it and removes it.  That user is first
+      # refused the store opened directly, so nothing after it can pass by
+      # writing there.  It then builds with no flag, where auto finds a store
+      # it cannot keep and a daemon that can, and as --store names the
+      # daemon; each builder must run as a build user, and each output must
+      # be root's and read-only.  Last, a path comes from a signed file://
+      # cache the step pushed: its builder needs a file the step has removed,
+      # so a build in its place fails.  No other cache is named and no
+      # nix.conf is read, so nothing is fetched.  The builds are unsandboxed,
+      # since their builders run the host's id to say whom they run as.
+      - name: A user who cannot write the store builds and substitutes through the daemon (Linux)
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe=$(cabal list-bin exe:nova-nix)
+          socket=/nix/var/nix/daemon-socket/socket
+          if [ -e /nix ]; then
+            echo "::error::this runner has a /nix, which the step would remove"
+            exit 1
+          fi
+          scratch=$(mktemp -d)
+          # Empty, so that no nix.conf of the runner's is read.
+          export NIX_CONF_DIR=$scratch/conf
+          mkdir "$NIX_CONF_DIR"
+          daemon=
+          finish() {
+            status=$?
+            if [ "$status" -ne 0 ] && [ -e "$scratch/daemon.txt" ]; then
+              echo "The daemon's log:"
+              cat "$scratch/daemon.txt"
+            fi
+            if [ -n "$daemon" ]; then
+              sudo kill "$(cat "$scratch/daemon.pid")" || true
+              wait "$daemon" || true
+            fi
+            sudo rm -rf /nix "$scratch"
+            exit "$status"
+          }
+          trap finish EXIT
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+
+          cache=$scratch/cache
+          gate=$scratch/gate
+          # $out is the builder's, so it is quoted.
+          # shellcheck disable=SC2016
+          cached='derivation { name = "from-cache"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "[ -e '$gate' ] && echo cached > $out" ]; }'
+          touch "$gate"
+          made=$(NIX_CONFIG=$'sandbox = false\nsubstituters =' "$exe" build --store "$scratch/store" --no-out-link --expr "$cached" | tail -n 1)
+          rm "$gate"
+          "$exe" key generate-secret --key-name nova-nix-ci-1 >"$scratch/secret"
+          "$exe" push --store "$scratch/store" --cache "file://$cache" --secret-key-file "$scratch/secret" "${made##*/}"
+
+          printf -v config '%s\n' 'trusted-users = root' 'build-users-group = nixbld' 'sandbox = false' \
+            "substituters = file://$cache" \
+            "trusted-public-keys = $("$exe" key convert-secret-to-public <"$scratch/secret")"
+          # The shell that becomes the daemon writes its process id, which
+          # sudo's is not.
+          # shellcheck disable=SC2016
+          sudo sh -c 'echo "$$" >"$1"; shift; exec "$@"' sh "$scratch/daemon.pid" \
+            env NIX_CONF_DIR="$NIX_CONF_DIR" NIX_CONFIG="$config" "$exe" daemon </dev/null 2>"$scratch/daemon.txt" &
+          daemon=$!
+          listening() {
+            python3 -I -c 'import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])' "$socket" 2>/dev/null
+          }
+          for _ in $(seq 300); do
+            if listening || ! kill -0 "$daemon" 2>/dev/null; then
+              break
+            fi
+            sleep 0.1
+          done
+          listening || fail "the daemon does not listen on $socket"
+
+          built() {
+            # $out is the builder's here too.
+            # shellcheck disable=SC2016
+            printf 'derivation { name = "%s"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "/usr/bin/id -un > $out" ]; }' "$1"
+          }
+          # Build an expression as the runner's user with the flags given, and
+          # print its output.
+          build_as_user() {
+            local expr=$1
+            shift
+            "$exe" build --no-out-link --expr "$expr" "$@" | tail -n 1
+          }
+          # An output in the store is root's, and no one's to write.
+          kept_by_root() {
+            local held
+            held=$(stat -c '%U %a' "$1")
+            [ "$held" = "root 444" ] || fail "$1 is held as '$held', not root's at 444"
+          }
+
+          if build_as_user "$(built direct)" --store local >"$scratch/direct.txt" 2>&1; then
+            fail "the runner's user built into /nix/store without the daemon"
+          fi
+          cat "$scratch/direct.txt"
+          grep -qi 'permission denied' "$scratch/direct.txt" || fail "the store was refused for another reason than its permissions"
+          echo "ok    the runner's user is refused the store directly"
+
+          # A build of the name given, with the flags after it.
+          builds() {
+            local name=$1 out user
+            shift
+            out=$(build_as_user "$(built "$name")" "$@") || fail "the build of $name failed"
+            user=$(cat "$out")
+            id -nG "$user" | grep -qw nixbld || fail "the builder of $name ran as $user, not a member of nixbld"
+            kept_by_root "$out"
+            echo "ok    $name was built as $user, and its output is root's"
+          }
+          builds reached-with-no-flag
+          builds reached-as-daemon --store daemon
+          builds reached-by-address --store "unix://$socket"
+
+          out=$(build_as_user "$cached") || fail "the daemon did not substitute from-cache"
+          [ "$(cat "$out")" = cached ] || fail "from-cache holds '$(cat "$out")'"
+          kept_by_root "$out"
+          echo "ok    a path the cache holds was substituted, and is root's"
+
       # SIGINT mid-evaluation is upstream's error, exit 1, where it once
       # ended the process by the signal with nothing said.  POSIX only:
       # Windows has no SIGINT to send.  set -m starts the job with SIGINT
