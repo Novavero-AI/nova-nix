@@ -33,8 +33,10 @@
 #include <lmerr.h>
 #include <ntsecapi.h>
 #include <sddl.h>
+#include <winternl.h>
 
 #include "nn_service_admin.h"
+#include "nn_winfs.h"
 
 /* The right a build account's batch logon needs.  ntsecapi.h and winnt.h
  * spell the right's and the privileges' names narrow without UNICODE. */
@@ -65,6 +67,48 @@ static const WCHAR *const start_privileges[] = {L"SeAssignPrimaryTokenPrivilege"
 /* The room a domain name and a window station's or desktop's name are
  * given. */
 #define NAME_CHARS 256
+
+/* FSCTL_REQUEST_OPLOCK (winioctl.h), the oplock levels it takes and its
+ * request flag, spelled here so that the file does not depend on the
+ * version of the headers it is built with; and the two buffers the call
+ * takes and fills, laid out as winioctl.h lays them out. */
+#define NOVA_FSCTL_REQUEST_OPLOCK 0x00090240UL
+#define NOVA_OPLOCK_READ_WRITE_HANDLE 0x7UL
+#define NOVA_OPLOCK_REQUEST 0x1UL
+#define NOVA_OPLOCK_STRUCTURE_VERSION 1
+
+struct oplock_input {
+    WORD version;
+    WORD length;
+    DWORD level;
+    DWORD flags;
+};
+
+struct oplock_output {
+    WORD version;
+    WORD length;
+    DWORD original;
+    DWORD granted;
+    DWORD flags;
+    DWORD access;
+    WORD share;
+};
+
+/* How often a call is made again where the file is open for another, as a
+ * scanner's handle on a file just made leaves it, and how long between
+ * calls. */
+#define SHARING_RETRY_ATTEMPTS 20
+#define SHARING_RETRY_MILLISECONDS 100
+
+/* An oplock a test holds: the file it is on, opened for overlapped I/O, and
+ * the request, which stays pending until the oplock breaks or the handle
+ * closes, so its overlapped structure and output stay where they are until
+ * then. */
+struct held_oplock {
+    OVERLAPPED overlapped;
+    struct oplock_output output;
+    HANDLE file;
+};
 
 /* A code a builder's crash raises: a customer code (bit 29), with the
  * severity of an error, which no runtime the test suite links handles. */
@@ -701,6 +745,31 @@ unsigned long nova_test_set_sddl(const wchar_t *path, const wchar_t *sddl)
     return error;
 }
 
+/* Give the directory PATH the protected DACL of the security descriptor
+ * SDDL describes through a handle opened to it, as SetKernelObjectSecurity
+ * does, which passes none of the list's entries to the directory's children:
+ * 0 or the Win32 error of the step that failed. */
+unsigned long nova_test_kernel_set_dacl(const wchar_t *path, const wchar_t *sddl)
+{
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    HANDLE directory;
+    unsigned long error = 0;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &descriptor, NULL))
+        return GetLastError();
+    directory = CreateFileW(path, WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (directory == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+    } else {
+        if (!SetKernelObjectSecurity(directory, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                     descriptor))
+            error = GetLastError();
+        CloseHandle(directory);
+    }
+    LocalFree(descriptor);
+    return error;
+}
+
 /* Start COMMAND as the account whose primary TOKEN this is, with no
  * console, as a process a build left running is, outside the build's
  * job; *PID gets its ID.  The privileges that takes are enabled in this
@@ -1224,6 +1293,524 @@ unsigned long nova_test_lock(const wchar_t *path)
                                  NULL, NULL, &list.acl, NULL);
 }
 
+/* Give PATH a protected DACL granting full control, passed down, to this
+ * process's user, to the account whose SID is the string SERVICE and to
+ * the one whose SID is the string OTHER: as a build would to let another
+ * account change what it made, the service left able to read the DACL. */
+unsigned long nova_test_open_to(const wchar_t *path, const wchar_t *service, const wchar_t *other)
+{
+    union {
+        TOKEN_USER user;
+        BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    } buffer;
+    union {
+        ACL acl;
+        BYTE bytes[sizeof(ACL) + 3 * (sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE)];
+    } list;
+    PSID service_sid = NULL;
+    PSID other_sid = NULL;
+    HANDLE token;
+    DWORD size;
+    unsigned long error = 0;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return GetLastError();
+    if (!GetTokenInformation(token, TokenUser, &buffer, sizeof buffer, &size)) {
+        error = GetLastError();
+        CloseHandle(token);
+        return error;
+    }
+    CloseHandle(token);
+    if (!ConvertStringSidToSidW(service, &service_sid))
+        return GetLastError();
+    if (!ConvertStringSidToSidW(other, &other_sid)) {
+        error = GetLastError();
+        LocalFree(service_sid);
+        return error;
+    }
+    if (!InitializeAcl(&list.acl, sizeof list, ACL_REVISION)
+        || !AddAccessAllowedAceEx(&list.acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, FILE_ALL_ACCESS,
+                                  buffer.user.User.Sid)
+        || !AddAccessAllowedAceEx(&list.acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, FILE_ALL_ACCESS,
+                                  service_sid)
+        || !AddAccessAllowedAceEx(&list.acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, FILE_ALL_ACCESS,
+                                  other_sid))
+        error = GetLastError();
+    if (error == 0)
+        error = SetNamedSecurityInfoW((LPWSTR)path, SE_FILE_OBJECT,
+                                      DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, &list.acl,
+                                      NULL);
+    LocalFree(service_sid);
+    LocalFree(other_sid);
+    return error;
+}
+
+/* Restrict this process's own access list so that the account whose SID is
+ * the string SERVICE may only query it, as a build that has set its own
+ * process's DACL to keep the service from ending it would: this process's
+ * user keeps every right. */
+unsigned long nova_test_restrict_process(const wchar_t *service)
+{
+    union {
+        TOKEN_USER user;
+        BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    } buffer;
+    union {
+        ACL acl;
+        BYTE bytes[sizeof(ACL) + 2 * (sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE)];
+    } list;
+    PSID service_sid = NULL;
+    HANDLE token;
+    DWORD size;
+    unsigned long error = 0;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return GetLastError();
+    if (!GetTokenInformation(token, TokenUser, &buffer, sizeof buffer, &size)) {
+        error = GetLastError();
+        CloseHandle(token);
+        return error;
+    }
+    CloseHandle(token);
+    if (!ConvertStringSidToSidW(service, &service_sid))
+        return GetLastError();
+    if (!InitializeAcl(&list.acl, sizeof list, ACL_REVISION)
+        || !AddAccessAllowedAce(&list.acl, ACL_REVISION, PROCESS_ALL_ACCESS, buffer.user.User.Sid)
+        || !AddAccessAllowedAce(&list.acl, ACL_REVISION, PROCESS_QUERY_LIMITED_INFORMATION, service_sid))
+        error = GetLastError();
+    if (error == 0)
+        error = SetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT,
+                                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, &list.acl,
+                                NULL);
+    LocalFree(service_sid);
+    return error;
+}
+
+/* Request a read-write-handle oplock on the file at PATH and keep it,
+ * acknowledging no break, until nova_test_oplock_release.  *HELD gets what
+ * to release.  Answers 0 where the oplock was granted, which the request
+ * pending says, ERROR_OPLOCK_NOT_GRANTED where it was not after the
+ * attempts, or the error of the call that failed. */
+unsigned long nova_test_oplock_request(const wchar_t *path, void **held)
+{
+    struct held_oplock *oplock = calloc(1, sizeof *oplock);
+    struct oplock_input input;
+    unsigned long error = ERROR_OPLOCK_NOT_GRANTED;
+    int attempt;
+
+    *held = NULL;
+    if (oplock == NULL)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    oplock->file = INVALID_HANDLE_VALUE;
+    oplock->overlapped.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (oplock->overlapped.hEvent == NULL) {
+        error = GetLastError();
+        free(oplock);
+        return error;
+    }
+    memset(&input, 0, sizeof input);
+    input.version = NOVA_OPLOCK_STRUCTURE_VERSION;
+    input.length = sizeof input;
+    input.level = NOVA_OPLOCK_READ_WRITE_HANDLE;
+    input.flags = NOVA_OPLOCK_REQUEST;
+    for (attempt = 0; attempt < SHARING_RETRY_ATTEMPTS; attempt++) {
+        oplock->file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                   OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+        if (oplock->file == INVALID_HANDLE_VALUE) {
+            error = GetLastError();
+            break;
+        }
+        if (!DeviceIoControl(oplock->file, NOVA_FSCTL_REQUEST_OPLOCK, &input, sizeof input, &oplock->output,
+                             sizeof oplock->output, NULL, &oplock->overlapped)
+            && GetLastError() == ERROR_IO_PENDING) {
+            *held = oplock;
+            return 0;
+        }
+        error = GetLastError();
+        CloseHandle(oplock->file);
+        oplock->file = INVALID_HANDLE_VALUE;
+        if (error != ERROR_OPLOCK_NOT_GRANTED)
+            break;
+        Sleep(SHARING_RETRY_MILLISECONDS);
+    }
+    CloseHandle(oplock->overlapped.hEvent);
+    free(oplock);
+    return error == 0 ? ERROR_OPLOCK_NOT_GRANTED : error;
+}
+
+/* The status nn_winfs.c answers for a call it cancelled, and the seconds it
+ * gives each call before it does: what the Haskell side checks its own
+ * values against. */
+unsigned long nova_test_held_limits(unsigned long *status, unsigned long *seconds)
+{
+    *status = NN_NODE_HELD;
+    *seconds = NN_HELD_NODE_WAIT_SECONDS;
+    return 0;
+}
+
+/* End an oplock nova_test_oplock_request granted: cancel its request, wait
+ * for it to complete, then close its file, which acknowledges a break. */
+void nova_test_oplock_release(void *held)
+{
+    struct held_oplock *oplock = held;
+    DWORD ignored;
+
+    if (oplock == NULL)
+        return;
+    CancelIoEx(oplock->file, &oplock->overlapped);
+    GetOverlappedResult(oplock->file, &oplock->overlapped, &ignored, TRUE);
+    CloseHandle(oplock->file);
+    CloseHandle(oplock->overlapped.hEvent);
+    free(oplock);
+}
+
+/* Whether the oplock nova_test_oplock_request granted has broken or ended,
+ * which its request completing says.  Answers 0 while it holds, and 1 once
+ * the request has completed, with *STATUS the status it completed with and,
+ * as the system filled them in for a break, the level the oplock had in
+ * *ORIGINAL, the level it was broken to in *GRANTED and the flags in
+ * *FLAGS. */
+int nova_test_oplock_broken(void *held, unsigned long *status, unsigned long *original, unsigned long *granted,
+                            unsigned long *flags)
+{
+    struct held_oplock *oplock = held;
+
+    *status = 0;
+    *original = 0;
+    *granted = 0;
+    *flags = 0;
+    if (oplock == NULL || !HasOverlappedIoCompleted(&oplock->overlapped))
+        return 0;
+    *status = (unsigned long)oplock->overlapped.Internal;
+    *original = oplock->output.original;
+    *granted = oplock->output.granted;
+    *flags = oplock->output.flags;
+    return 1;
+}
+
+/* Open the process PID to query it, which keeps its ID from naming another
+ * process until the handle is closed, for nova_test_process_exit_code.  The
+ * right is the one a process's access list can grant a service that may
+ * not end or wait on it. */
+unsigned long nova_test_process_open(unsigned long pid, void **process)
+{
+    HANDLE opened = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+
+    *process = NULL;
+    if (opened == NULL)
+        return GetLastError();
+    *process = opened;
+    return 0;
+}
+
+/* The exit code of the process nova_test_process_open opened, which is
+ * STILL_ACTIVE while it runs. */
+unsigned long nova_test_process_exit_code(void *process, unsigned long *code)
+{
+    DWORD exit_code = 0;
+
+    *code = 0;
+    if (!GetExitCodeProcess(process, &exit_code))
+        return GetLastError();
+    *code = exit_code;
+    return 0;
+}
+
+/* Make a hard link at LINK to the file TARGET names, which Windows allows
+ * an account that may write the file's attributes. */
+unsigned long nova_test_hard_link(const wchar_t *link, const wchar_t *target)
+{
+    return CreateHardLinkW(link, target, NULL) ? 0 : GetLastError();
+}
+
+/* What the system says of the file at PATH, read through a handle opened for
+ * its attributes alone: how many names it has (*LINKS), its index on its
+ * volume, which every name of one file shares (*INDEX), and the name of the
+ * volume's file system, written to FILE_SYSTEM, which holds
+ * FILE_SYSTEM_CHARS characters.  Answers 0 or the Win32 error of the step
+ * that failed. */
+unsigned long nova_test_file_facts(const wchar_t *path, unsigned long *links, unsigned long long *index,
+                                   wchar_t *file_system, unsigned long file_system_chars)
+{
+    BY_HANDLE_FILE_INFORMATION information;
+    wchar_t volume[MAX_PATH + 1];
+    HANDLE file;
+    unsigned long error = 0;
+
+    *links = 0;
+    *index = 0;
+    if (file_system_chars > 0)
+        file_system[0] = L'\0';
+    file = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    if (!GetFileInformationByHandle(file, &information))
+        error = GetLastError();
+    CloseHandle(file);
+    if (error != 0)
+        return error;
+    *links = information.nNumberOfLinks;
+    *index = ((unsigned long long)information.nFileIndexHigh << 32) | information.nFileIndexLow;
+    if (!GetVolumePathNameW(path, volume, MAX_PATH + 1))
+        return GetLastError();
+    if (!GetVolumeInformationW(volume, NULL, 0, NULL, NULL, NULL, file_system, file_system_chars))
+        return GetLastError();
+    return 0;
+}
+
+/* FSCTL_SET_REPARSE_POINT (winioctl.h), the tag of a junction's reparse
+ * data and the layout of that data as ntifs.h gives it: the tag, the length
+ * of what follows the first eight bytes, then the offset and the length of
+ * the two names a junction holds, each in bytes into the buffer that
+ * follows these fields, the name the system follows (the target's NT path)
+ * and the name shown; each name is ended by a NUL character, which its
+ * length leaves out.  The values are fixed ABI. */
+#define NOVA_FSCTL_SET_REPARSE_POINT 0x000900A4UL
+#define NOVA_REPARSE_TAG_MOUNT_POINT 0xA0000003UL
+#define NOVA_REPARSE_PREFIX_BYTES 8
+#define NOVA_MOUNT_POINT_HEADER_BYTES 16
+#define NOVA_REPARSE_BUFFER_BYTES 16384
+#define NOVA_NT_PATH_PREFIX L"\\??\\"
+#define NOVA_NT_PATH_PREFIX_CHARS 4
+#define NOVA_JUNCTION_PATH_CHARS 1024
+
+struct mount_point_header {
+    ULONG tag;
+    USHORT data_length;
+    USHORT reserved;
+    USHORT substitute_offset;
+    USHORT substitute_length;
+    USHORT print_offset;
+    USHORT print_length;
+};
+
+/* The header is the bytes the layout above gives it. */
+typedef char mount_point_header_is_sixteen_bytes[sizeof(struct mount_point_header) == NOVA_MOUNT_POINT_HEADER_BYTES ? 1 : -1];
+
+union mount_point_data {
+    struct mount_point_header header;
+    BYTE bytes[NOVA_REPARSE_BUFFER_BYTES];
+};
+
+/* Make a junction at LINK to the directory TARGET names, as mklink /J does
+ * and as a build may: the directory is made, which takes the right to add
+ * to the one it is in, and given the reparse data, which takes no privilege.
+ * The target is not opened, so it need not be one the caller can reach.
+ * Answers 0 or the Win32 error of the step that failed, and leaves no
+ * directory behind where it failed. */
+unsigned long nova_test_junction(const wchar_t *link, const wchar_t *target)
+{
+    union mount_point_data data;
+    WCHAR full[NOVA_JUNCTION_PATH_CHARS];
+    DWORD length = GetFullPathNameW(target, NOVA_JUNCTION_PATH_CHARS, full, NULL);
+    size_t substitute_bytes;
+    size_t print_bytes;
+    size_t data_length;
+    HANDLE directory;
+    DWORD returned = 0;
+    unsigned long error = 0;
+
+    if (length == 0)
+        return GetLastError();
+    if (length >= NOVA_JUNCTION_PATH_CHARS)
+        return ERROR_FILENAME_EXCED_RANGE;
+    substitute_bytes = ((size_t)NOVA_NT_PATH_PREFIX_CHARS + length) * sizeof(WCHAR);
+    print_bytes = (size_t)length * sizeof(WCHAR);
+    data_length = (NOVA_MOUNT_POINT_HEADER_BYTES - NOVA_REPARSE_PREFIX_BYTES) + substitute_bytes + sizeof(WCHAR)
+                  + print_bytes + sizeof(WCHAR);
+    memset(&data, 0, sizeof data);
+    data.header.tag = NOVA_REPARSE_TAG_MOUNT_POINT;
+    data.header.data_length = (USHORT)data_length;
+    data.header.substitute_offset = 0;
+    data.header.substitute_length = (USHORT)substitute_bytes;
+    data.header.print_offset = (USHORT)(substitute_bytes + sizeof(WCHAR));
+    data.header.print_length = (USHORT)print_bytes;
+    memcpy(data.bytes + NOVA_MOUNT_POINT_HEADER_BYTES, NOVA_NT_PATH_PREFIX,
+           NOVA_NT_PATH_PREFIX_CHARS * sizeof(WCHAR));
+    memcpy(data.bytes + NOVA_MOUNT_POINT_HEADER_BYTES + NOVA_NT_PATH_PREFIX_CHARS * sizeof(WCHAR), full, print_bytes);
+    memcpy(data.bytes + NOVA_MOUNT_POINT_HEADER_BYTES + data.header.print_offset, full, print_bytes);
+    if (!CreateDirectoryW(link, NULL))
+        return GetLastError();
+    directory = CreateFileW(link, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (directory == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        RemoveDirectoryW(link);
+        return error;
+    }
+    if (!DeviceIoControl(directory, NOVA_FSCTL_SET_REPARSE_POINT, data.bytes,
+                         (DWORD)(NOVA_REPARSE_PREFIX_BYTES + data_length), NULL, 0, &returned, NULL))
+        error = GetLastError();
+    CloseHandle(directory);
+    if (error != 0)
+        RemoveDirectoryW(link);
+    return error;
+}
+
+/* Delete the node at PATH, a file or a directory, which nn_node_open_access
+ * opens for ACCESS, by nn_node_delete_plain. */
+static unsigned long delete_plain_once(const wchar_t *path, unsigned long access)
+{
+    void *node = NULL;
+    const char *failed = NULL;
+    unsigned long error = nn_node_open_access(path, access, &node, &failed);
+
+    if (error != 0)
+        return error;
+    error = nn_node_delete_plain(node, &failed);
+    CloseHandle(node);
+    return error;
+}
+
+/* Delete the node at PATH as delete_plain_once does, again where a scanner
+ * that holds the file leaves it open for another. */
+unsigned long nova_test_node_delete_plain(const wchar_t *path, unsigned long access)
+{
+    unsigned long error = ERROR_SHARING_VIOLATION;
+    int attempt;
+
+    for (attempt = 0; attempt < SHARING_RETRY_ATTEMPTS && error == ERROR_SHARING_VIOLATION; attempt++) {
+        if (attempt > 0)
+            Sleep(SHARING_RETRY_MILLISECONDS);
+        error = delete_plain_once(path, access);
+    }
+    return error;
+}
+
+/* Rename the file at PATH, opened for DELETE, to NAME in the directory at
+ * DIRECTORY, opened to add a file, by nn_node_rename_plain. */
+static unsigned long rename_plain_once(const wchar_t *path, const wchar_t *directory, const wchar_t *name)
+{
+    void *node = NULL;
+    void *parent = NULL;
+    const char *failed = NULL;
+    unsigned long error = nn_node_open_access(path, DELETE | SYNCHRONIZE, &node, &failed);
+
+    if (error != 0)
+        return error;
+    error = nn_node_open_access(directory, FILE_ADD_FILE | SYNCHRONIZE, &parent, &failed);
+    if (error == 0) {
+        error = nn_node_rename_plain(node, parent, name, &failed);
+        CloseHandle(parent);
+    }
+    CloseHandle(node);
+    return error;
+}
+
+/* Rename the file as rename_plain_once does, again where a scanner that
+ * holds the file, or the one it replaces, leaves it open for another. */
+unsigned long nova_test_node_rename_plain(const wchar_t *path, const wchar_t *directory, const wchar_t *name)
+{
+    unsigned long error = ERROR_SHARING_VIOLATION;
+    int attempt;
+
+    for (attempt = 0; attempt < SHARING_RETRY_ATTEMPTS && error == ERROR_SHARING_VIOLATION; attempt++) {
+        if (attempt > 0)
+            Sleep(SHARING_RETRY_MILLISECONDS);
+        error = rename_plain_once(path, directory, name);
+    }
+    return error;
+}
+
+/* The information class that answers the size of a file's extended
+ * attributes (FileEaInformation), the layout of one extended attribute as
+ * NtSetEaFile takes it (FILE_FULL_EA_INFORMATION: the offset of the next
+ * entry, flags, the name's length, the value's length, then the name, a NUL
+ * and the value), and the most bytes the name and the value are each given
+ * here.  The values are those of the Windows SDK's ntifs.h, fixed ABI. */
+#define NOVA_FILE_EA_INFORMATION 7
+#define NOVA_EA_NAME_LENGTH_OFFSET 5
+#define NOVA_EA_VALUE_LENGTH_OFFSET 6
+#define NOVA_EA_NAME_OFFSET 8
+#define NOVA_EA_PART_MAX_BYTES 64
+
+/* One extended attribute as NtSetEaFile takes it, which the call needs
+ * aligned for a ULONG: the union aligns the bytes. */
+union ea_entry {
+    ULONG align;
+    BYTE bytes[NOVA_EA_NAME_OFFSET + NOVA_EA_PART_MAX_BYTES + 1 + NOVA_EA_PART_MAX_BYTES];
+};
+
+typedef NTSTATUS(NTAPI *set_ea_file)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG);
+typedef NTSTATUS(NTAPI *query_information_file)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
+typedef ULONG(NTAPI *status_to_dos_error)(NTSTATUS);
+
+/* The export of ntdll called NAME, or NULL. */
+static FARPROC ntdll_entry(const char *name)
+{
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+
+    return ntdll == NULL ? NULL : GetProcAddress(ntdll, name);
+}
+
+/* The Win32 error an NTSTATUS stands for. */
+static unsigned long dos_error_of(NTSTATUS status)
+{
+    status_to_dos_error convert = (status_to_dos_error)ntdll_entry("RtlNtStatusToDosError");
+
+    return convert == NULL ? ERROR_GEN_FAILURE : convert(status);
+}
+
+/* Open the file at PATH, as itself, for ACCESS. */
+static HANDLE open_for_extended_attributes(const wchar_t *path, DWORD access)
+{
+    return CreateFileW(path, access | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+}
+
+/* Give the file at PATH the extended attribute NAME, holding VALUE. */
+unsigned long nova_test_set_extended_attribute(const wchar_t *path, const char *name, const char *value)
+{
+    union ea_entry entry;
+    size_t name_length = strlen(name);
+    size_t value_length = strlen(value);
+    set_ea_file set = (set_ea_file)ntdll_entry("NtSetEaFile");
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS status;
+    HANDLE file;
+
+    if (set == NULL)
+        return ERROR_PROC_NOT_FOUND;
+    if (name_length > NOVA_EA_PART_MAX_BYTES || value_length > NOVA_EA_PART_MAX_BYTES)
+        return ERROR_INVALID_PARAMETER;
+    memset(&entry, 0, sizeof entry);
+    entry.bytes[NOVA_EA_NAME_LENGTH_OFFSET] = (BYTE)name_length;
+    entry.bytes[NOVA_EA_VALUE_LENGTH_OFFSET] = (BYTE)value_length;
+    memcpy(entry.bytes + NOVA_EA_NAME_OFFSET, name, name_length);
+    memcpy(entry.bytes + NOVA_EA_NAME_OFFSET + name_length + 1, value, value_length);
+    file = open_for_extended_attributes(path, FILE_WRITE_EA);
+    if (file == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    memset(&iosb, 0, sizeof iosb);
+    status = set(file, &iosb, &entry, (ULONG)(NOVA_EA_NAME_OFFSET + name_length + 1 + value_length));
+    CloseHandle(file);
+    return status < 0 ? dos_error_of(status) : 0;
+}
+
+/* The size in bytes of the extended attributes of the file at PATH, to
+ * *BYTES, which is 0 where it has none. */
+unsigned long nova_test_extended_attribute_bytes(const wchar_t *path, unsigned long *bytes)
+{
+    query_information_file query = (query_information_file)ntdll_entry("NtQueryInformationFile");
+    ULONG size = 0;
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS status;
+    HANDLE file;
+
+    *bytes = 0;
+    if (query == NULL)
+        return ERROR_PROC_NOT_FOUND;
+    file = open_for_extended_attributes(path, FILE_READ_EA);
+    if (file == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    memset(&iosb, 0, sizeof iosb);
+    status = query(file, &iosb, &size, sizeof size, NOVA_FILE_EA_INFORMATION);
+    CloseHandle(file);
+    if (status < 0)
+        return dos_error_of(status);
+    *bytes = size;
+    return 0;
+}
+
 #else
 
 unsigned long nova_test_group_make(const wchar_t *name)
@@ -1261,6 +1848,20 @@ unsigned long nova_test_mkdir(const wchar_t *path)
 unsigned long nova_test_lock(const wchar_t *path)
 {
     (void)path;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_open_to(const wchar_t *path, const wchar_t *service, const wchar_t *other)
+{
+    (void)path;
+    (void)service;
+    (void)other;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_restrict_process(const wchar_t *service)
+{
+    (void)service;
     return NOT_ON_WINDOWS;
 }
 
@@ -1350,6 +1951,13 @@ unsigned long nova_test_batch_creation(const wchar_t *name, const wchar_t *passw
 }
 
 unsigned long nova_test_set_sddl(const wchar_t *path, const wchar_t *sddl)
+{
+    (void)path;
+    (void)sddl;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_kernel_set_dacl(const wchar_t *path, const wchar_t *sddl)
 {
     (void)path;
     (void)sddl;
@@ -1509,6 +2117,105 @@ unsigned long nova_test_open_key(const wchar_t *path)
 unsigned long nova_test_open_process(unsigned long pid)
 {
     (void)pid;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_oplock_request(const wchar_t *path, void **held)
+{
+    (void)path;
+    *held = NULL;
+    return NOT_ON_WINDOWS;
+}
+
+void nova_test_oplock_release(void *held)
+{
+    (void)held;
+}
+
+int nova_test_oplock_broken(void *held, unsigned long *status, unsigned long *original, unsigned long *granted,
+                            unsigned long *flags)
+{
+    (void)held;
+    *status = 0;
+    *original = 0;
+    *granted = 0;
+    *flags = 0;
+    return 0;
+}
+
+unsigned long nova_test_process_open(unsigned long pid, void **process)
+{
+    (void)pid;
+    *process = NULL;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_process_exit_code(void *process, unsigned long *code)
+{
+    (void)process;
+    *code = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_hard_link(const wchar_t *link, const wchar_t *target)
+{
+    (void)link;
+    (void)target;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_file_facts(const wchar_t *path, unsigned long *links, unsigned long long *index,
+                                   wchar_t *file_system, unsigned long file_system_chars)
+{
+    (void)path;
+    *links = 0;
+    *index = 0;
+    if (file_system_chars > 0)
+        file_system[0] = L'\0';
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_junction(const wchar_t *link, const wchar_t *target)
+{
+    (void)link;
+    (void)target;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_node_delete_plain(const wchar_t *path, unsigned long access)
+{
+    (void)path;
+    (void)access;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_node_rename_plain(const wchar_t *path, const wchar_t *directory, const wchar_t *name)
+{
+    (void)path;
+    (void)directory;
+    (void)name;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_set_extended_attribute(const wchar_t *path, const char *name, const char *value)
+{
+    (void)path;
+    (void)name;
+    (void)value;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_extended_attribute_bytes(const wchar_t *path, unsigned long *bytes)
+{
+    (void)path;
+    *bytes = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_held_limits(unsigned long *status, unsigned long *seconds)
+{
+    *status = 0;
+    *seconds = 0;
     return NOT_ON_WINDOWS;
 }
 
