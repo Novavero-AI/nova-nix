@@ -447,6 +447,7 @@ import Test.Substituter
     testVerifySigs,
   )
 import Test.SyscallFilter (testSyscallFilter)
+import Test.TreeWalk (testTreeWalkPure)
 import Test.Trust (testTrust, testTrustFetch, testTrustScanIO)
 import Test.WindowsSandbox
   ( testWindowsSandboxIO,
@@ -729,6 +730,7 @@ runSuite = do
           testDerivedTargets,
           testDerivedTargetsIO,
           testDepGraph,
+          testTreeWalkPure,
           testTrust,
           testTrustFetch,
           testTrustScanIO,

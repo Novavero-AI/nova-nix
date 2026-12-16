@@ -563,6 +563,7 @@ test-suite nova-nix-test
     Test.StoreChoice
     Test.Substituter
     Test.SyscallFilter
+    Test.TreeWalk
     Test.Trust
     Test.WindowsSandbox
     Test.Zip
