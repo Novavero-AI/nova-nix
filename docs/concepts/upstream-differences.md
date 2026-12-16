@@ -111,6 +111,20 @@ store directory that upstream Nix's database also manages, such as `/nix/store`
 where upstream Nix is installed, a command that would add, replace or delete a
 path refuses before it writes anything.
 
+One process collects a store. Upstream's root can collect directly while its
+daemon runs, but `nova-nix daemon` holds the store's `daemon.lock` while it
+runs, and a `store gc` or `store delete` that opens the store directly beside it
+is refused, in words that say to run it with `--store daemon`.
+
+A collection through `nova-nix daemon` waits for the writes in flight to end and
+holds new writes while it runs, where upstream's collector runs beside them. So
+does a request for a path's NAR or a derivation's outputs, which holds a store
+file open while it reads. Other reads may see a path that a running collection
+then deletes, as upstream's may. The collection also runs only while no other
+process has the store open, asking again every five seconds until none has,
+where upstream's runs whatever other processes hold; it stops asking once its
+client has gone.
+
 Give nova-nix a store of its own with `--store`, or go through upstream's
 daemon, which owns that store. A store in another directory has the same store
 paths, but a build there can write that directory into its output, and then
@@ -176,6 +190,8 @@ altered.
   path finds, `-` for standard input, or an expression given with `--expr`.
 - Automatic garbage collection, and roots for the files a running program has
   open.
+- Through the daemon, a collection within given paths and a delete that also
+  takes the referrers of the paths it names.
 
 The [roadmap](https://github.com/orgs/Novavero-AI/projects/1) tracks the
 planned work.

@@ -56,12 +56,16 @@ connectSocket :: ByteString -> IO (Either Text Socket)
 connectSocket = addressed Connect
 
 -- | A connection's transport over its socket.  A read of nothing is the
--- end of the peer's output, which every read after it gives too.
+-- end of the peer's output, which every read after it gives too.  It
+-- cannot tell without reading whether its peer has gone, and says it has
+-- not: a peer that hangs up is told by the exception the listener throws
+-- to the connection's thread.
 socketTransport :: Socket -> Transport IO
 socketTransport conn =
   Transport
     { transportReceive = (\chunk -> if BS.null chunk then Nothing else Just chunk) <$> recv conn receiveChunkSize,
-      transportSend = SocketLazy.sendAll conn . BB.toLazyByteString
+      transportSend = SocketLazy.sendAll conn . BB.toLazyByteString,
+      transportConnected = pure True
     }
 
 -- | Which of the two a socket is given its path by.

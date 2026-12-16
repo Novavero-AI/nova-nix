@@ -113,7 +113,13 @@ data Transport m = Transport
     -- input has ended, and at every call after.
     transportReceive :: !(m (Maybe ByteString)),
     -- | Send bytes to the client, all of them, before returning.
-    transportSend :: !(Builder -> m ())
+    transportSend :: !(Builder -> m ()),
+    -- | Whether the client's end is still open, as far as the transport
+    -- can tell without reading from it or waiting, which a Windows pipe
+    -- can.  A transport that cannot tell answers yes: a socket's client
+    -- that hangs up is told by an exception thrown to the thread that
+    -- serves it ("Nix.Daemon.Listen"), not by this.
+    transportConnected :: !(m Bool)
   }
 
 -- | How many bytes one read from a peer asks for, in every t'Transport'

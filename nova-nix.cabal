@@ -160,6 +160,7 @@ library
     Nix.Daemon.ClientStore
     Nix.Daemon.Connection
     Nix.Daemon.Dial
+    Nix.Daemon.Gate
     Nix.Daemon.Listen
     Nix.Daemon.LocalStore
     Nix.Daemon.Ops
@@ -272,6 +273,9 @@ library
     -- 2.3.28 is the first whose open2 opens a database read-only, which a
     -- store's queries for a read-only evaluation do.
     , direct-sqlite       >= 2.3.28 && < 2.4
+    -- The daemon's gate on its store (Nix.Daemon.Gate) is a transaction
+    -- over a counter.
+    , stm                 >= 2.5 && < 2.6
     , tar                 >= 0.7.1 && < 0.8
     , text                >= 2.0 && < 2.2
     , time                >= 1.9 && < 1.17

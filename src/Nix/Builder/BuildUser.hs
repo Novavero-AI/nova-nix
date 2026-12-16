@@ -62,6 +62,7 @@ module Nix.Builder.BuildUser
     acquireBuildUser,
     withBuildUser,
     waitingForBuildUserMessage,
+    pollIntervalMicros,
 
     -- * A build user's processes and files
     killBuildUser,
@@ -302,6 +303,13 @@ acquireBuildUser database ownUids group = do
 waitingForBuildUserMessage :: Text -> Text
 waitingForBuildUserMessage drvPath = "waiting for a free build user ID for '" <> drvPath <> "'"
 
+-- | How long a wait on something another process holds goes before it
+-- looks again: upstream's default @poll-interval@, five seconds.  A build
+-- waiting for a free build user waits this long, and so does a daemon's
+-- collection waiting for the other processes that have the store open.
+pollIntervalMicros :: Int
+pollIntervalMicros = 5 * 1000000
+
 -- | Run an action as whom builds run as, given the @.drv@ path the build
 -- is of: with no build users, as the user nova-nix runs as ('Nothing');
 -- otherwise as a free member of the build users' group, taken
@@ -424,14 +432,9 @@ withBuildUser logger users drvPath action = case users of
                 Right (Just (member, lock)) -> Right <$> (restore (action (Just (BuildUser member))) `finally` unlockFile lock)
                 Right Nothing -> restore $ do
                   unless announced (logMessage logger (waitingForBuildUserMessage drvPath))
-                  threadDelay freeUserPollMicros
+                  threadDelay pollIntervalMicros
                   attempt True
         attempt False
-
--- | How long a build waiting for a free build user waits before it looks
--- again: upstream's default @poll-interval@, five seconds.
-freeUserPollMicros :: Int
-freeUserPollMicros = 5 * 1000000
 
 -- | The system's user database and the pool's locks.  A group or user
 -- the system cannot look up is one it does not have, as upstream reads a

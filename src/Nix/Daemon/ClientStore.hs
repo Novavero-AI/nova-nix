@@ -88,6 +88,13 @@
 -- unread and the report names it as not read, where a store opened
 -- directly stops the command; every other outcome matches.
 --
+-- == Collection
+--
+-- A command collects garbage ('withDaemonCollector') by asking the daemon
+-- to delete every path no root keeps, or the paths it names, as upstream's
+-- client asks, and is answered the paths the daemon deleted and the bytes
+-- it freed.  The daemon's progress lines reach the command's logger.
+--
 -- == Out-links
 --
 -- The client makes a build's result link itself, in the directory the
@@ -137,6 +144,8 @@ module Nix.Daemon.ClientStore
     withDaemonStore,
     withDaemonPushSource,
     withDaemonFixedOutputs,
+    Collector (..),
+    withDaemonCollector,
     clientSettings,
 
     -- * What is sent
@@ -185,8 +194,10 @@ import Nix.Daemon.Client
     agreedVersion,
     buildPaths,
     buildPathsWithResults,
+    collectGarbage,
     continueSession,
     ensurePath,
+    findRoots,
     newRelay,
     offeredVersion,
     openSession,
@@ -200,8 +211,8 @@ import Nix.Daemon.Client
   )
 import Nix.Daemon.Connection (Transport)
 import qualified Nix.Daemon.Dial as Dial
-import Nix.Daemon.Ops (AddToStoreRequest (..), ClientSettings (..), Repair (..), Substitute (..), unsetCores)
-import Nix.Daemon.Protocol (BuildOutcome (..), BuildResult (..), DaemonError (..), DerivedPath (..), Failure (..), FailureStatus (DependencyFailed, NoSubstituters), KeyedBuildResult (..), OutputName (..), OutputsSpec (..), StderrMessage, UnkeyedValidPathInfo (..), ValidPathInfo (..), Verbosity (..), Version (..), featureDisableSetOptions, namedOutputs, narHashDigest, someOutputs)
+import Nix.Daemon.Ops (AddToStoreRequest (..), ClientSettings (..), GCRequest (..), Repair (..), Substitute (..), unsetCores)
+import Nix.Daemon.Protocol (BuildOutcome (..), BuildResult (..), DaemonError (..), DerivedPath (..), Failure (..), FailureStatus (DependencyFailed, NoSubstituters), GCAction (..), GCPaths (..), GCResult, KeyedBuildResult (..), OutputName (..), OutputsSpec (..), StderrMessage, UnkeyedValidPathInfo (..), ValidPathInfo (..), Verbosity (..), Version (..), featureDisableSetOptions, namedOutputs, narHashDigest, someOutputs)
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.DependencyGraph (DepNode (..))
 import Nix.Derivation (Derivation, toATerm)
@@ -542,6 +553,34 @@ withDaemonPushSource config connector action = withStoreSession config connector
         psPathInfo = pathInfoOf session,
         psAllValid = bimap opFailureText Set.toAscList <$> operate session queryAllValidPaths
       }
+
+-- | What a command asks of a daemon's collector.  Each call answers what the
+-- daemon found or deleted, or why it did not, in the daemon's words.
+data Collector = Collector
+  { -- | Delete every path no root keeps.
+    colCollectDead :: !(IO (Either Text GCResult)),
+    -- | Delete the paths given: each must be dead, and so must every path
+    -- that references it, which must be among those given.
+    colDeleteNamed :: !(Set StorePath -> IO (Either Text GCResult)),
+    -- | Every path a root keeps, with what roots it.
+    colFindRoots :: !(IO (Either Text (Map StorePath (Set ByteString))))
+  }
+
+-- | Run an action with a daemon's collector, over a session that connects
+-- when it first asks the daemon something.  A collection is sent with no
+-- limit on the bytes it frees, as upstream's client sends one, and never
+-- ignores liveness, which no daemon allows.  What the daemon says while it
+-- works reaches 'dscLogger'.
+withDaemonCollector :: DaemonStoreConfig -> Connector -> (Collector -> IO a) -> IO a
+withDaemonCollector config connector action = withStoreSession config connector $ \session ->
+  action
+    Collector
+      { colCollectDead = collected session (GCRequest DeleteDead WholeStore maxBound),
+        colDeleteNamed = \paths -> collected session (GCRequest DeleteSpecific (SpecificPaths paths False) maxBound),
+        colFindRoots = first opFailureText <$> operate session findRoots
+      }
+  where
+    collected session request = first opFailureText <$> operate session (collectGarbage request)
 
 -- | A path rooted for the connection, then its record: 'Nothing' for a
 -- path the daemon does not hold.

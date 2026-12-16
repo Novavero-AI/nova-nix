@@ -12,6 +12,7 @@
 module Main (main) where
 
 import Control.Applicative ((<|>))
+import Control.Concurrent (myThreadId)
 import Control.Exception
   ( AsyncException (UserInterrupt),
     bracket,
@@ -397,6 +398,7 @@ import Nix.Signals (interruptOnTermination)
 import Nix.Store
   ( DeleteOutcome (..),
     GcRoot (..),
+    LeaseLost,
     Store (..),
     UpstreamHazard (..),
     canonicalStoreDir,
@@ -406,6 +408,7 @@ import Nix.Store
     findRoots,
     gcSummaryLine,
     isValid,
+    openDaemonStore,
     openStore,
     resolveDeleteTarget,
     storeEntryNameText,
@@ -2385,9 +2388,10 @@ daemonCommand config opts trust socketPathArg = void . withServiceHost serviceNa
   upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (refuse . ("daemon: " <>))
   socketPath <- maybe (daemonSocketPath >>= either (refuse . ("daemon: " <>)) pure) (socketPathBytes refuse) socketPathArg
   auth <- authSettingsFor config
-  bracket (openStore logger storeDir) closeStore $ \store -> do
+  bracket (openDaemonStore logger storeDir >>= either (refuse . ("daemon: " <>)) pure) closeStore $ \store -> do
     defaults <- machineDefaults readKernelFile >>= either (refuse . ("daemon: " <>)) pure
-    served <- newServedStore defaults store
+    serving <- myThreadId
+    served <- newServedStore serving defaults store
     let server =
           ServerConfig
             { scStoreDir = defaultStoreDir,
@@ -2398,7 +2402,7 @@ daemonCommand config opts trust socketPathArg = void . withServiceHost serviceNa
               scBuilderAccount = builderAccountFor currentHost
             }
     listener <- openListener socketPath >>= either (refuse . listenRefusal) pure
-    (reportRunning host >> servingUntilInterrupted (serveListener logger (DaemonOptions trust auth (serveLocal served server)) listener)) `finally` closeListener listener
+    (reportRunning host >> servingUntilInterrupted (serveListener logger (DaemonOptions trust auth (serveLocal served server)) listener) `catch` \lost -> refuse ("daemon: " <> T.pack (displayException (lost :: LeaseLost)))) `finally` closeListener listener
   where
     socketPathBytes refuse arg = argumentBytes arg >>= maybe (refuse ("daemon: the socket path '" <> T.pack arg <> "' has no spelling as bytes")) pure
     listenRefusal = \case

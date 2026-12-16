@@ -18,7 +18,9 @@
 -- is judged before anything is read from it, and one the daemon refuses
 -- holds neither its instance nor its thread.  The daemon does not watch a
 -- Windows client for its hangup: the work for a client that has gone
--- stops when the daemon next fails to send to it.
+-- stops when the daemon next fails to send to it, and a collection that
+-- waits for other processes asks the pipe whether its client is still
+-- there between its attempts.
 module Nix.Daemon.Listen
   ( TrustOverride (..),
     DaemonOptions (..),
