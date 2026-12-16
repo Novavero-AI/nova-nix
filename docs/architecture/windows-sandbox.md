@@ -278,18 +278,30 @@ outlives the build and the service. So the helper ends every process
 running as the slot's account before the builder starts and once the job
 holds no process, as upstream ends every process of its build user before
 and after a build ([Build users](store-and-builds.md#build-users)).
-Windows' Task Scheduler and a per-user COM class, two other ways to have a
-process started, refuse a slot account.
+DCOM, the Task Scheduler (a task for the account that runs with no
+password, an S4U task), Secondary Logon and BITS are other ways to have a
+process started for an account, and none is yet shown to refuse a slot
+([What is open](#what-is-open)).
 
 A listing of the processes misses one started after it, so the helper
 lists them again until a listing finds none of the slot's running, for up
 to ten seconds in all. It asks for the right to end a process and the
 right to wait on it apart, since a process's access list can grant one and
 not the other, and leaves a process it may end but not wait on to the next
-listing. The sweep fails when it cannot list the processes, cannot end
-one it found running as the slot, or still finds one running after ten
-seconds: before the build that is reported on the status channel, and
-after it, said in the build log, and the build fails.
+listing. A process of the slot's account found running when no build of
+it is, before the builder starts or once the job holds none, was started
+outside the job, so the sweep ends it and reports it, and reports one it
+could not end as well: the helper writes the record `sweep` before the
+build, with no builder started, and `survivors` after it, which fails the
+build. A sweep that still finds one running after ten seconds is reported
+the same way, and so is a listing of the processes that cannot be made
+after a build, whose error the record carries, which is said in the build
+log too. The service sets the slot aside on each of these records ([A slot
+set aside](#a-slot-set-aside)). A listing that cannot be made before a
+build says nothing of the slot, and a cause that fails it for one slot
+fails it for every slot, so the helper reports it as a step of the setup
+that failed, with the record `process-list`, and the build fails with the
+error and the slot stays in the pool.
 
 The sweep finds a process's account by opening the process and querying
 its token, which works for a process whose access list grants the
@@ -298,7 +310,11 @@ the default the service gives the slot's token. A process it cannot open
 or whose token it cannot query it passes over as another account's, so a
 process of the build that gives itself a list granting the service
 nothing is left running, and the build still succeeds
-([What is open](#what-is-open)).
+([What is open](#what-is-open)). Windows' listing of processes by
+session, `WTSEnumerateProcessesExW`, named no account for a process a
+restricted token stood in for, one its caller could not open, in the
+measurement made; a process of a slot's own account whose list grants the
+service nothing was not measured.
 
 ## Build slots
 
@@ -370,6 +386,41 @@ service ends. A build takes the first member whose file it can open, and
 while every member is taken says "waiting for a free build user ID" once
 and looks again every five seconds, as upstream does.
 
+### A slot set aside
+
+A slot whose account had a process running when no build of it was is set
+aside. The helper says so on its status channel: the record `survivors`
+after a build, which also fails the build, for a process that was running
+once the build's job held none, was started outside it or could not be
+ended, and the record `sweep` before one, for a process found, or one that
+could not be ended, or a sweep that outlasted its wait, when no builder has
+started. A build directory that cannot be removed because a process holds a
+node of it open and does not let go sets the slot aside too, since a process
+of the slot outside the build holds it. The service then writes a file
+named for the account's SID and ending in `.quarantine` in the pool, which
+holds the reason, and the pool passes over that slot from then on, so that
+no later build runs as an account that has a process outside a build.
+
+A build refused before its builder started is made again in the next free
+slot, so one slot with a process left does not fail every build, and a slot
+found set aside once its lock is held is let go for the next. A build
+finding every slot set aside fails at once, saying so, and does not wait.
+
+A user allowed to build can set every slot aside, since nothing yet
+stops a process being started for a slot's account outside its job: one
+started for each slot, and builds then fail until the slots are given
+back. Giving them back is `nova-nix daemon install`, which does so before
+it hands the store over, or deleting the files that end in `.quarantine` in
+the `userpool` directory of the store's `.nova-nix` directory, which is all
+the install does. A slot is not set aside when the file cannot be written:
+it stays in the pool and the reason is logged. A slot set aside is a check
+on the account and no confinement of it: a process of the slot that opened
+a node of an output before the service made the node canonical keeps the
+access it was given then, since access is checked when a node is opened and
+not at each write, so until a build's processes cannot start a process
+outside the job a slot gives no integrity to what it built, across builds
+or after the output is registered ([What is open](#what-is-open)).
+
 ### The logon and the handover
 
 The service reads the slot's password from the password file for each
@@ -418,8 +469,131 @@ gives it a protected access list that grants full control to the service
 and the slot, each passed down to what the directory holds, and nothing
 to any other account, SYSTEM and Administrators included. The builder's
 `TEMP` and `TMP` are the directory. Where `keep-failed` keeps a failed
-build's directory, it stays as it was while the build ran, closed to every
-account but the service and the slot ([What is open](#what-is-open)).
+build's directory, the service then opens it to the user who asked, by the
+walk [below](#a-tree-a-slot-controls): each node, the entries of a
+directory before the directory, gets a valid path's owner and list ([A valid
+path](#a-valid-path)), so that every user and every slot, not the one that
+built alone, read and run it and the slot that built holds nothing in it.
+Entries come before their directory because setting a directory's list
+changes the lists of what it holds: Windows turns the entries each node in
+it inherited into the node's own and protects its list, with none added or
+removed, as a file in a directory that inherits its list shows when the
+directory is given a protected list through its handle. Read after that,
+every node would look protected. Read first, a node whose list is protected
+is one a slot gave it, as a slot may to keep a node from the service, and
+the node is left as it is, as is a node the service may not open; the rest
+of the directory is opened. A link among them is left as it is, and so is a
+file with more than one name, whose other names lie where the walk did not
+look, so a link or a file with several names keeps the slot as its owner.
+When its directory is set, such a file keeps the entries it inherited as
+entries of its own in a protected list, and none is added, so it is not
+opened to every user. A directory that cannot be opened so is kept and said
+so in a warning.
+
+### A tree a slot controls
+
+A slot makes everything in its build directory, its scratch directory and
+its outputs, so it can put a link or a junction among the nodes, or
+replace one with a link, between the service's check of a node and its use.
+The service therefore reads, writes and deletes such a tree through the
+handles of its nodes and never by path past the root. The root is opened
+without following a link, and each entry is opened by its name relative to
+the handle of the directory that lists it, again without following a link
+and without asking for a case-insensitive lookup, which matters only in a
+directory marked case sensitive, where the volume then matches the name as
+it is spelled, so a node that was swapped for a link between the listing
+and the open is opened as the link. An open that an oplock held by a slot
+would hold up is completed at once and not waited for. The calls that
+follow are not: a deletion or a rename, a read, a write, the removal of a
+stream, and the setting of a node's owner and access list can each wait for
+the holder of an oplock on the node to acknowledge the break, which of them
+do depending on the oplock's level and on the call, and the system sets no
+limit to that wait. So that a slot cannot hold the service for as long as
+it likes, a thread of the service's own cancels each of those system calls
+when the holder has not answered in 35 seconds, the time a Windows file server gives
+a client by default to acknowledge a break (the server's `OplockBreakWait`),
+so that a holder that answers within what Windows allows on a file server
+is not cut off and one that never answers costs the service that long and
+no more. One watchdog thread, started by the first such call, keeps a
+deadline for each call in flight and cancels the synchronous I/O of the
+thread that made it, again every quarter of a second until the call ends,
+and a call that failed answers a status of its own, whatever error the
+cancel gave it, so the result does not depend on whether the calling thread
+masks asynchronous exceptions. The bound is a call's and not an operation's: a
+removal gives each node 35 seconds, and a read or a write gives each
+megabyte it moves 35 seconds, so a slow transfer is not taken for a held
+node and a tree with many held nodes waits that long on each. The call
+then fails, naming the node and saying that another process holds it open and
+did not let go, and what follows is the caller's: a removal leaves the node
+and what it has not yet reached in place and fails naming the node, and a
+tree with such a node is not moved aside to clear its path, since the move
+waits for the holder too; a write that is cut off leaves a partial file, in
+a tree the service then refuses or removes; a build directory removed so
+sets the slot aside, as a process of the slot outside the build holds a
+node of it, and warns in every build, with a slot or without; a collection
+skips the dead path with a warning and carries on, leaving the path
+unregistered and the rest of its tree on disk for a later collection to
+remove as a tree with no registration, and counting none of its bytes; and
+a delete of named paths fails with the held node's error, as upstream's
+delete fails.
+A link, a junction and any other reparse point is a node of its own, acted
+on and never entered. The root's own ancestors are resolved by path, so a root is
+to lie under a directory only the service controls. A walk goes no deeper
+than half the 32,767 units a path may hold, since each level takes two at
+least.
+A node is deleted with POSIX semantics, and where the volume does not
+support them, with the plain disposition after clearing the read-only
+attribute through the handle.
+Five things use that walk
+([`src/Nix/Store/TreeWalk.hs`](../../src/Nix/Store/TreeWalk.hs) holds the
+walk and
+[`src/Nix/Store/NodeTree.hs`](../../src/Nix/Store/NodeTree.hs) its Windows
+drivers):
+
+- **Removing a tree**, which is a build directory, a scratch directory or
+  an output. A directory is deleted after its entries, each node by its
+  handle, and a link is deleted as itself with what it led to left alone.
+  A node that cannot be deleted fails the removal, naming it, and so does
+  one that another process holds open and does not let go of within the
+  wait above, which is left where it is.
+- **Making an output canonical** when it is registered, which removes each
+  node's extended attributes and alternate data streams and sets its time,
+  read-only attribute, owner and list, all through its handle, a directory
+  before its entries are listed. The extended attributes whose names begin
+  with `$KERNEL.` stay, since a process cannot set them and the system may
+  tag a file that ran, and a regular file's executable stream stays with its
+  content replaced by the marker's own, since only its presence says
+  anything and what a build wrote to it must not survive. An output whose
+  stream or attribute cannot be removed is refused where the removal is
+  denied, and fails the build otherwise. A slot's output is checked on that
+  same handle, node by node, before the node is changed ([An output a
+  slot made](#an-output-a-slot-made)).
+- **Rewriting an output's store paths**, in the bytes of its files and in
+  the names of its entries; a symbolic link's target is read and, where it
+  changes, replaced by path, which the creation of a link cannot avoid,
+  after the output is canonical and so no longer the slot's to change.
+- **Opening a kept build directory**, above.
+- **Telling whether a tree at a store path is the service's own**, where
+  nothing has registered the path. A slot can create an entry in the store
+  directory, so a tree found at the path of a derivation file or a source
+  that is not registered is taken as the service's only where every node
+  is owned by the service, SYSTEM or Administrators, no other account may
+  change one, and no file has another name. One that is not is removed, and
+  one the service cannot remove is moved, whole, to the store state
+  directory's `leftover` directory, so a planted root does not block its
+  path, unless another process holds a node of it open and does not let go,
+  which fails the removal, naming the node.
+
+The service writes the files it puts in a build directory for the builder
+(structured attributes and `passAsFile` files) through a handle on the
+directory, which is opened without following a link and refused when it is
+one. A file is made new there, so a name the slot has already taken, a link
+in its place included, fails the write and nothing is written through it.
+A file the service places at a store path, such as a derivation file, is
+written the same way to a new name made exclusively in the store directory
+and renamed over the path, so a node planted there is replaced and nothing
+is written into it.
+
 
 ### Who may connect
 
@@ -457,6 +631,16 @@ alone and only as it is written there. The group's entry is the only one
 that lets a slot create in the directory, so a slot making its output
 there shows a group's entry standing for its members'.
 
+The store is to lie on a local NTFS volume: a handover refuses one on a
+share of a file server, whose server decides who may open what, as it
+refuses a ReFS volume. A store path's lock file is in the `locks` directory
+of the state directory, which the service alone may write, and not beside
+the path as upstream keeps it, so that a slot cannot take the name of a lock
+file in the store directory, hold it open, or put a link in its place. A
+nova-nix release that keeps the lock beside the path and one that keeps it
+here do not exclude each other on a path, so a store is used by one or the
+other at a moment.
+
 ### A build's new entries
 
 What a build creates in the store directory takes nothing from it, so it
@@ -476,7 +660,9 @@ reading, creating and deleting in it.
 ### A valid path
 
 Registering a path ([`canonicalizeMetadata`][metadata]) walks each of its
-nodes, a link not followed and a directory after its entries. Each file
+nodes through their handles ([A tree a slot
+controls](#a-tree-a-slot-controls)), a link not followed and a directory
+before its entries. Each file
 and directory gets the read-only attribute and the store's modification
 time, and then each node, in one call, the service as its owner and a
 protected access list ([`validPathSddl`][access]): full control for the
@@ -488,6 +674,27 @@ flags, which Windows keeps on no such node. An access list is no part of
 a NAR, so the path's hash is unchanged. Every build, the one that made
 the path included, is refused each change the checks try, and each may
 read it.
+
+### An output a slot made
+
+Before an output of a slot's build is registered, the service checks each
+node on the handle it then changes it through, before the change, and
+requires every node to be the slot's: the slot owns it, whatever its number
+of names, and no entry of its access list grants a right that changes it
+(writing, appending, deleting, changing the list or the owner, in an entry
+that applies to the node or that it passes down) to an account but the
+slot, the service, SYSTEM and Administrators. The entries `CREATOR OWNER`
+and `OWNER RIGHTS` grant another account nothing and are not counted.
+Another account may have made the node or may write it after the build, and
+a node another account owns may be a link to a file the build had no
+business changing, so a node swapped for another after a separate check
+cannot be taken over. An output that fails is
+refused in upstream's words, `suspicious ownership or permission on` the
+output's path `for output` its name `; rejecting this build output` for its
+root, and `invalid ownership on file` and the node's path for a node in it,
+and nothing is registered. A node the service may not read is another's. A
+tool that gives a node a list granting a group write, as a POSIX
+emulation's `chmod` does, is refused for it.
 
 ### An output the service cannot read
 
@@ -557,6 +764,9 @@ slot](#who-builds-as-a-slot)). An install makes:
   covers the directory itself: a subdirectory of ProgramData, of
   `Windows\Temp` or of Public keeps the right to create that it inherited
   for Users from that directory, which a slot holds through Users.
+
+An install also gives back the slots a build set aside ([A slot set
+aside](#a-slot-set-aside)), which is no change to the machine to undo.
 
 Everything that refuses is found before the first change, and a step that
 fails undoes itself and each step before it, the last first, and the
@@ -632,23 +842,54 @@ The service `daemon install` registers keeps `SeChangeNotifyPrivilege`
 alone, so a shipped install still builds as the user and not as a slot: the
 path above runs only in a process that holds both privileges, which CI's
 test service does, and SYSTEM, LocalService and NetworkService do. The
-install is not to grant them until three gaps are closed:
+install is not to grant them until two gaps are closed:
 
-- **The service walks trees a slot controls by path.** Registering an
-  output and removing a build directory walk nodes the slot made, and a
-  slot can replace a node with a link between the walk's check and its use.
-  The walk is to go through handles that follow no link.
-- **An output's owner is not checked.** On POSIX the service checks that
-  what a build made belongs to its build user. On Windows nothing reads an
-  output's owner before registration takes it.
-- **The sweep passes over a process it cannot open.** A process of the build
-  that gives itself an access list granting the service nothing is left
-  running ([The sweep](#the-sweep)).
-
-A kept build directory is not yet opened to the user who asked for the
-build, and stays closed to everyone but the service and the slot: opening
-it passes an entry down a tree the slot controls, which the service is not
-to walk by path, so the opening waits for the walk through handles.
+- **A process can be started for a slot outside its job.** A process that
+  opened an output's node before the service made it canonical keeps its
+  access after, since access is checked when a node is opened and not at
+  each write, so while one can be started a slot gives no integrity to what
+  it built: not between builds, and not after the output is registered.
+  WMI's `Win32_Process.Create` starts one, and the `root\cimv2` namespace
+  grants Authenticated Users the right to execute its methods. DCOM, the
+  Task Scheduler (an S4U task), Secondary Logon and BITS can each start one
+  too. The install is to deny `nixbld` WMI's right, and local DCOM launch
+  and activation, and the other three are to be closed as well, so that
+  nothing starts a process for a slot outside its job. None is built: the
+  namespace's list is changed through WMI's own `__SystemSecurity` class,
+  which needs a COM client in the install, and the launch restriction is
+  one security descriptor in the registry for the whole machine, which a
+  deny entry for `nixbld` would have to be merged into without changing the
+  entries already there. Until then a process started outside the job is
+  ended and sets its slot aside, and a user allowed to build can set every
+  slot aside so that builds fail until the slots are given back ([A slot
+  set aside](#a-slot-set-aside)).
+- **A holder of an oplock can hold the service up for the bound, as often
+  as it has nodes to hold.** Any local account can request a read-handle
+  oplock on a store file, since store files are readable by everyone, and
+  the service may wait up to 35 seconds for each such file a collection has
+  to delete, holding the daemon's exclusive gate meanwhile, and for each
+  existing derivation file that writing the same derivation again makes
+  canonical, which sets its owner and access list. A slot can also plant a
+  file at a store path and hold it, so that the path cannot be cleared.
+  Neither is closed: the bound makes the cost finite, and a collection that
+  finds a held node skips it, but a holder that renews its oplock costs each
+  collection the bound again.
+- **An output's files are read by path, with no bound.** The scan for
+  references reads each file of an output by an open of its path, which
+  does not ask for the open to complete while an oplock break is pending, so
+  an exclusive oplock that a process of the slot holds on the file stalls
+  the scan until the holder acknowledges the break. A process of the slot
+  holds one after the build only where it survives the build, which the
+  entry on a process started for a slot outside its job describes, so the
+  stall is possible until process survival is closed.
+- **The sweep passes over a process it cannot open or whose token it cannot
+  query.** A process of the build that gives itself an access list granting
+  the service nothing is left running ([The sweep](#the-sweep)). A sweep
+  that counted such a process as of unknown account, and set the slot aside
+  while one is left, would set every slot aside wherever the helper cannot
+  query the token of a process of another account, which has not been
+  measured on a machine's stock processes; until it is, the sweep passes
+  such a process over.
 
 Not built: the `nixfod` group and its accounts, and the network rule's
 filters, which the install is to add and the uninstall to remove; the
@@ -673,11 +914,14 @@ Not designed:
   directory, and so do other directories that grant Users the right to
   create, such as `Windows\Tasks`, `Windows\tracing` and
   `Windows\System32\spool\drivers\color`: none is covered by an entry.
-- **An entry planted in the store directory.** The `nixbld` group's
+- **An entry planted at an output's path.** The `nixbld` group's
   create-only right lets a build create an entry at the path another
-  derivation's output will have, and lock it against the service. The
-  design covers an output whose registration fails, not an entry found
-  at an output's path before the build that is to write it.
+  derivation's output will have, and lock it against the service. What the
+  service writes at a derivation's or a source's path is made new and a
+  node found there that is not its own is removed or moved aside ([A tree a
+  slot controls](#a-tree-a-slot-controls)); the design covers an output
+  whose registration fails, not an entry found at an output's path before
+  the build that is to write it.
 
 Not yet shown, among others:
 
@@ -685,6 +929,11 @@ Not yet shown, among others:
 - that the user's processes at Medium integrity are refused by their
   access lists, since the process CI's checks try runs elevated, at High
   integrity, which refuses a build before its access list does;
+- that a name in a directory marked case sensitive is matched as it is
+  spelled, which the walk's opens leave to the volume and no test on such a
+  directory has run;
+- that an extended attribute is removed from an output's node, which no
+  test sets;
 - which account could end a process that grants the service nothing:
   the design names `SeDebugPrivilege`, and the owner's own rights,
   acting as the slot with its password and `SeTakeOwnershipPrivilege` are

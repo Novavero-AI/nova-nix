@@ -74,7 +74,10 @@ A lock file is created with a protected access list of its own, full
 control for the user, SYSTEM and Administrators and nothing for anyone
 else, since a lock can be taken through a handle opened only to read. A
 lock file already there that one of those accounts owns is given the
-same list when it is locked.
+same list when it is locked. The lock files of store paths are in the
+`locks` directory of `.nova-nix`, not beside the paths as upstream keeps
+them, since a build account may create an entry in the store directory and
+could take a lock file's name first.
 
 When a path is added, each file and directory in it gets the read-only
 attribute and one modification time. On a directory the attribute does

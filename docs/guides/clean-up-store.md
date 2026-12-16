@@ -72,7 +72,20 @@ Progress goes to stderr: `finding garbage collector roots...`, then
 which names the path under `/nix/store` wherever the store keeps its files. The last
 line goes to stdout and has the form `N store paths deleted, X MiB freed`. `N`
 counts every entry removed from the store directory, a path's lock file
-included.
+included where it is beside the path. On Windows the lock files are in
+`.nova-nix\locks`, and a collection removes those of paths that are neither
+live nor registered, without counting them.
+
+On Windows a path whose node another process holds open and does not let go
+of is skipped: the collection waits for that process at most 35 seconds for
+each node of it that is held, removes what it reached before that node,
+warns that what is left is removed by a later collection, does not count
+the path as deleted, and goes on to the next. The path is no longer
+registered by then, and the rest of its tree stays on disk until a later
+collection removes it as a tree with no registration. The bytes of the
+nodes removed before the held one are not counted. A delete of named
+paths (`store delete`) fails with the held node's error instead, naming the
+node.
 
 A collection waits while another process has the store open. A daemon is the
 exception: where `nova-nix daemon` serves the store, a collection opened
