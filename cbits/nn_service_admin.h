@@ -31,6 +31,18 @@ unsigned long nn_service_admin_elevated(int *elevated, const char **failed);
 
 #ifdef _WIN32
 
+/* The privileges a service that starts builds as build accounts
+ * (Nix.Builder.BuildUser) holds, as a multi-string like SERVICE_PRIVILEGES
+ * in nn_service_admin.c: the one every service keeps and the two that start
+ * a process as another account.  It names no SeImpersonatePrivilege, which
+ * a service holds unless its required privileges leave it out.  The
+ * install registers the service with the first alone; the Windows sandbox
+ * tests (test/cbits/nn_test_sandbox_windows.c) register theirs with all
+ * three, so that what they show of a build slot's start is shown under
+ * exactly the privileges a service that starts slots has. */
+#define NN_SERVICE_SLOT_PRIVILEGES \
+  L"SeChangeNotifyPrivilege\0SeAssignPrimaryTokenPrivilege\0SeIncreaseQuotaPrivilege\0"
+
 /* The service's name in a registry key, as the Event Log source's is, and
  * in the Service Control Manager's database, is at most this many UTF-16
  * units; a name with a path separator in it names no such key. */

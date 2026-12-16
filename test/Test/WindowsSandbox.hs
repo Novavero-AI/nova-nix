@@ -7,20 +7,24 @@
 -- holding the privileges that start a process as another account.  CI's
 -- Windows build runs the suite as an administrator
 -- ('windowsSandboxInstall'), given the runner's user, whose files, hive
--- and processes a build must not reach.  That run makes two slot
--- accounts with the batch logon right, and a test service that runs as
--- its virtual account with those privileges; lays out a directory that
--- only the service, SYSTEM and administrators may use, and writes there
--- what the checks are given, the slots' passwords among it; starts the
--- service, waits for it to stop, and prints the checks' log.  It removes
--- the service and the accounts, each one's rights first, however the
--- checks end.  The service ('windowsSandboxService') runs the checks as a
--- process of its own ('windowsSandboxAccounts'), which logs each slot on
--- as the service that runs builds does and runs the helper over the plans
+-- and processes a build must not reach.  That run makes the build
+-- accounts' group, two slot accounts in it, named as the installer names
+-- them and with the batch logon right, an administrator that is in no
+-- such group, and a test service that runs as its virtual account with
+-- those privileges; lays out a directory that only the service, SYSTEM
+-- and administrators may use, and writes there what the checks are given,
+-- the accounts' passwords among it; starts the service, waits for it to
+-- stop, and prints the checks' log.  It removes the service and the
+-- accounts, each one's rights first, however the checks end.  The service
+-- ('windowsSandboxService') runs the checks as a process of its own
+-- ('windowsSandboxAccounts'), which logs each slot on as the service that
+-- runs builds does ('Nix.Builder.BuildUser'), hands its token to the
+-- helper by duplication, and runs the helper over the plans
 -- 'Sandbox.renderWindowsPlan' writes, with the suite itself as the
--- builder ('windowsSandboxBuilder').  The suite's own run, as a user
--- without those privileges, checks that the probe and a run report the
--- step that needs them ('testWindowsSandboxIO').
+-- builder ('windowsSandboxBuilder'); and builds a derivation through
+-- "Nix.Builder" as the service does, in a slot of the group.  The suite's
+-- own run, as a user without those privileges, checks that the probe and
+-- a run report the step that needs them ('testWindowsSandboxIO').
 module Test.WindowsSandbox
   ( testWindowsSandboxIO,
     windowsSandboxInstallFlag,
@@ -47,15 +51,16 @@ module Test.WindowsSandbox
 where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (poll, wait, withAsync)
+import Control.Concurrent.Async (cancel, poll, wait, withAsync)
 import Control.Exception (IOException, bracket, finally, try)
 import Control.Monad (unless, void, when, (<=<))
 import Data.Bits ((.&.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Foldable (traverse_)
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (intercalate, isPrefixOf, sort)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -69,15 +74,25 @@ import Foreign.C.Types (CInt (..), CULLong (..), CULong (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Marshal.Array (allocaArray)
 import Foreign.Ptr (Ptr, nullPtr, ptrToWordPtr)
-import Foreign.Storable (peek)
+import Foreign.Storable (peek, poke)
 import GHC.IO.Handle (hDuplicateTo)
+import qualified Nix.Builder as Builder
+import qualified Nix.Builder.BuildDir as BuildDir
+import qualified Nix.Builder.BuildUser as BuildUser
 import qualified Nix.Builder.Sandbox as Sandbox
 import qualified Nix.Builder.Sandbox.Spawn as Spawn
+import Nix.Builder.Settings (MachineDefaults (..), UserPool (..), settingsBuildConfig)
+import Nix.Config (NixConfig (..), defaultNixConfig)
+import Nix.Daemon.BuildAccounts (passwordFilePath, passwordFromText, renderPasswordFile, slotName, slotNumber, stateDirectory)
+import Nix.Derivation (Derivation (..))
 import Nix.Logger (Logger, plainLogger)
-import Nix.Store (canonicalizeMetadata)
+import Nix.Store (Store (..), canonicalizeMetadata, closeStore, openStore)
 import Nix.Store.Access (Sid, createStoreDirectory, sidFromText, sidText)
 import Nix.Store.CaseSensitive (processCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
+import Nix.Store.Path (StoreDir (..), defaultStoreDir, storePathToFilePath, storePathToText)
+import Nix.Store.Path.Internal (StorePath (..))
+import Nix.Substituter (OpeningScope (..))
 import qualified NovaCache.Base64 as B64
 import Numeric (showHex)
 import qualified System.Directory as Dir
@@ -90,7 +105,7 @@ import qualified System.Info as SI
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (processWaitMicros, sandboxHelperVar, startWaitMicros, waitUntil, waitUntilWithin)
-import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
+import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, mkTestBuildDrv, runTest, runTestM, testDrvPath, testLogger)
 import Text.Read (readMaybe)
 
 -- ---------------------------------------------------------------------------
@@ -121,6 +136,9 @@ foreign import ccall unsafe "nova_test_lock"
 foreign import ccall unsafe "nova_test_account_remove"
   c_account_remove :: CWString -> Ptr CString -> IO CULong
 
+foreign import ccall unsafe "nova_test_account_grant"
+  c_account_grant :: CWString -> CWString -> Ptr CString -> IO CULong
+
 foreign import ccall unsafe "nova_test_service_install"
   c_service_install :: CWString -> CWString -> Ptr CWString -> Ptr CString -> IO CULong
 
@@ -137,8 +155,12 @@ foreign import ccall unsafe "nova_test_service_remove"
 foreign import ccall safe "nova_test_service_dispatch"
   c_service_dispatch :: CWString -> CWString -> IO CULong
 
-foreign import ccall unsafe "nova_test_account_logon"
-  c_account_logon :: CWString -> CWString -> Ptr CWString -> Ptr (Ptr ()) -> IO CULong
+-- The production calls a service makes for a slot (cbits/nn_build_slots.c).
+foreign import ccall unsafe "nn_slot_logon"
+  c_slot_logon :: CWString -> CWString -> CWString -> Ptr CWString -> Ptr (Ptr ()) -> Ptr CWString -> Ptr CString -> IO Word32
+
+foreign import ccall unsafe "nn_slot_lock_open"
+  c_slot_lock_open :: CWString -> Ptr (Ptr ()) -> Ptr CString -> IO Word32
 
 foreign import ccall unsafe "nova_test_close_handle"
   c_close_handle :: Ptr () -> IO CULong
@@ -260,9 +282,31 @@ fileNotFound = 2
 notAllAssigned :: Int
 notAllAssigned = 1300
 
+-- | @ERROR_LOGON_FAILURE@ and @ERROR_SHARING_VIOLATION@ (winerror.h): what
+-- a logon with a wrong password and the open of a lock another handle
+-- holds answer.
+logonFailure, sharingViolation :: Word32
+logonFailure = 1326
+sharingViolation = 32
+
+-- | What a logon answers for an account it will not give, which the
+-- production calls name (cbits/nn_build_slots.h): the account this process
+-- runs as, one that is an administrator, one whose token holds a
+-- privilege a standard user's does not and one whose token holds a group
+-- a build account's does not.
+ownAccountRefusal, administratorRefusal, privilegedRefusal, groupRefusal :: Word32
+ownAccountRefusal = 0x20000001
+administratorRefusal = 0x20000002
+privilegedRefusal = 0x20000003
+groupRefusal = 0x20000005
+
 -- | @SERVICE_STOPPED@ (winsvc.h).
 serviceStopped :: CULong
 serviceStopped = 1
+
+-- | The code a builder that fails once it is released ends with.
+failedBuildExitCode :: Int
+failedBuildExitCode = 7
 
 -- | The code a builder's crash raises (@nova_test_crash@).
 crashExceptionCode :: Word32
@@ -314,8 +358,9 @@ unreachedToken = 4
 unprivilegedChecksAs :: FilePath -> Sid -> IO [Bool]
 unprivilegedChecksAs helper system = do
   scratch <- Dir.getTemporaryDirectory
-  let plan = Sandbox.WindowsPlan (pathBytes scratch) unreachedToken system ordinaryMemoryCap []
-      runPlan rendered = fst <$> capturingBuildLog (\logger -> Spawn.runHelper logger helper rendered scratch ["cmd.exe"])
+  let command = ["cmd.exe"]
+      plan = Sandbox.WindowsPlan (pathBytes scratch) unreachedToken system (commandLineOf command) Nothing []
+      runPlan rendered = fst <$> capturingBuildLog (\logger -> Spawn.runHelper logger helper rendered scratch command)
   sequence
     [ runTestM "without the privileges that start a build as another account, the probe fails at enabling them, as a run does" $ do
         (code, out, _) <- Proc.readCreateProcessWithExitCode ((Proc.proc helper ["probe"]) {Proc.env = Just []}) ""
@@ -324,7 +369,7 @@ unprivilegedChecksAs helper system = do
           assertEqual "probe" (ExitFailure 1, Right (Just (Sandbox.StatusRecord Sandbox.ProbePrivileges notAllAssigned Nothing))) (code, Sandbox.parseStatus Sandbox.probeStageName (BS8.pack out))
             `andThen` assertEqual "run" (ExitFailure 1, Right (Just (Sandbox.StatusRecord Sandbox.WindowsStagePrivileges notAllAssigned Nothing))) (Spawn.hrExit run, windowsRecord (Spawn.hrStatus run)),
       runTestM "a plan the helper refuses is reported as the plan's" $ do
-        run <- runPlan (Sandbox.renderWindowsPlan plan {Sandbox.windowsPlanMemoryCap = 0})
+        run <- runPlan (Sandbox.renderWindowsPlan plan {Sandbox.windowsPlanMemoryCap = Just 0})
         pure (assertEqual "run" (ExitFailure 1, Right (Just (Sandbox.StatusRecord Sandbox.WindowsStagePlan einval Nothing))) (Spawn.hrExit run, windowsRecord (Spawn.hrStatus run)))
     ]
 
@@ -364,17 +409,35 @@ data SlotAccount = SlotAccount
   deriving (Show, Read)
 
 -- | What the checks the test service runs are given: the directory they
--- lay out, which holds their log; the helper; MSYS2's bash; the runner's
--- user; and the two slots' accounts.  The administrator's run writes it
--- in that directory, where the service, SYSTEM and administrators alone
--- may read it.
+-- lay out, which holds their log; the helper, which sits where only
+-- administrators can change it, as a process that can start a build as
+-- another account runs only a helper that does; a copy of it, in that
+-- directory, that an account other than the trusted ones owns; MSYS2's bash; the runner's
+-- user; the two slots' accounts; an administrator that is in no group of
+-- build accounts; an account in none that holds a privilege a standard
+-- user does not and one that raises the integrity level of its logon; an
+-- account in none that holds none and is in a local group of its own, with
+-- that group's name; a local group with no member; and a local group
+-- whose one member is no build account.  The service's account may not
+-- make an account or a group, so the administrator's run makes them all,
+-- and puts in the build accounts' group an account that is no slot's,
+-- which no password file names.  It writes this in that directory, where
+-- the service, SYSTEM and administrators alone may read it.
 data ServiceChecks = ServiceChecks
   { scRoot :: !FilePath,
     scHelper :: !FilePath,
+    scDistrusted :: !FilePath,
     scBash :: !FilePath,
     scVictim :: !Victim,
     scSlotOne :: !SlotAccount,
-    scSlotTwo :: !SlotAccount
+    scSlotTwo :: !SlotAccount,
+    scAdministrator :: !SlotAccount,
+    scPrivileged :: !SlotAccount,
+    scClockSetter :: !SlotAccount,
+    scGrouped :: !SlotAccount,
+    scGroupName :: !String,
+    scEmptyGroup :: !String,
+    scNoSlotsGroup :: !String
   }
   deriving (Show, Read)
 
@@ -401,8 +464,9 @@ servicePrefix = "nnsandbox"
 -- ---------------------------------------------------------------------------
 
 -- | The flag CI's step runs the suite with, as an administrator: the
--- directory the checks' directory is made in, the helper, MSYS2's bash,
--- and the runner's user ('Victim').
+-- directory the checks' directory is made in, the helper, which must be
+-- where only administrators can change it, a copy of it there that the
+-- runner's user owns, MSYS2's bash, and the runner's user ('Victim').
 windowsSandboxInstallFlag :: String
 windowsSandboxInstallFlag = "--windows-sandbox-install"
 
@@ -411,7 +475,7 @@ windowsSandboxInstallFlag = "--windows-sandbox-install"
 -- however the checks end; exit 0 only when every check passed.
 windowsSandboxInstall :: [String] -> IO ()
 windowsSandboxInstall args = case args of
-  [parent, helper, bash, sid, profile, temp, appData, pidText, onlyFile, profileFile]
+  [parent, helper, distrusted, bash, sid, profile, temp, appData, pidText, onlyFile, profileFile]
     | Just pid <- readMaybe pidText -> do
         hSetBuffering stdout LineBuffering
         tag <- T.pack . show <$> Proc.getCurrentPid
@@ -420,17 +484,27 @@ windowsSandboxInstall args = case args of
             service = servicePrefix <> tag
             command = unwords [quoted suite, windowsSandboxServiceFlag, T.unpack service, quoted (checksConfig root)]
             victim = Victim (T.pack sid) profile temp appData pid onlyFile profileFile
+            groupName = T.unpack (accountPrefix <> tag <> "grp")
+            emptyGroup = T.unpack (accountPrefix <> "empty" <> tag)
+            noSlotsGroup = T.unpack (accountPrefix <> "noslots" <> tag)
         code <-
           withBuildersGroup $
-            withAccount (accountPrefix <> tag <> "a") $ \one ->
-              withAccount (accountPrefix <> tag <> "b") $ \two ->
-                withService service command $ \serviceSid ->
-                  withChecksRoot root serviceSid $ do
-                    BS.writeFile (checksConfig root) (TE.encodeUtf8 (T.pack (show (ServiceChecks root helper bash victim one two))))
-                    runChecks service (checksLog root)
+            withAccount (slotName firstSlot) $ \one ->
+              withAccount (slotName secondSlot) $ \two ->
+                withAdministrator (accountPrefix <> tag <> "x") $ \administrator ->
+                  withPrivileged raisingPrivilege (accountPrefix <> tag <> "p") $ \privileged ->
+                    withPrivileged plainPrivilege (accountPrefix <> tag <> "c") $ \clockSetter ->
+                      withGrouped (accountPrefix <> tag <> "g") groupName $ \grouped ->
+                        withAccount (accountPrefix <> tag <> "s") $ \_ ->
+                          withGroup emptyGroup $
+                            withGrouped (accountPrefix <> tag <> "n") noSlotsGroup $ \_ ->
+                              withService service command $ \serviceSid ->
+                                withChecksRoot root serviceSid $ do
+                                  BS.writeFile (checksConfig root) (TE.encodeUtf8 (T.pack (show (ServiceChecks root helper distrusted bash victim one two administrator privileged clockSetter grouped groupName emptyGroup noSlotsGroup))))
+                                  runChecks service (checksLog root)
         exitWith code
   _ -> do
-    putStrLn ("usage: " <> windowsSandboxInstallFlag <> " PARENT HELPER BASH SID PROFILE TEMP APPDATA PID USER-ONLY-FILE PROFILE-FILE")
+    putStrLn ("usage: " <> windowsSandboxInstallFlag <> " PARENT HELPER DISTRUSTED-HELPER BASH SID PROFILE TEMP APPDATA PID USER-ONLY-FILE PROFILE-FILE")
     exitFailure
 
 -- | Run an action with a slot's account made for it, with the batch
@@ -445,6 +519,54 @@ withAccount name use = (makeAccount name >>= joined >>= use) `finally` removeAcc
         withCWString (T.unpack name) (succeeded ("adding " <> T.unpack name <> " to the group " <> buildersGroupName) <=< c_group_add group)
       pure account
 
+-- | The numbers of the two slots the checks make, which name their
+-- accounts as the installer names them ('slotName'): the password file a
+-- build reads an account's password from finds it by that number.
+firstSlot, secondSlot :: Int
+firstSlot = 1
+secondSlot = 2
+
+-- | Run an action with an account made for it that is an administrator
+-- and in no group of build accounts, and removed after it however the
+-- action ends.  Administrators is named in English, as the machines CI
+-- runs on name it.
+withAdministrator :: Text -> (SlotAccount -> IO a) -> IO a
+withAdministrator name use = (makeAccount name >>= elevated >>= use) `finally` removeAccount name
+  where
+    elevated account = do
+      withCWString "Administrators" $ \group ->
+        withCWString (T.unpack name) (succeeded ("adding " <> T.unpack name <> " to Administrators") <=< c_group_add group)
+      pure account
+
+-- | A privilege a standard user's token does not hold that raises the
+-- integrity level of a logon of the account that holds it, and one that
+-- does not: the checks make an account for each.
+raisingPrivilege, plainPrivilege :: Text
+raisingPrivilege = "SeBackupPrivilege"
+plainPrivilege = "SeSystemtimePrivilege"
+
+-- | Run an action with an account made for it that is in no group of
+-- build accounts and holds the privilege given, and removed after it, its
+-- rights first, however the action ends.
+withPrivileged :: Text -> Text -> (SlotAccount -> IO a) -> IO a
+withPrivileged extra name use = (makeAccount name >>= granted >>= use) `finally` removeAccount name
+  where
+    granted account = do
+      withCWString (T.unpack name) $ \wide -> withCWString (T.unpack extra) $ \privilege ->
+        succeededNaming "nova_test_account_grant" (T.unpack name) (c_account_grant wide privilege)
+      pure account
+
+-- | Run an action with a local group of the given name made for it and
+-- an account made for it that is in that group alone, both removed after
+-- it however the action ends, the account first.
+withGrouped :: Text -> String -> (SlotAccount -> IO a) -> IO a
+withGrouped name group use = withGroup group ((makeAccount name >>= joined >>= use) `finally` removeAccount name)
+  where
+    joined account = do
+      withCWString group $ \wide ->
+        withCWString (T.unpack name) (succeeded ("adding " <> T.unpack name <> " to the group " <> group) <=< c_group_add wide)
+      pure account
+
 -- | The build accounts' local group, the one the store names
 -- ("Nix.Store.Access"), which the checks make and every slot's account
 -- is a member of.
@@ -455,13 +577,27 @@ buildersGroupName = "nixbld"
 -- after it however the action ends.  A group of that name already on the
 -- machine fails the checks rather than being taken for theirs.
 withBuildersGroup :: IO a -> IO a
-withBuildersGroup action =
-  withCWString buildersGroupName $ \wide -> do
-    succeeded ("making the group " <> buildersGroupName) =<< c_group_make wide
+withBuildersGroup = withGroup buildersGroupName
+
+-- | Run an action with a local group of the given name made for it, with
+-- no member, and removed after it however the action ends.  A group of
+-- that name already on the machine fails the checks rather than being
+-- taken for theirs.
+withGroup :: String -> IO a -> IO a
+withGroup name action =
+  withCWString name $ \wide -> do
+    succeeded ("making the group " <> name) =<< c_group_make wide
     action `finally` (c_group_remove wide >>= reportRemoval)
   where
     reportRemoval code =
-      unless (code == 0) (putStrLn ("  removing the group " <> buildersGroupName <> " failed with Win32 error " <> show code))
+      unless (code == 0) (putStrLn ("  removing the group " <> name <> " failed with Win32 error " <> show code))
+
+-- | Run an action given the SID of the build accounts' group as the
+-- logon call takes it, the string form.
+withBuildersGroupSid :: (CWString -> IO a) -> IO a
+withBuildersGroupSid use = do
+  group <- buildersGroupSid
+  withCWString (T.unpack (sidText group)) use
 
 -- | The SID of the build accounts' group, which the administrator's run
 -- made.
@@ -613,7 +749,7 @@ redirectOutput logHandle = do
   hSetBuffering stdout LineBuffering
 
 -- | A build slot: its account, the account's SID, its primary token,
--- which this process holds inheritable for the helpers it starts, and the
+-- which this process holds and no helper it starts inherits, and the
 -- directory its builds start in.
 data Slot = Slot
   { slotAccount :: !SlotAccount,
@@ -634,10 +770,6 @@ data Fixture = Fixture
     fxSystemRoot :: !FilePath,
     fxRuns :: !(IORef Int)
   }
-
--- | The memory cap of a run whose builder needs room and no more.
-ordinaryMemoryCap :: Word64
-ordinaryMemoryCap = 1024 * mebibyte
 
 -- | The memory check's cap, and a commit beneath it and past it, in
 -- mebibytes.
@@ -688,7 +820,13 @@ accountChecks checks = do
   builders <- buildersGroupSid
   withSlot fixture (scSlotOne checks) $ \one ->
     withSlot fixture (scSlotTwo checks) $ \two ->
-      (<>) <$> accountCheckList fixture checks one two <*> storeAccountChecks fixture builders one two
+      concat
+        <$> sequence
+          [ accountCheckList fixture checks one two,
+            storeAccountChecks fixture builders one two,
+            slotChecks fixture checks one two,
+            buildChecks fixture checks one two
+          ]
 
 -- | Windows' directory where the environment does not say.
 defaultSystemRoot :: FilePath
@@ -727,9 +865,17 @@ withLogon account = bracket (logOn account) (void . c_close_handle . snd)
 
 logOn :: SlotAccount -> IO (Sid, Ptr ())
 logOn account =
-  withCWString (T.unpack (saName account)) $ \wideName -> withCWString (T.unpack (saPassword account)) $ \widePassword ->
-    alloca $ \sidOut -> alloca $ \tokenOut -> do
-      succeeded ("logging " <> T.unpack (saName account) <> " on") =<< c_account_logon wideName widePassword sidOut tokenOut
+  withCWString (T.unpack (saName account)) $ \wideName -> withCWString (T.unpack (saPassword account)) $ \widePassword -> withBuildersGroupSid $ \wideGroup ->
+    alloca $ \sidOut -> alloca $ \tokenOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
+      poke whyOut nullPtr
+      poke failedOut nullPtr
+      code <- c_slot_logon wideName widePassword wideGroup sidOut tokenOut whyOut failedOut
+      unless (code == 0) $ do
+        failed <- peek failedOut
+        named <- if failed == nullPtr then pure "nn_slot_logon" else peekCString failed
+        whyText <- peek whyOut
+        why <- if whyText == nullPtr then pure "" else (\what -> " (" <> T.unpack what <> ")") <$> takeWide whyText
+        ioError (userError (named <> why <> " for " <> T.unpack (saName account) <> " failed with Win32 error " <> show code))
       sidString <- takeWide =<< peek sidOut
       token <- peek tokenOut
       case sidFromText sidString of
@@ -748,22 +894,45 @@ data Run = Run
 nextRun :: Fixture -> IO Int
 nextRun fixture = atomicModifyIORef' (fxRuns fixture) (\count -> (count + 1, count + 1))
 
--- | The plan of a run in a slot: the slot's build directory, token and
--- SID, and the environment a builder here needs, whose @PATH@ is
--- System32.
-planFor :: Fixture -> Slot -> Sandbox.WindowsPlan
-planFor fixture slot =
+-- | The plan of a run of a command in a slot, given the value its token
+-- has in the helper: the slot's build directory, token and SID, the
+-- command's line, no memory cap, as a build has none, and the environment
+-- a builder here needs, whose @PATH@ is System32.
+planFor :: Fixture -> Slot -> [String] -> Word32 -> Sandbox.WindowsPlan
+planFor fixture slot command token =
   Sandbox.WindowsPlan
     { Sandbox.windowsPlanBuildDir = pathBytes (slotBuildDir slot),
-      Sandbox.windowsPlanToken = tokenValue (slotToken slot),
+      Sandbox.windowsPlanToken = token,
       Sandbox.windowsPlanSlot = slotSid slot,
-      Sandbox.windowsPlanMemoryCap = ordinaryMemoryCap,
+      Sandbox.windowsPlanCommandLine = commandLineOf command,
+      Sandbox.windowsPlanMemoryCap = Nothing,
       Sandbox.windowsPlanEnvironment = environmentWith fixture slot [system32 fixture]
     }
 
--- | A token's handle as a plan names it.
+-- | The command line of a command whose every word is quoted whole, which
+-- holds for a program's path, the flag and the paths an operation takes,
+-- none holding a quote or ending in a backslash.
+commandLineOf :: [String] -> BS.ByteString
+commandLineOf = pathBytes . unwords . map quoted
+
+-- | A token's handle as this process holds it, which a plan names only to
+-- show that the helper does not hold it.
 tokenValue :: Ptr () -> Word32
 tokenValue = fromIntegral . ptrToWordPtr
+
+-- | How a slot's token reaches a helper this process has started: the
+-- value it has there, or why it could not be given.
+type Handover = Proc.ProcessHandle -> IO (Either Text Word32)
+
+-- | The handover the service makes: the token duplicated into the
+-- helper's process, not inheritable.
+duplicating :: Ptr () -> Handover
+duplicating token child = BuildUser.duplicateToken child (BuildUser.SlotToken token)
+
+-- | The plan a helper is given for a command in a slot, changed as given,
+-- once the handover has reached it.
+planHanded :: Fixture -> Slot -> Handover -> (Sandbox.WindowsPlan -> Sandbox.WindowsPlan) -> [String] -> Proc.ProcessHandle -> IO (Either Text BS.ByteString)
+planHanded fixture slot handover change command child = fmap (Sandbox.renderWindowsPlan . change . planFor fixture slot command) <$> handover child
 
 -- | A builder's environment: Windows' directory, a @PATH@ of the
 -- directories given, and the slot's build directory as its temporary
@@ -790,11 +959,15 @@ powerShell systemRoot = systemRoot </> "System32" </> "WindowsPowerShell" </> "v
 pathBytes :: String -> BS.ByteString
 pathBytes = TE.encodeUtf8 . T.pack
 
--- | Run the helper over a command in a slot, the plan changed as given.
+-- | Run the helper over a command in a slot, its token duplicated into
+-- it, the plan changed as given.
 runCommand :: Fixture -> Slot -> (Sandbox.WindowsPlan -> Sandbox.WindowsPlan) -> [String] -> IO Run
-runCommand fixture slot change command = do
-  let plan = change (planFor fixture slot)
-  (run, logBytes) <- capturingBuildLog (\logger -> Spawn.runHelper logger (fxHelper fixture) (Sandbox.renderWindowsPlan plan) (slotBuildDir slot) command)
+runCommand fixture slot = runCommandHanding fixture slot (duplicating (slotToken slot))
+
+-- | 'runCommand' with the token reaching the helper as given.
+runCommandHanding :: Fixture -> Slot -> Handover -> (Sandbox.WindowsPlan -> Sandbox.WindowsPlan) -> [String] -> IO Run
+runCommandHanding fixture slot handover change command = do
+  (run, logBytes) <- capturingBuildLog (\logger -> Spawn.runHelperWith logger (fxHelper fixture) (planHanded fixture slot handover change command) (slotBuildDir slot) command)
   pure (Run (Spawn.hrExit run) (Spawn.hrStatus run) logBytes)
 
 -- | Run an action with a logger that keeps each build line it is given,
@@ -812,6 +985,10 @@ capturingBuildLog action = do
 -- arguments.
 runBuilder :: Fixture -> Slot -> (Sandbox.WindowsPlan -> Sandbox.WindowsPlan) -> [String] -> IO Run
 runBuilder fixture slot change operation = runCommand fixture slot change (builderCommand (fxBuilder fixture) operation)
+
+-- | 'runBuilder' with the token reaching the helper as given.
+runBuilderHanding :: Fixture -> Slot -> Handover -> (Sandbox.WindowsPlan -> Sandbox.WindowsPlan) -> [String] -> IO Run
+runBuilderHanding fixture slot handover change operation = runCommandHanding fixture slot handover change (builderCommand (fxBuilder fixture) operation)
 
 builderCommand :: FilePath -> [String] -> [String]
 builderCommand builder operation = builder : windowsSandboxBuilderFlag : operation
@@ -856,7 +1033,7 @@ accountCheckList fixture checks one two =
       runTestM "a build runs as its slot's account, on the window station of its logon, with a console, and each logon's station is its own" $ do
         first <- runBuilder fixture one id ["identity"]
         other <- runBuilder fixture two id ["identity"]
-        again <- withLogon (slotAccount one) $ \(_, token) -> runBuilder fixture one (\plan -> plan {Sandbox.windowsPlanToken = tokenValue token}) ["identity"]
+        again <- withLogon (slotAccount one) $ \(_, token) -> runBuilderHanding fixture one (duplicating token) id ["identity"]
         let stations = traverse (logged "station") [first, other, again]
         pure $
           ranOnLogonStation one first
@@ -885,8 +1062,8 @@ accountCheckList fixture checks one two =
       runTestM "a build's standard output and error are its log, and the helper exits as its builder does" $ do
         run <- runBuilder fixture one id ["echo", "7"]
         pure (ranAs (ExitFailure 7) run `andThen` assertEqual "log" "out\nerr\n" (runLog run)),
-      runTestM "each process of a build may commit memory up to the plan's cap and no more, and the helper says so in the log" $ do
-        let capped plan = plan {Sandbox.windowsPlanMemoryCap = cappedMemory}
+      runTestM "a plan that names a memory cap lets each process of a build commit up to it and no more, and the helper says so in the log" $ do
+        let capped plan = plan {Sandbox.windowsPlanMemoryCap = Just cappedMemory}
         under <- runBuilder fixture one capped ["commit", show underCapMebibytes]
         over <- runBuilder fixture one capped ["commit", show overCapMebibytes]
         let limitLine = "reached its memory limit of " <> BS8.pack (show cappedMemory) <> " bytes"
@@ -935,10 +1112,26 @@ accountCheckList fixture checks one two =
         pure $
           assertEqual "the lifeline: started, helper ended, processes gone, exit" (True, True, True, Just (ExitFailure endedBuildExitCode)) lifeline
             `andThen` assertEqual "the helper terminated: started, helper ended, processes gone" (True, True, True) (dropExit terminated),
+      runTestM "interrupting a run ends its build and sweeps the slot's account, a process started outside the build's job included" $ do
+        number <- nextRun fixture
+        let marker = slotBuildDir one </> ("interrupted-" <> show number)
+            release = marker <> ".release"
+            command = builderCommand (fxBuilder fixture) ["escape", marker, release]
+            withPowerShell plan = plan {Sandbox.windowsPlanEnvironment = powerShellEnvironment fixture one}
+            helped logger = Spawn.runHelperWith logger (fxHelper fixture) (planHanded fixture one (duplicating (slotToken one)) withPowerShell command) (slotBuildDir one) command
+        withAsync (capturingBuildLog helped) $ \build -> do
+          appeared <- waitUntilWithin startWaitMicros (Dir.doesFileExist marker)
+          written <- readEscaped marker
+          cancel build
+          case written of
+            Just (pid, _, _) -> do
+              gone <- waitUntil ((== 0) <$> c_process_running (fromIntegral pid))
+              pure (assertEqual "the process started outside the job is gone once the interrupted run has returned" True gone)
+            Nothing -> pure (Fail ("the process started through WMI wrote nothing, appeared " <> T.pack (show appeared))),
       runTestM "a step that fails is the one record on the status channel" $ do
         missing <- runCommand fixture one id [slotBuildDir one </> "absent.exe"]
-        otherToken <- runBuilder fixture one (\plan -> plan {Sandbox.windowsPlanToken = tokenValue (slotToken two)}) ["echo", "0"]
-        refused <- runBuilder fixture one (\plan -> plan {Sandbox.windowsPlanMemoryCap = 0}) ["echo", "0"]
+        otherToken <- runBuilderHanding fixture one (duplicating (slotToken two)) id ["echo", "0"]
+        refused <- runBuilder fixture one (\plan -> plan {Sandbox.windowsPlanMemoryCap = Just 0}) ["echo", "0"]
         pure $
           assertEqual "a program that does not exist" (ExitFailure 1, Right (Just (Sandbox.StatusRecord Sandbox.WindowsStageExec fileNotFound Nothing))) (reported missing)
             `andThen` assertEqual "another slot's token" (ExitFailure 1, Right (Just (Sandbox.StatusRecord Sandbox.WindowsStageTokenUser 0 Nothing))) (reported otherToken)
@@ -1187,6 +1380,337 @@ storeAccountChecks fixture builders one two = do
   either (\err -> putStrLn ("  removing " <> base <> ": " <> show (err :: IOException))) pure removed
   pure results
 
+-- ---------------------------------------------------------------------------
+-- What the service does for a slot
+-- ---------------------------------------------------------------------------
+
+-- | What logging an account on answers, the Win32 error or a refusal of
+-- the production call, 0 for a logon that was made, and the privilege or
+-- group a refusal for one names, empty for every other answer; its token
+-- and SID are released.
+logonOutcome :: SlotAccount -> IO (Word32, Text)
+logonOutcome account =
+  withCWString (T.unpack (saName account)) $ \wideName -> withCWString (T.unpack (saPassword account)) $ \widePassword -> withBuildersGroupSid $ \wideGroup ->
+    alloca $ \sidOut -> alloca $ \tokenOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
+      code <- c_slot_logon wideName widePassword wideGroup sidOut tokenOut whyOut failedOut
+      when (code == 0) $ do
+        void (takeWide =<< peek sidOut)
+        void (c_close_handle =<< peek tokenOut)
+      why <- peek whyOut
+      named <- if why == nullPtr then pure "" else takeWide why
+      pure (code, named)
+
+-- | What logging an account on answers ('logonOutcome'), without the
+-- privilege.
+logonCode :: SlotAccount -> IO Word32
+logonCode = fmap fst . logonOutcome
+
+-- | Open a slot's lock file as the service does, making it where it is
+-- missing: its handle, or the Win32 error that kept the file from being
+-- opened.
+openLock :: FilePath -> IO (Either Word32 (Ptr ()))
+openLock path =
+  withCWString path $ \wide -> alloca $ \lockOut -> alloca $ \failedOut -> do
+    code <- c_slot_lock_open wide lockOut failedOut
+    if code == 0 then Right <$> peek lockOut else pure (Left code)
+
+-- | Whether a lock file can be opened, which is no one else's holding it;
+-- the handle is closed again.
+lockFree :: FilePath -> IO Bool
+lockFree path = do
+  opened <- openLock path
+  traverse_ (void . c_close_handle) opened
+  pure (either (const False) (const True) opened)
+
+-- | The Win32 error a lock file's open answered, where it did.
+lockRefusal :: Either Word32 (Ptr ()) -> Maybe Word32
+lockRefusal = either Just (const Nothing)
+
+-- | The checks of what a service does for a slot before its build: the
+-- logon and what it refuses, the lock a slot is taken by, and the
+-- handover to the helper.
+slotChecks :: Fixture -> ServiceChecks -> Slot -> Slot -> IO [Bool]
+slotChecks fixture checks one two =
+  sequence
+    [ runTestM "a logon is refused for the account its process runs as, for an administrator and for a wrong password, each by its own error" $ do
+        let account = slotAccount one
+            misspelled = (slotAccount two) {saPassword = saPassword (slotAccount two) <> "x"}
+        own <- runBuilder fixture one id ["logon", T.unpack (saName account), T.unpack (saPassword account)]
+        administrator <- logonCode (scAdministrator checks)
+        wrong <- logonCode misspelled
+        pure $
+          ranAs ExitSuccess own
+            `andThen` assertEqual "the account the process runs as" (Just ownAccountRefusal) (fromIntegral <$> attempt own)
+            `andThen` assertEqual "an administrator" administratorRefusal administrator
+            `andThen` assertEqual "a wrong password" logonFailure wrong,
+      runTestM "a logon is refused for an account whose token holds a privilege a standard user's does not, naming it, whether or not the privilege raises the integrity level of the logon" $ do
+        raising <- logonOutcome (scPrivileged checks)
+        plain <- logonOutcome (scClockSetter checks)
+        pure
+          ( assertEqual "a privilege that raises the level" (privilegedRefusal, raisingPrivilege) raising
+              `andThen` assertEqual "a privilege that does not" (privilegedRefusal, plainPrivilege) plain
+          ),
+      runTestM "a logon is refused for an account whose token holds a group that is none of the build accounts' and the standard ones, naming it, and made for a slot's, which holds only those" $ do
+        (code, group) <- logonOutcome (scGrouped checks)
+        slot <- logonCode (slotAccount two)
+        pure $
+          assertEqual "the answer" groupRefusal code
+            `andThen` assertEqual ("the group it names, " <> group) True (T.pack (scGroupName checks) `T.isSuffixOf` group)
+            `andThen` assertEqual "a slot's logon" 0 slot,
+      runTestM "a slot's lock file is opened with no sharing: a second open is busy while the first handle lives, and free once it is closed" $ do
+        number <- nextRun fixture
+        let path = fxRoot fixture </> ("lock-" <> show number)
+        first <- openLock path
+        case first of
+          Left code -> pure (Fail ("the first open answered " <> T.pack (show code)))
+          Right lock -> do
+            second <- openLock path
+            traverse_ (void . c_close_handle) second
+            closed <- c_close_handle lock
+            third <- openLock path
+            traverse_ (void . c_close_handle) third
+            pure $
+              assertEqual "the first handle closed" 0 closed
+                `andThen` assertEqual "the second open" (Just sharingViolation) (lockRefusal second)
+                `andThen` assertEqual "an open once it is closed" Nothing (lockRefusal third),
+      runTestM "a lock handed to the helper stays held once the service closes its own handle, until the helper ends" $ do
+        number <- nextRun fixture
+        let path = fxRoot fixture </> ("lock-handed-" <> show number)
+            held = slotBuildDir one </> ("lock-handed-" <> show number)
+            release = held <> ".release"
+        opened <- openLock path
+        case opened of
+          Left code -> pure (Fail ("the open answered " <> T.pack (show code)))
+          Right lock -> do
+            let handover child = do
+                  token <- duplicating (slotToken one) child
+                  copy <- BuildUser.duplicateLock child (BuildUser.SlotLock lock)
+                  pure (token <* copy)
+            withAsync (runBuilderHanding fixture one handover id ["station-hold", held, release]) $ \build -> do
+              started <- waitUntil (Dir.doesFileExist held)
+              closed <- c_close_handle lock
+              during <- openLock path
+              traverse_ (void . c_close_handle) during
+              BS.writeFile release ""
+              finished <- timeout startWaitMicros (wait build)
+              after <- waitUntil (lockFree path)
+              pure $
+                assertEqual "the helper held the builder" True started
+                  `andThen` assertEqual "the service's handle closed" 0 closed
+                  `andThen` assertEqual "an open while the helper runs" (Just sharingViolation) (lockRefusal during)
+                  `andThen` assertEqual "the helper's run" (Just (ExitSuccess, "")) (fmap (\run -> (runExit run, runStatus run)) finished)
+                  `andThen` assertEqual "an open once the helper has ended" True after,
+      runTestM "a slot's token reaches the helper only by duplication: the handle's value in this process names nothing the helper holds" $ do
+        named <- runBuilderHanding fixture one (\_ -> pure (Right (tokenValue (slotToken one)))) id ["echo", "0"]
+        pure (assertEqual "the step that failed" (ExitFailure 1, Right (Just Sandbox.WindowsStageToken)) (runExit named, fmap (fmap Sandbox.recordStage) (windowsRecord (runStatus named))))
+    ]
+
+-- | Builds through "Nix.Builder" as the service does them, with the
+-- configuration the settings give a process that can start a build as
+-- another account: in a store of its own, with the build accounts' group
+-- named and the two slots' passwords in the password file of the store's
+-- state directory, which holds the pool.
+buildChecks :: Fixture -> ServiceChecks -> Slot -> Slot -> IO [Bool]
+buildChecks fixture checks one two = do
+  putStrLn "builder/build-slots"
+  tag <- Proc.getCurrentPid
+  let base = takeDrive (fxSystemRoot fixture) </> ("nova-nix-slot-build-" <> show tag)
+      missingGroup = "nnslotabsent" <> show tag
+  results <- bracket (openStore testLogger (StoreDir (base </> "store"))) closeStore $ \store -> do
+    let storeDir = stDir store
+        pool = BuildUser.userPoolDir (stateDirectory (unStoreDir storeDir))
+        machine helper =
+          MachineDefaults
+            { mdCores = 1,
+              mdExtraPlatforms = Set.empty,
+              mdSandboxHelper = helper,
+              mdSandboxShell = Set.empty,
+              mdPrivilege = BuildUser.CanStartAsAccount,
+              mdUserPool = Just InStoreState,
+              mdCaFile = Nothing
+            }
+        -- The build configuration the settings give this process, the
+        -- helper found or not, with the settings changed as given.
+        configured helper change = settingsBuildConfig (machine helper) OpeningsPerRun (change defaultNixConfig) storeDir
+        withHelper = configured (Just (fxHelper fixture))
+        sandboxSetting mode config = config {ncSandbox = Just mode}
+        groupSetting group config = config {ncBuildUsersGroup = Just group}
+        output letter = StorePath (T.replicate 32 (T.singleton letter)) "slot-build"
+        onDisk = storePathToFilePath storeDir
+        derivationRunning operation path =
+          let drv = mkTestBuildDrv "" path ""
+           in drv
+                { drvBuilder = pathBytes (fxBuilder fixture),
+                  drvArgs = BS8.pack windowsSandboxBuilderFlag : map pathBytes operation,
+                  drvEnv = Map.insert "SystemRoot" (pathBytes (fxSystemRoot fixture)) (drvEnv drv)
+                }
+        derivation = derivationRunning ["make-output"]
+        built config drv = Builder.buildDerivation config store drv testDrvPath
+        slotSids = map (sidText . slotSid) [one, two]
+        slotsFree = and <$> traverse (waitUntil . lockFree . (pool </>) . T.unpack) slotSids
+        passwordEntry account = (,) <$> slotNumber (saName account) <*> passwordFromText (saPassword account)
+        -- A build that must have run as one of the two slots, and given it back.
+        asSlot label config path drv = do
+          result <- built config drv
+          case result of
+            Builder.BuildFailure message _ -> pure (Fail (label <> ": the build failed: " <> bytesText message))
+            Builder.BuildSuccess _ -> do
+              user <- TE.decodeUtf8Lenient <$> BS.readFile (onDisk path)
+              given <- slotsFree
+              pure (assertEqual (label <> ": the account it ran as is a slot's") True (user `elem` slotSids) `andThen` assertEqual (label <> ": each slot's lock free again") True given)
+        -- A build that must have been refused with a reason holding each of
+        -- the texts, and made no output.
+        refusedWith label config path drv wanted = do
+          result <- built config drv
+          made <- Dir.doesPathExist (onDisk path)
+          pure $ case result of
+            Builder.BuildFailure message _ ->
+              assertEqual (label <> ": the reason, " <> bytesText message) True (all (`T.isInfixOf` bytesText message) wanted)
+                `andThen` assertEqual (label <> ": its output made") False made
+            Builder.BuildSuccess _ -> Fail (label <> ": the build ran")
+        everySetting = [("sandbox = false", Sandbox.SandboxDisabled), ("sandbox = relaxed", Sandbox.SandboxRelaxed), ("sandbox = true", Sandbox.SandboxEnabled)]
+        allOf = foldr andThen Pass
+    entries <- maybe (ioError (userError "a slot's account is not named as the password file names one")) pure (traverse passwordEntry [scSlotOne checks, scSlotTwo checks])
+    BS.writeFile (passwordFilePath (unStoreDir storeDir)) (renderPasswordFile entries)
+    sequence
+      [ runTestM "a build as the service runs as a slot of the build accounts' group under every sandbox setting, and gives its slot back" $
+          allOf <$> traverse (\((label, mode), letter) -> asSlot label (withHelper (sandboxSetting mode)) (output letter) (derivation (output letter))) (zip everySetting "abc"),
+        runTestM "a build whose sandbox helper cannot be found is refused with the reason, and not run as the service" $ do
+          let path = output 'd'
+          refusedWith "no helper" (configured Nothing id) path (derivation path) ["builds run as a build account, which needs the sandbox helper"],
+        runTestM "a derivation that sets __noChroot is refused under sandbox = true, and runs as a slot under relaxed as every build does" $ do
+          let noChroot path = let drv = derivation path in drv {drvEnv = Map.insert "__noChroot" "1" (drvEnv drv)}
+              enabled = output 'f'
+              relaxed = output 'g'
+          refused <- refusedWith "sandbox = true" (withHelper (sandboxSetting Sandbox.SandboxEnabled)) enabled (noChroot enabled) ["__noChroot"]
+          allowed <- asSlot "sandbox = relaxed" (withHelper (sandboxSetting Sandbox.SandboxRelaxed)) relaxed (noChroot relaxed)
+          pure (refused `andThen` allowed),
+        runTestM "a group of build accounts that is missing, has no members or has none that is a build account refuses the build, naming the privileges that make this process build as one and the two ways out" $ do
+          let missing = output 'h'
+              empty = output 'i'
+              noSlots = output 'p'
+              wanted reason = [reason, "SeAssignPrimaryTokenPrivilege", "nova-nix daemon install", "'build-users-group =' in nix.conf"]
+          refusedMissing <- refusedWith "a missing group" (withHelper (groupSetting (BS8.pack missingGroup))) missing (derivation missing) (wanted "does not exist")
+          refusedEmpty <- refusedWith "a group with no members" (withHelper (groupSetting (BS8.pack (scEmptyGroup checks)))) empty (derivation empty) (wanted "has no members")
+          refusedNoSlots <- refusedWith "a group of members that are no build account" (withHelper (groupSetting (BS8.pack (scNoSlotsGroup checks)))) noSlots (derivation noSlots) (wanted "none is a build account")
+          pure (refusedMissing `andThen` refusedEmpty `andThen` refusedNoSlots),
+        runTestM "a process whose own configuration sets no group of build accounts builds as itself, as root does with the setting empty, where sandbox = true says there is no build account to sandbox in and sandbox-fallback decides" $ do
+          let ownAccount = sidText (fxService fixture)
+              noGroup = groupSetting ""
+              asService label config letter = do
+                result <- built config (derivation (output letter))
+                case result of
+                  Builder.BuildFailure message _ -> pure (Fail (label <> ": the build failed: " <> bytesText message))
+                  Builder.BuildSuccess _ -> do
+                    user <- TE.decodeUtf8Lenient <$> BS.readFile (onDisk (output letter))
+                    pure (assertEqual (label <> ": the account it ran as is the process's own") ownAccount user)
+              refusing config = config {ncSandboxFallback = False}
+          ranAsItself <- traverse (\((label, mode), letter) -> asService label (withHelper (sandboxSetting mode . noGroup)) letter) (zip everySetting "jkl")
+          refused <- refusedWith "sandbox = true and no fallback" (withHelper (refusing . sandboxSetting Sandbox.SandboxEnabled . noGroup)) (output 'q') (derivation (output 'q')) ["'build-users-group' names no group", "--no-sandbox"]
+          pure (allOf ranAsItself `andThen` refused),
+        runTestM "an account in the group that is no build slot's, holding no password, is never taken for one: with both slots taken the build waits, and runs as a slot once one is free" $ do
+          said <- newIORef []
+          let path = output 'm'
+              recording = store {stLogger = plainLogger (\_ line -> atomicModifyIORef' said (\earlier -> (line : earlier, ()))) (const (pure ()))}
+              waiting = TE.encodeUtf8 (BuildUser.waitingForBuildUserMessage (storePathToText defaultStoreDir testDrvPath))
+          -- The slots' locks are taken, so that the pool has to pass over
+          -- each of them, and the stray account after them, to find a slot.
+          held <- traverse (openLock . (pool </>) . T.unpack) slotSids
+          case sequence held of
+            Left code -> pure (Fail ("a slot's lock could not be taken: Win32 error " <> T.pack (show code)))
+            Right handles -> do
+              remaining <- newIORef handles
+              let release = do
+                    open <- readIORef remaining
+                    writeIORef remaining []
+                    traverse_ (void . c_close_handle) open
+                  outcome = withAsync (Builder.buildDerivation (withHelper id) recording (derivation path) testDrvPath) $ \build -> do
+                    announced <- waitUntil ((waiting `elem`) <$> readIORef said)
+                    early <- poll build
+                    release
+                    result <- timeout (2 * startWaitMicros) (wait build)
+                    messages <- readIORef said
+                    pure (announced, isNothing early, result, length (filter (== waiting) messages))
+              (announced, waited, result, announcements) <- outcome `finally` release
+              case result of
+                Just (Builder.BuildSuccess _) -> do
+                  user <- TE.decodeUtf8Lenient <$> BS.readFile (onDisk path)
+                  given <- slotsFree
+                  pure $
+                    assertEqual "the build said it waited for a free build user" True announced
+                      `andThen` assertEqual "it said so once" 1 announcements
+                      `andThen` assertEqual "it was still waiting, not failed for the stray account" True waited
+                      `andThen` assertEqual "then it ran as a slot" True (user `elem` slotSids)
+                      `andThen` assertEqual "each slot's lock free again" True given
+                Just (Builder.BuildFailure message _) -> pure (Fail ("the build failed: " <> bytesText message))
+                Nothing -> pure (Fail "the build did not finish once a slot was free"),
+        runTestM "a logon for an account other than the one the slot's lock was taken for is refused, naming the mismatch" $ do
+          group <- buildersGroupSid
+          let member = BuildUser.Member {BuildUser.memberAccount = TE.encodeUtf8 (saName (scSlotOne checks)), BuildUser.memberUid = slotSid two, BuildUser.memberGid = group, BuildUser.memberGroups = []}
+          result <- BuildUser.logOn (passwordFilePath (unStoreDir storeDir)) member
+          case result of
+            Left reason -> pure (assertEqual ("the refusal, " <> reason) True ("renamed or made again" `T.isInfixOf` reason))
+            Right (BuildUser.SlotToken token) -> do
+              void (c_close_handle token)
+              pure (Fail "the logon was made"),
+        runTestM "a helper that sits in a directory an account other than SYSTEM, Administrators and TrustedInstaller owns is not run with the privileges that start a build as a build account: the build is refused with the reason" $ do
+          let path = output 'w'
+              distrusted = fxRoot fixture </> "distrusted-helper"
+              copy = distrusted </> takeFileName (fxHelper fixture)
+          Dir.createDirectoryIfMissing True distrusted
+          Dir.copyFile (fxHelper fixture) copy
+          refused <- refusedWith "a helper the service made" (configured (Just copy) id) path (derivation path) ["the sandbox helper cannot be trusted", "cannot be trusted as the program the service runs"]
+          Dir.removePathForcibly distrusted
+          pure refused,
+        -- The directory is the one the trusted helper is in, so the file
+        -- is the only thing that can be refused, and the refusal names it
+        -- as Windows spells its path, whatever the case.
+        runTestM "a helper whose own owner is none of those, in a directory that is trusted, is refused, and the refusal names the file" $ do
+          let path = output 'x'
+              file = scDistrusted checks
+          result <- built (configured (Just file) id) (derivation path)
+          made <- Dir.doesPathExist (onDisk path)
+          pure $ case result of
+            Builder.BuildFailure message _ ->
+              assertEqual ("the reason, " <> bytesText message) True (all (`T.isInfixOf` T.toLower (bytesText message)) ["the sandbox helper cannot be trusted", "cannot be trusted as the program the service runs", T.toLower (T.pack file)])
+                `andThen` assertEqual "its output made" False made
+            Builder.BuildSuccess _ -> Fail "a helper the runner owns was run",
+        runTestM "a failed build's directory is closed to every other account while the build runs and stays closed when it is kept, as is what it made" $ do
+          let path = output 'n'
+              dir = BuildDir.buildDirFor storeDir path
+              held = dir </> "held"
+              release = dir </> "release"
+              service = sidText (fxService fixture)
+              -- The accounts a node's DACL names.
+              grantees node = do
+                dacl <- try (DirDacl.entryDacl node)
+                pure $ case dacl of
+                  Left (failure :: IOException) -> Left (T.pack (show failure))
+                  Right found -> Right (Set.fromList (mapMaybe DirDacl.deSid (maybe [] DirDacl.daclEntries found)))
+              -- The service and one slot, on the directory and on a file made
+              -- in it, which no other account is named on.
+              closed during = case during of
+                [Right onDir, Right onFile] -> onDir == onFile && Set.delete service onDir `elem` map Set.singleton slotSids
+                _ -> False
+              keeping = withHelper (\config -> config {ncKeepFailed = True})
+          withAsync (built keeping (derivationRunning ["fail-after", held, release] path)) $ \build -> do
+            started <- waitUntil (Dir.doesFileExist held)
+            during <- traverse grantees [dir, held]
+            BS.writeFile release ""
+            result <- timeout startWaitMicros (wait build)
+            after <- traverse grantees [dir, held]
+            kept <- Dir.doesDirectoryExist dir
+            pure $
+              assertEqual "the build held its directory" True started
+                `andThen` assertEqual ("the service and one slot alone are named while the build runs, which read " <> T.pack (show during)) True (closed during)
+                `andThen` assertEqual "the build failed" True (case result of Just (Builder.BuildFailure _ _) -> True; _ -> False)
+                `andThen` assertEqual "its directory is kept" True kept
+                `andThen` assertEqual ("the service and one slot alone are named once it is kept, which read " <> T.pack (show after)) True (closed after)
+      ]
+  removed <- try (Dir.removePathForcibly base)
+  either (\err -> putStrLn ("  removing " <> base <> ": " <> show (err :: IOException))) pure removed
+  pure results
+
 -- | The rights a node's DACL grants (winnt.h): @FILE_ALL_ACCESS@,
 -- @FILE_GENERIC_READ | FILE_GENERIC_EXECUTE@, the build accounts' group's
 -- create-only grant on the store's directory, and @READ_CONTROL@.
@@ -1293,9 +1817,9 @@ heldBuild fixture slot stop = do
   number <- nextRun fixture
   let pids = slotBuildDir slot </> ("held-" <> show number)
       logPath = fxRoot fixture </> ("run-" <> show number <> ".log")
-      plan = planFor fixture slot
+      command = builderCommand (fxBuilder fixture) ["hold", pids]
       spec =
-        (Proc.proc (fxHelper fixture) ("run" : builderCommand (fxBuilder fixture) ["hold", pids]))
+        (Proc.proc (fxHelper fixture) ("run" : command))
           { Proc.cwd = Just (slotBuildDir slot),
             Proc.env = Just [],
             Proc.std_in = Proc.CreatePipe,
@@ -1305,7 +1829,8 @@ heldBuild fixture slot stop = do
     spawned <- Proc.createProcess spec {Proc.std_err = Proc.UseHandle logHandle}
     case spawned of
       (Just planIn, Just statusOut, _, process) -> do
-        BS.hPut planIn (Sandbox.renderWindowsPlan plan) *> hFlush planIn
+        plan <- either (ioError . userError . T.unpack) pure =<< planHanded fixture slot (duplicating (slotToken slot)) id command process
+        BS.hPut planIn plan *> hFlush planIn
         started <- waitUntil (Dir.doesFileExist pids)
         written <- readPids pids
         let running = maybe [] (\(builderPid, held) -> [builderPid, held]) written
@@ -1342,6 +1867,13 @@ windowsSandboxBuilder operation = case operation of
     BS8.hPutStr stdout "out\n" *> hFlush stdout
     BS8.hPutStr stderr "err\n"
     exitWith (if code == 0 then ExitSuccess else ExitFailure code)
+  ["logon", name, password] -> do
+    code <- logonCode (SlotAccount (T.pack name) (T.pack password))
+    logLine ("result", T.pack (show code))
+  ["make-output"] -> do
+    user <- wideResult c_token_user
+    target <- lookupEnv "out"
+    maybe exitFailure (\path -> BS.writeFile path (TE.encodeUtf8 user)) target
   ["identity"] -> do
     user <- wideResult c_token_user
     station <- userObjectName 0
@@ -1356,6 +1888,10 @@ windowsSandboxBuilder operation = case operation of
     writeWhole held (BS8.unlines [field "name" station, field "open" (T.pack (show own)), field "dacl" dacl])
     released <- waitUntilWithin startWaitMicros (Dir.doesFileExist release)
     unless released exitFailure
+  ["fail-after", held, release] -> do
+    writeWhole held ""
+    void (waitUntilWithin startWaitMicros (Dir.doesFileExist release))
+    exitWith (ExitFailure failedBuildExitCode)
   ["open-station", name] -> attemptOn name c_open_station
   ["commit", mebibytesText] | Just mebibytes <- readMaybe mebibytesText -> do
     code <- c_commit (fromIntegral (mebibytes * mebibyte))

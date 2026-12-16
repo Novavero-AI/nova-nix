@@ -5,6 +5,9 @@
 -- | Build users: the accounts a build runs as when nova-nix runs as root,
 -- as upstream's do, so that a builder can change neither the store nor
 -- another build, and every process it leaves can be found by its user.
+-- On Windows they are build slots: the local accounts @nixbld1@ to
+-- @nixbldN@ that @nova-nix daemon install@ makes, one of which the
+-- process that can start a build as another account takes for each build.
 --
 -- == The setting
 --
@@ -12,8 +15,18 @@
 -- Upstream defaults it to @nixbld@ for root and to nothing for anyone
 -- else, and builds as its members only when it runs as root on Linux or
 -- macOS ('buildUsersFor'); a build run otherwise runs as the user nova-nix
--- runs as.  A daemon is to refuse a connection from a peer whose primary
--- group is the one the setting names ('peerInBuildUsersGroup').
+-- runs as.  On Windows root's counterpart is a process whose token holds
+-- the two privileges that start a process as another account,
+-- @SeAssignPrimaryTokenPrivilege@ and @SeIncreaseQuotaPrivilege@
+-- ('CanStartAsAccount'): it defaults the group to @nixbld@ too, and builds
+-- as its members.  Where its own configuration sets the group to nothing
+-- it builds as its own account, as upstream's root does with the setting
+-- empty.  The group a daemon's client sends is never applied on Windows
+-- (@Nix.Daemon.Ops.applyClientSettings@).  A daemon is to refuse a
+-- connection from a peer whose primary group is the one the setting names
+-- ('peerInBuildUsersGroup'); on Windows the daemon's admission of an
+-- account does so by the groups the account belongs to
+-- ("Nix.Daemon.Auth").
 --
 -- == The pool
 --
@@ -25,13 +38,52 @@
 -- t'UserDatabase', a capability record, so the rules run over a model of
 -- the user database in tests ('acquireBuildUser'), and a build waits,
 -- polling as upstream does, while every member is taken ('withBuildUser').
+-- A member is identified by a number on POSIX and by a SID on Windows, and
+-- the choice is the same over either.
+--
+-- == Build slots
+--
+-- On Windows the pool is the directory @userpool@ in the store's state
+-- directory, and a member's lock is a file named by its SID that the
+-- process opens with no sharing at all, which Windows refuses every other
+-- open of for as long as one handle to the file exists, the sandbox
+-- helper's duplicate of it included, so a slot stays taken until the
+-- helper's handle is closed, which is when the helper ends, even if the
+-- process that took the slot has ended first.  The pool is the store's, in
+-- its state directory beside the password file: one service serves one
+-- store on a machine, and the services of two stores would share the
+-- accounts and take no lock of each other's.  Only the members of the
+-- group that are build accounts, which the password file holds a
+-- password for, are slots ('poolMembers').
+--
+-- The slot's account is then logged on as a batch job with the password
+-- the install wrote to the password file.  The password is read at each
+-- logon and is not kept past it, but it lives in the service's memory as
+-- text and as the wide string the logon call takes, and the runtime
+-- reclaims its copies when it does.  The token's default access list
+-- grants full control to SYSTEM, the service and the slot.  The logon is
+-- refused for an account that is the service's own, whose token holds
+-- Administrators, a privilege a standard user's does not, or a group but
+-- the build accounts' and the ones a batch logon of a local account
+-- holds, or runs above the Medium integrity level, and for one that is
+-- not the account the slot's lock was taken for ('checkLogonSid'), which
+-- a rename of the account while a build waited would make.  The token is
+-- never inheritable: the helper is started, and then the token and the lock are
+-- duplicated into the helper's process ('handOverSlot') before the plan
+-- that names the token is written, so a helper that ends first takes them
+-- with it and no other process the service starts holds them.  When the
+-- build ends and the helper is gone, the build directory is removed or
+-- kept, the service closes the token, and its own handle on the lock last.
 --
 -- == The processes
 --
 -- Every process of the build user is killed before its build starts and
 -- after it ends ('killBuildUser'), as upstream kills them, so a process a
--- builder left behind cannot outlive its build or reach the next one.  A
--- builder outside the sandbox is started as the build user by a small C
+-- builder left behind cannot outlive its build or reach the next one.  On
+-- Windows the sandbox helper ends every process of the slot's account
+-- before it starts the builder and after the build, so 'killBuildUser'
+-- does nothing there.  A builder outside the sandbox is started as the
+-- build user by a small C
 -- shim that drops to the user between the fork and the exec
 -- ('spawnAsBuildUser'), with the groups looked up beforehand, since the
 -- process library can drop to another user only by looking the user up in
@@ -57,6 +109,7 @@ module Nix.Builder.BuildUser
     buUid,
     buGid,
     buSupplementaryGids,
+    buildUserSid,
     Member (..),
     UserDatabase (..),
     acquireBuildUser,
@@ -64,9 +117,20 @@ module Nix.Builder.BuildUser
     waitingForBuildUserMessage,
     pollIntervalMicros,
 
+    -- * Handing a slot to the sandbox helper
+    SlotToken (..),
+    SlotLock (..),
+    logOn,
+    handOverSlot,
+    duplicateToken,
+    duplicateLock,
+    checkLogonSid,
+    poolMembers,
+
     -- * A build user's processes and files
     killBuildUser,
     giveToBuildUser,
+    giveBuildDirToBuildUser,
     runAsBuildUser,
     runAsInvoker,
     openStoreToBuildUsers,
@@ -77,24 +141,49 @@ module Nix.Builder.BuildUser
   )
 where
 
+import Control.Concurrent (threadDelay)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
+import Foreign.Ptr (Ptr, nullPtr)
+import Nix.Daemon.BuildAccounts (slotNumber)
+import Nix.Logger (Logger, logMessage)
+import Nix.Store.Access (Sid, sidText)
 import System.Exit (ExitCode (..))
-import qualified System.FilePath.Posix as PosixPath
+import qualified System.Process as Proc
 
 #if defined(mingw32_HOST_OS)
 
+import Control.Exception (IOException, bracket, displayException, finally, mask, onException, try)
+import Control.Monad (unless, void, when)
+import Data.Bits (toIntegralSized)
+import Data.Foldable (for_)
+import Data.Maybe (fromMaybe)
+import Data.Traversable (for)
+import Foreign.C.String (CString, CWString, peekCString, peekCWString, peekCWStringLen, withCWString)
+import Foreign.C.Types (CInt (..))
+import Foreign.Marshal.Alloc (alloca)
+import Foreign.Marshal.Array (advancePtr, lengthArray0)
+import Foreign.Marshal.Utils (maybePeek)
+import Foreign.Ptr (ptrToWordPtr)
+import Foreign.Storable (peek)
 import Nix.Builder.Protection (Protections)
-import Nix.Logger (Logger)
+import Nix.Daemon.BuildAccounts (Password, parsePasswordFile, passwordFileName, passwordText)
+import Nix.Store.Access (DirAccess (ParentAccess), createDirectoryWith, giveSlotDirectory, sidFromText)
+import Nix.Store.Win32Path (win32FilePath)
+import System.FilePath (takeDirectory, (</>))
+import System.IO.Error (ioeGetErrorString, isAlreadyExistsError, isUserError)
+import System.Process.Internals (ProcessHandle__ (..), withProcessHandle)
+import System.Win32.File (closeHandle)
+import System.Win32.Types (ErrCode, failWith, getErrorMessage, localFree)
 
 #else
 
-import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, bracket, displayException, finally, mask, onException, try, uninterruptibleMask_)
 import Control.Monad (unless, void)
 import Data.Bits (complement, (.&.))
@@ -105,7 +194,6 @@ import Foreign.C.Types (CInt (..), CUInt (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Marshal.Array (withArray0, withArrayLen)
 import Foreign.Marshal.Utils (fromBool, withMany)
-import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
 import qualified GHC.Foreign as GHC
 import GHC.IO.Encoding (getFileSystemEncoding)
@@ -114,7 +202,6 @@ import GHC.IO.Handle.FD (handleToFd)
 import Nix.Builder.Log (childErrorStatus, execFailureOutput, logOutput, openLogPipe, streamBuildLog)
 import Nix.Builder.Protection (NewPrivileges (..), Personality (..), ProtectionStep (..), Protections (..), SyscallFilter (..))
 import Nix.Builder.Sandbox (errnoSuffix, protectionFailureMessage, setupContext)
-import Nix.Logger (Logger, logMessage)
 import System.Directory (createDirectoryIfMissing)
 import System.FileLock (FileLock, SharedExclusive (Exclusive), tryLockFile, unlockFile)
 import System.FilePath (dropTrailingPathSeparator, takeDirectory, (</>))
@@ -139,30 +226,58 @@ import Foreign.Storable (poke)
 -- The setting
 -- ---------------------------------------------------------------------------
 
--- | Whether nova-nix runs as root, which upstream's build users need.
-data ProcessPrivilege = RunsAsRoot | RunsUnprivileged
+-- | What a process may do about the accounts builds run as, which
+-- upstream's build users need of root.
+data ProcessPrivilege
+  = -- | It runs as root, upstream's test, on Linux and macOS.
+    RunsAsRoot
+  | -- | Its token holds both privileges that start a process as another
+    -- account, @SeAssignPrimaryTokenPrivilege@ and
+    -- @SeIncreaseQuotaPrivilege@, enabled or not, on Windows.  Windows
+    -- gives both to SYSTEM, LocalService and NetworkService, so they are
+    -- held by a process that runs as one of them, and by a service that
+    -- runs as one unless its required privileges leave them out; a
+    -- service whose account is granted them and whose required privileges
+    -- name them holds them too, which CI's test service does.  The
+    -- service that @nova-nix daemon install@ registers is a virtual
+    -- account whose required privileges do not name them, so it does not
+    -- hold them.  It is the capability that matters, not the name of the
+    -- account that holds it.
+    CanStartAsAccount
+  | -- | Neither: builds run as the user nova-nix runs as.
+    RunsUnprivileged
   deriving (Eq, Show)
 
--- | Whether this process runs as root: its real user is uid 0, upstream's
--- test.  Never on Windows, which has no uid.
+-- | What this process may do ('ProcessPrivilege'): on POSIX it runs as
+-- root when its real user is uid 0, upstream's test; on Windows it holds
+-- the privileges that start a process as another account when its token
+-- has both.  A failure to read the token's privileges throws.
 processPrivilege :: IO ProcessPrivilege
 #if defined(mingw32_HOST_OS)
-processPrivilege = pure RunsUnprivileged
+processPrivilege = alloca $ \heldOut -> alloca $ \failedOut -> do
+  code <- c_nn_slot_privileges heldOut failedOut
+  when (code /= 0) (failure failedOut code)
+  held <- peek heldOut
+  pure (if held /= 0 then CanStartAsAccount else RunsUnprivileged)
 #else
 processPrivilege = (\uid -> if uid == 0 then RunsAsRoot else RunsUnprivileged) <$> User.getRealUserID
 #endif
 
 -- | @build-users-group@ where no source sets it: upstream's @nixbld@ for
--- root, and for anyone else nothing, which builds as the user nova-nix
--- runs as.
+-- root, the same for a process that can start one as another account, and
+-- for anyone else nothing, which builds as the user nova-nix runs as.
 defaultBuildUsersGroup :: ProcessPrivilege -> ByteString
 defaultBuildUsersGroup privilege = case privilege of
-  RunsAsRoot -> "nixbld"
+  RunsAsRoot -> defaultGroup
+  CanStartAsAccount -> defaultGroup
   RunsUnprivileged -> ""
+  where
+    defaultGroup = "nixbld"
 
 -- | Whom a spawned builder runs as.  Only 'buildUsersFor' makes the
--- first, for root, so a build user is taken only where builds are to run
--- as one ('withBuildUser').
+-- first, for root or a process that can start one as another account, so
+-- a build user is taken only where builds are to run as one
+-- ('withBuildUser').
 data BuildUsers
   = -- | A member of this group, taken from the pool in this directory.
     BuildUsersOf !ByteString !FilePath
@@ -170,31 +285,33 @@ data BuildUsers
     NoBuildUsers
   deriving (Eq, Show)
 
--- | Whom builds run as, given whether nova-nix runs as root, the user pool's
--- directory ('userPoolDir') and @build-users-group@: its members, for root
--- on Linux and macOS with the group named, as upstream decides; otherwise
--- the user nova-nix runs as, whose builds cannot be another user's.
+-- | Whom builds run as, given what this process may do ('ProcessPrivilege'),
+-- the user pool's directory ('userPoolDir') and @build-users-group@: its
+-- members, for root on Linux and macOS and for a process that can start
+-- one as another account on Windows, with the group named, as upstream
+-- decides; otherwise the user nova-nix runs as, whose builds cannot be
+-- another user's.
 buildUsersFor :: ProcessPrivilege -> FilePath -> ByteString -> BuildUsers
 buildUsersFor privilege pool group
-  | buildUsersSupported, privilege == RunsAsRoot, not (BS.null group) = BuildUsersOf group pool
+  | buildUsersSupported, privilege /= RunsUnprivileged, not (BS.null group) = BuildUsersOf group pool
   | otherwise = NoBuildUsers
 
--- | Whether this system has build users: Linux and macOS, as upstream's.
+-- | Whether this system has build users: Linux and macOS, as upstream's,
+-- and Windows, where they are build slots.
 buildUsersSupported :: Bool
-#if defined(linux_HOST_OS) || defined(darwin_HOST_OS)
+#if defined(linux_HOST_OS) || defined(darwin_HOST_OS) || defined(mingw32_HOST_OS)
 buildUsersSupported = True
 #else
 buildUsersSupported = False
 #endif
 
--- | The user pool's directory in a system state directory
--- ("Nix.StateDir"): @userpool@ in it, which upstream's daemon shares, so
--- that its builds and nova-nix's never take one user at once.  It is
--- joined with a slash, whatever the host, since it is asked for only where
--- this system has build users ('buildUsersSupported'), whose paths are
--- POSIX ones.
+-- | The user pool's directory in a state directory: @userpool@ in it.  On
+-- POSIX the state directory is the system's ("Nix.StateDir"), whose pool
+-- upstream's daemon shares, so that its builds and nova-nix's never take
+-- one user at once; on Windows it is the store's own, beside its password
+-- file.
 userPoolDir :: FilePath -> FilePath
-userPoolDir stateDir = stateDir PosixPath.</> "userpool"
+userPoolDir stateDir = stateDir </> "userpool"
 
 -- ---------------------------------------------------------------------------
 -- Who may not connect
@@ -213,56 +330,108 @@ peerInBuildUsersGroup group peerGroup = not (BS.null group) && peerGroup == Just
 -- Choosing a build user
 -- ---------------------------------------------------------------------------
 
--- | A member of the build users' group a build may run as: its uid, the
--- build users' group, and its supplementary groups but that one.
-data Member = Member
-  { memberUid :: !Word32,
-    memberGid :: !Word32,
-    memberGroups :: ![Word32]
+-- | A member of the build users' group a build may run as, whose ids are
+-- of the type given: a @Word32@ on POSIX and a 'Sid' on Windows, which
+-- has no number for a user.  It has the member's name, its id and the
+-- build users' group's, and its supplementary groups but that one.
+data Member ident = Member
+  { -- | The name the group lists the member by, which the account is
+    -- logged on by on Windows.
+    memberAccount :: !ByteString,
+    -- | The user's id, a uid or the account's SID.
+    memberUid :: !ident,
+    -- | The build users' group, which a build user builds as.
+    memberGid :: !ident,
+    -- | The groups the member keeps but the build users' own.
+    memberGroups :: ![ident]
   }
   deriving (Eq, Show)
+
+-- | The primary token of a slot's logon: a handle of this process, which
+-- the sandbox helper is given a copy of ('duplicateToken').
+newtype SlotToken = SlotToken (Ptr ())
+
+-- | The handle of the lock file of a slot, held open with no sharing for as
+-- long as the slot is taken: a handle of this process, which the sandbox
+-- helper is given a copy of ('duplicateLock').
+newtype SlotLock = SlotLock (Ptr ())
 
 -- | A member a build holds and runs as.  Only 'withBuildUser' makes one,
 -- for a process that runs as root with build users ('buildUsersFor'), its
 -- lock held and its uid neither root's nor this process's, so a build
 -- user's processes, which 'killBuildUser' ends and 'runAsBuildUser'
--- starts, are never the caller's own.
-newtype BuildUser = BuildUser Member
+-- starts, are never the caller's own.  On Windows it is a build slot: its
+-- account, the primary token its logon made, and the handle of the lock
+-- file, which 'withBuildUser' closes after the action.
+#if defined(mingw32_HOST_OS)
+data BuildUser = BuildUser
+  { slotMember :: !(Member Sid),
+    slotToken :: !SlotToken,
+    slotLock :: !SlotLock
+  }
+#else
+newtype BuildUser = BuildUser (Member Word32)
   deriving (Eq, Show)
+#endif
 
--- | A build user's uid.
+-- | A build user's uid.  Windows has none, and answers zero, as
+-- 'invokingUserIds' does.
 buUid :: BuildUser -> Word32
+#if defined(mingw32_HOST_OS)
+buUid _ = 0
+#else
 buUid (BuildUser member) = memberUid member
+#endif
 
--- | The build users' group, which a build user builds as.
+-- | The build users' group, which a build user builds as.  Windows has
+-- no gid, and answers zero.
 buGid :: BuildUser -> Word32
+#if defined(mingw32_HOST_OS)
+buGid _ = 0
+#else
 buGid (BuildUser member) = memberGid member
+#endif
 
--- | A build user's supplementary groups but the build users' own.
+-- | A build user's supplementary groups but the build users' own.  A
+-- build slot keeps none.
 buSupplementaryGids :: BuildUser -> [Word32]
+#if defined(mingw32_HOST_OS)
+buSupplementaryGids _ = []
+#else
 buSupplementaryGids (BuildUser member) = memberGroups member
+#endif
 
--- | What choosing a build user reads and locks, over a monad, holding a
--- lock of type @lock@.
-data UserDatabase m lock = UserDatabase
+-- | The SID of a build slot's account, for the plan that names it and for
+-- the access list of its build directory.  POSIX has none.
+buildUserSid :: BuildUser -> Maybe Sid
+#if defined(mingw32_HOST_OS)
+buildUserSid = Just . memberUid . slotMember
+#else
+buildUserSid _ = Nothing
+#endif
+
+-- | What choosing a build user reads and locks, over a monad, with ids
+-- of type @ident@, holding a lock of type @lock@.
+data UserDatabase m ident lock = UserDatabase
   { -- | A group's id and its members' names, by its name, or nothing when
     -- there is no such group.
-    udGroup :: ByteString -> m (Maybe (Word32, [ByteString])),
-    -- | A user's uid and primary group, by name, or nothing when there is
-    -- no such user.
-    udUser :: ByteString -> m (Maybe (Word32, Word32)),
+    udGroup :: ByteString -> m (Maybe (ident, [ByteString])),
+    -- | A user's id and primary group, by name, or nothing when there is
+    -- no such user.  A system with no primary group gives any id, which
+    -- 'udGroups' is the only reader of.
+    udUser :: ByteString -> m (Maybe (ident, ident)),
     -- | Every group a user is in, given its name and primary group: the
     -- groups a build as it keeps.
-    udGroups :: ByteString -> Word32 -> m [Word32],
-    -- | Take the lock on a uid's file in the pool, or nothing when another
-    -- holder has it; 'Left' is why the file cannot be opened.
-    udTryLock :: Word32 -> m (Either Text (Maybe lock)),
+    udGroups :: ByteString -> ident -> m [ident],
+    -- | Take the lock on a user's file in the pool, or nothing when
+    -- another holder has it; 'Left' is why the file cannot be opened.
+    udTryLock :: ident -> m (Either Text (Maybe lock)),
     -- | Give a lock back.
     udRelease :: lock -> m ()
   }
 
 -- | The first member of the build users' group whose lock is free, with
--- the lock, given the uids this process runs as and the group's name;
+-- the lock, given the ids this process runs as and the group's name;
 -- nothing while every member is taken; or, in upstream's words, why there
 -- is none to take: the group is missing or has no members, a member names
 -- no user, or the member a build would take is the user nova-nix runs as.
@@ -270,12 +439,12 @@ data UserDatabase m lock = UserDatabase
 -- up only as far as the first free one, as upstream looks them up.  On
 -- Linux the user keeps its supplementary groups, as upstream lets an
 -- administrator give a build one such as @kvm@.
-acquireBuildUser :: (Monad m) => UserDatabase m lock -> [Word32] -> ByteString -> m (Either Text (Maybe (Member, lock)))
+acquireBuildUser :: (Monad m, Eq ident) => UserDatabase m ident lock -> [ident] -> ByteString -> m (Either Text (Maybe (Member ident, lock)))
 acquireBuildUser database ownUids group = do
   found <- udGroup database group
   case found of
-    Nothing -> pure (Left ("the group '" <> shown group <> "' specified in 'build-users-group' does not exist"))
-    Just (_, []) -> pure (Left ("the build users group '" <> shown group <> "' has no members"))
+    Nothing -> pure (Left (groupMissingMessage group))
+    Just (_, []) -> pure (Left (groupEmptyMessage group))
     Just (gid, members) -> runExceptT (firstFree gid members)
   where
     inner action = ExceptT (Right <$> action)
@@ -283,7 +452,7 @@ acquireBuildUser database ownUids group = do
     firstFree gid (member : rest) = do
       entry <- inner (udUser database member)
       case entry of
-        Nothing -> throwError ("the user '" <> shown member <> "' in the group '" <> shown group <> "' does not exist")
+        Nothing -> throwError ("the user '" <> shownName member <> "' in the group '" <> shownName group <> "' does not exist")
         Just (uid, primary) -> do
           locked <- ExceptT (udTryLock database uid)
           case locked of
@@ -291,12 +460,45 @@ acquireBuildUser database ownUids group = do
             Just lock
               | uid `elem` ownUids -> do
                   inner (udRelease database lock)
-                  throwError ("the Nix user should not be a member of '" <> shown group <> "'")
+                  throwError ("the Nix user should not be a member of '" <> shownName group <> "'")
               | otherwise -> do
                   groups <- inner (udGroups database member primary)
-                  pure (Just (Member uid gid (filter (/= gid) groups), lock))
-    -- A name in a message, shown with any byte that is not UTF-8 replaced.
-    shown = TE.decodeUtf8Lenient
+                  pure (Just (Member member uid gid (filter (/= gid) groups), lock))
+
+-- | A name in a message, shown with any byte that is not UTF-8 replaced.
+shownName :: ByteString -> Text
+shownName = TE.decodeUtf8Lenient
+
+-- | Why there is no group to take a build user from, in upstream's words.
+groupMissingMessage :: ByteString -> Text
+groupMissingMessage group = "the group '" <> shownName group <> "' specified in 'build-users-group' does not exist"
+
+-- | Why there is no member of the group to take, in upstream's words.
+groupEmptyMessage :: ByteString -> Text
+groupEmptyMessage group = "the build users group '" <> shownName group <> "' has no members"
+
+-- | The members of a build users' group that are build accounts, in the
+-- group's order, given the numbers of the accounts the password file holds
+-- a password for: a name that is not a build account's ('slotNumber'), or
+-- is one the file has no password for, is a member of the group that is no
+-- slot, and a build neither takes it nor fails for it.  A name that is not
+-- UTF-8 names no account.
+poolMembers :: [Int] -> [ByteString] -> [ByteString]
+poolMembers numbers = filter isSlot
+  where
+    slots = Set.fromList numbers
+    isSlot name = either (const False) holdsPassword (TE.decodeUtf8' name)
+    holdsPassword name = maybe False (`Set.member` slots) (slotNumber name)
+
+-- | The SID a slot's logon answered, given the account's name, the SID the
+-- slot's lock was taken for and the one the logon gave: the logon's, when
+-- they are the same account; and otherwise why the build is refused, since
+-- an account renamed or made again while the build waited is another
+-- account than the one whose lock is held.
+checkLogonSid :: Text -> Sid -> Sid -> Either Text Sid
+checkLogonSid account locked logged
+  | logged == locked = Right logged
+  | otherwise = Left ("the build account '" <> account <> "' logged on as " <> sidText logged <> ", not as " <> sidText locked <> ", the account whose slot was taken; it was renamed or made again while the build waited")
 
 -- | The line a build waiting for a free build user says once, in
 -- upstream's words, given the @.drv@ path.
@@ -318,19 +520,57 @@ pollIntervalMicros = 5 * 1000000
 -- ('waitingForBuildUserMessage') and looks again at upstream's default
 -- @poll-interval@, since a member another process gives back announces
 -- nothing.  'Left' is why there is no member to take, a process that is
--- not root among the reasons, whatever privilege 'buildUsersFor' was
--- told of.
+-- not root, or on Windows one that cannot start a process as another
+-- account, among the reasons, whatever privilege 'buildUsersFor' was told
+-- of; on Windows it is also why the slot's account cannot be logged on,
+-- which fails the build and tries no other slot.
 withBuildUser :: Logger -> BuildUsers -> Text -> (Maybe BuildUser -> IO a) -> IO (Either Text a)
 
 -- | Kill every process of a build user, as upstream kills them before and
 -- after a build, from a child of this process that is that user, so the
 -- kill reaches the user's processes alone.  'Left' is why it could not, in
--- upstream's words.
+-- upstream's words.  On Windows it succeeds and does nothing: the sandbox
+-- helper ends every process of the slot's account before it starts the
+-- builder and after the build, and the slot stays taken, by its lock,
+-- until the build has ended.
 killBuildUser :: BuildUser -> IO (Either Text ())
 
 -- | Give a file or directory nova-nix made for a build to its build user,
 -- as upstream gives a build its directory and the files it writes there.
+-- On Windows it does nothing: a file made in the slot's build directory
+-- ('giveBuildDirToBuildUser') takes the access that directory passes down.
 giveToBuildUser :: BuildUser -> FilePath -> IO ()
+
+-- | Give a build's own directory, empty, to its build user: as
+-- 'giveToBuildUser' does on POSIX; on Windows it replaces the directory's
+-- access list with the slot's ('Nix.Store.Access.giveSlotDirectory').
+giveBuildDirToBuildUser :: BuildUser -> FilePath -> IO ()
+
+-- | Log a slot's account on for one build, given the password file and the
+-- member of the build accounts' group, with asynchronous exceptions masked
+-- by the caller, so that the token the logon makes is closed on every
+-- path: the account's password, read from the password file now and not
+-- kept, its batch logon and its token.  A logon that fails, or that gives
+-- another account than the one the slot's lock was taken for
+-- ('checkLogonSid'), fails the build, naming the account and the reason,
+-- and no other slot is tried.  Windows only: 'Left' is why it could not.
+logOn :: FilePath -> Member Sid -> IO (Either Text SlotToken)
+
+-- | Give the sandbox helper the slot's primary token and the handle of
+-- its lock, given the helper's process, and answer the value of the
+-- token's handle in the helper, which the plan names.  The helper must be
+-- running and must not yet have read its plan; a helper that ends first
+-- takes both handles with it.  Windows only: 'Left' is why it could not.
+handOverSlot :: BuildUser -> Proc.ProcessHandle -> IO (Either Text Word32)
+
+-- | Duplicate a slot's token into a process this one started, not
+-- inheritable, and answer its value there, which is meaningless here.
+-- Windows only: 'Left' is why it could not.
+duplicateToken :: Proc.ProcessHandle -> SlotToken -> IO (Either Text Word32)
+
+-- | Duplicate a slot's lock into a process this one started, as
+-- 'duplicateToken' does a token.
+duplicateLock :: Proc.ProcessHandle -> SlotLock -> IO (Either Text Word32)
 
 -- | Run a builder as a build user, outside any sandbox, given the logger
 -- its lines go to ('streamBuildLog'), its protections
@@ -391,13 +631,293 @@ invokingUserIds :: IO (Word32, Word32)
 
 #if defined(mingw32_HOST_OS)
 
-withBuildUser _ users _ action = case users of
-  NoBuildUsers -> Right <$> action Nothing
-  BuildUsersOf _ _ -> pure (Left unsupported)
+-- | Why there is no member of the group to take where it has members and
+-- none is a build account: a member is one only if the password file the
+-- install wrote holds a password for it ('poolMembers').
+groupNoSlotsMessage :: ByteString -> Text
+groupNoSlotsMessage group = "the build users group '" <> shownName group <> "' has members, but none is a build account the password file holds a password for"
 
-killBuildUser _ = pure (Left unsupported)
+
+withBuildUser logger users drvPath action = case users of
+  NoBuildUsers -> Right <$> action Nothing
+  BuildUsersOf group pool -> do
+    privilege <- processPrivilege
+    case privilege of
+      CanStartAsAccount -> takeSlot logger group pool drvPath action
+      _ -> pure (Left ("builds run as the members of '" <> shownName group <> "' only for a process that can start one as another account, and this process cannot"))
+
+-- | Run an action in the first free slot of the group, making the pool
+-- where it is missing and waiting while every slot is taken.  The account
+-- is logged on and its token closed with asynchronous exceptions masked,
+-- and the action runs with the state the caller's had, so neither the
+-- token nor the lock outlives the call however it ends.
+takeSlot :: Logger -> ByteString -> FilePath -> Text -> (Maybe BuildUser -> IO a) -> IO (Either Text a)
+takeSlot logger group pool drvPath action = do
+  prepared <- try (createPool pool *> ownSid)
+  case prepared of
+    Left problem -> pure (Left (slotFailure problem))
+    Right own -> attempt own False
+  where
+    passwordFile = passwordFileIn pool
+    attempt own announced = mask $ \restore -> do
+      found <- try (acquireBuildUser (slotDatabase pool passwordFile) [own] group)
+      case found of
+        Left (problem :: IOException) -> pure (Left (withWaysOut (slotFailure problem)))
+        Right (Left reason) -> pure (Left (withWaysOut reason))
+        Right (Right (Just (member, lock))) -> inSlot restore member lock `finally` closeLock lock
+        Right (Right Nothing) -> restore $ do
+          unless announced (logMessage logger (waitingForBuildUserMessage drvPath))
+          threadDelay pollIntervalMicros
+          attempt own True
+    inSlot restore member lock = do
+      logged <- logOn passwordFile member
+      case logged of
+        Left reason -> pure (Left reason)
+        Right token -> restore (Right <$> action (Just (BuildUser member token lock))) `finally` closeToken token
+    withWaysOut reason
+      | reason `elem` [groupMissingMessage group, groupEmptyMessage group, groupNoSlotsMessage group] = reason <> "; " <> waysOut
+      | otherwise = reason
+
+-- | What a refusal for a group with no build account to take, because it
+-- is missing, empty or holds none, adds: that this process holds the
+-- privileges that start a build as another account, which is why it takes
+-- a build account, and the two ways out: the command that makes the
+-- accounts and the group that holds them, or no group at all, which builds
+-- as this process's own account.
+waysOut :: Text
+waysOut = "this process holds SeAssignPrimaryTokenPrivilege and SeIncreaseQuotaPrivilege, so it builds as a build account; 'nova-nix daemon install' makes the build accounts and the group that holds them, or 'build-users-group =' in nix.conf builds as this account"
+
+-- | The file of the build accounts' passwords, which the pool's directory
+-- is beside: both are in the store's state directory.
+passwordFileIn :: FilePath -> FilePath
+passwordFileIn pool = takeDirectory pool </> passwordFileName
+
+-- | Make the user pool's directory where it is missing, open to the
+-- service, SYSTEM and Administrators alone, so that no slot can open a
+-- lock file and hold it.  Its parent, the store's state directory, exists.
+createPool :: FilePath -> IO ()
+createPool pool = do
+  created <- try (createDirectoryWith ParentAccess pool)
+  case created of
+    Left problem | not (isAlreadyExistsError problem) -> ioError problem
+    _ -> pure ()
+
+-- | The pool, as the system's accounts and the lock files in the pool's
+-- directory give it, given the password file whose accounts are its slots.
+-- A member's lock file is named by its SID and opened with no sharing
+-- ('lockOpen'), so a holder in any process excludes the next.  A user is
+-- its own primary group: Windows has none, and a build slot keeps no group
+-- but the build accounts'.  A password file that cannot be read fails the
+-- choice, with the reason.
+slotDatabase :: FilePath -> FilePath -> UserDatabase IO Sid SlotLock
+slotDatabase pool passwordFile =
+  UserDatabase
+    { udGroup = slotGroup passwordFile,
+      udUser = fmap (fmap (\sid -> (sid, sid))) . accountSid,
+      udGroups = \_ _ -> pure [],
+      udTryLock = lockOpen pool,
+      udRelease = closeLock
+    }
+
+-- | A group's SID and its members that are slots ('poolMembers'), or
+-- 'Nothing' for a name that is no local group.  A group with members of
+-- which none is a slot is refused, with 'groupNoSlotsMessage', where a
+-- group with no members at all is the choice's to refuse
+-- ('groupEmptyMessage').
+slotGroup :: FilePath -> ByteString -> IO (Maybe (Sid, [ByteString]))
+slotGroup passwordFile name = do
+  found <- localGroup name
+  for found $ \(sid, members) -> do
+    accounts <- readPasswordFile passwordFile
+    slots <- either (ioError . userError . T.unpack) (\entries -> pure (poolMembers (map fst entries) members)) accounts
+    when (null slots && not (null members)) (ioError (userError (T.unpack (groupNoSlotsMessage name))))
+    pure (sid, slots)
+
+-- | A name Windows is given, from the bytes a setting or a group's member
+-- list holds: its UTF-8 text.  A name that is not UTF-8 names no account
+-- there and is refused, not changed to one that is.
+windowsName :: ByteString -> IO Text
+windowsName bytes = either (const (ioError (userError ("the name '" <> T.unpack (shownName bytes) <> "' is not UTF-8, which Windows names are")))) pure (TE.decodeUtf8' bytes)
+
+-- | A local group's SID and the names of its members, in the order
+-- Windows lists them, or 'Nothing' for a name that is no local group.
+localGroup :: ByteString -> IO (Maybe (Sid, [ByteString]))
+localGroup name = do
+  text <- windowsName name
+  withCWString (T.unpack text) $ \cName -> do
+    found <- alloca $ \sidOut -> alloca $ \failedOut -> do
+      code <- c_nn_local_group_sid cName sidOut failedOut
+      when (code /= 0) (failure failedOut code)
+      takeSid =<< peek sidOut
+    case found of
+      Nothing -> pure Nothing
+      Just sid -> do
+        names <- alloca $ \namesOut -> alloca $ \failedOut -> do
+          code <- c_nn_slot_members cName namesOut failedOut
+          when (code /= 0) (failure failedOut code)
+          pointer <- peek namesOut
+          if pointer == nullPtr then pure [] else peekMultiString pointer <* localFree pointer
+        pure (Just (sid, map (TE.encodeUtf8 . T.pack) names))
+
+-- | The SID of the local user a name names, or 'Nothing' for a name that
+-- names none on this machine.
+accountSid :: ByteString -> IO (Maybe Sid)
+accountSid name = do
+  text <- windowsName name
+  withCWString (T.unpack text) $ \cName -> alloca $ \sidOut -> alloca $ \failedOut -> do
+    code <- c_nn_account_sid cName userAccount sidOut failedOut
+    when (code /= 0) (failure failedOut code)
+    takeSid =<< peek sidOut
+
+-- | The SID, in string form, that a call gave and that is released, or
+-- 'Nothing' where it gave none.
+takeSid :: CWString -> IO (Maybe Sid)
+takeSid pointer
+  | pointer == nullPtr = pure Nothing
+  | otherwise = do
+      text <- T.pack <$> peekCWString pointer
+      void (localFree pointer)
+      maybe (ioError (userError ("Windows gave a SID that is not one: " <> show text))) (pure . Just) (sidFromText text)
+
+-- | The user this process runs as.
+ownSid :: IO Sid
+ownSid = alloca $ \sidOut -> alloca $ \failedOut -> do
+  code <- c_nn_token_user_sid sidOut failedOut
+  when (code /= 0) (failure failedOut code)
+  found <- takeSid =<< peek sidOut
+  maybe (ioError (userError "Windows gave no user for this process's token")) pure found
+
+-- | The strings of a multi-string: each ends with a NUL and the list with
+-- another.
+peekMultiString :: CWString -> IO [String]
+peekMultiString pointer = do
+  units <- lengthArray0 0 pointer
+  if units == 0
+    then pure []
+    else do
+      entry <- peekCWStringLen (pointer, units)
+      (entry :) <$> peekMultiString (advancePtr pointer (units + 1))
+
+-- | Take the lock on a slot's file in the pool, named by the account's
+-- SID: 'Nothing' where another handle to the file holds it.  'Left' is why
+-- the file cannot be opened.
+lockOpen :: FilePath -> Sid -> IO (Either Text (Maybe SlotLock))
+lockOpen pool sid = do
+  let file = pool </> T.unpack (sidText sid)
+  target <- win32FilePath file
+  withCWString target $ \cTarget -> alloca $ \lockOut -> alloca $ \failedOut -> do
+    code <- c_nn_slot_lock_open cTarget lockOut failedOut
+    case code of
+      0 -> Right . Just . SlotLock <$> peek lockOut
+      _
+        | code == errorSharingViolation -> pure (Right Nothing)
+        | otherwise -> do
+            reason <- failureReason failedOut code
+            pure (Left ("opening user lock \"" <> T.pack file <> "\": " <> reason))
+
+-- | Close a lock's handle, which gives the slot back unless the sandbox
+-- helper's copy of it is still open.
+closeLock :: SlotLock -> IO ()
+closeLock (SlotLock handle) = closeHandle handle
+
+-- | Close a slot's token.
+closeToken :: SlotToken -> IO ()
+closeToken (SlotToken handle) = closeHandle handle
+
+logOn passwordFile member = do
+  named <- try (windowsName (memberAccount member))
+  case named of
+    Left (problem :: IOException) -> pure (Left (cannotLogOn (shownName (memberAccount member)) (slotFailure problem)))
+    Right account -> do
+      password <- readPassword passwordFile account
+      either (pure . Left) (logOnWith account) password
+  where
+    logOnWith account secret = withCWString (T.unpack account) $ \cName -> withCWString (T.unpack secret) $ \cPassword -> withCWString (T.unpack (sidText (memberGid member))) $ \cGroup ->
+      alloca $ \sidOut -> alloca $ \tokenOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
+        code <- c_nn_slot_logon cName cPassword cGroup sidOut tokenOut whyOut failedOut
+        if code == 0
+          then do
+            token <- SlotToken <$> peek tokenOut
+            found <- (takeSid =<< peek sidOut) `onException` closeToken token
+            case found of
+              Nothing -> Left (cannotLogOn account "Windows gave no SID for the account") <$ closeToken token
+              Just sid -> case checkLogonSid account (memberUid member) sid of
+                Left reason -> Left reason <$ closeToken token
+                Right _ -> pure (Right token)
+          else Left . cannotLogOn account <$> refusal code whyOut failedOut
+    refusal code whyOut failedOut
+      | code == ownAccountRefusal = pure "it is the account this process runs as, which may not be a build slot"
+      | code == administratorRefusal = pure "its token is a member of Administrators, which no build slot may be"
+      | code == integrityRefusal = pure "its token runs above the Medium integrity level, which no build slot may"
+      | code == privilegedRefusal = do
+          privilege <- nameFound "a privilege" whyOut
+          pure ("its token holds " <> privilege <> ", which a standard user's does not, and no build slot may hold")
+      | code == groupRefusal = do
+          group <- nameFound "a group" whyOut
+          pure ("its token holds the group " <> group <> ", which a build account's does not, and no build slot may be in")
+      | otherwise = failureReason failedOut code
+    -- The name a refusal gives in *why, which the caller releases, or the
+    -- words given where it gave none.
+    nameFound fallback whyOut = do
+      pointer <- peek whyOut
+      if pointer == nullPtr then pure fallback else T.pack <$> peekCWString pointer <* localFree pointer
+    cannotLogOn account reason = "cannot log on as the build account '" <> account <> "': " <> reason
+
+-- | The accounts the password file holds, by number, or the reason it
+-- cannot be read.
+readPasswordFile :: FilePath -> IO (Either Text [(Int, Password)])
+readPasswordFile passwordFile = do
+  contents <- try (BS.readFile passwordFile)
+  pure $ case contents of
+    Left (problem :: IOException) -> Left (unreadable (slotFailure problem))
+    Right bytes -> either (Left . unreadable) Right (parsePasswordFile bytes)
+  where
+    unreadable reason = "cannot read the build accounts' password file '" <> T.pack passwordFile <> "': " <> reason
+
+-- | The password of the build account named, from the password file.
+readPassword :: FilePath -> Text -> IO (Either Text Text)
+readPassword passwordFile account = do
+  entries <- readPasswordFile passwordFile
+  pure $ do
+    accounts <- entries
+    number <- maybe (Left ("'" <> account <> "' is not the name of a build account")) Right (slotNumber account)
+    maybe (Left ("the password file holds no password for the build account '" <> account <> "'")) (Right . passwordText) (lookup number accounts)
+
+killBuildUser _ = pure (Right ())
 
 giveToBuildUser _ _ = pure ()
+
+giveBuildDirToBuildUser user path = for_ (buildUserSid user) (`giveSlotDirectory` path)
+
+handOverSlot user child = do
+  token <- duplicateToken child (slotToken user)
+  case token of
+    Left reason -> pure (Left reason)
+    Right value -> fmap (value <$) (duplicateLock child (slotLock user))
+
+duplicateToken child (SlotToken handle) = withProcessHandle child (duplicatedInto handle)
+
+duplicateLock child (SlotLock handle) = withProcessHandle child (duplicatedInto handle)
+
+-- | Duplicate a handle into the process a process handle is of, which
+-- must still be open.
+duplicatedInto :: Ptr () -> ProcessHandle__ -> IO (Either Text Word32)
+duplicatedInto source handle = case handle of
+  OpenHandle process -> duplicated process
+  OpenExtHandle process _ -> duplicated process
+  ClosedHandle _ -> pure (Left "the sandbox helper ended before it was given the slot")
+  where
+    duplicated process = alloca $ \copyOut -> alloca $ \failedOut -> do
+      code <- c_nn_slot_duplicate_into process source copyOut failedOut
+      if code == 0
+        then handleValue <$> peek copyOut
+        else Left <$> failureReason failedOut code
+
+-- | The value of a handle in another process, which fits the 32 bits a
+-- handle value has on every Windows: 'Left' for one that does not, which
+-- no plan could name.
+handleValue :: Ptr () -> Either Text Word32
+handleValue handle = maybe (Left "the sandbox helper's handle is not a value a 32-bit handle has") Right (toIntegralSized (ptrToWordPtr handle))
 
 runAsBuildUser _ _ _ _ _ _ _ = pure (Left unsupported)
 
@@ -411,9 +931,95 @@ invokingUserIds = pure (0, 0)
 
 signalDescription _ = pure ""
 
--- | Why a build user is refused where there are none.
+-- | Why a builder is refused where it is asked to run as a build user
+-- outside the sandbox: a build slot runs through the sandbox helper alone.
 unsupported :: Text
-unsupported = "build users need Linux or macOS"
+unsupported = "a build slot runs builders through the sandbox helper only"
+
+-- | @ERROR_SHARING_VIOLATION@ (winerror.h): another handle to the file is
+-- open without sharing it, which is how a lock that is taken answers.
+errorSharingViolation :: ErrCode
+errorSharingViolation = 32
+
+-- | What 'logOn' is told of an account it refuses, which are the values of
+-- the @NN_SLOT_@ errors of @cbits\/nn_build_slots.h@, read from it.
+ownAccountRefusal, administratorRefusal, privilegedRefusal, groupRefusal, integrityRefusal :: ErrCode
+ownAccountRefusal = c_NN_SLOT_OWN_ACCOUNT
+administratorRefusal = c_NN_SLOT_ADMINISTRATOR
+privilegedRefusal = c_NN_SLOT_PRIVILEGED
+groupRefusal = c_NN_SLOT_GROUP
+integrityRefusal = c_NN_SLOT_INTEGRITY
+
+-- | The kind of account @nn_account_sid@ looks for: a user, which is
+-- @NN_ACCOUNT_USER@ in @cbits\/nn_winfs.h@, read from it.
+foreign import capi unsafe "nn_winfs.h value NN_ACCOUNT_USER"
+  userAccount :: CInt
+
+-- | A failure of a call to Windows as the message it is: a 'userError' is
+-- its text alone, which a plain show would wrap, and any other error names
+-- the call and what failed.
+slotFailure :: IOException -> Text
+slotFailure problem
+  | isUserError problem = T.pack (ioeGetErrorString problem)
+  | otherwise = T.strip (T.pack (displayException problem))
+
+-- | Throw the failure of a call that answered the error code, naming the
+-- call it says failed.
+failure :: Ptr CString -> ErrCode -> IO a
+failure failedOut code = do
+  call <- callName failedOut
+  failWith call code
+
+-- | The failure of a call that answered the error code, as text, naming
+-- the call it says failed and Windows' words for the error, and the code.
+failureReason :: Ptr CString -> ErrCode -> IO Text
+failureReason failedOut code = do
+  call <- callName failedOut
+  message <- bracket (getErrorMessage code) (void . localFree) peekCWString
+  pure (T.pack call <> ": " <> T.strip (T.pack message) <> " (error " <> T.pack (show code) <> ")")
+
+-- | The name of the call a C function says failed.
+callName :: Ptr CString -> IO String
+callName failedOut = fromMaybe "nn_build_slots" <$> (maybePeek peekCString =<< peek failedOut)
+
+foreign import ccall unsafe "nn_build_slots.h nn_slot_privileges"
+  c_nn_slot_privileges :: Ptr CInt -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_slots.h nn_slot_members"
+  c_nn_slot_members :: CWString -> Ptr CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_slots.h nn_slot_lock_open"
+  c_nn_slot_lock_open :: CWString -> Ptr (Ptr ()) -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_slots.h nn_slot_logon"
+  c_nn_slot_logon :: CWString -> CWString -> CWString -> Ptr CWString -> Ptr (Ptr ()) -> Ptr CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall unsafe "nn_build_slots.h nn_slot_duplicate_into"
+  c_nn_slot_duplicate_into :: Ptr () -> Ptr () -> Ptr (Ptr ()) -> Ptr CString -> IO ErrCode
+
+foreign import capi unsafe "nn_build_slots.h value NN_SLOT_OWN_ACCOUNT"
+  c_NN_SLOT_OWN_ACCOUNT :: ErrCode
+
+foreign import capi unsafe "nn_build_slots.h value NN_SLOT_ADMINISTRATOR"
+  c_NN_SLOT_ADMINISTRATOR :: ErrCode
+
+foreign import capi unsafe "nn_build_slots.h value NN_SLOT_PRIVILEGED"
+  c_NN_SLOT_PRIVILEGED :: ErrCode
+
+foreign import capi unsafe "nn_build_slots.h value NN_SLOT_GROUP"
+  c_NN_SLOT_GROUP :: ErrCode
+
+foreign import capi unsafe "nn_build_slots.h value NN_SLOT_INTEGRITY"
+  c_NN_SLOT_INTEGRITY :: ErrCode
+
+foreign import ccall safe "nn_winfs.h nn_local_group_sid"
+  c_nn_local_group_sid :: CWString -> Ptr CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_winfs.h nn_account_sid"
+  c_nn_account_sid :: CWString -> CInt -> Ptr CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall unsafe "nn_winfs.h nn_token_user_sid"
+  c_nn_token_user_sid :: Ptr CWString -> Ptr CString -> IO ErrCode
 
 #else
 
@@ -441,7 +1047,7 @@ withBuildUser logger users drvPath action = case users of
 -- failed lookup.  A member's lock file is made with mode 0600, as
 -- upstream makes it, and locked with @flock@, as upstream's is, so a
 -- holder in either excludes the other.
-systemUserDatabase :: FilePath -> UserDatabase IO FileLock
+systemUserDatabase :: FilePath -> UserDatabase IO Word32 FileLock
 systemUserDatabase pool =
   UserDatabase
     { udGroup = \name -> either (\(_ :: IOException) -> Nothing) (\entry -> Just (fromIntegral (User.groupID entry), User.groupMembers entry)) <$> try (User.getGroupEntryForName name),
@@ -486,6 +1092,20 @@ killBuildUser user = alloca $ \statusPtr -> do
 signalDescription signal = T.pack <$> (c_nn_signal_text (fromIntegral signal) >>= peekCString)
 
 giveToBuildUser user path = setOwnerAndGroup path (fromIntegral (buUid user)) (fromIntegral (buGid user))
+
+giveBuildDirToBuildUser = giveToBuildUser
+
+logOn _ _ = pure (Left unsupported)
+
+handOverSlot _ _ = pure (Left unsupported)
+
+duplicateToken _ _ = pure (Left unsupported)
+
+duplicateLock _ _ = pure (Left unsupported)
+
+-- | Why a build slot is refused where there are none.
+unsupported :: Text
+unsupported = "build slots need Windows"
 
 runAsBuildUser logger protections user program arguments environment workDir =
   runStarted logger (spawnAsBuildUser protections user program arguments environment workDir)

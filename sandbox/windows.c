@@ -2,13 +2,15 @@
  * nova-nix-sandbox's Windows backend (backend.h): runs the builder as the
  * build slot's account whose primary token the helper is given, on the
  * window station Windows makes for that token's logon, attached to a
- * pseudoconsole the helper owns, in a job that caps each process's memory
- * and lets none of them break away, and ends every process running as the
- * slot's account before the builder starts and after the build.
+ * pseudoconsole the helper owns, in a job that lets none of the build's
+ * processes break away, and ends every process running as the slot's
+ * account before the builder starts and after the build.  The job caps
+ * the memory each process may commit where the plan names a cap.
  *
- * The helper runs as the service that logs each slot on, which hands it
- * the slot's token as a handle it inherits and names in the plan, with the
- * slot's SID.  The token must be a primary token whose user is that SID;
+ * The helper runs as the service that logs each slot on, which duplicates
+ * the slot's token into the helper's process once it has started, and
+ * names the handle's value in the plan, with the slot's SID.  No handle is
+ * inherited.  The token must be a primary token whose user is that SID;
  * the helper keeps it from every process it starts but the builder, which
  * runs as it.  Starting a process under another logon's token takes
  * SeAssignPrimaryTokenPrivilege and SeIncreaseQuotaPrivilege, which the
@@ -26,9 +28,10 @@
  * thread that calls it, not of the token it starts the builder with.  So
  * the helper calls it impersonating the slot, and reverts after, so that
  * a derivation cannot have the slot run an image only the service may
- * read.  The impersonation takes no privilege, as the slot's token comes
- * from a logon the service made with the slot's password, in the logon
- * session the helper runs in.
+ * read.  The service holds no SeImpersonatePrivilege: Windows lets a
+ * process impersonate a token that a logon it made itself gave, in the
+ * logon session it runs in, and where it does not the build fails at the
+ * step "impersonate".
  *
  * A process started with a console of its own, as libiberty starts gcc's
  * subprograms when gcc has none, fails to start under a build account's
@@ -45,13 +48,15 @@
  * then resumed, so no process it starts runs outside the job.  The job
  * kills its processes when its last handle closes, the helper's, so the
  * build ends with the helper however the helper ends.  It caps the memory
- * each process may commit, ends a process at an unhandled exception at
- * once, and grants no breakaway, so no process in it can break away from
- * it.  It nests in any job the helper is in, the process library's among
- * them.  The helper waits until the job holds no process, as nova-nix
- * waits for an unsandboxed build's job, and exits with the builder's exit
- * code.  Standard input, past the plan, is the lifeline: a thread of the
- * helper's reads it, and when it ends terminates the job.
+ * each process may commit where the plan names a cap, ends a process at an
+ * unhandled exception at once, and grants no breakaway, so no process in
+ * it can break away from it.  It nests in any job the helper is in, the
+ * process library's among them.  The helper waits until the job holds no
+ * process, as nova-nix waits for an unsandboxed build's job, and exits
+ * with the builder's exit code.  Standard input, past the plan, is the
+ * lifeline: a thread of the helper's reads it, and when it ends
+ * terminates the job, after which the helper sweeps the slot's processes
+ * and exits as it does when the build ends by itself.
  *
  * A build can still have a process started for it outside the job, as
  * WMI's Win32_Process.Create starts one, which then outlives the build,
@@ -77,12 +82,12 @@
  * once the builder runs goes to the build log.
  *
  * The plan's text is UTF-8, which the helper turns to UTF-16.  The
- * builder's command line is the helper's own past its program's name and
- * the run verb, as the process that started the helper wrote it, and
- * names the program as CreateProcess reads a command line: the C
- * runtime's argv holds the command line in the system's code page, which
- * loses what that cannot hold, and rebuilding a command line from it
- * could quote it differently.
+ * builder's command line is the plan's, which names the program as
+ * CreateProcess reads a command line and quotes the arguments as the
+ * builder reads them: the C runtime's argv holds the helper's own command
+ * line in the system's code page, which loses what that cannot hold, and
+ * cannot carry a command line the builder parses by rules of its own, as
+ * cmd.exe parses what follows its /c.
  */
 
 /* Windows 10 1809, the first with pseudoconsoles, which the headers
@@ -281,38 +286,6 @@ static WCHAR *environment_block(const struct plan *plan)
         at += length;
     }
     return block;
-}
-
-/* Pass over one argument of a command line, and the spaces and tabs after
- * it, as the C runtime reads a program's name: each quote opens or closes
- * a quoted part, and a space or tab outside one ends the argument.  The
- * run verb, which the core read as "run", holds no backslash, so it ends
- * where this says too. */
-static const WCHAR *past_argument(const WCHAR *at)
-{
-    int quoted = 0;
-    while (*at != L'\0' && (quoted || (*at != L' ' && *at != L'\t'))) {
-        if (*at == L'"')
-            quoted = !quoted;
-        at++;
-    }
-    while (*at == L' ' || *at == L'\t')
-        at++;
-    return at;
-}
-
-/* The builder's command line, in a buffer of its own, which
- * CreateProcessAsUserW may write to: the helper's own past its program's
- * name and the run verb, as given. */
-static WCHAR *builder_command_line(void)
-{
-    const WCHAR *tail = past_argument(past_argument(GetCommandLineW()));
-    size_t length = wcslen(tail) + 1;
-    WCHAR *copy = malloc(length * sizeof *copy);
-    if (copy == NULL)
-        status_fail("command-line", ERROR_NOT_ENOUGH_MEMORY, NO_INDEX);
-    memcpy(copy, tail, length * sizeof *copy);
-    return copy;
 }
 
 /* ------------------------------------------------------------------------
@@ -630,7 +603,8 @@ static void close_console(struct console *made)
  * The job
  * ------------------------------------------------------------------------ */
 
-/* Make the build's job and the completion port it reports on. */
+/* Make the build's job and the completion port it reports on, with the
+ * plan's memory cap on each process where it names one. */
 static void make_job(const struct plan *plan, HANDLE *job, HANDLE *port)
 {
     JOBOBJECT_ASSOCIATE_COMPLETION_PORT association;
@@ -645,10 +619,12 @@ static void make_job(const struct plan *plan, HANDLE *job, HANDLE *port)
     association.CompletionKey = *job;
     association.CompletionPort = *port;
     memset(&limits, 0, sizeof limits);
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-                                              | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
-                                              | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-    limits.ProcessMemoryLimit = (SIZE_T)plan->memory_cap;
+    limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+    if (plan->memory_capped) {
+        limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        limits.ProcessMemoryLimit = (SIZE_T)plan->memory_cap;
+    }
     if (!SetInformationJobObject(*job, JobObjectAssociateCompletionPortInformation, &association, sizeof association)
         || !SetInformationJobObject(*job, JobObjectExtendedLimitInformation, &limits, sizeof limits))
         status_fail("job", (int)GetLastError(), NO_INDEX);
@@ -670,7 +646,8 @@ static DWORD WINAPI watch_lifeline(LPVOID parameter)
 }
 
 /* Wait until the job holds no process, saying in the build log of each
- * process the memory cap stopped that it did.  The port's messages wake
+ * process the plan's memory cap stopped, where it has one, that it did.
+ * The port's messages wake
  * the wait, ACTIVE_PROCESS_ZERO among them, but the job's own count of
  * its processes says whether the build is over: a job a process of the
  * build makes nests in the build's, and its messages can reach the
@@ -786,8 +763,9 @@ int backend_run(const struct plan *plan, char **argv)
     DWORD code = 0;
     int status;
 
-    /* The builder's command line is read from this process's own, which
-     * argv holds in the system's code page. */
+    /* The builder's command line is the plan's; argv holds this process's
+     * own, in the system's code page, which the core needs only to know
+     * that a program was named. */
     (void)argv;
 
     if ((error = enable_own_privileges()) != 0)
@@ -799,7 +777,7 @@ int backend_run(const struct plan *plan, char **argv)
     builder_handles(&inherited[0], &inherited[1]);
     environment = environment_block(plan);
     build_dir = widened(plan->build_dir, "build-dir", NO_INDEX);
-    command = builder_command_line();
+    command = widened(plan->command_line, "command-line", NO_INDEX);
     attributes = start_attributes(inherited, sizeof inherited / sizeof inherited[0], console.console);
 
     memset(&startup, 0, sizeof startup);

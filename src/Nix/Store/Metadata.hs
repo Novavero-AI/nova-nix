@@ -273,15 +273,17 @@ data OutputOwner
 -- a single-user build of it, not run as root, then fails to read beneath
 -- it; here it ends at 0555, since a process that is not root can read a
 -- directory only with search on it.  A build user's output is read by
--- root, who needs no mode to list a directory.  Windows has no owner to
--- compare, and finds none.
+-- root, who needs no mode to list a directory.  Windows does not compare
+-- owners yet: a build slot owns what it makes, and a node another account
+-- owns is registered like any other, as the service's, so none is found.
 foreignOwnedNode :: OutputOwner -> FilePath -> IO (Maybe FilePath)
 
 -- | Whether a node, read without following a symlink, belongs to a user
 -- other than the build user who wrote it, upstream's other reason to
 -- refuse an output as of suspicious ownership.  An output the user nova-nix
 -- runs as wrote is never refused for its owner, as upstream checks the
--- owner only of a build user's.  Windows has no owner to compare.
+-- owner only of a build user's.  Windows does not compare owners yet, so
+-- no node is another's there ('foreignOwnedNode').
 ownedByAnother :: OutputOwner -> FilePath -> IO Bool
 
 -- | A node's own modification time, in whole seconds since the epoch: a

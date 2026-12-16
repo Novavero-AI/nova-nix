@@ -70,9 +70,8 @@ void backend_write_status(const char *bytes, size_t length);
 
 /* Run the program ARGV[0] names with the arguments ARGV and the plan's
  * environment, in the sandbox PLAN describes, the program's own first
- * argument being its base name; on Windows, run the command line the
- * helper was given past its verb, which ARGV holds as the C runtime
- * decoded it.
+ * argument being its base name; on Windows, run the plan's command line,
+ * ARGV naming the program as the core read it.
  * Standard input, past the plan, is the lifeline: when it closes, the
  * builder is killed.  A step that fails before the builder starts reports
  * and ends the process.  Otherwise the helper ends as the builder ended:

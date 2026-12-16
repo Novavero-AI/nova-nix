@@ -5066,20 +5066,22 @@ testNixConfig = do
               "sent"
               ( Right
                   ( Map.fromList
-                      [ ("trusted-public-keys", "k1 k2"),
-                        ("trusted-substituters", "https://t"),
-                        ("always-allow-substitutes", "true"),
-                        ("sandbox-fallback", "false"),
-                        ("sandbox", "true"),
-                        ("sandbox-paths", "/a /b"),
-                        ("allowed-impure-host-deps", "/lib"),
-                        ("extra-platforms", "a-b c-d"),
-                        ("ssl-cert-file", "/ca.pem"),
-                        ("build-users-group", "nixbld"),
-                        ("filetransfer-retry-attempts", "4"),
-                        ("filetransfer-retry-delay", "50"),
-                        ("filetransfer-retry-jitter", "false")
-                      ]
+                      ( [ ("trusted-public-keys", "k1 k2"),
+                          ("trusted-substituters", "https://t"),
+                          ("always-allow-substitutes", "true"),
+                          ("sandbox-fallback", "false"),
+                          ("sandbox", "true"),
+                          ("sandbox-paths", "/a /b"),
+                          ("allowed-impure-host-deps", "/lib"),
+                          ("extra-platforms", "a-b c-d"),
+                          ("ssl-cert-file", "/ca.pem"),
+                          ("filetransfer-retry-attempts", "4"),
+                          ("filetransfer-retry-delay", "50"),
+                          ("filetransfer-retry-jitter", "false")
+                        ]
+                          -- A Windows client leaves the build users' group to its daemon.
+                          ++ [("build-users-group", "nixbld") | SI.os /= "mingw32"]
+                      )
                   )
               )
               sent,
@@ -5123,18 +5125,20 @@ testNixConfig = do
           (Right (Map.fromList [("trusted-substituters", "https://t"), ("secret-key-files", "/k1 /k2")]))
           (overridesOf [("extra-trusted-substituters", "https://t"), ("extra-secret-key-files", "/k1"), ("extra-secret-key-files", "/k2")])
           `andThen` assertEqual "extra- and empty" (Right (Map.fromList [("trusted-substituters", ""), ("secret-key-files", "")])) (overridesOf [("extra-trusted-substituters", ""), ("extra-secret-key-files", "")]),
-      runTest "a setting upstream declares on some systems only is sent from those alone" $
-        let platformOnly = [("sandbox-dev-shm-size", "25%"), ("sandbox-build-dir", "/build2"), ("darwin-log-sandbox-violations", "1"), ("require-drop-supplementary-groups", "no"), ("filter-syscalls", "0"), ("allow-new-privileges", "1")]
+      runTest "a setting upstream declares on some systems only is sent from those alone, and a Windows client does not send the build users' group, which a Windows daemon takes from its own configuration" $
+        let platformOnly = [("sandbox-dev-shm-size", "25%"), ("sandbox-build-dir", "/build2"), ("darwin-log-sandbox-violations", "1"), ("require-drop-supplementary-groups", "no"), ("filter-syscalls", "0"), ("allow-new-privileges", "1"), ("build-users-group", "elsewhere")]
             -- Upstream declares sandbox-dev-shm-size, filter-syscalls and
             -- allow-new-privileges on Linux, sandbox-build-dir on Linux and
             -- FreeBSD, darwin-log-sandbox-violations on macOS and
-            -- require-drop-supplementary-groups everywhere but Windows.
+            -- require-drop-supplementary-groups everywhere but Windows.  A
+            -- Windows daemon ignores a client's build-users-group, so only a
+            -- client elsewhere sends it.
             declaredHere = case SI.os of
-              "linux" -> [("sandbox-dev-shm-size", "25%"), ("sandbox-build-dir", "/build2"), ("require-drop-supplementary-groups", "false"), ("filter-syscalls", "false"), ("allow-new-privileges", "true")]
-              "freebsd" -> [("sandbox-build-dir", "/build2"), ("require-drop-supplementary-groups", "false")]
-              "darwin" -> [("darwin-log-sandbox-violations", "true"), ("require-drop-supplementary-groups", "false")]
+              "linux" -> [("sandbox-dev-shm-size", "25%"), ("sandbox-build-dir", "/build2"), ("require-drop-supplementary-groups", "false"), ("filter-syscalls", "false"), ("allow-new-privileges", "true"), ("build-users-group", "elsewhere")]
+              "freebsd" -> [("sandbox-build-dir", "/build2"), ("require-drop-supplementary-groups", "false"), ("build-users-group", "elsewhere")]
+              "darwin" -> [("darwin-log-sandbox-violations", "true"), ("require-drop-supplementary-groups", "false"), ("build-users-group", "elsewhere")]
               "mingw32" -> []
-              _ -> [("require-drop-supplementary-groups", "false")]
+              _ -> [("require-drop-supplementary-groups", "false"), ("build-users-group", "elsewhere")]
          in assertEqual (T.pack SI.os) (Right (Map.fromList declaredHere)) (overridesOf platformOnly),
       runTest "store = daemon sets the store setting and the last source wins, and the configuration leaves sending it to the client" $
         let stored = fmap ncStore . Config.resolveConfig . map (uncurry Config.ConfigAssignment)

@@ -15,7 +15,9 @@
 -- upstream's flags set settings.
 module Nix.Builder.Settings
   ( MachineDefaults (..),
+    UserPool (..),
     machineDefaults,
+    helperCandidates,
     settingsBuildConfig,
     configToCaches,
     settingsFallback,
@@ -49,12 +51,13 @@ import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.Http (FetchRetryPolicy (..), Jitter (..))
 import Nix.Realise (Fallback (..), SubstitutesSetting (..))
 import Nix.StateDir (readSystemStateDirectoryBytes)
-import Nix.Store.Path (StoreDir)
+import Nix.Store.DB (metaDirName)
+import Nix.Store.Path (StoreDir (..))
 import Nix.Substituter (CacheConfig (..), OpeningScope, RequireSigs (..))
 import Paths_nova_nix (getBinDir)
-import System.Directory (doesFileExist)
+import System.Directory (doesFileExist, exeExtension)
 import System.Environment (getExecutablePath)
-import System.FilePath (takeDirectory, (</>))
+import System.FilePath (takeDirectory, (<.>), (</>))
 import qualified System.Info
 
 -- ---------------------------------------------------------------------------
@@ -71,19 +74,22 @@ data MachineDefaults = MachineDefaults
     -- | Upstream's default for @extra-platforms@ ('extraPlatforms').
     mdExtraPlatforms :: !(Set Platform),
     -- | The sandbox helper: beside the executable, as a release archive
-    -- and a @cabal install@ put it, or in Cabal's install directory.
+    -- and a @cabal install@ put it, or in Cabal's install directory, but
+    -- for a process that can start a build as another account, which runs
+    -- only the helper beside its own executable ('helperCandidates').
     mdSandboxHelper :: !(Maybe FilePath),
     -- | The @sandbox-paths@ a release archive's bundled shell gives: the
     -- shell as @\/bin\/sh@ on Linux, where the archive carries one.
     mdSandboxShell :: !(Set BS.ByteString),
-    -- | Whether the process runs as root, which builds as
-    -- @build-users-group@'s members and turns
+    -- | Whether the process can start a build as another account: root on
+    -- Linux and macOS, a process that holds the two privileges that start
+    -- a process as another account on Windows.  It builds as
+    -- @build-users-group@'s members and, on POSIX, turns
     -- @require-drop-supplementary-groups@ on by default.
     mdPrivilege :: !ProcessPrivilege,
-    -- | The user pool's directory ('userPoolDir'), in the system state
-    -- directory, where this system has build users and so a pool;
-    -- otherwise none.
-    mdUserPool :: !(Maybe FilePath),
+    -- | Where the user pool is, where this system has build users and so
+    -- a pool; otherwise none.
+    mdUserPool :: !(Maybe UserPool),
     -- | Upstream's @ssl-cert-file@ default: @NIX_SSL_CERT_FILE@, else
     -- @SSL_CERT_FILE@, when not empty, else the first of upstream's
     -- bundle paths that exists.
@@ -91,29 +97,42 @@ data MachineDefaults = MachineDefaults
   }
   deriving (Eq, Show)
 
+-- | Where the user pool of build users is.
+data UserPool
+  = -- | In the system state directory ("Nix.StateDir"), which upstream's
+    -- daemon shares: this directory, @userpool@ in it ('userPoolDir').
+    InSystemState !FilePath
+  | -- | In the state directory of the store whose builds take from it,
+    -- which only a store's directory gives, where the build slots'
+    -- password file is: Windows, whose pool no other program shares.
+    InStoreState
+  deriving (Eq, Show)
+
 -- | Find the machine's defaults, its cgroup read through the reader
 -- given, or why the system state directory the user pool is in cannot be
--- read.  Only a system with build users has a pool, so only there is the
--- state directory read.
+-- read.  Only a system with build users has a pool, and only one whose
+-- pool is in the system state directory reads it.
 machineDefaults :: Cores.ReadKernelFile IO -> IO (Either Text MachineDefaults)
 machineDefaults readKernelFile = runExceptT $ do
   userPool <- userPoolDirectory
   liftIO $ do
+    privilege <- processPrivilege
     exeDir <- takeDirectory <$> getExecutablePath
     binDir <- getBinDir
     MachineDefaults
       <$> (Cores.defaultCores <$> cgroupLimit <*> Cores.hardwareConcurrency)
       <*> (Set.fromList . extraPlatforms currentPlatform <$> Cores.readMachine)
-      <*> (listToMaybe <$> filterM doesFileExist [exeDir </> sandboxHelperName, binDir </> sandboxHelperName])
+      <*> (listToMaybe <$> filterM doesFileExist (helperCandidates privilege exeDir binDir))
       <*> bundledSandboxShell exeDir
-      <*> processPrivilege
+      <*> pure privilege
       <*> pure userPool
       <*> defaultSslCertFile
   where
     userPoolDirectory
+      | System.Info.os == "mingw32" = pure (Just InStoreState)
       | buildUsersSupported = do
           stateDir <- ExceptT readSystemStateDirectoryBytes
-          Just . userPoolDir <$> liftIO (bytesFilePath stateDir)
+          Just . InSystemState . userPoolDir <$> liftIO (bytesFilePath stateDir)
       | otherwise = pure Nothing
     cgroupLimit
       | System.Info.os == "linux" = Cores.cgroupCoreLimit readKernelFile
@@ -137,7 +156,7 @@ settingsBuildConfig defaults scope config storeDir =
       bcSandbox = sandboxConfig defaults config,
       bcSyscallFilter = if ncFilterSyscalls config then SyscallsFiltered else SyscallsUnfiltered,
       bcNewPrivileges = if ncAllowNewPrivileges config then NewPrivilegesAllowed else NewPrivilegesRefused,
-      bcBuildUsers = maybe NoBuildUsers (\pool -> buildUsersFor privilege pool (fromMaybe (defaultBuildUsersGroup privilege) (ncBuildUsersGroup config))) (mdUserPool defaults),
+      bcBuildUsers = maybe NoBuildUsers (\pool -> buildUsersFor privilege (poolDirectory pool) (fromMaybe (defaultBuildUsersGroup privilege) (ncBuildUsersGroup config))) (mdUserPool defaults),
       bcSecretKeyFiles = ncSecretKeyFiles config,
       bcFailedBuilds = if ncKeepFailed config then KeepFailed else RemoveFailed,
       bcLogLines = ncLogLines config,
@@ -146,6 +165,9 @@ settingsBuildConfig defaults scope config storeDir =
     }
   where
     privilege = mdPrivilege defaults
+    poolDirectory pool = case pool of
+      InSystemState directory -> directory
+      InStoreState -> userPoolDir (unStoreDir storeDir </> metaDirName)
 
 -- | The systems besides its own whose builders the machine runs: the
 -- machine's, which @extra-extra-platforms@ adds to and @extra-platforms@
@@ -289,9 +311,28 @@ platformImpureHostPrefixes
   | System.Info.os == "darwin" = darwinImpureHostPrefixes
   | otherwise = Set.empty
 
--- | The sandbox helper's file name.
+-- | The sandbox helper's file name, with the executable extension the
+-- platform gives a program (@.exe@ on Windows).
 sandboxHelperName :: FilePath
-sandboxHelperName = "nova-nix-sandbox"
+sandboxHelperName = "nova-nix-sandbox" <.> exeExtension
+
+-- | Where the sandbox helper may be, in the order a process looks, given
+-- what it may do ('ProcessPrivilege'), the directory of its own
+-- executable and Cabal's install directory.  A process that can start a
+-- build as another account runs only the helper beside its own
+-- executable, and not one in Cabal's install directory, since it runs the
+-- helper with the privileges that start a process as a build account;
+-- @Nix.Builder.trustedAvailability@ checks that helper, and each
+-- directory on its path, before it is run.  Any other process looks in
+-- Cabal's directory after its own.
+helperCandidates :: ProcessPrivilege -> FilePath -> FilePath -> [FilePath]
+helperCandidates privilege exeDir binDir = case privilege of
+  CanStartAsAccount -> [beside]
+  RunsAsRoot -> [beside, installed]
+  RunsUnprivileged -> [beside, installed]
+  where
+    beside = exeDir </> sandboxHelperName
+    installed = binDir </> sandboxHelperName
 
 -- | Where a release archive keeps the shell a sandboxed build sees as
 -- @\/bin\/sh@, relative to the directory holding @bin@.

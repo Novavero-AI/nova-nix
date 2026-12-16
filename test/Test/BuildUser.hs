@@ -27,8 +27,11 @@ import qualified Data.Map.Strict as Map
 import Data.Set (Set)
 import qualified Data.Set as Set
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
-import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), Member (..), ProcessPrivilege (..), UserDatabase (..), acquireBuildUser, buildUsersFor, defaultBuildUsersGroup, peerInBuildUsersGroup, userPoolDir, waitingForBuildUserMessage, withBuildUser, worldWritableMessage)
+import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), Member (..), ProcessPrivilege (..), UserDatabase (..), acquireBuildUser, buildUsersFor, checkLogonSid, defaultBuildUsersGroup, peerInBuildUsersGroup, poolMembers, userPoolDir, waitingForBuildUserMessage, withBuildUser, worldWritableMessage)
+import Nix.Daemon.BuildAccounts (slotNumber)
+import Nix.Store.Access (Sid, sidFromText, sidText)
 import System.FilePath ((</>))
 import qualified System.Info
 import qualified Test.QuickCheck as QC
@@ -82,14 +85,17 @@ testBuildUsersPure :: IO [Bool]
 testBuildUsersPure = do
   putStrLn "builder/build-users"
   sequence
-    [ runTest "build-users-group defaults to nixbld for root and to nothing for anyone else, and builds run as its members only for root with it set" $
+    [ runTest "build-users-group defaults to nixbld for root and for a process that can start one as another account, and to nothing for anyone else, and builds run as its members only for the first two with it set" $
         assertEqual "root's default" "nixbld" (defaultBuildUsersGroup RunsAsRoot)
+          `andThen` assertEqual "a service's default" "nixbld" (defaultBuildUsersGroup CanStartAsAccount)
           `andThen` assertEqual "another's default" "" (defaultBuildUsersGroup RunsUnprivileged)
           `andThen` assertEqual "root with a group" supported (buildUsersFor RunsAsRoot pool "nixbld" /= NoBuildUsers)
+          `andThen` assertEqual "a service with a group" supported (buildUsersFor CanStartAsAccount pool "nixbld" /= NoBuildUsers)
           `andThen` assertEqual "root with none" NoBuildUsers (buildUsersFor RunsAsRoot pool "")
+          `andThen` assertEqual "a service with none" NoBuildUsers (buildUsersFor CanStartAsAccount pool "")
           `andThen` assertEqual "another with a group" NoBuildUsers (buildUsersFor RunsUnprivileged pool "nixbld"),
-      runTest "the user pool is the userpool directory of the state directory it is given, joined with a slash" $
-        assertEqual "named" "/s/userpool" (userPoolDir "/s"),
+      runTest "the user pool is the userpool directory of the state directory it is given" $
+        assertEqual "named" ("/s" </> "userpool") (userPoolDir "/s"),
       runTest "a peer whose primary group is the build users' is refused, and no other" $
         assertEqual "build user" True (peerInBuildUsersGroup "nixbld" (Just "nixbld"))
           `andThen` assertEqual "another group" False (peerInBuildUsersGroup "nixbld" (Just "users"))
@@ -101,7 +107,7 @@ testBuildUsersPure = do
           `andThen` assertEqual "a missing member" (Left "the user 'ghost' in the group 'nixbld' does not exist") (fst (acquired (groupOf ["ghost"]) Set.empty [])),
       runTest "the first member whose lock is free is taken, with its supplementary groups but the build users' own, and those after it are not looked up" $
         let (outcome, model) = acquired (groupOf (memberNames 3)) (Set.singleton (uidOf 1)) []
-         in assertEqual "taken" (Right (Just (Member (uidOf 2) buildGid [kvmGid], uidOf 2))) outcome
+         in assertEqual "taken" (Right (Just (Member "nixbld2" (uidOf 2) buildGid [kvmGid], uidOf 2))) outcome
               `andThen` assertEqual "locks" (Set.fromList [uidOf 1, uidOf 2]) (modelLocked model)
               `andThen` assertEqual "looked up" ["nixbld2", "nixbld1"] (modelLookedUp model),
       runTest "with every member taken there is none to take, and no lock is held" $
@@ -126,14 +132,54 @@ testBuildUsersPure = do
                     (Right Nothing, []) -> modelLocked model QC.=== locked
                     _ -> QC.counterexample (show outcome) False
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTest "a build slot is the first member, in the group's order, whose lock is free, as a user is, and the account the service runs as is refused" $
+        case traverse sidFromText ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002", "S-1-5-21-1-2-3-1003", "S-1-5-21-1-2-3-1200"] of
+          Just [first, second, third, builders] ->
+            let group = (builders, [("nixbld1", first), ("nixbld2", second), ("nixbld3", third)])
+                slot ownIds locked = runState (acquireBuildUser (sidDatabase group) ownIds "nixbld") (Set.fromList (map sidText locked))
+                (taken, heldAfter) = slot [] [first]
+                (none, heldFull) = slot [] [first, second, third]
+                (own, heldOwn) = slot [second] [first]
+             in assertEqual "taken" (Right (Just (Member "nixbld2" second builders [], sidText second))) taken
+                  `andThen` assertEqual "locks" (Set.fromList (map sidText [first, second])) heldAfter
+                  `andThen` assertEqual "none" (Right Nothing) none
+                  `andThen` assertEqual "every lock kept" (Set.fromList (map sidText [first, second, third])) heldFull
+                  `andThen` assertEqual "the service's own account" (Left "the Nix user should not be a member of 'nixbld'") own
+                  `andThen` assertEqual "its lock given back" (Set.singleton (sidText first)) heldOwn
+          _ -> Fail "the tests' SIDs do not read as SIDs",
+      runTest "only the members of the group that are build accounts the password file holds a password for are slots, in the group's order" $
+        let members = ["Administrator", "nixbld1", "nixbld01", "nixbld2", "nixbld7", "NIXBLD3", "nixbld", "nixbld2x", "nixbld\255"]
+         in assertEqual "slots" ["nixbld1", "nixbld2", "NIXBLD3"] (poolMembers [1, 2, 3] members)
+              `andThen` assertEqual "no accounts in the file" [] (poolMembers [] members)
+              `andThen` assertEqual "no members" [] (poolMembers [1, 2, 3] []),
+      runTestM "a member is a slot or not whatever the others are: the slots are what each member alone is, in the group's order, each with a password in the file, and choosing again changes nothing" $ do
+        result <-
+          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+            QC.forAll ((,) <$> QC.listOf (QC.choose (1, 40)) <*> QC.listOf (QC.oneof [(\n -> "nixbld" <> BS8.pack (show (n :: Int))) <$> QC.choose (1, 40), BS.pack <$> QC.listOf QC.arbitrary])) $ \(numbers, members) ->
+              let slots = poolMembers numbers members
+                  numberOf name = either (const Nothing) Just (TE.decodeUtf8' name) >>= slotNumber
+               in QC.counterexample "each has a password" (all (maybe False (`elem` numbers) . numberOf) slots)
+                    QC..&&. (slots QC.=== concatMap (poolMembers numbers . pure) members)
+                    QC..&&. (poolMembers numbers slots QC.=== slots)
+        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTest "a logon that gives another account than the one whose slot was taken is refused, naming both, and one that gives the same is not" $
+        case traverse sidFromText ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002"] of
+          Just [locked, other] ->
+            assertEqual "the same" (Right locked) (checkLogonSid "nixbld1" locked locked)
+              `andThen` assertEqual "another" (Left "the build account 'nixbld1' logged on as S-1-5-21-1-2-3-1002, not as S-1-5-21-1-2-3-1001, the account whose slot was taken; it was renamed or made again while the build waited") (checkLogonSid "nixbld1" locked other)
+          _ -> Fail "the tests' SIDs do not read as SIDs",
       runTest "the waiting line and the refusal of a directory others may write are upstream's" $
         assertEqual "waiting" "waiting for a free build user ID for '/nix/store/x.drv'" (waitingForBuildUserMessage "/nix/store/x.drv")
           `andThen` assertEqual "world-writable" "Path \"/tmp\" is world-writable or a symlink. That's not allowed for security." (worldWritableMessage "/tmp")
     ]
   where
     pool = "/nix/var/nix/userpool"
-    supported = System.Info.os `elem` ["linux", "darwin"]
     acquired groups locked own = runState (acquireBuildUser (modelDatabase groups Set.empty) own "nixbld") (Model locked [])
+
+-- | Whether this system has build users, as the tests name them: Linux and
+-- macOS, and Windows, where they are build slots.
+supported :: Bool
+supported = System.Info.os `elem` ["linux", "darwin", "mingw32"]
 
 -- | What the model of the user database holds of the pool: the uids whose
 -- locks are held, and the users looked up, the latest first.
@@ -146,7 +192,7 @@ data Model = Model
 -- @nixbldN@ is a user with uid 'uidOf' N and the build users' group as its
 -- primary group, and is also in @kvm@; the lock file of each uid in the set
 -- given cannot be opened.
-modelDatabase :: Map.Map BS.ByteString (Word32, [BS.ByteString]) -> Set Word32 -> UserDatabase (State Model) Word32
+modelDatabase :: Map.Map BS.ByteString (Word32, [BS.ByteString]) -> Set Word32 -> UserDatabase (State Model) Word32 Word32
 modelDatabase groups unopenable =
   UserDatabase
     { udGroup = \name -> pure (Map.lookup name groups),
@@ -166,6 +212,24 @@ modelDatabase groups unopenable =
     }
   where
     users = Map.fromList [(name, (uid, buildGid)) | n <- [1 .. 6], let name = memberName n, let uid = uidOf n]
+
+-- | A user database as Windows gives it to the pool: the build users'
+-- group, @nixbld@, with its SID and its members by name, each a user that
+-- is its own primary group and keeps no other.  The locks held are SIDs,
+-- as text, which a lock file is named by.
+sidDatabase :: (Sid, [(BS.ByteString, Sid)]) -> UserDatabase (State (Set T.Text)) Sid T.Text
+sidDatabase (group, members) =
+  UserDatabase
+    { udGroup = \name -> pure (if name == "nixbld" then Just (group, map fst members) else Nothing),
+      udUser = \name -> pure ((\sid -> (sid, sid)) <$> lookup name members),
+      udGroups = \_ _ -> pure [],
+      udTryLock = \sid -> do
+        taken <- gets (Set.member (sidText sid))
+        if taken
+          then pure (Right Nothing)
+          else Right (Just (sidText sid)) <$ modify' (Set.insert (sidText sid)),
+      udRelease = modify' . Set.delete
+    }
 
 -- | The model's reason a lock file cannot be opened.
 unopenableReason :: T.Text
@@ -202,8 +266,9 @@ kvmGid = 78
 -- take a build user at all, which 'withBuildUser' refuses before it makes
 -- the pool, whatever privilege 'buildUsersFor' was told of.  The suite
 -- runs as a user that is not root, and as root these are passed over.  On
--- Windows, which has no build users, there is no shim to ask, and a build
--- user is never taken.
+-- Windows, whose suite runs as an administrator that cannot start a
+-- process as another account, there is no shim to ask, and a build slot is
+-- refused for that.
 testBuildUsersUnprivilegedIO :: IO [Bool]
 testBuildUsersUnprivilegedIO = do
   putStrLn "builder/build-users-unprivileged"
@@ -222,14 +287,16 @@ testBuildUsersUnprivilegedIO = do
             made <- doesDirectoryExist pool
             pure $ case taken of
               Left message ->
-                assertEqual "refusal" "builds run as the members of 'nixbld' only for root, and this process is not root" message
+                assertEqual "refusal" refusal message
                   `andThen` assertEqual "pool made" False made
               Right ()
                 | supported -> Fail "a build user was taken by a process that is not root"
                 | otherwise -> assertEqual "pool made" False made
         ]
   where
-    supported = System.Info.os `elem` ["linux", "darwin"]
+    refusal
+      | System.Info.os == "mingw32" = "builds run as the members of 'nixbld' only for a process that can start one as another account, and this process cannot"
+      | otherwise = "builds run as the members of 'nixbld' only for root, and this process is not root"
 
 -- | Whether this process runs as root.  Never on Windows.
 runsAsRoot :: IO Bool

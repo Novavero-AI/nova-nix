@@ -17,8 +17,9 @@
  *   darwin: build-dir, profile, build-uid and build-gid, each once and in
  *   that order, then any number of params, each a name and its value;
  *
- *   windows: build-dir, token, slot-sid and memory-cap, each once and in
- *   that order;
+ *   windows: build-dir, token, slot-sid and command-line, each once and in
+ *   that order, then memory-cap, once, or not at all for a plan that puts
+ *   no limit on a process's memory;
  *
  * then, for any of them, any number of environment entries.
  */
@@ -81,12 +82,16 @@ struct plan {
     const char **parameters;
     size_t parameter_count;
 
-    /* Windows's: the value of the inherited handle to the primary token
-     * of the build slot's account, that account's SID in its S-1-...
-     * form, and the most memory, in bytes, each process of the build may
-     * commit. */
+    /* Windows's: the value of the helper's handle to the primary token of
+     * the build slot's account, which the process that started the helper
+     * duplicated into it, that account's SID in its S-1-... form, the
+     * builder's command line as CreateProcess reads one, and, when
+     * MEMORY_CAPPED is set, the most memory, in bytes, each process of the
+     * build may commit. */
     unsigned long token_handle;
     const char *slot_sid;
+    const char *command_line;
+    int memory_capped;
     unsigned long long memory_cap;
 
     /* NAME=VALUE entries, NULL-terminated, for the builder's execve, or
