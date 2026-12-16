@@ -60,10 +60,11 @@
 -- queries (no registration row names one).  The one deleter
 -- is the collector ("Nix.Store.GC"), which removes a lock file once the
 -- path it guards is no longer live, and may: it runs under the
--- exclusive store-wide lock, when no process has the store open, and
--- every per-path lock in this tool is taken by a process holding a
--- store handle, so no holder or waiter exists for the deleted file to
--- strand.
+-- exclusive store-wide lock, when no other process has the store open,
+-- and in the daemon also when none of the daemon's connections has an
+-- operation in flight ("Nix.Daemon.Gate"), and every per-path lock in
+-- this tool is taken by an operation of a process holding a store
+-- handle, so no holder or waiter exists for the deleted file to strand.
 module Nix.Store.Lock
   ( -- * Held locks
     PathLock,
@@ -76,6 +77,7 @@ module Nix.Store.Lock
     -- * Directly named lock files
     LockMode (..),
     acquireLockFileWith,
+    tryAcquireLockFileWith,
     withLockFileWith,
     waitingForLockMessage,
 
@@ -170,6 +172,15 @@ acquireLockFileWith logger mode busyMessage lockPath = do
   heldRef <- newMVar (Just held)
   pure (PathLock lockPath heldRef)
 
+-- | Take a directly named lock file in the given mode only if it is free:
+-- 'Nothing' when another holder, this process's or another's, has it in
+-- a mode that excludes this one.
+tryAcquireLockFileWith :: LockMode -> FilePath -> IO (Maybe PathLock)
+tryAcquireLockFileWith mode lockPath = do
+  createLockFile lockPath
+  probe <- tryLockFile lockPath (toSharedExclusive mode)
+  traverse (fmap (PathLock lockPath) . newMVar . Just) probe
+
 -- | Create a lock file that is not there yet, open to the accounts
 -- trusted with the store alone (see the module header).  @filelock@ would
 -- create it with the default rights, so it is created first, opened for
@@ -191,15 +202,7 @@ waitingForLockMessage lockPath = "waiting for lock on '" <> T.pack lockPath <> "
 -- | Take the exclusive lock only if it is free: 'Nothing' when another
 -- holder - this process's or another's - already has it.
 tryAcquirePathLock :: StoreDir -> StorePath -> IO (Maybe PathLock)
-tryAcquirePathLock dir sp = do
-  let lockPath = pathLockFilePath dir sp
-  createLockFile lockPath
-  probe <- tryLockFile lockPath Exclusive
-  case probe of
-    Nothing -> pure Nothing
-    Just granted -> do
-      heldRef <- newMVar (Just granted)
-      pure (Just (PathLock lockPath heldRef))
+tryAcquirePathLock dir sp = tryAcquireLockFileWith LockExclusive (pathLockFilePath dir sp)
 
 -- | Release a held lock.  Closing the descriptor releases the OS lock
 -- under every backend; the lock file stays - never deleted, see the
