@@ -49,7 +49,13 @@
 -- ('asBuilder'), and every process the member has is killed before the
 -- build and once its builder ends ('endingBuildUser'), as upstream's
 -- are.  An output must belong to the member before it is made root's
--- ("Nix.Builder.BuildUser").
+-- ("Nix.Builder.BuildUser").  On Windows a process that holds the
+-- privileges that start a process as another account, the service among
+-- them, builds a spawned builder as a build slot, through the sandbox
+-- helper's Windows backend, whatever @sandbox@ says ('placementFor'),
+-- unless its own configuration sets @build-users-group@ to nothing, as it
+-- may as upstream's root may: the slot's token and lock are handed to the
+-- helper once it has started ('runWindowsSandboxedBuild').
 --
 -- == Outside the sandbox
 --
@@ -129,6 +135,9 @@ module Nix.Builder
     execWrapperConfig,
     execWrapperFor,
     spawnFor,
+    builderCommandLine,
+    slotPlacement,
+    trustedAvailability,
     builderActionOf,
     builderRefusalFor,
     ReferenceCycle (..),
@@ -159,7 +168,7 @@ import Data.Char (isAscii, isSpace, toLower, toUpper)
 import Data.Foldable (for_, traverse_)
 import Data.Functor ((<&>))
 import Data.IORef (newIORef, readIORef, writeIORef)
-import Data.List (sort, uncons)
+import Data.List (dropWhileEnd, sort, uncons)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
@@ -174,14 +183,14 @@ import Data.Text.Encoding.Error (lenientDecode)
 import Data.Word (Word32, Word64)
 import qualified Network.HTTP.Client as HTTP
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, removeBuildDir, sandboxedBuildDir, withBuildDir, workDirIn)
-import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), buGid, buUid, giveToBuildUser, invokingUserIds, killBuildUser, openStoreToBuildUsers, runAsBuildUser, runAsInvoker, signalDescription, withBuildUser, worldWritableAncestor, worldWritableMessage)
+import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), ProcessPrivilege (CanStartAsAccount), buGid, buUid, buildUserSid, giveBuildDirToBuildUser, giveToBuildUser, handOverSlot, invokingUserIds, killBuildUser, openStoreToBuildUsers, processPrivilege, runAsBuildUser, runAsInvoker, signalDescription, withBuildUser, worldWritableAncestor, worldWritableMessage)
 import Nix.Builder.Buildenv (buildenvLabel, builtinBuildenvBuilder, runBuiltinBuildenv)
 import Nix.Builder.Fetchzip (attrIsTrue, builtinFetchzipBuilder, rootFor, rootedTree, unpackFailure)
 import Nix.Builder.Job (dieOnUnhandledException)
 import Nix.Builder.Log (childErrorStatus, defaultLogLines, errorOutput, execFailureOutput, logOutput, messageArgument, openLogPipe, streamBuildLog, withLogTail)
 import Nix.Builder.Protection (NewPrivileges (..), Protections (..), SyscallFilter (..), hostPersonalityFor)
-import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network, PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), SetupStage (..), backendFallback, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, renderDarwinPlan, renderPlan, rootRefusal, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, stopsBuilder, unavailableMessage)
-import Nix.Builder.Sandbox.Spawn (HelperRun (..), bytesFilePath, filePathBytes, processIsRoot, profileFilters, resolvedPath, runHelper, sandboxAvailability, sealChroot, warnFallback, withChroot)
+import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network, PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), SetupStage (..), Unavailability (..), WindowsPlan (..), backendFallback, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, renderDarwinPlan, renderPlan, renderWindowsPlan, rootRefusal, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, slotBuildRefusal, stopsBuilder, unavailableMessage, windowsHelperOutcome)
+import Nix.Builder.Sandbox.Spawn (HelperRun (..), bytesFilePath, filePathBytes, processIsRoot, profileFilters, resolvedPath, runHelperWith, sandboxAvailability, sealChroot, warnFallback, withChroot)
 import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, runBuiltinUnpack, unpackLabel)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts)
 import Nix.DependencyGraph (DepGraph (..), DepNode (..), TopoResult (..), buildDepGraph, buildDepGraphFrom, topoSort)
@@ -198,6 +207,7 @@ import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Logger (logBuildDis
 import Nix.Push (narHashMatches)
 import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome (..), DifferingRebuild (..), EnsureFailure (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), PathEnsured (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noOutputsMessage, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, refusedBuildMessage, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
 import Nix.Store (ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), RegistrationTime (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, signRegistration, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
+import Nix.Store.Access (checkServiceBinary)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Inputs (newInputClosure)
 import Nix.Store.Metadata (OutputOwner (..), foreignOwnedNode, isPlainFile, ownedByAnother, writableByOthers)
@@ -214,6 +224,7 @@ import System.Directory (createDirectoryIfMissing, removePathForcibly)
 import qualified System.Environment
 import System.Exit (ExitCode (..))
 import System.FilePath (isAbsolute, isPathSeparator, takeDirectory, takeFileName, (</>))
+import qualified System.FilePath.Windows as WindowsPath
 import qualified System.IO
 import qualified System.Info
 import qualified System.OsPath as OP
@@ -1021,7 +1032,7 @@ buildUnderLock config store drvPath drv redirected succeeded finish = runExceptT
   ExceptT $
     asBuilder config context run (takeDirectory (buildDirFor (bcStoreDir config) (doPath firstOutput))) $ \identity ->
       withBuildDir (stLogger store) (bcStoreDir config) (doPath firstOutput) (runWorkDir run) (failedBuildsFor config run) (either (const BuildFailed) succeeded) $ \buildDir -> do
-        for_ (buildUserOf identity) (\user -> giveToBuildUser user (workDirIn (runWorkDir run) buildDir))
+        for_ (buildUserOf identity) (\user -> giveBuildDirToBuildUser user (workDirIn (runWorkDir run) buildDir))
         runPlannedBuild config context drv run identity buildDir plans (keptAfter redirected) (finish inputPaths plans)
   where
     stopped reason = BuildStop reason ordinaryFailureStatus
@@ -1079,6 +1090,10 @@ data Placement
   | -- | Under macOS's sandbox profile, through this helper, on this
     -- network.
     PlacedInDarwinSandbox !FilePath !Network
+  | -- | As a build slot's account, through this helper's Windows
+    -- backend.
+    PlacedInWindowsSandbox !FilePath
+  deriving (Eq, Show)
 
 -- | Decide how a derivation's builder runs.  Whatever the builder, the
 -- sandbox is decided first ('placementFor'), as upstream decides it before
@@ -1251,6 +1266,7 @@ runWorkDir :: BuilderRun -> WorkDir
 runWorkDir run = case run of
   RunsSpawned (PlacedInLinuxSandbox _ _) -> WorksInSandboxedBuildDir
   RunsSpawned (PlacedInDarwinSandbox _ _) -> WorksInBuildDir
+  RunsSpawned (PlacedInWindowsSandbox _) -> WorksInBuildDir
   RunsSpawned PlacedUnsandboxed -> WorksInBuildDir
   RunsBuiltin _ -> WorksInBuildDir
 
@@ -1508,21 +1524,90 @@ scratchPathOf config p = storePathToFilePath (bcStoreDir config) (opScratch p)
 -- spawned builder is put where it says, and a builtin is stopped only by
 -- an unavailability that holds for it ('stopsBuilder'): a helper it never
 -- runs through, which is missing, neither refuses it nor makes it warn.
+--
+-- On Windows a process with build users ('bcBuildUsers'), which is one that
+-- holds the privileges that start a build as another account, runs every
+-- spawned builder as a build slot, through the helper's Windows backend:
+-- the sandbox is the slot's account, so there is none to fall back from,
+-- and what @sandbox@ says decides only what it refuses, as it does
+-- elsewhere, a derivation that sets @__noChroot@ under @sandbox = true@
+-- among it ('slotPlacement').  A process without build users decides as
+-- the other systems do: one that cannot have a sandbox builds as it always
+-- has, and so does one that can, a process that holds those privileges and
+-- whose configuration sets @build-users-group@ to nothing, as upstream's
+-- root builds as itself with the setting empty.  Where @sandbox@ asks for
+-- a sandbox, that process has none to give, since the sandbox is a build
+-- account: it is unavailable ('NoBuildAccounts'), without the helper being
+-- checked or run, and falls back, or refuses, as @sandbox-fallback@ says.
 placementFor :: BuilderKind -> BuildConfig -> BuildContext -> Derivation -> IO (Either Text Placement)
-placementFor kind config context drv =
-  case sandboxUse hostSandboxBackend (scMode sandbox) (bxDrvPath context) drv of
-    Left reason -> pure (Left reason)
-    Right Unsandboxed -> pure (Right PlacedUnsandboxed)
-    Right (Sandboxed network) -> do
-      available <- sandboxAvailability (scHelper sandbox)
-      case (available, backendFallback hostSandboxBackend (scFallback sandbox)) of
-        (Right (LinuxBackend, helper), _) -> pure (Right (PlacedInLinuxSandbox helper network))
-        (Right (DarwinBackend, helper), _) -> pure (Right (PlacedInDarwinSandbox helper network))
-        (Left cause, _) | not (stopsBuilder kind cause) -> pure (Right PlacedUnsandboxed)
-        (Left cause, FallBackUnsandboxed) -> Right PlacedUnsandboxed <$ warnFallback (buildLogger context) hostSandboxBackend cause
-        (Left cause, RefuseUnsandboxed) -> pure (Left (unavailableMessage hostSandboxBackend cause))
+placementFor kind config context drv
+  | isWindows,
+    bcBuildUsers config /= NoBuildUsers = case sandboxUse hostSandboxBackend (scMode sandbox) (bxDrvPath context) drv of
+      Left reason -> pure (Left reason)
+      Right _ -> processPrivilege >>= fmap (slotPlacement kind) . helperFor
+  | otherwise = case sandboxUse hostSandboxBackend (scMode sandbox) (bxDrvPath context) drv of
+      Left reason -> pure (Left reason)
+      Right Unsandboxed -> pure (Right PlacedUnsandboxed)
+      Right (Sandboxed network) -> do
+        privilege <- processPrivilege
+        sandboxedAs privilege network
   where
     sandbox = bcSandbox config
+    helperFor privilege = trustedAvailability checkServiceBinary privilege (scHelper sandbox)
+    -- A Windows process that can start a build as another account and has
+    -- no build users has no account to sandbox in, which is known before
+    -- the helper is checked or run.
+    sandboxedAs privilege network
+      | isWindows, privilege == CanStartAsAccount = unavailable NoBuildAccounts
+      | otherwise = do
+          available <- helperFor privilege
+          case available of
+            Right (LinuxBackend, helper) -> pure (Right (PlacedInLinuxSandbox helper network))
+            Right (DarwinBackend, helper) -> pure (Right (PlacedInDarwinSandbox helper network))
+            Right (WindowsBackend, _) -> unavailable NoBuildAccounts
+            Left cause -> unavailable cause
+    unavailable cause
+      | not (stopsBuilder kind cause) = pure (Right PlacedUnsandboxed)
+      | otherwise = case backendFallback hostSandboxBackend (scFallback sandbox) of
+          FallBackUnsandboxed -> Right PlacedUnsandboxed <$ warnFallback (buildLogger context) hostSandboxBackend cause
+          RefuseUnsandboxed -> pure (Left (unavailableMessage hostSandboxBackend cause))
+
+-- | Whether the sandbox helper may be run, and works, for a process of
+-- the given privilege, where the check given decides whether the helper
+-- may be run with the privileges that start a build as another account.  A
+-- process that holds them ('CanStartAsAccount') runs the helper with them,
+-- so before it probes the helper, which runs it, the helper and each
+-- directory on the way to it must pass the check, which is, in production,
+-- the one @daemon install@ makes of the service's executable
+-- ('checkServiceBinary'): the path is resolved through every link to the
+-- file that is run, on a local drive, and each node on it is owned by
+-- SYSTEM, Administrators or TrustedInstaller, has an access list, grants no
+-- other account a right that changes it, and grants the service, or a group
+-- its token holds, the right to read and run it.  The path that passed is
+-- the one probed and answered, so what is checked is what is run, and the
+-- check is made for each build, since a probe that passed is kept and the
+-- nodes' access lists are not.  A refusal is 'HelperDistrusted', with the
+-- check's words.  Any other process runs the helper where it is found
+-- ('sandboxAvailability').
+trustedAvailability :: (FilePath -> IO (Either String FilePath)) -> ProcessPrivilege -> Maybe FilePath -> IO (Either Unavailability (SandboxBackend, FilePath))
+trustedAvailability check privilege helper = case (privilege, helper) of
+  (CanStartAsAccount, Just path) -> check path >>= either (pure . Left . HelperDistrusted . T.pack) (sandboxAvailability . Just)
+  _ -> sandboxAvailability helper
+
+-- | Where a builder runs as a build slot's account, given whether the
+-- helper that starts it can be run: through the helper's Windows backend,
+-- or, where it cannot, refused with the reason ('slotBuildRefusal'), since
+-- a build slot never falls back to running as the service.  A builtin
+-- runs in this process whatever the placement, and is stopped only by an
+-- unavailability that holds for it ('stopsBuilder').
+slotPlacement :: BuilderKind -> Either Unavailability (SandboxBackend, FilePath) -> Either Text Placement
+slotPlacement kind available = case available of
+  -- The backend is the host's, which on Windows is the one that runs a
+  -- slot.
+  Right (_, helper) -> Right (PlacedInWindowsSandbox helper)
+  Left cause
+    | stopsBuilder kind cause -> Left (slotBuildRefusal cause)
+    | otherwise -> Right PlacedUnsandboxed
 
 -- | Whether a build's builder runs in a chroot of its own, as only a Linux
 -- sandbox makes one.  The other placements, macOS's sandbox among them,
@@ -1531,6 +1616,7 @@ runsInChroot :: Placement -> Bool
 runsInChroot placement = case placement of
   PlacedInLinuxSandbox _ _ -> True
   PlacedInDarwinSandbox _ _ -> False
+  PlacedInWindowsSandbox _ -> False
   PlacedUnsandboxed -> False
 
 -- | Why a build is refused for the home directory it is told of, given the
@@ -1576,6 +1662,7 @@ runSpawnedBuilder config context drv identity placement buildDir plans continue 
   PlacedUnsandboxed -> unsandboxed
   PlacedInLinuxSandbox helper network -> runSandboxedBuild config context drv identity buildDir plans helper network continue
   PlacedInDarwinSandbox helper network -> runDarwinSandboxedBuild config context drv identity buildDir plans helper network continue
+  PlacedInWindowsSandbox helper -> runWindowsSandboxedBuild config context drv identity buildDir plans helper continue
   where
     -- The builder runs where its directory and outputs are, so it is told
     -- of each where it is on disk.
@@ -1809,6 +1896,43 @@ runDarwinSandboxedBuild config context drv identity buildDir plans helper networ
   liftIO (writeBuilderFiles identity invocation)
   ExceptT (endingBuildUser identity (runSandboxedBuilder (buildLogger context) helper (renderDarwinPlan plan) (helperOutcome DarwinStageExec darwinStageName . darwinSetupFailureMessage plan) invocation))
   liftIO (continue (Written (scratchPathOf config) (writableByOthers . scratchPathOf config) (outputOwnerOf identity)))
+
+-- | Run a builder as a build slot's account through the helper's Windows
+-- backend, then @continue@ with each output where the builder wrote it.
+-- The builder works in the build directory, which was given to the slot
+-- ('giveBuildDirToBuildUser'), and its environment is an unsandboxed
+-- Windows builder's, its temporary directories the build directory.  Its
+-- command line is the one an unsandboxed builder gets ('builderCommandLine').
+-- The helper is started first and the slot's token and lock are handed to
+-- it before the plan that names the token is written ('handOverSlot'),
+-- which names no memory cap.  A step the helper reports failed fails the
+-- build with its reason ('windowsHelperOutcome'), a program that cannot be
+-- executed included.
+runWindowsSandboxedBuild :: BuildConfig -> BuildContext -> Derivation -> BuilderIdentity -> FilePath -> [OutputPlan] -> FilePath -> (Written -> IO r) -> IO (Either BuilderFailure r)
+runWindowsSandboxedBuild config context drv identity buildDir plans helper continue = runExceptT $ do
+  user <- maybe (throwError (BuilderSandboxFailed noSlotMessage)) pure (buildUserOf identity)
+  slot <- maybe (throwError (BuilderSandboxFailed noSlotMessage)) pure (buildUserSid user)
+  buildBytes <- liftIO (filePathBytes buildDir)
+  let layout = BuildLayout (inPlace buildDir) [(opName p, inPlace (scratchPathOf config p)) | p <- plans]
+  invocation <- liftEither (first BuilderRefused (builderInvocation config drv layout))
+  environment <- liftIO (builderEnvironment invocation)
+  commandLine <- liftIO (filePathBytes (builderCommandLine (invProgram invocation) (invArgs invocation)))
+  let planWith token =
+        renderWindowsPlan
+          WindowsPlan
+            { windowsPlanBuildDir = buildBytes,
+              windowsPlanToken = token,
+              windowsPlanSlot = slot,
+              windowsPlanCommandLine = commandLine,
+              windowsPlanMemoryCap = Nothing,
+              windowsPlanEnvironment = map TE.encodeUtf8 environment
+            }
+      planFor child = fmap planWith <$> handOverSlot user child
+  liftIO (writeBuilderFiles identity invocation)
+  ExceptT (endingBuildUser identity (runSandboxedBuilderWith (buildLogger context) helper planFor (windowsHelperOutcome buildBytes) invocation))
+  liftIO (continue (Written (scratchPathOf config) (writableByOthers . scratchPathOf config) (outputOwnerOf identity)))
+  where
+    noSlotMessage = "a build in the Windows sandbox needs a build slot, and none was taken"
 
 -- | Why the builder step of a build failed, with the exit code the
 -- build reports.
@@ -2581,7 +2705,7 @@ builderProcessEnv invocation = mapMaybe asPair <$> builderEnvironment invocation
       (name, rest) | Just (_, value) <- T.uncons rest -> Just (T.unpack name, T.unpack value)
       _ -> Nothing
 
--- | Run a builder through the sandbox helper ('runHelper'), given the
+-- | Run a builder through the sandbox helper ('runHelperWith'), given the
 -- logger its lines go to, the plan as the helper reads it, with the
 -- builder's environment in it ('builderEnvironment'), and how a run is
 -- read for the program it executes ('helperOutcome').  A program that
@@ -2589,9 +2713,14 @@ builderProcessEnv invocation = mapMaybe asPair <$> builderEnvironment invocation
 -- error and ends the builder with a failure status, as it does outside
 -- the sandbox ('runAsInvoker').
 runSandboxedBuilder :: Logger -> FilePath -> BS.ByteString -> (BS.ByteString -> Either Text () -> ExitCode -> BS.ByteString -> HelperOutcome) -> BuilderInvocation -> IO (Either BuilderFailure ())
-runSandboxedBuilder logger helper plan outcomeOf invocation = do
+runSandboxedBuilder logger helper plan = runSandboxedBuilderWith logger helper (\_ -> pure (Right plan))
+
+-- | 'runSandboxedBuilder' with the plan made once the helper has started,
+-- from its process ('runHelperWith').
+runSandboxedBuilderWith :: Logger -> FilePath -> (Proc.ProcessHandle -> IO (Either Text BS.ByteString)) -> (BS.ByteString -> Either Text () -> ExitCode -> BS.ByteString -> HelperOutcome) -> BuilderInvocation -> IO (Either BuilderFailure ())
+runSandboxedBuilderWith logger helper planFor outcomeOf invocation = do
   program <- filePathBytes (invProgram invocation)
-  run <- runHelper logger helper plan (invWorkDir invocation) (invProgram invocation : invArgs invocation)
+  run <- runHelperWith logger helper planFor (invWorkDir invocation) (invProgram invocation : invArgs invocation)
   case outcomeOf program (hrDelivered run) (hrExit run) (hrStatus run) of
     SetupIncomplete reason -> pure (Left (BuilderSandboxFailed reason))
     ProgramNotExecuted errno -> Left (BuilderEnded (ExitedWith childErrorStatus)) <$ logOutput logger (execFailureOutput program errno)
@@ -2622,9 +2751,67 @@ mkBuilderProcess builder args
       Proc.shell cmdString
   | otherwise = Proc.proc builder args
 
--- | Check if the builder is cmd.exe (case-insensitive, handles full paths).
+-- | The command line a builder starts with on Windows, as the process
+-- library writes it for 'mkBuilderProcess': the program and each argument
+-- quoted as @CommandLineToArgvW@ reads them back ('windowsQuoted'); for a
+-- batch file, with each argument quoted as @cmd.exe@ reads it
+-- ('cmdExeQuoted'); and for @cmd.exe@ with @\/c@, the rest of the
+-- arguments joined with spaces and no quotes, which is how @cmd.exe@ reads
+-- what follows its @\/c@.  The sandbox helper starts a build slot's builder
+-- with this line, so a build in a slot and one outside it give the builder
+-- the same arguments; the library builds its own line inside the call that
+-- starts the process and exports neither it nor the quoting.  A slot's
+-- @cmd.exe@ builder runs the @cmd.exe@ the derivation names, where the
+-- library runs the machine's command interpreter in its place.
+builderCommandLine :: FilePath -> [String] -> String
+builderCommandLine builder args
+  | isCmdExe builder,
+    Just cmdString <- extractCmdString args =
+      windowsQuoted builder <> " /c " <> cmdString
+  | isBatchFile builder = unwords (windowsQuoted builder : map cmdExeQuoted args)
+  | otherwise = unwords (map windowsQuoted (builder : args))
+
+-- | Whether a program is a batch file, which Windows runs through
+-- @cmd.exe@: its extension is @.bat@ or @.cmd@, in any case, once the
+-- trailing spaces and dots Windows ignores in a name are dropped.
+isBatchFile :: FilePath -> Bool
+isBatchFile path = map toLower (WindowsPath.takeExtension (dropWhileEnd (`elem` (" ." :: String)) path)) `elem` [".bat", ".cmd"]
+
+-- | A word of a command line, in double quotes with the quotes inside it
+-- and the backslashes before them escaped, which @CommandLineToArgvW@ and
+-- the C runtime read back as the word.
+windowsQuoted :: String -> String
+windowsQuoted word = '"' : snd (foldr escape (True, "\"") word)
+  where
+    -- The flag says the rest is backslashes, then a quote, whose
+    -- backslashes before it need doubling.
+    escape c (atQuote, rest) = case c of
+      '"' -> (True, '\\' : '"' : rest)
+      '\\' | atQuote -> (True, '\\' : '\\' : rest)
+      _ -> (False, c : rest)
+
+-- | A word of a command line for a batch file's @cmd.exe@: the quoting of
+-- 'windowsQuoted' behind a caret, so @cmd.exe@ does not read the quotes as
+-- ending its own, with each character it treats specially escaped, and a
+-- @%@ followed by an expansion to nothing, so no variable's name follows
+-- it.
+cmdExeQuoted :: String -> String
+cmdExeQuoted word = "^\"" <> snd (foldr escape (True, "^\"") word)
+  where
+    escape c (atQuote, rest) = case c of
+      '"' -> (True, '\\' : '"' : rest)
+      '\\' | atQuote -> (True, '\\' : '\\' : rest)
+      '\\' -> (False, '\\' : rest)
+      '%' -> (False, "%%cd:~,%" <> rest)
+      _
+        | c `elem` ("^<>|&()" :: String) -> (False, '^' : c : rest)
+        | otherwise -> (False, c : rest)
+
+-- | Whether a builder is @cmd.exe@, by its last component, in any case.
+-- It is read with Windows' path rules whatever the host, since it decides
+-- a Windows command line.
 isCmdExe :: FilePath -> Bool
-isCmdExe path = map toLower (takeFileName path) == "cmd.exe"
+isCmdExe path = map toLower (WindowsPath.takeFileName path) == "cmd.exe"
 
 -- | Extract the raw command string from cmd.exe args.
 -- Looks for @\/c@ (case-insensitive) and joins everything after it.

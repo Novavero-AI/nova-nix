@@ -610,12 +610,12 @@ data BuilderAccount
     OnlyTrustedRunBuilders
   deriving (Eq, Show)
 
--- | The rule of a daemon on a host.  Windows has no build users yet, so a
--- build there runs as the account the daemon runs as, and only a client
--- the daemon trusts may have its builders run.  Windows takes
--- 'AdmittedRunBuilders' once a build through the daemon runs as the account
--- of a build slot, one of the accounts the Windows sandbox makes for builds,
--- in place of the daemon's.
+-- | The rule of a daemon on a host.  A Windows daemon is taken to build as
+-- the account it runs as, though one that holds the privileges that start a
+-- process as another account builds as a build slot
+-- ("Nix.Builder.BuildUser"), so only a client the daemon trusts may have
+-- its builders run there.  Windows takes 'AdmittedRunBuilders' once the
+-- rule goes by whether the daemon builds as a slot.
 builderAccountFor :: Host -> BuilderAccount
 builderAccountFor PosixHost = AdmittedRunBuilders
 builderAccountFor WindowsHost = OnlyTrustedRunBuilders
@@ -807,13 +807,19 @@ data ConnectionSettings = ConnectionSettings
 -- setting cannot take is warned of as upstream warns of a value it
 -- refuses, and the setting keeps its value.
 --
+-- On Windows the client's @build-users-group@ is never applied, whether the
+-- client is trusted or not, and is warned of as @plugin-files@ is: the
+-- accounts a daemon builds as are the ones its own configuration names, so
+-- that no client can change who builds, or point the pool of build slots at
+-- another group of accounts, as upstream lets a trusted client.
+--
 -- One divergence: upstream compares substituters as parsed store
 -- references, and these are compared by their spelling, a URL that has
 -- no slash ending what precedes its query also matching one that has, as
 -- upstream's comparison allows.  Two spellings of one reference's
 -- parameters in different orders match there and not here.
-applyClientSettings :: Trust -> ClientSettings -> ConnectionSettings -> (ConnectionSettings, [ByteString])
-applyClientSettings trust client current =
+applyClientSettings :: Host -> Trust -> ClientSettings -> ConnectionSettings -> (ConnectionSettings, [ByteString])
+applyClientSettings host trust client current =
   ( current {connVerbosity = csVerbosity client, connConfig = configured, connClient = Just client},
     reverse warnings
   )
@@ -829,6 +835,7 @@ applyClientSettings trust client current =
     override (config, said) (name, value)
       | name `elem` ignoredSettings = (config, said)
       | name == pluginFilesSetting = (config, warningLine pluginFilesWarning : said)
+      | name == buildUsersGroupSetting, host == WindowsHost = (config, warningLine buildUsersGroupWarning : said)
       | trust == Trusted || name `elem` unrestrictedSettings || (name == buildersSetting && BS.null value) =
           either (\refusal -> (config, usageWarning refusal : said)) (,said) (applyAssignment config (ConfigAssignment name value))
       | name `elem` substituterSettings =
@@ -840,6 +847,11 @@ applyClientSettings trust client current =
 -- and the experimental features.
 ignoredSettings :: [ByteString]
 ignoredSettings = ["ssh-auth-sock", "experimental-features"]
+
+-- | The setting a Windows daemon takes from its own configuration alone,
+-- with a warning of its own.
+buildUsersGroupSetting :: ByteString
+buildUsersGroupSetting = "build-users-group"
 
 -- | The setting a client may not set, with a warning of its own.
 pluginFilesSetting :: ByteString
@@ -888,6 +900,10 @@ usageWarning refusal = indentedUnder warningPrefix (TE.encodeUtf8 refusal)
 
 warningPrefix :: ByteString
 warningPrefix = "warning: "
+
+buildUsersGroupWarning :: ByteString
+buildUsersGroupWarning =
+  "ignoring the client-specified setting 'build-users-group': a daemon on Windows builds as the accounts of the group its own configuration names"
 
 pluginFilesWarning :: ByteString
 pluginFilesWarning =

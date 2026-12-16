@@ -101,6 +101,7 @@ import Nix.Daemon.Protocol
     putVersionNumber,
   )
 import Nix.Daemon.Wire (DecodeError (..), Decoder, Decoding (..), feedInput, getFrame, getWord32, getWord64, putBool, putNum, startDecoding)
+import Nix.Host (currentHost)
 import Nix.Store.Path (StoreDir)
 
 -- ---------------------------------------------------------------------------
@@ -262,7 +263,7 @@ perform :: (Monad m) => Env m -> Request -> Conn m OpEnd
 perform env = \case
   SetOptions client -> do
     settings <- gets sessSettings
-    let (updated, warnings) = applyClientSettings (envTrust env) client settings
+    let (updated, warnings) = applyClientSettings currentHost (envTrust env) client settings
     modify' (\session -> session {sessSettings = updated})
     traverse_ (warn (connVerbosity updated)) warnings
     finish mempty

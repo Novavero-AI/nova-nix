@@ -3,8 +3,9 @@
  * (test/Test/WindowsSandbox.hs).  As an administrator: the build accounts
  * and the test service the tests make and remove.  As the test service,
  * which stands in for the service that logs each build slot on: the
- * service's own dispatch, the slots' logons, the directories and files
- * the tests lay out, and a process started as a slot.  In a builder, run
+ * service's own dispatch, the directories and files the tests lay out,
+ * and a process started as a slot; the slots' logons and locks are the
+ * production calls (cbits/nn_build_slots.h).  In a builder, run
  * as a slot's account: what the builder is, and what it may reach.  Each
  * answers 0 or the Win32 error code of the call that failed.  An
  * unsandboxed builder's test (test/Test/Builder.hs) reads the limits of
@@ -33,12 +34,23 @@
 #include <ntsecapi.h>
 #include <sddl.h>
 
-/* The right a build account's batch logon needs, and the privileges the
- * service that starts builds as another account needs, which ntsecapi.h
- * and winnt.h spell narrow without UNICODE. */
+#include "nn_service_admin.h"
+
+/* The right a build account's batch logon needs.  ntsecapi.h and winnt.h
+ * spell the right's and the privileges' names narrow without UNICODE. */
 #define BATCH_LOGON_RIGHT L"SeBatchLogonRight"
-static const WCHAR *const service_privileges[] = {L"SeAssignPrimaryTokenPrivilege", L"SeIncreaseQuotaPrivilege"};
-#define SERVICE_PRIVILEGE_COUNT (sizeof service_privileges / sizeof service_privileges[0])
+
+/* The privileges the test service's token keeps and its account is
+ * granted, the multi-string nn_service_admin.h gives a service that starts
+ * builds as another account.  SERVICE_PRIVILEGE_MAX is the room for the
+ * names it lists. */
+static const WCHAR service_privileges[] = NN_SERVICE_SLOT_PRIVILEGES;
+#define SERVICE_PRIVILEGE_MAX 4
+
+/* The two of those that starting a process as another account takes,
+ * which a process enables in its token first. */
+static const WCHAR *const start_privileges[] = {L"SeAssignPrimaryTokenPrivilege", L"SeIncreaseQuotaPrivilege"};
+#define START_PRIVILEGE_COUNT (sizeof start_privileges / sizeof start_privileges[0])
 
 /* The account a service runs as when it runs as its virtual account:
  * this prefix, then the service's name. */
@@ -208,6 +220,31 @@ unsigned long nova_test_account_remove(const wchar_t *name, const char **failed)
     return 0;
 }
 
+/* Grant the local account NAME the privilege or right PRIVILEGE, which
+ * nova_test_account_remove removes with the account's others.  A failure
+ * names its call in *FAILED. */
+unsigned long nova_test_account_grant(const wchar_t *name, const wchar_t *privilege, const char **failed)
+{
+    BYTE sid_bytes[SECURITY_MAX_SID_SIZE];
+    LSA_UNICODE_STRING right = lsa_string(privilege);
+    LSA_HANDLE policy = NULL;
+    unsigned long error;
+    *failed = NULL;
+    if ((error = account_sid(name, sid_bytes)) != 0) {
+        *failed = "LookupAccountNameW";
+        return error;
+    }
+    if ((error = open_policy(&policy)) != 0) {
+        *failed = "LsaOpenPolicy";
+        return error;
+    }
+    error = LsaNtStatusToWinError(LsaAddAccountRights(policy, sid_bytes, &right, 1));
+    LsaClose(policy);
+    if (error != 0)
+        *failed = "LsaAddAccountRights";
+    return error;
+}
+
 /* The virtual account the service NAME runs as, NT SERVICE\NAME, for
  * free. */
 static WCHAR *virtual_account(const wchar_t *name)
@@ -223,8 +260,8 @@ static WCHAR *virtual_account(const wchar_t *name)
 }
 
 /* Make the service NAME, which COMMAND starts and which runs as its
- * virtual account, and grant that account the privileges that start a
- * process as another account, as the service's install does.  *SID gets
+ * virtual account with service_privileges as its token's privileges, and
+ * grant that account the rights to them.  *SID gets
  * the account's SID's string, for LocalFree.  A failure names its call in
  * *FAILED; what was made by then, nova_test_service_remove removes. */
 unsigned long nova_test_service_install(const wchar_t *name, const wchar_t *command, wchar_t **sid,
@@ -235,9 +272,11 @@ unsigned long nova_test_service_install(const wchar_t *name, const wchar_t *comm
     SC_HANDLE service = NULL;
     BYTE sid_bytes[SECURITY_MAX_SID_SIZE];
     LSA_HANDLE policy = NULL;
-    LSA_UNICODE_STRING rights[SERVICE_PRIVILEGE_COUNT];
+    LSA_UNICODE_STRING rights[SERVICE_PRIVILEGE_MAX];
+    SERVICE_REQUIRED_PRIVILEGES_INFOW required = {(LPWSTR)service_privileges};
+    const WCHAR *privilege;
+    size_t right_count = 0;
     unsigned long error = 0;
-    size_t i;
 
     *sid = NULL;
     *failed = NULL;
@@ -251,11 +290,19 @@ unsigned long nova_test_service_install(const wchar_t *name, const wchar_t *comm
         *failed = "OpenSCManagerW";
         goto done;
     }
-    service = CreateServiceW(manager, name, name, SERVICE_QUERY_STATUS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START,
-                             SERVICE_ERROR_NORMAL, command, NULL, NULL, NULL, account, NULL);
+    service = CreateServiceW(manager, name, name, SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG,
+                             SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, command, NULL, NULL,
+                             NULL, account, NULL);
     if (service == NULL) {
         error = GetLastError();
         *failed = "CreateServiceW";
+        goto done;
+    }
+    /* The service's token keeps these privileges and no other, as the
+     * install's keeps its own. */
+    if (!ChangeServiceConfig2W(service, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, &required)) {
+        error = GetLastError();
+        *failed = "ChangeServiceConfig2W";
         goto done;
     }
     /* The virtual account's name finds its SID once the service exists. */
@@ -268,9 +315,10 @@ unsigned long nova_test_service_install(const wchar_t *name, const wchar_t *comm
         policy = NULL;
         goto done;
     }
-    for (i = 0; i < SERVICE_PRIVILEGE_COUNT; i++)
-        rights[i] = lsa_string(service_privileges[i]);
-    if ((error = LsaNtStatusToWinError(LsaAddAccountRights(policy, sid_bytes, rights, SERVICE_PRIVILEGE_COUNT))) != 0) {
+    for (privilege = service_privileges; *privilege != L'\0' && right_count < SERVICE_PRIVILEGE_MAX;
+         privilege += wcslen(privilege) + 1)
+        rights[right_count++] = lsa_string(privilege);
+    if ((error = LsaNtStatusToWinError(LsaAddAccountRights(policy, sid_bytes, rights, (ULONG)right_count))) != 0) {
         *failed = "LsaAddAccountRights";
         goto done;
     }
@@ -512,87 +560,6 @@ unsigned long nova_test_service_dispatch(const wchar_t *name, const wchar_t *che
     return error;
 }
 
-/* An ACL granting all access to each of the COUNT SIDS, in a buffer of
- * its own. */
-static PACL grant_all(PSID *sids, size_t count)
-{
-    DWORD size = (DWORD)sizeof(ACL);
-    PACL acl;
-    size_t i;
-    for (i = 0; i < count; i++)
-        size += (DWORD)(sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD)) + GetLengthSid(sids[i]);
-    acl = malloc(size);
-    if (acl == NULL)
-        return NULL;
-    if (!InitializeAcl(acl, size, ACL_REVISION)) {
-        free(acl);
-        return NULL;
-    }
-    for (i = 0; i < count; i++)
-        if (!AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, sids[i])) {
-            free(acl);
-            return NULL;
-        }
-    return acl;
-}
-
-/* Log the account NAME on with PASSWORD as a batch job, as the service
- * logs a slot on for its builds, and give the token the default DACL the
- * service gives it, which every process it starts takes: all access for
- * SYSTEM, for this process's user, the service, and for the account.  *SID
- * gets the account's SID's string, for LocalFree, and *TOKEN the primary
- * token, inheritable, so a helper this process starts holds it. */
-unsigned long nova_test_account_logon(const wchar_t *name, const wchar_t *password, wchar_t **sid, void **token)
-{
-    union token_user own;
-    union token_user slot;
-    BYTE system_bytes[SECURITY_MAX_SID_SIZE];
-    DWORD system_size = sizeof system_bytes;
-    PSID grantees[3];
-    TOKEN_DEFAULT_DACL dacl;
-    HANDLE logged = NULL;
-    HANDLE self = NULL;
-    DWORD size = 0;
-    unsigned long error = 0;
-
-    *sid = NULL;
-    *token = NULL;
-    dacl.DefaultDacl = NULL;
-    if (!LogonUserW(name, L".", password, LOGON32_LOGON_BATCH, LOGON32_PROVIDER_DEFAULT, &logged))
-        return GetLastError();
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &self)
-        || !GetTokenInformation(self, TokenUser, &own, sizeof own, &size)
-        || !GetTokenInformation(logged, TokenUser, &slot, sizeof slot, &size)
-        || !CreateWellKnownSid(WinLocalSystemSid, NULL, system_bytes, &system_size)) {
-        error = GetLastError();
-        goto done;
-    }
-    grantees[0] = system_bytes;
-    grantees[1] = own.user.User.Sid;
-    grantees[2] = slot.user.User.Sid;
-    dacl.DefaultDacl = grant_all(grantees, sizeof grantees / sizeof grantees[0]);
-    if (dacl.DefaultDacl == NULL) {
-        error = ERROR_NOT_ENOUGH_MEMORY;
-        goto done;
-    }
-    if (!SetTokenInformation(logged, TokenDefaultDacl, &dacl, sizeof dacl)
-        || !SetHandleInformation(logged, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
-        || !ConvertSidToStringSidW(slot.user.User.Sid, sid)) {
-        error = GetLastError();
-        *sid = NULL;
-        goto done;
-    }
-    *token = logged;
-    logged = NULL;
-done:
-    free(dacl.DefaultDacl);
-    if (self != NULL)
-        CloseHandle(self);
-    if (logged != NULL)
-        CloseHandle(logged);
-    return error;
-}
-
 /* The names of the file and of the directory a creation probe makes in
  * each directory, and the room the path of one takes. */
 #define PROBE_FILE L"nova-nix-creation-file"
@@ -752,11 +719,11 @@ unsigned long nova_test_start_as(void *token, const wchar_t *command, unsigned l
     *pid = 0;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &self))
         return GetLastError();
-    for (i = 0; i < SERVICE_PRIVILEGE_COUNT && error == 0; i++) {
+    for (i = 0; i < START_PRIVILEGE_COUNT && error == 0; i++) {
         TOKEN_PRIVILEGES wanted;
         wanted.PrivilegeCount = 1;
         wanted.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-        if (!LookupPrivilegeValueW(NULL, service_privileges[i], &wanted.Privileges[0].Luid)
+        if (!LookupPrivilegeValueW(NULL, start_privileges[i], &wanted.Privileges[0].Luid)
             || !AdjustTokenPrivileges(self, FALSE, &wanted, 0, NULL, NULL))
             error = GetLastError();
         /* The call succeeds for a privilege the token does not hold, and
@@ -1312,6 +1279,14 @@ unsigned long nova_test_account_remove(const wchar_t *name, const char **failed)
     return NOT_ON_WINDOWS;
 }
 
+unsigned long nova_test_account_grant(const wchar_t *name, const wchar_t *privilege, const char **failed)
+{
+    (void)name;
+    (void)privilege;
+    *failed = "nova_test_account_grant";
+    return NOT_ON_WINDOWS;
+}
+
 unsigned long nova_test_close_handle(void *handle)
 {
     (void)handle;
@@ -1358,15 +1333,6 @@ unsigned long nova_test_service_dispatch(const wchar_t *name, const wchar_t *che
 {
     (void)name;
     (void)checks;
-    return NOT_ON_WINDOWS;
-}
-
-unsigned long nova_test_account_logon(const wchar_t *name, const wchar_t *password, wchar_t **sid, void **token)
-{
-    (void)name;
-    (void)password;
-    *sid = NULL;
-    *token = NULL;
     return NOT_ON_WINDOWS;
 }
 

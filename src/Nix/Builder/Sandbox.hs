@@ -28,10 +28,17 @@
 -- applied in the builder's process just before its exec.  The helper's
 -- Windows backend (@sandbox\/windows.c@) starts the builder as a build
 -- slot's account, whose token it is handed, on the window station of
--- that token's logon, attached to a pseudoconsole, in a job that caps
--- each process's memory, and ends the slot's processes before and after
--- the build, as a t'WindowsPlan' says; 'hostSandboxBackend' names no
--- backend on Windows, where no build runs through the helper.
+-- that token's logon, attached to a pseudoconsole, in a job that lets no
+-- process break away, and ends the slot's processes before and after the
+-- build, as a t'WindowsPlan' says.  A process that holds the
+-- privileges that start a process as another account, the service, runs
+-- every builder it spawns as a build slot's account, through it, whatever
+-- @sandbox@ says, and a helper that cannot be run fails the build
+-- ('slotBuildRefusal'); where its configuration names no build users it
+-- builds as itself, and takes a sandbox to be unavailable
+-- ('NoBuildAccounts').  Any other process on Windows builds where it
+-- always has, and probes the helper only when @sandbox@ asks for a
+-- sandbox.
 --
 -- == The protocol
 --
@@ -115,6 +122,8 @@ module Nix.Builder.Sandbox
     -- * The Windows plan
     WindowsPlan (..),
     renderWindowsPlan,
+    windowsSetupFailureMessage,
+    windowsHelperOutcome,
 
     -- * The chroot
     SkeletonEntry (..),
@@ -136,6 +145,7 @@ module Nix.Builder.Sandbox
     Unavailability (..),
     unavailabilityCause,
     unavailableMessage,
+    slotBuildRefusal,
     BuilderKind (..),
     stopsBuilder,
     setupFailureMessage,
@@ -328,13 +338,15 @@ defaultSandboxConfig =
 -- ---------------------------------------------------------------------------
 
 -- | The sandbox an OS makes, as the helper's backend for that OS makes it
--- (@sandbox\/linux.c@, @sandbox\/darwin.c@).  Each holds a build to rules
--- of its own.
+-- (@sandbox\/linux.c@, @sandbox\/darwin.c@, @sandbox\/windows.c@).  Each
+-- holds a build to rules of its own.
 data SandboxBackend
   = -- | Namespaces, and a chroot of the build's inputs.
     LinuxBackend
   | -- | A profile macOS's sandbox holds the builder to.
     DarwinBackend
+  | -- | A build slot's account, a job and a pseudoconsole.
+    WindowsBackend
   deriving (Eq, Show)
 
 -- | The backend for the OS nova-nix was built for, where the helper has
@@ -343,6 +355,7 @@ hostSandboxBackend :: Maybe SandboxBackend
 hostSandboxBackend = case System.Info.os of
   "linux" -> Just LinuxBackend
   "darwin" -> Just DarwinBackend
+  "mingw32" -> Just WindowsBackend
   _ -> Nothing
 
 -- | What a sandboxed build does where the sandbox cannot be made, under
@@ -1359,23 +1372,32 @@ renderDarwinPlan plan =
 -- start the builder as a build slot's account, from the token the
 -- process that starts the helper hands it, with its image opened as the
 -- slot, on the window station of that token's logon, attached to a
--- pseudoconsole the helper owns, and in a job that caps each process's
--- memory and lets none break away, ending every process of the slot's
--- account before the builder starts and after the build.  The builder's
--- command line is the helper's own past its verb.
+-- pseudoconsole the helper owns, and in a job that lets none of its
+-- processes break away and caps each one's memory where the plan names a
+-- cap, ending every process of the slot's account before the builder
+-- starts and after the build.
 data WindowsPlan = WindowsPlan
   { -- | The directory the builder starts in.
     windowsPlanBuildDir :: !ByteString,
     -- | The value of the helper's handle to the slot account's primary
-    -- token, which it inherits from the process that starts it.  The
-    -- helper takes 1 to 2^31 - 1, the values a handle has.
+    -- token, which the process that starts the helper duplicates into it
+    -- after it is started and before it writes the plan: no handle is
+    -- inherited.  The helper takes 1 to 2^31 - 1, the values a handle
+    -- has.
     windowsPlanToken :: !Word32,
     -- | The slot's account, whose token that must be, and whose
     -- processes the helper ends before and after the build.
     windowsPlanSlot :: !Sid,
+    -- | The builder's command line as @CreateProcess@ reads one: its
+    -- program, and each argument quoted as the builder expects to read
+    -- it, which a builder that parses its own command line, @cmd.exe@,
+    -- expects unquoted ('Nix.Builder.builderCommandLine').  The helper
+    -- takes it as UTF-8 and not empty.
+    windowsPlanCommandLine :: !ByteString,
     -- | The most memory each process of the build may commit, in bytes,
-    -- which the helper takes above 0.
-    windowsPlanMemoryCap :: !Word64,
+    -- which the helper takes above 0; none puts no limit on a process, as
+    -- upstream puts none.
+    windowsPlanMemoryCap :: !(Maybe Word64),
     -- | The builder's environment, as @NAME=VALUE@ entries, which the
     -- helper takes as UTF-8, and none of them empty.
     windowsPlanEnvironment :: ![ByteString]
@@ -1383,8 +1405,8 @@ data WindowsPlan = WindowsPlan
   deriving (Eq, Show)
 
 -- | A Windows plan as the helper reads it ('framePlan'): the backend, the
--- build directory, the token's handle, the slot's SID and the memory
--- cap, then the builder's environment.
+-- build directory, the token's handle, the slot's SID, the command line
+-- and the memory cap where there is one, then the builder's environment.
 renderWindowsPlan :: WindowsPlan -> ByteString
 renderWindowsPlan plan =
   framePlan
@@ -1393,10 +1415,52 @@ renderWindowsPlan plan =
           ["build-dir", windowsPlanBuildDir plan],
           ["token", BS8.pack (show (windowsPlanToken plan))],
           ["slot-sid", TE.encodeUtf8 (sidText (windowsPlanSlot plan))],
-          ["memory-cap", BS8.pack (show (windowsPlanMemoryCap plan))]
+          ["command-line", windowsPlanCommandLine plan],
+          foldMap (\cap -> ["memory-cap", BS8.pack (show cap)]) (windowsPlanMemoryCap plan)
         ]
         ++ concatMap (\entry -> ["env", entry]) (windowsPlanEnvironment plan)
     )
+
+-- | A failed Windows setup step, as 'setupFailureMessage' reports a Linux
+-- one, with the Win32 error code the helper's record carries (the plan's
+-- stage carries an errno), given the directory the builder starts in and
+-- the program the helper executes.
+windowsSetupFailureMessage :: ByteString -> ByteString -> StatusRecord WindowsStage -> Text
+windowsSetupFailureMessage buildDir program record =
+  setupContext <> case recordStage record of
+    WindowsStagePlan -> sys "the sandbox helper cannot read its plan"
+    WindowsStagePrivileges -> win "the sandbox helper cannot enable the privileges that start a build as a build account"
+    WindowsStageToken -> win "the sandbox helper was not given the build account's token"
+    WindowsStageSlotSid -> win "the sandbox helper cannot read the build account's SID"
+    WindowsStageTokenUser -> win "the token the sandbox helper was given is not the build account's"
+    WindowsStageSweep -> win "the sandbox helper cannot end the build account's processes"
+    WindowsStageStdin -> win "opening 'NUL'"
+    WindowsStageLog -> win "preparing the pipe the builder writes its log to"
+    WindowsStageConsole -> win "creating the builder's console"
+    WindowsStageJob -> win "creating the build's job"
+    WindowsStageEnvironment -> win "preparing the builder's environment"
+    WindowsStageBuildDir -> win ("changing into \"" <> TE.decodeUtf8Lenient buildDir <> "\"")
+    WindowsStageCommandLine -> win "preparing the builder's command line"
+    WindowsStageAttributes -> win "preparing the builder's start"
+    WindowsStageImpersonate -> win "opening the builder's program as the build account"
+    WindowsStageExec -> win ("executing '" <> TE.decodeUtf8Lenient program <> "'")
+    WindowsStageRevert -> win "ending the sandbox helper's impersonation of the build account"
+    WindowsStageAssign -> win "assigning the builder to the build's job"
+    WindowsStageLifeline -> win "starting the sandbox helper's watch on its plan"
+    WindowsStageResume -> win "starting the builder"
+  where
+    sys message = message <> errnoSuffix (recordErrno record)
+    win message = message <> " (Windows error " <> T.pack (show (recordErrno record)) <> ")"
+
+-- | 'helperOutcome' for a Windows run, given the directory the builder
+-- starts in and the program the helper executes.  A program that cannot be
+-- executed is a setup that did not finish, with the Win32 error that says
+-- why, where the other backends read the code as an @errno@ and write it
+-- to the build log.
+windowsHelperOutcome :: ByteString -> ByteString -> Either Text () -> ExitCode -> ByteString -> HelperOutcome
+windowsHelperOutcome buildDir program delivered exitCode status = case helperOutcome WindowsStageExec windowsStageName (windowsSetupFailureMessage buildDir program) delivered exitCode status of
+  ProgramNotExecuted code -> SetupIncomplete (windowsSetupFailureMessage buildDir program (StatusRecord WindowsStageExec code Nothing))
+  outcome -> outcome
 
 -- ---------------------------------------------------------------------------
 -- What the helper reports
@@ -1655,6 +1719,14 @@ data Unavailability
     ProbeFailed !(StatusRecord ProbeStage)
   | -- | The probe's report could not be read.
     ProbeUnreadable !Text
+  | -- | The helper, or a directory on the way to it, is one an account
+    -- other than SYSTEM, Administrators or TrustedInstaller could change,
+    -- for the reason given, so a process that would run the helper with
+    -- the privileges that start a build as another account does not.
+    HelperDistrusted !Text
+  | -- | A process that holds those privileges has no build users to take
+    -- a build account from: @build-users-group@ names none.
+    NoBuildAccounts
   deriving (Eq, Show)
 
 -- | The cause, in a line, in upstream Nix's words where its probe logs
@@ -1666,6 +1738,8 @@ unavailabilityCause cause = case cause of
   HelperNotFound -> "the sandbox helper 'nova-nix-sandbox' was not found beside nova-nix"
   HelperUnrunnable reason -> "the sandbox helper could not be run: " <> reason
   ProbeUnreadable reason -> reason
+  HelperDistrusted reason -> "the sandbox helper cannot be trusted with the privileges that start a build as a build account: " <> reason
+  NoBuildAccounts -> "'build-users-group' names no group, so there is no build account to run a sandboxed build as"
   ProbeFailed record -> case recordStage record of
     ProbeSigchld -> "the sandbox helper cannot reset SIGCHLD" <> errnoSuffix (recordErrno record)
     ProbeUsernsMissing -> "'/proc/self/ns/user' does not exist; your kernel was likely built without CONFIG_USER_NS=y"
@@ -1689,6 +1763,7 @@ unavailableMessage :: Maybe SandboxBackend -> Unavailability -> Text
 unavailableMessage backend cause = case (backend, cause) of
   (Just DarwinBackend, ProbeFailed _) -> profileRefused
   (Just DarwinBackend, ProbeUnreadable _) -> profileRefused
+  (Just WindowsBackend, _) -> ownCause
   (_, ProbeFailed _) -> namespacesUnsupported
   (_, ProbeUnreadable _) -> namespacesUnsupported
   _ -> ownCause
@@ -1696,6 +1771,13 @@ unavailableMessage backend cause = case (backend, cause) of
     profileRefused = setupContext <> "failed to configure sandbox"
     ownCause = unavailabilityCause cause <> "; use '--no-sandbox' to disable sandboxing"
     namespacesUnsupported = "this system does not support the kernel namespaces that are required for sandboxing; use '--no-sandbox' to disable sandboxing"
+
+-- | Why a build that runs as a build slot's account is refused where the
+-- sandbox helper cannot be run, which is how the slot's builder is
+-- started: the cause, with nothing about falling back to a build outside
+-- the sandbox, which a build slot never does.
+slotBuildRefusal :: Unavailability -> Text
+slotBuildRefusal cause = "builds run as a build account, which needs the sandbox helper, and " <> unavailabilityCause cause
 
 -- | What a build's builder is, as far as the sandbox is concerned.
 data BuilderKind
@@ -1710,11 +1792,15 @@ data BuilderKind
 -- Upstream decides the sandbox from the system alone, for a builtin as for
 -- a program, so what the probe finds of the system's namespaces, or of
 -- macOS's sandbox, holds for a builtin too.  A helper that cannot be found
--- or run says nothing of the system, and a builtin never runs through it.
+-- or run, or that is not trusted to be run, says nothing of the system,
+-- and a builtin never runs through it; nor does a builtin run as a build
+-- account.
 stopsBuilder :: BuilderKind -> Unavailability -> Bool
 stopsBuilder kind cause = case (kind, cause) of
   (BuiltinBuilder, HelperNotFound) -> False
   (BuiltinBuilder, HelperUnrunnable _) -> False
+  (BuiltinBuilder, HelperDistrusted _) -> False
+  (BuiltinBuilder, NoBuildAccounts) -> False
   _ -> True
 
 -- | The one warning a process prints when its builds fall back to running

@@ -78,8 +78,8 @@ static int skip_tokens(struct tokens *cursor, size_t count)
 }
 
 /* A decimal that fits an int: a uid_t or gid_t, or the value of a handle
- * a process inherits, whose significant bits on Windows are its low 32
- * and which a process's handle table keeps small. */
+ * in this process, whose significant bits on Windows are its low 32 and
+ * which a process's handle table keeps small. */
 static int parse_id(const char *text, unsigned long *out)
 {
     char *rest = NULL;
@@ -212,6 +212,22 @@ static int parse_darwin_singletons(struct tokens *cursor, struct plan *plan)
  * one of the two-letter aliases a security descriptor's text may use. */
 #define SID_PREFIX "S-1-"
 
+/* The memory cap a Windows plan may carry after its command line: read
+ * when the next token is its key, and otherwise left for the entries
+ * after it, which a plan with no limit goes straight to. */
+static int parse_memory_cap(struct tokens *cursor, struct plan *plan)
+{
+    struct tokens ahead = *cursor;
+    char *key;
+    char *value;
+    if (read_token(&ahead, &key) != TOKEN_FOUND || strcmp(key, "memory-cap") != 0)
+        return 1;
+    if (!read_value(cursor, "memory-cap", &value) || !parse_size(value, &plan->memory_cap) || plan->memory_cap == 0)
+        return 0;
+    plan->memory_capped = 1;
+    return 1;
+}
+
 static int parse_windows_singletons(struct tokens *cursor, struct plan *plan)
 {
     char *value;
@@ -223,7 +239,10 @@ static int parse_windows_singletons(struct tokens *cursor, struct plan *plan)
     if (!read_value(cursor, "slot-sid", &value) || strncmp(value, SID_PREFIX, sizeof SID_PREFIX - 1) != 0)
         return 0;
     plan->slot_sid = value;
-    return read_value(cursor, "memory-cap", &value) && parse_size(value, &plan->memory_cap) && plan->memory_cap > 0;
+    if (!read_value(cursor, "command-line", &value) || value[0] == '\0')
+        return 0;
+    plan->command_line = value;
+    return parse_memory_cap(cursor, plan);
 }
 
 static int parse_singletons(struct tokens *cursor, struct plan *plan)

@@ -59,10 +59,10 @@ import Data.Word (Word32, Word64, Word8)
 import qualified Database.SQLite.Simple as SQL
 import Foreign.C.Types (CInt (..))
 import Nix.Builder (BuildConfig (..))
-import Nix.Builder.BuildUser (ProcessPrivilege (..))
+import Nix.Builder.BuildUser (ProcessPrivilege (..), defaultBuildUsersGroup)
 import Nix.Builder.Protection (NewPrivileges (..), SyscallFilter (..))
 import Nix.Builder.Sandbox (SandboxMode (..))
-import Nix.Builder.Settings (MachineDefaults (..), settingsBuildConfig)
+import Nix.Builder.Settings (MachineDefaults (..), UserPool (..), settingsBuildConfig)
 import Nix.CacheDirectory (cacheInfoFileName, cacheInfoText, directoryUrl)
 import Nix.Config (ConfigAssignment (..), DefaultUse (..), NixConfig (..), StringSetValue (..), defaultNixConfig, resolveConfig)
 import qualified Nix.Daemon.Auth as Auth
@@ -2038,6 +2038,7 @@ testDaemonAuth = do
                   `andThen` assertEqual "an account with no name is its SID" (Auth.Admitted Proto.NotTrusted (Just "S-1-5-21-1-2-3-3000")) (admit [] ["*"] "" (Auth.AccountPeer Nothing unnamed []))
                   `andThen` assertEqual "the build users' group, by the account's groups, whatever the token shows" (notAllowed "bob") (admit ["*"] ["*"] "nixbld" (Auth.AccountPeer Nothing bob []))
                   `andThen` assertEqual "the build users' group, trusted or not" (notAllowed "bob") (admit ["*"] ["*"] "nixbld" (Auth.AccountPeer Nothing bob [builders]))
+                  `andThen` assertEqual "the build users' group a service defaults to" (notAllowed "bob") (admit ["*"] ["*"] (defaultBuildUsersGroup CanStartAsAccount) (Auth.AccountPeer Nothing bob []))
                   `andThen` assertEqual "a group the token shows is not the account's" (Auth.Admitted Proto.Trusted (Just "alice")) (admit ["*"] [] "nixbld" (Auth.AccountPeer (Just 7) alice [builders]))
                   `andThen` assertEqual "the build users' group, not held" (Auth.Admitted Proto.Trusted (Just "alice")) (admit ["*"] [] "nixbld" asAlice)
                   `andThen` assertEqual "a build users' group no account has holds no one" (Auth.Admitted Proto.Trusted (Just "alice")) (admit ["*"] [] "nosuchgroup" asAlice)
@@ -2420,7 +2421,7 @@ testDaemonBuilds = do
           let current = Ops.ConnectionSettings (Proto.Verbosity 3) defaultNixConfig Nothing
               client overrides = Ops.ClientSettings False False False (Proto.Verbosity 3) 1 0 True Ops.unsetCores True (Map.fromList overrides)
               platformsFor trust overrides =
-                let (applied, warned) = Ops.applyClientSettings trust (client overrides) current
+                let (applied, warned) = Ops.applyClientSettings currentHost trust (client overrides) current
                  in (bcExtraPlatforms (settingsBuildConfig testDefaults {mdExtraPlatforms = Set.singleton I686_Linux} OpeningsPerRun (Ops.connConfig applied) defaultStoreDir), warned)
            in assertEqual "replaced" (Set.singleton Aarch64_Linux, []) (platformsFor Proto.Trusted [("extra-platforms", "aarch64-linux")])
                 `andThen` assertEqual "added" (Set.fromList [I686_Linux, Aarch64_Linux], []) (platformsFor Proto.Trusted [("extra-extra-platforms", "aarch64-linux")])
@@ -2428,11 +2429,26 @@ testDaemonBuilds = do
                   "untrusted"
                   (Set.singleton I686_Linux, ["warning: ignoring the client-specified setting 'extra-platforms', because it is a restricted setting and you are not a trusted user\n"])
                   (platformsFor Proto.NotTrusted [("extra-platforms", "aarch64-linux")]),
+        -- A Windows daemon builds as the accounts of the group its own
+        -- configuration names, so no client changes who builds or points
+        -- the pool at another group.
+        runTest "a trusted client's build-users-group applies as upstream's does, except on Windows, where no client's applies and each is warned of" $
+          let current = Ops.ConnectionSettings (Proto.Verbosity 3) defaultNixConfig {ncBuildUsersGroup = Just "nixbld"} Nothing
+              client = Ops.ClientSettings False False False (Proto.Verbosity 3) 1 0 True Ops.unsetCores True (Map.singleton "build-users-group" "elsewhere")
+              groupFor host trust =
+                let (applied, warned) = Ops.applyClientSettings host trust client current
+                 in (ncBuildUsersGroup (Ops.connConfig applied), warned)
+              refused = "warning: ignoring the client-specified setting 'build-users-group': a daemon on Windows builds as the accounts of the group its own configuration names\n"
+              restricted = "warning: ignoring the client-specified setting 'build-users-group', because it is a restricted setting and you are not a trusted user\n"
+           in assertEqual "trusted, elsewhere" (Just "elsewhere", []) (groupFor PosixHost Proto.Trusted)
+                `andThen` assertEqual "untrusted, elsewhere" (Just "nixbld", [restricted]) (groupFor PosixHost Proto.NotTrusted)
+                `andThen` assertEqual "trusted, on Windows" (Just "nixbld", [refused]) (groupFor WindowsHost Proto.Trusted)
+                `andThen` assertEqual "untrusted, on Windows" (Just "nixbld", [refused]) (groupFor WindowsHost Proto.NotTrusted),
         runTest "a trusted client's secret-key-files names the files its builds are signed with, and an untrusted client's is refused with upstream's warning" $
           let current = Ops.ConnectionSettings (Proto.Verbosity 3) defaultNixConfig {ncSecretKeyFiles = ["/daemon-key"]} Nothing
               client = Ops.ClientSettings False False False (Proto.Verbosity 3) 1 0 True Ops.unsetCores True (Map.singleton "secret-key-files" "/client-key")
               filesFor trust =
-                let (applied, warned) = Ops.applyClientSettings trust client current
+                let (applied, warned) = Ops.applyClientSettings currentHost trust client current
                  in (bcSecretKeyFiles (settingsBuildConfig testDefaults OpeningsPerRun (Ops.connConfig applied) defaultStoreDir), warned)
            in assertEqual "trusted" (["/client-key"], []) (filesFor Proto.Trusted)
                 `andThen` assertEqual
@@ -2447,7 +2463,7 @@ testDaemonBuilds = do
           let current = Ops.ConnectionSettings (Proto.Verbosity 3) defaultNixConfig {ncCores = Just 6} Nothing
               client cores = Ops.ClientSettings False False False (Proto.Verbosity 3) 1 0 True cores True Map.empty
               buildCores cores =
-                let (applied, _) = Ops.applyClientSettings Proto.Trusted (client cores) current
+                let (applied, _) = Ops.applyClientSettings currentHost Proto.Trusted (client cores) current
                  in bcCores (settingsBuildConfig testDefaults {mdCores = 5} OpeningsPerRun (Ops.connConfig applied) defaultStoreDir)
            in assertEqual "zero" 5 (buildCores Ops.unsetCores)
                 `andThen` assertEqual "set" 3 (buildCores 3),
@@ -2458,7 +2474,7 @@ testDaemonBuilds = do
           let current substitutes = Ops.ConnectionSettings (Proto.Verbosity 3) defaultNixConfig {ncSubstitute = substitutes, ncSubstituters = ["https://cache.example"]} Nothing
               client = Ops.ClientSettings False False False (Proto.Verbosity 3) 1 0 True 0
               caches substitutes sent overrides =
-                let (applied, _) = Ops.applyClientSettings Proto.Trusted (client sent overrides) (current substitutes)
+                let (applied, _) = Ops.applyClientSettings currentHost Proto.Trusted (client sent overrides) (current substitutes)
                  in map ccUrl (bcCaches (settingsBuildConfig testDefaults OpeningsPerRun (Ops.connConfig applied) defaultStoreDir))
            in assertEqual "the client's off over the daemon's on" [] (caches True False Map.empty)
                 `andThen` assertEqual "the client's on over the daemon's off" ["https://cache.example"] (caches False True Map.empty)
@@ -3134,7 +3150,7 @@ testDefaults =
       mdSandboxHelper = Nothing,
       mdSandboxShell = Set.empty,
       mdPrivilege = RunsUnprivileged,
-      mdUserPool = Just "/nix/var/nix/userpool",
+      mdUserPool = Just (InSystemState "/nix/var/nix/userpool"),
       mdCaFile = Nothing
     }
 

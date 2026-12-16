@@ -23,21 +23,23 @@
 -- == Where it runs
 --
 -- The helper is built for Linux, macOS and Windows, and nova-nix probes
--- and runs it where 'hostSandboxBackend' names a backend, Linux and
--- macOS.  The chroot code is POSIX, so it runs in the test suite on macOS
+-- and runs it where 'hostSandboxBackend' names a backend, on each of the
+-- three.  The chroot code is POSIX, so it runs in the test suite on macOS
 -- as well; Windows has no chroot, and there making or sealing one, or
 -- looking at a profile's paths, refuses.
 --
 -- == Process state
 --
--- Upstream probes the namespaces once per process and keeps the answer
--- (function statics in @userNamespacesSupported@ and
--- @mountAndPidNamespacesSupported@, namespaces.cc at 2.24.9 and
--- linux-namespaces.cc at 2.36.0).  The answer here is kept in one
--- process-wide cell ('probeCache'), with whether the fallback warning was
--- printed: both describe this process and this system, not a build, and
--- asking again for every derivation of a closure would run the probe and
--- print the warning once per derivation.
+-- Upstream probes whether the namespaces can be made once per process
+-- and keeps the answer, whether it passed or failed.  The helpers whose
+-- probe passed are kept here in one process-wide cell ('probeCache'),
+-- with whether the fallback warning was printed: both describe this
+-- process and this system, not a build, and asking again for every
+-- derivation of a closure would run the probe and print the warning once
+-- per derivation.  A probe that failed is not kept, though upstream keeps
+-- its failure: a helper being replaced, or a limit the system hit for a
+-- moment, would otherwise fail every later build of a daemon that runs
+-- for weeks, so the next build that asks probes again.
 module Nix.Builder.Sandbox.Spawn
   ( -- * Availability
     sandboxAvailability,
@@ -47,6 +49,7 @@ module Nix.Builder.Sandbox.Spawn
     -- * Running the helper
     HelperRun (..),
     runHelper,
+    runHelperWith,
     closesInheritedDescriptors,
 
     -- * The chroot
@@ -73,8 +76,8 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Foldable (for_)
-import qualified Data.Map.Strict as Map
 import Data.Set (Set)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -86,13 +89,15 @@ import System.IO (Handle, hClose, hFlush)
 import System.IO.Unsafe (unsafePerformIO)
 import qualified System.Process as Proc
 #if defined(mingw32_HOST_OS)
+import Control.Monad (unless)
 import Nix.Builder.Sandbox (DarwinPath, ProfileFilter, SandboxBackend, SkeletonEntry (..), Unavailability (..), fallbackWarning, hostSandboxBackend, parseStatus, probeStageName, unavailabilityCause)
 import System.Directory (canonicalizePath)
+import System.Process.Internals (ProcessHandle__ (..), withProcessHandle)
+import System.Win32.Event (wAIT_OBJECT_0, waitForSingleObject)
 #else
 import Data.Maybe (catMaybes)
 import GHC.IO.Exception (IOException (ioe_errno))
 import Nix.Builder.Sandbox (DarwinPath, PathFound (..), ProfileFilter, SandboxBackend, SkeletonEntry (..), Unavailability (..), darwinPathTarget, fallbackWarning, hostSandboxBackend, parseStatus, probeStageName, profileFilter)
-import qualified Data.Set as Set
 import qualified GHC.Foreign as GHC
 import GHC.IO.Encoding (getFileSystemEncoding)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, listDirectory, removePathForcibly)
@@ -126,36 +131,38 @@ import System.Posix.Types (Fd (..))
 -- Availability
 -- ---------------------------------------------------------------------------
 
--- | What the probe found for a helper, and whether the fallback warning
--- has been given.
+-- | The helpers whose probe passed, and whether the fallback warning has
+-- been given.
 data ProbeState = ProbeState
-  { psAnswers :: !(Map.Map FilePath (Either Unavailability FilePath)),
+  { psPassed :: !(Set FilePath),
     psWarned :: !Bool
   }
 
--- | The process's probe answers and warning.  A NOINLINE top-level cell
+-- | The process's passed probes and warning.  A NOINLINE top-level cell
 -- made once, by 'unsafePerformIO': it holds only what this process
 -- learned about the system it runs on, and every reader takes it through
 -- 'modifyMVar', so the answer is the same however many threads build.
 probeCache :: MVar ProbeState
-probeCache = unsafePerformIO (newMVar (ProbeState Map.empty False))
+probeCache = unsafePerformIO (newMVar (ProbeState Set.empty False))
 {-# NOINLINE probeCache #-}
 
 -- | Whether a sandboxed build can run here, with which backend, and which
 -- helper runs it: on a platform with a backend ('hostSandboxBackend'),
--- with the helper found, its probe passing.  The probe runs once per
--- process for each helper, the first time a sandboxed build asks.
+-- with the helper found, its probe passing.  The probe runs for each
+-- helper the first time a sandboxed build asks, and again for each build
+-- that asks while it fails; a pass is kept for the life of the process.
 sandboxAvailability :: Maybe FilePath -> IO (Either Unavailability (SandboxBackend, FilePath))
 sandboxAvailability helper = case (hostSandboxBackend, helper) of
   (Nothing, _) -> pure (Left PlatformUnsupported)
   (Just _, Nothing) -> pure (Left HelperNotFound)
   (Just backend, Just path) -> fmap (backend,) <$> probeOnce path
   where
-    probeOnce path = modifyMVar probeCache $ \state -> case Map.lookup path (psAnswers state) of
-      Just answer -> pure (state, answer)
-      Nothing -> do
-        answer <- probe path
-        pure (state {psAnswers = Map.insert path answer (psAnswers state)}, answer)
+    probeOnce path = modifyMVar probeCache (checked path)
+    checked path state
+      | Set.member path (psPassed state) = pure (state, Right path)
+      | otherwise = do
+          answer <- probe path
+          pure (either (const state) (\passed -> state {psPassed = Set.insert passed (psPassed state)}) answer, answer)
 
 -- | Run the helper's probe, with no descriptor of this process past its
 -- standard ones, as a run of it starts ('closesInheritedDescriptors').
@@ -217,26 +224,41 @@ data HelperRun = HelperRun
 -- Whatever ends the run early, an interrupt included, the end of the log
 -- this reads is closed first, so that a helper or builder writing to the
 -- log fails rather than waits on a reader that has stopped; then the
--- helper is terminated ('Proc.terminateProcess'), with @SIGTERM@, which it
--- answers by killing the builder, and waited for before this returns,
--- with asynchronous exceptions masked so a second one cannot cut the wait
--- short.
+-- helper is ended and waited for before this returns, with asynchronous
+-- exceptions masked so a second one cannot cut the wait short
+-- ('endHelper').  On POSIX it is terminated ('Proc.terminateProcess'), with
+-- @SIGTERM@, which it answers by killing the builder.  On Windows
+-- terminating it would end it without a sweep of the slot's processes, so
+-- its lifeline, its standard input, is closed instead, which it answers by
+-- ending the build, sweeping the slot's account of every process, and
+-- exiting; it is given thirty seconds to do so and terminated past them.
 --
 -- On Linux this returns only once the builder has ended, however the run
 -- did: it is ended through a pidfd once the helper has gone, so a helper
 -- killed by a signal no process can handle leaves none running, but where
 -- there are no pidfds ('startHelper').  The builder is PID 1 of its
 -- namespace, which the kernel empties before PID 1 ends, so no process of
--- the build is left.  On macOS the helper ends the build's processes before
--- it exits: it stops and kills every process carrying the build's mark,
--- which its profile alone allows, including one that left the builder's
--- group, and reports the build as it ended only once a listing of the
--- user's processes, taken after every one of the build's it found had
--- ended, finds none of the build's left.  Where it cannot get there it
--- fails the build, and a process of the build may be left, as one may be
--- where the helper is killed by a signal no process can handle.
+-- the build is left.  On Windows the helper sweeps the slot's account of
+-- every process before it exits, unless it is terminated.  On macOS the
+-- helper ends the build's processes before it exits: it stops and kills
+-- every process carrying the build's mark, which its profile alone allows,
+-- including one that left the builder's group, and reports the build as it
+-- ended only once a listing of the user's processes, taken after every one
+-- of the build's it found had ended, finds none of the build's left.  Where
+-- it cannot get there it fails the build, and a process of the build may
+-- be left, as one may be where the helper is killed by a signal no process
+-- can handle.
 runHelper :: Logger -> FilePath -> ByteString -> FilePath -> [String] -> IO HelperRun
-runHelper logger helper plan workDir command =
+runHelper logger helper plan = runHelperWith logger helper (\_ -> pure (Right plan))
+
+-- | 'runHelper' with the plan made once the helper has started, from its
+-- process: a plan that names a handle the helper holds by duplication
+-- ("Nix.Builder.BuildUser") can be written only then.  A plan that cannot
+-- be made ends the helper as a run cut short does ('endHelper'), so on
+-- Linux the lifeline stays open to the watch that reads it ('startHelper'),
+-- and is the reason the plan never reached it ('hrDelivered').
+runHelperWith :: Logger -> FilePath -> (Proc.ProcessHandle -> IO (Either Text ByteString)) -> FilePath -> [String] -> IO HelperRun
+runHelperWith logger helper planFor workDir command =
   bracket openLogPipe closePipe $ \(fromBuilder, toLog) ->
     E.mask $ \restore -> do
       started <- startHelper (spawnWith toLog)
@@ -244,11 +266,11 @@ runHelper logger helper plan workDir command =
           release = for_ (shInput started) hCloseQuietly *> for_ (shStatus started) hCloseQuietly
           -- What cut the run short is what the caller is told, so a watch
           -- that failed as well is only waited for.
-          stop = E.uninterruptibleMask_ (Proc.terminateProcess process *> Proc.waitForProcess process *> void (shBuilderEnded started))
+          stop = E.uninterruptibleMask_ (endHelper (shInput started) process *> void (shBuilderEnded started))
       outcome <-
         restore
           ( do
-              delivered <- maybe (pure (Left "the sandbox helper has no standard input")) deliver (shInput started)
+              delivered <- maybe (pure (Left "the sandbox helper has no standard input")) (deliver process) (shInput started)
               streamBuildLog fromBuilder logger
               exitCode <- Proc.waitForProcess process
               shBuilderEnded started >>= either E.throwIO pure
@@ -271,14 +293,63 @@ runHelper logger helper plan workDir command =
     -- A helper that ends before it reads the plan closes its end under the
     -- write; what it reported, if anything, says why.  The handle
     -- stays open: it is the lifeline.
-    deliver planIn = do
-      written <- try (BS.hPut planIn plan *> hFlush planIn)
-      pure $ case written of
-        Left (failure :: IOException) -> Left (T.pack (displayException failure))
-        Right () -> Right ()
-    -- Closing a handle whose reader is gone can fail on the flush; the run
-    -- is over either way.
-    hCloseQuietly handle = hClose handle `E.catch` \(_ :: IOException) -> pure ()
+    deliver process planIn = do
+      planned <- planFor process
+      case planned of
+        Left reason -> Left reason <$ endHelper (Just planIn) process
+        Right plan -> do
+          written <- try (BS.hPut planIn plan *> hFlush planIn)
+          pure $ case written of
+            Left (failure :: IOException) -> Left (T.pack (displayException failure))
+            Right () -> Right ()
+
+-- | Close a handle whose reader may be gone, which can fail on the flush;
+-- the run is over either way.
+hCloseQuietly :: Handle -> IO ()
+hCloseQuietly handle = hClose handle `E.catch` \(_ :: IOException) -> pure ()
+
+-- | End a helper that is still running, given its lifeline, and wait for
+-- it, however many asynchronous exceptions come: on POSIX it is
+-- terminated, which it answers by ending the build.  On Windows its
+-- lifeline is closed, which it answers by ending the build, sweeping the
+-- slot's processes and exiting, and it is terminated only if it has not
+-- exited after @helperEndSeconds@, which ends the build's job with it but
+-- sweeps nothing.
+endHelper :: Maybe Handle -> Proc.ProcessHandle -> IO ()
+#if defined(mingw32_HOST_OS)
+endHelper lifeline process = E.uninterruptibleMask_ $ do
+  for_ lifeline hCloseQuietly
+  exited <- exitsWithin (helperEndSeconds * millisPerSecond) process
+  unless exited (Proc.terminateProcess process)
+  void (Proc.waitForProcess process)
+
+-- | How long a helper that has lost its lifeline is given to end the
+-- build, sweep the slot's processes and exit: more than the two sweeps it
+-- makes of up to ten seconds each (@SWEEP_WAIT_SECONDS@ in
+-- @sandbox\/windows.c@), so that a sweep that takes its time is not cut
+-- short.
+helperEndSeconds :: Word32
+helperEndSeconds = 30
+
+-- | Milliseconds in a second, the unit a wait on a handle takes.
+millisPerSecond :: Word32
+millisPerSecond = 1000
+
+-- | Whether a process exits within the milliseconds given, waiting on its
+-- handle, which is signalled when it exits, so the wait ends as soon as it
+-- does.  The handle is read out of the process handle's lock and waited
+-- on outside it, so that no other use of the process handle waits as long.
+-- A process whose handle is closed has been waited for, and has exited.
+exitsWithin :: Word32 -> Proc.ProcessHandle -> IO Bool
+exitsWithin millis process = do
+  waitable <- withProcessHandle process $ \handle -> pure $ case handle of
+    OpenHandle open -> Just open
+    OpenExtHandle open _ -> Just open
+    ClosedHandle _ -> Nothing
+  maybe (pure True) (\open -> (== wAIT_OBJECT_0) <$> waitForSingleObject open millis) waitable
+#else
+endHelper _ process = E.uninterruptibleMask_ (Proc.terminateProcess process *> void (Proc.waitForProcess process))
+#endif
 
 -- | A helper that has started.
 data StartedHelper = StartedHelper

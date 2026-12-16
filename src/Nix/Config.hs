@@ -1575,12 +1575,14 @@ sizeCarriage :: SizeField -> Carriage
 sizeCarriage LogLinesField = everySystem
 
 -- | Upstream declares @sandbox-build-dir@ on Linux and FreeBSD and
--- @sandbox-dev-shm-size@ on Linux alone.
+-- @sandbox-dev-shm-size@ on Linux alone.  A Windows daemon builds as the
+-- accounts of the group its own configuration names and ignores a client's
+-- @build-users-group@, so a Windows client does not send it.
 bytesCarriage :: BytesField -> Carriage
 bytesCarriage SandboxBuildDirField = Sent (OnlySystems [linuxOs, freeBsdOs])
 bytesCarriage SandboxDevShmSizeField = Sent (OnlySystems [linuxOs])
 bytesCarriage SslCertFileField = everySystem
-bytesCarriage BuildUsersGroupField = everySystem
+bytesCarriage BuildUsersGroupField = Sent (EverySystemBut [windowsOs])
 bytesCarriage StoreField = ClientsOwn
 bytesCarriage BashPromptField = ClientsOwn
 bytesCarriage BashPromptPrefixField = ClientsOwn

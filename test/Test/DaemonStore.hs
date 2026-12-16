@@ -57,7 +57,7 @@ import Network.Socket.ByteString (recv, sendAll)
 import Nix.Builder (BuildStop (..), defaultBuildConfig)
 import Nix.Builder.BuildUser (ProcessPrivilege (..))
 import Nix.Builder.Sandbox (SandboxMode (..))
-import Nix.Builder.Settings (MachineDefaults (..))
+import Nix.Builder.Settings (MachineDefaults (..), UserPool (..))
 import Nix.CacheDirectory (cacheInfoFileName, cacheInfoText, directoryUrl)
 import Nix.Config (AssignedSettings (..), DefaultUse (..), NixConfig (..), StringSetValue (..), defaultNixConfig)
 import qualified Nix.Daemon.Client as Client
@@ -2834,6 +2834,6 @@ servedDefaults =
       mdSandboxHelper = Nothing,
       mdSandboxShell = Set.empty,
       mdPrivilege = RunsUnprivileged,
-      mdUserPool = Just "/nix/var/nix/userpool",
+      mdUserPool = Just (InSystemState "/nix/var/nix/userpool"),
       mdCaFile = Nothing
     }

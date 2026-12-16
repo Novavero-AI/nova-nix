@@ -127,8 +127,9 @@ daemonSocketPath =
 #endif
 
 -- | The admission settings a daemon's configuration gives, the build
--- users' group, where none is set, @nixbld@ for a daemon run as root and
--- none otherwise, as upstream's defaults it ("Nix.Builder.BuildUser").
+-- users' group, where none is set, @nixbld@ for a daemon run as root and,
+-- on Windows, for the service that can start a process as another account,
+-- and none otherwise, as upstream's defaults it ("Nix.Builder.BuildUser").
 authSettingsFor :: NixConfig -> IO AuthSettings
 authSettingsFor config = AuthSettings (ncTrustedUsers config) (ncAllowedUsers config) . buildUsersGroup <$> processPrivilege
   where

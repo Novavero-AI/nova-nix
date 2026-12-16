@@ -200,6 +200,7 @@ import Nix.Builder
     buildPath,
     buildWithDeps,
     builderActionOf,
+    builderCommandLine,
     builderInvocation,
     builderRefusalFor,
     closureUnder,
@@ -221,11 +222,13 @@ import Nix.Builder
     rewritePlaceholders,
     runRealising,
     scrubAmbient,
+    slotPlacement,
     spawnFor,
     stopReported,
     substitutablePaths,
     substituteFromCaches,
     substituteOffered,
+    trustedAvailability,
     tryFetchUrlsWith,
     unionEnvs,
   )
@@ -237,7 +240,7 @@ import Nix.Builder.BuildDir
     createBuildDir,
     withBuildDir,
   )
-import Nix.Builder.BuildUser (runAsInvoker, signalDescription)
+import Nix.Builder.BuildUser (ProcessPrivilege (..), runAsInvoker, signalDescription)
 import Nix.Builder.Buildenv
   ( Activity (..),
     DerivationsError (..),
@@ -260,6 +263,7 @@ import Nix.Builder.LogMessage (BuilderLine (..), classifyBuilderLine)
 import Nix.Builder.Protection (NewPrivileges (..), Personality (..), Protections (..), SyscallFilter (..), personalityFor)
 import qualified Nix.Builder.Sandbox as Sandbox
 import qualified Nix.Builder.Sandbox.Spawn as Spawn
+import Nix.Builder.Settings (helperCandidates)
 import Nix.Builder.Unpack
   ( UnpackLimits (..),
     builtinUnpackBuilder,
@@ -1399,10 +1403,10 @@ testSandboxPure = do
               `andThen` assertEqual "macOS names the cause" "building without a sandbox, since the sandbox helper 'nova-nix-sandbox' was not found beside nova-nix" (Sandbox.fallbackWarning (Just Sandbox.DarwinBackend) Sandbox.HelperNotFound)
               `andThen` assertEqual "no backend names the cause" "building without a sandbox, since sandboxing builds is not supported on this platform" (Sandbox.fallbackWarning Nothing Sandbox.PlatformUnsupported)
               `andThen` assertEqual "no helper" "the sandbox helper 'nova-nix-sandbox' was not found beside nova-nix; use '--no-sandbox' to disable sandboxing" (Sandbox.unavailableMessage (Just Sandbox.LinuxBackend) Sandbox.HelperNotFound),
-      runTest "a missing helper stops a program and no builtin, and what the probe finds of the system stops both" $
-        let causes = [Sandbox.PlatformUnsupported, Sandbox.HelperNotFound, Sandbox.HelperUnrunnable "x", Sandbox.ProbeFailed (Sandbox.StatusRecord Sandbox.ProbeUserns 1 Nothing), Sandbox.ProbeUnreadable "x"]
-         in assertEqual "program" [True, True, True, True, True] (map (Sandbox.stopsBuilder Sandbox.ProgramBuilder) causes)
-              `andThen` assertEqual "builtin" [True, False, False, True, True] (map (Sandbox.stopsBuilder Sandbox.BuiltinBuilder) causes),
+      runTest "a missing, unrunnable or distrusted helper, or no build account, stops a program and no builtin, and what the probe finds of the system stops both" $
+        let causes = [Sandbox.PlatformUnsupported, Sandbox.HelperNotFound, Sandbox.HelperUnrunnable "x", Sandbox.ProbeFailed (Sandbox.StatusRecord Sandbox.ProbeUserns 1 Nothing), Sandbox.ProbeUnreadable "x", Sandbox.HelperDistrusted "x", Sandbox.NoBuildAccounts]
+         in assertEqual "program" (replicate 7 True) (map (Sandbox.stopsBuilder Sandbox.ProgramBuilder) causes)
+              `andThen` assertEqual "builtin" [True, False, False, True, True, False, False] (map (Sandbox.stopsBuilder Sandbox.BuiltinBuilder) causes),
       runTest "a sandbox path that is not absolute, or leads out of the sandbox, is refused before the plan is made" $
         let refusal target = Left ("the sandbox path '" <> target <> "' is not an absolute path without a '..' component, so it names no path in the sandbox")
             planWith paths = Sandbox.sandboxPlan sandboxPlanInputs {Sandbox.piSandboxPaths = paths}
@@ -1609,19 +1613,61 @@ testSandboxPure = do
               `andThen` assertEqual "a Linux stage" (Sandbox.SetupIncomplete "the sandbox helper wrote a status that cannot be read: 'hostname 1 -1\n'") (outcome (Right ()) (ExitFailure 1) "hostname 1 -1\n")
               `andThen` assertEqual "builder" (Sandbox.BuilderRan (ExitFailure 3)) (outcome (Right ()) (ExitFailure 3) "")
               `andThen` assertEqual "a program that cannot be executed is not a setup that failed" (Sandbox.ProgramNotExecuted 13) (outcome (Right ()) (ExitFailure 1) "exec 13 -1\n"),
-      runTest "a Windows plan renders as the helper reads it: the backend, the build directory, the token, the slot and the memory cap, then entries" $
+      runTest "a Windows plan renders as the helper reads it: the backend, the build directory, the token, the slot, the command line and the memory cap where there is one, then entries" $
         case Access.sidFromText "S-1-5-21-1-2-3-1001" of
           Nothing -> Fail "the slot's SID does not read as one"
           Just slot ->
-            let plan = Sandbox.WindowsPlan "C:\\b" 404 slot 268435456 ["PATH=C:\\Windows"]
-                body =
-                  BS.concat
-                    [ "7:backend\NUL7:windows\NUL9:build-dir\NUL4:C:\\b\NUL",
-                      "5:token\NUL3:404\NUL8:slot-sid\NUL19:S-1-5-21-1-2-3-1001\NUL",
-                      "10:memory-cap\NUL9:268435456\NUL",
-                      "3:env\NUL15:PATH=C:\\Windows\NUL"
-                    ]
-             in assertEqual "bytes" ("nova-nix-sandbox-plan 7\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body) (Sandbox.renderWindowsPlan plan),
+            let plan cap = Sandbox.WindowsPlan "C:\\b" 404 slot "\"C:\\x.exe\" \"a b\"" cap ["PATH=C:\\Windows"]
+                framed body = "nova-nix-sandbox-plan 7\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body
+                prefix =
+                  [ "7:backend\NUL7:windows\NUL9:build-dir\NUL4:C:\\b\NUL",
+                    "5:token\NUL3:404\NUL8:slot-sid\NUL19:S-1-5-21-1-2-3-1001\NUL",
+                    "12:command-line\NUL16:\"C:\\x.exe\" \"a b\"\NUL"
+                  ]
+                environment = "3:env\NUL15:PATH=C:\\Windows\NUL"
+             in assertEqual "capped" (framed (BS.concat (prefix ++ ["10:memory-cap\NUL9:268435456\NUL", environment]))) (Sandbox.renderWindowsPlan (plan (Just 268435456)))
+                  `andThen` assertEqual "uncapped, which names no limit" (framed (BS.concat (prefix ++ [environment]))) (Sandbox.renderWindowsPlan (plan Nothing)),
+      runTest "a build slot's builder goes through the helper that passed its probe, and where the helper cannot be run a program is refused and never run as the service" $
+        let helper = "C:\\nova\\nova-nix-sandbox.exe"
+            probed = Right (Sandbox.WindowsBackend, helper)
+            missing = Left Sandbox.HelperNotFound
+            cannotEnable = Left (Sandbox.ProbeFailed (Sandbox.StatusRecord Sandbox.ProbePrivileges 1300 Nothing))
+         in assertEqual "a program" (Right (PlacedInWindowsSandbox helper)) (slotPlacement Sandbox.ProgramBuilder probed)
+              `andThen` assertEqual "a builtin" (Right (PlacedInWindowsSandbox helper)) (slotPlacement Sandbox.BuiltinBuilder probed)
+              `andThen` assertEqual "a program, no helper" (Left (Sandbox.slotBuildRefusal Sandbox.HelperNotFound)) (slotPlacement Sandbox.ProgramBuilder missing)
+              `andThen` assertEqual "a builtin never runs through the helper it lacks" (Right PlacedUnsandboxed) (slotPlacement Sandbox.BuiltinBuilder missing)
+              `andThen` assertEqual "a program, the privileges not enabled" (Left (Sandbox.slotBuildRefusal (Sandbox.ProbeFailed (Sandbox.StatusRecord Sandbox.ProbePrivileges 1300 Nothing)))) (slotPlacement Sandbox.ProgramBuilder cannotEnable)
+              `andThen` assertEqual "a builtin, the privileges not enabled, which holds for the system" (Left (Sandbox.slotBuildRefusal (Sandbox.ProbeFailed (Sandbox.StatusRecord Sandbox.ProbePrivileges 1300 Nothing)))) (slotPlacement Sandbox.BuiltinBuilder cannotEnable),
+      runTest "a sandbox with no build account to run a build in is unavailable, in words that name the setting and the way to build without one, and a helper that is not trusted says why" $
+        let windows = Just Sandbox.WindowsBackend
+            untrusted = Sandbox.HelperDistrusted "C:\\x\\helper.exe is owned by someone"
+         in assertEqual "the refusal" "'build-users-group' names no group, so there is no build account to run a sandboxed build as; use '--no-sandbox' to disable sandboxing" (Sandbox.unavailableMessage windows Sandbox.NoBuildAccounts)
+              `andThen` assertEqual "the warning" "building without a sandbox, since 'build-users-group' names no group, so there is no build account to run a sandboxed build as" (Sandbox.fallbackWarning windows Sandbox.NoBuildAccounts)
+              `andThen` assertEqual "the helper's, as a build slot's refusal" "builds run as a build account, which needs the sandbox helper, and the sandbox helper cannot be trusted with the privileges that start a build as a build account: C:\\x\\helper.exe is owned by someone" (Sandbox.slotBuildRefusal untrusted),
+      runTest "the sandbox helper a process that can start a build as another account may run is the one beside its own executable alone" $
+        let candidates privilege = helperCandidates privilege "/x/bin" "/y/bin"
+         in assertEqual "the service" ["/x/bin"] (map takeDirectory (candidates CanStartAsAccount))
+              `andThen` assertEqual "root" ["/x/bin", "/y/bin"] (map takeDirectory (candidates RunsAsRoot))
+              `andThen` assertEqual "any other process" ["/x/bin", "/y/bin"] (map takeDirectory (candidates RunsUnprivileged))
+              `andThen` assertEqual "each is the helper" True (all (all (("nova-nix-sandbox" `isPrefixOf`) . takeFileName) . candidates) [CanStartAsAccount, RunsAsRoot, RunsUnprivileged]),
+      runTest "a builder's command line on Windows is the process library's: each word quoted as the C runtime reads it, a batch file's as cmd.exe does, and what follows cmd.exe's /c as it is" $
+        let line = builderCommandLine
+            cmdWords = ["if \"%TMPDIR%\"==\"x\" echo ok"]
+            samples = [("C:\\b\\x.exe", ["a b", "c\"d", "e\\", "", "f\\\\\"g"]), ("sh.exe", []), ("x.exe", ["--flag=a b"])]
+         in assertEqual "plain words" "\"C:\\b\\x.exe\" \"a b\" \"c\\\"d\" \"e\\\\\" \"\" \"f\\\\\\\\\\\"g\"" (line "C:\\b\\x.exe" ["a b", "c\"d", "e\\", "", "f\\\\\"g"])
+              `andThen` assertEqual "cmd.exe with /c, the rest as it is" "\"cmd.exe\" /c if \"%TMPDIR%\"==\"x\" echo ok" (line "cmd.exe" ("/c" : cmdWords))
+              `andThen` assertEqual "cmd.exe by a path, in any case, /C" "\"C:\\Windows\\System32\\CMD.EXE\" /c echo hi" (line "C:\\Windows\\System32\\CMD.EXE" ["/C", "echo", "hi"])
+              `andThen` assertEqual "cmd.exe with no /c is any program" "\"cmd.exe\" \"echo\"" (line "cmd.exe" ["echo"])
+              `andThen` assertEqual "a batch file, its arguments as cmd.exe reads them" "\"build.cmd\" ^\"a%%cd:~,%b^\" ^\"x^&y^\"" (line "build.cmd" ["a%b", "x&y"])
+              `andThen` assertEqual "a batch file's extension, whatever its case and trailing dots" True (all (\name -> line name ["x"] == "\"" <> name <> "\" ^\"x^\"") ["a.BAT", "b.Cmd", "c.cmd. "])
+              `andThen` (if SI.os == "mingw32" then assertEqual "the process library writes the same line" [Proc.showCommandForUser b a | (b, a) <- samples] [line b a | (b, a) <- samples] else Pass),
+      runTestM "a builder's command line reads back as the words it was made from, whatever they hold" $ do
+        result <-
+          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+            QC.forAll (QC.listOf (QC.listOf (QC.elements ['a', ' ', '"', '\\', '\t', '%', '^', '&', '\xe9']))) $ \arguments ->
+              let builder = "C:\\b\\x.exe"
+               in readCommandLine (builderCommandLine builder arguments) QC.=== Just (builder : arguments)
+        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       runTestM "the helper's parser reads a rendered Windows plan back into exactly its fields, and refuses one it cannot use" $ do
         result <-
           QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
@@ -1637,7 +1683,8 @@ testSandboxPure = do
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       runTestM "the helper's parser takes a Windows plan's keys once and in order, then entries, and nothing else" $ do
         let framed = BS.concat . map planToken
-            singletons = ["backend", "windows", "build-dir", "C:\\b", "token", "404", "slot-sid", "S-1-5-18", "memory-cap", "1"]
+            uncapped = ["backend", "windows", "build-dir", "C:\\b", "token", "404", "slot-sid", "S-1-5-18", "command-line", "x.exe"]
+            singletons = uncapped ++ ["memory-cap", "1"]
             whole = singletons ++ ["env", "a=b"]
             withValue key value = go singletons
               where
@@ -1647,11 +1694,17 @@ testSandboxPure = do
                 go other = other
             refusals =
               [ take 8 singletons,
+                take 9 singletons,
+                uncapped ++ ["memory-cap"],
                 singletons ++ ["bind", "/t", "/s", "r"],
                 singletons ++ ["param", "_A", "1"],
                 singletons ++ ["env", "a=b", "memory-cap", "1"],
-                ["backend", "windows", "token", "404", "build-dir", "C:\\b", "slot-sid", "S-1-5-18", "memory-cap", "1"],
+                singletons ++ ["memory-cap", "1"],
+                uncapped ++ ["env", "a=b", "memory-cap", "1"],
+                ["backend", "windows", "token", "404", "build-dir", "C:\\b", "slot-sid", "S-1-5-18", "command-line", "x.exe", "memory-cap", "1"],
+                ["backend", "windows", "build-dir", "C:\\b", "token", "404", "slot-sid", "S-1-5-18", "memory-cap", "1", "command-line", "x.exe"],
                 singletons ++ ["desktop", "s\\d"],
+                withValue "command-line" "",
                 withValue "build-dir" "b",
                 withValue "build-dir" "/b",
                 withValue "token" "0",
@@ -1659,7 +1712,7 @@ testSandboxPure = do
                 withValue "slot-sid" "SY",
                 withValue "memory-cap" "0"
               ]
-            acceptances = [whole, withValue "build-dir" "\\\\server\\share", withValue "build-dir" "c:/b"]
+            acceptances = [whole, uncapped, uncapped ++ ["env", "a=b"], withValue "build-dir" "\\\\server\\share", withValue "build-dir" "c:/b"]
         accepted <- traverse (helperPlanEcho . framed) acceptances
         refused <- traverse (helperPlanEcho . framed) refusals
         pure $
@@ -1838,14 +1891,16 @@ idMax :: Word32
 idMax = 2147483647
 
 -- | A Windows plan with any bytes in its byte fields, most often bytes the
--- helper can use, and now and then a token or a memory cap it refuses.
+-- helper can use, with a memory cap or none, and now and then a token or a
+-- memory cap it refuses.
 genWindowsPlan :: QC.Gen Sandbox.WindowsPlan
 genWindowsPlan =
   Sandbox.WindowsPlan
     <$> QC.frequency [(12, ("C:\\" <>) <$> usable), (1, genPlanBytes)]
     <*> QC.frequency [(12, QC.choose (1, handleValueMax)), (1, QC.elements [0, handleValueMax + 1, maxBound])]
     <*> QC.suchThatMap genSidText Access.sidFromText
-    <*> QC.frequency [(12, QC.choose (1, maxBound)), (1, pure 0)]
+    <*> QC.frequency [(12, usable), (1, genPlanBytes)]
+    <*> QC.frequency [(8, Just <$> QC.choose (1, maxBound)), (6, pure Nothing), (1, pure (Just 0))]
     <*> few (QC.frequency [(12, usable), (1, genPlanBytes)])
   where
     few gen = QC.choose (0, 3) >>= \count -> QC.vectorOf count gen
@@ -1861,15 +1916,16 @@ handleValueMax :: Word32
 handleValueMax = idMax
 
 -- | Whether the helper can use a Windows plan: no field holds a NUL, its
--- build directory is absolute, its token a value a handle has, and its
--- memory cap above 0.
+-- build directory is absolute, its token a value a handle has, its command
+-- line is not empty, and its memory cap, where it has one, is above 0.
 windowsPlanUsable :: Sandbox.WindowsPlan -> Bool
 windowsPlanUsable plan =
-  all (BS.notElem 0) (Sandbox.windowsPlanBuildDir plan : Sandbox.windowsPlanEnvironment plan)
+  all (BS.notElem 0) (Sandbox.windowsPlanBuildDir plan : Sandbox.windowsPlanCommandLine plan : Sandbox.windowsPlanEnvironment plan)
     && windowsAbsolute (Sandbox.windowsPlanBuildDir plan)
     && Sandbox.windowsPlanToken plan >= 1
     && Sandbox.windowsPlanToken plan <= handleValueMax
-    && Sandbox.windowsPlanMemoryCap plan > 0
+    && not (BS.null (Sandbox.windowsPlanCommandLine plan))
+    && maybe True (> 0) (Sandbox.windowsPlanMemoryCap plan)
   where
     windowsAbsolute path = case BS8.unpack (BS.take 3 path) of
       [letter, ':', separator] -> isAsciiLetter letter && separator `elem` ['\\', '/']
@@ -1880,6 +1936,38 @@ windowsPlanUsable plan =
 -- machine's own system.
 strictProtections :: Protections
 strictProtections = Protections SyscallsFiltered NewPrivilegesRefused OwnPersonality
+
+-- | The words a command line holds as the C runtime and
+-- @CommandLineToArgvW@ read the arguments after a program's name: a
+-- backslash run before a quote is halved and the quote, if the run was
+-- odd, taken as it is; a quote otherwise opens or closes a quoted part,
+-- where spaces and tabs belong to the word; and a space or tab outside one
+-- ends it.  The program's name has no escapes, and ends at its closing
+-- quote.  'Nothing' for a line that is not one of a program in quotes.
+readCommandLine :: String -> Maybe [String]
+readCommandLine line = case line of
+  '"' : rest -> case break (== '"') rest of
+    (program, '"' : after) -> (program :) <$> Just (arguments (dropWhile isBlank after))
+    _ -> Nothing
+  _ -> Nothing
+  where
+    isBlank character = character == ' ' || character == '\t'
+    arguments [] = []
+    arguments text = let (word, rest) = argument False "" text in word : arguments (dropWhile isBlank rest)
+    argument quoted taken text = case text of
+      [] -> (reverse taken, [])
+      '\\' : _ ->
+        let (slashes, rest) = span (== '\\') text
+            count = length slashes
+         in case rest of
+              '"' : after
+                | even count -> argument (not quoted) (replicate (count `div` 2) '\\' ++ taken) after
+                | otherwise -> argument quoted ('"' : replicate (count `div` 2) '\\' ++ taken) after
+              _ -> argument quoted (slashes ++ taken) rest
+      '"' : after -> argument (not quoted) taken after
+      character : after
+        | not quoted && isBlank character -> (reverse taken, text)
+        | otherwise -> argument quoted (character : taken) after
 
 -- | A plan's inputs with nothing in them but a root and a build directory.
 sandboxPlanInputs :: Sandbox.PlanInputs
@@ -2340,7 +2428,43 @@ testSandboxSpawnIO = do
                     pure $
                       assertEqual "a process started without closing them inherits the pipe" True (inherited /= closed)
                         `andThen` assertRight "probe" available (const Pass)
-                        `andThen` assertEqual "listing" (BS8.pack closed) probed
+                        `andThen` assertEqual "listing" (BS8.pack closed) probed,
+                runTestM "a probe that failed is run again by the next build, and one that passed is not" $ do
+                  let marker = root </> "probe-ready"
+                      runs = root </> "probe-runs"
+                  writeHelper "flaky" (TE.encodeUtf8 ("[ \"$1\" = probe ] || exit 64\necho run >> " <> T.pack runs <> "\n[ -e " <> T.pack marker <> " ] && exit 0\nprintf 'sandbox 0 -1\\n'\nexit 1\n"))
+                  failed <- Spawn.sandboxAvailability (Just (helperAt "flaky"))
+                  BS.writeFile marker ""
+                  passed <- Spawn.sandboxAvailability (Just (helperAt "flaky"))
+                  Dir.removeFile marker
+                  kept <- Spawn.sandboxAvailability (Just (helperAt "flaky"))
+                  probes <- BS8.lines <$> BS.readFile runs
+                  pure $
+                    assertEqual "the failure" (Left (Sandbox.ProbeFailed (Sandbox.StatusRecord Sandbox.ProbeSandbox 0 Nothing))) (fmap snd failed)
+                      `andThen` assertEqual "the next build's probe" (Right (helperAt "flaky")) (fmap snd passed)
+                      `andThen` assertEqual "the pass, kept though the helper would now fail" (Right (helperAt "flaky")) (fmap snd kept)
+                      `andThen` assertEqual "probes run" 2 (length probes),
+                runTestM "a helper is checked before the probe runs it for a process that can start a build as another account alone, and the path the check answers is the one that is probed and answered" $ do
+                  let runs = root </> "trusted-runs"
+                      recording name = "[ \"$1\" = probe ] || exit 64\necho " <> name <> " >> " <> TE.encodeUtf8 (T.pack runs) <> "\nexit 0\n"
+                      refuse _ = pure (Left "it is owned by someone")
+                      resolve _ = pure (Right (helperAt "resolved"))
+                  mapM_ (\name -> writeHelper name (recording (BS8.pack name))) ["distrusted", "ordinary", "named", "resolved"]
+                  refused <- trustedAvailability refuse CanStartAsAccount (Just (helperAt "distrusted"))
+                  ranBefore <- Dir.doesPathExist runs
+                  unprivileged <- trustedAvailability refuse RunsUnprivileged (Just (helperAt "ordinary"))
+                  asRoot <- trustedAvailability refuse RunsAsRoot (Just (helperAt "ordinary"))
+                  resolved <- trustedAvailability resolve CanStartAsAccount (Just (helperAt "named"))
+                  absent <- trustedAvailability refuse CanStartAsAccount Nothing
+                  probes <- BS8.lines <$> BS.readFile runs
+                  pure $
+                    assertEqual "a helper the check refuses, with its reason" (Left (Sandbox.HelperDistrusted "it is owned by someone")) (fmap snd refused)
+                      `andThen` assertEqual "its probe never ran" False ranBefore
+                      `andThen` assertEqual "a process that cannot start a build as another account runs it where it is" (Right (helperAt "ordinary")) (fmap snd unprivileged)
+                      `andThen` assertEqual "root does too" (Right (helperAt "ordinary")) (fmap snd asRoot)
+                      `andThen` assertEqual "the path the check answers is the one answered" (Right (helperAt "resolved")) (fmap snd resolved)
+                      `andThen` assertEqual "and the one probed, as the named one never was" ["ordinary", "resolved"] probes
+                      `andThen` assertEqual "no helper is not checked" (Left Sandbox.HelperNotFound) (fmap snd absent)
               ]
         )
   where
