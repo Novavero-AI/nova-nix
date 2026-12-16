@@ -702,18 +702,29 @@ jobs:
           exit "$status"
 
       # The sandbox helper's Windows backend, run as the service that logs
-      # each build slot on would run it: as a virtual service account
-      # granted the privileges that start a process as another account.
-      # The suite, run as the runner's administrator, makes the build
-      # accounts' group, nixbld, two build-slot accounts in it and a test
-      # service running as its virtual account, starts the service, which
-      # runs the account checks, the store's layout among them, and prints
-      # their log; it removes the service, the accounts, each one's rights
-      # first, and the group, however the checks end.  The user a build must be kept from is the
-      # runner's: its profile, TEMP, APPDATA and hive, this step's process,
-      # a file only it may read and a file in its profile, both of which
-      # the step makes and removes.  The checks' directory is made in the
-      # runner's temporary directory, outside the runner user's profile,
+      # each build slot on would run it: as a virtual service account whose
+      # token keeps the privileges that start a process as another account
+      # and SeChangeNotifyPrivilege, and no other.  The suite, run as the
+      # runner's administrator, makes the build accounts' group, nixbld, two
+      # build-slot accounts in it, named as the installer names them, an
+      # administrator account, two accounts that each hold a privilege a
+      # standard user does not and one in a group of its own, each in no
+      # group of build accounts, an account in nixbld that is no slot's, a
+      # group with no member and a group whose one member is no build
+      # account, which the service may not make, and a test service running
+      # as its virtual account, starts the service, which runs the account
+      # checks, the store's layout and builds through the library among
+      # them, and prints their log; it removes the service, the accounts,
+      # each one's rights first, and the groups, however the checks end.
+      # The service runs the helper from a copy in a directory made under
+      # Program Files, where only administrators can change it, as a process
+      # that starts builds as other accounts refuses a helper anyone else
+      # could replace, and is given a second copy there that the runner's
+      # user owns, which it must refuse.  The user a build must be kept from
+      # is the runner's: its profile, TEMP, APPDATA and hive, this step's
+      # process, a file only it may read and a file in its profile, both of
+      # which the step makes and removes.  The checks' directory is made in
+      # the runner's temporary directory, outside the runner user's profile,
       # which the service and the slots cannot enter.
       - name: The sandbox helper runs builds as build accounts, checked as a service (Windows)
         if: runner.os == 'Windows'
@@ -722,22 +733,31 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $suite = cabal list-bin test:nova-nix-test
-          $helper = cabal list-bin exe:nova-nix-sandbox
+          $built = cabal list-bin exe:nova-nix-sandbox
+          $helperDir = Join-Path $env:ProgramFiles "nova-nix-ci-helper-$PID"
+          $helper = Join-Path $helperDir (Split-Path -Leaf $built)
+          $distrusted = Join-Path $helperDir ('owned-by-the-runner-' + (Split-Path -Leaf $built))
           $bash = 'C:\msys64\usr\bin\bash.exe'
           if (-not (Test-Path -LiteralPath $bash)) { throw "no MSYS2 bash at $bash" }
           $userOnly = Join-Path $env:TEMP 'nova-nix-sandbox-user-only.txt'
           $profileFile = Join-Path $env:USERPROFILE 'nova-nix-sandbox-profile.txt'
           $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
           try {
+            New-Item -ItemType Directory -Path $helperDir | Out-Null
+            Copy-Item -LiteralPath $built -Destination $helper
+            Copy-Item -LiteralPath $built -Destination $distrusted
+            icacls $distrusted /setowner "*$user" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed with $LASTEXITCODE" }
             Set-Content -LiteralPath $userOnly -Value 'the runner user alone may read this'
             icacls $userOnly /inheritance:r /grant:r "*${user}:F" | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
             Set-Content -LiteralPath $profileFile -Value 'a file in the runner user profile'
-            & $suite --windows-sandbox-install $env:RUNNER_TEMP $helper $bash $user $env:USERPROFILE $env:TEMP `
+            & $suite --windows-sandbox-install $env:RUNNER_TEMP $helper $distrusted $bash $user $env:USERPROFILE $env:TEMP `
               $env:APPDATA $PID $userOnly $profileFile
             $result = $LASTEXITCODE
           } finally {
             Remove-Item -LiteralPath $userOnly, $profileFile -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $helperDir -Recurse -Force -ErrorAction SilentlyContinue
           }
           exit $result
 
@@ -1983,13 +2003,14 @@ jobs:
       # checks use too), nova-nix-ci- for the daemon's test service, the
       # installed service's own name and the Event Log source it
       # registers, nnuser for the standard user the install check runs a
-      # task as, the directories under Program Files the service and
-      # install checks make, nixbld for the build accounts the install
+      # task as, the directories under Program Files the service, sandbox
+      # helper and install checks make, nixbld for the build accounts the install
       # makes and the entries that hide them from the sign-in screen, and
-      # the group's name.  A service that does not stop when
-      # asked has its process ended, so that it can be deleted.  It leaves
-      # such an account's or service's rights on its SID, and the entries
-      # that deny the group creating in four directories, which the
+      # the group's name, which the checks' other groups, the empty one
+      # among them, share the nnslot prefix with.  A service that does not
+      # stop when asked has its process ended, so that it can be deleted.
+      # It leaves such an account's or service's rights on its SID, and the
+      # entries that deny the group creating in four directories, which the
       # discarded runner takes with it.  Windows PowerShell carries the
       # LocalAccounts module itself, where PowerShell 7 loads it through a
       # compatibility session, and sc.exe deletes a service, for which it
@@ -2043,6 +2064,10 @@ jobs:
           if ($group) {
             'removing the leftover group nixbld'
             Remove-LocalGroup -SID $group.SID
+          }
+          @(Get-LocalGroup -Name 'nnslot*' -ErrorAction SilentlyContinue) | ForEach-Object {
+            "removing the leftover group $($_.Name)"
+            Remove-LocalGroup -SID $_.SID
           }
 
       # A crash or a memory-pressure kill on macOS leaves a report the
@@ -3073,8 +3098,8 @@ jobs:
       # is in this runner's Cabal store, which the runners below do not have,
       # and they fetch the package set's sources through <nix/fetchurl.nix>,
       # and E2E (Windows) runs develop with get-env.sh, both from share/.
-      # nova-nix.exe needs no DLL beyond Windows' own, so bin/ and share/ are
-      # all of it.
+      # The executables need no DLL beyond Windows' own, so bin/ and share/
+      # are all of it.
       - name: Stage nova-nix
         shell: bash
         run: .github/executables/stage.sh staged
