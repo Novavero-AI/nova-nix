@@ -1,0 +1,703 @@
+/* The Windows build slots: see nn_build_slots.h. */
+#ifdef _WIN32
+/* The calls below are Windows 2000's and Vista's, so a toolchain whose
+ * default is older is told the version before any header names it. */
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#endif
+
+#include "nn_build_slots.h"
+
+#ifdef _WIN32
+
+#include <windows.h>
+#include <lmaccess.h>
+#include <lmapibuf.h>
+#include <lmerr.h>
+#include <sddl.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* The privileges a process that starts a process as another account
+ * holds, which winnt.h spells narrow without UNICODE. */
+static const wchar_t *const START_PRIVILEGES[] = {
+    L"SeAssignPrimaryTokenPrivilege", L"SeIncreaseQuotaPrivilege"};
+#define START_PRIVILEGE_COUNT                                                  \
+  (sizeof START_PRIVILEGES / sizeof START_PRIVILEGES[0])
+
+/* The privileges a standard user's token holds, which a slot's may hold
+ * and no others: an account that was given more by hand could act outside
+ * its own build. */
+static const wchar_t *const STANDARD_PRIVILEGES[] = {
+    L"SeChangeNotifyPrivilege", L"SeIncreaseWorkingSetPrivilege",
+    L"SeShutdownPrivilege", L"SeUndockPrivilege", L"SeTimeZonePrivilege"};
+#define STANDARD_PRIVILEGE_COUNT                                               \
+  (sizeof STANDARD_PRIVILEGES / sizeof STANDARD_PRIVILEGES[0])
+
+/* The groups, other than the account's own, its primary group and the build
+ * accounts' group, that the token of a batch logon of a local account
+ * holds, as the SIDs' string form: Users, Everyone, Authenticated Users,
+ * BATCH, LOCAL, CONSOLE LOGON, This Organization, Local account, the NTLM
+ * authentication SID and the Medium mandatory label.  LOCAL and CONSOLE
+ * LOGON describe the logon itself and no account can be made a member of
+ * either.  A slot's token may hold no other group: one the account was put
+ * in by hand could give it access to what a build must not reach.  The
+ * logon's own SID is told by its attribute. */
+static const wchar_t *const STANDARD_GROUP_SIDS[] = {
+    L"S-1-5-32-545", L"S-1-1-0",     L"S-1-5-11",    L"S-1-5-3",
+    L"S-1-2-0",      L"S-1-2-1",     L"S-1-5-15",    L"S-1-5-113",
+    L"S-1-5-64-10",  L"S-1-16-8192"};
+#define STANDARD_GROUP_COUNT                                                   \
+  (sizeof STANDARD_GROUP_SIDS / sizeof STANDARD_GROUP_SIDS[0])
+
+/* The room a privilege's name is given, in UTF-16 units with its NUL: the
+ * longest name Windows defines is under half of it. */
+#define PRIVILEGE_NAME_CHARS 64
+
+/* The room a group's name is given, in UTF-16 units with its NUL: a
+ * group's name is at most 256 units, and its domain's at most 255. */
+#define GROUP_NAME_CHARS 520
+
+/* The domain a local account is logged on in: this machine. */
+#define LOCAL_DOMAIN L"."
+
+/* How many SIDs the default DACL of a slot's token names: SYSTEM, the
+ * service and the slot. */
+#define DEFAULT_DACL_GRANTEES 3
+
+/* A token's user: a TOKEN_USER and the SID it points at, which follows it
+ * in the buffer and is at most SECURITY_MAX_SID_SIZE bytes, so one call
+ * fills it.  The union aligns the buffer for the structure. */
+union token_user {
+  TOKEN_USER user;
+  BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+};
+
+/* The information of kind KIND of TOKEN, in a buffer for the caller to
+ * free, or NULL with *ERROR the Win32 error and *FAILED the call that
+ * failed. */
+static void *token_buffer(HANDLE token, TOKEN_INFORMATION_CLASS kind,
+                          DWORD *error, const char **failed) {
+  DWORD size = 0;
+  void *buffer;
+
+  /* Asked of no buffer, the call fails and answers the size it needs. */
+  if (!GetTokenInformation(token, kind, NULL, 0, &size)) {
+    *error = GetLastError();
+    if (*error != ERROR_INSUFFICIENT_BUFFER) {
+      *failed = "GetTokenInformation";
+      return NULL;
+    }
+  }
+  buffer = malloc(size);
+  if (buffer == NULL) {
+    *failed = "malloc";
+    *error = ERROR_NOT_ENOUGH_MEMORY;
+    return NULL;
+  }
+  if (!GetTokenInformation(token, kind, buffer, size, &size)) {
+    /* free may change the thread's last error. */
+    *error = GetLastError();
+    free(buffer);
+    *failed = "GetTokenInformation";
+    return NULL;
+  }
+  *error = ERROR_SUCCESS;
+  return buffer;
+}
+
+/* An ACL granting all access to each of the COUNT SIDS, in a buffer of
+ * its own, or NULL. */
+static PACL grant_all(PSID *sids, size_t count) {
+  DWORD size = (DWORD)sizeof(ACL);
+  PACL acl;
+  size_t i;
+
+  for (i = 0; i < count; i++) {
+    size += (DWORD)(sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD)) +
+            GetLengthSid(sids[i]);
+  }
+  acl = malloc(size);
+  if (acl == NULL) {
+    return NULL;
+  }
+  if (!InitializeAcl(acl, size, ACL_REVISION)) {
+    free(acl);
+    return NULL;
+  }
+  for (i = 0; i < count; i++) {
+    if (!AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, sids[i])) {
+      free(acl);
+      return NULL;
+    }
+  }
+  return acl;
+}
+
+/* Whether the token holds the group SID, enabled or not, as a deny-only
+ * group included: *found is 1 or 0. */
+static DWORD holds_group(HANDLE token, PSID group, int *found,
+                         const char **failed) {
+  DWORD error = ERROR_SUCCESS;
+  TOKEN_GROUPS *groups = token_buffer(token, TokenGroups, &error, failed);
+  DWORD i;
+
+  *found = 0;
+  if (groups == NULL) {
+    return error;
+  }
+  for (i = 0; i < groups->GroupCount; i++) {
+    if (EqualSid(groups->Groups[i].Sid, group)) {
+      *found = 1;
+    }
+  }
+  free(groups);
+  return ERROR_SUCCESS;
+}
+
+/* Give the slot's token LOGGED the default DACL described at
+ * nn_slot_logon, given the SIDs of this process's user and the slot's. */
+static DWORD set_default_dacl(HANDLE logged, PSID own, PSID slot,
+                              const char **failed) {
+  BYTE system_bytes[SECURITY_MAX_SID_SIZE];
+  DWORD system_size = sizeof system_bytes;
+  PSID grantees[DEFAULT_DACL_GRANTEES];
+  TOKEN_DEFAULT_DACL dacl;
+  DWORD error = ERROR_SUCCESS;
+
+  if (!CreateWellKnownSid(WinLocalSystemSid, NULL, system_bytes,
+                          &system_size)) {
+    *failed = "CreateWellKnownSid";
+    return GetLastError();
+  }
+  grantees[0] = system_bytes;
+  grantees[1] = own;
+  grantees[2] = slot;
+  dacl.DefaultDacl = grant_all(grantees, DEFAULT_DACL_GRANTEES);
+  if (dacl.DefaultDacl == NULL) {
+    *failed = "grant_all";
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  if (!SetTokenInformation(logged, TokenDefaultDacl, &dacl, sizeof dacl)) {
+    *failed = "SetTokenInformation";
+    error = GetLastError();
+  }
+  free(dacl.DefaultDacl);
+  return error;
+}
+
+/* Whether NAME is one of the privileges a standard user's token holds. */
+static int is_standard_privilege(const wchar_t *name) {
+  size_t i;
+
+  for (i = 0; i < STANDARD_PRIVILEGE_COUNT; i++) {
+    if (wcscmp(name, STANDARD_PRIVILEGES[i]) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* A copy of NAME in a buffer for the caller to release with LocalFree, or
+ * NULL. */
+static wchar_t *copy_name(const wchar_t *name) {
+  size_t chars = wcslen(name) + 1;
+  wchar_t *copy = LocalAlloc(LMEM_FIXED, chars * sizeof(wchar_t));
+
+  if (copy != NULL) {
+    wmemcpy(copy, name, chars);
+  }
+  return copy;
+}
+
+/* Check that the token LOGGED holds no privilege but a standard user's.
+ * A privilege it holds beyond them answers NN_SLOT_PRIVILEGED, with its
+ * name in *WHY. */
+static DWORD check_privileges(HANDLE logged, wchar_t **why,
+                              const char **failed) {
+  DWORD error = ERROR_SUCCESS;
+  TOKEN_PRIVILEGES *privileges =
+      token_buffer(logged, TokenPrivileges, &error, failed);
+  DWORD i;
+
+  if (privileges == NULL) {
+    return error;
+  }
+  for (i = 0; i < privileges->PrivilegeCount; i++) {
+    wchar_t name[PRIVILEGE_NAME_CHARS];
+    DWORD chars = PRIVILEGE_NAME_CHARS;
+
+    if (!LookupPrivilegeNameW(NULL, &privileges->Privileges[i].Luid, name,
+                              &chars)) {
+      error = GetLastError();
+      free(privileges);
+      *failed = "LookupPrivilegeNameW";
+      return error;
+    }
+    if (!is_standard_privilege(name)) {
+      *why = copy_name(name);
+      free(privileges);
+      *failed = "the account's token holds a privilege a standard user's does "
+                "not";
+      return NN_SLOT_PRIVILEGED;
+    }
+  }
+  free(privileges);
+  return ERROR_SUCCESS;
+}
+
+/* Whether the group of a token, given by its SID and attributes, is one a
+ * slot's token may hold: the account itself, the account's primary group
+ * PRIMARY (a local account's is the machine's None group), the group of
+ * build accounts BUILDERS, the logon's own, or one of the standard groups.
+ * *ALLOWED is 1 or 0. */
+static DWORD group_allowed(const SID_AND_ATTRIBUTES *group, PSID slot,
+                           PSID primary, PSID builders, int *allowed,
+                           const char **failed) {
+  wchar_t *text = NULL;
+  size_t i;
+
+  *allowed = 0;
+  if (EqualSid(group->Sid, slot) || EqualSid(group->Sid, primary) ||
+      EqualSid(group->Sid, builders) ||
+      (group->Attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID) {
+    *allowed = 1;
+    return ERROR_SUCCESS;
+  }
+  if (!ConvertSidToStringSidW(group->Sid, &text)) {
+    *failed = "ConvertSidToStringSidW";
+    return GetLastError();
+  }
+  for (i = 0; i < STANDARD_GROUP_COUNT; i++) {
+    if (wcscmp(text, STANDARD_GROUP_SIDS[i]) == 0) {
+      *allowed = 1;
+    }
+  }
+  LocalFree(text);
+  return ERROR_SUCCESS;
+}
+
+/* DOMAIN\NAME, in a buffer for the caller to release with LocalFree, or
+ * NULL. */
+static wchar_t *qualified_name(const wchar_t *domain, const wchar_t *name) {
+  size_t domain_chars = wcslen(domain);
+  size_t name_chars = wcslen(name);
+  wchar_t *full = LocalAlloc(
+      LMEM_FIXED, (domain_chars + 1 + name_chars + 1) * sizeof(wchar_t));
+
+  if (full != NULL) {
+    wmemcpy(full, domain, domain_chars);
+    full[domain_chars] = L'\\';
+    wmemcpy(full + domain_chars + 1, name, name_chars + 1);
+  }
+  return full;
+}
+
+/* The name of the group with the SID, as DOMAIN\NAME, in a buffer for the
+ * caller to release with LocalFree; the SID's string form where Windows
+ * names none; or NULL. */
+static wchar_t *group_name(PSID group) {
+  wchar_t name[GROUP_NAME_CHARS];
+  wchar_t domain[GROUP_NAME_CHARS];
+  DWORD name_chars = GROUP_NAME_CHARS;
+  DWORD domain_chars = GROUP_NAME_CHARS;
+  SID_NAME_USE use;
+  wchar_t *text = NULL;
+  wchar_t *copy;
+
+  if (LookupAccountSidW(NULL, group, name, &name_chars, domain, &domain_chars,
+                        &use)) {
+    return domain[0] == L'\0' ? copy_name(name)
+                              : qualified_name(domain, name);
+  }
+  if (!ConvertSidToStringSidW(group, &text)) {
+    return NULL;
+  }
+  copy = copy_name(text);
+  LocalFree(text);
+  return copy;
+}
+
+/* Check that the token LOGGED, whose user is SLOT, holds no group but the
+ * account's own, its primary group, the group of build accounts BUILDERS,
+ * the logon's and the standard ones (STANDARD_GROUP_SIDS).  A group it holds
+ * beyond them answers NN_SLOT_GROUP, with its name in *WHY. */
+static DWORD check_groups(HANDLE logged, PSID slot, PSID builders,
+                          wchar_t **why, const char **failed) {
+  DWORD error = ERROR_SUCCESS;
+  TOKEN_PRIMARY_GROUP *primary =
+      token_buffer(logged, TokenPrimaryGroup, &error, failed);
+  TOKEN_GROUPS *groups;
+  DWORD i;
+
+  if (primary == NULL) {
+    return error;
+  }
+  groups = token_buffer(logged, TokenGroups, &error, failed);
+  if (groups == NULL) {
+    free(primary);
+    return error;
+  }
+  for (i = 0; i < groups->GroupCount; i++) {
+    int allowed = 0;
+
+    error = group_allowed(&groups->Groups[i], slot, primary->PrimaryGroup,
+                          builders, &allowed, failed);
+    if (error != ERROR_SUCCESS) {
+      free(groups);
+      free(primary);
+      return error;
+    }
+    if (!allowed) {
+      *why = group_name(groups->Groups[i].Sid);
+      free(groups);
+      free(primary);
+      *failed = "the account's token holds a group a build account's does not";
+      return NN_SLOT_GROUP;
+    }
+  }
+  free(groups);
+  free(primary);
+  return ERROR_SUCCESS;
+}
+
+/* Check that the token LOGGED runs at the Medium integrity level or
+ * below. */
+static DWORD check_integrity(HANDLE logged, const char **failed) {
+  DWORD error = ERROR_SUCCESS;
+  TOKEN_MANDATORY_LABEL *label =
+      token_buffer(logged, TokenIntegrityLevel, &error, failed);
+  PSID level_sid;
+  DWORD parts;
+  DWORD level;
+
+  if (label == NULL) {
+    return error;
+  }
+  level_sid = label->Label.Sid;
+  parts = *GetSidSubAuthorityCount(level_sid);
+  if (parts == 0) {
+    free(label);
+    *failed = "the account's integrity level is not a SID";
+    return ERROR_INVALID_SID;
+  }
+  level = *GetSidSubAuthority(level_sid, parts - 1);
+  free(label);
+  if (level > SECURITY_MANDATORY_MEDIUM_RID) {
+    *failed = "the account's token runs above the Medium integrity level";
+    return NN_SLOT_INTEGRITY;
+  }
+  return ERROR_SUCCESS;
+}
+
+/* Check that the token LOGGED, whose user is SLOT, may be a slot's: not
+ * this process's own account, not a member of Administrators, holding no
+ * privilege but a standard user's and no group but the account's own, its
+ * primary group, the build accounts' group BUILDERS, the logon's and the
+ * standard ones, and at
+ * the Medium integrity level or below.  The privileges are checked before
+ * the integrity level, since one of them, SeBackupPrivilege for one, raises
+ * the level a logon is given, and the refusal names the privilege that did
+ * it. */
+static DWORD check_slot(HANDLE logged, PSID own, PSID slot, PSID builders,
+                        wchar_t **why, const char **failed) {
+  BYTE administrators[SECURITY_MAX_SID_SIZE];
+  DWORD administrators_size = sizeof administrators;
+  int member = 0;
+  DWORD error;
+
+  if (EqualSid(own, slot)) {
+    *failed = "the account is the service's own";
+    return NN_SLOT_OWN_ACCOUNT;
+  }
+  if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, administrators,
+                          &administrators_size)) {
+    *failed = "CreateWellKnownSid";
+    return GetLastError();
+  }
+  error = holds_group(logged, administrators, &member, failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  if (member) {
+    *failed = "the account's token holds Administrators";
+    return NN_SLOT_ADMINISTRATOR;
+  }
+  error = check_privileges(logged, why, failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  error = check_groups(logged, slot, builders, why, failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  return check_integrity(logged, failed);
+}
+
+/* Make LOGGED the token nn_slot_logon answers: refuse an account that
+ * may not be a slot's, given the build accounts' group BUILDERS, give the
+ * token its default DACL and make it not inheritable, and write the
+ * account's SID to *sid. */
+static DWORD prepare_token(HANDLE logged, PSID builders, wchar_t **sid,
+                           wchar_t **why, const char **failed) {
+  union token_user own;
+  union token_user slot;
+  HANDLE self = NULL;
+  DWORD size = 0;
+  DWORD error;
+
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &self)) {
+    *failed = "OpenProcessToken";
+    return GetLastError();
+  }
+  if (!GetTokenInformation(self, TokenUser, &own, sizeof own, &size)) {
+    *failed = "GetTokenInformation";
+    error = GetLastError();
+    CloseHandle(self);
+    return error;
+  }
+  CloseHandle(self);
+  if (!GetTokenInformation(logged, TokenUser, &slot, sizeof slot, &size)) {
+    *failed = "GetTokenInformation";
+    return GetLastError();
+  }
+  error = check_slot(logged, own.user.User.Sid, slot.user.User.Sid, builders,
+                     why, failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  error = set_default_dacl(logged, own.user.User.Sid, slot.user.User.Sid,
+                           failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  if (!SetHandleInformation(logged, HANDLE_FLAG_INHERIT, 0)) {
+    *failed = "SetHandleInformation";
+    return GetLastError();
+  }
+  if (!ConvertSidToStringSidW(slot.user.User.Sid, sid)) {
+    *sid = NULL;
+    *failed = "ConvertSidToStringSidW";
+    return GetLastError();
+  }
+  return ERROR_SUCCESS;
+}
+
+uint32_t nn_slot_logon(const wchar_t *name, const wchar_t *password,
+                       const wchar_t *group, wchar_t **sid, void **token,
+                       wchar_t **why, const char **failed) {
+  HANDLE logged = NULL;
+  PSID builders = NULL;
+  DWORD error;
+
+  *sid = NULL;
+  *token = NULL;
+  *why = NULL;
+  *failed = NULL;
+  if (!ConvertStringSidToSidW(group, &builders)) {
+    *failed = "ConvertStringSidToSidW";
+    return GetLastError();
+  }
+  if (!LogonUserW(name, LOCAL_DOMAIN, password, LOGON32_LOGON_BATCH,
+                  LOGON32_PROVIDER_DEFAULT, &logged)) {
+    *failed = "LogonUserW";
+    error = GetLastError();
+    LocalFree(builders);
+    return error;
+  }
+  error = prepare_token(logged, builders, sid, why, failed);
+  LocalFree(builders);
+  if (error != ERROR_SUCCESS) {
+    CloseHandle(logged);
+    return error;
+  }
+  *token = logged;
+  return ERROR_SUCCESS;
+}
+
+uint32_t nn_slot_lock_open(const wchar_t *path, void **lock,
+                           const char **failed) {
+  HANDLE file;
+
+  *lock = NULL;
+  *failed = NULL;
+  /* A share mode of 0 refuses every other open of the file, for read as
+   * well as for write, while any handle to it is open. */
+  file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+                     OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (file == INVALID_HANDLE_VALUE) {
+    *failed = "CreateFileW";
+    return GetLastError();
+  }
+  *lock = file;
+  return ERROR_SUCCESS;
+}
+
+uint32_t nn_slot_duplicate_into(void *process, void *source, void **copy,
+                                const char **failed) {
+  HANDLE duplicate = NULL;
+
+  *copy = NULL;
+  *failed = NULL;
+  if (!DuplicateHandle(GetCurrentProcess(), (HANDLE)source, (HANDLE)process,
+                       &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+    *failed = "DuplicateHandle";
+    return GetLastError();
+  }
+  *copy = duplicate;
+  return ERROR_SUCCESS;
+}
+
+uint32_t nn_slot_privileges(int *held, const char **failed) {
+  HANDLE self = NULL;
+  TOKEN_PRIVILEGES *privileges;
+  DWORD error = ERROR_SUCCESS;
+  size_t wanted;
+
+  *held = 0;
+  *failed = NULL;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &self)) {
+    *failed = "OpenProcessToken";
+    return GetLastError();
+  }
+  privileges = token_buffer(self, TokenPrivileges, &error, failed);
+  CloseHandle(self);
+  if (privileges == NULL) {
+    return error;
+  }
+  *held = 1;
+  for (wanted = 0; wanted < START_PRIVILEGE_COUNT; wanted++) {
+    LUID luid;
+    DWORD i;
+    int found = 0;
+
+    if (!LookupPrivilegeValueW(NULL, START_PRIVILEGES[wanted], &luid)) {
+      *failed = "LookupPrivilegeValueW";
+      error = GetLastError();
+      *held = 0;
+      break;
+    }
+    for (i = 0; i < privileges->PrivilegeCount; i++) {
+      LUID have = privileges->Privileges[i].Luid;
+
+      if (have.LowPart == luid.LowPart && have.HighPart == luid.HighPart) {
+        found = 1;
+      }
+    }
+    if (!found) {
+      *held = 0;
+    }
+  }
+  free(privileges);
+  return error;
+}
+
+/* The name a member is known by without its domain: what follows the last
+ * backslash. */
+static const wchar_t *bare_name(const wchar_t *name) {
+  const wchar_t *slash = wcsrchr(name, L'\\');
+
+  return slash == NULL ? name : slash + 1;
+}
+
+/* The UTF-16 units the names of the READ members that are users take as a
+ * multi-string, each with its NUL and the list's closing NUL, in
+ * *CHARS; whether the count fits a buffer's size. */
+static int members_size(const LOCALGROUP_MEMBERS_INFO_1 *members, DWORD read,
+                        size_t *chars) {
+  const size_t most = SIZE_MAX / sizeof(wchar_t);
+  size_t total = 1;
+  DWORD i;
+
+  for (i = 0; i < read; i++) {
+    size_t needed;
+
+    if (members[i].lgrmi1_sidusage != SidTypeUser) {
+      continue;
+    }
+    needed = wcslen(bare_name(members[i].lgrmi1_name)) + 1;
+    if (needed > most - total) {
+      return 0;
+    }
+    total += needed;
+  }
+  *chars = total;
+  return 1;
+}
+
+uint32_t nn_slot_members(const wchar_t *group, wchar_t **names,
+                         const char **failed) {
+  LOCALGROUP_MEMBERS_INFO_1 *members = NULL;
+  DWORD read = 0;
+  DWORD total = 0;
+  DWORD_PTR resume = 0;
+  NET_API_STATUS status;
+  size_t chars = 1;
+  size_t at = 0;
+  DWORD error;
+  DWORD i;
+
+  *names = NULL;
+  *failed = NULL;
+  status = NetLocalGroupGetMembers(NULL, group, 1, (LPBYTE *)&members,
+                                   MAX_PREFERRED_LENGTH, &read, &total,
+                                   &resume);
+  if (status == NERR_GroupNotFound || status == ERROR_NO_SUCH_ALIAS) {
+    return ERROR_SUCCESS;
+  }
+  if (status != NERR_Success) {
+    *failed = "NetLocalGroupGetMembers";
+    return status;
+  }
+  if (!members_size(members, read, &chars)) {
+    NetApiBufferFree(members);
+    *failed = "the members' names";
+    return ERROR_ARITHMETIC_OVERFLOW;
+  }
+  *names = LocalAlloc(LMEM_FIXED, chars * sizeof(wchar_t));
+  if (*names == NULL) {
+    /* NetApiBufferFree may change the thread's last error. */
+    error = GetLastError();
+    NetApiBufferFree(members);
+    *failed = "LocalAlloc";
+    return error;
+  }
+  for (i = 0; i < read; i++) {
+    if (members[i].lgrmi1_sidusage == SidTypeUser) {
+      const wchar_t *name = bare_name(members[i].lgrmi1_name);
+      size_t length = wcslen(name) + 1;
+
+      wmemcpy(*names + at, name, length);
+      at += length;
+    }
+  }
+  (*names)[at] = L'\0';
+  NetApiBufferFree(members);
+  return ERROR_SUCCESS;
+}
+
+#else /* !_WIN32 */
+
+uint32_t nn_slot_logon(const wchar_t *name, const wchar_t *password,
+                       const wchar_t *group, wchar_t **sid, void **token,
+                       wchar_t **why, const char **failed) {
+  (void)name;
+  (void)password;
+  (void)group;
+  *sid = NULL;
+  *token = NULL;
+  *why = NULL;
+  *failed = NULL;
+  return NN_SLOT_NOT_ON_WINDOWS;
+}
+
+uint32_t nn_slot_lock_open(const wchar_t *path, void **lock,
+                           const char **failed) {
+  (void)path;
+  *lock = NULL;
+  *failed = NULL;
+  return NN_SLOT_NOT_ON_WINDOWS;
+}
+
+#endif
