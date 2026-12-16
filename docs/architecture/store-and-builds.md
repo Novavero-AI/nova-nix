@@ -224,7 +224,13 @@ environment, so the dynamic loader reads nothing the derivation set, and
 sends it the build's plan on its standard input. The helper reports a
 step that fails as one record on its standard output, and keeps its
 standard input open as a lifeline: when nova-nix closes it, by ending or
-by dying, the builder is killed.
+by dying, the builder is killed. On Linux it works the other way too. The
+lifeline there is a Unix socket, on which the helper hands nova-nix a pidfd
+for the builder before the builder runs, and once the helper has gone,
+killed or not, nova-nix ends the builder through it and waits until it has
+ended. A kernel before Linux 5.3 has no pidfds, and an older container may
+refuse them, and there a builder that clears its parent-death signal
+outlives a helper that is killed.
 
 A Linux system that cannot make the namespaces builds unsandboxed after
 a warning, or refuses with `sandbox-fallback` off; on macOS a sandbox

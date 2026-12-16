@@ -364,6 +364,10 @@ library
     cbits/nn_console.c
     cbits/nn_service_admin.c
     cbits/nn_build_accounts.c
+  -- nova-nix's side of the sandbox helper's lifeline, a pipe elsewhere.
+  if os(linux)
+    c-sources:
+      cbits/nn_lifeline.c
   include-dirs:     cbits
   -- -Werror deliberately NOT baked in: a future gcc/clang adding a new
   -- -Wall diagnostic must not retroactively break installing published

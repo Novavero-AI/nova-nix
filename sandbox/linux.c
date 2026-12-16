@@ -16,6 +16,12 @@
  * file with nothing written.  The builder is PID 1 of its PID namespace,
  * which ends with it.
  *
+ * The lifeline is the Unix stream socket the helper gets as standard
+ * input.  The helper sends one message back on it, a pidfd for the
+ * builder, before it lets the builder run.  The builder dies with the
+ * helper only while it keeps its parent-death signal, which it can clear,
+ * so nova-nix ends it through the pidfd once the helper has gone.
+ *
  * The probe checks that this system lets an unprivileged process make the
  * namespaces, as upstream's userNamespacesSupported and
  * mountAndPidNamespacesSupported do (namespaces.cc at Nix 2.24.9,
@@ -83,8 +89,20 @@ struct mount_setattr_attributes {
     uint64_t userns_fd;
 };
 
+/* pidfd_open, from Linux 5.3, whose number a C library's headers may lack
+ * too; an architecture this file does not know has none to call. */
+#if defined(SYS_pidfd_open)
+#define PIDFD_OPEN_SYSCALL SYS_pidfd_open
+#elif defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv)
+#define PIDFD_OPEN_SYSCALL 434
+#endif
+
 /* The byte the helper sends the child once its ids are mapped. */
 #define RELEASE_BYTE '1'
+
+/* The byte of the message that hands nova-nix the builder, since a stream
+ * carries a descriptor only beside one. */
+#define HANDOVER_BYTE '1'
 
 /* Exit statuses of the probe's mount check, read back by the probe. */
 #define PROBE_PRIVATE_FAILED 1
@@ -874,6 +892,67 @@ static void fail_after_clone(pid_t child, const char *stage, int error)
     status_fail(stage, error, (long)child);
 }
 
+/* A pidfd for CHILD, or -1 with errno set: ENOSYS where the kernel has
+ * none, and EPERM, which the call itself never fails with, where a filter
+ * on this process refuses it, as an older container's does. */
+static int open_pidfd(pid_t child)
+{
+#if defined(PIDFD_OPEN_SYSCALL)
+    return (int)syscall(PIDFD_OPEN_SYSCALL, child, 0U);
+#else
+    (void)child;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+/* Hand nova-nix the builder: one message on the lifeline that carries a
+ * pidfd for it, which nova-nix ends it through once this process has gone.
+ * CHILD is this process's own and not yet reaped, so its id names no other
+ * process while the pidfd is opened.  Where there are no pidfds, on a
+ * kernel before Linux 5.3 or under a filter that refuses them, the message
+ * carries none: there a builder that clears its parent-death signal
+ * outlives a helper that is killed. */
+static void hand_over_builder(int lifeline_fd, pid_t child)
+{
+    char handover = HANDOVER_BYTE;
+    struct iovec bytes;
+    union {
+        struct cmsghdr header;
+        char room[CMSG_SPACE(sizeof(int))];
+    } control;
+    struct msghdr message;
+    ssize_t sent;
+    int pidfd = open_pidfd(child);
+
+    if (pidfd < 0 && errno != ENOSYS && errno != EPERM)
+        fail_after_clone(child, "pidfd", errno);
+
+    bytes.iov_base = &handover;
+    bytes.iov_len = sizeof handover;
+    memset(&message, 0, sizeof message);
+    message.msg_iov = &bytes;
+    message.msg_iovlen = 1;
+    if (pidfd >= 0) {
+        struct cmsghdr *carried;
+        memset(&control, 0, sizeof control);
+        message.msg_control = control.room;
+        message.msg_controllen = sizeof control.room;
+        carried = CMSG_FIRSTHDR(&message);
+        carried->cmsg_level = SOL_SOCKET;
+        carried->cmsg_type = SCM_RIGHTS;
+        carried->cmsg_len = CMSG_LEN(sizeof pidfd);
+        memcpy(CMSG_DATA(carried), &pidfd, sizeof pidfd);
+    }
+    do {
+        sent = sendmsg(lifeline_fd, &message, MSG_NOSIGNAL);
+    } while (sent < 0 && errno == EINTR);
+    if (sent < 0)
+        fail_after_clone(child, "handover", errno);
+    if (pidfd >= 0)
+        close(pidfd);
+}
+
 /* Wait for the builder, killing it on a terminating signal or when the
  * lifeline closes.  Answers 0 with how it ended in *WAIT_STATUS, or the
  * errno of a wait that failed, which ends the build: the builder is
@@ -1003,6 +1082,8 @@ int backend_run(const struct plan *plan, char **argv)
     snprintf(map, sizeof map, "%lu %lu 1", plan->sandbox_gid, plan->host_gid);
     if ((error = write_proc_file(child, "gid_map", map)) != 0)
         fail_after_clone(child, "gid-map", error);
+
+    hand_over_builder(lifeline_fd, child);
 
     {
         char release = RELEASE_BYTE;

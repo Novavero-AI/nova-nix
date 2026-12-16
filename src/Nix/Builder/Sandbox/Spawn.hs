@@ -14,10 +14,11 @@
 -- The helper's command line, plan and status record are its core's, the
 -- same whichever backend it links, so probing it and running it are
 -- written once here.  What a backend needs around the run is not: on
--- Linux, a chroot made from its skeleton before the run, sealed after it,
--- and removed; on macOS, the paths its profile names, each looked at
--- ('profileFilters'), and the store and build directories resolved
--- ('resolvedPath').
+-- Linux, a socket for the helper's standard input, on which it hands over
+-- the builder for nova-nix to end ('startHelper'), and a chroot made from
+-- its skeleton before the run, sealed after it, and removed; on macOS, the
+-- paths its profile names, each looked at ('profileFilters'), and the
+-- store and build directories resolved ('resolvedPath').
 --
 -- == Where it runs
 --
@@ -81,7 +82,7 @@ import Data.Word (Word32)
 import Nix.Builder.Log (openLogPipe, streamBuildLog)
 import Nix.Logger (Logger, logWarning)
 import System.Exit (ExitCode (..))
-import System.IO (hClose, hFlush)
+import System.IO (Handle, hClose, hFlush)
 import System.IO.Unsafe (unsafePerformIO)
 import qualified System.Process as Proc
 #if defined(mingw32_HOST_OS)
@@ -102,6 +103,23 @@ import Nix.Builder.BuildDir (clearLeftover)
 import Nix.Store.Metadata (writableByOthers)
 import System.Posix.Types (FileMode)
 import System.Posix.User (getEffectiveUserID, getRealUserID)
+#endif
+#if defined(linux_HOST_OS)
+import Control.Concurrent (forkIO, threadWaitRead)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
+import Control.Monad (unless)
+import Foreign.C.Error (Errno (..), eOK, eSRCH, errnoToIOError, throwErrnoIfMinus1RetryMayBlock, throwErrnoIfMinus1_)
+import Foreign.C.Types (CInt (..))
+import Foreign.Marshal.Alloc (alloca)
+import Foreign.Marshal.Array (allocaArray)
+import Foreign.Ptr (Ptr)
+import Foreign.Storable (peek, peekElemOff)
+import GHC.IO.Device (IODeviceType (Stream))
+import qualified GHC.IO.FD as FD
+import GHC.IO.Handle.FD (mkHandleFromFD)
+import System.IO (IOMode (WriteMode))
+import System.Posix.IO (closeFd, fdToHandle)
+import System.Posix.Types (Fd (..))
 #endif
 
 -- ---------------------------------------------------------------------------
@@ -202,36 +220,42 @@ data HelperRun = HelperRun
 -- helper is terminated ('Proc.terminateProcess'), with @SIGTERM@, which it
 -- answers by killing the builder, and waited for before this returns,
 -- with asynchronous exceptions masked so a second one cannot cut the wait
--- short.  However the build ends, the helper ends its processes before it
--- exits.  On Linux the builder is PID 1 of its
--- namespace, which the kernel empties before PID 1 can be reaped, so no
--- process of the build is left.  On macOS the helper stops and kills
--- every process carrying the build's mark, which its profile alone
--- allows, including one that left the builder's group, and reports the
--- build as it ended only once a listing of the user's processes, taken
--- after every one of the build's it found had ended, finds none of the
--- build's left; where it cannot get there it fails the build, and a
--- process of the build may be left.  Neither holds if the helper is
--- killed by a signal no process can handle, though on Linux the builder
--- is set to die with the helper and takes its namespace with it, not
--- necessarily before this returns.
+-- short.
+--
+-- On Linux this returns only once the builder has ended, however the run
+-- did: it is ended through a pidfd once the helper has gone, so a helper
+-- killed by a signal no process can handle leaves none running, but where
+-- there are no pidfds ('startHelper').  The builder is PID 1 of its
+-- namespace, which the kernel empties before PID 1 ends, so no process of
+-- the build is left.  On macOS the helper ends the build's processes before
+-- it exits: it stops and kills every process carrying the build's mark,
+-- which its profile alone allows, including one that left the builder's
+-- group, and reports the build as it ended only once a listing of the
+-- user's processes, taken after every one of the build's it found had
+-- ended, finds none of the build's left.  Where it cannot get there it
+-- fails the build, and a process of the build may be left, as one may be
+-- where the helper is killed by a signal no process can handle.
 runHelper :: Logger -> FilePath -> ByteString -> FilePath -> [String] -> IO HelperRun
 runHelper logger helper plan workDir command =
   bracket openLogPipe closePipe $ \(fromBuilder, toLog) ->
     E.mask $ \restore -> do
-      (stdinEnd, stdoutEnd, _, process) <- Proc.createProcess (spawnWith toLog)
-      let release = for_ stdinEnd hCloseQuietly *> for_ stdoutEnd hCloseQuietly
-          stop = E.uninterruptibleMask_ (Proc.terminateProcess process *> void (Proc.waitForProcess process))
+      started <- startHelper (spawnWith toLog)
+      let process = shProcess started
+          release = for_ (shInput started) hCloseQuietly *> for_ (shStatus started) hCloseQuietly
+          -- What cut the run short is what the caller is told, so a watch
+          -- that failed as well is only waited for.
+          stop = E.uninterruptibleMask_ (Proc.terminateProcess process *> Proc.waitForProcess process *> void (shBuilderEnded started))
       outcome <-
         restore
           ( do
-              delivered <- maybe (pure (Left "the sandbox helper has no standard input")) deliver stdinEnd
+              delivered <- maybe (pure (Left "the sandbox helper has no standard input")) deliver (shInput started)
               streamBuildLog fromBuilder logger
               exitCode <- Proc.waitForProcess process
-              status <- maybe (pure BS.empty) BS.hGetContents stdoutEnd
+              shBuilderEnded started >>= either E.throwIO pure
+              status <- maybe (pure BS.empty) BS.hGetContents (shStatus started)
               pure (HelperRun delivered exitCode status)
           )
-          `E.onException` (hCloseQuietly fromBuilder *> stop *> release)
+          `E.onException` (hCloseQuietly fromBuilder *> (stop `E.finally` release))
       release
       pure outcome
   where
@@ -239,23 +263,141 @@ runHelper logger helper plan workDir command =
       (Proc.proc helper (helperRunVerb : command))
         { Proc.cwd = Just workDir,
           Proc.env = Just [],
-          Proc.std_in = Proc.CreatePipe,
           Proc.std_out = Proc.CreatePipe,
           Proc.std_err = Proc.UseHandle toLog,
           Proc.close_fds = closesInheritedDescriptors
         }
     closePipe (fromBuilder, toLog) = hClose fromBuilder *> hClose toLog
-    -- A helper that ends before it reads the plan closes the pipe under
-    -- the write; what it reported, if anything, says why.  The handle
+    -- A helper that ends before it reads the plan closes its end under the
+    -- write; what it reported, if anything, says why.  The handle
     -- stays open: it is the lifeline.
     deliver planIn = do
       written <- try (BS.hPut planIn plan *> hFlush planIn)
       pure $ case written of
         Left (failure :: IOException) -> Left (T.pack (displayException failure))
         Right () -> Right ()
-    -- Closing a pipe whose reader is gone can fail on the flush; the run
+    -- Closing a handle whose reader is gone can fail on the flush; the run
     -- is over either way.
     hCloseQuietly handle = hClose handle `E.catch` \(_ :: IOException) -> pure ()
+
+-- | A helper that has started.
+data StartedHelper = StartedHelper
+  { -- | Its standard input, the lifeline.
+    shInput :: !(Maybe Handle),
+    -- | Its standard output, the status channel.
+    shStatus :: !(Maybe Handle),
+    shProcess :: !Proc.ProcessHandle,
+    -- | Waits, once the helper has gone, until the builder has ended, and
+    -- answers what kept nova-nix from ending it, if anything did.
+    shBuilderEnded :: !(IO (Either E.SomeException ()))
+  }
+
+-- | Start the helper a process specification describes, given a pipe for
+-- its standard output.
+--
+-- On Linux its standard input is one end of a Unix socket rather than a
+-- pipe, on which the helper hands back a pidfd for the builder before it
+-- lets the builder run.  A thread holds the pidfd until the helper has
+-- gone, which closes the helper's end, and then ends the builder through
+-- it: a builder can clear the parent-death signal it is started with, and
+-- it holds the build log open, so one that outlived a helper that was
+-- killed would hold the build too.  The pidfd names the builder and never
+-- another process that was given its id since.  Where there are no pidfds,
+-- on a kernel before Linux 5.3 or under a filter that refuses them, such a
+-- builder is left.
+--
+-- Elsewhere the standard input is a pipe, and the helper alone ends the
+-- builder.
+startHelper :: Proc.CreateProcess -> IO StartedHelper
+#if defined(linux_HOST_OS)
+startHelper spec =
+  E.bracketOnError makeLifeline closeLifeline $ \(lifeline, planIn, helperIn) -> do
+    (_, stdoutEnd, _, process) <- Proc.createProcess spec {Proc.std_in = Proc.UseHandle helperIn}
+    ended <- newEmptyMVar
+    -- A watch that fails while the helper runs has it end the build, so
+    -- that the failure is not kept until the builder ends by itself.
+    -- Every exception is caught, since the thread's has to reach the run
+    -- that waits for it, which throws it again.
+    _ <- forkIO (E.try (endWithHelper lifeline `E.onException` Proc.terminateProcess process) >>= putMVar ended)
+    pure (StartedHelper (Just planIn) stdoutEnd process (readMVar ended))
+  where
+    closeLifeline (_, planIn, helperIn) = hClose planIn *> hClose helperIn
+
+-- | Make a lifeline: nova-nix's end, which it reads the helper's message
+-- from, the handle on that end it writes the plan to, and the helper's end.
+makeLifeline :: IO (Fd, Handle, Handle)
+makeLifeline = do
+  (ours, theirs) <- allocaArray 2 $ \ends -> do
+    throwErrnoIfMinus1_ "socketpair" (c_nn_lifeline_pair ends)
+    (,) <$> (Fd <$> peek ends) <*> (Fd <$> peekElemOff ends 1)
+  planIn <- planHandle ours `E.onException` (closeFd ours *> closeFd theirs)
+  helperIn <- fdToHandle theirs `E.onException` (hClose planIn *> closeFd theirs)
+  pure (ours, planIn, helperIn)
+  where
+    -- As the process library makes the handle of a pipe it creates: not
+    -- blocking, so that an interrupt reaches a write the helper has no
+    -- room for.
+    planHandle (Fd end) = do
+      (device, kind) <- FD.mkFD end WriteMode (Just (Stream, 0, 0)) isSocket False
+      mkHandleFromFD device kind "lifeline" WriteMode setNonBlocking Nothing
+    isSocket = True
+    setNonBlocking = True
+
+-- | Wait until the helper whose lifeline this is has gone, however it
+-- ended, then end the builder it handed over, if it got so far, and wait
+-- until that has ended.
+endWithHelper :: Fd -> IO ()
+endWithHelper lifeline = do
+  message <- readLifeline lifeline
+  case message of
+    HandedOver (Just builder) -> (helperGone *> endBuilder builder) `E.finally` closeFd builder
+    HandedOver Nothing -> helperGone
+    HelperGone -> pure ()
+  where
+    -- The helper sends one message, so the next read finds its end.
+    helperGone = void (readLifeline lifeline)
+
+-- | What a read of the lifeline finds.
+data LifelineRead
+  = -- | The helper handed over its builder, with a pidfd for it where
+    -- there are pidfds.
+    HandedOver !(Maybe Fd)
+  | -- | The helper has gone.
+    HelperGone
+
+-- | Wait for the helper's message, or its end.
+readLifeline :: Fd -> IO LifelineRead
+readLifeline lifeline@(Fd end) = alloca $ \builderPtr -> do
+  got <- throwErrnoIfMinus1RetryMayBlock "recvmsg" (c_nn_lifeline_read end builderPtr) (threadWaitRead lifeline)
+  if got == 0
+    then pure HelperGone
+    else HandedOver . carried <$> peek builderPtr
+  where
+    carried builder
+      | builder < 0 = Nothing
+      | otherwise = Just (Fd builder)
+
+-- | Kill the builder a pidfd names, unless it has ended, and wait until it
+-- has: a pidfd reads as ready from then on.
+endBuilder :: Fd -> IO ()
+endBuilder builder@(Fd pidfd) = do
+  failure <- Errno <$> c_nn_builder_kill pidfd
+  unless (failure == eOK || failure == eSRCH) $ ioError (errnoToIOError "pidfd_send_signal" failure Nothing Nothing)
+  threadWaitRead builder
+
+foreign import ccall unsafe "nn_lifeline.h nn_lifeline_pair"
+  c_nn_lifeline_pair :: Ptr CInt -> IO CInt
+
+foreign import ccall unsafe "nn_lifeline.h nn_lifeline_read"
+  c_nn_lifeline_read :: CInt -> Ptr CInt -> IO CInt
+
+foreign import ccall unsafe "nn_lifeline.h nn_builder_kill"
+  c_nn_builder_kill :: CInt -> IO CInt
+#else
+startHelper spec = do
+  (stdinEnd, stdoutEnd, _, process) <- Proc.createProcess spec {Proc.std_in = Proc.CreatePipe}
+  pure (StartedHelper stdinEnd stdoutEnd process (pure (Right ())))
+#endif
 
 -- | Whether a program nova-nix starts closes every descriptor past its
 -- standard ones as it starts: the helper, for a run and for its probe, and
