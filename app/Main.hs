@@ -117,10 +117,12 @@ import Nix.Daemon.BuildAccounts
     slotName,
   )
 import Nix.Daemon.ClientStore
-  ( DaemonAddress,
+  ( Collector (..),
+    DaemonAddress,
     DaemonStoreConfig (..),
     clientSettings,
     dialDaemon,
+    withDaemonCollector,
     withDaemonFixedOutputs,
     withDaemonPushSource,
     withDaemonStore,
@@ -140,7 +142,8 @@ import Nix.Daemon.Listen
 import Nix.Daemon.LocalStore (newServedStore, serveLocal)
 import Nix.Daemon.Ops (ClientSettings (..), builderAccountFor)
 import Nix.Daemon.Protocol
-  ( Verbosity (..),
+  ( GCResult (..),
+    Verbosity (..),
     Version (..),
     featureRealisationWithPath,
     latestVersionNumber,
@@ -406,6 +409,7 @@ import Nix.Store
     collectGarbage,
     deleteStorePaths,
     findRoots,
+    freedSummaryLine,
     gcSummaryLine,
     isValid,
     openDaemonStore,
@@ -641,8 +645,8 @@ main = withUtf8Console $ \console -> do
     CmdTrust target attrPath format layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> trustCommand config opts store openings dataDir target path format layout
     CmdDerivationShow target attrPath shown layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> derivationShowCommand config opts store openings dataDir target path shown layout
     CmdPush pushArgs -> chosenStore >>= \store -> pushCommand config opts store pushArgs
-    CmdStoreDelete paths -> chosenStore >>= openedDirectly "store delete" "delete paths" >>= \storeDir -> storeDeleteCommand storeDir paths
-    CmdStoreGc printRoots -> chosenStore >>= openedDirectly "store gc" "collect garbage" >>= \storeDir -> storeGcCommand storeDir printRoots
+    CmdStoreDelete paths -> chosenStore >>= \store -> storeDeleteCommand config opts store paths
+    CmdStoreGc printRoots -> chosenStore >>= \store -> storeGcCommand config opts store printRoots
     CmdProfileAdd target attrPath selection priority -> attributePath attrPath >>= \path -> chosenStore >>= \store -> profileAddCommand config opts store openings dataDir target path selection priority
     CmdProfileRemove selection removals -> chosenStore >>= \store -> profileRemoveCommand config opts store selection removals
     CmdProfileList selection format -> chosenStore >>= \store -> profileListCommand config (commandStoreDir store) selection format
@@ -1800,15 +1804,6 @@ refuseUpstreamManaged commandName = \case
   LocalCommandStore dir -> upstreamManagedRefusal ReplacesUpstreamPaths dir >>= mapM_ (failWith . ((commandName <> ": ") <>))
   DaemonCommandStore {} -> pure ()
 
--- | The directory of a store a command opens directly: the command, named
--- and with what it does, failing for a store reached through a daemon,
--- which the commands that need the store's database and files cannot yet
--- use.
-openedDirectly :: T.Text -> T.Text -> CommandStore -> IO StoreDir
-openedDirectly commandName doing = \case
-  LocalCommandStore dir -> pure dir
-  DaemonCommandStore {} -> failWith (commandName <> ": nova-nix does not " <> doing <> " through the daemon yet; give --store local where the store can be written")
-
 -- | The settings a command's builds run under: nix.conf's, with the
 -- flags that set one applied over them, as upstream's flags set
 -- settings.  @--substituter@ and @--trusted-key@ append to theirs, so a
@@ -2312,14 +2307,27 @@ pushFromSource push pushArgs source =
 -- as it goes, with upstream's roots line printed once per invocation as
 -- its @--delete@ prints it, and the first failure stops the run, so a
 -- reference chain deletes leaf-first in one invocation.
-storeDeleteCommand :: StoreDir -> [String] -> IO ()
-storeDeleteCommand storeDir rawPaths = do
-  targets <- either (failWith . prefixed) pure (traverse (resolveDeleteTarget storeDir . T.pack) rawPaths)
+--
+-- Through a daemon the paths are named to its collector in one request,
+-- as upstream's @store delete@ names them, and the daemon deletes each
+-- with the paths that reference it, which must be among those named; a
+-- line is printed for each path it deleted, in path order, once it has.
+-- The daemon deletes store paths only, so an argument that names an
+-- entry that is none is refused.
+storeDeleteCommand :: NixConfig -> CliOpts -> CommandStore -> [String] -> IO ()
+storeDeleteCommand config opts store rawPaths = do
+  targets <- either (failWith . prefixed) pure (traverse (resolveDeleteTarget (commandStoreDir store) . T.pack) rawPaths)
   logger <- cliLogger
-  store <- openStore logger storeDir
-  result <- deleteStorePaths store targets reportDeleted
-  closeStore store
-  either (failWith . prefixed) pure result
+  case store of
+    LocalCommandStore dir -> do
+      opened <- openStore logger dir
+      result <- deleteStorePaths opened targets reportDeleted
+      closeStore opened
+      either (failWith . prefixed) pure result
+    DaemonCommandStore address dir assigned storeSetting -> do
+      paths <- either (failWith . prefixed) pure (traverse daemonPath targets)
+      outcome <- withDaemonCollector (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) (`colDeleteNamed` Set.fromList paths)
+      either (failWith . prefixed) (toStdout . traverse_ reportDaemonDeleted . Set.toAscList . gcResultPaths) outcome
   where
     prefixed err = "store delete: " <> err
     reportDeleted name removed = toStdout (TIO.putStrLn ("deleted " <> storeEntryNameText name <> describeOutcome removed))
@@ -2327,26 +2335,46 @@ storeDeleteCommand storeDir rawPaths = do
       | doRowRemoved removed && doTreeRemoved removed = ""
       | doRowRemoved removed = " (no tree on disk)"
       | otherwise = " (unregistered tree)"
+    daemonPath name = maybe (Left (storeEntryNameText name <> ": not a store path name, and the daemon deletes store paths only")) Right (parseStorePathBaseName (storeEntryNameText name))
+    reportDaemonDeleted path = BC.putStrLn ("deleted " <> BC.takeWhileEnd (/= '/') path)
 
 -- | Collect garbage, or list the roots.  The summary line is upstream's
 -- (@PrintFreed@), on stdout; the progress lines come from the library on
--- stderr.  @--print-roots@ lists @LINK -> PATH@ sorted, each once, as
+-- stderr.  Through a daemon the daemon collects and says how many paths it
+-- deleted and how many bytes it freed, which the summary line states.
+-- @--print-roots@ lists @LINK -> PATH@ sorted, each once, as
 -- @nix-store --gc --print-roots@ does, and deletes nothing; it runs
 -- under the handle's own lease, as upstream's listing takes no
--- collector lock, so it does not wait behind a running build.
-storeGcCommand :: StoreDir -> Bool -> IO ()
-storeGcCommand storeDir printRoots = do
-  logger <- cliLogger
-  store <- openStore logger storeDir
-  if printRoots
-    then do
-      roots <- findRoots store
-      closeStore store
+-- collector lock, so it does not wait behind a running build.  Through a
+-- daemon the daemon lists them, with a connection that holds a temporary
+-- root in a link's place.
+storeGcCommand :: NixConfig -> CliOpts -> CommandStore -> Bool -> IO ()
+storeGcCommand config opts store printRoots = case store of
+  LocalCommandStore dir
+    | printRoots -> printRootsOf dir
+    | otherwise -> collectIn dir
+  DaemonCommandStore address dir assigned storeSetting -> do
+    logger <- cliLogger
+    withDaemonCollector (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) $ \collector ->
+      if printRoots
+        then colFindRoots collector >>= either failed (toStdout . traverse_ BC.putStrLn . daemonRootLines)
+        else colCollectDead collector >>= either failed (toStdout . TIO.putStrLn . daemonSummary)
+  where
+    failed = failWith . ("store gc: " <>)
+    printRootsOf storeDir = do
+      logger <- cliLogger
+      opened <- openStore logger storeDir
+      roots <- findRoots opened
+      closeStore opened
       toStdout (mapM_ (\root -> TIO.putStrLn (T.pack (grLink root) <> " -> " <> grPath root)) roots)
-    else do
-      results <- collectGarbage store Set.empty
-      closeStore store
-      either (failWith . ("store gc: " <>)) (toStdout . TIO.putStrLn . gcSummaryLine) results
+    daemonRootLines roots = sort [link <> " -> " <> TE.encodeUtf8 (storePathToText defaultStoreDir path) | (path, links) <- Map.toList roots, link <- Set.toList links]
+    collectIn storeDir = do
+      logger <- cliLogger
+      opened <- openStore logger storeDir
+      results <- collectGarbage opened Set.empty
+      closeStore opened
+      either failed (toStdout . TIO.putStrLn . gcSummaryLine) results
+    daemonSummary results = freedSummaryLine (Set.size (gcResultPaths results)) (toInteger (gcResultBytesFreed results))
 
 -- ---------------------------------------------------------------------------
 -- The daemon

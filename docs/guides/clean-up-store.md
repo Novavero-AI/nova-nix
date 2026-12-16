@@ -68,13 +68,15 @@ nova-nix store gc
 ```
 
 Progress goes to stderr: `finding garbage collector roots...`, then
-`deleting garbage...`, then a `deleting 'PATH'` line for each entry. The last
+`deleting garbage...`, then a `deleting '/nix/store/NAME'` line for each entry,
+which names the path under `/nix/store` wherever the store keeps its files. The last
 line goes to stdout and has the form `N store paths deleted, X MiB freed`. `N`
 counts every entry removed from the store directory, a path's lock file
 included.
 
-A collection waits while another process has the store open. That includes
-`nova-nix daemon`, which holds the store open while it runs.
+A collection waits while another process has the store open. A daemon is the
+exception: where `nova-nix daemon` serves the store, a collection opened
+directly is refused, and the daemon collects, as the last section describes.
 
 ## Keep a path
 
@@ -118,13 +120,42 @@ The next build or download of a deleted path makes it again.
 
 ## When the store is reached through a daemon
 
-`store gc` and `store delete` refuse a store that a command reaches through a
-daemon, and say to give `--store local` where the store can be written. Run
-them where the store can be written:
+A user who cannot write the store collects it through the daemon, which
+`--store` chooses as it does for other commands, and then `store gc` and
+`store delete` ask the daemon to do the work, as upstream's client does. The
+daemon serves them to every user it lets connect. It refuses a client that asks
+to ignore liveness.
 
 ```sh
-nova-nix store gc --store local
+nova-nix store gc
+nova-nix store delete HASH-hello
 ```
+
+`store gc` prints how many paths the daemon deleted and the space it freed.
+`store delete` sends every path in one request and prints `deleted NAME` for
+each path the daemon deleted, in path order, the line it prints without a
+daemon. The daemon refuses a path a root
+keeps, or that a path you did not name references, in upstream's words,
+`Cannot delete path 'PATH' since it is still alive`. A path and the paths that
+reference it, named together, delete together in any order. The daemon deletes
+store paths, so a name that is none is refused.
+
+The daemon keeps the temporary roots of every connection to it: the
+derivations and outputs its builds and substitutions were asked for, which keeps
+their closures, and the paths its uploads made. A collection does not delete
+what a client is using. It waits for the writes in flight to end, and says so
+to the client that asked, and holds new writes until it ends, where upstream's
+daemon collects beside them; reads are not held. When another process has the
+store open, the daemon says so, lets its other clients go on, and asks again
+every five seconds.
+
+A collection or a delete opened directly, where a daemon serves the store, is
+refused with `a daemon serves the store at DIR; collect through it with --store
+daemon`, or `delete through it` for `store delete`; run it again with `--store
+daemon`.
+`store gc --print-roots` goes through the daemon too, and lists the temporary
+roots of its connections as `{temp:N}`, or `{censored}` where the daemon does
+not trust the client.
 
 In a store directory that upstream Nix also manages, such as `/nix/store`
 where upstream Nix is installed, collecting and deleting refuse as well, and

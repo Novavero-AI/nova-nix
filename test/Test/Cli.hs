@@ -96,10 +96,10 @@ import Nix.Json (Json (..), parseJson)
 import Nix.Key (ed25519SeedBytes)
 import Nix.Parser (ParseWarning (..), renderParseWarning)
 import qualified Nix.Profile.Generation as Gen
-import Nix.Store (Store (..), addToStore, canonicalStoreDir, canonicalizeMetadata, closeStore, isValid, openStore)
+import Nix.Store (Store (..), addToStore, canonicalStoreDir, canonicalizeMetadata, closeStore, gcRootsDir, isValid, openStore)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (executablePermissions, readOnlyPermissions)
-import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePathBaseName, storePathToFilePath, storePathToText)
+import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePathBaseName, storePathBasename, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import qualified NovaCache.NAR as NAR
 import qualified NovaCache.Signing as Signing
@@ -115,7 +115,7 @@ import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (startWaitMicros, waitUntil, waitUntilWithin)
-import Test.DaemonStore (withRefusingDaemon)
+import Test.DaemonStore (plantPath, rootPath, withRefusingDaemon)
 import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, exitedReason, fetchedStorePath, fileUrlAt, fileUrlOf, findTestShell, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe, urlPathOf)
 import qualified Test.QuickCheck as QC
 import Test.SearchPath (hostEntries)
@@ -202,13 +202,13 @@ testProfileCLI = do
                 pure (code, printed, complaint)
               else pure (ExitFailure 1, BS.empty, BS8.pack refusedRun)
           locationsUnder given = do
-            rootPath <- OP.encodeFS root
+            rootOsPath <- OP.encodeFS root
             stateHome <- case (lookup "NIX_STATE_HOME" given, onWindows) of
               (Just dir, _) -> Just . Gen.NixStateHome <$> OP.encodeFS dir
               (Nothing, True) -> pure Nothing
               (Nothing, False) -> Just . Gen.XdgStateHome <$> traverse OP.encodeFS (lookup "XDG_STATE_HOME" given)
             homeDir <- traverse OP.encodeFS (lookup (if onWindows then "USERPROFILE" else "HOME") given)
-            let under path = OP.splitDirectories rootPath `isPrefixOf` OP.splitDirectories path
+            let under path = OP.splitDirectories rootOsPath `isPrefixOf` OP.splitDirectories path
                 computed = case (stateHome, homeDir) of
                   (Just stateFrom, Just homeFrom) ->
                     let env = Gen.ProfileEnvironment stateFrom homeFrom
@@ -6359,8 +6359,6 @@ testStoreChoiceCLI = do
         runTestM label $ do
           (code, out, err) <- run quiet [] args
           pure (assertEqual "status, stdout and stderr" (ExitFailure 1, "", expected <> "\n") (code, out, err))
-      refusedThroughDaemon doing command =
-        command <> ": nova-nix does not " <> doing <> " through the daemon yet; give --store local where the store can be written"
       daemonRefusal = "daemon: --store names a store reached through a daemon; the daemon serves a store it opens itself"
       noSuchSocket = root </> "none"
       -- A store path the daemon holds nothing at.
@@ -6381,8 +6379,7 @@ testStoreChoiceCLI = do
     (forceRemoveIfExists root >> createDirectoryIfMissing True root)
     (forceRemoveIfExists root)
     ( sequence $
-        [ refused "store gc through the daemon is refused, saying why" ["store", "gc", "--store", "daemon"] (refusedThroughDaemon "collect garbage" "store gc"),
-          refused "store delete through the daemon is refused, saying why" ["store", "delete", "--store", "daemon", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-gone"] (refusedThroughDaemon "delete paths" "store delete"),
+        [ refused "store delete of a name that is no store path through the daemon is refused before the daemon is asked" ["store", "delete", "--store", "daemon", "gone"] "store delete: gone: not a store path name, and the daemon deletes store paths only",
           refused
             "--exec-wrapper through the daemon is refused, saying why"
             ["build", "--store", "daemon", "--exec-wrapper", T.unpack (platformToText currentPlatform) <> "=" <> T.unpack shell, "--no-out-link", "--expr", "1"]
@@ -6439,6 +6436,15 @@ testStoreChoiceCLI = do
                     [ assertEqual "push --all" (ExitFailure 1, "", "push failed: " <> connectReason) pushedAll,
                       assertEqual "push of a named path" (ExitFailure 1, "", "push failed: " <> connectReason) pushedNamed,
                       assertEqual "trust" (ExitFailure 1, "", "trust: " <> connectReason) trusted
+                    ],
+              runTestM "store gc and store delete through a daemon that is not there fail with the connection failure" $ do
+                let store = ["--store", "unix://" <> noSuchSocket]
+                collected <- run quiet [] (["store", "gc"] ++ store)
+                deleted <- run quiet [] (["store", "delete"] ++ store ++ [takeFileName absentStorePath])
+                pure $
+                  allFailures
+                    [ assertEqual "store gc" (ExitFailure 1, "", "store gc: " <> connectReason) collected,
+                      assertEqual "store delete" (ExitFailure 1, "", "store delete: " <> connectReason) deleted
                     ],
               runTestM "the store setting overrides NIX_REMOTE, and --store overrides both" $ do
                 let additions = [("NIX_REMOTE", "daemon"), ("NIX_DAEMON_SOCKET_PATH", noSuchSocket)]
@@ -6562,6 +6568,45 @@ testStoreChoiceCLI = do
                      allFailures
                        [ assertEqual "status" ExitSuccess code,
                          assertEqual "each cache is warned of" [(cache, True) | cache <- caches] [(cache, expectWarning err (untrusted cache)) | cache <- caches]
+                       ],
+               -- A client the daemon does not trust has it collect, as
+               -- upstream's daemon does for any client it serves, and
+               -- the paths it deleted come back for the command to name.
+               runTestM "store gc and store delete through a running daemon delete in the daemon's store and name what it deleted, and a delete of a path a root keeps is refused in upstream's words" $ do
+                 let dir = root </> "g"
+                     daemonStore = StoreDir (dir </> "store")
+                     garbage = StorePath (T.replicate 32 "a") "garbage"
+                     named = StorePath (T.replicate 32 "b") "named"
+                     kept = StorePath (T.replicate 32 "c") "kept"
+                     baseName = T.unpack . storePathBasename
+                     withPlantedStore = bracket (openStore testLogger daemonStore) closeStore
+                     directStore = dir </> "store"
+                     refusedDirectly verb err = ("a daemon serves the store at " `T.isInfixOf` T.pack err) && (("; " <> verb <> " through it with --store daemon\n") `T.isSuffixOf` T.pack err)
+                 rootLink <- withPlantedStore $ \store -> do
+                   traverse_ (\path -> plantPath store path []) [garbage, named, kept]
+                   rootPath store kept
+                   pure (gcRootsDir (stDir store) </> baseName kept)
+                 outcome <- withDaemonProcess exe (environment quiet []) dir "--force-untrusted" $ \address -> do
+                   let store = ["--store", "unix://" <> address]
+                   roots <- run quiet [] (["store", "gc", "--print-roots"] ++ store)
+                   directlyCollected <- run quiet [] ["store", "gc", "--store", directStore]
+                   directlyDeleted <- run quiet [] ["store", "delete", "--store", directStore, baseName named]
+                   keptRefused <- run quiet [] (["store", "delete"] ++ store ++ [baseName kept])
+                   namedDeleted <- run quiet [] (["store", "delete"] ++ store ++ [baseName named])
+                   collected <- run quiet [] (["store", "gc"] ++ store)
+                   pure (roots, directlyCollected, directlyDeleted, keptRefused, namedDeleted, collected)
+                 afterwards <- withPlantedStore $ \store -> traverse (\path -> (,) <$> isValid store path <*> Dir.doesPathExist (storePathToFilePath daemonStore path)) [garbage, named, kept]
+                 pure $ case outcome of
+                   Left problem -> Fail problem
+                   Right ((rootsCode, rootsOut, _), (directGcCode, directGcOut, directGcErr), (directDeleteCode, directDeleteOut, directDeleteErr), (keptCode, keptOut, keptErr), (namedCode, namedOut, _), (collectedCode, collectedOut, _)) ->
+                     allFailures
+                       [ assertEqual "the roots the daemon keeps, listed as a store opened directly lists them" (ExitSuccess, T.pack rootLink <> " -> /nix/store/" <> storePathBasename kept <> "\n") (rootsCode, T.pack rootsOut),
+                         assertEqual "a collection beside the daemon is refused, in words that say to collect with --store daemon" (ExitFailure 1, "", True) (directGcCode, directGcOut, refusedDirectly "collect" directGcErr),
+                         assertEqual "a delete beside the daemon is refused, in words that say to delete with --store daemon" (ExitFailure 1, "", True) (directDeleteCode, directDeleteOut, refusedDirectly "delete" directDeleteErr),
+                         assertEqual "a path a root keeps" (ExitFailure 1, "", True) (keptCode, keptOut, ("store delete: Cannot delete path '/nix/store/" <> storePathBasename kept <> "' since it is still alive") `T.isInfixOf` T.pack keptErr),
+                         assertEqual "a dead path named" (ExitSuccess, "deleted " <> baseName named <> "\n") (namedCode, namedOut),
+                         assertEqual "the dead paths left" (ExitSuccess, "1 store paths deleted, 0.00 MiB freed\n") (collectedCode, collectedOut),
+                         assertEqual "valid and on disk afterwards" [(False, False), (False, False), (True, True)] afterwards
                        ]
              ]
     )
