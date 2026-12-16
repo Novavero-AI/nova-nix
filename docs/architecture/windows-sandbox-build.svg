@@ -54,9 +54,9 @@
     <!-- The build's job -->
     <rect class="job" x="44" y="332" width="340" height="270" rx="6"/>
     <text class="title" x="112" y="356">the build's job</text>
-    <text class="muted" x="112" y="374">kill on close, a memory cap per</text>
-    <text class="muted" x="112" y="392">process, death at an unhandled</text>
-    <text class="muted" x="112" y="410">exception, no breakaway</text>
+    <text class="muted" x="112" y="374">kill on close, death at an</text>
+    <text class="muted" x="112" y="392">unhandled exception,</text>
+    <text class="muted" x="112" y="410">no breakaway</text>
 
     <path class="main" d="M100,200 L100,426" marker-end="url(#mainarrow)"/>
     <text class="muted" x="112" y="224">CreateProcessAsUserW as the slot,</text>

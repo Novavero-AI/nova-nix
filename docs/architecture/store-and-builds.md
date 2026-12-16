@@ -272,8 +272,9 @@ builds, because nova-nix's own child, forked from GHC's threaded runtime,
 may take no memory before it executes.
 
 On Windows a build runs in a job object with no sandbox, as
-[Windows](windows.md#how-a-build-runs) describes, and
-[the Windows sandbox](windows-sandbox.md) is the design for one.
+[Windows](windows.md#how-a-build-runs) describes, unless the process can
+start one as another account: it then runs as a build slot's, through the
+helper ([the Windows sandbox](windows-sandbox.md)).
 
 ## Build users
 

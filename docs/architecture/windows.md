@@ -219,7 +219,8 @@ the x64 nova-nix under emulation, so does an `aarch64-windows` one:
 Nothing else contains a build. A builder can read and write whatever the
 user can, and reach the network whether or not the derivation is
 fixed-output. [The Windows sandbox](windows-sandbox.md) is the design
-that closes both, and says which of it is built.
+that closes both, and says which of it is built: a process that can start
+one as another account runs it as a build slot's.
 
 ### Shells and bash
 
@@ -357,10 +358,17 @@ is how a store is handed back once its service is gone.
 The service's token keeps SeChangeNotifyPrivilege and no other privilege;
 the daemon reads a client's identity from the pipe and acts as no client.
 
-A build through the daemon runs as the daemon's own account, since
-Windows has no build users yet. So a client `trusted-users` does not name
-has no program run for it. A builtin runs in the daemon's own process as
-that account, where upstream runs one in a sandboxed child as a build user,
+A build through the daemon runs as the daemon's own account. The service
+`daemon install` registers does not hold the privileges that start a
+process as another account, so it builds no slot; a daemon that holds them,
+as one run as SYSTEM, LocalService or NetworkService does, runs each
+program as a build slot, or as its own account where its own configuration
+sets `build-users-group` to nothing ([Who builds as a
+slot](windows-sandbox.md#who-builds-as-a-slot)). A client's
+`build-users-group` is ignored. The daemon takes every
+Windows daemon to build as its own account, so a client `trusted-users`
+does not name has no program run for it. A builtin runs in the daemon's
+own process as that account, where upstream runs one in a sandboxed child as a build user,
 so a builtin that decodes data the client supplies is refused to such a
 client as a program is, until builds run as build accounts. The daemon
 refuses such a build at the point it would run it, once the outputs are
