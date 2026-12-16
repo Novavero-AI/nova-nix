@@ -15,6 +15,7 @@
 #include <aclapi.h>
 #include <authz.h>
 #include <sddl.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <winternl.h>
@@ -1422,20 +1423,26 @@ static unsigned long dos_error(NTSTATUS status) {
   return convert == NULL ? ERROR_GEN_FAILURE : convert(status);
 }
 
-unsigned long nn_node_open(const wchar_t *path, void **node,
-                           const char **failed) {
+unsigned long nn_node_open_access(const wchar_t *path, unsigned long access,
+                                  void **node, const char **failed) {
   HANDLE opened;
 
   *node = NULL;
   *failed = NULL;
-  opened = CreateFileW(path, NODE_ACCESS | FILE_LIST_DIRECTORY, NODE_SHARE,
-                       NULL, OPEN_EXISTING, NODE_FLAGS, NULL);
+  opened = CreateFileW(path, access, NODE_SHARE, NULL, OPEN_EXISTING,
+                       NODE_FLAGS, NULL);
   if (opened == INVALID_HANDLE_VALUE) {
     *failed = "CreateFileW";
     return GetLastError();
   }
   *node = opened;
   return ERROR_SUCCESS;
+}
+
+unsigned long nn_node_open(const wchar_t *path, void **node,
+                           const char **failed) {
+  return nn_node_open_access(path, NODE_ACCESS | FILE_LIST_DIRECTORY, node,
+                             failed);
 }
 
 unsigned long nn_node_open_child(void *parent, unsigned long long id,
@@ -1761,6 +1768,175 @@ unsigned long nn_node_rename(void *node, void *directory, const wchar_t *name,
   if (status < 0) {
     *failed = "NtSetInformationFile(FileRenameInformationEx)";
     return dos_error(status);
+  }
+  return ERROR_SUCCESS;
+}
+
+/* The class of SetFileInformationByHandle that takes a
+ * FILE_DISPOSITION_INFO_EX, which asks for a deletion with flags, and the
+ * flags of its Flags field: MinGW's headers define them only for a
+ * _WIN32_WINNT that names Windows 10, and this file names Vista.  The
+ * values are those of the Windows SDK's winbase.h, fixed ABI. */
+enum { NN_FILE_DISPOSITION_INFO_EX_CLASS = 21 };
+#define NN_FILE_DISPOSITION_FLAG_DELETE 0x00000001UL
+#define NN_FILE_DISPOSITION_FLAG_POSIX_SEMANTICS 0x00000002UL
+#define NN_FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE 0x00000010UL
+
+typedef struct nn_file_disposition_info_ex {
+  DWORD flags;
+} nn_file_disposition_info_ex;
+
+unsigned long nn_node_delete(void *node, const char **failed) {
+  nn_file_disposition_info_ex disposition;
+
+  *failed = NULL;
+  disposition.flags = NN_FILE_DISPOSITION_FLAG_DELETE |
+                      NN_FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
+                      NN_FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
+  if (!SetFileInformationByHandle(
+          node, (FILE_INFO_BY_HANDLE_CLASS)NN_FILE_DISPOSITION_INFO_EX_CLASS,
+          &disposition, sizeof disposition)) {
+    *failed = "SetFileInformationByHandle(FileDispositionInfoEx)";
+    return GetLastError();
+  }
+  return ERROR_SUCCESS;
+}
+
+/* The most bytes one ReadFile or WriteFile is asked for: each takes a
+ * 32-bit count. */
+#define NODE_IO_CHUNK_BYTES (1UL << 20)
+
+/* The attributes a file's or a directory's own can be set to: the others
+ * (directory, reparse point, compression and the like) describe what the
+ * node is and are refused to a call that sets them. */
+#define NODE_SETTABLE_ATTRIBUTES                                               \
+  (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |   \
+   FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_TEMPORARY |                         \
+   FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED)
+
+unsigned long nn_node_size(void *node, unsigned long long *size,
+                           const char **failed) {
+  LARGE_INTEGER bytes;
+
+  *size = 0;
+  *failed = NULL;
+  if (!GetFileSizeEx(node, &bytes)) {
+    *failed = "GetFileSizeEx";
+    return GetLastError();
+  }
+  if (bytes.QuadPart < 0) {
+    *failed = "GetFileSizeEx";
+    return ERROR_INVALID_DATA;
+  }
+  *size = (unsigned long long)bytes.QuadPart;
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_node_read_into(void *node, void *buffer,
+                                unsigned long long length,
+                                unsigned long long *got, const char **failed) {
+  unsigned char *into = buffer;
+  unsigned long long done = 0;
+
+  *got = 0;
+  *failed = NULL;
+  while (done < length) {
+    unsigned long long left = length - done;
+    DWORD want = left > NODE_IO_CHUNK_BYTES ? NODE_IO_CHUNK_BYTES : (DWORD)left;
+    DWORD read_now = 0;
+
+    if (!ReadFile(node, into + (size_t)done, want, &read_now, NULL)) {
+      *failed = "ReadFile";
+      return GetLastError();
+    }
+    if (read_now == 0) {
+      break;
+    }
+    done += read_now;
+  }
+  *got = done;
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_node_write(void *node, const void *bytes,
+                            unsigned long long length, const char **failed) {
+  const unsigned char *from = bytes;
+  unsigned long long done = 0;
+  LARGE_INTEGER start;
+
+  *failed = NULL;
+  start.QuadPart = 0;
+  if (!SetFilePointerEx(node, start, NULL, FILE_BEGIN)) {
+    *failed = "SetFilePointerEx";
+    return GetLastError();
+  }
+  while (done < length) {
+    unsigned long long left = length - done;
+    DWORD want = left > NODE_IO_CHUNK_BYTES ? NODE_IO_CHUNK_BYTES : (DWORD)left;
+    DWORD written = 0;
+
+    if (!WriteFile(node, from + (size_t)done, want, &written, NULL)) {
+      *failed = "WriteFile";
+      return GetLastError();
+    }
+    done += written;
+  }
+  /* The file ends where the write did, so a shorter content than the file
+   * had leaves none of the old tail. */
+  if (!SetEndOfFile(node)) {
+    *failed = "SetEndOfFile";
+    return GetLastError();
+  }
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_node_set_read_only(void *node, int read_only,
+                                    const char **failed) {
+  BY_HANDLE_FILE_INFORMATION information;
+  FILE_BASIC_INFO basic;
+  DWORD attributes;
+
+  *failed = NULL;
+  if (!GetFileInformationByHandle(node, &information)) {
+    *failed = "GetFileInformationByHandle";
+    return GetLastError();
+  }
+  attributes = information.dwFileAttributes & NODE_SETTABLE_ATTRIBUTES;
+  if (read_only) {
+    attributes |= FILE_ATTRIBUTE_READONLY;
+  } else {
+    attributes &= ~(DWORD)FILE_ATTRIBUTE_READONLY;
+  }
+  /* A set of none is FILE_ATTRIBUTE_NORMAL, and a zero would leave the
+   * attributes as they are. */
+  if (attributes == 0) {
+    attributes = FILE_ATTRIBUTE_NORMAL;
+  }
+  /* The times, left zero, are not changed. */
+  memset(&basic, 0, sizeof basic);
+  basic.FileAttributes = attributes;
+  if (!SetFileInformationByHandle(node, FileBasicInfo, &basic, sizeof basic)) {
+    *failed = "SetFileInformationByHandle(FileBasicInfo)";
+    return GetLastError();
+  }
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_node_set_write_time(void *node, unsigned long long ticks,
+                                     const char **failed) {
+  FILE_BASIC_INFO basic;
+
+  *failed = NULL;
+  if (ticks > (unsigned long long)INT64_MAX) {
+    *failed = "the modification time";
+    return ERROR_INVALID_PARAMETER;
+  }
+  /* The attributes and the other times, left zero, are not changed. */
+  memset(&basic, 0, sizeof basic);
+  basic.LastWriteTime.QuadPart = (LONGLONG)ticks;
+  if (!SetFileInformationByHandle(node, FileBasicInfo, &basic, sizeof basic)) {
+    *failed = "SetFileInformationByHandle(FileBasicInfo)";
+    return GetLastError();
   }
   return ERROR_SUCCESS;
 }

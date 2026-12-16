@@ -323,6 +323,7 @@ library
     exposed-modules:
         Nix.Daemon.Pipe
     other-modules:
+        Nix.Store.Node
         Nix.Store.Win32Path
     extra-libraries:
         advapi32

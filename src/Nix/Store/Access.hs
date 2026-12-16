@@ -429,18 +429,47 @@ import Data.Foldable (traverse_)
 import qualified Data.ByteString.Unsafe as BSU
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (fromMaybe, isJust)
-import Foreign.C.String (CString, CWString, peekCString, peekCWString, peekCWStringLen, withCWString)
-import Foreign.C.Types (CInt (..), CULLong (..), CULong (..), CWchar (..))
+import Foreign.C.String (CString, CWString, peekCString, peekCWString, withCWString)
+import Foreign.C.Types (CInt (..), CULong (..))
 import Foreign.Marshal.Alloc (alloca, allocaBytesAligned)
-import Foreign.Marshal.Array (peekArray)
 import Foreign.Marshal.Utils (copyBytes, maybePeek)
-import Foreign.Ptr (Ptr, castPtr, nullPtr, plusPtr)
-import Foreign.Storable (peek, peekByteOff)
+import Foreign.Ptr (Ptr, castPtr)
+import Foreign.Storable (peek)
+import Nix.Store.Node
+  ( Child (..),
+    FileLook (..),
+    LastOpen (..),
+    Node (..),
+    NodeInfo (..),
+    NodeOpening (..),
+    Volume (..),
+    errorAccessDenied,
+    errorInvalidParameter,
+    errorSharingViolation,
+    failedCall,
+    isDirectory,
+    isLinkNode,
+    isReparsePoint,
+    nodeCall,
+    nodeChildren,
+    nodeContents,
+    nodeInfo,
+    nodeLinkParents,
+    nodeSecurity,
+    nodeVolume,
+    setNodeSecurity,
+    withChildNode,
+    withChildNodeRead,
+    withFileLook,
+    withNodeAt,
+    withNodeAtOpening,
+    withWalkEntry,
+    withWalkRoot,
+  )
 import Nix.Store.Win32Path (win32FilePath)
 import System.Directory (doesDirectoryExist, doesPathExist)
 import System.FilePath (takeDirectory)
 import System.IO.Error (alreadyExistsErrorType, catchIOError, ioeSetFileName, mkIOError, modifyIOError)
-import System.Win32.File (closeHandle, fILE_ATTRIBUTE_DIRECTORY, fILE_ATTRIBUTE_REPARSE_POINT)
 import System.Win32.Info (getFullPathName)
 import System.Win32.Types (ErrCode, HANDLE, failUnlessSuccess, failWith, localFree)
 
@@ -758,11 +787,6 @@ localGroupSid name =
 createSharingAttempts, createSharingDelayMicros :: Int
 createSharingAttempts = 20
 createSharingDelayMicros = 100000
-
--- | @ERROR_SHARING_VIOLATION@ (winerror.h): another process has the file
--- open without sharing the access asked for.
-errorSharingViolation :: ErrCode
-errorSharingViolation = 32
 
 -- | Give a file 'createTrustedFile' found already there the DACL it
 -- would have been created with, when one of the accounts trusted with
@@ -1686,13 +1710,6 @@ walkStore env = ExceptT . withNodeAt root $ \node -> runExceptT $ do
   where
     root = hlRoot (envLayout env)
 
--- | Which file system a node's volume has.
-data Volume
-  = NtfsVolume
-  | -- | ReFS, which a Dev Drive is.
-    ReFsVolume
-  | OtherVolume
-
 -- | Why a handover is refused for the root on the volume given, or
 -- 'Nothing' for NTFS.
 volumeRefusal :: FilePath -> Volume -> Maybe String
@@ -1713,8 +1730,8 @@ data NodeKind
 -- | What a node with the attributes given is.
 nodeKind :: Word32 -> NodeKind
 nodeKind attributes
-  | attributes .&. fILE_ATTRIBUTE_REPARSE_POINT /= 0 = LeafNode
-  | attributes .&. fILE_ATTRIBUTE_DIRECTORY /= 0 = DirectoryNode
+  | isReparsePoint attributes = LeafNode
+  | isDirectory attributes = DirectoryNode
   | otherwise = LeafNode
 
 -- | Hand over the node at the path, which is open as given, and what is
@@ -1798,22 +1815,6 @@ visitChild env parent parentNode child = do
 entryGone :: [ErrCode]
 entryGone = [errorFileNotFound, errorInvalidParameter]
 
--- | @ERROR_INVALID_PARAMETER@.
-errorInvalidParameter :: ErrCode
-errorInvalidParameter = 87
-
--- | @ERROR_ACCESS_DENIED@ (winerror.h).
-errorAccessDenied :: ErrCode
-errorAccessDenied = 5
-
--- | @ERROR_CANT_RESOLVE_FILENAME@ (winerror.h), what an open by a path answers
--- where it cannot resolve a link on the way, and @ERROR_INVALID_DRIVE@, what a
--- walk's open of a drive's root answers for a drive the system does not
--- report as fixed.
-errorCantResolveFilename, errorInvalidDrive :: ErrCode
-errorCantResolveFilename = 1921
-errorInvalidDrive = 15
-
 -- | Hand over the one node at the path, open as given: 1 where it names
 -- the first account and was, or on a preview would be, rewritten, 0
 -- where it did not.  A node that cannot be carried over ('handoverResult')
@@ -1848,303 +1849,10 @@ serviceRefusal :: FilePath -> Distrust -> String
 serviceRefusal path reason =
   path <> " " <> distrustWhy "the service, SYSTEM or Administrators" reason <> " as the handover leaves it, and the service refuses a store whose directories any other account can change; correct that first"
 
--- | An open filesystem node, as nn_winfs opens one.
-newtype Node = Node HANDLE
-
--- | An entry a directory lists: the file ID it is opened by, whether it is
--- a directory, and its name.
-data Child = Child
-  { childId :: !Word64,
-    childIsDirectory :: !Bool,
-    childName :: !FilePath
-  }
-
--- | What a node's handle says of it: its attributes, the number of names
--- it has, and its file ID.
-data NodeInfo = NodeInfo
-  { niAttributes :: !Word32,
-    niNames :: !Word32,
-    niId :: !Word64
-  }
-
-foreign import ccall unsafe "nn_winfs.h nn_node_open"
-  c_nn_node_open :: CWString -> Ptr HANDLE -> Ptr CString -> IO ErrCode
-
-foreign import ccall unsafe "nn_winfs.h nn_node_open_child"
-  c_nn_node_open_child :: HANDLE -> CULLong -> CInt -> Ptr HANDLE -> Ptr CString -> IO ErrCode
-
-foreign import ccall unsafe "nn_winfs.h nn_node_info"
-  c_nn_node_info :: HANDLE -> Ptr CULong -> Ptr CULong -> Ptr CULLong -> Ptr CString -> IO ErrCode
-
-foreign import ccall unsafe "nn_winfs.h nn_node_link_parents"
-  c_nn_node_link_parents :: HANDLE -> Ptr (Ptr CULLong) -> Ptr CULong -> Ptr CString -> IO ErrCode
-
-foreign import ccall unsafe "nn_winfs.h nn_node_volume"
-  c_nn_node_volume :: HANDLE -> Ptr CInt -> Ptr CString -> IO ErrCode
-
-foreign import ccall unsafe "nn_winfs.h nn_node_children"
-  c_nn_node_children :: HANDLE -> Ptr (Ptr ()) -> Ptr CULong -> Ptr CString -> IO ErrCode
-
-foreign import ccall unsafe "nn_winfs.h nn_node_security"
-  c_nn_node_security :: HANDLE -> Ptr (Ptr ()) -> Ptr CULong -> Ptr CString -> IO ErrCode
-
-foreign import ccall unsafe "nn_winfs.h nn_node_set_security"
-  c_nn_node_set_security :: HANDLE -> Ptr () -> Ptr CString -> IO ErrCode
-
-foreign import ccall unsafe "nn_winfs.h nn_node_open_child_read"
-  c_nn_node_open_child_read :: HANDLE -> CULLong -> Ptr HANDLE -> Ptr CString -> IO ErrCode
-
-foreign import ccall unsafe "nn_winfs.h nn_node_is_link"
-  c_nn_node_is_link :: HANDLE -> Ptr CInt -> Ptr CString -> IO ErrCode
-
-foreign import ccall safe "nn_winfs.h nn_walk_root"
-  c_nn_walk_root :: CWchar -> Ptr HANDLE -> Ptr CString -> IO ErrCode
-
-foreign import ccall safe "nn_winfs.h nn_walk_entry"
-  c_nn_walk_entry :: HANDLE -> CWString -> CInt -> Ptr HANDLE -> Ptr CString -> IO ErrCode
-
-foreign import ccall safe "nn_winfs.h nn_node_read"
-  c_nn_node_read :: HANDLE -> Ptr (Ptr ()) -> Ptr CULong -> Ptr CString -> IO ErrCode
-
--- | The call a node call named as having failed, or the fallback.
-failedCall :: String -> Ptr CString -> IO String
-failedCall fallback failedOut = fromMaybe fallback <$> (maybePeek peekCString =<< peek failedOut)
-
--- | Make a call on a node that answers an error code and names the call
--- that failed, and throw its failure naming the path of the node.
-nodeCall :: FilePath -> String -> (Ptr CString -> IO ErrCode) -> IO ()
-nodeCall path fallback call = alloca $ \failedOut -> do
-  code <- call failedOut
-  when (code /= 0) $ do
-    called <- failedCall fallback failedOut
-    modifyIOError (`ioeSetFileName` path) (failWith called code)
-
--- | Run an action on the node at the path, which is closed after it.
-withNodeAt :: FilePath -> (Node -> IO a) -> IO a
-withNodeAt path = bracket open (\(Node handle) -> closeHandle handle)
-  where
-    open = do
-      target <- win32FilePath path
-      withCWString target $ \cTarget -> alloca $ \nodeOut -> do
-        nodeCall path "nn_node_open" (c_nn_node_open cTarget nodeOut)
-        Node <$> peek nodeOut
-
--- | Run an action on the node at the path as 'withNodeAt' does, or say what
--- kept it from being opened ('NodeOpening'): nothing has the name, another
--- process holds it open without sharing it, or access to it is denied.  Any
--- other failure names the call and the path.
-withNodeAtOpening :: FilePath -> (Node -> IO a) -> IO (NodeOpening a)
-withNodeAtOpening path action = do
-  target <- win32FilePath path
-  withOpening path (openAtPath target) action
-  where
-    openAtPath target = withCWString target $ \cTarget -> alloca $ \nodeOut -> alloca $ \failedOut -> do
-      code <- c_nn_node_open cTarget nodeOut failedOut
-      if code == 0 then Right . Node <$> peek nodeOut else Left . flip (,) code <$> failedCall "nn_node_open" failedOut
-
--- | Run an action on an entry of the directory whose node is given,
--- opened by its file ID with the rights a handover needs and closed after
--- the action; or say, as the name of the call and its error code, why it
--- could not be opened.
-withChildNode :: Node -> Child -> (Node -> IO a) -> IO (Either (String, ErrCode) a)
-withChildNode = withChildOpened $ \parent child nodeOut failedOut ->
-  c_nn_node_open_child parent (fromIntegral (childId child)) (if childIsDirectory child then 1 else 0) nodeOut failedOut
-
--- | 'withChildNode' with the rights to read the entry's attributes, owner and
--- DACL alone, which an account that may look at the entry holds.
-withChildNodeRead :: Node -> Child -> (Node -> IO a) -> IO (Either (String, ErrCode) a)
-withChildNodeRead = withChildOpened $ \parent child nodeOut failedOut ->
-  c_nn_node_open_child_read parent (fromIntegral (childId child)) nodeOut failedOut
-
--- | Run an action on an entry of the directory whose node is given, which the
--- call given opens (a function of nn_winfs that opens an entry by its file
--- ID), closed after the action; or say, as the name of the call and its error
--- code, why it could not be opened.
-withChildOpened :: (HANDLE -> Child -> Ptr HANDLE -> Ptr CString -> IO ErrCode) -> Node -> Child -> (Node -> IO a) -> IO (Either (String, ErrCode) a)
-withChildOpened open (Node parent) child action =
-  bracket opened (either (const (pure ())) (\(Node handle) -> closeHandle handle)) (either (pure . Left) (fmap Right . action))
-  where
-    opened = alloca $ \nodeOut -> alloca $ \failedOut -> do
-      code <- open parent child nodeOut failedOut
-      if code == 0
-        then Right . Node <$> peek nodeOut
-        else Left . flip (,) code <$> failedCall "nn_node_open_child" failedOut
-
--- | A node's attributes, the number of names it has and its file ID.
-nodeInfo :: FilePath -> Node -> IO NodeInfo
-nodeInfo path (Node handle) = alloca $ \attributesOut -> alloca $ \namesOut -> alloca $ \idOut -> do
-  nodeCall path "nn_node_info" (c_nn_node_info handle attributesOut namesOut idOut)
-  NodeInfo <$> (fromIntegral <$> peek attributesOut) <*> (fromIntegral <$> peek namesOut) <*> (fromIntegral <$> peek idOut)
-
--- | The file reference number of the directory that holds each name of
--- the node's file.
-nodeLinkParents :: FilePath -> Node -> IO [Word64]
-nodeLinkParents path (Node handle) = alloca $ \parentsOut -> alloca $ \countOut -> do
-  nodeCall path "nn_node_link_parents" (c_nn_node_link_parents handle parentsOut countOut)
-  count <- fromIntegral <$> peek countOut
-  bracket (peek parentsOut) (void . localFree) $ \parents -> map fromIntegral <$> peekArray count parents
-
--- | Which file system the volume a node is on has.
-nodeVolume :: FilePath -> Node -> IO Volume
-nodeVolume path (Node handle) = alloca $ \kindOut -> do
-  nodeCall path "nn_node_volume" (c_nn_node_volume handle kindOut)
-  volumeOf <$> peek kindOut
-
--- | The file system nn_node_volume's answer stands for.
-volumeOf :: CInt -> Volume
-volumeOf kind
-  | kind == volumeNtfs = NtfsVolume
-  | kind == volumeReFs = ReFsVolume
-  | otherwise = OtherVolume
-
--- | What nn_node_volume answers for NTFS and for ReFS.
-volumeNtfs, volumeReFs :: CInt
-volumeNtfs = 0
-volumeReFs = 1
-
--- | The entries of a directory's node, other than the directory and its
--- parent.
-nodeChildren :: FilePath -> Node -> IO [Child]
-nodeChildren path (Node handle) = alloca $ \listOut -> alloca $ \bytesOut -> do
-  nodeCall path "nn_node_children" (c_nn_node_children handle listOut bytesOut)
-  size <- fromIntegral <$> peek bytesOut
-  bracket (peek listOut) (\list -> unless (list == nullPtr) (void (localFree list))) $ \list ->
-    if list == nullPtr then pure [] else childrenIn list size
-
--- | The entries in a block nn_node_children made: each a 64-bit file ID,
--- the attributes and the name's length in wide characters as 32 bits
--- each, and the name, padded to a multiple of 'childRecordAlignment'
--- bytes.
-childrenIn :: Ptr () -> Int -> IO [Child]
-childrenIn block size = go 0
-  where
-    go offset
-      | offset + childRecordHeaderBytes > size = pure []
-      | otherwise = do
-          identifier <- peekByteOff block offset :: IO Word64
-          attributes <- peekByteOff block (offset + childAttributesOffset) :: IO Word32
-          chars <- fromIntegral <$> (peekByteOff block (offset + childNameLengthOffset) :: IO Word32)
-          name <- peekCWStringLen (castPtr (block `plusPtr` (offset + childRecordHeaderBytes)), chars)
-          rest <- go (offset + paddedSize (childRecordHeaderBytes + chars * wideCharBytes))
-          pure (Child identifier (attributes .&. fILE_ATTRIBUTE_DIRECTORY /= 0) name : rest)
-    paddedSize bytes = (bytes + childRecordAlignment - 1) `div` childRecordAlignment * childRecordAlignment
-
--- | The layout of an entry nn_node_children writes, in bytes: where the
--- attributes and the name's length are, where the name starts, and the
--- multiple of bytes each entry is padded to.
-childAttributesOffset, childNameLengthOffset, childRecordHeaderBytes, childRecordAlignment :: Int
-childAttributesOffset = 8
-childNameLengthOffset = 12
-childRecordHeaderBytes = 16
-childRecordAlignment = 8
-
--- | The size of a wide character, a UTF-16 unit, in bytes.
-wideCharBytes :: Int
-wideCharBytes = 2
-
--- | A node's owner and DACL.
-nodeSecurity :: FilePath -> Node -> IO ByteString
-nodeSecurity path (Node handle) = alloca $ \descriptorOut -> alloca $ \lengthOut -> do
-  nodeCall path "nn_node_security" (c_nn_node_security handle descriptorOut lengthOut)
-  bracket (peek descriptorOut) (void . localFree) $ \descriptor -> do
-    size <- peek lengthOut
-    BS.packCStringLen (castPtr descriptor, fromIntegral size)
-
--- | Give a node the DACL, protected, and the owner of a security
--- descriptor.
-setNodeSecurity :: FilePath -> Node -> Ptr () -> IO ()
-setNodeSecurity path (Node handle) descriptor =
-  nodeCall path "nn_node_set_security" (c_nn_node_set_security handle descriptor)
-
--- | What opening a node to look at it came to: nothing has the name, another
--- process holds it open without sharing what the open asks for, access to it
--- is denied to the account that looks, a link on the way to it could not be
--- resolved, its drive is not one the system reports as fixed, or it was opened
--- and the action run on it gave this.
-data NodeOpening a = NodeAbsent | NodeBusy | NodeDenied | NodeLinked | NodeNotLocal | NodeOpened a
-
--- | What opening a file to read its owner and list alone came to.  Neither
--- right takes part in sharing, so another process's hold on the file never
--- keeps it from being opened.
-data FileLook a = FileAbsent | FileDenied | FileLooked a
-
--- | Run an action on the file called name of the folder whose node is given,
--- which is opened by that name alone, as a walk opens an entry whose data it
--- does not read, a link as itself, and closed after the action.  The path is
--- for what a failure names.  Any failure to open it but those 'FileLook' says
--- names the call and the path.
-withFileLook :: FilePath -> Node -> FilePath -> (Node -> IO a) -> IO (FileLook a)
-withFileLook path folder name action =
-  bracket (openWalkEntry folder name ReadsNothing) (either (const (pure ())) (\(Node handle) -> closeHandle handle)) $ \opened -> case opened of
-    Right node -> FileLooked <$> action node
-    Left (called, code)
-      | code `elem` [errorFileNotFound, errorPathNotFound] -> pure FileAbsent
-      | code == errorAccessDenied -> pure FileDenied
-      | otherwise -> modifyIOError (`ioeSetFileName` path) (failWith called code)
-
--- | Run an action on the node an open gave, closed after it, or say why the
--- open failed where 'NodeOpening' has the answer; the open's other failures
--- are thrown naming the call and the path.
-withOpening :: FilePath -> IO (Either (String, ErrCode) Node) -> (Node -> IO a) -> IO (NodeOpening a)
-withOpening path open action = bracket open (either (const (pure ())) (\(Node handle) -> closeHandle handle)) $ \opened -> case opened of
-  Right node -> NodeOpened <$> action node
-  Left (called, code)
-    | code `elem` [errorFileNotFound, errorPathNotFound] -> pure NodeAbsent
-    | code == errorSharingViolation -> pure NodeBusy
-    | code == errorAccessDenied -> pure NodeDenied
-    | code == errorCantResolveFilename -> pure NodeLinked
-    | code == errorInvalidDrive -> pure NodeNotLocal
-    | otherwise -> modifyIOError (`ioeSetFileName` path) (failWith called code)
-
--- | Run an action on the root of the drive with the letter given, opened as a
--- walk opens it (@nn_walk_root@), and closed after it.  A letter that is no
--- wide character is no drive's.
-withWalkRoot :: Char -> (Node -> IO a) -> IO (NodeOpening a)
-withWalkRoot letter action = case toIntegralSized (fromEnum letter) of
-  Nothing -> pure NodeNotLocal
-  Just wide -> withOpening [letter, ':', '\\'] (open wide) action
-  where
-    open :: CWchar -> IO (Either (String, ErrCode) Node)
-    open wide = alloca $ \nodeOut -> alloca $ \failedOut -> do
-      code <- c_nn_walk_root wide nodeOut failedOut
-      if code == 0 then Right . Node <$> peek nodeOut else Left . flip (,) code <$> failedCall "nn_walk_root" failedOut
-
--- | What a walk reads of the last entry it opens: its data, or nothing but its
--- owner and list.
-data LastOpen = ReadsData | ReadsNothing
-
--- | Open the entry called name of the folder whose node is given
--- (@nn_walk_entry@), for the access the last open says: the node, or the call
--- that failed and its error code.
-openWalkEntry :: Node -> FilePath -> LastOpen -> IO (Either (String, ErrCode) Node)
-openWalkEntry (Node parent) name reach = withCWString name $ \cName -> alloca $ \nodeOut -> alloca $ \failedOut -> do
-  code <- c_nn_walk_entry parent cName readFlag nodeOut failedOut
-  if code == 0 then Right . Node <$> peek nodeOut else Left . flip (,) code <$> failedCall "nn_walk_entry" failedOut
-  where
-    readFlag = case reach of
-      ReadsData -> 1
-      ReadsNothing -> 0
-
--- | Run an action on the entry called name of the folder whose node is given,
--- opened as a walk opens it ('openWalkEntry'), and closed after it.
-withWalkEntry :: Node -> FilePath -> LastOpen -> (Node -> IO a) -> IO (NodeOpening a)
-withWalkEntry folder name reach = withOpening name (openWalkEntry folder name reach)
-
 -- | Whether a node is a link, which names another place and is never
 -- followed: a reparse point of a kind that does.
 nodeIsLink :: FilePath -> Node -> IO NodeLink
-nodeIsLink path (Node handle) = alloca $ \linkOut -> do
-  nodeCall path "nn_node_is_link" (c_nn_node_is_link handle linkOut)
-  (\link -> if link /= 0 then NodeIsLink else NodeIsNoLink) <$> peek linkOut
-
--- | The whole of the file a node was opened to read data from, as a walk that
--- 'ReadsData' opens its last entry.
-nodeContents :: FilePath -> Node -> IO ByteString
-nodeContents path (Node handle) = alloca $ \bytesOut -> alloca $ \lengthOut -> do
-  nodeCall path "nn_node_read" (c_nn_node_read handle bytesOut lengthOut)
-  bracket (peek bytesOut) (void . localFree) $ \bytes -> do
-    size <- peek lengthOut
-    BS.packCStringLen (castPtr bytes, fromIntegral size)
+nodeIsLink path node = (\link -> if link then NodeIsLink else NodeIsNoLink) <$> isLinkNode path node
 
 #else
 
