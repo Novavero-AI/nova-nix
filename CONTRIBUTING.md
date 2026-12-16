@@ -71,9 +71,9 @@ review holds a change to beyond them.
   removed. Comments carry no history, issue numbers or line numbers, and a
   reference to another project's source, which goes stale as that project
   changes, belongs in the commit message or pull request.
-- Every module opens with a Haddock overview, and every exported name has
-  Haddock. CI fails on a missing one and on a reference that does not name
-  exactly one identifier.
+- Every module opens with a Haddock overview, `-- ---` section rules divide
+  a long one, and every exported name has Haddock. CI fails on a missing
+  one and on a reference that does not name exactly one identifier.
 
 ### Haskell
 
