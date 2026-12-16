@@ -10,8 +10,9 @@
  * rest are that backend's:
  *
  *   linux: root, build-dir, dev-shm-size, sandbox-uid, sandbox-gid,
- *   host-uid, host-gid, network and drop-groups, each once and in that
- *   order, then any number of binds;
+ *   host-uid, host-gid, network, drop-groups, system-calls,
+ *   new-privileges and personality, each once and in that order, then any
+ *   number of binds;
  *
  *   darwin: build-dir, profile, build-uid and build-gid, each once and in
  *   that order, then any number of params, each a name and its value;
@@ -28,7 +29,7 @@
 #include <stddef.h>
 
 /* The first line of every plan; a plan of another version is refused. */
-#define PLAN_VERSION_LINE "nova-nix-sandbox-plan 5\n"
+#define PLAN_VERSION_LINE "nova-nix-sandbox-plan 6\n"
 
 /* The backend a plan is for, named as the OS that backend runs on. */
 enum plan_backend {
@@ -60,6 +61,9 @@ struct plan {
     unsigned long host_gid;
     int private_network;
     int require_drop_groups;
+    int filter_syscalls;
+    int allow_new_privileges;
+    int personality_32_bit;
     struct bind *binds;
     size_t bind_count;
 

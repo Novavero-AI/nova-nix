@@ -75,6 +75,7 @@ import Test.Builder
     testFetchurlUnpack,
     testFlatOutputFormIO,
     testInputClosure,
+    testLinuxProtectionsIO,
     testLinuxSandboxIO,
     testOutputCycleBuildIO,
     testOutputOrderIO,
@@ -444,6 +445,7 @@ import Test.Substituter
     testSubstituterRetry,
     testVerifySigs,
   )
+import Test.SyscallFilter (testSyscallFilter)
 import Test.Trust (testTrust, testTrustFetch, testTrustScanIO)
 import Test.WindowsSandbox
   ( testWindowsSandboxIO,
@@ -775,6 +777,8 @@ runSuite = do
           testSandboxSpawnIO,
           testSandboxFallbackIO,
           testLinuxSandboxIO,
+          testLinuxProtectionsIO,
+          testSyscallFilter,
           testDarwinSandboxIO,
           testWindowsSandboxIO,
           testStoreDB,

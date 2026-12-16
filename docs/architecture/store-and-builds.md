@@ -234,8 +234,33 @@ under an AppArmor profile with a `userns` rule that covers
 `nova-nix-sandbox`, and without one a build runs unsandboxed after the
 warning. A sandboxed
 build as root with no build users is refused outright, since the
-builder would run as root. The Linux sandbox has no seccomp filter and
-sets no personality for the derivation's system.
+builder would run as root.
+
+Every Linux builder that is a program is also held to upstream's four
+protections, in the sandbox or out of it:
+
+- It gains no privileges by running a setuid program, unless
+  `allow-new-privileges` is set.
+- A seccomp filter, which `filter-syscalls` turns off, refuses the
+  `chmod` calls that make a file setuid or setgid and the `getxattr`,
+  `setxattr` and `listxattr` ones, so the builder takes the filesystem for
+  one without extended attributes. Where nothing takes the filter, every
+  build fails until `filter-syscalls` is off, as upstream's do: qemu's
+  user-mode emulation, which runs a container made for another processor,
+  is such a place.
+- Where the kernel's Landlock can refuse it, from Linux 6.12, it cannot
+  connect to the abstract Unix sockets of processes outside the build,
+  which a fixed-output or unsandboxed build otherwise shares a network
+  namespace with. An unsandboxed build with `allow-new-privileges` set goes
+  without this, unless nova-nix runs as root.
+- It has the personality of the derivation's system, 32-bit for an
+  `i686-linux` one on x86_64, and its addresses are not randomised.
+
+`cbits/nn_protect.c` puts them on the process that becomes the builder,
+in the helper for a sandboxed build and in nova-nix's own child for any
+other. The filter is a constant table in that file and not one libseccomp
+builds, because nova-nix's own child, forked from GHC's threaded runtime,
+may take no memory before it executes.
 
 On Windows a build runs in a job object with no sandbox, as
 [Windows](windows.md#how-a-build-runs) describes, and

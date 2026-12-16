@@ -1,10 +1,12 @@
-# Parity fixture for develop-cases.sh: two derivations over nixpkgs' stdenv,
+# Parity fixture for develop-cases.sh: derivations over nixpkgs' stdenv,
 # which is what makes their builder bash and gives get-env.sh a setup to
-# source.  Both take stdenvNoCC, whose closure is stdenv's tools without a
-# compiler, so each side downloads little, and hello as a build input, so
-# the setup has a package to put on PATH.  Both have two outputs, which the
-# environment script moves to a directory each, a shellHook, and a value
-# that needs quoting; the second has structured attributes.
+# source.  The first two take stdenvNoCC, whose closure is stdenv's tools
+# without a compiler, so each side downloads little, and hello as a build
+# input, so the setup has a package to put on PATH.  Both have two outputs,
+# which the environment script moves to a directory each, a shellHook, and a
+# value that needs quoting; the second has structured attributes.  The third
+# is for i686-linux, and its programs are x86_64's, which the machine runs
+# under either personality and the cache has.
 let
   pkgs = import <nixpkgs> {
     system = "x86_64-linux";
@@ -45,4 +47,12 @@ in
       __structuredAttrs = true;
     }
   );
+
+  i686 = derivation {
+    name = "develop-parity-i686";
+    system = "i686-linux";
+    builder = "${pkgs.bash}/bin/bash";
+    stdenv = pkgs.stdenvNoCC;
+    outputs = [ "out" ];
+  };
 }

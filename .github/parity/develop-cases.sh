@@ -2,17 +2,17 @@
 # Compare what nova-nix's `print-dev-env` and `develop` make of a derivation
 # with what upstream Nix's make of it.
 #
-# develop.nix beside this script holds two derivations over nixpkgs' stdenv,
-# one with structured attributes.  For each, both sides capture the build
-# environment, which is the derivation's own builder running get-env.sh
-# after the stdenv's setup, so each side's builder, and not only its
-# develop, is in the comparison.  Upstream captures through its daemon, as
-# a user runs it.  nova-nix captures in a mount namespace with a scratch
-# directory bound over /nix, as profile-cases.sh runs it: its store is
-# /nix/store, so a builder from cache.nixos.org runs where its libraries
-# are, and no store path is rewritten into another directory's.  Each side
-# then reads the capture it built three ways, and the two readings must be
-# the same bytes:
+# develop.nix beside this script holds three derivations over nixpkgs'
+# stdenv, one with structured attributes and one for i686-linux.  For each,
+# both sides capture the build environment, which is the derivation's own
+# builder running get-env.sh after the stdenv's setup, so each side's
+# builder, and not only its develop, is in the comparison.  Upstream
+# captures through its daemon, as a user runs it.  nova-nix captures in a
+# mount namespace with a scratch directory bound over /nix, as
+# profile-cases.sh runs it: its store is /nix/store, so a builder from
+# cache.nixos.org runs where its libraries are, and no store path is
+# rewritten into another directory's.  Each side then reads the capture it
+# built four ways, and the two readings must be the same bytes:
 #
 #   json    `print-dev-env --json`: every variable, with whether bash
 #           exports it and whether it is a string, an array or an
@@ -27,6 +27,8 @@
 #           which holds what the script exported and what the shell added.
 #           Only exported variables reach a command, so the script's text
 #           covers the arrays and functions the shell keeps to itself.
+#   machine `develop --command uname -m`: what the shell's programs take
+#           the machine for, which follows the derivation's system.
 #
 # What is not compared byte for byte is rewritten first, the same way on
 # both sides, and only in these three ways:
@@ -70,7 +72,7 @@ set -uo pipefail
 # shell is the first bash on it.
 shellPath=/usr/local/bin:/usr/bin:/bin
 # The attributes of develop.nix.
-attrs=(plain structured)
+attrs=(plain structured i686)
 
 # Run one command from the working directory with its standard input
 # closed, keeping its standard output, standard error and status as
@@ -97,6 +99,7 @@ if [ "${1:-}" = "--nova-side" ]; then
     runTo "$scratch/nova" "$attr.script" "$novaBin" print-dev-env "${target[@]}"
     runTo "$scratch/nova" "$attr.shell" "$novaBin" develop "${target[@]}" \
       --ignore-env --keep-env-var PATH --command env -0
+    runTo "$scratch/nova" "$attr.machine" "$novaBin" develop "${target[@]}" --command uname -m
   done
   exit 0
 fi
@@ -144,6 +147,7 @@ for attr in "${attrs[@]}"; do
   runTo "$scratch/upstream" "$attr.script" "${upstream[@]}" print-dev-env "${target[@]}"
   runTo "$scratch/upstream" "$attr.shell" "${upstream[@]}" develop "${target[@]}" \
     --ignore-env --keep-env-var PATH --command env -0
+  runTo "$scratch/upstream" "$attr.machine" "${upstream[@]}" develop "${target[@]}" --command uname -m
 done
 
 # nova-nix's side reads no nix.conf of the runner's, so its settings are
@@ -193,6 +197,7 @@ viewJson() {
 }
 viewScript() { cat "$1"; }
 viewShell() { tr '\0' '\n' <"$1"; }
+viewMachine() { cat "$1"; }
 
 rowFormat='%-12s %-8s %s\n'
 checked=0
@@ -268,6 +273,7 @@ for attr in "${attrs[@]}"; do
   compareForm "$attr" json viewJson
   compareForm "$attr" script viewScript
   compareForm "$attr" shell viewShell
+  compareForm "$attr" machine viewMachine
 done
 
 echo

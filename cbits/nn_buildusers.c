@@ -3,6 +3,7 @@
 
 #include "nn_buildusers.h"
 #include "nn_pipe.h"
+#include "nn_protect.h"
 
 #ifndef _WIN32
 
@@ -129,11 +130,38 @@ static void child_fail(int report, int step) {
   _exit(127);
 }
 
+#if defined(__linux__)
+/* The step of a start that a protection's failure is. */
+static int protection_step(enum nn_protect_step step) {
+  switch (step) {
+    case NN_PROTECT_NO_NEW_PRIVILEGES:
+      return NN_SPAWN_NO_NEW_PRIVILEGES;
+    case NN_PROTECT_NO_FILTER:
+      return NN_SPAWN_NO_FILTER;
+    case NN_PROTECT_FILTER:
+      return NN_SPAWN_FILTER;
+    case NN_PROTECT_RULESET:
+      return NN_SPAWN_RULESET;
+    case NN_PROTECT_LANDLOCK:
+      return NN_SPAWN_LANDLOCK;
+    case NN_PROTECT_PERSONALITY:
+      return NN_SPAWN_PERSONALITY;
+    case NN_PROTECT_DONE:
+      break;
+  }
+  return 0;
+}
+#endif
+
 /* Start PROGRAM in the forked child as upstream's child starts a builder,
- * dropping to IDS first where there are any. */
+ * with PROTECTION on it, dropping to IDS first where there are any. */
 static void child_run(const char *program, char *const argv[], char *const envp[], const char *cwd, int input_fd,
-                      int output_fd, const struct build_ids *ids, int report, int top) {
+                      int output_fd, const struct nn_protection *protection, const struct build_ids *ids, int report,
+                      int top) {
   sigset_t none;
+#if defined(__linux__)
+  enum nn_protect_step unprotected;
+#endif
   /* No core dumps, with upstream's own call, whose failure it ignores: a
    * hard limit already finite, which only root may raise again, leaves
    * the call refused and the soft limit as it was. */
@@ -150,6 +178,17 @@ static void child_run(const char *program, char *const argv[], char *const envp[
   if (move_descriptor(output_fd, STDOUT_FILENO) < 0 || move_descriptor(output_fd, STDERR_FILENO) < 0) {
     child_fail(report, NN_SPAWN_OUTPUT);
   }
+
+#if defined(__linux__)
+  /* Before the ids are dropped, as upstream's child has it: root may put on
+   * every protection whatever allow-new-privileges says. */
+  unprotected = nn_protect(protection);
+  if (unprotected != NN_PROTECT_DONE) {
+    child_fail(report, protection_step(unprotected));
+  }
+#else
+  (void)protection;
+#endif
   close_descriptors(report, top);
 
   setrlimit(RLIMIT_CORE, &core);
@@ -180,10 +219,11 @@ static void child_run(const char *program, char *const argv[], char *const envp[
   child_fail(report, NN_SPAWN_EXEC);
 }
 
-/* Fork a child that starts PROGRAM, as IDS where there are any, and wait
- * until it has executed the program or failed to. */
+/* Fork a child that starts PROGRAM with PROTECTION on it, as IDS where there
+ * are any, and wait until it has executed the program or failed to. */
 static int spawn_builder(const char *program, char *const argv[], char *const envp[], const char *cwd, int input_fd,
-                         int output_fd, const struct build_ids *ids, int *pid, int *step) {
+                         int output_fd, const struct nn_protection *protection, const struct build_ids *ids, int *pid,
+                         int *step) {
   int report[2];
   int top = descriptor_top();
   pid_t child;
@@ -205,7 +245,7 @@ static int spawn_builder(const char *program, char *const argv[], char *const en
   child = fork();
   if (child == 0) {
     close(report[0]);
-    child_run(program, argv, envp, cwd, input_fd, output_fd, ids, report[1], top);
+    child_run(program, argv, envp, cwd, input_fd, output_fd, protection, ids, report[1], top);
     /* Not reached: child_run executes the program or ends the child
      * through child_fail.  Were it to return, the child would run the
      * parent's code below, wait for a child it does not have, and return
@@ -243,8 +283,10 @@ static int spawn_builder(const char *program, char *const argv[], char *const en
 }
 
 int nn_spawn_as_user(const char *program, char *const argv[], char *const envp[], const char *cwd, int input_fd,
-                     int output_fd, unsigned int uid, unsigned int gid, int group_count, const unsigned int *groups,
-                     int *pid, int *step) {
+                     int output_fd, int filter_syscalls, int allow_new_privileges, int personality_32_bit,
+                     unsigned int uid, unsigned int gid, int group_count, const unsigned int *groups, int *pid,
+                     int *step) {
+  const struct nn_protection protection = {filter_syscalls, allow_new_privileges, personality_32_bit};
   struct build_ids ids;
   gid_t *group_ids = NULL;
   int answer;
@@ -275,14 +317,16 @@ int nn_spawn_as_user(const char *program, char *const argv[], char *const envp[]
   ids.gid = (gid_t)gid;
   ids.group_count = group_count;
   ids.groups = group_ids;
-  answer = spawn_builder(program, argv, envp, cwd, input_fd, output_fd, &ids, pid, step);
+  answer = spawn_builder(program, argv, envp, cwd, input_fd, output_fd, &protection, &ids, pid, step);
   free(group_ids);
   return answer;
 }
 
 int nn_spawn_as_invoker(const char *program, char *const argv[], char *const envp[], const char *cwd, int input_fd,
-                        int output_fd, int *pid, int *step) {
-  return spawn_builder(program, argv, envp, cwd, input_fd, output_fd, NULL, pid, step);
+                        int output_fd, int filter_syscalls, int allow_new_privileges, int personality_32_bit, int *pid,
+                        int *step) {
+  const struct nn_protection protection = {filter_syscalls, allow_new_privileges, personality_32_bit};
+  return spawn_builder(program, argv, envp, cwd, input_fd, output_fd, &protection, NULL, pid, step);
 }
 
 /* Send SIGKILL to every process the caller may signal but the caller
@@ -359,14 +403,18 @@ const char *nn_signal_text(int signal) { return strsignal(signal); }
 #include <errno.h>
 
 int nn_spawn_as_user(const char *program, char *const argv[], char *const envp[], const char *cwd, int input_fd,
-                     int output_fd, unsigned int uid, unsigned int gid, int group_count, const unsigned int *groups,
-                     int *pid, int *step) {
+                     int output_fd, int filter_syscalls, int allow_new_privileges, int personality_32_bit,
+                     unsigned int uid, unsigned int gid, int group_count, const unsigned int *groups, int *pid,
+                     int *step) {
   (void)program;
   (void)argv;
   (void)envp;
   (void)cwd;
   (void)input_fd;
   (void)output_fd;
+  (void)filter_syscalls;
+  (void)allow_new_privileges;
+  (void)personality_32_bit;
   (void)uid;
   (void)gid;
   (void)group_count;
@@ -377,13 +425,17 @@ int nn_spawn_as_user(const char *program, char *const argv[], char *const envp[]
 }
 
 int nn_spawn_as_invoker(const char *program, char *const argv[], char *const envp[], const char *cwd, int input_fd,
-                        int output_fd, int *pid, int *step) {
+                        int output_fd, int filter_syscalls, int allow_new_privileges, int personality_32_bit, int *pid,
+                        int *step) {
   (void)program;
   (void)argv;
   (void)envp;
   (void)cwd;
   (void)input_fd;
   (void)output_fd;
+  (void)filter_syscalls;
+  (void)allow_new_privileges;
+  (void)personality_32_bit;
   (void)pid;
   *step = NN_SPAWN_FORK;
   return ENOSYS;

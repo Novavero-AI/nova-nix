@@ -4474,7 +4474,7 @@ genStoreAssignment :: QC.Gen Config.ConfigAssignment
 genStoreAssignment =
   QC.oneof
     [ assign (spellings ["substituters", "binary-caches", "trusted-public-keys", "trusted-substituters", "secret-key-files"]) genTokens,
-      assign (QC.elements ["require-sigs", "always-allow-substitutes", "sandbox-fallback", "darwin-log-sandbox-violations", "require-drop-supplementary-groups"]) (QC.elements ["true", "false", "yes", "no", "1", "0"]),
+      assign (QC.elements ["require-sigs", "always-allow-substitutes", "sandbox-fallback", "darwin-log-sandbox-violations", "require-drop-supplementary-groups", "filter-syscalls", "allow-new-privileges"]) (QC.elements ["true", "false", "yes", "no", "1", "0"]),
       assign (pure "sandbox") (QC.elements ["true", "relaxed", "false"]),
       assign (spellings ["sandbox-paths", "build-chroot-dirs", "allowed-impure-host-deps"]) genTokens,
       assign (QC.elements ["sandbox-build-dir", "sandbox-dev-shm-size", "ssl-cert-file", "build-users-group"]) genToken,
@@ -5124,12 +5124,13 @@ testNixConfig = do
           (overridesOf [("extra-trusted-substituters", "https://t"), ("extra-secret-key-files", "/k1"), ("extra-secret-key-files", "/k2")])
           `andThen` assertEqual "extra- and empty" (Right (Map.fromList [("trusted-substituters", ""), ("secret-key-files", "")])) (overridesOf [("extra-trusted-substituters", ""), ("extra-secret-key-files", "")]),
       runTest "a setting upstream declares on some systems only is sent from those alone" $
-        let platformOnly = [("sandbox-dev-shm-size", "25%"), ("sandbox-build-dir", "/build2"), ("darwin-log-sandbox-violations", "1"), ("require-drop-supplementary-groups", "no")]
-            -- Upstream declares sandbox-dev-shm-size on Linux, sandbox-build-dir
-            -- on Linux and FreeBSD, darwin-log-sandbox-violations on macOS and
+        let platformOnly = [("sandbox-dev-shm-size", "25%"), ("sandbox-build-dir", "/build2"), ("darwin-log-sandbox-violations", "1"), ("require-drop-supplementary-groups", "no"), ("filter-syscalls", "0"), ("allow-new-privileges", "1")]
+            -- Upstream declares sandbox-dev-shm-size, filter-syscalls and
+            -- allow-new-privileges on Linux, sandbox-build-dir on Linux and
+            -- FreeBSD, darwin-log-sandbox-violations on macOS and
             -- require-drop-supplementary-groups everywhere but Windows.
             declaredHere = case SI.os of
-              "linux" -> [("sandbox-dev-shm-size", "25%"), ("sandbox-build-dir", "/build2"), ("require-drop-supplementary-groups", "false")]
+              "linux" -> [("sandbox-dev-shm-size", "25%"), ("sandbox-build-dir", "/build2"), ("require-drop-supplementary-groups", "false"), ("filter-syscalls", "false"), ("allow-new-privileges", "true")]
               "freebsd" -> [("sandbox-build-dir", "/build2"), ("require-drop-supplementary-groups", "false")]
               "darwin" -> [("darwin-log-sandbox-violations", "true"), ("require-drop-supplementary-groups", "false")]
               "mingw32" -> []

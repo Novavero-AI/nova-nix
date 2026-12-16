@@ -34,7 +34,7 @@ import qualified Nix.Cli.Args as Cli
 import Nix.Derivation (Derivation (..), DerivationOutput (..), DerivationType (..), DrvFile, Machine (..), Platform (..), X86_64Level (..), currentPlatform, derivationType, drvFileATerm, drvFileDerivation, drvFilePath, extraPlatforms, fixedOutput, fixedOutputModulo, fromATerm, inputAddressed, plainMachine, platformToText, textToPlatform, toATerm, toATermForHash)
 import Nix.Derivation.StructuredAttrs (StructuredAttrs (..), decodeStructuredAttrs, encodeStructuredAttrs, renderAttrsShell, stringsAttr, withOutputPlaceholders)
 import Nix.Develop.Capture (CaptureFailure (..), OutputObject (..), captureDerivation, captureFailureMessage, environmentOutput, getEnvScriptPath, noEnvironmentMessage)
-import Nix.Develop.Environment (AttrsFiles (..), BuildEnvironment (..), EnvironmentScript (..), Prompt (..), RcfileRemoval (..), ScriptDirectories (..), ScriptFile (..), Shell (..), ShellMode (..), Variable (..), buildEnvironmentJson, environmentScript, escapeShellArgAlways, ignoreVars, parseBuildEnvironment, renderRcfile)
+import Nix.Develop.Environment (AttrsFiles (..), BuildEnvironment (..), EnvironmentScript (..), Prompt (..), RcfileRemoval (..), ScriptDirectories (..), ScriptFile (..), Shell (..), ShellMode (..), Variable (..), buildEnvironmentJson, environmentScript, environmentSystem, escapeShellArgAlways, ignoreVars, parseBuildEnvironment, renderRcfile)
 import Nix.Develop.Shell (EnvironmentBase (..), EnvironmentChanges (..), NameMatching (..), ProcessEnvironment (..), UnreadableVariable (..), bashProgram, nameMatchingFor, rcfileRemovalFor, sameVariable, shellArguments, shellEnvironment, shellModeFor, shellProgramFor, windowsStart)
 import Nix.Eval (MonadEval (..), NixValue (..), evalParsed, mkStr, typeName)
 import Nix.Eval.CanonPath (canonPathValue)
@@ -1474,6 +1474,11 @@ testDevelopEnvironment = do
                (parseBuildEnvironment "{\"bashFunctions\":{},\"variables\":{\"i\":{\"type\":\"integer\",\"value\":3},\"r\":{\"type\":\"unknown\"}}}"),
            runTest "a document of another shape is refused" $
              assertEqual "accepted" [] [document | document <- malformedEnvironments, isRight (parseBuildEnvironment document)],
+           runTest "a shell's system is the environment's, or nova-nix's own where it names none" $
+             let systemOf variables = environmentSystem (BuildEnvironment (Map.fromList variables) Map.empty Nothing)
+              in assertEqual "named" (Right I686_Linux) (systemOf [("system", ExportedString "i686-linux")])
+                   `andThen` assertEqual "none" (Right currentPlatform) (systemOf [])
+                   `andThen` assertEqual "not a string" (Left "bash variable is not a string") (systemOf [("system", IndexedArray ["i686-linux"])]),
            runTest "ignoreVars is upstream's" $
              assertEqual "ignoreVars" (Set.fromList upstreamIgnoreVars) ignoreVars,
            runTest "a variable in ignoreVars is left as the shell has it"

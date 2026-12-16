@@ -88,6 +88,7 @@ import qualified System.FilePath.Posix as PosixPath
 
 #if defined(mingw32_HOST_OS)
 
+import Nix.Builder.Protection (Protections)
 import Nix.Logger (Logger)
 
 #else
@@ -102,7 +103,7 @@ import Foreign.C.String (CString, peekCString)
 import Foreign.C.Types (CInt (..), CUInt (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Marshal.Array (withArray0, withArrayLen)
-import Foreign.Marshal.Utils (withMany)
+import Foreign.Marshal.Utils (fromBool, withMany)
 import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
 import qualified GHC.Foreign as GHC
@@ -110,7 +111,8 @@ import GHC.IO.Encoding (getFileSystemEncoding)
 import GHC.IO.FD (fdFD)
 import GHC.IO.Handle.FD (handleToFd)
 import Nix.Builder.Log (childErrorStatus, execFailureOutput, logOutput, openLogPipe, streamBuildLog)
-import Nix.Builder.Sandbox (errnoSuffix, setupContext)
+import Nix.Builder.Protection (NewPrivileges (..), Personality (..), ProtectionStep (..), Protections (..), SyscallFilter (..))
+import Nix.Builder.Sandbox (errnoSuffix, protectionFailureMessage, setupContext)
 import Nix.Logger (Logger, logMessage)
 import System.Directory (createDirectoryIfMissing)
 import System.FileLock (FileLock, SharedExclusive (Exclusive), tryLockFile, unlockFile)
@@ -323,13 +325,14 @@ killBuildUser :: BuildUser -> IO (Either Text ())
 giveToBuildUser :: BuildUser -> FilePath -> IO ()
 
 -- | Run a builder as a build user, outside any sandbox, given the logger
--- its lines go to ('streamBuildLog'), the program, its arguments, its
+-- its lines go to ('streamBuildLog'), its protections
+-- ("Nix.Builder.Protection"), the user, the program, its arguments, its
 -- environment as @NAME=VALUE@ entries, and the directory it starts in.
 -- It is started and ended as 'runAsInvoker' starts and ends one, with the
 -- user's uid, the build users' group and the user's supplementary groups,
 -- set between the fork and the exec.  The processes it leaves outside its
 -- process group are the caller's to kill ('killBuildUser').
-runAsBuildUser :: Logger -> BuildUser -> FilePath -> [String] -> [ByteString] -> FilePath -> IO (Either Text ExitCode)
+runAsBuildUser :: Logger -> Protections -> BuildUser -> FilePath -> [String] -> [ByteString] -> FilePath -> IO (Either Text ExitCode)
 
 -- | Run a builder outside any sandbox as the user nova-nix runs as, given
 -- what 'runAsBuildUser' is given but the user, as upstream runs one.  The
@@ -349,7 +352,7 @@ runAsBuildUser :: Logger -> BuildUser -> FilePath -> [String] -> [ByteString] ->
 -- number, negated), or why its setup failed, in upstream's words for each
 -- step; a program that could not be executed is, as upstream's, a line in
 -- the build log and an exit of 1.  Linux and macOS only.
-runAsInvoker :: Logger -> FilePath -> [String] -> [ByteString] -> FilePath -> IO (Either Text ExitCode)
+runAsInvoker :: Logger -> Protections -> FilePath -> [String] -> [ByteString] -> FilePath -> IO (Either Text ExitCode)
 
 -- | Open a store's directory to the build users, as upstream opens it
 -- when it runs as root with build users: owned by root and their group,
@@ -388,9 +391,9 @@ killBuildUser _ = pure (Left unsupported)
 
 giveToBuildUser _ _ = pure ()
 
-runAsBuildUser _ _ _ _ _ _ = pure (Left unsupported)
+runAsBuildUser _ _ _ _ _ _ _ = pure (Left unsupported)
 
-runAsInvoker _ _ _ _ _ = pure (Left unsupported)
+runAsInvoker _ _ _ _ _ _ = pure (Left unsupported)
 
 openStoreToBuildUsers _ _ = pure ()
 
@@ -481,11 +484,11 @@ signalDescription signal = T.pack <$> (c_nn_signal_text (fromIntegral signal) >>
 
 giveToBuildUser user path = setOwnerAndGroup path (fromIntegral (buUid user)) (fromIntegral (buGid user))
 
-runAsBuildUser logger user program arguments environment workDir =
-  runStarted logger (spawnAsBuildUser user program arguments environment workDir)
+runAsBuildUser logger protections user program arguments environment workDir =
+  runStarted logger (spawnAsBuildUser protections user program arguments environment workDir)
 
-runAsInvoker logger program arguments environment workDir =
-  runStarted logger (spawnAsInvoker program arguments environment workDir)
+runAsInvoker logger protections program arguments environment workDir =
+  runStarted logger (spawnAsInvoker protections program arguments environment workDir)
 
 -- | Why a builder did not start: a step of its setup failed, given in
 -- upstream's words for the build's failure, or its program could not be
@@ -564,21 +567,32 @@ worldWritableAncestor start = go (dropTrailingPathSeparator start)
 
 invokingUserIds = (\uid gid -> (fromIntegral uid, fromIntegral gid)) <$> User.getRealUserID <*> User.getRealGroupID
 
--- | Start a builder as a build user, outside any sandbox: the program, its
--- arguments, its environment as @NAME=VALUE@ entries, the directory it
--- starts in, and the descriptors its standard input and its standard
--- output and error are, every other descriptor closed.  Answers its
--- process id once the program has replaced the child, or why it could
--- not, in upstream's words for each step.
-spawnAsBuildUser :: BuildUser -> FilePath -> [String] -> [ByteString] -> FilePath -> Fd -> Fd -> IO (Either StartFailure ProcessID)
-spawnAsBuildUser user = spawnWith $ \cProgram argv envp cWorkDir input output pidPtr stepPtr ->
+-- | Start a builder as a build user, outside any sandbox: its protections
+-- ("Nix.Builder.Protection"), the user, the program, its arguments, its
+-- environment as @NAME=VALUE@ entries, the directory it starts in, and the
+-- descriptors its standard input and its standard output and error are,
+-- every other descriptor closed.  Answers its process id once the program
+-- has replaced the child, or why it could not, in upstream's words for
+-- each step.
+spawnAsBuildUser :: Protections -> BuildUser -> FilePath -> [String] -> [ByteString] -> FilePath -> Fd -> Fd -> IO (Either StartFailure ProcessID)
+spawnAsBuildUser protections user = spawnWith $ \cProgram argv envp cWorkDir input output pidPtr stepPtr ->
   withArrayLen (map fromIntegral (buSupplementaryGids user)) $ \groupCount groups ->
-    c_nn_spawn_as_user cProgram argv envp cWorkDir input output (fromIntegral (buUid user)) (fromIntegral (buGid user)) (fromIntegral groupCount) groups pidPtr stepPtr
+    protecting protections (c_nn_spawn_as_user cProgram argv envp cWorkDir input output) (fromIntegral (buUid user)) (fromIntegral (buGid user)) (fromIntegral groupCount) groups pidPtr stepPtr
 
 -- | Start a builder as the user nova-nix runs as, given what
 -- 'spawnAsBuildUser' is given but the user.
-spawnAsInvoker :: FilePath -> [String] -> [ByteString] -> FilePath -> Fd -> Fd -> IO (Either StartFailure ProcessID)
-spawnAsInvoker = spawnWith c_nn_spawn_as_invoker
+spawnAsInvoker :: Protections -> FilePath -> [String] -> [ByteString] -> FilePath -> Fd -> Fd -> IO (Either StartFailure ProcessID)
+spawnAsInvoker protections = spawnWith $ \cProgram argv envp cWorkDir input output ->
+  protecting protections (c_nn_spawn_as_invoker cProgram argv envp cWorkDir input output)
+
+-- | Give one of the shim's calls the three arguments that choose a
+-- builder's protections.
+protecting :: Protections -> (CInt -> CInt -> CInt -> call) -> call
+protecting protections call =
+  call
+    (fromBool (prSyscallFilter protections == SyscallsFiltered))
+    (fromBool (prNewPrivileges protections == NewPrivilegesAllowed))
+    (fromBool (prPersonality protections == Linux32Personality))
 
 -- | Start a builder through the shim's call given, which takes the
 -- program, its argument and environment vectors, its directory, its
@@ -623,9 +637,16 @@ spawnWith spawn program arguments environment workDir (Fd input) (Fd output) = d
       SpawnGroups -> setup "cannot set supplementary groups of build user"
       SpawnGid -> setup "setgid failed"
       SpawnUid -> setup "setuid failed"
+      SpawnNoNewPrivileges -> unprotected NoNewPrivilegesStep
+      SpawnNoFilter -> unprotected NoFilterStep
+      SpawnFilter -> unprotected FilterStep
+      SpawnRuleset -> unprotected RulesetStep
+      SpawnLandlock -> unprotected LandlockStep
+      SpawnPersonality -> unprotected PersonalityStep
       SpawnExec -> ExecFailed programBytes (fromIntegral failure)
       where
         setup doing = SetupFailed (setupContext <> doing <> errnoSuffix (fromIntegral failure))
+        unprotected protection = SetupFailed (setupContext <> protectionFailureMessage protection (fromIntegral failure))
     -- The base name upstream takes of a path: what follows its last slash,
     -- trailing slashes aside.
     baseName path = case break (== '/') (reverse (dropWhileEnd (== '/') path)) of
@@ -644,6 +665,12 @@ data SpawnStep
   | SpawnGroups
   | SpawnGid
   | SpawnUid
+  | SpawnNoNewPrivileges
+  | SpawnNoFilter
+  | SpawnFilter
+  | SpawnRuleset
+  | SpawnLandlock
+  | SpawnPersonality
   | SpawnExec
   deriving (Bounded, Enum)
 
@@ -659,6 +686,12 @@ spawnStepValue step = case step of
   SpawnGroups -> c_NN_SPAWN_GROUPS
   SpawnGid -> c_NN_SPAWN_GID
   SpawnUid -> c_NN_SPAWN_UID
+  SpawnNoNewPrivileges -> c_NN_SPAWN_NO_NEW_PRIVILEGES
+  SpawnNoFilter -> c_NN_SPAWN_NO_FILTER
+  SpawnFilter -> c_NN_SPAWN_FILTER
+  SpawnRuleset -> c_NN_SPAWN_RULESET
+  SpawnLandlock -> c_NN_SPAWN_LANDLOCK
+  SpawnPersonality -> c_NN_SPAWN_PERSONALITY
   SpawnExec -> c_NN_SPAWN_EXEC
 
 -- | The step that has a value the shim answered.  A value none has is a
@@ -700,10 +733,10 @@ foreign import ccall unsafe "nn_buildusers.h nn_signal_text"
   c_nn_signal_text :: CInt -> IO CString
 
 foreign import ccall safe "nn_buildusers.h nn_spawn_as_user"
-  c_nn_spawn_as_user :: CString -> Ptr CString -> Ptr CString -> CString -> CInt -> CInt -> CUInt -> CUInt -> CInt -> Ptr CUInt -> Ptr CInt -> Ptr CInt -> IO CInt
+  c_nn_spawn_as_user :: CString -> Ptr CString -> Ptr CString -> CString -> CInt -> CInt -> CInt -> CInt -> CInt -> CUInt -> CUInt -> CInt -> Ptr CUInt -> Ptr CInt -> Ptr CInt -> IO CInt
 
 foreign import ccall safe "nn_buildusers.h nn_spawn_as_invoker"
-  c_nn_spawn_as_invoker :: CString -> Ptr CString -> Ptr CString -> CString -> CInt -> CInt -> Ptr CInt -> Ptr CInt -> IO CInt
+  c_nn_spawn_as_invoker :: CString -> Ptr CString -> Ptr CString -> CString -> CInt -> CInt -> CInt -> CInt -> CInt -> Ptr CInt -> Ptr CInt -> IO CInt
 
 -- The values of enum nn_spawn_step, read from the header.
 foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_PIPE"
@@ -732,6 +765,24 @@ foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_GID"
 
 foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_UID"
   c_NN_SPAWN_UID :: CInt
+
+foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_NO_NEW_PRIVILEGES"
+  c_NN_SPAWN_NO_NEW_PRIVILEGES :: CInt
+
+foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_NO_FILTER"
+  c_NN_SPAWN_NO_FILTER :: CInt
+
+foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_FILTER"
+  c_NN_SPAWN_FILTER :: CInt
+
+foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_RULESET"
+  c_NN_SPAWN_RULESET :: CInt
+
+foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_LANDLOCK"
+  c_NN_SPAWN_LANDLOCK :: CInt
+
+foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_PERSONALITY"
+  c_NN_SPAWN_PERSONALITY :: CInt
 
 foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_EXEC"
   c_NN_SPAWN_EXEC :: CInt

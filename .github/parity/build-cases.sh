@@ -7,7 +7,8 @@
 # its default, which on x86_64 Linux, where the parity workflow runs, has
 # i686-linux and each x86-64 level libcpuid gives the processor, and what a
 # value makes of that.  The builder is /bin/sh whatever system a row names,
-# so a row fails only where the system is refused.
+# so a row fails only where the system is refused.  Two more have the builder
+# write what the kernel holds it to, which must be the same from both.
 #
 # nova-nix gets a store of its own, as in drvpath-cases.sh, and upstream
 # builds through its daemon, which takes extra-platforms from a trusted user
@@ -37,18 +38,22 @@ checked=0
 failures=0
 newline=$'\n'
 
-# Build a derivation for a system under a setting with both.  Each row's
-# derivation has a name of its own, so no row finds its output built, and
-# the run's as well, so no row finds it in upstream's store from a run
-# before.
+# What a builder writes unless its row says otherwise.  $out is the
+# builder's, not the shell's.
+# shellcheck disable=SC2016
+writesBuilt='echo built > $out'
+
+# Build a derivation for a system under a setting with both, whose builder
+# runs a script, which holds no double quote.  Each row's derivation has a
+# name of its own, so no row finds its output built, and the run's as well,
+# so no row finds it in upstream's store from a run before.
 buildBoth() {
   label=$1
   system=$2
   local config="substituters =$newline$3"
+  local script=${4:-$writesBuilt}
   local name="parity-build-$$-$checked"
-  # $out is the builder's, not the shell's.
-  # shellcheck disable=SC2016
-  local expr='derivation { name = "'$name'"; system = "'$system'"; builder = "/bin/sh"; args = [ "-c" "echo built > $out" ]; }'
+  local expr='derivation { name = "'$name'"; system = "'$system'"; builder = "/bin/sh"; args = [ "-c" "'$script'" ]; }'
   checked=$((checked + 1))
   upstreamPath=$(NIX_CONFIG=$config nix-build --no-out-link -E "$expr" 2>"$scratch/upstream.log")
   upstreamStatus=$?
@@ -66,7 +71,8 @@ differs() {
   sed 's/^/            /' "$scratch/nova.log"
 }
 
-# A label, a system and a setting under which both must build.
+# A label, a system, a setting under which both must build and, when it is
+# not the usual one, the builder's script.
 builds() {
   buildBoth "$@"
   if [ "$upstreamStatus" -eq 0 ] && [ "$novaStatus" -eq 0 ] &&
@@ -105,6 +111,16 @@ builds "the default's, which extra-extra-platforms adds to" i686-linux "extra-ex
 # libcpuid gives every processor a runner has x86-64-v2.
 builds "an x86-64 level libcpuid gives the processor" x86_64-v2-linux ""
 refuses "an x86-64 level, which a value replaces" x86_64-v2-linux "extra-platforms = parity-none"
+echo
+
+echo "== what a builder is held to =="
+# Whether it can gain privileges, whether its system calls are filtered, and
+# its personality, read with nothing but the shell, since the sandbox's has
+# no other program.
+# shellcheck disable=SC2016
+writesProtections='while read -r name value; do case $name in NoNewPrivs:|Seccomp:) echo $name $value ;; esac; done < /proc/self/status > $out; read -r personality < /proc/self/personality; echo $personality >> $out'
+builds "a builder for the machine's own system" x86_64-linux "" "$writesProtections"
+builds "a builder for a 32-bit system" i686-linux "" "$writesProtections"
 echo
 
 printf '%d checked, %d differing\n' "$checked" "$failures"
