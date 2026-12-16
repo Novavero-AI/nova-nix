@@ -25,7 +25,7 @@ Do not open a public issue for a vulnerability. Report it privately through
 ## Submitting a pull request
 
 Set up as [Building from source](README.md#building-from-source) describes,
-then run the checks CI runs before you push:
+then run these checks, which CI also runs, before you push:
 
 ```console
 $ cabal build --enable-tests --ghc-options="-Werror"
@@ -34,18 +34,23 @@ $ git ls-files '*.hs' | xargs ormolu --mode check
 $ hlint src cli app test
 ```
 
-CI uses ormolu 0.9.0.0 and hlint 3.10, and fails on hlint warnings but not
-on suggestions.
+CI pins the ormolu and hlint versions in
+[`ci.yml`](.github/workflows/ci.yml). Format with that ormolu, since its
+output differs between releases. CI fails on hlint warnings but not on
+suggestions.
 
 - Keep each pull request to one change, written as [Code style](#code-style)
   says.
+- A fix comes with a test that fails without it, and new behaviour comes
+  with tests of it.
 - CI builds and tests on Linux, macOS and Windows. Draft pull requests do
   not run CI; mark yours ready for review to run it.
-- Give a new dependency PVP bounds, lower and upper.
+- Give a new dependency PVP bounds, lower and upper. A lower bound raised
+  above the oldest release that builds names the API that needs it, in a
+  comment in `nova-nix.cabal`.
 - Document a new command, flag or `nix.conf` setting in
   `cli/Nix/Cli/Reference.hs`, which `--help` prints.
-- Keep files ASCII. CI checks `.hs`, `.c`, `.h`, `.nix`, `.sh`, `.cabal`,
-  `.md`, `.ps1` and `.rc` files.
+- Keep source files ASCII. CI's ASCII source job checks them.
 - CI checks workflow files with actionlint.
 - For a user-visible change, add a file to `changelog.d/` with one bullet: a
   bold summary sentence, then the reason. A library API change adds a second
@@ -54,26 +59,31 @@ on suggestions.
   commit `.github/nova-pkgs.json` pins. If your change needs a change in
   nova-pkgs, that lands in nova-pkgs first, and the pin then moves to a
   nova-pkgs commit whose Seed ladder run passed.
-- Pull requests are rebase-merged, so each commit lands on `main` as written.
-  Write commit subjects as `Area: summary`, with an area such as `Eval`,
-  `Store` or `CI`.
+- Pull requests are rebase-merged, so each commit lands on `main` as written
+  and builds and passes the tests on its own. Write commit subjects as
+  `Area: summary`, with an area such as `Eval`, `Store` or `CI`.
 
 ## Code style
 
-ormolu sets the layout and hlint catches common slips. These are the rules
-review holds a change to beyond them.
+ormolu sets the layout of Haskell code and hlint flags common mistakes.
+Review also holds a change to the rules below.
 
 ### Comments and documentation
 
-- Comments say what the code does and why, in the present tense: what the
-  code cannot say itself, such as an upstream quirk, a format constraint or
-  why the obvious way is wrong. A comment that restates the code is
-  removed. Comments carry no history, issue numbers or line numbers, and a
-  reference to another project's source, which goes stale as that project
-  changes, belongs in the commit message or pull request.
-- Every module opens with a Haddock overview, `-- ---` section rules divide
-  a long one, and every exported name has Haddock. CI fails on a missing
-  one and on a reference that does not name exactly one identifier.
+- A comment says why, or what the code cannot show: an upstream quirk, a
+  format constraint, why the obvious way is wrong. Haddock says what a
+  function does for its caller. A comment that restates the code is
+  removed.
+- Comments are in the present tense and carry no history, issue numbers or
+  line numbers. Where code matches upstream Nix, the comment says what
+  upstream does in plain words; upstream's file, function or version
+  belongs in the commit message or pull request.
+- Every module opens with a Haddock overview, and every name the published
+  library exports has Haddock. CI fails on a missing one in the library's
+  exposed modules, and on a reference that does not name exactly one
+  identifier.
+- A long module is divided into sections, each headed by its name between
+  two lines of `-- ` and dashes to column 78.
 
 ### Haskell
 
@@ -82,11 +92,13 @@ review holds a change to beyond them.
   class, so the core runs in tests without IO. Mutable state (an `IORef`,
   the C layer, a cache) exists only at a deliberate boundary that says why,
   and state that several threads change goes through `atomicModifyIORef'`,
-  an `MVar` or STM, never a read followed by a write. `unsafePerformIO`
-  appears only at such a boundary, with a comment saying why it is safe;
-  `unsafeCoerce` and `unsafeInterleaveIO` not at all.
-- **Small total functions that compose.** Transformations are folds, maps
-  and traversals. A long do-block or deep nesting is a sign to split.
+  an `MVar` or STM, never a read followed by a write. `unsafePerformIO` and
+  `unsafeDupablePerformIO` appear only at such a boundary, with a comment
+  saying why the result does not depend on when or how often it runs, and a
+  top-level cell made with one is `NOINLINE`. `unsafeCoerce` and
+  `unsafeInterleaveIO` do not appear at all.
+- **Small functions that compose.** Transformations are folds, maps and
+  traversals. A long do-block or deep nesting is a sign to split.
 - **Total functions only.** No `head`, `tail`, `init`, `last`, `!!`,
   `fromJust`, `read`, `toEnum`, `Map.!` or their `Text` and `ByteString`
   kin, and no `maximum`, `minimum`, `foldr1` or `foldl1` on a list that can
@@ -98,89 +110,113 @@ review holds a change to beyond them.
 - **Strict by default.** Bang patterns on data fields and accumulators; a
   lazy field says why in a comment. A bang forces only the outermost
   constructor, so a structure that accumulates (a map of lists, a
-  long-lived state record) is strict all the way down. `Data.Map.Strict`,
-  `foldl'` and `modifyIORef'`. Strict `ByteString` and `Text` unless
-  streaming, and no lazy IO (Prelude's `readFile`, `getContents` and
-  `hGetContents`).
-- **Types encode invariants.** Newtypes for domain concepts and exhaustive
-  matches. An illegal state is unrepresentable: a validated value has a
-  smart constructor and a data constructor its module does not export, and
-  a choice between two behaviours is a two-constructor type, never a `Bool`
-  parameter.
+  long-lived state record) is strict all the way down. Use
+  `Data.Map.Strict`, `foldl'` and `modifyIORef'`, strict `ByteString` and
+  `Text` unless streaming, and no lazy IO (Prelude's `readFile`,
+  `getContents` and `hGetContents`).
+- **Types encode invariants.** Use newtypes for domain concepts and match
+  exhaustively. An illegal state is unrepresentable: a validated value has a
+  smart constructor and a data constructor its module does not export (an
+  `.Internal` module that exports one says in its header who may import
+  it), and a choice between two behaviours is a two-constructor type, never
+  a `Bool` parameter.
 - **Failures are values.** An expected failure is an `Either` or a `Maybe`,
   not an exception. Catch the specific exception the code expects
   (`IOException` for a read that may fail), never `SomeException` without
   rethrowing asynchronous exceptions: an interrupt or a killed thread never
   turns into a fallback value. Resources go through `bracket` or `finally`.
+- **Threads are resources.** The owner of a forked thread waits for it or
+  ends it on every path, and the thread's exception reaches its owner.
 - **Bytes, text and paths are different things.** `ByteString` for bytes
   and `Text` for text, decoded once at a stated boundary. A value that names
-  a file or comes from the environment keeps its bytes from source to use;
-  decoding it lossily is a bug.
-- **Mind the cost on large inputs.** No quadratic list operation (`nub`,
-  or `elem` or `++` in a loop) on input whose size a user controls; use a
-  `Set`, a `Map` or a builder.
+  a file or comes from the environment keeps its bytes from source to use,
+  as a `ByteString` or an `OsPath`; decoding it lossily is a bug, except to
+  show it in a message.
+- **Narrowing is checked.** `fromIntegral` wraps silently, so where a value
+  may not fit its target (an `Int` length going to a `CUInt`, a `Word32` or
+  a `CInt`), use `toIntegralSized` or check the bound first.
+- **Mind the cost on large inputs.** No `nub`, no `elem` on a list inside a
+  traversal, and no `acc ++ [x]` accumulation on input whose size a user
+  controls; use `nubOrd`, a `Set`, a `Map` or a builder.
 - **Named constants for meaning.** A value with domain meaning gets a name:
   a limit, a size, a setting or file name, a protocol token, an externally
-  defined string, and any literal used more than once. A self-describing
-  literal stays inline, and a message used once stays at the condition that
-  raises it.
+  defined string, and any value that must agree in more than one place. A
+  self-describing literal stays inline, and a message used once stays at
+  the condition that raises it.
 - **No prime-mark names.** No `x'` or `s'`; the next state is named for
   what it is (`rest`, `updated`, `deeper`). Library names such as `foldl'`
   are fine.
-- **Idiomatic structure.** Guards over nested `if`, pattern matching over
-  Boolean tests, an explicit export list on every module, and every import
-  qualified or with an explicit import list. An open import is only for the
-  package's own core-types module.
+- **Guards and matches.** Guards over nested `if`, and pattern matching over
+  Boolean tests.
+- **Explicit interfaces.** Every module has an explicit export list, and
+  every import is qualified or has an explicit import list. An open import
+  is only for `Nix.Expr.Types`, the package's core types, and for a module
+  the importing module re-exports whole.
 - **Laws are tested as properties.** A pure function with a law (a round
   trip, idempotence, an ordering, an inverse) gets a QuickCheck property
   over generated inputs, not only hand-picked examples.
-- **Conservative extensions.** The package is Haskell2010 with
-  `BangPatterns` and `OverloadedStrings`. A module may enable an extension
-  from GHC2021 or one the package already uses; anything else (type-level
-  programming, `TemplateHaskell`, overlapping or undecidable instances) is
-  justified in its pull request.
-- **No warnings.** Code compiles cleanly under `-Wall -Wcompat`, which CI
-  makes errors, and new and changed code also under
-  `-Wredundant-constraints`, `-Widentities`, `-Wpartial-fields`,
-  `-Wmissing-export-lists` and `-Wunused-packages`, which the cabal file
-  does not enable. No warning is suppressed except the pattern namespace
-  specifier's, whose comment in `nova-nix.cabal` says when it goes.
+- **Conservative extensions.** Each component's language and default
+  extensions are those `nova-nix.cabal` gives it. A module may enable by
+  pragma an extension from GHC2021 or one the package already enables;
+  anything else (type-level programming, `TemplateHaskell`, overlapping or
+  undecidable instances) is justified in its pull request.
+- **No warnings.** Code compiles without warnings under the `ghc-options` in
+  `nova-nix.cabal`, which CI makes errors. No warning is suppressed except
+  the pattern namespace specifier's, whose comment in `nova-nix.cabal` says
+  when it goes.
 
 ### C
 
-- **Strict C99.** The C in `cbits/` and `sandbox/` compiles with
-  `gcc -std=c99 -Wall -Wextra -pedantic -Werror`, and CI runs the test suite
-  with the C layer under AddressSanitizer and UndefinedBehaviorSanitizer on
-  Linux.
-- **Every file compiles on every OS.** Code for one OS sits under its
-  preprocessor test, with a stub for the others that returns a
-  not-on-this-OS error, as `cbits/nn_build_accounts.c` does. A Windows
-  branch compiles against Windows' headers alone.
-- **No undefined behaviour.** No null pointer goes to a standard function
-  declared nonnull (`memcpy`, `memcmp`, `memset`, `qsort`), even with a
-  length of zero: glibc declares them so, and UBSan on Linux reports what
-  macOS lets pass. Size arithmetic is checked for overflow before it
-  allocates.
+- **Strict C99.** The C in `cbits/`, `sandbox/` and `test/cbits/` is C99 and
+  compiles without warnings under the flags of CI's C99 Strict job and its
+  macOS and Windows build steps. CI runs the test suite with the C layer
+  under AddressSanitizer and UndefinedBehaviorSanitizer on Linux.
+- **Layout.** C follows the layout of the file it is in.
+- **Each file compiles wherever the cabal file builds it.** In a file built
+  on every OS, code for one OS sits under its preprocessor test. A function
+  the Haskell side calls on every OS is defined on every OS and, where the
+  OS lacks the feature, answers as its header says, as `nn_build_random`
+  does; a function only one OS's Haskell code imports exists only there. A
+  file for one OS is listed under that OS's conditional in `nova-nix.cabal`.
+  A Windows branch uses the Win32 API and standard C headers, not the POSIX
+  headers MinGW also ships.
+- **No undefined behaviour.** No null pointer goes to a standard library
+  function, even with a length of zero (`memcpy`, `memcmp`, `memset`,
+  `qsort`): C99 makes it undefined, glibc's `nonnull` attributes let GCC
+  optimise on it, and UBSan on Linux reports it where macOS does not. Size
+  arithmetic is checked for overflow before it allocates or indexes, signed
+  arithmetic never overflows, a shift stays within its type's width, and
+  memory read as another type is aligned for it.
 - **Invariants abort, expected failures return.** A broken invariant is a
   defect and aborts through `NN_ASSERT`, which holds in every build;
   `cbits/nn_assert.h` says which invariants assert and which answer `NULL`
-  for the Haskell side to report. An expected failure, such as an
-  allocation or a system call, is a return value the caller checks, with
-  `errno` or `GetLastError()` read before anything can change it.
+  for the Haskell side to report. A failure the process cannot safely
+  continue past, such as an allocation the evaluator cannot start without or
+  a thread that cannot stop impersonating a client, also aborts, with a
+  comment saying why. Any other failure, an allocation or a system call
+  among them, is a return value the caller checks, with `errno` or
+  `GetLastError()` read before anything can change it.
 - **Release what you acquire.** Every allocation and handle is released on
   every path, failure paths included, and a function that hands one to its
   caller says who releases it.
-- **Names.** A C function of nova-nix's own that Haskell imports takes the
-  `nn_` prefix, and a function only its own file uses is `static`.
+- **Names.** A function in `cbits/` that Haskell imports takes the `nn_`
+  prefix, and a function only its own file uses is `static`.
 - **The foreign import matches the C.** `unsafe` only for a call that
-  returns promptly and never blocks or calls back into Haskell; `safe` for
-  one that may block or wait, on a process, a pipe, a lock or the network;
-  `capi` where the C name may be a macro or the exact prototype matters.
-  Argument and result types are the `Foreign.C` types of the prototype.
-- **Global state only at a deliberate boundary.** The C layer's session
-  state is global and single-threaded, as evaluation is, and the Windows
-  service keeps the state the Service Control Manager's callbacks need,
-  since a process runs one service. Any other global says why it is one.
+  returns promptly and never blocks or calls back into Haskell; a call on a
+  local file counts as prompt. `safe` for one that may wait on a process, a
+  pipe, a socket, a lock or the network. `capi` for a macro, a variadic
+  function, or a function whose types differ between platforms; `ccall`
+  otherwise. Each argument and result has the Haskell type of its C type:
+  `Foreign.C.Types` for C's own types (`CInt`, `CSize`, `CULong`),
+  `Data.Word` and `Data.Int` for `<stdint.h>` types, and `Ptr` for pointers.
+- **Pointers into a `ByteString`.** A pointer from `unsafeUseAsCString` or
+  `unsafeUseAsCStringLen` goes only to a C function that neither writes
+  through it nor keeps it after the call.
+- **Global state only at a deliberate boundary.** The evaluator's session
+  state is global and used by one thread at a time, and the Windows service
+  keeps what the Service Control Manager's callbacks need, since a process
+  runs one service. Any other mutable global has a comment saying why it is
+  one.
 
 ## Matching upstream Nix
 
@@ -191,7 +227,7 @@ what nova-nix is held to and where it differs.
 
 - Where upstream releases disagree, follow the newest release the
   [Parity workflow](.github/workflows/parity.yml) pins.
-- Check upstream's behavior by running that release or reading its source at
+- Check upstream's behaviour by running that release or reading its source at
   that tag.
 - A fix for a difference adds a case to the matching script or case file in
   `.github/parity/`, which the Parity workflow runs against upstream. Each
