@@ -79,12 +79,15 @@ module Nix.Builder.BuildDir
 where
 
 import Control.Exception (IOException, catch, displayException, mask, onException)
+import Data.Foldable (for_)
+import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Logger (Logger, logMessage, logWarning)
 import Nix.Store.Access (DirAccess (OwnerAccess), createDirectoryWith)
 import Nix.Store.DB (metaDirName)
 import Nix.Store.Path (StoreDir (..), StorePath (spHash))
 import Nix.Store.Tree (clearTreeTo, removeTree)
+import Nix.Store.TreeWalk (isHeldOpenError)
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath (takeDirectory, (</>))
 
@@ -140,6 +143,10 @@ data BuildEnding
     BuildSucceeded
   | -- | It did not.
     BuildFailed
+  | -- | Its builder never started, because the slot it was to run as was
+    -- refused, so there is nothing of it to keep: the directory is removed,
+    -- whatever @keep-failed@ says, and the build is made again in another.
+    BuildNotRun
   deriving (Eq, Show)
 
 -- | Remove what an earlier build left at a path, or where it cannot be
@@ -166,16 +173,19 @@ clearLeftover logger path = clearTreeTo logger ", which an earlier build left" (
 -- an exception is a failure.  A directory that is kept is first given to
 -- the function that opens it to those the build asked for, and a failure of
 -- that function only warns, since a directory that stays closed is still
--- kept.  When the creation fails, whatever took the name first is left as
--- it is, since this build did not make it.  What it says goes to the
--- logger.
-withBuildDir :: Logger -> StoreDir -> StorePath -> WorkDir -> FailedBuilds -> (FilePath -> IO ()) -> (a -> BuildEnding) -> (FilePath -> IO a) -> IO a
-withBuildDir logger storeDir firstOutput workDir failedBuilds openKept ending build = do
+-- kept.  A directory that cannot be removed because another process holds
+-- a node of it open and does not let go of it ('removeBuildDir') is left
+-- where it is, and the function given is told why, so that the slot the
+-- build ran as can be set aside.  When the creation fails, whatever took the
+-- name first is left as it is, since this build did not make it.  What it
+-- says goes to the logger.
+withBuildDir :: Logger -> StoreDir -> StorePath -> WorkDir -> FailedBuilds -> (FilePath -> IO ()) -> (Text -> IO ()) -> (a -> BuildEnding) -> (FilePath -> IO a) -> IO a
+withBuildDir logger storeDir firstOutput workDir failedBuilds openKept heldOpen ending build = do
   createDirectoryIfMissing True (takeDirectory dir)
   clearLeftover logger dir
   mask $ \restore -> do
     createBuildDir dir
-    createWorkDir `onException` removeBuildDir dir
+    createWorkDir `onException` removeHeld dir
     result <- restore (build dir) `onException` leave BuildFailed
     leave (ending result)
     pure result
@@ -184,9 +194,11 @@ withBuildDir logger storeDir firstOutput workDir failedBuilds openKept ending bu
     createWorkDir = case workDir of
       WorksInBuildDir -> pure ()
       WorksInSandboxedBuildDir -> createBuildDir (sandboxedBuildDir dir)
-    leave BuildSucceeded = removeBuildDir dir
+    removeHeld path = removeBuildDir path >>= \held -> for_ held heldOpen
+    leave BuildSucceeded = removeHeld dir
+    leave BuildNotRun = removeHeld dir
     leave BuildFailed = case failedBuilds of
-      RemoveFailed -> removeBuildDir dir
+      RemoveFailed -> removeHeld dir
       KeepFailed -> do
         openKept dir `catch` \(failure :: IOException) ->
           logWarning logger ("cannot open the kept build directory '" <> T.pack dir <> "' to other users (" <> T.pack (displayException failure) <> ")")
@@ -211,9 +223,18 @@ createBuildDir = createDirectoryWith OwnerAccess
 -- outcome, and the next build of the derivation removes what is left.
 -- 'removeTree' removes a read-only tree, so one the builder copied out of
 -- the store goes too, and on Windows it deletes a link the build planted
--- as the link, never what it leads to.
-removeBuildDir :: FilePath -> IO ()
-removeBuildDir dir = removeTree dir `catch` ignore
+-- as the link, never what it leads to.  A failure that says another
+-- process holds a node of the directory open and did not let go
+-- ('isHeldOpenError') is answered, in words, with the directory left where
+-- it is: a process of the build that outlived it keeps what it opened, so
+-- the caller sets the build's slot aside for it.  The removal gives up at
+-- the first node so held, after the wait a call on a node is given
+-- ('Nix.Store.TreeWalk.heldNodeWaitSeconds'), so the locks of the slot and
+-- of the build's paths are held no longer than that past the build.
+removeBuildDir :: FilePath -> IO (Maybe Text)
+removeBuildDir dir = (Nothing <$ removeTree dir) `catch` answer
   where
-    ignore :: IOException -> IO ()
-    ignore _ = pure ()
+    answer :: IOException -> IO (Maybe Text)
+    answer failure
+      | isHeldOpenError failure = pure (Just (T.pack (displayException failure)))
+      | otherwise = pure Nothing

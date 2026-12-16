@@ -29,15 +29,18 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
-import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), Member (..), ProcessPrivilege (..), UserDatabase (..), acquireBuildUser, buildUsersFor, checkLogonSid, defaultBuildUsersGroup, peerInBuildUsersGroup, poolMembers, userPoolDir, waitingForBuildUserMessage, withBuildUser, worldWritableMessage)
+import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), Member (..), ProcessPrivilege (..), UserDatabase (..), acquireBuildUser, buildUsersFor, checkLogonSid, defaultBuildUsersGroup, peerInBuildUsersGroup, poolMembers, skippingSetAside, userPoolDir, waitingForBuildUserMessage, withBuildUser, worldWritableMessage)
+import Nix.Builder.Quarantine (giveSlotsBack, quarantineFileName, slotSetAside)
 import Nix.Daemon.BuildAccounts (slotNumber)
 import Nix.Store.Access (Sid, sidFromText, sidText)
+import qualified System.Directory as Dir
 import System.FilePath ((</>))
 import qualified System.Info
 import qualified Test.QuickCheck as QC
 
 #if defined(mingw32_HOST_OS)
 
+import Control.Exception (IOException, try)
 import System.Directory (doesDirectoryExist, getTemporaryDirectory, removePathForcibly)
 import System.Exit (exitFailure)
 import System.IO (hPutStrLn, stderr)
@@ -47,7 +50,7 @@ import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM, t
 
 import Control.Concurrent.Async (race, wait, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, takeMVar, tryPutMVar)
-import Control.Exception (bracket, finally)
+import Control.Exception (IOException, bracket, finally, try)
 import Control.Monad (unless, void, when)
 import Data.Bits ((.&.))
 import Data.Foldable (traverse_)
@@ -96,6 +99,35 @@ testBuildUsersPure = do
           `andThen` assertEqual "another with a group" NoBuildUsers (buildUsersFor RunsUnprivileged pool "nixbld"),
       runTest "the user pool is the userpool directory of the state directory it is given" $
         assertEqual "named" ("/s" </> "userpool") (userPoolDir "/s"),
+      runTest "the file that sets a slot aside is its SID and a suffix, which the file of its lock never has, so the lock file is never taken for one" $
+        case traverse sidFromText ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002"] of
+          Just [first, second] ->
+            assertEqual "named" "S-1-5-21-1-2-3-1001.quarantine" (quarantineFileName first)
+              `andThen` assertEqual "apart from the lock's" True (quarantineFileName first /= T.unpack (sidText first))
+              `andThen` assertEqual "one per slot" True (quarantineFileName first /= quarantineFileName second)
+          _ -> Fail "the tests' SIDs do not read as SIDs",
+      runTestM "a slot is set aside once the file that sets it aside is in the pool, whatever the file is, a link that leads nowhere included, and not otherwise" $
+        case sidFromText "S-1-5-21-1-2-3-1001" of
+          Just slot -> do
+            temporary <- Dir.getTemporaryDirectory
+            let setAsidePool = temporary </> "nova-nix-test-set-aside-pool"
+                file = setAsidePool </> quarantineFileName slot
+            Dir.removePathForcibly setAsidePool
+            Dir.createDirectoryIfMissing True setAsidePool
+            absent <- slotSetAside setAsidePool slot
+            BS.writeFile file "a process remains"
+            written <- slotSetAside setAsidePool slot
+            Dir.removeFile file
+            linked <- try (Dir.createFileLink "leads-nowhere" file)
+            dangling <- slotSetAside setAsidePool slot
+            Dir.removePathForcibly setAsidePool
+            pure $
+              assertEqual "no file" False absent
+                `andThen` assertEqual "a file" True written
+                -- A Windows account that may not make links cannot make this
+                -- one, and there is nothing to read of it then.
+                `andThen` either (\(_ :: IOException) -> Pass) (const (assertEqual "a link that leads nowhere" True dangling)) linked
+          Nothing -> pure (Fail "the tests' SID does not read as a SID"),
       runTest "a peer whose primary group is the build users' is refused, and no other" $
         assertEqual "build user" True (peerInBuildUsersGroup "nixbld" (Just "nixbld"))
           `andThen` assertEqual "another group" False (peerInBuildUsersGroup "nixbld" (Just "users"))
@@ -146,6 +178,21 @@ testBuildUsersPure = do
                   `andThen` assertEqual "every lock kept" (Set.fromList (map sidText [first, second, third])) heldFull
                   `andThen` assertEqual "the service's own account" (Left "the Nix user should not be a member of 'nixbld'") own
                   `andThen` assertEqual "its lock given back" (Set.singleton (sidText first)) heldOwn
+          _ -> Fail "the tests' SIDs do not read as SIDs",
+      runTest "a slot that is set aside once its lock is held is let go and the next is taken, so a slot set aside between the choice and the lock is not used, and one that is not set aside is taken as before" $
+        case traverse sidFromText ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002", "S-1-5-21-1-2-3-1200"] of
+          Just [first, second, builders] ->
+            let group = (builders, [("nixbld1", first), ("nixbld2", second)])
+                choose setAside = runState (acquireBuildUser (skippingSetAside (pure . (`elem` setAside)) (sidDatabase group)) [] "nixbld") Set.empty
+                (skipped, heldSkipped) = choose [first]
+                (none, heldNone) = choose [first, second]
+                (plain, heldPlain) = choose []
+             in assertEqual "the first is passed over" (Right (Just (Member "nixbld2" second builders [], sidText second))) skipped
+                  `andThen` assertEqual "its lock is given back, and the next is held" (Set.singleton (sidText second)) heldSkipped
+                  `andThen` assertEqual "every slot set aside leaves none" (Right Nothing) none
+                  `andThen` assertEqual "no lock is kept" Set.empty heldNone
+                  `andThen` assertEqual "none set aside, the first is taken" (Right (Just (Member "nixbld1" first builders [], sidText first))) plain
+                  `andThen` assertEqual "and held" (Set.singleton (sidText first)) heldPlain
           _ -> Fail "the tests' SIDs do not read as SIDs",
       runTest "only the members of the group that are build accounts the password file holds a password for are slots, in the group's order" $
         let members = ["Administrator", "nixbld1", "nixbld01", "nixbld2", "nixbld7", "NIXBLD3", "nixbld", "nixbld2x", "nixbld\255"]
@@ -281,9 +328,30 @@ testBuildUsersUnprivilegedIO = do
           pool = scratch </> "userpool"
       sequence
         [ runTestM "the shim refuses to kill a user's processes for a caller that is not root, before it forks" shimRefusal,
+          runTestM "giving back the slots set aside removes the files that set one aside and no lock file, and a pool that does not exist has none" $ do
+            removePathForcibly scratch
+            let sids = traverse sidFromText ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002"]
+            absent <- giveSlotsBack pool
+            case sids of
+              Just [first, second] -> do
+                Dir.createDirectoryIfMissing True pool
+                let lockFile = pool </> T.unpack (sidText first)
+                BS.writeFile lockFile ""
+                BS.writeFile (pool </> quarantineFileName first) "a process remains"
+                BS.writeFile (pool </> quarantineFileName second) "a process remains"
+                cleared <- giveSlotsBack pool
+                left <- Dir.listDirectory pool
+                again <- giveSlotsBack pool
+                removePathForcibly scratch
+                pure $
+                  assertEqual "no pool" (Right ()) absent
+                    `andThen` assertEqual "cleared" (Right ()) cleared
+                    `andThen` assertEqual "left" [T.unpack (sidText first)] left
+                    `andThen` assertEqual "again" (Right ()) again
+              _ -> pure (Fail "the tests' SIDs do not read as SIDs"),
           runTestM "a process that is not root takes no build user, and makes no pool, whatever privilege it named" $ do
             removePathForcibly scratch
-            taken <- withBuildUser testLogger (buildUsersFor RunsAsRoot pool "nixbld") "/nix/store/x.drv" (\_ -> pure ())
+            taken <- withBuildUser testLogger (buildUsersFor RunsAsRoot pool "nixbld") "/nix/store/x.drv" (const Nothing) (\_ -> pure ())
             made <- doesDirectoryExist pool
             pure $ case taken of
               Left message ->

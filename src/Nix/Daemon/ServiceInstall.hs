@@ -42,9 +42,15 @@
 -- of the service's own account, so a refusal does not promise that the
 -- service starts, and an install that passes it does not.
 --
--- Then a service already there is stopped and the store is handed to the
--- service (@handStore@): in the store's root and every node in it, the user
--- who runs the install is replaced by the service in the access list, and in
+-- Then a service already there is stopped, and the build accounts a build set
+-- aside, for processes it left running, are given back (@giveSlotsBack@ of
+-- "Nix.Builder.Quarantine"), before the store is handed to the service, so that
+-- a file that sets an account aside is not among what the handover changes.
+-- Removing the files that end in @.quarantine@ in the build accounts'
+-- directory gives them back without an install.  The store is then handed to
+-- the service (@handStore@): in the store's root and every node in it, the
+-- user who runs the install is replaced by the service in the access list, and
+-- in
 -- the owner too where the user owns the node, which then goes to
 -- Administrators; a node another account owns keeps its owner.  The
 -- service is then the one account that writes the store, and a user who
@@ -141,6 +147,8 @@ import Foreign.Marshal.Alloc (alloca)
 import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
+import Nix.Builder.BuildUser (userPoolDir)
+import Nix.Builder.Quarantine (giveSlotsBack)
 import Nix.Daemon.BuildAccounts (AccountsRemoval (..), Made, checkBuildAccounts, failureText, madeAccounts, makeBuildAccounts, makeSystemConfig, passwordFileName, planRemoval, removeBuildAccounts, stateDirectory, undoConfigMade, undoMade)
 import Nix.Store.Access (HandoverDirection (..), HandoverPlan, checkHandover, checkServiceBinary, handStore)
 import System.Win32.Types (ErrCode, failWith, localFree)
@@ -370,6 +378,7 @@ installService executable store accounts configPlaces = runExceptT $ do
   undoingConfig configMade $ do
     when (isJust existing) (ExceptT stopService)
     leavingStopped (stopOf existing) $ do
+      ExceptT (giveSlotsBack (userPoolDir (stateDirectory store)))
       nodes <- handedNodes (handStore plan ToService (stateDirectory store))
       keepingHandover store $ do
         made <- ExceptT (makeBuildAccounts accountPlan)

@@ -187,6 +187,7 @@ import Nix.Builder
     BuilderAction (..),
     BuilderAdmission (..),
     BuilderEnding (..),
+    BuilderIdentity (..),
     BuilderInvocation (..),
     BuilderRefusal (..),
     BuilderSpawn (..),
@@ -223,6 +224,7 @@ import Nix.Builder
     rewritePlaceholders,
     runRealising,
     scrubAmbient,
+    setAsideForHeldNode,
     slotPlacement,
     spawnFor,
     stopReported,
@@ -1727,6 +1729,34 @@ testSandboxPure = do
               `andThen` assertEqual "distinct names" (length names) (Set.size (Set.fromList names))
               `andThen` assertEqual "the probe's" (Right (Just (Sandbox.StatusRecord Sandbox.ProbePrivileges 1300 Nothing))) (Sandbox.parseStatus Sandbox.probeStageName "privileges 1300 -1\n")
               `andThen` assertEqual "a Linux stage" (Left "the sandbox helper wrote a status that cannot be read: 'pivot 1 -1\n'") (Sandbox.parseStatus Sandbox.windowsStageName "pivot 1 -1\n"),
+      -- A build directory another process holds open is left where it is, and
+      -- the build's slot is set aside for it where it has one; the warning
+      -- is made in every build, one with no slot included.
+      runTestM "a build directory that is held open is warned of in a build that ran as the invoking user, which has no slot to set aside" $ do
+        said <- newIORef []
+        let logger = plainLogger (\level message -> atomicModifyIORef' said (\earlier -> ((level, message) : earlier, ()))) (const (pure ()))
+        setAsideForHeldNode logger AsInvoker "the node is held"
+        reported <- reverse <$> readIORef said
+        pure (assertEqual "reported" [(LevelWarn, "warning: cannot remove the build directory: the node is held")] reported),
+      -- The helper writes each stage under a string of its own in C, which
+      -- nothing but this check ties to the name the service reads it under,
+      -- so a name changed on one side would make every record of that stage
+      -- unreadable.
+      runTestM "each name the service reads a Windows helper's record under is a string the helper's source writes" $ do
+        written <- BS.concat <$> traverse BS.readFile ["sandbox" </> "windows.c", "sandbox" </> "nova-nix-sandbox.c"]
+        let quoted name = "\"" <> name <> "\""
+            absent = [name | stage <- [minBound .. maxBound :: Sandbox.WindowsStage], let name = Sandbox.windowsStageName stage, not (quoted name `BS.isInfixOf` written)]
+        pure (assertEqual "the stage names the helper's source does not write" [] absent),
+      runTest "a Windows run that leaves processes of the slot's account is read as a build that failed for them, in words that name the process, and a sweep before the build refuses the slot, unless it could not list them" $
+        let outcome = Sandbox.windowsHelperOutcome "C:\\b" "x.exe" (Right ()) (ExitFailure 1)
+         in assertEqual "a process" (Sandbox.ProcessesRemain "the build account's processes could not all be ended after the build: process 42 remains (Windows error 5)") (outcome "survivors 5 42\n")
+              `andThen` assertEqual "a wait that ran out" (Sandbox.ProcessesRemain "the build account's processes could not all be ended after the build (Windows error 1460)") (outcome "survivors 1460 -1\n")
+              `andThen` assertEqual "a process ended after the build" (Sandbox.ProcessesRemain "the build account had a process running after the build (process 42), started outside the build's job, which the sandbox helper ended") (outcome "survivors 0 42\n")
+              `andThen` assertEqual "the sweep before the build" (Sandbox.SlotRefused "while setting up the build environment: the sandbox helper cannot end the build account's processes (Windows error 5)") (outcome "sweep 5 -1\n")
+              `andThen` assertEqual "a listing that failed before the build is a setup step, which refuses no slot" (Sandbox.SetupIncomplete "while setting up the build environment: the sandbox helper cannot list the build account's processes (Windows error 5)") (outcome "process-list 5 -1\n")
+              `andThen` assertEqual "a process ended before the build" (Sandbox.SlotRefused "while setting up the build environment: the build account had a process running before the build (process 42), which the sandbox helper ended") (outcome "sweep 0 42\n")
+              `andThen` assertEqual "another setup step" (Sandbox.SetupIncomplete "while setting up the build environment: creating the build's job (Windows error 5)") (outcome "job 5 -1\n")
+              `andThen` assertEqual "no record" (Sandbox.BuilderRan (ExitFailure 1)) (outcome ""),
       runTest "on macOS a sandbox that cannot be made fails the build in upstream's words, whatever sandbox-fallback says, which Linux heeds" $
         let refused = Sandbox.ProbeFailed (Sandbox.StatusRecord Sandbox.ProbeSandbox 0 Nothing)
             darwin = Just Sandbox.DarwinBackend
@@ -11322,7 +11352,7 @@ testBuilder = withTestShell $ \shell -> do
             Proc.callProcess "chflags" ["uchg", dir </> "stuck" </> "f"]
             -- The flag comes off whatever happens, so the store can go.
             ( do
-                ran <- withBuildDir testLogger storeDir firstOutput WorksInBuildDir RemoveFailed (const (pure ())) (const BuildSucceeded) Dir.doesDirectoryExist
+                ran <- withBuildDir testLogger storeDir firstOutput WorksInBuildDir RemoveFailed (const (pure ())) (const (pure ())) (const BuildSucceeded) Dir.doesDirectoryExist
                 movedAside <- Dir.doesPathExist (aside </> "stuck" </> "f")
                 pure (assertEqual "the build" True ran `andThen` assertEqual "moved aside" True movedAside)
               )

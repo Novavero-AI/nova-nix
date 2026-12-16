@@ -75,6 +75,13 @@
 -- build ends and the helper is gone, the build directory is removed or
 -- kept, the service closes the token, and its own handle on the lock last.
 --
+-- == A slot set aside
+--
+-- A slot whose account had a process running when no build of it was is set
+-- aside, so that the pool passes over it ('quarantineSlot',
+-- "Nix.Builder.Quarantine"): the sandbox helper says so after a build, which
+-- fails, and before one, which is then made again in the next free slot.
+--
 -- == The processes
 --
 -- Every process of the build user is killed before its build starts and
@@ -100,6 +107,7 @@ module Nix.Builder.BuildUser
     buildUsersFor,
     buildUsersSupported,
     userPoolDir,
+    quarantineSlot,
 
     -- * Who may not connect
     peerInBuildUsersGroup,
@@ -113,6 +121,7 @@ module Nix.Builder.BuildUser
     Member (..),
     UserDatabase (..),
     acquireBuildUser,
+    skippingSetAside,
     withBuildUser,
     waitingForBuildUserMessage,
     pollIntervalMicros,
@@ -160,7 +169,7 @@ import qualified System.Process as Proc
 #if defined(mingw32_HOST_OS)
 
 import Control.Exception (IOException, bracket, displayException, finally, mask, onException, try)
-import Control.Monad (unless, void, when)
+import Control.Monad (filterM, unless, void, when)
 import Data.Bits (toIntegralSized)
 import Data.Foldable (for_)
 import Data.Maybe (fromMaybe)
@@ -173,7 +182,9 @@ import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (ptrToWordPtr)
 import Foreign.Storable (peek)
 import Nix.Builder.Protection (Protections)
+import Nix.Builder.Quarantine (allSetAsideMessage, setSlotAside, slotSetAside)
 import Nix.Daemon.BuildAccounts (Password, parsePasswordFile, passwordFileName, passwordText)
+import Nix.Logger (logWarning)
 import Nix.Store.Access (DirAccess (ParentAccess), createDirectoryWith, giveSlotDirectory, sidFromText)
 import Nix.Store.Win32Path (win32FilePath)
 import System.FilePath (takeDirectory, (</>))
@@ -313,6 +324,13 @@ buildUsersSupported = False
 userPoolDir :: FilePath -> FilePath
 userPoolDir stateDir = stateDir </> "userpool"
 
+-- | Set the slot of a build user aside, given the reason, which the file
+-- keeps: the pool passes over the slot until the file is removed
+-- ("Nix.Builder.Quarantine").  A slot already set aside stays so.  'Left'
+-- is why the file could not be written, which leaves the slot in the pool.
+-- POSIX has no slots, and sets none aside.
+quarantineSlot :: BuildUser -> Text -> IO (Either Text ())
+
 -- ---------------------------------------------------------------------------
 -- Who may not connect
 -- ---------------------------------------------------------------------------
@@ -367,7 +385,9 @@ newtype SlotLock = SlotLock (Ptr ())
 data BuildUser = BuildUser
   { slotMember :: !(Member Sid),
     slotToken :: !SlotToken,
-    slotLock :: !SlotLock
+    slotLock :: !SlotLock,
+    -- | The pool the slot is taken from, where it is set aside.
+    slotPool :: !FilePath
   }
 #else
 newtype BuildUser = BuildUser (Member Word32)
@@ -429,6 +449,20 @@ data UserDatabase m ident lock = UserDatabase
     -- | Give a lock back.
     udRelease :: lock -> m ()
   }
+
+-- | A database in which a member that is set aside, by the check given of
+-- its id, is taken by no one: a member whose lock is held and which is set
+-- aside is let go and counted as taken, so the choice goes on to the next.
+-- A slot is listed as available before its lock is taken, and another
+-- build can set it aside in between.
+skippingSetAside :: (Monad m) => (ident -> m Bool) -> UserDatabase m ident lock -> UserDatabase m ident lock
+skippingSetAside setAside database = database {udTryLock = tryLock}
+  where
+    tryLock ident = udTryLock database ident >>= either (pure . Left) (maybe (pure (Right Nothing)) (checked ident))
+    checked ident lock = setAside ident >>= keepUnlessAside lock
+    keepUnlessAside lock aside
+      | aside = Right Nothing <$ udRelease database lock
+      | otherwise = pure (Right (Just lock))
 
 -- | The first member of the build users' group whose lock is free, with
 -- the lock, given the ids this process runs as and the group's name;
@@ -523,8 +557,13 @@ pollIntervalMicros = 5 * 1000000
 -- not root, or on Windows one that cannot start a process as another
 -- account, among the reasons, whatever privilege 'buildUsersFor' was told
 -- of; on Windows it is also why the slot's account cannot be logged on,
--- which fails the build and tries no other slot.
-withBuildUser :: Logger -> BuildUsers -> Text -> (Maybe BuildUser -> IO a) -> IO (Either Text a)
+-- which fails the build and tries no other slot.  On Windows the action's
+-- result says whether the slot was refused before anything ran in it, by
+-- the function given: the slot is then set aside ('quarantineSlot') and the
+-- action is run again in the next free one, so a slot whose account has a
+-- process running does not fail every build; where the slot cannot be set
+-- aside the result is the build's.  POSIX has no slots to refuse.
+withBuildUser :: Logger -> BuildUsers -> Text -> (a -> Maybe Text) -> (Maybe BuildUser -> IO a) -> IO (Either Text a)
 
 -- | Kill every process of a build user, as upstream kills them before and
 -- after a build, from a child of this process that is that user, so the
@@ -638,21 +677,23 @@ groupNoSlotsMessage :: ByteString -> Text
 groupNoSlotsMessage group = "the build users group '" <> shownName group <> "' has members, but none is a build account the password file holds a password for"
 
 
-withBuildUser logger users drvPath action = case users of
+withBuildUser logger users drvPath refusal action = case users of
   NoBuildUsers -> Right <$> action Nothing
   BuildUsersOf group pool -> do
     privilege <- processPrivilege
     case privilege of
-      CanStartAsAccount -> takeSlot logger group pool drvPath action
+      CanStartAsAccount -> takeSlot logger group pool drvPath refusal action
       _ -> pure (Left ("builds run as the members of '" <> shownName group <> "' only for a process that can start one as another account, and this process cannot"))
 
 -- | Run an action in the first free slot of the group, making the pool
 -- where it is missing and waiting while every slot is taken.  The account
 -- is logged on and its token closed with asynchronous exceptions masked,
 -- and the action runs with the state the caller's had, so neither the
--- token nor the lock outlives the call however it ends.
-takeSlot :: Logger -> ByteString -> FilePath -> Text -> (Maybe BuildUser -> IO a) -> IO (Either Text a)
-takeSlot logger group pool drvPath action = do
+-- token nor the lock outlives the call however it ends.  A slot found set
+-- aside once its lock is held is passed over ('skippingSetAside'), and so
+-- is one the action's result says was refused ('withBuildUser').
+takeSlot :: Logger -> ByteString -> FilePath -> Text -> (a -> Maybe Text) -> (Maybe BuildUser -> IO a) -> IO (Either Text a)
+takeSlot logger group pool drvPath refusal action = do
   prepared <- try (createPool pool *> ownSid)
   case prepared of
     Left problem -> pure (Left (slotFailure problem))
@@ -660,20 +701,29 @@ takeSlot logger group pool drvPath action = do
   where
     passwordFile = passwordFileIn pool
     attempt own announced = mask $ \restore -> do
-      found <- try (acquireBuildUser (slotDatabase pool passwordFile) [own] group)
+      found <- try (acquireBuildUser (skippingSetAside (slotSetAside pool) (slotDatabase pool passwordFile)) [own] group)
       case found of
         Left (problem :: IOException) -> pure (Left (withWaysOut (slotFailure problem)))
         Right (Left reason) -> pure (Left (withWaysOut reason))
-        Right (Right (Just (member, lock))) -> inSlot restore member lock `finally` closeLock lock
+        Right (Right (Just (member, lock))) -> do
+          ran <- inSlot restore member lock `finally` closeLock lock
+          maybe (restore (attempt own announced)) pure ran
         Right (Right Nothing) -> restore $ do
           unless announced (logMessage logger (waitingForBuildUserMessage drvPath))
           threadDelay pollIntervalMicros
           attempt own True
+    -- 'Nothing' is a slot to pass over.
     inSlot restore member lock = do
       logged <- logOn passwordFile member
       case logged of
-        Left reason -> pure (Left reason)
-        Right token -> restore (Right <$> action (Just (BuildUser member token lock))) `finally` closeToken token
+        Left reason -> pure (Just (Left reason))
+        Right token -> do
+          result <- restore (action (Just (BuildUser member token lock pool))) `finally` closeToken token
+          case refusal result of
+            Nothing -> pure (Just (Right result))
+            Just reason -> do
+              marked <- setSlotAside pool (memberUid member) reason
+              either (\problem -> Just (Right result) <$ logWarning logger problem) (const (pure Nothing)) marked
     withWaysOut reason
       | reason `elem` [groupMissingMessage group, groupEmptyMessage group, groupNoSlotsMessage group] = reason <> "; " <> waysOut
       | otherwise = reason
@@ -712,26 +762,34 @@ createPool pool = do
 slotDatabase :: FilePath -> FilePath -> UserDatabase IO Sid SlotLock
 slotDatabase pool passwordFile =
   UserDatabase
-    { udGroup = slotGroup passwordFile,
+    { udGroup = slotGroup pool passwordFile,
       udUser = fmap (fmap (\sid -> (sid, sid))) . accountSid,
       udGroups = \_ _ -> pure [],
       udTryLock = lockOpen pool,
       udRelease = closeLock
     }
 
--- | A group's SID and its members that are slots ('poolMembers'), or
--- 'Nothing' for a name that is no local group.  A group with members of
--- which none is a slot is refused, with 'groupNoSlotsMessage', where a
--- group with no members at all is the choice's to refuse
--- ('groupEmptyMessage').
-slotGroup :: FilePath -> ByteString -> IO (Maybe (Sid, [ByteString]))
-slotGroup passwordFile name = do
+-- | A group's SID and its members that are slots ('poolMembers') and not
+-- set aside ('quarantineSlot'), or 'Nothing' for a name that is no local
+-- group.  A group with members of which none is a slot is refused, with
+-- 'groupNoSlotsMessage', and so is one whose slots are all set aside, with
+-- 'allSetAsideMessage', where a group with no members at all is the
+-- choice's to refuse ('groupEmptyMessage').
+slotGroup :: FilePath -> FilePath -> ByteString -> IO (Maybe (Sid, [ByteString]))
+slotGroup pool passwordFile name = do
   found <- localGroup name
   for found $ \(sid, members) -> do
     accounts <- readPasswordFile passwordFile
     slots <- either (ioError . userError . T.unpack) (\entries -> pure (poolMembers (map fst entries) members)) accounts
     when (null slots && not (null members)) (ioError (userError (T.unpack (groupNoSlotsMessage name))))
-    pure (sid, slots)
+    available <- filterM (fmap not . accountSetAside pool) slots
+    when (null available && not (null slots)) (ioError (userError (T.unpack (allSetAsideMessage name pool))))
+    pure (sid, available)
+
+-- | Whether a slot, given its account's name, is set aside.  A name that
+-- names no account is not: the choice refuses it, saying so.
+accountSetAside :: FilePath -> ByteString -> IO Bool
+accountSetAside pool account = accountSid account >>= maybe (pure False) (slotSetAside pool)
 
 -- | A name Windows is given, from the bytes a setting or a group's member
 -- list holds: its UTF-8 text.  A name that is not UTF-8 names no account
@@ -889,6 +947,8 @@ giveToBuildUser _ _ = pure ()
 
 giveBuildDirToBuildUser user path = for_ (buildUserSid user) (`giveSlotDirectory` path)
 
+quarantineSlot user reason = setSlotAside (slotPool user) (memberUid (slotMember user)) reason
+
 handOverSlot user child = do
   token <- duplicateToken child (slotToken user)
   case token of
@@ -1023,7 +1083,7 @@ foreign import ccall unsafe "nn_winfs.h nn_token_user_sid"
 
 #else
 
-withBuildUser logger users drvPath action = case users of
+withBuildUser logger users drvPath _ action = case users of
   NoBuildUsers -> Right <$> action Nothing
   BuildUsersOf group pool -> do
     ownUids <- traverse (fmap fromIntegral) [User.getRealUserID, User.getEffectiveUserID]
@@ -1094,6 +1154,8 @@ signalDescription signal = T.pack <$> (c_nn_signal_text (fromIntegral signal) >>
 giveToBuildUser user path = setOwnerAndGroup path (fromIntegral (buUid user)) (fromIntegral (buGid user))
 
 giveBuildDirToBuildUser = giveToBuildUser
+
+quarantineSlot _ _ = pure (Right ())
 
 logOn _ _ = pure (Left unsupported)
 
