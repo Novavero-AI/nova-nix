@@ -350,7 +350,8 @@ one a command gets follows upstream's `store` setting: `--store`, else
 the `store` setting, else `NIX_REMOTE`, else `auto`, which opens the
 store directly when the process can write its state directory, and
 otherwise goes through the daemon when something is at the daemon's
-address. Collection and deletion need the store opened directly.
+address. Collection, deletion and listing the roots go through the daemon
+too, which collects as upstream's daemon does.
 
 The daemon's encoding is tested against upstream's own worker-protocol
 test data, the bytes upstream's serializer tests read and write.
