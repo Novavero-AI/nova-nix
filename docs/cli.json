@@ -1274,6 +1274,16 @@
         "name": "require-drop-supplementary-groups"
       },
       {
+        "description": "Refuse a builder on Linux the system calls that make a file setuid or setgid, and those that read or set extended attributes (default `true`)",
+        "flag": null,
+        "name": "filter-syscalls"
+      },
+      {
+        "description": "Let a builder on Linux gain privileges by running a setuid program or one with file capabilities; a build outside the sandbox, unless nova-nix runs as root, then also needs `filter-syscalls = false` (default `false`)",
+        "flag": null,
+        "name": "allow-new-privileges"
+      },
+      {
         "description": "The group whose members builds run as, one build to a member at a time, when nova-nix runs as root on Linux or macOS, and whose members may not connect to the daemon; with it empty a build runs as the user nova-nix runs as (default: `nixbld` for root, empty otherwise)",
         "flag": null,
         "name": "build-users-group"

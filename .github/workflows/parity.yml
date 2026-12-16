@@ -300,14 +300,15 @@ jobs:
         run: |
           NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/profile-cases.sh
 
-      # Two derivations over nixpkgs' stdenv, one with structured
-      # attributes, each captured by both builders and read three ways: the
-      # variables, arrays and functions bash held in the builder, the script
-      # that sets them again, and the environment of the shell `develop`
-      # starts.  Upstream downloads the stdenv's tools into /nix/store and
-      # nova-nix, in a mount namespace with a scratch directory over /nix,
-      # into that.  It runs whatever the evaluator cases found, on the row
-      # whose Nix stores get-env.sh as nova-nix does.
+      # Three derivations over nixpkgs' stdenv, one with structured
+      # attributes and one for i686-linux, each captured by both builders and
+      # read four ways: the variables, arrays and functions bash held in the
+      # builder, the script that sets them again, the environment of the
+      # shell `develop` starts, and the machine it sees.  Upstream downloads
+      # the stdenv's tools into /nix/store and nova-nix, in a mount namespace
+      # with a scratch directory over /nix, into that.  It runs whatever the
+      # evaluator cases found, on the row whose Nix stores get-env.sh as
+      # nova-nix does.
       - name: develop and print-dev-env vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.develop }}
         run: |

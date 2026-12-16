@@ -144,6 +144,7 @@ library
     Nix.Builder.Fetchzip
     Nix.Builder.Log
     Nix.Builder.LogMessage
+    Nix.Builder.Protection
     Nix.Builder.Sandbox
     Nix.Builder.Sandbox.Spawn
     Nix.Builder.Settings
@@ -356,6 +357,7 @@ library
     cbits/nn_openat2.c
     cbits/nn_unixsock.c
     cbits/nn_pipe.c
+    cbits/nn_protect.c
     cbits/nn_service.c
     cbits/nn_peer.c
     cbits/nn_bunzip.c
@@ -465,17 +467,17 @@ executable nova-nix
 -- ---------------------------------------------------------------------------
 -- Sandbox helper: the program every sandboxed build runs through.  Its
 -- core, sandbox/nova-nix-sandbox.c, reads the plan and reports a failed
--- step as every OS does, and links the backend for the OS it is built
--- for (sandbox/backend.h), which makes the sandbox: on Linux,
--- sandbox/linux.c, namespaces and a chroot, set up between their creation
--- and the builder's exec, where nova-nix itself can run nothing; on
--- macOS, sandbox/darwin.c, a profile applied in the builder's process
--- before its exec; both share sandbox/posix.c.  On Windows,
--- sandbox/windows.c starts the builder as a build slot's account, on the
--- window station of the slot's logon, in a job, and ends the slot's
--- processes before and after the build, which takes advapi32's token
--- calls.  The runtime it links is never started.  nova-nix finds it
--- beside itself.
+-- step as every OS does, and links the backend for the OS it is built for
+-- (sandbox/backend.h), which makes the sandbox: on Linux, sandbox/linux.c,
+-- namespaces and a chroot, set up between their creation and the builder's
+-- exec, where nova-nix itself can run nothing, with the protections
+-- cbits/nn_protect.c gives every Linux builder; on macOS, sandbox/darwin.c,
+-- a profile applied in the builder's process before its exec; both share
+-- sandbox/posix.c.  On Windows, sandbox/windows.c starts the builder as a
+-- build slot's account, on the window station of the slot's logon, in a
+-- job, and ends the slot's processes before and after the build, which
+-- takes advapi32's token calls.  The runtime it links is never started.
+-- nova-nix finds it beside itself.
 -- ---------------------------------------------------------------------------
 
 executable nova-nix-sandbox
@@ -487,7 +489,8 @@ executable nova-nix-sandbox
   build-depends:
       base                >= 4.22 && < 5
   if os(linux)
-    c-sources:      sandbox/linux.c sandbox/mountinfo.c sandbox/posix.c
+    c-sources:      sandbox/linux.c sandbox/mountinfo.c sandbox/posix.c cbits/nn_protect.c
+    include-dirs:   cbits
   elif os(darwin)
     c-sources:      sandbox/darwin.c sandbox/posix.c
   elif os(windows)
@@ -543,6 +546,7 @@ test-suite nova-nix-test
     Test.Store
     Test.StoreChoice
     Test.Substituter
+    Test.SyscallFilter
     Test.Trust
     Test.WindowsSandbox
     Test.Zip
@@ -559,14 +563,14 @@ test-suite nova-nix-test
   -- library renders and the mount tables it reads, the key the Linux
   -- sandbox tests plant, the wait for a process the build user tests
   -- expect killed, the number Linux names the connect system call by,
-  -- which the daemon's socket tests find a thread asleep in, and the
-  -- Windows calls the Windows sandbox tests make, which build elsewhere
-  -- as stubs.  No -std or -pedantic: GHC compiles the C it generates for
-  -- the executable's link with these options too, and the RTS headers it
-  -- includes are not strict C99; the C99-strict CI job compiles these
-  -- sources that way.
-  c-sources:        sandbox/plan.c sandbox/mountinfo.c test/cbits/sandbox_check.c test/cbits/keyring.c test/cbits/process_wait.c test/cbits/connect_syscall.c test/cbits/nn_test_sandbox_windows.c
-  include-dirs:     sandbox
+  -- which the daemon's socket tests find a thread asleep in, the run of the
+  -- builder's system call filter over one call, and the Windows calls the
+  -- Windows sandbox tests make, which build elsewhere as stubs.  No -std or
+  -- -pedantic: GHC compiles the C it generates for the executable's link
+  -- with these options too, and the RTS headers it includes are not strict
+  -- C99; the C99-strict CI job compiles these sources that way.
+  c-sources:        sandbox/plan.c sandbox/mountinfo.c test/cbits/sandbox_check.c test/cbits/keyring.c test/cbits/process_wait.c test/cbits/connect_syscall.c test/cbits/filter_check.c test/cbits/nn_test_sandbox_windows.c
+  include-dirs:     sandbox cbits
   cc-options:       -Wall -Wextra
 
   build-depends:

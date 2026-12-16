@@ -20,7 +20,13 @@ enum nn_spawn_step {
   NN_SPAWN_GROUPS = 7,
   NN_SPAWN_GID = 8,
   NN_SPAWN_UID = 9,
-  NN_SPAWN_EXEC = 10
+  NN_SPAWN_EXEC = 10,
+  NN_SPAWN_NO_NEW_PRIVILEGES = 11,
+  NN_SPAWN_NO_FILTER = 12,
+  NN_SPAWN_FILTER = 13,
+  NN_SPAWN_RULESET = 14,
+  NN_SPAWN_LANDLOCK = 15,
+  NN_SPAWN_PERSONALITY = 16
 };
 
 /* Start PROGRAM with the arguments ARGV and the environment ENVP, each
@@ -30,21 +36,24 @@ enum nn_spawn_step {
  * GROUPS, leading a session of its own, with upstream's limit on core
  * dumps (a soft limit of 0 and no hard limit, which a caller that is not
  * root is refused where its hard limit is finite, keeping its soft limit,
- * as upstream's is), the default disposition for every signal and every
- * other descriptor closed.
+ * as upstream's is), on Linux the protections the next three arguments
+ * choose, each 1 or 0, as struct nn_protection in nn_protect.h holds them,
+ * the default disposition for every signal and every other descriptor closed.
  * Answers 0 with the child's process id in *PID once the program has
  * replaced the child, or the errno of the step that failed, named in
  * *STEP, with no child left behind; EINVAL for uid 0, which is no build
  * user, and EPERM, before any child exists, for a caller that is not
  * root, which no other user may become. */
 int nn_spawn_as_user(const char *program, char *const argv[], char *const envp[], const char *cwd, int input_fd,
-                     int output_fd, unsigned int uid, unsigned int gid, int group_count, const unsigned int *groups,
-                     int *pid, int *step);
+                     int output_fd, int filter_syscalls, int allow_new_privileges, int personality_32_bit,
+                     unsigned int uid, unsigned int gid, int group_count, const unsigned int *groups, int *pid,
+                     int *step);
 
 /* Start PROGRAM as nn_spawn_as_user does, but as the user and groups the
  * caller has, which it keeps. */
 int nn_spawn_as_invoker(const char *program, char *const argv[], char *const envp[], const char *cwd, int input_fd,
-                        int output_fd, int *pid, int *step);
+                        int output_fd, int filter_syscalls, int allow_new_privileges, int personality_32_bit, int *pid,
+                        int *step);
 
 /* Send SIGKILL to every process whose user is UID, from a child that is
  * that user, as kill(-1) reaches only the processes its caller may

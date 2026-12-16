@@ -60,6 +60,7 @@ import qualified Database.SQLite.Simple as SQL
 import Foreign.C.Types (CInt (..))
 import Nix.Builder (BuildConfig (..))
 import Nix.Builder.BuildUser (ProcessPrivilege (..))
+import Nix.Builder.Protection (NewPrivileges (..), SyscallFilter (..))
 import Nix.Builder.Sandbox (SandboxMode (..))
 import Nix.Builder.Settings (MachineDefaults (..), settingsBuildConfig)
 import Nix.CacheDirectory (cacheInfoFileName, cacheInfoText, directoryUrl)
@@ -2405,6 +2406,14 @@ testDaemonBuilds = do
                 `andThen` assertEqual "added" (Set.fromList [I686_Linux, Aarch64_Linux]) (platforms (StringSetValue KeepsDefault (Set.singleton "aarch64-linux")))
                 `andThen` assertEqual "replaced" (Set.singleton (OtherPlatform "riscv64-linux")) (platforms (StringSetValue ReplacesDefault (Set.singleton "riscv64-linux")))
                 `andThen` assertEqual "not UTF-8" Set.empty (platforms (StringSetValue ReplacesDefault (Set.singleton "\xff"))),
+        runTest "settings give a build the system call filter and the new privileges they name" $
+          let chosen filtered allowed =
+                let build = settingsBuildConfig testDefaults OpeningsPerRun defaultNixConfig {ncFilterSyscalls = filtered, ncAllowNewPrivileges = allowed} defaultStoreDir
+                 in (bcSyscallFilter build, bcNewPrivileges build)
+           in assertEqual "filter-syscalls alone" (SyscallsFiltered, NewPrivilegesRefused) (chosen True False)
+                `andThen` assertEqual "neither" (SyscallsUnfiltered, NewPrivilegesRefused) (chosen False False)
+                `andThen` assertEqual "allow-new-privileges alone" (SyscallsUnfiltered, NewPrivilegesAllowed) (chosen False True)
+                `andThen` assertEqual "both" (SyscallsFiltered, NewPrivilegesAllowed) (chosen True True),
         runTest "a trusted client's extra-platforms replaces the machine's, its extra-extra-platforms adds to them, and an untrusted client's is refused with upstream's warning" $
           let current = Ops.ConnectionSettings (Proto.Verbosity 3) defaultNixConfig Nothing
               client overrides = Ops.ClientSettings False False False (Proto.Verbosity 3) 1 0 True Ops.unsetCores True (Map.fromList overrides)

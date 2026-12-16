@@ -179,6 +179,7 @@ import Nix.Builder.Buildenv (buildenvLabel, builtinBuildenvBuilder, runBuiltinBu
 import Nix.Builder.Fetchzip (attrIsTrue, builtinFetchzipBuilder, rootFor, rootedTree, unpackFailure)
 import Nix.Builder.Job (dieOnUnhandledException)
 import Nix.Builder.Log (childErrorStatus, defaultLogLines, errorOutput, execFailureOutput, logOutput, messageArgument, openLogPipe, streamBuildLog, withLogTail)
+import Nix.Builder.Protection (NewPrivileges (..), Protections (..), SyscallFilter (..), hostPersonalityFor)
 import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network, PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), SetupStage (..), backendFallback, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, renderDarwinPlan, renderPlan, rootRefusal, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, stopsBuilder, unavailableMessage)
 import Nix.Builder.Sandbox.Spawn (HelperRun (..), bytesFilePath, filePathBytes, processIsRoot, profileFilters, resolvedPath, runHelper, sandboxAvailability, sealChroot, warnFallback, withChroot)
 import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, runBuiltinUnpack, unpackLabel)
@@ -474,6 +475,12 @@ data BuildConfig = BuildConfig
     -- | Whether, and how, a spawned builder runs in a sandbox
     -- ("Nix.Builder.Sandbox").
     bcSandbox :: !SandboxConfig,
+    -- | Whether a spawned builder's system calls are filtered on Linux,
+    -- in a sandbox or out of one ("Nix.Builder.Protection").
+    bcSyscallFilter :: !SyscallFilter,
+    -- | Whether a spawned builder may gain privileges through an exec on
+    -- Linux, in a sandbox or out of one.
+    bcNewPrivileges :: !NewPrivileges,
     -- | Whom a spawned builder runs as: a build user, upstream's for a
     -- process that runs as root with @build-users-group@ set, or the user
     -- nova-nix runs as ("Nix.Builder.BuildUser").  A builtin runs in this
@@ -591,6 +598,8 @@ defaultBuildConfig dir =
       bcUnpackLimits = defaultUnpackLimits,
       bcFetchRetry = defaultFetchRetryPolicy,
       bcSandbox = defaultSandboxConfig,
+      bcSyscallFilter = SyscallsFiltered,
+      bcNewPrivileges = NewPrivilegesRefused,
       bcBuildUsers = NoBuildUsers,
       bcSecretKeyFiles = [],
       bcFailedBuilds = RemoveFailed,
@@ -1575,8 +1584,14 @@ runSpawnedBuilder config context drv identity placement buildDir plans continue 
       Left reason -> pure (Left (BuilderRefused reason))
       Right invocation -> do
         writeBuilderFiles identity invocation
-        ran <- endingBuildUser identity (runBuilderAs (buildLogger context) identity invocation)
+        protections <- protectionsFor config drv
+        ran <- endingBuildUser identity (runBuilderAs (buildLogger context) protections identity invocation)
         traverse (\() -> continue (Written (scratchPathOf config) (writableByOthers . scratchPathOf config) (outputOwnerOf identity))) ran
+
+-- | What a derivation's builder is held to on this machine besides its
+-- sandbox.
+protectionsFor :: BuildConfig -> Derivation -> IO Protections
+protectionsFor config drv = Protections (bcSyscallFilter config) (bcNewPrivileges config) <$> hostPersonalityFor (drvPlatform drv)
 
 -- | Write the files a builder reads from its build directory, each given to
 -- the build user the builder runs as, if it runs as one, as upstream gives
@@ -1602,13 +1617,14 @@ endingBuildUser identity run = case identity of
 -- | Run an unsandboxed builder as whom it runs as: as the user nova-nix
 -- runs as, through the process library on Windows ('runBuilder') and
 -- elsewhere as upstream starts one ('runAsInvoker'), or as a build user
--- ('runAsBuildUser').
-runBuilderAs :: Logger -> BuilderIdentity -> BuilderInvocation -> IO (Either BuilderFailure ())
-runBuilderAs logger identity invocation = case identity of
+-- ('runAsBuildUser'), with the protections given, which Windows has none
+-- of.
+runBuilderAs :: Logger -> Protections -> BuilderIdentity -> BuilderInvocation -> IO (Either BuilderFailure ())
+runBuilderAs logger protections identity invocation = case identity of
   AsInvoker
     | isWindows -> runBuilder logger invocation
-    | otherwise -> started (runAsInvoker logger)
-  AsBuildUser user -> started (runAsBuildUser logger user)
+    | otherwise -> started (runAsInvoker logger protections)
+  AsBuildUser user -> started (runAsBuildUser logger protections user)
   where
     started run = do
       environment <- builderEnvironment invocation
@@ -1654,6 +1670,7 @@ runSandboxedBuild config context drv identity outerBuildDir plans helper network
       -- (@startBuilder@ in local-derivation-goal.cc at 2.24.9).
       outputBytes <- traverse filePathBytes (Set.toAscList (Set.fromList (concat [[storeFile (opFinal p), scratchPathOf config p] | p <- plans])))
       builderIds <- builderIdsOf identity
+      protections <- protectionsFor config drv
       chrooted <- withChroot (buildLogger context) outerBuildDir (buGid <$> buildUserOf identity) (chrootSkeleton storeBytes (scBuildDir sandbox) network paths) $ \root -> do
         rootBytes <- filePathBytes root
         let seenLayout = BuildLayout (BuildPlace seenBuildDir buildDir) [(opName p, BuildPlace (scratchPathOf config p) (root <> scratchPathOf config p)) | p <- plans]
@@ -1672,6 +1689,7 @@ runSandboxedBuild config context drv identity outerBuildDir plans helper network
                   piCaFile = scCaFile sandbox,
                   piDevShmSize = scDevShmSize sandbox,
                   piDropGroups = scDropGroups sandbox,
+                  piProtections = protections,
                   piBuilderIds = builderIds
                 }
         case builderInvocation config drv seenLayout of

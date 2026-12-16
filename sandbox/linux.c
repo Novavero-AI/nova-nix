@@ -57,6 +57,7 @@
 
 #include "backend.h"
 #include "mountinfo.h"
+#include "nn_protect.h"
 #include "plan.h"
 #include "posix.h"
 
@@ -690,6 +691,26 @@ static pid_t raw_clone(int flags)
 #endif
 }
 
+/* Put the build's protections on this process, as upstream's child does
+ * once it is in its chroot and before it takes the builder's ids, while it
+ * has the namespace's capabilities. */
+static void protect(const struct plan *plan)
+{
+    struct nn_protection protection;
+    protection.filter_syscalls = plan->filter_syscalls;
+    protection.allow_new_privileges = plan->allow_new_privileges;
+    protection.personality_32_bit = plan->personality_32_bit;
+    switch (nn_protect(&protection)) {
+    case NN_PROTECT_DONE: return;
+    case NN_PROTECT_NO_NEW_PRIVILEGES: status_fail("no-new-privs", errno, NO_INDEX); break;
+    case NN_PROTECT_NO_FILTER: status_fail("no-filter", errno, NO_INDEX); break;
+    case NN_PROTECT_FILTER: status_fail("filter", errno, NO_INDEX); break;
+    case NN_PROTECT_RULESET: status_fail("ruleset", errno, NO_INDEX); break;
+    case NN_PROTECT_LANDLOCK: status_fail("landlock", errno, NO_INDEX); break;
+    case NN_PROTECT_PERSONALITY: status_fail("personality", errno, NO_INDEX); break;
+    }
+}
+
 static int child_main(const struct child_context *context)
 {
     const struct plan *plan = context->plan;
@@ -765,6 +786,8 @@ static int child_main(const struct child_context *context)
     if (rmdir("real-root") < 0)
         status_fail("rmdir", errno, NO_INDEX);
 
+    protect(plan);
+
     /* The sandbox's ids, which map to the plan's host ids (runChild in
      * LDG). */
     if (setgid((gid_t)plan->sandbox_gid) < 0)
@@ -799,15 +822,6 @@ static int child_main(const struct child_context *context)
      * the join refuses the builder's keyctl too. */
     if (syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, (char *)NULL) < 0 && errno != ENOSYS && errno != EPERM)
         status_fail("keyring", errno, NO_INDEX);
-
-    /* No privileges gained through the exec, from a setuid program or file
-     * capabilities a sandbox-paths entry makes reachable, as upstream's
-     * builder gains none unless allow-new-privileges is set
-     * (allowNewPrivileges in globals.hh and setupSeccomp in
-     * local-derivation-goal.cc at 2.24.9, local-settings.hh and
-     * linux-derivation-builder.cc at 2.36.0). */
-    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
-        status_fail("no-new-privs", errno, NO_INDEX);
 
     /* No core dumps (runChild in LDG).  Upstream also raises the hard limit
      * to infinity, which an unprivileged process may not; the hard limit is

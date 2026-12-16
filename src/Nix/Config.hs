@@ -276,6 +276,10 @@ data NixConfig = NixConfig
     -- it.  Its default is whether the process runs as root, which only IO
     -- can find.
     ncRequireDropSupplementaryGroups :: !(Maybe Bool),
+    -- | Upstream @filter-syscalls@.
+    ncFilterSyscalls :: !Bool,
+    -- | Upstream @allow-new-privileges@.
+    ncAllowNewPrivileges :: !Bool,
     -- | Upstream's @ssl-cert-file@, when a source sets it.  Its default
     -- comes from the environment and the files there are, which only IO
     -- can find.
@@ -421,6 +425,8 @@ defaultNixConfigFor host =
       ncSandboxBuildDir = "/build",
       ncSandboxDevShmSize = "50%",
       ncRequireDropSupplementaryGroups = Nothing,
+      ncFilterSyscalls = True,
+      ncAllowNewPrivileges = False,
       ncSslCertFile = Nothing,
       ncBuildUsersGroup = Nothing,
       ncStore = Nothing,
@@ -1021,6 +1027,8 @@ resolveName name = case baseSetting name of
       | n == sandboxBuildDirKey = Just (BytesSetting SandboxBuildDirField)
       | n == sandboxDevShmSizeKey = Just (BytesSetting SandboxDevShmSizeField)
       | n == requireDropGroupsKey = Just (BoolSetting RequireDropGroupsField)
+      | n == filterSyscallsKey = Just (BoolSetting FilterSyscallsField)
+      | n == allowNewPrivilegesKey = Just (BoolSetting AllowNewPrivilegesField)
       | n == sslCertFileKey = Just (BytesSetting SslCertFileField)
       | n == buildUsersGroupKey = Just (BytesSetting BuildUsersGroupField)
       | n == storeKey = Just (BytesSetting StoreField)
@@ -1079,6 +1087,8 @@ data BoolField
   | TraceImportFromDerivationField
   | SandboxFallbackField
   | RequireDropGroupsField
+  | FilterSyscallsField
+  | AllowNewPrivilegesField
   | UseXdgBaseDirectoriesField
   | DarwinLogSandboxViolationsField
   | KeepFailedField
@@ -1213,6 +1223,8 @@ boolFieldKey AllowImportFromDerivationField = allowImportFromDerivationKey
 boolFieldKey TraceImportFromDerivationField = traceImportFromDerivationKey
 boolFieldKey SandboxFallbackField = sandboxFallbackKey
 boolFieldKey RequireDropGroupsField = requireDropGroupsKey
+boolFieldKey FilterSyscallsField = filterSyscallsKey
+boolFieldKey AllowNewPrivilegesField = allowNewPrivilegesKey
 boolFieldKey UseXdgBaseDirectoriesField = useXdgBaseDirectoriesKey
 boolFieldKey DarwinLogSandboxViolationsField = darwinLogSandboxViolationsKey
 boolFieldKey KeepFailedField = keepFailedKey
@@ -1232,6 +1244,8 @@ getBool AllowImportFromDerivationField = Just . ncAllowImportFromDerivation
 getBool TraceImportFromDerivationField = Just . ncTraceImportFromDerivation
 getBool SandboxFallbackField = Just . ncSandboxFallback
 getBool RequireDropGroupsField = ncRequireDropSupplementaryGroups
+getBool FilterSyscallsField = Just . ncFilterSyscalls
+getBool AllowNewPrivilegesField = Just . ncAllowNewPrivileges
 getBool UseXdgBaseDirectoriesField = Just . ncUseXdgBaseDirectories
 getBool DarwinLogSandboxViolationsField = Just . ncDarwinLogSandboxViolations
 getBool KeepFailedField = Just . ncKeepFailed
@@ -1249,6 +1263,8 @@ setBool AllowImportFromDerivationField v config = config {ncAllowImportFromDeriv
 setBool TraceImportFromDerivationField v config = config {ncTraceImportFromDerivation = v}
 setBool SandboxFallbackField v config = config {ncSandboxFallback = v}
 setBool RequireDropGroupsField v config = config {ncRequireDropSupplementaryGroups = Just v}
+setBool FilterSyscallsField v config = config {ncFilterSyscalls = v}
+setBool AllowNewPrivilegesField v config = config {ncAllowNewPrivileges = v}
 setBool UseXdgBaseDirectoriesField v config = config {ncUseXdgBaseDirectories = v}
 setBool DarwinLogSandboxViolationsField v config = config {ncDarwinLogSandboxViolations = v}
 setBool KeepFailedField v config = config {ncKeepFailed = v}
@@ -1524,7 +1540,8 @@ wordsCarriage SecretKeyFilesField = everySystem
 wordsCarriage NixPathField = ClientsOwn
 
 -- | Upstream declares @require-drop-supplementary-groups@ on every system
--- but Windows and @darwin-log-sandbox-violations@ on macOS alone.
+-- but Windows, @filter-syscalls@ and @allow-new-privileges@ on Linux alone,
+-- and @darwin-log-sandbox-violations@ on macOS alone.
 boolCarriage :: BoolField -> Carriage
 boolCarriage FallbackField = InOptions
 boolCarriage SubstituteField = InOptions
@@ -1536,6 +1553,8 @@ boolCarriage AllowImportFromDerivationField = ClientsOwn
 boolCarriage TraceImportFromDerivationField = ClientsOwn
 boolCarriage SandboxFallbackField = everySystem
 boolCarriage RequireDropGroupsField = Sent (EverySystemBut [windowsOs])
+boolCarriage FilterSyscallsField = Sent (OnlySystems [linuxOs])
+boolCarriage AllowNewPrivilegesField = Sent (OnlySystems [linuxOs])
 boolCarriage UseXdgBaseDirectoriesField = ClientsOwn
 boolCarriage DarwinLogSandboxViolationsField = Sent (OnlySystems [darwinOs])
 boolCarriage KeepFailedField = InOptions
@@ -1670,6 +1689,12 @@ sandboxBuildDirKey = "sandbox-build-dir"
 sandboxDevShmSizeKey = "sandbox-dev-shm-size"
 requireDropGroupsKey = "require-drop-supplementary-groups"
 sslCertFileKey = "ssl-cert-file"
+
+-- | The settings of what a Linux builder is held to besides its sandbox
+-- ("Nix.Builder.Protection").
+filterSyscallsKey, allowNewPrivilegesKey :: ByteString
+filterSyscallsKey = "filter-syscalls"
+allowNewPrivilegesKey = "allow-new-privileges"
 
 useXdgBaseDirectoriesKey :: ByteString
 useXdgBaseDirectoriesKey = "use-xdg-base-directories"

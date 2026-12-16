@@ -40,6 +40,7 @@ import Nix.Builder (BuildConfig (..), defaultBuildConfig)
 import Nix.Builder.BuildDir (FailedBuilds (..))
 import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), ProcessPrivilege (..), buildUsersFor, buildUsersSupported, defaultBuildUsersGroup, processPrivilege, userPoolDir)
 import qualified Nix.Builder.Cores as Cores
+import Nix.Builder.Protection (NewPrivileges (..), SyscallFilter (..))
 import Nix.Builder.Sandbox (DropGroups (..), SandboxConfig (..), SandboxFallback (..), SandboxMode (..), ViolationLog (..), darwinImpureHostPrefixes, darwinSandboxPaths, parseSandboxPaths)
 import Nix.Builder.Sandbox.Spawn (bytesFilePath, filePathBytes)
 import Nix.Config (DefaultUse (..), NixConfig (..), StringSetValue (..))
@@ -134,6 +135,8 @@ settingsBuildConfig defaults scope config storeDir =
       bcCores = settingsCores defaults config,
       bcExtraPlatforms = settingsExtraPlatforms defaults config,
       bcSandbox = sandboxConfig defaults config,
+      bcSyscallFilter = if ncFilterSyscalls config then SyscallsFiltered else SyscallsUnfiltered,
+      bcNewPrivileges = if ncAllowNewPrivileges config then NewPrivilegesAllowed else NewPrivilegesRefused,
       bcBuildUsers = maybe NoBuildUsers (\pool -> buildUsersFor privilege pool (fromMaybe (defaultBuildUsersGroup privilege) (ncBuildUsersGroup config))) (mdUserPool defaults),
       bcSecretKeyFiles = ncSecretKeyFiles config,
       bcFailedBuilds = if ncKeepFailed config then KeepFailed else RemoveFailed,

@@ -173,7 +173,16 @@ static int parse_linux_singletons(struct tokens *cursor, struct plan *plan)
         return 0;
     if (!read_value(cursor, "network", &value) || !parse_choice(value, "private", "host", &plan->private_network))
         return 0;
-    return read_value(cursor, "drop-groups", &value) && parse_choice(value, "require", "tolerate", &plan->require_drop_groups);
+    if (!read_value(cursor, "drop-groups", &value)
+        || !parse_choice(value, "require", "tolerate", &plan->require_drop_groups))
+        return 0;
+    if (!read_value(cursor, "system-calls", &value) || !parse_choice(value, "filtered", "any", &plan->filter_syscalls))
+        return 0;
+    if (!read_value(cursor, "new-privileges", &value)
+        || !parse_choice(value, "allowed", "refused", &plan->allow_new_privileges))
+        return 0;
+    return read_value(cursor, "personality", &value)
+        && parse_choice(value, "linux32", "own", &plan->personality_32_bit);
 }
 
 /* What a Darwin plan gives for each build user id when the builder runs

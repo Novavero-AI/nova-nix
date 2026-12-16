@@ -55,6 +55,7 @@ import Foreign.C.Types (CInt (..), CUInt (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr)
 import qualified Nix.Builder as Builder
+import Nix.Builder.Protection (NewPrivileges (..))
 import qualified Nix.Builder.Sandbox.Spawn as Spawn
 import Nix.Logger (plainLogger)
 import Nix.Store (Store (..), closeStore, openStore)
@@ -330,6 +331,21 @@ rootChecks helper busybox root group = do
                   `andThen` assertEqual "its own session" pid session
                   `andThen` owner
               _ -> Fail ("the build wrote " <> T.pack (show written)),
+        -- Root puts the filter on before the build user's ids are taken, so
+        -- it needs no promise that the builder gains no privileges.
+        if System.Info.os == "linux"
+          then runTestM "an unsandboxed build as a build user gains no privileges and has its system calls filtered, and keeps the filter with allow-new-privileges on" $ do
+            let held config sp = do
+                  built <- build config store sp "grep -E '^(NoNewPrivs|Seccomp):' /proc/self/status > $out"
+                  case built of
+                    Builder.BuildSuccess _ -> Right <$> BS.readFile (onDisk sp)
+                    Builder.BuildFailure message _ -> pure (Left (bytesText message))
+            byDefault <- held (unsandboxed store) (outPath 'm' "protected")
+            allowed <- held (unsandboxed store) {Builder.bcNewPrivileges = NewPrivilegesAllowed} (outPath 'n' "privileged")
+            pure $
+              assertEqual "by default" (Right "NoNewPrivs:\t1\nSeccomp:\t2\n") byDefault
+                `andThen` assertEqual "allow-new-privileges" (Right "NoNewPrivs:\t0\nSeccomp:\t2\n") allowed
+          else runTest "an unsandboxed build's protections as a build user (skipped: Linux's alone)" Pass,
         if sandboxAvailable
           then runTestM "a sandboxed build runs as the sandbox's user, which maps to a member of the build users' group, and its output is root's and read-only" $ do
             let sp = outPath 'b' "sandboxed-uid"

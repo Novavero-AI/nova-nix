@@ -158,8 +158,9 @@ altered.
 ### What nova-nix does not implement
 
 - Flakes, `nix-shell` and `nix-env`, and `builtins.fetchMercurial`.
-- A sandbox on Windows, and on macOS unless `sandbox = true`. On Linux a build
-  is sandboxed as upstream's is, without upstream's seccomp filter.
+- A sandbox on Windows, and on macOS unless `sandbox = true`.
+- The system call filter on Linux for processors other than x86, ARM and
+  64-bit RISC-V. A build there is refused unless `filter-syscalls` is off.
 - A multi-user install on Windows that builds as separate accounts: `nova-nix
   daemon install` registers the daemon as a service that starts at boot, keeps
   the store and makes the build accounts, but its builds do not yet run as

@@ -21,6 +21,7 @@ module Nix.Develop.Environment
     AttrsFiles (..),
     parseBuildEnvironment,
     buildEnvironmentJson,
+    environmentSystem,
 
     -- * The environment script
     ignoreVars,
@@ -56,6 +57,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Nix.Derivation (Platform, currentPlatform, textToPlatform)
 import Nix.Json (Json (..), parseJson)
 
 -- ---------------------------------------------------------------------------
@@ -198,6 +200,16 @@ buildEnvironmentJson env =
     typed kind value = JsonObject (Map.fromList [(typeMember, JsonString kind), (valueMember, value)])
     attrsFilesJson files =
       JsonObject (Map.fromList [(attrsShMember, JsonString (attrsSh files)), (attrsJsonMember, JsonString (attrsJson files))])
+
+-- | The system a shell in a captured environment runs programs for: what
+-- the environment's @system@ variable names, or nova-nix's own where it has
+-- none, as upstream takes it.
+environmentSystem :: BuildEnvironment -> Either Text Platform
+environmentSystem = maybe (Right currentPlatform) (fmap textToPlatform . stringValue) . Map.lookup systemVariable . beVariables
+
+-- | The variable naming a derivation's system.
+systemVariable :: Text
+systemVariable = "system"
 
 -- ---------------------------------------------------------------------------
 -- The environment script

@@ -140,6 +140,7 @@ module Nix.Builder.Sandbox
     darwinSetupFailureMessage,
     fallbackWarning,
     setupContext,
+    protectionFailureMessage,
     errnoDescription,
     errnoSuffix,
     HelperOutcome (..),
@@ -164,6 +165,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word32, Word64)
 import Foreign.C.Error (Errno (..), eNOENT, eNOTDIR, ePERM, errnoToIOError)
 import GHC.IO.Exception (IOException (ioe_description))
+import Nix.Builder.Protection (NewPrivileges (..), Personality (..), ProtectionStep (..), Protections (..), SyscallFilter (..))
 import Nix.Derivation (Derivation, fixedOutput)
 import Nix.Realise (derivationAttrs, derivationBoolAttr, derivationStringAttr, derivationStringsAttr)
 import Nix.Store.Access (Sid, sidText)
@@ -531,6 +533,7 @@ data PlanInputs = PlanInputs
     piCaFile :: !(Maybe ByteString),
     piDevShmSize :: !ByteString,
     piDropGroups :: !DropGroups,
+    piProtections :: !Protections,
     -- | Whom the builder runs as outside the sandbox.
     piBuilderIds :: !BuilderIds
   }
@@ -563,6 +566,7 @@ data SandboxPlan = SandboxPlan
     planDevShmSize :: !ByteString,
     planNetwork :: !Network,
     planDropGroups :: !DropGroups,
+    planProtections :: !Protections,
     planBuilderIds :: !BuilderIds,
     -- | In the order they are made, which is the targets' sorted order,
     -- as upstream walks its @pathsInChroot@ map, so a directory is bound
@@ -628,6 +632,7 @@ sandboxPlan inputs
             planDevShmSize = piDevShmSize inputs,
             planNetwork = piNetwork inputs,
             planDropGroups = piDropGroups inputs,
+            planProtections = piProtections inputs,
             planBuilderIds = piBuilderIds inputs,
             planBinds = [Bind target source access presence resolution | (target, Entry source access presence resolution) <- Map.toAscList withHostPaths],
             planEnvironment = piEnvironment inputs
@@ -664,7 +669,7 @@ outsideSandboxMessage target = "the sandbox path '" <> TE.decodeUtf8Lenient targ
 -- | The first line of a plan, which names the format's version.  The
 -- helper refuses any other.
 planVersionLine :: ByteString
-planVersionLine = "nova-nix-sandbox-plan 5\n"
+planVersionLine = "nova-nix-sandbox-plan 6\n"
 
 -- | A plan as the helper reads it, given its tokens: the version line, a
 -- line holding the length in bytes of the rest, then each token, its
@@ -697,7 +702,10 @@ renderPlan plan =
           ["host-uid", BS8.pack (show (builderUid (planBuilderIds plan)))],
           ["host-gid", BS8.pack (show (builderGid (planBuilderIds plan)))],
           ["network", networkToken (planNetwork plan)],
-          ["drop-groups", dropGroupsToken (planDropGroups plan)]
+          ["drop-groups", dropGroupsToken (planDropGroups plan)],
+          ["system-calls", syscallFilterToken (prSyscallFilter (planProtections plan))],
+          ["new-privileges", newPrivilegesToken (prNewPrivileges (planProtections plan))],
+          ["personality", personalityToken (prPersonality (planProtections plan))]
         ]
         ++ concatMap bindTokens (planBinds plan)
         ++ concatMap (\entry -> ["env", entry]) (planEnvironment plan)
@@ -709,6 +717,15 @@ renderPlan plan =
     dropGroupsToken groups = case groups of
       RequireDropGroups -> "require"
       TolerateKeptGroups -> "tolerate"
+    syscallFilterToken syscalls = case syscalls of
+      SyscallsFiltered -> "filtered"
+      SyscallsUnfiltered -> "any"
+    newPrivilegesToken privileges = case privileges of
+      NewPrivilegesRefused -> "refused"
+      NewPrivilegesAllowed -> "allowed"
+    personalityToken personality = case personality of
+      OwnPersonality -> "own"
+      Linux32Personality -> "linux32"
     bindTokens bind = ["bind", bindTarget bind, bindSource bind, bindFlags bind]
     bindFlags bind = case flagLetters bind of
       "" -> "-"
@@ -1419,11 +1436,16 @@ data SetupStage
   | StageChroot
   | StageUmount
   | StageRmdir
+  | StageNoNewPrivs
+  | StageNoFilter
+  | StageFilter
+  | StageRuleset
+  | StageLandlock
+  | StagePersonality
   | StageSetgid
   | StageSetuid
   | StageChdir
   | StageKeyring
-  | StageNoNewPrivs
   | StageExec
   deriving (Eq, Show, Enum, Bounded)
 
@@ -1464,11 +1486,16 @@ setupStageName stage = case stage of
   StageChroot -> "chroot"
   StageUmount -> "umount"
   StageRmdir -> "rmdir"
+  StageNoNewPrivs -> "no-new-privs"
+  StageNoFilter -> "no-filter"
+  StageFilter -> "filter"
+  StageRuleset -> "ruleset"
+  StageLandlock -> "landlock"
+  StagePersonality -> "personality"
   StageSetgid -> "setgid"
   StageSetuid -> "setuid"
   StageChdir -> "chdir"
   StageKeyring -> "keyring"
-  StageNoNewPrivs -> "no-new-privs"
   StageExec -> "exec"
 
 -- | A step of @nova-nix-sandbox run@ that can fail on Windows, whose
@@ -1747,11 +1774,16 @@ setupFailureMessage plan program record =
     StageChroot -> sys ("cannot change root directory to '" <> shown (planRoot plan) <> "'")
     StageUmount -> sys "cannot unmount real root filesystem"
     StageRmdir -> sys "cannot remove real-root directory"
+    StageNoNewPrivs -> protection NoNewPrivilegesStep
+    StageNoFilter -> protection NoFilterStep
+    StageFilter -> protection FilterStep
+    StageRuleset -> protection RulesetStep
+    StageLandlock -> protection LandlockStep
+    StagePersonality -> protection PersonalityStep
     StageSetgid -> sys "setgid failed"
     StageSetuid -> sys "setuid failed"
     StageChdir -> sys ("changing into '" <> shown hostBuildDir <> "'")
     StageKeyring -> sys "unable to join a new session keyring"
-    StageNoNewPrivs -> sys "unable to set 'no new privileges'"
     StageExec -> sys ("executing '" <> shown program <> "'")
   where
     sys message = message <> errnoSuffix (recordErrno record)
@@ -1759,9 +1791,23 @@ setupFailureMessage plan program record =
     -- Upstream names the build directory on the host there (@runChild@ in
     -- LDG).
     hostBuildDir = maybe (planBuildDir plan) bindSource (find ((== planBuildDir plan) . bindTarget) (planBinds plan))
+    protection step = protectionFailureMessage step (recordErrno record)
     procFile name = "/proc/" <> maybe "" (T.pack . show) (recordIndex record) <> "/" <> name
     inRoot path = shown (planRoot plan <> path)
     shown = TE.decodeUtf8Lenient
+
+-- | A protection that could not be put on a builder, with the @errno@ it
+-- failed with, in upstream's words.
+protectionFailureMessage :: ProtectionStep -> Int -> Text
+protectionFailureMessage step number = case step of
+  NoNewPrivilegesStep -> sys "failed to set PR_SET_NO_NEW_PRIVS"
+  NoFilterStep -> "seccomp is not supported on this platform; you can bypass this error by setting the option 'filter-syscalls' to false, but note that untrusted builds can then create setuid binaries!"
+  FilterStep -> sys "unable to load seccomp BPF program"
+  RulesetStep -> sys "failed to create a landlock ruleset"
+  LandlockStep -> sys "failed to apply landlock"
+  PersonalityStep -> sys "cannot set 32-bit personality"
+  where
+    sys message = message <> errnoSuffix number
 
 -- | The line of context upstream puts before a failure of the builder's
 -- process before its exec (@LocalDerivationGoal::startBuilder@ at 2.24.9,

@@ -15,6 +15,7 @@ import Control.Applicative ((<|>))
 import Control.Exception
   ( AsyncException (UserInterrupt),
     bracket,
+    catch,
     displayException,
     finally,
     handle,
@@ -60,6 +61,7 @@ import Nix.Builder
     substituteFromCaches,
   )
 import Nix.Builder.Buildenv (Activity (..))
+import Nix.Builder.Protection (adoptPersonality, hostPersonalityFor)
 import Nix.Builder.Sandbox (renderSandboxMode)
 import Nix.Builder.Sandbox.Spawn (filePathBytes)
 import Nix.Builder.Settings
@@ -196,6 +198,7 @@ import Nix.Develop.Environment
     Shell (..),
     buildEnvironmentJson,
     environmentScript,
+    environmentSystem,
     parseBuildEnvironment,
     renderRcfile,
   )
@@ -2034,9 +2037,11 @@ checkExecWrappers = Map.traverseWithKey check
 -- files outlives the shell, as upstream's does, and the rcfile removes
 -- itself; on Windows nova-nix removes the directory and the rcfile once the
 -- shell has ended, a removal that fails reported and not changing the
--- shell's status.  A shell on Windows runs in the console's code page as it
--- was when nova-nix started ('withStartingCodePage'), not in the UTF-8
--- nova-nix writes in.
+-- shell's status.  On Linux the shell has the personality the environment's
+-- system expects, as upstream's has, so under a 32-bit system @uname@ names
+-- the 32-bit machine.  A shell on Windows runs in the console's code page
+-- as it was when nova-nix started ('withStartingCodePage'), not in the
+-- UTF-8 nova-nix writes in.
 developCommand :: StartingConsole -> NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> Maybe T.Text -> DevelopArgs -> IO ()
 developCommand console config opts store openings dataDir target attrPath args = do
   command <- traverse (traverse (commandLineBytes "--command")) (daCommand args)
@@ -2045,6 +2050,7 @@ developCommand console config opts store openings dataDir target attrPath args =
   (gcroot, environment, captured) <- captureEnvironment "develop" config opts store openings dataDir target attrPath
   spawn <- shellSpawn currentHost config opts openings (commandStoreDir store) captured
   program <- either failError pure (shellProgramFor currentHost spawn (commandStoreDir store) (drvBuilder captured))
+  personality <- either failError hostPersonalityFor (environmentSystem environment)
   cwd <- getCurrentDirectory >>= filePathBytes
   status <- bracket (makeTemporaryDirectory developHost developDirectoryPrefix) removeAfterShell $ \attrsDir -> do
     script <- either failError pure (environmentScript (ScriptDirectories cwd attrsDir) environment)
@@ -2054,10 +2060,13 @@ developCommand console config opts store openings dataDir target attrPath args =
     writeScriptFiles script
     when (null (scriptFiles script)) (removeHostPath attrsDir)
     bracket (createRcfile developHost (\path -> renderRcfile (Shell path mode program (rcfileRemovalFor currentHost)) script)) removeAfterShell $ \rcfile -> do
+      adoptPersonality personality `catch` (failError . personalityFailure)
       started <- withStartingCodePage console (try (runShell developHost program (shellArguments mode rcfile) shellEnv))
       either (failWith . execFailure program) pure started
   exitWith status
   where
+    personalityFailure :: IOException -> T.Text
+    personalityFailure failure = "cannot set 32-bit personality: " <> T.pack (ioe_description failure)
     execFailure :: BS.ByteString -> IOException -> T.Text
     execFailure program failure = "error: unable to execute '" <> TE.decodeUtf8Lenient program <> "': " <> T.pack (ioe_description failure)
 

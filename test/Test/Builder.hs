@@ -17,6 +17,7 @@ module Test.Builder
     sandboxFallbackChild,
     testSandboxFallbackIO,
     testLinuxSandboxIO,
+    testLinuxProtectionsIO,
     testDarwinSandboxIO,
     sandboxEscapeChildFlag,
     sandboxEscapeChild,
@@ -153,6 +154,7 @@ import Foreign.C.Error
     eMFILE,
     eNOENT,
     eNOTDIR,
+    ePERM,
     errnoToIOError,
     getErrno,
   )
@@ -255,6 +257,7 @@ import Nix.Builder.Log
     withLogTail,
   )
 import Nix.Builder.LogMessage (BuilderLine (..), classifyBuilderLine)
+import Nix.Builder.Protection (NewPrivileges (..), Personality (..), Protections (..), SyscallFilter (..), personalityFor)
 import qualified Nix.Builder.Sandbox as Sandbox
 import qualified Nix.Builder.Sandbox.Spawn as Spawn
 import Nix.Builder.Unpack
@@ -472,6 +475,7 @@ import System.Timeout (timeout)
 import Test.CharacterWidth (headerColumns, readWidthTables)
 import Test.Harness
   ( TestResult (..),
+    allFailures,
     andThen,
     assertEqual,
     assertLeft,
@@ -1147,6 +1151,17 @@ testSandboxPure = do
               `andThen` assertEqual "defaults" (True, "/build", "50%", Nothing, Nothing) (fields Config.defaultNixConfig)
               `andThen` assertEqual "sandbox unset" Nothing (ncSandbox Config.defaultNixConfig)
               `andThen` assertEqual "extra- reaches no scalar" (Right Config.defaultNixConfig) (Config.resolveConfig [Config.ConfigAssignment "extra-sandbox-build-dir" "/x"]),
+      runTest "filter-syscalls is on and allow-new-privileges off until a source sets them" $
+        let fields config = (ncFilterSyscalls config, ncAllowNewPrivileges config)
+         in assertEqual "defaults" (True, False) (fields Config.defaultNixConfig)
+              `andThen` assertEqual "set" (Right (False, True)) (fields <$> Config.resolveConfig [Config.ConfigAssignment "filter-syscalls" "false", Config.ConfigAssignment "allow-new-privileges" "true"]),
+      runTest "a build has the 32-bit personality for i686-linux on an x86_64 kernel and for 32-bit ARM Linux, and nova-nix's own for any other system" $
+        let onX86_64 = personalityFor X86_64_Linux "x86_64"
+         in assertEqual "i686 on x86_64" Linux32Personality (onX86_64 I686_Linux)
+              `andThen` assertEqual "i686, nova-nix an i686 program on an x86_64 kernel" Linux32Personality (personalityFor I686_Linux "x86_64" I686_Linux)
+              `andThen` assertEqual "i686 on i686" OwnPersonality (personalityFor I686_Linux "i686" I686_Linux)
+              `andThen` assertEqual "ARM" [Linux32Personality, Linux32Personality, Linux32Personality] (map (personalityFor Aarch64_Linux "aarch64" . OtherPlatform) ["armv7l-linux", "armv6l-linux", "armv5tel-linux"])
+              `andThen` assertEqual "the rest" [OwnPersonality, OwnPersonality, OwnPersonality] (map onX86_64 [X86_64_Linux, Aarch64_Linux, OtherPlatform "x86_64-v3-linux"]),
       runTest "build, eval and trust take upstream's sandbox flags, its older names meaning --relaxed-sandbox as upstream's do, the later flag winning" $
         let mode args = Cli.optSandbox <$> Cli.parseArgs args
          in foldr
@@ -1250,17 +1265,18 @@ testSandboxPure = do
                           && and (zipWith (<) targets (drop 1 targets))
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       runTest "a plan renders as the helper reads it: the version line, the length of the rest, then the backend, keys and values, each its length, a colon, its bytes and a NUL" $
-        let plan = Sandbox.SandboxPlan "/r" "/build" "50%" Sandbox.PrivateNetwork Sandbox.TolerateKeptGroups (Sandbox.BuilderIds 30001 30000) [Sandbox.Bind "/b" "/s" Sandbox.ReadOnlyBind Sandbox.OptionalPath Sandbox.SourceResolved, Sandbox.Bind "/t" "/u" Sandbox.ReadWriteBind Sandbox.RequiredPath Sandbox.SourceAsGiven] ["LD_PRELOAD=/x.so", "out=/nix/store/o"]
+        let plan = Sandbox.SandboxPlan "/r" "/build" "50%" Sandbox.PrivateNetwork Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 30001 30000) [Sandbox.Bind "/b" "/s" Sandbox.ReadOnlyBind Sandbox.OptionalPath Sandbox.SourceResolved, Sandbox.Bind "/t" "/u" Sandbox.ReadWriteBind Sandbox.RequiredPath Sandbox.SourceAsGiven] ["LD_PRELOAD=/x.so", "out=/nix/store/o"]
             body =
               BS.concat
                 [ "7:backend\NUL5:linux\NUL",
                   "4:root\NUL2:/r\NUL9:build-dir\NUL6:/build\NUL12:dev-shm-size\NUL3:50%\NUL",
                   "11:sandbox-uid\NUL4:1000\NUL11:sandbox-gid\NUL3:100\NUL8:host-uid\NUL5:30001\NUL8:host-gid\NUL5:30000\NUL",
                   "7:network\NUL7:private\NUL11:drop-groups\NUL8:tolerate\NUL",
+                  "12:system-calls\NUL8:filtered\NUL14:new-privileges\NUL7:refused\NUL11:personality\NUL3:own\NUL",
                   "4:bind\NUL2:/b\NUL2:/s\NUL3:roc\NUL4:bind\NUL2:/t\NUL2:/u\NUL1:-\NUL",
                   "3:env\NUL16:LD_PRELOAD=/x.so\NUL3:env\NUL16:out=/nix/store/o\NUL"
                 ]
-         in assertEqual "bytes" ("nova-nix-sandbox-plan 5\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body) (Sandbox.renderPlan plan),
+         in assertEqual "bytes" ("nova-nix-sandbox-plan 6\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body) (Sandbox.renderPlan plan),
       runTestM "a rendered plan reads back into exactly its fields, whatever bytes they hold" $ do
         result <-
           QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
@@ -1281,7 +1297,7 @@ testSandboxPure = do
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       runTestM "the helper's parser takes the backend, each key once and in order, then binds, then entries, and nothing else" $ do
         let framed = BS.concat . map planToken
-            singletons = ["backend", "linux", "root", "/r", "build-dir", "/build", "dev-shm-size", "50%", "sandbox-uid", "1000", "sandbox-gid", "100", "host-uid", "501", "host-gid", "20", "network", "private", "drop-groups", "tolerate"]
+            singletons = ["backend", "linux", "root", "/r", "build-dir", "/build", "dev-shm-size", "50%", "sandbox-uid", "1000", "sandbox-gid", "100", "host-uid", "501", "host-gid", "20", "network", "private", "drop-groups", "tolerate", "system-calls", "filtered", "new-privileges", "refused", "personality", "own"]
             bind = ["bind", "/t", "/s", "r"]
             entry value = ["env", value]
             -- Entries upstream's execve passes as they are: an empty name,
@@ -1354,7 +1370,7 @@ testSandboxPure = do
                 Right (Just record) -> QC.property (Sandbox.recordErrno record >= 0)
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       runTest "a failed step is upstream's words, naming the paths a bind's index points at" $
-        let plan = Sandbox.SandboxPlan "/r" "/build" "50%" Sandbox.PrivateNetwork Sandbox.TolerateKeptGroups (Sandbox.BuilderIds 501 20) [Sandbox.Bind "/b" "/s" Sandbox.ReadOnlyBind Sandbox.RequiredPath Sandbox.SourceAsGiven, Sandbox.Bind "/build" "/state/builds/h" Sandbox.ReadWriteBind Sandbox.RequiredPath Sandbox.SourceAsGiven, Sandbox.Bind "/t" "/u" Sandbox.ReadWriteBind Sandbox.RequiredPath Sandbox.SourceAsGiven] []
+        let plan = Sandbox.SandboxPlan "/r" "/build" "50%" Sandbox.PrivateNetwork Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 501 20) [Sandbox.Bind "/b" "/s" Sandbox.ReadOnlyBind Sandbox.RequiredPath Sandbox.SourceAsGiven, Sandbox.Bind "/build" "/state/builds/h" Sandbox.ReadWriteBind Sandbox.RequiredPath Sandbox.SourceAsGiven, Sandbox.Bind "/t" "/u" Sandbox.ReadWriteBind Sandbox.RequiredPath Sandbox.SourceAsGiven] []
             message stage number index = Sandbox.setupFailureMessage plan "/bin/sh" (Sandbox.StatusRecord stage number index)
          in assertEqual "bind" "while setting up the build environment: bind mount from '/u' to '/r/t' failed: No such file or directory" (message Sandbox.StageBind 2 (Just 2))
               `andThen` assertEqual "build directory" "while setting up the build environment: changing into '/state/builds/h': No such file or directory" (message Sandbox.StageChdir 2 Nothing)
@@ -1362,9 +1378,11 @@ testSandboxPure = do
               `andThen` assertEqual "source" "while setting up the build environment: getting attributes of path '/s': No such file or directory" (message Sandbox.StageBindSource 2 (Just 0))
               `andThen` assertEqual "setgroups refused" "while setting up the build environment: setgroups failed. Set the require-drop-supplementary-groups option to false to skip this step." (message Sandbox.StageSetgroups 1 Nothing)
               `andThen` assertEqual "clone" "while setting up the build environment: unable to start build process" (message Sandbox.StageClone 1 Nothing)
+              `andThen` assertEqual "filter" "while setting up the build environment: unable to load seccomp BPF program: Permission denied" (message Sandbox.StageFilter 13 Nothing)
+              `andThen` assertEqual "no filter" "while setting up the build environment: seccomp is not supported on this platform; you can bypass this error by setting the option 'filter-syscalls' to false, but note that untrusted builds can then create setuid binaries!" (message Sandbox.StageNoFilter 38 Nothing)
               `andThen` assertEqual "exec" "while setting up the build environment: executing '/bin/sh': No such file or directory" (message Sandbox.StageExec 2 Nothing),
       runTest "a run of the helper is a failed step when it reports one, else the builder's exit, unless the plan never reached it" $
-        let plan = Sandbox.SandboxPlan "/r" "/build" "50%" Sandbox.PrivateNetwork Sandbox.TolerateKeptGroups (Sandbox.BuilderIds 501 20) [] []
+        let plan = Sandbox.SandboxPlan "/r" "/build" "50%" Sandbox.PrivateNetwork Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 501 20) [] []
             outcome = Sandbox.helperOutcome Sandbox.StageExec Sandbox.setupStageName (Sandbox.setupFailureMessage plan "/bin/sh")
          in assertEqual "record" (Sandbox.SetupIncomplete "while setting up the build environment: cannot set host name: Operation not permitted") (outcome (Right ()) (ExitFailure 1) "hostname 1 -1\n")
               `andThen` assertEqual "builder" (Sandbox.BuilderRan (ExitFailure 3)) (outcome (Right ()) (ExitFailure 3) "")
@@ -1534,7 +1552,7 @@ testSandboxPure = do
                   "5:param\NUL14:_NIX_BUILD_TOP\NUL2:/b\NUL",
                   "3:env\NUL16:out=/nix/store/o\NUL"
                 ]
-            rendered body = "nova-nix-sandbox-plan 5\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body
+            rendered body = "nova-nix-sandbox-plan 6\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body
          in assertEqual "as the invoking user" (rendered (framedBody "9:build-uid\NUL1:-\NUL9:build-gid\NUL1:-\NUL")) (Sandbox.renderDarwinPlan plan)
               `andThen` assertEqual "as a build user" (rendered (framedBody "9:build-uid\NUL3:301\NUL9:build-gid\NUL5:30000\NUL")) (Sandbox.renderDarwinPlan plan {Sandbox.darwinPlanBuildUser = Just (Sandbox.BuilderIds 301 30000)}),
       runTestM "the helper's parser reads a rendered macOS plan back into exactly its fields, and refuses one it cannot use" $ do
@@ -1603,7 +1621,7 @@ testSandboxPure = do
                       "10:memory-cap\NUL9:268435456\NUL",
                       "3:env\NUL15:PATH=C:\\Windows\NUL"
                     ]
-             in assertEqual "bytes" ("nova-nix-sandbox-plan 5\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body) (Sandbox.renderWindowsPlan plan),
+             in assertEqual "bytes" ("nova-nix-sandbox-plan 6\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body) (Sandbox.renderWindowsPlan plan),
       runTestM "the helper's parser reads a rendered Windows plan back into exactly its fields, and refuses one it cannot use" $ do
         result <-
           QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
@@ -1858,6 +1876,11 @@ windowsPlanUsable plan =
       _ -> "\\\\" `BS.isPrefixOf` path
     isAsciiLetter letter = letter `elem` (['A' .. 'Z'] ++ ['a' .. 'z'])
 
+-- | The protections upstream's default settings give a build for this
+-- machine's own system.
+strictProtections :: Protections
+strictProtections = Protections SyscallsFiltered NewPrivilegesRefused OwnPersonality
+
 -- | A plan's inputs with nothing in them but a root and a build directory.
 sandboxPlanInputs :: Sandbox.PlanInputs
 sandboxPlanInputs =
@@ -1875,6 +1898,7 @@ sandboxPlanInputs =
       Sandbox.piCaFile = Nothing,
       Sandbox.piDevShmSize = "50%",
       Sandbox.piDropGroups = Sandbox.TolerateKeptGroups,
+      Sandbox.piProtections = strictProtections,
       Sandbox.piBuilderIds = Sandbox.BuilderIds 501 20
     }
 
@@ -1912,13 +1936,18 @@ readRenderedPlan bytes = do
   guard (declared == BS.length body)
   tokens <- splitTokens body
   case tokens of
-    "backend" : "linux" : "root" : root : "build-dir" : buildDir : "dev-shm-size" : shm : "sandbox-uid" : uid : "sandbox-gid" : gid : "host-uid" : hostUid : "host-gid" : hostGid : "network" : network : "drop-groups" : groups : sections -> do
+    "backend" : "linux" : "root" : root : "build-dir" : buildDir : "dev-shm-size" : shm : "sandbox-uid" : uid : "sandbox-gid" : gid : "host-uid" : hostUid : "host-gid" : hostGid : "network" : network : "drop-groups" : groups : "system-calls" : syscalls : "new-privileges" : privileges : "personality" : personality : sections -> do
       guard (uid == BS8.pack (show Sandbox.sandboxUid) && gid == BS8.pack (show Sandbox.sandboxGid))
       builderIds <- Sandbox.BuilderIds <$> readMaybe (BS8.unpack hostUid) <*> readMaybe (BS8.unpack hostGid)
       networkRead <- lookup network [("private", Sandbox.PrivateNetwork), ("host", Sandbox.HostNetwork)]
       groupsRead <- lookup groups [("require", Sandbox.RequireDropGroups), ("tolerate", Sandbox.TolerateKeptGroups)]
+      protections <-
+        Protections
+          <$> lookup syscalls [("filtered", SyscallsFiltered), ("any", SyscallsUnfiltered)]
+          <*> lookup privileges [("refused", NewPrivilegesRefused), ("allowed", NewPrivilegesAllowed)]
+          <*> lookup personality [("own", OwnPersonality), ("linux32", Linux32Personality)]
       (binds, entries) <- readSections sections
-      pure (Sandbox.SandboxPlan root buildDir shm networkRead groupsRead builderIds binds entries)
+      pure (Sandbox.SandboxPlan root buildDir shm networkRead groupsRead protections builderIds binds entries)
     _ -> Nothing
   where
     splitTokens remaining
@@ -1973,6 +2002,7 @@ genPlanAnyBytes =
     <*> genText
     <*> QC.elements [Sandbox.PrivateNetwork, Sandbox.HostNetwork]
     <*> QC.elements [Sandbox.RequireDropGroups, Sandbox.TolerateKeptGroups]
+    <*> genProtections
     <*> (Sandbox.BuilderIds <$> QC.choose (0, idMax) <*> QC.choose (0, idMax))
     <*> few
       ( Sandbox.Bind
@@ -1988,6 +2018,14 @@ genPlanAnyBytes =
     usable = BS.filter (/= 0) <$> genPlanBytes
     genPath = QC.frequency [(12, ("/" <>) <$> usable), (1, genPlanBytes)]
     genText = QC.frequency [(12, usable), (1, genPlanBytes)]
+
+-- | Any protections.
+genProtections :: QC.Gen Protections
+genProtections =
+  Protections
+    <$> QC.elements [SyscallsFiltered, SyscallsUnfiltered]
+    <*> QC.elements [NewPrivilegesRefused, NewPrivilegesAllowed]
+    <*> QC.elements [OwnPersonality, Linux32Personality]
 
 -- | A plan with every NUL taken out of its fields.
 withoutNuls :: Sandbox.SandboxPlan -> Sandbox.SandboxPlan
@@ -2374,6 +2412,11 @@ linuxSandboxConfig helper busyboxBytes =
       Sandbox.scPaths = [Sandbox.SandboxPath "/bin/sh" busyboxBytes Sandbox.RequiredPath, Sandbox.SandboxPath "/bin/busybox" busyboxBytes Sandbox.RequiredPath],
       Sandbox.scHelper = Just helper
     }
+
+-- | A sandbox whose builds can run the host's @\/usr\/bin\/python3@, for the
+-- system calls busybox has no program for.
+withHostPython :: Sandbox.SandboxConfig -> Sandbox.SandboxConfig
+withHostPython sandbox = sandbox {Sandbox.scPaths = Sandbox.scPaths sandbox ++ Sandbox.parseSandboxPaths (Set.fromList ["/usr", "/lib", "/lib64?"])}
 
 -- | The flag that makes the test binary a process that runs two builds
 -- under @sandbox = true@ with no helper, so each falls back.
@@ -3061,16 +3104,130 @@ testDarwinSandboxBody helper = do
 testLinuxSandboxIO :: IO [Bool]
 testLinuxSandboxIO = do
   putStrLn "builder/sandbox-linux"
+  withLinuxSandboxTools testLinuxSandboxBody
+
+-- | Run a group with the helper and the busybox this run names for the
+-- Linux sandbox, skipped with neither named and failed with a name that is
+-- no file.
+withLinuxSandboxTools :: (FilePath -> FilePath -> IO [Bool]) -> IO [Bool]
+withLinuxSandboxTools group = do
   named <- (,) <$> lookupEnv sandboxHelperVar <*> lookupEnv sandboxBusyboxVar
   case named of
     (Just helper, Just busybox) -> do
       present <- (&&) <$> Dir.doesFileExist helper <*> Dir.doesFileExist busybox
       if present
-        then testLinuxSandboxBody helper busybox
+        then group helper busybox
         else (: []) <$> runTest (T.pack sandboxHelperVar <> " and " <> T.pack sandboxBusyboxVar <> " name files") (Fail (T.pack (helper <> ", " <> busybox)))
     _ -> do
       putStrLn ("  SKIP  needs " ++ sandboxHelperVar ++ " and " ++ sandboxBusyboxVar)
       pure []
+
+-- | What every Linux build is held to, in the sandbox and out of it, read
+-- from inside the builder: no new privileges, the system call filter,
+-- addresses that are not randomised, the personality of its system, and no
+-- way to a host process's abstract socket.  It runs where
+-- 'testLinuxSandboxIO' does.
+testLinuxProtectionsIO :: IO [Bool]
+testLinuxProtectionsIO = do
+  putStrLn "builder/protections-linux"
+  withLinuxSandboxTools testLinuxProtectionsBody
+
+testLinuxProtectionsBody :: FilePath -> FilePath -> IO [Bool]
+testLinuxProtectionsBody helper busybox = do
+  tmpBase <- getTemporaryDirectory
+  busyboxBytes <- Spawn.filePathBytes busybox
+  let root = tmpBase </> "nova-nix-test-protections-linux"
+      sandboxed = linuxSandboxConfig helper busyboxBytes
+      unsandboxed = sandboxed {Sandbox.scMode = Sandbox.SandboxDisabled}
+      -- Each kind of build, with the busybox it can run.
+      kinds = [("sandboxed", sandboxed, "/bin/busybox"), ("unsandboxed", unsandboxed, T.pack busybox)]
+      outPath = StorePath (T.replicate 32 "p") "protected"
+      -- What a builder writes to its output, or why its build failed, in a
+      -- store of its own.
+      writtenBy adjust drv =
+        bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
+          bracket (openStore testLogger (StoreDir (root </> "store"))) closeStore $ \store -> do
+            result <- buildDerivation (adjust (defaultBuildConfig (stDir store))) store drv testDrvPath
+            case result of
+              BuildSuccess path -> Right <$> BS.readFile (storePathToFilePath (stDir store) path)
+              BuildFailure msg _ -> pure (Left (bytesText msg))
+      -- What a script, given the busybox it can run, writes in each kind of
+      -- build for a system under a configuration.
+      inEachKind adjust system script check =
+        allFailures
+          <$> traverse
+            (\(kind, sandbox, tool) -> check kind <$> writtenBy (\config -> adjust config {bcSandbox = sandbox}) (mkTestBuildDrv "/bin/sh" outPath (script tool)) {drvPlatform = system})
+            kinds
+      writes expected kind = assertEqual kind (Right expected)
+      held tool = tool <> " grep -E '^(NoNewPrivs|Seccomp):' /proc/self/status > $out; " <> tool <> " cat /proc/self/personality >> $out"
+      modes tool =
+        ": > made; for mode in 4755 2755 0755; do if "
+          <> tool
+          <> " chmod $mode made 2>/dev/null; then echo $mode made; else echo $mode refused; fi; done > $out"
+      unfiltered config = config {bcSyscallFilter = SyscallsUnfiltered}
+      privileged config = config {bcNewPrivileges = NewPrivilegesAllowed}
+  scopesSockets <- maybe False (>= socketScopeVersion) . readMaybe <$> hostPython landlockVersion
+  unless scopesSockets $ putStrLn "  SKIP  a kernel whose Landlock cannot scope abstract sockets leaves a fixed-output builder the host's"
+  sequence $
+    [ runTestM "a builder can gain no privileges, its system calls are filtered and its addresses are not randomised" $
+        inEachKind id currentPlatform held (writes "NoNewPrivs:\t1\nSeccomp:\t2\n00040000\n"),
+      runTestM "a builder cannot make a file setuid or setgid, and can give it any other mode" $
+        inEachKind id currentPlatform modes (writes "4755 refused\n2755 refused\n0755 made\n"),
+      runTestM "with filter-syscalls off a builder can make a file setuid or setgid" $
+        inEachKind unfiltered currentPlatform modes (writes "4755 made\n2755 made\n0755 made\n"),
+      runTestM "with allow-new-privileges on and filter-syscalls off a builder is held to neither" $
+        inEachKind (privileged . unfiltered) currentPlatform held (writes "NoNewPrivs:\t0\nSeccomp:\t0\n00040000\n"),
+      -- The kernel takes a filter from a process that can gain privileges
+      -- only when it has CAP_SYS_ADMIN, which the sandbox's has and the
+      -- invoking user's has not.
+      runTestM "with allow-new-privileges on alone a sandboxed builder keeps its filter, and an unsandboxed one does not start, as upstream's does not" $
+        inEachKind privileged currentPlatform held $ \kind ->
+          assertEqual kind $
+            if kind == "sandboxed"
+              then Right "NoNewPrivs:\t0\nSeccomp:\t2\n00040000\n"
+              else Left "while setting up the build environment: unable to load seccomp BPF program: Permission denied",
+      runTestM "a builder that reads a file's extended attributes finds a filesystem without them" $ do
+        seen <- writtenBy (\config -> config {bcSandbox = unsandboxed}) (mkTestBuildDrv "/bin/sh" outPath (python listAttributes <> " > $out"))
+        pure (assertEqual "errno" (Right "95\n") seen)
+    ]
+      ++ [ runTestM "an i686-linux builder on x86_64 sees an i686 machine" $
+             inEachKind id I686_Linux (\tool -> tool <> " uname -m > $out; " <> tool <> " cat /proc/self/personality >> $out") (writes "i686\n00040008\n")
+         | currentPlatform == X86_64_Linux
+         ]
+      -- A fixed-output build shares the host's network namespace, and so its
+      -- abstract sockets, in the sandbox too.
+      ++ [ runTestM "a fixed-output builder cannot connect to an abstract socket a host process listens on" $
+             listening $ do
+               reachable <- hostPython connect
+               let digest = maybe "" Hash.bytesToHexText (Hash.rawHashWithAlgo "sha256" refusedOutcome)
+                   fetching = mkFixedOutputDrv "/bin/sh" outPath (python connect <> " > $out") "sha256" digest
+               seen <- traverse (\(kind, sandbox, _) -> assertEqual kind (Right refusedOutcome) <$> writtenBy (\config -> config {bcSandbox = withHostPython sandbox}) fetching) kinds
+               pure (allFailures (assertEqual "the host's own connection" connectedOutcome (BS8.pack reachable) : seen))
+         | scopesSockets
+         ]
+  where
+    interpreter = "/usr/bin/python3"
+    python script = T.pack interpreter <> " -c '" <> script <> "'"
+    hostPython script = Proc.readProcess interpreter ["-c", T.unpack script] ""
+    listAttributes = "import os\ntry:\n  os.listxattr(\".\")\nexcept OSError as e:\n  print(e.errno)"
+    -- landlock_create_ruleset, asked for the version alone, and the first
+    -- version that scopes abstract sockets.
+    socketScopeVersion = 6 :: Int
+    landlockVersion = "import ctypes; print(ctypes.CDLL(None).syscall(444, None, 0, 1))"
+    connect = "import socket; print(socket.socket(socket.AF_UNIX).connect_ex(\"\\0" <> socketName <> "\"))"
+    connectedOutcome = "0\n"
+    refusedOutcome = case ePERM of Errno number -> BS8.pack (show number <> "\n")
+    socketName = "nova-nix-test-protections"
+    -- Run an action while a host process listens on the socket, which it
+    -- does until its standard input ends.
+    listening action =
+      Proc.withCreateProcess (Proc.proc interpreter ["-c", T.unpack listen]) {Proc.std_in = Proc.CreatePipe, Proc.std_out = Proc.CreatePipe} $ \_ output _ _ ->
+        case output of
+          Nothing -> pure (Fail "the listener has no output")
+          Just ready -> do
+            line <- BS8.hGetLine ready
+            if line == "listening" then action else pure (Fail ("the listener said " <> bytesText line))
+    listen = "import socket, sys\ns = socket.socket(socket.AF_UNIX)\ns.bind(\"\\0" <> socketName <> "\")\ns.listen()\nprint(\"listening\", flush=True)\nsys.stdin.read()"
 
 testLinuxSandboxBody :: FilePath -> FilePath -> IO [Bool]
 testLinuxSandboxBody helper busybox = do
@@ -3258,9 +3415,9 @@ testLinuxSandboxBody helper busybox = do
                     BuildFailure msg _ -> "Too many levels of symbolic links" `T.isInfixOf` bytesText msg
                     BuildSuccess _ -> False
               pure (assertEqual ("refused: " <> T.pack (show result)) True refused `andThen` assertEqual "made outside the chroot" False made),
-          runTestM "an output's extended attributes are removed as it is made canonical" $
+          runTestM "an output's extended attributes, which a build may set with filter-syscalls off, are removed as it is made canonical" $
             withSandboxStore $ \store -> do
-              let unsandboxed = (configFor store) {bcSandbox = sandbox {Sandbox.scMode = Sandbox.SandboxDisabled}}
+              let unsandboxed = (configFor store) {bcSandbox = sandbox {Sandbox.scMode = Sandbox.SandboxDisabled}, bcSyscallFilter = SyscallsUnfiltered}
                   script = "mkdir $out && echo x > $out/f && /usr/bin/python3 -c 'import os, sys; os.setxattr(sys.argv[1], \"user.nova-nix-test\", b\"1\")' $out/f"
               result <- buildDerivation unsandboxed store (drvFor 'v' script) testDrvPath
               (_, listed, _) <- Proc.readProcessWithExitCode "/usr/bin/python3" ["-c", "import os, sys; print(os.listxattr(sys.argv[1]))", outputFile store 'v' </> "f"] ""
@@ -3784,7 +3941,7 @@ testBuilderStartIO = do
           runTestM "a builder whose directory is not there does not start, the step that failed said in upstream's words" $
             inMarkerDir $ do
               let absent = markerDir </> "no-such-directory"
-              started <- runAsInvoker testLogger (T.unpack shell) [] [] absent
+              started <- runAsInvoker testLogger strictProtections (T.unpack shell) [] [] absent
               pure (assertEqual "the start" (Left ("while setting up the build environment: changing into \"" <> T.pack absent <> "\": No such file or directory")) started),
           runTestM "a build whose builder leaves a process running succeeds, and the process is ended" $
             inMarkerDir $ do
