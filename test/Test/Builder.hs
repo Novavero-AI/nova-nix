@@ -3188,7 +3188,16 @@ testLinuxProtectionsBody helper busybox = do
               else Left "while setting up the build environment: unable to load seccomp BPF program: Permission denied",
       runTestM "a builder that reads a file's extended attributes finds a filesystem without them" $ do
         seen <- writtenBy (\config -> config {bcSandbox = unsandboxed}) (mkTestBuildDrv "/bin/sh" outPath (python listAttributes <> " > $out"))
-        pure (assertEqual "errno" (Right "95\n") seen)
+        pure (assertEqual "errno" (Right "95\n") seen),
+      -- The calls are made with no arguments, which a kernel that takes them
+      -- refuses for another reason.
+      runTestM "a builder that reaches for the kernel's keyrings finds a kernel without them, unless filter-syscalls is off" $ do
+        let answers adjust (_, sandbox, _) = writtenBy (\config -> adjust config {bcSandbox = withHostPython sandbox}) (mkTestBuildDrv "/bin/sh" outPath (python keyCalls <> " > $out"))
+        filtered <- traverse (answers id) kinds
+        allowed <- traverse (answers unfiltered) kinds
+        pure $
+          assertEqual "filtered" (replicate (length kinds) (Right "38 38 38\n")) filtered
+            `andThen` assertEqual "allowed" [] [seen | seen <- allowed, either (const True) (elem "38" . BS8.words) seen]
     ]
       ++ [ runTestM "an i686-linux builder on x86_64 sees an i686 machine" $
              inEachKind id I686_Linux (\tool -> tool <> " uname -m > $out; " <> tool <> " cat /proc/self/personality >> $out") (writes "i686\n00040008\n")
@@ -3210,6 +3219,9 @@ testLinuxProtectionsBody helper busybox = do
     python script = T.pack interpreter <> " -c '" <> script <> "'"
     hostPython script = Proc.readProcess interpreter ["-c", T.unpack script] ""
     listAttributes = "import os\ntry:\n  os.listxattr(\".\")\nexcept OSError as e:\n  print(e.errno)"
+    -- add_key, request_key and keyctl, whose numbers follow each other, and
+    -- the errno of each.
+    keyCalls = "import ctypes, os\nlibc = ctypes.CDLL(None, use_errno=True)\nfirst = 248 if os.uname().machine == \"x86_64\" else 217\nprint(*[(libc.syscall(call, 0, 0, 0, 0, 0), ctypes.get_errno())[1] for call in range(first, first + 3)])"
     -- landlock_create_ruleset, asked for the version alone, and the first
     -- version that scopes abstract sockets.
     socketScopeVersion = 6 :: Int

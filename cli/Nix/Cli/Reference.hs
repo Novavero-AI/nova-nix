@@ -1093,7 +1093,7 @@ configuration =
                Setting "allowed-impure-host-deps" "Host paths at or beneath which a derivation's `__impureHostDeps` may name one for a sandboxed build on macOS (default on macOS: `/System/Library`, `/usr/lib`, `/dev` and `/bin/sh`)" Nothing,
                Setting "darwin-log-sandbox-violations" "Send what a sandboxed build's profile refuses on macOS to the system log" Nothing,
                Setting "require-drop-supplementary-groups" "Fail a sandboxed build when the user's supplementary groups cannot be dropped (default: on for root)" Nothing,
-               Setting "filter-syscalls" "Refuse a builder on Linux the system calls that make a file setuid or setgid, and those that read or set extended attributes (default `true`)" Nothing,
+               Setting "filter-syscalls" "Refuse a builder on Linux the system calls that make a file setuid or setgid, those that read or set extended attributes, and those that reach the kernel's keyrings (default `true`)" Nothing,
                Setting "allow-new-privileges" "Let a builder on Linux gain privileges by running a setuid program or one with file capabilities; a build outside the sandbox, unless nova-nix runs as root, then also needs `filter-syscalls = false` (default `false`)" Nothing,
                Setting "build-users-group" "The group whose members builds run as, one build to a member at a time, when nova-nix runs as root on Linux or macOS, and whose members may not connect to the daemon; with it empty a build runs as the user nova-nix runs as (default: `nixbld` for root, empty otherwise)" Nothing,
                Setting "use-xdg-base-directories" "Link the default profile from `profile` in the state directory in place of `~/.nix-profile` (default `false`)" Nothing,

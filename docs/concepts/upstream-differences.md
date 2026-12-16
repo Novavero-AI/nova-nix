@@ -118,6 +118,13 @@ the output's bytes differ from upstream's at the same path. A program from
 cache.nixos.org keeps `/nix/store` inside it and finds its libraries only in a
 store there. The [store reference](../reference/store.md) has the details.
 
+### Linux builds
+
+A builder cannot reach the kernel's keyrings. Upstream's system call filter
+allows that, and the builds of its multi-user installs run as a user of their
+own; a nova-nix build can run as you, whose keyrings hold your keys.
+`filter-syscalls = false` turns the whole filter off.
+
 ### Windows
 
 The parity jobs run on Linux, so on Windows nova-nix's own choices are the

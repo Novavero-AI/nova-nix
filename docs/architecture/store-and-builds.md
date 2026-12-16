@@ -250,10 +250,13 @@ protections, in the sandbox or out of it:
 - A seccomp filter, which `filter-syscalls` turns off, refuses the
   `chmod` calls that make a file setuid or setgid and the `getxattr`,
   `setxattr` and `listxattr` ones, so the builder takes the filesystem for
-  one without extended attributes. Where nothing takes the filter, every
-  build fails until `filter-syscalls` is off, as upstream's do: qemu's
-  user-mode emulation, which runs a container made for another processor,
-  is such a place.
+  one without extended attributes. It also refuses the three calls that
+  reach the kernel's keyrings, which upstream's filter allows: a builder
+  that runs as the invoking user owns that user's keyrings and could read
+  the keys they hold. Where nothing takes the filter, every build fails
+  until `filter-syscalls` is off, as upstream's do: qemu's user-mode
+  emulation, which runs a container made for another processor, is such a
+  place.
 - Where the kernel's Landlock can refuse it, from Linux 6.12, it cannot
   connect to the abstract Unix sockets of processes outside the build,
   which a fixed-output or unsandboxed build otherwise shares a network

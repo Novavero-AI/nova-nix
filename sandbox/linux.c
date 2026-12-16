@@ -804,6 +804,17 @@ static int child_main(const struct child_context *context)
     if (rmdir("real-root") < 0)
         status_fail("rmdir", errno, NO_INDEX);
 
+    /* A session keyring of the builder's own, anonymous and empty.  A
+     * builder run as the invoking user would otherwise inherit that user's
+     * through the namespaces, and possess every key linked from it, and one
+     * run as a build user loses nothing by the join.  It comes before the
+     * filter, which refuses the call.  With the filter off the builder can
+     * still link the user's other keyrings, which it owns, into its own.  A
+     * kernel without keyrings has none to inherit, and a filter already on
+     * this process that refuses the join refuses the builder's calls too. */
+    if (syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, (char *)NULL) < 0 && errno != ENOSYS && errno != EPERM)
+        status_fail("keyring", errno, NO_INDEX);
+
     protect(plan);
 
     /* The sandbox's ids, which map to the plan's host ids (runChild in
@@ -820,26 +831,6 @@ static int child_main(const struct child_context *context)
     /* Every descriptor but the status pipe, which closes when the builder
      * starts (runChild's closeExtraFDs). */
     posix_close_descriptors(descriptor_listing, posix_status_fd());
-
-    /* A session keyring of the builder's own, anonymous and empty, which
-     * upstream does not make: its builder runs as a build user, with no
-     * keys of the invoking user's.  A builder run as the invoking user
-     * would otherwise inherit the user's session keyring through the
-     * namespaces, and with it possession of every key linked from it, and
-     * one run as a build user loses nothing by the join.  The join stops
-     * that inheritance and nothing more (security/keys at
-     * Linux 6.8): /proc/keys lists the keys of every uid the namespace
-     * maps, the builder's own among them (key_serial_next in proc.c); the
-     * user keyring gives its owner's uid every permission
-     * (look_up_user_keyrings in process_keys.c); and a key's owner gets those
-     * permissions whatever namespace asks (key_task_permission in
-     * permission.c).  So the builder can link the user keyring into its own
-     * (keyctl_keyring_link in keyctl.c), possess it, and read what it holds.
-     * Only a filter refusing keyctl, add_key and request_key closes that.  A
-     * kernel without keyrings has none to inherit, and a filter that refuses
-     * the join refuses the builder's keyctl too. */
-    if (syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, (char *)NULL) < 0 && errno != ENOSYS && errno != EPERM)
-        status_fail("keyring", errno, NO_INDEX);
 
     /* No core dumps (runChild in LDG).  Upstream also raises the hard limit
      * to infinity, which an unprivileged process may not; the hard limit is
