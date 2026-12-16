@@ -582,13 +582,12 @@ posixEnvironment = (`ProcessEnvironment` []) . Map.fromListWith (\_ earlier -> e
 --
 -- GHC's runtime installs its own handlers for SIGINT, SIGPIPE, SIGQUIT
 -- and SIGTSTP at start, whatever the process inherited, an ignored
--- signal included (@initDefaultHandlers@ and @set_sigtstp_action@ in
--- rts\/posix\/Signals.c at 9.14.1), and the exec resets a handled
--- signal to its default.  So the shell starts with those four at their
--- defaults even where nova-nix was started with one ignored.  Upstream
--- leaves them as it found them on Linux, so an ignored one stays ignored
--- in its shell, and sets SIGINT, SIGPIPE and SIGQUIT to their defaults on
--- macOS (@initNix@ in @src\/libmain\/shared.cc@ at 2.35.4).
+-- signal included, and the exec resets a handled signal to its
+-- default.  So the shell starts with those four at their defaults even
+-- where nova-nix was started with one ignored.  Upstream leaves them as
+-- it found them on Linux, so an ignored one stays ignored in its shell,
+-- and on macOS its startup sets SIGINT, SIGTERM, SIGHUP, SIGPIPE,
+-- SIGQUIT and SIGTRAP to their defaults.
 posixReplace :: ByteString -> [ByteString] -> Map ByteString ByteString -> IO ExitCode
 posixReplace program arguments variables = do
   hFlush stdout
