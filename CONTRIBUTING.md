@@ -37,17 +37,10 @@ $ hlint src cli app test
 CI uses ormolu 0.9.0.0 and hlint 3.10, and fails on hlint warnings but not
 on suggestions.
 
-- Keep each pull request to one change.
-- Comments say what the code does and why. A reference to another
-  project's source, which goes stale as that project changes, belongs in
-  the commit message or pull request, not in a comment.
+- Keep each pull request to one change, written as [Code style](#code-style)
+  says.
 - CI builds and tests on Linux, macOS and Windows. Draft pull requests do
   not run CI; mark yours ready for review to run it.
-- Document every exported name with Haddock. CI fails on a missing one and
-  on a reference that does not name exactly one identifier.
-- C code in `cbits/` and `sandbox/` must compile with
-  `gcc -std=c99 -Wall -Wextra -pedantic -Werror`. CI also runs the tests
-  under ASan and UBSan.
 - Give a new dependency PVP bounds, lower and upper.
 - Document a new command, flag or `nix.conf` setting in
   `cli/Nix/Cli/Reference.hs`, which `--help` prints.
@@ -64,6 +57,130 @@ on suggestions.
 - Pull requests are rebase-merged, so each commit lands on `main` as written.
   Write commit subjects as `Area: summary`, with an area such as `Eval`,
   `Store` or `CI`.
+
+## Code style
+
+ormolu sets the layout and hlint catches common slips. These are the rules
+review holds a change to beyond them.
+
+### Comments and documentation
+
+- Comments say what the code does and why, in the present tense: what the
+  code cannot say itself, such as an upstream quirk, a format constraint or
+  why the obvious way is wrong. A comment that restates the code is
+  removed. Comments carry no history, issue numbers or line numbers, and a
+  reference to another project's source, which goes stale as that project
+  changes, belongs in the commit message or pull request.
+- Every module opens with a Haddock overview, and every exported name has
+  Haddock. CI fails on a missing one and on a reference that does not name
+  exactly one identifier.
+
+### Haskell
+
+- **Functional core, imperative shell.** Logic is pure and IO stays at the
+  edges. An effect reaches pure code as a function argument or a capability
+  class, so the core runs in tests without IO. Mutable state (an `IORef`,
+  the C layer, a cache) exists only at a deliberate boundary that says why,
+  and state that several threads change goes through `atomicModifyIORef'`,
+  an `MVar` or STM, never a read followed by a write. `unsafePerformIO`
+  appears only at such a boundary, with a comment saying why it is safe;
+  `unsafeCoerce` and `unsafeInterleaveIO` not at all.
+- **Small total functions that compose.** Transformations are folds, maps
+  and traversals. A long do-block or deep nesting is a sign to split.
+- **Total functions only.** No `head`, `tail`, `init`, `last`, `!!`,
+  `fromJust`, `read`, `toEnum`, `Map.!` or their `Text` and `ByteString`
+  kin, and no `maximum`, `minimum`, `foldr1` or `foldl1` on a list that can
+  be empty. No `error` or `undefined`: an impossible case is made
+  unrepresentable. No field selector on a type with more than one
+  constructor, and no incomplete pattern in a `let` or a lambda. Use pattern
+  matching, `NonEmpty`, `maybe`, `either`, `Map.lookup`, `readMaybe` and
+  `BS.uncons`.
+- **Strict by default.** Bang patterns on data fields and accumulators; a
+  lazy field says why in a comment. A bang forces only the outermost
+  constructor, so a structure that accumulates (a map of lists, a
+  long-lived state record) is strict all the way down. `Data.Map.Strict`,
+  `foldl'` and `modifyIORef'`. Strict `ByteString` and `Text` unless
+  streaming, and no lazy IO (Prelude's `readFile`, `getContents` and
+  `hGetContents`).
+- **Types encode invariants.** Newtypes for domain concepts and exhaustive
+  matches. An illegal state is unrepresentable: a validated value has a
+  smart constructor and a data constructor its module does not export, and
+  a choice between two behaviours is a two-constructor type, never a `Bool`
+  parameter.
+- **Failures are values.** An expected failure is an `Either` or a `Maybe`,
+  not an exception. Catch the specific exception the code expects
+  (`IOException` for a read that may fail), never `SomeException` without
+  rethrowing asynchronous exceptions: an interrupt or a killed thread never
+  turns into a fallback value. Resources go through `bracket` or `finally`.
+- **Bytes, text and paths are different things.** `ByteString` for bytes
+  and `Text` for text, decoded once at a stated boundary. A value that names
+  a file or comes from the environment keeps its bytes from source to use;
+  decoding it lossily is a bug.
+- **Mind the cost on large inputs.** No quadratic list operation (`nub`,
+  or `elem` or `++` in a loop) on input whose size a user controls; use a
+  `Set`, a `Map` or a builder.
+- **Named constants for meaning.** A value with domain meaning gets a name:
+  a limit, a size, a setting or file name, a protocol token, an externally
+  defined string, and any literal used more than once. A self-describing
+  literal stays inline, and a message used once stays at the condition that
+  raises it.
+- **No prime-mark names.** No `x'` or `s'`; the next state is named for
+  what it is (`rest`, `updated`, `deeper`). Library names such as `foldl'`
+  are fine.
+- **Idiomatic structure.** Guards over nested `if`, pattern matching over
+  Boolean tests, an explicit export list on every module, and every import
+  qualified or with an explicit import list. An open import is only for the
+  package's own core-types module.
+- **Laws are tested as properties.** A pure function with a law (a round
+  trip, idempotence, an ordering, an inverse) gets a QuickCheck property
+  over generated inputs, not only hand-picked examples.
+- **Conservative extensions.** The package is Haskell2010 with
+  `BangPatterns` and `OverloadedStrings`. A module may enable an extension
+  from GHC2021 or one the package already uses; anything else (type-level
+  programming, `TemplateHaskell`, overlapping or undecidable instances) is
+  justified in its pull request.
+- **No warnings.** Code compiles cleanly under `-Wall -Wcompat`, which CI
+  makes errors, and new and changed code also under
+  `-Wredundant-constraints`, `-Widentities`, `-Wpartial-fields`,
+  `-Wmissing-export-lists` and `-Wunused-packages`, which the cabal file
+  does not enable. No warning is suppressed except the pattern namespace
+  specifier's, whose comment in `nova-nix.cabal` says when it goes.
+
+### C
+
+- **Strict C99.** The C in `cbits/` and `sandbox/` compiles with
+  `gcc -std=c99 -Wall -Wextra -pedantic -Werror`, and CI runs the test suite
+  with the C layer under AddressSanitizer and UndefinedBehaviorSanitizer on
+  Linux.
+- **Every file compiles on every OS.** Code for one OS sits under its
+  preprocessor test, with a stub for the others that returns a
+  not-on-this-OS error, as `cbits/nn_build_accounts.c` does. A Windows
+  branch compiles against Windows' headers alone.
+- **No undefined behaviour.** No null pointer goes to a standard function
+  declared nonnull (`memcpy`, `memcmp`, `memset`, `qsort`), even with a
+  length of zero: glibc declares them so, and UBSan on Linux reports what
+  macOS lets pass. Size arithmetic is checked for overflow before it
+  allocates.
+- **Invariants abort, expected failures return.** A broken invariant is a
+  defect and aborts through `NN_ASSERT`, which holds in every build;
+  `cbits/nn_assert.h` says which invariants assert and which answer `NULL`
+  for the Haskell side to report. An expected failure, such as an
+  allocation or a system call, is a return value the caller checks, with
+  `errno` or `GetLastError()` read before anything can change it.
+- **Release what you acquire.** Every allocation and handle is released on
+  every path, failure paths included, and a function that hands one to its
+  caller says who releases it.
+- **Names.** A C function of nova-nix's own that Haskell imports takes the
+  `nn_` prefix, and a function only its own file uses is `static`.
+- **The foreign import matches the C.** `unsafe` only for a call that
+  returns promptly and never blocks or calls back into Haskell; `safe` for
+  one that may block or wait, on a process, a pipe, a lock or the network;
+  `capi` where the C name may be a macro or the exact prototype matters.
+  Argument and result types are the `Foreign.C` types of the prototype.
+- **Global state only at a deliberate boundary.** The C layer's session
+  state is global and single-threaded, as evaluation is, and the Windows
+  service keeps the state the Service Control Manager's callbacks need,
+  since a process runs one service. Any other global says why it is one.
 
 ## Matching upstream Nix
 
