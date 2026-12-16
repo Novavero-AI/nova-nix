@@ -103,7 +103,7 @@ import System.IO.Error (mkIOError, resourceVanishedErrorType)
 import qualified System.Info as SI
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertRight, exitedMessage, findTestShell, forceRemoveIfExists, genContentAddress, genFixturePath, genSignatures, hashMismatchMessage, mkTestBuildDrv, runTest, runTestM, servedNar, sigTestKeyText, sigTestSecretKeyFile, signedTestNarInfo, symlinksAvailable, textLogger)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertRight, exitedMessage, forceRemoveIfExists, genContentAddress, genFixturePath, genSignatures, hashMismatchMessage, mkTestBuildDrv, runTest, runTestM, servedNar, sigTestKeyText, sigTestSecretKeyFile, signedTestNarInfo, symlinksAvailable, textLogger, withTestShell)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -2335,7 +2335,7 @@ testDaemonSocketIO = do
 -- ---------------------------------------------------------------------------
 
 testDaemonBuilds :: IO [Bool]
-testDaemonBuilds = do
+testDaemonBuilds = withTestShell $ \shell -> do
   putStrLn "daemon/builds"
   basics <-
     sequence
@@ -2489,7 +2489,6 @@ testDaemonBuilds = do
                 [Realise.HeedAllowSubstitutes, Realise.AlwaysAllowSubstitutes, Realise.NoSubstitutes, Realise.NoSubstitutes]
                 [allowed substituting allowingAll | substituting <- [True, False], allowingAll <- [False, True]]
       ]
-  shell <- findTestShell
   served <-
     sequence
       [ runTestM "a build through the daemon is an activity the client is sent, its builder's line a result of it, and its output is valid after" $

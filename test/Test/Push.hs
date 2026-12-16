@@ -62,7 +62,7 @@ import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getTempor
 import qualified System.Directory as Dir
 import System.FilePath (equalFilePath, (</>))
 import qualified System.Info as SI
-import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, chunkReader, findTestShell, forceRemoveIfExists, offeredThenFetched, runTest, runTestM, testLogger, textLogger, throwawayKey, throwawaySecretKey, withTempStore)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, chunkReader, forceRemoveIfExists, offeredThenFetched, runTest, runTestM, testLogger, textLogger, throwawayKey, throwawaySecretKey, withTempStore, withTestShell)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -695,7 +695,7 @@ testPushServer = do
 -- generated for the run, and each case that pushes pushes top, which
 -- references leaf, from a store of its own.
 testPushDirectory :: IO [Bool]
-testPushDirectory = do
+testPushDirectory = withTestShell $ \shell -> do
   putStrLn "push/directory"
   tmpBase <- getTemporaryDirectory
   seed <- BS.pack <$> QC.generate (QC.vectorOf ed25519SeedBytes QC.arbitrary)
@@ -704,7 +704,7 @@ testPushDirectory = do
     createDirectoryIfMissing True root
     case throwawaySecretKey seed of
       Left err -> sequence [runTest "push/directory key" (Fail (T.pack err))]
-      Right (secretKey, publicKey) -> concat <$> sequence [directoryCases root secretKey publicKey, substitutionCases root secretKey publicKey, targetCases root, cacheInfoCases]
+      Right (secretKey, publicKey) -> concat <$> sequence [directoryCases shell root secretKey publicKey, substitutionCases root secretKey publicKey, targetCases root, cacheInfoCases]
   where
     leaf = StorePath (T.replicate 32 "p") "leaf"
     top = StorePath (T.replicate 32 "q") "top"
@@ -738,8 +738,7 @@ testPushDirectory = do
     -- builder that fails, in a fresh store whose one cache is the
     -- directory, served as given, and whose one trusted key is the key
     -- given: the result, and what the action reads of the store.
-    substituting serving root label cache publicKey output inspect = serving cache $ \base -> do
-      shell <- findTestShell
+    substituting shell serving root label cache publicKey output inspect = serving cache $ \base -> do
       let dest = StoreDir (root </> label </> "dest")
           drvSP = StorePath (T.replicate 32 "r") (spName output <> ".drv")
           drv =
@@ -759,8 +758,8 @@ testPushDirectory = do
         (result,) <$> inspect store
     -- 'substituting' top: the result, what leaf and top hold, and top's
     -- references there.
-    substituteFrom serving root label cache publicKey = do
-      (result, (held, references)) <- substituting serving root label cache publicKey top $ \store -> do
+    substituteFrom shell serving root label cache publicKey = do
+      (result, (held, references)) <- substituting shell serving root label cache publicKey top $ \store -> do
         held <- mapM (\sp -> readMaybeFile (storePathToFilePath (stDir store) sp </> "data")) [leaf, top]
         references <- map (parseStorePath (stDir store)) <$> queryReferences (stDB store) top
         pure (held, references)
@@ -779,7 +778,7 @@ testPushDirectory = do
           assertEqual "imported" (Right ()) imported
             `andThen` assertEqual "push" (Right (PushSummary 1 0)) pushed
             `andThen` assertEqual "narinfo" (Just (cpNarInfo copied)) written
-    directoryCases root secretKey publicKey = do
+    directoryCases shell root secretKey publicKey = do
       let pushTo cache compression = pushToDirectory (DirectoryPush cache [secretKey] compression) . localPushSource
           nar = narOf top
           narHash = CHash.formatNixHash (CHash.hashBytes nar)
@@ -792,9 +791,9 @@ testPushDirectory = do
           narInfoBytes <- readMaybeFile (narInfoFile cache top)
           cacheInfo <- readMaybeFile (cache </> cacheInfoFileName)
           storedNar <- readMaybeFile (cache </> T.unpack narUrl)
-          substituted <- substituteFrom overHttp root "main" cache publicKey
+          substituted <- substituteFrom shell overHttp root "main" cache publicKey
           listed <- cacheListing cache
-          substitutedDirectly <- substituteFrom directly root "main-direct" cache publicKey
+          substitutedDirectly <- substituteFrom shell directly root "main-direct" cache publicKey
           listedAfter <- cacheListing cache
           let direct = (substitutedDirectly, listed == listedAfter)
           before <- cacheListing cache
@@ -890,8 +889,8 @@ testPushDirectory = do
               narInfo <- maybe (Left "no narinfo") (either (Left . show) Right . TE.decodeUtf8' >=> NarInfo.parseNarInfo) <$> readMaybeFile (narInfoFile cache top)
               stored <- either (const (pure Nothing)) (\found -> readMaybeFile (cache </> T.unpack (NarInfo.niUrl found))) narInfo
               decompressed <- maybe (pure (Left "no NAR")) (Subst.decompressNar (toInteger (BS.length nar)) "zstd") stored
-              zstdSubstituted <- substituteFrom overHttp root "zstd" cache publicKey
-              zstdDirect <- substituteFrom directly root "zstd-direct" cache publicKey
+              zstdSubstituted <- substituteFrom shell overHttp root "zstd" cache publicKey
+              zstdDirect <- substituteFrom shell directly root "zstd-direct" cache publicKey
               pure $
                 assertEqual "push" (Right (PushSummary 2 0)) zstdPushed
                   `andThen` assertRight
@@ -930,7 +929,7 @@ testPushDirectory = do
                   let sp = cpPath copiedFile
                   imported <- importCopied store copiedFile
                   copiedPushed <- pushTo cache PushNone store [sp]
-                  copiedSubstituted <- substituting directly root "copied-substituted" cache otherKey sp $ \dest ->
+                  copiedSubstituted <- substituting shell directly root "copied-substituted" cache otherKey sp $ \dest ->
                     (,) <$> readMaybeFile (storePathToFilePath (stDir dest) sp) <*> (fmap piContentAddress <$> queryPathInfo (stDB dest) sp)
                   pure $
                     assertEqual "imported" (Right ()) imported

@@ -69,7 +69,7 @@ import System.IO (BufferMode (..), hSetBuffering, stdout)
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Daemon (buildableConfig, builtDrvPath, builtPath, fooPath, helloOver, holdDerivation, holdValid, refusedBuildReport, socketTestMicros, withSocketDaemon)
-import Test.Harness (TestResult (..), andThen, assertEqual, findTestShell, mkTestBuildDrv, runTest, runTestM)
+import Test.Harness (TestResult (..), andThen, assertEqual, mkTestBuildDrv, runTest, runTestM, testWithShell)
 import Test.WindowsSandbox (SlotAccount (..), accountPrefix, makeAccount, removeAccount, withAccount, withBuildersGroup, withLogon)
 #else
 import System.Exit (die)
@@ -237,8 +237,7 @@ pipeTests user name =
       -- Windows has no build users, so a build runs as the daemon's own
       -- account, and only a client trusted-users names may have its builders
       -- run.  A build whose output is already valid runs none.
-      runTestM "a build asked over the pipe is refused to a client trusted-users does not name where it would run a builder, in words that say the daemon runs builders as its own account, is served where its output is valid, and is made for one it names" $ do
-        shell <- findTestShell
+      runTestM "a build asked over the pipe is refused to a client trusted-users does not name where it would run a builder, in words that say the daemon runs builders as its own account, is served where its output is valid, and is made for one it names" $ testWithShell $ \shell -> do
         let recipe = mkTestBuildDrv shell builtPath "echo built > $out"
             building trustedUsers validBefore expectedBuild expectedValid =
               withSocketDaemon Listen.DefaultTrust (const buildableConfig {ncTrustedUsers = trustedUsers, ncAllowedUsers = ["*"]}) $ \dir address _ -> do

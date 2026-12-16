@@ -33,6 +33,9 @@ module Test.Harness
     assertEvalErrorIO,
     assertParseFail,
     findTestShell,
+    withTestShell,
+    testWithShell,
+    firstBashIn,
     repeatedMarker,
     selfHoldingDerivation,
     selfHoldingPrinted,
@@ -141,15 +144,16 @@ where
 
 import qualified Codec.Archive.Tar.Entry as TarEntry
 import Control.Exception (SomeAsyncException (..), SomeException, bracket, bracket_, fromException, throwIO, try)
-import Control.Monad (filterM, unless, when)
+import Control.Monad (unless, when)
 import Data.Bits (shiftR, (.&.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
+import Data.Char (toLower)
 import Data.Functor.Identity (Identity (..))
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
-import Data.List (find)
+import Data.List (find, isPrefixOf)
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
@@ -208,7 +212,8 @@ import qualified System.Directory as Dir
 import System.Environment (getExecutablePath, lookupEnv, unsetEnv)
 import qualified System.Environment.Blank as Blank
 import System.Exit (ExitCode (..))
-import System.FilePath ((</>))
+import System.FilePath (splitSearchPath, (</>))
+import qualified System.FilePath.Windows as Win
 import System.IO (IOMode (..), hPutStrLn, hSetEncoding, hSetNewlineMode, noNewlineTranslation, stderr, utf8, withBinaryFile)
 import qualified System.Info as SI
 import qualified System.Process as Proc
@@ -411,32 +416,74 @@ assertParseFail label source = case evalNix source of
 -- Shell discovery for builder tests
 -- ---------------------------------------------------------------------------
 
--- | Find a POSIX-compatible shell for builder tests.
--- On Unix, always @\/bin\/sh@.  On Windows, searches for @bash.exe@
--- at known Git for Windows locations first, then PATH.  Checks known
--- paths first to avoid picking up the WSL launcher at
--- @C:\\Windows\\System32\\bash.exe@ which exits 1 when WSL is not
--- configured.  Real Nix builders always use bash from the store -
--- this bridges the gap until nova-nix bootstraps its own bash
--- derivation.
-findTestShell :: IO Text
+-- | Find a POSIX-compatible shell for builder tests, or say why there is
+-- none.  On Unix, always @\/bin\/sh@.  On Windows, the first @bash.exe@ in
+-- Git for Windows' install directories and then in the directories of
+-- @PATH@, in order, leaving out the Windows directory: its @bash.exe@ is
+-- the WSL launcher, which starts a Linux distribution's shell where a
+-- builder needs a Windows one, and the executable search of
+-- @findExecutable@ reaches it before @PATH@.  Real Nix builders always
+-- use bash from the store - this bridges the gap until nova-nix
+-- bootstraps its own bash derivation.
+findTestShell :: IO (Either Text Text)
 findTestShell = case SI.os of
   "mingw32" -> do
-    let known =
-          [ "C:\\Program Files\\Git\\bin\\bash.exe",
-            "C:\\Program Files (x86)\\Git\\bin\\bash.exe"
-          ]
-    found <- filterM Dir.doesFileExist known
-    case found of
-      (p : _) -> pure (T.pack p)
-      [] -> do
-        inPath <- Dir.findExecutable "bash"
-        case inPath of
-          Just p -> pure (T.pack p)
-          Nothing ->
-            error
-              "bash not found: install Git for Windows or add bash to PATH"
-  _ -> pure "/bin/sh"
+    windowsDir <- fromMaybe defaultWindowsDirectory <$> lookupEnv "SystemRoot"
+    pathDirs <- maybe [] splitSearchPath <$> lookupEnv "PATH"
+    found <- firstBashIn Dir.doesFileExist windowsDir (gitForWindowsBinDirs <> pathDirs)
+    pure (maybe (Left noTestShellMessage) (Right . T.pack) found)
+  _ -> pure (Right "/bin/sh")
+
+-- | A group of tests that run builders, given the test shell: where there
+-- is none, the group is one failing test that says why.
+withTestShell :: (Text -> IO [Bool]) -> IO [Bool]
+withTestShell group =
+  findTestShell >>= either (\why -> sequence [runTest "a shell for the builders" (Fail why)]) group
+
+-- | A test that runs a builder, given the test shell: where there is
+-- none, it fails and says why.
+testWithShell :: (Text -> IO TestResult) -> IO TestResult
+testWithShell test = findTestShell >>= either (pure . Fail) test
+
+-- | The first @bash.exe@ that exists in the directories, in order, leaving
+-- out the Windows directory, the second argument, and everything under it.
+-- The existence test is a parameter so that the search runs over any monad.
+firstBashIn :: (Monad m) => (FilePath -> m Bool) -> FilePath -> [FilePath] -> m (Maybe FilePath)
+firstBashIn exists windowsDir =
+  foldr tryDirectory (pure Nothing) . filter (not . underDirectory windowsDir)
+  where
+    tryDirectory dir next = do
+      let candidate = dir Win.</> windowsBashName
+      present <- exists candidate
+      if present then pure (Just candidate) else next
+
+-- | Whether a path is the directory or lies under it, compared as Windows
+-- compares paths: by whole components, ignoring case and whether a
+-- separator is a slash or a backslash.
+underDirectory :: FilePath -> FilePath -> Bool
+underDirectory parent path = components parent `isPrefixOf` components path
+  where
+    components = map (map toLower) . Win.splitDirectories . Win.normalise
+
+-- | The file name of a Windows bash.
+windowsBashName :: FilePath
+windowsBashName = "bash.exe"
+
+-- | Where Git for Windows installs its bash, for a 64-bit and a 32-bit install.
+gitForWindowsBinDirs :: [FilePath]
+gitForWindowsBinDirs =
+  [ "C:\\Program Files\\Git\\bin",
+    "C:\\Program Files (x86)\\Git\\bin"
+  ]
+
+-- | The Windows directory where @SystemRoot@ is not set.
+defaultWindowsDirectory :: FilePath
+defaultWindowsDirectory = "C:\\Windows"
+
+-- | How a test that needs a shell fails where the search finds none.
+noTestShellMessage :: Text
+noTestShellMessage =
+  "no Windows bash.exe found: install Git for Windows or put a Windows bash on PATH (the bash.exe under the Windows directory is the WSL launcher and is passed over)"
 
 -- ---------------------------------------------------------------------------
 -- Tests: Eval - Values reached twice
