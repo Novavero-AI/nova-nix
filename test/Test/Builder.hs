@@ -1276,7 +1276,7 @@ testSandboxPure = do
                   "4:bind\NUL2:/b\NUL2:/s\NUL3:roc\NUL4:bind\NUL2:/t\NUL2:/u\NUL1:-\NUL",
                   "3:env\NUL16:LD_PRELOAD=/x.so\NUL3:env\NUL16:out=/nix/store/o\NUL"
                 ]
-         in assertEqual "bytes" ("nova-nix-sandbox-plan 6\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body) (Sandbox.renderPlan plan),
+         in assertEqual "bytes" ("nova-nix-sandbox-plan 7\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body) (Sandbox.renderPlan plan),
       runTestM "a rendered plan reads back into exactly its fields, whatever bytes they hold" $ do
         result <-
           QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
@@ -1552,7 +1552,7 @@ testSandboxPure = do
                   "5:param\NUL14:_NIX_BUILD_TOP\NUL2:/b\NUL",
                   "3:env\NUL16:out=/nix/store/o\NUL"
                 ]
-            rendered body = "nova-nix-sandbox-plan 6\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body
+            rendered body = "nova-nix-sandbox-plan 7\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body
          in assertEqual "as the invoking user" (rendered (framedBody "9:build-uid\NUL1:-\NUL9:build-gid\NUL1:-\NUL")) (Sandbox.renderDarwinPlan plan)
               `andThen` assertEqual "as a build user" (rendered (framedBody "9:build-uid\NUL3:301\NUL9:build-gid\NUL5:30000\NUL")) (Sandbox.renderDarwinPlan plan {Sandbox.darwinPlanBuildUser = Just (Sandbox.BuilderIds 301 30000)}),
       runTestM "the helper's parser reads a rendered macOS plan back into exactly its fields, and refuses one it cannot use" $ do
@@ -1621,7 +1621,7 @@ testSandboxPure = do
                       "10:memory-cap\NUL9:268435456\NUL",
                       "3:env\NUL15:PATH=C:\\Windows\NUL"
                     ]
-             in assertEqual "bytes" ("nova-nix-sandbox-plan 6\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body) (Sandbox.renderWindowsPlan plan),
+             in assertEqual "bytes" ("nova-nix-sandbox-plan 7\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body) (Sandbox.renderWindowsPlan plan),
       runTestM "the helper's parser reads a rendered Windows plan back into exactly its fields, and refuses one it cannot use" $ do
         result <-
           QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
@@ -2162,7 +2162,7 @@ testSandboxSpawnIO = do
             BS.writeFile (helperAt name) ("#!/bin/sh\n" <> body)
             Dir.setPermissions (helperAt name) (Dir.setOwnerExecutable True (Dir.setOwnerReadable True Dir.emptyPermissions))
           -- A fake helper reads the plan as the real one does, by the
-          -- length its second line gives, and leaves the pipe open.
+          -- length its second line gives, and leaves its input open.
           readPlanInto target = "IFS= read -r version\nIFS= read -r length\nhead -c \"$length\" > " <> target <> "\n"
           runFake name plan command = do
             let logPath = root </> (name <> ".log")
@@ -3557,6 +3557,42 @@ testLinuxSandboxBody helper busybox = do
                     `andThen` assertEqual "helpers found" 1 (length helpers)
                     `andThen` assertEqual "the build failed" True (either (const False) (\case BuildFailure _ _ -> True; BuildSuccess _ -> False) ended)
                     `andThen` assertEqual "the build's processes gone" True gone,
+          runTestM "killing the helper ends a build whose builder cleared its parent-death signal, and leaves neither its chroot nor its build directory" $
+            withSandboxStore $ \store -> do
+              helperBytes <- Spawn.filePathBytes helper
+              let marker = "987651"
+                  sleepLine = "sleep\0" <> TE.encodeUtf8 marker
+                  buildDir = buildDirFor (stDir store) (outputAt '8')
+                  -- The host's Python makes the call, which busybox has no
+                  -- program for, and becomes the sleep only once the kernel
+                  -- has taken it, so a sleep that runs shows it did.
+                  script = "exec /usr/bin/python3 -c '" <> clearThenSleep marker <> "'"
+              withAsync (buildDerivation ((configFor store) {bcSandbox = withHostPython sandbox}) store (drvFor '8' script) testDrvPath) $ \build ->
+                ( do
+                    appeared <- waitForProcesses sleepLine (not . null)
+                    helpers <- processesWith (helperBytes <> "\0run\0")
+                    for_ helpers $ \pid -> Proc.readProcessWithExitCode "kill" ["-KILL", pid] ""
+                    ended <- timeout processWaitMicros (waitCatch build)
+                    left <- processesWith sleepLine
+                    chrootLeft <- Dir.doesPathExist (Spawn.chrootDirFor buildDir)
+                    buildDirLeft <- Dir.doesPathExist buildDir
+                    pure $
+                      assertEqual "started" True appeared
+                        `andThen` assertEqual "helpers found" 1 (length helpers)
+                        `andThen` assertEqual "the build ended, failed" (Just True) (either (const False) (\case BuildFailure _ _ -> True; BuildSuccess _ -> False) <$> ended)
+                        `andThen` assertEqual "processes left" [] left
+                        `andThen` assertEqual "chroot left" False chrootLeft
+                        `andThen` assertEqual "build directory left" False buildDirLeft
+                )
+                  -- A builder the kill of the helper did not end would hold
+                  -- the build, and this test's end, for its whole sleep.
+                  `finally` (processesWith sleepLine >>= traverse_ (\pid -> Proc.readProcessWithExitCode "kill" ["-KILL", pid] "")),
+          runTestM "a sandboxed build ends as its builder did" $
+            withSandboxStore $ \store -> do
+              result <- buildDerivation (configFor store) store (drvFor 'q' "exit 7") testDrvPath
+              pure $ case result of
+                BuildFailure _ code -> assertEqual "exit" 7 code
+                BuildSuccess _ -> Fail "a builder that exits 7 built",
           runTestM "killing nova-nix ends the build, whose helper sees its lifeline close" $ do
             self <- getExecutablePath
             let marker = "987652"
@@ -3602,6 +3638,8 @@ testLinuxSandboxBody helper busybox = do
     )
   where
     keyDescription = "nova-nix-test-keyring"
+    -- PR_SET_PDEATHSIG is 1, and a signal of 0 clears it.
+    clearThenSleep marker = "import ctypes, os, sys; ctypes.CDLL(None).prctl(1, 0) == 0 or sys.exit(1); os.execv(\"/bin/busybox\", [\"busybox\", \"sleep\", \"" <> marker <> "\"])"
     sleepingScript marker = "/bin/busybox sleep " <> marker <> " & /bin/busybox sleep " <> marker <> "; echo ran > $out"
     -- Whether, within the wait, the processes whose command line holds
     -- the marker came to satisfy the condition.

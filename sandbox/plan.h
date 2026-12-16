@@ -28,8 +28,10 @@
 
 #include <stddef.h>
 
-/* The first line of every plan; a plan of another version is refused. */
-#define PLAN_VERSION_LINE "nova-nix-sandbox-plan 6\n"
+/* The first line of every plan; a plan of another version is refused.  The
+ * version covers the channels around the plan too, so that a helper and a
+ * nova-nix that do not agree on them never run a build. */
+#define PLAN_VERSION_LINE "nova-nix-sandbox-plan 7\n"
 
 /* The backend a plan is for, named as the OS that backend runs on. */
 enum plan_backend {

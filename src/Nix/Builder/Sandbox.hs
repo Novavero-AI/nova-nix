@@ -39,15 +39,17 @@
 -- reads none of the variables a derivation sets; the builder's
 -- environment travels in the plan, which the helper reads ('renderPlan')
 -- on its standard input: a version line, a line holding the length of the
--- rest, then tokens, each its length, a colon, its bytes and a NUL.  The
--- pipe stays open after the plan, and its end kills the build.  On its standard
--- output the helper writes at most one record, @STAGE ERRNO INDEX@, for a
--- step that failed ('parseStatus'), so nothing there means the builder
--- ran.  On Linux the builder's start closes that output; on macOS the
--- helper alone writes it, relaying a failed step the builder's process
--- reports and reporting a failure to watch the build log, which can come
--- after the builder ran.  The stage names here and in the helper are one
--- list.
+-- rest, then tokens, each its length, a colon, its bytes and a NUL.
+-- Standard input stays open after the plan, and its end kills the build.
+-- It is a pipe, but on Linux a Unix socket, on which the helper sends one
+-- message back, the builder for nova-nix to end should the helper be
+-- killed.  On its standard output the helper writes at most one record,
+-- @STAGE ERRNO INDEX@, for a step that failed ('parseStatus'), so nothing
+-- there means the builder ran.  On Linux the builder's start closes that
+-- output; on macOS the helper alone writes it, relaying a failed step the
+-- builder's process reports and reporting a failure to watch the build
+-- log, which can come after the builder ran.  The stage names here and in
+-- the helper are one list.
 module Nix.Builder.Sandbox
   ( -- * Settings
     SandboxMode (..),
@@ -666,10 +668,10 @@ leavesRoot target = not ("/" `BS.isPrefixOf` target) || ".." `elem` BS8.split '/
 outsideSandboxMessage :: ByteString -> Text
 outsideSandboxMessage target = "the sandbox path '" <> TE.decodeUtf8Lenient target <> "' is not an absolute path without a '..' component, so it names no path in the sandbox"
 
--- | The first line of a plan, which names the format's version.  The
--- helper refuses any other.
+-- | The first line of a plan, which names the version of its format and of
+-- the channels around it.  The helper refuses any other.
 planVersionLine :: ByteString
-planVersionLine = "nova-nix-sandbox-plan 6\n"
+planVersionLine = "nova-nix-sandbox-plan 7\n"
 
 -- | A plan as the helper reads it, given its tokens: the version line, a
 -- line holding the length in bytes of the rest, then each token, its
@@ -677,7 +679,7 @@ planVersionLine = "nova-nix-sandbox-plan 6\n"
 -- where it ends, so no bytes in a field, a NUL among them, can end it
 -- early or start another; the helper, which uses each token as a C
 -- string, refuses one that holds a NUL.  The plan's length lets the
--- helper read it and leave the pipe open behind it.
+-- helper read it and leave its standard input open behind it.
 framePlan :: [ByteString] -> ByteString
 framePlan tokens = planVersionLine <> BS8.pack (show (BS.length body)) <> "\n" <> body
   where
@@ -1413,6 +1415,8 @@ data SetupStage
   | StageUidMap
   | StageSetgroupsDeny
   | StageGidMap
+  | StagePidfd
+  | StageHandover
   | StageRelease
   | StagePdeathsig
   | StageSetsid
@@ -1463,6 +1467,8 @@ setupStageName stage = case stage of
   StageUidMap -> "uid-map"
   StageSetgroupsDeny -> "setgroups-deny"
   StageGidMap -> "gid-map"
+  StagePidfd -> "pidfd"
+  StageHandover -> "handover"
   StageRelease -> "release"
   StagePdeathsig -> "pdeathsig"
   StageSetsid -> "setsid"
@@ -1751,6 +1757,8 @@ setupFailureMessage plan program record =
     StageUidMap -> sys ("opening file '" <> procFile "uid_map" <> "'")
     StageSetgroupsDeny -> sys ("opening file '" <> procFile "setgroups" <> "'")
     StageGidMap -> sys ("opening file '" <> procFile "gid_map" <> "'")
+    StagePidfd -> sys "opening a pidfd for the build process"
+    StageHandover -> sys "handing over the build process"
     StageRelease -> sys "writing to the build process"
     StagePdeathsig -> sys "setting death signal"
     StageSetsid -> sys "creating a new session"

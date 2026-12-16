@@ -22,7 +22,10 @@
  *     builder did, or fails with the reason in the build log where it
  *     cannot see the build out (backend_run in backend.h).
  *     Standard input stays open after the plan as a lifeline: when
- *     nova-nix closes it, by ending or dying, the builder is killed.
+ *     nova-nix closes it, by ending or dying, the builder is killed.  It
+ *     is a pipe on macOS and Windows.  On Linux it is a Unix stream
+ *     socket, on which the helper hands nova-nix the builder, so that
+ *     nova-nix can end it should the helper be killed (linux.c).
  *
  *   nova-nix-sandbox probe
  *     Checks that this system lets the backend make the sandbox.  Exits 0
@@ -72,8 +75,8 @@ void status_fail(const char *stage, int error, long index)
  * The plan
  * ------------------------------------------------------------------------ */
 
-/* Read one header line, a byte at a time so nothing past it is taken from
- * the pipe.  Answers 0, or an errno value. */
+/* Read one header line, a byte at a time so nothing past it is taken.
+ * Answers 0, or an errno value. */
 static int read_header_line(char *line, size_t capacity)
 {
     size_t length = 0;
@@ -93,7 +96,7 @@ static int read_header_line(char *line, size_t capacity)
 }
 
 /* Read the plan: the version line, the length line, then that many bytes
- * of tokens, leaving the pipe open after them.  Answers 0, or an errno
+ * of tokens, leaving standard input open after them.  Answers 0, or an errno
  * value. */
 static int read_plan_bytes(char **bytes_out, size_t *length_out)
 {
