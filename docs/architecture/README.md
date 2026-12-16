@@ -145,9 +145,10 @@ layer under it. Its store is `C:\nix\store`, but paths are hashed as
 `/nix/store/...`, so a derivation has the same paths there as anywhere,
 except a source tree copied from outside the store that holds executable
 files ([Windows](windows.md#the-executable-bit)).
-A builder runs as the user in a Win32 job object, unsandboxed;
-[the Windows sandbox](windows-sandbox.md) is designed, and its part of
-the helper is built and tested in CI.
+A builder runs as the user in a Win32 job object, unsandboxed, unless
+the process can start one as another account, when it runs as a build
+slot's ([the Windows sandbox](windows-sandbox.md)); the helper's part of
+that is tested in CI.
 
 The Windows package set is [nova-pkgs], built with nova-nix.
 Its [bootstrap guide][bootstrap] says how it builds a toolchain from a

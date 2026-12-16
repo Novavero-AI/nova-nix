@@ -156,7 +156,13 @@ exceptions noted below.
   lookup path ends with an entry for it.
 - `nix.conf` is `%ProgramData%\nix\nix.conf` and `%APPDATA%\nix\nix.conf`, and
   the daemon listens on the named pipe `\\.\pipe\nova-nix-daemon`.
-- A builder runs as you, in a Win32 job object, with no sandbox.
+- A builder runs as you, in a Win32 job object, with no sandbox, unless the
+  process holds the privileges that start a process as another account
+  (SYSTEM, LocalService and NetworkService do): it then runs it as a build
+  account, as upstream's root runs one as a build user.
+- A daemon on Windows ignores a client's `build-users-group`, trusted or not,
+  and warns of it. Upstream's daemon applies a trusted client's, which would
+  let a client change who builds.
 - The daemon runs no program, and no builtin that decodes data the client
   supplies, for a client `trusted-users` does not name, because a build through
   it runs as the daemon's own account. Upstream's daemon builds for every

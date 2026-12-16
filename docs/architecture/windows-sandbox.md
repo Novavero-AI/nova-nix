@@ -7,14 +7,14 @@ store whose access lists let it add new paths and change no valid one.
 This page says how that sandbox works, why it is built that way, and
 which of it is built.
 
-On main the sandbox helper's Windows backend ([`sandbox/windows.c`]) is
-built, and Windows CI runs it through a test service the way the service
-is to run it, but no `nova-nix` build runs through it:
-[`hostSandboxBackend`][sandbox-hs] names no Windows backend, so under
-`sandbox = true` a Windows build runs after a warning as
+The sandbox helper's Windows backend ([`sandbox/windows.c`]) is built, and
+a `nova-nix` process that holds the two privileges that start a process as
+another account runs every spawned builder through it, as a build slot
+([Who builds as a slot](#who-builds-as-a-slot)); Windows CI runs it as a
+test service that holds them. A process without them runs a build as
 [Windows](windows.md#how-a-build-runs) describes, in a job object as the
-user, or fails with `sandbox-fallback = false`
-([`placementFor`][builder]). The store's access lists
+user, after a warning under `sandbox = true` alone, or fails with
+`sandbox-fallback = false` ([`placementFor`][builder]). The store's access lists
 ([`src/Nix/Store/Access.hs`]) are built and in use: every path nova-nix
 registers on Windows gets a valid path's owner and list, and a store
 directory nova-nix creates on a machine with a local `nixbld` group gets
@@ -25,10 +25,10 @@ as a Windows service when the Service Control Manager starts it, and
 `NT SERVICE\nova-nix`, keeps the store
 ([Windows](windows.md#the-daemon-and-the-service)), and makes the group
 `nixbld` and the build accounts in it ([The build accounts the install
-makes](#the-build-accounts-the-install-makes)); the daemon does not yet
-build as one of them, the second pool of accounts and the network rule
-are designed and not built, and a slot's build directory is not designed
-yet ([What is open](#what-is-open)).
+makes](#the-build-accounts-the-install-makes)); the service it registers
+does not yet hold the two privileges, so it does not yet build as one of
+them, and the second pool of accounts and the network rule are designed
+and not built ([What is open](#what-is-open)).
 
 ## What a build may reach
 
@@ -104,7 +104,7 @@ its group's entry, and is refused everything of the user's and of other
 builds' that the table names. It is a local account per build slot in
 the local group `nixbld`, as upstream's Linux builds run as `nixbld`
 users ([Build users](store-and-builds.md#build-users)), named `nixbld1` to
-`nixbldN`. The service is to log a slot on with
+`nixbldN`. The service logs a slot on with
 `LogonUserW`, as a batch logon with the slot's password, which takes the
 batch logon right on the slot's account. Starting the builder under the
 token that returns (`CreateProcessAsUserW`) takes
@@ -120,34 +120,46 @@ a pseudoconsole ([The pseudoconsole](#the-pseudoconsole)).
 
 ## How a build runs
 
-![The processes of one sandboxed build, as designed. The service, which runs as NT SERVICE\nova-nix once daemon install has registered it and is played in CI by a test service, is designed to log the build slot on and start nova-nix-sandbox run as itself, handing it the slot's token. The helper starts conhost, the pseudoconsole's host, which runs as the service outside the build's job and the slot's logon. It starts the builder as the slot, nixbld1 in the design's naming, inside the slot's logon, on its window station, and inside the build's job; the builder and the processes it starts share the pseudoconsole. A process WMI starts for the build runs as the slot in session 0, in no job. The helper's sweep ends every process running as the slot, the builder, the processes it starts and the one WMI started, before the build and after it.](windows-sandbox-build.svg)
+![The processes of one sandboxed build. The service, which runs as NT SERVICE\nova-nix once daemon install has registered it and is played in CI by a test service, logs the build slot on and starts nova-nix-sandbox run as itself, handing it the slot's token. The helper starts conhost, the pseudoconsole's host, which runs as the service outside the build's job and the slot's logon. It starts the builder as the slot, nixbld1 in the install's naming, inside the slot's logon, on its window station, and inside the build's job; the builder and the processes it starts share the pseudoconsole. A process WMI starts for the build runs as the slot in session 0, in no job. The helper's sweep ends every process running as the slot, the builder, the processes it starts and the one WMI started, before the build and after it.](windows-sandbox-build.svg)
 
 The service runs as the virtual account `NT SERVICE\nova-nix` once
-`nova-nix daemon install` has registered it. As the design has it, the
-service takes a free slot for each build, logs it
-on and starts the helper, `nova-nix-sandbox run`, as itself, handing it
-the slot's token as an inherited handle and closing its own copy after
-the build. The helper makes the sandbox and runs the
+`nova-nix daemon install` has registered it. It takes a free slot for each
+build ([The pool](#the-pool)), logs it on, starts the helper,
+`nova-nix-sandbox run`, as itself, and hands it the slot's token by
+duplicating it into the helper's process ([The logon and the
+handover](#the-logon-and-the-handover)), closing its own copy after the
+build. The helper makes the sandbox and runs the
 builder in it, and keeps nothing between builds. Making the sandbox in
 the helper keeps it where every platform's is
 ([The sandbox](store-and-builds.md#the-sandbox)), which is why the
 service does not start builders itself.
 
-On main the CI step "The sandbox helper runs builds as build accounts,
-checked as a service (Windows)" in [`ci.yml`][ci] plays the service's
-part. As the runner's administrator it makes a `nixbld` group, two slot
-accounts of its own in it with the batch logon right, and a test service
-running as its virtual account, granted the two privileges, and starts the
-service, whose checks log each slot on and run the helper over the plans
+The CI step "The sandbox helper runs builds as build accounts, checked as
+a service (Windows)" in [`ci.yml`][ci] plays the service's part. As the
+runner's administrator it makes a `nixbld` group, two slot accounts in it
+named `nixbld1` and `nixbld2` with the batch logon right, an administrator
+account in no group of build accounts, two accounts in none that each hold
+a privilege a standard user does not (one that raises a logon's integrity
+level and one that does not), an account in a group of its own, and a
+test service running as its virtual account, which runs the helper from a
+copy under Program Files that only administrators can change, and whose
+token keeps the two privileges and `SeChangeNotifyPrivilege` and no other
+(`NN_SERVICE_SLOT_PRIVILEGES` in [`cbits/nn_service_admin.h`][admin]), and
+starts the service, whose checks log each slot on as the service does, hand its token
+to the helper by duplication and run the helper over the plans
 [`renderWindowsPlan`][sandbox-hs] writes, with the test suite itself as
-the builder. It removes the service, the accounts, their rights and the
-group however the checks end. The checks, `accountCheckList` and
-`storeAccountChecks` in [`test/Test/WindowsSandbox.hs`][checks], pin each
-behaviour of the helper and the store below.
+the builder, and then build a derivation through `Nix.Builder` as the
+service does, in a store of their own with the two slots' passwords in its
+password file. It removes the service, the accounts, their rights and the
+group however the checks end. The checks, `accountCheckList`,
+`storeAccountChecks`, `slotChecks` and `buildChecks` in
+[`test/Test/WindowsSandbox.hs`][checks], pin each behaviour of the helper,
+the service's part and the store below.
 
 The helper reads its plan from its standard input: the build directory,
-the value of the token's handle, the slot's SID, the memory cap and the
-builder's environment ([`sandbox/plan.h`]). Then `backend_run` in
+the value of the token's handle, the slot's SID, the builder's command
+line, a memory cap where the plan names one and the builder's environment
+([`sandbox/plan.h`]). Then `backend_run` in
 [`sandbox/windows.c`] takes these steps:
 
 1. It enables the two privileges in its own token, the service's. The
@@ -173,10 +185,14 @@ channel, the helper's standard output, which no process of the build
 inherits: the step, an error code (a Win32 code for every step but
 reading the plan), and the plan entry or process it concerns, if any
 ([`WindowsStage`][sandbox-hs]). A failure after that goes to the build
-log. The builder's command line is the helper's own past its program's
-name and the `run` verb, as its caller wrote it, since the C runtime's
-`argv` holds it in the system's code page and loses what that cannot
-hold.
+log. The builder's command line is the plan's, which the service writes
+as `CreateProcessW` would from the program and its arguments, and the
+helper starts the builder with it as it stands, since the C runtime's
+`argv` holds the helper's own in the system's code page and loses what that
+cannot hold. The program of a `.bat` or `.cmd` file has its arguments
+quoted for `cmd.exe`, as the process library quotes them; the `cmd.exe`
+a derivation names as its builder runs as that file, not the one `ComSpec`
+names, which an unsandboxed build runs.
 
 ### The slot's logon and its window station
 
@@ -185,7 +201,7 @@ the processes on it share. A build gets the station Windows makes for its
 token's logon session, named for the logon's ID,
 `Service-0x<high>-<low>$`, and that station's `Default` desktop: the
 helper starts the builder with an empty desktop name, which is how a
-process gets that station. The service is to log the slot on for each
+process gets that station. The service logs the slot on for each
 build, so that each build's logon, and with it its station, is new.
 While a build runs it may open its own station by name, though not for
 `GENERIC_READ`, and another slot's build may not open it at all.
@@ -216,8 +232,10 @@ The build's job is made with:
 - **Kill on close.** Its last handle is the helper's, so the build ends
   with the helper however the helper ends. The lifeline, the helper's
   standard input past the plan, ends the job when it closes.
-- **A memory cap per process.** Past the plan's cap a process's commit
-  fails, and the helper says in the build log which process reached it.
+- **A memory cap, where the plan names one.** Past the cap a process's
+  commit fails, and the helper says in the build log which process reached
+  it. A build's plan names none, so a process of a build may commit what the
+  machine allows; the checks give the helper one.
 - **Death at an unhandled exception.** A crashing process ends at once,
   with the exception's code.
 - **No breakaway.** No process in the job can start one that breaks away
@@ -282,6 +300,136 @@ process of the build that gives itself a list granting the service
 nothing is left running, and the build still succeeds
 ([What is open](#what-is-open)).
 
+## Build slots
+
+### Who builds as a slot
+
+A process whose token holds `SeAssignPrimaryTokenPrivilege` and
+`SeIncreaseQuotaPrivilege`, enabled or not, can start a process as another
+account. It is Windows' counterpart of root, whom upstream's build users
+are for ([Build users](store-and-builds.md#build-users)): its
+`build-users-group` defaults to `nixbld`, and it runs every spawned
+builder as a slot of that group, through the helper's Windows backend,
+whatever `sandbox` says, since what a build runs as is the account. SYSTEM,
+LocalService, NetworkService and a service running as one of them are such
+processes, as is CI's test service, which is granted both. A derivation
+that sets `__noChroot` is refused under `sandbox = true`, as upstream
+refuses it, and under `relaxed` runs as a slot like every other, for a
+build that asks to be outside the sandbox is still not to run as the
+service.
+
+Such a process builds a program as itself only where its own configuration
+sets `build-users-group` to nothing (`nix.conf`, `NIX_CONFIG` or its own
+command line), as upstream's root builds with the setting empty. There is
+then no account to sandbox a build in, so `sandbox = true` finds the
+sandbox unavailable, and `sandbox-fallback` says whether the build runs
+without one after a warning or fails. A daemon's client never sets the
+group: a Windows client does not send `build-users-group`, and a daemon on
+Windows ignores one a client sends, trusted or not, with a warning, where
+upstream applies a trusted client's, so that no client changes who builds
+or points the pool at other accounts
+([Windows](../concepts/upstream-differences.md#windows) in the departures from upstream). A group that
+does not exist, has no members or has none that is a build account fails
+the build, naming the privileges and the two ways out: `nova-nix daemon
+install` makes the accounts, and `build-users-group =` in `nix.conf` builds
+as this account.
+
+A helper that is missing, cannot run or fails its probe fails the build
+with the reason, where a fallback would run the build with the service's
+own rights. The process runs only the helper beside its own executable and
+looks nowhere else for it, and before each build checks the file and every
+directory on its path below the drive's root as `nova-nix daemon install`
+checks the service's executable: the path is resolved through links and is
+on a local drive, each node is owned by SYSTEM, Administrators or
+TrustedInstaller and has an access list, no other account is granted a
+right that changes it, and the service or a group its token holds may read
+and run it. A helper that fails the check is not probed or run, and the
+build fails with the reason. A builtin runs in the process itself and takes
+no slot. A process
+without the privileges builds as the user, after the warning `sandbox =
+true` gives or the refusal `sandbox-fallback = false` makes; there the
+helper is probed too, and the warning and the refusal name the missing
+privileges, not an unsupported platform.
+
+### The pool
+
+The slots are the members of the local group `build-users-group` names
+that are build accounts, in the order Windows lists them, as upstream's
+build users are the members of its group: those named `nixbldN` that the
+password file holds a password for. A member of the group that is neither,
+an administrator's own account put there, is passed over and never logged
+on. The pool is the directory `userpool` in the store's state directory,
+beside the password file, which only the service, SYSTEM and
+Administrators may open. It is the store's: one service serves one store
+on a machine, and the services of two stores would share the accounts and
+take no lock of each other's. A slot is taken by opening the file named for its account's SID there with
+no sharing at all, which Windows refuses to every other open for as long
+as any handle to the file exists: the service's, and the helper's
+duplicate of it, so a slot stays taken while the helper runs even if the
+service ends. A build takes the first member whose file it can open, and
+while every member is taken says "waiting for a free build user ID" once
+and looks again every five seconds, as upstream does.
+
+### The logon and the handover
+
+The service reads the slot's password from the password file for each
+build and logs the account on with `LogonUserW` as a batch logon, loading
+no profile. It does not keep the password past the call, but the password
+lives in the service's memory as text and as the wide string the logon
+takes, and the runtime reclaims its copies when it does. The token's
+default access list grants full control to SYSTEM, the service and the
+slot, which what the build creates in the store takes
+([A build's new entries](#a-builds-new-entries)). The logon is refused,
+with an error of its own, for an account that is the one the service runs
+as, whose token has Administrators as a group, enabled or not, or holds a
+privilege a standard user's does not, or runs above the Medium integrity
+level, and for an account that is not the one whose slot was taken, which
+renaming an account while a build waited would make. A privilege is
+refused before the integrity level, so that a privilege that raises it is
+named. A token that holds a group beyond the account's own, its primary
+group, its logon's, the build accounts', and the ones a batch logon of a
+local account holds (Users, Everyone, Authenticated Users, BATCH, LOCAL,
+CONSOLE LOGON, This Organization, Local account, NTLM Authentication and
+the Medium integrity label) is refused too, naming the group, so that no
+slot is more than a standard user. A logon that fails fails the build,
+naming the account and Windows' reason, without trying another slot.
+
+The token and the lock are never inherited: a process the service starts
+inherits every inheritable handle it holds when its standard handles are
+redirected, which is how the helper is started. The service starts the
+helper first, duplicates the token and the lock into its process
+(`DuplicateHandle`, not inheritable), and only then writes the plan, which
+names the token's value there. After the helper exits the service removes
+the build directory, or keeps it, closes the token, and releases the lock
+last. A helper that ends before it is given them takes none with it, and
+the build fails with the reason.
+
+A build that ends early, an interrupt included, ends the helper through
+its lifeline: the service closes it, which the helper answers by ending
+the build, sweeping the slot's account and exiting, waits for that for
+thirty seconds, and terminates the helper only past them, which ends the
+build's job and sweeps nothing.
+
+### The build directory
+
+The build directory is where it is for any build, under the store's state
+directory, and the service owns it. Before the builder starts the service
+gives it a protected access list that grants full control to the service
+and the slot, each passed down to what the directory holds, and nothing
+to any other account, SYSTEM and Administrators included. The builder's
+`TEMP` and `TMP` are the directory. Where `keep-failed` keeps a failed
+build's directory, it stays as it was while the build ran, closed to every
+account but the service and the slot ([What is open](#what-is-open)).
+
+### Who may connect
+
+The daemon refuses a client whose account Windows puts in the build users'
+group, nested groups included, whatever `trusted-users` says, as upstream's
+daemon refuses a client whose primary group is the build users', since a
+build account is whom a build runs as. It goes by the groups Windows holds
+for the account, not by those the client's token shows, which its holder
+can shape, and refuses an account whose groups it cannot read.
+
 ## The store's access lists
 
 A machine with no local group `nixbld` has a single-user store, laid out
@@ -313,18 +461,17 @@ there shows a group's entry standing for its members'.
 
 What a build creates in the store directory takes nothing from it, so it
 gets the default access list of the build's token, and what the build
-makes inside it gets the same. The design has the service set that
-default to full control for itself and SYSTEM and read, write, execute and
-delete for the slot; CI's checks give full control to SYSTEM, the service
-and the slot. No other slot is granted, so another build can neither
-read, add to nor delete an output while it is built.
+makes inside it gets the same. The service sets that default to full
+control for itself, SYSTEM and the slot ([The logon and the
+handover](#the-logon-and-the-handover)). No other slot is granted, so
+another build can neither read, add to nor delete an output while it is
+built.
 
-Nothing makes a slot's build directory yet. nova-nix's build directory is
-the user's alone ([`OwnerAccess`][access]), and the design says only
-that a build's TEMP and TMP are its build directory. CI's checks give
-each slot a directory of its own, whose list grants SYSTEM,
-Administrators, the service and that slot full control, and another
-slot's build is refused reading, creating and deleting in it.
+A slot's build directory is the service's and the slot's alone
+([The build directory](#the-build-directory)). CI's checks give each slot
+a directory of its own whose list grants SYSTEM, Administrators, the
+service and that slot full control, and another slot's build is refused
+reading, creating and deleting in it.
 
 ### A valid path
 
@@ -366,8 +513,9 @@ and `nova-nix daemon uninstall` removes what it made. The header of
 makes and how one goes wrong, and its `installPlan` and `uninstallPlan` give
 the steps in order; the
 [command-line reference](https://novavero.ai/docs/nova-nix/cli) says what
-each command checks and refuses. The daemon does not yet run a build as one
-of them ([What is open](#what-is-open)). An install makes:
+each command checks and refuses. A build runs as one of them where the
+process holds the two privileges ([Who builds as a
+slot](#who-builds-as-a-slot)). An install makes:
 
 - **The group `nixbld`**, with the comment `nova-nix build accounts`. A
   machine with the group lays out a store directory nova-nix creates for
@@ -480,18 +628,39 @@ Rejected:
 
 ## What is open
 
+The service `daemon install` registers keeps `SeChangeNotifyPrivilege`
+alone, so a shipped install still builds as the user and not as a slot: the
+path above runs only in a process that holds both privileges, which CI's
+test service does, and SYSTEM, LocalService and NetworkService do. The
+install is not to grant them until three gaps are closed:
+
+- **The service walks trees a slot controls by path.** Registering an
+  output and removing a build directory walk nodes the slot made, and a
+  slot can replace a node with a link between the walk's check and its use.
+  The walk is to go through handles that follow no link.
+- **An output's owner is not checked.** On POSIX the service checks that
+  what a build made belongs to its build user. On Windows nothing reads an
+  output's owner before registration takes it.
+- **The sweep passes over a process it cannot open.** A process of the build
+  that gives itself an access list granting the service nothing is left
+  running ([The sweep](#the-sweep)).
+
+A kept build directory is not yet opened to the user who asked for the
+build, and stays closed to everyone but the service and the slot: opening
+it passes an entry down a tree the slot controls, which the service is not
+to walk by path, so the opening waits for the walk through handles.
+
 Not built: the `nixfod` group and its accounts, and the network rule's
-filters, which the install is to add and the uninstall to remove; a build
-through the daemon as a slot's account, until which the daemon runs no
-program, and no builtin that decodes data the client supplies, for a client
-it does not trust; the probe that the service and its slots are there; the
-pool a build's kind names; a Windows test that pins the refusal under
-`sandbox-fallback = false`; a build of nova-pkgs in the sandbox; and the
-network rule.
+filters, which the install is to add and the uninstall to remove; the
+daemon's serving a client it does not trust a program or a
+builtin that decodes data the client supplies, which it refuses on Windows
+whatever its builds run as; the probe that the service and its slots are
+there; the pool a build's kind names; a Windows test that pins the refusal
+under `sandbox-fallback = false`; a build of nova-pkgs in the sandbox; and
+the network rule.
 
 Not designed:
 
-- **A slot's build directory**: what makes it, and its access list.
 - **A group deleted by hand.** The uninstall finds the group by name, so if
   an administrator deleted `nixbld` by hand, its deny entries and rights stay
   on the unresolvable SID.
@@ -523,6 +692,7 @@ Not yet shown, among others:
 
 [access]: ../../src/Nix/Store/Access.hs
 [build-accounts]: ../../src/Nix/Daemon/BuildAccounts.hs
+[admin]: ../../cbits/nn_service_admin.h
 [builder]: ../../src/Nix/Builder.hs
 [checks]: ../../test/Test/WindowsSandbox.hs
 [ci]: ../../.github/workflows/ci.yml
