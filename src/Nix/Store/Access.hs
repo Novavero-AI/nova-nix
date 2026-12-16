@@ -66,7 +66,10 @@
 -- machine with no such group, a single-user store's, has no build
 -- accounts to grant: the store's directory passes its entries down as it
 -- always has, and a registered path's DACL grants what it would inherit
--- from it, with the user as its owner.
+-- from it, with the user as its owner.  A build directory a slot builds in
+-- is given to it ('giveSlotDirectory'): a protected DACL that grants full
+-- control to the service and the slot alone, passed down to what the build
+-- makes, so no other account reads or changes the build while it runs.
 --
 -- A parent created on the way to a store grants full control to the
 -- user, SYSTEM and Administrators and nothing to other users, so no
@@ -185,6 +188,7 @@ module Nix.Store.Access
 
     -- * Creating a directory
     createDirectoryWith,
+    giveSlotDirectory,
     NamePrefix (..),
     createPrivateDirectory,
     createStoreDirectory,
@@ -242,6 +246,7 @@ module Nix.Store.Access
     sidText,
     accessSddl,
     validPathSddl,
+    slotDirSddl,
     trustedFileSddl,
     trustedFileEntries,
     passwordFileSddl,
@@ -383,6 +388,20 @@ createDirectoryWith access path = Posix.createDirectory path $ case access of
   StateAccess -> accessModes
   ParentAccess -> accessModes
   OwnerAccess -> ownerModes
+#endif
+
+-- | Give a build directory, already made and empty, to the slot whose SID
+-- is given, on Windows: the protected DACL 'slotDirSddl' describes
+-- replaces its list, set on the directory itself and not on a link in its
+-- place, which is not followed, and its owner stays the service.  On POSIX
+-- it does nothing: a build user's directory is given by owner and group.
+giveSlotDirectory :: Sid -> FilePath -> IO ()
+#if defined(mingw32_HOST_OS)
+giveSlotDirectory slot path = do
+  service <- tokenUserSid
+  withSddlDescriptor (slotDirSddl service slot) (`setEntrySecurity` path)
+#else
+giveSlotDirectory _ _ = pure ()
 #endif
 
 -- | The start of the name of a directory 'createPrivateDirectory' makes.
@@ -2135,6 +2154,18 @@ validPathSddl accounts node =
         <> [Grant inheritance readAndExecute usersSid]
         <> [Grant inheritance readAndExecute builders | builders <- toList (saBuilders accounts)]
         <> [Grant inheritance readControl ownerRightsSid]
+
+-- | The security descriptor, in SDDL, that a build directory is given when
+-- a slot is to build in it, for the account nova-nix runs as and the
+-- slot's: a protected DACL (@D:P@) that grants full control to the
+-- service and then to the slot, each inherited by what is made below
+-- (@OICI@), and nothing to anyone else, SYSTEM and Administrators
+-- included, so no other account can read or change what the build makes
+-- while it runs.  It names no owner, which stays the service's.
+slotDirSddl :: Sid -> Sid -> Text
+slotDirSddl service slot = protectedDacl <> foldMap grantSddl grants
+  where
+    grants = [Grant PassedDown fileAllAccess service, Grant PassedDown fileAllAccess slot]
 
 -- | The security descriptor, in SDDL, that a file 'createTrustedFile'
 -- makes is created with on Windows, for the account nova-nix runs as: a
