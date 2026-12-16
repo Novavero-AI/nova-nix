@@ -1,0 +1,101 @@
+/* The Windows build slots (Nix.Builder.BuildUser): the calls a service makes
+ * to take a build account for one build and to hand it to the sandbox
+ * helper.  A slot is a member of the build accounts' local group; its
+ * lock is a file in the user pool that the service opens with no sharing,
+ * which Windows refuses to every other open for as long as one handle to
+ * the file exists, the helper's duplicate included; its token is a batch
+ * logon of the account, made for one build.
+ *
+ * Each call answers 0, or the Win32 error code of the call that failed (a
+ * 32-bit value), with *failed naming that call (a static string).  A text
+ * a call returns is for the caller to release with LocalFree.
+ *
+ * The cabal c-sources entry is unconditional and the C99 strict job lints
+ * every C file under cbits on Linux, and the suite imports the logon and
+ * the lock on every platform, so every other platform compiles a stub of
+ * those two that answers NN_SLOT_NOT_ON_WINDOWS; the Haskell side picks
+ * the platform's behaviour at compile time and never calls them there.
+ * The other calls are declared and defined on Windows alone, the only
+ * platform whose Haskell imports them. */
+#ifndef NN_BUILD_SLOTS_H
+#define NN_BUILD_SLOTS_H
+
+#include <stdint.h>
+#include <wchar.h>
+
+/* What a call answers where there is no Windows: the value of Windows'
+ * ERROR_CALL_NOT_IMPLEMENTED. */
+#define NN_SLOT_NOT_ON_WINDOWS 120UL
+
+/* The errors nn_slot_logon answers for an account it logged on and will
+ * not give: errors of its own, which no Windows call answers (bit 29 of a
+ * Win32 error marks an application's).  The account is the service's own,
+ * or its token is a member of Administrators, a group that can change the
+ * store; or it holds a privilege a standard user's token does not
+ * (*why names the first), or a group other than the ones a batch logon of
+ * a local account holds and the build accounts' group (*why names the
+ * first), or runs above the Medium integrity level, as a process that may
+ * act outside its own build could.  No slot may be any of them. */
+#define NN_SLOT_OWN_ACCOUNT 0x20000001UL
+#define NN_SLOT_ADMINISTRATOR 0x20000002UL
+#define NN_SLOT_PRIVILEGED 0x20000003UL
+#define NN_SLOT_INTEGRITY 0x20000004UL
+#define NN_SLOT_GROUP 0x20000005UL
+
+/* Log the local account NAME on with PASSWORD as a batch job, as one
+ * build's logon, given the SID, in the string form, of the build accounts'
+ * group GROUP the account was taken from, and give the primary token in
+ * *token and the account's SID, in the string form
+ * ConvertSidToStringSidW writes, in *sid.  The
+ * token's default DACL grants all access to SYSTEM, to the user this
+ * process runs as, and to the account, which every process started with
+ * the token takes for what it makes.  The token is not inheritable and no
+ * profile is loaded.  An account that is the one this process runs as
+ * answers NN_SLOT_OWN_ACCOUNT; one whose token holds Administrators as a
+ * group, whether or not the group is enabled, NN_SLOT_ADMINISTRATOR; one
+ * whose token holds a privilege other than a standard user's, enabled or
+ * not, NN_SLOT_PRIVILEGED, with the privilege's name in *why; one whose
+ * token holds a group other than the account's own, its primary group,
+ * GROUP, the logon's own, and Users, Everyone, Authenticated Users, BATCH,
+ * LOCAL, CONSOLE LOGON, This Organization, Local account, the NTLM
+ * authentication SID and the Medium mandatory label, NN_SLOT_GROUP, with
+ * the group's name in *why; and one
+ * whose token's integrity level is above Medium NN_SLOT_INTEGRITY.  The
+ * privileges are checked before the integrity level, which a privilege can
+ * raise.  *token and *sid are NULL for every failure, and *why is too but
+ * for NN_SLOT_PRIVILEGED and NN_SLOT_GROUP. */
+uint32_t nn_slot_logon(const wchar_t *name, const wchar_t *password,
+                       const wchar_t *group, wchar_t **sid, void **token,
+                       wchar_t **why, const char **failed);
+
+/* Open, making it where it is missing, the lock file at PATH, with no
+ * sharing at all, and give the handle in *lock.  A file that another open
+ * holds answers ERROR_SHARING_VIOLATION: the slot is taken.  The handle
+ * is not inheritable. */
+uint32_t nn_slot_lock_open(const wchar_t *path, void **lock,
+                           const char **failed);
+
+#ifdef _WIN32
+
+/* Duplicate the handle SOURCE of this process into the process PROCESS,
+ * which must have been opened with the right to duplicate into it, with
+ * the access SOURCE has and not inheritable, and give the handle's value
+ * in that process in *copy.  The value means nothing in this one. */
+uint32_t nn_slot_duplicate_into(void *process, void *source, void **copy,
+                                const char **failed);
+
+/* Whether this process's token holds the two privileges that start a
+ * process as another account, SeAssignPrimaryTokenPrivilege and
+ * SeIncreaseQuotaPrivilege, enabled or not: *held is 1 or 0. */
+uint32_t nn_slot_privileges(int *held, const char **failed);
+
+/* The names of the accounts that are members of the local group GROUP, in
+ * the order Windows lists them, without any domain, as a multi-string:
+ * each name ends with a NUL and the list with another.  *names is NULL
+ * where there is no such group. */
+uint32_t nn_slot_members(const wchar_t *group, wchar_t **names,
+                         const char **failed);
+
+#endif
+
+#endif

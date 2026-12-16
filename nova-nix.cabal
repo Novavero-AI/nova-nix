@@ -313,7 +313,10 @@ library
   -- cbits/nn_service_admin.c makes.  cbits/nn_build_accounts.c makes the
   -- account and group calls of netapi32, the random bytes of bcrypt, the
   -- known folder calls of shell32 and ole32, and the policy calls of the
-  -- same advapi32.
+  -- same advapi32.  cbits/nn_build_slots.c makes the logon, the token's
+  -- default access list and the handle duplication of the same advapi32
+  -- and the local group's member list of netapi32, for a build that runs
+  -- as a build account (Nix.Builder.BuildUser).
   if os(windows)
     build-depends:
         Win32             >= 2.12 && < 2.15
@@ -368,6 +371,7 @@ library
     cbits/nn_console.c
     cbits/nn_service_admin.c
     cbits/nn_build_accounts.c
+    cbits/nn_build_slots.c
   -- nova-nix's side of the sandbox helper's lifeline, a pipe elsewhere.
   if os(linux)
     c-sources:
