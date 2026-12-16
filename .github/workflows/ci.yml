@@ -978,8 +978,9 @@ jobs:
           # control, and read and execute with the rights to read the
           # entry and synchronize; and, of a service that stopped, the Win32
           # error that says its own code is the reason
-          # (ERROR_SERVICE_SPECIFIC_ERROR) and the code the daemon stops
-          # with when its executable cannot be trusted.
+          # (ERROR_SERVICE_SPECIFIC_ERROR) and the codes the daemon stops
+          # with when its executable cannot be trusted and when the system
+          # nix.conf it read cannot.
           $serviceName = 'nova-nix'
           $account = "NT SERVICE\$serviceName"
           $serviceSid = 'S-1-5-80-3559003300-525236055-3252912499-3879747958-1619201019'
@@ -995,6 +996,7 @@ jobs:
           $readAndExecute = 1179817
           $serviceSpecificError = 1066
           $untrustedExecutableStatus = 3
+          $untrustedConfigStatus = 4
           $exe = cabal list-bin exe:nova-nix
           if ($LASTEXITCODE -ne 0) { throw "cabal list-bin failed with $LASTEXITCODE" }
           $suite = cabal list-bin test:nova-nix-test
@@ -1032,6 +1034,11 @@ jobs:
           $administrators = 'BUILTIN\Administrators'
           $system = 'NT AUTHORITY\SYSTEM'
           $users = 'BUILTIN\Users'
+          $localService = 'NT AUTHORITY\LOCAL SERVICE'
+          # The system configuration folder the install makes, and the
+          # nix.conf an administrator writes in it.
+          $configFolder = Join-Path $env:ProgramData 'nix'
+          $configFile = Join-Path $configFolder 'nix.conf'
           # The build accounts the install makes (src/Nix/Daemon/BuildAccounts.hs):
           # the group, the comments that mark the group and each account as
           # nova-nix's, how many accounts an install makes unless it is asked for
@@ -1124,6 +1131,8 @@ jobs:
               Sort-Object -Unique)
           }
           function New-Grant([string]$Identity, [int]$Rights) { return '{0}={1}' -f $Identity, $Rights }
+          $ownerRights = 'OWNER RIGHTS'
+          $configGrants = @((New-Grant $administrators $fullControl), (New-Grant $system $fullControl), (New-Grant $users $readAndExecute), (New-Grant $ownerRights $readAndExecute))
           function Assert-Grants([string]$Label, [string]$Path, [string[]]$Expected) {
             $found = (Get-Grants $Path) -join ', '
             $want = ($Expected | Sort-Object -Unique) -join ', '
@@ -1165,8 +1174,26 @@ jobs:
           function Get-Outside {
             return Get-Sddls @($outside, (Join-Path $outside 'kept.txt'))
           }
+          # The system configuration folder and the nix.conf in it, or that
+          # neither is there: a refused install leaves them as they were.
+          function Get-ConfigState {
+            $present = @(@($configFolder, $configFile) | Where-Object { Test-Path -LiteralPath $_ -ErrorAction SilentlyContinue })
+            if ($present.Count -eq 0) { return 'no system configuration' }
+            return Get-Sddls $present
+          }
+          # A system configuration folder as an administrator leaves it: owned
+          # by Administrators, in a protected list of SYSTEM and Administrators
+          # full control and Users read and execute, which an install keeps as
+          # it is, so that what a test refuses is the file in it.
+          function New-AdministratorConfigFolder {
+            New-Item -ItemType Directory -Path $configFolder | Out-Null
+            icacls $configFolder /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            icacls $configFolder /setowner '*S-1-5-32-544' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+          }
           function Get-Snapshot {
-            return (Get-Sddls @($parent, $store, $state, $seededPath)) + "`n" + (Get-Outside) + "`n" + (Get-BuildState)
+            return (Get-Sddls @($parent, $store, $state, $seededPath)) + "`n" + (Get-Outside) + "`n" + (Get-BuildState) + "`n" + (Get-ConfigState)
           }
           function Assert-Unchanged([string]$Label, [string]$Snapshot) {
             if ((Get-Snapshot) -ne $Snapshot) { throw "$Label changed an access list" }
@@ -1393,6 +1420,7 @@ jobs:
             foreach ($directory in $looseStore, $openStore, $crowdedStore, $stray) {
               New-Item -ItemType Directory -Path $directory -Force | Out-Null
             }
+            if (Test-Path -LiteralPath $configFolder) { throw "$configFolder is there before the install checks, which make it" }
             $snapshot = Get-Snapshot
             $outsideBefore = Get-Outside
             $denialsBefore = Get-Sddls @($denials | ForEach-Object { $_.Path })
@@ -1533,6 +1561,141 @@ jobs:
               Remove-Item -LiteralPath $passwordFile -Force
             }
 
+            # A system configuration an install cannot keep is refused before
+            # anything changes: a file or a junction where the folder goes, a
+            # folder another account owns or can change, a folder made by hand,
+            # which ProgramData lets Users add files to, and a nix.conf that an
+            # account other than SYSTEM, Administrators, TrustedInstaller and
+            # an administrator owns or can change, or that has two names.  Each
+            # may hold what that account wrote, or hold it open still, so an
+            # install never gives one an owner or an access list.
+            [IO.File]::WriteAllText($configFolder, 'a file where the folder goes')
+            try {
+              $snapshot = Get-Snapshot
+              $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+              Assert-Refused 'an install over a file where the system configuration folder goes' $refused 'is a file or a link and no folder'
+              Assert-Match 'the refusal names the file' $refused.Error ([regex]::Escape($configFolder))
+              Assert-Unchanged 'the install over a file where the system configuration folder goes' $snapshot
+            } finally {
+              Remove-Item -LiteralPath $configFolder -Force
+            }
+            $outsideEntries = @(Get-ChildItem -LiteralPath $outside -Force).Count
+            New-Item -ItemType Junction -Path $configFolder -Target $outside | Out-Null
+            try {
+              $snapshot = Get-Snapshot
+              $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+              Assert-Refused 'an install over a junction where the system configuration folder goes' $refused 'is a file or a link and no folder'
+              Assert-Match 'the refusal names the junction' $refused.Error ([regex]::Escape($configFolder))
+              Assert-Unchanged 'the install over a junction where the system configuration folder goes' $snapshot
+              if (@(Get-ChildItem -LiteralPath $outside -Force).Count -ne $outsideEntries) { throw 'the refused install wrote through the junction' }
+            } finally {
+              [IO.Directory]::Delete($configFolder)
+            }
+            New-Item -ItemType Directory -Path $configFolder | Out-Null
+            try {
+              icacls $configFolder /setowner '*S-1-5-19' | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+              Assert-Owner 'the folder LOCAL SERVICE owns' $configFolder $localService
+              $snapshot = Get-Snapshot
+              $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+              Assert-Refused 'an install over a folder LOCAL SERVICE owns' $refused 'so another account may have made it'
+              Assert-Match 'the refusal names the folder and the owner' $refused.Error ([regex]::Escape($configFolder) + ' belongs to S-1-5-19')
+              Assert-Unchanged 'the install over a folder LOCAL SERVICE owns' $snapshot
+              Assert-Owner 'the folder LOCAL SERVICE owns after the refusal' $configFolder $localService
+            } finally {
+              Remove-Item -LiteralPath $configFolder -Recurse -Force
+            }
+            New-Item -ItemType Directory -Path $configFolder | Out-Null
+            try {
+              icacls $configFolder /setowner '*S-1-5-32-544' | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+              $snapshot = Get-Snapshot
+              $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+              Assert-Refused 'an install over a folder made by hand' $refused 'so another account may have made it'
+              Assert-Match 'the refusal names the folder and Users, the account that may add to it' $refused.Error ([regex]::Escape($configFolder) + ' lets S-1-5-32-545 change it')
+              if ($refused.Error -match [regex]::Escape($configFolder + ' lets S-1-3-0')) { throw 'the refusal names the creator template and not the account that may add to the folder' }
+              Assert-Match 'the refusal says to move the folder away' $refused.Error 'move the folder away'
+              Assert-Unchanged 'the install over a folder made by hand' $snapshot
+            } finally {
+              Remove-Item -LiteralPath $configFolder -Recurse -Force
+            }
+            New-AdministratorConfigFolder
+            try {
+              icacls $configFolder /grant '*S-1-5-32-545:(OI)(CI)(IO)(M)' | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+              $snapshot = Get-Snapshot
+              $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+              Assert-Refused 'an install over a folder whose list lets Users change what it will hold' $refused ([regex]::Escape($configFolder) + ' lets S-1-5-32-545 change it')
+              Assert-Unchanged 'the install over a folder whose list lets Users change what it will hold' $snapshot
+            } finally {
+              Remove-Item -LiteralPath $configFolder -Recurse -Force
+            }
+            New-AdministratorConfigFolder
+            [IO.File]::WriteAllText($configFile, "trusted-users = *`n")
+            try {
+              icacls $configFile /setowner '*S-1-5-19' | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+              Assert-Owner 'the planted nix.conf' $configFile $localService
+              $snapshot = Get-Snapshot
+              $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+              Assert-Refused 'an install over a nix.conf that LOCAL SERVICE owns' $refused 'may have written it, or may still hold it open to write it'
+              Assert-Match 'the refusal names the file and the owner' $refused.Error ([regex]::Escape($configFile) + ' belongs to S-1-5-19')
+              Assert-Unchanged 'the install over a nix.conf that LOCAL SERVICE owns' $snapshot
+              Assert-Owner 'the nix.conf LOCAL SERVICE owns after the refusal' $configFile $localService
+            } finally {
+              Remove-Item -LiteralPath $configFolder -Recurse -Force
+            }
+            New-AdministratorConfigFolder
+            [IO.File]::WriteAllText($configFile, "trusted-users = *`n")
+            $secondName = Join-Path $outside 'second-name.conf'
+            New-Item -ItemType HardLink -Path $secondName -Target $configFile | Out-Null
+            try {
+              $snapshot = Get-Snapshot
+              $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+              Assert-Refused 'an install over a nix.conf with two names' $refused 'has 2 names'
+              Assert-Match 'the refusal names the file' $refused.Error ([regex]::Escape($configFile) + ' has 2 names')
+              Assert-Unchanged 'the install over a nix.conf with two names' $snapshot
+            } finally {
+              Remove-Item -LiteralPath $secondName -Force
+              Remove-Item -LiteralPath $configFolder -Recurse -Force
+            }
+
+            # The folder NIX_CONF_DIR names for the service is held to the rule
+            # the service applies: an install refuses it before it changes
+            # anything, so that it does not leave a service that refuses to
+            # start.  The install reads the variable where the service sees
+            # it, the machine's environment, and not the installing process's,
+            # so it is set there and the process's own is left unset for the
+            # install.  A daemon run in a console reads its own process's, so
+            # it is set there for that run alone, and stops with the status
+            # the service stops with.  The folder is outside the store's root,
+            # which an install refuses to share with anything but the store.
+            $confDir = Join-Path $env:SystemDrive "$id-conf-dir"
+            $confFile = Join-Path $confDir 'nix.conf'
+            New-Item -ItemType Directory -Path $confDir | Out-Null
+            [IO.File]::WriteAllText($confFile, "trusted-users = *`n")
+            icacls $confDir /grant '*S-1-5-32-545:(M)' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            if ($null -ne $env:NIX_CONF_DIR) { throw 'NIX_CONF_DIR is set in the process that runs the check' }
+            [Environment]::SetEnvironmentVariable('NIX_CONF_DIR', $confDir, 'Machine')
+            try {
+              $snapshot = Get-Snapshot
+              $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+              Assert-Refused 'an install where the machine environment sets NIX_CONF_DIR to a folder that Users can change' $refused ([regex]::Escape($confFile) + ' cannot be trusted as the system configuration the service reads')
+              Assert-Unchanged 'the install where the machine environment sets NIX_CONF_DIR to a folder that Users can change' $snapshot
+              $env:NIX_CONF_DIR = $confDir
+              try {
+                $console = Invoke-Native $installed @('daemon', '--store', $store)
+              } finally {
+                Remove-Item Env:NIX_CONF_DIR
+              }
+              if ($console.ExitCode -ne $untrustedConfigStatus) { throw "a daemon run in a console over a system nix.conf that Users can change exited $($console.ExitCode), not $untrustedConfigStatus" }
+              Assert-Match 'the daemon run in a console says why' $console.Error ([regex]::Escape($confFile) + ' cannot be trusted as the system configuration the service reads')
+            } finally {
+              [Environment]::SetEnvironmentVariable('NIX_CONF_DIR', $null, 'Machine')
+              Remove-Item -LiteralPath $confDir -Recurse -Force
+            }
+
             # The walk down to the state directory, read without the install's
             # check of the handover in front of it, does not open through a
             # junction in the place of the store directory or of the state
@@ -1564,6 +1727,12 @@ jobs:
             if ($first.ExitCode -ne 0) { throw "daemon install failed with $($first.ExitCode)" }
             Assert-Match 'the install registers the service' $first.Output '^Registered the service nova-nix'
             Assert-Match 'the install says how many build accounts it set up and where their passwords are' $first.Output ("(?m)^Set up the build accounts nixbld1 to nixbld$defaultAccounts in the group nixbld; their passwords are in " + [regex]::Escape($passwordFile))
+            Assert-Match 'the install says the system configuration folder is administrators'' alone to change' $first.Output ('(?m)^The system configuration folder ' + [regex]::Escape($configFolder) + ' can be changed by administrators alone; the service reads the system nix.conf from it, or from the folder NIX_CONF_DIR names')
+
+            # The system configuration folder the install made, where only
+            # administrators can change what the service reads.
+            Assert-Grants 'the system configuration folder' $configFolder $configGrants
+            Assert-Owner 'the system configuration folder' $configFolder $administrators
 
             # What the Service Control Manager holds for the service.
             $service = Get-CimInstance -ClassName Win32_Service -Filter "Name = '$serviceName'"
@@ -1626,11 +1795,50 @@ jobs:
             # A second install updates the service and has nothing to hand
             # over; an install for another store is refused and changes
             # nothing.
+            # Nothing is given an owner or an access list that another account
+            # could have held a handle to: a nix.conf that Users can change is
+            # refused, though Administrators own it, and so is the folder once
+            # Users can change what it holds.  Each is left as it is, and the
+            # install that follows a replacement keeps the folder and the file,
+            # whose contents it never reads.
+            $keptConfig = "# kept across installs`n"
+            [IO.File]::WriteAllText($configFile, $keptConfig)
+            icacls $configFile /setowner '*S-1-5-32-544' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            icacls $configFile /grant '*S-1-5-32-545:(M)' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            $configBefore = Get-ConfigState
+            $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store, '--build-accounts', "$fewerAccounts")
+            Assert-Refused 'an install over a nix.conf that Users can change' $refused ([regex]::Escape($configFile) + ' lets S-1-5-32-545 change it')
+            Assert-Match 'the refusal says to replace the file' $refused.Error 'replace it: read it, delete it, and write the settings in a new file as an administrator'
+            if ([IO.File]::ReadAllText($configFile) -ne $keptConfig) { throw 'the refused install changed what the nix.conf holds' }
+            if ((Get-ConfigState) -ne $configBefore) { throw 'the refused install changed the system configuration' }
+            Remove-Item -LiteralPath $configFile -Force
+            [IO.File]::WriteAllText($configFile, $keptConfig)
+            icacls $configFile /setowner '*S-1-5-32-544' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            icacls $configFolder /grant '*S-1-5-32-545:(CI)(M)' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            $configBefore = Get-ConfigState
+            $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store, '--build-accounts', "$fewerAccounts")
+            Assert-Refused 'an install over a folder that Users can change' $refused ([regex]::Escape($configFolder) + ' lets S-1-5-32-545 change it')
+            if ((Get-ConfigState) -ne $configBefore) { throw 'the refused install changed the system configuration' }
+            icacls $configFolder /remove:g '*S-1-5-32-545' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            icacls $configFolder /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            $configBefore = Get-ConfigState
+            $fileBefore = Get-Sddls @($configFile)
             $again = Invoke-Native $installed @('daemon', 'install', '--store', $store, '--build-accounts', "$fewerAccounts")
             if ($again.ExitCode -ne 0) { throw "the second daemon install failed with $($again.ExitCode)" }
             Assert-Match 'a second install updates the service' $again.Output '^Updated the service nova-nix'
             Assert-Match 'a second install has nothing to hand over' $again.Output '(?m)^0 entries of the store'
             Assert-Match 'a second install says how many build accounts it set up' $again.Output "(?m)^Set up the build accounts nixbld1 to nixbld$fewerAccounts in the group nixbld"
+            Assert-Grants 'the system configuration folder after the second install' $configFolder $configGrants
+            Assert-Owner 'the system configuration folder after the second install' $configFolder $administrators
+            Assert-Owner 'the nix.conf after the second install' $configFile $administrators
+            if ([IO.File]::ReadAllText($configFile) -ne $keptConfig) { throw 'the second install changed what the nix.conf holds' }
+            if ((Get-Sddls @($configFile)) -ne $fileBefore) { throw 'the second install changed the access list of the nix.conf' }
             Assert-BuildAccounts 'the second install' $fewerAccounts
             Assert-GroupRights 'the second install'
             Assert-Denials 'the second install' $true
@@ -1652,7 +1860,9 @@ jobs:
             Set-ItemProperty -LiteralPath $passwordFile -Name IsReadOnly -Value $true
             [IO.File]::WriteAllText($stagedFile, 'left by an install that stopped')
             Set-ItemProperty -LiteralPath $stagedFile -Name IsReadOnly -Value $true
+            $configBefore = Get-ConfigState
             $third = Invoke-Native $installed @('daemon', 'install', '--store', $store, '--build-accounts', "$fewerAccounts")
+            if ((Get-ConfigState) -ne $configBefore) { throw 'an install over a system configuration that is as an install leaves it changed it' }
             if ($third.ExitCode -ne 0) { throw "the install over a read-only password file failed with $($third.ExitCode): $($third.Error)" }
             if ((Get-Item -LiteralPath $passwordFile).IsReadOnly) { throw 'the install over a read-only password file left it read-only' }
             if (Test-Path -LiteralPath $stagedFile) { throw 'the install left a file at the name the new password file is written under' }
@@ -1850,6 +2060,10 @@ jobs:
             Assert-Match 'the uninstall says how many build accounts it removed' $removed.Output "(?m)^Removed $fewerAccounts build accounts\."
             Assert-NoBuildAccounts 'the uninstall'
             if (Test-Path -LiteralPath $stagedFile) { throw 'the uninstall left the file at the name the new password file is written under' }
+            Assert-Match 'the uninstall says it leaves the system configuration' $removed.Output ('(?m)^Left the system configuration folder ' + [regex]::Escape($configFolder) + ' and the nix.conf in it as they are')
+            Assert-Grants 'the system configuration folder after the uninstall' $configFolder $configGrants
+            Assert-Owner 'the nix.conf after the uninstall' $configFile $administrators
+            if ([IO.File]::ReadAllText($configFile) -ne $keptConfig) { throw 'the uninstall changed what the nix.conf holds' }
             $handedBack = @((New-Grant $runner $fullControl), (New-Grant $administrators $fullControl), (New-Grant $system $fullControl))
             Assert-Grants 'the store' $store ($handedBack + @((New-Grant $users $readAndExecute)))
             Assert-Grants 'the parent made for the store' $parent $handedBack
@@ -1916,6 +2130,36 @@ jobs:
             }
             if ((Get-Acl -LiteralPath $installed).GetSecurityDescriptorSddlForm('Access') -ne $savedAccess) { throw "$installed does not have the access list it had" }
             'ok    a service whose executable users could change stops with its own code and says why'
+
+            # The same for the system nix.conf it read: where its folder lets
+            # Users change it, the service stops with its own code, and the
+            # event log names the folder and Users.  The service has been
+            # started with the nix.conf in place and the folder as the install
+            # leaves it, so that it is the change that stops it.
+            $savedConfigFolder = (Get-Acl -LiteralPath $configFolder).GetSecurityDescriptorSddlForm('Access')
+            icacls $configFolder /grant '*S-1-5-32-545:(OI)(CI)(M)' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            try {
+              sc.exe start $serviceName | Out-Null
+              $deadline = (Get-Date) + $statusTimeout
+              do {
+                Start-Sleep -Seconds $pollSeconds
+                $ended = Get-CimInstance -ClassName Win32_Service -Filter "Name = '$serviceName'"
+              } until ($ended.ServiceSpecificExitCode -eq $untrustedConfigStatus -or (Get-Date) -ge $deadline)
+              if ($ended.ExitCode -ne $serviceSpecificError -or $ended.ServiceSpecificExitCode -ne $untrustedConfigStatus) {
+                throw "the service ended with exit code $($ended.ExitCode) and service-specific code $($ended.ServiceSpecificExitCode), not $serviceSpecificError and $untrustedConfigStatus"
+              }
+              Wait-ServiceStatus 'Stopped'
+              $refusals = (@(Get-EventLog -LogName Application -Source $serviceName -Newest $eventsShown -ErrorAction SilentlyContinue) | ForEach-Object { $_.Message }) -join "`n"
+              Assert-Match 'the event log says the system nix.conf cannot be trusted' $refusals 'cannot be trusted as the system configuration the service reads'
+              Assert-Match 'the event log names the folder and who may change it' $refusals ([regex]::Escape($configFolder) + ' lets S-1-5-32-545 change it')
+            } finally {
+              $restoredFolder = Get-Acl -LiteralPath $configFolder
+              $restoredFolder.SetSecurityDescriptorSddlForm($savedConfigFolder, 'Access')
+              Set-Acl -LiteralPath $configFolder -AclObject $restoredFolder
+            }
+            Assert-Grants 'the system configuration folder after the check' $configFolder $configGrants
+            'ok    a service whose system nix.conf users could change stops with its own code and says why'
             sc.exe delete $serviceName | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "sc delete failed with $LASTEXITCODE" }
             Wait-ServiceGone 'sc delete'
@@ -1992,7 +2236,7 @@ jobs:
             # A junction is removed itself, so that removing the store does
             # not follow it.
             if ([IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
-            Remove-Item -LiteralPath $parent, $outside, $stateAside, $walkScratch, $work, $weak, $loose, $open, $crowded, $programFiles, $percent -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $parent, $outside, $stateAside, $walkScratch, $work, $weak, $loose, $open, $crowded, $programFiles, $percent, $configFolder -Recurse -Force -ErrorAction SilentlyContinue
           }
 
       # The account checks remove the accounts, the group and the test

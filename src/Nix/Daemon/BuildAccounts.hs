@@ -62,6 +62,43 @@
 --   directory itself and nothing below it; another directory that grants
 --   Users the right to create is not covered either.
 --
+-- * The system configuration folder, @%ProgramData%\\nix@, in the machine's
+--   ProgramData folder as Windows names it: made owned by Administrators
+--   with a protected DACL that grants SYSTEM and Administrators full
+--   control, Users read and execute, and @OWNER RIGHTS@ read and execute for
+--   what it holds (@systemConfigFolderSddl@ of "Nix.Store.Access"), or,
+--   where it is there and nothing refuses it, given that owner and DACL,
+--   which an undo puts back as it was, the owner too, by enabling the
+--   privilege that allows it for that one call.  ProgramData lets every user
+--   make a folder in it and own it, so a folder made first by another account
+--   could say what the service reads as the machine's settings.  A handle
+--   keeps the access it was granted when a node's owner and list change, so
+--   an account that could change a folder may hold one that can still change
+--   its owner or list, or delete it (adding to a folder is checked against
+--   its current list), and one that could write a file may still write it;
+--   an install never repairs either.  It keeps a folder only where no
+--   account but SYSTEM, Administrators, TrustedInstaller and an
+--   administrator owns it or can add to it, and no entry in it is owned by
+--   another account, and keeps a @nix.conf@ only as it is, where it has one
+--   name and no account but those can change it, and sets a file's owner and
+--   list never.  A link, or a file of another kind, in the place of the
+--   folder or the @nix.conf@ is refused, and so is what 'configNodeRefusals'
+--   of "Nix.Store.Access" finds against what is there, each saying what to
+--   do about it: a folder the install does not make is replaced by a new one
+--   that only administrators can change, and one the install made that went
+--   wrong is made again.  The folders above the system configuration folder
+--   are held to the narrower rule the service applies to them, whether an
+--   account can replace what they hold.  The @nix.conf@ and each file it
+--   includes, in that folder and in the folder @NIX_CONF_DIR@ names for the
+--   service, are read by the walk the service reads them by, so that an
+--   install does not leave a service that refuses to start; what that cannot
+--   know is the access of the service's own account.  All of it is found
+--   before the first change of the machine, and the folder again, through the
+--   handle that gives it its owner and list, when its step is taken, which is
+--   before the service is stopped and the store is handed over
+--   ('makeSystemConfig').  An uninstall leaves the folder and the file, which
+--   are the machine's settings.
+--
 -- A group or an account of these names that nova-nix did not make is never
 -- touched: the comment is what says who made one, and an install that finds
 -- another's refuses, before it changes anything.  So is a domain controller,
@@ -100,18 +137,22 @@
 -- is taken ('stepUndo'), from what the step did ('Effect'): a step that
 -- failed has an undo for what it had done by then and no more, so the new
 -- password file is deleted only where it was written, and the old one is
--- put back only where it was replaced.  A step that fails undoes itself and
--- every step before it, the last first, and the failure says what could not
--- be undone: a password that was set again and could not be given back, and
--- an account that was removed.  An uninstall removes what an install that
--- stopped left at the new password file's name, a file, a link or a
--- directory, each as itself, then the file, the entries, the rights, the
--- accounts and the group, in that order, each already gone being no
--- failure, so that a run again carries on from where one stopped
--- ('uninstallPlan'); only a file or a left entry that cannot be removed is
--- reported and passed over.  The rights are all of the group's, those that
--- others gave it too, since the group is deleted next; an install that is
--- undone takes back only the rights it granted.
+-- put back only where it was replaced, and the system configuration folder
+-- this run made is kept, empty and protected, so that no other account can
+-- make it first, while one that was there has the owner and DACL it had put
+-- back, where it still has the ones this run gave it, and the failure says
+-- what was not undone.
+-- A step that fails undoes itself and every step before it, the last first,
+-- and the failure says what could not be undone: a password that was set
+-- again and could not be given back, and an account that was removed.  An
+-- uninstall removes what an install that stopped left at the new password
+-- file's name, a file, a link or a directory, each as itself, then the file,
+-- the entries, the rights, the accounts and the group, in that order, each
+-- already gone being no failure, so that a run again carries on from where
+-- one stopped ('uninstallPlan'); only a file or a left entry that cannot be
+-- removed is reported and passed over.  The rights are all of the group's,
+-- those that others gave it too, since the group is deleted next; an install
+-- that is undone takes back only the rights it granted.
 module Nix.Daemon.BuildAccounts
   ( -- * Names
     groupName,
@@ -164,6 +205,8 @@ module Nix.Daemon.BuildAccounts
     fileStateOf,
     StagedEntry (..),
     stagedEntryOf,
+    ConfigPlaces (..),
+    SystemConfig (..),
     Survey (..),
 
     -- * What an install and an uninstall do
@@ -174,11 +217,13 @@ module Nix.Daemon.BuildAccounts
     Effect (..),
     Progress (..),
     installPlan,
+    splitPlan,
     stepUndo,
     uninstallPlan,
     accountCount,
 
     -- * Carrying a plan out
+    Undoing (..),
     runSteps,
     runActions,
     unwind,
@@ -191,6 +236,8 @@ module Nix.Daemon.BuildAccounts
     Made,
     madeAccounts,
     checkBuildAccounts,
+    makeSystemConfig,
+    undoConfigMade,
     makeBuildAccounts,
     undoMade,
     AccountsRemoval (..),
@@ -205,6 +252,7 @@ import Data.Bifunctor (first)
 import Data.Bits ((.|.))
 import Data.ByteString (ByteString)
 import Data.Char (isDigit, ord)
+import Data.Containers.ListUtils (nubOrd)
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
@@ -216,7 +264,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32, Word64)
-import Nix.Store.Access (HandoverLayout (..), Sid, administratorsSid, buildersGroupName, fileAddFile, fileAddSubdirectory, handoverLayout, sidText)
+import Nix.Store.Access (ConfigEntry (..), ConfigFound (..), ConfigNode (..), HandoverLayout (..), SavedSecurity, Sid, administratorsSid, buildersGroupName, configFileName, configNodePath, configNodeRefusals, fileAddFile, fileAddSubdirectory, handoverLayout, sidText, systemConfigFolderSecurity, unopenedRefusal)
 import Nix.Store.DB (metaDirName)
 import qualified NovaCache.Base64 as B64
 import System.FilePath (takeDirectory, (</>))
@@ -238,7 +286,7 @@ import Foreign.Marshal.Array (advancePtr, allocaArray, lengthArray0, peekArray, 
 import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
-import Nix.Store.Access (errorFileNotFound, errorPathNotFound, passwordFileSddl, sidFromText)
+import Nix.Store.Access (configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, inspectConfigEntry, passwordFileSddl, protectConfigFolder, restoreConfigFolder, sidFromText)
 import Nix.Store.Win32Path (win32FilePath)
 import System.FilePath (takeFileName)
 import System.Win32.Info (getFullPathName)
@@ -703,8 +751,37 @@ data Survey = Survey
     svFile :: !FileState,
     -- | What an install that stopped left at the name the new password file
     -- is written under, where it left something an uninstall removes.
-    svStaged :: !(Maybe StagedEntry)
+    svStaged :: !(Maybe StagedEntry),
+    -- | The system configuration folder and the @nix.conf@ in it, which an
+    -- install looks at and an uninstall does not.
+    svConfig :: !SystemConfig
   }
+  deriving (Eq, Show)
+
+-- | Where an install looks at the system configuration: the folder it makes,
+-- and why the service would refuse the files it reads beyond what the install
+-- checks of that folder and its @nix.conf@, which the caller finds by the walk
+-- the service reads them by.
+data ConfigPlaces = ConfigPlaces
+  { -- | The folder the install makes, in the machine's ProgramData folder.
+    placesFolder :: !FilePath,
+    -- | Each reason the service would refuse the system configuration it
+    -- reads: a file it includes, and, where @NIX_CONF_DIR@ puts it in another
+    -- folder as the service sees the variable, that file and the folders on
+    -- the way to it.
+    placesRefusals :: ![Text]
+  }
+  deriving (Eq, Show)
+
+-- | What an install looks at of the system configuration.
+data SystemConfig
+  = -- | Nothing: the machine has no ProgramData folder to keep it in, or the
+    -- run does not look.
+    ConfigUnplaced
+  | -- | The folder at this path as it stands, the @nix.conf@ in it
+    -- ('configFileName') as it stands, and each reason the service would
+    -- refuse the folders above the folder, or the file @NIX_CONF_DIR@ names.
+    ConfigAt !FilePath !ConfigEntry !ConfigEntry ![Text]
   deriving (Eq, Show)
 
 -- | The SID of the group where it is one nova-nix made.
@@ -722,11 +799,17 @@ ourAccount _ = Nothing
 -- ---------------------------------------------------------------------------
 
 -- | An install's steps and the SID of the group where it is there already,
--- which the steps that act on the group are given before one makes it.
+-- which the steps that act on the group are given before one makes it.  The
+-- steps of the system configuration are apart from those of the accounts
+-- because an install takes them before it stops the service and hands the
+-- store over, and the others after.
 data Plan = Plan
   { -- | The SID of the group, where nova-nix's own is there.
     planGroup :: !(Maybe Sid),
-    -- | The steps, in the order they are taken.
+    -- | The steps that make the system configuration folder, in the order
+    -- they are taken.
+    planConfig :: ![Step],
+    -- | The steps of the build accounts, in the order they are taken.
     planSteps :: ![Step]
   }
   deriving (Eq, Show)
@@ -736,6 +819,12 @@ data Step
   = -- | Write the new password file, for these accounts, under a name of
     -- its own beside the file at this path.
     StagePasswordFile !FilePath ![(Int, Password)]
+  | -- | Make the system configuration folder at this path, which is not
+    -- there, with its owner and its protected access list.
+    MakeConfigFolder !FilePath
+  | -- | Give the system configuration folder at this path, which is there
+    -- and which nothing refuses, its owner and its protected access list.
+    ProtectConfigFolder !FilePath
   | -- | Make the group.
     MakeGroup
   | -- | Grant the group these rights.
@@ -791,6 +880,9 @@ data Action
     DeleteStagedEntry !FilePath
   | -- | Delete the password file at this path.
     DeletePasswordFile !FilePath
+  | -- | Put the owner and access list the system configuration folder at
+    -- this path had back on it, where it still has those the install gave it.
+    RestoreConfigFolder !FilePath !SavedSecurity
   deriving (Eq, Show)
 
 -- | What undoes a step.
@@ -822,6 +914,11 @@ data Effect
     Denied
   | -- | The staged file was put in the password file's place.
     Replaced
+  | -- | The system configuration folder was made.
+    ConfigMade
+  | -- | The system configuration folder was given its owner and its access
+    -- list, and had these before.
+    ConfigProtected !SavedSecurity
   deriving (Eq, Show)
 
 -- | What the steps taken so far leave for those after them.
@@ -836,11 +933,13 @@ data Progress = Progress
 -- | The steps of an install, given the path of the password file, the
 -- passwords of the accounts it makes by their numbers, and what is there,
 -- or each reason it is refused.  The steps are in the order they are
--- taken: the new password file, which can fail for want of room or of
--- rights before anything of the machine has changed, the group, its
--- rights, the entries, each account, the surplus accounts, and last the
--- replacement of the old file.  The accounts are the ones the passwords
--- are for.
+-- taken: the system configuration folder, which an install makes before it
+-- stops the service and hands the store over, so that a node that is not what
+-- the survey saw fails the install before the service or the store has changed,
+-- the new password file, which can fail for want of room or of rights before
+-- anything of the accounts has changed, the group, its rights, the entries,
+-- each account, the surplus accounts, and last the replacement of the old
+-- file.  The accounts are the ones the passwords are for.
 installPlan :: FilePath -> Map Int Password -> Survey -> Either (NonEmpty Text) [Step]
 installPlan file passwords survey = case NE.nonEmpty (installRefusals file passwords survey) of
   Just refusals -> Left refusals
@@ -848,7 +947,8 @@ installPlan file passwords survey = case NE.nonEmpty (installRefusals file passw
 
 -- | Everything that stops an install: a machine whose accounts are a
 -- domain's, a group or an account that is not nova-nix's, a directory that
--- cannot have its entry, and a place the password file cannot go.
+-- cannot have its entry, a place the password file cannot go, and a system
+-- configuration that cannot be made the machine's.
 installRefusals :: FilePath -> Map Int Password -> Survey -> [Text]
 installRefusals file passwords survey =
   [domainRefusal | svDomain survey == DomainController]
@@ -856,6 +956,7 @@ installRefusals file passwords survey =
     <> [refusal | (number, occupant) <- Map.toAscList (svAccounts survey), Map.member number passwords, refusal <- maybeToList (accountRefusal number occupant)]
     <> [directoryRefusal target fault | (target, fault) <- Map.toAscList (svFaults survey)]
     <> fileRefusal file (svFile survey)
+    <> configRefusals (svConfig survey)
 
 -- | Why a domain controller is refused.
 domainRefusal :: Text
@@ -915,10 +1016,58 @@ blockedRefusal path fault = case fault of
   FileHasSeveralNames -> "the file of the build accounts' passwords at " <> path <> " has more than one name, and an install replaces it; remove the other names first"
   FileNotOpenable code -> "the file of the build accounts' passwords at " <> path <> " cannot be opened to read it and delete it (Windows error " <> T.pack (show code) <> "), and an install replaces it; close what has it open first"
 
+-- | Why the system configuration cannot be made the machine's, given what
+-- is there: a folder that is a file or a link, a @nix.conf@ that is a link or
+-- a folder, an entry that could not be opened to look at it, what
+-- 'configNodeRefusals' finds against a folder or a @nix.conf@ that is there,
+-- and what the service would refuse above the folder or where @NIX_CONF_DIR@
+-- puts the file.  A node that an account other than SYSTEM, Administrators,
+-- TrustedInstaller and an administrator owns or can change may hold what that
+-- account wrote, or be held open by it still with the right to write a file
+-- or to change a folder's owner or list or delete it, so it is replaced and
+-- not taken over.
+configRefusals :: SystemConfig -> [Text]
+configRefusals ConfigUnplaced = []
+configRefusals (ConfigAt folder folderEntry fileEntry serving) =
+  nubOrd $
+    entryRefusals (ConfigFolder folder) "is a file or a link and no folder, and the system configuration is kept in it" folderEntry
+      <> entryRefusals (ConfigFile file) "is a link or a folder and no file, and it is the system configuration" fileEntry
+      <> serving
+  where
+    file = folder </> configFileName
+    entryRefusals node blocked entry = case entry of
+      ConfigBlocked -> [T.pack (configNodePath node) <> " " <> blocked <> "; a link is not followed, so remove it and run install again"]
+      ConfigPresent found -> map T.pack (configNodeRefusals node found)
+      ConfigUnopened why -> [T.pack (unopenedRefusal node why)]
+      ConfigAbsent -> []
+
+-- | The step that makes the system configuration folder where it is not
+-- there, or gives it the owner and protected access list it is to have where
+-- it is there and has not.  The @nix.conf@ is never changed.
+configSteps :: SystemConfig -> [Step]
+configSteps ConfigUnplaced = []
+configSteps (ConfigAt folder folderEntry _ _) = case folderEntry of
+  ConfigAbsent -> [MakeConfigFolder folder]
+  ConfigPresent found -> [ProtectConfigFolder folder | cfSecurity found /= systemConfigFolderSecurity]
+  ConfigBlocked -> []
+  ConfigUnopened _ -> []
+
+-- | The plan of the steps of an install, given the SID of the group: the
+-- steps of the system configuration, which come first, and then the rest.
+splitPlan :: Maybe Sid -> [Step] -> Plan
+splitPlan group steps = Plan group config accounts
+  where
+    (config, accounts) = span isConfigStep steps
+    isConfigStep step = case step of
+      MakeConfigFolder _ -> True
+      ProtectConfigFolder _ -> True
+      _ -> False
+
 -- | The steps of an install that nothing refuses.
 installSteps :: FilePath -> Map Int Password -> Survey -> [Step]
 installSteps file passwords survey =
-  [StagePasswordFile file (Map.toAscList passwords)]
+  configSteps (svConfig survey)
+    <> [StagePasswordFile file (Map.toAscList passwords)]
     <> [MakeGroup | svGroup survey == Vacant]
     <> [GrantRights missingRights | not (null missingRights)]
     <> [AddDeny target before | target <- allDenyTargets, let before = Map.lookup target (svDenied survey), before /= Just DenyFirst]
@@ -942,13 +1091,17 @@ installSteps file passwords survey =
 -- step that did nothing needs nothing undone, so a name that was taken, a
 -- file that was not written, one that was not replaced and an entry that
 -- was not written are not undone: an undo removes only what this run made
--- or changed.  An entry that denies the group is removed only where this run
+-- or changed.  The system configuration folder is kept where this run made
+-- it, and a folder it gave its owner and access list has the ones it had
+-- put back.  An entry that denies the group is removed only where this run
 -- wrote it, and not where the list had it already and the run only put it
--- first.  The undo of the new password file names the file it wrote, so
--- that no other file of that name is deleted.
+-- first.  The undo of the new password file names the file it wrote, so that
+-- no other file of that name is deleted.
 stepUndo :: Maybe Sid -> Effect -> Step -> [Undo]
 stepUndo group effect step = case step of
   StagePasswordFile file _ -> [Reverse (DeleteStagedFile file identity) | Staged identity <- [effect]]
+  MakeConfigFolder folder -> [Irreversible (keptConfigFolder folder) | ConfigMade <- [effect]]
+  ProtectConfigFolder folder -> [Reverse (RestoreConfigFolder folder before) | ConfigProtected before <- [effect]]
   MakeGroup -> [Reverse (DeleteGroup sid) | Touched sid <- [effect]]
   GrantRights rights -> [Reverse (RevokeRights sid rights) | sid <- maybeToList group]
   AddDeny target before -> case (effect, before) of
@@ -961,6 +1114,13 @@ stepUndo group effect step = case step of
     _ -> []
   DropAccount number _ -> [Irreversible ("the account " <> slotName number <> " was removed, and is not made again") | Touched _ <- [effect]]
   ReplacePasswordFile file previous -> [Reverse (maybe (DeletePasswordFile file) (WritePasswordFile file) previous) | Replaced <- [effect]]
+
+-- | What is said of the system configuration folder a failed install made,
+-- which is kept: it is empty and only administrators can change it, so it
+-- holds nothing of the install's and gives no account a place to make it
+-- first.
+keptConfigFolder :: FilePath -> Text
+keptConfigFolder folder = "the folder " <> T.pack folder <> ", which this install made, was kept, empty and protected, so that no other account can make it"
 
 -- | What is said of a password that stays the one the account has, in the
 -- password file at the path.
@@ -1006,6 +1166,8 @@ accountCount steps = length [() | MakeAccount _ _ <- steps] + length [() | Reset
 -- | What a step is, in a message.
 describeStep :: Step -> Text
 describeStep (StagePasswordFile file _) = "writing the new password file beside " <> T.pack file
+describeStep (MakeConfigFolder folder) = "making the system configuration folder " <> T.pack folder
+describeStep (ProtectConfigFolder folder) = "giving the system configuration folder " <> T.pack folder <> " its owner and access list"
 describeStep MakeGroup = "making the group " <> groupName
 describeStep (GrantRights rights) = "granting the group " <> groupName <> " the rights " <> T.intercalate ", " (map rightName rights)
 describeStep (AddDeny target _) = "denying the group " <> groupName <> " creating in " <> denyTargetName target
@@ -1027,6 +1189,7 @@ describeAction (WritePasswordFile file _) = "putting back the password file " <>
 describeAction (DeleteStagedFile file _) = "removing the new password file staged beside " <> T.pack file
 describeAction (DeleteStagedEntry file) = "removing the entry at the name of the new password file staged beside " <> T.pack file
 describeAction (DeletePasswordFile file) = "removing the password file " <> T.pack file
+describeAction (RestoreConfigFolder folder _) = "putting back the owner and access list the system configuration folder " <> T.pack folder <> " had"
 
 -- | Whether a failure of an action leaves the uninstall to go on, as the
 -- failure to remove the password file or what is staged beside it does:
@@ -1048,11 +1211,11 @@ passedOver _ = False
 -- one given until a step makes one, and the staged file is the one the
 -- step that wrote it did.  Where a step fails, undo it, as far as it had
 -- gone, and each step before it ('unwind'), and give the failure and what
--- could not be undone ('rolledBack'); the undos of the steps taken, the
--- last first, where none fails.  The function that performs an action is
--- the one that undoes.
-runSteps :: (Monad m) => Maybe Sid -> (Progress -> Step -> m (Effect, Either Text ())) -> (Action -> m (Either Text ())) -> [Step] -> m (Either Text [Undo])
-runSteps initial perform act = go (Progress initial Nothing) []
+-- could not be undone ('rolledBack', worded for what the steps change); the
+-- undos of the steps taken, the last first, where none fails.  The function
+-- that performs an action is the one that undoes.
+runSteps :: (Monad m) => Undoing -> Maybe Sid -> (Progress -> Step -> m (Effect, Either Text ())) -> (Action -> m (Either Text ())) -> [Step] -> m (Either Text [Undo])
+runSteps undoing initial perform act = go (Progress initial Nothing) []
   where
     go _ done [] = pure (Right (concat done))
     go progress done (step : rest) = do
@@ -1063,7 +1226,7 @@ runSteps initial perform act = go (Progress initial Nothing) []
         Right () -> go known (undos : done) rest
         Left cause -> do
           leftovers <- unwind act (concat (undos : done))
-          pure (Left (rolledBack (describeStep step <> ": " <> cause) leftovers))
+          pure (Left (rolledBack undoing (describeStep step <> ": " <> cause) leftovers))
     knownGroup progress step effect = case (step, effect) of
       (MakeGroup, Touched sid) -> Just sid
       _ -> prGroup progress
@@ -1141,6 +1304,7 @@ namedGroup action = case action of
   DeleteStagedFile _ _ -> Nothing
   DeleteStagedEntry _ -> Nothing
   DeletePasswordFile _ -> Nothing
+  RestoreConfigFolder _ _ -> Nothing
 
 -- | What is said of a group that is not deleted, given its SID and the
 -- failure that stands in the way.
@@ -1168,11 +1332,23 @@ runActions act = go []
       where
         said cause = describeAction action <> ": " <> cause
 
--- | A failure, as a message that says what the run undid of the changes it
--- made to the build accounts, given what could not be undone.
-rolledBack :: Text -> [Text] -> Text
-rolledBack cause [] = cause <> "; the changes made to the build accounts were undone"
-rolledBack cause leftovers = cause <> "; the changes made to the build accounts were undone except that " <> T.intercalate "; " leftovers
+-- | What a run of steps changes, which is what a failure says it undid:
+-- the build accounts, or the system configuration folder.  The store handed
+-- over and the service stopped are neither, and are said by the install that
+-- made them.
+data Undoing = UndoingAccounts | UndoingConfig
+  deriving (Eq, Show)
+
+-- | A failure, as a message that says the run undid the changes it made to
+-- what it changes, given what could not be undone.
+rolledBack :: Undoing -> Text -> [Text] -> Text
+rolledBack undoing cause [] = cause <> "; the changes made to " <> undone undoing <> " were undone"
+rolledBack undoing cause leftovers = cause <> "; the changes made to " <> undone undoing <> " were undone except that " <> T.intercalate "; " leftovers
+
+-- | What a run of steps changes, as a failure names it.
+undone :: Undoing -> Text
+undone UndoingAccounts = "the build accounts"
+undone UndoingConfig = "the system configuration folder"
 
 -- | A failure of a call to Windows as the message it is: a 'userError' is
 -- its text alone, which a plain show would wrap, and any other error names
@@ -1186,9 +1362,10 @@ failureText problem
 -- On the machine
 -- ---------------------------------------------------------------------------
 
--- | What an install made of the build accounts, which a later failure
--- undoes: how many accounts it made or set the password of, and the undo of
--- each step it took, the last step's first.
+-- | What an install made of the build accounts and the system
+-- configuration, which a later failure undoes: how many accounts it made or
+-- set the password of, and the undo of each step it took, the last step's
+-- first.
 data Made = Made !Int ![Undo]
 
 -- | The number of accounts the install made or set the password of, which
@@ -1230,13 +1407,29 @@ passwordFileState :: FilePath -> IO FileState
 -- | Look at the machine and plan an install of this many accounts for the
 -- store whose directory is given, or say why it is refused ('installPlan'):
 -- a Windows build older than 'minimumWindowsBuild' is, before the machine is
--- looked at further.  Nothing is changed.  Each account is given a password
--- of its own, which is made here and never leaves the steps.  A failure of a
+-- looked at further.  The system configuration is looked at where its places
+-- are given.  Nothing is changed.  Each account is given a password of
+-- its own, which is made here and never leaves the steps.  A failure of a
 -- call to Windows is thrown as the error it is.
-checkBuildAccounts :: SlotCount -> FilePath -> IO (Either Text Plan)
+checkBuildAccounts :: SlotCount -> FilePath -> Maybe ConfigPlaces -> IO (Either Text Plan)
 
--- | Take the steps of an install.  A step that fails undoes itself and
--- each before it, and the failure says what could not be undone.
+-- | Take the steps of an install that make the system configuration folder,
+-- which an install takes before it stops the service and hands the store
+-- over.  A step that fails undoes itself, and the failure says what could not
+-- be undone.  The result undoes the folder where a later step fails
+-- ('undoConfigMade').
+makeSystemConfig :: Plan -> IO (Either Text Made)
+
+-- | Undo what 'makeSystemConfig' changed, after a change made after it failed,
+-- and give the failure as one message: the failure and what could not be put
+-- back.  A folder it made is kept, empty and protected, and a folder it gave
+-- its owner and access list has the ones it had put back.  Where it changed
+-- nothing the failure is the message as it is.
+undoConfigMade :: Made -> Text -> IO Text
+
+-- | Take the steps of an install that make the build accounts.  A step that
+-- fails undoes itself and each before it, and the failure says what could not
+-- be undone.
 makeBuildAccounts :: Plan -> IO (Either Text Made)
 
 -- | Undo what an install made, after a change made after it failed, and
@@ -1260,27 +1453,35 @@ denyDirectory :: DenyTarget -> IO FilePath
 
 #if defined(mingw32_HOST_OS)
 
-checkBuildAccounts count store = do
+checkBuildAccounts count store configPlaces = do
   build <- windowsBuild
   case windowsBuildRefusal build of
     Just refusal -> pure (Left refusal)
     Nothing -> do
       passwords <- generatePasswords count
       let file = passwordFilePath store
-      survey <- surveyMachine IdentityAndContents (Map.keys passwords) (Just file)
-      pure (first joinRefusals (Plan (ourGroup (svGroup survey)) <$> installPlan file passwords survey))
+      survey <- surveyMachine IdentityAndContents (Map.keys passwords) (Just file) configPlaces
+      pure (first joinRefusals (splitPlan (ourGroup (svGroup survey)) <$> installPlan file passwords survey))
+
+makeSystemConfig plan = do
+  outcome <- runSteps UndoingConfig Nothing performStep performActionSafely (planConfig plan)
+  pure (Made 0 <$> outcome)
+
+undoConfigMade (Made _ undos) cause
+  | null undos = pure cause
+  | otherwise = rolledBack UndoingConfig cause <$> unwind performActionSafely undos
 
 makeBuildAccounts plan = do
-  outcome <- runSteps (planGroup plan) performStep performActionSafely (planSteps plan)
+  outcome <- runSteps UndoingAccounts (planGroup plan) performStep performActionSafely (planSteps plan)
   pure (Made (accountCount (planSteps plan)) <$> outcome)
 
 undoMade (Made _ undos) cause leftovers = do
   more <- unwind performActionSafely undos
-  pure (rolledBack cause (leftovers <> more))
+  pure (rolledBack UndoingAccounts cause (leftovers <> more))
 
 planRemoval store = do
   let file = passwordFilePath <$> store
-  survey <- surveyMachine IdentityOnly [] file
+  survey <- surveyMachine IdentityOnly [] file Nothing
   pure (uninstallPlan file survey)
 
 removeBuildAccounts actions = do
@@ -1328,9 +1529,10 @@ windowsBuild = alloca $ \buildOut -> do
 -- is a domain controller, the group, the accounts of the numbers given and
 -- every other that is named like one, the group's rights, the directories,
 -- and the password file, read or not as the inspection says, and the file
--- staged beside it, where the store is known.
-surveyMachine :: Inspection -> [Int] -> Maybe FilePath -> IO Survey
-surveyMachine inspection numbers file = do
+-- staged beside it, where the store is known, and the system configuration
+-- where its places are given.
+surveyMachine :: Inspection -> [Int] -> Maybe FilePath -> Maybe ConfigPlaces -> IO Survey
+surveyMachine inspection numbers file configPlaces = do
   domain <- domainRole
   group <- occupantOf groupName
   existing <- existingSlots
@@ -1340,6 +1542,7 @@ surveyMachine inspection numbers file = do
   denied <- forM allDenyTargets $ \target -> (,) target <$> denyState (groupSid group) target
   fileState <- maybe (pure StateMissing) (fileStateBy inspection) file
   staged <- maybe (pure Nothing) stagedEntry file
+  config <- maybe (pure ConfigUnplaced) systemConfigOf configPlaces
   pure
     Survey
       { svDomain = domain,
@@ -1349,8 +1552,19 @@ surveyMachine inspection numbers file = do
         svDenied = Map.fromList [(target, place) | (target, Right (Just place)) <- denied],
         svFaults = Map.fromList [(target, fault) | (target, Left fault) <- denied],
         svFile = fileState,
-        svStaged = staged
+        svStaged = staged,
+        svConfig = config
       }
+
+-- | The system configuration folder and the @nix.conf@ in it, each as it
+-- stands, with what the service would refuse above the folder and in the
+-- files it reads.
+systemConfigOf :: ConfigPlaces -> IO SystemConfig
+systemConfigOf (ConfigPlaces folder served) = do
+  above <- configAboveRefusal folder
+  folderEntry <- inspectConfigEntry (ConfigFolder folder)
+  fileEntry <- inspectConfigEntry (ConfigFile (folder </> configFileName))
+  pure (ConfigAt folder folderEntry fileEntry (map T.pack (maybeToList above) <> served))
 
 groupSid :: Occupant -> Maybe Sid
 groupSid (Group sid _) = Just sid
@@ -1612,6 +1826,12 @@ performStep progress step = case step of
   StagePasswordFile file entries -> do
     staged <- attempt (stagePasswordFile file entries)
     pure (either (const Unchanged) Staged staged, void staged)
+  MakeConfigFolder folder -> do
+    made <- attempt (createSystemConfigFolder folder)
+    pure (either (const Unchanged) (const ConfigMade) made, made)
+  ProtectConfigFolder folder -> do
+    protected <- attempt (protectConfigFolder folder)
+    pure (either (const Unchanged) ConfigProtected protected, void protected)
   MakeGroup -> do
     made <- attempt makeGroup
     pure (either (const Unchanged) Touched made, void made)
@@ -1654,6 +1874,7 @@ performAction action = case action of
   DeleteStagedFile file identity -> removeStagedFile file identity
   DeleteStagedEntry file -> removeFileEntry file (stagedName (takeFileName file)) Nothing
   DeletePasswordFile file -> removeFileEntry file (takeFileName file) Nothing
+  RestoreConfigFolder folder saved -> restoreConfigFolder folder saved
 
 withGroup :: (CWString -> IO a) -> IO a
 withGroup = withCWString (T.unpack groupName)
@@ -1908,11 +2129,15 @@ foreign import ccall safe "nn_build_accounts.h nn_build_file_remove"
 
 passwordFileState _ = ioError (userError (T.unpack notWindows))
 
-checkBuildAccounts _ _ = pure (Left notWindows)
+checkBuildAccounts _ _ _ = pure (Left notWindows)
+
+makeSystemConfig _ = pure (Left notWindows)
+
+undoConfigMade _ = pure
 
 makeBuildAccounts _ = pure (Left notWindows)
 
-undoMade _ cause leftovers = pure (rolledBack cause leftovers)
+undoMade _ cause leftovers = pure (rolledBack UndoingAccounts cause leftovers)
 
 planRemoval _ = pure []
 

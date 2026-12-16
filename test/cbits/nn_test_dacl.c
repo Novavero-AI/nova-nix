@@ -112,3 +112,25 @@ unsigned long nn_test_owner_read(const wchar_t *path, wchar_t **sid) {
   LocalFree(read);
   return error;
 }
+
+/* Open the file at path for reading with no sharing, so that another open
+ * of it for its data fails with ERROR_SHARING_VIOLATION until the handle is
+ * released.  Writes the handle to *handle.  Returns 0 or the Win32 error
+ * code. */
+unsigned long nn_test_hold_open(const wchar_t *path, void **handle) {
+  HANDLE opened;
+
+  *handle = NULL;
+  opened = CreateFileW(path, GENERIC_READ, 0, NULL, OPEN_EXISTING,
+                       FILE_ATTRIBUTE_NORMAL, NULL);
+  if (opened == INVALID_HANDLE_VALUE) {
+    return GetLastError();
+  }
+  *handle = opened;
+  return ERROR_SUCCESS;
+}
+
+/* Release a handle nn_test_hold_open opened. */
+void nn_test_release_open(void *handle) {
+  CloseHandle(handle);
+}

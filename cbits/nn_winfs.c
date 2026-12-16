@@ -1313,6 +1313,43 @@ unsigned long nn_account_name(const wchar_t *sid, wchar_t **name,
   return ERROR_SUCCESS;
 }
 
+unsigned long nn_account_is_administrator(const wchar_t *sid, int *member,
+                                          const char **failed) {
+  union {
+    SID sid;
+    BYTE bytes[SECURITY_MAX_SID_SIZE];
+  } administrators;
+  DWORD administratorsSize = sizeof administrators;
+  PSID user = NULL;
+  TOKEN_GROUPS *groups = NULL;
+  DWORD error;
+  DWORD index;
+
+  *member = 0;
+  *failed = NULL;
+  if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, &administrators,
+                          &administratorsSize)) {
+    *failed = "CreateWellKnownSid";
+    return GetLastError();
+  }
+  if (!ConvertStringSidToSidW(sid, &user)) {
+    *failed = "ConvertStringSidToSidW";
+    return GetLastError();
+  }
+  error = account_context_groups(user, &groups, failed);
+  LocalFree(user);
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  for (index = 0; index < groups->GroupCount && !*member; index++) {
+    if (EqualSid(groups->Groups[index].Sid, &administrators)) {
+      *member = 1;
+    }
+  }
+  LocalFree(groups);
+  return ERROR_SUCCESS;
+}
+
 /* The rights a node is opened with, once, for the whole of what a handover
  * does to it: reading its attributes, its owner and DACL, and writing both,
  * and for a directory listing it.  They are named and no more, and none is a
@@ -1424,6 +1461,28 @@ unsigned long nn_node_open_child(void *parent, unsigned long long id,
   return ERROR_SUCCESS;
 }
 
+unsigned long nn_node_open_child_read(void *parent, unsigned long long id,
+                                      void **node, const char **failed) {
+  FILE_ID_DESCRIPTOR descriptor;
+  HANDLE opened;
+
+  *node = NULL;
+  *failed = NULL;
+  memset(&descriptor, 0, sizeof descriptor);
+  descriptor.dwSize = sizeof descriptor;
+  descriptor.Type = FileIdType;
+  descriptor.FileId.QuadPart = (LONGLONG)id;
+  opened = OpenFileById(parent, &descriptor,
+                        READ_CONTROL | FILE_READ_ATTRIBUTES, NODE_SHARE, NULL,
+                        NODE_FLAGS);
+  if (opened == INVALID_HANDLE_VALUE) {
+    *failed = "OpenFileById";
+    return GetLastError();
+  }
+  *node = opened;
+  return ERROR_SUCCESS;
+}
+
 /* The disposition and options of NtCreateFile, which only the DDK headers
  * name: open what is there or make what is not (and fail where it is), a
  * directory or a file and no directory, a link opened as itself, and reads
@@ -1508,6 +1567,130 @@ unsigned long nn_node_entry(void *parent, const wchar_t *name, int mode,
                        FILE_ATTRIBUTE_NORMAL, NODE_SHARE,
                        mode == NN_ENTRY_CREATE ? NN_FILE_CREATE : NN_FILE_OPEN,
                        options, NULL, 0);
+  if (status < 0) {
+    *failed = "NtCreateFile";
+    return dos_error(status);
+  }
+  *node = opened;
+  return ERROR_SUCCESS;
+}
+
+/* The option of NtCreateFile that completes an open at once, with the status
+ * below as a success, where the file has an oplock that the open would break,
+ * in place of waiting for the holder of the oplock to let go, and that
+ * status; the DDK headers name both. */
+#define NN_FILE_COMPLETE_IF_OPLOCKED 0x00000100UL
+#define NN_STATUS_OPLOCK_BREAK_IN_PROGRESS ((NTSTATUS)0x00000108L)
+
+/* A drive's root as a path the system takes literally: the \\?\ prefix,
+ * then the letter, a colon, a backslash and the end. */
+#define WALK_ROOT_PREFIX L"\\\\?\\"
+#define WALK_ROOT_PREFIX_CHARS 4
+#define WALK_DRIVE_CHARS 4
+#define WALK_ROOT_CHARS (WALK_ROOT_PREFIX_CHARS + WALK_DRIVE_CHARS)
+
+/* Whether the character is the letter of a drive. */
+static int is_drive_letter(wchar_t letter) {
+  return (letter >= L'A' && letter <= L'Z') ||
+         (letter >= L'a' && letter <= L'z');
+}
+
+unsigned long nn_walk_root(wchar_t letter, void **node, const char **failed) {
+  wchar_t root[WALK_ROOT_CHARS];
+  wchar_t drive[WALK_DRIVE_CHARS];
+  HANDLE opened;
+
+  *node = NULL;
+  *failed = NULL;
+  if (!is_drive_letter(letter)) {
+    *failed = "the drive letter";
+    return ERROR_INVALID_DRIVE;
+  }
+  drive[0] = letter;
+  drive[1] = L':';
+  drive[2] = L'\\';
+  drive[3] = L'\0';
+  /* A drive the system does not report as fixed, a network, removable,
+   * optical or RAM drive or one that is not there, is not opened.  The
+   * report is a query of the drive letter and not a proof that the disk is
+   * this machine's own: a USB disk, a virtual disk or a substituted folder
+   * reports fixed too, and what is trusted of each part is what its owner and
+   * access list say. */
+  if (GetDriveTypeW(drive) != DRIVE_FIXED) {
+    *failed = "GetDriveTypeW";
+    return ERROR_INVALID_DRIVE;
+  }
+  wcscpy(root, WALK_ROOT_PREFIX);
+  wcscat(root, drive);
+  /* The drive letter is resolved by the object manager through the device
+   * map of the account that opens it, so a link there, which only that
+   * account and administrators can make (the service's own virtual account,
+   * or for a daemon run in a console the user, whom the checks trust), leads
+   * the walk elsewhere.  Everything below the root is opened by one name
+   * relative to the handle before it, and is never resolved through a path.
+   * The two rights asked take no part in sharing, so the share mode given
+   * keeps nothing from any other opener. */
+  opened = CreateFileW(root, READ_CONTROL | FILE_READ_ATTRIBUTES, NODE_SHARE,
+                       NULL, OPEN_EXISTING, NODE_FLAGS, NULL);
+  if (opened == INVALID_HANDLE_VALUE) {
+    *failed = "CreateFileW";
+    return GetLastError();
+  }
+  *node = opened;
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_walk_entry(void *parent, const wchar_t *name, int read_data,
+                            void **node, const char **failed) {
+  nn_nt_create_file create_file =
+      (nn_nt_create_file)ntdll_export("NtCreateFile");
+  size_t chars = wcslen(name);
+  ACCESS_MASK access = READ_CONTROL | FILE_READ_ATTRIBUTES;
+  ULONG options = NN_FILE_OPEN_REPARSE_POINT;
+  UNICODE_STRING entry;
+  OBJECT_ATTRIBUTES attributes;
+  IO_STATUS_BLOCK iosb;
+  HANDLE opened = NULL;
+  NTSTATUS status;
+
+  *node = NULL;
+  *failed = NULL;
+  if (create_file == NULL) {
+    *failed = "NtCreateFile";
+    return ERROR_PROC_NOT_FOUND;
+  }
+  if (!is_entry_name(name, chars)) {
+    *failed = "the entry's name";
+    return ERROR_INVALID_NAME;
+  }
+  if (read_data) {
+    /* The file is read through the handle, in order, which it needs
+     * SYNCHRONIZE for.  An oplock on the file that this open would break
+     * ends the open at once, and is reported as the file being held open,
+     * so that its holder cannot keep the service waiting. */
+    access |= FILE_READ_DATA | SYNCHRONIZE;
+    options |= NN_FILE_SYNCHRONOUS_IO_NONALERT | NN_FILE_COMPLETE_IF_OPLOCKED;
+  }
+  entry.Buffer = (PWSTR)name;
+  entry.Length = (USHORT)(chars * sizeof(WCHAR));
+  entry.MaximumLength = entry.Length;
+  memset(&attributes, 0, sizeof attributes);
+  attributes.Length = sizeof attributes;
+  attributes.RootDirectory = parent;
+  attributes.ObjectName = &entry;
+  attributes.Attributes = OBJ_CASE_INSENSITIVE;
+  memset(&iosb, 0, sizeof iosb);
+  /* The name is one entry of the directory the handle is open to, and a link
+   * is opened as the link itself (NN_FILE_OPEN_REPARSE_POINT), so nothing is
+   * resolved through one; its attributes say that it is one. */
+  status = create_file(&opened, access, &attributes, &iosb, NULL,
+                       FILE_ATTRIBUTE_NORMAL, NODE_SHARE, NN_FILE_OPEN,
+                       options, NULL, 0);
+  if (status == NN_STATUS_OPLOCK_BREAK_IN_PROGRESS) {
+    CloseHandle(opened);
+    *failed = "NtCreateFile";
+    return ERROR_SHARING_VIOLATION;
+  }
   if (status < 0) {
     *failed = "NtCreateFile";
     return dos_error(status);
@@ -1631,6 +1814,21 @@ unsigned long nn_node_info(void *node, unsigned long *attributes,
   *links = information.nNumberOfLinks;
   *id = ((unsigned long long)information.nFileIndexHigh << 32) |
         information.nFileIndexLow;
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_node_is_link(void *node, int *link, const char **failed) {
+  FILE_ATTRIBUTE_TAG_INFO tag;
+
+  *link = 0;
+  *failed = NULL;
+  if (!GetFileInformationByHandleEx(node, FileAttributeTagInfo, &tag,
+                                    sizeof tag)) {
+    *failed = "GetFileInformationByHandleEx";
+    return GetLastError();
+  }
+  *link = (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+          IsReparseTagNameSurrogate(tag.ReparseTag);
   return ERROR_SUCCESS;
 }
 
@@ -1883,6 +2081,133 @@ unsigned long nn_node_security(void *node, void **descriptor,
   return read_owner_dacl(node, descriptor, length, failed);
 }
 
+/* Whether the descriptor, which the caller says is LENGTH bytes long, is a
+ * self-relative security descriptor that holds together and fills those
+ * bytes exactly, so that what is read from it lies inside them. */
+static int is_whole_descriptor(void *descriptor, unsigned long length) {
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD revision = 0;
+
+  return length >= sizeof(SECURITY_DESCRIPTOR_RELATIVE) &&
+         GetSecurityDescriptorControl(descriptor, &control, &revision) &&
+         (control & SE_SELF_RELATIVE) != 0 &&
+         IsValidSecurityDescriptor(descriptor) &&
+         GetSecurityDescriptorLength(descriptor) == length;
+}
+
+/* The privilege that lets a process give a node any owner. */
+#define NN_RESTORE_PRIVILEGE L"SeRestorePrivilege"
+
+/* Enable SeRestorePrivilege on the process token, which a process needs to
+ * give a node an owner the caller could not assign itself, and say in
+ * *PREVIOUS what to put back: the privileges whose state this changed, none
+ * where the privilege was held enabled or is not held.  Returns the token,
+ * or NULL where there is none to adjust, in which case the owner is set as
+ * the caller's own rights allow.  The token is for restore_privilege.  It is
+ * the process token and not a thread's because the install that calls this
+ * runs on one thread, and the privilege is on only for one call. */
+static HANDLE enable_restore_privilege(TOKEN_PRIVILEGES *previous) {
+  TOKEN_PRIVILEGES wanted;
+  DWORD previous_bytes = sizeof *previous;
+  HANDLE token = NULL;
+
+  previous->PrivilegeCount = 0;
+  if (!OpenProcessToken(GetCurrentProcess(),
+                        TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+    return NULL;
+  }
+  wanted.PrivilegeCount = 1;
+  wanted.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+  if (!LookupPrivilegeValueW(NULL, NN_RESTORE_PRIVILEGE,
+                             &wanted.Privileges[0].Luid)) {
+    CloseHandle(token);
+    return NULL;
+  }
+  /* A call that succeeds says the privilege is not held by setting the
+   * error ERROR_NOT_ALL_ASSIGNED, so the error is cleared before it. */
+  SetLastError(ERROR_SUCCESS);
+  if (!AdjustTokenPrivileges(token, FALSE, &wanted, sizeof *previous,
+                             previous, &previous_bytes)) {
+    CloseHandle(token);
+    return NULL;
+  }
+  /* A privilege that is not held leaves nothing changed to put back. */
+  if (GetLastError() == ERROR_NOT_ALL_ASSIGNED) {
+    previous->PrivilegeCount = 0;
+  }
+  return token;
+}
+
+/* Put the token's privileges back as enable_restore_privilege found them,
+ * and release the token.  Returns the error where they could not be put
+ * back, which leaves the privilege enabled for the rest of the process, so
+ * that the caller says so. */
+static unsigned long restore_privilege(HANDLE token,
+                                       TOKEN_PRIVILEGES *previous) {
+  unsigned long error = ERROR_SUCCESS;
+
+  if (token == NULL) {
+    return error;
+  }
+  if (previous->PrivilegeCount > 0 &&
+      !AdjustTokenPrivileges(token, FALSE, previous, 0, NULL, NULL)) {
+    error = GetLastError();
+  }
+  CloseHandle(token);
+  return error;
+}
+
+unsigned long nn_node_restore_security(void *node, void *descriptor,
+                                       unsigned long length,
+                                       const char **failed) {
+  PSID owner = NULL;
+  PACL dacl = NULL;
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD revision = 0;
+  SECURITY_INFORMATION information;
+  TOKEN_PRIVILEGES previous;
+  HANDLE token;
+  unsigned long error;
+
+  *failed = NULL;
+  if (!is_whole_descriptor(descriptor, length)) {
+    *failed = "the saved security descriptor";
+    return ERROR_INVALID_SECURITY_DESCR;
+  }
+  error = descriptor_parts(descriptor, &owner, &dacl, failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  if (!GetSecurityDescriptorControl(descriptor, &control, &revision)) {
+    *failed = "GetSecurityDescriptorControl";
+    return GetLastError();
+  }
+  /* The kernel call stores the DACL as given, inherited entries included,
+   * and only the protection flag it is told says whether the list takes
+   * entries from the parent, so the node has the list it was read with. */
+  information = DACL_SECURITY_INFORMATION;
+  if (owner != NULL) {
+    information |= OWNER_SECURITY_INFORMATION;
+  }
+  if ((control & SE_DACL_PROTECTED) != 0) {
+    information |= PROTECTED_DACL_SECURITY_INFORMATION;
+  } else {
+    information |= UNPROTECTED_DACL_SECURITY_INFORMATION;
+  }
+  token = enable_restore_privilege(&previous);
+  if (!SetKernelObjectSecurity(node, information, descriptor)) {
+    error = GetLastError();
+    (void)restore_privilege(token, &previous);
+    *failed = "SetKernelObjectSecurity";
+    return error;
+  }
+  error = restore_privilege(token, &previous);
+  if (error != ERROR_SUCCESS) {
+    *failed = "AdjustTokenPrivileges, putting back the token's privileges";
+  }
+  return error;
+}
+
 unsigned long nn_node_set_security(void *node, void *descriptor,
                                    const char **failed) {
   PSID owner = NULL;
@@ -1915,46 +2240,134 @@ unsigned long nn_node_set_security(void *node, void *descriptor,
   return ERROR_SUCCESS;
 }
 
+/* The final name of the file or directory the handle is open to, as the
+ * system spells it with its drive and the \\?\ prefix, in *FINAL for the
+ * caller to LocalFree.  The handle holds FILE_READ_ATTRIBUTES, the one right
+ * a handle needs to be asked its name. */
+static unsigned long final_name(HANDLE file, wchar_t **final,
+                                const char **failed) {
+  DWORD chars;
+  DWORD written;
+  DWORD error;
+  WCHAR *name;
+
+  chars = GetFinalPathNameByHandleW(file, NULL, 0,
+                                    FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  if (chars == 0) {
+    *failed = "GetFinalPathNameByHandleW";
+    return GetLastError();
+  }
+  name = LocalAlloc(LMEM_FIXED, chars * sizeof(WCHAR));
+  if (name == NULL) {
+    *failed = "LocalAlloc";
+    return GetLastError();
+  }
+  written = GetFinalPathNameByHandleW(file, name, chars,
+                                      FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  if (written == 0) {
+    error = GetLastError();
+    *failed = "GetFinalPathNameByHandleW";
+    LocalFree(name);
+    return error;
+  }
+  if (written >= chars) {
+    /* The name grew between the two calls. */
+    *failed = "GetFinalPathNameByHandleW";
+    LocalFree(name);
+    return ERROR_INSUFFICIENT_BUFFER;
+  }
+  *final = name;
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_paths_equal(const wchar_t *left, const wchar_t *right,
+                             int *equal, const char **failed) {
+  int order;
+
+  *equal = 0;
+  *failed = NULL;
+  order = CompareStringOrdinal(left, -1, right, -1, TRUE);
+  if (order == 0) {
+    *failed = "CompareStringOrdinal";
+    return GetLastError();
+  }
+  *equal = order == CSTR_EQUAL;
+  return ERROR_SUCCESS;
+}
+
 unsigned long nn_final_path(const wchar_t *path, wchar_t **final,
                             const char **failed) {
   HANDLE file;
-  DWORD chars;
-  WCHAR *name;
-  unsigned long error = ERROR_SUCCESS;
+  unsigned long error;
 
   *final = NULL;
   *failed = NULL;
-  /* The open follows every link on the way and the last, and takes the one
-   * right a handle needs to be asked its name. */
+  /* The open follows every link on the way and the last. */
   file = CreateFileW(path, FILE_READ_ATTRIBUTES, NODE_SHARE, NULL,
                      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
   if (file == INVALID_HANDLE_VALUE) {
     *failed = "CreateFileW";
     return GetLastError();
   }
-  chars = GetFinalPathNameByHandleW(file, NULL, 0,
-                                    FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-  if (chars == 0) {
-    *failed = "GetFinalPathNameByHandleW";
-    error = GetLastError();
-  } else {
-    name = LocalAlloc(LMEM_FIXED, chars * sizeof(WCHAR));
-    if (name == NULL) {
-      *failed = "LocalAlloc";
-      error = GetLastError();
-    } else if (GetFinalPathNameByHandleW(
-                   file, name, chars,
-                   FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) >= chars) {
-      /* The name grew between the two calls. */
-      *failed = "GetFinalPathNameByHandleW";
-      error = ERROR_INSUFFICIENT_BUFFER;
-      LocalFree(name);
-    } else {
-      *final = name;
-    }
-  }
+  error = final_name(file, final, failed);
   CloseHandle(file);
   return error;
+}
+
+unsigned long nn_node_read(void *node, void **bytes, unsigned long *length,
+                           const char **failed) {
+  LARGE_INTEGER size;
+  BYTE *buffer;
+  DWORD wanted;
+  DWORD done = 0;
+
+  *bytes = NULL;
+  *length = 0;
+  *failed = NULL;
+  if (!GetFileSizeEx(node, &size)) {
+    *failed = "GetFileSizeEx";
+    return GetLastError();
+  }
+  if (size.QuadPart < 0 || size.QuadPart > (LONGLONG)MAXDWORD) {
+    *failed = "GetFileSizeEx";
+    return ERROR_FILE_TOO_LARGE;
+  }
+  wanted = (DWORD)size.QuadPart;
+  /* A file of no bytes still gets a buffer, which is released as any other
+   * is. */
+  buffer = LocalAlloc(LMEM_FIXED, wanted == 0 ? 1 : wanted);
+  if (buffer == NULL) {
+    *failed = "LocalAlloc";
+    return GetLastError();
+  }
+  while (done < wanted) {
+    DWORD got = 0;
+    OVERLAPPED position;
+
+    /* Each read says where it starts, so that it does not depend on where
+     * the handle's file pointer was left.  The handle is not overlapped, so
+     * the call still returns when the read is done. */
+    memset(&position, 0, sizeof position);
+    position.Offset = done;
+    if (!ReadFile(node, buffer + done, wanted - done, &got, &position)) {
+      DWORD error = GetLastError();
+
+      if (error == ERROR_HANDLE_EOF) {
+        /* The file got shorter after its size was read. */
+        break;
+      }
+      *failed = "ReadFile";
+      LocalFree(buffer);
+      return error;
+    }
+    if (got == 0) {
+      break;
+    }
+    done += got;
+  }
+  *bytes = buffer;
+  *length = done;
+  return ERROR_SUCCESS;
 }
 
 #else /* !_WIN32 */

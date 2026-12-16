@@ -74,6 +74,10 @@ domain controller, and a group or an account of those names that nova-nix did
 not make, are refused before anything changes. Builds do not yet run as these accounts
 ([The Windows sandbox](../architecture/windows-sandbox.md#the-build-accounts-the-install-makes)).
 
+The install also makes `%ProgramData%\nix`, the folder of the system `nix.conf`,
+and the service stops rather than read a system `nix.conf` that another account
+can change, or reach through a link ([Configuration](configuration.md)).
+
 Expressions see store paths as `/nix/store/...` on Windows too, so a
 derivation has the same store path whichever platform evaluates it, except
 where it copies a source tree from outside the store that holds executable

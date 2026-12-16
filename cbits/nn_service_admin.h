@@ -92,6 +92,20 @@ unsigned long nn_service_stop(const wchar_t *name, unsigned long timeout_ms,
  * ERROR_SERVICE_DOES_NOT_EXIST where there is no such service. */
 unsigned long nn_service_delete(const wchar_t *name, const char **failed);
 
+/* What the service NAME is started with as the variable VARIABLE, written to
+ * *value for the caller to release with LocalFree, or NULL where it is
+ * set in neither place: the value of the service's own Environment, a list
+ * of NAME=value strings in its registry key, which takes the place of the
+ * machine's, or the machine's, in the Session Manager's Environment key,
+ * where a REG_EXPAND_SZ value has the variables it names replaced as this
+ * process knows them.  A variable is compared by name without regard to
+ * case.  This is the registry as it stands now, and not the environment of a
+ * service that is running, which the Service Control Manager made when it
+ * started it. */
+unsigned long nn_service_variable(const wchar_t *name,
+                                  const wchar_t *variable, wchar_t **value,
+                                  const char **failed);
+
 /* Register the Event Log source NAME in the Application log, with the
  * message file that gives event 1, the one id nn_service_log writes, its
  * insertion string alone as its message, so that the event viewer shows

@@ -4,13 +4,15 @@
 -- access tests: whether it is protected and each of its entries, through
 -- GetNamedSecurityInfoW (test/cbits/nn_test_dacl.c), an entry's owner,
 -- and the user the process runs as.  A POSIX entry has no DACL, so each
--- answers 'Nothing' there.
+-- answers 'Nothing' there.  It also holds a file open with no sharing, as
+-- another process that locks a file does.
 module DirDacl
   ( Dacl (..),
     DaclEntry (..),
     entryDacl,
     entryOwner,
     processUserSid,
+    withFileHeldOpen,
   )
 where
 
@@ -18,7 +20,7 @@ import Data.Text (Text)
 import Data.Word (Word32, Word8)
 
 #if defined(mingw32_HOST_OS)
-import Control.Exception (finally)
+import Control.Exception (bracket, finally)
 import Control.Monad (when)
 import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
@@ -63,6 +65,12 @@ processUserSid :: IO (Maybe Text)
 -- Windows.  A failure to read it throws.
 entryOwner :: FilePath -> IO (Maybe Text)
 
+-- | Run an action while the file at the path is held open for reading with
+-- no sharing, so that any other open of its data is refused, and release it
+-- after.  Off Windows the action runs with the file as it is.  A failure to
+-- open it throws.
+withFileHeldOpen :: FilePath -> IO a -> IO a
+
 #if defined(mingw32_HOST_OS)
 
 foreign import ccall unsafe "nn_test_dacl_read"
@@ -86,6 +94,12 @@ foreign import ccall unsafe "LocalFree"
 foreign import ccall unsafe "nn_test_owner_read"
   c_nn_test_owner_read :: CWString -> Ptr CWString -> IO CULong
 
+foreign import ccall unsafe "nn_test_hold_open"
+  c_nn_test_hold_open :: CWString -> Ptr (Ptr ()) -> IO CULong
+
+foreign import ccall unsafe "nn_test_release_open"
+  c_nn_test_release_open :: Ptr () -> IO ()
+
 entryDacl path =
   withCWString path $ \cPath -> alloca $ \out -> do
     succeeded "GetNamedSecurityInfoW" =<< c_nn_test_dacl_read cPath out
@@ -96,6 +110,12 @@ entryOwner path =
   withCWString path $ \cPath -> alloca $ \sidOut -> do
     succeeded "GetNamedSecurityInfoW" =<< c_nn_test_owner_read cPath sidOut
     Just <$> (takeWideString =<< peek sidOut)
+
+withFileHeldOpen path action = bracket open c_nn_test_release_open (const action)
+  where
+    open = withCWString path $ \cPath -> alloca $ \handleOut -> do
+      succeeded "CreateFileW" =<< c_nn_test_hold_open cPath handleOut
+      peek handleOut
 
 processUserSid =
   alloca $ \sidOut -> alloca $ \failedOut -> do
@@ -145,5 +165,7 @@ entryDacl _ = pure Nothing
 entryOwner _ = pure Nothing
 
 processUserSid = pure Nothing
+
+withFileHeldOpen _ action = action
 
 #endif

@@ -40,7 +40,7 @@ import Control.Monad (filterM, forM, join, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Bits (complement, popCount, shiftR, xor, (.&.), (.|.))
 import qualified Data.ByteString as BS
-import Data.Char (isDigit)
+import Data.Char (isDigit, toUpper)
 import Data.Either (fromLeft, isLeft, isRight)
 import Data.Foldable (traverse_)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
@@ -55,11 +55,12 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import Data.Word (Word16, Word32, Word8)
 import qualified Database.SQLite.Simple as SQL
-import DirDacl (Dacl (..), DaclEntry (..), entryDacl, entryOwner, processUserSid)
+import DirDacl (Dacl (..), DaclEntry (..), entryDacl, entryOwner, processUserSid, withFileHeldOpen)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
 import HttpFixture (Reply (..), httpResponse, withBinaryCache)
 import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), SubstitutionAccess (..), buildDerivation, buildWithDeps, defaultBuildConfig)
 import Nix.Builder.BuildDir (createBuildDir)
+import Nix.Daemon.BuildAccounts (Step (..), makeSystemConfig, splitPlan, undoConfigMade)
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), currentPlatform, drvFileATerm, drvFileDerivation, drvFilePath, inputAddressed, toATerm)
 import Nix.Eval (NixValue (..))
@@ -75,7 +76,7 @@ import Nix.Push (computeClosure)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
 import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, openDaemonStore, openStore, orderLinks, pathExists, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, showFreedBytes, signRegistration, specificStillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
-import Nix.Store.Access (AclEntry (..), DirAccess (..), DirSecurity (..), Distrust (..), StoreAccounts (..), ValidNode (..), accessSddl, createDirectoryWith, descriptorDistrust, distrustMessage, parseSecurityDescriptor, securityDistrust, sidFromText, slotDirSddl, stateDirectories, storeDirectories, trustedFileEntries, trustedFileSddl, validPathSddl)
+import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), Standing (..), StoreAccounts (..), TrustedAccounts (..), ValidNode (..), accessSddl, configFileDistrust, configNodeRefusals, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, inspectConfigEntry, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, restoreConfigFolder, securityDistrust, sidFromText, slotDirSddl, stateDirectories, storeDirectories, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
 import Nix.Store.EntryName (NameRules (..), checkEntryName, checkLinkTarget)
@@ -2645,6 +2646,70 @@ testStoreAccessIO = do
         | otherwise = runTestM name $ do
             user <- processUserSid
             maybe (pure (Fail "no user SID was read")) check user
+      -- A folder made in ProgramData as a user makes one there, and
+      -- removed after: what a system nix.conf's folder is made in.  An
+      -- elevated shell owns it as Administrators, which the check of
+      -- ProgramData's own entries needs and which the folder an install
+      -- makes is given, so a shell that is not elevated skips.  Nothing a
+      -- test does in it is excused when the shell is elevated.
+      inProgramData label body = do
+        found <- lookupEnv "ProgramData"
+        case found of
+          Nothing -> pure (Fail "%ProgramData% is not set")
+          Just programData ->
+            let base = programData </> ("nova-nix-test-system-conf-" <> label)
+             in bracket_ (forceRemoveIfExists base) (forceRemoveIfExists base) $ do
+                  createDirectoryIfMissing True base
+                  made <- inspectConfigEntry (ConfigFolder base)
+                  case securityOf made >>= ownerDistrust of
+                    Just reason -> Pass <$ putStrLn ("  SKIP  a folder made in ProgramData is not owned by Administrators, which only an elevated shell gives: " <> show reason)
+                    Nothing -> body base
+      -- The refusal a system nix.conf is read with, where there is one, or
+      -- how it was not read.
+      refusalOf place file = do
+        outcome <- readConfigFileChecked ForDaemon place Nothing file
+        pure $ case outcome of
+          ConfigFileRead _ -> Right Nothing
+          ConfigFileRefused why -> Right (Just why)
+          other -> Left other
+      securityOf entry = case entry of
+        ConfigPresent found -> Just (cfSecurity found)
+        _ -> Nothing
+      -- Whether an entry of a list is the one for OWNER RIGHTS.
+      isOwnerRights entry = case entry of
+        AllowEntry _ _ sid -> Just sid == sidFromText "S-1-3-4"
+        _ -> False
+      -- Whether a read was refused because the file belongs to the account.
+      refusedAsOwner owner = refusalHas ("belongs to " <> T.unpack owner)
+      refusalHas needle outcome = case outcome of
+        Right (Just refusal) -> T.pack needle `T.isInfixOf` T.pack refusal
+        _ -> False
+      fileRuleOf entry = case entry of
+        ConfigPresent found -> Just (configFileDistrust (cfTrusted found) (cfSecurity found))
+        _ -> Nothing
+      namesOf entry = case entry of
+        ConfigPresent found -> Just (cfNames found)
+        _ -> Nothing
+      -- The accounts an install found to trust against a node it looked at.
+      trustOf entry = case entry of
+        ConfigPresent found -> Just (cfTrusted found)
+        _ -> Nothing
+      -- What an install finds against a node it looked at.
+      installRefusals node entry = case entry of
+        ConfigPresent found -> Just (configNodeRefusals node found)
+        _ -> Nothing
+      -- Why a file, or the way to it, cannot be trusted.
+      refusedWhy outcome = case outcome of
+        ConfigFileRefused why -> Just why
+        _ -> Nothing
+      attempt :: IO a -> IO (Either IOException a)
+      attempt = try
+      -- A junction at the link's place that leads to the target, which no
+      -- privilege makes, and a hard link, for a second name of a file.
+      withJunction link target action = do
+        Proc.callCommand ("mklink /J \"" <> link <> "\" \"" <> target <> "\"")
+        action `finally` Dir.removeDirectoryLink link
+      hardLink link target = Proc.callCommand ("mklink /H \"" <> link <> "\" \"" <> target <> "\"")
       otherUser = "S-1-5-21-1-2-3-1002"
       administrators = "S-1-5-32-544"
       users = "S-1-5-32-545"
@@ -2652,6 +2717,7 @@ testStoreAccessIO = do
       creatorOwner = "S-1-3-0"
       everyone = "S-1-1-0"
       localService = "S-1-5-19"
+      systemAccount = "S-1-5-18"
       -- Modify, FILE_GENERIC_READ | FILE_GENERIC_WRITE |
       -- FILE_GENERIC_EXECUTE | DELETE, which a client edition's drive
       -- root passes down to Authenticated Users.
@@ -2843,6 +2909,14 @@ testStoreAccessIO = do
           "entries"
           (Just [AllowEntry 0 0x1F01FF sid | Just sid <- map sidFromText [someUser, localSystem, "S-1-5-32-544"]])
           (trustedFileEntries <$> sidFromText someUser),
+      runTest "the system configuration folder's descriptor is owned by Administrators, with a protected DACL of full control for SYSTEM and Administrators and read and execute for Users, each passed down, and read and execute for OWNER RIGHTS, passed to what the folder holds alone" $
+        assertEqual "SDDL" "O:S-1-5-32-544D:P(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)(A;OICI;0x1200a9;;;S-1-5-32-545)(A;OICIIO;0x1200a9;;;S-1-3-4)" systemConfigFolderSddl,
+      -- What an existing folder's owner and DACL are compared with: the
+      -- SDDL's, as Windows reads them back.
+      runTest "the system configuration folder's owner and entries as Windows reads them back are the SDDL's" $
+        let entries flags = [AllowEntry flags fullControl sid | Just sid <- map sidFromText [localSystem, administrators]] <> [AllowEntry flags readAndExecute sid | Just sid <- [sidFromText users]]
+            ownerRightsEntry = [AllowEntry 0xB readAndExecute sid | Just sid <- [sidFromText "S-1-3-4"]]
+         in assertEqual "the folder" (DirSecurity (sidFromText administrators) (Just (entries passedDown <> ownerRightsEntry))) systemConfigFolderSecurity,
       runTest "with a build accounts' group, a store directory's entries apply to it alone, and the group may only create entries in it" $
         withBuilders $ \accounts ->
           assertEqual
@@ -3294,7 +3368,464 @@ testStoreAccessIO = do
             (ExitSuccess, ExitSuccess) -> do
               outcome <- try (openStore testLogger (StoreDir root) >>= closeStore)
               pure (either (\err -> Fail ("the open failed: " <> T.pack (show (err :: IOException)))) (const Pass) outcome)
-            _ -> pure (Fail ("icacls could not change the DACL: " <> T.pack (said <> deniedSaid)))
+            _ -> pure (Fail ("icacls could not change the DACL: " <> T.pack (said <> deniedSaid))),
+      onWindows "a system nix.conf is trusted in the folder an install makes, and refused naming the folder and Users once the folder lets Users change it" $ \_ ->
+        inProgramData "folder-refused" $ \base -> do
+          let folder = base </> "nix"
+              file = folder </> "nix.conf"
+          createSystemConfigFolder folder
+          BS.writeFile file "trusted-users = root\n"
+          before <- refusalOf SystemConfigFile file
+          (code, said) <- icacls [folder, "/grant", "*" <> T.unpack users <> ":(OI)(CI)(M)"]
+          after <- refusalOf SystemConfigFile file
+          pure $ case (code, after) of
+            (ExitFailure _, _) -> Fail ("icacls could not grant the right: " <> T.pack said)
+            (ExitSuccess, Right (Just refusal))
+              | T.pack ("\\nix lets " <> T.unpack users <> " change it") `T.isInfixOf` T.pack refusal -> assertEqual "trusted before the grant" (Right Nothing) before
+              | otherwise -> Fail ("the refusal does not name the folder and Users: " <> T.pack refusal)
+            (ExitSuccess, other) -> Fail ("expected the file refused, got: " <> T.pack (show other)),
+      onWindows "a system nix.conf is refused where its own list lets Users change it, though its folder is the install's, and so is a file it includes" $ \_ ->
+        inProgramData "file-refused" $ \base -> do
+          let folder = base </> "nix"
+              file = folder </> "nix.conf"
+              naming place = \case
+                Right (Just refusal) -> T.pack (file <> " lets " <> T.unpack users <> " change it") `T.isInfixOf` T.pack refusal && T.pack place `T.isInfixOf` T.pack refusal
+                _ -> False
+          createSystemConfigFolder folder
+          BS.writeFile file "trusted-users = *\n"
+          before <- refusalOf SystemConfigFile file
+          includedBefore <- refusalOf IncludedConfigFile file
+          (code, said) <- icacls [file, "/grant", "*" <> T.unpack users <> ":(M)"]
+          system <- refusalOf SystemConfigFile file
+          included <- refusalOf IncludedConfigFile file
+          pure $ case code of
+            ExitFailure _ -> Fail ("icacls could not grant the right: " <> T.pack said)
+            ExitSuccess ->
+              assertEqual "trusted before the grant" (Right Nothing) before
+                `andThen` assertEqual "an included file, too" (Right Nothing) includedBefore
+                `andThen` assertEqual "the system file is refused, naming the file and Users" True (naming "as the system configuration the service reads" system)
+                `andThen` assertEqual "the included file is refused as part of it" True (naming "as part of the system configuration the service reads" included),
+      onWindows "a system nix.conf whose folder above lets Users delete what it holds is refused, naming the folder above" $ \_ ->
+        inProgramData "above-refused" $ \base -> do
+          let folder = base </> "nix"
+              file = folder </> "nix.conf"
+          createSystemConfigFolder folder
+          BS.writeFile file "trusted-users = root\n"
+          before <- refusalOf SystemConfigFile file
+          (code, said) <- icacls [base, "/grant", "*" <> T.unpack users <> ":(M)"]
+          after <- refusalOf SystemConfigFile file
+          pure $ case (code, after) of
+            (ExitFailure _, _) -> Fail ("icacls could not grant the right: " <> T.pack said)
+            (ExitSuccess, Right (Just refusal))
+              | T.pack (base <> " lets " <> T.unpack users <> " change it") `T.isInfixOf` T.pack refusal -> assertEqual "trusted before the grant" (Right Nothing) before
+              | otherwise -> Fail ("the refusal does not name the folder above and Users: " <> T.pack refusal)
+            (ExitSuccess, other) -> Fail ("expected the file refused, got: " <> T.pack (show other)),
+      onWindows "a system nix.conf is read whole through the handle that was checked, whatever the letter case of its path, and what is not there, is a directory or is a link is not read as a file" $ \_ ->
+        inProgramData "reads" $ \base -> do
+          let folder = base </> "nix"
+              file = folder </> "nix.conf"
+              contents = "trusted-users = root\nsandbox = true\n"
+              linked = base </> "linked"
+              target = base </> "target"
+              directory = folder </> "directory"
+          createSystemConfigFolder folder
+          BS.writeFile file contents
+          createDirectoryIfMissing True target
+          createDirectoryIfMissing True directory
+          absent <- readConfigFileChecked ForDaemon SystemConfigFile Nothing (folder </> "missing.conf")
+          absentFolder <- readConfigFileChecked ForDaemon SystemConfigFile Nothing (base </> "missing" </> "nix.conf")
+          inFolder <- readConfigFileChecked ForDaemon SystemConfigFile Nothing directory
+          whole <- readConfigFileChecked ForDaemon SystemConfigFile Nothing file
+          otherCase <- readConfigFileChecked ForDaemon SystemConfigFile Nothing (map toUpper file)
+          viaLink <- withJunction linked target (readConfigFileChecked ForDaemon SystemConfigFile Nothing linked)
+          pure $
+            assertEqual "nothing there, in folders no account can replace" ConfigFileGone absent
+              `andThen` assertEqual "no folder either" ConfigFileGone absentFolder
+              `andThen` assertEqual "a directory holds no settings, and has nothing to refuse" ConfigFileNotAFile inFolder
+              `andThen` assertEqual "the bytes the handle held, trusted" (ConfigFileRead contents) whole
+              `andThen` assertEqual "the same file by a path of other letter case" (ConfigFileRead contents) otherCase
+              `andThen` case viaLink of
+                ConfigFileRefused refusal
+                  | T.pack "is a link, which is not followed" `T.isInfixOf` T.pack refusal -> Pass
+                other -> Fail ("expected a link refused, got: " <> T.pack (show other)),
+      onWindows "a file that is not there, or is a directory, is refused where a folder on the way is one an account can replace, and is not before" $ \_ ->
+        inProgramData "replaceable" $ \base -> do
+          let folder = base </> "nix"
+              missing = folder </> "nix.conf"
+              directory = folder </> "directory"
+          createSystemConfigFolder folder
+          createDirectoryIfMissing True directory
+          absentBefore <- readConfigFileChecked ForDaemon SystemConfigFile Nothing missing
+          directoryBefore <- readConfigFileChecked ForDaemon SystemConfigFile Nothing directory
+          (code, said) <- icacls [base, "/grant", "*" <> T.unpack users <> ":(M)"]
+          absent <- readConfigFileChecked ForDaemon SystemConfigFile Nothing missing
+          absentIncluded <- readConfigFileChecked ForDaemon IncludedConfigFile Nothing missing
+          inFolder <- readConfigFileChecked ForDaemon SystemConfigFile Nothing directory
+          let naming place = \case
+                Just refusal -> T.pack (base <> " lets " <> T.unpack users <> " change it") `T.isInfixOf` T.pack refusal && T.pack place `T.isInfixOf` T.pack refusal
+                Nothing -> False
+          pure $ case code of
+            ExitFailure _ -> Fail ("icacls could not grant the right: " <> T.pack said)
+            ExitSuccess ->
+              assertEqual "a missing system file, in folders no account can replace" ConfigFileGone absentBefore
+                `andThen` assertEqual "a directory in the file's place, in the same folders" ConfigFileNotAFile directoryBefore
+                `andThen` assertEqual "a missing system file, once Users can change the folder above" True (naming "as the system configuration the service reads" (refusedWhy absent))
+                `andThen` assertEqual "a missing include, too" True (naming "as part of the system configuration the service reads" (refusedWhy absentIncluded))
+                `andThen` assertEqual "a directory in the file's place, in the same folders" True (naming "as the system configuration the service reads" (refusedWhy inFolder)),
+      onWindows "a system nix.conf reached through a junction in the middle of its path is refused naming the junction, without a byte of what it leads to being read" $ \_ ->
+        inProgramData "mid-link" $ \base -> do
+          let real = base </> "real"
+              link = base </> "link"
+              file = real </> "nix" </> "nix.conf"
+              unparsable = "NOT-A-SETTING-SENTINEL-4f6c !!!\n"
+          createDirectoryIfMissing True real
+          createSystemConfigFolder (real </> "nix")
+          BS.writeFile file unparsable
+          direct <- readConfigFileChecked ForDaemon SystemConfigFile Nothing file
+          through <- withJunction link real (readConfigFileChecked ForDaemon SystemConfigFile Nothing (link </> "nix" </> "nix.conf"))
+          included <- withJunction link real (readConfigFileChecked ForDaemon IncludedConfigFile Nothing (link </> "nix" </> "nix.conf"))
+          pure $
+            assertEqual "by its own path, the bytes are read, trusted or not as parsable" (ConfigFileRead unparsable) direct
+              `andThen` case through of
+                ConfigFileRefused refusal
+                  | T.pack (link <> " is a link, which is not followed, so " <> link </> "nix" </> "nix.conf" <> " cannot be trusted") `T.isInfixOf` T.pack refusal
+                      && not (T.pack "SENTINEL" `T.isInfixOf` T.pack refusal) ->
+                      Pass
+                other -> Fail ("expected the junction refused by name, with nothing read, got: " <> T.pack (show other))
+              `andThen` case included of
+                ConfigFileRefused refusal
+                  | T.pack (link <> " is a link, which is not followed") `T.isInfixOf` T.pack refusal && T.pack "as part of the system configuration" `T.isInfixOf` T.pack refusal -> Pass
+                other -> Fail ("expected the junction refused for an included file too, got: " <> T.pack (show other)),
+      onWindows "a system nix.conf in a folder that is a junction, and a junction as the file itself, are refused as links, and a network path or a path with no drive is refused by its text" $ \_ ->
+        inProgramData "last-links" $ \base -> do
+          let real = base </> "real"
+              folderLink = base </> "folder-link"
+              fileLink = real </> "nix.conf"
+              target = base </> "target"
+          createSystemConfigFolder real
+          createDirectoryIfMissing True target
+          viaFolder <- withJunction folderLink real (readConfigFileChecked ForDaemon SystemConfigFile Nothing (folderLink </> "nix.conf"))
+          viaFile <- withJunction fileLink target (readConfigFileChecked ForDaemon SystemConfigFile Nothing fileLink)
+          network <- readConfigFileChecked ForDaemon SystemConfigFile Nothing "\\\\server\\share\\conf\\nix.conf"
+          relative <- readConfigFileChecked ForDaemon SystemConfigFile Nothing "nix.conf"
+          let linkRefused node = \case
+                ConfigFileRefused refusal -> T.pack (node <> " is a link, which is not followed") `T.isInfixOf` T.pack refusal
+                _ -> False
+              textRefused needle = \case
+                ConfigFileRefused refusal -> T.pack needle `T.isInfixOf` T.pack refusal
+                _ -> False
+          pure $
+            assertEqual "a junction where the folder goes" True (linkRefused folderLink viaFolder)
+              `andThen` assertEqual "a junction where the file goes" True (linkRefused fileLink viaFile)
+              `andThen` assertEqual "a network path, before anything is opened" True (textRefused "is a network or device path" network)
+              `andThen` assertEqual "a path with no drive, before anything is opened" True (textRefused "is not an absolute path on a drive" relative),
+      onWindows "a file an include names in a folder an account can replace is refused as part of the system configuration, and is trusted before, and in a folder an administrator made below the folder the install makes" $ \_ ->
+        inProgramData "include-refused" $ \base -> do
+          let folder = base </> "included"
+              included = folder </> "extra.conf"
+              below = base </> "nix" </> "below"
+              deeper = below </> "extra.conf"
+          createSystemConfigFolder folder
+          BS.writeFile included "sandbox = true\n"
+          createSystemConfigFolder (base </> "nix")
+          createSystemConfigFolder below
+          BS.writeFile deeper "sandbox = true\n"
+          before <- readConfigFileChecked ForDaemon IncludedConfigFile Nothing included
+          nested <- readConfigFileChecked ForDaemon IncludedConfigFile Nothing deeper
+          (code, said) <- icacls [base, "/grant", "*" <> T.unpack users <> ":(M)"]
+          outcome <- readConfigFileChecked ForDaemon IncludedConfigFile Nothing included
+          pure $ case (code, outcome) of
+            (ExitFailure _, _) -> Fail ("icacls could not grant the right: " <> T.pack said)
+            (ExitSuccess, ConfigFileRefused refusal)
+              | T.pack (base <> " lets " <> T.unpack users <> " change it") `T.isInfixOf` T.pack refusal && T.pack "as part of the system configuration the service reads" `T.isInfixOf` T.pack refusal ->
+                  assertEqual "trusted before the grant" (ConfigFileRead "sandbox = true\n") before
+                    `andThen` assertEqual "a file in a folder an administrator made below the install's, before the grant" (ConfigFileRead "sandbox = true\n") nested
+            (ExitSuccess, other) -> Fail ("expected the included file refused for its folder, got: " <> T.pack (show other)),
+      onWindows "a system nix.conf that an account other than an administrator owns is refused whatever its list says, and an administrator's own is trusted, the runner's account being one" $ \user ->
+        inProgramData "owners" $ \base -> do
+          let folder = base </> "nix"
+              file = folder </> "nix.conf"
+          createSystemConfigFolder folder
+          BS.writeFile file "trusted-users = root\n"
+          inherited <- inspectConfigEntry (ConfigFile file)
+          (ownedCode, ownedSaid) <- icacls [file, "/setowner", "*" <> T.unpack user]
+          byRunner <- refusalOf SystemConfigFile file
+          byRunnerForInstall <- readConfigFileChecked ForInstall SystemConfigFile Nothing file
+          runnerOwned <- inspectConfigEntry (ConfigFile file)
+          (otherCode, otherSaid) <- icacls [file, "/setowner", "*" <> T.unpack localService]
+          byService <- refusalOf SystemConfigFile file
+          included <- refusalOf IncludedConfigFile file
+          serviceOwned <- inspectConfigEntry (ConfigFile file)
+          pure $ case (ownedCode, otherCode) of
+            (ExitFailure _, _) -> Fail ("icacls could not give the file the account's own owner: " <> T.pack ownedSaid)
+            (_, ExitFailure _) -> Fail ("icacls could not give the file another owner: " <> T.pack otherSaid)
+            _ ->
+              assertEqual "the file inherits the entry for OWNER RIGHTS" True (any isOwnerRights (maybe [] (fromMaybe [] . dsDacl) (securityOf inherited)))
+                `andThen` assertEqual "the runner's account is an administrator, so its file is trusted" (Right Nothing) byRunner
+                `andThen` assertEqual "an install's read of it passes too" (ConfigFileRead "trusted-users = root\n") byRunnerForInstall
+                `andThen` assertEqual "an install does not trust the account that runs it as such" (Just Nothing) (taSelf <$> trustOf runnerOwned)
+                `andThen` assertEqual "and asks Windows of the owner, which says it is an administrator" (Just AdministratorAccount) (trustOf runnerOwned >>= \trust -> sidFromText user >>= (`lookup` taAsked trust))
+                `andThen` assertEqual "LOCAL SERVICE's is refused, though the entry for OWNER RIGHTS limits what an owner may do" True (refusedAsOwner localService byService)
+                `andThen` assertEqual "and so is an included file" True (refusedAsOwner localService included)
+                `andThen` assertEqual "an install refuses it too, and says to replace it" True (any (T.isInfixOf (T.pack "replace it: read it, delete it") . T.pack) (fromMaybe [] (installRefusals (ConfigFile file) serviceOwned))),
+      onWindows "a system nix.conf that an administrator's process holds open without sharing it is refused by the service, naming the file, and not waited for" $ \_ ->
+        inProgramData "held-open" $ \base -> do
+          let folder = base </> "nix"
+              file = folder </> "nix.conf"
+          createSystemConfigFolder folder
+          BS.writeFile file "trusted-users = root\n"
+          before <- readConfigFileChecked ForDaemon SystemConfigFile Nothing file
+          held <- withFileHeldOpen file (readConfigFileChecked ForDaemon SystemConfigFile Nothing file)
+          after <- readConfigFileChecked ForDaemon SystemConfigFile Nothing file
+          pure $
+            assertEqual "trusted before" (ConfigFileRead "trusted-users = root\n") before
+              `andThen` assertEqual "the file held open is refused, naming it" (ConfigFileRefused (file <> " cannot be read, since another process holds it open, so " <> file <> " cannot be trusted as the system configuration the service reads; close what holds it open, and start the service again")) held
+              `andThen` assertEqual "and trusted once it is released" (ConfigFileRead "trusted-users = root\n") after,
+      onWindows "a system nix.conf with two names is refused by the service, naming the file, and so is the same file as an include" $ \_ ->
+        inProgramData "service-names" $ \base -> do
+          let folder = base </> "nix"
+              file = folder </> "nix.conf"
+          createSystemConfigFolder folder
+          BS.writeFile file "trusted-users = root\n"
+          hardLink (base </> "other-name") file
+          system <- refusalOf SystemConfigFile file
+          included <- refusalOf IncludedConfigFile file
+          pure $
+            assertEqual "the system file" True (refusalHas (file <> " has 2 names") system)
+              `andThen` assertEqual "says to replace it" True (refusalHas "replace it: read it, delete it" system)
+              `andThen` assertEqual "an included file" True (refusalHas (file <> " has 2 names") included),
+      onWindows "a failure after the system configuration folder is made keeps it, empty and protected, and says so, and one after a folder was given its list puts back the list it had" $ \_ ->
+        inProgramData "undone" $ \base -> do
+          let folder = base </> "nix"
+              given = base </> "given"
+              cause = "the store was handed over" :: Text
+              undoing plan = do
+                made <- makeSystemConfig plan
+                case made of
+                  Left refusal -> pure (Left refusal)
+                  Right changes -> Right <$> undoConfigMade changes cause
+          madeThenUndone <- undoing (splitPlan Nothing [MakeConfigFolder folder])
+          keptEntry <- inspectConfigEntry (ConfigFolder folder)
+          keptNames <- Dir.listDirectory folder
+          createSystemConfigFolder given
+          (code, said) <- icacls [given, "/remove:g", "*S-1-3-4"]
+          lacking <- inspectConfigEntry (ConfigFolder given)
+          protectedThenUndone <- undoing (splitPlan Nothing [ProtectConfigFolder given])
+          restored <- inspectConfigEntry (ConfigFolder given)
+          pure $ case code of
+            ExitFailure _ -> Fail ("icacls could not remove the entry: " <> T.pack said)
+            ExitSuccess ->
+              assertEqual "the folder is made, and the failure says it is kept" (Right (cause <> "; the changes made to the system configuration folder were undone except that the folder " <> T.pack folder <> ", which this install made, was kept, empty and protected, so that no other account can make it")) madeThenUndone
+                `andThen` assertEqual "and it is there, with the owner and list an install gives it" (Just systemConfigFolderSecurity) (securityOf keptEntry)
+                `andThen` assertEqual "and holds nothing" [] keptNames
+                `andThen` assertEqual "the list is given, and the failure says so" (Right (cause <> "; the changes made to the system configuration folder were undone")) protectedThenUndone
+                `andThen` assertEqual "and the list it had is back" (securityOf lacking) (securityOf restored),
+      onWindows "a folder SYSTEM owned has its owner put back by the undo, which the process may assign by the restore privilege it enables for that call" $ \_ ->
+        inProgramData "system-owned" $ \base -> do
+          let folder = base </> "nix"
+          createSystemConfigFolder folder
+          (code, said) <- icacls [folder, "/setowner", "*" <> T.unpack systemAccount]
+          before <- inspectConfigEntry (ConfigFolder folder)
+          saved <- protectConfigFolder folder
+          given <- inspectConfigEntry (ConfigFolder folder)
+          restoreConfigFolder folder saved
+          restored <- inspectConfigEntry (ConfigFolder folder)
+          pure $ case code of
+            ExitFailure _ -> Fail ("icacls could not give the folder SYSTEM for its owner: " <> T.pack said)
+            ExitSuccess ->
+              assertEqual "it was SYSTEM's" (Just (sidFromText systemAccount)) (dsOwner <$> securityOf before)
+                `andThen` assertEqual "an install gives it Administrators for its owner" (Just systemConfigFolderSecurity) (securityOf given)
+                `andThen` assertEqual "the undo gives SYSTEM back, exactly" (securityOf before) (securityOf restored),
+      onWindows "a folder an install makes reads back as the system configuration's descriptor, and a nix.conf written in it is trusted where an administrator owns it, the runner's own account among them" $ \user ->
+        inProgramData "made" $ \base -> do
+          let folder = base </> "nix"
+              file = folder </> "nix.conf"
+          createSystemConfigFolder folder
+          BS.writeFile file "trusted-users = root\n"
+          folderEntry <- inspectConfigEntry (ConfigFolder folder)
+          fileEntry <- inspectConfigEntry (ConfigFile file)
+          checked <- refusalOf SystemConfigFile file
+          (code, said) <- icacls [file, "/setowner", "*" <> T.unpack user]
+          ownedEntry <- inspectConfigEntry (ConfigFile file)
+          ownedChecked <- refusalOf SystemConfigFile file
+          pure $ case code of
+            ExitFailure _ -> Fail ("icacls could not give the file the account's own owner: " <> T.pack said)
+            ExitSuccess ->
+              assertEqual "the folder" (Just systemConfigFolderSecurity) (securityOf folderEntry)
+                `andThen` assertEqual "the file has one name" (Just 1) (namesOf fileEntry)
+                `andThen` assertEqual "and is trusted" (Right Nothing) checked
+                `andThen` assertEqual "the file the account owns passes the file rule, the account being an administrator" (Just Nothing) (fileRuleOf ownedEntry)
+                `andThen` assertEqual "and is trusted" (Right Nothing) ownedChecked
+                `andThen` assertEqual "an install keeps it" (Just []) (installRefusals (ConfigFile file) ownedEntry),
+      onWindows "a folder that passes the folder rule and lacks the system configuration's descriptor is given it, keeping what it holds" $ \_ ->
+        inProgramData "protected" $ \base -> do
+          let folder = base </> "nix"
+              file = folder </> "nix.conf"
+              contents = "trusted-users = root\n"
+          createSystemConfigFolder folder
+          BS.writeFile file contents
+          (code, said) <- icacls [folder, "/remove:g", "*S-1-3-4"]
+          lacking <- inspectConfigEntry (ConfigFolder folder)
+          saved <- protectConfigFolder folder
+          given <- inspectConfigEntry (ConfigFolder folder)
+          kept <- BS.readFile file
+          restoreConfigFolder folder saved
+          restored <- inspectConfigEntry (ConfigFolder folder)
+          pure $ case code of
+            ExitFailure _ -> Fail ("icacls could not remove the entry: " <> T.pack said)
+            ExitSuccess ->
+              assertEqual "it lacked the descriptor" True (securityOf lacking /= Just systemConfigFolderSecurity)
+                `andThen` assertEqual "and has it" (Just systemConfigFolderSecurity) (securityOf given)
+                `andThen` assertEqual "the contents" contents kept
+                `andThen` assertEqual "the owner and list it had are put back" (securityOf lacking) (securityOf restored),
+      onWindows "a folder whose owner and list changed since the install gave it the system configuration's is left as it is by the undo" $ \_ ->
+        inProgramData "restore-refused" $ \base -> do
+          let folder = base </> "nix"
+          createSystemConfigFolder folder
+          saved <- protectConfigFolder folder
+          (code, said) <- icacls [folder, "/grant", "*" <> T.unpack users <> ":(OI)(CI)(M)"]
+          changed <- inspectConfigEntry (ConfigFolder folder)
+          refused <- attempt (restoreConfigFolder folder saved)
+          after <- inspectConfigEntry (ConfigFolder folder)
+          pure $ case (code, refused) of
+            (ExitFailure _, _) -> Fail ("icacls could not grant the right: " <> T.pack said)
+            (ExitSuccess, Left err)
+              | isUserError err && T.pack "no longer has the owner and access list the install gave it" `T.isInfixOf` T.pack (ioeGetErrorString err) -> assertEqual "it is as the other account left it" (securityOf changed) (securityOf after)
+              | otherwise -> Fail ("the refusal does not say the folder changed: " <> T.pack (show err))
+            (ExitSuccess, Right ()) -> Fail "the folder another account changed was given the old list",
+      onWindows "a folder made by hand, in which ProgramData lets Users create, is refused naming Users and not the creator template, keeps its list, and a nix.conf in it is never given one" $ \_ ->
+        inProgramData "hand-made" $ \base -> do
+          let folder = base </> "nix"
+              file = folder </> "nix.conf"
+          createDirectoryIfMissing True folder
+          BS.writeFile file "trusted-users = root\n"
+          before <- inspectConfigEntry (ConfigFolder folder)
+          refused <- attempt (protectConfigFolder folder)
+          after <- inspectConfigEntry (ConfigFolder folder)
+          pure $ case refused of
+            Left err
+              | isUserError err && T.pack "move the folder away" `T.isInfixOf` T.pack (ioeGetErrorString err) && T.pack (folder <> " lets " <> T.unpack users <> " change it") `T.isInfixOf` T.pack (ioeGetErrorString err) && not (creatorOwner `T.isInfixOf` T.pack (ioeGetErrorString err)) -> assertEqual "its list is as it was" (securityOf before) (securityOf after)
+              | otherwise -> Fail ("the refusal does not name the folder and say to move it away: " <> T.pack (show err))
+            Right _ -> Fail "the folder was given a list",
+      onWindows "a nix.conf in a folder an account can add to is not looked at, so its own refusal is the folder's" $ \_ ->
+        inProgramData "unlooked" $ \base -> do
+          let folder = base </> "nix"
+              file = folder </> "nix.conf"
+          createDirectoryIfMissing True folder
+          BS.writeFile file "trusted-users = *\n"
+          fileSeen <- inspectConfigEntry (ConfigFile file)
+          folderSeen <- inspectConfigEntry (ConfigFolder folder)
+          pure $
+            assertEqual "the file is not looked at" ConfigAbsent fileSeen
+              `andThen` assertEqual "the folder is seen and refused" True (case folderSeen of ConfigPresent seen -> not (null (configNodeRefusals (ConfigFolder folder) seen)); _ -> False),
+      onWindows "a folder with an entry for Users that is passed to what it holds alone is refused, since a file made in it is theirs to change" $ \_ ->
+        inProgramData "inherit-only" $ \base -> do
+          let folder = base </> "nix"
+          createSystemConfigFolder folder
+          (code, said) <- icacls [folder, "/grant", "*" <> T.unpack users <> ":(OI)(CI)(IO)(M)"]
+          found <- inspectConfigEntry (ConfigFolder folder)
+          refused <- attempt (protectConfigFolder folder)
+          pure $ case (code, found) of
+            (ExitFailure _, _) -> Fail ("icacls could not grant the right: " <> T.pack said)
+            (ExitSuccess, ConfigPresent seen) ->
+              assertEqual "an install refuses it" True (any (T.isInfixOf (T.pack (" lets " <> T.unpack users <> " change it")) . T.pack) (configNodeRefusals (ConfigFolder folder) seen))
+                `andThen` assertEqual "and does not give it a list" True (either isUserError (const False) refused)
+            (ExitSuccess, other) -> Fail ("expected the folder found, got: " <> T.pack (show other)),
+      onWindows "a nix.conf that Users may change is refused and says to replace it, and keeps its list" $ \_ ->
+        inProgramData "loosened" $ \base -> do
+          let folder = base </> "nix"
+              file = folder </> "nix.conf"
+          createSystemConfigFolder folder
+          BS.writeFile file "trusted-users = *\n"
+          (code, said) <- icacls [file, "/grant", "*" <> T.unpack users <> ":(M)"]
+          found <- inspectConfigEntry (ConfigFile file)
+          pure $ case (code, found) of
+            (ExitFailure _, _) -> Fail ("icacls could not grant the right: " <> T.pack said)
+            (ExitSuccess, ConfigPresent seen) -> case configNodeRefusals (ConfigFile file) seen of
+              [refusal]
+                | T.pack (file <> " lets " <> T.unpack users <> " change it") `T.isInfixOf` T.pack refusal && T.pack "replace it" `T.isInfixOf` T.pack refusal -> Pass
+                | otherwise -> Fail ("the refusal does not name the file and Users and say to replace it: " <> T.pack refusal)
+              other -> Fail ("expected one refusal, got: " <> T.pack (show other))
+            (ExitSuccess, other) -> Fail ("expected the file found, got: " <> T.pack (show other)),
+      onWindows "a nix.conf with more than one name is refused" $ \_ ->
+        inProgramData "names" $ \base -> do
+          let folder = base </> "nix"
+              file = folder </> "nix.conf"
+          createSystemConfigFolder folder
+          BS.writeFile file "trusted-users = root\n"
+          hardLink (base </> "other-name") file
+          found <- inspectConfigEntry (ConfigFile file)
+          pure $ case found of
+            ConfigPresent seen ->
+              assertEqual "two names are seen" (Just 2) (namesOf found)
+                `andThen` assertEqual "and refused" True (any (T.isInfixOf (T.pack (file <> " has 2 names")) . T.pack) (configNodeRefusals (ConfigFile file) seen))
+            other -> Fail ("expected the file found, got: " <> T.pack (show other)),
+      onWindows "a folder another account owns is refused, and so is one that holds an entry another account owns" $ \_ ->
+        inProgramData "foreign" $ \base -> do
+          let owned = base </> "owned"
+              holder = base </> "holder"
+              entry = holder </> "included.conf"
+          createSystemConfigFolder owned
+          createSystemConfigFolder holder
+          BS.writeFile entry "sandbox = true\n"
+          (ownedCode, ownedSaid) <- icacls [owned, "/setowner", "*" <> T.unpack localService]
+          (entryCode, entrySaid) <- icacls [entry, "/setowner", "*" <> T.unpack localService]
+          ownedBefore <- inspectConfigEntry (ConfigFolder owned)
+          ownedRefused <- attempt (protectConfigFolder owned)
+          ownedAfter <- inspectConfigEntry (ConfigFolder owned)
+          holderRefused <- attempt (protectConfigFolder holder)
+          pure $ case (ownedCode, entryCode) of
+            (ExitFailure _, _) -> Fail ("icacls could not give the folder another owner: " <> T.pack ownedSaid)
+            (_, ExitFailure _) -> Fail ("icacls could not give the file another owner: " <> T.pack entrySaid)
+            _ ->
+              ( case ownedRefused of
+                  Left err
+                    | isUserError err && T.pack (owned <> " belongs to " <> T.unpack localService) `T.isInfixOf` T.pack (ioeGetErrorString err) -> assertEqual "its owner is as it was" (securityOf ownedBefore) (securityOf ownedAfter)
+                    | otherwise -> Fail ("the refusal does not name the folder and its owner: " <> T.pack (show err))
+                  Right _ -> Fail "the folder another account owns was given a list"
+              )
+                `andThen` case holderRefused of
+                  Left err
+                    | isUserError err && T.pack (entry <> " belongs to " <> T.unpack localService) `T.isInfixOf` T.pack (ioeGetErrorString err) -> Pass
+                    | otherwise -> Fail ("the refusal does not name the entry and its owner: " <> T.pack (show err))
+                  Right _ -> Fail "the folder that holds an entry another account owns was given a list",
+      onWindows "a junction where the folder or the file goes is seen as blocked, and is neither given a list nor opened through" $ \_ ->
+        inProgramData "junctions" $ \base -> do
+          let target = base </> "target"
+              folderLink = base </> "folder-link"
+              made = base </> "made"
+              fileLink = made </> "nix.conf"
+          createDirectoryIfMissing True target
+          createSystemConfigFolder made
+          (folderSeen, folderRefused) <- withJunction folderLink target $ do
+            seen <- inspectConfigEntry (ConfigFolder folderLink)
+            refused <- attempt (protectConfigFolder folderLink)
+            pure (seen, refused)
+          fileSeen <- withJunction fileLink target (inspectConfigEntry (ConfigFile fileLink))
+          targetEntry <- inspectConfigEntry (ConfigFolder target)
+          pure $
+            assertEqual "a junction where the folder goes" ConfigBlocked folderSeen
+              `andThen` assertEqual "is refused" True (either (const True) (const False) folderRefused)
+              `andThen` assertEqual "a junction where the file goes" ConfigBlocked fileSeen
+              `andThen` assertEqual "what they lead to is not given the install's list" True (securityOf targetEntry /= Just systemConfigFolderSecurity),
+      onWindows "what is at a system configuration node is told as absent, a node of its kind, or another kind, and a folder is made once" $ \_ ->
+        inProgramData "kinds" $ \base -> do
+          let aFile = base </> "plain-file"
+              made = base </> "made"
+          BS.writeFile aFile ""
+          absent <- inspectConfigEntry (ConfigFolder (base </> "missing"))
+          absentBelow <- inspectConfigEntry (ConfigFile (base </> "missing" </> "nix.conf"))
+          fileAsFolder <- inspectConfigEntry (ConfigFolder aFile)
+          createSystemConfigFolder made
+          Dir.createDirectory (made </> "nix.conf")
+          folderAsFile <- inspectConfigEntry (ConfigFile (made </> "nix.conf"))
+          again <- attempt (createSystemConfigFolder made)
+          pure $
+            assertEqual "nothing there" ConfigAbsent absent
+              `andThen` assertEqual "nothing below a folder that is not there" ConfigAbsent absentBelow
+              `andThen` assertEqual "a file where a folder goes" ConfigBlocked fileAsFolder
+              `andThen` assertEqual "a folder where a file goes" ConfigBlocked folderAsFile
+              `andThen` assertEqual "a folder made twice is refused as taken" True (either isAlreadyExistsError (const False) again)
     ]
 
 -- ---------------------------------------------------------------------------
