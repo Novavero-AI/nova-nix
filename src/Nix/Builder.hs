@@ -153,6 +153,8 @@ module Nix.Builder
     Realising,
     runRealising,
     realiseEffects,
+    BuilderIdentity (..),
+    setAsideForHeldNode,
   )
 where
 
@@ -183,7 +185,7 @@ import Data.Text.Encoding.Error (lenientDecode)
 import Data.Word (Word32, Word64)
 import qualified Network.HTTP.Client as HTTP
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, removeBuildDir, sandboxedBuildDir, withBuildDir, workDirIn)
-import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), ProcessPrivilege (CanStartAsAccount), buGid, buUid, buildUserSid, giveBuildDirToBuildUser, giveToBuildUser, handOverSlot, invokingUserIds, killBuildUser, openStoreToBuildUsers, processPrivilege, runAsBuildUser, runAsInvoker, signalDescription, withBuildUser, worldWritableAncestor, worldWritableMessage)
+import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), ProcessPrivilege (CanStartAsAccount), buGid, buUid, buildUserSid, giveBuildDirToBuildUser, giveToBuildUser, handOverSlot, invokingUserIds, killBuildUser, openStoreToBuildUsers, processPrivilege, quarantineSlot, runAsBuildUser, runAsInvoker, signalDescription, withBuildUser, worldWritableAncestor, worldWritableMessage)
 import Nix.Builder.Buildenv (buildenvLabel, builtinBuildenvBuilder, runBuiltinBuildenv)
 import Nix.Builder.Fetchzip (attrIsTrue, builtinFetchzipBuilder, rootFor, rootedTree, unpackFailure)
 import Nix.Builder.Job (dieOnUnhandledException)
@@ -211,10 +213,10 @@ import Nix.Store.Access (checkServiceBinary)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Inputs (newInputClosure)
 import Nix.Store.Metadata (OutputOwner (..), canonicalizeOutput, isPlainFile, ownedByAnother, writableByOthers)
-import Nix.Store.Tree (openKeptTree, removeTree, writeNewFile)
 import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spHash, spName), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathPrefix, storePathToFilePath, storePathToText, unStoreDir)
 import Nix.Store.Refusal (StoreRefusal (..))
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
+import Nix.Store.Tree (openKeptTree, removeTree, writeNewFile)
 import Nix.Substituter (CacheConfig (ccUrl), CacheMemo, OpeningScope (..), SubstResult (..), Substitute, fetchSubstituteWith, narStreamFailure, queryMassQueryWith, queryNextOfferWith, queryReferencesWith, runQueries, substituteCache, substitutePath, substituteSizes, withXzAttempt)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
@@ -704,7 +706,22 @@ data BuildStop
     -- context it carries ('stopContext').  It exits as a build that stops
     -- otherwise does ('stopReported').
     DerivationRefused !StoreRefusal
+  | -- | The slot a Windows build was to run as was refused before the
+    -- builder started, for the reason given: its account had a process
+    -- running, or the sweep for one failed.  The build is given another slot
+    -- where one is left ('withBuildUser'), so this stops a build only where
+    -- none is or the slot could not be set aside.  It exits as a build that
+    -- stops otherwise does ('stopReported').
+    SlotUnusable !Text
   deriving (Eq, Show)
+
+-- | How a build that stopped ended, for its directory: one whose builder
+-- never started because its slot was refused has nothing to keep, and any
+-- other is a failure.
+stoppedEnding :: BuildStop -> BuildEnding
+stoppedEnding stop = case stop of
+  SlotUnusable {} -> BuildNotRun
+  _ -> BuildFailed
 
 -- | Why a fixed output was refused ('verifyFixedOutput').
 data OutputRefusal
@@ -732,6 +749,7 @@ stopReported = \case
   RealisationStopped message code -> (message, code)
   SigningRefused report -> (report, ordinaryFailureStatus)
   DerivationRefused refusal -> (TE.encodeUtf8 (srMessage refusal), ordinaryFailureStatus)
+  SlotUnusable reason -> (TE.encodeUtf8 reason, ordinaryFailureStatus)
 
 -- | The lines of context a stop's message is reported under, outermost
 -- first, as bytes as the message is ('stopReported'): those of the
@@ -744,6 +762,7 @@ stopContext = \case
   FixedOutputRefused {} -> []
   RealisationStopped {} -> []
   SigningRefused {} -> []
+  SlotUnusable {} -> []
   DerivationRefused refusal -> map TE.encodeUtf8 (srTraces refusal)
 
 -- | The build result a stopped build reports: the message, and the code
@@ -758,6 +777,7 @@ stoppedResult stop = case stop of
   RealisationStopped {} -> reported
   SigningRefused {} -> reported
   DerivationRefused {} -> reported
+  SlotUnusable {} -> reported
   where
     reported = uncurry BuildFailure (stopReported stop)
 
@@ -974,6 +994,20 @@ keptOpening identity = case buildUserSid =<< buildUserOf identity of
   Just _ -> openKeptTree
   Nothing -> const (pure ())
 
+-- | Say, as a warning, that a build's directory could not be removed for
+-- the reason given, because another process holds a node of it open and
+-- did not let go, and set the slot the build ran as aside for it: a process
+-- of the slot's account that outlived the build keeps what it opened, so no
+-- later build is run as that account ('quarantineSlot').  A build that ran
+-- as the user nova-nix runs as has no slot to set aside, and the warning is
+-- all it gets.  A failure to set the slot aside is a warning too, and the
+-- build's own outcome stands.
+setAsideForHeldNode :: Logger -> BuilderIdentity -> Text -> IO ()
+setAsideForHeldNode logger identity reason = do
+  logWarning logger ("cannot remove the build directory: " <> reason)
+  for_ (buildUserOf identity) $ \user ->
+    quarantineSlot user ("the build directory could not be removed: " <> reason) >>= either (logWarning logger) pure
+
 -- | Whom a builder's outputs belong to while it writes them.
 outputOwnerOf :: BuilderIdentity -> OutputOwner
 outputOwnerOf identity = case identity of
@@ -1043,7 +1077,7 @@ buildUnderLock config store drvPath drv redirected succeeded finish = runExceptT
   --    the build ends, unless it failed and keeps it ('failedBuildsFor').
   ExceptT $
     asBuilder config context run (takeDirectory (buildDirFor (bcStoreDir config) (doPath firstOutput))) $ \identity ->
-      withBuildDir (stLogger store) (bcStoreDir config) (doPath firstOutput) (runWorkDir run) (failedBuildsFor config run) (keptOpening identity) (either (const BuildFailed) succeeded) $ \buildDir -> do
+      withBuildDir (stLogger store) (bcStoreDir config) (doPath firstOutput) (runWorkDir run) (failedBuildsFor config run) (keptOpening identity) (setAsideForHeldNode (stLogger store) identity) (either stoppedEnding succeeded) $ \buildDir -> do
         for_ (buildUserOf identity) (\user -> giveBuildDirToBuildUser user (workDirIn (runWorkDir run) buildDir))
         runPlannedBuild config context drv run identity buildDir plans (keptAfter redirected) (finish inputPaths plans)
   where
@@ -1051,7 +1085,8 @@ buildUnderLock config store drvPath drv redirected succeeded finish = runExceptT
 
 -- | Run a build as whom its builder runs as, given the directory that
 -- holds build directories: for a spawned builder under build users, a build
--- user taken for the build ('withBuildUser'), as upstream takes one, with
+-- user taken for the build ('withBuildUser'), as upstream takes one, given
+-- another where the one taken is refused before the builder starts, with
 -- every process the user has killed first ('killBuildUser'), the store's
 -- directory opened to the build users ('openStoreToBuildUsers'), and the
 -- directory holding builds made and refused when it or an ancestor is one
@@ -1061,10 +1096,13 @@ asBuilder :: BuildConfig -> BuildContext -> BuilderRun -> FilePath -> (BuilderId
 asBuilder config context run buildsDir action = case run of
   RunsBuiltin _ -> action AsInvoker
   RunsSpawned _ -> do
-    taken <- withBuildUser (buildLogger context) (bcBuildUsers config) (storePathToText defaultStoreDir (bxDrvPath context)) (maybe (action AsInvoker) asUser)
+    taken <- withBuildUser (buildLogger context) (bcBuildUsers config) (storePathToText defaultStoreDir (bxDrvPath context)) slotRefusal (maybe (action AsInvoker) asUser)
     pure (either (Left . stopped) id taken)
   where
     stopped reason = BuildStop reason ordinaryFailureStatus
+    slotRefusal result = case result of
+      Left (SlotUnusable reason) -> Just reason
+      _ -> Nothing
     asUser user = runExceptT $ do
       ExceptT (first stopped <$> killBuildUser user)
       liftIO (openStoreToBuildUsers (unStoreDir (bcStoreDir config)) user)
@@ -1941,10 +1979,21 @@ runWindowsSandboxedBuild config context drv identity buildDir plans helper conti
             }
       planFor child = fmap planWith <$> handOverSlot user child
   liftIO (writeBuilderFiles identity invocation)
-  ExceptT (endingBuildUser identity (runSandboxedBuilderWith (buildLogger context) helper planFor (windowsHelperOutcome buildBytes) invocation))
+  ran <- liftIO (endingBuildUser identity (runSandboxedBuilderWith (buildLogger context) helper planFor (windowsHelperOutcome buildBytes) invocation))
+  liftIO (setAsideIfProcessesRemain (buildLogger context) user ran)
+  liftEither ran
   liftIO (continue (Written (scratchPathOf config) (writableByOthers (outputOwnerOf identity) . scratchPathOf config) (outputOwnerOf identity)))
   where
     noSlotMessage = "a build in the Windows sandbox needs a build slot, and none was taken"
+
+-- | Set a build user's slot aside where the builder step failed for
+-- processes that remain, so that no later build is run as its account
+-- ('quarantineSlot'), and say in the log, as a warning, why it could not
+-- be where it could not: the build has failed either way.
+setAsideIfProcessesRemain :: Logger -> BuildUser -> Either BuilderFailure a -> IO ()
+setAsideIfProcessesRemain logger user ran = case ran of
+  Left (BuilderNotEnded reason) -> quarantineSlot user reason >>= either (logWarning logger) pure
+  _ -> pure ()
 
 -- | Why the builder step of a build failed, with the exit code the
 -- build reports.
@@ -1964,8 +2013,14 @@ data BuilderFailure
     -- words ("Nix.Builder.Sandbox").
     BuilderSandboxFailed !Text
   | -- | The build user's processes could not all be killed once the
-    -- builder ended, for the reason given ('killBuildUser').
+    -- builder ended, for the reason given ('killBuildUser'), or on Windows
+    -- those the sandbox helper's sweep found remaining.
     BuilderNotEnded !Text
+  | -- | The builder was not started, because the slot it was to run as was
+    -- refused, for the reason given: a Windows helper found a process of
+    -- the slot's account running before the build, or could not look
+    -- ('SlotRefused').
+    BuilderSlotRefused !Text
 
 -- | The stop a failed builder step reports.  A builder that ran and failed
 -- is the derivation's build that cannot be done, in upstream's report of
@@ -1984,6 +2039,7 @@ builderStop context drv failure = case failure of
   BuilderOutputRefused refusal -> pure (FixedOutputRefused refusal)
   BuilderSandboxFailed reason -> pure (BuildStop reason ordinaryFailureStatus)
   BuilderNotEnded reason -> pure (BuildStop reason ordinaryFailureStatus)
+  BuilderSlotRefused reason -> pure (SlotUnusable reason)
   where
     cannotBuild = cannotBuildMessage (bxDrvPath context) (Just drv)
 
@@ -2735,6 +2791,8 @@ runSandboxedBuilderWith logger helper planFor outcomeOf invocation = do
   run <- runHelperWith logger helper planFor (invWorkDir invocation) (invProgram invocation : invArgs invocation)
   case outcomeOf program (hrDelivered run) (hrExit run) (hrStatus run) of
     SetupIncomplete reason -> pure (Left (BuilderSandboxFailed reason))
+    ProcessesRemain reason -> pure (Left (BuilderNotEnded reason))
+    SlotRefused reason -> pure (Left (BuilderSlotRefused reason))
     ProgramNotExecuted errno -> Left (BuilderEnded (ExitedWith childErrorStatus)) <$ logOutput logger (execFailureOutput program errno)
     BuilderRan exit -> pure (builderExit exit)
 
@@ -4198,6 +4256,9 @@ failedBuild stop = case stop of
   -- A derivation the store refused was not built: the refusal is an
   -- error that ended the call too.
   DerivationRefused refusal -> BuildThrew (TE.encodeUtf8 (srMessage refusal))
+  -- A slot that could not be used and was the last is an error that
+  -- ended the call, as one that could not be taken is.
+  SlotUnusable reason -> BuildThrew (TE.encodeUtf8 reason)
 
 -- | Format a status tag for display.
 statusTag :: Realised -> Text

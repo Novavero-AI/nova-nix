@@ -147,6 +147,7 @@ library
     Nix.Builder.Log
     Nix.Builder.LogMessage
     Nix.Builder.Protection
+    Nix.Builder.Quarantine
     Nix.Builder.Sandbox
     Nix.Builder.Sandbox.Spawn
     Nix.Builder.Settings

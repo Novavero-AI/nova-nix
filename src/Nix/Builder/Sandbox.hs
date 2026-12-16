@@ -1424,16 +1424,24 @@ renderWindowsPlan plan =
 -- | A failed Windows setup step, as 'setupFailureMessage' reports a Linux
 -- one, with the Win32 error code the helper's record carries (the plan's
 -- stage carries an errno), given the directory the builder starts in and
--- the program the helper executes.
+-- the program the helper executes.  The record of processes that remain
+-- after the build is no setup step, and is worded without the setup's
+-- context.  The sweep records with the error 0 say a process of the slot's
+-- account was running when no build of it was, and was ended.  The record
+-- of a listing of the processes that failed before the build is a setup step
+-- like another.
 windowsSetupFailureMessage :: ByteString -> ByteString -> StatusRecord WindowsStage -> Text
 windowsSetupFailureMessage buildDir program record =
-  setupContext <> case recordStage record of
+  context <> case recordStage record of
     WindowsStagePlan -> sys "the sandbox helper cannot read its plan"
     WindowsStagePrivileges -> win "the sandbox helper cannot enable the privileges that start a build as a build account"
     WindowsStageToken -> win "the sandbox helper was not given the build account's token"
     WindowsStageSlotSid -> win "the sandbox helper cannot read the build account's SID"
     WindowsStageTokenUser -> win "the token the sandbox helper was given is not the build account's"
-    WindowsStageSweep -> win "the sandbox helper cannot end the build account's processes"
+    WindowsStageSweep
+      | recordErrno record == 0 -> "the build account had a process running before the build" <> process <> ", which the sandbox helper ended"
+      | otherwise -> win "the sandbox helper cannot end the build account's processes"
+    WindowsStageProcessList -> win "the sandbox helper cannot list the build account's processes"
     WindowsStageStdin -> win "opening 'NUL'"
     WindowsStageLog -> win "preparing the pipe the builder writes its log to"
     WindowsStageConsole -> win "creating the builder's console"
@@ -1448,19 +1456,37 @@ windowsSetupFailureMessage buildDir program record =
     WindowsStageAssign -> win "assigning the builder to the build's job"
     WindowsStageLifeline -> win "starting the sandbox helper's watch on its plan"
     WindowsStageResume -> win "starting the builder"
+    WindowsStageSurvivors
+      | recordErrno record == 0 -> "the build account had a process running after the build" <> process <> ", started outside the build's job, which the sandbox helper ended"
+      | otherwise -> win ("the build account's processes could not all be ended after the build" <> survivor)
   where
+    -- A build that has ended is not one being set up.
+    context
+      | recordStage record == WindowsStageSurvivors = ""
+      | otherwise = setupContext
     sys message = message <> errnoSuffix (recordErrno record)
     win message = message <> " (Windows error " <> T.pack (show (recordErrno record)) <> ")"
+    survivor = maybe "" (\pid -> ": process " <> T.pack (show pid) <> " remains") (recordIndex record)
+    process = maybe "" (\pid -> " (process " <> T.pack (show pid) <> ")") (recordIndex record)
 
 -- | 'helperOutcome' for a Windows run, given the directory the builder
 -- starts in and the program the helper executes.  A program that cannot be
 -- executed is a setup that did not finish, with the Win32 error that says
 -- why, where the other backends read the code as an @errno@ and write it
--- to the build log.
+-- to the build log.  The records of the sweeps that end the slot's
+-- processes are not setups that did not finish: one before the build says
+-- the slot cannot be built in ('SlotRefused'), and one after it says
+-- processes of the slot remain ('ProcessesRemain').  A listing of the
+-- processes that failed before the build is a setup that did not finish,
+-- which says nothing of the slot.
 windowsHelperOutcome :: ByteString -> ByteString -> Either Text () -> ExitCode -> ByteString -> HelperOutcome
-windowsHelperOutcome buildDir program delivered exitCode status = case helperOutcome WindowsStageExec windowsStageName (windowsSetupFailureMessage buildDir program) delivered exitCode status of
-  ProgramNotExecuted code -> SetupIncomplete (windowsSetupFailureMessage buildDir program (StatusRecord WindowsStageExec code Nothing))
-  outcome -> outcome
+windowsHelperOutcome buildDir program delivered exitCode status = case parseStatus windowsStageName status of
+  Right (Just record)
+    | recordStage record == WindowsStageSurvivors -> ProcessesRemain (windowsSetupFailureMessage buildDir program record)
+    | recordStage record == WindowsStageSweep -> SlotRefused (windowsSetupFailureMessage buildDir program record)
+  _ -> case helperOutcome WindowsStageExec windowsStageName (windowsSetupFailureMessage buildDir program) delivered exitCode status of
+    ProgramNotExecuted code -> SetupIncomplete (windowsSetupFailureMessage buildDir program (StatusRecord WindowsStageExec code Nothing))
+    outcome -> outcome
 
 -- ---------------------------------------------------------------------------
 -- What the helper reports
@@ -1584,8 +1610,15 @@ data WindowsStage
   | -- | Ending the processes running as the slot's account before the
     -- builder starts.  The record's index is the process that could not
     -- be ended, and a sweep that outlasts its wait carries
-    -- @ERROR_TIMEOUT@.
+    -- @ERROR_TIMEOUT@.  A record with the error 0 says a process was
+    -- running and was ended: the builder is not started either way, and the
+    -- slot is set aside.
     WindowsStageSweep
+  | -- | Listing the processes of the machine, to end those running as the
+    -- slot's account before the builder starts.  The listing says nothing
+    -- of the slot, which is not set aside: the build fails as it does for
+    -- any step that could not be made.
+    WindowsStageProcessList
   | -- | Opening NUL, the builder's standard input.
     WindowsStageStdin
   | -- | Copying the build log for the builder to inherit.
@@ -1609,6 +1642,13 @@ data WindowsStage
   | -- | Starting the thread that watches the lifeline.
     WindowsStageLifeline
   | WindowsStageResume
+  | -- | Ending the processes running as the slot's account once the build
+    -- has ended.  Written for a process that was running, since the
+    -- build's job held none, which was started outside it, and for one that
+    -- could not be ended or outlasted the wait: the record's index is that
+    -- process, a sweep that outlasts its wait carries @ERROR_TIMEOUT@, and
+    -- a process that was ended carries the error 0.
+    WindowsStageSurvivors
   deriving (Eq, Show, Enum, Bounded)
 
 -- | The token the helper writes for a Windows stage.
@@ -1620,6 +1660,7 @@ windowsStageName stage = case stage of
   WindowsStageSlotSid -> "slot-sid"
   WindowsStageTokenUser -> "token-user"
   WindowsStageSweep -> "sweep"
+  WindowsStageProcessList -> "process-list"
   WindowsStageStdin -> "stdin"
   WindowsStageLog -> "log"
   WindowsStageConsole -> "console"
@@ -1634,6 +1675,7 @@ windowsStageName stage = case stage of
   WindowsStageAssign -> "assign"
   WindowsStageLifeline -> "lifeline"
   WindowsStageResume -> "resume"
+  WindowsStageSurvivors -> "survivors"
 
 -- | A check of @nova-nix-sandbox probe@ that can fail.
 data ProbeStage
@@ -2010,6 +2052,15 @@ data HelperOutcome
     ProgramNotExecuted !Int
   | -- | The sandbox was not made, for the reason given.
     SetupIncomplete !Text
+  | -- | The builder ran, and a process of the build user's it left could
+    -- not be ended, for the reason given.  Only Windows' helper says so:
+    -- its slot's account is then not given to another build.
+    ProcessesRemain !Text
+  | -- | The builder was not started, because the slot's account had a
+    -- process running before the build or the sweep for one failed, for the
+    -- reason given.  Only Windows' helper says so: its slot's account is
+    -- not given to another build, and this build is given another slot.
+    SlotRefused !Text
   deriving (Eq, Show)
 
 -- | Read a run of the helper, given the stage of its backend that

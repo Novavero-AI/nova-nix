@@ -70,10 +70,19 @@
  * slot starts does that keeps the default DACL the service gives the
  * slot's token; a process given a security descriptor that grants it
  * nothing is beyond the reach of any account without
- * SeDebugPrivilege, the helper's included.  A sweep that fails before the
- * build is reported on the status channel; one that fails after it is
- * said in the build log and fails the build, as a process of the build
- * may be left running.
+ * SeDebugPrivilege, the helper's included.  A process of the slot's
+ * account that is running when no build of it is, found before the build or
+ * once the job held no process, was started outside the job.  The sweep
+ * ends it and reports it on the status channel, before the build with no
+ * builder started and after it with the build failed, and the service sets
+ * the slot aside.  A sweep that cannot end a process or come to a listing
+ * that finds none in time is reported the same way, and one that cannot
+ * list the processes is too where it follows a build, said in the build log
+ * as well, since a process of the build may be left running.  A listing
+ * that cannot be made before a build says nothing of the slot, and is
+ * reported as a step of the setup that failed, so that the build fails and
+ * the slot stays: the cause that fails it for one slot fails it for every
+ * slot.
  *
  * The status channel is the helper's standard output, which no process
  * of the build inherits, so a builder that starts leaves it empty.  A
@@ -177,11 +186,14 @@ enum sweep_outcome {
 };
 
 /* What a sweep came to: how it ended, the Win32 error behind
- * SWEEP_UNLISTED or SWEEP_UNENDED, and the process the latter concerns,
- * its ID and its program's name. */
+ * SWEEP_UNLISTED or SWEEP_UNENDED, how many processes running as the slot's
+ * account its passes ended in all, and the process that matters: the one
+ * SWEEP_UNENDED concerns, otherwise the first one ended, its ID and its
+ * program's name. */
 struct sweep {
     enum sweep_outcome outcome;
     DWORD error;
+    long ended;
     DWORD pid;
     WCHAR program[MAX_PATH];
 };
@@ -362,8 +374,9 @@ static HANDLE slot_token(const struct plan *plan, PSID *slot)
  * ------------------------------------------------------------------------ */
 
 /* Whether PROCESS, open to query, runs as SLOT.  A process whose token
- * this one may not query counts as another account's: it is not one this
- * process could end. */
+ * this one may not query counts as another account's, since the sweep reads
+ * whose a process is from its token and cannot tell it from one it may
+ * not end. */
 static int runs_as(HANDLE process, PSID slot)
 {
     HANDLE token = NULL;
@@ -461,6 +474,8 @@ static long sweep_pass(PSID slot, ULONGLONG deadline, struct sweep *sweep)
     for (listed = Process32FirstW(snapshot, &entry); listed; listed = Process32NextW(snapshot, &entry)) {
         HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
         int ended;
+        /* The account a process runs as is read from its token, which a
+         * process this one may not open does not give. */
         if (process == NULL)
             continue;
         ended = runs_as(process, slot) ? end_process(process, &entry, deadline, sweep) : 0;
@@ -469,6 +484,11 @@ static long sweep_pass(PSID slot, ULONGLONG deadline, struct sweep *sweep)
             CloseHandle(snapshot);
             return -1;
         }
+        if (ended > 0 && sweep->ended == 0) {
+            sweep->pid = entry.th32ProcessID;
+            memcpy(sweep->program, entry.szExeFile, sizeof sweep->program);
+        }
+        sweep->ended += ended;
         running += ended;
     }
     if (GetLastError() != ERROR_NO_MORE_FILES) {
@@ -482,7 +502,9 @@ static long sweep_pass(PSID slot, ULONGLONG deadline, struct sweep *sweep)
 }
 
 /* End every process running as SLOT: list them and end each, until a
- * listing finds none still running, for up to SWEEP_WAIT_SECONDS. */
+ * listing finds none still running, for up to SWEEP_WAIT_SECONDS.  The
+ * sweep says how many it ended in all: a process of the slot's account that
+ * is running when no build of it is was started outside the build's job. */
 static struct sweep sweep_slot(PSID slot)
 {
     struct sweep sweep;
@@ -500,39 +522,67 @@ static struct sweep sweep_slot(PSID slot)
     }
 }
 
-/* End every process running as SLOT before the builder starts, reporting
- * a sweep that fails on the status channel. */
+/* End every process running as SLOT before the builder starts, and report on
+ * the status channel a sweep that could not end one, one that outlasted its
+ * wait and one that ended a process, with the error 0 and the process: no
+ * builder is started in any, and the service sets the slot aside, as an
+ * account that had a process running when no build of it was is not one to
+ * build as.  A listing of the processes that cannot be made is reported as
+ * the failure of a setup step, which does not set the slot aside, since it
+ * says nothing of the slot. */
 static void sweep_before_build(PSID slot)
 {
     struct sweep sweep = sweep_slot(slot);
     if (sweep.outcome == SWEEP_UNLISTED)
-        status_fail("sweep", (int)sweep.error, NO_INDEX);
+        status_fail("process-list", (int)sweep.error, NO_INDEX);
     if (sweep.outcome == SWEEP_UNENDED)
         status_fail("sweep", (int)sweep.error, (long)sweep.pid);
     if (sweep.outcome == SWEEP_LINGERING)
         status_fail("sweep", SWEEP_TIMEOUT_ERROR, NO_INDEX);
+    if (sweep.ended > 0) {
+        fprintf(stderr, "nova-nix-sandbox: process %lu (%ls) was running as the build's account before the build and was ended\n",
+                (unsigned long)sweep.pid, sweep.program);
+        status_fail("sweep", 0, (long)sweep.pid);
+    }
 }
 
 /* End every process running as SLOT once the build has ended.  Answers
- * whether none is left, saying in the build log why one may be. */
+ * whether none was running, saying in the build log why one may be.  A
+ * process that was running, since the build's job held none, was started
+ * outside the job, and one that could not be ended or outlasted the wait is
+ * still running, and a listing that fails leaves it unknown whether any
+ * is: each is reported on the status channel as the "survivors" record,
+ * so that the service sets the slot aside, no later build is run as an
+ * account whose processes may outlive a build, and fails the build.  A
+ * process the sweep cannot open, or whose token it cannot query, is
+ * passed over, as whose it is cannot be told, so it is not reported. */
 static int sweep_after_build(PSID slot)
 {
     struct sweep sweep = sweep_slot(slot);
     switch (sweep.outcome) {
     case SWEEP_DONE:
-        return 1;
+        if (sweep.ended == 0)
+            return 1;
+        fprintf(stderr,
+                "nova-nix-sandbox: process %lu (%ls) was running as the build's account after the build's job held no process, so it was started outside the job; it was ended\n",
+                (unsigned long)sweep.pid, sweep.program);
+        status_report("survivors", 0, (long)sweep.pid);
+        return 0;
     case SWEEP_UNLISTED:
         fprintf(stderr, "nova-nix-sandbox: cannot list the processes running as the build's account: Win32 error %lu\n",
                 (unsigned long)sweep.error);
+        status_report("survivors", (int)sweep.error, NO_INDEX);
         return 0;
     case SWEEP_UNENDED:
         fprintf(stderr,
                 "nova-nix-sandbox: cannot end process %lu (%ls), which runs as the build's account: Win32 error %lu\n",
                 (unsigned long)sweep.pid, sweep.program, (unsigned long)sweep.error);
+        status_report("survivors", (int)sweep.error, (long)sweep.pid);
         return 0;
     case SWEEP_LINGERING:
         fprintf(stderr, "nova-nix-sandbox: processes were still running as the build's account %d seconds after it ended\n",
                 SWEEP_WAIT_SECONDS);
+        status_report("survivors", SWEEP_TIMEOUT_ERROR, NO_INDEX);
         return 0;
     }
     return 0;
