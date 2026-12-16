@@ -59,19 +59,21 @@ data CallNumbers = CallNumbers
     modeThird :: ![Int32],
     -- | The set, get and list calls for extended attributes, each with its l
     -- and f forms.
-    attributeCalls :: ![Int32]
+    attributeCalls :: ![Int32],
+    -- | add_key, request_key and keyctl.
+    keyCalls :: ![Int32]
   }
 
 callNumbers :: Caller -> CallNumbers
 callNumbers caller = case caller of
-  CallerX86_64 -> CallNumbers [90, 91] [268, 452] [188, 189, 190, 191, 192, 193, 194, 195, 196]
+  CallerX86_64 -> CallNumbers [90, 91] [268, 452] [188, 189, 190, 191, 192, 193, 194, 195, 196] [248, 249, 250]
   CallerX32 -> callNumbers CallerX86_64
-  CallerI386 -> CallNumbers [15, 94] [306, 452] [226, 227, 228, 229, 230, 231, 232, 233, 234]
-  CallerArm -> CallNumbers [15, 94] [333, 452] [226, 227, 228, 229, 230, 231, 232, 233, 234]
+  CallerI386 -> CallNumbers [15, 94] [306, 452] [226, 227, 228, 229, 230, 231, 232, 233, 234] [286, 287, 288]
+  CallerArm -> CallNumbers [15, 94] [333, 452] [226, 227, 228, 229, 230, 231, 232, 233, 234] [309, 310, 311]
   CallerAarch64 -> generic
   CallerRiscv64 -> generic
   where
-    generic = CallNumbers [52] [53, 452] [5, 6, 7, 8, 9, 10, 11, 12, 13]
+    generic = CallNumbers [52] [53, 452] [5, 6, 7, 8, 9, 10, 11, 12, 13] [217, 218, 219]
 
 -- | The action the kernel is to take on a call, given its second and third
 -- arguments.
@@ -80,6 +82,7 @@ expectedAction caller number second third
   | number `elem` modeSecond numbers = modeAction second
   | number `elem` modeThird numbers = modeAction third
   | number `elem` attributeCalls numbers = refusedWith notSupported
+  | number `elem` keyCalls numbers = refusedWith notImplemented
   | otherwise = allowed
   where
     numbers = callNumbers caller
@@ -89,6 +92,7 @@ expectedAction caller number second third
     setIdBits = 0o6000
     notPermitted = 1
     notSupported = 95
+    notImplemented = 38
 
 -- | @SECCOMP_RET_ALLOW@, and @SECCOMP_RET_ERRNO@ with an errno.
 allowed :: Int64

@@ -1274,7 +1274,7 @@
         "name": "require-drop-supplementary-groups"
       },
       {
-        "description": "Refuse a builder on Linux the system calls that make a file setuid or setgid, and those that read or set extended attributes (default `true`)",
+        "description": "Refuse a builder on Linux the system calls that make a file setuid or setgid, those that read or set extended attributes, and those that reach the kernel's keyrings (default `true`)",
         "flag": null,
         "name": "filter-syscalls"
       },

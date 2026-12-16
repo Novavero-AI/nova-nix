@@ -48,8 +48,9 @@ data Protections = Protections
   deriving (Eq, Show)
 
 -- | Upstream's @filter-syscalls@: whether a builder is refused the calls
--- that make a file setuid or setgid, and those that read or set extended
--- attributes, ACLs among them.
+-- that make a file setuid or setgid, those that read or set extended
+-- attributes, ACLs among them, and those that reach the kernel's keyrings,
+-- which upstream's filter allows.
 data SyscallFilter
   = -- | It is, upstream's default.
     SyscallsFiltered
