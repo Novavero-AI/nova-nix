@@ -8,8 +8,8 @@
 #
 # cabal install packs the package and copies every executable it has,
 # whatever targets it names, so the ones that ship are copied by name:
-# nova-nix, and on Linux and macOS the sandbox's helper, which nova-nix finds
-# beside itself.  On Windows nova-nix runs no build through the helper.
+# nova-nix and the sandbox's helper, which nova-nix finds beside itself and
+# which a Windows service runs every build through.
 #
 # share/nova-nix/ holds the files nova-nix.cabal lists as data-files, from
 # data/: <nix/fetchurl.nix>, which the package set's sources are fetched
@@ -38,7 +38,7 @@ trap 'rm -rf "$installed"' EXIT
 cabal install exe:nova-nix exe:nova-nix-sandbox --install-method=copy --installdir="$installed" --overwrite-policy=always
 mkdir -p "$bin" "$share/nix" "$share/develop"
 case "${RUNNER_OS:-}" in
-  Windows) cp "$installed/nova-nix.exe" "$bin/" ;;
+  Windows) cp "$installed/nova-nix.exe" "$installed/nova-nix-sandbox.exe" "$bin/" ;;
   *) cp "$installed/nova-nix" "$installed/nova-nix-sandbox" "$bin/" ;;
 esac
 cp data/nix/fetchurl.nix "$share/nix/"
