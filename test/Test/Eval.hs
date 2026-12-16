@@ -598,7 +598,6 @@ import Test.Harness
     fetchedStorePath,
     fileUrlAt,
     fileUrlOf,
-    findTestShell,
     fixtureGit,
     forceRemoveIfExists,
     hostToolsAttrs,
@@ -638,6 +637,7 @@ import Test.Harness
     walkWatchdogMicros,
     withEnvVar,
     withGlobals,
+    withTestShell,
   )
 import qualified Test.QuickCheck as QC
 
@@ -14930,10 +14930,9 @@ testClassIFollowupsIO = do
 -- where nothing is.  Each expected path is derived from the NAR the
 -- copy must hash, so the base name and the bytes read are both pinned.
 testInStoreCopyIO :: IO [Bool]
-testInStoreCopyIO = do
+testInStoreCopyIO = withTestShell $ \shell -> do
   putStrLn "eval/in-store-copy-io"
   tmpBase <- getTemporaryDirectory
-  shell <- findTestShell
   canLink <- symlinksAvailable
   let evalStore = tmpBase </> "nova-nix-test-in-store-copy"
       linkedStore = tmpBase </> "nova-nix-test-in-store-copy-linked"

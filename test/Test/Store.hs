@@ -105,7 +105,7 @@ import qualified System.Info as SI
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertEvalErrorIO, bytesText, cannotCheckMessage, canonicalAs, checkNamed, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, findTestShell, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, textLogger, walkWatchdogMicros, withTempStore)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertEvalErrorIO, bytesText, cannotCheckMessage, canonicalAs, checkNamed, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, testWithShell, textLogger, walkWatchdogMicros, withTempStore, withTestShell)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 
@@ -1016,8 +1016,7 @@ caseOnlyPairBuild base srcExpr = do
   sensitivity <- probeCaseSensitivity tmpBase
   case sensitivity of
     CaseSensitive -> Pass <$ putStrLn "  SKIP  the temp directory's volume does not fold case"
-    CaseInsensitive -> do
-      shell <- findTestShell
+    CaseInsensitive -> testWithShell $ \shell -> do
       let srcRoot = base </> "nova-nix-test-cs-pair"
           srcDir = srcRoot </> "src"
           tmpStore = tmpBase </> "nova-nix-test-cs-pair-store"
@@ -1408,10 +1407,9 @@ testStoreDB = do
 -- outputs and the hash parts back; and a database an earlier nova-nix
 -- made, which opens with the new fields absent.
 testPathInfo :: IO [Bool]
-testPathInfo = do
+testPathInfo = withTestShell $ \shell -> do
   putStrLn "store/path-info"
   tmpBase <- getTemporaryDirectory
-  shell <- findTestShell
   let root = tmpBase </> "nova-nix-test-path-info"
       dir = StoreDir (root </> "store")
       dbPath = unStoreDir dir </> metaDirName </> dbFileName
@@ -1657,10 +1655,9 @@ testPathInfo = do
 -- roots the collector keeps, upstream's own and the extra ones a caller
 -- names.
 testStoreImports :: IO [Bool]
-testStoreImports = do
+testStoreImports = withTestShell $ \shell -> do
   putStrLn "store/imports-and-deletes"
   tmpBase <- getTemporaryDirectory
-  shell <- findTestShell
   let root = tmpBase </> "nova-nix-test-imports"
       dir = StoreDir (root </> "nix" </> "store")
       state = root </> "nix" </> "var" </> "nix"
@@ -2327,10 +2324,9 @@ earlierSchema =
 -- writing and read-only, refuse before they write to the database.  A store
 -- with a row under the directory opens.
 testStoreMoved :: IO [Bool]
-testStoreMoved = do
+testStoreMoved = withTestShell $ \shell -> do
   putStrLn "store/moved"
   tmpBase <- getTemporaryDirectory
-  shell <- findTestShell
   let root = tmpBase </> "nova-nix-test-store-moved"
       madeAt = StoreDir (root </> "made")
       movedTo = StoreDir (root </> "moved")
@@ -3323,9 +3319,8 @@ registrationOrder dir =
     map SQL.fromOnly <$> SQL.query_ conn "SELECT path FROM ValidPaths ORDER BY id"
 
 testStoreOpsIO :: IO [Bool]
-testStoreOpsIO = do
+testStoreOpsIO = withTestShell $ \shell -> do
   putStrLn "store/operations-record"
-  shell <- findTestShell
   tmpBase <- getTemporaryDirectory
   let root = tmpBase </> "nova-nix-test-store-ops"
       fresh = forceRemoveIfExists root >> createDirectoryIfMissing True root

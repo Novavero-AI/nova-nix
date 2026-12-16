@@ -8,6 +8,7 @@ module Test.Builder
   ( testBuildOrchestrator,
     testPassAsFile,
     testBuilderLayout,
+    testShellSearch,
     testBuildEnvironment,
     testSandboxPure,
     testSandboxSpawnIO,
@@ -497,6 +498,7 @@ import Test.Harness
     exitedReason,
     failedText,
     findTestShell,
+    firstBashIn,
     forceRemoveIfExists,
     genFixturePath,
     genTextOf,
@@ -528,6 +530,7 @@ import Test.Harness
     withEnvVar,
     withStalledFifo,
     withTempStore,
+    withTestShell,
   )
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
@@ -2554,8 +2557,12 @@ sandboxFallbackChildFlag = "--sandbox-fallback-child"
 -- The messages go to standard error, each behind the level it was given
 -- at, which the parent reads, and the builders' lines to standard output.
 sandboxFallbackChild :: FilePath -> IO ()
-sandboxFallbackChild storeRoot = do
-  shell <- findTestShell
+sandboxFallbackChild storeRoot =
+  findTestShell >>= either (\why -> TIO.hPutStrLn stderr why *> exitFailure) (fallbackBuilds storeRoot)
+
+-- | The builds of 'sandboxFallbackChild', run with the test shell.
+fallbackBuilds :: FilePath -> Text -> IO ()
+fallbackBuilds storeRoot shell = do
   let config store = (defaultBuildConfig (stDir store)) {bcSandbox = Sandbox.defaultSandboxConfig {Sandbox.scMode = Sandbox.SandboxEnabled}}
       outPath letter = StorePath (T.replicate 31 "f" <> T.singleton letter) "fallback"
       levelled = textLogger (\level message -> TIO.hPutStrLn stderr (T.pack (show level) <> ": " <> message)) (const (pure ()))
@@ -4029,8 +4036,7 @@ testBuilderStartIO = do
     then do
       putStrLn "  SKIP  POSIX only"
       pure []
-    else withTempStore $ \store -> do
-      shell <- findTestShell
+    else withTempStore $ \store -> withTestShell $ \shell -> do
       self <- getExecutablePath >>= Spawn.filePathBytes
       tmpBase <- getTemporaryDirectory
       let outAt letter = StorePath (T.replicate 31 "s" <> T.singleton letter) "start"
@@ -4152,9 +4158,8 @@ testBuilderStartIO = do
 -- builtin.  Builds of one derivation into two stores run in two
 -- directories.
 testBuildDirIO :: IO [Bool]
-testBuildDirIO = do
+testBuildDirIO = withTestShell $ \shell -> do
   putStrLn "builder/build-dir"
-  shell <- findTestShell
   tmpBase <- getTemporaryDirectory
   let scratch label = tmpBase </> ("nova-nix-test-build-dir-" <> label)
       -- A fresh store, removed when the action ends, however it ends.
@@ -4343,9 +4348,8 @@ testBuildDirIO = do
 -- discipline over it (@DerivationGoal::handleChildOutput@,
 -- derivation-goal.cc).
 testBuildLogIO :: IO [Bool]
-testBuildLogIO = do
+testBuildLogIO = withTestShell $ \shell -> do
   putStrLn "builder/build-log"
-  shell <- findTestShell
   tmpBase <- getTemporaryDirectory
   let outPath = StorePath (T.replicate 31 "0" <> "2") "build-log"
       tmpStore = tmpBase </> "nova-nix-test-build-log-store"
@@ -4968,9 +4972,8 @@ testBuilderMessages = do
 -- lines that begin as a message and are none upstream takes, not the
 -- messages it takes.
 testBuilderMessagesIO :: IO [Bool]
-testBuilderMessagesIO = do
+testBuilderMessagesIO = withTestShell $ \shell -> do
   putStrLn "builder/messages-io"
-  shell <- findTestShell
   tmpBase <- getTemporaryDirectory
   let outPath = StorePath (T.replicate 31 "0" <> "2") "builder-messages"
       tmpStore = tmpBase </> "nova-nix-test-builder-messages-store"
@@ -5223,8 +5226,7 @@ testBuildEnvironmentIO = do
     then do
       putStrLn "  SKIP  POSIX only"
       pure []
-    else withTempStore $ \store -> do
-      shell <- findTestShell
+    else withTempStore $ \store -> withTestShell $ \shell -> do
       self <- getExecutablePath >>= Spawn.filePathBytes
       tmpBase <- getTemporaryDirectory
       let recordDir = tmpBase </> "nova-nix-test-build-environment-record"
@@ -8309,9 +8311,8 @@ failedReport (Realise.BuildThrew report) = TE.decodeUtf8Lenient report
 -- differs is a derivation with the same output paths and another script,
 -- so no case depends on a builder that is itself nondeterministic.
 testBuildCheckIO :: IO [Bool]
-testBuildCheckIO = do
+testBuildCheckIO = withTestShell $ \shell -> do
   putStrLn "builder/check"
-  shell <- findTestShell
   tmpBase <- getTemporaryDirectory
   let inStore :: String -> (Store -> BuildConfig -> IO TestResult) -> IO TestResult
       inStore label action = do
@@ -8822,9 +8823,8 @@ genReferenceGraph = do
 -- valid path outside the closure is not recorded, and neither is the input
 -- derivation's @.drv@.
 testReferenceClosureIO :: IO [Bool]
-testReferenceClosureIO = do
+testReferenceClosureIO = withTestShell $ \shell -> do
   putStrLn "builder/reference-closure"
-  shell <- findTestShell
   closureLaw <-
     runTestM "closureUnder is the least set holding the roots and closed under references" $ do
       result <-
@@ -8992,9 +8992,8 @@ testOutputOrderIO = do
 -- discarded copy references it back, since upstream treats a registered
 -- output as a leaf.
 testOutputCycleBuildIO :: IO [Bool]
-testOutputCycleBuildIO = do
+testOutputCycleBuildIO = withTestShell $ \shell -> do
   putStrLn "builder/output-cycle"
-  shell <- findTestShell
   withTempStore $ \store -> do
     let sd = stDir store
         config = defaultBuildConfig sd
@@ -9079,9 +9078,8 @@ testOutputCycleBuildIO = do
 -- same and the second different fails, and leaves the first ultimately
 -- trusted and signed and the second as it was.
 testSignedBuildIO :: IO [Bool]
-testSignedBuildIO = do
+testSignedBuildIO = withTestShell $ \shell -> do
   putStrLn "builder/signed-outputs"
-  shell <- findTestShell
   tmpBase <- getTemporaryDirectory
   let keyDir = tmpBase </> "nova-nix-test-signed-build-keys"
       keyFile name contents = do
@@ -10038,10 +10036,9 @@ testFetchurlUnpack = do
 -- (@PathSubstitutionGoal@ at 2.24.9).  A derivation's outputs are each
 -- substituted on their own.
 testSubstituteFromCaches :: IO [Bool]
-testSubstituteFromCaches = do
+testSubstituteFromCaches = withTestShell $ \shell -> do
   putStrLn "builder/substitute-from-caches"
   tmpBase <- getTemporaryDirectory
-  shell <- findTestShell
   let dep = StorePath (T.replicate 32 "c") "dep"
       top = StorePath (T.replicate 32 "d") "top"
       other = StorePath (T.replicate 32 "r") "other"
@@ -10310,9 +10307,8 @@ testSubstituteFromCaches = do
 -- @haveDerivation@, derivation-goal.cc at 2.24.9).  lib has the outputs
 -- out, dev and doc, and the cache never serves doc.
 testWantedOutputsIO :: IO [Bool]
-testWantedOutputsIO = do
+testWantedOutputsIO = withTestShell $ \shell -> do
   putStrLn "builder/wanted-outputs"
-  shell <- findTestShell
   tmpBase <- getTemporaryDirectory
   let libOut = StorePath (T.replicate 32 "1") "lib"
       libDev = StorePath (T.replicate 32 "2") "lib-dev"
@@ -10427,10 +10423,38 @@ mkFixedOutputDrv shell outSP script algoField hexDigest =
         ]
     }
 
+-- | On Windows the test shell is the first @bash.exe@ along the search
+-- path that the Windows directory does not hold, since its own is the WSL
+-- launcher: an entry under it is passed over whatever its case or
+-- separators, and the first other bash in path order is the one found.
+testShellSearch :: IO [Bool]
+testShellSearch = do
+  putStrLn "builder/test-shell-search"
+  let present :: [FilePath]
+      present =
+        [ "C:\\Windows\\System32\\bash.exe",
+          "C:\\Windows\\SysWOW64\\bash.exe",
+          "C:\\Windows.old\\bin\\bash.exe",
+          "D:\\Git\\bin\\bash.exe",
+          "E:\\Msys\\usr\\bin\\bash.exe"
+        ]
+      found windowsDir dirs = runIdentity (firstBashIn (pure . (`elem` present)) windowsDir dirs)
+  sequence
+    [ runTest "a bash under the Windows directory is passed over, whatever its case or separators, and the first other bash in path order is found" $
+        assertEqual "bash" (Just "D:\\Git\\bin\\bash.exe") (found "C:\\Windows" ["C:\\Windows\\System32", "c:/WINDOWS/syswow64/", "D:\\Git\\bin", "E:\\Msys\\usr\\bin"]),
+      runTest "the first of two bashes outside the Windows directory is the one found" $
+        assertEqual "bash" (Just "E:\\Msys\\usr\\bin\\bash.exe") (found "C:\\Windows" ["E:\\Msys\\usr\\bin", "D:\\Git\\bin"]),
+      runTest "the Windows directory is matched whatever case its own spelling has" $
+        assertEqual "bash" (Just "D:\\Git\\bin\\bash.exe") (found "c:\\windows" ["C:\\WINDOWS\\System32", "D:\\Git\\bin"]),
+      runTest "a directory whose name only begins as the Windows directory's does is not under it" $
+        assertEqual "bash" (Just "C:\\Windows.old\\bin\\bash.exe") (found "C:\\Windows" ["C:\\Windows.old\\bin"]),
+      runTest "a path with no bash outside the Windows directory finds none" $
+        assertEqual "bash" Nothing (found "C:\\Windows" ["C:\\Windows\\System32", "F:\\Empty"])
+    ]
+
 testBuilder :: IO [Bool]
-testBuilder = do
+testBuilder = withTestShell $ \shell -> do
   putStrLn "builder"
-  shell <- findTestShell
   sequence
     [ -- Build simple script that writes to $out
       runTestM "build simple script" $ do
@@ -11442,8 +11466,7 @@ testFlatOutputFormIO = do
   putStrLn "builder/flat-output-form"
   if SI.os == "mingw32"
     then [] <$ putStrLn "  SKIP  these outputs are made with a POSIX shell's chmod and ln -s"
-    else do
-      shell <- findTestShell
+    else withTestShell $ \shell ->
       sequence
         [ runTestM "a builder's executable output under a flat hash is refused with upstream's error" $
             refused shell "fo-flat-exec" "printf hello > $out && chmod +x $out",

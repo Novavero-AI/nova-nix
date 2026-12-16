@@ -116,7 +116,7 @@ import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (startWaitMicros, waitUntil, waitUntilWithin)
 import Test.DaemonStore (plantPath, rootPath, withRefusingDaemon)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, exitedReason, fetchedStorePath, fileUrlAt, fileUrlOf, findTestShell, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe, urlPathOf)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, exitedReason, fetchedStorePath, fileUrlAt, fileUrlOf, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe, urlPathOf, withTestShell)
 import qualified Test.QuickCheck as QC
 import Test.SearchPath (hostEntries)
 import Text.Read (readMaybe)
@@ -136,10 +136,9 @@ import UserResources (InterruptSignal (..), interruptProcess)
 -- history prints upstream's lines, and wiping it deletes old generations,
 -- whose roots the next collection drops along with what only they kept.
 testProfileCLI :: IO [Bool]
-testProfileCLI = do
+testProfileCLI = withTestShell $ \shell -> do
   putStrLn "cli/profile"
   canLink <- symlinksAvailable
-  shell <- findTestShell
   tmpBase <- getTemporaryDirectory
   let root = tmpBase </> "nova-nix-test-cli-profile"
   ambient <- isolatedStoreEnvironment root
@@ -535,9 +534,8 @@ reservedNameSourcePath = StorePath "42hs0hrpla9b23iz9p3nj0px0np0jv6f" "src"
 reservedNameTarballPath = StorePath "rlwykawmqrmdiq4xmcr4rf2zxf6y9k09" "source"
 
 testE2E :: IO [Bool]
-testE2E = do
+testE2E = withTestShell $ \shell -> do
   putStrLn "cli/e2e"
-  shell <- findTestShell
   sequence
     [ -- End-to-end: eval -> build a simple derivation
       runTestM "e2e eval -> build" $ do
@@ -904,9 +902,8 @@ testE2E = do
 -- a sub-parser that never passes the option to it. The foreign builder is
 -- deliberately "-c", so only launching it through the shell can succeed.
 testExecWrapperCLI :: IO [Bool]
-testExecWrapperCLI = do
+testExecWrapperCLI = withTestShell $ \shell -> do
   putStrLn "cli/exec-wrapper"
-  shell <- findTestShell
   tmpBase <- getTemporaryDirectory
   let root = tmpBase </> "nova-nix-test-cli-wrapper"
   ambient <- isolatedStoreEnvironment root
@@ -1440,9 +1437,8 @@ exitedOneReason = T.unpack (exitedReason 1)
 -- words, builds an output that may not be substituted and refuses one
 -- that may, and reads what a fetcher fetched.
 testImportFromDerivationCLI :: IO [Bool]
-testImportFromDerivationCLI = do
+testImportFromDerivationCLI = withTestShell $ \shell -> do
   putStrLn "cli/import-from-derivation"
-  shell <- findTestShell
   tmpBase <- getTemporaryDirectory
   let root = tmpBase </> "nova-nix-test-cli-ifd"
   ambient <- isolatedStoreEnvironment root
@@ -1872,9 +1868,8 @@ testEnsurePathCLI = do
 -- prints, that one which finds a difference exits with upstream's status
 -- for it, and what a build that fails keeps and names on stderr.
 testCheckCLI :: IO [Bool]
-testCheckCLI = do
+testCheckCLI = withTestShell $ \shell -> do
   putStrLn "cli/check"
-  shell <- findTestShell
   tmpBase <- getTemporaryDirectory
   let root = tmpBase </> "nova-nix-test-cli-check"
   ambient <- isolatedStoreEnvironment root
@@ -2454,9 +2449,8 @@ testTerminationCLI = do
 -- writes it first, building nothing, and the derivation sets
 -- @allowSubstitutes = false@.
 testSandboxSessionsCLI :: IO [Bool]
-testSandboxSessionsCLI = do
+testSandboxSessionsCLI = withTestShell $ \shell -> do
   putStrLn "cli/sandbox-sessions"
-  shell <- findTestShell
   tmpBase <- getTemporaryDirectory
   let root = tmpBase </> "nova-nix-test-cli-sandbox-sessions"
   ambient <- isolatedStoreEnvironment root
@@ -2514,9 +2508,8 @@ testSandboxSessionsCLI = do
 -- setting it, or a cores of 0, the builder is told the machine's count, a
 -- positive number.
 testBuildCoresCLI :: IO [Bool]
-testBuildCoresCLI = do
+testBuildCoresCLI = withTestShell $ \shell -> do
   putStrLn "cli/build-cores"
-  shell <- findTestShell
   tmpBase <- getTemporaryDirectory
   let root = tmpBase </> "nova-nix-test-cli-build-cores"
   ambient <- isolatedStoreEnvironment root
@@ -2581,9 +2574,8 @@ testBuildCoresCLI = do
 -- keeps that byte, as does the data directory @NIX_DATA_DIR@ names, which
 -- is no search path entry whatever its name holds.
 testTargetArgsCLI :: IO [Bool]
-testTargetArgsCLI = do
+testTargetArgsCLI = withTestShell $ \shell -> do
   putStrLn "cli/target-args"
-  shell <- findTestShell
   projectDir <- Dir.getCurrentDirectory
   tmpBase <- getTemporaryDirectory
   let root = tmpBase </> "nova-nix-test-cli-target-args"
@@ -3001,9 +2993,8 @@ testTargetArgsCLI = do
 -- @--no-out-link@ no link and no root.  The parse and the names are
 -- checked on their own first.
 testOutLinkCLI :: IO [Bool]
-testOutLinkCLI = do
+testOutLinkCLI = withTestShell $ \shell -> do
   putStrLn "cli/out-link"
-  shell <- findTestShell
   canLink <- symlinksAvailable
   projectDir <- Dir.getCurrentDirectory
   tmpBase <- getTemporaryDirectory
@@ -6324,9 +6315,8 @@ withListeningDaemon exe environment dir trustFlag action = do
 -- daemon's store, the flags that set a setting reaching it as the settings
 -- they stand for.
 testStoreChoiceCLI :: IO [Bool]
-testStoreChoiceCLI = do
+testStoreChoiceCLI = withTestShell $ \shell -> do
   putStrLn "cli/store-choice"
-  shell <- findTestShell
   tmpBase <- getTemporaryDirectory
   let root = tmpBase </> "nn-sc"
   ambient <- isolatedStoreEnvironment root

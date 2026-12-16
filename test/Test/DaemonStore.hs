@@ -127,7 +127,7 @@ import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Daemon (holdValid, refusedBuildReport, socketTestMicros, withSocketDaemon)
 import Test.DaemonClient (Logged (..), Standing (..), barPath, channelTransport, eventLogger, fooPath, missingPath, sampleInfo, serverConfigAt, standing, withNarHash)
-import Test.Harness (TestResult (..), andThen, assertEqual, cannotCheckMessage, evalNixIOIn, findTestShell, forceRemoveIfExists, mkTestBuildDrv, runTest, runTestM, symlinksAvailable, throwawaySecretKey)
+import Test.Harness (TestResult (..), andThen, assertEqual, cannotCheckMessage, evalNixIOIn, forceRemoveIfExists, mkTestBuildDrv, runTest, runTestM, symlinksAvailable, testWithShell, throwawaySecretKey)
 import Test.Push (cacheListing)
 import qualified Test.QuickCheck as QC
 
@@ -722,8 +722,7 @@ rawSocketTests
                 long <- servedAt (deep </> replicate 100 'n')
                 pure (short `andThen` long),
             runTestM "a program started while a daemon listens, or while a client is connected, does not hold the socket, which is closed on exec as upstream's is" $
-              withScratch "nn-dial" $ \dir -> do
-                shell <- findTestShell
+              withScratch "nn-dial" $ \dir -> testWithShell $ \shell -> do
                 let listened = dir </> "listened"
                     connected = dir </> "connected"
                     -- A program that keeps every descriptor it is started
@@ -1777,8 +1776,7 @@ servedTests =
                   `andThen` assertEqual "unparsed" (Left (untracedRefusal ("error parsing derivation '" <> storePathToText defaultStoreDir unparsedPath <> "': ATerm parse error: expected 'D' but got 'h'"))) unparsed
                   `andThen` assertEqual "derivations left" [] left
               _ -> Fail "no path for a text",
-      runTestM "a build through the daemon realises the output, gives its builder's lines to the logger and roots ./result" $ do
-        shell <- findTestShell
+      runTestM "a build through the daemon realises the output, gives its builder's lines to the logger and roots ./result" $ testWithShell $ \shell -> do
         linked <- symlinksAvailable
         withServedDaemonConfigured unsandboxed $ \served -> case builtRecipe shell of
           Left failure -> pure (Fail failure)
@@ -1810,8 +1808,7 @@ servedTests =
       -- build users, and only a client it trusts may then have its builders
       -- run.  A client it does not trust is refused where a build would run
       -- one, and not where the output is already valid.
-      runTestM "a build through a daemon that lets only a client it trusts have its builders run is served to a client it does not trust where the output is valid, stops with the daemon's refusal where a program would run, and is made for one it trusts" $ do
-        shell <- findTestShell
+      runTestM "a build through a daemon that lets only a client it trusts have its builders run is served to a client it does not trust where the output is valid, stops with the daemon's refusal where a program would run, and is made for one it trusts" $ testWithShell $ \shell -> do
         case builtRecipe shell of
           Left failure -> pure (Fail failure)
           Right (built@(drvPath, _, _), builtOutput) -> do
@@ -1828,8 +1825,7 @@ servedTests =
             served <- building Proto.NotTrusted True (Right ()) True
             made <- building Proto.Trusted False (Right ()) True
             pure (refused `andThen` served `andThen` made),
-      runTestM "a check through a daemon that lets only a client it trusts have its builders run stops with the daemon's refusal for a client it does not trust, whose output is valid, as the check builds it again" $ do
-        shell <- findTestShell
+      runTestM "a check through a daemon that lets only a client it trusts have its builders run stops with the daemon's refusal for a client it does not trust, whose output is valid, as the check builds it again" $ testWithShell $ \shell -> do
         case builtRecipe shell of
           Left failure -> pure (Fail failure)
           Right (built@(drvPath, _, _), builtOutput) ->
@@ -1864,8 +1860,7 @@ servedTests =
       -- which alone has to be valid (DerivationGoal::checkPathValidity at
       -- 2.36.0).  dev is deleted from the daemon's store once both are
       -- built.
-      runTestM "a check through the daemon needs the outputs it names valid, and no other" $ do
-        shell <- findTestShell
+      runTestM "a check through the daemon needs the outputs it names valid, and no other" $ testWithShell $ \shell -> do
         withServedDaemonConfigured unsandboxed $ \served -> case pairRecipe shell of
           Left failure -> pure (Fail failure)
           Right (pair@(drvPath, _, _), devPath) -> do
@@ -1883,8 +1878,7 @@ servedTests =
       -- of its outputs the targets ask, so the targets of one call that
       -- name outputs of one derivation are one check of it.  dev is
       -- deleted from the daemon's store once both have been checked.
-      runTestM "targets for two outputs of one derivation are one check through the daemon, which rebuilds once for both and not at all when one of them is not valid" $ do
-        shell <- findTestShell
+      runTestM "targets for two outputs of one derivation are one check through the daemon, which rebuilds once for both and not at all when one of them is not valid" $ testWithShell $ \shell -> do
         withServedDaemonConfigured unsandboxed $ \served -> case pairRecipe shell of
           Left failure -> pure (Fail failure)
           Right (pair@(drvPath, _, _), devPath) -> do
@@ -2698,8 +2692,7 @@ gatingTests =
       -- A build's derivation and the outputs it was asked for are temporary
       -- roots of the connection that asked, as upstream's worker roots what it
       -- builds, so a collection while the connection stands keeps them.
-      runTestM "a build's output and its derivation are kept by the connection through a collection, and deleted by the next once it has ended" $ do
-        shell <- findTestShell
+      runTestM "a build's output and its derivation are kept by the connection through a collection, and deleted by the next once it has ended" $ testWithShell $ \shell ->
         withServedDaemonConfigured unsandboxed $ \served -> case builtRecipe shell of
           Left failure -> pure (Fail failure)
           Right (built@(drvPath, _, _), builtOutput) -> do
