@@ -1,17 +1,27 @@
 #!/usr/bin/env bash
-# Install nova-nix's executables and copy to a directory the ones a release
-# ships on this runner's OS.
+# Lay out the tree nova-nix runs from, in a directory: bin/ holds the
+# executables a release ships on this runner's OS, and share/nova-nix/ the
+# data files they read, which is the layout resolveDataDir looks for.  CI's
+# executable artifact and Stage0's are this tree, and a release archive is
+# this tree with the license files and the README beside it and, on Linux,
+# the sandbox's shell in libexec/.
 #
 # cabal install packs the package and copies every executable it has,
 # whatever targets it names, so the ones that ship are copied by name:
 # nova-nix, and on Linux and macOS the sandbox's helper, which nova-nix finds
 # beside itself.  On Windows nova-nix runs no build through the helper.
 #
+# share/nova-nix/ holds the files nova-nix.cabal lists as data-files, from
+# data/: <nix/fetchurl.nix>, which the package set's sources are fetched
+# through, and the get-env.sh with its license that develop and print-dev-env
+# capture a build environment with.
+#
 # The install directory is relative, so the path cabal receives is the same
 # on every runner and Git Bash on Windows has no POSIX path to translate.
 #
 # Usage: .github/executables/stage.sh DEST
-#   DEST   the directory the executables are copied to, made if missing
+#   DEST   the directory the tree is laid out in, made if missing
+# Run from the repository root, where data/ is.
 set -euo pipefail
 
 if [ "$#" -ne 1 ]; then
@@ -19,13 +29,17 @@ if [ "$#" -ne 1 ]; then
   exit 2
 fi
 dest=$1
+bin=$dest/bin
+share=$dest/share/nova-nix
 
 installed=$(mktemp -d ./installed.XXXXXX)
 trap 'rm -rf "$installed"' EXIT
 
 cabal install exe:nova-nix exe:nova-nix-sandbox --install-method=copy --installdir="$installed" --overwrite-policy=always
-mkdir -p "$dest"
+mkdir -p "$bin" "$share/nix" "$share/develop"
 case "${RUNNER_OS:-}" in
-  Windows) cp "$installed/nova-nix.exe" "$dest/" ;;
-  *) cp "$installed/nova-nix" "$installed/nova-nix-sandbox" "$dest/" ;;
+  Windows) cp "$installed/nova-nix.exe" "$bin/" ;;
+  *) cp "$installed/nova-nix" "$installed/nova-nix-sandbox" "$bin/" ;;
 esac
+cp data/nix/fetchurl.nix "$share/nix/"
+cp data/develop/get-env.sh data/develop/COPYING "$share/develop/"

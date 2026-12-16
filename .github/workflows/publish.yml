@@ -97,8 +97,9 @@ jobs:
         if: runner.os == 'Windows'
         uses: ./.github/actions/windows-icon
 
-      # The executables this OS ships (.github/executables/stage.sh).
-      - name: Build the executables
+      # The executables this OS ships in bin/ and the data files in share/
+      # (.github/executables/stage.sh).
+      - name: Stage the executables and data files
         shell: bash
         run: .github/executables/stage.sh staged
 
@@ -107,20 +108,17 @@ jobs:
       - name: The executable carries its icon and manifest (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: .github/windows-exe/check-resources.ps1 -Path staged/nova-nix.exe
+        run: .github/windows-exe/check-resources.ps1 -Path staged/bin/nova-nix.exe
 
-      # bin/ beside share/ is the layout resolveDataDir looks for, so the
-      # archive works unpacked anywhere with nothing set.
+      # The staged tree, bin/ beside share/, is the layout resolveDataDir
+      # looks for, so the archive works unpacked anywhere with nothing set.
       - name: Assemble the archive
         shell: bash
         run: |
           set -euo pipefail
           arch=$(echo "${{ runner.arch }}" | tr '[:upper:]' '[:lower:]')
           stem="nova-nix-${{ matrix.name }}-${arch}"
-          mkdir -p "$stem/bin" "$stem/share/nova-nix/nix" "$stem/share/nova-nix/develop"
-          cp staged/nova-nix* "$stem/bin/"
-          cp data/nix/fetchurl.nix "$stem/share/nova-nix/nix/"
-          cp data/develop/get-env.sh data/develop/COPYING "$stem/share/nova-nix/develop/"
+          cp -R staged "$stem"
           cp LICENSE NOTICE README.md "$stem/"
           echo "stem=$stem" >> "$GITHUB_ENV"
 

@@ -2390,15 +2390,11 @@ jobs:
       # bin/ beside share/ rather than a bare executable: the <nix/*> search
       # path resolves relative to the binary's own location, so an artifact
       # without share/ can evaluate but cannot build, which is most of what
-      # someone downloads it to try.  Same layout a release archive ships.
+      # someone downloads it to try.  Same layout a release archive ships,
+      # which .github/executables/stage.sh lays out.
       - name: Stage the executable
         shell: bash
-        run: |
-          set -euo pipefail
-          .github/executables/stage.sh staged/bin
-          mkdir -p staged/share/nova-nix/nix staged/share/nova-nix/develop
-          cp data/nix/fetchurl.nix staged/share/nova-nix/nix/
-          cp data/develop/get-env.sh data/develop/COPYING staged/share/nova-nix/develop/
+        run: .github/executables/stage.sh staged
 
       - name: The executable carries its icon and manifest (Windows)
         if: runner.os == 'Windows'
@@ -2947,18 +2943,15 @@ jobs:
       - name: Prepare the executable's icon
         uses: ./.github/actions/windows-icon
 
-      # bin/ beside share/, the layout a release archive ships: the data dir
-      # Cabal compiles in is in this runner's Cabal store, which the runners
-      # below do not have, and the package set's sources are fetched through
-      # <nix/fetchurl.nix>.  nova-nix.exe needs no DLL beyond Windows' own, so
-      # these two files are all of it.
+      # bin/ beside share/, the layout a release archive ships, which
+      # .github/executables/stage.sh lays out: the data dir Cabal compiles in
+      # is in this runner's Cabal store, which the runners below do not have,
+      # and they fetch the package set's sources through <nix/fetchurl.nix>
+      # and run develop with get-env.sh, both from share/.  nova-nix.exe needs
+      # no DLL beyond Windows' own, so bin/ and share/ are all of it.
       - name: Stage nova-nix
         shell: bash
-        run: |
-          set -euo pipefail
-          .github/executables/stage.sh staged/bin
-          mkdir -p staged/share/nova-nix/nix
-          cp data/nix/fetchurl.nix staged/share/nova-nix/nix/
+        run: .github/executables/stage.sh staged
 
       - name: The executable carries its icon and manifest
         shell: pwsh
