@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.16.0.0 - 2026-12-16
+
+On Windows a source's CRLF and bare CR line endings read as LF, so an expression saved by a Windows editor, or checked out with Git for Windows' `core.autocrlf`, evaluates as its LF copy does. The Library API section lists breaking changes, so this is a major version.
+
+### Library API
+
+Breaking changes and additions for code that uses nova-nix as a library:
+
+- **`Nix.Parser.parseNix`, `parseNixWithScope` and `parseNixInScope` take a `Nix.Host.Host` as their first argument, and `Nix.Parser` exports `lfLineEndings`.** `lfLineEndings` reads each CRLF and each bare CR of a source as one LF. (#1087)
+
+### Windows
+
+- **On Windows a source's CRLF and bare CR line endings read as LF, so an expression saved with Windows line endings evaluates as its LF copy does.** Windows editors and Git for Windows' `core.autocrlf` write CRLF. Upstream keeps a CR in an indented string, so a `default.nix` with CRLF line endings gave a builder phase a CR at the end of each line and bash stopped with `$'\r': command not found`, and every derivation that used such a string had a different hash from the LF copy's. A double-quoted string already read each line ending as an LF, so there only a line ending a backslash escapes reads differently, as an escaped LF. A file the expression copies into the store or reads keeps its bytes. Upstream ships no Windows release, so nova-nix defines the Windows reading; every other system keeps upstream's reading. (#1087)
+
 ## 0.15.0.0 - 2026-12-15
 
 On Windows nova-nix runs as a service: `nova-nix daemon install` registers it, hands the store to the service's own account and makes build accounts, which builds do not run as yet, and the daemon refuses a client `trusted-users` does not name any build that would run a program or a builtin that decodes the client's data. `develop` and `print-dev-env` run on Windows too. Substitution asks for each output on its own and passes over a cache whose query fails to the next one, as upstream does, and `--substitute` and `--no-substitute` set it for one command. A build on Linux or macOS gets upstream's environment. Each output a build makes is signed with the keys `secret-key-files` names, and `extra-platforms` is read, so ARM64 Windows builds `aarch64-windows` derivations. A syntax error shows the source around it with a caret under its column, and failures carry more of the trace lines upstream 2.36.0 gives. `builtins.fetchTarball` reads zips inside gzip, bzip2, xz or zstd, downloads wait between retries as upstream's do and take their proxy from the environment, and nova-nix's release builds offer TLS 1.2 and 1.3 only. The Library API section lists breaking changes, so this is a major version.
