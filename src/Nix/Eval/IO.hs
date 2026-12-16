@@ -366,6 +366,7 @@ import Nix.Store.Ops
   )
 import qualified Nix.Store.Path as SP
 import Nix.Store.Refusal (StoreRefusal)
+import Nix.Store.Tree (clearTree, ownedTree, placeFile, removeTree)
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
@@ -1530,7 +1531,8 @@ instance MonadEval EvalIO where
             -- again.
             writtenFor Computed sp (pure (NarWrite name nar)) $ do
               destFilePath <- evalFilePath sp
-              wrapIO (unpackToStoreVerified destFilePath entry narDigest) >>= either throwEvalError pure
+              logger <- EvalIO (asks esLogger)
+              wrapIO (unpackToStoreVerified logger destFilePath entry narDigest) >>= either throwEvalError pure
             recordStoreWrite Computed spText [] SP.WriteRecursive
           else
             -- The copy records the tree it was hashed from, so the build
@@ -1561,16 +1563,14 @@ instance MonadEval EvalIO where
     let storePath = canonicalStorePathText sp
     writtenFor Computed sp (pure (TextWrite name (Set.fromList refs) contents)) $ do
       filePath <- evalFilePath sp
+      logger <- EvalIO (asks esLogger)
       wrapIO $ do
-        -- Adopt an existing file only when its bytes are these bytes: an
-        -- interrupted earlier run can leave a truncated file here, and
-        -- skipping on bare existence adopted it under this path's hash.
-        -- 'Dir.removePathForcibly' clears read-only marks and accepts a
-        -- missing path, so a sealed or squatting leftover rewrites too.
-        existing <- readBytesIfPresent filePath
-        unless (existing == Just contents) $ do
-          Dir.removePathForcibly filePath
-          BS.writeFile filePath contents
+        -- Adopt an existing file only when its bytes are these bytes and
+        -- the service can take it as its own: an interrupted earlier run
+        -- can leave a truncated file here, and skipping on bare existence
+        -- adopted it under this path's hash.  'placeFile' clears a sealed
+        -- or squatting leftover, which a read-only mark does not stop.
+        placeFile logger filePath contents
         -- Adopted or written, the file takes the metadata upstream's
         -- LocalStore::addToStoreFromDump gives what it adds (local-store.cc),
         -- which builtins.toFile calls (prim_toFile in primops.cc).
@@ -1721,14 +1721,12 @@ instance MonadEval EvalIO where
     let storePath = canonicalStorePathText sp
     writtenFor origin sp (pure (FlatWrite name bytes)) $ do
       filePath <- evalFilePath sp
+      logger <- EvalIO (asks esLogger)
       wrapIO $ do
         -- Same verified adoption as the other writers: an unconditional
         -- write would crash on a sealed leftover (the write hits
         -- read-only).
-        existing <- readBytesIfPresent filePath
-        unless (existing == Just bytes) $ do
-          Dir.removePathForcibly filePath
-          BS.writeFile filePath bytes
+        placeFile logger filePath bytes
         -- The metadata upstream gives a downloaded file it adds
         -- (LocalStore::addToStore in local-store.cc).
         canonicalizeMetadata filePath
@@ -2752,14 +2750,6 @@ adoptHeldPath made path = do
         allowPath path
       pure held
 
--- | The file's bytes, 'Nothing' when nothing readable is there: absent,
--- or something unreadable squatting on the name; either way the writer
--- must replace rather than adopt.
-readBytesIfPresent :: FilePath -> IO (Maybe BS.ByteString)
-readBytesIfPresent path = do
-  result <- try (BS.readFile path) :: IO (Either IOException BS.ByteString)
-  pure (either (const Nothing) Just result)
-
 -- | The NAR serialisation of what is on disk, 'Nothing' when nothing
 -- serialisable is there.  Through 'ExecBit.serialiseIfReadable', the
 -- same walk every producer and verifier uses, so the comparison sees
@@ -3388,7 +3378,8 @@ storeNar origin name refs pin entry nar
       -- the tree that lands is exactly the one the address names.
       writtenFor origin sp (pure (NarWrite name nar)) $ do
         destFilePath <- evalFilePath sp
-        wrapIO (unpackToStoreVerified destFilePath entry narDigest) >>= either throwEvalError pure
+        logger <- EvalIO (asks esLogger)
+        wrapIO (unpackToStoreVerified logger destFilePath entry narDigest) >>= either throwEvalError pure
       recordStoreWrite origin destPath [] SP.WriteRecursive
       allowPath destPath
       pure destPath
@@ -3631,7 +3622,8 @@ storeArchive scratch name pin tree = do
       let destPath = canonicalStorePathText sp
       writtenFor Fetched sp (NarWrite name <$> wrapIO (treeNarBytes scratch tree)) $ do
         dest <- evalFilePath sp
-        wrapIO (restoreFetchedTree scratch dest tree (Hash.NixHash digest)) >>= either throwEvalError pure
+        logger <- EvalIO (asks esLogger)
+        wrapIO (restoreFetchedTree logger scratch dest tree (Hash.NixHash digest)) >>= either throwEvalError pure
       recordStoreWrite Fetched destPath [] SP.WriteRecursive
       pure (Right (destPath, digest))
 
@@ -3639,23 +3631,25 @@ storeArchive scratch name pin tree = do
 -- NAR, streamed into the store's unpack sink so its names are spelled for
 -- the volume, and make its metadata canonical.  A tree already there whose
 -- NAR is the one the address names is kept, as 'unpackToStoreVerified'
--- keeps one; anything else there is cleared first, and a restore that
+-- keeps one, where the service can take every node of it as its own
+-- ('ownedTree'); anything else there is cleared first, and a restore that
 -- fails leaves nothing.  The tree's files are read from the scratch
 -- directory the fetch wrote them to.
-restoreFetchedTree :: FilePath -> FilePath -> Tree Blob -> Hash.NixHash -> IO (Either Text ())
-restoreFetchedTree scratch dest tree digest = do
+restoreFetchedTree :: Logger -> FilePath -> FilePath -> Tree Blob -> Hash.NixHash -> IO (Either Text ())
+restoreFetchedTree logger scratch dest tree digest = do
   sensitivity <- probeCaseSensitivity (takeDirectory dest)
   held <- heldTree (volumeCaseHack sensitivity)
   if held
     then Right () <$ canonicalizeMetadata dest
     else do
-      Dir.removePathForcibly dest
-      outcome <- restore sensitivity `onException` Dir.removePathForcibly dest
-      either (\reason -> Left reason <$ Dir.removePathForcibly dest) (\() -> Right () <$ canonicalizeMetadata dest) outcome
+      clearTree logger dest
+      outcome <- restore sensitivity `onException` removeTree dest
+      either (\reason -> Left reason <$ removeTree dest) (\() -> Right () <$ canonicalizeMetadata dest) outcome
   where
     heldTree caseHack = do
+      ours <- ownedTree dest
       there <- Dir.doesPathExist dest
-      if not there
+      if not (ours && there)
         then pure False
         else
           ((== digest) <$> ExecBit.narHashOfPath caseHack dest)
@@ -3678,21 +3672,23 @@ restoreFetchedTree scratch dest tree digest = do
 -- existing destination is adopted only when its NAR digest is the expected
 -- one - same content means same path, so a matching tree is byte-identical
 -- by construction; anything else (an interrupted earlier unpack, a
--- squatter) is cleared and unpacked afresh.  The entry is the one
+-- squatter, or a tree with a node the service cannot take as its own, as
+-- 'ownedTree' says) is cleared and unpacked afresh.  The entry is the one
 -- evaluation hashed to name the path, so the tree that lands is the one the
 -- address names, with the store volume's own sibling-name handling.
-unpackToStoreVerified :: FilePath -> NAR.NarEntry -> BS.ByteString -> IO (Either Text ())
-unpackToStoreVerified dest entry expectedDigest = do
+unpackToStoreVerified :: Logger -> FilePath -> NAR.NarEntry -> BS.ByteString -> IO (Either Text ())
+unpackToStoreVerified logger dest entry expectedDigest = do
   -- Probed per write rather than carried in 'EvalState': the store
   -- directory need not exist when evaluation starts, and the probe
   -- answers for a path on disk.  'evalFilePath' made it before this
   -- destination was named, and the cost is one pathconf call per tree.
   sensitivity <- probeCaseSensitivity (takeDirectory dest)
-  onDiskNar <- narBytesIfPresent (volumeCaseHack sensitivity) dest
+  ours <- ownedTree dest
+  onDiskNar <- if ours then narBytesIfPresent (volumeCaseHack sensitivity) dest else pure Nothing
   placed <-
     if (sha256Digest <$> onDiskNar) == Just expectedDigest
       then pure (Right ())
       else do
-        Dir.removePathForcibly dest
+        clearTree logger dest
         unpackNarEntry sensitivity dest entry
   traverse (\() -> canonicalizeMetadata dest) placed

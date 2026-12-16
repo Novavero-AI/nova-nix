@@ -58,7 +58,7 @@
 -- then grants its entries to itself alone, and the group the right to
 -- create files and directories in it and nothing else, so what a build
 -- makes there takes its own token's default DACL rather than the store's.
--- Registering a path ('withValidPathAccess') gives each of its nodes the
+-- Registering a path (@withValidPathDescriptors@, on Windows) gives each of its nodes the
 -- service as owner and a protected DACL that grants the service, SYSTEM
 -- and Administrators full control, Users and the group read and execute,
 -- and the node's owner read-control alone ('validPathSddl'), so no build
@@ -270,6 +270,7 @@ module Nix.Store.Access
     createPrivateDirectory,
     createStoreDirectory,
     createStateDirectory,
+    createStateSubdirectory,
     checkStateDirectory,
 
     -- * Creating a file
@@ -286,13 +287,18 @@ module Nix.Store.Access
     AclEntry (..),
     Distrust (..),
     parseSecurityDescriptor,
+    daclProtected,
     securityDistrust,
+    slotOutputDistrust,
+    ownedNodeDistrust,
     descriptorDistrust,
     distrustMessage,
 
     -- * A registered path
     ValidNode (..),
-    withValidPathAccess,
+    withValidPathDescriptors,
+    slotOutputJudge,
+    ownedNodeJudge,
 
     -- * Handing a store to the service
     HandoverDirection (..),
@@ -410,6 +416,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Read as TR
 import Data.Word (Word16, Word32, Word64, Word8)
+import Foreign.Ptr (Ptr)
 import Numeric (showHex)
 import System.FilePath ((</>))
 import qualified System.FilePath.Windows as Windows
@@ -433,7 +440,7 @@ import Foreign.C.String (CString, CWString, peekCString, peekCWString, withCWStr
 import Foreign.C.Types (CInt (..), CULong (..))
 import Foreign.Marshal.Alloc (alloca, allocaBytesAligned)
 import Foreign.Marshal.Utils (copyBytes, maybePeek)
-import Foreign.Ptr (Ptr, castPtr)
+import Foreign.Ptr (castPtr)
 import Foreign.Storable (peek)
 import Nix.Store.Node
   ( Child (..),
@@ -447,9 +454,7 @@ import Nix.Store.Node
     errorInvalidParameter,
     errorSharingViolation,
     failedCall,
-    isDirectory,
     isLinkNode,
-    isReparsePoint,
     nodeCall,
     nodeChildren,
     nodeContents,
@@ -466,6 +471,7 @@ import Nix.Store.Node
     withWalkEntry,
     withWalkRoot,
   )
+import Nix.Store.TreeWalk (TreeKind (..), kindOfAttributes)
 import Nix.Store.Win32Path (win32FilePath)
 import System.Directory (doesDirectoryExist, doesPathExist)
 import System.FilePath (takeDirectory)
@@ -475,6 +481,7 @@ import System.Win32.Types (ErrCode, HANDLE, failUnlessSuccess, failWith, localFr
 
 #else
 
+import qualified Foreign.Ptr as Ptr
 import System.Directory (createDirectoryIfMissing)
 import qualified System.Posix.Directory as Posix
 import System.Posix.Files (accessModes, fileAccess, ownerModes, ownerReadMode, ownerWriteMode)
@@ -573,25 +580,47 @@ createPrivateDirectory parent prefix@(NamePrefix start) = do
   created <- tryJust (guard . isAlreadyExistsError) (createDirectoryWith OwnerAccess path)
   either (const (createPrivateDirectory parent prefix)) (const (pure path)) created
 
--- | Run an action given the step that registering a path takes for each
--- of its nodes on Windows, given the kind of node it is: the node
--- itself, a link not followed, is given the service as its owner and the
+-- | Run an action given the security descriptor a node of a registered
+-- path of each kind is given on Windows: the service as its owner and the
 -- protected DACL 'validPathSddl' describes for the t'StoreAccounts' of
 -- this machine, which no build account may change.  The DACL is each
--- node's own, not one inherited from the path's root, so the walk that
--- sets it is the caller's, which does not follow a link.  On POSIX the
--- step does nothing, and the walk's own ownership change stands for it.
-withValidPathAccess :: ((ValidNode -> FilePath -> IO ()) -> IO a) -> IO a
+-- node's own, not one inherited from the path's root, so setting it is the
+-- walk's, which does not follow a link and sets it through each node's
+-- handle (@Nix.Store.Node.setNodeSecurity@).  The descriptors are released
+-- after the action.  POSIX has no descriptors: the action is given a null
+-- one for each kind, which nothing there reads.
+withValidPathDescriptors :: ((ValidNode -> Ptr ()) -> IO a) -> IO a
 #if defined(mingw32_HOST_OS)
-withValidPathAccess use = do
+withValidPathDescriptors use = do
   accounts <- storeAccounts
   withSddlDescriptor (validPathSddl accounts ValidDirectory) $ \directory ->
     withSddlDescriptor (validPathSddl accounts ValidLeaf) $ \leaf ->
-      use $ \node -> setEntrySecurity $ case node of
+      use $ \node -> case node of
         ValidDirectory -> directory
         ValidLeaf -> leaf
 #else
-withValidPathAccess use = use (\_ _ -> pure ())
+withValidPathDescriptors use = use (const Ptr.nullPtr)
+#endif
+
+-- | 'slotOutputDistrust' for the accounts of this machine's store, which
+-- are read once: what is wrong with a node of the output of a slot, given
+-- the slot and the node's owner and DACL.  POSIX has no slots, and finds
+-- nothing wrong.
+slotOutputJudge :: IO (Sid -> DirSecurity -> Maybe Distrust)
+#if defined(mingw32_HOST_OS)
+slotOutputJudge = slotOutputDistrust <$> storeAccounts
+#else
+slotOutputJudge = pure (\_ _ -> Nothing)
+#endif
+
+-- | 'ownedNodeDistrust' for the accounts of this machine's store, which are
+-- read once.  POSIX has no accounts to tell apart here, and finds nothing
+-- wrong.
+ownedNodeJudge :: IO (DirSecurity -> Maybe Distrust)
+#if defined(mingw32_HOST_OS)
+ownedNodeJudge = ownedNodeDistrust <$> storeAccounts
+#else
+ownedNodeJudge = pure (const Nothing)
 #endif
 
 -- | The kind of node of a registered path, by what its DACL can pass on.
@@ -641,6 +670,22 @@ createStateDirectory stateDir = do
   traverse_ (prepareDirectory accounts (takeDirectory full)) (stateDirectories full)
 #else
 createStateDirectory = createDirectoryIfMissing True
+#endif
+
+-- | Create a directory in a store's state directory, given its path,
+-- where it is missing, open to whom 'StateAccess' says: the state
+-- directory itself must be there ('createStateDirectory').  On Windows one
+-- already there is refused unless it can be trusted with a store, as
+-- 'createStateDirectory' refuses one; on POSIX it is
+-- @createDirectoryIfMissing@, with the default mode narrowed by the umask.
+createStateSubdirectory :: FilePath -> IO ()
+#if defined(mingw32_HOST_OS)
+createStateSubdirectory dir = do
+  accounts <- storeAccounts
+  full <- getFullPathName dir
+  prepareDirectory accounts (takeDirectory full) (full, StateAccess)
+#else
+createStateSubdirectory = createDirectoryIfMissing False
 #endif
 
 -- | Refuse a store, given its state directory, before anything is read
@@ -1048,22 +1093,60 @@ data Distrust
 securityDistrust :: StoreAccounts -> DirAccess -> DirSecurity -> Maybe Distrust
 securityDistrust accounts access (DirSecurity owner dacl)
   | not (maybe False trusted owner) = Just (OwnedBy owner)
-  | otherwise = maybe (Just NoDacl) (listToMaybe . mapMaybe entryDistrust) dacl
+  | otherwise = maybe (Just NoDacl) (listToMaybe . mapMaybe (entryDistrust trusted buildersCreating)) dacl
   where
     trusted sid = sid `elem` [saService accounts, localSystemSid, administratorsSid]
-    entryDistrust entry = case entry of
-      AllowEntry flags rights sid -> allowDistrust flags rights sid
-      SpecialAllowEntry _ flags rights sid -> allowDistrust flags rights sid
-      OtherEntry -> Nothing
-      UnknownEntry _ -> Just UnreadableEntry
-    allowDistrust flags rights sid
-      | rights .&. changeRights == 0 || trusted sid || buildersCreating flags rights sid = Nothing
-      | otherwise = Just (WritableBy sid)
     buildersCreating flags rights sid =
       access == StoreAccess
         && Just sid == saBuilders accounts
         && rights .&. complement createOnly == 0
         && flags .&. passingDown == 0
+
+-- | Why a node of the output of a build that ran as the slot with the SID
+-- given cannot be taken as the build's own, or 'Nothing' when it can: the
+-- slot owns it, and its DACL grants a right that changes it (writing,
+-- appending, deleting, changing its DACL or its owner, in an entry that
+-- applies to it or that it passes down) to no account but the slot, the
+-- service, SYSTEM and Administrators.  A node another account owns may be a
+-- link to a file the build had no business changing, and one another
+-- account can write may have been changed after the build ended.  Of the
+-- entries that fail the rule, the first is named.
+--
+-- Two entries are never another account's.  @CREATOR OWNER@ is a
+-- placeholder the system replaces with the creator's SID in what a
+-- directory passes down and which grants nothing on the node that holds
+-- it, and @OWNER RIGHTS@ stands for the node's owner, which is the slot
+-- here.
+slotOutputDistrust :: StoreAccounts -> Sid -> DirSecurity -> Maybe Distrust
+slotOutputDistrust accounts slot (DirSecurity owner dacl)
+  | owner /= Just slot = Just (OwnedBy owner)
+  | otherwise = maybe (Just NoDacl) (listToMaybe . mapMaybe (entryDistrust trusted (\_ _ _ -> False))) dacl
+  where
+    trusted sid = sid `elem` [slot, saService accounts, localSystemSid, administratorsSid, creatorOwnerSid, ownerRightsSid]
+
+-- | Why a node of a tree at a store path that no registration vouches for
+-- cannot be taken as the service's own, or 'Nothing' when it can: the
+-- service, SYSTEM or Administrators own it, and its DACL grants a right
+-- that changes it to no account but those.  A build slot can make a node
+-- there under any DACL it likes, or link one it may not change into the
+-- tree, and a node that holds up here is one no slot has a hand in.
+ownedNodeDistrust :: StoreAccounts -> DirSecurity -> Maybe Distrust
+ownedNodeDistrust accounts = securityDistrust accounts StateAccess
+
+-- | Why an entry of a DACL cannot be trusted, given which accounts may
+-- change the node and which grants to others are let through nevertheless,
+-- by the entry's flags, rights and account: an entry that cannot be read,
+-- or an allow entry that grants another account a right that changes it.
+entryDistrust :: (Sid -> Bool) -> (Word8 -> Word32 -> Sid -> Bool) -> AclEntry -> Maybe Distrust
+entryDistrust trusted letThrough entry = case entry of
+  AllowEntry flags rights sid -> allowDistrust flags rights sid
+  SpecialAllowEntry _ flags rights sid -> allowDistrust flags rights sid
+  OtherEntry -> Nothing
+  UnknownEntry _ -> Just UnreadableEntry
+  where
+    allowDistrust flags rights sid
+      | rights .&. changeRights == 0 || trusted sid || letThrough flags rights sid = Nothing
+      | otherwise = Just (WritableBy sid)
 
 -- | 'securityDistrust' of a security descriptor given as bytes, or
 -- 'UnreadableDescriptor' when they are not one.
@@ -1287,11 +1370,19 @@ accessAllowedType = 0x0
 descriptorRevision :: Word8
 descriptorRevision = 1
 
--- | @SE_SELF_RELATIVE@ and @SE_DACL_PRESENT@ (winnt.h), the control flags
--- saying the descriptor holds offsets and that it has a DACL.
-selfRelative, daclPresent :: Word16
+-- | Whether a self-relative security descriptor's DACL is protected: set
+-- on the node itself and so passing nothing on from the directory above it.
+-- A descriptor whose bytes are too short to say is not.
+daclProtected :: ByteString -> Bool
+daclProtected bytes = maybe False (\control -> control .&. daclProtectedFlag /= 0) (word16At 2 bytes)
+
+-- | @SE_SELF_RELATIVE@, @SE_DACL_PRESENT@ and @SE_DACL_PROTECTED@
+-- (winnt.h), the control flags saying the descriptor holds offsets, that
+-- it has a DACL, and that the DACL inherits nothing.
+selfRelative, daclPresent, daclProtectedFlag :: Word16
 selfRelative = 0x8000
 daclPresent = 0x4
+daclProtectedFlag = 0x1000
 
 -- | @SID_REVISION@ (winnt.h).
 sidRevision :: Word8
@@ -1711,11 +1802,12 @@ walkStore env = ExceptT . withNodeAt root $ \node -> runExceptT $ do
     root = hlRoot (envLayout env)
 
 -- | Why a handover is refused for the root on the volume given, or
--- 'Nothing' for NTFS.
+-- 'Nothing' for a local NTFS volume.
 volumeRefusal :: FilePath -> Volume -> Maybe String
 volumeRefusal root volume = case volume of
   NtfsVolume -> Nothing
   ReFsVolume -> Just (root <> " is on a ReFS volume, as a Dev Drive is, whose 128-bit file IDs a handover cannot open a directory's entries by; keep the store on an NTFS volume")
+  RemoteVolume -> Just (root <> " is on a remote volume, a share of a file server, whose file system a handover cannot tell and whose server decides who may open what; keep the store on a local NTFS volume")
   OtherVolume -> Just (root <> " is not on an NTFS volume, whose file IDs a handover opens a directory's entries by")
 
 -- | What a node is to a walk.
@@ -1729,10 +1821,10 @@ data NodeKind
 
 -- | What a node with the attributes given is.
 nodeKind :: Word32 -> NodeKind
-nodeKind attributes
-  | isReparsePoint attributes = LeafNode
-  | isDirectory attributes = DirectoryNode
-  | otherwise = LeafNode
+nodeKind attributes = case kindOfAttributes attributes of
+  TreeDirectory -> DirectoryNode
+  TreeFile -> LeafNode
+  TreeLink -> LeafNode
 
 -- | Hand over the node at the path, which is open as given, and what is
 -- under it, and say what was found.
@@ -2731,9 +2823,9 @@ noSavedSecurity = SavedSecurity BS.empty
 -- it, so that a folder swapped since the install looked is refused as it
 -- would have been.  The folder is the one install makes, at the place Windows
 -- names for ProgramData, and its folders above are checked by the walk
--- ('configAboveRefusal') before.  Nothing is passed on to what the folder
--- holds.  A refusal is a user error naming the folder.  On POSIX it does
--- nothing.
+-- ('configAboveRefusal') before.  No entry of the list is passed on to what
+-- the folder holds, whose inherited entries Windows freezes as its own.  A
+-- refusal is a user error naming the folder.  On POSIX it does nothing.
 protectConfigFolder :: FilePath -> IO SavedSecurity
 
 -- | Put back the owner and DACL a folder had before 'protectConfigFolder'

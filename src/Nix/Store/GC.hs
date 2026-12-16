@@ -183,13 +183,14 @@ module Nix.Store.GC
   )
 where
 
-import Control.Exception (IOException, catch, throwIO, try)
-import Control.Monad (join, unless, when)
+import Control.Exception (IOException, catch, catchJust, displayException, throwIO, try, tryJust)
+import Control.Monad (guard, join, unless, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
+import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Foldable (foldlM, traverse_)
+import Data.Foldable (traverse_)
 import Data.List (isPrefixOf, sort)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -198,19 +199,20 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
-import qualified Data.Text.Encoding as TE
 import GHC.IO.Exception (IOErrorType (InappropriateType))
 import Nix.Hash (sha256Digest)
 import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes)
-import Nix.Logger (Logger, logMessage)
+import Nix.Logger (Logger, logMessage, logWarning)
 import Nix.Store.DB (UnregisterResult (..), isValidPath, metaDirName, queryAllReferences, queryAllValidPaths, queryReferences, queryReferrers, unregisterPathRow, unregisterPathRows)
 import Nix.Store.Handle (CollectorLock, Store (..), heldStore, withCollectionDomain, withCollectorLock)
-import Nix.Store.Lock (lockFileSuffix, lockedPathOf, withLockFile)
+import Nix.Store.Lock (lockFilePathOf, lockedPathOf, prepareLockDirectory, removeUnguardedLocks, withLockFile)
 import Nix.Store.Path (StoreDir (..), StorePath (spHash), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, storePathBasename, storePathHashLen, storePathToFilePath, storePathToText)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode, createSymlinkOfKind)
+import Nix.Store.Tree (clearTree, clearTreeCounting)
+import Nix.Store.TreeWalk (isHeldOpenError)
 import Nix.Store.Upstream (UpstreamHazard (..), upstreamManagedRefusal, upstreamStateDir)
 import qualified NovaCache.Base32 as Base32
-import System.Directory (createDirectoryIfMissing, doesPathExist, getFileSize, getSymbolicLinkTarget, listDirectory, pathIsSymbolicLink, removePathForcibly, renamePath)
+import System.Directory (createDirectoryIfMissing, doesPathExist, getSymbolicLinkTarget, listDirectory, pathIsSymbolicLink, removePathForcibly, renamePath)
 import qualified System.Directory.OsPath as OsDir
 import System.FilePath (normalise, splitDirectories, takeDirectory, takeFileName, (</>))
 import qualified System.FilePath.Windows as Windows
@@ -797,14 +799,19 @@ collectGarbage store extraRoots = underLock Collecting store (\held -> collectGa
 -- no longer valid, and their trees stay for the next collection.  Only
 -- the entries removed are reported.
 collectGarbageUpTo :: CollectorLock s -> IO (Set StorePath) -> Maybe Integer -> IO (Either Text GcResults)
-collectGarbageUpTo held extraRoots limit = planned held extraRoots $ \_ plan referrers -> do
+collectGarbageUpTo held extraRoots limit = planned held extraRoots $ \_ holds plan referrers -> do
   logMessage (stLogger store) deletingGarbageMessage
   let dead = Set.fromList (spDeadRows plan)
       trees = Set.fromList (spTrees plan)
       removing path = Removal {unregister = unregisterDead store dead path, hasTree = Set.member path trees}
-  sweep store limit removing (deletionOrder referrers dead (Set.toAscList (Set.union (Set.map T.unpack dead) trees)))
+  results <- sweep store limit removing (deletionOrder referrers dead (Set.toAscList (Set.union (Set.map T.unpack dead) trees)))
+  removeUnguardedLocks (stLogger store) (stDir store) (\path -> if holds path then pure True else stillRegistered path)
+  pure results
   where
     store = heldStore held
+    -- A dead path a limited sweep did not reach is still registered, and
+    -- keeps its lock file with it.
+    stillRegistered path = maybe (pure False) (isValidPath (stDB store)) (parseStorePath (stDir store) (T.pack path))
 
 -- | What a collection of the whole store that may free no byte does: it
 -- takes the lock, says it finds the roots, finds them, and returns with
@@ -834,7 +841,7 @@ sweep store limit removal = go emptyTally
         unregister step
         if hasTree step
           then
-            removeOne store limit tally path >>= \case
+            removeOne SkipHeldNodes store limit tally path >>= \case
               Swept next -> go next rest
               Stopped halted -> pure (tallyResults halted)
           else go tally rest
@@ -903,7 +910,7 @@ data Survey = Survey
 -- and the dead paths, under the collector lock the caller holds, with
 -- upstream's progress lines for a report.
 surveyGarbage :: CollectorLock s -> IO (Set StorePath) -> IO (Either Text Survey)
-surveyGarbage held extraRoots = planned held extraRoots $ \kept plan _ -> do
+surveyGarbage held extraRoots = planned held extraRoots $ \kept _ plan _ -> do
   logMessage (stLogger store) determiningMessage
   let storePath = isJust . parseStorePath (stDir store)
   pure Survey {surveyLive = filter storePath (Set.toAscList kept), surveyDead = filter (storePath . T.pack) (spTrees plan)}
@@ -912,12 +919,14 @@ surveyGarbage held extraRoots = planned held extraRoots $ \kept plan _ -> do
 
 -- | Plan a collection of the whole store under the collector lock the
 -- caller holds ('inspecting') and give the action what is alive in the
--- store directory, the sweep plan and who references each path.  What is
--- alive is every entry of the store directory that the roots and the
--- extra roots keep, whether or not a row bears it, as upstream's listing
--- of live paths has it, and the lock file of a path whose hash part an
--- extra root has, as upstream keeps such a lock file.
-planned :: CollectorLock s -> IO (Set StorePath) -> (Set Text -> SweepPlan -> Referrers -> IO a) -> IO (Either Text a)
+-- store directory, whether a path's lock file is kept, the sweep plan and
+-- who references each path.  What is alive is every entry of the store
+-- directory that the roots and the extra roots keep, whether or not a row
+-- bears it, as upstream's listing of live paths has it, and the lock file
+-- of a path whose hash part an extra root has, as upstream keeps such a
+-- lock file.  The lock file of a path is kept, wherever lock files are
+-- kept, when the path is live or has the hash part of an extra root.
+planned :: CollectorLock s -> IO (Set StorePath) -> (Set Text -> (FilePath -> Bool) -> SweepPlan -> Referrers -> IO a) -> IO (Either Text a)
 planned held extraRoots act = do
   temporary <- extraRoots
   let temporaryHashes = Set.map spHash temporary
@@ -925,14 +934,19 @@ planned held extraRoots act = do
     entries <- listDirectory (unStoreDir (stDir store))
     let spelled entry = T.pack (unStoreDir (stDir store) </> entry)
         kept = Set.fromList [spelled entry | entry <- entries, Set.member (spelled entry) live || locksTemporaryRoot temporaryHashes entry]
-    act kept (sweepPlan (stDir store) valid live entries) referrers
+        holds path = Set.member (T.pack path) live || hasHashPart temporaryHashes (T.pack (takeFileName path))
+    act kept holds (sweepPlan (stDir store) valid live entries) referrers
   where
     store = heldStore held
 
 -- | Whether a store directory entry is the lock file of a path with one of
 -- the hash parts given, which temporary roots are matched by.
 locksTemporaryRoot :: Set Text -> FilePath -> Bool
-locksTemporaryRoot hashes entry = maybe False (\guarded -> Set.member (T.take storePathHashLen guarded) hashes) (lockedPathOf (T.pack entry))
+locksTemporaryRoot hashes entry = maybe False (hasHashPart hashes) (lockedPathOf (T.pack entry))
+
+-- | Whether a store path's basename has one of the hash parts given.
+hasHashPart :: Set Text -> Text -> Bool
+hasHashPart hashes basename = Set.member (T.take storePathHashLen basename) hashes
 
 -- | One sweep's progress: the entries removed, the latest first, and the
 -- bytes they held.
@@ -950,44 +964,58 @@ tallyResults (Tally removed freed) = GcResults {gcrDeleted = reverse removed, gc
 -- more than its limit and stops.
 data Sweep = Swept !Tally | Stopped !Tally
 
+-- | What removing a tree does when a node of it is one another process
+-- holds open and does not let go of ('isHeldOpenError').
+data HeldNodes
+  = -- | Leave the tree and go on, with a warning, as a collection does, so
+    -- a process that holds a node cannot stop it.
+    SkipHeldNodes
+  | -- | Fail with the held node's error, as a delete of named paths does,
+    -- which the caller asked for by name.
+    FailOnHeldNodes
+  deriving (Eq, Show)
+
 -- | Remove one entry's tree as 'deleteTree' does, count it, and stop the
--- sweep once the bytes freed pass the limit, with upstream's line.
-removeOne :: Store -> Maybe Integer -> Tally -> FilePath -> IO Sweep
-removeOne store limit (Tally removed freed) path = do
-  total <- deleteTree store freed path
-  let tally = Tally (path : removed) total
-  case limit of
-    Just bound | total > bound -> Stopped tally <$ logMessage (stLogger store) (stoppingMessage bound)
-    _ -> pure (Swept tally)
+-- sweep once the bytes freed pass the limit, with upstream's line.  An
+-- entry left in place for a node another process holds open ('SkipHeldNodes')
+-- is not counted, and the sweep goes on.
+removeOne :: HeldNodes -> Store -> Maybe Integer -> Tally -> FilePath -> IO Sweep
+removeOne held store limit tally@(Tally removed freed) path =
+  deleteTree held store freed path >>= \case
+    Nothing -> pure (Swept tally)
+    Just total -> do
+      let counted = Tally (path : removed) total
+      case limit of
+        Just bound | total > bound -> Stopped counted <$ logMessage (stLogger store) (stoppingMessage bound)
+        _ -> pure (Swept counted)
 
 -- | Remove a store directory entry's tree, given the bytes freed so far,
--- with upstream's line for it, and answer the bytes freed with it.
-deleteTree :: Store -> Integer -> FilePath -> IO Integer
-deleteTree store !acc target = do
+-- with upstream's line for it, and answer the bytes freed so far with it:
+-- the tree's size is read as it is removed ('clearTreeCounting'), so a
+-- link a build account planted in it is neither entered nor measured.  A
+-- tree that is not there frees nothing, and one that cannot be removed and
+-- is moved aside frees nothing either.  A tree one of whose nodes another
+-- process holds open and does not let go of ('isHeldOpenError') is
+-- removed as far as the walk got and then, as the 'HeldNodes' given says,
+-- left where it is with a warning that names the node and the answer
+-- 'Nothing' (the entry is removed by a later collection, as a tree with no
+-- registration), or failed with the node's error.  The bytes of the nodes
+-- removed before the held one are not counted.
+deleteTree :: HeldNodes -> Store -> Integer -> FilePath -> IO (Maybe Integer)
+deleteTree held store !acc target = do
   logMessage (stLogger store) (deletingPathMessage (T.pack (takeFileName target)))
-  node <- classifyWalkNode target
-  case node of
-    WalkAbsent -> pure acc
-    _ -> do
-      bytes <- treeBytes target
-      removePathForcibly target
-      pure (acc + bytes)
+  catchJust skipped (Just . (acc +) <$> clearTreeCounting (stLogger store) target) $ \failure ->
+    Nothing <$ logWarning (stLogger store) ("cannot remove '" <> T.pack target <> "' (" <> T.pack (displayException failure) <> "); what is left of it is removed by a later collection")
+  where
+    skipped failure = failure <$ guard (held == SkipHeldNodes && isHeldOpenError failure)
 
--- | The bytes a tree holds, links as leaves: a regular file's size, a
--- symlink's target length (upstream counts a link's @st_size@, which is
--- that), nothing for a directory itself.  Upstream skips files with
--- three or more hard links as shared with its @.links@ optimisation;
--- this store has no such optimisation, so every file counts.
-treeBytes :: FilePath -> IO Integer
-treeBytes path = do
-  node <- classifyWalkNode path
-  case node of
-    WalkRegular -> getFileSize path
-    WalkSymlink -> fromIntegral . BS.length . TE.encodeUtf8 . T.pack <$> getSymbolicLinkTarget path
-    WalkDirectory -> do
-      entries <- listDirectory path
-      foldlM (\ !acc entry -> (acc +) <$> treeBytes (path </> entry)) 0 entries
-    WalkAbsent -> pure 0
+-- | Run a removal, and answer a failure of it for a node another process
+-- holds open and does not let go of ('isHeldOpenError') as the reason a
+-- delete of named paths gives, which says the path is already unregistered.
+failingOnHeldNodes :: IO a -> IO (Either Text a)
+failingOnHeldNodes = fmap (first reason) . tryJust (\failure -> failure <$ guard (isHeldOpenError failure))
+  where
+    reason failure = T.pack (displayException failure) <> "; the path is unregistered, and a later collection removes what is left of its tree"
 
 -- | Upstream's @showBytes@ at 2.24.9: mebibytes to two places.
 showFreedBytes :: Integer -> Text
@@ -1140,7 +1168,7 @@ deleteSpecificPaths held extraRoots targets limit = join <$> inspecting held ext
             | otherwise -> throwError (specificStillAliveMessage (storePathToText defaultStoreDir sp))
           Just visited -> do
             references <- liftIO (Map.fromList <$> traverse (\path -> (,) path <$> referencesOf path) (Set.toList visited))
-            swept <- liftIO (removeClosure store limit tally (referrersFirst references visited))
+            swept <- ExceptT (failingOnHeldNodes (removeClosure store limit tally (referrersFirst references visited)))
             case swept of
               Swept next -> deleteEach live next (Set.union dead visited) rest
               Stopped halted -> pure (tallyResults halted)
@@ -1163,7 +1191,9 @@ deleteSpecificPaths held extraRoots targets limit = join <$> inspecting held ext
 
 -- | Remove the paths of a closure in the order given, each as the sweep
 -- removes an entry, its row and then its tree, and stop after the one
--- that takes the bytes freed above the limit.
+-- that takes the bytes freed above the limit.  A node another process
+-- holds open and does not let go of fails the removal with its error
+-- ('FailOnHeldNodes'): the paths named are the caller's to have removed.
 removeClosure :: Store -> Maybe Integer -> Tally -> [Text] -> IO Sweep
 removeClosure store limit start rows = go start rows
   where
@@ -1171,7 +1201,7 @@ removeClosure store limit start rows = go start rows
       [] -> pure (Swept tally)
       row : rest -> do
         unregisterRow store (Set.fromList rows) row
-        removeOne store limit tally (T.unpack row) >>= \case
+        removeOne FailOnHeldNodes store limit tally (T.unpack row) >>= \case
           Swept next -> go next rest
           stopped@(Stopped _) -> pure stopped
 
@@ -1217,7 +1247,8 @@ deleteStorePathChecked store live (StoreEntryName basename)
   | otherwise = deleteUnderPathLock
   where
     target = unStoreDir (stDir store) </> T.unpack basename
-    deleteUnderPathLock = withLockFile (stLogger store) (target <> lockFileSuffix) $ \_ -> do
+    deleteUnderPathLock = prepareLockDirectory (stDir store) *> withLockFile (stLogger store) (lockFilePathOf (stDir store) (T.unpack basename)) (const deleteChecked)
+    deleteChecked = do
       -- A holder never deletes a lock file (the 'Nix.Store.Lock'
       -- header), and neither does this delete.  A target is one when
       -- stripping the suffix leaves a well-formed store basename AND no
@@ -1250,8 +1281,10 @@ deleteStorePathChecked store live (StoreEntryName basename)
             if onDisk
               then pure True
               else pathIsSymbolicLink target `catch` \(_ :: IOException) -> pure False
-          when treeExisted (removePathForcibly target)
+          cleared <- failingOnHeldNodes (when treeExisted (clearTree (stLogger store) target))
           let rowRemoved = rowResult == RowUnregistered
-          if rowRemoved || treeExisted
-            then pure (Right DeleteOutcome {doRowRemoved = rowRemoved, doTreeRemoved = treeExisted})
-            else pure (Left (basename <> ": not in this store (no registration row, no tree on disk)"))
+          pure $ case cleared of
+            Left reason -> Left reason
+            Right ()
+              | rowRemoved || treeExisted -> Right DeleteOutcome {doRowRemoved = rowRemoved, doTreeRemoved = treeExisted}
+              | otherwise -> Left (basename <> ": not in this store (no registration row, no tree on disk)")

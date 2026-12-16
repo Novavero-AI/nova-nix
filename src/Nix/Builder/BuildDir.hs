@@ -78,13 +78,14 @@ module Nix.Builder.BuildDir
   )
 where
 
-import Control.Exception (IOException, catch, displayException, mask, onException, throwIO)
+import Control.Exception (IOException, catch, displayException, mask, onException)
 import qualified Data.Text as T
 import Nix.Logger (Logger, logMessage, logWarning)
 import Nix.Store.Access (DirAccess (OwnerAccess), createDirectoryWith)
 import Nix.Store.DB (metaDirName)
 import Nix.Store.Path (StoreDir (..), StorePath (spHash))
-import System.Directory (createDirectoryIfMissing, doesPathExist, pathIsSymbolicLink, removePathForcibly, renamePath)
+import Nix.Store.Tree (clearTreeTo, removeTree)
+import System.Directory (createDirectoryIfMissing)
 import System.FilePath (takeDirectory, (</>))
 
 -- | The directory under the store's state directory that holds every
@@ -151,16 +152,7 @@ data BuildEnding
 -- at every build of the derivation, the name being the derivation's.
 -- What cannot be moved either fails with the removal's error.
 clearLeftover :: Logger -> FilePath -> IO ()
-clearLeftover logger path = removePathForcibly path `catch` setAside
-  where
-    setAside (failure :: IOException) = do
-      aside <- freeName (1 :: Int)
-      renamePath path aside `catch` \(_ :: IOException) -> throwIO failure
-      logWarning logger ("cannot remove '" <> T.pack path <> "', which an earlier build left (" <> T.pack (displayException failure) <> "); it is now '" <> T.pack aside <> "'")
-    freeName number = do
-      let candidate = path <> ".leftover." <> show number
-      taken <- (||) <$> doesPathExist candidate <*> pathIsSymbolicLink candidate `catch` \(_ :: IOException) -> pure False
-      if taken then freeName (number + 1) else pure candidate
+clearLeftover logger path = clearTreeTo logger ", which an earlier build left" (takeDirectory path) path
 
 -- | Run a build in its directory ('buildDirFor'), given the derivation's
 -- first output, whose path lock the caller holds, where in the directory
@@ -171,11 +163,14 @@ clearLeftover logger path = removePathForcibly path `catch` setAside
 -- is inside it, so the directory a failed build names is always there.
 -- The build is given the build directory.  When it ends, however it ends,
 -- the directory is removed, unless the build failed under 'KeepFailed';
--- an exception is a failure.  When the creation fails, whatever took the
--- name first is left as it is, since this build did not make it.
--- What it says goes to the logger.
-withBuildDir :: Logger -> StoreDir -> StorePath -> WorkDir -> FailedBuilds -> (a -> BuildEnding) -> (FilePath -> IO a) -> IO a
-withBuildDir logger storeDir firstOutput workDir failedBuilds ending build = do
+-- an exception is a failure.  A directory that is kept is first given to
+-- the function that opens it to those the build asked for, and a failure of
+-- that function only warns, since a directory that stays closed is still
+-- kept.  When the creation fails, whatever took the name first is left as
+-- it is, since this build did not make it.  What it says goes to the
+-- logger.
+withBuildDir :: Logger -> StoreDir -> StorePath -> WorkDir -> FailedBuilds -> (FilePath -> IO ()) -> (a -> BuildEnding) -> (FilePath -> IO a) -> IO a
+withBuildDir logger storeDir firstOutput workDir failedBuilds openKept ending build = do
   createDirectoryIfMissing True (takeDirectory dir)
   clearLeftover logger dir
   mask $ \restore -> do
@@ -192,7 +187,10 @@ withBuildDir logger storeDir firstOutput workDir failedBuilds ending build = do
     leave BuildSucceeded = removeBuildDir dir
     leave BuildFailed = case failedBuilds of
       RemoveFailed -> removeBuildDir dir
-      KeepFailed -> logMessage logger (keptMessage (workDirIn workDir dir))
+      KeepFailed -> do
+        openKept dir `catch` \(failure :: IOException) ->
+          logWarning logger ("cannot open the kept build directory '" <> T.pack dir <> "' to other users (" <> T.pack (displayException failure) <> ")")
+        logMessage logger (keptMessage (workDirIn workDir dir))
 
 -- | The note naming a kept build directory, in upstream's words, the path
 -- in the double quotes upstream puts a path in.
@@ -211,11 +209,11 @@ createBuildDir = createDirectoryWith OwnerAccess
 -- ignoring a filesystem failure to remove it: it runs as the build ends,
 -- where a directory that will not go away must not replace the build's own
 -- outcome, and the next build of the derivation removes what is left.
--- 'removePathForcibly' makes a read-only directory writable before
--- emptying it, as upstream's @deletePath@ does, so a tree the builder
--- copied read-only out of the store goes too.
+-- 'removeTree' removes a read-only tree, so one the builder copied out of
+-- the store goes too, and on Windows it deletes a link the build planted
+-- as the link, never what it leads to.
 removeBuildDir :: FilePath -> IO ()
-removeBuildDir dir = removePathForcibly dir `catch` ignore
+removeBuildDir dir = removeTree dir `catch` ignore
   where
     ignore :: IOException -> IO ()
     ignore _ = pure ()

@@ -921,13 +921,13 @@ testSubstituter = do
         writeFile staleFile "leftover"
         perms <- getPermissions staleFile
         Dir.setPermissions staleFile (Dir.setOwnerWritable False perms)
-        Subst.clearStaleDestination staleRoot
+        Subst.clearStaleDestination testLogger staleRoot
         gone <- Dir.doesPathExist staleRoot
         pure (if gone then Fail "stale tree survived" else Pass),
       -- clearStaleDestination: a missing destination is a no-op
       runTestM "clearStaleDestination missing path no-op" $ do
         tmpBase <- getTemporaryDirectory
-        outcome <- try (Subst.clearStaleDestination (tmpBase </> "nova-nix-test-no-such-dir"))
+        outcome <- try (Subst.clearStaleDestination testLogger (tmpBase </> "nova-nix-test-no-such-dir"))
         pure $ case (outcome :: Either SomeException ()) of
           Right () -> Pass
           Left e -> Fail ("threw: " <> T.pack (show e)),
@@ -942,10 +942,10 @@ testSubstituter = do
             -- a leftover from the previous name would refuse for a
             -- different reason than the one under test.
             unpackFresh name = do
-              Subst.clearStaleDestination dest
+              Subst.clearStaleDestination testLogger dest
               unpackNarEntry tmpSensitivity dest (evil name)
         results <- mapM unpackFresh ["..", ".", "", "a/b", "a\NULb"]
-        Subst.clearStaleDestination dest
+        Subst.clearStaleDestination testLogger dest
         pure $
           if all (\case Left err -> "NAR directory entry name" `T.isInfixOf` err; Right () -> False) results
             then Pass
@@ -1051,7 +1051,7 @@ testSubstituter = do
                 [ ("real", NAR.NarRegular False "contents"),
                   ("link", NAR.NarSymlink "real")
                 ]
-        Subst.clearStaleDestination dest
+        Subst.clearStaleDestination testLogger dest
         result <- unpackNarEntry tmpSensitivity dest tree
         outcome <- case result of
           Right () -> do
@@ -1060,7 +1060,7 @@ testSubstituter = do
           Left _ -> do
             leftBehind <- Dir.doesFileExist (dest </> "link")
             pure (if leftBehind then Fail "failed loudly but left a regular file behind" else Pass)
-        Subst.clearStaleDestination dest
+        Subst.clearStaleDestination testLogger dest
         pure outcome,
       -- unpackNarEntry: a directory-target symlink that sorts BEFORE its
       -- target still gets the directory link flavor (second-pass typing)
@@ -1072,14 +1072,14 @@ testSubstituter = do
                 [ ("alink", NAR.NarSymlink "zdir"),
                   ("zdir", NAR.NarDirectory [("f", NAR.NarRegular False "x")])
                 ]
-        Subst.clearStaleDestination dest
+        Subst.clearStaleDestination testLogger dest
         result <- unpackNarEntry tmpSensitivity dest tree
         outcome <- case result of
           Left _ -> pure Pass -- symlinks unavailable here; the loud failure is the contract
           Right () -> do
             throughLink <- doesDirectoryExist (dest </> "alink")
             pure (if throughLink then Pass else Fail "dir symlink not traversable (wrong flavor)")
-        Subst.clearStaleDestination dest
+        Subst.clearStaleDestination testLogger dest
         pure outcome,
       -- Folding sibling names MATERIALIZE on every platform: true names
       -- via the NTFS per-directory flag on Windows and on any volume the
@@ -1095,7 +1095,7 @@ testSubstituter = do
                 [ ("Foo", NAR.NarRegular False "upper"),
                   ("foo", NAR.NarRegular False "lower")
                 ]
-        Subst.clearStaleDestination dest
+        Subst.clearStaleDestination testLogger dest
         result <- unpackNarEntry tmpSensitivity dest tree
         outcome <- case result of
           Left err -> pure (Fail ("unpack failed: " <> err))
@@ -1115,7 +1115,7 @@ testSubstituter = do
                     -- The hack: the later variant carries the suffix.
                     lower <- BS.readFile (dest </> "foo~nix~case~hack~1")
                     pure (assertEqual "case-hacked name" "lower" lower)
-        Subst.clearStaleDestination dest
+        Subst.clearStaleDestination testLogger dest
         pure outcome,
       -- Every unpack creates exclusively, its root included, as
       -- upstream's restore does: a destination that already holds an
@@ -1138,16 +1138,16 @@ testSubstituter = do
               outcome <- Subst.consumeNarStream tmpSensitivity dest (streamTestNarInfo raw) (CHash.hashBytes raw) source
               pure (either (Left . Subst.attemptFailureMessage) (const (Right ())) outcome)
             strictAndStreamed tree = (,) <$> unpackNarEntry tmpSensitivity dest tree <*> streamInto tree
-        Subst.clearStaleDestination dest
+        Subst.clearStaleDestination testLogger dest
         BS.writeFile dest "old"
         fileOnFile <- strictAndStreamed fileTree
         dirOnFile <- strictAndStreamed dirTree
         keptFile <- BS.readFile dest
-        Subst.clearStaleDestination dest
+        Subst.clearStaleDestination testLogger dest
         createDirectoryIfMissing True dest
         dirOnDir <- strictAndStreamed dirTree
         wroteInto <- Dir.doesPathExist (dest </> "f")
-        Subst.clearStaleDestination dest
+        Subst.clearStaleDestination testLogger dest
         let verdict
               | keptFile /= "old" = Fail "the existing file was written over"
               | wroteInto = Fail "the existing directory was written into"
@@ -1170,12 +1170,12 @@ testSubstituter = do
         if SI.os == "mingw32"
           then Pass <$ putStrLn "  SKIP  a Windows name cannot hold a double quote"
           else do
-            Subst.clearStaleDestination dest
+            Subst.clearStaleDestination testLogger dest
             BS.writeFile dest "old"
             strict <- unpackNarEntry tmpSensitivity dest tree
             source <- chunkReader [raw]
             streamed <- Subst.consumeNarStream tmpSensitivity dest (streamTestNarInfo raw) (CHash.hashBytes raw) source
-            Subst.clearStaleDestination dest
+            Subst.clearStaleDestination testLogger dest
             pure (assertEqual "refusals (strict, streamed)" (Left expected, Left expected) (strict, either (Left . Subst.attemptFailureMessage) (const (Right ())) streamed)),
       -- The exclusive create reaches as far as base's own open on
       -- Windows, where a raw CreateFileW stops at MAX_PATH (260
@@ -1191,14 +1191,14 @@ testSubstituter = do
             leafPath = foldl' (</>) dest (replicate depth component) </> "leaf"
             raw = NAR.serialise tree
             readLeaf = either (pure . Left) (const (Right <$> BS.readFile leafPath))
-        Subst.clearStaleDestination dest
+        Subst.clearStaleDestination testLogger dest
         strict <- unpackNarEntry tmpSensitivity dest tree >>= readLeaf
-        Subst.clearStaleDestination dest
+        Subst.clearStaleDestination testLogger dest
         source <- chunkReader [raw]
         streamed <-
           Subst.consumeNarStream tmpSensitivity dest (streamTestNarInfo raw) (CHash.hashBytes raw) source
             >>= readLeaf . either (Left . Subst.attemptFailureMessage) (const (Right ()))
-        Subst.clearStaleDestination dest
+        Subst.clearStaleDestination testLogger dest
         pure $
           if length leafPath <= 260
             then Fail "the fixture path is not past MAX_PATH"
@@ -1237,13 +1237,13 @@ testSubstituter = do
       runTestM "probeCaseSensitivity agrees with the filesystem" $ do
         tmpBase <- getTemporaryDirectory
         let dir = tmpBase </> "nova-nix-test-case-probe"
-        Subst.clearStaleDestination dir
+        Subst.clearStaleDestination testLogger dir
         createDirectoryIfMissing True dir
         BS.writeFile (dir </> "Probe") "upper"
         BS.writeFile (dir </> "probe") "lower"
         entries <- Dir.listDirectory dir
         probed <- probeCaseSensitivity dir
-        Subst.clearStaleDestination dir
+        Subst.clearStaleDestination testLogger dir
         let observed = if length entries == 2 then CaseSensitive else CaseInsensitive
         pure (assertEqual "probe against the filesystem" observed probed),
       -- Where the volume's serialiser strips the suffix (a folding
@@ -1254,7 +1254,7 @@ testSubstituter = do
         tmpBase <- getTemporaryDirectory
         let dest = tmpBase </> "nova-nix-test-unpack-suffix"
             tree = NAR.NarDirectory [("x~nix~case~hack~1", NAR.NarRegular False "v")]
-        Subst.clearStaleDestination dest
+        Subst.clearStaleDestination testLogger dest
         result <- unpackNarEntry tmpSensitivity dest tree
         outcome <- case (tmpSensitivity, result) of
           (CaseInsensitive, Left _) -> pure Pass
@@ -1263,7 +1263,7 @@ testSubstituter = do
             kept <- BS.readFile (dest </> "x~nix~case~hack~1")
             pure (assertEqual "verbatim where names stay apart" "v" kept)
           (CaseSensitive, Left err) -> pure (Fail ("a volume keeping names apart rejected a legitimate name: " <> err))
-        Subst.clearStaleDestination dest
+        Subst.clearStaleDestination testLogger dest
         pure outcome,
       -- The capability probe itself: NTFS grants the per-directory flag
       -- (CI runners and the dev box run NTFS temp dirs); other
@@ -1271,10 +1271,10 @@ testSubstituter = do
       runTestM "trySetCaseSensitiveDir reflects platform support" $ do
         tmpBase <- getTemporaryDirectory
         let dir = tmpBase </> "nova-nix-test-csdir"
-        Subst.clearStaleDestination dir
+        Subst.clearStaleDestination testLogger dir
         createDirectoryIfMissing True dir
         flagged <- trySetCaseSensitiveDir dir
-        Subst.clearStaleDestination dir
+        Subst.clearStaleDestination testLogger dir
         pure (assertEqual "flag support" (SI.os == "mingw32") flagged),
       -- unpackAndVerify re-serialises the materialized tree and checks it
       -- against the declared hash before returning a registration: a
@@ -1475,10 +1475,10 @@ testSubstituter = do
             outcome <- Subst.consumeNarStream sensitivity dest (streamTestNarInfo raw) (CHash.hashBytes raw) source
             pure (either (Left . Subst.attemptFailureMessage) (const (Right ())) outcome)
           readBack unpack = do
-            Subst.clearStaleDestination dest
+            Subst.clearStaleDestination testLogger dest
             result <- unpack
             onDisk <- either (pure . Left) (const (Right <$> NAR.serialiseFromPath dest)) result
-            Subst.clearStaleDestination dest
+            Subst.clearStaleDestination testLogger dest
             pure onDisk
       strict <- readBack (unpackNarEntry sensitivity dest tree)
       viaStream <- readBack streamed

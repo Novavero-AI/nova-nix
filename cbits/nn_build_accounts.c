@@ -1086,8 +1086,10 @@ static DWORD rebuild_dacl(PACL old, PSID group, DWORD mask, int add,
 #define DACL_INHERITANCE_CONTROL (SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED)
 
 /* Give the open directory the list DACL in place of its own, and nothing
- * else of its security.  SetKernelObjectSecurity sets the directory the
- * handle is open to and nothing more.  Neither SetNamedSecurityInfo nor
+ * else of its security.  SetKernelObjectSecurity writes the list to the
+ * directory the handle is open to and passes none of its entries to the
+ * children, whose inherited entries the system only freezes as their own,
+ * with their lists protected.  Neither SetNamedSecurityInfo nor
  * SetSecurityInfo is used, since both propagate the inheritable entries of
  * the list they set to the existing children of the directory and so rewrite
  * the inherited entries of everything below it, which on the root of the
@@ -1291,7 +1293,7 @@ static int is_no_entry_name(const wchar_t *name, size_t chars) {
  * (ERROR_DIRECTORY), so that nothing below the root is reached by a path
  * that a link could redirect, and the volume it is on must be NTFS
  * (ERROR_NOT_SUPPORTED), whose descriptors and hard links the password file
- * relies on.  A directory above the root is not looked at. */
+ * relies on, and local: a volume of a file server is refused as well.  A directory above the root is not looked at. */
 static DWORD open_state(const wchar_t *root, const wchar_t *below,
                         void **directory, const char **failed) {
   void *current = NULL;
@@ -1330,7 +1332,9 @@ static DWORD open_state(const wchar_t *root, const wchar_t *below,
   if (error == ERROR_SUCCESS) {
     error = nn_node_volume(current, &volume, failed);
     if (error == ERROR_SUCCESS && volume != NN_VOLUME_NTFS) {
-      *failed = "the volume of the state directory is not NTFS";
+      *failed = volume == NN_VOLUME_REMOTE
+                    ? "the state directory is on a remote volume"
+                    : "the volume of the state directory is not NTFS";
       error = ERROR_NOT_SUPPORTED;
     }
   }
@@ -1621,7 +1625,8 @@ static DWORD write_all(HANDLE file, const unsigned char *bytes,
  * to read its attributes and to delete it.  Where EXPECTED is not NULL, it
  * is the identity of a regular file with one name, and an entry that is not
  * that file is not deleted (NN_BUILD_NOT_STAGED_FILE).  An entry that is not
- * there is deleted. */
+ * there is deleted, and one that another process holds an oplock on and does
+ * not let go of is not (NN_NODE_HELD). */
 static DWORD delete_entry(void *directory, const wchar_t *name,
                           const unsigned long long *expected,
                           const char **failed) {

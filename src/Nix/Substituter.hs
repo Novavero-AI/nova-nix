@@ -247,6 +247,7 @@ import Nix.Store (AddressedPath (..), ArchiveEnd (..), CaseSensitivity, NarStrea
 import Nix.Store.DB (PathRegistration (..), RegistrationTime (..), Ultimate (..))
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Path (StoreDir, StorePath (spHash, spName), defaultStoreDir, parseStorePathBaseName, storePathHashLen, storePathToFilePath, storePathToText)
+import Nix.Store.Tree (clearTree, removeTree)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Bzip2 as Bzip2
 import qualified NovaCache.Hash as Hash
@@ -1013,7 +1014,7 @@ unpackVerifiedNar store sp verified refs deriver sigs arrived =
         fmap
           Right
           ( do
-              clearStaleDestination destPath
+              clearStaleDestination (stLogger store) destPath
               unpackNarEntry (stCaseSensitivity store) destPath narEntry
           )
           `catchSync` (pure . Left)
@@ -1036,7 +1037,7 @@ unpackVerifiedNar store sp verified refs deriver sigs arrived =
               else checkRegistrableAddress store sp refs destPath (verifiedNarAddress verified)
           case addressed of
             Left err -> do
-              Dir.removePathForcibly destPath
+              removeTree destPath
               pure (SubstError err)
             Right address ->
               pure $
@@ -1346,7 +1347,7 @@ streamNarIntoStore :: OpenedCache -> Store -> StorePath -> NarInfo.NarInfo -> IO
 streamNarIntoStore cache store sp narInfo = case preflight of
   Left err -> pure (Left (FatalFailure err))
   Right (declaredDigest, refs, deriver, signatures, downloadCap) -> do
-    clearStaleDestination (storePathToFilePath (stDir store) sp)
+    clearStaleDestination (stLogger store) (storePathToFilePath (stDir store) sp)
     tryAttempt $
       readCacheFile cache (NarInfo.niUrl narInfo) $ \body -> do
         source <- cappedBodySource downloadCap body
@@ -1420,7 +1421,7 @@ compressionOverheadDivisor = 64
 -- survives at the store path.
 materializeNarFromSource :: Store -> StorePath -> NarInfo.NarInfo -> Hash.NixHash -> [StorePath] -> Maybe Text -> Set Signature -> IO BS.ByteString -> IO (Either AttemptFailure PathRegistration)
 materializeNarFromSource store sp narInfo declaredDigest refs deriver signatures source =
-  materialize `onException` Dir.removePathForcibly destPath
+  materialize `onException` removeTree destPath
   where
     destPath = storePathToFilePath (stDir store) sp
     materialize = do
@@ -1429,7 +1430,7 @@ materializeNarFromSource store sp narInfo declaredDigest refs deriver signatures
           consumeNarStream (stCaseSensitivity store) destPath narInfo declaredDigest
       case streamed of
         Left err -> do
-          Dir.removePathForcibly destPath
+          removeTree destPath
           pure (Left err)
         Right narByteCount -> do
           canonicalizeMetadata destPath
@@ -1450,7 +1451,7 @@ materializeNarFromSource store sp narInfo declaredDigest refs deriver signatures
               else checkRegistrableAddress store sp refs destPath (NarInfo.niCA narInfo)
           case addressed of
             Left err -> do
-              Dir.removePathForcibly destPath
+              removeTree destPath
               pure (Left (FatalFailure err))
             Right address ->
               pure $
@@ -1745,12 +1746,13 @@ parseDeriver storeDir (Just txt)
 -- failed registration) between 'canonicalizeMetadata' here and the
 -- caller's 'Nix.Store.DB.registerPaths' leaves a read-only, unregistered
 -- tree; unpacking over it would then fail with permission-denied on every
--- retry, permanently wedging substitution of that path.
--- 'Dir.removePathForcibly' clears read-only marks and accepts a missing
--- path, so the fresh unpack always starts from a clean slate.
+-- retry, permanently wedging substitution of that path.  'clearTree'
+-- removes a read-only tree and accepts a missing path, and moves aside a
+-- tree some node of which a build account made and the service cannot
+-- delete, so the fresh unpack always starts from a clean slate.
 -- Substitution callers reach this only holding the path's exclusive
 -- lock ('underPathLock', 'unpackVerifiedNar'): unlocked, this deletion is
 -- exactly the race that lets one process remove a tree another just
 -- registered.
-clearStaleDestination :: FilePath -> IO ()
-clearStaleDestination = Dir.removePathForcibly
+clearStaleDestination :: Logger -> FilePath -> IO ()
+clearStaleDestination = clearTree

@@ -23,24 +23,22 @@
 #include <stdint.h>
 #include <wchar.h>
 
+#include "nn_status.h"
+
 /* What a call answers where there is no Windows: the value of Windows'
  * ERROR_CALL_NOT_IMPLEMENTED. */
 #define NN_SLOT_NOT_ON_WINDOWS 120UL
 
-/* The errors nn_slot_logon answers for an account it logged on and will
- * not give: errors of its own, which no Windows call answers (bit 29 of a
- * Win32 error marks an application's).  The account is the service's own,
- * or its token is a member of Administrators, a group that can change the
- * store; or it holds a privilege a standard user's token does not
- * (*why names the first), or a group other than the ones a batch logon of
- * a local account holds and the build accounts' group (*why names the
- * first), or runs above the Medium integrity level, as a process that may
- * act outside its own build could.  No slot may be any of them. */
-#define NN_SLOT_OWN_ACCOUNT 0x20000001UL
-#define NN_SLOT_ADMINISTRATOR 0x20000002UL
-#define NN_SLOT_PRIVILEGED 0x20000003UL
-#define NN_SLOT_INTEGRITY 0x20000004UL
-#define NN_SLOT_GROUP 0x20000005UL
+/* NN_SLOT_OWN_ACCOUNT, NN_SLOT_ADMINISTRATOR, NN_SLOT_PRIVILEGED,
+ * NN_SLOT_INTEGRITY and NN_SLOT_GROUP (nn_status.h) are the errors
+ * nn_slot_logon answers for an account it logged on and will not give.  The
+ * account is the service's own, or its token is a member of Administrators,
+ * a group that can change the store; or it holds a privilege a standard
+ * user's token does not (*why names the first), or a group other than the
+ * ones a batch logon of a local account holds and the build accounts' group
+ * (*why names the first), or runs above the Medium integrity level, as a
+ * process that may act outside its own build could.  No slot may be any of
+ * them. */
 
 /* Log the local account NAME on with PASSWORD as a batch job, as one
  * build's logon, given the SID, in the string form, of the build accounts'

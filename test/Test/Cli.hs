@@ -97,7 +97,7 @@ import Nix.Json (Json (..), parseJson)
 import Nix.Key (ed25519SeedBytes)
 import Nix.Parser (ParseWarning (..), renderParseWarning)
 import qualified Nix.Profile.Generation as Gen
-import Nix.Store (Store (..), addToStore, canonicalStoreDir, canonicalizeMetadata, closeStore, gcRootsDir, isValid, openStore)
+import Nix.Store (Store (..), addToStore, canonicalStoreDir, canonicalizeMetadata, closeStore, gcRootsDir, isValid, openStore, pathLockFilePath)
 import Nix.Store.Access (ConfigPlace (..))
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (executablePermissions, readOnlyPermissions)
@@ -837,12 +837,11 @@ testE2E = withTestShell $ \shell -> do
             pure (Fail ("build failed (" <> T.pack (show code) <> "): " <> bytesText msg))
           Right (BuildSuccess sp, store) -> do
             closeStore store
-            let outPath = storePathToFilePath (StoreDir tmpStore) sp
-            locked <- Dir.doesFileExist (outPath <> ".lock")
+            locked <- Dir.doesFileExist (pathLockFilePath (StoreDir tmpStore) sp)
             pure $
               if locked
                 then Pass
-                else Fail "no lock file beside the built output"
+                else Fail "no lock file for the built output"
         forceRemoveIfExists tmpStore
         forceRemoveIfExists (tmpBase </> "nova-nix-e2e-tmp")
         pure ret,

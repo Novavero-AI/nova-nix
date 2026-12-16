@@ -11322,7 +11322,7 @@ testBuilder = withTestShell $ \shell -> do
             Proc.callProcess "chflags" ["uchg", dir </> "stuck" </> "f"]
             -- The flag comes off whatever happens, so the store can go.
             ( do
-                ran <- withBuildDir testLogger storeDir firstOutput WorksInBuildDir RemoveFailed (const BuildSucceeded) Dir.doesDirectoryExist
+                ran <- withBuildDir testLogger storeDir firstOutput WorksInBuildDir RemoveFailed (const (pure ())) (const BuildSucceeded) Dir.doesDirectoryExist
                 movedAside <- Dir.doesPathExist (aside </> "stuck" </> "f")
                 pure (assertEqual "the build" True ran `andThen` assertEqual "moved aside" True movedAside)
               )

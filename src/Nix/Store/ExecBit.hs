@@ -6,9 +6,10 @@
 -- extension, not a real bit, so a NAR round-trip through it loses
 -- executability and the substituter rejects a mismatched hash. The bit is
 -- instead stored in an NTFS alternate data stream ('execStreamName') whose
--- presence is the bit: set before a store path is sealed read-only, and
--- carried across copies explicitly since 'Dir.copyFile' drops it. On Unix
--- this all collapses to the mode bit.
+-- presence is the bit and whose bytes are always 'execStreamContent': set
+-- before a store path is sealed read-only, and carried across copies
+-- explicitly since 'Dir.copyFile' drops it. On Unix this all collapses to
+-- the mode bit.
 module Nix.Store.ExecBit
   ( ownerExecuteBit,
     isExecutable,
@@ -20,6 +21,7 @@ module Nix.Store.ExecBit
     withNarSource,
     narHashOfPath,
     execStreamName,
+    execStreamContent,
   )
 where
 
@@ -45,6 +47,13 @@ ownerExecuteBit = 6
 -- another tool's stream.
 execStreamName :: String
 execStreamName = "nova.exec"
+
+-- | What the stream that marks a file executable holds.  Only its presence
+-- says anything, so a store node's stream holds these bytes and no others,
+-- and a build's own bytes in it are replaced when the node is made
+-- canonical.
+execStreamContent :: BS.ByteString
+execStreamContent = BS8.pack "1"
 
 -- | Whether the exec bit needs the stream representation.  A plain
 -- comparison rather than CPP: the same binary is not built for both, but
@@ -96,7 +105,7 @@ markExecutableOsPath path
       bracket_
         (unless writable (OsDir.setPermissions path (Dir.setOwnerWritable True perms)))
         (unless writable (OsDir.setPermissions path perms))
-        (BS8.writeFile streamPath (BS8.pack "1"))
+        (BS.writeFile streamPath execStreamContent)
   | otherwise = do
       perms <- OsDir.getPermissions path
       OsDir.setPermissions path (Dir.setOwnerExecutable True perms)
