@@ -2946,9 +2946,10 @@ jobs:
       # bin/ beside share/, the layout a release archive ships, which
       # .github/executables/stage.sh lays out: the data dir Cabal compiles in
       # is in this runner's Cabal store, which the runners below do not have,
-      # and they fetch the package set's sources through <nix/fetchurl.nix>
-      # and run develop with get-env.sh, both from share/.  nova-nix.exe needs
-      # no DLL beyond Windows' own, so bin/ and share/ are all of it.
+      # and they fetch the package set's sources through <nix/fetchurl.nix>,
+      # and E2E (Windows) runs develop with get-env.sh, both from share/.
+      # nova-nix.exe needs no DLL beyond Windows' own, so bin/ and share/ are
+      # all of it.
       - name: Stage nova-nix
         shell: bash
         run: .github/executables/stage.sh staged
@@ -3064,6 +3065,122 @@ jobs:
       - name: Run the package set's Hello check
         shell: bash
         run: bash "$RUNNER_TEMP/nova-pkgs/tests/hello-windows.sh" "$RUNNER_TEMP/bin/nova-nix.exe"
+
+      # While the public cache lacks a rung of the toolchain, the Hello check
+      # builds no Hello, and develop over the stdenv would build what it needs
+      # from the seed, so the next step runs only where Hello's output is in
+      # the store.  The Hello is tests/ladder/stdenv.nix's, which forbids
+      # substitutes, so it is not the package set's own hello derivation.
+      # This step writes the expression the next one enters, and checks the
+      # Hello that expression puts in its build inputs, so the Hello looked
+      # for is the shell's by construction.  The expression goes into the
+      # package set's copy to import it by relative paths.
+      - name: Find the Hello the Hello check built
+        id: hello
+        shell: bash
+        working-directory: ${{ runner.temp }}/nova-pkgs
+        run: |
+          set -euo pipefail
+          cat > develop.nix <<'EOF'
+          let
+            hello = (import ./tests/ladder/stdenv.nix).hello;
+          in
+          {
+            inherit hello;
+            shell = (import ./. { }).stdenv.mkDerivation {
+              name = "develop-ci";
+              buildInputs = [ hello ];
+              probePhase = ''
+                declare -F genericBuild > /dev/null && echo "genericBuild is defined"
+                [ -d "$NIX_BUILD_TOP" ] && echo "NIX_BUILD_TOP is a directory"
+              '';
+            };
+          }
+          EOF
+          out=$("$RUNNER_TEMP/bin/nova-nix.exe" eval --raw --expr '(import ./develop.nix).hello.outPath')
+          name=${out##*/}
+          if [[ ! $name =~ ^[0-9a-df-np-sv-z]{32}-.+$ ]]; then
+            echo "::error::Hello's output path evaluated to $out, which names no store path"
+            exit 1
+          fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          if [ -d "C:/nix/store/$name" ]; then
+            echo 'built=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'built=false' >> "$GITHUB_OUTPUT"
+            echo "::notice::Hello's output $name is not in C:/nix/store, so develop was not run over the stdenv"
+          fi
+
+      # develop enters the package set's stdenv, whose bash runs nixpkgs'
+      # setup.sh.  The shell sets the captured environment and then runs the
+      # command in its place, so the command finds Hello on the PATH setup.sh
+      # built from the build inputs and inherits the exported variables but
+      # not the functions, and develop exits with its status.  A phase runs
+      # in the shell itself, where setup.sh's genericBuild is defined and
+      # the rcfile's mktemp has made NIX_BUILD_TOP.  nova-nix runs with
+      # Windows' own directories as its PATH, as when started from cmd or
+      # PowerShell, so a command the stdenv's PATH lacks is not found in Git
+      # for Windows' usr/bin.  The rcfile runs commands of its own, mktemp
+      # among them, and a shell that lacks one says so on stderr and goes on,
+      # so stderr is read for it.  Only the capture derivation is built, and
+      # nothing is fetched.
+      - name: develop and print-dev-env run over the package set's stdenv
+        if: steps.hello.outputs.built == 'true'
+        timeout-minutes: 10
+        shell: bash
+        working-directory: ${{ runner.temp }}/nova-pkgs
+        env:
+          NIX_CONFIG: substituters =
+          HELLO_NAME: ${{ steps.hello.outputs.name }}
+        run: |
+          set -euo pipefail
+          exe="$RUNNER_TEMP/bin/nova-nix.exe"
+          root=$(cygpath -u "$SYSTEMROOT")
+          windows_path="$root/System32:$root"
+
+          # Leaves nova-nix's exit status in $status, its standard output in
+          # $output with the carriage returns of Windows' programs dropped,
+          # and its standard error in develop.err.
+          run() {
+            status=0
+            output=$(PATH=$windows_path "$exe" "$@" 2> develop.err | tr -d '\r') || status=$?
+          }
+
+          fail() {
+            cat develop.err
+            printf '%s\n' "$output"
+            echo "::error::$1"
+            exit 1
+          }
+
+          # check NAME STATUS LINE...: fails the step unless the last run
+          # exited with STATUS, reported no missing command, and printed a
+          # line for each LINE, a regular expression a whole line matches.
+          check() {
+            local name=$1 expected=$2 line
+            shift 2
+            if [ "$status" -ne "$expected" ]; then
+              fail "$name exited $status, expected $expected"
+            fi
+            if grep -q 'command not found' develop.err; then
+              fail "$name said a command was not found"
+            fi
+            for line in "$@"; do
+              if ! grep -qxE -- "$line" <<<"$output"; then
+                fail "$name printed no line matching '$line'"
+              fi
+            done
+            echo "ok    $name"
+          }
+
+          run develop ./develop.nix -A shell --command bash -c 'hello && exit 7'
+          check 'develop --command' 7 'Hello, world!'
+
+          run develop ./develop.nix -A shell --phase probe
+          check 'develop --phase' 0 'genericBuild is defined' 'NIX_BUILD_TOP is a directory'
+
+          run print-dev-env ./develop.nix -A shell
+          check 'print-dev-env' 0 'genericBuild \(\)' "PATH='.*$HELLO_NAME/bin.*'"
 
   # ---------------------------------------------------------------------------
   # End-to-end (Linux): the full binary-cache loop against a real
