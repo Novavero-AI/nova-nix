@@ -1616,44 +1616,6 @@ static DWORD write_all(HANDLE file, const unsigned char *bytes,
   return ERROR_SUCCESS;
 }
 
-/* FILE_DISPOSITION_INFO_EX of the Windows SDK's winbase.h and the class of
- * SetFileInformationByHandle that takes it, which asks for a deletion with
- * flags, and the flags of its Flags field.  MinGW's headers define them only
- * for a _WIN32_WINNT that names Windows 10, and this file names Vista, so
- * they are defined here under names of their own.  The values are fixed
- * ABI. */
-enum { NN_FILE_DISPOSITION_INFO_EX_CLASS = 21 };
-#define NN_FILE_DISPOSITION_FLAG_DELETE 0x00000001UL
-#define NN_FILE_DISPOSITION_FLAG_POSIX_SEMANTICS 0x00000002UL
-#define NN_FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE 0x00000010UL
-
-typedef struct nn_file_disposition_info_ex {
-  DWORD flags;
-} nn_file_disposition_info_ex;
-
-/* Mark the open file for deletion.  The name leaves its directory at once,
- * as a POSIX unlink does, where every other process that holds the file open
- * shares delete access (a holder that does not refuses the deletion), and a
- * read-only file is deleted as it is, so that no attribute of an entry that
- * this library did not make is ever written.  The mark is on the file the
- * handle is open to: a link is deleted as itself, and nothing it leads to
- * is.  Windows 10 version 1809 or later, as the rename of the password file
- * is. */
-static DWORD mark_for_deletion(HANDLE file, const char **failed) {
-  nn_file_disposition_info_ex disposition;
-
-  disposition.flags = NN_FILE_DISPOSITION_FLAG_DELETE |
-                      NN_FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
-                      NN_FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
-  if (!SetFileInformationByHandle(
-          file, (FILE_INFO_BY_HANDLE_CLASS)NN_FILE_DISPOSITION_INFO_EX_CLASS,
-          &disposition, sizeof disposition)) {
-    *failed = "SetFileInformationByHandle(FileDispositionInfoEx)";
-    return GetLastError();
-  }
-  return ERROR_SUCCESS;
-}
-
 /* Delete the entry NAME of the open directory, as itself: opened with the
  * two rights its directory grants whatever the file's own access list says,
  * to read its attributes and to delete it.  Where EXPECTED is not NULL, it
@@ -1679,7 +1641,7 @@ static DWORD delete_entry(void *directory, const wchar_t *name,
     error = require_staged(entry, expected, failed);
   }
   if (error == ERROR_SUCCESS) {
-    error = mark_for_deletion(entry, failed);
+    error = nn_node_delete(entry, failed);
   }
   CloseHandle(entry);
   return error;
@@ -1747,7 +1709,7 @@ unsigned long nn_build_file_stage(const wchar_t *root, const wchar_t *below,
       const char *ignored = NULL;
 
       memset(identity, 0, IDENTITY_PARTS * sizeof *identity);
-      mark_for_deletion(file, &ignored);
+      nn_node_delete(file, &ignored);
     }
     if (!CloseHandle(file) && error == ERROR_SUCCESS) {
       *failed = "CloseHandle";

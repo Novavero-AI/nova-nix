@@ -268,6 +268,12 @@ unsigned long nn_account_is_administrator(const wchar_t *sid, int *member,
 unsigned long nn_node_open(const wchar_t *path, void **node,
                            const char **failed);
 
+/* Open the node at path, a link not followed, as nn_node_open does, for the
+ * access given (winnt.h's rights, ORed) in place of the access that asks
+ * for.  The directory flag is always given, so a directory opens too. */
+unsigned long nn_node_open_access(const wchar_t *path, unsigned long access,
+                                  void **node, const char **failed);
+
 /* Open the entry of the directory whose handle is parent that has the file
  * ID given, as listed by nn_node_children, a link not followed, with the
  * rights nn_node_open asks for; the right to list is asked for only where
@@ -330,6 +336,45 @@ unsigned long nn_node_entry(void *parent, const wchar_t *name, int mode,
  * nn_node_entry: a path or a stream is ERROR_INVALID_NAME. */
 unsigned long nn_node_rename(void *node, void *directory, const wchar_t *name,
                              const char **failed);
+
+/* Delete the node, which was opened with DELETE, as a POSIX unlink does: the
+ * name leaves its directory at once where every other process that holds
+ * the file open shares delete access (a holder that does not refuses the
+ * deletion), and a read-only node is deleted as it is, its attribute never
+ * written.  The mark is on the file the handle is open to: a link is deleted
+ * as itself and nothing it leads to is.  A directory must be empty.  The
+ * operation is Windows 10 version 1809's. */
+unsigned long nn_node_delete(void *node, const char **failed);
+
+/* The length in bytes of the file the node is. */
+unsigned long nn_node_size(void *node, unsigned long long *size,
+                           const char **failed);
+
+/* Read up to length bytes of the file the node is, from its start, into
+ * buffer, and say in *got how many were read: fewer than length where the
+ * file ends first.  The node was opened to read in order, which is to say
+ * with SYNCHRONIZE as well. */
+unsigned long nn_node_read_into(void *node, void *buffer,
+                                unsigned long long length,
+                                unsigned long long *got, const char **failed);
+
+/* Make the file the node is hold the length bytes at bytes and nothing
+ * else: they are written from its start, and it ends where they do.  The
+ * node was opened to write in order. */
+unsigned long nn_node_write(void *node, const void *bytes,
+                            unsigned long long length, const char **failed);
+
+/* Set or clear the read-only attribute of the node, whose other attributes
+ * stay as they are.  The node was opened with FILE_READ_ATTRIBUTES and
+ * FILE_WRITE_ATTRIBUTES. */
+unsigned long nn_node_set_read_only(void *node, int read_only,
+                                    const char **failed);
+
+/* Set the modification time of the node, as a Windows file time (100
+ * nanosecond ticks from 1601), leaving every other time and attribute as it
+ * is.  The node was opened with FILE_WRITE_ATTRIBUTES. */
+unsigned long nn_node_set_write_time(void *node, unsigned long long ticks,
+                                     const char **failed);
 
 /* The identity of the file the node is: the serial number of its volume
  * and its 128-bit file ID, as two 64-bit halves, which together tell it
