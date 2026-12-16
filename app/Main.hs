@@ -23,13 +23,15 @@ import Control.Exception
     handleJust,
     try,
   )
-import Control.Monad (foldM_, forM_, mfilter, unless, void, when, (>=>))
-import Control.Monad.Except (ExceptT (..), runExceptT)
+import Control.Monad (filterM, foldM_, forM_, mfilter, unless, void, when, (>=>))
+import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
+import Control.Monad.Trans (lift)
 import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BC
 import Data.Char (isDigit)
+import Data.Either (fromRight)
 import Data.Foldable (traverse_)
 import Data.IORef (readIORef)
 import Data.Int (Int32)
@@ -110,7 +112,10 @@ import Nix.Cli.Reference
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.BuildAccounts
-  ( defaultSlotCount,
+  ( ConfigPlaces (..),
+    DenyTarget (ProgramData),
+    defaultSlotCount,
+    denyDirectory,
     groupName,
     parseSlotCount,
     passwordFilePath,
@@ -161,6 +166,7 @@ import Nix.Daemon.ServiceInstall
     Removal (..),
     installService,
     serviceAccount,
+    serviceEnvironmentVariable,
     uninstallService,
   )
 import Nix.Daemon.StoreChoice
@@ -419,7 +425,7 @@ import Nix.Store
     upstreamManagedRefusal,
     useStoreFileMask,
   )
-import Nix.Store.Access (checkServiceBinary, probeStoreWriting)
+import Nix.Store.Access (CheckedFor (..), ConfigFileRead (..), ConfigPlace (..), checkServiceBinary, configFileName, probeStoreWriting, readConfigFileChecked)
 import Nix.Store.DB (metaDirName)
 import Nix.Store.Ops
   ( Derivers (..),
@@ -621,7 +627,7 @@ main = withUtf8Console $ \console -> do
   args <- getArgs
   dataDir <- resolveDataDir
   opts <- either (failWith . T.pack) pure (parseArgs args)
-  (configured, assignedBySources) <- loadNixConfig
+  (configured, assignedBySources) <- loadNixConfig (configReadFor opts) >>= either (configStop opts) pure
   config <- withCommandLineFeatures opts configured
   openings <- commandOpenings
   let assigned = assignedBySources <> Config.assignedSettings (cliAssignments opts)
@@ -1855,25 +1861,103 @@ buildModeFor opts
   | optCheck opts = BuildCheck
   | otherwise = BuildNormal
 
+-- | How the system @nix.conf@ is read: as any other file, or, for the daemon
+-- service, through a handle that is checked.
+data ConfigRead = ReadPlainly | ReadChecked
+
+-- | How a command reads the system configuration: the daemon, which obeys
+-- what it holds, reads it checked, and any other command reads the file as it
+-- reads any other.
+configReadFor :: CliOpts -> ConfigRead
+configReadFor opts = case optCommand opts of
+  CmdDaemon {} -> ReadChecked
+  _ -> ReadPlainly
+
+-- | Why the configuration cannot be loaded: the daemon service refuses the
+-- system file, or a file it includes, or a command cannot read its
+-- configuration.
+data ConfigStop
+  = -- | The service cannot trust the system configuration, or cannot check
+    -- it, and why.  Nothing of what it holds was parsed.
+    ConfigUntrusted !T.Text
+  | -- | A file read does not parse, or a path cannot be read, and why.
+    ConfigFailed !T.Text
+
 -- | Resolve nix.conf from the system file, the user-file cascade and
 -- @NIX_CONFIG@, the file locations coming from the environment and the
 -- platform's XDG defaults, and which settings those sources set.  A file
 -- that cannot be read is absent, but one that is read and does not parse
 -- is a hard error, so a malformed security-relevant setting cannot pass
--- for no setting.  The warnings applying the settings gave are reported
--- first, those before a refusal included, as upstream gives them while
--- it reads them.
-loadNixConfig :: IO (NixConfig, Config.AssignedSettings)
-loadNixConfig = do
-  locations <- configLocations
+-- for no setting; the error is the result, which 'configFailure' reports.
+-- The warnings applying the settings gave are reported first, those before a
+-- refusal included, as upstream gives them while it reads them.  With
+-- 'ReadChecked' the system file and the files it includes are read once,
+-- through handles that are checked ('checkedSystemSources'), before any
+-- source is parsed: where the service cannot trust one of them, or the place
+-- the system configuration is kept, the result says so, nothing from a refused
+-- file is read, and no source is parsed or applied, since settings from a file
+-- another account could have written would otherwise be applied, or reported
+-- on, before the refusal.  What the
+-- settings come from is what was checked, and a file of the system source the
+-- checked reads do not hold is a refusal and never a read as any other file
+-- is read.
+loadNixConfig :: ConfigRead -> IO (Either ConfigStop (NixConfig, Config.AssignedSettings))
+loadNixConfig mode = do
+  platformFolder <- platformSystemConfDir
+  locations <- configLocationsFor platformFolder
   nixConfigBytes <- configVariable nixConfigVar
-  paths <- either configError pure (Config.configFilePaths locations)
-  (warnings, loaded) <- Config.loadConfigAssigned readConfigFile paths nixConfigBytes
-  logger <- cliLogger
-  mapM_ (logWarning logger) warnings
-  either configError pure loaded
+  case (Config.configFilePaths locations, Config.systemConfigFile locations) of
+    (Left why, _) -> pure (Left (ConfigFailed why))
+    (_, Left why) -> pure (Left (ConfigFailed why))
+    (Right paths, Right systemFile) -> do
+      installed <- traverse OP.decodeFS (either (const Nothing) Just platformFolder)
+      checked <- case (mode, systemFile) of
+        (ReadChecked, Just file) -> Config.checkedSystemSources (checkedReaders ForDaemon installed) file
+        _ -> pure (Config.CheckedSources Map.empty [])
+      let unplaced = [why | isNothing systemFile, ReadChecked <- [mode], Left why <- [platformFolder]]
+      case unplaced <> Config.checkedRefusals checked of
+        refusal : _ -> pure (Left (ConfigUntrusted refusal))
+        [] -> do
+          let readerFor :: OsPath -> OsPath -> ExceptT T.Text IO (Either Config.ConfigReadFailure BS.ByteString)
+              readerFor name
+                | isChecked name = \path -> maybe (throwError (notChecked path)) pure (Map.lookup path (Config.checkedFiles checked))
+                | otherwise = lift . readConfigFile
+              isChecked name = case mode of
+                ReadChecked -> Just name == systemFile
+                ReadPlainly -> False
+          loaded <- runExceptT (Config.loadConfigAssignedWith readerFor paths nixConfigBytes)
+          case loaded of
+            Left refusal -> pure (Left (ConfigUntrusted refusal))
+            Right (warnings, result) -> do
+              logger <- cliLogger
+              mapM_ (logWarning logger) warnings
+              pure (first ConfigFailed result)
   where
-    configError = failWith . ("error: " <>)
+    notChecked path = "the system configuration file " <> T.pack (show path) <> " was not read through a checked handle, so it cannot be trusted"
+
+-- | End a command whose configuration cannot be loaded, with the reason: a
+-- configuration the daemon service cannot trust ends it with
+-- 'untrustedConfigStatus', as 'refuseConfig' says, and one that cannot be
+-- read is a failure ('configFailure').
+configStop :: CliOpts -> ConfigStop -> IO a
+configStop opts stop = case stop of
+  ConfigFailed why -> configFailure opts why
+  ConfigUntrusted why ->
+    withServiceHost serviceName (\host -> cliLogger >>= \logger -> refuseConfig (hostLogger host logger) why)
+      >>= maybe (exitWithStatus untrustedConfigStatus) pure
+
+-- | End a command whose configuration cannot be read, with the reason.  A
+-- command says it on stderr as @error: @ and exits 1.  The daemon service has
+-- no stderr, so it says it in the event log, as its other refusals are said
+-- ('refuseDaemon').
+configFailure :: CliOpts -> T.Text -> IO a
+configFailure opts why = case optCommand opts of
+  CmdDaemon {} -> withServiceHost serviceName daemonConfigFailure >>= maybe (exitWithStatus ordinaryFailureStatus) pure
+  _ -> failWith ("error: " <> why)
+  where
+    daemonConfigFailure host = case host of
+      InConsole -> failWith ("error: " <> why)
+      AsService -> cliLogger >>= \logger -> refuseDaemon host (hostLogger host logger) ("daemon: " <> why)
 
 -- | The configuration with each @--extra-experimental-features@ value's
 -- features added, as upstream applies a setting flag over the files, and
@@ -1922,9 +2006,11 @@ variableHostPath name value =
 -- config home, the @directory@ package's own mapping): the system file is
 -- @%ProgramData%\\nix\\nix.conf@, the all-users application data directory
 -- being where Windows keeps machine-wide application configuration (it is
--- also where @directory@ maps the system-wide XDG dirs), and there is no
--- system file when @%ProgramData%@ is unset; the dirs default to none,
--- because the one Windows directory that answers to them is already the
+-- also where @directory@ maps the system-wide XDG dirs), named by the
+-- known folder Windows reports ('platformSystemConfDir'), moved by
+-- @NIX_CONF_DIR@ where that is set, and there is no system file when the
+-- folder cannot be found and @NIX_CONF_DIR@ is not set; the dirs default to
+-- none, because the one Windows directory that answers to them is already the
 -- system file, and a file read twice applies its @extra-@ settings twice.
 -- The config home comes from @directory@ (@~\/.config@ on Unix,
 -- @%APPDATA%@ on Windows, @XDG_CONFIG_HOME@ only when it is absolute); the
@@ -1933,9 +2019,13 @@ variableHostPath name value =
 -- XDG spec says a relative entry is ignored.  @NIX_CONFIG_HOME@, which
 -- takes the config home's place, is carried as its bytes.
 configLocations :: IO Config.ConfigLocations
-configLocations = do
+configLocations = platformSystemConfDir >>= configLocationsFor
+
+-- | The locations where the platform's machine-wide config directory is
+-- the answer given, which is why it cannot be found where it cannot.
+configLocationsFor :: Either T.Text OsPath -> IO Config.ConfigLocations
+configLocationsFor platformFolder = do
   confDir <- configVariable nixConfDirVar
-  systemConfDir <- platformSystemConfDir
   userFiles <- configVariable nixUserConfFilesVar
   nixConfigHome <- configVariable nixConfigHomeVar
   home <- OsDir.getXdgDirectory OsDir.XdgConfig mempty
@@ -1944,7 +2034,7 @@ configLocations = do
   pure
     Config.ConfigLocations
       { Config.clConfDir = confDir,
-        Config.clSystemConfDir = systemConfDir,
+        Config.clSystemConfDir = either (const Nothing) Just platformFolder,
         Config.clUserConfFiles = userFiles,
         Config.clNixConfigHome = nixConfigHome,
         Config.clConfigHome = home,
@@ -1953,14 +2043,20 @@ configLocations = do
 
 -- | The machine-wide config directory the system file is read from unless
 -- @NIX_CONF_DIR@ moves it: upstream's @sysconfdir\/nix@ on Unix;
--- @%ProgramData%\\nix@ on Windows, or none when that variable is unset or
--- empty.
-platformSystemConfDir :: IO (Maybe OsPath)
+-- @nix@ in the machine's ProgramData folder on Windows, which is where
+-- Windows says it is ('denyDirectory'), not where the process's own
+-- @ProgramData@ variable says, so that variable does not move what the
+-- machine's settings are read from.  Every Windows process asks Windows, the
+-- service and the install among them; @NIX_CONF_DIR@ still moves the file a
+-- process reads, and the service checks the file it names.  Why the folder
+-- cannot be found, where it cannot.
+platformSystemConfDir :: IO (Either T.Text OsPath)
 platformSystemConfDir = case systemConfDirSource currentHost of
-  FixedConfDir dir -> Just . (OP.</> Config.nixConfDirName) <$> OP.encodeFS dir
-  EnvConfDir var -> do
-    value <- mfilter (not . BS.null) <$> configVariable var
-    traverse (fmap (OP.</> Config.nixConfDirName) . variableHostPath var) value
+  FixedConfDir dir -> Right . (OP.</> Config.nixConfDirName) <$> OP.encodeFS dir
+  ProgramDataConfDir ->
+    try (denyDirectory ProgramData >>= OP.encodeFS) >>= \case
+      Right programData -> pure (Right (programData OP.</> Config.nixConfDirName))
+      Left failure -> pure (Left ("the machine's ProgramData folder cannot be found: " <> T.pack (ioFailureMessage failure)))
 
 -- | What @XDG_CONFIG_DIRS@ names when it is unset: the spec's default on
 -- Unix, nothing on Windows (see 'configLocations').
@@ -1983,6 +2079,35 @@ readConfigFile path = do
     classify err
       | isDoesNotExistError err = Config.ConfigFileMissing
       | otherwise = Config.ConfigFileUnreadable
+
+-- | How the system file and a file it includes are read, for a daemon or for
+-- an install: each through a checked handle ('checkedFileReader').  The
+-- folder @daemon install@ makes is given, so that a refusal of that folder
+-- says to make it again and a refusal of another folder says what must be
+-- true of it.
+checkedReaders :: CheckedFor -> Maybe FilePath -> Config.CheckedReaders IO
+checkedReaders checkedFor installed =
+  Config.CheckedReaders
+    { Config.readSystemFile = checkedFileReader checkedFor installed SystemConfigFile,
+      Config.readIncludedFile = checkedFileReader checkedFor installed IncludedConfigFile
+    }
+
+-- | Read a file through a handle that is checked ('readConfigFileChecked')
+-- on Windows, and as any other file is read where it cannot be, and on every
+-- other system.
+checkedFileReader :: CheckedFor -> Maybe FilePath -> ConfigPlace -> OsPath -> IO Config.CheckedFile
+checkedFileReader checkedFor installed place path = case currentHost of
+  PosixHost -> unchecked
+  WindowsHost -> do
+    spelled <- OP.decodeFS path
+    readConfigFileChecked checkedFor place installed spelled >>= \case
+      ConfigFileRead bytes -> pure (Config.CheckedBytes bytes)
+      ConfigFileGone -> pure (Config.CheckedUnread Config.ConfigFileMissing)
+      ConfigFileNotAFile -> pure (Config.CheckedUnread Config.ConfigFileUnreadable)
+      ConfigFileRefused why -> pure (Config.CheckedRefused (T.pack why))
+      ConfigFileUnchecked -> unchecked
+  where
+    unchecked = either Config.CheckedUnread Config.CheckedBytes <$> readConfigFile path
 
 -- | A kernel file's bytes, or 'Nothing' when it cannot be read, which
 -- upstream's @getMaxCPU@ takes as no limit.  As in 'readConfigFile', the
@@ -2398,12 +2523,19 @@ storeGcCommand config opts store printRoots = case store of
 -- only administrators can change it, as install checked, and stops with
 -- 'untrustedExecutableStatus' if it is not ('verifyOwnExecutable'); it is
 -- reported as running once it listens, stops when it is asked to, and
--- says what it says, its refusals included, in the Application event log.  Started any other way, here and on every
--- other system, it says it on stderr.  What comes before the command, the
--- arguments and the settings read, fails on stderr in either case, which a
--- service has none of, so a service whose command line or @nix.conf@ is
--- refused exits before it connects, the Service Control Manager reports a
--- start that failed, and the event log holds nothing.
+-- says what it says, its refusals included, in the Application event log.
+-- It also stops with 'untrustedConfigStatus', before it parses what the system
+-- @nix.conf@ holds, if that file, a file it includes, or a folder on the way to
+-- one is one an account other than administrators can change, or cannot be
+-- checked ('loadNixConfig', 'configStop'): the settings, @trusted-users@
+-- among them, say who may use the daemon.  A daemon run in a console refuses
+-- it the same way, on stderr, since the settings it obeys are the same.  Started any other way, here and on every
+-- other system, it says what it says on stderr.  A @nix.conf@ the settings of
+-- which cannot be read is said in the event log too ('configFailure'), and
+-- the command line, which is read before the host is known, fails on stderr,
+-- which a service has none of, so a service whose command line is refused
+-- exits before it connects, the Service Control Manager reports a start that
+-- failed, and the event log holds nothing.
 daemonCommand :: NixConfig -> CliOpts -> TrustOverride -> Maybe String -> IO ()
 daemonCommand config opts trust socketPathArg = void . withServiceHost serviceName $ \host -> do
   logger <- hostLogger host <$> cliLogger
@@ -2456,23 +2588,30 @@ shuttingDownLine :: BS.ByteString
 shuttingDownLine = "\rshutting down\ESC[K"
 
 -- | Register the daemon as a Windows service for the store @--store@ names,
--- as 'daemonStoreDir' resolves it, hand the store to the service, and make
--- the build accounts, as many as @--build-accounts@ says.  A store
--- directory upstream Nix's database also manages is refused, as the daemon
--- would refuse it when the service starts.
+-- as 'daemonStoreDir' resolves it, make the system configuration folder,
+-- @nix@ in the ProgramData folder Windows names, one only administrators can
+-- change, refusing where that folder cannot be found, hand the store to the
+-- service, and make the build accounts, as many as @--build-accounts@ says.
+-- The folder is that one whether or not @NIX_CONF_DIR@ names another, which
+-- moves the file the service reads and checks.  A store directory upstream
+-- Nix's database also manages is refused, as the daemon would refuse it when
+-- the service starts.
 daemonInstallCommand :: Maybe String -> CliOpts -> IO ()
 daemonInstallCommand given opts = do
   storeDir <- daemonStoreDir "daemon install" failWith opts
   accounts <- maybe (pure defaultSlotCount) (either (failWith . ("daemon install: " <>)) pure . parseSlotCount . T.pack) given
   upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (failWith . ("daemon install: " <>))
   self <- getExecutablePath
-  installation <- serviceOutcome "daemon install" (installService self (unStoreDir storeDir) accounts)
+  configFolder <- platformSystemConfDir >>= either (failWith . ("daemon install: " <>)) OP.decodeFS
+  refusals <- serviceConfigRefusals configFolder
+  installation <- serviceOutcome "daemon install" (installService self (unStoreDir storeDir) accounts (Just (ConfigPlaces configFolder refusals)))
   toStdout . mapM_ TIO.putStrLn $
     [ registered (insRegistration installation) <> " the service " <> serviceName <> ", which runs the daemon for the store " <> T.pack (unStoreDir storeDir) <> " as " <> serviceAccount <> ".",
       T.pack (show (insNodes installation)) <> " entries of the store were handed to the service.",
-      "Set up the build accounts " <> accountRange (insAccounts installation) <> " in the group " <> groupName <> "; their passwords are in " <> T.pack (passwordFilePath (unStoreDir storeDir)) <> ".",
-      "It starts at boot; start it now with: Start-Service " <> serviceName
+      "Set up the build accounts " <> accountRange (insAccounts installation) <> " in the group " <> groupName <> "; their passwords are in " <> T.pack (passwordFilePath (unStoreDir storeDir)) <> "."
     ]
+      <> ["The system configuration folder " <> T.pack configFolder <> " can be changed by administrators alone; the service reads the system nix.conf from it, or from the folder NIX_CONF_DIR names."]
+      <> ["It starts at boot; start it now with: Start-Service " <> serviceName]
   where
     registered = \case
       Registered -> "Registered"
@@ -2481,19 +2620,57 @@ daemonInstallCommand given opts = do
       | count <= 1 = slotName 1
       | otherwise = slotName 1 <> " to " <> slotName count
 
+-- | Why the service would refuse the system configuration it will read, given
+-- the folder the install makes: the files it includes, and the file itself
+-- and the folders on the way to it where @NIX_CONF_DIR@ puts it in another
+-- folder, each read by the walk the service reads them by.  The variable is
+-- the one the service will see, from the machine's environment and the
+-- service's own registry key ('serviceEnvironmentVariable'), not the
+-- installing process's.  The file in the folder the install makes, and that
+-- folder, are checked by the install itself ('configRefusals'), so a refusal
+-- of that file by the walk is left to it.  The one reason the variable cannot
+-- name a place where it cannot.
+serviceConfigRefusals :: FilePath -> IO [T.Text]
+serviceConfigRefusals installed = do
+  platformFolder <- platformSystemConfDir
+  locations <- configLocationsFor platformFolder
+  confDir <- serviceEnvironmentVariable (TE.decodeLatin1 nixConfDirVar)
+  let served = locations {Config.clConfDir = TE.encodeUtf8 <$> confDir}
+  case Config.systemConfigFile served of
+    Left why -> pure [why]
+    Right Nothing -> pure []
+    Right (Just file) -> do
+      let readers = checkedReaders ForInstall (Just installed)
+          defaultFile = fromRight Nothing (Config.systemConfigFile locations {Config.clConfDir = Nothing})
+          systemReader path
+            | Just file == defaultFile = unrefused <$> Config.readSystemFile readers path
+            | otherwise = Config.readSystemFile readers path
+      Config.checkedRefusals <$> Config.checkedSystemSources readers {Config.readSystemFile = systemReader} file
+  where
+    unrefused checked = case checked of
+      Config.CheckedRefused _ -> Config.CheckedUnread Config.ConfigFileUnreadable
+      _ -> checked
+
 -- | Remove the service and the build accounts 'daemonInstallCommand' makes,
 -- handing its store back to the user who runs this.  The store is the one
 -- the service is installed for, or the one @--store@ names, which is the
--- only way to hand back a store whose service is already gone.
+-- only way to hand back a store whose service is already gone.  The system
+-- configuration folder and its @nix.conf@ stay as they are, and it says so
+-- where the folder is there.
 daemonUninstallCommand :: CliOpts -> IO ()
 daemonUninstallCommand opts = do
   given <- case optStore opts of
     Nothing -> pure Nothing
     Just _ -> Just . unStoreDir <$> daemonStoreDir "daemon uninstall" failWith opts
   removal <- serviceOutcome "daemon uninstall" (uninstallService given)
-  toStdout . mapM_ TIO.putStrLn $ case removal of
-    NotInstalled nodes accounts _ -> [notInstalled] <> [handedBack nodes | nodes /= 0] <> [accountsRemoved accounts | accounts /= 0]
-    Removed nodes accounts _ -> ["Removed the service " <> serviceName <> ".", handedBack nodes] <> [accountsRemoved accounts | accounts /= 0]
+  folder <- either (const (pure Nothing)) (fmap Just . OP.decodeFS) =<< platformSystemConfDir
+  kept <- keptConfig folder
+  toStdout . mapM_ TIO.putStrLn $
+    ( case removal of
+        NotInstalled nodes accounts _ -> [notInstalled] <> [handedBack nodes | nodes /= 0] <> [accountsRemoved accounts | accounts /= 0]
+        Removed nodes accounts _ -> ["Removed the service " <> serviceName <> ".", handedBack nodes] <> [accountsRemoved accounts | accounts /= 0]
+    )
+      <> kept
   mapM_ (TIO.hPutStrLn stderr . ("warning: " <>)) (removalLeft removal)
   where
     removalLeft = \case
@@ -2502,6 +2679,14 @@ daemonUninstallCommand opts = do
     notInstalled = "The service " <> serviceName <> " is not installed."
     handedBack nodes = T.pack (show nodes) <> " entries of the store were handed back to you."
     accountsRemoved accounts = "Removed " <> T.pack (show accounts) <> " build accounts."
+    -- What the uninstall leaves of the system configuration: the folder
+    -- where it is there, and the nix.conf in it where that is too.
+    keptConfig folder = do
+      present <- filterM doesDirectoryExist (maybeToList folder)
+      traverse (\dir -> configKept dir <$> doesFileExist (dir </> configFileName)) present
+    configKept dir hasFile
+      | hasFile = "Left the system configuration folder " <> T.pack dir <> " and the nix.conf in it as they are."
+      | otherwise = "Left the system configuration folder " <> T.pack dir <> " as it is."
 
 -- | The result of a command that changes the machine's services, which
 -- refuses with a message or fails with an I\/O error: either is the
@@ -2524,7 +2709,7 @@ refuseDaemon host logger message = case host of
 
 -- | Stop a daemon that runs as the service when its own executable, or a
 -- directory on the way to it, is one an account other than administrators
--- could change, which is the check 'daemonInstallCommand' made when it
+-- can change, which is the check 'daemonInstallCommand' made when it
 -- registered the service: a path changed since, a service registered by
 -- other means, or a copy of nova-nix elsewhere is not what the service is
 -- trusted to run.  The refusal goes to the event log and the service stops
@@ -2540,12 +2725,23 @@ verifyOwnExecutable logger =
     stop :: T.Text -> IO a
     stop message = logTextAt logger LevelError ("daemon: " <> message) >> exitWithStatus untrustedExecutableStatus
 
--- | The status a service ends with when its executable cannot be trusted:
--- the service-specific code the Service Control Manager shows.  It is
--- none of the statuses a build reports (1 and 100 to 104), so the code
--- says which refusal ended the service.
-untrustedExecutableStatus :: Int
+-- | Stop a daemon because the system @nix.conf@, a file that file includes,
+-- or a folder on the way to one is one an account other than administrators
+-- can change, which would make the settings it obeys that account's, or
+-- because it could not be checked, as 'loadNixConfig' says.  The refusal goes to the logger, the
+-- event log for the service and stderr in a console, and the process stops
+-- with 'untrustedConfigStatus'.
+refuseConfig :: Logger -> T.Text -> IO a
+refuseConfig logger refusal = logTextAt logger LevelError ("daemon: " <> refusal) >> exitWithStatus untrustedConfigStatus
+
+-- | The statuses a service ends with when what it trusts cannot be: the
+-- service-specific codes the Service Control Manager shows, the executable
+-- first and the system @nix.conf@ second.  Neither is a status a build
+-- reports (1 and 100 to 104), so the code says which refusal ended the
+-- service.
+untrustedExecutableStatus, untrustedConfigStatus :: Int
 untrustedExecutableStatus = 3
+untrustedConfigStatus = 4
 
 -- | How much the daemon tells a client that has not set its own
 -- verbosity: upstream's default, the info level.

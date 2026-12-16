@@ -170,6 +170,83 @@
 -- to it readable and runnable by the service or a group its token holds
 -- ('checkServiceBinary').
 --
+-- == The system configuration
+--
+-- The system @nix.conf@ holds settings the service obeys, @trusted-users@
+-- among them, so the service uses it, and each file it includes, only where
+-- the file, the folder that holds it and the folders above it are such that
+-- no account but SYSTEM, Administrators, TrustedInstaller, the service's own
+-- account and an administrator can have written what it holds.  Each node
+-- must be owned by one of those or by an account that is a member of
+-- Administrators, directly or through a group it nests in, which is asked of
+-- Windows when a rule would refuse the account and kept as a
+-- t'TrustedAccounts' value; an account Windows cannot say of is refused, with
+-- the call that failed.  An account that is trusted as an owner is trusted
+-- as an entry's account too, since what it can change it can already write.
+-- A standard user cannot make a file another account owns, so a file prepared
+-- by an account that is no administrator, while it held a handle to write it,
+-- is refused whatever its list says.  An administrator's account is trusted as
+-- an owner, as the account of an entry and as the account that runs a daemon
+-- in a console, so that administrator's processes that are not elevated can
+-- change the configuration: User Account Control is not a security boundary.
+--
+-- The files are read by a walk ('readConfigFileChecked') that opens no path
+-- but the one asked for and follows no link.  A path that is not an absolute
+-- path on a drive, begins with two separators (a network or device path), or
+-- has a part Windows would read as another name, is refused by its text
+-- ('walkableConfigPath'), before anything is opened.  The drive's root is
+-- opened by its letter, which the system resolves in the device map of the
+-- account that opens it, which only that account and administrators can
+-- change; a drive the system does not report as fixed is refused.  A drive
+-- that does report fixed may be a USB or a virtual disk, so what is trusted
+-- of each part is what its owner and list say, and not where it is.  Each part
+-- below the root is opened by its one name relative to the handle of the
+-- folder before it, a link as the link itself, so that nothing is resolved
+-- through a path and a link on the way is met as one and refused.  No account
+-- that the rules do not trust can rename or remove a part of the path, since
+-- they refuse such an account the right to delete it, or to delete an entry
+-- of it.  Each node is checked from its own handle as it is opened, before
+-- anything below it is: it is no link, a folder is a folder, the file has one
+-- name, and its owner and list pass the rule that holds it.  The file's bytes
+-- are read through the handle that was checked, and only once every node has
+-- passed, so nothing from a refused file is read, and nothing of it is
+-- applied.  The file is held to 'configFileDistrust': no account but those
+-- that may own it can change it.  The folder that holds it is held to
+-- 'configFolderDistrust', owned and changed, or added to, by those alone, and
+-- each folder above it to the narrower rule of 'ancestorDistrust', whether an
+-- account can replace what the folder holds, which for a drive's root leaves
+-- out the right to delete it, since a root can be neither deleted nor
+-- renamed ('driveRootDistrust'): ProgramData lets every account create
+-- entries in it and delete none it did not make, which leaves a folder
+-- already made in it as it is.  A file that is not there is held to the same
+-- rule for the folders on the way as far as they exist.  A file another
+-- process holds open without sharing it, or whose oplock the read would
+-- break, is refused, naming it, and is not waited for.
+--
+-- A node's handle keeps the access it was granted when the owner and list
+-- change, so an account that could change a file or a folder may hold a handle
+-- that outlasts a repair of it: adding to a folder is checked against its
+-- current list, so what a handle kept to a folder can still do is change its
+-- owner or list, or delete it, and what a handle kept to a file can still do
+-- is write it.  A folder or a file another account can change is therefore
+-- replaced, never repaired.  @nova-nix daemon install@ makes the folder,
+-- @%ProgramData%\\nix@, owned by Administrators with a protected DACL that
+-- grants full control to SYSTEM and Administrators, read and execute to
+-- Users, and read and execute to @OWNER RIGHTS@ for what it holds
+-- ('systemConfigFolderSddl'), and keeps a folder that is there only where it
+-- passes 'configFolderDistrust' and holds no entry that another account owns,
+-- giving it that owner and DACL through one handle ('protectConfigFolder'),
+-- which 'restoreConfigFolder' puts back as it was, the owner too, for which
+-- the process enables the privilege that allows an owner it could not assign
+-- itself for that one call.  It keeps a @nix.conf@ only as it is, where it has
+-- one name and passes 'configFileDistrust', and never sets a file's owner or
+-- list ('configNodeRefusals').  It walks the paths the service reads, the
+-- @nix.conf@ and each file it includes, in the folder it makes and in the
+-- folder @NIX_CONF_DIR@ names for the service, before it changes anything.
+-- It cannot know the access of the service's own account, which the walk
+-- trusts as an owner, so passing the check does not promise that the service
+-- starts.
+--
 -- == Whether this process can keep a store
 --
 -- 'probeStoreWriting' says whether a store's state directory can be
@@ -240,6 +317,51 @@ module Nix.Store.Access
     plainFinalPath,
     checkServiceBinary,
 
+    -- * The system configuration
+    TrustedAccounts (..),
+    Standing (..),
+    noTrustedAccounts,
+    startingTrust,
+    administratorAccounts,
+    trustFound,
+    ancestorDistrust,
+    driveRootDistrust,
+    configFolderDistrust,
+    configFileDistrust,
+    ownerDistrust,
+    ConfigPlace (..),
+    CheckedFor (..),
+    ConfigFileRead (..),
+    walkableConfigPath,
+    readConfigFileChecked,
+    configFileRefusal,
+    configAboveRefusal,
+    FolderOrigin (..),
+    ConfigWayNode (..),
+    WayProblem (..),
+    configWay,
+    NodeLink (..),
+    NodeShown (..),
+    nodeProblem,
+    reparseAsLink,
+    wayMessage,
+    wayPath,
+    ConfigNode (..),
+    ConfigEntry (..),
+    Unopened (..),
+    ConfigFound (..),
+    configNodePath,
+    configFileName,
+    configNodeRefusals,
+    unopenedRefusal,
+    inspectConfigEntry,
+    createSystemConfigFolder,
+    SavedSecurity,
+    noSavedSecurity,
+    protectConfigFolder,
+    restoreConfigFolder,
+    systemConfigFolderSecurity,
+
     -- * The Windows access control list
     Sid,
     sidFromText,
@@ -250,6 +372,7 @@ module Nix.Store.Access
     trustedFileSddl,
     trustedFileEntries,
     passwordFileSddl,
+    systemConfigFolderSddl,
 
     -- * Win32 numbers
     errorFileNotFound,
@@ -276,10 +399,10 @@ import Data.Bits (complement, shiftL, (.&.), (.|.))
 import qualified Data.ByteArray as BA
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Char (isDigit, isHexDigit, toLower)
+import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isHexDigit, toLower)
 import Data.Foldable (toList)
 import Data.List (find, intercalate, nub, stripPrefix)
-import Data.Maybe (listToMaybe, mapMaybe)
+import Data.Maybe (isNothing, listToMaybe, mapMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -297,16 +420,20 @@ import System.Random (randomIO)
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (bracket, finally)
-import Control.Monad (forM_, unless, void, when)
+import Control.Monad (filterM, foldM, forM_, unless, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
+import Data.Bits (toIntegralSized)
 import Control.Monad.IO.Class (liftIO)
+import Data.Either (fromRight)
 import Data.Foldable (traverse_)
-import Data.Maybe (fromMaybe, isNothing)
+import qualified Data.ByteString.Unsafe as BSU
+import Data.List.NonEmpty (NonEmpty (..))
+import Data.Maybe (fromMaybe, isJust)
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, peekCWStringLen, withCWString)
-import Foreign.C.Types (CInt (..), CULLong (..), CULong (..))
-import Foreign.Marshal.Alloc (alloca)
+import Foreign.C.Types (CInt (..), CULLong (..), CULong (..), CWchar (..))
+import Foreign.Marshal.Alloc (alloca, allocaBytesAligned)
 import Foreign.Marshal.Array (peekArray)
-import Foreign.Marshal.Utils (maybePeek)
+import Foreign.Marshal.Utils (copyBytes, maybePeek)
 import Foreign.Ptr (Ptr, castPtr, nullPtr, plusPtr)
 import Foreign.Storable (peek, peekByteOff)
 import Nix.Store.Win32Path (win32FilePath)
@@ -375,13 +502,9 @@ data StoreAccounts = StoreAccounts
 -- 'accessSddl' describes for the t'StoreAccounts' of this machine.
 createDirectoryWith :: DirAccess -> FilePath -> IO ()
 #if defined(mingw32_HOST_OS)
-createDirectoryWith access path =
-  modifyIOError (`ioeSetFileName` path) $ do
-    accounts <- storeAccounts
-    target <- win32FilePath path
-    withCWString target $ \cTarget ->
-      withCWString (T.unpack (accessSddl accounts access)) $ \cSddl ->
-        failUnlessSuccess "CreateDirectory" (c_nn_dir_create_sddl cTarget cSddl)
+createDirectoryWith access path = do
+  accounts <- storeAccounts
+  createDirectorySddl path (accessSddl accounts access)
 #else
 createDirectoryWith access path = Posix.createDirectory path $ case access of
   StoreAccess -> accessModes
@@ -678,6 +801,19 @@ setEntrySecurity descriptor path =
         call <- maybePeek peekCString =<< peek failedOut
         failWith (fromMaybe "nn_entry_set_owner_dacl" call) code
 
+-- | Create the directory at the path with the protected DACL and owner
+-- the SDDL describes, in the one call that makes it, so that it never
+-- exists with the list its parent would pass down.  A failure names the
+-- path, and one for a name anything already has is an
+-- 'System.IO.Error.isAlreadyExistsError' exception.
+createDirectorySddl :: FilePath -> Text -> IO ()
+createDirectorySddl path sddl =
+  modifyIOError (`ioeSetFileName` path) $ do
+    target <- win32FilePath path
+    withCWString target $ \cTarget ->
+      withCWString (T.unpack sddl) $ \cSddl ->
+        failUnlessSuccess "CreateDirectory" (c_nn_dir_create_sddl cTarget cSddl)
+
 -- | The first directory on the way to a store that exists and cannot be
 -- trusted with it, given the store's state directory, the store's
 -- directory it is on the way to and why, or 'Nothing' when every
@@ -864,6 +1000,17 @@ data Distrust
     -- reading and running to the service itself, Users, Everyone,
     -- Authenticated Users or SERVICE ('binaryDistrust').
     NotOpenToService
+  | -- | The owner of a node of the system configuration is none of the
+    -- accounts that may own it, and Windows could not say whether it is a
+    -- member of Administrators, which would make it one: the account and
+    -- what failed.
+    OwnerUnverified !Sid !String
+  | -- | An allow entry of a node of the system configuration grants this
+    -- account these rights that change it, it is none of the accounts that
+    -- may hold them, and Windows could not say whether it is a member of
+    -- Administrators, which would make it one: the account, the rights and
+    -- what failed.
+    GranteeUnverified !Sid !Word32 !String
   deriving (Eq, Show)
 
 -- | Why a directory with the owner and DACL given, of the access given,
@@ -923,6 +1070,8 @@ distrustWhy trusted reason = case reason of
   UnreadableDescriptor -> unreadableNode
   ChangeableBy sid rights -> "lets " <> T.unpack (sidText sid) <> " change it, granting " <> intercalate ", " (namedRights changeRightNames rights)
   NotOpenToService -> "is not open for reading and running to the service: no entry grants it to the service itself, Users, Everyone, Authenticated Users or SERVICE"
+  OwnerUnverified owner why -> "belongs to " <> T.unpack (sidText owner) <> ", and whether that account is a member of Administrators could not be found out (" <> why <> "), so it is not known to be " <> trusted
+  GranteeUnverified sid rights why -> "lets " <> T.unpack (sidText sid) <> " change it, granting " <> intercalate ", " (namedRights changeRightNames rights) <> ", and whether that account is a member of Administrators could not be found out (" <> why <> "), so it is not known to be " <> trusted
 
 -- | The rights that let an account change a directory, install-nova-nix's
 -- write rights (winnt.h).  The generic two are among them because an
@@ -931,20 +1080,39 @@ distrustWhy trusted reason = case reason of
 changeRights :: Word32
 changeRights = foldl' (.|.) 0 (map fst changeRightNames)
 
+-- | The rights of 'changeRights' that replace what a directory holds:
+-- deleting an entry of it, deleting it, changing its list and its owner,
+-- which a right to everything includes.  Adding an entry to it does not.
+replaceRights :: Word32
+replaceRights = foldl' (.|.) 0 [fileDeleteChild, deleteRight, writeDac, writeOwner, genericAll]
+
 -- | The rights of 'changeRights', each with its name in winnt.h.
 changeRightNames :: [(Word32, String)]
 changeRightNames =
-  [ (0x2, "FILE_WRITE_DATA"), -- on a directory, adding a file
-    (0x4, "FILE_APPEND_DATA"), -- on a directory, adding a subdirectory
-    (0x10, "FILE_WRITE_EA"),
-    (0x40, "FILE_DELETE_CHILD"),
-    (0x100, "FILE_WRITE_ATTRIBUTES"),
-    (0x10000, "DELETE"),
+  [ (fileAddFile, "FILE_WRITE_DATA"), -- on a directory, adding a file
+    (fileAddSubdirectory, "FILE_APPEND_DATA"), -- on a directory, adding a subdirectory
+    (fileWriteEa, "FILE_WRITE_EA"),
+    (fileDeleteChild, "FILE_DELETE_CHILD"),
+    (fileWriteAttributes, "FILE_WRITE_ATTRIBUTES"),
+    (deleteRight, "DELETE"),
     (writeDac, "WRITE_DAC"),
     (writeOwner, "WRITE_OWNER"),
-    (0x10000000, "GENERIC_ALL"),
-    (0x40000000, "GENERIC_WRITE")
+    (genericAll, "GENERIC_ALL"),
+    (genericWrite, "GENERIC_WRITE")
   ]
+
+-- | @FILE_WRITE_EA@, @FILE_DELETE_CHILD@, @FILE_WRITE_ATTRIBUTES@ and
+-- @DELETE@ (winnt.h).
+fileWriteEa, fileDeleteChild, fileWriteAttributes, deleteRight :: Word32
+fileWriteEa = 0x10
+fileDeleteChild = 0x40
+fileWriteAttributes = 0x100
+deleteRight = 0x10000
+
+-- | @GENERIC_ALL@ and @GENERIC_WRITE@ (winnt.h).
+genericAll, genericWrite :: Word32
+genericAll = 0x10000000
+genericWrite = 0x40000000
 
 -- | The names, from a table of rights, of those a mask holds.
 namedRights :: [(Word32, String)] -> Word32 -> [String]
@@ -1638,6 +1806,14 @@ errorInvalidParameter = 87
 errorAccessDenied :: ErrCode
 errorAccessDenied = 5
 
+-- | @ERROR_CANT_RESOLVE_FILENAME@ (winerror.h), what an open by a path answers
+-- where it cannot resolve a link on the way, and @ERROR_INVALID_DRIVE@, what a
+-- walk's open of a drive's root answers for a drive the system does not
+-- report as fixed.
+errorCantResolveFilename, errorInvalidDrive :: ErrCode
+errorCantResolveFilename = 1921
+errorInvalidDrive = 15
+
 -- | Hand over the one node at the path, open as given: 1 where it names
 -- the first account and was, or on a preview would be, rewritten, 0
 -- where it did not.  A node that cannot be carried over ('handoverResult')
@@ -1715,6 +1891,21 @@ foreign import ccall unsafe "nn_winfs.h nn_node_security"
 foreign import ccall unsafe "nn_winfs.h nn_node_set_security"
   c_nn_node_set_security :: HANDLE -> Ptr () -> Ptr CString -> IO ErrCode
 
+foreign import ccall unsafe "nn_winfs.h nn_node_open_child_read"
+  c_nn_node_open_child_read :: HANDLE -> CULLong -> Ptr HANDLE -> Ptr CString -> IO ErrCode
+
+foreign import ccall unsafe "nn_winfs.h nn_node_is_link"
+  c_nn_node_is_link :: HANDLE -> Ptr CInt -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_winfs.h nn_walk_root"
+  c_nn_walk_root :: CWchar -> Ptr HANDLE -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_winfs.h nn_walk_entry"
+  c_nn_walk_entry :: HANDLE -> CWString -> CInt -> Ptr HANDLE -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_winfs.h nn_node_read"
+  c_nn_node_read :: HANDLE -> Ptr (Ptr ()) -> Ptr CULong -> Ptr CString -> IO ErrCode
+
 -- | The call a node call named as having failed, or the fallback.
 failedCall :: String -> Ptr CString -> IO String
 failedCall fallback failedOut = fromMaybe fallback <$> (maybePeek peekCString =<< peek failedOut)
@@ -1738,19 +1929,46 @@ withNodeAt path = bracket open (\(Node handle) -> closeHandle handle)
         nodeCall path "nn_node_open" (c_nn_node_open cTarget nodeOut)
         Node <$> peek nodeOut
 
+-- | Run an action on the node at the path as 'withNodeAt' does, or say what
+-- kept it from being opened ('NodeOpening'): nothing has the name, another
+-- process holds it open without sharing it, or access to it is denied.  Any
+-- other failure names the call and the path.
+withNodeAtOpening :: FilePath -> (Node -> IO a) -> IO (NodeOpening a)
+withNodeAtOpening path action = do
+  target <- win32FilePath path
+  withOpening path (openAtPath target) action
+  where
+    openAtPath target = withCWString target $ \cTarget -> alloca $ \nodeOut -> alloca $ \failedOut -> do
+      code <- c_nn_node_open cTarget nodeOut failedOut
+      if code == 0 then Right . Node <$> peek nodeOut else Left . flip (,) code <$> failedCall "nn_node_open" failedOut
+
 -- | Run an action on an entry of the directory whose node is given,
--- opened by its file ID and closed after the action; or say, as the name
--- of the call and its error code, why it could not be opened.
+-- opened by its file ID with the rights a handover needs and closed after
+-- the action; or say, as the name of the call and its error code, why it
+-- could not be opened.
 withChildNode :: Node -> Child -> (Node -> IO a) -> IO (Either (String, ErrCode) a)
-withChildNode (Node parent) child action = alloca $ \nodeOut -> alloca $ \failedOut -> do
-  code <- c_nn_node_open_child parent (fromIntegral (childId child)) (if childIsDirectory child then 1 else 0) nodeOut failedOut
-  if code /= 0
-    then do
-      called <- failedCall "nn_node_open_child" failedOut
-      pure (Left (called, code))
-    else do
-      handle <- peek nodeOut
-      Right <$> (action (Node handle) `finally` closeHandle handle)
+withChildNode = withChildOpened $ \parent child nodeOut failedOut ->
+  c_nn_node_open_child parent (fromIntegral (childId child)) (if childIsDirectory child then 1 else 0) nodeOut failedOut
+
+-- | 'withChildNode' with the rights to read the entry's attributes, owner and
+-- DACL alone, which an account that may look at the entry holds.
+withChildNodeRead :: Node -> Child -> (Node -> IO a) -> IO (Either (String, ErrCode) a)
+withChildNodeRead = withChildOpened $ \parent child nodeOut failedOut ->
+  c_nn_node_open_child_read parent (fromIntegral (childId child)) nodeOut failedOut
+
+-- | Run an action on an entry of the directory whose node is given, which the
+-- call given opens (a function of nn_winfs that opens an entry by its file
+-- ID), closed after the action; or say, as the name of the call and its error
+-- code, why it could not be opened.
+withChildOpened :: (HANDLE -> Child -> Ptr HANDLE -> Ptr CString -> IO ErrCode) -> Node -> Child -> (Node -> IO a) -> IO (Either (String, ErrCode) a)
+withChildOpened open (Node parent) child action =
+  bracket opened (either (const (pure ())) (\(Node handle) -> closeHandle handle)) (either (pure . Left) (fmap Right . action))
+  where
+    opened = alloca $ \nodeOut -> alloca $ \failedOut -> do
+      code <- open parent child nodeOut failedOut
+      if code == 0
+        then Right . Node <$> peek nodeOut
+        else Left . flip (,) code <$> failedCall "nn_node_open_child" failedOut
 
 -- | A node's attributes, the number of names it has and its file ID.
 nodeInfo :: FilePath -> Node -> IO NodeInfo
@@ -1838,6 +2056,96 @@ setNodeSecurity :: FilePath -> Node -> Ptr () -> IO ()
 setNodeSecurity path (Node handle) descriptor =
   nodeCall path "nn_node_set_security" (c_nn_node_set_security handle descriptor)
 
+-- | What opening a node to look at it came to: nothing has the name, another
+-- process holds it open without sharing what the open asks for, access to it
+-- is denied to the account that looks, a link on the way to it could not be
+-- resolved, its drive is not one the system reports as fixed, or it was opened
+-- and the action run on it gave this.
+data NodeOpening a = NodeAbsent | NodeBusy | NodeDenied | NodeLinked | NodeNotLocal | NodeOpened a
+
+-- | What opening a file to read its owner and list alone came to.  Neither
+-- right takes part in sharing, so another process's hold on the file never
+-- keeps it from being opened.
+data FileLook a = FileAbsent | FileDenied | FileLooked a
+
+-- | Run an action on the file called name of the folder whose node is given,
+-- which is opened by that name alone, as a walk opens an entry whose data it
+-- does not read, a link as itself, and closed after the action.  The path is
+-- for what a failure names.  Any failure to open it but those 'FileLook' says
+-- names the call and the path.
+withFileLook :: FilePath -> Node -> FilePath -> (Node -> IO a) -> IO (FileLook a)
+withFileLook path folder name action =
+  bracket (openWalkEntry folder name ReadsNothing) (either (const (pure ())) (\(Node handle) -> closeHandle handle)) $ \opened -> case opened of
+    Right node -> FileLooked <$> action node
+    Left (called, code)
+      | code `elem` [errorFileNotFound, errorPathNotFound] -> pure FileAbsent
+      | code == errorAccessDenied -> pure FileDenied
+      | otherwise -> modifyIOError (`ioeSetFileName` path) (failWith called code)
+
+-- | Run an action on the node an open gave, closed after it, or say why the
+-- open failed where 'NodeOpening' has the answer; the open's other failures
+-- are thrown naming the call and the path.
+withOpening :: FilePath -> IO (Either (String, ErrCode) Node) -> (Node -> IO a) -> IO (NodeOpening a)
+withOpening path open action = bracket open (either (const (pure ())) (\(Node handle) -> closeHandle handle)) $ \opened -> case opened of
+  Right node -> NodeOpened <$> action node
+  Left (called, code)
+    | code `elem` [errorFileNotFound, errorPathNotFound] -> pure NodeAbsent
+    | code == errorSharingViolation -> pure NodeBusy
+    | code == errorAccessDenied -> pure NodeDenied
+    | code == errorCantResolveFilename -> pure NodeLinked
+    | code == errorInvalidDrive -> pure NodeNotLocal
+    | otherwise -> modifyIOError (`ioeSetFileName` path) (failWith called code)
+
+-- | Run an action on the root of the drive with the letter given, opened as a
+-- walk opens it (@nn_walk_root@), and closed after it.  A letter that is no
+-- wide character is no drive's.
+withWalkRoot :: Char -> (Node -> IO a) -> IO (NodeOpening a)
+withWalkRoot letter action = case toIntegralSized (fromEnum letter) of
+  Nothing -> pure NodeNotLocal
+  Just wide -> withOpening [letter, ':', '\\'] (open wide) action
+  where
+    open :: CWchar -> IO (Either (String, ErrCode) Node)
+    open wide = alloca $ \nodeOut -> alloca $ \failedOut -> do
+      code <- c_nn_walk_root wide nodeOut failedOut
+      if code == 0 then Right . Node <$> peek nodeOut else Left . flip (,) code <$> failedCall "nn_walk_root" failedOut
+
+-- | What a walk reads of the last entry it opens: its data, or nothing but its
+-- owner and list.
+data LastOpen = ReadsData | ReadsNothing
+
+-- | Open the entry called name of the folder whose node is given
+-- (@nn_walk_entry@), for the access the last open says: the node, or the call
+-- that failed and its error code.
+openWalkEntry :: Node -> FilePath -> LastOpen -> IO (Either (String, ErrCode) Node)
+openWalkEntry (Node parent) name reach = withCWString name $ \cName -> alloca $ \nodeOut -> alloca $ \failedOut -> do
+  code <- c_nn_walk_entry parent cName readFlag nodeOut failedOut
+  if code == 0 then Right . Node <$> peek nodeOut else Left . flip (,) code <$> failedCall "nn_walk_entry" failedOut
+  where
+    readFlag = case reach of
+      ReadsData -> 1
+      ReadsNothing -> 0
+
+-- | Run an action on the entry called name of the folder whose node is given,
+-- opened as a walk opens it ('openWalkEntry'), and closed after it.
+withWalkEntry :: Node -> FilePath -> LastOpen -> (Node -> IO a) -> IO (NodeOpening a)
+withWalkEntry folder name reach = withOpening name (openWalkEntry folder name reach)
+
+-- | Whether a node is a link, which names another place and is never
+-- followed: a reparse point of a kind that does.
+nodeIsLink :: FilePath -> Node -> IO NodeLink
+nodeIsLink path (Node handle) = alloca $ \linkOut -> do
+  nodeCall path "nn_node_is_link" (c_nn_node_is_link handle linkOut)
+  (\link -> if link /= 0 then NodeIsLink else NodeIsNoLink) <$> peek linkOut
+
+-- | The whole of the file a node was opened to read data from, as a walk that
+-- 'ReadsData' opens its last entry.
+nodeContents :: FilePath -> Node -> IO ByteString
+nodeContents path (Node handle) = alloca $ \bytesOut -> alloca $ \lengthOut -> do
+  nodeCall path "nn_node_read" (c_nn_node_read handle bytesOut lengthOut)
+  bracket (peek bytesOut) (void . localFree) $ \bytes -> do
+    size <- peek lengthOut
+    BS.packCStringLen (castPtr bytes, fromIntegral size)
+
 #else
 
 checkHandover _ _ = pure (Right (HandoverPlan 0 Set.empty))
@@ -1872,25 +2180,218 @@ trustedInstallerSid = serviceSid "TrustedInstaller"
 -- directory on its way, could replace the program that a service runs
 -- with the right to hand out the store.
 binaryDistrust :: DirSecurity -> Maybe Distrust
-binaryDistrust (DirSecurity owner dacl)
-  | not (maybe False (`elem` binaryOwners) owner) = Just (OwnedBy owner)
-  | otherwise = case dacl of
-      Nothing -> Just NoDacl
-      Just entries ->
-        listToMaybe (mapMaybe changing entries)
-          <|> (if any opening entries then Nothing else Just NotOpenToService)
+binaryDistrust security = changeDistrust changeRights security <|> openingDistrust security
+
+-- | Why a directory above the one that holds what the service reads cannot
+-- be trusted to leave it where it is, or 'Nothing' when it can: it is owned
+-- by SYSTEM, Administrators, TrustedInstaller or an administrator, it has a
+-- DACL, and no account but those and its owner is granted a right that
+-- replaces what the directory holds ('replaceRights') by an entry that
+-- applies to it.  An account that can only add entries to the directory, as
+-- Users can to ProgramData, cannot put another folder in the place of one
+-- already made there, which 'binaryDistrust' would refuse.  What matters of
+-- such a directory is whether an account can replace what it holds, since a
+-- handle kept to a file below it does not outlast the file's own replacement
+-- while a handle with the right to change the directory's owner or list does.
+ancestorDistrust :: TrustedAccounts -> DirSecurity -> Maybe Distrust
+ancestorDistrust trust = configDistrust trust appliesHere replaceRights
+
+-- | 'ancestorDistrust' for the root of a drive, which can be neither deleted
+-- nor renamed, so that the right to delete it replaces nothing it holds and
+-- is not counted.
+driveRootDistrust :: TrustedAccounts -> DirSecurity -> Maybe Distrust
+driveRootDistrust trust = configDistrust trust appliesHere (replaceRights .&. complement deleteRight)
+
+-- | Why a folder of the system configuration cannot be trusted, or 'Nothing'
+-- when it can: it is owned by SYSTEM, Administrators, TrustedInstaller or an
+-- administrator, it has a DACL, and no allow entry of any kind grants an
+-- account other than those a right that changes it or adds to it, an
+-- inherit-only entry included.  An entry that only applies to what the
+-- folder holds still decides who owns and can change what is made in it, a
+-- file written there later among them.  A template for the creator of an
+-- entry (CREATOR OWNER and CREATOR GROUP) that only applies to what the
+-- folder holds grants nothing by itself: who can add an entry is what the
+-- rule asks.
+configFolderDistrust :: TrustedAccounts -> DirSecurity -> Maybe Distrust
+configFolderDistrust trust = configDistrust trust (const True) changeRights
+
+-- | Why a file of the system configuration cannot be trusted, or 'Nothing'
+-- when it can: it has a DACL; it is owned by SYSTEM, Administrators,
+-- TrustedInstaller or an administrator; and no allow entry that applies to it
+-- grants a right that changes it to an account other than those.  Whoever
+-- can change the system configuration can write it whatever its list says,
+-- so an owner that is an administrator adds nothing by a handle it kept; a
+-- standard user cannot make a file another account owns, so a file that an
+-- account that is no administrator prepared, and held open with the right to
+-- write it, is refused whatever its list says now.  The rule holds a file as
+-- it is, and 'configNodeRefusals' says it is replaced, never repaired.
+configFileDistrust :: TrustedAccounts -> DirSecurity -> Maybe Distrust
+configFileDistrust trust = configDistrust trust appliesHere changeRights
+
+-- | What Windows said of an account that was asked whether it is a member
+-- of the local Administrators group.
+data Standing
+  = -- | It is, directly or through a group it nests in.
+    AdministratorAccount
+  | -- | It is not.
+    OrdinaryAccount
+  | -- | Windows could not say, as for an account of a domain it cannot
+    -- reach: what failed.
+    UnaskedAccount !String
+  deriving (Eq, Show)
+
+-- | The accounts, other than SYSTEM, Administrators, TrustedInstaller and the
+-- service's own, that the rules for the system configuration let own a node
+-- and hold a right to change it: the account that runs a daemon's check
+-- ('ForDaemon'), since what it can change it can already write, and each
+-- account found to be a member of Administrators.  An account is asked about
+-- when a rule would refuse it ('trustFound'), once, and what Windows said is
+-- kept, so that an owner Windows could not be asked of is refused for that.
+data TrustedAccounts = TrustedAccounts
+  { -- | The account that runs a daemon's check, none for an install's.
+    taSelf :: !(Maybe Sid),
+    -- | The accounts asked about, and what was found of each.
+    taAsked :: ![(Sid, Standing)]
+  }
+  deriving (Eq, Show)
+
+-- | No account but SYSTEM, Administrators, TrustedInstaller and the service's
+-- own is trusted.
+noTrustedAccounts :: TrustedAccounts
+noTrustedAccounts = TrustedAccounts Nothing []
+
+-- | The accounts a check trusts before it asks Windows about any, given the
+-- account the process runs as: that account for a daemon, and none for an
+-- install, which trusts only what the service will.
+startingTrust :: CheckedFor -> Sid -> TrustedAccounts
+startingTrust checkedFor running = case checkedFor of
+  ForDaemon -> TrustedAccounts (Just running) []
+  ForInstall -> noTrustedAccounts
+
+-- | These accounts are administrators, as found by a lookup.
+administratorAccounts :: [Sid] -> TrustedAccounts
+administratorAccounts accounts = TrustedAccounts Nothing [(account, AdministratorAccount) | account <- accounts]
+
+-- | The accounts that may own a node of the system configuration and hold a
+-- right to change it whoever runs the check: SYSTEM, Administrators and
+-- TrustedInstaller, and the service's own account, which is the one the
+-- service checks as and which an install, run as the administrator who
+-- installs, checks for.
+configOwners :: [Sid]
+configOwners = binaryOwners <> [novaNixServiceSid]
+
+-- | Whether an account may own a node of the system configuration and hold a
+-- right to change it.
+ownsConfig :: TrustedAccounts -> Sid -> Bool
+ownsConfig trust sid = sid `elem` configOwners || Just sid == taSelf trust || lookup sid (taAsked trust) == Just AdministratorAccount
+
+-- | What Windows could not say of an account, where it was asked and could
+-- not say.
+unaskedWhy :: TrustedAccounts -> Sid -> Maybe String
+unaskedWhy trust sid = case lookup sid (taAsked trust) of
+  Just (UnaskedAccount why) -> Just why
+  _ -> Nothing
+
+-- | The rule of the system configuration: the owner is one that
+-- 'ownsConfig' says, and no entry the predicate counts grants a right of the
+-- mask to an account that 'ownsConfig' does not say, or to the owner by the
+-- name @OWNER RIGHTS@ with a plain entry.  An entry of a kind nova-nix cannot
+-- read is refused, since what it grants is not known.
+configDistrust :: TrustedAccounts -> (Word8 -> Bool) -> Word32 -> DirSecurity -> Maybe Distrust
+configDistrust trust applies rights (DirSecurity owner dacl) = case owner of
+  Just sid | ownsConfig trust sid -> unverifiedGrantee <$> entriesDistrust (configEntryTrusted trust) applies rights dacl
+  Just sid | Just why <- unaskedWhy trust sid -> Just (OwnerUnverified sid why)
+  _ -> Just (OwnedBy owner)
+  where
+    unverifiedGrantee reason = case reason of
+      ChangeableBy sid granted | Just why <- unaskedWhy trust sid -> GranteeUnverified sid granted why
+      _ -> reason
+
+-- | Whether an entry grants its account what an owner who is trusted is
+-- trusted with: the accounts 'ownsConfig' says, and the owner by the name
+-- @OWNER RIGHTS@, where the entry is a plain allow entry.
+configEntryTrusted :: TrustedAccounts -> AclEntry -> Sid -> Bool
+configEntryTrusted trust entry sid = ownsConfig trust sid || (isPlain && sid == ownerRightsSid)
+  where
+    isPlain = case entry of
+      AllowEntry {} -> True
+      _ -> False
+
+-- | The account a refusal is about, which a lookup can still clear: the owner
+-- or the account an entry grants a right to.
+distrustAccount :: Distrust -> Maybe Sid
+distrustAccount reason = case reason of
+  OwnedBy owner -> owner
+  ChangeableBy sid _ -> Just sid
+  WritableBy sid -> Just sid
+  _ -> Nothing
+
+-- | The trusted accounts after asking, through the lookup given, about each
+-- account the rule refuses a node for, until the rule refuses for an account
+-- already asked about or for none: an account that turns out to be an
+-- administrator is not refused for, and the next one is asked about.
+trustFound :: (Monad m) => (Sid -> m Standing) -> (TrustedAccounts -> Maybe Distrust) -> TrustedAccounts -> m TrustedAccounts
+trustFound ask rule trust = case rule trust >>= distrustAccount of
+  Just sid | isNothing (lookup sid (taAsked trust)) && Just sid /= taSelf trust && sid `notElem` configOwners -> do
+    standing <- ask sid
+    trustFound ask rule trust {taAsked = (sid, standing) : taAsked trust}
+  _ -> pure trust
+
+-- | Why a node is not owned by SYSTEM, Administrators or TrustedInstaller,
+-- or does not have a DACL, or lets an account other than those three
+-- have a right of the mask given by an entry that applies to it.  An entry
+-- of a kind nova-nix cannot read is refused, since what it grants is not
+-- known.
+changeDistrust :: Word32 -> DirSecurity -> Maybe Distrust
+changeDistrust rights security@(DirSecurity _ dacl) = ownerDistrust security <|> entriesDistrust binaryTrusted appliesHere rights dacl
+
+-- | Whether an entry grants its account what SYSTEM, Administrators and
+-- TrustedInstaller alone are trusted with.
+binaryTrusted :: AclEntry -> Sid -> Bool
+binaryTrusted _ sid = sid `elem` binaryOwners
+
+-- | Why the entries of a DACL let an account the predicate does not trust
+-- have a right of the mask given: the first entry that does, from those the
+-- second predicate counts, or that there is no DACL, or an entry nova-nix
+-- cannot read.  An entry for CREATOR OWNER or CREATOR GROUP that is
+-- inherit-only is a template for the entries made in a folder, which gives
+-- no account a right until one is made, and is passed over.
+entriesDistrust :: (AclEntry -> Sid -> Bool) -> (Word8 -> Bool) -> Word32 -> Maybe [AclEntry] -> Maybe Distrust
+entriesDistrust trusted applies rights = maybe (Just NoDacl) (listToMaybe . mapMaybe changing)
   where
     changing entry = case entry of
       UnknownEntry _ -> Just UnreadableEntry
       _ -> do
-        (flags, rights, sid) <- allowOf entry
-        guard (appliesHere flags && rights .&. changeRights /= 0 && sid `notElem` binaryOwners)
-        Just (ChangeableBy sid (rights .&. changeRights))
+        (flags, granted, sid) <- allowOf entry
+        guard (applies flags && granted .&. rights /= 0 && not (trusted entry sid) && not (creatorTemplate flags sid))
+        Just (ChangeableBy sid (granted .&. rights))
+    creatorTemplate flags sid = not (appliesHere flags) && sid `elem` [creatorOwnerSid, creatorGroupSid]
+
+-- | Why the owner of a node is not one that may own what the service trusts:
+-- SYSTEM, Administrators or TrustedInstaller, or 'Nothing' when it is.  An
+-- owner can change who may write the node, so an account that owns a file
+-- may have written it whatever its list says now.
+ownerDistrust :: DirSecurity -> Maybe Distrust
+ownerDistrust (DirSecurity owner _)
+  | maybe False (`elem` binaryOwners) owner = Nothing
+  | otherwise = Just (OwnedBy owner)
+
+-- | Why no entry of the DACL grants the service reading and running the
+-- node, or 'Nothing' when one does.
+openingDistrust :: DirSecurity -> Maybe Distrust
+openingDistrust (DirSecurity _ dacl)
+  | maybe False (any opening) dacl = Nothing
+  | otherwise = Just NotOpenToService
+  where
     opening entry = case allowOf entry of
       Just (flags, rights, sid) ->
         appliesHere flags && sid `elem` binaryReaders && mapGeneric rights .&. readAndRun == readAndRun
       Nothing -> False
-    appliesHere flags = flags .&. inheritOnlyAce == 0
+
+-- | Whether an entry with these flags applies to the node it is on, as an
+-- inherit-only entry does not.
+appliesHere :: Word8 -> Bool
+appliesHere flags = flags .&. inheritOnlyAce == 0
 
 -- | The accounts whose entry lets the service read and run its executable:
 -- the service itself, and the groups its token holds, which are Users,
@@ -1922,7 +2423,7 @@ readAndRun = 0x1 .|. 0x20
 mapGeneric :: Word32 -> Word32
 mapGeneric rights = foldl' (.|.) rights [mapped | (generic, mapped) <- genericMappings, rights .&. generic /= 0]
   where
-    genericMappings = [(0x80000000, 0x120089), (0x20000000, 0x1200A0), (0x10000000, fileAllAccess)]
+    genericMappings = [(0x80000000, 0x120089), (0x20000000, 0x1200A0), (genericAll, fileAllAccess)]
 
 -- | A final path as the system spells it, with the @\\\\?\\@ prefix, as an
 -- ordinary path; or why it is not one a program can be trusted from: it
@@ -1953,8 +2454,13 @@ checkServiceBinary executable = do
   case plainFinalPath final of
     Left why -> pure (Left (binaryMessage final why installAdvice))
     Right path -> do
-      untrusted <- firstJust distrustedBinary (map fst (storeDirectories path))
+      untrusted <- firstJust (distrustedBy binaryDistrust) (map fst (storeDirectories path))
       pure (maybe (Right path) (Left . binaryRefusal) untrusted)
+
+-- | The accounts that may own the service's executable, and the directories
+-- on the way to it, as a refusal names them.
+binaryOwnerNames :: String
+binaryOwnerNames = "SYSTEM, Administrators or TrustedInstaller"
 
 -- | The refusal of the executable, or a directory on the way to it, that
 -- cannot be trusted, given it and why.
@@ -1964,11 +2470,6 @@ binaryRefusal (node, reason) = binaryMessage node (distrustWhy binaryOwnerNames 
     advice = case reason of
       OwnedBy _ -> ownerAdvice
       _ -> installAdvice
-
--- | The accounts that may own the service's executable, and the
--- directories on the way to it, as a refusal names them.
-binaryOwnerNames :: String
-binaryOwnerNames = "SYSTEM, Administrators or TrustedInstaller"
 
 -- | The refusal of the executable, or a directory on the way to it, at
 -- the path, for the reason given, and what to do about it.
@@ -1986,12 +2487,14 @@ installAdvice = "install nova-nix where only administrators can change it, such 
 ownerAdvice :: String
 ownerAdvice = "a path the program is run from must be owned by " <> binaryOwnerNames <> ", since its owner can change who may write it, and a folder an elevated administrator makes, one under Program Files included, can be owned by that administrator's own account instead; make Administrators its owner, or install nova-nix in a folder they own, and run daemon install from there"
 
--- | Why the file or directory at the path cannot be trusted to be the
--- service's executable, or on the way to it, if it cannot.
-distrustedBinary :: FilePath -> IO (Maybe (FilePath, Distrust))
-distrustedBinary node = do
+-- | Why the file or directory at the path cannot be trusted by the rule
+-- given, if it cannot, as the service's executable or its configuration
+-- cannot.  A node that is not there, or whose descriptor cannot be read,
+-- is distrusted.
+distrustedBy :: (DirSecurity -> Maybe Distrust) -> FilePath -> IO (Maybe (FilePath, Distrust))
+distrustedBy rule node = do
   descriptor <- entrySecurity node
-  pure ((,) node <$> maybe (Just UnreadableDescriptor) (maybe (Just UnreadableDescriptor) binaryDistrust . parseSecurityDescriptor) descriptor)
+  pure ((,) node <$> maybe (Just UnreadableDescriptor) (maybe (Just UnreadableDescriptor) rule . parseSecurityDescriptor) descriptor)
 
 foreign import ccall unsafe "nn_winfs.h nn_final_path"
   c_nn_final_path :: CWString -> Ptr CWString -> Ptr CString -> IO ErrCode
@@ -2012,6 +2515,801 @@ finalPath path =
 #else
 
 checkServiceBinary = pure . Right
+
+#endif
+
+-- ---------------------------------------------------------------------------
+-- The system configuration
+-- ---------------------------------------------------------------------------
+
+-- | The name of the system configuration file in its folder.
+configFileName :: FilePath
+configFileName = "nix.conf"
+
+-- | A node of the system configuration an install looks at.
+data ConfigNode
+  = -- | The folder, at this path.
+    ConfigFolder !FilePath
+  | -- | The file in the folder, at this path.
+    ConfigFile !FilePath
+  deriving (Eq, Show)
+
+-- | The path of a node.
+configNodePath :: ConfigNode -> FilePath
+configNodePath (ConfigFolder path) = path
+configNodePath (ConfigFile path) = path
+
+-- | What is at the place of a node of the system configuration.
+data ConfigEntry
+  = -- | Nothing has the name.
+    ConfigAbsent
+  | -- | An entry of the node's kind, a directory for the folder and a file
+    -- for the file, and what a handle open to it shows of it.
+    ConfigPresent !ConfigFound
+  | -- | An entry of another kind, or a link, which is never opened through.
+    ConfigBlocked
+  | -- | An entry that could not be opened to look at it, and why.
+    ConfigUnopened !Unopened
+  deriving (Eq, Show)
+
+-- | Why an entry of the system configuration could not be opened to look at
+-- it.
+data Unopened
+  = -- | Another process holds it open without sharing it.
+    HeldOpen
+  | -- | Access to it is denied to the account that looks.
+    AccessDenied
+  deriving (Eq, Show)
+
+-- | Why an install refuses an entry it could not open, and what to do about
+-- that: what holds it open is closed, or it is replaced as any entry that
+-- cannot be checked is.
+unopenedRefusal :: ConfigNode -> Unopened -> String
+unopenedRefusal node why = configNodePath node <> " " <> reason <> ", so it cannot be checked; " <> advice
+  where
+    reason = case why of
+      HeldOpen -> "is held open by another process that does not share it"
+      AccessDenied -> "cannot be opened to read its owner and access list, as access to it is denied"
+    advice = case (why, node) of
+      (HeldOpen, _) -> "close what holds it open, and run install again"
+      (AccessDenied, ConfigFile _) -> replaceFile
+      (AccessDenied, ConfigFolder _) -> replaceFolder
+
+-- | What a handle open to a node of the system configuration shows of it,
+-- which is all an install holds a node to.
+data ConfigFound = ConfigFound
+  { -- | The owner and DACL.
+    cfSecurity :: !DirSecurity,
+    -- | The number of names the file has, a folder's being one.
+    cfNames :: !Word32,
+    -- | For a folder, each entry in it other than the system configuration
+    -- file, by its path, with its owner, or 'Nothing' where it has none or
+    -- could not be opened to read it.  Empty for a file.
+    cfNeighbours :: ![(FilePath, Maybe Sid)],
+    -- | The accounts the lookup found to be members of Administrators, which
+    -- may own the node and the entries of a folder besides the accounts every
+    -- check trusts.  An install's check trusts no account as the one that
+    -- runs it.
+    cfTrusted :: !TrustedAccounts
+  }
+  deriving (Eq, Show)
+
+-- | The accounts that may own a node of the system configuration, as a
+-- refusal names them.
+configOwnerNames :: String
+configOwnerNames = "SYSTEM, Administrators, TrustedInstaller or a member of Administrators"
+
+-- | Why an install does not keep a node of the system configuration it
+-- found, or an empty list where it keeps it.  An account that can change a
+-- node may hold it open still, with the right to write a file or to change a
+-- folder's owner or list or delete it, and a handle opened before the owner
+-- and list change keeps the access it was granted, so changing them would
+-- make what that account can write the machine's settings, which the service
+-- obeys.  Adding to a folder is checked against its current list, so a held
+-- handle gives no right to that.  An install therefore never sets a
+-- file's owner or list: it keeps a file only where it has one name and passes
+-- 'configFileDistrust' as it is, and it keeps a folder only where it passes
+-- 'configFolderDistrust' and holds no entry owned by an account other than
+-- SYSTEM, Administrators, TrustedInstaller, the service's own account and an
+-- administrator, giving it then the one owner and list of the folder
+-- ('protectConfigFolder'), which no other account can change.  Each refusal
+-- says to replace the node.
+configNodeRefusals :: ConfigNode -> ConfigFound -> [String]
+configNodeRefusals node found = case node of
+  ConfigFile file ->
+    [file <> " " <> namesReason (cfNames found) <> "; " <> replaceFile | cfNames found > 1]
+      <> [file <> " " <> distrustReason why <> ", so an account other than " <> configOwnerNames <> " may have written it, or may still hold it open to write it, which the service would obey as the machine's settings; " <> replaceFile | Just why <- [configFileDistrust trust security]]
+  ConfigFolder folder ->
+    [folder <> " " <> distrustReason why <> ", so another account may have made it, or may still hold a handle to it with the right to change its owner or list, or to delete it; " <> replaceFolder | Just why <- [configFolderDistrust trust security]]
+      <> [neighbourRefusal entry entryOwner | (entry, entryOwner) <- cfNeighbours found, not (ownedByTrusted entryOwner)]
+  where
+    security = cfSecurity found
+    trust = cfTrusted found
+    ownedByTrusted = maybe False (ownsConfig trust)
+    neighbourRefusal entry entryOwner = case entryOwner of
+      Nothing -> entry <> ", whose owner could not be read, is in the folder the service reads the machine's settings from; " <> replaceFolder
+      Just owner -> entry <> " belongs to " <> T.unpack (sidText owner) <> ", not to " <> configOwnerNames <> ", and it is in the folder the service reads the machine's settings from; " <> replaceFolder
+
+-- | Why a file with several names is refused: its owner and list are the
+-- file's whichever name opens it, so an account that can change another folder
+-- one of its names is in reaches it.
+namesReason :: Word32 -> String
+namesReason names = "has " <> show names <> " names, and its access list is the file's whichever name opens it, so an account that can change another folder may reach it"
+
+-- | What to do about a file of the system configuration that cannot be
+-- trusted: the file is replaced, which no handle held open earlier can write.
+replaceFile :: String
+replaceFile = "replace it: read it, delete it, and write the settings in a new file as an administrator"
+
+-- | What to do about the folder of the system configuration that nova-nix
+-- daemon install makes, where it cannot be trusted.
+replaceFolder :: String
+replaceFolder = "move the folder away, make it again (nova-nix daemon install makes %ProgramData%\\nix), and write nix.conf anew in it or copy the settings into a new file there; a file moved in keeps the owner and access list it had"
+
+-- | What to do about a folder that @nova-nix daemon install@ does not make,
+-- the one a file of the system configuration is in, where it cannot be
+-- trusted: the folder is replaced as a file is, since a handle that an account
+-- kept to the file, or to the folder, survives a repair of the folder's owner
+-- or list, and what is written in a new folder is out of that account's reach.
+replaceElsewhere :: ConfigPlace -> String
+replaceElsewhere place = "replace the folder: make a new one that only administrators can change, write " <> what <> " anew in it, and " <> pointing
+  where
+    (what, pointing) = case place of
+      SystemConfigFile -> ("nix.conf", "point NIX_CONF_DIR at it")
+      IncludedConfigFile -> ("the included file", "point the include at it")
+
+-- | What to do about a folder above the one a file of the system
+-- configuration is in, which only a handle with the right to change its owner
+-- or list, or to delete it, outlasts a repair of, whose owner is not one that
+-- may own it.
+mendOwner :: String
+mendOwner = "change its owner to " <> configOwnerNames
+
+-- | What to do about a folder above the one a file of the system
+-- configuration is in whose access list lets an account replace what it holds.
+mendAboveAccess :: String
+mendAboveAccess = "fix its access list so that no account but " <> configOwnerNames <> " can replace what it holds"
+
+-- | The rule 'configFolderDistrust', 'configFileDistrust' and
+-- 'ancestorDistrust' word a refusal by, to follow a path.
+distrustReason :: Distrust -> String
+distrustReason = distrustWhy configOwnerNames
+
+-- | Whether the folder that holds a file of the system configuration is the
+-- one @nova-nix daemon install@ makes, which a refusal says to make again, or
+-- another, which install cannot make, so a refusal says what must be true of
+-- it.
+data FolderOrigin = MadeByInstall | MadeElsewhere
+  deriving (Eq, Show)
+
+-- | A node on the way to the system configuration file, by the rule that
+-- holds it.
+data ConfigWayNode
+  = -- | A folder above the one that holds the file, the drive's root among
+    -- them: it must not let an account replace what it holds
+    -- ('ancestorDistrust'), but may let them add entries to it, as
+    -- ProgramData does.
+    WayAbove !FilePath
+  | -- | The folder that holds the file: no account but SYSTEM,
+    -- Administrators, TrustedInstaller and an administrator may own it, and
+    -- none but those and its owner may change it or add to it
+    -- ('configFolderDistrust').
+    WayFolder !FolderOrigin !FilePath
+  | -- | The file itself ('configFileDistrust'), which has one name.
+    WayFile !FilePath
+  deriving (Eq, Show)
+
+-- | The path of a node of the way.
+wayPath :: ConfigWayNode -> FilePath
+wayPath (WayAbove path) = path
+wayPath (WayFolder _ path) = path
+wayPath (WayFile path) = path
+
+-- | Why a node of the way cannot be trusted, or 'Nothing' where it can, by
+-- the rule that holds it.
+wayRule :: TrustedAccounts -> ConfigWayNode -> DirSecurity -> Maybe Distrust
+wayRule trust (WayAbove path)
+  | Windows.isDrive path = driveRootDistrust trust
+  | otherwise = ancestorDistrust trust
+wayRule trust (WayFolder _ _) = configFolderDistrust trust
+wayRule trust (WayFile _) = configFileDistrust trust
+
+-- | The nodes on the way from a drive's root to the system configuration
+-- file at a full path on Windows, the outermost first: each folder above
+-- the file's, then its folder, then the file.  A file directly in a drive's
+-- root has that root for its folder, and a path with no drive, or the
+-- drive's root itself, has no way.  The folder that holds the file is the one
+-- install makes where it is the path given, which is compared without regard
+-- to case.  A path whose root is not a drive letter and a separator, as a
+-- network or device path's is not, has no way, since the walk opens only a
+-- drive's root and 'walkableConfigPath' refuses the rest by its text first.
+-- It follows Windows' path rules on every platform.
+configWay :: Maybe FilePath -> FilePath -> Maybe [ConfigWayNode]
+configWay installed path = case reverse (root : below) of
+  file : folder : above | isDriveRoot root -> Just (map WayAbove (reverse above) <> [WayFolder (originOf folder) folder, WayFile file])
+  _ -> Nothing
+  where
+    (root, rest) = Windows.splitDrive path
+    below = map (root Windows.</>) (scanl1 (Windows.</>) (Windows.splitDirectories rest))
+    originOf folder
+      | any (Windows.equalFilePath folder) installed = MadeByInstall
+      | otherwise = MadeElsewhere
+    isDriveRoot drive = case drive of
+      [letter, ':', separator] -> isAsciiLetter letter && Windows.isPathSeparator separator
+      _ -> False
+
+-- | Why a node of the way cannot be trusted.
+data WayProblem
+  = -- | The owner or access list is not one the rule allows.
+    WayDistrust !Distrust
+  | -- | It is a link, which is opened as itself and never followed.
+    WayLink
+  | -- | It is a file where a folder is needed.
+    WayNotFolder
+  | -- | It is no longer there.
+    WayGone
+  | -- | Another process holds it open, without sharing it or by an oplock
+    -- the open would break, so it cannot be read now.
+    WayBusy
+  | -- | Access to it is denied to the account that looks, so it cannot be
+    -- checked.
+    WayDenied
+  | -- | The file has this many names, more than one.
+    WayNames !Word32
+  | -- | The system does not report the drive as fixed: it is a network,
+    -- removable, optical or RAM drive, or there is none.
+    WayNotLocal
+  deriving (Eq, Show)
+
+-- | What a file of the system configuration is to be trusted as: the system
+-- file itself, or a file that it includes.
+data ConfigPlace = SystemConfigFile | IncludedConfigFile
+  deriving (Eq, Show)
+
+-- | Whom a check of the system configuration is made for.  A daemon, the
+-- service or one run in a console, trusts the account it runs as, since what
+-- that account can change it can already write.  An install trusts what the
+-- service will trust and nothing more, and never the account that runs it as
+-- such: the service does not trust that account, so an install that did would
+-- pass a configuration the service then refuses.
+data CheckedFor = ForDaemon | ForInstall
+  deriving (Eq, Show)
+
+-- | What a file of the system configuration cannot be trusted as, where it
+-- cannot be, to follow its path.
+trustedAs :: ConfigPlace -> String
+trustedAs place = case place of
+  SystemConfigFile -> "as the system configuration the service reads"
+  IncludedConfigFile -> "as part of the system configuration the service reads"
+
+-- | The refusal of a file of the system configuration, given its place and
+-- path, the node of the way that is the reason and why: the node, what is
+-- wrong with it, and what to do about that.  A file, or the folder install
+-- makes, that cannot be trusted is replaced, since a handle held open can
+-- write what it holds; another folder on the way is told what must be true of
+-- it, and a folder above is told to have its list fixed.
+wayMessage :: ConfigPlace -> FilePath -> ConfigWayNode -> WayProblem -> String
+wayMessage place file node problem = wayPath node <> " " <> what <> ", so " <> file <> " cannot be trusted " <> trustedAs place <> "; " <> advice
+  where
+    what = case problem of
+      WayDistrust reason -> distrustReason reason
+      WayLink -> "is a link, which is not followed"
+      WayNotFolder -> "is a file where a folder is needed"
+      WayGone -> "is not there"
+      WayBusy -> "cannot be read, since another process holds it open"
+      WayDenied -> "cannot be opened to read its owner and access list, as access to it is denied"
+      WayNames names -> namesReason names
+      WayNotLocal -> "is on a drive the system does not report as fixed"
+    advice = case (problem, node) of
+      (WayDistrust (OwnedBy _), WayAbove _) -> mendOwner
+      (WayDistrust (OwnerUnverified _ _), WayAbove _) -> mendOwner
+      (WayDistrust _, WayAbove _) -> mendAboveAccess
+      (WayDistrust _, WayFolder MadeElsewhere _) -> replaceElsewhere place
+      (WayDistrust _, WayFolder MadeByInstall _) -> replaceFolder
+      (WayDistrust _, WayFile _) -> replaceFile
+      (WayNames _, _) -> replaceFile
+      (WayLink, _) -> "keep the system configuration in the folder or file itself, with no link on the way"
+      (WayNotFolder, _) -> "keep the system configuration in a folder"
+      (WayGone, _) -> "start the service again once the system configuration is where it is read from"
+      (WayBusy, _) -> "close what holds it open, and start the service again"
+      (WayDenied, _) -> "let the account the service runs as read its owner and access list"
+      (WayNotLocal, _) -> "keep the system configuration on a fixed drive"
+
+-- | @FILE_ATTRIBUTE_DIRECTORY@ and @FILE_ATTRIBUTE_REPARSE_POINT@ (winnt.h):
+-- a directory, and a link or any other reparse point.
+attributeDirectory, attributeReparsePoint :: Word32
+attributeDirectory = 0x10
+attributeReparsePoint = 0x400
+
+-- | Whether a node is a link, which names another place and is never
+-- followed, or not: a reparse point of another kind is the file or folder
+-- itself.
+data NodeLink = NodeIsLink | NodeIsNoLink
+  deriving (Eq, Show)
+
+-- | A node's attributes with the reparse bit set for a link, which names
+-- another place, and cleared for any other kind of reparse point, which is
+-- the file or folder itself.
+reparseAsLink :: NodeLink -> Word32 -> Word32
+reparseAsLink link attributes = case link of
+  NodeIsLink -> attributes
+  NodeIsNoLink -> attributes .&. complement attributeReparsePoint
+
+-- | What a handle open to a node of the way shows of it.
+data NodeShown = NodeShown
+  { -- | Its attributes, with the reparse bit set for a link alone
+    -- ('reparseAsLink').
+    shownAttributes :: !Word32,
+    -- | The number of names it has.
+    shownNames :: !Word32,
+    -- | Its owner and DACL, or 'Nothing' where the descriptor could not be
+    -- read.
+    shownSecurity :: !(Maybe DirSecurity)
+  }
+  deriving (Eq, Show)
+
+-- | Why a node of the way cannot be trusted, given what its handle shows of
+-- it, or 'Nothing' where it can: it is no link, a folder is a directory, the
+-- file has one name, and the rule that holds it ('wayRule') passes it.  A
+-- directory in the place of the file is no file to trust, and is left to the
+-- caller to say what it is.
+nodeProblem :: TrustedAccounts -> ConfigWayNode -> NodeShown -> Maybe WayProblem
+nodeProblem trust node (NodeShown attributes names security)
+  | attributes .&. attributeReparsePoint /= 0 = Just WayLink
+  | wantsFolder && attributes .&. attributeDirectory == 0 = Just WayNotFolder
+  | isFile && attributes .&. attributeDirectory /= 0 = Nothing
+  | isFile && names > 1 = Just (WayNames names)
+  | otherwise = WayDistrust <$> maybe (Just UnreadableDescriptor) (wayRule trust node) security
+  where
+    isFile = case node of
+      WayFile _ -> True
+      _ -> False
+    wantsFolder = not isFile
+
+-- | A file of the system configuration read through the handle a walk to it
+-- opened, or why it was not read.
+data ConfigFileRead
+  = -- | The bytes the file held when the handle that was checked was read.
+    ConfigFileRead !ByteString
+  | -- | Nothing has the name, and each folder on the way that exists passes
+    -- its rule.
+    ConfigFileGone
+  | -- | A directory has the name, which no file is read from.
+    ConfigFileNotAFile
+  | -- | The service cannot trust the file, a folder on the way to it, or the
+    -- path it was named by, and why.  Nothing of it was read.
+    ConfigFileRefused !String
+  | -- | The platform checks nothing, so the file is read as any other is.
+    ConfigFileUnchecked
+  deriving (Eq, Show)
+
+-- | A path of the system configuration as the walk to it takes it, the
+-- absolute path of a drive in the form @X:\\a\\b@, or why it cannot be walked,
+-- from its text alone: a path that begins with two separators, which is a
+-- network or device path, a path with no drive or with only the drive's
+-- current folder, or a part that is no name Windows takes as it is written
+-- (one with a character no name has, or that ends in a dot or a space, which
+-- Windows would drop).  A @\\\\?\\@ prefix is taken off and forward slashes are
+-- accepted.  Empty and @.@ parts are removed, and a @..@ part removes the part
+-- before it, none at the root, by text, as @GetFullPathName@ does, and
+-- opens nothing: the walk opens the path that is left, one name at a time.  A
+-- name such as @NUL@ is no device here, since each part is opened as an entry
+-- of the folder before it.
+walkableConfigPath :: FilePath -> Either String FilePath
+walkableConfigPath given
+  | Just literal <- stripPrefix "\\\\?\\" given, isDrivePath literal = onDrive literal
+  | isDrivePath given = onDrive given
+  | length (takeWhile isSeparator given) >= 2 = Left "is a network or device path, and the system configuration is read from a drive"
+  | otherwise = Left "is not an absolute path on a drive"
+  where
+    isSeparator c = c == '\\' || c == '/'
+    isDrivePath path = case path of
+      letter : ':' : separator : _ -> isAsciiLetter letter && isSeparator separator
+      _ -> False
+    onDrive path = case path of
+      letter : _ : _ : rest -> do
+        names <- traverse entryName (reverse (foldl' resolve [] (splitParts rest)))
+        Right (letter : ':' : '\\' : intercalate "\\" names)
+      _ -> Left "is not an absolute path on a drive"
+    splitParts text = case break isSeparator text of
+      (part, []) -> [part]
+      (part, _ : more) -> part : splitParts more
+    resolve names part
+      | null part || part == "." = names
+      | part == ".." = drop 1 names
+      | otherwise = part : names
+    entryName name
+      | any (`elem` entryNameForbidden) name || any (< ' ') name = Left ("has " <> show name <> " in it, which is no name of a file or folder")
+      | endsDroppedByWindows name = Left ("has " <> show name <> " in it, which Windows reads without its trailing dot or space")
+      | otherwise = Right name
+    endsDroppedByWindows name = case reverse name of
+      final : _ -> final == ' ' || final == '.'
+      [] -> False
+
+-- | Whether a character is a letter a drive is named by.
+isAsciiLetter :: Char -> Bool
+isAsciiLetter c = isAsciiLower c || isAsciiUpper c
+
+-- | The characters no name of a file or folder holds besides the separators.
+entryNameForbidden :: [Char]
+entryNameForbidden = "<>:\"|?*"
+
+-- | Read a file of the system configuration, for a daemon or for an install
+-- ('CheckedFor'), and say whether the service can trust it, by a walk that
+-- opens each part of the path from its drive's root, each through the handle
+-- of the folder before it.  Nothing outside the path is opened: each part is
+-- opened by its one name, a link as the link itself, which its attributes
+-- then give away and which is refused, and the path is refused by its text
+-- where it is a network or device path, before anything is opened, and by a
+-- query of the drive's type where the drive is not reported as fixed.  Each
+-- part is checked as it is opened, through its own handle, and nothing below
+-- a part that fails is opened: the drive's root by 'driveRootDistrust' and
+-- each folder above the file's folder by 'ancestorDistrust', the folder that
+-- holds the file by 'configFolderDistrust', and the file by
+-- 'configFileDistrust' and having one name; the file's bytes are read
+-- through its handle only once all of that passes, so that what is checked
+-- is what is read, and nothing from a refused file is read.  No account the
+-- rules do not trust can rename a part of the path meanwhile, since they
+-- refuse it the right to delete the part or an entry of it.  The account
+-- that runs the check where it is a daemon's, and the service's own account,
+-- are trusted as an owner and as an account that holds a right, and each
+-- other account a rule would refuse is asked whether it is a member of
+-- Administrators.  The check an install makes ('ForInstall') trusts what the
+-- service will and never the account that runs the install as such.  The
+-- path of the folder @nova-nix daemon install@ makes, where the machine has
+-- one, tells a refusal of that folder from one of another.  A file that
+-- another process holds open without sharing it, or whose oplock the read
+-- would break, is refused, naming it, and is not waited for.  On POSIX there
+-- is no such service, and nothing is checked.
+readConfigFileChecked :: CheckedFor -> ConfigPlace -> Maybe FilePath -> FilePath -> IO ConfigFileRead
+
+-- | Why the service refuses what 'readConfigFileChecked' found, where it
+-- does.
+configFileRefusal :: ConfigFileRead -> Maybe String
+configFileRefusal found = case found of
+  ConfigFileRefused why -> Just why
+  _ -> Nothing
+
+-- | Why the service refuses the folders above the system configuration
+-- folder at the path, the drive's root included, where it does, as it says it
+-- of the @nix.conf@ in that folder: the first of them from the root in that
+-- an account other than those that may own the system configuration can
+-- replace what it holds of, as far as they exist, by the same walk.  On POSIX
+-- it is never.
+configAboveRefusal :: FilePath -> IO (Maybe String)
+
+-- | What is at the place of a node of the system configuration, itself and
+-- not through a link: nothing, an entry of the node's kind with what a
+-- handle shows of it, something else, or an entry that could not be opened to
+-- look at.  The folder is opened by its path with the access its step needs
+-- ('protectConfigFolder').  The file is opened, for reading its owner and
+-- list alone since an install never changes it, by its name relative to the
+-- handle of its folder, which a walk from the drive's root opened and checked
+-- on the way, so that no path is followed to it: where a part of that way is
+-- refused or is not there, the file is not looked at and nothing is there,
+-- since the part that fails is refused by its own entry and by
+-- 'configAboveRefusal'.  Any other failure names the call that failed and the
+-- path.  On POSIX the system configuration is not kept in a folder of its own,
+-- and nothing is there.
+inspectConfigEntry :: ConfigNode -> IO ConfigEntry
+
+-- | Make the system configuration folder at the path, which is not there,
+-- with the owner and the protected DACL 'systemConfigFolderSddl' describes,
+-- in the one call that makes it, and then open it without following a link
+-- and check that it is a directory owned by Administrators before it is
+-- used.  The folder's parent must exist, and a name anything already has
+-- fails with an 'System.IO.Error.isAlreadyExistsError' exception, so that a
+-- folder made after the install looked is never taken for the install's.  A
+-- name that is not the folder just made, since another has replaced it, is a
+-- user error, and it is left as it is.  On POSIX it does nothing.
+createSystemConfigFolder :: FilePath -> IO ()
+
+-- | A node's owner and DACL as they were read, with the flags that say
+-- whether the list takes entries from the folder above, to put them back.
+-- Only 'protectConfigFolder' makes one, so it holds a descriptor Windows wrote.
+newtype SavedSecurity = SavedSecurity ByteString
+  deriving (Eq, Show)
+
+-- | No owner and list: what 'protectConfigFolder' answers where there is none
+-- to keep, as on POSIX, and putting it back changes nothing.
+noSavedSecurity :: SavedSecurity
+noSavedSecurity = SavedSecurity BS.empty
+
+-- | Give the system configuration folder at the path, which is there, the
+-- owner and the protected DACL 'systemConfigFolderSddl' describes, keeping
+-- what it holds, and answer the owner and list it had.  The folder is opened
+-- once, without following a link, and what it shows is held to
+-- 'configNodeRefusals' through that handle before its security is set through
+-- it, so that a folder swapped since the install looked is refused as it
+-- would have been.  The folder is the one install makes, at the place Windows
+-- names for ProgramData, and its folders above are checked by the walk
+-- ('configAboveRefusal') before.  Nothing is passed on to what the folder
+-- holds.  A refusal is a user error naming the folder.  On POSIX it does
+-- nothing.
+protectConfigFolder :: FilePath -> IO SavedSecurity
+
+-- | Put back the owner and DACL a folder had before 'protectConfigFolder'
+-- gave it those of the system configuration folder, exactly, flags included,
+-- the owner too where it is one the process could not assign itself, such as
+-- SYSTEM, for which the process enables the privilege that allows it for that
+-- one call.  A folder that no longer has the owner and list
+-- 'protectConfigFolder' gave it is left as it is, and is said to have changed.
+-- On POSIX it does nothing.
+restoreConfigFolder :: FilePath -> SavedSecurity -> IO ()
+
+#if defined(mingw32_HOST_OS)
+
+readConfigFileChecked checkedFor place installed given = case walkableConfigPath given of
+  Left why -> pure (ConfigFileRefused (given <> " " <> why <> ", so it cannot be trusted " <> trustedAs place))
+  Right full -> case configWay installed full >>= walkSteps of
+    Nothing -> pure (ConfigFileRefused (full <> " is not a file in a folder on a drive, so it cannot be trusted " <> trustedAs place))
+    Just steps -> do
+      outcome <- try (walkWay checkedFor place full steps ReadsData (readFileOf full))
+      pure $ case outcome of
+        Left err -> ConfigFileRefused (full <> " could not be checked (" <> show (err :: IOException) <> "), so it cannot be trusted " <> trustedAs place)
+        Right (WayRefused refusal) -> ConfigFileRefused refusal
+        Right WayEndedAt -> ConfigFileGone
+        Right (WayArrived result) -> result
+
+configAboveRefusal folder = case walkableConfigPath (folder </> configFileName) of
+  Left why -> pure (Just (folder <> " " <> why <> ", so " <> configFileName <> " in it cannot be trusted " <> trustedAs SystemConfigFile))
+  Right full -> case configWay Nothing full of
+    Just nodes | Just steps <- walkSteps (filter isAbove nodes) -> do
+      outcome <- try (walkWay ForInstall SystemConfigFile full steps ReadsNothing (\_ _ -> pure ()))
+      pure $ case outcome of
+        Left err -> Just (full <> " could not be checked (" <> show (err :: IOException) <> "), so it cannot be trusted " <> trustedAs SystemConfigFile)
+        Right (WayRefused refusal) -> Just refusal
+        Right _ -> Nothing
+    _ -> pure Nothing
+  where
+    isAbove node = case node of
+      WayAbove _ -> True
+      _ -> False
+
+-- | The file a walk arrived at, which passed its rule: its bytes, read
+-- through its handle, or that it is a directory.
+readFileOf :: FilePath -> Node -> NodeShown -> IO ConfigFileRead
+readFileOf full handle shown
+  | shownAttributes shown .&. attributeDirectory /= 0 = pure ConfigFileNotAFile
+  | otherwise = ConfigFileRead <$> nodeContents full handle
+
+-- | The first part of a walk: the drive's root, with the letter it is
+-- opened by.
+data WalkRoot = WalkRoot !Char !ConfigWayNode
+
+-- | A part of a walk below the root: the name it is opened by in the folder
+-- before it.
+data WalkEntry = WalkEntry !FilePath !ConfigWayNode
+
+-- | The parts of a walk, from the nodes of a way: the drive's root, which
+-- comes first, and the entries below it; or 'Nothing' where the nodes do not
+-- begin with a drive's root.
+walkSteps :: [ConfigWayNode] -> Maybe (WalkRoot, [WalkEntry])
+walkSteps nodes = case nodes of
+  root : rest | letter : _ <- wayPath root -> Just (WalkRoot letter root, map entryOf rest)
+  _ -> Nothing
+  where
+    entryOf node = WalkEntry (Windows.takeFileName (wayPath node)) node
+
+-- | What a walk came to: a part of the way cannot be trusted, and why; a part
+-- is not there, so nothing below it is either, and every part above it passed;
+-- or every part passed, and what the action did with the last.
+data WayEnd a = WayRefused !String | WayEndedAt | WayArrived !a
+
+-- | Walk the nodes of a way to the file at the full path, from the drive's
+-- root: open each part through the handle of the one before it
+-- ('withWalkRoot', 'withWalkEntry'), check it by the rule that holds it
+-- through its own handle, and open the next only where it passes; the last is
+-- opened as the last open says, and the action runs on it with what its
+-- handle shows of it, while every folder above it is held open.
+walkWay :: CheckedFor -> ConfigPlace -> FilePath -> (WalkRoot, [WalkEntry]) -> LastOpen -> (Node -> NodeShown -> IO a) -> IO (WayEnd a)
+walkWay checkedFor place full (WalkRoot letter rootNode, entries) reach action = do
+  start <- startingTrust checkedFor <$> tokenUserSid
+  let checking node handle onPassed = do
+        shown <- shownBy (wayPath node) handle
+        trust <- trustFor start node shown
+        case nodeProblem trust node shown of
+          Just problem -> pure (WayRefused (wayMessage place full node problem))
+          Nothing -> onPassed shown
+      continuing handle shown rest = case rest of
+        [] -> WayArrived <$> action handle shown
+        entry : more -> below handle (entry :| more)
+      below parent (WalkEntry name node :| rest) = do
+        opening <- withWalkEntry parent name (if null rest then reach else ReadsNothing) $ \handle ->
+          checking node handle $ \shown -> continuing handle shown rest
+        pure (ended node opening)
+  opening <- withWalkRoot letter $ \handle -> checking rootNode handle $ \shown -> continuing handle shown entries
+  pure (ended rootNode opening)
+  where
+    ended node opening = case opening of
+      NodeOpened end -> end
+      NodeAbsent -> WayEndedAt
+      NodeBusy -> WayRefused (wayMessage place full node WayBusy)
+      NodeDenied -> WayRefused (wayMessage place full node WayDenied)
+      NodeLinked -> WayRefused (wayMessage place full node WayLink)
+      NodeNotLocal -> WayRefused (wayMessage place full node WayNotLocal)
+
+-- | The accounts the rule of a node trusts: those the check starts with
+-- ('startingTrust'), and each account asked about that the rule would refuse
+-- the node for, until it refuses for none left to ask about.
+trustFor :: TrustedAccounts -> ConfigWayNode -> NodeShown -> IO TrustedAccounts
+trustFor start node shown = case shownSecurity shown of
+  Nothing -> pure start
+  Just security -> trustFound accountStanding (\trust -> wayRule trust node security) start
+
+foreign import ccall safe "nn_winfs.h nn_account_is_administrator"
+  c_nn_account_is_administrator :: CWString -> Ptr CInt -> Ptr CString -> IO ErrCode
+
+-- | What Windows says of an account: whether it is a member of Administrators,
+-- as it computes the groups of a logon of it, or that it could not say, which
+-- is no yes.
+accountStanding :: Sid -> IO Standing
+accountStanding sid =
+  withCWString (T.unpack (sidText sid)) $ \cSid -> alloca $ \memberOut -> alloca $ \failedOut -> do
+    code <- c_nn_account_is_administrator cSid memberOut failedOut
+    if code /= 0
+      then (\called -> UnaskedAccount (called <> " failed with Win32 error " <> show code)) <$> failedCall "nn_account_is_administrator" failedOut
+      else (\member -> if member /= 0 then AdministratorAccount else OrdinaryAccount) <$> peek memberOut
+
+foreign import ccall unsafe "nn_winfs.h nn_paths_equal"
+  c_nn_paths_equal :: CWString -> CWString -> Ptr CInt -> Ptr CString -> IO ErrCode
+
+-- | Whether two names are spelled alike without regard to case, as Windows
+-- compares the names of a volume's entries.
+namesEqual :: String -> String -> IO Bool
+namesEqual left right =
+  withCWString left $ \cLeft -> withCWString right $ \cRight -> alloca $ \equalOut -> alloca $ \failedOut -> do
+    code <- c_nn_paths_equal cLeft cRight equalOut failedOut
+    when (code /= 0) $ do
+      called <- failedCall "nn_paths_equal" failedOut
+      failWith called code
+    (/= 0) <$> peek equalOut
+
+-- | What a handle open to a node shows of it: its attributes with the reparse
+-- bit for a link alone, the number of its names, and its owner and DACL.
+shownBy :: FilePath -> Node -> IO NodeShown
+shownBy path node = do
+  info <- nodeInfo path node
+  link <- nodeIsLink path node
+  descriptor <- nodeSecurity path node
+  pure (NodeShown (reparseAsLink link (niAttributes info)) (niNames info) (parseSecurityDescriptor descriptor))
+
+inspectConfigEntry node = case node of
+  ConfigFolder path -> withNodeAtOpening path (foundThrough node) >>= settleFolder
+  ConfigFile path -> inspectConfigFile path
+  where
+    settleFolder opening = pure $ case opening of
+      NodeAbsent -> ConfigAbsent
+      NodeBusy -> ConfigUnopened HeldOpen
+      NodeDenied -> ConfigUnopened AccessDenied
+      NodeLinked -> ConfigBlocked
+      NodeNotLocal -> ConfigBlocked
+      NodeOpened found -> maybe ConfigBlocked ConfigPresent found
+
+-- | The system configuration file at the path, looked at through the handle
+-- of its folder at the end of a walk that checks each part of the way to it.
+inspectConfigFile :: FilePath -> IO ConfigEntry
+inspectConfigFile file = case walkableConfigPath file >>= note . configWay Nothing of
+  Right (name, steps) -> do
+    reached <- walkWay ForInstall SystemConfigFile file steps ReadsNothing (\folder _ -> settle <$> withFileLook file folder name (foundThrough (ConfigFile file)))
+    pure $ case reached of
+      WayArrived entry -> entry
+      _ -> ConfigAbsent
+  Left _ -> pure ConfigAbsent
+  where
+    note way = case way of
+      Just nodes | WayFile named : folderWay <- reverse nodes, Just steps <- walkSteps (reverse folderWay) -> Right (Windows.takeFileName named, steps)
+      _ -> Left "has no folder on a drive"
+    settle looked = case looked of
+      FileAbsent -> ConfigAbsent
+      FileDenied -> ConfigUnopened AccessDenied
+      FileLooked found -> maybe ConfigBlocked ConfigPresent found
+
+-- | What a handle open to the node of the system configuration at its path
+-- shows of it, or 'Nothing' where it is a link or not of the node's kind.
+foundThrough :: ConfigNode -> Node -> IO (Maybe ConfigFound)
+foundThrough node handle = do
+  shown <- shownBy path handle
+  if blocked (shownAttributes shown) then pure Nothing else Just <$> found shown
+  where
+    path = configNodePath node
+    fits attributes = case node of
+      ConfigFolder _ -> attributes .&. attributeDirectory /= 0
+      ConfigFile _ -> attributes .&. attributeDirectory == 0
+    blocked attributes = attributes .&. attributeReparsePoint /= 0 || not (fits attributes)
+    found shown = do
+      security <- maybe (ioError (userError (path <> " " <> unreadableNode))) pure (shownSecurity shown)
+      neighbours <- case node of
+        ConfigFolder _ -> folderNeighbours path handle
+        ConfigFile _ -> pure []
+      let nodeRule trust = case node of
+            ConfigFolder _ -> configFolderDistrust trust security
+            ConfigFile _ -> configFileDistrust trust security
+      trust <- trustFound accountStanding nodeRule noTrustedAccounts >>= askedAbout (mapMaybe snd neighbours)
+      pure (ConfigFound security (shownNames shown) neighbours trust)
+
+-- | The trusted accounts with each of the accounts given asked about that
+-- they do not already trust or know, so that the rule for the entries of a
+-- folder, which lists them all, says of each.
+askedAbout :: [Sid] -> TrustedAccounts -> IO TrustedAccounts
+askedAbout accounts trust = foldM learn trust accounts
+  where
+    learn known sid
+      | ownsConfig known sid || isJust (lookup sid (taAsked known)) = pure known
+      | otherwise = (\standing -> known {taAsked = (sid, standing) : taAsked known}) <$> accountStanding sid
+
+-- | Each entry of the folder other than the system configuration file, by
+-- its path, with its owner, which is read through a handle opened by the file
+-- ID the folder listed, for reading alone, so that it is the entry that was
+-- listed and any account that may look at it can be asked.  An entry that
+-- cannot be opened has no owner here.  The system file is named without
+-- regard to case, as the volume names its entries.
+folderNeighbours :: FilePath -> Node -> IO [(FilePath, Maybe Sid)]
+folderNeighbours folder handle = do
+  children <- nodeChildren folder handle
+  others <- filterM (fmap not . namesEqual configFileName . childName) children
+  traverse owned others
+  where
+    owned child = do
+      let entry = folder </> childName child
+      owner <- withChildNodeRead handle child (\node -> (\bytes -> parseSecurityDescriptor bytes >>= dsOwner) <$> nodeSecurity entry node)
+      pure (entry, fromRight Nothing owner)
+
+-- | The size to which a copy of a saved security descriptor is aligned: a
+-- descriptor's access control list is read as 16-bit words and its
+-- identifiers as 32-bit ones, so 8 is aligned for either.
+descriptorAlignment :: Int
+descriptorAlignment = 8
+
+createSystemConfigFolder path = do
+  createDirectorySddl path systemConfigFolderSddl
+  withNodeAt path $ \handle -> do
+    found <- foundThrough (ConfigFolder path) handle
+    case found of
+      Nothing -> ioError (userError (path <> " is not the folder that was just made, since it is a link or not a folder; it is left as it is"))
+      Just seen
+        | dsOwner (cfSecurity seen) /= Just administratorsSid -> ioError (userError (path <> " is not the folder that was just made, since another account owns it; it is left as it is"))
+        | otherwise -> pure ()
+
+foreign import ccall unsafe "nn_winfs.h nn_node_restore_security"
+  c_nn_node_restore_security :: HANDLE -> Ptr () -> CULong -> Ptr CString -> IO ErrCode
+
+protectConfigFolder path = withNodeAt path $ \handle -> do
+  found <- foundThrough (ConfigFolder path) handle
+  case found of
+    Nothing -> ioError (userError (path <> " is a link, or not a folder, and is not given the owner and access list of the system configuration folder"))
+    Just seen -> case configNodeRefusals (ConfigFolder path) seen of
+      [] -> do
+        before <- nodeSecurity path handle
+        withSddlDescriptor systemConfigFolderSddl (setNodeSecurity path handle)
+        pure (SavedSecurity before)
+      refusal : _ -> ioError (userError refusal)
+
+restoreConfigFolder path (SavedSecurity saved)
+  | BS.null saved = pure ()
+  | otherwise = withNodeAt path $ \handle@(Node raw) -> do
+      now <- parseSecurityDescriptor <$> nodeSecurity path handle
+      if now == Just systemConfigFolderSecurity
+        then BSU.unsafeUseAsCStringLen saved $ \(source, size) -> case toIntegralSized size of
+          Nothing -> ioError (userError (path <> " has a saved owner and access list too long to put back"))
+          Just wanted -> allocaBytesAligned size descriptorAlignment $ \copy -> do
+            copyBytes copy (castPtr source) size
+            nodeCall path "nn_node_restore_security" (c_nn_node_restore_security raw copy wanted)
+        else ioError (userError (path <> " no longer has the owner and access list the install gave it, so its old ones are not put back"))
+
+#else
+
+readConfigFileChecked _ _ _ _ = pure ConfigFileUnchecked
+
+configAboveRefusal _ = pure Nothing
+
+inspectConfigEntry _ = pure ConfigAbsent
+
+createSystemConfigFolder _ = pure ()
+
+protectConfigFolder _ = pure noSavedSecurity
+
+restoreConfigFolder _ _ = pure ()
 
 #endif
 
@@ -2206,13 +3504,45 @@ passwordFileSddl =
         Grant ItselfAlone fileGenericRead novaNixServiceSid
       ]
 
+-- | The security descriptor, in SDDL, that the system configuration folder
+-- is made with on Windows, and that a folder an install keeps is given:
+-- owned by Administrators, with a protected DACL that grants full control to
+-- SYSTEM and Administrators and read and execute to Users, each passed down
+-- to what the folder holds, and read and execute to @OWNER RIGHTS@, passed
+-- down and applying to what the folder holds alone.  The owner is named
+-- because a folder with none is owned by its creator, whose own account
+-- would keep the owner's right to change the list; an elevated token holds
+-- Administrators as a group it may own objects as, so Windows accepts it.
+-- The @OWNER RIGHTS@ entry is what a file an administrator writes in the
+-- folder inherits: it stops an administrator's processes that are not
+-- elevated, which own the file as that administrator's own account, from
+-- re-permissioning it.
+systemConfigFolderSddl :: Text
+systemConfigFolderSddl = "O:" <> sidText administratorsSid <> protectedDacl <> foldMap grantSddl configGrants
+
+-- | The owner and DACL the folder has when it has the descriptor
+-- 'systemConfigFolderSddl' describes, as Windows reads them back
+-- ('parseSecurityDescriptor').
+systemConfigFolderSecurity :: DirSecurity
+systemConfigFolderSecurity = DirSecurity (Just administratorsSid) (Just (map grantEntry configGrants))
+
+-- | Each entry of the DACL of the system configuration folder.
+configGrants :: [Grant]
+configGrants =
+  [ Grant PassedDown fileAllAccess localSystemSid,
+    Grant PassedDown fileAllAccess administratorsSid,
+    Grant PassedDown readAndExecute usersSid,
+    Grant PassedToChildren readAndExecute ownerRightsSid
+  ]
+
 -- | One allow entry of a DACL nova-nix writes: whether it is passed to
 -- what a directory holds, the rights, and the account it grants them to.
 data Grant = Grant !Inheritance !Word32 !Sid
 
 -- | Whether an entry is passed to the files and directories below, as
--- well as applying to the directory itself.
-data Inheritance = PassedDown | ItselfAlone
+-- well as applying to the directory itself, or passed to them and applying
+-- to the directory not at all, or applies to the directory alone.
+data Inheritance = PassedDown | PassedToChildren | ItselfAlone
 
 -- | Each entry a directory of the given access is created with.
 accessGrants :: StoreAccounts -> DirAccess -> [Grant]
@@ -2248,16 +3578,19 @@ grantSddl (Grant inheritance rights sid) = "(A;" <> flags <> ";0x" <> T.pack (sh
   where
     flags = case inheritance of
       PassedDown -> "OICI"
+      PassedToChildren -> "OICIIO"
       ItselfAlone -> ""
 
 -- | A grant as the DACL entry Windows reads back for it: an allow entry
 -- passed to files and directories (@OBJECT_INHERIT_ACE@ and
--- @CONTAINER_INHERIT_ACE@) or to nothing.
+-- @CONTAINER_INHERIT_ACE@), that and applying to what is passed to alone
+-- (@INHERIT_ONLY_ACE@), or to nothing.
 grantEntry :: Grant -> AclEntry
 grantEntry (Grant inheritance rights sid) = AllowEntry flags rights sid
   where
     flags = case inheritance of
       PassedDown -> 0x3
+      PassedToChildren -> 0x3 .|. inheritOnlyAce
       ItselfAlone -> 0
 
 -- | SDDL's DACL (@D:@), protected (@P@): it takes no entry from the
@@ -2341,6 +3674,12 @@ administratorsSid = Sid "S-1-5-32-544"
 -- | The local Users group, the installer's @BuiltinUsersSid@.
 usersSid :: Sid
 usersSid = Sid "S-1-5-32-545"
+
+-- | CREATOR OWNER and CREATOR GROUP, whose inheritable entries stand for the
+-- account that makes an entry in the folder they are in.
+creatorOwnerSid, creatorGroupSid :: Sid
+creatorOwnerSid = Sid "S-1-3-0"
+creatorGroupSid = Sid "S-1-3-1"
 
 -- | Everyone, which every token holds.
 everyoneSid :: Sid

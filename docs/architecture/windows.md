@@ -285,7 +285,11 @@ session, registers it as the service `nova-nix`, which starts at boot
 and runs as the virtual account `NT SERVICE\nova-nix`, and
 `nova-nix daemon uninstall` removes it. The install also makes the local
 group `nixbld` and the build accounts in it, which the uninstall removes
-([The build accounts the install makes](windows-sandbox.md#the-build-accounts-the-install-makes)).
+([The build accounts the install makes](windows-sandbox.md#the-build-accounts-the-install-makes)),
+and makes `%ProgramData%\nix`, the folder of the system `nix.conf`, which the
+service requires of the file it reads, of its folder and of the folders above
+it, and opens by a walk from the drive's root that follows no link
+([Configuration](../reference/configuration.md)).
 [The command-line reference](https://novavero.ai/docs/nova-nix/cli) lists
 what each command checks, refuses and changes.
 

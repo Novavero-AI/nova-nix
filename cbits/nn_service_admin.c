@@ -67,6 +67,23 @@
 #define EVENT_KEY_CHARS                                                        \
   ((sizeof EVENT_SOURCES_KEY / sizeof(WCHAR)) + NN_SERVICE_ADMIN_NAME_CHARS)
 
+/* Where the environment a service starts with is kept: the machine's
+ * variables in the Session Manager's key, one value each, and the service's
+ * own in its key, as one multi-string value of NAME=value strings.  A
+ * variable the service's own value sets takes the place of the machine's. */
+#define SERVICES_KEY L"SYSTEM\\CurrentControlSet\\Services\\"
+#define SERVICE_ENVIRONMENT_VALUE L"Environment"
+#define MACHINE_ENVIRONMENT_KEY                                                \
+  L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
+
+/* The room a service's key path takes. */
+#define SERVICE_KEY_CHARS                                                      \
+  ((sizeof SERVICES_KEY / sizeof(WCHAR)) + NN_SERVICE_ADMIN_NAME_CHARS)
+
+/* The most a registry value that holds an environment may hold, in bytes:
+ * a process's whole environment block is far smaller. */
+#define ENVIRONMENT_VALUE_MAX_BYTES (1UL << 20)
+
 unsigned long nn_service_admin_elevated(int *elevated, const char **failed) {
   SID_IDENTIFIER_AUTHORITY authority = SECURITY_NT_AUTHORITY;
   PSID administrators = NULL;
@@ -401,6 +418,172 @@ unsigned long nn_event_source_remove(const wchar_t *name,
     *failed = "RegDeleteKeyW";
   }
   return (unsigned long)status;
+}
+
+/* The value NAME of the key PATH under HKEY_LOCAL_MACHINE, in *DATA, which
+ * the caller releases with LocalFree, with its registry type in *TYPE.  The
+ * value is followed by two NUL characters that it does not own, so a string
+ * is terminated whatever the registry held.  ERROR_FILE_NOT_FOUND where the
+ * key or the value is not there, with *DATA NULL. */
+static unsigned long registry_value(const wchar_t *path, const wchar_t *name,
+                                    DWORD *type, WCHAR **data,
+                                    const char **failed) {
+  HKEY key = NULL;
+  DWORD bytes = 0;
+  SIZE_T padded;
+  LONG status;
+
+  *data = NULL;
+  status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_QUERY_VALUE, &key);
+  if (status != ERROR_SUCCESS) {
+    if (status != ERROR_FILE_NOT_FOUND) {
+      *failed = "RegOpenKeyExW";
+    }
+    return (unsigned long)status;
+  }
+  status = RegQueryValueExW(key, name, NULL, type, NULL, &bytes);
+  if (status == ERROR_SUCCESS && bytes > ENVIRONMENT_VALUE_MAX_BYTES) {
+    status = ERROR_INVALID_DATA;
+    *failed = "the size of an environment value";
+  } else if (status == ERROR_SUCCESS) {
+    /* A value of an odd length is rounded up to a whole number of
+     * characters, then two zero characters follow, so that a string or the
+     * list of strings the value holds ends inside the buffer whatever the
+     * registry stored. */
+    padded = (SIZE_T)bytes + (bytes % sizeof(WCHAR));
+    *data = LocalAlloc(LPTR, padded + 2 * sizeof(WCHAR));
+    if (*data == NULL) {
+      status = (LONG)GetLastError();
+      *failed = "LocalAlloc";
+    } else {
+      status = RegQueryValueExW(key, name, NULL, type, (LPBYTE)*data, &bytes);
+      if (status != ERROR_SUCCESS) {
+        *failed = "RegQueryValueExW";
+        LocalFree(*data);
+        *data = NULL;
+      }
+    }
+  } else if (status != ERROR_FILE_NOT_FOUND) {
+    *failed = "RegQueryValueExW";
+  }
+  RegCloseKey(key);
+  return (unsigned long)status;
+}
+
+/* A copy of the string S, in *VALUE for the caller to release with
+ * LocalFree. */
+static unsigned long copy_string(const WCHAR *s, wchar_t **value,
+                                 const char **failed) {
+  size_t chars = wcslen(s) + 1;
+
+  *value = LocalAlloc(LMEM_FIXED, chars * sizeof(WCHAR));
+  if (*value == NULL) {
+    *failed = "LocalAlloc";
+    return GetLastError();
+  }
+  memcpy(*value, s, chars * sizeof(WCHAR));
+  return ERROR_SUCCESS;
+}
+
+/* What the variable VARIABLE is set to in the multi-string ENTRIES, a list of
+ * NAME=value strings ended by an empty one, in *VALUE where it is set, or
+ * NULL.  Names compare without regard to case, as Windows compares them. */
+static unsigned long entry_value(const WCHAR *entries, const wchar_t *variable,
+                                 wchar_t **value, const char **failed) {
+  size_t name_chars = wcslen(variable);
+  const WCHAR *entry;
+
+  *value = NULL;
+  for (entry = entries; *entry != L'\0'; entry += wcslen(entry) + 1) {
+    if (wcslen(entry) > name_chars && entry[name_chars] == L'=' &&
+        CompareStringOrdinal(entry, (int)name_chars, variable, (int)name_chars,
+                             TRUE) == CSTR_EQUAL) {
+      return copy_string(entry + name_chars + 1, value, failed);
+    }
+  }
+  return ERROR_SUCCESS;
+}
+
+/* The string DATA, a registry value of TYPE REG_SZ or REG_EXPAND_SZ, as a
+ * process that is given it sees it: a REG_EXPAND_SZ value has the
+ * environment variables it names replaced, as this process knows them. */
+static unsigned long string_value(DWORD type, const WCHAR *data,
+                                  wchar_t **value, const char **failed) {
+  DWORD chars;
+  DWORD written;
+
+  if (type == REG_SZ) {
+    return copy_string(data, value, failed);
+  }
+  if (type != REG_EXPAND_SZ) {
+    *failed = "the type of the machine's environment value";
+    return ERROR_INVALID_DATA;
+  }
+  chars = ExpandEnvironmentStringsW(data, NULL, 0);
+  if (chars == 0) {
+    *failed = "ExpandEnvironmentStringsW";
+    return GetLastError();
+  }
+  *value = LocalAlloc(LMEM_FIXED, (SIZE_T)chars * sizeof(WCHAR));
+  if (*value == NULL) {
+    *failed = "LocalAlloc";
+    return GetLastError();
+  }
+  written = ExpandEnvironmentStringsW(data, *value, chars);
+  if (written == 0 || written > chars) {
+    DWORD error = written == 0 ? GetLastError() : ERROR_INSUFFICIENT_BUFFER;
+
+    *failed = "ExpandEnvironmentStringsW";
+    LocalFree(*value);
+    *value = NULL;
+    return error;
+  }
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_service_variable(const wchar_t *service,
+                                  const wchar_t *variable, wchar_t **value,
+                                  const char **failed) {
+  WCHAR path[SERVICE_KEY_CHARS];
+  WCHAR *data = NULL;
+  DWORD type = REG_NONE;
+  size_t service_chars = wcslen(service);
+  size_t variable_chars = wcslen(variable);
+  unsigned long error;
+
+  *value = NULL;
+  *failed = NULL;
+  if (service_chars == 0 || service_chars > NN_SERVICE_ADMIN_NAME_CHARS ||
+      wcschr(service, L'\\') != NULL || wcschr(service, L'/') != NULL) {
+    *failed = "the service's name";
+    return ERROR_INVALID_NAME;
+  }
+  if (variable_chars == 0 || variable_chars > NN_SERVICE_ADMIN_NAME_CHARS) {
+    *failed = "the variable's name";
+    return ERROR_INVALID_NAME;
+  }
+  memcpy(path, SERVICES_KEY, sizeof SERVICES_KEY);
+  memcpy(path + sizeof SERVICES_KEY / sizeof(WCHAR) - 1, service,
+         (service_chars + 1) * sizeof(WCHAR));
+  error = registry_value(path, SERVICE_ENVIRONMENT_VALUE, &type, &data, failed);
+  if (error == ERROR_SUCCESS && type == REG_MULTI_SZ) {
+    error = entry_value(data, variable, value, failed);
+  }
+  LocalFree(data);
+  if (error != ERROR_SUCCESS && error != ERROR_FILE_NOT_FOUND) {
+    return error;
+  }
+  if (*value != NULL) {
+    return ERROR_SUCCESS;
+  }
+  data = NULL;
+  error = registry_value(MACHINE_ENVIRONMENT_KEY, variable, &type, &data,
+                         failed);
+  if (error == ERROR_SUCCESS) {
+    error = string_value(type, data, value, failed);
+  }
+  LocalFree(data);
+  return error == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : error;
 }
 
 #else /* !_WIN32 */

@@ -16,19 +16,45 @@
 -- and the build accounts' part (@checkBuildAccounts@ of
 -- "Nix.Daemon.BuildAccounts"): a domain controller, a group or an account
 -- of their names that nova-nix did not make, a directory that cannot have
--- its entry and a place the password file cannot go.  A store that does not
--- exist is refused, since install makes none.  Then a service already there is
--- stopped and the store is handed to the service
--- (@handStore@): in the store's root and every node in it, the user who
--- runs the install is replaced by the service in the access list, and in
+-- its entry, a place the password file cannot go, and a system configuration
+-- folder or @nix.conf@ that cannot be made the machine's.  A store that does
+-- not exist is refused, since install makes none.
+--
+-- Then the system configuration folder, @%ProgramData%\\nix@, is made, or given
+-- its owner and access list where it is there and no account but SYSTEM,
+-- Administrators, TrustedInstaller and an administrator owns or can add to it
+-- (@makeSystemConfig@).  It is taken before the service is stopped and the
+-- store is handed over, so that a folder an account swapped in since the
+-- check, which the step looks at again through the handle it changes, fails
+-- the install before it has changed anything else, and a failure after it
+-- keeps the folder it made, empty and protected so that no other account can
+-- make it first, or puts back the owner and access list the folder had.  The
+-- service reads the system @nix.conf@ only through a walk of the path to it
+-- that finds each folder and the file one that no account but those can change,
+-- and an install is what makes the folder one; it never changes the
+-- @nix.conf@, which it keeps only as it is.  The check before the first change
+-- walks the paths the service reads the same way, so that an install does not
+-- leave a service that refuses to start: the @nix.conf@ and each file it
+-- includes, in the folder the install makes or in the folder @NIX_CONF_DIR@
+-- names for the service, which is the variable as the machine's environment
+-- and the service's own registry key hold it ('serviceEnvironmentVariable'),
+-- and not the installing process's.  What the check cannot know is the access
+-- of the service's own account, so a refusal does not promise that the
+-- service starts, and an install that passes it does not.
+--
+-- Then a service already there is stopped and the store is handed to the
+-- service (@handStore@): in the store's root and every node in it, the user
+-- who runs the install is replaced by the service in the access list, and in
 -- the owner too where the user owns the node, which then goes to
 -- Administrators; a node another account owns keeps its owner.  The
 -- service is then the one account that writes the store, and a user who
 -- cannot write it reads it and has paths added to it through the daemon.
 --
--- Then the build accounts are made ("Nix.Daemon.BuildAccounts"), which
--- says what that is.  A failure after they are made undoes them as far as
--- it can, and says what it could not.
+-- Then the build accounts are made ("Nix.Daemon.BuildAccounts" says what each
+-- is); a failure after they are made undoes them as far as it can, and says
+-- what it could not.  The store stays handed over to the service where a
+-- later step fails, which a failure says, and @nova-nix daemon uninstall
+-- --store@ hands it back.
 --
 -- Last, the service is registered under 'serviceName': a service with a
 -- process of its own that starts at boot, runs
@@ -65,7 +91,9 @@
 -- replaced by the user who runs the uninstall in the access list, and in the
 -- owner too where the service owns the node; a node another account owns
 -- keeps its owner.  The store goes to the user who runs it, and not to
--- whoever installed the service, because nothing records who that was.  Last,
+-- whoever installed the service, because nothing records who that was.  The
+-- system configuration folder and its @nix.conf@ are left as they are: they
+-- hold the machine's settings, and a later install finds them protected.  Last,
 -- the service is deleted and the Event Log source is removed.  A run of
 -- either command after one that stopped carries on from where it stopped: a
 -- service already gone, a store already handed back, build accounts already
@@ -79,6 +107,7 @@ module Nix.Daemon.ServiceInstall
     commandLineRefusal,
     installedStore,
     sameDirectory,
+    serviceEnvironmentVariable,
 
     -- * Command lines
     quoteArgument,
@@ -96,7 +125,7 @@ module Nix.Daemon.ServiceInstall
 where
 
 import Data.Text (Text)
-import Nix.Daemon.BuildAccounts (SlotCount)
+import Nix.Daemon.BuildAccounts (ConfigPlaces, SlotCount)
 import Nix.Daemon.Service (serviceName)
 import Nix.Store.Access (sameDirectory)
 #if defined(mingw32_HOST_OS)
@@ -110,9 +139,9 @@ import Foreign.C.String (CString, CWString, peekCString, peekCWString, withCWStr
 import Foreign.C.Types (CInt, CULong (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Marshal.Utils (maybePeek)
-import Foreign.Ptr (Ptr)
+import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
-import Nix.Daemon.BuildAccounts (AccountsRemoval (..), Made, checkBuildAccounts, failureText, madeAccounts, makeBuildAccounts, passwordFileName, planRemoval, removeBuildAccounts, stateDirectory, undoMade)
+import Nix.Daemon.BuildAccounts (AccountsRemoval (..), Made, checkBuildAccounts, failureText, madeAccounts, makeBuildAccounts, makeSystemConfig, passwordFileName, planRemoval, removeBuildAccounts, stateDirectory, undoConfigMade, undoMade)
 import Nix.Store.Access (HandoverDirection (..), HandoverPlan, checkHandover, checkServiceBinary, handStore)
 import System.Win32.Types (ErrCode, failWith, localFree)
 #endif
@@ -168,6 +197,16 @@ installedStore command = case splitCommandLine command of
     storeOf arguments = case dropWhile (/= "--store") arguments of
       _ : store : _ -> Just store
       _ -> Nothing
+
+-- | What the service is started with as the environment variable named, as
+-- the registry holds it now, or 'Nothing' where neither place sets it: the
+-- service's own @Environment@ value, which takes the place of the machine's,
+-- or the machine's environment, in which a value that names variables is
+-- expanded as this process knows them.  It is not what the environment of a
+-- running service holds, which the Service Control Manager made when it
+-- started it.  A system with no Windows services has no such service, so it
+-- is 'Nothing' there.
+serviceEnvironmentVariable :: Text -> IO (Maybe Text)
 
 -- ---------------------------------------------------------------------------
 -- Command lines
@@ -273,18 +312,21 @@ data Installation = Installation
   deriving (Eq, Show)
 
 -- | Install the service, given the path of the nova-nix executable it runs,
--- the directory of the store it serves and how many build accounts to make
--- (the module header says what that does), or why it was refused: a system
+-- the directory of the store it serves, how many build accounts to make and
+-- where the system configuration is where the machine has one (the module
+-- header says what that does), or why it was refused: a system
 -- with no Windows services, a process that is not elevated, an account
 -- the install is not made for, an executable where an account other than
 -- administrators could change it, a service installed for another store,
--- a store that does not exist or cannot be handed to the service, or a
+-- a store that does not exist or cannot be handed to the service, a
 -- group, an account or a directory that the build accounts cannot be made
--- beside.  A failure of a call to Windows is thrown as the error it is,
--- except one after the service was stopped or the build accounts were made,
--- which is a refusal, that says what it could not undo and that the
--- service is left stopped.
-installService :: FilePath -> FilePath -> SlotCount -> IO (Either Text Installation)
+-- beside, or a system configuration that cannot be made the machine's.  A
+-- failure of a call to Windows before the system configuration is made is
+-- thrown as the error it is.  One after it is a refusal that says what could
+-- not be undone, that the store stays handed over to the service where the
+-- failure came after the store was handed over, and that the service is left
+-- stopped where the install stopped it.
+installService :: FilePath -> FilePath -> SlotCount -> Maybe ConfigPlaces -> IO (Either Text Installation)
 
 -- | What an uninstall did.
 data Removal
@@ -314,7 +356,7 @@ uninstallService :: Maybe FilePath -> IO (Either Text Removal)
 
 #if defined(mingw32_HOST_OS)
 
-installService executable store accounts = runExceptT $ do
+installService executable store accounts configPlaces = runExceptT $ do
   requireElevated
   verdict <- liftIO (checkServiceBinary executable)
   path <- either (throwError . T.pack) pure verdict
@@ -323,13 +365,16 @@ installService executable store accounts = runExceptT $ do
   forM_ (existing >>= installedStore) $ \other ->
     unless (sameDirectory other store) (throwError (installedElsewhere other))
   plan <- handover (checkHandover ToService (stateDirectory store))
-  accountPlan <- ExceptT (checkBuildAccounts accounts store)
-  when (isJust existing) (ExceptT stopService)
-  leavingStopped (stopOf existing) $ do
-    nodes <- handedNodes (handStore plan ToService (stateDirectory store))
-    made <- ExceptT (makeBuildAccounts accountPlan)
-    registration <- ExceptT (registerAndSource made (serviceCommandLine path store))
-    pure (Installation registration nodes (madeAccounts made))
+  accountPlan <- ExceptT (checkBuildAccounts accounts store configPlaces)
+  configMade <- ExceptT (makeSystemConfig accountPlan)
+  undoingConfig configMade $ do
+    when (isJust existing) (ExceptT stopService)
+    leavingStopped (stopOf existing) $ do
+      nodes <- handedNodes (handStore plan ToService (stateDirectory store))
+      keepingHandover store $ do
+        made <- ExceptT (makeBuildAccounts accountPlan)
+        registration <- ExceptT (registerAndSource made (serviceCommandLine path store))
+        pure (Installation registration nodes (madeAccounts made))
 
 uninstallService given = runExceptT $ do
   requireElevated
@@ -350,6 +395,17 @@ uninstallService given = runExceptT $ do
   let left = passedOver <> [passwordFileLeft | isNothing target, not (null removals)]
   pure (if isJust existing then Removed nodes accounts left else NotInstalled nodes accounts left)
 
+-- | The rest of an install, which follows the making of the system
+-- configuration folder: a failure of it, a refusal or an error thrown,
+-- removes the folder the install made, or puts back the owner and access list
+-- the folder had, and says what could not be put back.
+undoingConfig :: Made -> ExceptT Text IO a -> ExceptT Text IO a
+undoingConfig configMade rest = ExceptT $ do
+  outcome <- settled rest
+  case outcome of
+    Left cause -> Left <$> undoConfigMade configMade cause
+    Right done -> pure (Right done)
+
 -- | A check of a handover as a step of an install or an uninstall, its
 -- refusal as the text of one.
 handover :: IO (Either String HandoverPlan) -> ExceptT Text IO HandoverPlan
@@ -359,6 +415,22 @@ handover = withExceptT T.pack . ExceptT
 -- refusal as the text of one.
 handedNodes :: IO (Either String Int) -> ExceptT Text IO Int
 handedNodes = withExceptT T.pack . ExceptT
+
+-- | The result of the steps given, an error they throw being the refusal that
+-- says it.
+settled :: ExceptT Text IO a -> IO (Either Text a)
+settled rest = either (Left . failureText) id <$> tryIO (runExceptT rest)
+
+-- | The rest of an install, which follows the handing of the store to the
+-- service: the store stays handed over where it fails, which a failure says,
+-- as no step of the install hands it back.
+keepingHandover :: FilePath -> ExceptT Text IO a -> ExceptT Text IO a
+keepingHandover store rest = withExceptT (<> storeStaysHanded store) (ExceptT (settled rest))
+
+-- | What a failure of an install after it handed the store at the path to the
+-- service adds: the store is the service's still, and how to hand it back.
+storeStaysHanded :: FilePath -> Text
+storeStaysHanded store = "; the store was handed to the service, and stays handed over; nova-nix daemon uninstall --store \"" <> T.pack store <> "\" hands it back"
 
 -- | Whether a command stopped the service before the steps that follow.
 data ServiceStop
@@ -378,7 +450,7 @@ stopOf Nothing = NoServiceToStop
 -- service where it stopped one: a failure of it, a refusal or an error
 -- thrown, says the service is left stopped.
 leavingStopped :: ServiceStop -> ExceptT Text IO a -> ExceptT Text IO a
-leavingStopped ServiceStopped rest = withExceptT (<> serviceLeftStopped) (ExceptT (either (Left . failureText) id <$> tryIO (runExceptT rest)))
+leavingStopped ServiceStopped rest = withExceptT (<> serviceLeftStopped) (ExceptT (settled rest))
 leavingStopped NoServiceToStop rest = rest
 
 -- | An I\/O action, with the I\/O error it throws as a value.
@@ -489,6 +561,15 @@ isElevated = alloca $ \elevatedOut -> do
   checked (c_elevated elevatedOut)
   (/= 0) <$> peek elevatedOut
 
+serviceEnvironmentVariable variable =
+  withServiceName $ \name -> withCWString (T.unpack variable) $ \cVariable -> alloca $ \valueOut -> alloca $ \failedOut -> do
+    code <- c_variable name cVariable valueOut failedOut
+    when (code /= 0) (failure failedOut code)
+    value <- peek valueOut
+    if value == nullPtr
+      then pure Nothing
+      else Just . T.pack <$> bracket (pure value) (void . localFree) peekCWString
+
 -- | The command line the service is registered with, or 'Nothing' where
 -- there is no such service.
 installedCommand :: IO (Maybe String)
@@ -564,6 +645,9 @@ foreign import ccall safe "nn_service_admin.h nn_service_install"
 foreign import ccall safe "nn_service_admin.h nn_service_command"
   c_command :: CWString -> Ptr CWString -> Ptr CString -> IO ErrCode
 
+foreign import ccall safe "nn_service_admin.h nn_service_variable"
+  c_variable :: CWString -> CWString -> Ptr CWString -> Ptr CString -> IO ErrCode
+
 foreign import ccall safe "nn_service_admin.h nn_service_stop"
   c_stop :: CWString -> CULong -> Ptr CString -> IO ErrCode
 
@@ -578,7 +662,9 @@ foreign import ccall safe "nn_service_admin.h nn_event_source_remove"
 
 #else
 
-installService _ _ _ = pure (Left notWindows)
+serviceEnvironmentVariable _ = pure Nothing
+
+installService _ _ _ _ = pure (Left notWindows)
 
 uninstallService _ = pure (Left notWindows)
 

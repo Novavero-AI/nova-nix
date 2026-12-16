@@ -47,6 +47,7 @@ import qualified Codec.Archive.Tar as Tar
 import qualified Codec.Compression.GZip as GZip
 import Control.Exception (IOException, bracket, bracket_, displayException, try)
 import Control.Monad (filterM, foldM, forM_, unless, void, when)
+import Control.Monad.State.Strict (State, modify', runState)
 import DaemonLink (builtExecutable, daemonAddress, isolatedStoreEnvironment, noCachesConfig, withEmptyHome)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
@@ -97,6 +98,7 @@ import Nix.Key (ed25519SeedBytes)
 import Nix.Parser (ParseWarning (..), renderParseWarning)
 import qualified Nix.Profile.Generation as Gen
 import Nix.Store (Store (..), addToStore, canonicalStoreDir, canonicalizeMetadata, closeStore, gcRootsDir, isValid, openStore)
+import Nix.Store.Access (ConfigPlace (..))
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (executablePermissions, readOnlyPermissions)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePathBaseName, storePathBasename, storePathToFilePath, storePathToText)
@@ -4874,6 +4876,54 @@ testNixConfig = do
       -- The cascade: which files, in which order, and who wins.
       runTest "the cascade is the system file, XDG_CONFIG_DIRS back to front, then the config home" $
         assertEqual "order" (Right (map asciiPath [systemConf, xdgConf etcXdgLocal, xdgConf etcXdg, xdgConf configHome])) (Config.configFilePaths cascade),
+      runTest "the system file is the first the cascade names, where there is one, and NIX_CONF_DIR moves it" $
+        assertEqual "system-file" (Right (Just (asciiPath systemConf))) (Config.systemConfigFile cascade)
+          `andThen` assertEqual "moved" (Right (Just (asciiPath (etcXdg </> "nix.conf")))) (Config.systemConfigFile cascade {Config.clConfDir = Just (BS8.pack etcXdg)})
+          `andThen` assertEqual "none" (Right Nothing) (Config.systemConfigFile cascade {Config.clSystemConfDir = Nothing})
+          `andThen` assertEqual "relative" (Left "nix.conf: not an absolute path: 'rel'") (Config.systemConfigFile cascade {Config.clConfDir = Just "rel"}),
+      runTest "the system file and each file it includes are read once, through the checked readers, the system file's for the first and the included files' for the rest, in the order their lines come, and the settings come from those reads alone" $
+        let zConf = asciiPath (etcNix </> "z.conf")
+            aConf = asciiPath (etcNix </> "a.conf")
+            system = asciiPath systemConf
+            files = fileMap [(systemConf, "include z.conf\ninclude a.conf"), (etcNix </> "z.conf", "substituters = https://z"), (etcNix </> "a.conf", "include z.conf\nextra-substituters = https://a")]
+            check :: ConfigPlace -> OP.OsPath -> State [(ConfigPlace, OP.OsPath)] Config.CheckedFile
+            check place path = do
+              modify' (<> [(place, path)])
+              pure (maybe (Config.CheckedUnread Config.ConfigFileMissing) Config.CheckedBytes (Map.lookup path files))
+            readers = Config.CheckedReaders {Config.readSystemFile = check SystemConfigFile, Config.readIncludedFile = check IncludedConfigFile}
+            (checked, readCalls) = runState (Config.checkedSystemSources readers system) []
+            applied = runIdentity (Config.loadConfig (\path -> Identity (fromMaybe (Left Config.ConfigFileMissing) (Map.lookup path (Config.checkedFiles checked)))) [system] Nothing)
+         in assertEqual "each is read once, the system file first, an include where its line is" [(SystemConfigFile, system), (IncludedConfigFile, zConf), (IncludedConfigFile, aConf)] readCalls
+              `andThen` assertEqual "what each gave" (Map.keys files) (Map.keys (Config.checkedFiles checked))
+              `andThen` assertEqual "none was refused" [] (Config.checkedRefusals checked)
+              `andThen` assertEqual "the settings are those of the bytes that were read" (Right ["https://z", "https://a"]) (ncSubstituters <$> applied),
+      runTest "a file the checked readers refuse is read as unreadable and is never followed, so its bytes are not in what the settings come from, and every refusal is given in the order the files were read" $
+        let zConf = asciiPath (etcNix </> "z.conf")
+            aConf = asciiPath (etcNix </> "a.conf")
+            system = asciiPath systemConf
+            files = fileMap [(systemConf, "!include z.conf\ninclude a.conf"), (etcNix </> "z.conf", "substituters = https://z"), (etcNix </> "a.conf", "extra-substituters = https://a")]
+            refusalAt path = Map.lookup path (Map.fromList [(zConf, "z.conf is refused"), (aConf, "a.conf is refused")])
+            check :: ConfigPlace -> OP.OsPath -> State [(ConfigPlace, OP.OsPath)] Config.CheckedFile
+            check place path = do
+              modify' (<> [(place, path)])
+              pure (maybe (maybe (Config.CheckedUnread Config.ConfigFileMissing) Config.CheckedBytes (Map.lookup path files)) Config.CheckedRefused (refusalAt path))
+            readers = Config.CheckedReaders {Config.readSystemFile = check SystemConfigFile, Config.readIncludedFile = check IncludedConfigFile}
+            (checked, readCalls) = runState (Config.checkedSystemSources readers system) []
+            held = Map.lookup zConf (Config.checkedFiles checked)
+         in assertEqual "an optional include that was refused does not stop the lines after it" [(SystemConfigFile, system), (IncludedConfigFile, zConf), (IncludedConfigFile, aConf)] readCalls
+              `andThen` assertEqual "a refused file holds no bytes" (Just (Left Config.ConfigFileUnreadable)) held
+              `andThen` assertEqual "the refusals, in the order the files were read" ["z.conf is refused", "a.conf is refused"] (Config.checkedRefusals checked),
+      runTest "each source reads the files it includes through its own reader, so a file the checked reads do not hold is an error for the system source, and the other sources read plainly" $
+        let system = asciiPath systemConf
+            userConf = asciiPath (xdgConf configHome)
+            held = fileMap [(systemConf, "substituters = https://system\ninclude held.conf"), (etcNix </> "held.conf", "extra-substituters = https://held")]
+            plain = fileMap [(xdgConf configHome, "include more.conf"), (configHome </> "nix" </> "more.conf", "extra-substituters = https://more")]
+            readerFor checkedFiles name path
+              | name == system = maybe (Left (T.pack "not checked")) (Right . Right) (Map.lookup path checkedFiles)
+              | otherwise = Right (maybe (Left Config.ConfigFileMissing) Right (Map.lookup path plain))
+            loaded checkedFiles = (\(_, result) -> ncSubstituters . fst <$> result) <$> Config.loadConfigAssignedWith (readerFor checkedFiles) [system, userConf] Nothing
+         in assertEqual "what the checked reads hold is read, and the other source reads plainly" (Right (Right ["https://system", "https://held", "https://more"])) (loaded held)
+              `andThen` assertEqual "an include the checked reads do not hold is no plain read" (Left "not checked") (loaded (Map.delete (asciiPath (etcNix </> "held.conf")) held)),
       runTest "the config home beats XDG_CONFIG_DIRS beats the system file" $
         assertEqual "home-wins" (Right ["https://home"]) (substitutersAt cascadeFiles cascade Nothing),
       runTest "the first XDG_CONFIG_DIRS entry beats the later ones" $

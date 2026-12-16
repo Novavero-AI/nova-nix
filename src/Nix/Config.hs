@@ -140,6 +140,7 @@ module Nix.Config
     -- * Where the files are
     ConfigLocations (..),
     configFilePaths,
+    systemConfigFile,
     flakeRegistryPaths,
     nixConfFileName,
     nixConfDirName,
@@ -151,7 +152,14 @@ module Nix.Config
     ReadConfigFile,
     loadConfig,
     loadConfigAssigned,
+    loadConfigAssignedWith,
     expandConfigSource,
+
+    -- * The system file as the daemon service reads it
+    CheckedFile (..),
+    CheckedSources (..),
+    CheckedReaders (..),
+    checkedSystemSources,
 
     -- * Settings a source set
     AssignedSettings (..),
@@ -176,6 +184,7 @@ where
 import Control.Applicative ((<|>))
 import Control.Monad (mfilter, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError)
+import Control.Monad.State.Strict (StateT, execStateT, get, put)
 import Control.Monad.Trans (lift)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
@@ -544,13 +553,18 @@ data ConfigLocations = ConfigLocations
 -- there as it is for @PATH@ and @XDG_CONFIG_DIRS@.
 configFilePaths :: ConfigLocations -> Either Text [OsPath]
 configFilePaths locations = do
-  systemDir <- systemConfigDir locations
+  systemFile <- systemConfigFile locations
   userFiles <- case clUserConfFiles locations of
     Just listed -> splitListVar <$> variablePath listed
     Nothing -> do
       home <- userConfigDir locations
       pure (map (</> nixConfFileName) (home : map (</> nixConfDirName) (clConfigDirs locations)))
-  pure (maybeToList ((</> nixConfFileName) <$> systemDir) ++ reverse userFiles)
+  pure (maybeToList systemFile ++ reverse userFiles)
+
+-- | The system file, the first of 'configFilePaths', or none where the
+-- platform names no system directory.
+systemConfigFile :: ConfigLocations -> Either Text (Maybe OsPath)
+systemConfigFile locations = fmap (</> nixConfFileName) <$> systemConfigDir locations
 
 -- | The flake registry files upstream reads (registry.cc at 2.36.0): the
 -- user's, @registry.json@ in the directory the config home's @nix.conf@ is
@@ -649,14 +663,22 @@ loadConfig readConfigFile paths nixConfigText = fmap fst . snd <$> loadConfigAss
 -- other settings, as upstream's @applyConfig@ applies a file and its
 -- includes.
 loadConfigAssigned :: (Monad m) => ReadConfigFile m -> [OsPath] -> Maybe ByteString -> m ([Text], Either Text (NixConfig, AssignedSettings))
-loadConfigAssigned readConfigFile paths nixConfigText = do
+loadConfigAssigned readConfigFile = loadConfigAssignedWith (const readConfigFile)
+
+-- | 'loadConfigAssigned' where each source reads its own file and the files
+-- it includes through the reader the source's name is given: the path of a
+-- file source, or 'nixConfigSourceName' for @NIX_CONFIG@.  The daemon service
+-- reads the system file and what it includes only through the files it
+-- checked, and the other sources as any file is read.
+loadConfigAssignedWith :: (Monad m) => (OsPath -> ReadConfigFile m) -> [OsPath] -> Maybe ByteString -> m ([Text], Either Text (NixConfig, AssignedSettings))
+loadConfigAssignedWith readerFor paths nixConfigText = do
   fileSources <- rights <$> traverse readSource paths
   applySources [] (defaultNixConfig, assignedSettings []) (fileSources ++ maybeToList (ConfigSource nixConfigSourceName <$> nixConfigText))
   where
-    readSource path = fmap (ConfigSource path) <$> readConfigFile path
+    readSource path = fmap (ConfigSource path) <$> readerFor path path
     applySources said loaded [] = pure (said, Right loaded)
-    applySources said (config, assigned) (source : rest) =
-      expandConfigSource readConfigFile source >>= \case
+    applySources said (config, assigned) (source@(ConfigSource name _) : rest) =
+      expandConfigSource (readerFor name) source >>= \case
         Left refusal -> pure (said, Left refusal)
         Right expanded ->
           let ordered = uncurry (++) (partition setsFeatures expanded)
@@ -796,6 +818,91 @@ noHostSpelling bytes = configErrorPrefix <> "path '" <> shownBytes bytes <> "' "
 
 noWindowsSpelling :: Text
 noWindowsSpelling = "is not valid UTF-8, so it names no Windows file"
+
+-- ---------------------------------------------------------------------------
+-- The system file as the daemon service reads it
+-- ---------------------------------------------------------------------------
+
+-- | A config file as the daemon service reads it.
+data CheckedFile
+  = -- | The bytes the checked handle gave, whose file and the folders on the
+    -- way to it the service can trust.
+    CheckedBytes !ByteString
+  | -- | Nothing was read: the path names no file, or no file can be read
+    -- from it.
+    CheckedUnread !ConfigReadFailure
+  | -- | The service cannot trust the file, a folder on the way to it, or the
+    -- path, and this says why.  Nothing of the file was read, so what it holds
+    -- is never parsed.
+    CheckedRefused !Text
+  deriving (Eq, Show)
+
+-- | The system file and each file it includes, as they were read, and why
+-- the daemon service must refuse any of them.
+data CheckedSources = CheckedSources
+  { -- | What each file gave, by its path.  The settings are applied from
+    -- these bytes and the files are not read again, so a file that changes
+    -- meanwhile is not what is applied and what was checked apart.  A file
+    -- that was refused is unreadable here, and so is not followed.
+    checkedFiles :: !(Map OsPath (Either ConfigReadFailure ByteString)),
+    -- | Why each file that cannot be trusted cannot, in the order the files
+    -- were read: the system file first, and each file it includes where its
+    -- line was.
+    checkedRefusals :: ![Text]
+  }
+  deriving (Eq, Show)
+
+-- | The files read so far, by path, and the order they were read in, last
+-- first.
+data Reading = Reading !(Map OsPath CheckedFile) ![OsPath]
+
+-- | How the daemon service reads its files: the system file, and a file
+-- that file includes.  Each gives a file's bytes only where it can be
+-- trusted, and why it cannot where it cannot.
+data CheckedReaders m = CheckedReaders
+  { -- | Reads the system file.
+    readSystemFile :: OsPath -> m CheckedFile,
+    -- | Reads a file the system file includes, directly or through another.
+    readIncludedFile :: OsPath -> m CheckedFile
+  }
+
+-- | What a source can read from a checked file: its bytes, or that there are
+-- none to read.
+checkedResult :: CheckedFile -> Either ConfigReadFailure ByteString
+checkedResult file = case file of
+  CheckedBytes bytes -> Right bytes
+  CheckedUnread failure -> Left failure
+  CheckedRefused _ -> Left ConfigFileUnreadable
+
+-- | Why a checked file cannot be trusted, where it cannot.
+checkedRefusal :: CheckedFile -> Maybe Text
+checkedRefusal file = case file of
+  CheckedRefused why -> Just why
+  _ -> Nothing
+
+-- | Read the system file and each file it includes through the readers
+-- given, each file once, the include expander following the system file's
+-- lines.  The result holds what was read and every refusal a reader gave.
+checkedSystemSources :: (Monad m) => CheckedReaders m -> OsPath -> m CheckedSources
+checkedSystemSources readers system = do
+  top <- readSystemFile readers system
+  let start = Reading (Map.singleton system top) [system]
+  Reading files order <- case checkedResult top of
+    Left _ -> pure start
+    Right bytes -> execStateT (expandConfigSource (readIncluded (readIncludedFile readers)) (ConfigSource system bytes)) start
+  pure (CheckedSources (Map.map checkedResult files) (reverse (mapMaybe (\path -> Map.lookup path files >>= checkedRefusal) order)))
+
+-- | Read an included file through the reader given, unless an earlier read
+-- has it, and keep what it gave.
+readIncluded :: (Monad m) => (OsPath -> m CheckedFile) -> ReadConfigFile (StateT Reading m)
+readIncluded readChecked path = do
+  Reading files order <- get
+  case Map.lookup path files of
+    Just known -> pure (checkedResult known)
+    Nothing -> do
+      fresh <- lift (readChecked path)
+      put (Reading (Map.insert path fresh files) (path : order))
+      pure (checkedResult fresh)
 
 -- ---------------------------------------------------------------------------
 -- Parsing

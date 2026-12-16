@@ -245,6 +245,15 @@ unsigned long nn_account_groups(const wchar_t *sid, wchar_t **sids,
 unsigned long nn_account_name(const wchar_t *sid, wchar_t **name,
                               const char **failed);
 
+/* Whether the account whose SID is given in string form is a member of the
+ * local Administrators group, directly or through a group it nests in, as
+ * Windows computes the groups of a logon of the account (the source
+ * nn_account_groups reads), so *member gets 1 or 0.  Returns the Win32 error
+ * code of the call that failed where Windows cannot say, as for an account
+ * it does not know or a domain it cannot reach; *member is 0 then. */
+unsigned long nn_account_is_administrator(const wchar_t *sid, int *member,
+                                          const char **failed);
+
 /* A filesystem node is opened once and everything a handover does to it is
  * done through that handle, so what is read and what is written are one
  * file even where a name changes between the two.  Each returns 0, or the
@@ -269,6 +278,15 @@ unsigned long nn_node_open(const wchar_t *path, void **node,
 unsigned long nn_node_open_child(void *parent, unsigned long long id,
                                  int directory, void **node,
                                  const char **failed);
+
+/* nn_node_open_child with the rights to read the entry's attributes and its
+ * owner and DACL and no more (FILE_READ_ATTRIBUTES and READ_CONTROL), so
+ * that an entry an install only looks at is opened with nothing it could
+ * be refused for but the right to read its list.  Listing the parent grants
+ * neither right: an account that does not own the entry, and whose list the
+ * entry's own gives no READ_CONTROL, is refused with ERROR_ACCESS_DENIED. */
+unsigned long nn_node_open_child_read(void *parent, unsigned long long id,
+                                      void **node, const char **failed);
 
 /* What nn_node_entry does with the entry: open one of either kind, open
  * one that must be a directory, or make a file. */
@@ -329,6 +347,13 @@ unsigned long nn_node_info(void *node, unsigned long *attributes,
                            unsigned long *links, unsigned long long *id,
                            const char **failed);
 
+/* Whether the node is a link, which names another place and is never
+ * followed: a reparse point whose tag is a name surrogate (a symbolic link or
+ * a junction), written to *link as zero or one.  Any other reparse point, a
+ * cloud file's placeholder or a deduplicated file among them, is the file
+ * itself. */
+unsigned long nn_node_is_link(void *node, int *link, const char **failed);
+
 /* The file IDs of the directories that hold a name of the file the node
  * is, one for each name, as an array of *count 64-bit IDs written to
  * *parents for the caller to release with LocalFree. */
@@ -360,6 +385,65 @@ unsigned long nn_node_security(void *node, void **descriptor,
  * the node's children: the node alone changes. */
 unsigned long nn_node_set_security(void *node, void *descriptor,
                                    const char **failed);
+
+/* Give the node, through its handle, the owner and the DACL of the security
+ * descriptor given, which one read from a node returned and which is length
+ * bytes, and keep the DACL protected or not as that descriptor says, so that
+ * the node has the owner and list it was read with.  A descriptor that is
+ * not a whole self-relative one of that length is ERROR_INVALID_SECURITY_DESCR.
+ * SeRestorePrivilege, which lets a process give a node an owner it could not
+ * assign itself, is enabled on the process token for this one call and put
+ * back as it was after it; where it cannot be put back, the call says so
+ * after the node has its security, naming AdjustTokenPrivileges.  Nothing is
+ * passed on to the node's children. */
+unsigned long nn_node_restore_security(void *node, void *descriptor,
+                                       unsigned long length,
+                                       const char **failed);
+
+/* The whole of the file the node is, read from offset zero, each read naming
+ * its offset, through the handle, which was opened to read its data
+ * (nn_walk_entry with read_data), written to *bytes for the caller to release
+ * with LocalFree, *length long.  A file larger than a 32-bit length is
+ * ERROR_FILE_TOO_LARGE. */
+unsigned long nn_node_read(void *node, void **bytes, unsigned long *length,
+                           const char **failed);
+
+/* A path is walked from its drive's root, one entry at a time, each opened
+ * through the handle of the directory before it by one name and by no path,
+ * and a link on the way is opened as the link and not followed, so nothing
+ * that is not on the walked path is opened.  The only name the system
+ * resolves is the drive's letter, in the device map of the account that
+ * opens it.  The opens ask for rights that no share mode refuses, so a
+ * handle held on a directory of the walk does not keep it from being renamed
+ * or removed: that is kept from an account by its access list. */
+
+/* Open the root of the drive whose letter is given, with the rights to read
+ * its attributes and its owner and DACL.  A drive the system does not report
+ * as fixed (a drive-type query), a network, removable, optical or RAM drive
+ * or none, is ERROR_INVALID_DRIVE, and nothing is opened.  A drive that
+ * reports fixed may be a USB disk or a virtual one. */
+unsigned long nn_walk_root(wchar_t letter, void **node, const char **failed);
+
+/* Open the entry called name of the directory whose handle is parent.  An
+ * entry that is itself a link is opened as the link, and its attributes say
+ * so (nn_node_info).  The rights are those to read its attributes and its
+ * owner and DACL, and with read_data nonzero its data too, in order
+ * (nn_node_read).  A data open that would break an oplock another process
+ * holds on the file completes at once and is closed, as
+ * ERROR_SHARING_VIOLATION, so that the holder cannot keep the caller
+ * waiting.  name is one name of the directory: a name with a backslash, a
+ * slash or a colon in it, or an empty one, is ERROR_INVALID_NAME.  An entry
+ * that is not there is ERROR_FILE_NOT_FOUND, and one another process holds
+ * open without sharing what is asked for is ERROR_SHARING_VIOLATION. */
+unsigned long nn_walk_entry(void *parent, const wchar_t *name, int read_data,
+                            void **node, const char **failed);
+
+/* Whether two names or paths are spelled alike without regard to case, as
+ * Windows compares the names of a volume's entries, one character against
+ * the other: *equal gets 1 or 0.  Returns the Win32 error code where a name
+ * is not one the comparison takes. */
+unsigned long nn_paths_equal(const wchar_t *left, const wchar_t *right,
+                             int *equal, const char **failed);
 
 /* The final name of the file or directory at path, every link on the way
  * and the last followed, as the system spells it with its drive and the

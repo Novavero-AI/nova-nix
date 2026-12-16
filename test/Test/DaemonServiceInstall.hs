@@ -12,8 +12,10 @@ module Test.DaemonServiceInstall
 where
 
 import Data.Char (toUpper)
-import Data.List (intercalate, nub)
-import Data.Maybe (fromMaybe, isJust)
+import Data.Either (isLeft)
+import Data.Functor.Identity (Identity (..))
+import Data.List (intercalate, isInfixOf, nub)
+import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import Data.Word (Word32, Word64)
@@ -21,7 +23,8 @@ import Nix.Cli.Args (CliOpts (..), Command (..), parseArgs)
 import Nix.Daemon.BuildAccounts (defaultSlotCount)
 import Nix.Daemon.Listen (TrustOverride (..))
 import Nix.Daemon.ServiceInstall (commandLineRefusal, installService, installedStore, quoteArgument, sameDirectory, serviceAccount, serviceCommandLine, splitCommandLine, uninstallService)
-import Nix.Store.Access (AclEntry (..), DirAccess (..), DirSecurity (..), Distrust (..), HandoverDirection (..), HandoverLayout (..), Sid, StoreAccounts (..), administratorsSid, binaryDistrust, distrustMessage, handoverEntries, handoverFor, handoverLayout, handoverResult, handoverSddl, handoverUserRefusal, linkedInside, localSystemSid, novaNixServiceSid, plainFinalPath, rootForeignEntry, securityDistrust, sidFromText, sidText, trustedInstallerSid)
+import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), ConfigWayNode (..), DirAccess (..), DirSecurity (..), Distrust (..), FolderOrigin (..), HandoverDirection (..), HandoverLayout (..), NodeLink (..), NodeShown (..), Sid, Standing (..), StoreAccounts (..), TrustedAccounts (..), Unopened (..), WayProblem (..), administratorAccounts, administratorsSid, ancestorDistrust, binaryDistrust, configFileDistrust, configFolderDistrust, configNodeRefusals, configWay, distrustMessage, handoverEntries, handoverFor, handoverLayout, handoverResult, handoverSddl, handoverUserRefusal, linkedInside, localSystemSid, noTrustedAccounts, nodeProblem, novaNixServiceSid, plainFinalPath, reparseAsLink, rootForeignEntry, securityDistrust, sidFromText, sidText, startingTrust, systemConfigFolderSecurity, trustFound, trustedInstallerSid, unopenedRefusal, walkableConfigPath, wayMessage, wayPath)
+import qualified System.FilePath.Windows as Windows
 import qualified System.Info as Info
 import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
 import qualified Test.QuickCheck as QC
@@ -206,6 +209,269 @@ pureTests =
               "the rights"
               True
               (T.pack "lets S-1-5-32-545 change it, granting FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_WRITE_EA, FILE_WRITE_ATTRIBUTES, DELETE" `T.isInfixOf` T.pack message),
+    runTest "the system configuration's folder is held to a rule for who owns it and who may change it or add to it, an entry that only what it holds inherits included" $
+      withBinarySids $ \users _ _ creatorOwner _ _ ->
+        let installed = [AllowEntry 0x3 fullControl localSystemSid, AllowEntry 0x3 fullControl administratorsSid, AllowEntry 0x3 readAndExecute users]
+            folder = DirSecurity (Just administratorsSid)
+            rule = configFolderDistrust noTrustedAccounts
+         in assertEqual "what an install leaves" Nothing (rule systemConfigFolderSecurity)
+              `andThen` assertEqual "who may read the folder is no concern of the check" Nothing (rule (folder (Just [AllowEntry 0 fullControl administratorsSid])))
+              `andThen` assertEqual "TrustedInstaller may own it" Nothing (rule (DirSecurity (Just trustedInstallerSid) (Just installed)))
+              `andThen` assertEqual "Users may add to it" (Just (ChangeableBy users 0x6)) (rule (folder (Just (installed <> [AllowEntry 0 0x6 users]))))
+              `andThen` assertEqual "Users may change what it holds, by an entry that applies to that alone" (Just (ChangeableBy users 0x6)) (rule (folder (Just (installed <> [AllowEntry 0xB 0x6 users]))))
+              `andThen` assertEqual "a folder with the list ProgramData passes down is refused for the account that can add an entry, not for the creator template" (Just (ChangeableBy users 0x116)) (rule (folder (Just (programDataEntries creatorOwner users))))
+              `andThen` assertEqual "a template for CREATOR OWNER that only what the folder holds inherits grants nothing by itself" Nothing (rule (folder (Just (installed <> [AllowEntry 0xB 0x10000000 creatorOwner]))))
+              `andThen` assertEqual "a CREATOR OWNER entry that applies to the folder is no template" (Just (ChangeableBy creatorOwner 0x6)) (rule (folder (Just (installed <> [AllowEntry 0x0 0x6 creatorOwner]))))
+              `andThen` assertEqual "a folder with the list ProgramData passes down to a folder made in it is refused, since Users may create in it" (Just (ChangeableBy users 0x116)) (rule (folder (Just (drop 1 (programDataEntries creatorOwner users)))))
+              `andThen` assertEqual "owned by a user" (Just (OwnedBy (Just users))) (rule (DirSecurity (Just users) (Just installed)))
+              `andThen` assertEqual "no DACL" (Just NoDacl) (rule (folder Nothing))
+              `andThen` assertEqual "an entry of a kind that is not read" (Just UnreadableEntry) (rule (folder (Just (installed <> [UnknownEntry 0x11])))),
+    runTest "an owner that is an administrator owns a node of the system configuration, an entry that lets an administrator change it is trusted, and no account that is not one is, whatever an entry for OWNER RIGHTS says" $
+      withAccounts $ \admin users other ->
+        let installed = [AllowEntry 0x0 fullControl localSystemSid, AllowEntry 0x0 fullControl administratorsSid, AllowEntry 0x0 readAndExecute users]
+            ownerRights = fromMaybe localSystemSid (sidFromText "S-1-3-4")
+            ownerReads = AllowEntry 0 readAndExecute ownerRights
+            admins = administratorAccounts [admin]
+            file owner = DirSecurity (Just owner) . Just
+            folderEntries = [AllowEntry 0x3 fullControl localSystemSid, AllowEntry 0x3 fullControl administratorsSid, AllowEntry 0x3 readAndExecute users]
+         in assertEqual "an administrator's file" Nothing (configFileDistrust admins (file admin installed))
+              `andThen` assertEqual "the same account where it is found to be no administrator" (Just (OwnedBy (Just admin))) (configFileDistrust noTrustedAccounts (file admin installed))
+              `andThen` assertEqual "an administrator's file with an entry that keeps its owner to reading" Nothing (configFileDistrust admins (file admin (installed <> [ownerReads])))
+              `andThen` assertEqual "another account's file, whose owner an entry for OWNER RIGHTS limits to reading" (Just (OwnedBy (Just other))) (configFileDistrust admins (file other (installed <> [ownerReads])))
+              `andThen` assertEqual "an administrator's folder" Nothing (configFolderDistrust admins (file admin folderEntries))
+              `andThen` assertEqual "another account's folder" (Just (OwnedBy (Just other))) (configFolderDistrust admins (file other folderEntries))
+              `andThen` assertEqual "a folder above an administrator owns" Nothing (ancestorDistrust admins (file admin folderEntries))
+              `andThen` assertEqual "a folder above another account owns" (Just (OwnedBy (Just other))) (ancestorDistrust admins (file other folderEntries))
+              `andThen` assertEqual "an entry that lets the administrator who owns it change it passes" Nothing (configFileDistrust admins (file admin (installed <> [AllowEntry 0 0x6 admin])))
+              `andThen` assertEqual "an entry that lets another administrator change it passes too, as an administrator who owns it does" Nothing (configFileDistrust (administratorAccounts [admin, other]) (file admin (installed <> [AllowEntry 0 0x6 other])))
+              `andThen` assertEqual "an entry that lets an account that is no administrator change it does not" (Just (ChangeableBy other 0x6)) (configFileDistrust admins (file admin (installed <> [AllowEntry 0 0x6 other]))),
+    runTest "the system configuration's file is held to a rule for who may change it, and an entry for OWNER RIGHTS stands for its owner alone, where it is a plain allow entry" $
+      withBinarySids $ \users _ _ creatorOwner _ _ ->
+        let installed = [AllowEntry 0x0 fullControl localSystemSid, AllowEntry 0x0 fullControl administratorsSid, AllowEntry 0x0 readAndExecute users]
+            ownerRights = fromMaybe localSystemSid (sidFromText "S-1-3-4")
+            file owner = DirSecurity (Just owner) . Just
+            rule = configFileDistrust noTrustedAccounts
+         in assertEqual "an administrators' file" Nothing (rule (file administratorsSid installed))
+              `andThen` assertEqual "who may read the file is no concern of the check, since it was read" Nothing (rule (file administratorsSid [AllowEntry 0 fullControl administratorsSid]))
+              `andThen` assertEqual "a user's file" (Just (OwnedBy (Just users))) (rule (file users installed))
+              `andThen` assertEqual "owned by no one" (Just (OwnedBy Nothing)) (rule (DirSecurity Nothing (Just installed)))
+              `andThen` assertEqual "an entry for OWNER RIGHTS that changes the file is the owner's, so it passes where the owner is one that may own it" Nothing (rule (file administratorsSid (installed <> [AllowEntry 0 0x2 ownerRights])))
+              `andThen` assertEqual "an entry for OWNER RIGHTS of a kind that is not a plain allow entry is no owner's" (Just (ChangeableBy ownerRights 0x2)) (rule (file administratorsSid (installed <> [SpecialAllowEntry 0x9 0 0x2 ownerRights])))
+              `andThen` assertEqual "another entry lets another account change it" (Just (ChangeableBy users 0x6)) (rule (file administratorsSid (installed <> [AllowEntry 0 0x6 users])))
+              `andThen` assertEqual "an entry that only what a folder holds inherits is no entry of the file's" Nothing (rule (file administratorsSid (installed <> [AllowEntry 0xB 0x6 users])))
+              `andThen` assertEqual "a list that lets Users create in a folder lets them write a file there" (Just (ChangeableBy users 0x116)) (rule (file administratorsSid (programDataEntries creatorOwner users)))
+              `andThen` assertEqual "no DACL" (Just NoDacl) (rule (DirSecurity (Just administratorsSid) Nothing))
+              `andThen` assertEqual "an entry of a kind that is not read" (Just UnreadableEntry) (rule (file administratorsSid (installed <> [UnknownEntry 0x11]))),
+    runTest "a folder above the system configuration is trusted unless an account other than SYSTEM, Administrators and TrustedInstaller can replace what it holds" $
+      withBinarySids $ \users authenticated everyone creatorOwner _ _ ->
+        let above = DirSecurity (Just localSystemSid)
+         in assertEqual "ProgramData, where Users may create and nothing more" Nothing (ancestorDistrust noTrustedAccounts (above (Just (programDataEntries creatorOwner users))))
+              `andThen` assertEqual "ProgramData owned by TrustedInstaller" Nothing (ancestorDistrust noTrustedAccounts (DirSecurity (Just trustedInstallerSid) (Just (programDataEntries creatorOwner users))))
+              `andThen` assertEqual "Users may delete its entries" (Just (ChangeableBy users 0x40)) (ancestorDistrust noTrustedAccounts (above (Just (programDataEntries creatorOwner users <> [AllowEntry 0 0x40 users]))))
+              `andThen` assertEqual "Users may delete it" (Just (ChangeableBy users 0x10000)) (ancestorDistrust noTrustedAccounts (above (Just (programDataEntries creatorOwner users <> [AllowEntry 0 0x10000 users]))))
+              `andThen` assertEqual "Users may write its list" (Just (ChangeableBy users 0x40000)) (ancestorDistrust noTrustedAccounts (above (Just (programDataEntries creatorOwner users <> [AllowEntry 0 0x40000 users]))))
+              `andThen` assertEqual "Users may take it" (Just (ChangeableBy users 0x80000)) (ancestorDistrust noTrustedAccounts (above (Just (programDataEntries creatorOwner users <> [AllowEntry 0 0x80000 users]))))
+              `andThen` assertEqual "Authenticated Users may modify it, which includes deleting it" (Just (ChangeableBy authenticated 0x10000)) (ancestorDistrust noTrustedAccounts (above (Just [AllowEntry 0x3 modify authenticated])))
+              `andThen` assertEqual "Everyone has every right to it" (Just (ChangeableBy everyone 0x10000000)) (ancestorDistrust noTrustedAccounts (above (Just [AllowEntry 0 0x10000000 everyone])))
+              `andThen` assertEqual "a right that only what it holds inherits is none here" Nothing (ancestorDistrust noTrustedAccounts (above (Just [AllowEntry 0xB 0x10000000 users])))
+              `andThen` assertEqual "owned by a user" (Just (OwnedBy (Just users))) (ancestorDistrust noTrustedAccounts (DirSecurity (Just users) (Just (programDataEntries creatorOwner users))))
+              `andThen` assertEqual "no DACL" (Just NoDacl) (ancestorDistrust noTrustedAccounts (above Nothing))
+              `andThen` assertEqual "an entry of a kind that is not read" (Just UnreadableEntry) (ancestorDistrust noTrustedAccounts (above (Just [UnknownEntry 0x11]))),
+    runTest "a refusal of the system configuration names the node, the account that may change it, and the advice that fits the node" $
+      withBinarySids $ \users _ _ _ _ _ ->
+        let file = "C:\\ProgramData\\nix\\nix.conf"
+            changeable = WayDistrust (ChangeableBy users 0x6)
+            says = wayMessage SystemConfigFile file
+            owners = "SYSTEM, Administrators, TrustedInstaller or a member of Administrators"
+         in assertEqual
+              "the folder install makes: it is replaced, since an account that held it open keeps its access"
+              "C:\\ProgramData\\nix lets S-1-5-32-545 change it, granting FILE_WRITE_DATA, FILE_APPEND_DATA, so C:\\ProgramData\\nix\\nix.conf cannot be trusted as the system configuration the service reads; move the folder away, make it again (nova-nix daemon install makes %ProgramData%\\nix), and write nix.conf anew in it or copy the settings into a new file there; a file moved in keeps the owner and access list it had"
+              (says (WayFolder MadeByInstall "C:\\ProgramData\\nix") changeable)
+              `andThen` assertEqual
+                "another folder, which install does not make: what must be true of its list"
+                "D:\\conf lets S-1-5-32-545 change it, granting FILE_WRITE_DATA, FILE_APPEND_DATA, so C:\\ProgramData\\nix\\nix.conf cannot be trusted as the system configuration the service reads; replace the folder: make a new one that only administrators can change, write nix.conf anew in it, and point NIX_CONF_DIR at it"
+                (says (WayFolder MadeElsewhere "D:\\conf") changeable)
+              `andThen` assertEqual
+                "another folder with an owner that may not own it: replaced as well, never given an owner, since a handle kept to it survives"
+                ("D:\\conf belongs to S-1-5-32-545, not to " <> owners <> ", so C:\\ProgramData\\nix\\nix.conf cannot be trusted as the system configuration the service reads; replace the folder: make a new one that only administrators can change, write nix.conf anew in it, and point NIX_CONF_DIR at it")
+                (says (WayFolder MadeElsewhere "D:\\conf") (WayDistrust (OwnedBy (Just users))))
+              `andThen` assertEqual
+                "a folder an include is in: replaced, and the include is pointed at the new one"
+                "D:\\conf lets S-1-5-32-545 change it, granting FILE_WRITE_DATA, FILE_APPEND_DATA, so D:\\conf\\extra.conf cannot be trusted as part of the system configuration the service reads; replace the folder: make a new one that only administrators can change, write the included file anew in it, and point the include at it"
+                (wayMessage IncludedConfigFile "D:\\conf\\extra.conf" (WayFolder MadeElsewhere "D:\\conf") changeable)
+              `andThen` assertEqual
+                "a folder above: only what it holds is at stake"
+                ("C:\\ProgramData lets S-1-5-32-545 change it, granting FILE_WRITE_DATA, FILE_APPEND_DATA, so C:\\ProgramData\\nix\\nix.conf cannot be trusted as the system configuration the service reads; fix its access list so that no account but " <> owners <> " can replace what it holds")
+                (says (WayAbove "C:\\ProgramData") changeable)
+              `andThen` assertEqual
+                "a folder above with an owner that may not own it: its owner is changed"
+                ("C:\\ProgramData belongs to S-1-5-32-545, not to " <> owners <> ", so C:\\ProgramData\\nix\\nix.conf cannot be trusted as the system configuration the service reads; change its owner to " <> owners)
+                (says (WayAbove "C:\\ProgramData") (WayDistrust (OwnedBy (Just users))))
+              `andThen` assertEqual
+                "a folder above whose owner could not be found out: its owner is changed too"
+                ("C:\\ProgramData belongs to S-1-5-32-545, and whether that account is a member of Administrators could not be found out (the lookup failed), so it is not known to be " <> owners <> ", so C:\\ProgramData\\nix\\nix.conf cannot be trusted as the system configuration the service reads; change its owner to " <> owners)
+                (says (WayAbove "C:\\ProgramData") (WayDistrust (OwnerUnverified users "the lookup failed")))
+              `andThen` assertEqual
+                "a drive the system does not report as fixed"
+                "D:\\ is on a drive the system does not report as fixed, so C:\\ProgramData\\nix\\nix.conf cannot be trusted as the system configuration the service reads; keep the system configuration on a fixed drive"
+                (says (WayAbove "D:\\") WayNotLocal)
+              `andThen` assertEqual
+                "the file: it is replaced"
+                ("C:\\ProgramData\\nix\\nix.conf belongs to S-1-5-32-545, not to " <> owners <> ", so C:\\ProgramData\\nix\\nix.conf cannot be trusted as the system configuration the service reads; replace it: read it, delete it, and write the settings in a new file as an administrator")
+                (says (WayFile file) (WayDistrust (OwnedBy (Just users))))
+              `andThen` assertEqual
+                "a file with several names"
+                "C:\\ProgramData\\nix\\nix.conf has 2 names, and its access list is the file's whichever name opens it, so an account that can change another folder may reach it, so C:\\ProgramData\\nix\\nix.conf cannot be trusted as the system configuration the service reads; replace it: read it, delete it, and write the settings in a new file as an administrator"
+                (says (WayFile file) (WayNames 2))
+              `andThen` assertEqual
+                "a link is no thing to fix the list of"
+                "C:\\ProgramData\\nix is a link, which is not followed, so C:\\ProgramData\\nix\\nix.conf cannot be trusted as the system configuration the service reads; keep the system configuration in the folder or file itself, with no link on the way"
+                (says (WayFolder MadeByInstall "C:\\ProgramData\\nix") WayLink)
+              `andThen` assertEqual
+                "a file another process holds open"
+                "C:\\ProgramData\\nix\\nix.conf cannot be read, since another process holds it open, so C:\\ProgramData\\nix\\nix.conf cannot be trusted as the system configuration the service reads; close what holds it open, and start the service again"
+                (says (WayFile file) WayBusy)
+              `andThen` assertEqual
+                "a file the account that looks may not open"
+                "C:\\ProgramData\\nix\\nix.conf cannot be opened to read its owner and access list, as access to it is denied, so C:\\ProgramData\\nix\\nix.conf cannot be trusted as the system configuration the service reads; let the account the service runs as read its owner and access list"
+                (says (WayFile file) WayDenied)
+              `andThen` assertEqual
+                "an included file"
+                "D:\\conf\\extra.conf is not there, so D:\\conf\\extra.conf cannot be trusted as part of the system configuration the service reads; start the service again once the system configuration is where it is read from"
+                (wayMessage IncludedConfigFile "D:\\conf\\extra.conf" (WayFile "D:\\conf\\extra.conf") WayGone),
+    runTest "the nodes on the way to the system configuration file are each folder above, the folder, and the file, the drive's root among those above, and the folder install makes is told from another by its path without regard to case, and a root that is no drive has no way" $
+      assertEqual "a file in ProgramData's nix" (Just [WayAbove "C:\\", WayAbove "C:\\ProgramData", WayFolder MadeElsewhere "C:\\ProgramData\\nix", WayFile "C:\\ProgramData\\nix\\nix.conf"]) (configWay Nothing "C:\\ProgramData\\nix\\nix.conf")
+        `andThen` assertEqual "the folder install makes, however it is spelled" (Just [WayAbove "C:\\", WayAbove "C:\\ProgramData", WayFolder MadeByInstall "C:\\ProgramData\\nix", WayFile "C:\\ProgramData\\nix\\nix.conf"]) (configWay (Just "c:\\programdata\\NIX") "C:\\ProgramData\\nix\\nix.conf")
+        `andThen` assertEqual "another folder is not the one install makes" (Just [WayAbove "C:\\", WayAbove "C:\\ProgramData", WayFolder MadeElsewhere "C:\\ProgramData\\nix", WayFile "C:\\ProgramData\\nix\\nix.conf"]) (configWay (Just "C:\\ProgramData\\other") "C:\\ProgramData\\nix\\nix.conf")
+        `andThen` assertEqual "a file directly in a drive's root has the root for its folder" (Just [WayFolder MadeElsewhere "D:\\", WayFile "D:\\nix.conf"]) (configWay Nothing "D:\\nix.conf")
+        `andThen` assertEqual "a drive's root is no file" Nothing (configWay Nothing "C:\\")
+        `andThen` assertEqual "a path with no drive has no way" Nothing (configWay Nothing "ProgramData\\nix\\nix.conf")
+        `andThen` assertEqual "a network share, which the walk does not open" Nothing (configWay Nothing "\\\\server\\share\\conf\\nix.conf")
+        `andThen` assertEqual "a network share by its forward slashes" Nothing (configWay Nothing "//server/share/conf/nix.conf")
+        `andThen` assertEqual "a drive under the prefix for a long path" Nothing (configWay Nothing "\\\\?\\C:\\x\\nix.conf")
+        `andThen` assertEqual "a drive under the prefix for a device" Nothing (configWay Nothing "\\\\.\\C:\\x\\nix.conf")
+        `andThen` assertEqual "a drive's current folder" Nothing (configWay Nothing "C:nix.conf"),
+    runTestM "each node on the way is inside the one before it, and the last is the file" $
+      property $
+        QC.forAll ((,) <$> QC.elements ["C:\\", "D:\\"] <*> QC.listOf1 (QC.elements ["nix", "ProgramData", "a b", "conf.d"])) $ \(root, names) ->
+          let file = foldl (Windows.</>) root names
+              paths = maybe [] (map wayPath) (configWay Nothing file)
+           in QC.conjoin
+                [ QC.counterexample "the file is last" (listToMaybe (reverse paths) QC.=== Just file),
+                  QC.counterexample "the root and each name make a node" (length paths QC.=== length names + 1),
+                  QC.counterexample "each node is inside the one before it" (and (zipWith (\outer inner -> take (length outer) inner == outer) paths (drop 1 paths)) QC.=== True)
+                ],
+    runTest "a node of the way is refused for a link, a file where a folder is needed, a file with several names, and the rule that holds it, and no node is refused for being open to read" $
+      withBinarySids $ \users _ _ _ _ _ ->
+        let installed = DirSecurity (Just administratorsSid) (Just [AllowEntry 0x3 fullControl localSystemSid, AllowEntry 0x3 fullControl administratorsSid, AllowEntry 0x3 readAndExecute users])
+            tradable = DirSecurity (Just localSystemSid) (Just [AllowEntry 0x3 fullControl localSystemSid, AllowEntry 0x2 0x116 users])
+            deletable = DirSecurity (Just localSystemSid) (Just [AllowEntry 0x3 fullControl localSystemSid, AllowEntry 0x0 0x10000 users])
+            folderAttributes = 0x10
+            linkAttributes = 0x410
+            problem node attributes names security = nodeProblem noTrustedAccounts node (NodeShown attributes names security)
+            folder = WayFolder MadeByInstall "f"
+         in assertEqual "a folder as an install leaves it" Nothing (problem folder folderAttributes 1 (Just installed))
+              `andThen` assertEqual "a link is refused whatever its list says" (Just WayLink) (problem folder linkAttributes 1 (Just installed))
+              `andThen` assertEqual "a link to a file, too" (Just WayLink) (problem (WayFile "f") 0x420 1 (Just installed))
+              `andThen` assertEqual "a file where a folder is needed" (Just WayNotFolder) (problem (WayAbove "f") 0x20 1 (Just installed))
+              `andThen` assertEqual "a file is no folder" Nothing (problem (WayFile "f") 0x20 1 (Just installed))
+              `andThen` assertEqual "a directory in the place of the file is left to the caller to name" Nothing (problem (WayFile "f") 0x10 1 (Just tradable))
+              `andThen` assertEqual "a file with two names is refused, whatever its list says" (Just (WayNames 2)) (problem (WayFile "f") 0x20 2 (Just installed))
+              `andThen` assertEqual "a folder's names are no concern" Nothing (problem folder folderAttributes 3 (Just installed))
+              `andThen` assertEqual "a descriptor that is not read" (Just (WayDistrust UnreadableDescriptor)) (problem folder folderAttributes 1 Nothing)
+              `andThen` assertEqual "a folder above may let Users create in it" Nothing (problem (WayAbove "f") folderAttributes 1 (Just tradable))
+              `andThen` assertEqual "the folder that holds the file may not" (Just (WayDistrust (ChangeableBy users 0x116))) (problem folder folderAttributes 1 (Just tradable))
+              `andThen` assertEqual "a drive's root may grant the right to delete it, which a root cannot be" Nothing (problem (WayAbove "C:\\") folderAttributes 1 (Just deletable))
+              `andThen` assertEqual "a folder above it may not" (Just (WayDistrust (ChangeableBy users 0x10000))) (problem (WayAbove "C:\\ProgramData") folderAttributes 1 (Just deletable))
+              `andThen` assertEqual "a reparse point that names no other place is the folder itself" Nothing (problem folder (reparseAsLink NodeIsNoLink linkAttributes) 1 (Just installed))
+              `andThen` assertEqual "a link keeps the bit that makes it one" (Just WayLink) (problem folder (reparseAsLink NodeIsLink linkAttributes) 1 (Just installed))
+              `andThen` assertEqual "a node without the bit has none made" 0x10 (reparseAsLink NodeIsNoLink folderAttributes),
+    runTest "a path of the system configuration is walked as the absolute path of a drive in one spelling, and refused by its text where it names no such place" $
+      assertEqual "a path as it is" (Right "C:\\ProgramData\\nix\\nix.conf") (walkableConfigPath "C:\\ProgramData\\nix\\nix.conf")
+        `andThen` assertEqual "forward slashes, empty and dot parts" (Right "c:\\ProgramData\\nix\\nix.conf") (walkableConfigPath "c:/ProgramData//nix/./nix.conf")
+        `andThen` assertEqual "the extended prefix" (Right "C:\\a\\b") (walkableConfigPath "\\\\?\\C:\\a\\b")
+        `andThen` assertEqual "a part that goes up is resolved before anything is opened" (Right "C:\\b\\nix.conf") (walkableConfigPath "C:\\a\\..\\b\\nix.conf")
+        `andThen` assertEqual "a part that goes up past the root stays at the root" (Right "C:\\a") (walkableConfigPath "C:\\..\\a")
+        `andThen` assertEqual "a share" True (isLeft (walkableConfigPath "\\\\server\\share\\conf\\nix.conf"))
+        `andThen` assertEqual "a share by the extended prefix" True (isLeft (walkableConfigPath "\\\\?\\UNC\\server\\share\\nix.conf"))
+        `andThen` assertEqual "a device path" True (isLeft (walkableConfigPath "\\\\.\\C:\\nix.conf"))
+        `andThen` assertEqual "a path with no drive" True (isLeft (walkableConfigPath "ProgramData\\nix\\nix.conf"))
+        `andThen` assertEqual "a path of the drive's current folder" True (isLeft (walkableConfigPath "C:nix.conf"))
+        `andThen` assertEqual "a rooted path with no drive" True (isLeft (walkableConfigPath "\\nix\\nix.conf"))
+        `andThen` assertEqual "a part that ends in a dot, which Windows would drop" True (isLeft (walkableConfigPath "C:\\a.\\nix.conf"))
+        `andThen` assertEqual "a part that ends in a space" True (isLeft (walkableConfigPath "C:\\a \\nix.conf"))
+        `andThen` assertEqual "a part with a colon, which names a stream" True (isLeft (walkableConfigPath "C:\\a\\nix.conf:stream"))
+        `andThen` assertEqual "a part with a wildcard" True (isLeft (walkableConfigPath "C:\\a*\\nix.conf")),
+    runTestM "a path that is walkable is its own walkable form" $
+      property $
+        QC.forAll ((,) <$> QC.elements ["C:\\", "d:/", "\\\\?\\E:\\"] <*> QC.listOf1 (QC.elements ["nix", "ProgramData", "a b", "..", ".", "", "conf.d"])) $ \(root, parts) ->
+          case walkableConfigPath (root <> intercalate "\\" parts) of
+            Left _ -> QC.property True
+            Right walked -> QC.counterexample walked (walkableConfigPath walked QC.=== Right walked),
+    runTest "an account a rule would refuse is asked about once, and what the lookup says decides whether it is trusted" $
+      withAccounts $ \admin users other ->
+        let asking standings sid = Identity (fromMaybe OrdinaryAccount (lookup sid standings))
+            installed = [AllowEntry 0x0 fullControl localSystemSid, AllowEntry 0x0 fullControl administratorsSid, AllowEntry 0x0 readAndExecute users]
+            ownedBy owner = DirSecurity (Just owner) . Just
+            judged standings security =
+              let trust = runIdentity (trustFound (asking standings) (`configFileDistrust` security) noTrustedAccounts)
+               in (trust, configFileDistrust trust security)
+            failedCall = "nn_account_is_administrator failed with Win32 error 1355"
+            grantsOther = ownedBy admin (installed <> [AllowEntry 0 0x6 other])
+         in assertEqual "an owner found to be an administrator is trusted" Nothing (snd (judged [(admin, AdministratorAccount)] (ownedBy admin installed)))
+              `andThen` assertEqual "an owner found to be no administrator is not" (Just (OwnedBy (Just other))) (snd (judged [] (ownedBy other installed)))
+              `andThen` assertEqual "an administrator an entry grants the right to change the file is trusted as a grantee, as it is as an owner" Nothing (snd (judged [(admin, AdministratorAccount), (other, AdministratorAccount)] grantsOther))
+              `andThen` assertEqual "a grantee found to be no administrator is refused" (Just (ChangeableBy other 0x6)) (snd (judged [(admin, AdministratorAccount)] grantsOther))
+              `andThen` assertEqual "each account is asked about once, the last asked first" [(other, OrdinaryAccount), (admin, AdministratorAccount)] (taAsked (fst (judged [(admin, AdministratorAccount)] grantsOther)))
+              `andThen` assertEqual "the account that runs a daemon is trusted as owner and as grantee without being asked, where the rule is told it" (Nothing, []) (let trust = TrustedAccounts (Just other) [] in (configFileDistrust trust (ownedBy other (installed <> [AllowEntry 0 0x6 other])), taAsked trust))
+              `andThen` assertEqual "an owner Windows cannot say of is refused with what failed" (Just (OwnerUnverified other failedCall)) (snd (judged [(other, UnaskedAccount failedCall)] (ownedBy other installed)))
+              `andThen` assertEqual "a grantee Windows cannot say of is refused with what failed, as an owner is" (Just (GranteeUnverified other 0x6 failedCall)) (snd (judged [(admin, AdministratorAccount), (other, UnaskedAccount failedCall)] grantsOther))
+              `andThen` assertEqual "and the refusal says what failed, not that the grantee is no administrator" True (("could not be found out (" <> failedCall <> ")") `isInfixOf` distrustMessage "C:\\nix" "C:\\nix\\nix.conf" (GranteeUnverified other 0x6 failedCall) && "lets" `isInfixOf` distrustMessage "C:\\nix" "C:\\nix\\nix.conf" (GranteeUnverified other 0x6 failedCall))
+              `andThen` assertEqual "the service's own account is trusted as owner and as grantee, as an install checks for the service" Nothing (configFileDistrust noTrustedAccounts (ownedBy novaNixServiceSid (installed <> [AllowEntry 0 0x6 novaNixServiceSid])))
+              `andThen` assertEqual "and the refusal says what failed, not that the owner is no administrator" True (("could not be found out (" <> failedCall <> ")") `isInfixOf` distrustMessage "C:\\nix" "C:\\nix\\nix.conf" (OwnerUnverified other failedCall)),
+    runTest "a daemon's check starts by trusting the account it runs as, and an install's trusts none, whichever account runs it" $
+      withAccounts $ \user users other ->
+        let accounts = [user, users, other]
+         in assertEqual "a daemon" [TrustedAccounts (Just account) [] | account <- accounts] (map (startingTrust ForDaemon) accounts)
+              `andThen` assertEqual "an install" (map (const noTrustedAccounts) accounts) (map (startingTrust ForInstall) accounts),
+    runTest "an install keeps a file only where it has one name and passes the file rule, and a folder only where it passes the folder rule and holds no entry another account owns, and says to replace what it does not keep" $
+      withAccounts $ \installer users other ->
+        let held = DirSecurity (Just administratorsSid) (Just [AllowEntry 0x0 fullControl administratorsSid, AllowEntry 0x0 readAndExecute users])
+            found security names neighbours = ConfigFound security names neighbours noTrustedAccounts
+            foundBy admins security names neighbours = ConfigFound security names neighbours (administratorAccounts admins)
+            ownerRights = fromMaybe localSystemSid (sidFromText "S-1-3-4")
+            file = ConfigFile "C:\\ProgramData\\nix\\nix.conf"
+            folder = ConfigFolder "C:\\ProgramData\\nix"
+            refusals node = length . configNodeRefusals node
+            said node = unwords . configNodeRefusals node
+         in assertEqual "a file of Administrators that only they and SYSTEM can change" 0 (refusals file (found held 1 []))
+              `andThen` assertEqual "a file whose owner is the installing account, which is no administrator the lookup found" 1 (refusals file (found (DirSecurity (Just installer) (dsDacl held)) 1 []))
+              `andThen` assertEqual "and where the lookup found it to be one" 0 (refusals file (foundBy [installer] (DirSecurity (Just installer) (dsDacl held)) 1 []))
+              `andThen` assertEqual "a file another account owns, whatever an entry for OWNER RIGHTS says" 1 (refusals file (found (DirSecurity (Just other) (Just [AllowEntry 0x0 fullControl administratorsSid, AllowEntry 0x0 readAndExecute users, AllowEntry 0x0 readAndExecute ownerRights])) 1 []))
+              `andThen` assertEqual "a file that Users may change, though Administrators own it" 1 (refusals file (found (DirSecurity (Just administratorsSid) (Just [AllowEntry 0x0 modify users])) 1 []))
+              `andThen` assertEqual "a file with two names" 1 (refusals file (found held 2 []))
+              `andThen` assertEqual "a file with two names that is also another's" 2 (refusals file (found (DirSecurity (Just other) (dsDacl held)) 2 []))
+              `andThen` assertEqual "a file is replaced, never given an owner or a list" True ("replace it: read it, delete it, and write the settings in a new file as an administrator" `isInfixOf` said file (found (DirSecurity (Just other) (dsDacl held)) 1 []))
+              `andThen` assertEqual "a folder Administrators own, which only they and SYSTEM can add to" 0 (refusals folder (found held 1 []))
+              `andThen` assertEqual "a folder an administrator owns" 0 (refusals folder (foundBy [installer] (DirSecurity (Just installer) (dsDacl held)) 1 []))
+              `andThen` assertEqual "a folder the installing account owns where it is found to be no administrator" 1 (refusals folder (found (DirSecurity (Just installer) (dsDacl held)) 1 []))
+              `andThen` assertEqual "a folder of a list that lets Users change it" 1 (refusals folder (found (DirSecurity (Just administratorsSid) (Just [AllowEntry 0x3 modify users])) 1 []))
+              `andThen` assertEqual "a folder of a list that gives Users the right to change a file made in it" 1 (refusals folder (found (DirSecurity (Just administratorsSid) (Just [AllowEntry 0xB modify users])) 1 []))
+              `andThen` assertEqual "a folder another account owns" 1 (refusals folder (found (DirSecurity (Just other) (dsDacl held)) 1 []))
+              `andThen` assertEqual "a folder is moved away, never given an owner or a list" True ("move the folder away" `isInfixOf` said folder (found (DirSecurity (Just other) (dsDacl held)) 1 []))
+              `andThen` assertEqual "a folder that holds an entry another account owns" 1 (refusals folder (found held 1 [("C:\\ProgramData\\nix\\a.conf", Just other)]))
+              `andThen` assertEqual "an entry whose owner could not be read is said so" True ("C:\\ProgramData\\nix\\a.conf, whose owner could not be read," `isInfixOf` said folder (found held 1 [("C:\\ProgramData\\nix\\a.conf", Nothing)]))
+              `andThen` assertEqual "entries SYSTEM, TrustedInstaller and the service's own account own" 0 (refusals folder (found held 1 [("a", Just localSystemSid), ("b", Just trustedInstallerSid), ("c", Just novaNixServiceSid)]))
+              `andThen` assertEqual "an entry the installing account owns, where the lookup found it to be no administrator" 1 (refusals folder (found held 1 [("a", Just installer)]))
+              `andThen` assertEqual "an entry an administrator owns" 0 (refusals folder (foundBy [other] held 1 [("a", Just other)]))
+              `andThen` assertEqual "no refusal says to fix an owner or a list of what it replaces" False ("fix its owner" `isInfixOf` (said file (found (DirSecurity (Just other) (dsDacl held)) 2 []) <> said folder (found (DirSecurity (Just other) (dsDacl held)) 1 [("a", Nothing)]))),
+    runTest "an entry an install could not open is refused with what to do about it" $
+      let file = ConfigFile "C:\\ProgramData\\nix\\nix.conf"
+          folder = ConfigFolder "C:\\ProgramData\\nix"
+       in assertEqual "a file another process holds open" "C:\\ProgramData\\nix\\nix.conf is held open by another process that does not share it, so it cannot be checked; close what holds it open, and run install again" (unopenedRefusal file HeldOpen)
+            `andThen` assertEqual "a folder another process holds open" "C:\\ProgramData\\nix is held open by another process that does not share it, so it cannot be checked; close what holds it open, and run install again" (unopenedRefusal folder HeldOpen)
+            `andThen` assertEqual "a file the install may not open is replaced" True ("so it cannot be checked; replace it: read it, delete it" `isInfixOf` unopenedRefusal file AccessDenied)
+            `andThen` assertEqual "a folder the install may not open is moved away" True ("as access to it is denied, so it cannot be checked; move the folder away" `isInfixOf` unopenedRefusal folder AccessDenied),
     runTest "the service's own check of a store is made of the node as the handover leaves it" $
       withAccounts $ \user users other ->
         let installer = [AllowEntry 0x3 fullControl user, AllowEntry 0x3 fullControl localSystemSid, AllowEntry 0x3 fullControl administratorsSid, AllowEntry 0x3 readAndExecute users]
@@ -315,7 +581,7 @@ pureTests =
 refusalTests :: [IO Bool]
 refusalTests =
   [ runTestM "installing and removing the service are refused where there are no Windows services" $ do
-      installed <- installService "/usr/bin/nova-nix" "/nix/store" defaultSlotCount
+      installed <- installService "/usr/bin/nova-nix" "/nix/store" defaultSlotCount Nothing
       removed <- uninstallService Nothing
       pure $
         assertEqual "install" True (refusedForWindows installed)
@@ -354,6 +620,19 @@ afterHandover :: Sid -> DirAccess -> DirSecurity -> Either String (Maybe Distrus
 afterHandover user access security =
   securityDistrust (StoreAccounts novaNixServiceSid Nothing) access . fromMaybe security
     <$> handoverResult (handoverFor ToService user) security
+
+-- | The entries of the list Windows gives ProgramData: SYSTEM and
+-- Administrators full control and Users read and execute, passed down, and
+-- Users the rights to create files and folders in it, as folders it holds
+-- do not, and CREATOR OWNER an inherit-only entry for what is made in it.
+programDataEntries :: Sid -> Sid -> [AclEntry]
+programDataEntries creatorOwner users =
+  [ AllowEntry 0xB 0x10000000 creatorOwner,
+    AllowEntry 0x3 fullControl localSystemSid,
+    AllowEntry 0x3 fullControl administratorsSid,
+    AllowEntry 0x3 readAndExecute users,
+    AllowEntry 0x2 0x116 users
+  ]
 
 -- | The rights of a modify entry that change a node: writing data, adding
 -- a subdirectory, extended attributes and attributes, and deleting it.

@@ -32,7 +32,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Data.Word (Word8)
+import Data.Word (Word32, Word8)
 import Nix.Daemon.BuildAccounts
   ( Action (..),
     DenyPlace (..),
@@ -52,7 +52,9 @@ import Nix.Daemon.BuildAccounts
     StagedEntry (..),
     Step (..),
     Survey (..),
+    SystemConfig (..),
     Undo (..),
+    Undoing (..),
     accountComment,
     accountCount,
     allDenyTargets,
@@ -83,6 +85,7 @@ import Nix.Daemon.BuildAccounts
     runSteps,
     slotName,
     slotNumber,
+    splitPlan,
     stagedEntryOf,
     stateWalk,
     stepUndo,
@@ -91,17 +94,28 @@ import Nix.Daemon.BuildAccounts
     windowsBuildRefusal,
   )
 import Nix.Store.Access
-  ( Sid,
+  ( AclEntry (..),
+    ConfigEntry (..),
+    ConfigFound (..),
+    DirSecurity (..),
+    SavedSecurity,
+    Sid,
+    Unopened (..),
+    administratorAccounts,
     administratorsSid,
+    configFileName,
     fileAddFile,
     fileAddSubdirectory,
     localSystemSid,
+    noSavedSecurity,
     novaNixServiceSid,
     passwordFileSddl,
     sidFromText,
     sidText,
+    systemConfigFolderSecurity,
   )
 import System.Exit (exitFailure)
+import System.FilePath ((</>))
 import System.IO.Error (doesNotExistErrorType, mkIOError)
 import qualified System.Info as Info
 import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
@@ -118,7 +132,6 @@ import Foreign.Marshal.Utils (withMany)
 import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
 import System.Directory (createDirectoryIfMissing, doesFileExist, doesPathExist, removeDirectoryLink, removePathForcibly)
-import System.FilePath ((</>))
 import qualified System.Process as Proc
 import Text.Read (readMaybe)
 #endif
@@ -217,6 +230,117 @@ isOwnAccount _ = False
 passwordFile :: FilePath
 passwordFile = "/state/build-account-passwords"
 
+-- | Where the system configuration folder is in the plans.
+configFolder :: FilePath
+configFolder = "/programdata/nix"
+
+-- | Where the @nix.conf@ in it is.
+configFile :: FilePath
+configFile = configFolder </> configFileName
+
+-- | The account the install runs as.
+installerSid :: Sid
+installerSid = sidOf installerSidNumber
+
+installerSidNumber :: Int
+installerSidNumber = 9
+
+-- | What an install finds at a node: with this owner and list, this many
+-- names, and these entries owned by others beside it, none of whose owners is
+-- found to be an administrator.
+foundWith :: DirSecurity -> Word32 -> [(FilePath, Maybe Sid)] -> ConfigEntry
+foundWith = foundBy []
+
+-- | What an install finds at a node, as 'foundWith', where these accounts are
+-- found to be administrators.  The account the install runs as is trusted
+-- only where it is one of them, as any account is.
+foundBy :: [Sid] -> DirSecurity -> Word32 -> [(FilePath, Maybe Sid)] -> ConfigEntry
+foundBy admins security names neighbours = ConfigPresent (ConfigFound security names neighbours (administratorAccounts admins))
+
+-- | A folder made by hand, which the account given owns, and in which Users
+-- may create entries, as ProgramData lets them in a folder made there.
+handMadeFolder :: Sid -> ConfigEntry
+handMadeFolder owner = foundWith (DirSecurity (Just owner) (Just [AllowEntry 0x3 0x1F01FF administratorsSid, AllowEntry 0x3 0x1301BF usersSid])) 1 []
+
+-- | A folder that SYSTEM and Administrators alone can change and that
+-- Administrators own, which has the owner of the folder an install makes and
+-- not its list.
+plainFolder :: ConfigEntry
+plainFolder = foundWith (DirSecurity (Just administratorsSid) (Just [AllowEntry 0x3 0x1F01FF localSystemSid, AllowEntry 0x3 0x1F01FF administratorsSid, AllowEntry 0x3 0x1200A9 usersSid])) 1 []
+
+-- | A folder with the list of the one an install makes, and an entry for
+-- Users that is passed to what the folder holds alone, which gives them the
+-- right to change a file made there.
+inheritOnlyChange :: ConfigEntry
+inheritOnlyChange = foundWith (DirSecurity (Just administratorsSid) (Just (fromMaybe [] (dsDacl systemConfigFolderSecurity) <> [AllowEntry 0xB 0x1301BF usersSid]))) 1 []
+
+-- | A file made by hand, which the account given owns, and which only
+-- SYSTEM, Administrators and TrustedInstaller can change.
+handMadeFile :: Sid -> ConfigEntry
+handMadeFile owner = foundWith (DirSecurity (Just owner) (Just [AllowEntry 0x0 0x1F01FF administratorsSid, AllowEntry 0x0 0x1200A9 usersSid])) 1 []
+
+-- | A file that Users may change, and whose owner is SYSTEM.
+writableFile :: ConfigEntry
+writableFile = foundWith (DirSecurity (Just localSystemSid) (Just [AllowEntry 0x0 0x1F01FF administratorsSid, AllowEntry 0x0 0x1301BF usersSid])) 1 []
+
+-- | A file the installing account owns, which is an administrator, that has
+-- the list a file inherits in the folder an install makes.
+administratorFile :: ConfigEntry
+administratorFile = foundBy [installerSid] (DirSecurity (Just installerSid) (Just (inheritedEntries <> [AllowEntry 0x0 0x1200A9 ownerRightsSid]))) 1 []
+
+-- | A folder with the owner and list of the one an install makes, which the
+-- installing account owns, which is an administrator.
+administratorFolder :: ConfigEntry
+administratorFolder = foundBy [installerSid] (DirSecurity (Just installerSid) (dsDacl systemConfigFolderSecurity)) 1 []
+
+-- | A file an account owns that has the list a file inherits in the folder
+-- an install makes: full control to SYSTEM and Administrators, read and
+-- execute to Users, and read and execute to the owner by the entry for
+-- @OWNER RIGHTS@, which takes the place of the rights an owner has.
+inheritedFile :: Sid -> ConfigEntry
+inheritedFile owner = foundWith (DirSecurity (Just owner) (Just (inheritedEntries <> [AllowEntry 0x0 0x1200A9 ownerRightsSid]))) 1 []
+
+-- | The entries of the list a file inherits in the folder an install makes,
+-- without the one for its owner.
+inheritedEntries :: [AclEntry]
+inheritedEntries = [AllowEntry 0x0 0x1F01FF localSystemSid, AllowEntry 0x0 0x1F01FF administratorsSid, AllowEntry 0x0 0x1200A9 usersSid]
+
+-- | The folder as an install gives it, and a file an administrator wrote in
+-- it, owned by SYSTEM.
+exactFolder, exactFile :: ConfigEntry
+exactFolder = foundWith systemConfigFolderSecurity 1 []
+exactFile = inheritedFile administratorsSid
+
+-- | The SID of the entries that stand for the owner of what they are on.
+ownerRightsSid :: Sid
+ownerRightsSid = fromMaybe localSystemSid (sidFromText "S-1-3-4")
+
+-- | The SID of Users.
+usersSid :: Sid
+usersSid = fromMaybe localSystemSid (sidFromText "S-1-5-32-545")
+
+-- | A machine with none of what an install makes, and the system
+-- configuration as the survey says.
+withConfig :: ConfigEntry -> ConfigEntry -> Survey
+withConfig folder file = emptySurvey {svConfig = ConfigAt configFolder folder file []}
+
+-- | The steps of an install of one account on a machine with none of what an
+-- install makes, with these steps of the system configuration before the new
+-- password file.
+freshWithConfig :: [Step] -> [Step]
+freshWithConfig steps = steps <> freshSteps 1
+
+-- | Whether a step is one that changes the system configuration.
+isConfigStep :: Step -> Bool
+isConfigStep step = case step of
+  MakeConfigFolder _ -> True
+  ProtectConfigFolder _ -> True
+  _ -> False
+
+-- | The reasons an install of one account is refused on a machine, or none.
+refusalsFor :: Survey -> [Text]
+refusalsFor = refusalsOf . installPlan passwordFile (passwordsFor 1)
+
 -- | A machine with none of what an install makes, the state directory
 -- there and no file in it.
 emptySurvey :: Survey
@@ -229,7 +353,8 @@ emptySurvey =
       svDenied = Map.empty,
       svFaults = Map.empty,
       svFile = FileAbsent,
-      svStaged = Nothing
+      svStaged = Nothing,
+      svConfig = ConfigUnplaced
     }
 
 -- | A machine an install finished on, with accounts of these numbers and
@@ -244,7 +369,8 @@ installedSurvey numbers =
       svDenied = Map.fromList [(target, DenyFirst) | target <- allDenyTargets],
       svFaults = Map.empty,
       svFile = FilePresent (Right (oldEntriesOf numbers)),
-      svStaged = Nothing
+      svStaged = Nothing,
+      svConfig = ConfigUnplaced
     }
 
 -- | Whether the state is a file that is there and holds no password file.
@@ -625,6 +751,113 @@ planTests =
               let installed = applySteps steps survey
                   undone = foldl' (flip applyUndo) installed (undosOf Nothing steps)
                in undone QC.=== survey,
+    runTest "an install makes the system configuration folder where it is not there, before anything else, and gives a folder that is there and is as it should be kept the list it lacks, never touching the file" $
+      let plan = installPlan passwordFile (passwordsFor 1)
+       in assertEqual "no folder" (Right (freshWithConfig [MakeConfigFolder configFolder])) (plan (withConfig ConfigAbsent ConfigAbsent))
+            `andThen` assertEqual "a folder SYSTEM and Administrators alone can change, and no file" (Right (freshWithConfig [ProtectConfigFolder configFolder])) (plan (withConfig plainFolder ConfigAbsent))
+            `andThen` assertEqual "the file in it is not given a list" (Right (freshWithConfig [ProtectConfigFolder configFolder])) (plan (withConfig plainFolder (handMadeFile localSystemSid)))
+            `andThen` assertEqual "a file an administrator owns is kept as it is" (Right (freshWithConfig [])) (plan (withConfig exactFolder administratorFile))
+            `andThen` assertEqual "a folder an administrator owns, with the list of the one an install makes, is kept and given the owner an install makes" (Right (freshWithConfig [ProtectConfigFolder configFolder])) (plan (withConfig administratorFolder ConfigAbsent))
+            `andThen` assertEqual "a folder and a file that are as they should be need nothing" (Right (freshWithConfig [])) (plan (withConfig exactFolder exactFile))
+            `andThen` assertEqual "a folder that is as it should be, and no file" (Right (freshWithConfig [])) (plan (withConfig exactFolder ConfigAbsent))
+            `andThen` assertEqual "where the install is not told a folder, nothing" (Right (freshWithConfig [])) (plan emptySurvey)
+            `andThen` assertEqual "the steps of the folder are the plan's apart from the accounts'" (Plan Nothing [MakeConfigFolder configFolder] (freshSteps 1)) (splitPlan Nothing (freshWithConfig [MakeConfigFolder configFolder]))
+            `andThen` assertEqual "none where there are none" (Plan Nothing [] (freshSteps 1)) (splitPlan Nothing (freshSteps 1)),
+    runTest "an install refuses a system configuration it cannot make the machine's, before it changes anything, and says to replace what it refuses, never to repair it" $
+      let stranger = sidTextOf foreignSidNumber
+          owned :: Text
+          owned = ", not to SYSTEM, Administrators, TrustedInstaller or a member of Administrators"
+          owners :: Text
+          owners = ", not to SYSTEM, Administrators, TrustedInstaller or a member of Administrators"
+          otherAdministrator = sidOf 12
+          neighbourBy admins owner = foundBy admins (DirSecurity (Just administratorsSid) (Just [AllowEntry 0x3 0x1F01FF administratorsSid])) 1 [(configFolder </> "included.conf", owner)]
+          neighbour = neighbourBy []
+          several = foundWith (DirSecurity (Just administratorsSid) (Just [AllowEntry 0x0 0x1F01FF administratorsSid])) 2 []
+          granting rights = foundBy [foreignSid] (DirSecurity (Just foreignSid) (Just (inheritedEntries <> [AllowEntry 0x0 rights ownerRightsSid]))) 1 []
+          ownerChanges = foundBy [foreignSid] (DirSecurity (Just foreignSid) (Just (inheritedEntries <> [AllowEntry 0x0 0x2 foreignSid]))) 1 []
+          anotherChanges = foundBy [foreignSid, otherAdministrator] (DirSecurity (Just foreignSid) (Just (inheritedEntries <> [AllowEntry 0x0 0x2 otherAdministrator]))) 1 []
+          strangerChanges = foundBy [foreignSid] (DirSecurity (Just foreignSid) (Just (inheritedEntries <> [AllowEntry 0x0 0x2 otherAdministrator]))) 1 []
+          refused = refusalsFor . uncurry withConfig
+          never wording = assertEqual ("no advice to " <> wording) False . mentions wording
+       in assertEqual "a link or a file where the folder goes" ["/programdata/nix is a file or a link and no folder, and the system configuration is kept in it; a link is not followed, so remove it and run install again"] (refusalsFor (withConfig ConfigBlocked ConfigAbsent))
+            `andThen` assertEqual "a link or a folder where the file goes" [T.pack configFile <> " is a link or a folder and no file, and it is the system configuration; a link is not followed, so remove it and run install again"] (refusalsFor (withConfig exactFolder ConfigBlocked))
+            `andThen` assertEqual "a file another account owns, which the lookup found to be no administrator" True (mentions (T.pack configFile <> " belongs to " <> stranger <> owners) (refused (exactFolder, handMadeFile foreignSid)))
+            `andThen` assertEqual "and it is replaced" True (mentions "replace it: read it, delete it, and write the settings in a new file as an administrator" (refused (exactFolder, handMadeFile foreignSid)))
+            `andThen` assertEqual "a file the installing account owns, where the lookup found it to be no administrator" 1 (length (refused (exactFolder, handMadeFile installerSid)))
+            `andThen` assertEqual "and where it found it to be one" [] (refused (exactFolder, administratorFile))
+            `andThen` assertEqual "an entry for OWNER RIGHTS does not make another account's file one an install keeps" True (mentions (T.pack configFile <> " belongs to " <> stranger <> owners) (refused (exactFolder, inheritedFile foreignSid)))
+            `andThen` assertEqual "an entry for OWNER RIGHTS that grants a right to change the file is its owner's, which an administrator may be" [] (refused (exactFolder, granting 0x2))
+            `andThen` assertEqual "an entry that lets its owner, an administrator, change the file" [] (refused (exactFolder, ownerChanges))
+            `andThen` assertEqual "an entry that lets another account change the file, which the lookup found to be an administrator" [] (refused (exactFolder, anotherChanges))
+            `andThen` assertEqual "and one that lets an account change it which the lookup did not find to be one" True (mentions ("lets " <> sidTextOf 12 <> " change it") (refused (exactFolder, strangerChanges)))
+            `andThen` assertEqual "a file SYSTEM owns that Users may change" True (mentions "lets S-1-5-32-545 change it" (refused (exactFolder, writableFile)))
+            `andThen` assertEqual "a file with more than one name" True (mentions "has 2 names" (refused (exactFolder, several)))
+            `andThen` assertEqual "a folder another account owns, though its file is not there" True (mentions ("/programdata/nix belongs to " <> stranger <> owners) (refused (handMadeFolder foreignSid, ConfigAbsent)))
+            `andThen` assertEqual "a folder the installing account owns, where the lookup found it to be no administrator" 1 (length (refused (handMadeFolder installerSid, ConfigAbsent)))
+            `andThen` assertEqual "and an entry an administrator owns, in a folder as an install leaves it" [] (refused (foundBy [foreignSid] (DirSecurity (Just administratorsSid) (dsDacl systemConfigFolderSecurity)) 1 [(configFolder </> "included.conf", Just foreignSid)], ConfigAbsent))
+            `andThen` assertEqual "a folder in which Users may create entries, as ProgramData lets them in one made there" True (mentions "lets S-1-5-32-545 change it" (refused (handMadeFolder administratorsSid, ConfigAbsent)))
+            `andThen` assertEqual "a folder with an entry that gives Users a right to change a file made in it" True (mentions "lets S-1-5-32-545 change it" (refused (inheritOnlyChange, ConfigAbsent)))
+            `andThen` assertEqual "and it is moved away, not given a list" True (mentions "move the folder away, make it again (nova-nix daemon install makes %ProgramData%\\nix), and write nix.conf anew in it or copy the settings into a new file there; a file moved in keeps the owner and access list it had" (refused (handMadeFolder administratorsSid, ConfigAbsent)))
+            `andThen` assertEqual "a folder holding an entry another account owns" True (mentions (T.pack (configFolder </> "included.conf") <> " belongs to " <> stranger <> owned) (refused (neighbour (Just foreignSid), ConfigAbsent)))
+            `andThen` assertEqual "an entry whose owner could not be read" True (mentions (T.pack (configFolder </> "included.conf") <> ", whose owner could not be read,") (refused (neighbour Nothing, ConfigAbsent)))
+            `andThen` assertEqual "an entry the installing account owns, where the lookup found it to be an administrator, is accepted" [] (refused (neighbourBy [installerSid] (Just installerSid), ConfigAbsent))
+            `andThen` assertEqual "and where it found it to be no administrator, it is refused as any other account's is" True (mentions (T.pack (configFolder </> "included.conf") <> " belongs to " <> sidTextOf installerSidNumber <> owned) (refused (neighbour (Just installerSid), ConfigAbsent)))
+            `andThen` assertEqual "a file SYSTEM or Administrators own and only they can change is kept" [] (refused (exactFolder, handMadeFile localSystemSid))
+            `andThen` never "make Administrators its owner" (concatMap refused [(handMadeFolder foreignSid, handMadeFile foreignSid), (exactFolder, handMadeFile foreignSid)])
+            `andThen` never "fix its owner and access list" (concatMap refused [(handMadeFolder foreignSid, handMadeFile foreignSid), (exactFolder, handMadeFile foreignSid)])
+            `andThen` assertEqual "the other refusals stand beside" 2 (length (refusalsFor (withConfig exactFolder (handMadeFile foreignSid)) {svDomain = DomainController})),
+    runTestM "an install leaves the system folder as an install gives it and the file as it was, which a second install leaves as it is, whatever the machine had" $
+      property $
+        QC.forAll configGen $ \survey ->
+          case installPlan passwordFile (passwordsFor 1) survey of
+            Left refusals -> QC.counterexample (show refusals) False
+            Right steps ->
+              let installed = applySteps steps survey
+                  file = case svConfig survey of
+                    ConfigAt _ _ existing _ -> existing
+                    ConfigUnplaced -> ConfigAbsent
+               in QC.conjoin
+                    [ QC.counterexample "the folder is not given, or the file is changed" (svConfig installed QC.=== ConfigAt configFolder exactFolder file []),
+                      QC.counterexample "a second install changes it again" (filter isConfigStep (fromRight [] (installPlan passwordFile (passwordsFor 1) installed)) QC.=== [])
+                    ],
+    runTest "the system configuration folder an install made is kept, empty and protected, by the undo of a later failure, and said to be, and a folder it only gave its list has the list it had put back" $
+      let (failed, failedTrace) = runWith Nothing (failingAt MakeGroup Unchanged) (const False) (freshWithConfig [MakeConfigFolder configFolder])
+          (restored, restoredTrace) = runWith Nothing (failingAt MakeGroup Unchanged) (const False) (freshWithConfig [ProtectConfigFolder configFolder])
+          (broken, brokenTrace) = runConfigWith (failingAt (ProtectConfigFolder configFolder) Unchanged) (const False) [ProtectConfigFolder configFolder]
+          (brokenAfter, _) = runConfigWith (failingAt (ProtectConfigFolder configFolder) Unchanged) (const False) [MakeConfigFolder configFolder, ProtectConfigFolder configFolder]
+          (stuck, _) = runConfigWith (failingAt (MakeConfigFolder configFolder) Unchanged) (== restoring) [ProtectConfigFolder configFolder, MakeConfigFolder configFolder]
+          restoring = RestoreConfigFolder configFolder oldFolderSecurity
+          kept = "the folder /programdata/nix, which this install made, was kept, empty and protected, so that no other account can make it"
+       in assertEqual "a folder it made" (Left ("making the group nixbld: it broke; the changes made to the build accounts were undone except that " <> kept)) failed
+            `andThen` assertEqual "is never removed" [stepped (MakeConfigFolder configFolder), stepped (stageStep 1), stepped MakeGroup, acted (DeleteStagedFile passwordFile stagedIdentity)] failedTrace
+            `andThen` assertEqual "a list it gave is put back, and nothing is left" (Left "making the group nixbld: it broke; the changes made to the build accounts were undone") restored
+            `andThen` assertEqual "after the staged file" [stepped (ProtectConfigFolder configFolder), stepped (stageStep 1), stepped MakeGroup, acted (DeleteStagedFile passwordFile stagedIdentity), acted restoring] restoredTrace
+            `andThen` assertEqual "a folder whose list was not written has nothing to put back, and the failure says the configuration was undone" (Left "giving the system configuration folder /programdata/nix its owner and access list: it broke; the changes made to the system configuration folder were undone") broken
+            `andThen` assertEqual "the steps taken" [stepped (ProtectConfigFolder configFolder)] brokenTrace
+            `andThen` assertEqual "a folder made by the step before it is kept, and the failure says the configuration folder, not the accounts" (Left ("giving the system configuration folder /programdata/nix its owner and access list: it broke; the changes made to the system configuration folder were undone except that " <> kept)) brokenAfter
+            `andThen` assertEqual "what could not be put back is said" (Left "making the system configuration folder /programdata/nix: it broke; the changes made to the system configuration folder were undone except that putting back the owner and access list the system configuration folder /programdata/nix had: it broke") stuck
+            `andThen` assertEqual "a step that did nothing needs nothing undone" [] (stepUndo Nothing Unchanged (MakeConfigFolder configFolder) <> stepUndo Nothing Unchanged (ProtectConfigFolder configFolder))
+            `andThen` assertEqual "a folder that was made is kept, and no action removes it" [Irreversible (T.pack ("the folder " <> configFolder <> ", which this install made, was kept, empty and protected, so that no other account can make it"))] (stepUndo Nothing ConfigMade (MakeConfigFolder configFolder))
+            `andThen` assertEqual "a list that was given is put back, by the descriptor read before" [Reverse restoring] (stepUndo Nothing (ConfigProtected oldFolderSecurity) (ProtectConfigFolder configFolder)),
+    runTestM "the undoing of an install on a machine with a system configuration leaves the folder as it was, but for a folder the install made, which is kept protected" $
+      property $
+        QC.forAll configGen $ \survey ->
+          case installPlan passwordFile (passwordsFor 1) survey of
+            Left refusals -> QC.counterexample (show refusals) False
+            Right steps ->
+              let installed = applySteps steps survey
+                  undone = foldl' (flip applyUndo) installed (undosOf Nothing steps)
+               in undone QC.=== keepingMadeFolder survey,
+    runTest "an install refuses an entry of the system configuration it could not open, and what the service would refuse above the folder or where NIX_CONF_DIR puts the file, once each" $
+      let serving reasons = emptySurvey {svConfig = ConfigAt configFolder exactFolder ConfigAbsent reasons}
+          unopened folder file = refusalsFor (withConfig folder file)
+       in assertEqual "a file that is held open" [T.pack configFile <> " is held open by another process that does not share it, so it cannot be checked; close what holds it open, and run install again"] (unopened exactFolder (ConfigUnopened HeldOpen))
+            `andThen` assertEqual "a folder that is held open" [T.pack configFolder <> " is held open by another process that does not share it, so it cannot be checked; close what holds it open, and run install again"] (unopened (ConfigUnopened HeldOpen) ConfigAbsent)
+            `andThen` assertEqual "a folder it may not open is moved away" True (mentions "as access to it is denied, so it cannot be checked; move the folder away" (unopened (ConfigUnopened AccessDenied) ConfigAbsent))
+            `andThen` assertEqual "a folder that is not opened is not given steps" [] (filter isConfigStep (fromRight [] (installPlan passwordFile (passwordsFor 1) (withConfig (ConfigUnopened HeldOpen) ConfigAbsent))))
+            `andThen` assertEqual "a reason the service would refuse a folder above" ["C:\\ProgramData belongs to S-1-5-32-545, so it is refused"] (refusalsFor (serving ["C:\\ProgramData belongs to S-1-5-32-545, so it is refused"]))
+            `andThen` assertEqual "a reason given twice is said once" 1 (length (refusalsFor (serving ["the same", "the same"])))
+            `andThen` assertEqual "none are none" [] (refusalsFor (serving [])),
     runTest "an uninstall removes the file, the entries, every right of the group, the accounts that are nova-nix's, and the group, each by the SID the survey found, in that order" $
       assertEqual "all of it" ([DeletePasswordFile passwordFile] <> map (RemoveDeny groupSid) allDenyTargets <> [RevokeAllRights groupSid, DeleteAccount 1 (accountSid 1), DeleteAccount 2 (accountSid 2), DeleteGroup groupSid]) (uninstallPlan (Just passwordFile) (installedSurvey [1, 2]))
         `andThen` assertEqual "a machine with none of it" [] (uninstallPlan (Just passwordFile) emptySurvey)
@@ -747,6 +980,17 @@ installedGen = do
         svStaged = staged
       }
 
+-- | A machine with none of what an install makes, whose system
+-- configuration folder is not there, is there and owned by Administrators
+-- without the list an install gives it, or is as an install leaves it, and
+-- whose @nix.conf@, where the folder is there, is not, or is a file an
+-- install keeps as it is.
+configGen :: QC.Gen Survey
+configGen = do
+  folder <- QC.elements [ConfigAbsent, plainFolder, exactFolder]
+  file <- QC.elements [ConfigAbsent, handMadeFile localSystemSid, administratorFile, exactFile]
+  pure (withConfig folder (if folder == ConfigAbsent then ConfigAbsent else file))
+
 -- | A machine with accounts and groups that are other people's, all of
 -- them numbered above 'accountRange', and none of what an install makes.
 foreignGen :: QC.Gen Survey
@@ -781,6 +1025,8 @@ applyStep staged step survey = case step of
   ResetAccount _ number _ _ _ -> withAccount number
   DropAccount number _ -> survey {svAccounts = Map.delete number (svAccounts survey)}
   ReplacePasswordFile _ _ -> survey {svFile = FilePresent (Right staged), svStaged = Nothing}
+  MakeConfigFolder folder -> survey {svConfig = ConfigAt folder exactFolder ConfigAbsent []}
+  ProtectConfigFolder _ -> survey {svConfig = withFolder exactFolder survey}
   where
     withAccount number = survey {svAccounts = Map.insert number (ownAccount number) (svAccounts survey)}
 
@@ -799,6 +1045,14 @@ applyAction action survey = case action of
   DeleteStagedFile _ _ -> survey {svStaged = Nothing}
   DeleteStagedEntry _ -> survey {svStaged = Nothing}
   DeletePasswordFile _ -> survey {svFile = FileAbsent}
+  RestoreConfigFolder _ _ -> survey {svConfig = withFolder plainFolder survey}
+
+-- | The system configuration of a survey with this entry in the folder's place,
+-- or none where the machine has none.
+withFolder :: ConfigEntry -> Survey -> SystemConfig
+withFolder folder survey = case svConfig survey of
+  ConfigAt place _ file serving -> ConfigAt place folder file serving
+  ConfigUnplaced -> ConfigUnplaced
 
 -- | What an undo does to a survey of the machine.
 applyUndo :: Undo -> Survey -> Survey
@@ -824,6 +1078,20 @@ effectOf step = case step of
   ReplacePasswordFile _ _ -> Replaced
   GrantRights _ -> Unchanged
   AddDeny _ _ -> Denied
+  MakeConfigFolder _ -> ConfigMade
+  ProtectConfigFolder _ -> ConfigProtected oldFolderSecurity
+
+-- | The owner and list the system configuration folder had before it was given
+-- its own, which the model of the machine puts back as 'plainFolder'.
+oldFolderSecurity :: SavedSecurity
+oldFolderSecurity = noSavedSecurity
+
+-- | The survey as an undo of an install leaves it: a folder the install made
+-- is kept as it made it, and the rest is as it was.
+keepingMadeFolder :: Survey -> Survey
+keepingMadeFolder survey = case svConfig survey of
+  ConfigAt place ConfigAbsent file serving -> survey {svConfig = ConfigAt place exactFolder file serving}
+  _ -> survey
 
 -- | The undos of steps that all succeed, the last step's first, given the
 -- SID of the group where there is one already.
@@ -884,7 +1152,12 @@ performAction failing action = do
 -- | A run of steps from a group, with the steps and actions that fail as
 -- the arguments say, and what it did.
 runWith :: Maybe Sid -> (Step -> (Effect, Either Text ())) -> (Action -> Bool) -> [Step] -> (Either Text [Undo], Trace)
-runWith group behaviour failingAction steps = runState (runSteps group (performStep behaviour) (performAction failingAction) steps) []
+runWith group behaviour failingAction steps = runState (runSteps UndoingAccounts group (performStep behaviour) (performAction failingAction) steps) []
+
+-- | A run of steps that change the system configuration folder alone, as
+-- the install takes them before anything else.
+runConfigWith :: (Step -> (Effect, Either Text ())) -> (Action -> Bool) -> [Step] -> (Either Text [Undo], Trace)
+runConfigWith behaviour failingAction steps = runState (runSteps UndoingConfig Nothing (performStep behaviour) (performAction failingAction) steps) []
 
 -- | A behaviour in which one step fails, having done what the effect says.
 failingAt :: Step -> Effect -> Step -> (Effect, Either Text ())
@@ -1033,8 +1306,9 @@ runTests =
             `andThen` assertEqual "all of them taken" (map acted actions) trace
             `andThen` assertEqual "a failure after it says both" (Left "removing the password file /state/build-account-passwords: it broke; removing the entry that denies the group nixbld creating in the root of the system drive: it broke") both,
     runTest "a failure says what the run undid" $
-      assertEqual "all of it" "x; the changes made to the build accounts were undone" (rolledBack "x" [])
-        `andThen` assertEqual "some of it" "x; the changes made to the build accounts were undone except that a; b" (rolledBack "x" ["a", "b"]),
+      assertEqual "all of it" "x; the changes made to the build accounts were undone" (rolledBack UndoingAccounts "x" [])
+        `andThen` assertEqual "some of it" "x; the changes made to the build accounts were undone except that a; b" (rolledBack UndoingAccounts "x" ["a", "b"])
+        `andThen` assertEqual "of the system configuration folder" "x; the changes made to the system configuration folder were undone except that a" (rolledBack UndoingConfig "x" ["a"]),
     runTest "a failure of a call to Windows is the text of a message of ours, and names what failed for any other" $
       let missing = mkIOError doesNotExistErrorType "CreateFileW" Nothing (Just "C:\\gone")
        in assertEqual "a message of ours" "plain words" (failureText (userError "plain words"))
@@ -1066,8 +1340,8 @@ descriptorTests =
 refusalTests :: [IO Bool]
 refusalTests =
   [ runTestM "the build accounts are refused where there are no Windows accounts" $ do
-      checked <- checkBuildAccounts defaultSlotCount "/nix/store"
-      made <- makeBuildAccounts (Plan Nothing [])
+      checked <- checkBuildAccounts defaultSlotCount "/nix/store" Nothing
+      made <- makeBuildAccounts (Plan Nothing [] [])
       removed <- removeBuildAccounts []
       pure $
         assertEqual "check" True (refusedForWindows checked)
