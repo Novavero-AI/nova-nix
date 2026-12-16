@@ -147,6 +147,12 @@ unsigned long nn_pipe_write(void *pipe, const void *buffer,
                             unsigned long size, void *stop,
                             const char **failed);
 
+/* Whether the other end of the pipe has closed: *closed gets 1 if it has
+ * and 0 if it is still open.  It is a peek at the pipe, which reads
+ * nothing, and it does not wait. */
+unsigned long nn_pipe_peer_closed(void *pipe, int *closed,
+                                  const char **failed);
+
 /* Who the client connected to the instance is, read from its token by
  * impersonating it, which the pipe allows as soon as the client has
  * connected, before it has sent anything: *process gets its process ID;

@@ -12,19 +12,22 @@
 module Test.DaemonStore
   ( testDaemonStore,
     testDaemonStoreIO,
+    plantPath,
+    rootPath,
     withRefusingDaemon,
   )
 where
 
-import Control.Concurrent (forkFinally, killThread, yield)
-import Control.Concurrent.Async (async, asyncThreadId, poll, wait, withAsync)
+import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, myThreadId, threadDelay, yield)
+import Control.Concurrent.Async (Async, async, asyncThreadId, cancel, poll, wait, withAsync)
 import Control.Concurrent.Chan (newChan, writeChan)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (AsyncException (UserInterrupt), ErrorCall (..), IOException, bracket, displayException, finally, onException, throwIO, try)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryTakeMVar)
+import Control.Exception (AsyncException (UserInterrupt), ErrorCall (..), IOException, SomeException, bracket, catch, displayException, finally, onException, throwIO, try)
 import Control.Monad (void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, withExceptT)
 import Control.Monad.IO.Class (liftIO)
 import DaemonLink (daemonAddress)
+import qualified DaemonLink as Link
 import Data.Bifunctor (bimap, first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -38,7 +41,7 @@ import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef,
 import Data.List (find, isSuffixOf, nub, sort)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
-import Data.Maybe (listToMaybe, mapMaybe)
+import Data.Maybe (isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -46,6 +49,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Foreign.C.Error (Errno (..), eAGAIN, eNOENT, eSRCH)
 import Foreign.C.Types (CLong (..))
+import GHC.Conc (BlockReason (..), ThreadStatus (..), threadStatus)
 import GHC.IO.Exception (ioe_errno)
 import HttpFixture (Reply (..), httpResponse, withHttpServer)
 import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), SocketType (Stream), accept, bind, close, connect, defaultProtocol, listen, socket)
@@ -58,7 +62,8 @@ import Nix.CacheDirectory (cacheInfoFileName, cacheInfoText, directoryUrl)
 import Nix.Config (AssignedSettings (..), DefaultUse (..), NixConfig (..), StringSetValue (..), defaultNixConfig)
 import qualified Nix.Daemon.Client as Client
 import Nix.Daemon.ClientStore
-  ( Connector,
+  ( Collector (..),
+    Connector,
     DaemonAddress (..),
     DaemonOpFailure (..),
     DaemonStoreConfig (..),
@@ -75,6 +80,7 @@ import Nix.Daemon.ClientStore
     openFailureText,
     previouslyFailedText,
     textMethod,
+    withDaemonCollector,
     withDaemonFixedOutputs,
     withDaemonPushSource,
     withDaemonSession,
@@ -82,8 +88,9 @@ import Nix.Daemon.ClientStore
   )
 import qualified Nix.Daemon.Connection as Conn
 import Nix.Daemon.Dial (closeDaemonConnection, connectDaemon, connectFailureText, connectionTransport)
+import Nix.Daemon.Gate (acquireShared, newGate, withExclusive, withShared)
 import qualified Nix.Daemon.Listen as Listen
-import Nix.Daemon.LocalStore (newServedStore, serveLocal)
+import Nix.Daemon.LocalStore (Collection (..), PollInterval (..), collectionOf, gatedStore, newServedStore, newUploadHold, pollingEvery, serveLocal)
 import qualified Nix.Daemon.Ops as Ops
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.DependencyGraph (DepNode (..))
@@ -100,9 +107,10 @@ import Nix.Push (PushCompression (..), PushSummary (..))
 import Nix.Push.Directory (DirectoryPush (..), pushToDirectory)
 import Nix.Push.Source (PushSource (..), PushedPath (..), localPushSource)
 import Nix.Realise (ClosureOutcome (..))
-import Nix.Store (GcRoot (..), PathRegistration (..), Store (..), addToStore, closeStore, deleteStorePaths, drvReferences, findRoots, isValid, openStore, queryReferences, registerPath, registrationFor, storeEntryName)
+import Nix.Store (GcRoot (..), LeaseLost (..), PathRegistration (..), Store (..), addToStore, closeStore, deleteStorePaths, drvReferences, findRoots, gcLockFilePath, gcRootsDir, isValid, openDaemonStore, openStore, queryReferences, registerPath, registrationFor, specificStillAliveMessage, storeEntryName)
+import Nix.Store.DB (RegistrationTime (..), Ultimate (..))
 import Nix.Store.Ops (Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), madeAnotherPath, withLocalStore)
-import Nix.Store.Path (StoreDir (..), StoreWriteMode (..), badStorePathText, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
+import Nix.Store.Path (StoreDir (..), StoreWriteMode (..), badStorePathText, defaultStoreDir, parseStorePath, storePathBasename, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Refusal (StoreRefusal (..), untracedRefusal)
 import Nix.Trust.Fetch (FixedOutputStore (..), fetchAndScan)
@@ -427,14 +435,23 @@ dialCounts dials = (,) <$> readIORef (dialsMade dials) <*> readIORef (dialsClose
 -- function given serves it, on a thread of its own, and closing it ends
 -- the daemon's input and waits for the thread.
 memoryConnector :: Dials -> (Conn.Transport IO -> IO Conn.ConnectionEnd) -> Connector
-memoryConnector dials serve = do
+memoryConnector dials = memoryConnectorWith dials (\_ -> pure ())
+
+-- | 'memoryConnector' that gives the thread serving each connection to
+-- the function given, as the connection is made, for a test to stop it,
+-- and whose daemon end tells that the client has gone once the client has
+-- closed the connection.
+memoryConnectorWith :: Dials -> (Async Conn.ConnectionEnd -> IO ()) -> (Conn.Transport IO -> IO Conn.ConnectionEnd) -> Connector
+memoryConnectorWith dials registered serve = do
   modifyIORef' (dialsMade dials) (+ 1)
   toDaemon <- newChan
   toClient <- newChan
-  daemonTransport <- channelTransport toDaemon toClient
+  open <- newIORef True
+  channels <- channelTransport toDaemon toClient
   clientTransport <- channelTransport toClient toDaemon
-  running <- async (serve daemonTransport `finally` writeChan toClient Nothing)
-  pure (Right (clientTransport, modifyIORef' (dialsClosed dials) (+ 1) *> writeChan toDaemon Nothing *> void (wait running)))
+  running <- async (serve channels {Conn.transportConnected = readIORef open} `finally` writeChan toClient Nothing)
+  registered running
+  pure (Right (clientTransport, modifyIORef' (dialsClosed dials) (+ 1) *> writeIORef open False *> writeChan toDaemon Nothing *> void (wait running)))
 
 -- | Run an action against a daemon in memory that holds nothing and
 -- refuses every upload with the error given, served on a socket in the
@@ -459,6 +476,40 @@ withRefusingDaemon dir refusal action = case Proto.narHashFromDigest (sha256Dige
             stopped <- newEmptyMVar
             thread <- forkFinally (Listen.serveListener quietLogger (Listen.DaemonOptions Listen.ForceTrusted auth serve) listener) (\_ -> putMVar stopped ())
             (Right <$> action (BS8.unpack address)) `finally` (killThread thread *> takeMVar stopped *> Listen.closeListener listener)
+
+-- | Whether the transport a daemon is given over a real connection, a
+-- socket or on Windows a named pipe, says its client is there: it does
+-- while the client holds its end, and on a pipe it says the client has
+-- gone once the client has closed its end.  A socket's transport cannot
+-- tell, and says the client is there, as a client that hangs up is told to
+-- the thread serving it by the exception the listener throws.
+clientPresence :: FilePath -> IO TestResult
+clientPresence dir = do
+  Dir.createDirectoryIfMissing True dir
+  auth <- Listen.authSettingsFor defaultNixConfig
+  daemonAddress dir >>= \case
+    Nothing -> pure (Fail "the daemon's address has no spelling as bytes")
+    Just address ->
+      Listen.openListener address >>= \case
+        Left failure -> pure (Fail (Listen.listenFailureText failure))
+        Right listener -> do
+          served <- newEmptyMVar
+          finished <- newEmptyMVar
+          stopped <- newEmptyMVar
+          let serve _ transport = putMVar served transport *> takeMVar finished $> Conn.ClientClosed
+          thread <- forkFinally (Listen.serveListener quietLogger (Listen.DaemonOptions Listen.ForceTrusted auth serve) listener) (\_ -> putMVar stopped ())
+          presence address served `finally` (killThread thread *> takeMVar stopped *> Listen.closeListener listener)
+  where
+    presence address served = do
+      link <- Link.connectDaemon address
+      timeout stateWaitMicros (takeMVar served) >>= \case
+        Nothing -> Fail "the daemon did not serve the connection" <$ Link.linkClose link
+        Just transport -> do
+          whileOpen <- Conn.transportConnected transport
+          Link.linkClose link
+          gone <- if onWindows then timeout stateWaitMicros (untilGone transport) else pure (Just ())
+          pure (assertEqual "while the client held its end" True whileOpen `andThen` assertEqual "once the client had closed it, where the transport can tell" (Just ()) gone)
+    untilGone transport = Conn.transportConnected transport >>= \there -> when there (threadDelay statePollMicros *> untilGone transport)
 
 -- | The daemon in memory, and a connector to it.
 data FakeDaemon = FakeDaemon
@@ -571,7 +622,9 @@ testDaemonStoreIO = do
   sockets <- socketTests
   memory <- withNarHash "daemon/client-store-sessions" (\narHash -> concat <$> sequence [memoryTests narHash, unreadableTests narHash, pushTrustTests narHash])
   served <- servedTests
-  pure (sockets <> memory <> served)
+  collection <- collectionTests
+  gating <- gatingTests
+  pure (sockets <> memory <> served <> collection <> gating)
 
 -- | A connection to the daemon at an address, made and closed.
 socketTests :: IO [Bool]
@@ -600,6 +653,8 @@ socketTests = do
               pure $
                 assertEqual "absent" (Left ("cannot connect to socket at \"" <> T.pack absentPath <> "\": No such file or directory")) absent
                   `andThen` assertEqual "refused" (Left ("cannot connect to socket at \"" <> T.pack stale <> "\": Connection refused")) refused,
+        runTestM "a daemon's transport over a socket, or on Windows a named pipe, says its client is connected while the client holds its end, and on a pipe says it is not once the client has closed it" $
+          withScratch "nn-connected" clientPresence,
         runTestM "a store over a daemon listening on a socket, or on Windows a named pipe, reads what the daemon's store holds and adds to it" $
           withSocketDaemon Listen.ForceTrusted id $ \_ address _ -> do
             let daemonAt = NamedSocket address
@@ -890,7 +945,7 @@ memoryTests narHash =
         made <- newIORef (0 :: Int)
         closed <- newIORef (0 :: Int)
         let config = storeConfig unusedDir
-            gone = Conn.Transport (pure Nothing) (\_ -> pure ())
+            gone = Conn.Transport (pure Nothing) (\_ -> pure ()) (pure True)
             connector = modifyIORef' made (+ 1) $> Right (gone, modifyIORef' closed (+ 1))
             expected = openFailureText (dscAddress config) (Client.ConnectionLost Client.disconnectedMessage)
         (queried, added) <-
@@ -934,7 +989,7 @@ memoryTests narHash =
         made <- newIORef (0 :: Int)
         closed <- newIORef (0 :: Int)
         let config = storeConfig unusedDir
-            broken = Conn.Transport (throwIO (ErrorCall "the transport failed")) (\_ -> pure ())
+            broken = Conn.Transport (throwIO (ErrorCall "the transport failed")) (\_ -> pure ()) (pure True)
             connector = modifyIORef' made (+ 1) $> Right (broken, modifyIORef' closed (+ 1))
             reason = either (\(err :: IOException) -> T.pack (ioeGetErrorString err)) (const "no failure")
         (queried, added) <-
@@ -2066,12 +2121,667 @@ evaluateRecording served ops source = do
 referencesIn :: Store -> StorePath -> IO (Set StorePath)
 referencesIn store path = Set.fromList . mapMaybe (parseStorePath (stDir store)) <$> queryReferences (stDB store) path
 
+-- | Collecting garbage through a daemon serving a store of its own: the
+-- collection a command asks for, what a client that only asks for a report
+-- is told, the limit on what a collection frees, and the roots other
+-- connections hold.
+collectionTests :: IO [Bool]
+collectionTests =
+  sequence
+    [ runTestM "a collection through the daemon deletes the dead paths, names them as the wire does with the bytes they held, and keeps a rooted path and what it references" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              kept = lettered 'a' "kept"
+              dependency = lettered 'b' "dependency"
+              dead = lettered 'c' "dead"
+          plantPath store dependency []
+          plantPath store kept [dependency]
+          plantPath store dead []
+          rootPath store kept
+          collected <- collecting served colCollectDead
+          valid <- traverse (isValid store) [kept, dependency, dead]
+          treeKept <- Dir.doesPathExist (storePathToFilePath (stDir store) dead)
+          pure $
+            assertEqual "collected" (Right (Proto.GCResult (Set.singleton (wireName dead)) (treeBytes dead))) collected
+              `andThen` assertEqual "valid" [True, True, False] valid
+              `andThen` assertEqual "the dead path's tree is on disk" False treeKept,
+      runTestM "a delete of named paths through the daemon deletes a dead path, and refuses a live one in upstream's words and leaves it" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              dead = lettered 'd' "named-dead"
+              live = lettered 'k' "named-live"
+          plantPath store dead []
+          plantPath store live []
+          rootPath store live
+          deleted <- collecting served (`colDeleteNamed` Set.singleton dead)
+          refused <- collecting served (`colDeleteNamed` Set.singleton live)
+          valid <- traverse (isValid store) [dead, live]
+          pure $
+            assertEqual "deleted" (Right (Proto.GCResult (Set.singleton (wireName dead)) (treeBytes dead))) deleted
+              `andThen` assertEqual "refused" (Left (specificStillAliveMessage (storePathToText defaultStoreDir live))) refused
+              `andThen` assertEqual "valid" [False, True] valid,
+      runTestM "a collection that only reports names the live paths or the dead ones, and a collection that may free no byte does nothing" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              kept = lettered 'f' "reported-kept"
+              dependency = lettered 'g' "reported-dependency"
+              dead = lettered 'h' "reported-dead"
+              wholeStore action = requesting served . Ops.GCRequest action Proto.WholeStore
+          plantPath store dependency []
+          plantPath store kept [dependency]
+          plantPath store dead []
+          rootPath store kept
+          live <- wholeStore Proto.ReturnLive maxBound
+          reportedDead <- wholeStore Proto.ReturnDead maxBound
+          nothing <- wholeStore Proto.DeleteDead 0
+          valid <- traverse (isValid store) [kept, dependency, dead]
+          pure $
+            assertEqual "live" (Right (Proto.GCResult (Set.fromList (map wireName [kept, dependency])) 0)) live
+              `andThen` assertEqual "dead" (Right (Proto.GCResult (Set.singleton (wireName dead)) 0)) reportedDead
+              `andThen` assertEqual "no byte to free" (Right (Proto.GCResult Set.empty 0)) nothing
+              `andThen` assertEqual "valid" [True, True, True] valid,
+      -- Each planted tree holds as many bytes as its name has characters.
+      runTestM "a collection through the daemon stops after the path that takes the bytes freed above the client's limit, leaving the paths past it valid and on disk, and the next collection deletes the rest" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              one = lettered 'a' "limit-one"
+              two = lettered 'b' "limit-two"
+              three = lettered 'c' "limit-three"
+          traverse_ (\path -> plantPath store path []) [one, two, three]
+          limited <- requesting served (Ops.GCRequest Proto.DeleteDead Proto.WholeStore 9)
+          afterLimit <- (,) <$> isValid store three <*> Dir.doesPathExist (storePathToFilePath (stDir store) three)
+          rest <- collecting served colCollectDead
+          afterRest <- Dir.doesPathExist (storePathToFilePath (stDir store) three)
+          pure $
+            assertEqual "limited" (Right (Proto.GCResult (Set.fromList (map wireName [one, two])) 18)) limited
+              `andThen` assertEqual "the path past the limit: valid, on disk" (True, True) afterLimit
+              `andThen` assertEqual "the rest" (Right (Proto.GCResult (Set.singleton (wireName three)) (treeBytes three))) rest
+              `andThen` assertEqual "the rest: on disk" False afterRest,
+      -- A listing names the entries of the store directory that the roots
+      -- and the temporary roots keep, whether or not a row bears them, and
+      -- the lock file of a temporarily rooted path, as upstream's does:
+      -- what is kept for nothing there is left out.
+      runTestM "a listing of the live paths names a rooted tree, a temporarily rooted tree that has no row and its lock file, and leaves out a rooted path that has no tree and a temporary root that has neither" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              config = servedConfig served
+              kept = lettered 'a' "listed-kept"
+              treeless = lettered 'b' "listed-treeless"
+              unregistered = lettered 'c' "listed-unregistered"
+              lockOfUnregistered = StorePath (spHash unregistered) (spName unregistered <> ".lock")
+              absent = lettered 'd' "listed-absent"
+          plantPath store kept []
+          plantPath store treeless []
+          Dir.removeDirectoryRecursive (storePathToFilePath (stDir store) treeless)
+          Dir.createDirectoryIfMissing True (storePathToFilePath (stDir store) unregistered)
+          BS.writeFile (storePathToFilePath (stDir store) lockOfUnregistered) ""
+          traverse_ (rootPath store) [kept, treeless]
+          live <- withDaemonSession (servedConnector served) (dscAddress config) (dscSettings config) (\_ -> pure ()) $ \session -> do
+            traverse_ (daemonOperation session (pure ()) . Client.addTempRoot) [unregistered, absent]
+            requesting served (Ops.GCRequest Proto.ReturnLive Proto.WholeStore maxBound)
+          pure (assertEqual "live" (Right (Proto.GCResult (Set.fromList (map wireName [kept, unregistered, lockOfUnregistered])) 0)) live),
+      -- Upstream's collector takes the lock and finds the roots before it
+      -- sees there is no byte to free, then says the lines of its link
+      -- cleanup, which nova-nix has no counterpart for.
+      runTestM "a collection through the daemon that may free no byte says it finds the roots and nothing more, and deletes nothing" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              dead = lettered 'a' "left-alone"
+          plantPath store dead []
+          (outcome, said) <- requestingSaid served (Ops.GCRequest Proto.DeleteDead Proto.WholeStore 0)
+          valid <- isValid store dead
+          pure $
+            assertEqual "outcome" (Right (Proto.GCResult Set.empty 0)) outcome
+              `andThen` assertEqual "said" ["finding garbage collector roots..."] said
+              `andThen` assertEqual "valid" True valid,
+      runTestM "a delete of named paths through the daemon stops after the path that takes the bytes freed above the client's limit" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              one = lettered 'a' "named-one"
+              two = lettered 'b' "named-two"
+          traverse_ (\path -> plantPath store path []) [one, two]
+          limited <- requesting served (Ops.GCRequest Proto.DeleteSpecific (Proto.SpecificPaths (Set.fromList [one, two]) False) 0)
+          valid <- traverse (isValid store) [one, two]
+          pure $
+            assertEqual "limited" (Right (Proto.GCResult (Set.singleton (wireName one)) (treeBytes one))) limited
+              `andThen` assertEqual "valid" [False, True] valid,
+      -- A name that is the lock file of a path and has no row of its own
+      -- is refused, in the words a delete by name uses.
+      runTestM "a delete of named paths through the daemon refuses a name that is the lock file of a path and has no row, and leaves it" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              guarded = lettered 'a' "locked"
+              lockFile = lettered 'a' "locked.lock"
+          plantPath store guarded []
+          BS.writeFile (storePathToFilePath (stDir store) lockFile) ""
+          refused <- collecting served (`colDeleteNamed` Set.singleton lockFile)
+          left <- (,) <$> isValid store guarded <*> Dir.doesPathExist (storePathToFilePath (stDir store) lockFile)
+          pure $
+            assertEqual "refused" (Left True) (first (\message -> ("names the lock file of " <> storePathBasename guarded) `T.isInfixOf` message) refused)
+              `andThen` assertEqual "left as it was" (True, True) left,
+      -- A client's limit counts from the first line the collection says:
+      -- upstream's, then a line for each path, and its own for stopping.
+      runTestM "a collection through the daemon says its progress to the client that asked, and that it stopped" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+          traverse_ (\path -> plantPath store path []) [lettered 'a' "said-one", lettered 'b' "said-two"]
+          (outcome, said) <- requestingSaid served (Ops.GCRequest Proto.DeleteDead Proto.WholeStore 5)
+          let quoted path = "deleting '/nix/store/" <> TE.encodeUtf8 (storePathBasename path) <> "'"
+          pure $
+            assertEqual "outcome" True (isRight outcome)
+              `andThen` assertEqual "said" ["finding garbage collector roots...", "deleting garbage...", quoted (lettered 'a' "said-one"), "deleted more than 5 bytes; stopping"] said,
+      -- A name is the entry's own bytes: a backslash in it is no
+      -- separator on a host whose separator is a slash.
+      runTestM "a collection through the daemon names a deleted entry by its own bytes" $
+        if onWindows
+          then Pass <$ putStrLn "  SKIP  a backslash separates the names of entries on this host"
+          else withServedDaemon $ \served -> do
+            let store = servedStore served
+                junk = "junk\\name"
+            BS.writeFile (unStoreDir (stDir store) </> junk) "xyz"
+            collected <- collecting served colCollectDead
+            pure (assertEqual "collected" (Right (Proto.GCResult (Set.singleton ("/nix/store/" <> BS8.pack junk)) 3)) collected),
+      runTestM "a collection through the daemon keeps a path another connection has rooted, and deletes it once that connection has ended" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              held = lettered 'i' "held"
+              config = servedConfig served
+          plantPath store held []
+          (rooted, whileHeld, stillValid) <- withDaemonSession (servedConnector served) (dscAddress config) (dscSettings config) (\_ -> pure ()) $ \session -> do
+            rooted <- daemonOperation session (pure ()) (Client.addTempRoot held)
+            whileHeld <- collecting served colCollectDead
+            stillValid <- isValid store held
+            pure (first opFailureText rooted, whileHeld, stillValid)
+          afterwards <- collecting served colCollectDead
+          pure $
+            assertEqual "rooted" (Right ()) rooted
+              `andThen` assertEqual "collected while held" (Right (Proto.GCResult Set.empty 0)) whileHeld
+              `andThen` assertEqual "valid while held" True stillValid
+              `andThen` assertEqual "collected once it ended" (Right (Proto.GCResult (Set.singleton (wireName held)) (treeBytes held))) afterwards,
+      runTestM "a delete of no path through the daemon deletes nothing" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              dead = lettered 'j' "unnamed-dead"
+          plantPath store dead []
+          none <- collecting served (`colDeleteNamed` Set.empty)
+          valid <- isValid store dead
+          pure (assertEqual "none" (Right (Proto.GCResult Set.empty 0)) none `andThen` assertEqual "valid" True valid),
+      -- What each request comes to, in every branch.  A request for specific
+      -- paths other than a delete of them reaches the daemon only over a
+      -- protocol that carries them, which the daemon does not negotiate.
+      runTest "a request comes to what upstream's collector makes of it, and each refusal is made where the request is refused" $
+        let named = Set.fromList [lettered 'a' "one", lettered 'b' "two"]
+            request action considered = collectionOf . Ops.GCRequest action considered
+            everyAction = [Proto.ReturnLive, Proto.ReturnDead, Proto.DeleteDead, Proto.DeleteSpecific]
+            withinPaths = CollectionRefused "the nova-nix daemon does not collect garbage within specific paths yet"
+         in assertEqual
+              "collections"
+              ( replicate 4 FindRootsOnly,
+                [ListLive, ListDead, SweepDead 7, CollectionRefused "Cannot delete the entire store"],
+                replicate 8 NothingToCollect,
+                [DeleteNamed named 7, CollectionRefused "the nova-nix daemon does not delete the referrers of the paths it is given yet"],
+                replicate 3 withinPaths
+              )
+              ( [request action Proto.WholeStore 0 | action <- everyAction],
+                [request action Proto.WholeStore 7 | action <- everyAction],
+                [request action (Proto.SpecificPaths Set.empty referrers) 7 | action <- everyAction, referrers <- [False, True]],
+                [request Proto.DeleteSpecific (Proto.SpecificPaths named referrers) 7 | referrers <- [False, True]],
+                [request action (Proto.SpecificPaths named False) 7 | action <- [Proto.ReturnLive, Proto.ReturnDead, Proto.DeleteDead]]
+              )
+    ]
+  where
+    wireName = TE.encodeUtf8 . storePathToText defaultStoreDir
+    -- The bytes a planted tree holds.
+    treeBytes = fromIntegral . T.length . spName
+    collecting served = withDaemonCollector (servedConfig served) (servedConnector served)
+    -- A request as 'requesting' makes it, with the lines the daemon said
+    -- while it worked.
+    requestingSaid served request = do
+      said <- newIORef []
+      let config = servedConfig served
+          note = \case
+            Proto.StderrNext line -> modifyIORef' said (BS8.strip line :)
+            _ -> pure ()
+      outcome <- withDaemonSession (servedConnector served) (dscAddress config) (dscSettings config) note $ \session ->
+        first opFailureText <$> daemonOperation session (pure ()) (Client.collectGarbage request)
+      (,) outcome . reverse <$> readIORef said
+    -- A request over a session of its own, answered in the words the
+    -- command reports it in.
+    requesting served request =
+      let config = servedConfig served
+       in withDaemonSession (servedConnector served) (dscAddress config) (dscSettings config) (\_ -> pure ()) $ \session ->
+            first opFailureText <$> daemonOperation session (pure ()) (Client.collectGarbage request)
+
+-- | How long a test waits for a state it is waiting for before it gives
+-- up: well past what any wait takes, so only a daemon that never gets there
+-- reaches it.
+stateWaitMicros :: Int
+stateWaitMicros = 60 * 1000 * 1000
+
+-- | How long a test lets something that must not happen have to, a window
+-- only a slow machine could pass wrongly, never fail.
+quietWindowMicros :: Int
+quietWindowMicros = 50 * 1000
+
+-- | How long a test waits between two looks at a state it is waiting for.
+statePollMicros :: Int
+statePollMicros = 1000
+
+-- | How long a daemon the tests serve waits for the other processes that
+-- have its store open before it asks again, which is short so a test that
+-- has it wait does not wait long.
+testPollMicros :: Int
+testPollMicros = 20 * 1000
+
+-- | How long a test lets a collection that waits for another process ask
+-- several times.
+busyWaitMicros :: Int
+busyWaitMicros = 5 * testPollMicros
+
+-- | Wait until a thread is blocked on a transaction, as one waiting at the
+-- gate is.
+awaitBlocked :: Async a -> IO ()
+awaitBlocked waiter =
+  threadStatus (asyncThreadId waiter) >>= \case
+    ThreadBlocked BlockedOnSTM -> pure ()
+    _ -> threadDelay statePollMicros *> awaitBlocked waiter
+
+-- | The gate the daemon's operations and collections hold, and the daemon
+-- as it holds them to it: a collection waits for what is in flight, and
+-- what an operation or an upload added is kept through it.
+gatingTests :: IO [Bool]
+gatingTests =
+  sequence
+    [ runTestM "a collection waits for the operations in flight and runs once the last has ended" $ do
+        gate <- newGate
+        releaseFirst <- acquireShared gate
+        releaseSecond <- acquireShared gate
+        waiting <- newEmptyMVar
+        ran <- newEmptyMVar
+        collection <- async (withExclusive gate (putMVar waiting ()) (putMVar ran ()))
+        noticed <- timeout stateWaitMicros (takeMVar waiting)
+        beforeEither <- tryTakeMVar ran
+        releaseFirst
+        afterFirst <- timeout quietWindowMicros (takeMVar ran)
+        releaseSecond
+        finished <- timeout stateWaitMicros (wait collection)
+        afterBoth <- tryTakeMVar ran
+        pure $
+          assertEqual "told it waits" (Just ()) noticed
+            `andThen` assertEqual "before either ended, and after the first" (Nothing, Nothing) (beforeEither, afterFirst)
+            `andThen` assertEqual "after both" (Just (), Just ()) (finished, afterBoth),
+      runTestM "an operation that arrives while a collection waits is admitted, and one that arrives while it runs waits for it" $ do
+        gate <- newGate
+        release <- acquireShared gate
+        waiting <- newEmptyMVar
+        running <- newEmptyMVar
+        proceed <- newEmptyMVar
+        collection <- async (withExclusive gate (putMVar waiting ()) (putMVar running () *> takeMVar proceed))
+        noticed <- timeout stateWaitMicros (takeMVar waiting)
+        admitted <- timeout stateWaitMicros (acquireShared gate)
+        sequence_ admitted
+        release
+        started <- timeout stateWaitMicros (takeMVar running)
+        arrived <- newEmptyMVar
+        entering <- async (withShared gate (putMVar arrived ()))
+        early <- timeout quietWindowMicros (takeMVar arrived)
+        putMVar proceed ()
+        _ <- timeout stateWaitMicros (wait collection)
+        late <- timeout stateWaitMicros (takeMVar arrived)
+        _ <- wait entering
+        pure $
+          assertEqual "told it waits, then admitted, then running" (Just (), True, Just ()) (noticed, isJust admitted, started)
+            `andThen` assertEqual "the operation that arrived while it ran: not before it ended, after" (Nothing, Just ()) (early, late),
+      runTestM "the release of a hold is safe to run twice, and ending one hold does not end another" $ do
+        gate <- newGate
+        releaseOne <- acquireShared gate
+        releaseOther <- acquireShared gate
+        releaseOne
+        releaseOne
+        waiting <- newEmptyMVar
+        collection <- async (withExclusive gate (putMVar waiting ()) (pure ()))
+        noticed <- timeout stateWaitMicros (takeMVar waiting)
+        releaseOther
+        finished <- timeout stateWaitMicros (wait collection)
+        pure (assertEqual "waited for the other hold, then ran" (Just (), Just ()) (noticed, finished)),
+      runTestM "a collection that fails, and an operation that is stopped while it waits, leave the gate free" $ do
+        gate <- newGate
+        failed <- try (withExclusive gate (pure ()) (throwIO (ErrorCall "the collection failed") :: IO ()))
+        running <- newEmptyMVar
+        proceed <- newEmptyMVar
+        collection <- async (withExclusive gate (pure ()) (putMVar running () *> takeMVar proceed))
+        _ <- timeout stateWaitMicros (takeMVar running)
+        waiter <- async (withShared gate (pure ()))
+        blocked <- timeout stateWaitMicros (awaitBlocked waiter)
+        cancel waiter
+        putMVar proceed ()
+        _ <- timeout stateWaitMicros (wait collection)
+        noticed <- newEmptyMVar
+        free <- timeout stateWaitMicros (withExclusive gate (putMVar noticed ()) (pure ()))
+        told <- tryTakeMVar noticed
+        pure $
+          assertEqual "the failure" (Left (ErrorCall "the collection failed")) failed
+            `andThen` assertEqual "the waiter was blocked on the gate when it was stopped" (Just ()) blocked
+            `andThen` assertEqual "a collection after both runs at once" (Just (), Nothing) (free, told),
+      -- An upload is one request whose chunks arrive over time, and it holds
+      -- the gate from its beginning to its end.  Its path is a temporary
+      -- root of its connection from its beginning, which the roots the
+      -- daemon lists show.
+      runTestM "a collection through the daemon waits for an upload in progress, which lands whole, its path kept by the connection that added it" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              config = servedConfig served
+              uploaded = lettered 'k' "uploaded"
+              dead = lettered 'l' "swept-after"
+              contents = "uploaded whole"
+              nar = NAR.serialise (NAR.NarRegular False contents)
+              (firstHalf, secondHalf) = BS.splitAt (BS.length nar `div` 2) nar
+          plantPath store dead []
+          case Proto.narHashFromDigest (sha256Digest nar) of
+            Nothing -> pure (Fail "a SHA-256 digest made no NAR hash")
+            Just narHash -> do
+              let info = Proto.ValidPathInfo uploaded ((sampleInfo narHash Set.empty) {Proto.upiNarSize = fromIntegral (BS.length nar)})
+              resume <- newEmptyMVar
+              chunks <- newIORef (0 :: Int)
+              noticed <- newEmptyMVar
+              let source =
+                    atomicModifyIORef' chunks (\taken -> (taken + 1, taken)) >>= \case
+                      0 -> pure firstHalf
+                      1 -> takeMVar resume $> secondHalf
+                      _ -> pure BS.empty
+                  says = plainLogger (\_ line -> when ("waiting for the store's other operations" `BS.isPrefixOf` line) (void (tryPutMVar noticed ()))) (\_ -> pure ())
+              withDaemonSession (servedConnector served) (dscAddress config) (dscSettings config) (\_ -> pure ()) $ \session -> do
+                upload <- async (daemonOperation session (pure ()) (Client.addToStoreNar info Ops.NoRepair Ops.NoCheckSigs source))
+                begun <- timeout stateWaitMicros (awaitRoot served uploaded)
+                collection <- async (withDaemonCollector config {dscLogger = says} (servedConnector served) colCollectDead)
+                waited <- timeout stateWaitMicros (takeMVar noticed)
+                putMVar resume ()
+                uploadOutcome <- wait upload
+                collected <- wait collection
+                valid <- isValid store uploaded
+                onDisk <- try (BS.readFile (storePathToFilePath (stDir store) uploaded))
+                pure $
+                  assertEqual "the daemon had begun the upload, and told the collection's client it waited" (Just (), Just ()) (begun, waited)
+                    `andThen` assertEqual "the upload" (Right ()) (first opFailureText uploadOutcome)
+                    `andThen` assertEqual "the collection deleted what was dead and kept the path just added" (Right (Proto.GCResult (Set.singleton (wireName dead)) (fromIntegral (T.length (spName dead))))) collected
+                    `andThen` assertEqual "the path just added, in the database and on disk" (True, Right contents) (valid, first (\(err :: IOException) -> displayException err) onDisk),
+      -- A connection that ends mid-upload releases its hold, so a collection
+      -- that is waiting for the upload goes ahead.
+      runTestM "a collection through the daemon that waits for an upload goes ahead when the upload's connection ends mid-upload, and the path the upload began is not valid" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              config = servedConfig served
+              broken = lettered 'k' "broken"
+              dead = lettered 'l' "swept-after"
+              nar = NAR.serialise (NAR.NarRegular False "broken off")
+          plantPath store dead []
+          case Proto.narHashFromDigest (sha256Digest nar) of
+            Nothing -> pure (Fail "a SHA-256 digest made no NAR hash")
+            Just narHash -> do
+              let info = Proto.ValidPathInfo broken ((sampleInfo narHash Set.empty) {Proto.upiNarSize = fromIntegral (BS.length nar)})
+              chunks <- newIORef (0 :: Int)
+              noticed <- newEmptyMVar
+              let source =
+                    atomicModifyIORef' chunks (\taken -> (taken + 1, taken)) >>= \case
+                      0 -> pure (BS.take 5 nar)
+                      _ -> threadDelay stateWaitMicros $> BS.empty
+                  says = plainLogger (\_ line -> when ("waiting for the store's other operations" `BS.isPrefixOf` line) (void (tryPutMVar noticed ()))) (\_ -> pure ())
+              (collection, begun, waited) <- withDaemonSession (servedConnector served) (dscAddress config) (dscSettings config) (\_ -> pure ()) $ \session -> do
+                upload <- async (daemonOperation session (pure ()) (Client.addToStoreNar info Ops.NoRepair Ops.NoCheckSigs source))
+                begun <- timeout stateWaitMicros (awaitRoot served broken)
+                collection <- async (withDaemonCollector config {dscLogger = says} (servedConnector served) colCollectDead)
+                waited <- timeout stateWaitMicros (takeMVar noticed)
+                cancel upload
+                pure (collection, begun, waited)
+              collected <- timeout stateWaitMicros (wait collection)
+              valid <- isValid store broken
+              pure $
+                assertEqual "the upload had begun and the collection waited" (Just (), Just ()) (begun, waited)
+                  `andThen` assertEqual "the collection ran once the connection had ended, deleting what was dead" (Just (Right (Proto.GCResult (Set.singleton (wireName dead)) (fromIntegral (T.length (spName dead)))))) collected
+                  `andThen` assertEqual "the path the upload began: not valid" False valid,
+      -- The thread serving a connection can be stopped between the chunks
+      -- of an upload, as a client that hangs up stops it, which no failure
+      -- of the input reports, so only what the connection releases as it
+      -- ends frees the gate for the collection waiting on the upload.
+      runTestM "a collection through the daemon that waits for an upload goes ahead when the thread serving the upload's connection is stopped between two chunks" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              config = servedConfig served
+              stopped = lettered 'k' "stopped"
+              dead = lettered 'l' "swept-after"
+              nar = NAR.serialise (NAR.NarRegular False "stopped between chunks")
+          plantPath store dead []
+          case Proto.narHashFromDigest (sha256Digest nar) of
+            Nothing -> pure (Fail "a SHA-256 digest made no NAR hash")
+            Just narHash -> do
+              let info = Proto.ValidPathInfo stopped ((sampleInfo narHash Set.empty) {Proto.upiNarSize = fromIntegral (BS.length nar)})
+              chunks <- newIORef (0 :: Int)
+              noticed <- newEmptyMVar
+              seen <- newIORef Nothing
+              let source =
+                    atomicModifyIORef' chunks (\taken -> (taken + 1, taken)) >>= \case
+                      0 -> pure (BS.take 5 nar)
+                      _ -> threadDelay stateWaitMicros $> BS.empty
+                  says = plainLogger (\_ line -> when ("waiting for the store's other operations" `BS.isPrefixOf` line) (void (tryPutMVar noticed ()))) (\_ -> pure ())
+              -- Closing the session waits for the server thread that was
+              -- stopped, which rethrows how it was stopped.
+              _ <-
+                try
+                  ( withDaemonSession (servedConnector served) (dscAddress config) (dscSettings config) (\_ -> pure ()) $ \session -> do
+                      -- The session connects on its first operation, in the
+                      -- thread that runs it, and the connector registers the
+                      -- connection's server before it returns.  The upload's
+                      -- thread and awaitRoot would connect in either order,
+                      -- so the session connects first, here, with a query,
+                      -- which leaves its server the latest; the upload then
+                      -- goes over the same connection.
+                      queried <- first opFailureText <$> daemonOperation session (pure ()) (Client.isValidPath stopped)
+                      uploadServer <- listToMaybe <$> readIORef (servedServers served)
+                      upload <- async (daemonOperation session (pure ()) (Client.addToStoreNar info Ops.NoRepair Ops.NoCheckSigs source))
+                      begun <- timeout stateWaitMicros (awaitRoot served stopped)
+                      collection <- async (withDaemonCollector config {dscLogger = says} (servedConnector served) colCollectDead)
+                      waited <- timeout stateWaitMicros (takeMVar noticed)
+                      serving <- maybe (pure False) (fmap isNothing . poll) uploadServer
+                      traverse_ cancel uploadServer
+                      collected <- timeout stateWaitMicros (wait collection)
+                      cancel upload
+                      writeIORef seen (Just (queried, serving, begun, waited, collected))
+                  ) ::
+                  IO (Either SomeException ())
+              valid <- isValid store stopped
+              readIORef seen >>= \case
+                Nothing -> pure (Fail "the test's session did not run")
+                Just (queried, serving, begun, waited, collected) ->
+                  pure $
+                    assertEqual "the session's first query, the upload's connection still served when its thread was stopped, the upload begun and the collection waiting" (Right False, True, Just (), Just ()) (queried, serving, begun, waited)
+                      `andThen` assertEqual "the collection ran once the connection's thread was stopped, deleting what was dead" (Just (Right (Proto.GCResult (Set.singleton (wireName dead)) (fromIntegral (T.length (spName dead)))))) collected
+                      `andThen` assertEqual "the path the upload began: not valid" False valid,
+      -- A client that has gone does not leave a collection waiting for
+      -- other processes, which would run for nobody once they had closed
+      -- the store.
+      runTestM "a collection through the daemon that waits for another process ends when its client has gone, and does not run once the process has closed the store" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              config = servedConfig served
+              dead = lettered 'l' "swept-for-nobody"
+          plantPath store dead []
+          noticed <- newEmptyMVar
+          let says = plainLogger (\_ line -> when ("waiting for other processes" `BS.isPrefixOf` line) (void (tryPutMVar noticed ()))) (\_ -> pure ())
+          (waited, ended) <- bracket (openStore quietLogger (stDir store)) closeStore $ \_ -> do
+            collection <- async (withDaemonCollector config {dscLogger = says} (servedConnector served) colCollectDead)
+            waited <- timeout stateWaitMicros (takeMVar noticed)
+            ended <- timeout stateWaitMicros (cancel collection)
+            pure (waited, ended)
+          threadDelay busyWaitMicros
+          (valid, onDisk) <- (,) <$> isValid store dead <*> Dir.doesPathExist (storePathToFilePath (stDir store) dead)
+          pure $
+            assertEqual "told it waits for other processes, and the client's end was done with" (Just (), Just ()) (waited, ended)
+              `andThen` assertEqual "the dead path, valid and on disk: nothing ran for the client that had gone" (True, True) (valid, onDisk),
+      -- The collection tries the collector lock without waiting, and does
+      -- not hold the gate while another process has the store open.
+      runTestM "a collection through the daemon that finds another process with the store open lets the gate go, says so once, serves requests meanwhile, and runs once the process has closed the store" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              config = servedConfig served
+              dead = lettered 'l' "swept-after-others"
+              rooted = lettered 'm' "rooted-meanwhile"
+          plantPath store dead []
+          told <- newIORef (0 :: Int)
+          noticed <- newEmptyMVar
+          let says = plainLogger (\_ line -> when ("waiting for other processes" `BS.isPrefixOf` line) (modifyIORef' told (+ 1) *> void (tryPutMVar noticed ()))) (\_ -> pure ())
+          (collection, waited, meanwhile) <- bracket (openStore quietLogger (stDir store)) closeStore $ \_ -> do
+            collection <- async (withDaemonCollector config {dscLogger = says} (servedConnector served) colCollectDead)
+            waited <- timeout stateWaitMicros (takeMVar noticed)
+            meanwhile <- timeout stateWaitMicros (wait =<< request served (Client.addTempRoot rooted))
+            threadDelay busyWaitMicros
+            pure (collection, waited, meanwhile)
+          collected <- timeout stateWaitMicros (wait collection) `finally` cancel collection
+          count <- readIORef told
+          pure $
+            assertEqual "told it waits for other processes" (Just ()) waited
+              `andThen` assertEqual "a write was served while it waited" (Just (Right ())) meanwhile
+              `andThen` assertEqual "told once, however often it asked" 1 count
+              `andThen` assertEqual "it ran once the other process had closed the store" (Just (Right (Proto.GCResult (Set.singleton (wireName dead)) (fromIntegral (T.length (spName dead)))))) collected,
+      -- Every request that writes waits while a collection runs, and so
+      -- does one that holds a store file open to read it, and no request
+      -- that only queries does.  The store behind the gate answers none, so
+      -- what is observed is whether the request got past the gate.
+      runTestM "a request that writes or reads a store file waits for a collection that is running and one that only queries does not" $ do
+        gate <- newGate
+        hold <- newUploadHold
+        let config = serverConfigAt daemonVersion
+            work = Ops.Work (\_ -> pure ()) (Ops.ConnectionSettings (Conn.scVerbosity config) (Conn.scConfig config) Nothing) Proto.Trusted (Ops.builderAccountFor currentHost)
+            store = gatedStore gate hold unavailableStore
+            readers :: [(Text, IO ())]
+            readers =
+              [ ("IsValidPath", void (Ops.dsIsValidPath store work fooPath)),
+                ("QueryValidPaths without substituting", void (Ops.dsQueryValidPaths store work Ops.NoSubstitute (Set.singleton fooPath))),
+                ("QuerySubstitutablePaths", void (Ops.dsQuerySubstitutablePaths store work (Set.singleton fooPath))),
+                ("QueryReferrers", void (Ops.dsQueryReferrers store work fooPath)),
+                ("QueryValidDerivers", void (Ops.dsQueryValidDerivers store work fooPath)),
+                ("QueryAllValidPaths", void (Ops.dsQueryAllValidPaths store work)),
+                ("QueryPathInfo", void (Ops.dsQueryPathInfo store work fooPath)),
+                ("FindRoots", void (Ops.dsFindRoots store work Ops.ShowRoots))
+              ]
+            writers :: [(Text, IO ())]
+            writers =
+              [ ("QueryValidPaths substituting", void (Ops.dsQueryValidPaths store work Ops.Substitute (Set.singleton fooPath))),
+                ("QueryDerivationOutputMap, which holds the derivation's file open", void (Ops.dsQueryDerivationOutputMap store work fooPath)),
+                ("NarFromPath, which holds the path's files open", void (Ops.dsNarFromPath store fooPath (\_ -> pure ()))),
+                ("QueryMissing, which reads derivations' files", void (Ops.dsQueryMissing store work [])),
+                ("BuildPaths", void (Ops.dsBuildPaths store work [] Proto.BuildNormal)),
+                ("BuildPathsWithResults", void (Ops.dsBuildPathsWithResults store work [] Proto.BuildNormal)),
+                ("EnsurePath", void (Ops.dsEnsurePath store work fooPath)),
+                ("AddTempRoot", void (Ops.dsAddTempRoot store work fooPath)),
+                ("AddIndirectRoot", void (Ops.dsAddIndirectRoot store work "/home/user/result")),
+                ("OptimiseStore", void (Ops.dsOptimiseStore store work)),
+                ("VerifyStore", void (Ops.dsVerifyStore store work Ops.SkipContents Ops.NoRepair)),
+                ("AddSignatures", void (Ops.dsAddSignatures store work fooPath Set.empty))
+              ]
+        running <- newEmptyMVar
+        proceed <- newEmptyMVar
+        collection <- async (withExclusive gate (pure ()) (putMVar running () *> takeMVar proceed))
+        started <- timeout stateWaitMicros (takeMVar running)
+        served <- traverse (\(label, action) -> (,) label <$> timeout stateWaitMicros action) readers
+        pending <- traverse (\(label, action) -> (,) label <$> async action) writers
+        blocked <- traverse (\(label, action) -> (,) label <$> timeout stateWaitMicros (awaitBlocked action)) pending
+        waiting <- traverse (\(label, action) -> (,) label . isJust <$> poll action) pending
+        putMVar proceed ()
+        _ <- timeout stateWaitMicros (wait collection)
+        released <- traverse (\(label, action) -> (,) label <$> timeout stateWaitMicros (wait action)) pending
+        pure $
+          assertEqual "the collection held the gate" (Just ()) started
+            `andThen` assertEqual "requests that only query, served while it held it" [(label, Just ()) | (label, _) <- readers] served
+            `andThen` assertEqual "requests that write or read a file, blocked on it" [(label, Just ()) | (label, _) <- writers] blocked
+            `andThen` assertEqual "requests that write or read a file, not served while it held it" [(label, False) | (label, _) <- writers] waiting
+            `andThen` assertEqual "requests that write or read a file, served once it had ended" [(label, Just ()) | (label, _) <- writers] released,
+      -- A build's derivation and the outputs it was asked for are temporary
+      -- roots of the connection that asked, as upstream's worker roots what it
+      -- builds, so a collection while the connection stands keeps them.
+      runTestM "a build's output and its derivation are kept by the connection through a collection, and deleted by the next once it has ended" $ do
+        shell <- findTestShell
+        withServedDaemonConfigured unsandboxed $ \served -> case builtRecipe shell of
+          Left failure -> pure (Fail failure)
+          Right (built@(drvPath, _, _), builtOutput) -> do
+            let store = servedStore served
+            (realised, whileHeld, validWhileHeld) <- withDaemonStore (servedConfig served) (servedConnector served) $ \ops -> do
+              _ <- soAddEvalObjects ops noObjects {eoDerivations = derivationMap [built]}
+              realised <- soBuild ops [(drvPath, Set.singleton "out")]
+              whileHeld <- collecting served colCollectDead
+              validWhileHeld <- isValid store builtOutput
+              pure (realised, whileHeld, validWhileHeld)
+            afterwards <- collecting served colCollectDead
+            validAfter <- isValid store builtOutput
+            pure $
+              assertEqual "built" (Right ()) realised
+                `andThen` assertEqual "neither collected while the connection stood" (Right (False, False)) (named drvPath builtOutput . Proto.gcResultPaths <$> whileHeld)
+                `andThen` assertEqual "the output while it stood" True validWhileHeld
+                `andThen` assertEqual "both collected once it had ended" (Right (True, True)) (named drvPath builtOutput . Proto.gcResultPaths <$> afterwards)
+                `andThen` assertEqual "the output afterwards" False validAfter,
+      -- The serving thread is one of its own here, parked, so the error a
+      -- lost lease throws to it is what it receives and nothing else
+      -- stands for it: the client's connection ending is not the stop.
+      runTestM "a collection that leaves the daemon without its lease throws the error to the thread that serves, and the client's collection does not succeed" $
+        if onWindows
+          then Pass <$ putStrLn "  SKIP  a lock file in use cannot be replaced"
+          else do
+            received <- newEmptyMVar
+            let parked = threadDelay stateWaitMicros `catch` \lost -> putMVar received (lost :: LeaseLost)
+            bracket (forkIO parked) killThread $ \serving ->
+              withServedDaemonBy (pure serving) Proto.Trusted (Ops.builderAccountFor currentHost) defaultNixConfig $ \served -> do
+                let lock = gcLockFilePath (stDir (servedStore served))
+                Dir.removeFile lock
+                Dir.createFileLink (lock <> ".gone" </> "target") lock
+                outcome <- try (collecting served colCollectDead)
+                thrown <- timeout stateWaitMicros (takeMVar received)
+                pure $
+                  assertEqual "the serving thread was thrown the lost lease" True (isJust thrown)
+                    `andThen` assertEqual "the client was not given a collection" True (either (\(_ :: SomeException) -> True) (either (const True) (const False)) outcome)
+    ]
+  where
+    wireName = TE.encodeUtf8 . storePathToText defaultStoreDir
+    collecting served = withDaemonCollector (servedConfig served) (servedConnector served)
+    -- A request over a session of its own, running in a thread of its own.
+    request served op =
+      let config = servedConfig served
+       in async (withDaemonSession (servedConnector served) (dscAddress config) (dscSettings config) (\_ -> pure ()) (\session -> first opFailureText <$> daemonOperation session (pure ()) op))
+    -- Whether a collection named the derivation and the output of the
+    -- build, each as the wire names it, and not what else it deleted: a lock
+    -- file, with each.
+    named drv output names = (Set.member (wireName drv) names, Set.member (wireName output) names)
+    -- Wait until the daemon lists a path among its roots, as an upload's
+    -- path is from its beginning.
+    awaitRoot served path = withDaemonCollector (servedConfig served) (servedConnector served) $ \collector ->
+      let look =
+            colFindRoots collector >>= \case
+              Right roots | Map.member path roots -> pure ()
+              _ -> threadDelay statePollMicros *> look
+       in look
+
+-- | Put a path in a store: a tree holding as many bytes as its name has
+-- characters, and the registration of the path with the references given.
+plantPath :: Store -> StorePath -> [StorePath] -> IO ()
+plantPath store path references = do
+  let tree = storePathToFilePath (stDir store) path
+  Dir.createDirectoryIfMissing True tree
+  BS.writeFile (tree </> "data") (TE.encodeUtf8 (spName path))
+  registerPath (stDB store) (PathRegistration path "sha256:x" 1 Nothing references NotUltimate Set.empty Nothing RegisteredNow)
+
+-- | Root a path in a store, as a file named for it in the directory of
+-- the store's roots.
+rootPath :: Store -> StorePath -> IO ()
+rootPath store path = do
+  Dir.createDirectoryIfMissing True (gcRootsDir (stDir store))
+  BS.writeFile (gcRootsDir (stDir store) </> T.unpack (storePathBasename path)) ""
+
 -- | A daemon serving a store of its own in a scratch directory, over
 -- memory.
 data Served = Served
   { servedRoot :: !FilePath,
     servedStore :: !Store,
-    servedConnector :: !Connector
+    servedConnector :: !Connector,
+    -- | The threads serving the connections made so far, the latest first.
+    servedServers :: !(IORef [Async Conn.ConnectionEnd])
   }
 
 -- | The directory the served store's files are in, which a command's
@@ -2098,12 +2808,20 @@ withServedDaemonConfigured = withServedDaemonFor Proto.Trusted (Ops.builderAccou
 -- | 'withServedDaemonConfigured' for a client the daemon trusts or not,
 -- served by a daemon whose builds run as the account given.
 withServedDaemonFor :: Proto.Trust -> Ops.BuilderAccount -> NixConfig -> (Served -> IO TestResult) -> IO TestResult
-withServedDaemonFor trust account daemonConfig body = withScratch "nn-daemon-store" $ \root -> do
+withServedDaemonFor = withServedDaemonBy myThreadId
+
+-- | 'withServedDaemonFor' served from the thread the action makes, which
+-- is told, as an error thrown to it, if the daemon's lease is lost.
+withServedDaemonBy :: IO ThreadId -> Proto.Trust -> Ops.BuilderAccount -> NixConfig -> (Served -> IO TestResult) -> IO TestResult
+withServedDaemonBy servingThread trust account daemonConfig body = withScratch "nn-daemon-store" $ \root -> do
   Dir.createDirectoryIfMissing True (root </> "store")
-  bracket (openStore quietLogger (StoreDir (root </> "store"))) closeStore $ \store -> do
-    served <- newServedStore servedDefaults store
+  bracket (openDaemonStore quietLogger (StoreDir (root </> "store")) >>= either (ioError . userError . T.unpack) pure) closeStore $ \store -> do
+    serving <- servingThread
+    served <- pollingEvery (PollInterval testPollMicros) <$> newServedStore serving servedDefaults store
     dials <- newDials
-    body (Served root store (memoryConnector dials (serveLocal served (serverConfigAt daemonVersion) {Conn.scConfig = daemonConfig, Conn.scBuilderAccount = account} trust)))
+    servers <- newIORef []
+    let register running = modifyIORef' servers (running :)
+    body (Served root store (memoryConnectorWith dials register (serveLocal served (serverConfigAt daemonVersion) {Conn.scConfig = daemonConfig, Conn.scBuilderAccount = account} trust)) servers)
 
 -- | Machine defaults a served store's builds fall back on, the same on
 -- every machine: one core, no extra platforms, no sandbox helper or

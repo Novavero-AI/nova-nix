@@ -197,7 +197,10 @@ data GCRequest = GCRequest
     gcAction :: !GCAction,
     -- | Which paths it considers.
     gcPaths :: !GCPaths,
-    -- | How many bytes it may free before it stops, 0 for no limit.
+    -- | How many bytes it may free before it stops: the sweep ends after
+    -- the deletion that takes the total above it, and a collection of
+    -- the whole store that may free 0 does nothing.  Upstream's client
+    -- sends the largest number to set no limit.
     gcMaxFreed :: !Word64
   }
   deriving (Eq, Show)

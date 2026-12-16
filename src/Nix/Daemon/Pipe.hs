@@ -467,12 +467,14 @@ closeConnection (PipeConnection handle) = closeHandle handle
 
 -- | A connection's transport over its end of the pipe.  The other end's
 -- close is the end of input, which every read after it gives too; any
--- other failure throws.
+-- other failure throws.  It tells whether the other end is open with a
+-- peek at the pipe, which reads nothing and does not wait.
 handleTransport :: HANDLE -> Transport IO
 handleTransport handle =
   Transport
     { transportReceive = receive,
-      transportSend = mapM_ (sendChunk handle) . concatMap writable . BL.toChunks . BB.toLazyByteString
+      transportSend = mapM_ (sendChunk handle) . concatMap writable . BL.toChunks . BB.toLazyByteString,
+      transportConnected = not <$> peerClosed handle
     }
   where
     receive =
@@ -488,6 +490,15 @@ handleTransport handle =
           _
             | code `elem` [errorBrokenPipe, errorPipeNotConnected] -> pure Nothing
             | otherwise -> throwFailure failedOut "nn_pipe_read" code
+
+-- | Whether the other end of the pipe has closed, which a peek at the pipe
+-- says: it reads nothing and does not wait.
+peerClosed :: HANDLE -> IO Bool
+peerClosed handle =
+  alloca $ \closedOut -> alloca $ \failedOut -> do
+    code <- c_nn_pipe_peer_closed handle closedOut failedOut
+    unless (code == 0) (throwFailure failedOut "nn_pipe_peer_closed" code)
+    (/= 0) <$> peek closedOut
 
 -- | A chunk in pieces a write can take, a write's size being a DWORD.
 writable :: ByteString -> [ByteString]
@@ -652,6 +663,9 @@ foreign import ccall safe "nn_winfs.h nn_pipe_read"
 
 foreign import ccall safe "nn_winfs.h nn_pipe_write"
   c_nn_pipe_write :: HANDLE -> Ptr () -> CULong -> HANDLE -> Ptr CString -> IO ErrCode
+
+foreign import ccall unsafe "nn_winfs.h nn_pipe_peer_closed"
+  c_nn_pipe_peer_closed :: HANDLE -> Ptr CInt -> Ptr CString -> IO ErrCode
 
 foreign import ccall unsafe "nn_winfs.h nn_pipe_client"
   c_nn_pipe_client :: HANDLE -> Ptr CULong -> Ptr CInt -> Ptr CWString -> Ptr CULong -> Ptr CString -> IO ErrCode

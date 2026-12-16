@@ -315,7 +315,7 @@ sessionTests narHash =
           assertEqual "outcome" (Right (Left (Client.DaemonFailed (Ops.daemonError "you are not privileged to repair store paths")), True, Left (Client.ConnectionLost Client.disconnectedMessage))) outcome
             `andThen` assertEqual "end" (Conn.ClosedOnError (Ops.daemonError "you are not privileged to repair store paths")) end,
       runTestM "a daemon that is gone fails the handshake in upstream's words" $ do
-        let gone = Conn.Transport (pure Nothing) (\_ -> pure ())
+        let gone = Conn.Transport (pure Nothing) (\_ -> pure ()) (pure True)
         outcome <- Client.runClient storeDir Client.offeredVersion gone (\_ -> pure ()) (pure ())
         pure (assertEqual "outcome" (Left (Client.ConnectionLost Client.disconnectedMessage)) outcome),
       runTestM "a session opened once serves operations run one after another, the daemon's bytes carried between them" $ do
@@ -428,7 +428,7 @@ channelTransport incoming outgoing = do
                 | BS.null bytes -> receive
                 | otherwise -> pure (Just bytes)
       sendBytes builder = writeChan outgoing (Just (BL.toStrict (BB.toLazyByteString builder)))
-  pure (Conn.Transport receive sendBytes)
+  pure (Conn.Transport receive sendBytes (pure True))
 
 -- | One side of a connection in memory that holds one write at a time: a
 -- write waits until the other side has read the one before it, as a
@@ -449,7 +449,7 @@ boundedTransport incoming outgoing = do
                 | BS.null bytes -> receive
                 | otherwise -> pure (Just bytes)
       sendBytes builder = putMVar outgoing (Just (BL.toStrict (BB.toLazyByteString builder)))
-  pure (Conn.Transport receive sendBytes)
+  pure (Conn.Transport receive sendBytes (pure True))
 
 -- | How many chunks the upload of a connection that holds one write at a
 -- time has: well past the writes the two directions hold between them.

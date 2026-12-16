@@ -298,18 +298,37 @@ elevation. A record whose link is gone is removed by the next
 collection. For a store at `/nix/store`, the roots upstream's clients
 keep under `/nix/var/nix` count too.
 
-The collector walks the references in the database from the roots,
-removes the rows of every other path in one transaction, and then
-removes their trees and anything else in the store directory that no
-row names.
+The collector walks the references in the database from the roots and
+removes every other path one at a time, referrers first, its row and then
+its tree, and then anything else in the store directory that no row
+names. A collection that stops at the byte limit a daemon client gave
+leaves the paths past it valid and on disk, except the rest of a cycle of
+dead paths it stopped in, whose rows go with the cycle's and whose trees the
+next collection removes.
 
 Every open store handle holds a store-wide lock shared, and the
 collector takes it exclusively. A collection therefore runs only while
 no other process has the store open, and a process that opens the store
 during one waits. That is coarser than upstream's collector, which
 keeps a socket through which running writers register roots with it,
-but no writer runs during a collection here, so none needs one. The
-collector keeps no roots for files a running program has open, does not
+but no other process writes during a collection here, so none needs one.
+One process collects a store: the daemon holds `daemon.lock` in the
+store's `.nova-nix` directory while it runs, and a command's collection
+or delete beside it is refused, so the user collects through the daemon.
+Inside the daemon every request that writes holds a gate shared and a
+collection holds it exclusively, so a collection runs when no write is in
+flight, a write that arrives during one waits for it, and an upload holds
+the gate from its beginning to its end. So does a request that reads a
+store file, a path's NAR or a derivation's outputs, since a file held open
+can make the sweep's removal fail on Windows and a tree deleted while it
+is streamed can leave a NAR partial. A request that only queries does not
+take the gate, and may see a path a running collection then deletes.
+A collection that finds another process with the store open lets the gate
+go and asks again after a few seconds, so no client waits behind another
+process, and it stops asking once its client has gone. The derivations
+and outputs a request was asked to realise are temporary roots of its
+connection before it ends, so a collection keeps them and their closures.
+The collector keeps no roots for files a running program has open, does not
 keep a live output's `.drv`, and runs only when asked.
 
 ## The daemon

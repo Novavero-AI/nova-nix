@@ -75,6 +75,8 @@ module Nix.Daemon.Client
     ensurePath,
     addTempRoot,
     addIndirectRoot,
+    findRoots,
+    collectGarbage,
 
     -- * The daemon's messages
     Relayed (..),
@@ -111,7 +113,7 @@ import qualified Data.Text as T
 import Data.Tuple (swap)
 import Data.Word (Word64)
 import Nix.Daemon.Connection (Transport (..))
-import Nix.Daemon.Ops (AddToStoreRequest, CheckSigs, ClientSettings, Repair, Request (..), Substitute, activityStart, buildResultsSince, outputMapSince, putRequest, queryMissingSince)
+import Nix.Daemon.Ops (AddToStoreRequest, CheckSigs, ClientSettings, GCRequest, Liveness (..), Repair, Request (..), Substitute, activityStart, buildResultsSince, outputMapSince, putRequest, queryMissingSince)
 import Nix.Daemon.Protocol
   ( Activity (..),
     ActivityId (..),
@@ -119,6 +121,7 @@ import Nix.Daemon.Protocol
     DaemonError,
     DerivedPath,
     Field (..),
+    GCResult,
     HandshakeInfo,
     KeyedBuildResult,
     Missing,
@@ -132,10 +135,12 @@ import Nix.Daemon.Protocol
     featureDisableSetOptions,
     featureRealisationWithPath,
     getFeatures,
+    getGCResult,
     getHandshakeInfo,
     getKeyedBuildResults,
     getMissing,
     getOutputMap,
+    getRoots,
     getServerMagic,
     getStderrMessage,
     getStorePathSet,
@@ -505,6 +510,21 @@ addTempRoot = done . AddTempRoot
 -- the bytes of the link's absolute path.
 addIndirectRoot :: (Monad m) => ByteString -> ClientT m ()
 addIndirectRoot = done . AddIndirectRoot
+
+-- | The roots the daemon keeps paths by: each rooted path, with the bytes
+-- that name what roots it, which are a link's path for a link and, for a
+-- temporary root, the connection that holds it, or a censored name when
+-- the daemon does not trust this client.
+findRoots :: (Monad m) => ClientT m (Map StorePath (Set ByteString))
+findRoots = do
+  storeDir <- storeDirOf
+  ask FindRoots (getRoots storeDir)
+
+-- | Collect garbage as the request says, and answer the paths the daemon
+-- named, which it found or deleted, and the bytes it freed.  Liveness is
+-- never ignored, which no daemon allows.
+collectGarbage :: (Monad m) => GCRequest -> ClientT m GCResult
+collectGarbage request = ask (CollectGarbage request KeepLiveness) getGCResult
 
 -- ---------------------------------------------------------------------------
 -- The daemon's messages

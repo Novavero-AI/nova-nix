@@ -30,7 +30,7 @@ module Test.Daemon
   )
 where
 
-import Control.Concurrent (forkFinally, killThread)
+import Control.Concurrent (forkFinally, killThread, myThreadId)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (IOException, bracket, onException, try)
 import Control.Monad (replicateM, void, when)
@@ -83,7 +83,7 @@ import Nix.Key (generateSecretKey, renderSecretKey, signDetached)
 import Nix.Logger (ActivityStart (..), Logger)
 import Nix.Push (storePathBasename)
 import qualified Nix.Realise as Realise
-import Nix.Store (Store (..), closeStore, fingerprintNarInfo, isValid, openStore)
+import Nix.Store (Store (..), closeStore, fingerprintNarInfo, isValid, openDaemonStore)
 import Nix.Store.Access (Sid, novaNixServiceSid, serviceSid, sidFromText, sidText)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), StoreDB, Ultimate (..), closeStoreDB, dbFileName, metaDirName, openStoreDB, queryPathInfo, queryReferences, registerPath)
 import qualified Nix.Store.ExecBit as ExecBit
@@ -1289,7 +1289,8 @@ scriptTransport =
         state $ \world -> case worldInput world of
           [] -> (Nothing, world)
           chunk : rest -> (Just chunk, world {worldInput = rest}),
-      Conn.transportSend = \bytes -> modify' (\world -> world {worldOutput = builtBytes bytes : worldOutput world})
+      Conn.transportSend = \bytes -> modify' (\world -> world {worldOutput = builtBytes bytes : worldOutput world}),
+      Conn.transportConnected = pure True
     }
 
 onFake :: (Fake -> Fake) -> Scripted ()
@@ -2145,9 +2146,10 @@ withServedStore body = do
   Dir.createDirectoryIfMissing True (root </> "store")
   logged <- newIORef []
   let logger = textLogger (\_ message -> atomicModifyIORef' logged (\messages -> (message : messages, ()))) (const (pure ()))
-  result <- bracket (openStore logger (StoreDir (root </> "store"))) closeStore $ \store -> do
+  result <- bracket (openDaemonStore logger (StoreDir (root </> "store")) >>= either (ioError . userError . T.unpack) pure) closeStore $ \store -> do
     registerPath (stDB store) (PathRegistration fooPath (Hash.formatNixHash (Hash.hashBytes (narOf fooPath))) (BS.length (narOf fooPath)) Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
-    served <- newServedStore testDefaults store
+    serving <- myThreadId
+    served <- newServedStore serving testDefaults store
     body root store served logger (reverse <$> readIORef logged)
   forceRemoveIfExists root
   pure result
@@ -2193,7 +2195,7 @@ memoryTransport input = do
   written <- newIORef []
   let receive = atomicModifyIORef' pending (\case [] -> ([], Nothing); chunk : rest -> (rest, Just chunk))
       send bytes = atomicModifyIORef' written (\chunks -> (builtBytes bytes : chunks, ()))
-  pure (Conn.Transport receive send, BS.concat . reverse <$> readIORef written)
+  pure (Conn.Transport receive send (pure True), BS.concat . reverse <$> readIORef written)
 
 -- | Send bytes, and read back as many as are expected, or what the
 -- daemon wrote before it closed the connection.
@@ -3007,7 +3009,7 @@ goneAfterInput input = do
         readIORef pending >>= \case
           [] -> ioError (mkIOError resourceVanishedErrorType "the client went away" Nothing Nothing)
           _ -> pure ()
-  pure (Conn.Transport receive send)
+  pure (Conn.Transport receive send (pure True))
 
 -- | The settings a daemon test's builds run under: unsandboxed, and with
 -- no cache to ask.
@@ -3682,7 +3684,7 @@ stallingTransport input signal block = do
         atomicModifyIORef' pending (\case [] -> ([], Nothing); chunk : rest -> (rest, Just chunk)) >>= \case
           Just chunk -> pure (Just chunk)
           Nothing -> signal >> takeMVar block >> pure Nothing
-  pure (Conn.Transport receive (const (pure ())))
+  pure (Conn.Transport receive (const (pure ())) (pure True))
 
 -- | The staging directories a store holds, by name.
 stagingLeft :: Store -> IO [FilePath]

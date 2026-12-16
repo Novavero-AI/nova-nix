@@ -698,6 +698,26 @@ unsigned long nn_pipe_write(void *pipe, const void *buffer,
   return error;
 }
 
+unsigned long nn_pipe_peer_closed(void *pipe, int *closed,
+                                  const char **failed) {
+  DWORD error;
+
+  *closed = 0;
+  *failed = NULL;
+  if (PeekNamedPipe(pipe, NULL, 0, NULL, NULL, NULL)) {
+    return ERROR_SUCCESS;
+  }
+  error = GetLastError();
+  /* The other end's close shows as a broken pipe, and a pipe whose
+   * instance has been disconnected as one that is not connected. */
+  if (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED) {
+    *closed = 1;
+    return ERROR_SUCCESS;
+  }
+  *failed = "PeekNamedPipe";
+  return error;
+}
+
 /* Whether a token's group is one an access check grants by: enabled, and
  * not held for deny only, as a filtered administrator's token holds
  * Administrators. */

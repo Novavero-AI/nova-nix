@@ -1,4 +1,5 @@
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TupleSections #-}
 
@@ -6,11 +7,30 @@
 -- t'DaemonStore' over the daemon's one open t'Store'.
 --
 -- The daemon holds the store's lease for as long as it runs, so no
--- collection starts while it serves ("Nix.Store.Handle").  Each
--- connection reads the store's database through a connection of its
--- own, which it closes as it ends, and keeps its own temporary roots,
--- which a listing of roots shows with every other connection's and which
--- go with it.
+-- collection by another process starts while it serves, and it holds the
+-- store's daemon lock, which refuses a command that would collect the
+-- store ("Nix.Store.Handle"): the user collects through the daemon.  Each
+-- connection reads the store's database through a connection of its own,
+-- which it closes as it ends, and keeps its own temporary roots, which a
+-- listing of roots shows with every other connection's and which go with
+-- it.
+--
+-- The connections share the one handle, so the daemon holds each request
+-- of a connection that writes to a gate for as long as it runs, an upload
+-- from its beginning to its end, and a collection takes the gate alone
+-- ("Nix.Daemon.Gate"): no write is in flight while a collection runs, so
+-- none has a staging directory or an output not yet registered for it to
+-- sweep as debris.  So does a request that reads a store file, a path's
+-- NAR or a derivation's outputs, which holds the file open while it
+-- reads: a file open without delete sharing makes the sweep's removal
+-- fail on Windows, and a NAR streamed while its tree is deleted can come
+-- out partial anywhere.  A request that only queries the database or
+-- the roots does not take the gate, and may see a path that a running
+-- collection then deletes, as upstream's queries may beside its
+-- collector.  A request to build or to make valid makes a temporary root
+-- of each derivation and each output it was asked for, before it ends,
+-- and so keeps their closures through a collection, as upstream's worker
+-- roots the paths it makes.
 --
 -- Each operation builds and substitutes under the configuration its
 -- connection's settings give ("Nix.Builder.Settings"), on the defaults
@@ -40,14 +60,32 @@
 -- the client as its error's traces ("Nix.Store.Refusal").  An upload is
 -- written to a staging directory as it arrives and moved to its path
 -- once it has been checked; what one holds between two of its chunks is
--- released when it ends, or when the connection does.  Each path added,
--- or found valid, is a temporary root of the connection, as upstream's
--- store roots the paths it adds.
+-- released when it ends, or when the connection does.  Each path added is
+-- a temporary root of the connection, as upstream's store roots the paths
+-- it adds, and so is each path a query substituted and found valid.
+--
+-- A client collects garbage as upstream's daemon lets it, whatever its
+-- trust, but for ignoring liveness, which is refused.  It lists the live
+-- or the dead paths, or deletes the dead ones or the paths it names,
+-- stopping once it has freed more than it allows.  Every connection's
+-- temporary roots are kept, as they stand once the collection holds the
+-- collector lock, and what the collection says reaches the client that
+-- asked.  The collection waits for the writes in flight to end, saying so
+-- to the client that asked, and then tries to trade the daemon's lease for
+-- the exclusive lock ("Nix.Store.GC") without waiting: when another
+-- process has the store open it lets the gate go, says so, and asks again
+-- after the poll interval, so neither the daemon's other clients nor a
+-- process waiting on one of them wait behind another process.  A client
+-- that has gone ends that wait: where nothing stops the connection's
+-- thread from outside, the collection asks the connection's transport
+-- whether the client is still there between its attempts.  A lease the
+-- daemon cannot take again afterwards stops the daemon, by a t'LeaseLost'
+-- thrown to the thread that serves.
 --
 -- What the store does not do through a daemon yet is refused, with the
--- client told so: adding signatures, collecting garbage and repairing,
--- and optimising and verifying the store, which nova-nix does not do at
--- all.
+-- client told so: adding signatures, collecting garbage within given
+-- paths and repairing, and optimising and verifying the store, which
+-- nova-nix does not do at all.
 --
 -- What the daemon tells a client names a path under @\/nix\/store@, the
 -- directory every store path is computed under, as the wire does,
@@ -55,13 +93,21 @@
 module Nix.Daemon.LocalStore
   ( ServedStore,
     newServedStore,
+    PollInterval (..),
+    pollingEvery,
     serveLocal,
+    gatedStore,
+    UploadHold,
+    newUploadHold,
+    Collection (..),
+    collectionOf,
   )
 where
 
+import Control.Concurrent (ThreadId, threadDelay, throwTo)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
-import Control.Exception (Handler (..), IOException, bracket, catch, catches, displayException, finally, mask_, toException, uninterruptibleMask_)
-import Control.Monad (filterM, join)
+import Control.Exception (Handler (..), IOException, bracket, catch, catches, displayException, finally, mask_, onException, toException, uninterruptibleMask_)
+import Control.Monad (filterM, join, when, (>=>))
 import Data.Bifunctor (bimap, first)
 import Data.Bits (toIntegralSized)
 import Data.ByteString (ByteString)
@@ -81,10 +127,12 @@ import Data.Word (Word64)
 import Database.SQLite.Simple (SQLError)
 import Nix.Builder (BuildConfig (..), BuildStop, BuilderAdmission (..), BuilderRefusal (..), buildRequests, buildRequestsEach, checkRequests, planMissingPaths, readDrvFromStore, stopReported, substitutablePaths, substituteFromCaches)
 import qualified Nix.Builder as Builder
+import Nix.Builder.BuildUser (pollIntervalMicros)
 import Nix.Builder.Settings (MachineDefaults, settingsBuildConfig)
 import Nix.Config (NixConfig (..))
-import Nix.Daemon.Connection (ConnectionEnd, ServerConfig (..), Transport, serveConnection)
-import Nix.Daemon.Ops (BuilderAccount (..), CheckSigs (..), ConnectionSettings (..), DaemonStore (..), DumpUpload (..), Intake (..), LogEvent (..), Repair (..), RootCensoring (..), Substitute (..), Work (..), daemonError, daemonErrorBytes, logVerbosity, storeActivity)
+import Nix.Daemon.Connection (ConnectionEnd (..), ServerConfig (..), Transport (..), serveConnection)
+import Nix.Daemon.Gate (Gate, acquireShared, newGate, withExclusive, withShared)
+import Nix.Daemon.Ops (BuilderAccount (..), CheckSigs (..), ConnectionSettings (..), DaemonStore (..), DumpUpload (..), GCRequest (..), Intake (..), LogEvent (..), Repair (..), RootCensoring (..), Substitute (..), Work (..), daemonError, daemonErrorBytes, logVerbosity, storeActivity)
 import Nix.Daemon.Protocol
   ( DaemonError,
     OutputName (..),
@@ -100,40 +148,66 @@ import Nix.Derivation (Derivation, DerivationOutput (..), drvOutputs, readStored
 import Nix.HostPath (hostPathBytes)
 import Nix.Http (exceptionMessage)
 import Nix.Key (RefusedKey (..), keyRefusalReason, refusedKeyTrace, trustedKeys)
-import Nix.Logger (BuildLogDisplay (..), Level (..), Logger (..), logWarning)
+import Nix.Logger (BuildLogDisplay (..), Level (..), Logger (..), logMessage, logWarning)
 import Nix.Realise (ClosureOutcome (..), EnsureFailure (..), MissingPaths (..), OutputSelection (..), PathEnsured (..), RequestOutcome (..), Wanted (..), ensureFailureMessage, realiseFailureMessage)
 import qualified Nix.Realise as Realise
-import Nix.Store (SignatureRequirement (..), Store (..), isValid)
+import Nix.Store (CollectorLock, LeaseLost (..), SignatureRequirement (..), Store (..), isValid, tryCollectorLock)
 import Nix.Store.CaseSensitive (volumeCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), Ultimate (..), closeStoreDB, openStoreDB, queryAllValidPaths, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, statedRegistrationTime)
 import qualified Nix.Store.ExecBit as ExecBit
-import Nix.Store.GC (GcRoot (..), addIndirectRoot, findRoots)
+import Nix.Store.GC (GcResults (..), GcRoot (..), Survey (..), addIndirectRoot, collectGarbageUpTo, deleteSpecificPaths, findRoots, rootsOnly, surveyGarbage)
 import Nix.Store.Import (NarImportStart (..), NarImportStep (..), abandonDumpAdd, abandonNarImport, admitNar, beginDumpAdd, beginNarImport, endDumpAdd, endNarImport, endedDumpPath, feedDumpAdd, feedNarImport, placeDump)
-import Nix.Store.Path (StorePath (spName), defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
+import Nix.Store.Path (StorePath (spName), defaultStoreDir, defaultStoreDirText, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Refusal (StoreRefusal (..), refusedWhile, untracedRefusal)
 import Nix.Substituter (CacheOpenings, OpeningScope (..), newCacheOpenings)
 import NovaCache.Hash (NixHash (..), formatNixHash, parseNixHash)
+import System.FilePath (takeFileName)
 import qualified System.OsPath as OP
 
 -- ---------------------------------------------------------------------------
 -- The store
 -- ---------------------------------------------------------------------------
 
--- | The store a daemon serves, the machine's defaults its builds fall
--- back on, every connection's temporary roots, by the connection's
--- number, and the number the next activity of any connection takes.
+-- | The store a daemon serves, the thread that serves it, the machine's
+-- defaults its builds fall back on, the gate its writes and its
+-- collections hold, how long a collection waits for the other processes
+-- that have the store open before it asks again, every connection's
+-- temporary roots, by the connection's number, and the number the next
+-- activity of any connection takes.
 data ServedStore = ServedStore
   { ssStore :: !Store,
+    ssServing :: !ThreadId,
     ssDefaults :: !MachineDefaults,
+    ssGate :: !Gate,
+    ssPoll :: !PollInterval,
     ssTempRoots :: !(MVar (Map Int (Set StorePath))),
     ssNextConnection :: !(MVar Int),
     ssNextActivity :: !(IORef Word64)
   }
 
 -- | Serve an open store, which the caller keeps open for as long as it
--- serves, its builds on the machine defaults given.
-newServedStore :: MachineDefaults -> Store -> IO ServedStore
-newServedStore defaults store = ServedStore store defaults <$> newMVar Map.empty <*> newMVar 0 <*> newIORef firstActivity
+-- serves, its builds on the machine defaults given, from the thread given,
+-- which is told, as an error thrown to it, if the store's lease is lost
+-- and the daemon cannot go on.  The store is one a daemon opened
+-- ('Nix.Store.Handle.openDaemonStore').
+newServedStore :: ThreadId -> MachineDefaults -> Store -> IO ServedStore
+newServedStore serving defaults store = do
+  gate <- newGate
+  ServedStore store serving defaults gate (PollInterval pollIntervalMicros) <$> newMVar Map.empty <*> newMVar 0 <*> newIORef firstActivity
+
+-- | How long a collection waits for the other processes that have the
+-- store open before it asks again, in microseconds.
+newtype PollInterval = PollInterval
+  { -- | The wait, in microseconds.
+    pollMicros :: Int
+  }
+  deriving (Eq, Show)
+
+-- | The served store with the time a collection waits for the other
+-- processes that have the store open before it asks again, which is
+-- 'pollIntervalMicros' by default.
+pollingEvery :: PollInterval -> ServedStore -> ServedStore
+pollingEvery interval served = served {ssPoll = interval}
 
 -- | The number of the daemon's first activity: 0 is an activity's parent
 -- when it has none.
@@ -141,17 +215,23 @@ firstActivity :: Word64
 firstActivity = 1
 
 -- | Serve one connection over the store, its temporary roots dropped and
--- its database connection closed as it ends.
+-- its database connection closed as it ends.  A collection that leaves
+-- the daemon without its lease ends the connection and stops the daemon,
+-- which is told so, as an error thrown to the thread that serves.
 serveLocal :: ServedStore -> ServerConfig -> Trust -> Transport IO -> IO ConnectionEnd
 serveLocal served config trust transport =
   bracket (openStoreDB (stDir (ssStore served))) closeStoreDB $ \db ->
     bracket register release $ \(number, hold) -> do
       openings <- newCacheOpenings
-      serveConnection config trust (connectionStore served (scConfig config) (ssStore served) {stDB = db} number hold openings) transport
+      let store = connectionStore served (scConfig config) (ssStore served) {stDB = db} number hold openings (transportConnected transport)
+      serveConnection config trust (gatedStore (ssGate served) hold store) transport
+        `catch` \lost -> do
+          throwTo (ssServing served) (lost :: LeaseLost)
+          pure (ClosedOnError (daemonError (T.pack (displayException lost))))
   where
     register = do
       number <- modifyMVar (ssNextConnection served) (\next -> pure (next + 1, next))
-      hold <- UploadHold <$> newIORef (pure ())
+      hold <- newUploadHold
       (number, hold) <$ modifyMVar_ (ssTempRoots served) (pure . Map.insert number Set.empty)
     -- The release cannot be cut short: a hangup the watcher sees as the
     -- connection ends would otherwise leave the connection's roots held,
@@ -170,12 +250,22 @@ serveLocal served config trust transport =
 -- upload never touches a store path ("Nix.Store.Import").
 newtype UploadHold = UploadHold (IORef (IO ()))
 
+-- | The hold of a connection that has no upload begun.
+newUploadHold :: IO UploadHold
+newUploadHold = UploadHold <$> newIORef (pure ())
+
 -- | Hold what an upload begun holds, given what releases it, releasing
 -- what an earlier upload still held.  It is called with asynchronous
 -- exceptions masked around the upload's beginning, so nothing begun goes
 -- unheld.
 holdUpload :: UploadHold -> IO () -> IO ()
 holdUpload (UploadHold cell) release = uninterruptibleMask_ (join (atomicModifyIORef' cell (release,)))
+
+-- | Hold one more thing for the upload begun, to be released with what it
+-- holds already.  Releasing holds what is held first and then this, even
+-- when releasing what is held fails.
+alsoHold :: UploadHold -> IO () -> IO ()
+alsoHold (UploadHold cell) release = atomicModifyIORef' cell (\held -> (held `finally` release, ()))
 
 -- | Release what the connection's upload holds, if anything, and hold
 -- nothing after.  The release is taken and run with asynchronous
@@ -185,17 +275,114 @@ releaseUpload :: UploadHold -> IO ()
 releaseUpload (UploadHold cell) = uninterruptibleMask_ (join (atomicModifyIORef' cell (pure (),)))
 
 -- ---------------------------------------------------------------------------
+-- The gate
+-- ---------------------------------------------------------------------------
+
+-- | The store with each request of a connection that writes, or that holds
+-- a store file open while it reads, holding the daemon's gate for as long
+-- as it runs, which keeps a collection from running while it does.  A
+-- request that only queries the database, the roots or the caches runs
+-- without the gate, beside a collection, as upstream's queries run beside
+-- its collector, and may see a path a running collection then deletes.  An
+-- upload holds the gate from its beginning to its end, and a collection
+-- holds it alone, taking it where it collects, so it is left as it is.
+-- Built field by field, each classified, so a request the store gains is
+-- not left out of the gate.
+gatedStore :: Gate -> UploadHold -> DaemonStore IO -> DaemonStore IO
+gatedStore gate hold inner =
+  DaemonStore
+    { -- Reads of the database.
+      dsIsValidPath = \w path -> readOnly (dsIsValidPath inner w path),
+      -- A query that substitutes writes the paths it makes valid and roots
+      -- them; one that does not only reads.
+      dsQueryValidPaths = \w substitute paths -> case substitute of
+        NoSubstitute -> readOnly (dsQueryValidPaths inner w substitute paths)
+        Substitute -> writing (dsQueryValidPaths inner w substitute paths),
+      -- A query of the caches, which nothing of the store is written for.
+      dsQuerySubstitutablePaths = \w paths -> readOnly (dsQuerySubstitutablePaths inner w paths),
+      dsQueryReferrers = \w path -> readOnly (dsQueryReferrers inner w path),
+      dsQueryValidDerivers = \w path -> readOnly (dsQueryValidDerivers inner w path),
+      -- Reads a derivation's file, which it holds open.
+      dsQueryDerivationOutputMap = \w path -> readingFile (dsQueryDerivationOutputMap inner w path),
+      dsQueryAllValidPaths = readOnly . dsQueryAllValidPaths inner,
+      dsQueryPathInfo = \w path -> readOnly (dsQueryPathInfo inner w path),
+      -- Plans what a build would take, reading each derivation's file and
+      -- asking caches.
+      dsQueryMissing = \w targets -> readingFile (dsQueryMissing inner w targets),
+      -- Writes: an upload writes a staging directory and then its path.
+      dsAddToStore = \w upload -> uploading gate hold (dsAddToStore inner w upload),
+      dsAddToStoreNar = \w info repair checkSigs -> uploading gate hold (dsAddToStoreNar inner w info repair checkSigs),
+      -- Writes: builds and substitutions make paths and roots.
+      dsBuildPaths = \w targets mode -> writing (dsBuildPaths inner w targets mode),
+      dsBuildPathsWithResults = \w targets mode -> writing (dsBuildPathsWithResults inner w targets mode),
+      dsEnsurePath = \w path -> writing (dsEnsurePath inner w path),
+      -- Writes: the temporary roots, and the roots directory.
+      dsAddTempRoot = \w path -> writing (dsAddTempRoot inner w path),
+      dsAddIndirectRoot = \w link -> writing (dsAddIndirectRoot inner w link),
+      -- Reads the roots directory and the temporary roots.  It also
+      -- removes the stale indirect-root records it finds, as the
+      -- collector's own walk of the roots does, which removing a record
+      -- that is gone already does not disturb, so it runs beside a
+      -- collection.
+      dsFindRoots = \w censoring -> readOnly (dsFindRoots inner w censoring),
+      -- Takes the gate alone, where it collects.
+      dsCollectGarbage = dsCollectGarbage inner,
+      -- Refused today; each of these writes to the store once it is served,
+      -- so each is held to the gate as a write.
+      dsOptimiseStore = writing . dsOptimiseStore inner,
+      dsVerifyStore = \w contents repair -> writing (dsVerifyStore inner w contents repair),
+      dsAddSignatures = \w path signatures -> writing (dsAddSignatures inner w path signatures),
+      -- Reads a path's tree, which it holds open until the NAR has gone.
+      dsNarFromPath = \path sink -> readingFile (dsNarFromPath inner path sink)
+    }
+  where
+    -- What a request that writes holds: the gate, shared with every other
+    -- request in flight and excluded by a collection.
+    writing = withShared gate
+    -- What a request that reads a store file holds, for the reason a
+    -- collection waits for one: a file held open without delete sharing
+    -- makes the sweep's removal fail on Windows, and a tree deleted while
+    -- it is read can leave a NAR partial on any system.
+    readingFile = withShared gate
+    readOnly = id
+
+-- | An upload as it holds the gate: from its beginning, which waits while
+-- a collection runs, until it has ended in the store, whether in a chunk
+-- that settles it, in its end, or in its abandonment, or until the
+-- connection ends, which releases what the upload holds ('releaseUpload').
+-- The gate is released once, however many of these happen.
+uploading :: Gate -> UploadHold -> IO (Intake IO a) -> IO (Intake IO a)
+uploading gate hold begin = mask_ $ do
+  release <- acquireShared gate
+  begun <- begin `onException` release
+  case begun of
+    Taken _ -> begun <$ release
+    Taking {} -> alsoHold hold release *> holding release begun
+  where
+    -- The upload as it releases the gate once the store has done with it:
+    -- in a chunk that settles it, in its end, or in its abandonment.
+    holding release = \case
+      Taken outcome -> Taken outcome <$ release
+      Taking feed finish abandon ->
+        pure
+          ( Taking
+              (feed >=> holding release)
+              (finish `finally` release)
+              (abandon `finally` release)
+          )
+
+-- ---------------------------------------------------------------------------
 -- One connection's view
 -- ---------------------------------------------------------------------------
 
 -- | The store as one connection sees it, under the daemon's settings
 -- given, reading through its own handle on the database, and sharing the
 -- openings of the caches its operations ask among them.
-connectionStore :: ServedStore -> NixConfig -> Store -> Int -> UploadHold -> CacheOpenings -> DaemonStore IO
-connectionStore served daemonConfig store number hold openings =
+connectionStore :: ServedStore -> NixConfig -> Store -> Int -> UploadHold -> CacheOpenings -> IO Bool -> DaemonStore IO
+connectionStore served daemonConfig store number hold openings connected =
   DaemonStore
     { dsIsValidPath = \_ path -> reading (isValid store path),
-      dsQueryValidPaths = queryValid . working,
+      dsQueryValidPaths = queryValid addTempRoots . working,
       dsQuerySubstitutablePaths = \w paths -> let Working config opStore = working w in (>>= first daemonError) <$> reading (substitutablePaths config opStore (Set.toAscList paths)),
       dsQueryReferrers = \_ path -> (>>= storePaths) <$> reading (queryReferrers (stDB store) path),
       dsQueryValidDerivers = \_ path -> (>>= storePaths) <$> reading (queryValidDerivers (stDB store) path),
@@ -205,20 +392,21 @@ connectionStore served daemonConfig store number hold openings =
       dsQueryMissing = \w targets -> let Working config opStore = working w in (>>= bimap daemonError protocolMissing) <$> reading (planMissingPaths config opStore (map wantedFor targets)),
       dsAddToStore = addDump . reporting,
       dsAddToStoreNar = \w -> addNar (storeSettings daemonConfig (workSettings w)) (reporting w),
-      dsBuildPaths = buildPaths . working,
-      dsBuildPathsWithResults = buildPathsWithResults . working,
+      dsBuildPaths = buildPaths addTempRoots . working,
+      dsBuildPathsWithResults = buildPathsWithResults addTempRoots . working,
       dsEnsurePath = \w path -> addTempRoot path >>= either (pure . Left) (const (ensurePath (working w) path)),
       dsAddTempRoot = \_ path -> addTempRoot path,
       dsAddIndirectRoot = \_ link -> reading (addIndirectRoot store link),
       dsFindRoots = \_ censoring -> roots censoring,
-      dsCollectGarbage = \_ _ -> pure (Left (daemonError "the nova-nix daemon does not collect garbage yet")),
+      dsCollectGarbage = collecting . reporting,
       dsOptimiseStore = \_ -> pure (Left (daemonError "optimising the store is not available in nova-nix")),
       dsVerifyStore = \_ _ _ -> pure (Left (daemonError "verifying the store is not available in nova-nix")),
       dsAddSignatures = \_ _ _ -> pure (Left (daemonError "the nova-nix daemon does not add signatures yet")),
       dsNarFromPath = narFromPath
     }
   where
-    addTempRoot path = reading (modifyMVar_ (ssTempRoots served) (pure . Map.adjust (Set.insert path) number))
+    addTempRoot path = addTempRoots [path]
+    addTempRoots paths = reading (modifyMVar_ (ssTempRoots served) (pure . Map.adjust (Set.union (Set.fromList paths)) number))
     working = operationStore served daemonConfig store openings
     pathInfo path =
       reading ((,) <$> queryPathInfo (stDB store) path <*> queryReferences (stDB store) path) >>= \case
@@ -235,6 +423,24 @@ connectionStore served daemonConfig store number hold openings =
             Right aterm -> pure $ case readStoredDerivation (ncExperimentalFeatures daemonConfig) drvPath aterm of
               Left refusal -> Left (daemonError refusal)
               Right drv -> Right (Map.fromList [(OutputName (doName output), Just (doPath output)) | output <- drvOutputs drv])
+    -- A collection over the store as it reports to the client that asked,
+    -- keeping what every connection holds as a temporary root, as they
+    -- stand once it holds the collector lock.  A collection that does
+    -- anything runs alone ('alone').
+    collecting opStore request = case collectionOf request of
+      NothingToCollect -> pure (Right (Proto.GCResult Set.empty 0))
+      CollectionRefused reason -> pure (Left (daemonError reason))
+      FindRootsOnly -> alone served connected opStore (\held -> collected (rootsOnly held) >>= either (pure . Left) (\() -> reported [] 0))
+      ListLive -> alone served connected opStore (listed (map T.unpack . surveyLive))
+      ListDead -> alone served connected opStore (listed surveyDead)
+      SweepDead limit -> alone served connected opStore (\held -> swept (collectGarbageUpTo held tempRoots (Just (toInteger limit))))
+      DeleteNamed paths limit -> alone served connected opStore (\held -> swept (deleteSpecificPaths held tempRoots paths (Just (toInteger limit))))
+    tempRoots = Set.unions . Map.elems <$> readMVar (ssTempRoots served)
+    listed pick held = collected (surveyGarbage held tempRoots) >>= either (pure . Left) (\found -> reported (pick found) 0)
+    swept call =
+      collected call >>= either (pure . Left) (\results -> maybe (pure (Left bytesFreedOverflow)) (reported (gcrDeleted results)) (toIntegralSized (gcrBytesFreed results)))
+    collected call = (>>= first daemonError) <$> reading call
+    reported entries freed = fmap (`Proto.GCResult` freed) . join <$> reading (wirePaths entries)
     roots censoring =
       reading (findRoots store >>= traverse rootLink) >>= \case
         Left err -> pure (Left err)
@@ -416,21 +622,31 @@ tunnelLogger served send =
 -- | The valid paths among those asked, after substituting those a cache
 -- offers when asked to, as upstream's daemon substitutes them: what
 -- realising them would take is worked out first, a derivation's own
--- path left out, and a substitution that fails is a warning.
-queryValid :: Working -> Substitute -> Set StorePath -> IO (Either DaemonError (Set StorePath))
-queryValid (Working config store) substitute paths = case substitute of
+-- path left out, and a substitution that fails is a warning.  The paths
+-- substituted are made temporary roots of the connection.
+queryValid :: Rooting -> Working -> Substitute -> Set StorePath -> IO (Either DaemonError (Set StorePath))
+queryValid rooting (Working config store) substitute paths = case substitute of
   NoSubstitute -> valid
   Substitute ->
     reading (planMissingPaths config store [WantedPath path | path <- Set.toAscList paths, not (".drv" `T.isSuffixOf` spName path)]) >>= \case
       Left err -> pure (Left err)
       Right (Left why) -> pure (Left (daemonError why))
-      Right (Right plan) -> traverse_ substituteOne (Set.toAscList (mpSubstitute plan)) *> valid
+      Right (Right plan) -> do
+        traverse_ substituteOne (Set.toAscList (mpSubstitute plan))
+        valid >>= \case
+          Left err -> pure (Left err)
+          Right found -> (found <$) <$> rooting (Set.toAscList (Set.intersection found (mpSubstitute plan)))
   where
     valid = fmap Set.fromList <$> reading (filterM (isValid store) (Set.toAscList paths))
     substituteOne path =
       reading (substituteFromCaches config store [path]) >>= \case
         Right ClosureComplete -> pure ()
         _ -> logWarning (stLogger store) (ensureFailureMessage (NoSubstituter path))
+
+-- | Make the paths given temporary roots of the connection, as the roots
+-- of what an operation realises, which a collection keeps once the
+-- operation has ended.
+type Rooting = [StorePath] -> IO (Either DaemonError ())
 
 -- | Make a path valid: one that is already valid is, and another is
 -- substituted with what it references, or fails in upstream's words.
@@ -460,14 +676,14 @@ pathOutcome (Working config store) path =
 -- ('checkRequests').  The first failure stops the call with the status
 -- the build gives, and a derivation that cannot be obtained stops it
 -- before anything is done.
-buildPaths :: Working -> [Proto.DerivedPath] -> Proto.BuildMode -> IO (Either DaemonError ())
-buildPaths working@(Working config store) targets = \case
+buildPaths :: Rooting -> Working -> [Proto.DerivedPath] -> Proto.BuildMode -> IO (Either DaemonError ())
+buildPaths rooting working@(Working config store) targets = \case
   Proto.BuildRepair -> pure (Left repairingRefusal)
   Proto.BuildNormal -> realised (buildRequests config store)
   Proto.BuildCheck -> realised (checkRequests config store)
   where
     realised build =
-      requestsFor working targets >>= \case
+      rootedRequests rooting working targets >>= \case
         Left err -> pure (Left err)
         Right (Requested _ _ _ (unobtained : _)) -> pure (Left (daemonError (unobtainedMessage unobtained)))
         Right (Requested opaque requests _ []) ->
@@ -478,14 +694,14 @@ buildPaths working@(Working config store) targets = \case
 -- as upstream leaves out a goal that never finished.  A derivation that
 -- cannot be obtained fails its request, and nothing else is realised, as
 -- upstream's worker stops once a requested goal fails.
-buildPathsWithResults :: Working -> [Proto.DerivedPath] -> Proto.BuildMode -> IO (Either DaemonError [Proto.KeyedBuildResult])
-buildPathsWithResults working@(Working config store) targets mode = case mode of
+buildPathsWithResults :: Rooting -> Working -> [Proto.DerivedPath] -> Proto.BuildMode -> IO (Either DaemonError [Proto.KeyedBuildResult])
+buildPathsWithResults rooting working@(Working config store) targets mode = case mode of
   Proto.BuildRepair -> pure (Left repairingRefusal)
   Proto.BuildNormal -> realised Realise.BuildNormal
   Proto.BuildCheck -> realised Realise.BuildCheck
   where
     realised realiseMode =
-      requestsFor working targets >>= \case
+      rootedRequests rooting working targets >>= \case
         Left err -> pure (Left err)
         Right (Requested _ _ _ unobtained@(_ : _)) ->
           pure (Right [Proto.KeyedBuildResult target (failedAs Proto.DependencyFailed (TE.encodeUtf8 (unobtainedMessage drvPath))) | target@(Proto.DerivedBuilt drvPath _) <- targets, drvPath `elem` unobtained])
@@ -587,6 +803,25 @@ requestsFor working@(Working config _) targets = fmap gather . sequence <$> trav
         (Map.fromList [(drvPath, drv) | DerivationTarget drvPath _ drv <- chosen])
         [drvPath | UnobtainedTarget drvPath <- chosen]
 
+-- | The derived paths as 'requestsFor' finds them, with the paths asked
+-- for made temporary roots of the connection: each opaque path, each
+-- derivation obtained and each output asked of it, and not the other
+-- outputs of a derivation or the paths a build makes besides.  A
+-- collection after the request keeps those paths and their closures, as
+-- upstream's worker roots what it builds or substitutes.
+rootedRequests :: Rooting -> Working -> [Proto.DerivedPath] -> IO (Either DaemonError Requested)
+rootedRequests rooting working targets =
+  requestsFor working targets >>= \case
+    Left err -> pure (Left err)
+    Right requested -> (requested <$) <$> rooting (realisedPaths requested)
+
+-- | The paths realising what is requested makes valid: the store paths
+-- named, and each derivation obtained with the outputs asked of it.
+realisedPaths :: Requested -> [StorePath]
+realisedPaths (Requested opaque requests derivations _) = opaque <> concatMap realised requests
+  where
+    realised (drvPath, names) = drvPath : [doPath output | Just drv <- [Map.lookup drvPath derivations], output <- drvOutputs drv, Set.member (doName output) names]
+
 -- | Upstream's report of a derivation it could not obtain to build.
 unobtainedMessage :: StorePath -> Text
 unobtainedMessage drvPath = "failed to obtain derivation of '" <> storePathToText defaultStoreDir drvPath <> "'"
@@ -633,6 +868,130 @@ protocolInfo store info references = do
   where
     spelledPath spelled = maybe (Left (corrupt ("'" <> spelled <> "'"))) Right (parseStorePath (stDir store) spelled)
     corrupt what = daemonError ("the store's database holds an entry for '" <> piPath info <> "' whose " <> what <> " cannot be read")
+
+-- ---------------------------------------------------------------------------
+-- Collecting garbage
+-- ---------------------------------------------------------------------------
+
+-- | What a client's collection asks of the store.
+data Collection
+  = -- | Nothing: no path is named, which upstream's collector answers with
+    -- an empty result before it takes any lock.
+    NothingToCollect
+  | -- | The whole store with no byte to free, which upstream's collector
+    -- answers with an empty result, once it has taken the lock and found
+    -- the roots; it then goes on to clean up its links, which this store
+    -- has nothing like.
+    FindRootsOnly
+  | -- | The collection is refused, for this reason.
+    CollectionRefused !Text
+  | -- | Name every live path.
+    ListLive
+  | -- | Name every dead path.
+    ListDead
+  | -- | Delete the dead paths, stopping once more than the limit is freed.
+    SweepDead !Word64
+  | -- | Delete the paths named, stopping once more than the limit is
+    -- freed.
+    DeleteNamed !(Set StorePath) !Word64
+  deriving (Eq, Show)
+
+-- | What a request comes to, as upstream's collector reads it: a
+-- collection of no named path does nothing, at once, a collection of the
+-- whole store that may free no byte does nothing once it has found the
+-- roots, and deleting the whole store is an error.  A collection within the
+-- paths named, and a delete of them that also takes the dead paths that
+-- reference them, are what this store does not do, and are refused.
+collectionOf :: GCRequest -> Collection
+collectionOf (GCRequest action considered maxFreed) = case considered of
+  Proto.WholeStore
+    | maxFreed == 0 -> FindRootsOnly
+    | otherwise -> case action of
+        Proto.ReturnLive -> ListLive
+        Proto.ReturnDead -> ListDead
+        Proto.DeleteDead -> SweepDead maxFreed
+        Proto.DeleteSpecific -> CollectionRefused "Cannot delete the entire store"
+  Proto.SpecificPaths specific referrers
+    | Set.null specific -> NothingToCollect
+    | otherwise -> case action of
+        Proto.DeleteSpecific
+          | referrers -> CollectionRefused "the nova-nix daemon does not delete the referrers of the paths it is given yet"
+          | otherwise -> DeleteNamed specific maxFreed
+        Proto.ReturnLive -> withinPaths
+        Proto.ReturnDead -> withinPaths
+        Proto.DeleteDead -> withinPaths
+  where
+    withinPaths = CollectionRefused "the nova-nix daemon does not collect garbage within specific paths yet"
+
+-- | What a collection waits for.
+data Waiting
+  = -- | The writes in flight, which hold the gate.
+    ForWrites
+  | -- | The other processes that have the store open, which hold its lease.
+    ForProcesses
+  deriving (Eq, Ord)
+
+-- | What a daemon says while a collection waits, in plain words.
+waitingMessage :: Waiting -> Text
+waitingMessage = \case
+  ForWrites -> "waiting for the store's other operations to finish..."
+  ForProcesses -> "waiting for other processes to close the store..."
+
+-- | Run a collection alone: the gate held exclusively, once no write is in
+-- flight, and the collector lock held, tried without waiting.  Another
+-- process that has the store open lets the gate go, so the daemon's other
+-- clients are served, and a process that is waiting on one of them is not
+-- waited behind; the collection says so once, waits the poll interval, and
+-- asks again from the gate.  Each wait is told to the client that asked
+-- once, and an interrupt ends it.  So does a client that has gone: where a
+-- listener stops the connection's thread when its client hangs up, that
+-- stops the wait, and where it does not, the connection says each time the
+-- gate is taken whether its client is still there, before anything is
+-- collected, so that a collection that would run for nobody does not run.
+alone :: ServedStore -> IO Bool -> Store -> (forall s. CollectorLock s -> IO (Either DaemonError a)) -> IO (Either DaemonError a)
+alone served connected opStore use = do
+  told <- newIORef Set.empty
+  let tell waiting = do
+        unseen <- atomicModifyIORef' told (\seen -> (Set.insert waiting seen, Set.notMember waiting seen))
+        when unseen (logMessage (stLogger opStore) (waitingMessage waiting))
+      attempt =
+        withExclusive (ssGate served) (tell ForWrites) whileHeld >>= \case
+          Just outcome -> pure outcome
+          Nothing -> do
+            tell ForProcesses
+            threadDelay (pollMicros (ssPoll served))
+            attempt
+      whileHeld =
+        connected >>= \case
+          True -> tryCollectorLock opStore use
+          False -> pure (Just (Left clientGoneError))
+  attempt
+
+-- | What a collection ends with once its client is gone, which nobody
+-- reads.
+clientGoneError :: DaemonError
+clientGoneError = daemonError "the client closed the connection before the collection could run"
+
+-- | What a client is told of a collection that freed more bytes than the
+-- protocol has room to say.
+bytesFreedOverflow :: DaemonError
+bytesFreedOverflow = daemonError "the collection freed more bytes than the protocol can say"
+
+-- | The paths of the store's directory as the wire names them, or why one
+-- cannot be.
+wirePaths :: [FilePath] -> IO (Either DaemonError (Set ByteString))
+wirePaths entries = fmap Set.fromList . sequence <$> traverse wirePath entries
+
+-- | A path of the store's directory as the wire names it: its entry's
+-- own name, as the bytes the file system holds it by, under @\/nix\/store@,
+-- wherever the store keeps its files.  A store path and an entry that is
+-- none, which a collection removes as debris, are named the same way.
+wirePath :: FilePath -> IO (Either DaemonError ByteString)
+wirePath spelled = do
+  name <- hostPathBytes <$> OP.encodeFS (takeFileName spelled)
+  pure (maybe (Left (daemonError ("cannot spell '" <> T.pack spelled <> "' as bytes"))) (Right . (storeDirPrefix <>)) name)
+  where
+    storeDirPrefix = TE.encodeUtf8 (defaultStoreDirText <> "/")
 
 -- ---------------------------------------------------------------------------
 -- Failures
