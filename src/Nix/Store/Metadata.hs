@@ -3,10 +3,8 @@
 -- | A store path's metadata, made canonical when the path is added to the
 -- store.
 --
--- Upstream gives every file of a path it adds one form
--- (@canonicalisePathMetaData@ in posix-fs-canonicalise.cc and
--- @setWriteTime@ in file-system.cc, at 2.24.9): a file or directory whose
--- mode is anything but @0444@ or @0555@ is set to @0444@, or @0555@ when
+-- Upstream gives every file of a path it adds one form: a file or
+-- directory whose mode is anything but @0444@ or @0555@ is set to @0444@, or @0555@ when
 -- its owner may execute it, which drops the write, setuid, setgid and
 -- sticky bits; every node's modification time is set to 1, a second past
 -- the epoch, a symlink's own included, through @lutimes@, while its access
@@ -19,15 +17,15 @@
 -- keeps, so a path's NAR hash is the same before and after.
 --
 -- On Linux a node's extended attributes, its ACLs among them, are removed
--- first, as upstream removes them (@canonicalisePathMetaData_@ in
--- posix-fs-canonicalise.cc), but for those upstream's @ignored-acls@ names by
--- default, @security.selinux@, @system.nfs4_acl@ and @security.csm@, which
+-- first, as upstream removes them, but for those upstream's
+-- @ignored-acls@ names by default, @security.selinux@, @system.nfs4_acl@
+-- and @security.csm@, which
 -- nova-nix does not read as a setting: a default ACL would otherwise leave
 -- what is made beneath a directory writable by others whatever its mode says.
 -- Upstream also clears a node's file flags on macOS (@lchflags@), which
 -- nova-nix does not.  A build's output is checked before it is made
 -- canonical: every node of it must belong to the user who wrote it, a build
--- user or the user nova-nix runs as ('foreignOwnedNode').
+-- user or the user nova-nix runs as ('canonicalizeOutput').
 --
 -- On Windows, where upstream sets no times and has no modes, every file
 -- and directory is given the read-only attribute and the same
@@ -39,7 +37,23 @@
 -- node to the store's user, and a valid path's protected DACL
 -- ('Nix.Store.Access.validPathSddl'), which lets no build account change
 -- it.  An access control list is no part of a NAR, so a path's NAR hash
--- is the same before and after.
+-- is the same before and after.  A node's extended attributes and its
+-- alternate data streams, but for the stream that is a regular file's
+-- executable bit ("Nix.Store.ExecBit"), are removed through the node's
+-- handle, since a NAR carries neither, and an output whose stream or
+-- attribute cannot be removed is
+-- refused where the removal is denied, and fails the build where it fails
+-- for another reason.  The walk that does it opens each node
+-- once, as itself and by its name below the root, and changes it through
+-- its handle, so a junction or a link a build planted in the tree is
+-- changed as the link and what it leads to is never touched
+-- (@Nix.Store.NodeTree@).  A directory is changed before its entries are
+-- listed, so that the slot that wrote it can add and remove nothing in it
+-- from then on.  A build slot's output is checked by that same walk, node
+-- by node on the handle that changes it, before the node is changed: it
+-- must belong to the slot and no account but the slot, the service,
+-- SYSTEM and Administrators may be granted a right that changes it
+-- ('canonicalizeOutput').
 --
 -- 'metadataChanges' decides what one node needs from what it reads of
 -- it, without touching the filesystem, and 'canonicalizeMetadata' walks
@@ -48,12 +62,12 @@
 module Nix.Store.Metadata
   ( -- * Canonicalizing a tree
     canonicalizeMetadata,
+    canonicalizeOutput,
 
     -- * Reading a node
     isPlainFile,
     writableByOthers,
     OutputOwner (..),
-    foreignOwnedNode,
     ownedByAnother,
     nodeModificationTime,
 
@@ -72,35 +86,49 @@ where
 
 import Data.Int (Int64)
 import Data.Word (Word32)
+import Nix.Store.Access (Sid)
 import qualified Nix.Store.ExecBit as ExecBit
 
 #if defined(mingw32_HOST_OS)
 
-import Control.Exception (bracket, tryJust)
-import Control.Monad (guard)
-import Data.Bits (testBit, (.&.), (.|.))
-import Data.Foldable (traverse_)
-import Nix.Store.Access (ValidNode (..), withValidPathAccess)
+import Control.Exception (bracket, throwIO, try)
+import Control.Monad (void)
+import Data.Bits (testBit, (.|.))
+import Data.Word (Word64)
+import Foreign.Ptr (Ptr)
+import Nix.Store.Access (DirSecurity, Distrust (..), ValidNode (..), parseSecurityDescriptor, slotOutputJudge, withValidPathDescriptors)
+import Nix.Store.Node
+  ( Node,
+    accessReadAttributes,
+    accessReadControl,
+    accessReadEa,
+    accessWriteAttributes,
+    accessWriteDac,
+    accessWriteEa,
+    accessWriteOwner,
+    nodeSecurity,
+    ReadOnlyAttribute (..),
+    setNodeReadOnly,
+    setNodeSecurity,
+    setNodeWriteTime,
+    withNodeAtAs,
+  )
+import Nix.Store.NodeTree (Held (..), stripNodeExtras, walkNodeTree)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
+import Nix.Store.TreeWalk (Facts (..), Order (..), TreeKind (..))
 import Nix.Store.Win32Path (fileFlagOpenReparsePoint, win32FilePath)
-import qualified System.Directory as Dir
-import System.FilePath ((</>))
-import System.IO.Error (doesNotExistErrorType, ioeSetFileName, isDoesNotExistError, mkIOError, modifyIOError)
+import System.IO.Error (doesNotExistErrorType, ioeGetFileName, isPermissionError, mkIOError)
 import System.Win32.File
-  ( FileAttributeOrFlag,
-    closeHandle,
+  ( closeHandle,
     createFile,
     fILE_FLAG_BACKUP_SEMANTICS,
     fILE_SHARE_DELETE,
     fILE_SHARE_READ,
     fILE_SHARE_WRITE,
-    fILE_ATTRIBUTE_DIRECTORY,
-    fILE_WRITE_ATTRIBUTES,
-    getFileAttributes,
     gENERIC_READ,
     oPEN_EXISTING,
   )
-import System.Win32.Time (FILETIME (..), getFileTime, setFileTime)
+import System.Win32.Time (FILETIME (..), getFileTime)
 
 #else
 
@@ -186,8 +214,7 @@ data MetadataChange
   deriving (Eq, Show)
 
 -- | The changes that make one node canonical, none for a node that
--- already is (@canonicalisePathMetaData_@ and
--- @canonicaliseTimestampAndPermissions@ in posix-fs-canonicalise.cc).
+-- already is.
 metadataChanges :: NodeMetadata -> [MetadataChange]
 metadataChanges node = permissions <> time <> ownership
   where
@@ -216,8 +243,8 @@ readOnlyPermissions = 0o444
 executablePermissions :: Word32
 executablePermissions = 0o555
 
--- | Every store node's modification time, in seconds since the epoch:
--- upstream's @mtimeStore@ in posix-fs-canonicalise.cc.
+-- | Every store node's modification time, in seconds since the epoch, as
+-- upstream sets it.
 storeModificationTime :: Int64
 storeModificationTime = 1
 
@@ -233,11 +260,41 @@ storeModificationTime = 1
 -- cannot read fails, naming it.
 canonicalizeMetadata :: FilePath -> IO ()
 
+-- | Make every node of a build's output canonical ('canonicalizeMetadata'),
+-- the root included and no symlink followed, after checking each node, and
+-- answer the first node that does not belong to the output's owner, the root
+-- first and a directory before its entries, or nothing when the owner owns
+-- them all.  Upstream refuses such a node in a build's output, @invalid
+-- ownership on file@, where it builds as a build user: it may be a hard
+-- link to a file the output has no business changing, which making the
+-- output canonical would change.  A node that is refused, and every node
+-- after it, is left as it was; those before it are already canonical, and
+-- the build that wrote the output is refused.  Where the owner is the user
+-- nova-nix runs as, a directory is given read and search for its owner
+-- before it is listed, so one a builder closed is read rather than
+-- refused.  That is a divergence: upstream makes such a directory
+-- canonical first, at 0444 for one its owner may not search, and a
+-- single-user build of it, not run as root, then fails to read beneath it;
+-- here it ends at 0555, since a process that is not root can read a
+-- directory only with search on it.  A build user's output is read by
+-- root, who needs no mode to list a directory.
+--
+-- On Windows a build slot's output is walked through each node's handle,
+-- opened as itself by its name below the root, and a node is refused that
+-- the slot does not own, whatever its number of names, that no DACL entry
+-- but the slot's own, the service's, SYSTEM's or Administrators' grants a
+-- right that changes, or that the service cannot read the owner and DACL
+-- of, which a build that closed its own files to the service has made.
+-- The check of a node is made on the handle the node is changed through,
+-- before the change, so a node swapped for another after a separate check
+-- cannot be taken over.  A build that ran as the user nova-nix runs as, on
+-- Windows, is not checked: its account is the service's own.
+canonicalizeOutput :: OutputOwner -> FilePath -> IO (Maybe FilePath)
+
 -- | Whether a node is a regular file its owner may not execute, read
 -- without following a symlink: what upstream requires of an output with
--- a flat hash, a node whose @lstat@ has @S_ISREG@ and no @S_IXUSR@
--- (@registerOutputs@ in local-derivation-goal.cc at 2.24.9,
--- derivation-builder-impl.cc at 2.36.0).  On Windows, which has no mode, the
+-- a flat hash, a node whose @lstat@ has @S_ISREG@ and no @S_IXUSR@.  On
+-- Windows, which has no mode, the
 -- owner may execute a file that carries the exec stream
 -- ("Nix.Store.ExecBit").  A node that is not there fails with the
 -- 'Control.Exception.IOException' raised.
@@ -246,11 +303,14 @@ isPlainFile :: FilePath -> IO Bool
 -- | Whether a node lets its group or anyone else write it, read without
 -- following a symlink, which is never writable: upstream's test of a
 -- build's output before it makes the output canonical, since such a node
--- may have been changed by someone other than the build
--- (@registerOutputs@ in local-derivation-goal.cc at 2.24.9,
--- derivation-builder-impl.cc at 2.36.0).  Windows has no such mode, and no
--- node there is.
-writableByOthers :: FilePath -> IO Bool
+-- may have been changed by someone other than the build.  Windows has no
+-- mode.  There the
+-- output of the user nova-nix runs as is never writable by others, and a
+-- node of a build slot's output is when its DACL grants a right that
+-- changes it to an account other than the slot, the service, SYSTEM and
+-- Administrators, or when the DACL cannot be read; a build user's output
+-- does not exist there, and counts as writable.
+writableByOthers :: OutputOwner -> FilePath -> IO Bool
 
 -- | Whom a build's output belongs to while its builder writes it.
 data OutputOwner
@@ -258,32 +318,19 @@ data OutputOwner
     OwnedByInvoker
   | -- | The build user, by uid, as whom the builder ran.
     OwnedByBuildUser !Word32
+  | -- | The build slot, by its SID, as whom the builder ran on Windows,
+    -- where an account is no number.  Nothing belongs to it on POSIX, whose
+    -- users are numbers, so every node there is another's.
+    OwnedBySlot !Sid
   deriving (Eq, Show)
-
--- | The first node of a tree that does not belong to the output's owner,
--- read without following a symlink, the root first and a directory before
--- its entries, or nothing when the owner owns them all.  Upstream refuses
--- such a node in a build's output, @invalid ownership on file@, where it
--- builds as a build user: it may be a hard link to a file the output has
--- no business changing, which making the output canonical would change.
--- Where the owner is the user nova-nix runs as, a directory is given read
--- and search for its owner before it is listed, so one a builder closed is
--- read rather than refused.  That is a divergence: upstream makes such a
--- directory canonical first, at 0444 for one its owner may not search, and
--- a single-user build of it, not run as root, then fails to read beneath
--- it; here it ends at 0555, since a process that is not root can read a
--- directory only with search on it.  A build user's output is read by
--- root, who needs no mode to list a directory.  Windows does not compare
--- owners yet: a build slot owns what it makes, and a node another account
--- owns is registered like any other, as the service's, so none is found.
-foreignOwnedNode :: OutputOwner -> FilePath -> IO (Maybe FilePath)
 
 -- | Whether a node, read without following a symlink, belongs to a user
 -- other than the build user who wrote it, upstream's other reason to
 -- refuse an output as of suspicious ownership.  An output the user nova-nix
 -- runs as wrote is never refused for its owner, as upstream checks the
--- owner only of a build user's.  Windows does not compare owners yet, so
--- no node is another's there ('foreignOwnedNode').
+-- owner only of a build user's.  On Windows it is the slot's SID the
+-- node's owner is compared with, and a node whose owner the service cannot
+-- read is another's.
 ownedByAnother :: OutputOwner -> FilePath -> IO Bool
 
 -- | A node's own modification time, in whole seconds since the epoch: a
@@ -294,11 +341,64 @@ nodeModificationTime :: FilePath -> IO Int64
 
 #if defined(mingw32_HOST_OS)
 
-writableByOthers _ = pure False
+writableByOthers owner path = case owner of
+  OwnedByInvoker -> pure False
+  OwnedBySlot slot -> maybe False (not . ownerFault) <$> nodeFaultAt slot path
+  OwnedByBuildUser _ -> pure True
 
-foreignOwnedNode _ _ = pure Nothing
+canonicalizeOutput owner root = case owner of
+  OwnedByInvoker -> Nothing <$ canonicalizeMetadata root
+  OwnedBySlot slot -> do
+    judge <- slotOutputJudge
+    withValidPathDescriptors $ \descriptorFor -> do
+      let check facts held@(Held path node _) = do
+            fault <- nodeFault judge slot path node
+            case fault of
+              Just _ -> pure (Just path)
+              Nothing -> Nothing <$ canonicalizeHeld descriptorFor facts held
+      walked <- try (walkNodeTree NodeFirst canonicalAccess check root)
+      case walked of
+        Right found -> pure found
+        Left failure
+          | isPermissionError failure, Just path <- ioeGetFileName failure -> pure (Just path)
+          | otherwise -> throwIO failure
+  OwnedByBuildUser _ -> pure (Just root)
 
-ownedByAnother _ _ = pure False
+ownedByAnother owner path = case owner of
+  OwnedByInvoker -> pure False
+  OwnedBySlot slot -> maybe False ownerFault <$> nodeFaultAt slot path
+  OwnedByBuildUser _ -> pure True
+
+-- | What a check of a node's owner and DACL opens it for: to read both.
+checkAccess :: Word32
+checkAccess = accessReadControl .|. accessReadAttributes
+
+-- | Whether a fault of a slot's output is its owner's, as against its
+-- DACL's.
+ownerFault :: Distrust -> Bool
+ownerFault fault = case fault of
+  OwnedBy _ -> True
+  _ -> False
+
+-- | What is wrong with the node at the path for the output of the slot
+-- given, read through its handle with the link there not followed: a
+-- node the service is refused the reading of is another's.
+nodeFaultAt :: Sid -> FilePath -> IO (Maybe Distrust)
+nodeFaultAt slot path = do
+  judge <- slotOutputJudge
+  opened <- try (withNodeAtAs checkAccess path (nodeFault judge slot path))
+  case opened of
+    Right fault -> pure fault
+    Left failure
+      | isPermissionError failure -> pure (Just (OwnedBy Nothing))
+      | otherwise -> throwIO failure
+
+-- | What is wrong with an open node of the output of the slot given, if
+-- anything, by the judge 'slotOutputJudge' gives.
+nodeFault :: (Sid -> DirSecurity -> Maybe Distrust) -> Sid -> FilePath -> Node -> IO (Maybe Distrust)
+nodeFault judge slot path node = do
+  descriptor <- nodeSecurity path node
+  pure (maybe (Just UnreadableDescriptor) (judge slot) (parseSecurityDescriptor descriptor))
 
 isPlainFile path = do
   node <- classifyWalkNode path
@@ -308,81 +408,38 @@ isPlainFile path = do
     WalkSymlink -> pure False
     WalkAbsent -> ioError (mkIOError doesNotExistErrorType "isPlainFile" Nothing (Just path))
 
-canonicalizeMetadata path = withValidPathAccess (`canonicalizeNode` path)
+canonicalizeMetadata path = withValidPathDescriptors $ \descriptorFor ->
+  void (walkNodeTree NodeFirst canonicalAccess (\facts held -> Nothing <$ canonicalizeHeld descriptorFor facts held) path)
 
--- | Make a node canonical, given the step that gives one node of a kind
--- a valid path's owner and DACL.  A directory is done after its entries,
--- so nothing done to them comes after its own time is set, and its DACL,
--- protected, is set after theirs, so none of it is passed to them.
-canonicalizeNode :: (ValidNode -> FilePath -> IO ()) -> FilePath -> IO ()
-canonicalizeNode giveAccess path = do
-  node <- registeredNode path
-  case node of
-    WalkSymlink -> setStoreTime path *> giveAccess ValidLeaf path
-    WalkDirectory -> do
-      Dir.listDirectory path >>= traverse_ (canonicalizeNode giveAccess . (path </>))
-      sealNode (giveAccess ValidDirectory) path
-    WalkRegular -> sealNode (giveAccess ValidLeaf) path
-    WalkAbsent -> pure ()
+-- | What the walk that makes a path canonical opens each node for: to set
+-- its time and attributes, and its owner and DACL, and to remove its
+-- extended attributes.
+canonicalAccess :: Word32
+canonicalAccess = accessReadControl .|. accessWriteDac .|. accessWriteOwner .|. accessReadAttributes .|. accessWriteAttributes .|. accessReadEa .|. accessWriteEa
 
--- | The kind of a node the walk registers, read from its own attributes,
--- a link not followed: any reparse point is a leaf, never descended into.
--- It is 'WalkAbsent' only where nothing has the name.  Any other failure
--- to read them, a refusal among them, fails naming the node, since a node
--- the walk passed over would keep whatever access its build gave it.
-registeredNode :: FilePath -> IO WalkNode
-registeredNode path =
-  modifyIOError (`ioeSetFileName` path) $ do
-    target <- win32FilePath path
-    found <- tryJust (guard . isDoesNotExistError) (getFileAttributes target)
-    pure $ case found of
-      Left () -> WalkAbsent
-      Right attributes
-        | attributes .&. fileAttributeReparsePoint /= 0 -> WalkSymlink
-        | attributes .&. fILE_ATTRIBUTE_DIRECTORY /= 0 -> WalkDirectory
-        | otherwise -> WalkRegular
-
--- | @FILE_ATTRIBUTE_REPARSE_POINT@ (winnt.h): a link, or another reparse
--- point.
-fileAttributeReparsePoint :: FileAttributeOrFlag
-fileAttributeReparsePoint = 0x400
-
--- | Set a file's or directory's time, give it the read-only attribute,
--- then a valid path's owner and DACL.
-sealNode :: (FilePath -> IO ()) -> FilePath -> IO ()
-sealNode giveAccess path = do
-  setStoreTime path
-  perms <- Dir.getPermissions path
-  Dir.setPermissions path (Dir.setOwnerWritable False perms)
-  giveAccess path
-
--- | Set a node's own modification time to 'storeModificationTime'.  The
--- node is opened for its attributes alone, which its read-only attribute
--- and another process's open handle both allow, as a symlink itself
--- rather than its target, and with the flag a directory needs.
-setStoreTime :: FilePath -> IO ()
-setStoreTime path = do
-  target <- win32FilePath path
-  bracket (open target) closeHandle $ \handle ->
-    setFileTime handle Nothing Nothing (Just storeFileTime)
+-- | Make one open node canonical, given the descriptor a valid path's node
+-- of each kind has.  A node is changed before the entries of a directory
+-- are listed, and a change to an entry does not touch the directory's
+-- time.  Its extended attributes and streams are removed first
+-- ('stripNodeExtras'), as upstream removes a node's extended attributes,
+-- then its time is set, then a file or a directory is given the read-only
+-- attribute, which a link keeps as it is, then its owner and protected DACL,
+-- which pass nothing on to what it holds.
+canonicalizeHeld :: (ValidNode -> Ptr ()) -> Facts -> Held -> IO ()
+canonicalizeHeld descriptorFor facts held@(Held path node _) = stripNodeExtras facts held *> case factKind facts of
+  TreeLink -> setTime *> setNodeSecurity path node (descriptorFor ValidLeaf)
+  TreeDirectory -> setTime *> setNodeReadOnly path node SetReadOnly *> setNodeSecurity path node (descriptorFor ValidDirectory)
+  TreeFile -> setTime *> setNodeReadOnly path node SetReadOnly *> setNodeSecurity path node (descriptorFor ValidLeaf)
   where
-    open target =
-      createFile
-        target
-        fILE_WRITE_ATTRIBUTES
-        (fILE_SHARE_READ .|. fILE_SHARE_WRITE .|. fILE_SHARE_DELETE)
-        Nothing
-        oPEN_EXISTING
-        (fILE_FLAG_BACKUP_SEMANTICS .|. fileFlagOpenReparsePoint)
-        Nothing
+    setTime = setNodeWriteTime path node storeTicks
 
--- | 'storeModificationTime' as a Windows file time.
-storeFileTime :: FILETIME
-storeFileTime = FILETIME (fromIntegral (unixEpochTicks + storeModificationTime * ticksPerSecond))
+-- | 'storeModificationTime' as the ticks of a Windows file time.
+storeTicks :: Word64
+storeTicks = fromIntegral (unixEpochTicks + storeModificationTime * ticksPerSecond)
 
--- The node is opened as 'setStoreTime' opens it, as a symlink itself
--- rather than its target and with the flag a directory needs, for the
--- read access GetFileTime asks of a handle.  A time before the epoch
+-- The node is opened as a symlink itself rather than its target and with
+-- the flag a directory needs, for the read access GetFileTime asks of a
+-- handle.  A time before the epoch
 -- rounds down to its second, as a negative @st_mtime@ does.
 nodeModificationTime path = do
   target <- win32FilePath path
@@ -412,7 +469,7 @@ isPlainFile path = do
   status <- getSymbolicLinkStatus path
   pure (isRegularFile status && not (testBit (fileMode status) ExecBit.ownerExecuteBit))
 
-writableByOthers path = do
+writableByOthers _ path = do
   status <- getSymbolicLinkStatus path
   pure (not (isSymbolicLink status) && fileMode status .&. (groupWriteMode .|. otherWriteMode) /= 0)
 
@@ -421,17 +478,28 @@ nodeModificationTime path = do
   let CTime seconds = modificationTime status
   pure seconds
 
-foreignOwnedNode owner root = do
-  user <- ownerID owner
-  let walk path = getSymbolicLinkStatus path >>= visit path
-      visit path status
-        | fileOwner status /= user = pure (Just path)
-        | isDirectory status = do
-            when (owner == OwnedByInvoker) (openForOwner path status)
-            listDirectory path >>= firstFound . map (walk . (path </>))
-        | otherwise = pure Nothing
-  walk root
+canonicalizeOutput owner root = foreignOwnedNode owner root >>= maybe (Nothing <$ canonicalizeMetadata root) (pure . Just)
+
+-- | The first node of a tree that does not belong to the output's owner,
+-- read without following a symlink, the root first and a directory before
+-- its entries, or nothing when the owner owns them all.  Where the owner is
+-- the user nova-nix runs as, a directory is given read and search for its
+-- owner before it is listed.
+foreignOwnedNode :: OutputOwner -> FilePath -> IO (Maybe FilePath)
+foreignOwnedNode owner root = case owner of
+  OwnedBySlot _ -> pure (Just root)
+  OwnedByInvoker -> getEffectiveUserID >>= ownedThroughout
+  OwnedByBuildUser uid -> ownedThroughout (fromIntegral uid)
   where
+    ownedThroughout user = do
+      let walk path = getSymbolicLinkStatus path >>= visit path
+          visit path status
+            | fileOwner status /= user = pure (Just path)
+            | isDirectory status = do
+                when (owner == OwnedByInvoker) (openForOwner path status)
+                listDirectory path >>= firstFound . map (walk . (path </>))
+            | otherwise = pure Nothing
+      walk root
     firstFound [] = pure Nothing
     firstFound (look : rest) = look >>= maybe (firstFound rest) (pure . Just)
     openForOwner path status = do
@@ -442,17 +510,11 @@ foreignOwnedNode owner root = do
 ownedByAnother owner path = case owner of
   OwnedByInvoker -> pure False
   OwnedByBuildUser uid -> (/= fromIntegral uid) . fileOwner <$> getSymbolicLinkStatus path
-
--- | The uid an output's owner has.
-ownerID :: OutputOwner -> IO UserID
-ownerID owner = case owner of
-  OwnedByInvoker -> getEffectiveUserID
-  OwnedByBuildUser uid -> pure (fromIntegral uid)
+  OwnedBySlot _ -> pure True
 
 -- | Remove a node's extended attributes, read without following a link,
--- but for those upstream ignores by default, as
--- upstream removes them (@canonicalisePathMetaData_@ in
--- posix-fs-canonicalise.cc).  A filesystem that keeps none is no error.
+-- but for those upstream ignores by default.  A filesystem that keeps none
+-- is no error.
 -- Linux only, as upstream's is.
 removeExtendedAttributes :: FilePath -> IO ()
 #if defined(linux_HOST_OS)
@@ -473,8 +535,7 @@ removeExtendedAttributes path = do
               throwErrnoPathIfMinus1_ "removing extended attribute" path (c_lremovexattr cpath cname)
 
 -- | The attributes upstream's @ignored-acls@ keeps by default, which even
--- root may be unable to remove (@ignoredAcls@ in globals.hh at 2.24.9,
--- local-settings.hh from 2.34.9).
+-- root may be unable to remove.
 keptAttributes :: [BS.ByteString]
 keptAttributes = ["security.selinux", "system.nfs4_acl", "security.csm"]
 

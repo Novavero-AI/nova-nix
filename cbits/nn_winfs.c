@@ -1,13 +1,15 @@
 #ifdef _WIN32
 /* Opening a file by its ID, listing a directory by ID and reading a volume
- * through a handle are Windows Vista's, so a toolchain whose default is
- * older is told the version before any header names it. */
+ * through a handle are Windows Vista's, and the unbiased interrupt time the
+ * calls that wait are timed by is Windows 7's, so a toolchain whose default
+ * is older is told the version before any header names it. */
 #ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0600
+#define _WIN32_WINNT 0x0601
 #endif
 #endif
 
 #include "nn_winfs.h"
+#include "nn_assert.h"
 
 #ifdef _WIN32
 
@@ -15,6 +17,7 @@
 #include <aclapi.h>
 #include <authz.h>
 #include <sddl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,19 +25,16 @@
 
 /* The file information classes that winternl.h does not list:
  * FileCaseSensitiveInformation, which older SDK and MinGW headers lack with
- * its flag, FileRenameInformationEx, which renames with flags, and
- * FileIdInfo of GetFileInformationByHandleEx, whose enumeration the headers
- * give only for newer Windows versions.  The values are fixed ABI, defined
- * locally. */
+ * its flag, FileRenameInformation, which renames, FileRenameInformationEx,
+ * which renames with flags, and FileIdInfo of GetFileInformationByHandleEx,
+ * whose enumeration the headers give only for newer Windows versions.  The
+ * values are fixed ABI, defined locally. */
 enum {
   NN_FILE_CASE_SENSITIVE_INFORMATION = 71,
+  NN_FILE_RENAME_INFORMATION = 10,
   NN_FILE_RENAME_INFORMATION_EX = 65,
   NN_FILE_ID_INFO = 18
 };
-
-#ifndef FILE_CS_FLAG_CASE_SENSITIVE_DIR
-#define FILE_CS_FLAG_CASE_SENSITIVE_DIR 0x00000001
-#endif
 
 typedef struct nn_file_case_sensitive_info {
   ULONG flags;
@@ -1362,10 +1362,6 @@ unsigned long nn_account_is_administrator(const wchar_t *sid, int *member,
   (READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES)
 #define NODE_SHARE (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 
-/* Opening a directory takes backup semantics, and a link is opened as
- * itself, never followed. */
-#define NODE_FLAGS (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-
 /* The size of the buffer a directory's listing is read through. */
 #define CHILD_LIST_BUFFER_BYTES 65536
 
@@ -1391,17 +1387,23 @@ enum { NN_FILE_HARD_LINK_INFORMATION = 46 };
 #define LINK_PARENT_OFFSET 8
 #define LINK_MINIMUM_BYTES 20
 
-/* The first size, and the most, the answer for a file's links is asked for:
- * a name is at most 32767 wide characters and a file at most 1023 names,
- * so the most is well past what a file can hold. */
+/* The first size, and the most, the answer for a file's links, its streams
+ * or its extended attributes is asked for: a name is at most 32767 wide
+ * characters and a file at most 1023 names, and a file's extended
+ * attributes are at most 64 KiB, so the most is well past what a file can
+ * hold. */
 #define LINKS_INITIAL_BYTES 4096
 #define LINKS_MAXIMUM_BYTES (16 * 1024 * 1024)
 
 /* NTSTATUS values, which only the DDK headers name: the answers that say
- * the buffer given was too small. */
+ * the buffer given was too small, and those that say a file has no
+ * extended attributes or its volume has none. */
 #define NN_STATUS_BUFFER_OVERFLOW ((NTSTATUS)0x80000005L)
 #define NN_STATUS_INFO_LENGTH_MISMATCH ((NTSTATUS)0xC0000004L)
 #define NN_STATUS_BUFFER_TOO_SMALL ((NTSTATUS)0xC0000023L)
+#define NN_STATUS_NO_EAS_ON_FILE ((NTSTATUS)0xC0000052L)
+#define NN_STATUS_EAS_NOT_SUPPORTED ((NTSTATUS)0xC000004FL)
+#define NN_STATUS_NO_MORE_EAS ((NTSTATUS)0x80000012L)
 
 typedef NTSTATUS(NTAPI *nn_nt_query_information_file)(HANDLE, PIO_STATUS_BLOCK,
                                                       PVOID, ULONG, ULONG);
@@ -1423,20 +1425,105 @@ static unsigned long dos_error(NTSTATUS status) {
   return convert == NULL ? ERROR_GEN_FAILURE : convert(status);
 }
 
+/* The options every open of a node asks for: a link is opened as itself,
+ * never followed (FILE_OPEN_REPARSE_POINT), and the open is made for backup
+ * intent (FILE_OPEN_FOR_BACKUP_INTENT), which a token that holds the backup
+ * or restore privilege, enabled, uses to pass the node's access list and
+ * which a token without them does not: it is the same for every open of a
+ * node, of an entry of a directory and of a stream of a file among them.
+ * NODE_OPEN_OPTIONS adds the file position a handle read or written in
+ * order keeps, which needs SYNCHRONIZE among its rights. */
+#define NODE_OPEN_BASE_OPTIONS                                                 \
+  (FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT)
+#define NODE_OPEN_OPTIONS (NODE_OPEN_BASE_OPTIONS | FILE_SYNCHRONOUS_IO_NONALERT)
+
+typedef NTSTATUS(NTAPI *nn_nt_create_file)(PHANDLE, ACCESS_MASK,
+                                           POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
+                                           PLARGE_INTEGER, ULONG, ULONG, ULONG,
+                                           ULONG, PVOID, ULONG);
+typedef NTSTATUS(NTAPI *nn_rtl_dos_path_to_nt_path)(PCWSTR, PUNICODE_STRING,
+                                                    PWSTR *, PVOID);
+typedef VOID(NTAPI *nn_rtl_free_unicode_string)(PUNICODE_STRING);
+
+/* Open or make the object NAME names, relative to the handle ROOT where it
+ * is not NULL, as DISPOSITION (FILE_OPEN or FILE_CREATE) and OPTIONS say,
+ * with every share mode.  FILE_COMPLETE_IF_OPLOCKED is always asked for: an
+ * open that conflicts with an oplock another process holds then completes
+ * while the break is pending, where it would otherwise wait until the
+ * holder acknowledges it.  STATUS_OPLOCK_BREAK_IN_PROGRESS, the answer to
+ * that, is a success.  That is all the flag does, and only for the open: a
+ * call on the handle that conflicts with the oplock, such as a deletion, a
+ * rename, a read, a write, the deletion of a stream or the setting of a
+ * security descriptor, may wait until the holder acknowledges the break, and
+ * the system sets no limit to that wait.  Each of those calls bounds the
+ * wait (nn_winfs.h).  A made object is given DESCRIPTOR, a self-relative
+ * security descriptor, where it is not NULL. */
+static unsigned long open_object(HANDLE root, PUNICODE_STRING name,
+                                 ULONG object_flags, ACCESS_MASK access,
+                                 void *descriptor, ULONG disposition,
+                                 ULONG options, HANDLE *node,
+                                 const char **failed) {
+  nn_nt_create_file create_file =
+      (nn_nt_create_file)ntdll_export("NtCreateFile");
+  OBJECT_ATTRIBUTES attributes;
+  IO_STATUS_BLOCK iosb;
+  NTSTATUS status;
+
+  if (create_file == NULL) {
+    *failed = "NtCreateFile";
+    return ERROR_PROC_NOT_FOUND;
+  }
+  memset(&attributes, 0, sizeof attributes);
+  attributes.Length = sizeof attributes;
+  attributes.RootDirectory = root;
+  attributes.ObjectName = name;
+  attributes.Attributes = object_flags;
+  attributes.SecurityDescriptor = descriptor;
+  memset(&iosb, 0, sizeof iosb);
+  status = create_file(node, access, &attributes, &iosb, NULL,
+                       FILE_ATTRIBUTE_NORMAL, NODE_SHARE, disposition,
+                       options | FILE_COMPLETE_IF_OPLOCKED, NULL, 0);
+  if (status < 0) {
+    *failed = "NtCreateFile";
+    return dos_error(status);
+  }
+  return ERROR_SUCCESS;
+}
+
 unsigned long nn_node_open_access(const wchar_t *path, unsigned long access,
                                   void **node, const char **failed) {
-  HANDLE opened;
+  nn_rtl_dos_path_to_nt_path to_nt_path =
+      (nn_rtl_dos_path_to_nt_path)ntdll_export(
+          "RtlDosPathNameToNtPathName_U_WithStatus");
+  nn_rtl_free_unicode_string release =
+      (nn_rtl_free_unicode_string)ntdll_export("RtlFreeUnicodeString");
+  UNICODE_STRING name;
+  HANDLE opened = NULL;
+  NTSTATUS status;
+  unsigned long error;
 
   *node = NULL;
   *failed = NULL;
-  opened = CreateFileW(path, access, NODE_SHARE, NULL, OPEN_EXISTING,
-                       NODE_FLAGS, NULL);
-  if (opened == INVALID_HANDLE_VALUE) {
-    *failed = "CreateFileW";
-    return GetLastError();
+  if (to_nt_path == NULL || release == NULL) {
+    *failed = "RtlDosPathNameToNtPathName_U_WithStatus";
+    return ERROR_PROC_NOT_FOUND;
   }
-  *node = opened;
-  return ERROR_SUCCESS;
+  /* The status says why a path could not be converted (a name Windows
+   * cannot hold, no memory), which is no answer about whether anything is
+   * at the path. */
+  status = to_nt_path(path, &name, NULL, NULL);
+  if (status < 0) {
+    *failed = "RtlDosPathNameToNtPathName_U_WithStatus";
+    return dos_error(status);
+  }
+  error = open_object(NULL, &name, OBJ_CASE_INSENSITIVE,
+                      (ACCESS_MASK)access | SYNCHRONIZE, NULL, FILE_OPEN,
+                      NODE_OPEN_OPTIONS, &opened, failed);
+  release(&name);
+  if (error == ERROR_SUCCESS) {
+    *node = opened;
+  }
+  return error;
 }
 
 unsigned long nn_node_open(const wchar_t *path, void **node,
@@ -1448,62 +1535,49 @@ unsigned long nn_node_open(const wchar_t *path, void **node,
 unsigned long nn_node_open_child(void *parent, unsigned long long id,
                                  int directory, void **node,
                                  const char **failed) {
-  FILE_ID_DESCRIPTOR descriptor;
-  HANDLE opened;
-  DWORD access = directory ? NODE_ACCESS | FILE_LIST_DIRECTORY : NODE_ACCESS;
+  UNICODE_STRING name;
+  HANDLE opened = NULL;
+  ACCESS_MASK access =
+      (directory ? NODE_ACCESS | FILE_LIST_DIRECTORY : NODE_ACCESS) |
+      SYNCHRONIZE;
+  unsigned long error;
 
   *node = NULL;
   *failed = NULL;
-  memset(&descriptor, 0, sizeof descriptor);
-  descriptor.dwSize = sizeof descriptor;
-  descriptor.Type = FileIdType;
-  descriptor.FileId.QuadPart = (LONGLONG)id;
-  opened = OpenFileById(parent, &descriptor, access, NODE_SHARE, NULL,
-                        NODE_FLAGS);
-  if (opened == INVALID_HANDLE_VALUE) {
-    *failed = "OpenFileById";
-    return GetLastError();
+  /* The file ID is the name, given as the eight bytes of the number. */
+  name.Buffer = (PWSTR)&id;
+  name.Length = (USHORT)sizeof id;
+  name.MaximumLength = name.Length;
+  error = open_object(parent, &name, 0, access, NULL, FILE_OPEN,
+                      NODE_OPEN_OPTIONS | FILE_OPEN_BY_FILE_ID, &opened,
+                      failed);
+  if (error == ERROR_SUCCESS) {
+    *node = opened;
   }
-  *node = opened;
-  return ERROR_SUCCESS;
+  return error;
 }
 
 unsigned long nn_node_open_child_read(void *parent, unsigned long long id,
                                       void **node, const char **failed) {
-  FILE_ID_DESCRIPTOR descriptor;
-  HANDLE opened;
+  UNICODE_STRING name;
+  HANDLE opened = NULL;
+  unsigned long error;
 
   *node = NULL;
   *failed = NULL;
-  memset(&descriptor, 0, sizeof descriptor);
-  descriptor.dwSize = sizeof descriptor;
-  descriptor.Type = FileIdType;
-  descriptor.FileId.QuadPart = (LONGLONG)id;
-  opened = OpenFileById(parent, &descriptor,
-                        READ_CONTROL | FILE_READ_ATTRIBUTES, NODE_SHARE, NULL,
-                        NODE_FLAGS);
-  if (opened == INVALID_HANDLE_VALUE) {
-    *failed = "OpenFileById";
-    return GetLastError();
+  /* The file ID is the name, given as the eight bytes of the number. */
+  name.Buffer = (PWSTR)&id;
+  name.Length = (USHORT)sizeof id;
+  name.MaximumLength = name.Length;
+  error = open_object(parent, &name, 0, READ_CONTROL | FILE_READ_ATTRIBUTES,
+                      NULL, FILE_OPEN,
+                      NODE_OPEN_BASE_OPTIONS | FILE_OPEN_BY_FILE_ID, &opened,
+                      failed);
+  if (error == ERROR_SUCCESS) {
+    *node = opened;
   }
-  *node = opened;
-  return ERROR_SUCCESS;
+  return error;
 }
-
-/* The disposition and options of NtCreateFile, which only the DDK headers
- * name: open what is there or make what is not (and fail where it is), a
- * directory or a file and no directory, a link opened as itself, and reads
- * and writes in order, which the handle needs SYNCHRONIZE for. */
-#define NN_FILE_OPEN 0x00000001UL
-#define NN_FILE_CREATE 0x00000002UL
-#define NN_FILE_DIRECTORY_FILE 0x00000001UL
-#define NN_FILE_NON_DIRECTORY_FILE 0x00000040UL
-#define NN_FILE_SYNCHRONOUS_IO_NONALERT 0x00000020UL
-#define NN_FILE_OPEN_REPARSE_POINT 0x00200000UL
-
-#ifndef OBJ_CASE_INSENSITIVE
-#define OBJ_CASE_INSENSITIVE 0x00000040L
-#endif
 
 /* The most characters a name is given to NtCreateFile with: its length in
  * bytes is a 16-bit field. */
@@ -1521,72 +1595,252 @@ static int is_entry_name(const wchar_t *name, size_t chars) {
          wcscspn(name, ENTRY_NAME_FORBIDDEN_CHARS) == chars;
 }
 
-typedef NTSTATUS(NTAPI *nn_nt_create_file)(PHANDLE, ACCESS_MASK,
-                                           POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
-                                           PLARGE_INTEGER, ULONG, ULONG, ULONG,
-                                           ULONG, PVOID, ULONG);
-
 unsigned long nn_node_entry(void *parent, const wchar_t *name, int mode,
                             unsigned long access, void *descriptor,
                             void **node, const char **failed) {
-  nn_nt_create_file create_file =
-      (nn_nt_create_file)ntdll_export("NtCreateFile");
   size_t chars = wcslen(name);
-  ULONG options = NN_FILE_OPEN_REPARSE_POINT;
+  int kind = mode & ~NN_ENTRY_EXACT_CASE;
+  ULONG options = NODE_OPEN_BASE_OPTIONS;
   UNICODE_STRING entry;
-  OBJECT_ATTRIBUTES attributes;
-  IO_STATUS_BLOCK iosb;
   HANDLE opened = NULL;
-  NTSTATUS status;
+  unsigned long error;
 
   *node = NULL;
   *failed = NULL;
-  if (create_file == NULL) {
-    *failed = "NtCreateFile";
-    return ERROR_PROC_NOT_FOUND;
-  }
   if (!is_entry_name(name, chars)) {
     *failed = "the entry's name";
     return ERROR_INVALID_NAME;
   }
-  if (mode == NN_ENTRY_CREATE) {
-    options |= NN_FILE_NON_DIRECTORY_FILE;
-  } else if (mode == NN_ENTRY_OPEN_DIRECTORY) {
-    options |= NN_FILE_DIRECTORY_FILE;
+  if (kind == NN_ENTRY_CREATE) {
+    options |= FILE_NON_DIRECTORY_FILE;
+  } else if (kind == NN_ENTRY_OPEN_DIRECTORY) {
+    options |= FILE_DIRECTORY_FILE;
   }
   /* NtCreateFile refuses the flag that keeps a file position without the
    * right to wait on the handle, and a handle that is not read or written
    * in order has no use for either. */
   if ((access & SYNCHRONIZE) != 0) {
-    options |= NN_FILE_SYNCHRONOUS_IO_NONALERT;
+    options |= FILE_SYNCHRONOUS_IO_NONALERT;
   }
   entry.Buffer = (PWSTR)name;
   entry.Length = (USHORT)(chars * sizeof(WCHAR));
   entry.MaximumLength = entry.Length;
-  memset(&attributes, 0, sizeof attributes);
-  attributes.Length = sizeof attributes;
-  attributes.RootDirectory = parent;
-  attributes.ObjectName = &entry;
-  attributes.Attributes = OBJ_CASE_INSENSITIVE;
-  attributes.SecurityDescriptor = mode == NN_ENTRY_CREATE ? descriptor : NULL;
-  memset(&iosb, 0, sizeof iosb);
-  status = create_file(&opened, (ACCESS_MASK)access, &attributes, &iosb, NULL,
-                       FILE_ATTRIBUTE_NORMAL, NODE_SHARE,
-                       mode == NN_ENTRY_CREATE ? NN_FILE_CREATE : NN_FILE_OPEN,
-                       options, NULL, 0);
-  if (status < 0) {
-    *failed = "NtCreateFile";
-    return dos_error(status);
+  error = open_object(parent, &entry,
+                      (mode & NN_ENTRY_EXACT_CASE) != 0 ? 0
+                                                        : OBJ_CASE_INSENSITIVE,
+                      (ACCESS_MASK)access,
+                      kind == NN_ENTRY_CREATE ? descriptor : NULL,
+                      kind == NN_ENTRY_CREATE ? FILE_CREATE : FILE_OPEN,
+                      options, &opened, failed);
+  if (error == ERROR_SUCCESS) {
+    *node = opened;
   }
-  *node = opened;
+  return error;
+}
+
+/* Bounding the calls that can wait on another process.  A deletion, a
+ * rename, a read, a write, the deletion of a stream or the setting of a
+ * security descriptor can wait for the holder of an oplock on the node to
+ * acknowledge its break, and the system sets no limit to that wait: a
+ * process that never acknowledges would hold the calling thread for ever.
+ * Each such system call is therefore run, whether or not it is known to
+ * wait, between held_wait_begin and held_wait_end, which register the
+ * calling thread with a watchdog thread and a deadline.  The watchdog
+ * cancels the thread's synchronous I/O (CancelSynchronousIo) once
+ * the deadline has passed, and again at every HELD_NODE_RETRY_MILLISECONDS
+ * until the call is deregistered, so that a cancel that finds nothing
+ * pending, because the call had not yet reached the system, is made again.
+ * held_wait_end says whether the watchdog cancelled the call, and a call
+ * that failed and was cancelled answers NN_NODE_HELD whatever error the
+ * system gave it (a cancelled call gives ERROR_OPERATION_ABORTED).  A call
+ * that succeeded stays a success: a cancel that comes as a call is about to
+ * complete may find nothing to cancel or let the call complete normally, and
+ * the caller is then told what the call did.
+ *
+ * The bound is the system call's, and a read or a write is bounded once for
+ * each chunk it moves, so that a slow transfer of a large file is not taken
+ * for a held node.  The work is done by this thread and no Haskell timer, so
+ * it holds however the Haskell caller's exceptions are masked, and it costs
+ * one registration, not a timer that outlives the call, however large the
+ * tree.  Deadlines are counted in unbiased interrupt time, which leaves out
+ * the time the machine spends asleep or hibernating, as the timeout of a
+ * wait does, so that a machine that resumes does not find every call in
+ * flight past its deadline.  The clock advances in steps of 16 milliseconds
+ * or less, so a call may be cancelled that much before the bound. */
+#define HELD_NODE_RETRY_MILLISECONDS 250ULL
+#define HELD_UNITS_PER_MILLISECOND 10000ULL
+#define HELD_NODE_WAIT_UNITS \
+  (NN_HELD_NODE_WAIT_SECONDS * 1000ULL * HELD_UNITS_PER_MILLISECOND)
+#define HELD_NODE_RETRY_UNITS \
+  (HELD_NODE_RETRY_MILLISECONDS * HELD_UNITS_PER_MILLISECOND)
+
+/* A call registered with the watchdog.  It lives on the calling thread's
+ * stack between held_wait_begin and held_wait_end, and the list it is on is
+ * read by the watchdog only under the lock.  Its deadline is in unbiased
+ * interrupt time, in units of 100 nanoseconds. */
+struct held_wait {
+  struct held_wait *next;
+  HANDLE thread;
+  ULONGLONG deadline;
+  int cancelled;
+};
+
+/* The watchdog's state.  It is global because one thread serves every
+ * bounded call in the process, whichever thread makes it: the calls come
+ * from every thread of the service, and a thread per call would cost more
+ * than the calls it watches.  It is started on the first bounded call, and
+ * lives until the process ends, which is why nothing here is released: its
+ * event and lock are the process's own.  IDLE says that the watchdog is
+ * asleep with no deadline to wake it, which it sets under the lock before
+ * it sleeps, and that a call that registers is to signal the event: a call
+ * that registers while the watchdog is awake, or asleep until a deadline
+ * that is no later than its own, wakes nothing. */
+static struct {
+  INIT_ONCE started;
+  CRITICAL_SECTION lock;
+  HANDLE wake;
+  struct held_wait *waits;
+  int idle;
+} watchdog = {.started = INIT_ONCE_STATIC_INIT};
+
+/* The unbiased interrupt time now, in units of 100 nanoseconds.  The call
+ * fails for a null pointer alone, which this does not pass. */
+static ULONGLONG held_clock(void) {
+  ULONGLONG now = 0;
+  BOOL queried = QueryUnbiasedInterruptTime(&now);
+
+  NN_ASSERT(queried, "QueryUnbiasedInterruptTime");
+  return now;
+}
+
+/* The watchdog thread: cancel the calls whose time has passed, then sleep
+ * until the next time that is due, or until a call registers when none was
+ * registered. */
+static DWORD WINAPI watch_held_waits(LPVOID unused) {
+  (void)unused;
+  for (;;) {
+    ULONGLONG now;
+    ULONGLONG nearest = 0;
+    DWORD result;
+    int pending = 0;
+    struct held_wait *wait;
+
+    EnterCriticalSection(&watchdog.lock);
+    now = held_clock();
+    for (wait = watchdog.waits; wait != NULL; wait = wait->next) {
+      if (wait->deadline <= now) {
+        wait->cancelled = 1;
+        (void)CancelSynchronousIo(wait->thread);
+        wait->deadline = now + HELD_NODE_RETRY_UNITS;
+      }
+      if (!pending || wait->deadline < nearest) {
+        nearest = wait->deadline;
+        pending = 1;
+      }
+    }
+    watchdog.idle = !pending;
+    LeaveCriticalSection(&watchdog.lock);
+    /* The nearest deadline is after now and at most the bound away, so the
+     * wait in milliseconds, rounded up so that the thread does not wake
+     * before it, fits a DWORD and is not INFINITE. */
+    result = WaitForSingleObject(
+        watchdog.wake,
+        pending ? (DWORD)((nearest - now + HELD_UNITS_PER_MILLISECOND - 1) /
+                          HELD_UNITS_PER_MILLISECOND)
+                : INFINITE);
+    /* A wait that fails (WAIT_FAILED, which a handle that is not valid
+     * gives) would leave every later call with no thread to cancel it, and
+     * a loop that went on would spin, so the process stops: the event is
+     * this file's own and lives as long as the process, so a wait on it
+     * that fails is a defect.  NN_ASSERT's message goes to standard error,
+     * which a service has no console for, so it may be seen nowhere; the
+     * abort that follows is what ends the process, and what the service's
+     * recovery settings then act on. */
+    NN_ASSERT(result == WAIT_OBJECT_0 || result == WAIT_TIMEOUT,
+              "the watchdog's wait for its event failed");
+  }
+}
+
+/* Make the lock and the event and start the watchdog, once.  A failure
+ * undoes what was made, so that the next bounded call tries again, and says
+ * its error in *PARAMETER, which is a DWORD. */
+static BOOL CALLBACK start_watchdog(PINIT_ONCE once, PVOID parameter,
+                                    PVOID *context) {
+  HANDLE thread;
+  DWORD error;
+
+  (void)once;
+  (void)context;
+  InitializeCriticalSection(&watchdog.lock);
+  watchdog.wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+  if (watchdog.wake == NULL) {
+    *(DWORD *)parameter = GetLastError();
+    DeleteCriticalSection(&watchdog.lock);
+    return FALSE;
+  }
+  thread = CreateThread(NULL, 0, watch_held_waits, NULL, 0, NULL);
+  if (thread == NULL) {
+    error = GetLastError();
+    CloseHandle(watchdog.wake);
+    watchdog.wake = NULL;
+    DeleteCriticalSection(&watchdog.lock);
+    *(DWORD *)parameter = error;
+    return FALSE;
+  }
+  /* The thread is never joined, so nothing needs its handle. */
+  CloseHandle(thread);
+  return TRUE;
+}
+
+/* Register the calling thread, for the call it is about to make, with a
+ * deadline NN_HELD_NODE_WAIT_SECONDS from now.  Returns 0 once the call
+ * is registered, for the caller to deregister with held_wait_end, and the
+ * Win32 error of the step that failed otherwise, with *FAILED naming it:
+ * the call is then not made, since it could not be bounded.  The watchdog
+ * is woken only where it sleeps with no deadline: where it sleeps until
+ * one, that deadline is no later than this call's, since every deadline is
+ * the time of a registration or of a retry plus a wait no longer than this
+ * call's. */
+static unsigned long held_wait_begin(struct held_wait *wait,
+                                     const char **failed) {
+  DWORD error = ERROR_SUCCESS;
+  int wakes;
+
+  if (!InitOnceExecuteOnce(&watchdog.started, start_watchdog, &error, NULL)) {
+    *failed = "starting the thread that bounds the calls that wait";
+    return error != ERROR_SUCCESS ? error : ERROR_GEN_FAILURE;
+  }
+  /* CancelSynchronousIo asks for THREAD_TERMINATE on the handle it is
+   * given, and the pseudo handle GetCurrentThread answers is no handle
+   * another thread can use. */
+  if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
+                       GetCurrentProcess(), &wait->thread, THREAD_TERMINATE,
+                       FALSE, 0)) {
+    *failed = "DuplicateHandle";
+    return GetLastError();
+  }
+  wait->cancelled = 0;
+  EnterCriticalSection(&watchdog.lock);
+  wait->deadline = held_clock() + HELD_NODE_WAIT_UNITS;
+  wait->next = watchdog.waits;
+  watchdog.waits = wait;
+  wakes = watchdog.idle;
+  watchdog.idle = 0;
+  LeaveCriticalSection(&watchdog.lock);
+  if (wakes) {
+    /* The event is the watchdog's own and valid for the life of the
+     * process, so a SetEvent that fails is a defect and stops the process
+     * as a failed wait of the watchdog does: the call that registered
+     * would otherwise be one nothing will cancel. */
+    BOOL signalled = SetEvent(watchdog.wake);
+
+    NN_ASSERT(signalled, "the watchdog's event could not be set");
+  }
   return ERROR_SUCCESS;
 }
 
-/* The option of NtCreateFile that completes an open at once, with the status
- * below as a success, where the file has an oplock that the open would break,
- * in place of waiting for the holder of the oplock to let go, and that
- * status; the DDK headers name both. */
-#define NN_FILE_COMPLETE_IF_OPLOCKED 0x00000100UL
+/* The status an open that completes in spite of an oplock it would break
+ * answers (FILE_COMPLETE_IF_OPLOCKED), a success; the DDK headers name it. */
 #define NN_STATUS_OPLOCK_BREAK_IN_PROGRESS ((NTSTATUS)0x00000108L)
 
 /* A drive's root as a path the system takes literally: the \\?\ prefix,
@@ -1595,6 +1849,11 @@ unsigned long nn_node_entry(void *parent, const wchar_t *name, int mode,
 #define WALK_ROOT_PREFIX_CHARS 4
 #define WALK_DRIVE_CHARS 4
 #define WALK_ROOT_CHARS (WALK_ROOT_PREFIX_CHARS + WALK_DRIVE_CHARS)
+
+/* The flags the root of a drive is opened with: for backup intent, as every
+ * node is, and itself, never what it links to. */
+#define WALK_ROOT_FLAGS                                                        \
+  (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
 
 /* Whether the character is the letter of a drive. */
 static int is_drive_letter(wchar_t letter) {
@@ -1638,7 +1897,7 @@ unsigned long nn_walk_root(wchar_t letter, void **node, const char **failed) {
    * The two rights asked take no part in sharing, so the share mode given
    * keeps nothing from any other opener. */
   opened = CreateFileW(root, READ_CONTROL | FILE_READ_ATTRIBUTES, NODE_SHARE,
-                       NULL, OPEN_EXISTING, NODE_FLAGS, NULL);
+                       NULL, OPEN_EXISTING, WALK_ROOT_FLAGS, NULL);
   if (opened == INVALID_HANDLE_VALUE) {
     *failed = "CreateFileW";
     return GetLastError();
@@ -1653,7 +1912,7 @@ unsigned long nn_walk_entry(void *parent, const wchar_t *name, int read_data,
       (nn_nt_create_file)ntdll_export("NtCreateFile");
   size_t chars = wcslen(name);
   ACCESS_MASK access = READ_CONTROL | FILE_READ_ATTRIBUTES;
-  ULONG options = NN_FILE_OPEN_REPARSE_POINT;
+  ULONG options = FILE_OPEN_REPARSE_POINT;
   UNICODE_STRING entry;
   OBJECT_ATTRIBUTES attributes;
   IO_STATUS_BLOCK iosb;
@@ -1676,7 +1935,7 @@ unsigned long nn_walk_entry(void *parent, const wchar_t *name, int read_data,
      * ends the open at once, and is reported as the file being held open,
      * so that its holder cannot keep the service waiting. */
     access |= FILE_READ_DATA | SYNCHRONIZE;
-    options |= NN_FILE_SYNCHRONOUS_IO_NONALERT | NN_FILE_COMPLETE_IF_OPLOCKED;
+    options |= FILE_SYNCHRONOUS_IO_NONALERT | FILE_COMPLETE_IF_OPLOCKED;
   }
   entry.Buffer = (PWSTR)name;
   entry.Length = (USHORT)(chars * sizeof(WCHAR));
@@ -1688,10 +1947,10 @@ unsigned long nn_walk_entry(void *parent, const wchar_t *name, int read_data,
   attributes.Attributes = OBJ_CASE_INSENSITIVE;
   memset(&iosb, 0, sizeof iosb);
   /* The name is one entry of the directory the handle is open to, and a link
-   * is opened as the link itself (NN_FILE_OPEN_REPARSE_POINT), so nothing is
+   * is opened as the link itself (FILE_OPEN_REPARSE_POINT), so nothing is
    * resolved through one; its attributes say that it is one. */
   status = create_file(&opened, access, &attributes, &iosb, NULL,
-                       FILE_ATTRIBUTE_NORMAL, NODE_SHARE, NN_FILE_OPEN,
+                       FILE_ATTRIBUTE_NORMAL, NODE_SHARE, FILE_OPEN,
                        options, NULL, 0);
   if (status == NN_STATUS_OPLOCK_BREAK_IN_PROGRESS) {
     CloseHandle(opened);
@@ -1706,6 +1965,58 @@ unsigned long nn_walk_entry(void *parent, const wchar_t *name, int read_data,
   return ERROR_SUCCESS;
 }
 
+/* Deregister a call registered by held_wait_begin and release its thread
+ * handle.  Answers whether the watchdog cancelled the call.  The error of
+ * the call itself is read before this, which may change it. */
+static int held_wait_end(struct held_wait *wait) {
+  struct held_wait **link;
+  int cancelled;
+
+  EnterCriticalSection(&watchdog.lock);
+  for (link = &watchdog.waits; *link != NULL; link = &(*link)->next) {
+    if (*link == wait) {
+      *link = wait->next;
+      break;
+    }
+  }
+  cancelled = wait->cancelled;
+  LeaveCriticalSection(&watchdog.lock);
+  /* Nothing in the watchdog can reach the handle now: it is read only under
+   * the lock, from the list the call has left. */
+  CloseHandle(wait->thread);
+  wait->thread = NULL;
+  return cancelled;
+}
+
+/* The error a bounded call answers: the one the system gave it, or
+ * NN_NODE_HELD where it failed and the watchdog had cancelled it. */
+static unsigned long held_error(int cancelled, unsigned long error) {
+  return cancelled && error != ERROR_SUCCESS ? NN_NODE_HELD : error;
+}
+
+/* SetFileInformationByHandle, bounded: the status of the node's deletion
+ * and the like, which can wait on the holder of an oplock.  CALL names it in
+ * a failure. */
+static unsigned long
+set_information_held(void *node, FILE_INFO_BY_HANDLE_CLASS information_class,
+                     void *information, DWORD size, const char *call,
+                     const char **failed) {
+  struct held_wait wait;
+  unsigned long error = held_wait_begin(&wait, failed);
+  BOOL done;
+
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  done = SetFileInformationByHandle(node, information_class, information, size);
+  error = done ? ERROR_SUCCESS : GetLastError();
+  error = held_error(held_wait_end(&wait), error);
+  if (error != ERROR_SUCCESS) {
+    *failed = call;
+  }
+  return error;
+}
+
 /* The flags of a rename that replaces: an entry of the new name is replaced,
  * and one that is read-only is too, which needs the right to write its
  * attributes, and with POSIX semantics, so that the replaced name goes at
@@ -1717,29 +2028,38 @@ unsigned long nn_walk_entry(void *parent, const wchar_t *name, int read_data,
 #define NN_FILE_RENAME_POSIX_SEMANTICS 0x00000002UL
 #define NN_FILE_RENAME_IGNORE_READONLY_ATTRIBUTE 0x00000040UL
 
-/* The argument NtSetInformationFile takes to rename with flags: the layout
- * of FILE_RENAME_INFORMATION_EX of the Windows SDK's ntifs.h, whose flags
- * are the first field, and which MinGW's headers lack.  The name is taken
+/* The argument NtSetInformationFile takes to rename: the layout of both
+ * FILE_RENAME_INFORMATION_EX, whose flags are the first field, and
+ * FILE_RENAME_INFORMATION, whose first field is the one byte that says
+ * whether an entry of the name is replaced, so that the same flags value
+ * of 1 asks for that.  MinGW's headers have neither.  The name is taken
  * relative to root_directory. */
-typedef struct nn_file_rename_information_ex {
+typedef struct nn_file_rename_information {
   ULONG flags;
   HANDLE root_directory;
   ULONG file_name_length;
   WCHAR file_name[1];
-} nn_file_rename_information_ex;
+} nn_file_rename_information;
 
-unsigned long nn_node_rename(void *node, void *directory, const wchar_t *name,
-                             const char **failed) {
+/* Rename the file the node is to the entry NAME of DIRECTORY with the
+ * information class and flags given, which CALL names in a failure. */
+static unsigned long rename_with(void *node, void *directory,
+                                 const wchar_t *name, ULONG flags,
+                                 ULONG information_class, const char *call,
+                                 const char **failed) {
   nn_nt_set_information_file set_information_file =
       (nn_nt_set_information_file)ntdll_export("NtSetInformationFile");
   size_t chars = wcslen(name);
   /* The structure holds the first character of the name, so the buffer is
    * its size and the bytes of the name, which is one character more than
    * the name needs. */
-  size_t bytes = sizeof(nn_file_rename_information_ex) + chars * sizeof(WCHAR);
-  nn_file_rename_information_ex *information;
+  size_t bytes = sizeof(nn_file_rename_information) + chars * sizeof(WCHAR);
+  nn_file_rename_information *information;
+  struct held_wait wait;
   IO_STATUS_BLOCK iosb;
   NTSTATUS status;
+  unsigned long error;
+  int held;
 
   *failed = NULL;
   if (set_information_file == NULL) {
@@ -1755,21 +2075,42 @@ unsigned long nn_node_rename(void *node, void *directory, const wchar_t *name,
     *failed = "LocalAlloc";
     return GetLastError();
   }
-  information->flags = NN_FILE_RENAME_REPLACE_IF_EXISTS |
-                       NN_FILE_RENAME_POSIX_SEMANTICS |
-                       NN_FILE_RENAME_IGNORE_READONLY_ATTRIBUTE;
+  information->flags = flags;
   information->root_directory = directory;
   information->file_name_length = (ULONG)(chars * sizeof(WCHAR));
   wmemcpy(information->file_name, name, chars);
+  error = held_wait_begin(&wait, failed);
+  if (error != ERROR_SUCCESS) {
+    LocalFree(information);
+    return error;
+  }
   memset(&iosb, 0, sizeof iosb);
   status = set_information_file(node, &iosb, information, (ULONG)bytes,
-                                 NN_FILE_RENAME_INFORMATION_EX);
+                                 information_class);
+  held = held_wait_end(&wait);
   LocalFree(information);
   if (status < 0) {
-    *failed = "NtSetInformationFile(FileRenameInformationEx)";
-    return dos_error(status);
+    *failed = call;
+    return held_error(held, dos_error(status));
   }
   return ERROR_SUCCESS;
+}
+
+unsigned long nn_node_rename(void *node, void *directory, const wchar_t *name,
+                             const char **failed) {
+  return rename_with(node, directory, name,
+                     NN_FILE_RENAME_REPLACE_IF_EXISTS |
+                         NN_FILE_RENAME_POSIX_SEMANTICS |
+                         NN_FILE_RENAME_IGNORE_READONLY_ATTRIBUTE,
+                     NN_FILE_RENAME_INFORMATION_EX,
+                     "NtSetInformationFile(FileRenameInformationEx)", failed);
+}
+
+unsigned long nn_node_rename_plain(void *node, void *directory,
+                                   const wchar_t *name, const char **failed) {
+  return rename_with(node, directory, name, NN_FILE_RENAME_REPLACE_IF_EXISTS,
+                     NN_FILE_RENAME_INFORMATION,
+                     "NtSetInformationFile(FileRenameInformation)", failed);
 }
 
 /* The class of SetFileInformationByHandle that takes a
@@ -1793,26 +2134,80 @@ unsigned long nn_node_delete(void *node, const char **failed) {
   disposition.flags = NN_FILE_DISPOSITION_FLAG_DELETE |
                       NN_FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
                       NN_FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
-  if (!SetFileInformationByHandle(
-          node, (FILE_INFO_BY_HANDLE_CLASS)NN_FILE_DISPOSITION_INFO_EX_CLASS,
-          &disposition, sizeof disposition)) {
-    *failed = "SetFileInformationByHandle(FileDispositionInfoEx)";
+  return set_information_held(
+      node, (FILE_INFO_BY_HANDLE_CLASS)NN_FILE_DISPOSITION_INFO_EX_CLASS,
+      &disposition, sizeof disposition,
+      "SetFileInformationByHandle(FileDispositionInfoEx)", failed);
+}
+
+unsigned long nn_node_delete_plain(void *node, const char **failed) {
+  BY_HANDLE_FILE_INFORMATION information;
+  FILE_DISPOSITION_INFO disposition;
+  unsigned long error;
+  int cleared = 0;
+
+  *failed = NULL;
+  if (!GetFileInformationByHandle(node, &information)) {
+    *failed = "GetFileInformationByHandle";
     return GetLastError();
   }
-  return ERROR_SUCCESS;
+  /* A read-only node is refused the plain deletion, so the attribute is
+   * cleared first, through the handle, on a node that has it. */
+  if ((information.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
+    error = nn_node_set_read_only(node, 0, failed);
+    if (error != ERROR_SUCCESS) {
+      return error;
+    }
+    cleared = 1;
+  }
+  disposition.DeleteFile = TRUE;
+  error = set_information_held(
+      node, FileDispositionInfo, &disposition, sizeof disposition,
+      "SetFileInformationByHandle(FileDispositionInfo)", failed);
+  if (error != ERROR_SUCCESS && cleared) {
+    const char *ignored = NULL;
+
+    /* A node that stays is left as it was found: the attribute is put back,
+     * and a failure to do that is not what the caller is told. */
+    (void)nn_node_set_read_only(node, 1, &ignored);
+  }
+  return error;
 }
 
 /* The most bytes one ReadFile or WriteFile is asked for: each takes a
  * 32-bit count. */
 #define NODE_IO_CHUNK_BYTES (1UL << 20)
 
-/* The attributes a file's or a directory's own can be set to: the others
- * (directory, reparse point, compression and the like) describe what the
- * node is and are refused to a call that sets them. */
+/* The attributes a call can set on a node, whether it is a file or a
+ * directory: the others (directory, reparse point, compression and the
+ * like) describe what the node is and are refused to a call that sets them. */
 #define NODE_SETTABLE_ATTRIBUTES                                               \
   (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |   \
    FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_TEMPORARY |                         \
    FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED)
+
+unsigned long nn_node_reopen(void *node, unsigned long access,
+                             void **reopened, const char **failed) {
+  /* An empty name relative to a node's handle names that node: this is the
+   * open ReOpenFile makes, made through open_object so that it completes
+   * on an oplock as every other open does, which ReOpenFile does not ask
+   * for. */
+  UNICODE_STRING itself;
+  HANDLE again = NULL;
+  unsigned long error;
+
+  *reopened = NULL;
+  *failed = NULL;
+  itself.Buffer = L"";
+  itself.Length = 0;
+  itself.MaximumLength = 0;
+  error = open_object(node, &itself, 0, (ACCESS_MASK)access | SYNCHRONIZE,
+                      NULL, FILE_OPEN, NODE_OPEN_OPTIONS, &again, failed);
+  if (error == ERROR_SUCCESS) {
+    *reopened = again;
+  }
+  return error;
+}
 
 unsigned long nn_node_size(void *node, unsigned long long *size,
                            const char **failed) {
@@ -1837,17 +2232,34 @@ unsigned long nn_node_read_into(void *node, void *buffer,
                                 unsigned long long *got, const char **failed) {
   unsigned char *into = buffer;
   unsigned long long done = 0;
+  LARGE_INTEGER start;
 
   *got = 0;
   *failed = NULL;
+  /* A handle keeps a file position, which another call through it may have
+   * moved, so a read says where it starts. */
+  start.QuadPart = 0;
+  if (!SetFilePointerEx(node, start, NULL, FILE_BEGIN)) {
+    *failed = "SetFilePointerEx";
+    return GetLastError();
+  }
   while (done < length) {
     unsigned long long left = length - done;
     DWORD want = left > NODE_IO_CHUNK_BYTES ? NODE_IO_CHUNK_BYTES : (DWORD)left;
     DWORD read_now = 0;
+    struct held_wait wait;
+    unsigned long error = held_wait_begin(&wait, failed);
+    BOOL done_now;
 
-    if (!ReadFile(node, into + (size_t)done, want, &read_now, NULL)) {
+    if (error != ERROR_SUCCESS) {
+      return error;
+    }
+    done_now = ReadFile(node, into + (size_t)done, want, &read_now, NULL);
+    error = done_now ? ERROR_SUCCESS : GetLastError();
+    error = held_error(held_wait_end(&wait), error);
+    if (error != ERROR_SUCCESS) {
       *failed = "ReadFile";
-      return GetLastError();
+      return error;
     }
     if (read_now == 0) {
       break;
@@ -1856,6 +2268,25 @@ unsigned long nn_node_read_into(void *node, void *buffer,
   }
   *got = done;
   return ERROR_SUCCESS;
+}
+
+/* SetEndOfFile at the position of the handle, bounded: it can wait for the
+ * holder of an oplock as a write can. */
+static unsigned long set_end_of_file_held(void *node, const char **failed) {
+  struct held_wait wait;
+  unsigned long error = held_wait_begin(&wait, failed);
+  BOOL done;
+
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  done = SetEndOfFile(node);
+  error = done ? ERROR_SUCCESS : GetLastError();
+  error = held_error(held_wait_end(&wait), error);
+  if (error != ERROR_SUCCESS) {
+    *failed = "SetEndOfFile";
+  }
+  return error;
 }
 
 unsigned long nn_node_write(void *node, const void *bytes,
@@ -1874,20 +2305,30 @@ unsigned long nn_node_write(void *node, const void *bytes,
     unsigned long long left = length - done;
     DWORD want = left > NODE_IO_CHUNK_BYTES ? NODE_IO_CHUNK_BYTES : (DWORD)left;
     DWORD written = 0;
+    struct held_wait wait;
+    unsigned long error = held_wait_begin(&wait, failed);
+    BOOL done_now;
 
-    if (!WriteFile(node, from + (size_t)done, want, &written, NULL)) {
+    if (error != ERROR_SUCCESS) {
+      return error;
+    }
+    done_now = WriteFile(node, from + (size_t)done, want, &written, NULL);
+    error = done_now ? ERROR_SUCCESS : GetLastError();
+    error = held_error(held_wait_end(&wait), error);
+    if (error != ERROR_SUCCESS) {
       *failed = "WriteFile";
-      return GetLastError();
+      return error;
+    }
+    /* A write that succeeds and takes nothing would repeat for ever. */
+    if (written == 0) {
+      *failed = "WriteFile";
+      return ERROR_WRITE_FAULT;
     }
     done += written;
   }
   /* The file ends where the write did, so a shorter content than the file
    * had leaves none of the old tail. */
-  if (!SetEndOfFile(node)) {
-    *failed = "SetEndOfFile";
-    return GetLastError();
-  }
-  return ERROR_SUCCESS;
+  return set_end_of_file_held(node, failed);
 }
 
 unsigned long nn_node_set_read_only(void *node, int read_only,
@@ -2015,20 +2456,23 @@ static int buffer_too_small(NTSTATUS status) {
          status == NN_STATUS_BUFFER_TOO_SMALL;
 }
 
-/* Ask for the node's links in a buffer of SIZE bytes, in *BUFFER for the
- * caller to release with LocalFree, doubling SIZE and asking again until
- * the answer fits.  *USED is the bytes of the answer. */
-static unsigned long query_links(void *node,
-                                 nn_nt_query_information_file query,
-                                 BYTE **buffer, size_t *used,
-                                 const char **failed) {
+/* Ask for the node's information of the class given in a buffer of SIZE
+ * bytes, in *BUFFER for the caller to release with LocalFree, doubling SIZE
+ * and asking again until the answer fits.  *USED is the bytes of the
+ * answer.  A status other than one that says the buffer is too small is
+ * left in *STATUS with the error that stands for it as the result. */
+static unsigned long query_information(void *node,
+                                       nn_nt_query_information_file query,
+                                       ULONG information_class, BYTE **buffer,
+                                       size_t *used, NTSTATUS *status,
+                                       const char **failed) {
   size_t size = LINKS_INITIAL_BYTES;
 
   *buffer = NULL;
   *used = 0;
+  *status = 0;
   while (1) {
     IO_STATUS_BLOCK iosb;
-    NTSTATUS status;
 
     *buffer = LocalAlloc(LMEM_FIXED, size);
     if (*buffer == NULL) {
@@ -2036,17 +2480,16 @@ static unsigned long query_links(void *node,
       return GetLastError();
     }
     memset(&iosb, 0, sizeof iosb);
-    status = query(node, &iosb, *buffer, (ULONG)size,
-                   NN_FILE_HARD_LINK_INFORMATION);
-    if (status >= 0) {
+    *status = query(node, &iosb, *buffer, (ULONG)size, information_class);
+    if (*status >= 0) {
       *used = (size_t)iosb.Information;
       return ERROR_SUCCESS;
     }
     LocalFree(*buffer);
     *buffer = NULL;
-    if (!buffer_too_small(status)) {
+    if (!buffer_too_small(*status)) {
       *failed = "NtQueryInformationFile";
-      return dos_error(status);
+      return dos_error(*status);
     }
     if (size >= LINKS_MAXIMUM_BYTES) {
       *failed = "NtQueryInformationFile";
@@ -2063,6 +2506,7 @@ unsigned long nn_node_link_parents(void *node, unsigned long long **parents,
       (nn_nt_query_information_file)ntdll_export("NtQueryInformationFile");
   BYTE *buffer = NULL;
   size_t used = 0;
+  NTSTATUS status = 0;
   size_t offset = LINKS_FIRST_ENTRY_OFFSET;
   ULONG entries = 0;
   ULONG next = 0;
@@ -2077,7 +2521,8 @@ unsigned long nn_node_link_parents(void *node, unsigned long long **parents,
     *failed = "NtQueryInformationFile";
     return ERROR_PROC_NOT_FOUND;
   }
-  error = query_links(node, query, &buffer, &used, failed);
+  error = query_information(node, query, NN_FILE_HARD_LINK_INFORMATION, &buffer,
+                            &used, &status, failed);
   if (error != ERROR_SUCCESS) {
     return error;
   }
@@ -2117,12 +2562,67 @@ unsigned long nn_node_link_parents(void *node, unsigned long long **parents,
   return ERROR_SUCCESS;
 }
 
+/* The information class of NtQueryVolumeInformationFile that says what
+ * kind of device a volume is on (FileFsDeviceInformation), and its answer's
+ * layout and the characteristic that marks a remote file system: a
+ * network share, whose file system name is that of the server's, an NTFS
+ * one among them.  The values are those of the Windows SDK's ntifs.h and
+ * wdm.h, fixed ABI. */
+enum { NN_FILE_FS_DEVICE_INFORMATION = 4 };
+#define NN_FILE_REMOTE_DEVICE 0x00000010UL
+
+typedef struct nn_file_fs_device_information {
+  ULONG device_type;
+  ULONG characteristics;
+} nn_file_fs_device_information;
+
+typedef NTSTATUS(NTAPI *nn_nt_query_volume_information_file)(HANDLE,
+                                                             PIO_STATUS_BLOCK,
+                                                             PVOID, ULONG,
+                                                             ULONG);
+
+/* Whether the volume the node is on is a remote one, to *remote. */
+static unsigned long volume_is_remote(void *node, int *remote,
+                                      const char **failed) {
+  nn_nt_query_volume_information_file query =
+      (nn_nt_query_volume_information_file)ntdll_export(
+          "NtQueryVolumeInformationFile");
+  nn_file_fs_device_information device;
+  IO_STATUS_BLOCK iosb;
+  NTSTATUS status;
+
+  *remote = 0;
+  if (query == NULL) {
+    *failed = "NtQueryVolumeInformationFile";
+    return ERROR_PROC_NOT_FOUND;
+  }
+  memset(&iosb, 0, sizeof iosb);
+  status = query(node, &iosb, &device, sizeof device,
+                 NN_FILE_FS_DEVICE_INFORMATION);
+  if (status < 0) {
+    *failed = "NtQueryVolumeInformationFile";
+    return dos_error(status);
+  }
+  *remote = (device.characteristics & NN_FILE_REMOTE_DEVICE) != 0;
+  return ERROR_SUCCESS;
+}
+
 unsigned long nn_node_volume(void *node, int *kind, const char **failed) {
   /* A volume's file system name is at most MAX_PATH characters. */
   WCHAR name[MAX_PATH + 1];
+  int remote = 0;
+  unsigned long error;
 
   *kind = NN_VOLUME_OTHER;
   *failed = NULL;
+  error = volume_is_remote(node, &remote, failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  if (remote) {
+    *kind = NN_VOLUME_REMOTE;
+    return ERROR_SUCCESS;
+  }
   if (!GetVolumeInformationByHandleW(node, NULL, 0, NULL, NULL, NULL, name,
                                      sizeof name / sizeof name[0])) {
     *failed = "GetVolumeInformationByHandleW";
@@ -2388,32 +2888,402 @@ unsigned long nn_node_set_security(void *node, void *descriptor,
                                    const char **failed) {
   PSID owner = NULL;
   PACL dacl = NULL;
+  struct held_wait wait;
   unsigned long error;
+  BOOL done;
 
   *failed = NULL;
   error = descriptor_parts(descriptor, &owner, &dacl, failed);
   if (error != ERROR_SUCCESS) {
     return error;
   }
-  /* The kernel call sets the node the handle is open to and nothing more,
-   * where SetSecurityInfo passes the inheritable entries of a DACL on to
-   * the node's existing children by walking them itself: the entries of a
-   * directory are handed over through handles of their own, so the walk
-   * must be the only thing that writes them.  Microsoft advises against
-   * this call for file system objects because it skips that inheritance
-   * handling: merging the parent's inheritable entries, passing them down
-   * and marking the DACL as inherited.  Each DACL written here is
-   * protected and holds no inherited entry, and nothing is to be passed
-   * down, so none of that applies. */
-  if (!SetKernelObjectSecurity(node,
-                               (owner ? OWNER_SECURITY_INFORMATION : 0) |
-                                   DACL_SECURITY_INFORMATION |
-                                   PROTECTED_DACL_SECURITY_INFORMATION,
-                               descriptor)) {
-    *failed = "SetKernelObjectSecurity";
-    return GetLastError();
+  /* The kernel call writes the list to the node the handle is open to and
+   * passes none of its entries to the node's existing children, where
+   * SetSecurityInfo passes the inheritable entries of a DACL on to them by
+   * walking them itself: the entries of a directory are handed over through
+   * handles of their own, so the walk must be the only thing that writes
+   * them.  What the system does to a child is to freeze the entries it
+   * inherited from the directory: they become the child's own and its list
+   * is protected, with no entry added or removed, so a walk that changes a
+   * directory's children reaches each child before it changes the
+   * directory.  Microsoft advises against this call for file system
+   * objects because it skips the inheritance handling of the other two:
+   * merging the parent's inheritable entries, passing them down and
+   * marking the DACL as inherited.  Each DACL written here is protected and
+   * holds no inherited entry, and nothing is to be passed down, so none of
+   * that applies.  The call can wait for the holder of an oplock on the
+   * node, as a deletion can, and is bounded. */
+  error = held_wait_begin(&wait, failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
   }
-  return ERROR_SUCCESS;
+  done = SetKernelObjectSecurity(node,
+                                 (owner ? OWNER_SECURITY_INFORMATION : 0) |
+                                     DACL_SECURITY_INFORMATION |
+                                     PROTECTED_DACL_SECURITY_INFORMATION,
+                                 descriptor);
+  error = done ? ERROR_SUCCESS : GetLastError();
+  error = held_error(held_wait_end(&wait), error);
+  if (error != ERROR_SUCCESS) {
+    *failed = "SetKernelObjectSecurity";
+  }
+  return error;
+}
+
+/* The information class that lists a file's streams (FileStreamInformation)
+ * and the layout of an entry of the answer: the offset of the next entry and
+ * the length of the name in bytes, 32 bits each, the stream's size and its
+ * allocation size, 64 bits each, and the name, which is a colon, the stream's
+ * name, a colon and its type, as ":nova.exec:$DATA", and "::$DATA" for the
+ * data of the file itself.  The layout is the kernel's, which no header
+ * gives. */
+enum { NN_FILE_STREAM_INFORMATION = 22 };
+#define STREAM_NEXT_OFFSET 0
+#define STREAM_NAME_LENGTH_OFFSET 4
+#define STREAM_NAME_OFFSET 24
+
+/* The type a stream of data has in the name the listing gives it. */
+#define STREAM_DATA_TYPE L"$DATA"
+#define STREAM_DATA_TYPE_CHARS 5
+
+/* Whether the stream the listing names with the CHARS characters of NAME is
+ * a named stream of data, and how many characters its own name has, to
+ * *OWN, where the first is the colon after the name's start: the file's
+ * unnamed data and a directory's index are no stream a file has to lose. */
+static int named_data_stream(const WCHAR *name, size_t chars, size_t *own) {
+  size_t end = 1;
+
+  if (chars < 2 || name[0] != L':') {
+    return 0;
+  }
+  while (end < chars && name[end] != L':') {
+    end++;
+  }
+  if (end == 1 || end >= chars ||
+      chars - end - 1 != STREAM_DATA_TYPE_CHARS ||
+      wmemcmp(name + end + 1, STREAM_DATA_TYPE, STREAM_DATA_TYPE_CHARS) != 0) {
+    return 0;
+  }
+  *own = end - 1;
+  return 1;
+}
+
+/* Delete the stream the listing names with the CHARS characters of NAME, a
+ * stream of the file the node is, through a handle opened relative to the
+ * node and by no path: a POSIX deletion, or the plain one where the system
+ * lacks it. */
+static unsigned long delete_stream(void *node, const WCHAR *name,
+                                   size_t chars, const char **failed) {
+  UNICODE_STRING stream;
+  HANDLE opened = NULL;
+  unsigned long error;
+
+  stream.Buffer = (PWSTR)name;
+  stream.Length = (USHORT)(chars * sizeof(WCHAR));
+  stream.MaximumLength = stream.Length;
+  error = open_object(node, &stream, 0, DELETE | SYNCHRONIZE, NULL, FILE_OPEN,
+                      NODE_OPEN_OPTIONS | FILE_NON_DIRECTORY_FILE, &opened,
+                      failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  error = nn_node_delete(opened, failed);
+  if (error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_FUNCTION ||
+      error == ERROR_INVALID_PARAMETER) {
+    FILE_DISPOSITION_INFO disposition;
+
+    disposition.DeleteFile = TRUE;
+    error = set_information_held(
+        opened, FileDispositionInfo, &disposition, sizeof disposition,
+        "SetFileInformationByHandle(FileDispositionInfo)", failed);
+  }
+  CloseHandle(opened);
+  return error;
+}
+
+/* Make the stream the listing names with the CHARS characters of NAME, a
+ * stream of the file the node is, hold exactly the LENGTH bytes of CONTENT,
+ * through a handle opened relative to the node and by no path. */
+static unsigned long rewrite_stream(void *node, const WCHAR *name,
+                                    size_t chars, const void *content,
+                                    unsigned long long length,
+                                    const char **failed) {
+  UNICODE_STRING stream;
+  HANDLE opened = NULL;
+  unsigned long error;
+
+  stream.Buffer = (PWSTR)name;
+  stream.Length = (USHORT)(chars * sizeof(WCHAR));
+  stream.MaximumLength = stream.Length;
+  error = open_object(node, &stream, 0, FILE_WRITE_DATA | SYNCHRONIZE, NULL,
+                      FILE_OPEN, NODE_OPEN_OPTIONS | FILE_NON_DIRECTORY_FILE,
+                      &opened, failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  error = nn_node_write(opened, content, length, failed);
+  CloseHandle(opened);
+  return error;
+}
+
+/* Whether the NAME of OWN characters is the name of the stream KEEP: NTFS
+ * names streams without regard to case. */
+static int is_kept_stream(const wchar_t *keep, const WCHAR *name, size_t own) {
+  return keep != NULL && wcslen(keep) == own && own <= (size_t)INT_MAX &&
+         CompareStringOrdinal(keep, (int)own, name, (int)own, TRUE) ==
+             CSTR_EQUAL;
+}
+
+/* Delete every named stream of data of the file the node is but the one
+ * called KEEP (NULL for none), as the listing gives them, and make that one
+ * hold exactly the LENGTH bytes of CONTENT. */
+static unsigned long delete_streams(void *node, const wchar_t *keep,
+                                    const void *content,
+                                    unsigned long long length,
+                                    const char **failed) {
+  nn_nt_query_information_file query =
+      (nn_nt_query_information_file)ntdll_export("NtQueryInformationFile");
+  BYTE *buffer = NULL;
+  size_t used = 0;
+  size_t offset = 0;
+  NTSTATUS status = 0;
+  unsigned long error;
+  int more = 1;
+
+  if (query == NULL) {
+    *failed = "NtQueryInformationFile";
+    return ERROR_PROC_NOT_FOUND;
+  }
+  error = query_information(node, query, NN_FILE_STREAM_INFORMATION, &buffer,
+                            &used, &status, failed);
+  if (error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_FUNCTION ||
+      error == ERROR_INVALID_PARAMETER) {
+    /* A volume without streams has none to delete. */
+    return ERROR_SUCCESS;
+  }
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  while (more && error == ERROR_SUCCESS && offset + STREAM_NAME_OFFSET <= used) {
+    ULONG next = 0;
+    ULONG name_bytes = 0;
+    const WCHAR *name;
+    size_t chars;
+    size_t own = 0;
+
+    memcpy(&next, buffer + offset + STREAM_NEXT_OFFSET, sizeof next);
+    memcpy(&name_bytes, buffer + offset + STREAM_NAME_LENGTH_OFFSET,
+           sizeof name_bytes);
+    if (name_bytes % sizeof(WCHAR) != 0 ||
+        name_bytes > used - offset - STREAM_NAME_OFFSET) {
+      *failed = "NtQueryInformationFile";
+      error = ERROR_INVALID_DATA;
+      break;
+    }
+    chars = name_bytes / sizeof(WCHAR);
+    /* The buffer is aligned for a wide character, and the name sits at a
+     * multiple of 8 from its start. */
+    name = (const WCHAR *)(buffer + offset + STREAM_NAME_OFFSET);
+    if (named_data_stream(name, chars, &own)) {
+      error = is_kept_stream(keep, name + 1, own)
+                  ? rewrite_stream(node, name, chars, content, length, failed)
+                  : delete_stream(node, name, chars, failed);
+    }
+    more = next != 0;
+    if (more && (next < STREAM_NAME_OFFSET || next > used - offset)) {
+      *failed = "NtQueryInformationFile";
+      error = ERROR_INVALID_DATA;
+    }
+    offset += next;
+  }
+  LocalFree(buffer);
+  return error;
+}
+
+/* The layout of an entry of a file's extended attributes, which
+ * NtQueryEaFile lists and NtSetEaFile takes (FILE_FULL_EA_INFORMATION): the
+ * offset of the next entry, 32 bits, flags, one byte, the length of the
+ * name, one byte, the length of the value, 16 bits, and the name, ended by a
+ * NUL, then the value.  Each entry starts at a multiple of 4 bytes.  An
+ * attribute is deleted by setting it with a value of no length. */
+#define EA_NEXT_OFFSET 0
+#define EA_NAME_LENGTH_OFFSET 5
+#define EA_NAME_OFFSET 8
+#define EA_ALIGN 4
+
+typedef NTSTATUS(NTAPI *nn_nt_query_ea_file)(HANDLE, PIO_STATUS_BLOCK, PVOID,
+                                             ULONG, BOOLEAN, PVOID, ULONG,
+                                             PULONG, BOOLEAN);
+typedef NTSTATUS(NTAPI *nn_nt_set_ea_file)(HANDLE, PIO_STATUS_BLOCK, PVOID,
+                                           ULONG);
+
+/* The names that start the extended attributes only the kernel sets and
+ * deletes: user mode is refused both, and code integrity tags a file that
+ * has run with one.  They are not a build's to leave nor the service's to
+ * remove. */
+#define EA_KERNEL_PREFIX "$KERNEL."
+
+/* Whether the extended attribute named by the NAME_CHARS bytes of NAME is
+ * one the kernel's (EA_KERNEL_PREFIX), compared without regard to case. */
+static int kernel_attribute(const BYTE *name, size_t name_chars) {
+  static const char prefix[] = EA_KERNEL_PREFIX;
+  size_t prefix_chars = sizeof prefix - 1;
+  size_t at;
+
+  if (name_chars < prefix_chars) {
+    return 0;
+  }
+  for (at = 0; at < prefix_chars; at++) {
+    BYTE letter = name[at];
+
+    if (letter >= 'a' && letter <= 'z') {
+      letter = (BYTE)(letter - 'a' + 'A');
+    }
+    if (letter != (BYTE)prefix[at]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* The size of a deleting entry for a name of NAME_CHARS bytes: what the
+ * layout above holds, up to a multiple of EA_ALIGN. */
+static size_t ea_delete_size(size_t name_chars) {
+  return (EA_NAME_OFFSET + name_chars + 1 + EA_ALIGN - 1) / EA_ALIGN *
+         EA_ALIGN;
+}
+
+/* Delete every extended attribute of the file the node is but those of the
+ * kernel (kernel_attribute).  A file or a volume that has none is not an
+ * error. */
+static unsigned long delete_extended_attributes(void *node,
+                                                const char **failed) {
+  nn_nt_query_ea_file query =
+      (nn_nt_query_ea_file)ntdll_export("NtQueryEaFile");
+  nn_nt_set_ea_file set = (nn_nt_set_ea_file)ntdll_export("NtSetEaFile");
+  BYTE *listing = NULL;
+  BYTE *deleting;
+  size_t size = LINKS_INITIAL_BYTES;
+  size_t used = 0;
+  size_t capacity;
+  size_t offset = 0;
+  size_t written = 0;
+  size_t last = 0;
+  IO_STATUS_BLOCK iosb;
+  NTSTATUS status;
+  unsigned long error = ERROR_SUCCESS;
+  int more = 1;
+
+  if (query == NULL || set == NULL) {
+    *failed = "NtQueryEaFile";
+    return ERROR_PROC_NOT_FOUND;
+  }
+  while (1) {
+    listing = LocalAlloc(LMEM_FIXED, size);
+    if (listing == NULL) {
+      *failed = "LocalAlloc";
+      return GetLastError();
+    }
+    memset(&iosb, 0, sizeof iosb);
+    status = query(node, &iosb, listing, (ULONG)size, FALSE, NULL, 0, NULL,
+                   TRUE);
+    if (status >= 0) {
+      used = (size_t)iosb.Information;
+      break;
+    }
+    LocalFree(listing);
+    listing = NULL;
+    if (status == NN_STATUS_NO_EAS_ON_FILE ||
+        status == NN_STATUS_EAS_NOT_SUPPORTED ||
+        status == NN_STATUS_NO_MORE_EAS) {
+      return ERROR_SUCCESS;
+    }
+    if (!buffer_too_small(status)) {
+      *failed = "NtQueryEaFile";
+      return dos_error(status);
+    }
+    if (size >= LINKS_MAXIMUM_BYTES) {
+      *failed = "NtQueryEaFile";
+      return ERROR_INSUFFICIENT_BUFFER;
+    }
+    size *= 2;
+  }
+  /* An entry that deletes is no larger than the entry it is made from, but
+   * for the padding of the last, which is less than EA_ALIGN bytes. */
+  capacity = used + EA_ALIGN;
+  deleting = LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, capacity);
+  if (deleting == NULL) {
+    *failed = "LocalAlloc";
+    error = GetLastError();
+    LocalFree(listing);
+    return error;
+  }
+  while (more && offset + EA_NAME_OFFSET <= used) {
+    ULONG next = 0;
+    size_t name_chars = listing[offset + EA_NAME_LENGTH_OFFSET];
+    size_t entry = ea_delete_size(name_chars);
+
+    memcpy(&next, listing + offset + EA_NEXT_OFFSET, sizeof next);
+    if (offset + EA_NAME_OFFSET + name_chars + 1 > used ||
+        written + entry > capacity ||
+        (next != 0 && (next < EA_NAME_OFFSET || next > used - offset))) {
+      *failed = "NtQueryEaFile";
+      error = ERROR_INVALID_DATA;
+      break;
+    }
+    /* The flags and the value's length stay zero, and so does the NUL that
+     * ends the name, in the zeroed buffer. */
+    if (!kernel_attribute(listing + offset + EA_NAME_OFFSET, name_chars)) {
+      if (written > 0) {
+        ULONG distance = (ULONG)(written - last);
+
+        memcpy(deleting + last + EA_NEXT_OFFSET, &distance, sizeof distance);
+      }
+      deleting[written + EA_NAME_LENGTH_OFFSET] = (BYTE)name_chars;
+      memcpy(deleting + written + EA_NAME_OFFSET,
+             listing + offset + EA_NAME_OFFSET, name_chars);
+      last = written;
+      written += entry;
+    }
+    more = next != 0;
+    offset += next;
+  }
+  if (error == ERROR_SUCCESS && written > 0) {
+    struct held_wait wait;
+    int held;
+
+    error = held_wait_begin(&wait, failed);
+    if (error == ERROR_SUCCESS) {
+      memset(&iosb, 0, sizeof iosb);
+      status = set(node, &iosb, deleting, (ULONG)written);
+      held = held_wait_end(&wait);
+      if (status < 0) {
+        *failed = "NtSetEaFile";
+        error = held_error(held, dos_error(status));
+      }
+    }
+  }
+  LocalFree(deleting);
+  LocalFree(listing);
+  return error;
+}
+
+unsigned long nn_node_strip(void *node, const wchar_t *keep,
+                            const void *content, unsigned long long length,
+                            const char **failed) {
+  unsigned long error;
+
+  *failed = NULL;
+  error = delete_streams(node, keep, content, length, failed);
+  if (error == ERROR_SUCCESS) {
+    error = delete_extended_attributes(node, failed);
+  }
+  /* A volume without streams or extended attributes is no failure, though
+   * the call that found so named itself. */
+  if (error == ERROR_SUCCESS) {
+    *failed = NULL;
+  }
+  return error;
 }
 
 /* The final name of the file or directory the handle is open to, as the

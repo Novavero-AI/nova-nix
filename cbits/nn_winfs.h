@@ -12,6 +12,8 @@
 
 #include <wchar.h>
 
+#include "nn_status.h"
+
 /* Make an EMPTY directory's namespace case-sensitive (the NTFS
  * per-directory flag, the same mechanism WSL uses to host Linux trees).
  * Returns 1 on success, 0 when refused or unsupported - a non-NTFS
@@ -258,7 +260,42 @@ unsigned long nn_account_is_administrator(const wchar_t *sid, int *member,
  * done through that handle, so what is read and what is written are one
  * file even where a name changes between the two.  Each returns 0, or the
  * Win32 error code of the call that failed, with *failed naming that call
- * (a static string).  A node's handle is released with CloseHandle. */
+ * (a static string).  A node's handle is released with CloseHandle.
+ *
+ * Every open of a node, nn_node_reopen's included, asks for
+ * FILE_COMPLETE_IF_OPLOCKED, so an open that conflicts with an oplock
+ * another process holds completes while the break is pending, in place of
+ * waiting for the holder to acknowledge it.  That is all it does, and only
+ * for the open: a call on the handle that conflicts with the oplock, such
+ * as a deletion (nn_node_delete, nn_node_delete_plain), a rename
+ * (nn_node_rename, nn_node_rename_plain), a read (nn_node_read_into), a write
+ * (nn_node_write), the deletion of a stream (nn_node_strip) or the setting
+ * of a security descriptor (nn_node_set_security), may wait for the holder
+ * to acknowledge the break, and the system sets no limit to that wait.
+ * Which of them do depends on the level of the oplock and on the call, so
+ * each of these calls is bounded here whether or not it is known to wait:
+ * each system call that can wait is given NN_HELD_NODE_WAIT_SECONDS, a read
+ * or a write once for each chunk it moves, and one that has not ended by
+ * then is cancelled and, where it failed, answers NN_NODE_HELD whatever
+ * error the cancel gave it; a call that completes in spite of the cancel is
+ * a success.  The bound is also set on the setting of an extended
+ * attribute.  A call cut off may have changed the node in part (a write
+ * leaves the bytes of the chunks before it), and the caller treats the node
+ * as one another process holds open and does not let go.
+ *
+ * Every open is made for backup intent, so that a token that holds the
+ * backup or restore privilege, enabled, passes a node's access list on every
+ * open of it, and one without them is checked against the list on every
+ * open of it. */
+
+/* NN_NODE_HELD (nn_status.h) is the status of a call that was cancelled
+ * for waiting longer than NN_HELD_NODE_WAIT_SECONDS on another process. */
+
+/* How long each system call that can wait on another process is given, in
+ * seconds: the time a Windows file server gives a client to acknowledge an
+ * oplock break by default (the server's OplockBreakWait), so that a holder
+ * that answers a break within what Windows itself allows is not cut off. */
+#define NN_HELD_NODE_WAIT_SECONDS 35
 
 /* Open the node at path, a link not followed, to read its attributes and
  * its owner and DACL, to write both, and to list it where it is a
@@ -270,7 +307,14 @@ unsigned long nn_node_open(const wchar_t *path, void **node,
 
 /* Open the node at path, a link not followed, as nn_node_open does, for the
  * access given (winnt.h's rights, ORed) in place of the access that asks
- * for.  The directory flag is always given, so a directory opens too. */
+ * for, and SYNCHRONIZE, which a handle needs to keep a file position.  No
+ * other right is added: CreateFileW adds FILE_READ_ATTRIBUTES to the access
+ * it is given and an NtCreateFile open does not, so a handle that is to be
+ * asked for its attributes (nn_node_info, nn_node_size, a deletion that
+ * reads them) is opened with FILE_READ_ATTRIBUTES named.  The path is
+ * converted to the NT form the system opens by as CreateFileW converts it,
+ * and a path that cannot be converted fails with the system's reason, which
+ * is no answer about whether anything is at the path. */
 unsigned long nn_node_open_access(const wchar_t *path, unsigned long access,
                                   void **node, const char **failed);
 
@@ -295,10 +339,16 @@ unsigned long nn_node_open_child_read(void *parent, unsigned long long id,
                                       void **node, const char **failed);
 
 /* What nn_node_entry does with the entry: open one of either kind, open
- * one that must be a directory, or make a file. */
+ * one that must be a directory, or make a file.  NN_ENTRY_EXACT_CASE, ORed
+ * with one of them, does not ask for a case-insensitive lookup of the name.
+ * Whether that gives an exact match is the system's to say: it does in a
+ * directory whose per-directory case-sensitivity flag is set, and where
+ * the system-wide setting that makes every lookup insensitive is off, and
+ * otherwise the volume's own case rules apply. */
 #define NN_ENTRY_OPEN 0
 #define NN_ENTRY_OPEN_DIRECTORY 1
 #define NN_ENTRY_CREATE 2
+#define NN_ENTRY_EXACT_CASE 0x100
 
 /* Open the entry called name of the directory whose handle is parent, as
  * mode says (NN_ENTRY_*), through the handle and by no path.  A link is
@@ -333,9 +383,20 @@ unsigned long nn_node_entry(void *parent, const wchar_t *name, int mode,
  * Replacing a read-only file needs the right to write its attributes, which
  * the caller has where it owns the entry, and the operation is Windows 10
  * version 1809's.  name is one name of the directory, under the rule of
- * nn_node_entry: a path or a stream is ERROR_INVALID_NAME. */
+ * nn_node_entry: a path or a stream is ERROR_INVALID_NAME.  A volume or a
+ * system that lacks the operation answers ERROR_NOT_SUPPORTED,
+ * ERROR_INVALID_FUNCTION or ERROR_INVALID_PARAMETER, for which
+ * nn_node_rename_plain is the rename. */
 unsigned long nn_node_rename(void *node, void *directory, const wchar_t *name,
                              const char **failed);
+
+/* Rename the file whose handle is node, which was opened with DELETE, as
+ * nn_node_rename does, by the plain rename every volume supports: an entry
+ * of the name is replaced where it is a file that is not read-only and no
+ * other process holds open, and a holder that does not share delete access
+ * refuses it. */
+unsigned long nn_node_rename_plain(void *node, void *directory,
+                                   const wchar_t *name, const char **failed);
 
 /* Delete the node, which was opened with DELETE, as a POSIX unlink does: the
  * name leaves its directory at once where every other process that holds
@@ -343,17 +404,39 @@ unsigned long nn_node_rename(void *node, void *directory, const wchar_t *name,
  * deletion), and a read-only node is deleted as it is, its attribute never
  * written.  The mark is on the file the handle is open to: a link is deleted
  * as itself and nothing it leads to is.  A directory must be empty.  The
- * operation is Windows 10 version 1809's. */
+ * operation is Windows 10 version 1809's, and a volume or a system that
+ * lacks it answers ERROR_NOT_SUPPORTED, ERROR_INVALID_FUNCTION or
+ * ERROR_INVALID_PARAMETER, for which nn_node_delete_plain is the
+ * deletion. */
 unsigned long nn_node_delete(void *node, const char **failed);
 
-/* The length in bytes of the file the node is. */
+/* Delete the node, which was opened with DELETE, FILE_READ_ATTRIBUTES and
+ * FILE_WRITE_ATTRIBUTES, by the plain disposition every volume supports: a
+ * read-only attribute is cleared through the handle first, and put back
+ * where the deletion is refused, and the name leaves its directory when
+ * the last handle to the file is closed, so a name that is deleted may be
+ * seen until then.  The same node and the same emptiness rule as
+ * nn_node_delete. */
+unsigned long nn_node_delete_plain(void *node, const char **failed);
+
+/* Open the file the node is again, for the access given (winnt.h's rights,
+ * ORed) and SYNCHRONIZE, through the handle and by no name, as an open of
+ * an empty name relative to the handle does: what is opened is the one file
+ * the node is, whatever its names have become since.  The access is
+ * refused as any open's is, a read-only file's write access included. */
+unsigned long nn_node_reopen(void *node, unsigned long access,
+                             void **reopened, const char **failed);
+
+/* The length in bytes of the file the node is.  The node was opened with
+ * FILE_READ_ATTRIBUTES. */
 unsigned long nn_node_size(void *node, unsigned long long *size,
                            const char **failed);
 
-/* Read up to length bytes of the file the node is, from its start, into
- * buffer, and say in *got how many were read: fewer than length where the
- * file ends first.  The node was opened to read in order, which is to say
- * with SYNCHRONIZE as well. */
+/* Read up to length bytes of the file the node is, from its start whatever
+ * the handle's position was, into buffer, and say in *got how many were
+ * read: fewer than length where the file ends first.  The node was opened
+ * to read in order, which is to say with SYNCHRONIZE as well.  The whole of
+ * a file is read by nn_node_read. */
 unsigned long nn_node_read_into(void *node, void *buffer,
                                 unsigned long long length,
                                 unsigned long long *got, const char **failed);
@@ -387,7 +470,7 @@ unsigned long nn_node_identity(void *node, unsigned long long *volume,
 
 /* The attributes (winnt.h's FILE_ATTRIBUTE_*) of the node, the number of
  * names it has, a directory's and a link's own being one, and its 64-bit
- * file ID. */
+ * file ID.  The node was opened with FILE_READ_ATTRIBUTES. */
 unsigned long nn_node_info(void *node, unsigned long *attributes,
                            unsigned long *links, unsigned long long *id,
                            const char **failed);
@@ -407,9 +490,37 @@ unsigned long nn_node_link_parents(void *node, unsigned long long **parents,
 
 /* Which file system the volume the node is on has, to *kind: NTFS, whose
  * 64-bit file IDs nn_node_open_child opens by, ReFS, whose IDs are 128
- * bits and which a Dev Drive is, or another. */
-enum { NN_VOLUME_NTFS = 0, NN_VOLUME_REFS = 1, NN_VOLUME_OTHER = 2 };
+ * bits and which a Dev Drive is, or another.  A volume on a remote file
+ * system, a share of a file server, is NN_VOLUME_REMOTE whatever file
+ * system the server has: its files are another machine's, and what the
+ * server does is not what a local volume does. */
+enum {
+  NN_VOLUME_NTFS = 0,
+  NN_VOLUME_REFS = 1,
+  NN_VOLUME_OTHER = 2,
+  NN_VOLUME_REMOTE = 3
+};
 unsigned long nn_node_volume(void *node, int *kind, const char **failed);
+
+/* Delete every named stream of data and every extended attribute of the
+ * file or directory the node is, so that what is left is its own data and
+ * its attributes: but for the stream called keep (the name alone, no
+ * colon, compared without regard to case), which a file's marker of
+ * executability is, or none where keep is NULL.  The stream kept is made to
+ * hold exactly the length bytes at content, so that nothing a build wrote
+ * to it is left; content is not read where keep is NULL.  The extended
+ * attributes whose names begin $KERNEL. are left: only the kernel sets and
+ * deletes them, and code integrity tags a file that has run with one.
+ * Each is opened relative to the node, so no path is followed, and deleted
+ * as a POSIX deletion does, or by the plain one where the system lacks
+ * that.  A volume that has no streams or none of the attributes has none to
+ * delete.  *failed is NULL where the answer is 0.  The node was opened with
+ * FILE_READ_ATTRIBUTES, FILE_READ_EA and FILE_WRITE_EA; a stream is opened
+ * for DELETE, and the one kept for FILE_WRITE_DATA, which the node's own
+ * access list grants or refuses. */
+unsigned long nn_node_strip(void *node, const wchar_t *keep,
+                            const void *content, unsigned long long length,
+                            const char **failed);
 
 /* The entries of the directory, other than itself and its parent, as one
  * block for the caller to release with LocalFree, *bytes long, or NULL
@@ -426,8 +537,10 @@ unsigned long nn_node_security(void *node, void **descriptor,
 
 /* Give the node, through its handle, the DACL, protected, of the security
  * descriptor given, and its owner when it names one, as
- * nn_entry_set_owner_dacl does by path, except that nothing is passed on to
- * the node's children: the node alone changes. */
+ * nn_entry_set_owner_dacl does by path, except that no entry of the list is
+ * passed on to the node's children.  Where the node is a directory Windows
+ * freezes the entries its children inherited: they become the children's
+ * own and their lists are protected, with no entry added or removed. */
 unsigned long nn_node_set_security(void *node, void *descriptor,
                                    const char **failed);
 
@@ -439,8 +552,9 @@ unsigned long nn_node_set_security(void *node, void *descriptor,
  * SeRestorePrivilege, which lets a process give a node an owner it could not
  * assign itself, is enabled on the process token for this one call and put
  * back as it was after it; where it cannot be put back, the call says so
- * after the node has its security, naming AdjustTokenPrivileges.  Nothing is
- * passed on to the node's children. */
+ * after the node has its security, naming AdjustTokenPrivileges.  No entry of
+ * the list is passed on to the node's children, and the entries they
+ * inherited are frozen as nn_node_set_security says. */
 unsigned long nn_node_restore_security(void *node, void *descriptor,
                                        unsigned long length,
                                        const char **failed);

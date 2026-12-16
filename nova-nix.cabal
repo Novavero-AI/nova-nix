@@ -121,6 +121,8 @@ library
     Nix.Store.Inputs
     Nix.Store.Lock
     Nix.Store.Symlink
+    Nix.Store.Tree
+    Nix.Store.TreeWalk
     Nix.Store.CaseSensitive
     Nix.Store.EntryName
     Nix.Store.ExecBit
@@ -324,6 +326,7 @@ library
         Nix.Daemon.Pipe
     other-modules:
         Nix.Store.Node
+        Nix.Store.NodeTree
         Nix.Store.Win32Path
     extra-libraries:
         advapi32

@@ -1,3 +1,4 @@
+{-# LANGUAGE CApiFFI #-}
 {-# LANGUAGE CPP #-}
 
 -- | The build accounts that @nova-nix daemon install@ makes on Windows and
@@ -271,7 +272,7 @@ import System.FilePath (takeDirectory, (</>))
 import qualified System.FilePath.Windows as Windows
 import System.IO.Error (ioeGetErrorString, isUserError)
 #if defined(mingw32_HOST_OS)
-import Control.Exception (bracket, onException, try)
+import Control.Exception (bracket, onException, throwIO, try)
 import Control.Monad (forM, void, when)
 import Data.Bits ((.&.))
 import qualified Data.ByteString as BS
@@ -287,6 +288,7 @@ import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
 import Nix.Store.Access (configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, inspectConfigEntry, passwordFileSddl, protectConfigFolder, restoreConfigFolder, sidFromText)
+import Nix.Store.TreeWalk (heldOpenOfStatus)
 import Nix.Store.Win32Path (win32FilePath)
 import System.FilePath (takeFileName)
 import System.Win32.Info (getFullPathName)
@@ -2018,16 +2020,20 @@ stagedPath file = takeDirectory file </> stagedName (takeFileName file)
 
 -- | The error of the calls on a staged file that finds a file that is not the
 -- one that was written (@NN_BUILD_NOT_STAGED_FILE@), which is an error of
--- the library's own.
+-- the library's own, read from @cbits\/nn_status.h@, where no other status
+-- has its value.
 errorNotStaged :: ErrCode
-errorNotStaged = 0x20000001
+errorNotStaged = c_NN_BUILD_NOT_STAGED_FILE
 
 -- | Run a call on a file that may be a staged one, which answers
 -- 'errorNotStaged' where the file it found is not the one that was written,
--- and leaves it alone, as the failure says.
+-- and leaves it alone, as the failure says, and fails with the held-open
+-- failure of "Nix.Store.TreeWalk" where another process holds the file open
+-- and does not let go of it.
 checkedStaged :: FilePath -> (Ptr CString -> IO ErrCode) -> IO ()
 checkedStaged path call = alloca $ \failedOut -> do
   code <- call failedOut
+  maybe (pure ()) throwIO (heldOpenOfStatus path code)
   when (code == errorNotStaged) (ioError (userError ("the file " <> path <> " is not the one nova-nix wrote, and is left as it is")))
   when (code /= 0) (failure failedOut code)
 
@@ -2124,6 +2130,9 @@ foreign import ccall safe "nn_build_accounts.h nn_build_file_replace"
 
 foreign import ccall safe "nn_build_accounts.h nn_build_file_remove"
   c_file_remove :: CWString -> CWString -> CWString -> Ptr Word64 -> Ptr CString -> IO ErrCode
+
+foreign import capi unsafe "nn_build_accounts.h value NN_BUILD_NOT_STAGED_FILE"
+  c_NN_BUILD_NOT_STAGED_FILE :: ErrCode
 
 #else
 

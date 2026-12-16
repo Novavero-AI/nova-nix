@@ -210,7 +210,8 @@ import Nix.Store (ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathI
 import Nix.Store.Access (checkServiceBinary)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Inputs (newInputClosure)
-import Nix.Store.Metadata (OutputOwner (..), foreignOwnedNode, isPlainFile, ownedByAnother, writableByOthers)
+import Nix.Store.Metadata (OutputOwner (..), canonicalizeOutput, isPlainFile, ownedByAnother, writableByOthers)
+import Nix.Store.Tree (openKeptTree, removeTree, writeNewFile)
 import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spHash, spName), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathPrefix, storePathToFilePath, storePathToText, unStoreDir)
 import Nix.Store.Refusal (StoreRefusal (..))
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
@@ -220,7 +221,7 @@ import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
 import qualified NovaCache.Xz as Xz
-import System.Directory (createDirectoryIfMissing, removePathForcibly)
+import System.Directory (createDirectoryIfMissing)
 import qualified System.Environment
 import System.Exit (ExitCode (..))
 import System.FilePath (isAbsolute, isPathSeparator, takeDirectory, takeFileName, (</>))
@@ -962,11 +963,22 @@ buildUserOf identity = case identity of
   AsInvoker -> Nothing
   AsBuildUser user -> Just user
 
+-- | What opens a failed build's kept directory to the users who may read a
+-- valid path, for a build that ran as a slot, on Windows: the directory is
+-- closed to every account but the service and the slot while the build
+-- runs, and the slot is not the account that asked for the build.  A build
+-- that ran as the user nova-nix runs as, or as a build user on POSIX,
+-- leaves its directory as it was.
+keptOpening :: BuilderIdentity -> FilePath -> IO ()
+keptOpening identity = case buildUserSid =<< buildUserOf identity of
+  Just _ -> openKeptTree
+  Nothing -> const (pure ())
+
 -- | Whom a builder's outputs belong to while it writes them.
 outputOwnerOf :: BuilderIdentity -> OutputOwner
 outputOwnerOf identity = case identity of
   AsInvoker -> OwnedByInvoker
-  AsBuildUser user -> OwnedByBuildUser (buUid user)
+  AsBuildUser user -> maybe (OwnedByBuildUser (buUid user)) OwnedBySlot (buildUserSid user)
 
 -- | Which outputs the builder is handed a scratch path for
 -- ('outputPlan'), and which of the trees it writes stay once it has
@@ -1031,7 +1043,7 @@ buildUnderLock config store drvPath drv redirected succeeded finish = runExceptT
   --    the build ends, unless it failed and keeps it ('failedBuildsFor').
   ExceptT $
     asBuilder config context run (takeDirectory (buildDirFor (bcStoreDir config) (doPath firstOutput))) $ \identity ->
-      withBuildDir (stLogger store) (bcStoreDir config) (doPath firstOutput) (runWorkDir run) (failedBuildsFor config run) (either (const BuildFailed) succeeded) $ \buildDir -> do
+      withBuildDir (stLogger store) (bcStoreDir config) (doPath firstOutput) (runWorkDir run) (failedBuildsFor config run) (keptOpening identity) (either (const BuildFailed) succeeded) $ \buildDir -> do
         for_ (buildUserOf identity) (\user -> giveBuildDirToBuildUser user (workDirIn (runWorkDir run) buildDir))
         runPlannedBuild config context drv run identity buildDir plans (keptAfter redirected) (finish inputPaths plans)
   where
@@ -1441,7 +1453,7 @@ runPlannedBuild config context drv run identity buildDir plans kept finish = do
       -- paths may hold a tree an interrupted run left behind, and the
       -- fallbacks may hold one an interrupted run failed to discard, as
       -- the name beside one may hold a fresh copy one left half made.
-      clearScratch = for_ plans $ \p -> removePathForcibly (scratchDir p) *> removePathForcibly (freshCopyPath (scratchDir p))
+      clearScratch = for_ plans $ \p -> removeTree (scratchDir p) *> removeTree (freshCopyPath (scratchDir p))
   clearScratch
   -- The cleanup contract: outputs are written at their store paths, not
   -- in the build directory, so an interrupt or a throw between the
@@ -1483,11 +1495,11 @@ runPlannedBuild config context drv run identity buildDir plans kept finish = do
                 -- differs, which under 'KeepFailed' is at its @.check@
                 -- path by now.  A Linux sandboxed build's are still in
                 -- its chroot, which goes with them.
-                for_ [p | p <- plans, not (kept p)] (removePathForcibly . scratchDir)
+                for_ [p | p <- plans, not (kept p)] (removeTree . scratchDir)
                 writeIORef committed True
               Left _ -> clearScratch
             pure finished
-      inStore = Written scratchDir (writableByOthers . scratchDir) OwnedByInvoker
+      inStore = Written scratchDir (writableByOthers OwnedByInvoker . scratchDir) OwnedByInvoker
   ( do
       -- 5. Run the builder.  A builtin builder runs in this process and
       --    writes the outputs where they are on disk; a spawned one runs
@@ -1673,7 +1685,7 @@ runSpawnedBuilder config context drv identity placement buildDir plans continue 
         writeBuilderFiles identity invocation
         protections <- protectionsFor config drv
         ran <- endingBuildUser identity (runBuilderAs (buildLogger context) protections identity invocation)
-        traverse (\() -> continue (Written (scratchPathOf config) (writableByOthers . scratchPathOf config) (outputOwnerOf identity))) ran
+        traverse (\() -> continue (Written (scratchPathOf config) (writableByOthers (outputOwnerOf identity) . scratchPathOf config) (outputOwnerOf identity))) ran
 
 -- | What a derivation's builder is held to on this machine besides its
 -- sandbox.
@@ -1685,7 +1697,7 @@ protectionsFor config drv = Protections (bcSyscallFilter config) (bcNewPrivilege
 -- them.
 writeBuilderFiles :: BuilderIdentity -> BuilderInvocation -> IO ()
 writeBuilderFiles identity invocation = for_ (invFiles invocation) $ \(path, contents) -> do
-  BS.writeFile path contents
+  writeNewFile path contents
   for_ (buildUserOf identity) (`giveToBuildUser` path)
 
 -- | Run a builder's process, and for a build user kill every process the
@@ -1895,7 +1907,7 @@ runDarwinSandboxedBuild config context drv identity buildDir plans helper networ
       plan = DarwinPlan realBuild profile buildUser (darwinParameters realBuild tmpDir (doLocalNetworking options)) (map TE.encodeUtf8 environment)
   liftIO (writeBuilderFiles identity invocation)
   ExceptT (endingBuildUser identity (runSandboxedBuilder (buildLogger context) helper (renderDarwinPlan plan) (helperOutcome DarwinStageExec darwinStageName . darwinSetupFailureMessage plan) invocation))
-  liftIO (continue (Written (scratchPathOf config) (writableByOthers . scratchPathOf config) (outputOwnerOf identity)))
+  liftIO (continue (Written (scratchPathOf config) (writableByOthers (outputOwnerOf identity) . scratchPathOf config) (outputOwnerOf identity)))
 
 -- | Run a builder as a build slot's account through the helper's Windows
 -- backend, then @continue@ with each output where the builder wrote it.
@@ -1930,7 +1942,7 @@ runWindowsSandboxedBuild config context drv identity buildDir plans helper conti
       planFor child = fmap planWith <$> handOverSlot user child
   liftIO (writeBuilderFiles identity invocation)
   ExceptT (endingBuildUser identity (runSandboxedBuilderWith (buildLogger context) helper planFor (windowsHelperOutcome buildBytes) invocation))
-  liftIO (continue (Written (scratchPathOf config) (writableByOthers . scratchPathOf config) (outputOwnerOf identity)))
+  liftIO (continue (Written (scratchPathOf config) (writableByOthers (outputOwnerOf identity) . scratchPathOf config) (outputOwnerOf identity)))
   where
     noSlotMessage = "a build in the Windows sandbox needs a build slot, and none was taken"
 
@@ -2881,7 +2893,7 @@ runBuiltinFetchurl logger policy sensitivity drvPath unpacking drv outputDirs =
     -- subsumes.  An output that cannot be marked is the server's bytes,
     -- not a hiccup, and is not retried either.
     fetchAndMark outPath ctx url = runExceptT $ do
-      liftIO (removePathForcibly outPath)
+      liftIO (removeTree outPath)
       writtenDigest <- withExceptT prefixFailure (ExceptT (downloadUrlWith url (makeOutput outPath ctx url)))
       writtenDigest <$ ExceptT (markOutput outPath)
     -- Making the output yields the digest of the bytes written when
@@ -2991,7 +3003,7 @@ runBuiltinFetchzip logger policy limits sensitivity drvPath drv buildDir outputD
     -- does.  An archive that cannot be unpacked into the output is not
     -- retried either, for the same reason.
     fetchAndUnpack outPath url = runExceptT $ do
-      liftIO (removePathForcibly outPath)
+      liftIO (removeTree outPath)
       withExceptT (prefixAttemptFailure fetchzipLabel) $ ExceptT $ withScratch $ runExceptT $ do
         ExceptT (downloadUrlWith url (writeArchive archive))
         withExceptT (FatalFailure . unpackFailure url) (ExceptT (unpackOutput outPath))
@@ -3427,8 +3439,10 @@ scanOutput store scan written plan = do
 -- compared, in upstream Nix's order: one that lets its group or anyone
 -- else write it, or a build user's that another user owns, is refused,
 -- since someone other than the build may have changed it, and so is one
--- holding a node a user other than the builder's owns; it is made canonical, so nothing in it is setuid or writable by
--- another user, before it is read or changed; a fixed output is replaced with
+-- holding a node a user other than the builder's owns, which the walk that
+-- makes it canonical finds ('canonicalizeOutput'); it is made canonical, so
+-- nothing in it is setuid or writable by another user, before it is read or
+-- changed; a fixed output is replaced with
 -- a fresh copy of itself, made canonical again, so a descriptor the builder
 -- passed out names an inode that is not registered; a fixed output under a
 -- flat hash that is not a regular file its owner may not execute is
@@ -3444,9 +3458,8 @@ preparedOutput :: OutputScan -> DerivationOutput -> FilePath -> Bool -> OutputOw
 preparedOutput scan output outDir open owner = do
   foreignRoot <- liftIO (ownedByAnother owner outDir)
   when (open || foreignRoot) (throwError ("suspicious ownership or permission on '" <> T.pack outDir <> "' for output '" <> doName output <> "'; rejecting this build output"))
-  othersNode <- liftIO (foreignOwnedNode owner outDir)
+  othersNode <- liftIO (canonicalizeOutput owner outDir)
   for_ othersNode (\node -> throwError ("invalid ownership on file '" <> T.pack node <> "'"))
-  liftIO (canonicalizeMetadata outDir)
   -- The copy is made canonical in its turn, and it is the copy that is
   -- read: its inodes are new, so no descriptor another user holds
   -- reaches what is scanned, hashed and moved into the store.
@@ -3536,7 +3549,7 @@ differingVerdict :: FailedBuilds -> Store -> BuiltOutput -> IO CheckVerdict
 differingVerdict failedBuilds store built =
   OutputDiffers output <$> case failedBuilds of
     RemoveFailed -> pure RebuildDiscarded
-    KeepFailed -> RebuildKept <$ (removePathForcibly kept *> moveOutput (boDir built) kept)
+    KeepFailed -> RebuildKept <$ (removeTree kept *> moveOutput (boDir built) kept)
   where
     output = doPath (boOutput built)
     kept = checkedOutputPath (stDir store) output
@@ -3584,9 +3597,9 @@ placeOutput store drvPath deriver scanned = case scanned of
     case fixedCheck of
       Left err -> do
         -- Wrong bytes for a declared content address: remove the placed
-        -- tree so a later run cannot meet it on disk.  'removePathForcibly'
-        -- clears the read-only marks placing set.
-        removePathForcibly targetPath
+        -- tree so a later run cannot meet it on disk.  'removeTree' removes
+        -- a tree that placing made read-only.
+        removeTree targetPath
         pure (Left err)
       Right () -> pure (Right (Just reg {prUltimate = Ultimate, prContentAddress = fixedOutputAddress output}))
 

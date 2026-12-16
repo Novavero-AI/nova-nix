@@ -75,7 +75,7 @@ import Nix.Logger (BuildLogDisplay (..), Level (..), Logger (logBuildDisplay), p
 import Nix.Push (computeClosure)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
-import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, openDaemonStore, openStore, orderLinks, pathExists, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, showFreedBytes, signRegistration, specificStillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
+import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockedPathOf, locksDirName, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, showFreedBytes, signRegistration, specificStillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
 import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), Standing (..), StoreAccounts (..), TrustedAccounts (..), ValidNode (..), accessSddl, configFileDistrust, configNodeRefusals, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, inspectConfigEntry, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, restoreConfigFolder, securityDistrust, sidFromText, slotDirSddl, stateDirectories, storeDirectories, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
@@ -575,6 +575,21 @@ testPathLocks = do
           (Nothing, Just _) -> Pass
           (Just _, _) -> Fail "a second handle acquired a held lock"
           (Nothing, Nothing) -> Fail "release did not free the lock",
+      -- Where builds run as accounts that can write the store's
+      -- directory a lock file there could be made by one of them first, so
+      -- on Windows a path's lock is in the state directory, which only the
+      -- service writes; elsewhere it is beside the path, as upstream's is.
+      -- Either way the name says which path it guards.
+      runTestM "a path's lock file is in the state directory on Windows and beside the path elsewhere, and its name says which path it guards" $ do
+        let dir = StoreDir "store-root"
+            sp = StorePath (T.replicate 32 "a") "lockee"
+            lockPath = pathLockFilePath dir sp
+            wantedDirectory
+              | SI.os == "mingw32" = unStoreDir dir </> metaDirName </> locksDirName
+              | otherwise = unStoreDir dir
+        pure $
+          assertEqual "the directory" wantedDirectory (takeDirectory lockPath)
+            `andThen` assertEqual "the path it guards" (Just (T.pack (takeFileName (storePathToFilePath dir sp)))) (lockedPathOf (T.pack (takeFileName lockPath))),
       -- A lock file is created open to its owner alone, as upstream's
       -- openLockFile creates one 0600, so no other user can open it to
       -- hold the lock: on Windows, which has no mode to read, with a
@@ -587,7 +602,7 @@ testPathLocks = do
             dir = StoreDir lockRoot
             sp = StorePath (T.replicate 32 "a") "lockee"
             storeRoot = StoreDir (lockRoot </> "store")
-            lockFiles = [storePathToFilePath dir sp <> ".lock", gcLockFilePath storeRoot]
+            lockFiles = [pathLockFilePath dir sp, gcLockFilePath storeRoot]
         forceRemoveIfExists lockRoot
         createDirectoryIfMissing True lockRoot
         acquirePathLock testLogger dir sp >>= releasePathLock
@@ -610,9 +625,10 @@ testPathLocks = do
         let lockRoot = tmpBase </> "nova-nix-test-lock-narrow"
             dir = StoreDir lockRoot
             sp = StorePath (T.replicate 32 "b") "narrowed"
-            lockPath = storePathToFilePath dir sp <> ".lock"
+            lockPath = pathLockFilePath dir sp
         forceRemoveIfExists lockRoot
         createDirectoryWith StoreAccess lockRoot
+        prepareLockDirectory dir
         BS.writeFile lockPath ""
         modeBefore <- fmap nsPermissions <$> nodeStatus lockPath
         daclBefore <- entryDacl lockPath
@@ -960,7 +976,7 @@ testCaseSensitiveVolumeBody base = do
                   dest = tmpBase </> "nova-nix-test-cs-copy-dest"
                   contents = Map.fromList [(T.unpack sharpSUpper, "upper"), (T.unpack sharpSLower, "lower")]
               forceRemoveIfExists src
-              Subst.clearStaleDestination dest
+              Subst.clearStaleDestination testLogger dest
               createDirectoryIfMissing True src
               mapM_ (\(name, bytes) -> BS.writeFile (src </> name) bytes) (Map.toList contents)
               -- The copy walks the listing's order, which the volume
@@ -969,7 +985,7 @@ testCaseSensitiveVolumeBody base = do
               outcome <- try (copyPathInto src dest)
               landed <- traverse (\name -> (,) name <$> BS.readFile (dest </> name)) (take 1 listed)
               forceRemoveIfExists src
-              Subst.clearStaleDestination dest
+              Subst.clearStaleDestination testLogger dest
               pure $ case (listed, outcome) of
                 ([earlier, later], Left (e :: IOException))
                   | T.pack (ioeGetErrorString e) /= "creating file '" <> quotedAsCxx (dest </> later) <> "': File exists" ->
@@ -1082,11 +1098,11 @@ sharpSLower = "stra\xDF\&e"
 sharpSFolds :: FilePath -> IO Bool
 sharpSFolds dir = do
   let probeDir = dir </> "nova-nix-test-sharp-s-probe"
-  Subst.clearStaleDestination probeDir
+  Subst.clearStaleDestination testLogger probeDir
   createDirectoryIfMissing True probeDir
   BS.writeFile (probeDir </> T.unpack sharpSUpper) "probe"
   folds <- Dir.doesFileExist (probeDir </> T.unpack sharpSLower)
-  Subst.clearStaleDestination probeDir
+  Subst.clearStaleDestination testLogger probeDir
   pure folds
 
 -- | Whether the suite's temp directory folds the sharp-s pair: the
@@ -1163,10 +1179,10 @@ testFoldingVolumeBody root = do
         pure (either (Left . Subst.attemptFailureMessage) (const (Right ())) outcome)
       refusedAtWrite label unpack tree refusal kept = runTestM label $ do
         let dest = root </> "out"
-        Subst.clearStaleDestination dest
+        Subst.clearStaleDestination testLogger dest
         result <- unpack dest tree
         earlierKept <- kept dest
-        Subst.clearStaleDestination dest
+        Subst.clearStaleDestination testLogger dest
         pure $
           if earlierKept
             then assertEqual "unpack outcome" (Left (refusal dest)) result
@@ -4710,7 +4726,11 @@ testStoreGC = do
         basenameOf sp = spHash sp <> "-" <> spName sp
         pathText sp = T.pack (storePathToFilePath sd sp)
         pathFile = storePathToFilePath sd
-        lockOf sp = storePathToFilePath sd sp <> ".lock"
+        lockOf = pathLockFilePath sd
+        -- The lock files the sweep lists among the store directory's
+        -- entries: where a path's lock is kept in the state directory it
+        -- is removed without being listed.
+        listedLock sp = [lockOf sp | takeDirectory (lockOf sp) == unStoreDir sd]
         plant sp bytes = do
           let tree = storePathToFilePath sd sp
           createDirectoryIfMissing True tree
@@ -4913,6 +4933,7 @@ testStoreGC = do
             BS.writeFile rootFile ""
             let stale = StorePath (T.replicate 32 "f") "gc-stale"
             plant stale "stale"
+            prepareLockDirectory sd
             BS.writeFile (lockOf stale) ""
             BS.writeFile (lockOf top) ""
             first <- collect
@@ -4924,15 +4945,35 @@ testStoreGC = do
             topLockGone <- not <$> Dir.doesPathExist (lockOf top)
             remaining <- queryAllValidPaths (stDB store)
             pure $
-              if gcrDeleted first == sort [pathFile orphan, pathFile stale, lockOf stale]
+              if gcrDeleted first == sort ([pathFile orphan, pathFile stale] <> listedLock stale)
                 && staleGone
                 && staleLockGone
                 && topLockKept
-                && gcrDeleted second == [pathFile top, pathFile dep, lockOf top]
+                && gcrDeleted second == [pathFile top, pathFile dep] <> listedLock top
                 && topLockGone
                 && null remaining
                 then Pass
                 else Fail ("wrong sweep: " <> T.pack (show (first, staleGone, staleLockGone, topLockKept, second, topLockGone, remaining))),
+          -- Where lock files are kept in the state directory, a collection
+          -- removes one once its path is no longer registered, so a
+          -- collection that stops at its limit leaves the lock files of the
+          -- dead paths it did not reach with their paths.
+          runTestM "a collection that stops at its limit keeps the lock file of every dead path it did not reach" $
+            if SI.os /= "mingw32"
+              then pure Pass
+              else do
+                registerTrio
+                prepareLockDirectory sd
+                traverse_ (\sp -> BS.writeFile (lockOf sp) "") [dep, top, orphan]
+                limited <- collectingUpTo store (pure Set.empty) (Just 0)
+                standing <- traverse (\sp -> (,) <$> isValid store sp <*> Dir.doesPathExist (lockOf sp)) [dep, top, orphan]
+                void collect
+                afterwards <- traverse (Dir.doesPathExist . lockOf) [dep, top, orphan]
+                pure $
+                  assertEqual "the sweep removed one path" (Right 1) (length . gcrDeleted <$> limited)
+                    `andThen` assertEqual "a lock file stays exactly while its path is registered" (map fst standing) (map snd standing)
+                    `andThen` assertEqual "two paths are registered" 2 (length (filter fst standing))
+                    `andThen` assertEqual "a collection that goes on removes the lock files that are left" [False, False, False] afterwards,
           -- Every open handle holds the collector lock shared; the
           -- collector needs it exclusive, so it waits for the other
           -- handle to close and runs the moment it does.

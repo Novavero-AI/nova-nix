@@ -45,6 +45,8 @@
 
 #include <wchar.h>
 
+#include "nn_status.h"
+
 /* What nn_build_random answers where there is no Windows: the value of
  * Windows' ERROR_CALL_NOT_IMPLEMENTED. */
 #define NN_BUILD_NOT_ON_WINDOWS 120UL
@@ -88,10 +90,8 @@ unsigned long nn_build_random(unsigned char *bytes, unsigned long length,
 #define NN_BUILD_DENY_FIRST 1
 #define NN_BUILD_DENY_LATER 2
 
-/* The error of a call that finds that the file it was to act on is not the
- * file this library wrote: an error code of its own, which no Windows call
- * answers (bit 29 of a Win32 error marks an application's). */
-#define NN_BUILD_NOT_STAGED_FILE 0x20000001UL
+/* NN_BUILD_NOT_STAGED_FILE (nn_status.h) is the error of a call that finds
+ * that the file it was to act on is not the file this library wrote. */
 
 /* How many 64-bit values the identity of a file has, as the calls that give
  * or take one do. */
@@ -307,7 +307,9 @@ unsigned long nn_build_file_stage(const wchar_t *root, const wchar_t *below,
  * file with one name that has the identity EXPECTED, which
  * nn_build_file_stage gave; otherwise nothing is renamed and the error is
  * NN_BUILD_NOT_STAGED_FILE.  The rename is made through the handle that was
- * checked. */
+ * checked.  A file that another process holds an oplock on, and does not let
+ * go of within NN_HELD_NODE_WAIT_SECONDS (nn_winfs.h), is left where it is
+ * and the error is NN_NODE_HELD. */
 unsigned long nn_build_file_replace(const wchar_t *root, const wchar_t *below,
                                     const wchar_t *staged, const wchar_t *name,
                                     const unsigned long long *expected,
@@ -321,7 +323,9 @@ unsigned long nn_build_file_replace(const wchar_t *root, const wchar_t *below,
  * that is not there, in a state directory that is not there either, is
  * deleted.  Where EXPECTED is not NULL, it is the identity of a regular file
  * with one name, and an entry that is not that file is left alone with the
- * error NN_BUILD_NOT_STAGED_FILE. */
+ * error NN_BUILD_NOT_STAGED_FILE.  An entry that another process holds an
+ * oplock on, and does not let go of within NN_HELD_NODE_WAIT_SECONDS
+ * (nn_winfs.h), is left where it is and the error is NN_NODE_HELD. */
 unsigned long nn_build_file_remove(const wchar_t *root, const wchar_t *below,
                                    const wchar_t *name,
                                    const unsigned long long *expected,

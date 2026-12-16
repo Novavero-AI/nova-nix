@@ -105,7 +105,7 @@ import System.FilePath (splitDirectories, (</>))
 import System.Posix.Directory (createDirectory)
 import System.Posix.Files (createSymbolicLink, fileOwner, getSymbolicLinkStatus, isDirectory, setFileMode, setOwnerAndGroup)
 import Nix.Builder.BuildDir (clearLeftover)
-import Nix.Store.Metadata (writableByOthers)
+import Nix.Store.Metadata (OutputOwner (OwnedByInvoker), writableByOthers)
 import System.Posix.Types (FileMode)
 import System.Posix.User (getEffectiveUserID, getRealUserID)
 #endif
@@ -589,7 +589,7 @@ sealChroot root storeDir = do
             sealBelow next
       seal = do
         entries <- listDirectory storeInChroot
-        marked <- traverse (\entry -> (,) entry <$> writableByOthers (storeInChroot </> entry)) entries
+        marked <- traverse (\entry -> (,) entry <$> writableByOthers OwnedByInvoker (storeInChroot </> entry)) entries
         sealBelow storeInChroot
         pure (Set.fromList [entry | (entry, True) <- marked])
   sealed <- E.try (sealChain chain >>= either (pure . Left) (const (Right <$> seal)))

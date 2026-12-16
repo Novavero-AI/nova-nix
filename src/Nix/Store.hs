@@ -137,7 +137,7 @@ module Nix.Store
   )
 where
 
-import Control.Exception (IOException, bracket, catch, finally, onException, throwIO, try, tryJust)
+import Control.Exception (IOException, bracket, catch, onException, throwIO, try, tryJust)
 import Control.Monad (foldM, guard, unless, when)
 import Data.Bool (bool)
 import qualified Data.ByteString as BS
@@ -172,6 +172,7 @@ import Nix.Store.Lock
 import Nix.Store.Metadata (canonicalizeMetadata)
 import Nix.Store.Path
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode, createSymlinkOfKind)
+import Nix.Store.Tree (clearTree, occupied, ownedTree, placeFile, removeTree)
 import Nix.Store.Upstream
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
@@ -184,7 +185,6 @@ import System.Directory
     doesPathExist,
     listDirectory,
     renamePath,
-    setPermissions,
   )
 import qualified System.Directory as Dir
 import qualified System.Directory.OsPath as OsDir
@@ -197,12 +197,15 @@ import qualified System.OsPath as OP
 #if !defined(mingw32_HOST_OS)
 import Data.Bits ((.&.), (.|.))
 import Data.Functor (void)
+import qualified Control.Exception as Exception
 import Foreign.C.Error (Errno (..), eXDEV)
 import GHC.IO.Exception (IOException (ioe_errno))
 import System.Posix.Files (FileStatus, deviceID, fileID, fileMode, fileSize, getFdStatus, getSymbolicLinkStatus, groupWriteMode, isDirectory, isRegularFile, otherWriteMode, ownerWriteMode, setFdMode, setFdSize, setFileCreationMask, setFileMode)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (..), closeFd, defaultFileFlags, openFd)
 import qualified System.Posix.IO.ByteString as PosixBytes
 import System.Posix.Types (Fd)
+#else
+import Nix.Store.NodeTree (rewriteNodeFile, rewriteNodeTree)
 #endif
 
 -- | Give the process upstream's file-creation mask, 0022, as every
@@ -376,7 +379,7 @@ moveOutput src dest
   | otherwise =
       renamePath src dest `catch` \(_ :: IOException) -> do
         copyPathInto src dest
-        Dir.removePathForcibly src
+        removeTree src
 #else
   | otherwise = do
       status <- getSymbolicLinkStatus src
@@ -391,7 +394,7 @@ moveOutput src dest
     rename =
       renamePath src dest `catch` \(failure :: IOException) ->
         if ioe_errno failure == Just (case eXDEV of Errno number -> number)
-          then copyPathInto src dest *> Dir.removePathForcibly src
+          then copyPathInto src dest *> removeTree src
           else throwIO failure
 #endif
 
@@ -427,11 +430,31 @@ scanReferences candidates dir = do
 -- no offset inside a file moves.
 rewriteStoreHashes :: [(Text, Text)] -> FilePath -> IO ()
 rewriteStoreHashes [] _ = pure ()
-rewriteStoreHashes rewrites root = rewriteAt id root
+rewriteStoreHashes rewrites root = rewriteTree rewriteName (rewriteBytes byteRewrites) root
   where
     byteRewrites = [(TE.encodeUtf8 from, TE.encodeUtf8 to) | (from, to) <- rewrites]
     nameRewrites = [(T.unpack from, T.unpack to) | (from, to) <- rewrites]
     rewriteName name = foldl' (\acc (from, to) -> replaceInName from to acc) name nameRewrites
+
+-- | Rewrite a tree in place: each file's bytes by the second function,
+-- each entry's name and each symlink's target by the first.  On Windows
+-- it is the walk of @Nix.Store.NodeTree@, which opens each node once, as
+-- itself and by its name below the root, and reads, rewrites and renames
+-- through its handle, so a link in the tree is never followed.  A
+-- symlink's target is read and its link made again by path, since a link
+-- cannot be made through a handle; by the time a build's output is
+-- rewritten it is canonical, and no build account can change a node of it.
+rewriteTree :: (FilePath -> FilePath) -> (BS.ByteString -> BS.ByteString) -> FilePath -> IO ()
+#if defined(mingw32_HOST_OS)
+rewriteTree rewriteName rewriteContents = rewriteNodeTree rewriteName rewriteContents retarget
+  where
+    retarget path = do
+      target <- Dir.getSymbolicLinkTarget path
+      let updated = rewriteName target
+      unless (updated == target) (replaceLink path updated)
+#else
+rewriteTree rewriteName rewriteContents = rewriteAt id
+  where
     -- Replacing a link edits its parent, so the guard for a read-only parent
     -- comes from the caller: the root's parent is the store, not the output.
     rewriteAt parentGuard path = do
@@ -444,7 +467,7 @@ rewriteStoreHashes rewrites root = rewriteAt id root
         WalkDirectory -> do
           entries <- listDirectory path
           mapM_ (rewriteEntry path) entries
-        WalkRegular -> rewriteRegularFile (rewriteBytes byteRewrites) path
+        WalkRegular -> rewriteRegularFile rewriteContents path
         WalkAbsent -> pure ()
     rewriteEntry dir entry = do
       rewriteAt (whileWritable dir) (dir </> entry)
@@ -453,20 +476,20 @@ rewriteStoreHashes rewrites root = rewriteAt id root
         taken <- doesPathExist (dir </> renamed)
         when taken (ioError (userError ("rewriting a store hash would overwrite " <> (dir </> renamed))))
         whileWritable dir (renamePath (dir </> entry) (dir </> renamed))
+#endif
 
--- | Change a regular file's bytes in place.  On POSIX it never follows a
--- link: the file is opened without following one, read and written
--- through descriptors that name the inode the first open found, a second
--- open that finds another refused, and made writable for the write
--- through its own descriptor, its mode put back after: a link put at the
--- name after the walk's @lstat@ fails the rewrite, where a path-based read
--- and write would follow it out of the tree.
+-- | Change a regular file's bytes in place.  It never follows a link: on
+-- POSIX the file is opened without following one, read and written through
+-- descriptors that name the inode the first open found, a second open that
+-- finds another refused, and made writable for the write through its own
+-- descriptor, its mode put back after: a link put at the name after the
+-- walk's @lstat@ fails the rewrite, where a path-based read and write
+-- would follow it out of the tree.  On Windows the file is opened as
+-- itself, a link there refused, and read and written, made writable for
+-- the write alone, through that handle (@rewriteNodeFile@).
 rewriteRegularFile :: (BS.ByteString -> BS.ByteString) -> FilePath -> IO ()
 #if defined(mingw32_HOST_OS)
-rewriteRegularFile change path = do
-  bytes <- BS.readFile path
-  let updated = change bytes
-  unless (updated == bytes) (whileWritable path (BS.writeFile path updated))
+rewriteRegularFile = rewriteNodeFile
 #else
 rewriteRegularFile change path =
   bracket (openFd path ReadOnly noFollow) closeFd $ \reader -> do
@@ -523,35 +546,39 @@ writeWhole fd bytes
 replaceWithCopy :: FilePath -> IO ()
 replaceWithCopy path = do
   let copy = freshCopyPath path
-  Dir.removePathForcibly copy
+  removeTree copy
   ( do
       copyPathInto path copy
-      Dir.removePathForcibly path
+      removeTree path
       renamePath copy path
     )
-    `onException` Dir.removePathForcibly copy
+    `onException` removeTree copy
 
 -- | Where 'replaceWithCopy' copies a node, upstream's name beside it.
 freshCopyPath :: FilePath -> FilePath
 freshCopyPath path = path <> ".tmp"
 
--- | Point a symlink somewhere else.  'Dir.removePathForcibly' removes a file
--- link or a directory link alike, which differ on Windows.
+-- | Point a symlink somewhere else.  'removeTree' removes a file link or a
+-- directory link alike, which differ on Windows.
 replaceLink :: FilePath -> FilePath -> IO ()
 replaceLink path target = do
   linkOs <- OP.encodeFS path
   targetOs <- OP.encodeFS target
-  Dir.removePathForcibly path
+  removeTree path
   created <- createSymlinkOfKind linkOs targetOs
   either (ioError . userError . T.unpack) pure created
+
+#if !defined(mingw32_HOST_OS)
 
 -- | Run an action on a path with write permission, then put its permissions
 -- back.  A builder may mark its output read-only before registration does.
 whileWritable :: FilePath -> IO a -> IO a
 whileWritable path action = do
   permissions <- Dir.getPermissions path
-  setPermissions path (Dir.setOwnerWritable True permissions)
-  action `finally` setPermissions path permissions
+  Dir.setPermissions path (Dir.setOwnerWritable True permissions)
+  action `Exception.finally` Dir.setPermissions path permissions
+
+#endif
 
 -- | Apply each replacement to bytes, in order.  An empty needle matches
 -- nothing.
@@ -614,18 +641,17 @@ scanUnitBytes (ScanText text) = pure text
 -- closure (root plus every transitive input) before a dependency-aware build:
 -- evaluation computes these ATerms and records them without writing them,
 -- so the build driver writes them here.  A file that already holds exactly
--- these bytes is kept as it is, read-only from the write that made it; one
--- holding anything else, which an interrupted write can leave, is replaced.
+-- these bytes is kept as it is, read-only from the write that made it,
+-- where the service can take it as its own ('placeFile'); anything else
+-- there, which an interrupted write can leave and a build slot can plant,
+-- is replaced.
 writeDrvAterm :: Store -> StorePath -> BS.ByteString -> IO ()
 writeDrvAterm store sp aterm = do
   let destPath = storePathToFilePath (stDir store) sp
-  existing <- try (BS.readFile destPath)
-  unless (either (\(_ :: IOException) -> False) (== aterm) existing) $ do
-    Dir.removePathForcibly destPath
-    -- Raw bytes, not text-mode IO: the path was computed from exactly these
-    -- bytes, and a locale-dependent or newline-translating write would store
-    -- bytes that no longer match their content address.
-    BS.writeFile destPath aterm
+  -- Raw bytes, not text-mode IO: the path was computed from exactly these
+  -- bytes, and a locale-dependent or newline-translating write would store
+  -- bytes that no longer match their content address.
+  placeFile (stLogger store) destPath aterm
   canonicalizeMetadata destPath
 
 -- | Serialize a derivation to ATerm, write it to the store, and register
@@ -1445,7 +1471,8 @@ addressRegistrable logger sp refs address = case addressMakesPath sp refs addres
 -- path-value text of the tree evaluation hashed for it, the path with its
 -- symlinks resolved (text only: evaluation writes no copy of a coerced
 -- path).  Each entry not already valid is adopted when the tree already at
--- its path reproduces its address, and otherwise restored from a dump of
+-- its path reproduces its address and the service can take every node of
+-- it as its own, and otherwise restored from a dump of
 -- that tree ('restoreSource'); its metadata is made canonical
 -- ('canonicalizeMetadata'), and it is registered.  A source carries no
 -- references.  A store upstream Nix's database may also manage is
@@ -1459,7 +1486,9 @@ materializeEvalSources store sourceCache = do
   where
     -- Each source registers IMMEDIATELY after its restore (sources carry
     -- no cross-references, so there is nothing to batch).  A tree already
-    -- on disk is adopted only after verification: its NAR digest must
+    -- on disk is adopted only after verification: the service must be
+    -- able to take every node of it as its own ('ownedTree'), so nothing a
+    -- build slot made or linked in is kept, and its NAR digest must
     -- reproduce the store path being registered - an interrupted earlier
     -- restore leaves a partial tree, and registering it as-is validates
     -- content that does not match its address.  A verified adoption keeps
@@ -1478,14 +1507,15 @@ materializeEvalSources store sourceCache = do
         valid <- isValid store sp
         unless valid $ do
           let dest = storePathToFilePath (stDir store) sp
-          onDisk <- doesPathExist dest
-          adopted <- if onDisk then adoptedTreeAddress (stCaseSensitivity store) dest sp else pure Nothing
+          there <- occupied dest
+          ours <- ownedTree dest
+          adopted <- if there && ours then adoptedTreeAddress (stCaseSensitivity store) dest sp else pure Nothing
           reg <- case adopted of
             Just address -> do
               canonicalizeMetadata dest
               (\reg -> reg {prContentAddress = Just address}) <$> registrationFor store sp Nothing []
             Nothing -> do
-              when onDisk (Dir.removePathForcibly dest)
+              when there (clearTree (stLogger store) dest)
               restoreSource store srcText sp >>= either (refuse (storePathToText defaultStoreDir sp)) pure
           registerPath (stDB store) reg
     refuse spText reason =
@@ -1511,8 +1541,8 @@ materializeEvalSources store sourceCache = do
 -- spelling of every name.  Any failure removes the tree.
 restoreSource :: Store -> Text -> StorePath -> IO (Either Text PathRegistration)
 restoreSource store srcText sp = do
-  outcome <- restore `onException` Dir.removePathForcibly dest
-  either (\reason -> Left reason <$ Dir.removePathForcibly dest) (pure . Right) outcome
+  outcome <- restore `onException` removeTree dest
+  either (\reason -> Left reason <$ removeTree dest) (pure . Right) outcome
   where
     dest = storePathToFilePath (stDir store) sp
     src = storeTextToFilePath (stDir store) srcText
@@ -1600,6 +1630,16 @@ evalStoreWriteRegistrations store storeWrites = catMaybes <$> mapM prepare (Map.
                   -- between evaluation and registration, and registering
                   -- it would record a hash its bytes do not have, then
                   -- seal the lie.  Refuse loudly instead.
+                  ours <- ownedTree dest
+                  unless ours $
+                    throwIO
+                      ( userError
+                          ( "refusing to register "
+                              <> T.unpack spText
+                              <> ": the tree at the path holds a node the service does not own; "
+                              <> "delete the path and re-evaluate"
+                          )
+                      )
                   address <- writtenAddress (stCaseSensitivity store) dest sp refs mode
                   case address of
                     Nothing ->
@@ -1643,12 +1683,12 @@ addSourceTree store name refs entry =
     nar = NAR.serialise entry
     place sp = do
       let dest = storePathToFilePath (stDir store) sp
-      Dir.removePathForcibly dest
-      placed <- (unpackNarEntry (stCaseSensitivity store) dest entry >>= traverse (const (sealed sp dest))) `onException` Dir.removePathForcibly dest
+      clearTree (stLogger store) dest
+      placed <- (unpackNarEntry (stCaseSensitivity store) dest entry >>= traverse (const (sealed sp dest))) `onException` removeTree dest
       case placed of
         Right (Just reg) -> Right sp <$ registerPath (stDB store) reg
-        Right Nothing -> Left (storePathToText defaultStoreDir sp <> ": the unpacked tree does not serialise to the NAR it was unpacked from") <$ Dir.removePathForcibly dest
-        Left reason -> Left reason <$ Dir.removePathForcibly dest
+        Right Nothing -> Left (storePathToText defaultStoreDir sp <> ": the unpacked tree does not serialise to the NAR it was unpacked from") <$ removeTree dest
+        Left reason -> Left reason <$ removeTree dest
     sealed sp dest = do
       canonicalizeMetadata dest
       reg <- registrationFor store sp Nothing (Set.toAscList refs)

@@ -91,6 +91,7 @@ import Nix.Store.Exclusive (openNewBinaryFile)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, storePathToFilePath, storePathToText)
 import Nix.Store.Refusal (StoreRefusal, refusedWhile, untracedRefusal)
+import Nix.Store.Tree (clearTree, removeTree, writeNewFile)
 import Nix.Substituter (checkContentAddress)
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
@@ -515,14 +516,14 @@ placeStaged store sp staging archived register =
 -- no longer holds what its database says.
 replacePath :: Store -> StorePath -> ExceptT refusal IO () -> IO (Either refusal ())
 replacePath store sp write = do
-  Dir.removePathForcibly dest
+  clearTree (stLogger store) dest
   outcome <- runExceptT write `onException` clearUnlessValid
-  either (\reason -> Left reason <$ Dir.removePathForcibly dest) (pure . Right) outcome
+  either (\reason -> Left reason <$ removeTree dest) (pure . Right) outcome
   where
     dest = storePathToFilePath (stDir store) sp
     clearUnlessValid =
       try (isValid store sp) >>= \case
-        Right False -> Dir.removePathForcibly dest
+        Right False -> removeTree dest
         Right True -> pure ()
         Left (_ :: SQLError) -> pure ()
 
@@ -585,7 +586,7 @@ addTextToStore store name contents refs = runExceptT $ do
     if valid
       then pure (Right ())
       else replacePath store sp $ do
-        liftIO (BS.writeFile dest contents)
+        liftIO (writeNewFile dest contents)
         liftIO (canonicalizeMetadata dest)
         when (isDerivation sp) (ExceptT (checkDerivationOutputs (stDir store) sp contents))
         reg <- liftIO (registrationFor store sp Nothing refs)
