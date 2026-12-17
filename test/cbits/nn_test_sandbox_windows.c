@@ -788,17 +788,20 @@ unsigned long nova_test_kernel_set_dacl(const wchar_t *path, const wchar_t *sddl
  * Medium may write what has none. */
 #define LOW_LABEL_SDDL L"S:(ML;;NW;;;LW)"
 
-/* Give the file or directory PATH the Low mandatory label, which a process
- * at the Low integrity level needs on whatever it is to write, and leave
- * its access list as it is. */
-unsigned long nova_test_label_low(const wchar_t *path)
+/* The same label as an entry for what a directory holds alone, which gives
+ * the directory itself no label, so that it is read at Medium. */
+#define LOW_LABEL_FOR_CHILDREN_SDDL L"S:(ML;OICIIO;NW;;;LW)"
+
+/* Give the file or directory PATH the system access list the SDDL describes,
+ * a mandatory label alone, and leave its access list as it is. */
+static unsigned long set_label(const wchar_t *path, const wchar_t *sddl)
 {
     PSECURITY_DESCRIPTOR descriptor = NULL;
     PACL label = NULL;
     BOOL present = FALSE;
     BOOL defaulted = FALSE;
     unsigned long error;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(LOW_LABEL_SDDL, SDDL_REVISION_1, &descriptor, NULL))
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &descriptor, NULL))
         return GetLastError();
     if (!GetSecurityDescriptorSacl(descriptor, &present, &label, &defaulted))
         error = GetLastError();
@@ -806,6 +809,21 @@ unsigned long nova_test_label_low(const wchar_t *path)
         error = SetNamedSecurityInfoW((LPWSTR)path, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, NULL, NULL, NULL, label);
     LocalFree(descriptor);
     return error;
+}
+
+/* Give the file or directory PATH the Low mandatory label, which a process
+ * at the Low integrity level needs on whatever it is to write, and leave
+ * its access list as it is. */
+unsigned long nova_test_label_low(const wchar_t *path)
+{
+    return set_label(path, LOW_LABEL_SDDL);
+}
+
+/* Give the directory PATH the Low mandatory label as an entry for what it
+ * holds alone, in place of the label it has. */
+unsigned long nova_test_label_children_only(const wchar_t *path)
+{
+    return set_label(path, LOW_LABEL_FOR_CHILDREN_SDDL);
 }
 
 /* Start COMMAND as the account whose primary TOKEN this is, with no
@@ -2671,6 +2689,12 @@ unsigned long nova_test_kernel_set_dacl(const wchar_t *path, const wchar_t *sddl
 }
 
 unsigned long nova_test_label_low(const wchar_t *path)
+{
+    (void)path;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_label_children_only(const wchar_t *path)
 {
     (void)path;
     return NOT_ON_WINDOWS;

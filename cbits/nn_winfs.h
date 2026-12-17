@@ -196,6 +196,16 @@ unsigned long nn_pipe_owner(void *pipe, wchar_t **sid, const char **failed);
 unsigned long nn_pipe_integrity(void *pipe, unsigned long *level,
                                 const char **failed);
 
+/* The integrity level of the entry at path itself, a link read as itself
+ * and not followed, as nn_pipe_integrity reads a pipe's: its mandatory
+ * label's RID, or Medium where it has none.  A label that is inherit-only,
+ * an entry for what a directory holds, is not the directory's own and
+ * counts as none.  Returns 0, or the Win32 error
+ * code of the call that failed, with *failed naming that call (a static
+ * string). */
+unsigned long nn_entry_integrity(const wchar_t *path, unsigned long *level,
+                                 const char **failed);
+
 /* The SID a daemon running with the token makes its pipe's owner, in the
  * string form ConvertSidToStringSidW writes, written to *sid for the
  * caller to release with LocalFree: BUILTIN\Administrators where the token

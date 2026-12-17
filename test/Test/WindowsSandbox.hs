@@ -94,7 +94,7 @@ import Nix.Daemon.ComLimit (ComLimit (..), allComLimits, limitValueName)
 import Nix.Derivation (Derivation (..))
 import Nix.Logger (Level (..), Logger, plainLogger)
 import Nix.Store (Store (..), canonicalizeMetadata, closeStore, openStore, rewriteStoreHashes)
-import Nix.Store.Access (Sid, SlotIdentity (..), createStoreDirectory, sidFromText, sidText)
+import Nix.Store.Access (DirAccess (..), Sid, SlotIdentity (..), createDirectoryWith, createStoreDirectory, sidFromText, sidText)
 import Nix.Store.CaseSensitive (processCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (OutputOwner (..), canonicalizeOutput, ownedByAnother, writableByOthers)
@@ -236,6 +236,9 @@ foreign import ccall unsafe "nova_test_kernel_set_dacl"
 
 foreign import ccall unsafe "nova_test_label_low"
   c_label_low :: CWString -> IO CULong
+
+foreign import ccall unsafe "nova_test_label_children_only"
+  c_label_children_only :: CWString -> IO CULong
 
 foreign import ccall unsafe "nova_test_start_as"
   c_start_as :: Ptr () -> CWString -> Ptr CULong -> IO CULong
@@ -3315,7 +3318,46 @@ buildChecks fixture checks one two = do
             assertEqual ("the action's exception went on, which read " <> T.pack (show outcome)) True (case outcome of Left failure -> failure == thrown; Right _ -> False)
               `andThen` assertEqual ("one slot is set aside, for a logon session, which read " <> T.pack (show aside)) True (case aside of [(_, reason)] -> "logon session" `T.isInfixOf` reason; _ -> False)
               `andThen` assertEqual "each slot's lock free again" True given
-              `andThen` assertEqual "giving the slots back" (Right ()) cleared
+              `andThen` assertEqual "giving the slots back" (Right ()) cleared,
+        -- A store whose directory a service was not handed carries neither
+        -- the build accounts' group's create entry nor the Low label, as a
+        -- store another account keeps does, and a build there is refused for
+        -- it before a slot is logged on.
+        runTestM "a build is refused, naming what the store lacks, where the store's directory was not handed to a service, and takes no slot" $ do
+          let other = base </> "unhanded-store"
+              state = stateDirectory other
+              otherPool = BuildUser.userPoolDir state
+              users = BuildUser.buildUsersFor BuildUser.CanStartAsAccount otherPool (BS8.pack buildersGroupName)
+          traverse_ (createDirectoryWith ParentAccess) [other, state]
+          BS.readFile (passwordFilePath (unStoreDir storeDir)) >>= BS.writeFile (passwordFilePath other)
+          refused <- BuildUser.withBuildUser testLogger users "/nix/store/z.drv" (const Nothing) (pure . isJust)
+          aside <- traverse (slotSetAside otherPool . bareSid) [one, two]
+          pure $ case refused of
+            Left reason ->
+              assertEqual ("the reason, " <> reason) True (all (`T.isInfixOf` reason) ["was not handed to a service", "no right to create files and directories", "Low mandatory label"])
+                `andThen` assertEqual "no slot is set aside" [False, False] aside
+            Right _ -> Fail "a build ran as a slot in a store that was not handed to a service",
+        -- A directory whose Low label is an entry for what it holds alone
+        -- has no label itself, so a build of Low integrity cannot create
+        -- entries in it: the label is read as absent, though an entry of
+        -- the Low level is in the list.
+        runTestM "a build is refused for the missing Low label alone where the store's directory holds that label only for what is in it, and takes no slot" $ do
+          let other = base </> "children-labelled-store"
+              state = stateDirectory other
+              otherPool = BuildUser.userPoolDir state
+              users = BuildUser.buildUsersFor BuildUser.CanStartAsAccount otherPool (BS8.pack buildersGroupName)
+          createStoreDirectory other
+          createDirectoryWith StateAccess state
+          labelled <- withCWString other c_label_children_only
+          BS.readFile (passwordFilePath (unStoreDir storeDir)) >>= BS.writeFile (passwordFilePath other)
+          refused <- BuildUser.withBuildUser testLogger users "/nix/store/y.drv" (const Nothing) (pure . isJust)
+          aside <- traverse (slotSetAside otherPool . bareSid) [one, two]
+          pure $ case refused of
+            Left reason ->
+              assertEqual "giving the directory the label for its entries, Win32 error" 0 labelled
+                `andThen` assertEqual ("the reason, " <> reason) (True, False) ("Low mandatory label" `T.isInfixOf` reason, "no right to create files and directories" `T.isInfixOf` reason)
+                `andThen` assertEqual "no slot is set aside" [False, False] aside
+            Right _ -> Fail "a build ran as a slot in a store whose directory has no Low label of its own"
       ]
   removed <- try (Dir.removePathForcibly base)
   either (\err -> putStrLn ("  removing " <> base <> ": " <> show (err :: IOException))) pure removed
