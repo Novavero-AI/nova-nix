@@ -2,13 +2,14 @@
  * and accounts a daemon install makes, the rights the group is granted,
  * the entries that deny it creating a file or a subdirectory (the access
  * mask FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY, 6) in each of four
- * directories that every account may create in, and the file that holds the
- * accounts' passwords.  An entry applies to the top level of its directory
- * alone and is inherited by nothing below it, so a subdirectory keeps the
- * access its own list grants Users, which the group's accounts hold.  The
- * process that calls these is an administrator's, elevated, and each call is
- * one step of an install or an uninstall that the Haskell side orders, so
- * that a step that fails is undone by the calls that remove what it made.
+ * directories that every account may create in, the machine-wide COM limits
+ * the group is denied in, and the file that holds the accounts' passwords.
+ * An entry applies to the top level of its directory alone and is
+ * inherited by nothing below it, so a subdirectory keeps the access its own
+ * list grants Users, which the group's accounts hold.  The process that
+ * calls these is an administrator's, elevated, and each call is one step of
+ * an install or an uninstall that the Haskell side orders, so that a step
+ * that fails is undone by the calls that remove what it made.
  *
  * What an install changes is named by what it made: a call that makes a
  * group or an account fails where the name is taken and answers the SID of
@@ -249,6 +250,48 @@ unsigned long nn_build_deny_add(const wchar_t *path, const wchar_t *sid,
  * not there has nothing to take. */
 unsigned long nn_build_deny_remove(const wchar_t *path, const wchar_t *sid,
                                    unsigned long mask, const char **failed);
+
+/* The machine-wide COM limits, the registry values MachineLaunchRestriction
+ * and MachineAccessRestriction of HKLM\\SOFTWARE\\Microsoft\\Ole, each a
+ * binary security descriptor, which Nix.Daemon.ComLimit edits as bytes.
+ * KEY_PATH is the path, below HKEY_LOCAL_MACHINE, of the key that holds the
+ * value, which is opened in the 64-bit registry view; the keys the product
+ * reads are named in Nix.Daemon.ComLimit.  NAME is the name of the value.
+ *
+ * nn_build_com_read gives how the value stands in *status, as one of the
+ * NN_BUILD_COM_ values: absent (the key or the value is not there), binary,
+ * with its LENGTH bytes in *bytes for the caller to release with LocalFree,
+ * or of another registry type, which *type gives.  A binary value of no
+ * bytes is NN_BUILD_COM_BINARY with *bytes NULL and *length 0.  A value
+ * longer than any descriptor COM can use is ERROR_FILE_TOO_LARGE.
+ *
+ * nn_build_com_write sets the value to the LENGTH bytes at BYTES, as a
+ * binary value, in a key that is there: a key that is not is
+ * ERROR_FILE_NOT_FOUND, and is never made.  Bytes that are not a valid
+ * security descriptor are refused with ERROR_INVALID_SECURITY_DESCR before
+ * anything is changed: bytes shorter than a descriptor's header, bytes whose
+ * owner, group or lists lie past the LENGTH bytes given, and bytes shorter
+ * than the length the descriptor itself says it has, are refused likewise.
+ * No byte past the LENGTH bytes is read.  A machine whose ntdll does not
+ * export RtlValidRelativeSecurityDescriptor is ERROR_PROC_NOT_FOUND.
+ *
+ * nn_build_com_policy says in *present whether the key KEY_PATH holds a
+ * value of that name, of any type.  A key that is not there holds none. */
+#define NN_BUILD_COM_ABSENT 0
+#define NN_BUILD_COM_BINARY 1
+#define NN_BUILD_COM_OTHER 2
+
+unsigned long nn_build_com_read(const wchar_t *key_path, const wchar_t *name,
+                                int *status, unsigned long *type,
+                                unsigned char **bytes, unsigned long *length,
+                                const char **failed);
+
+unsigned long nn_build_com_write(const wchar_t *key_path, const wchar_t *name,
+                                 const unsigned char *bytes,
+                                 unsigned long length, const char **failed);
+
+unsigned long nn_build_com_policy(const wchar_t *key_path, const wchar_t *name,
+                                  int *present, const char **failed);
 
 /* The state directory the next calls take, as the pair ROOT and BELOW:
  * ROOT is the path of the directory the store's handover is rooted at, and

@@ -17,7 +17,9 @@ import System.IO (BufferMode (..), hSetBuffering, stdout)
 import qualified System.Process as Proc
 import Test.Archive (testArchiveProperties, testFetchTarballIO, testTarReader, testTarSink)
 import Test.BuildAccounts
-  ( buildAccountsLogon,
+  ( buildAccountsComKey,
+    buildAccountsComKeyFlag,
+    buildAccountsLogon,
     buildAccountsLogonFlag,
     buildAccountsWalk,
     buildAccountsWalkFlag,
@@ -155,6 +157,7 @@ import Test.Cli
     testUncaughtIOFailureCLI,
     writeCliJsonFlag,
   )
+import Test.ComLimit (testComLimit)
 import Test.Daemon
   ( testDaemonAdds,
     testDaemonAuth,
@@ -490,6 +493,7 @@ main = do
     flag : rest | flag == windowsSandboxInstallFlag -> windowsSandboxInstall rest
     flag : rest | flag == buildAccountsLogonFlag -> buildAccountsLogon rest
     flag : rest | flag == buildAccountsWalkFlag -> buildAccountsWalk rest
+    flag : rest | flag == buildAccountsComKeyFlag -> buildAccountsComKey rest
     flag : rest | flag == daemonPipeAccountsFlag -> daemonPipeAccounts rest
     flag : rest | flag == windowsSandboxServiceFlag -> windowsSandboxService rest
     flag : rest | flag == windowsSandboxAccountsFlag -> windowsSandboxAccounts rest
@@ -811,6 +815,7 @@ runSuite = do
           testDaemonServiceIO,
           testDaemonServiceInstall,
           testBuildAccounts,
+          testComLimit,
           testDaemonBuilds,
           testDaemonAdds,
           testDaemonClient,

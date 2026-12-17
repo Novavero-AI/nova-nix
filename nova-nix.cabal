@@ -161,6 +161,7 @@ library
     Nix.Daemon.BuildAccounts
     Nix.Daemon.Client
     Nix.Daemon.ClientStore
+    Nix.Daemon.ComLimit
     Nix.Daemon.Connection
     Nix.Daemon.Dial
     Nix.Daemon.Gate
@@ -537,6 +538,7 @@ test-suite nova-nix-test
     Test.CData
     Test.CharacterWidth
     Test.Ci
+    Test.ComLimit
     Test.Cli
     Test.Daemon
     Test.DaemonClient

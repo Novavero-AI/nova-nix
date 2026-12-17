@@ -372,6 +372,7 @@ module Nix.Store.Access
     Sid,
     sidFromText,
     sidText,
+    sidBytes,
     accessSddl,
     validPathSddl,
     slotDirSddl,
@@ -391,6 +392,8 @@ module Nix.Store.Access
     buildersGroupName,
     localSystemSid,
     administratorsSid,
+    everyoneSid,
+    anonymousSid,
     serviceSid,
     novaNixServiceSid,
     trustedInstallerSid,
@@ -401,13 +404,13 @@ import Control.Applicative ((<|>))
 import Control.Exception (IOException, try, tryJust)
 import Control.Monad (guard)
 import qualified Crypto.Hash as CH
-import Data.Bits (complement, shiftL, (.&.), (.|.))
+import Data.Bits (complement, shiftL, shiftR, (.&.), (.|.))
 import qualified Data.ByteArray as BA
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isHexDigit, toLower)
 import Data.Foldable (toList)
-import Data.List (find, intercalate, nub, stripPrefix)
+import Data.List (elemIndex, find, intercalate, nub, stripPrefix)
 import Data.Maybe (isNothing, listToMaybe, mapMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
@@ -1270,6 +1273,30 @@ sidIn bytes = do
     authorityText value
       | value < fieldLimit = T.pack (show value)
       | otherwise = "0x" <> T.justifyRight wideAuthorityDigits '0' (T.pack (showHex value ""))
+
+-- | The bytes a security descriptor holds a SID as, the form 'sidIn'
+-- reads: its revision, 1, the count of its subauthorities, its identifier
+-- authority in six bytes, the most significant first, then each
+-- subauthority in four, the least significant first.  A t'Sid' is made
+-- only by 'sidFromText' and the constants of this module, whose text is
+-- the form this reads.
+sidBytes :: Sid -> ByteString
+sidBytes (Sid text) = BS.pack (sidRevision : fromIntegral (length subauthorities) : authorityBytes <> concatMap subauthorityToBytes subauthorities)
+  where
+    (authority, subauthorities) = case T.splitOn "-" (T.drop (T.length sidRevisionPrefix) text) of
+      first : rest -> (numberOf first, map numberOf rest)
+      [] -> (0, [])
+    numberOf field = case T.stripPrefix "0x" field of
+      Just digits -> T.foldl' (\value digit -> value * hexBase + digitValue digit) 0 digits
+      Nothing -> T.foldl' (\value digit -> value * decimalBase + digitValue digit) 0 field
+    digitValue digit = maybe 0 toInteger (elemIndex (toLower digit) hexDigits)
+    authorityBytes = [fromIntegral (authority `shiftR` (bitsPerByte * index)) | index <- [authorityByteCount - 1, authorityByteCount - 2 .. 0]]
+    subauthorityToBytes value = [fromIntegral (value `shiftR` (bitsPerByte * index)) | index <- [0 .. subauthorityBytes - 1]]
+    hexDigits = "0123456789abcdef" :: String
+    hexBase = 16
+    decimalBase = 10
+    bitsPerByte = 8
+    authorityByteCount = sidHeaderSize - 2
 
 -- | The entries of the ACL the bytes start with: its header gives its
 -- size at byte 2 and its count of entries at 4, and the entries follow
@@ -3484,6 +3511,10 @@ creatorGroupSid = Sid "S-1-3-1"
 -- | Everyone, which every token holds.
 everyoneSid :: Sid
 everyoneSid = Sid "S-1-1-0"
+
+-- | Anonymous Logon, the account of a session that gave no name.
+anonymousSid :: Sid
+anonymousSid = Sid "S-1-5-7"
 
 -- | Authenticated Users, which every token of an account that signed in
 -- holds, a service's among them.
