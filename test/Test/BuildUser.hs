@@ -31,7 +31,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), Member (..), ProcessPrivilege (..), UserDatabase (..), acquireBuildUser, buildUsersFor, checkLogonSid, defaultBuildUsersGroup, peerInBuildUsersGroup, poolMembers, skippingSetAside, userPoolDir, waitingForBuildUserMessage, withBuildUser, worldWritableMessage)
 import Nix.Builder.Quarantine (giveSlotsBack, quarantineFileName, slotSetAside)
-import Nix.Daemon.BuildAccounts (slotNumber)
+import Nix.Daemon.BuildAccounts (AccountPool (..), Slot (..), parseSlotName)
 import Nix.Store.Access (Sid, sidFromText, sidText)
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
@@ -196,18 +196,19 @@ testBuildUsersPure = do
           _ -> Fail "the tests' SIDs do not read as SIDs",
       runTest "only the members of the group that are build accounts the password file holds a password for are slots, in the group's order" $
         let members = ["Administrator", "nixbld1", "nixbld01", "nixbld2", "nixbld7", "NIXBLD3", "nixbld", "nixbld2x", "nixbld\255"]
-         in assertEqual "slots" ["nixbld1", "nixbld2", "NIXBLD3"] (poolMembers [1, 2, 3] members)
+         in assertEqual "slots" ["nixbld1", "nixbld2", "NIXBLD3"] (poolMembers (ordinary [1, 2, 3]) members)
               `andThen` assertEqual "no accounts in the file" [] (poolMembers [] members)
-              `andThen` assertEqual "no members" [] (poolMembers [1, 2, 3] []),
+              `andThen` assertEqual "no members" [] (poolMembers (ordinary [1, 2, 3]) []),
       runTestM "a member is a slot or not whatever the others are: the slots are what each member alone is, in the group's order, each with a password in the file, and choosing again changes nothing" $ do
         result <-
           QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
             QC.forAll ((,) <$> QC.listOf (QC.choose (1, 40)) <*> QC.listOf (QC.oneof [(\n -> "nixbld" <> BS8.pack (show (n :: Int))) <$> QC.choose (1, 40), BS.pack <$> QC.listOf QC.arbitrary])) $ \(numbers, members) ->
-              let slots = poolMembers numbers members
-                  numberOf name = either (const Nothing) Just (TE.decodeUtf8' name) >>= slotNumber
-               in QC.counterexample "each has a password" (all (maybe False (`elem` numbers) . numberOf) slots)
-                    QC..&&. (slots QC.=== concatMap (poolMembers numbers . pure) members)
-                    QC..&&. (poolMembers numbers slots QC.=== slots)
+              let accounts = ordinary numbers
+                  slots = poolMembers accounts members
+                  slotOf name = either (const Nothing) Just (TE.decodeUtf8' name) >>= parseSlotName
+               in QC.counterexample "each has a password" (all (maybe False (`elem` accounts) . slotOf) slots)
+                    QC..&&. (slots QC.=== concatMap (poolMembers accounts . pure) members)
+                    QC..&&. (poolMembers accounts slots QC.=== slots)
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       runTest "a logon that gives another account than the one whose slot was taken is refused, naming both, and one that gives the same is not" $
         case traverse sidFromText ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002"] of
@@ -222,6 +223,7 @@ testBuildUsersPure = do
   where
     pool = "/nix/var/nix/userpool"
     acquired groups locked own = runState (acquireBuildUser (modelDatabase groups Set.empty) own "nixbld") (Model locked [])
+    ordinary = map (Slot OrdinaryPool)
 
 -- | Whether this system has build users, as the tests name them: Linux and
 -- macOS, and Windows, where they are build slots.

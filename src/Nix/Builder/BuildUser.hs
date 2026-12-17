@@ -195,7 +195,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Foreign.Ptr (Ptr, nullPtr)
 import Nix.Builder.LogonSession (LogonSession (..))
-import Nix.Daemon.BuildAccounts (slotNumber)
+import Nix.Daemon.BuildAccounts (Slot, parseSlotName)
 import Nix.Logger (Logger, logMessage)
 import Nix.Store.Access (Sid, SlotIdentity (..), sidText)
 import System.Exit (ExitCode (..))
@@ -624,17 +624,17 @@ groupEmptyMessage :: ByteString -> Text
 groupEmptyMessage group = "the build users group '" <> shownName group <> "' has no members"
 
 -- | The members of a build users' group that are build accounts, in the
--- group's order, given the numbers of the accounts the password file holds
--- a password for: a name that is not a build account's ('slotNumber'), or
+-- group's order, given the accounts the password file holds a password
+-- for: a name that is not a build account's ('parseSlotName'), or
 -- is one the file has no password for, is a member of the group that is no
 -- slot, and a build neither takes it nor fails for it.  A name that is not
 -- UTF-8 names no account.
-poolMembers :: [Int] -> [ByteString] -> [ByteString]
-poolMembers numbers = filter isSlot
+poolMembers :: [Slot] -> [ByteString] -> [ByteString]
+poolMembers accounts = filter isSlot
   where
-    slots = Set.fromList numbers
+    slots = Set.fromList accounts
     isSlot name = either (const False) holdsPassword (TE.decodeUtf8' name)
-    holdsPassword name = maybe False (`Set.member` slots) (slotNumber name)
+    holdsPassword name = maybe False (`Set.member` slots) (parseSlotName name)
 
 -- | The SID a slot's logon answered, given the account's name, the SID the
 -- slot's lock was taken for and the one the logon gave: the logon's, when
@@ -1398,9 +1398,8 @@ attemptLogon passwordFile member = do
       if pointer == nullPtr then pure fallback else T.pack <$> peekCWString pointer <* localFree pointer
     cannotLogOn account reason = "cannot log on as the build account '" <> account <> "': " <> reason
 
--- | The accounts the password file holds, by number, or the reason it
--- cannot be read.
-readPasswordFile :: FilePath -> IO (Either Text [(Int, Password)])
+-- | The accounts the password file holds, or the reason it cannot be read.
+readPasswordFile :: FilePath -> IO (Either Text [(Slot, Password)])
 readPasswordFile passwordFile = do
   contents <- try (BS.readFile passwordFile)
   pure $ case contents of
@@ -1415,8 +1414,8 @@ readPassword passwordFile account = do
   entries <- readPasswordFile passwordFile
   pure $ do
     accounts <- entries
-    number <- maybe (Left ("'" <> account <> "' is not the name of a build account")) Right (slotNumber account)
-    maybe (Left ("the password file holds no password for the build account '" <> account <> "'")) (Right . passwordText) (lookup number accounts)
+    slot <- maybe (Left ("'" <> account <> "' is not the name of a build account")) Right (parseSlotName account)
+    maybe (Left ("the password file holds no password for the build account '" <> account <> "'")) (Right . passwordText) (lookup slot accounts)
 
 killBuildUser _ = pure (Right ())
 

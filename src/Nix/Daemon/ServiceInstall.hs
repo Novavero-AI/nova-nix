@@ -131,8 +131,9 @@ module Nix.Daemon.ServiceInstall
   )
 where
 
+import Data.Map.Strict (Map)
 import Data.Text (Text)
-import Nix.Daemon.BuildAccounts (ConfigPlaces, SlotCount)
+import Nix.Daemon.BuildAccounts (AccountPool, ConfigPlaces, PoolSizes)
 import Nix.Daemon.Service (serviceName)
 import Nix.Store.Access (sameDirectory)
 #if defined(mingw32_HOST_OS)
@@ -316,14 +317,15 @@ data Installation = Installation
     -- | How many nodes of the store it handed to the service: none for a
     -- store the service already keeps.
     insNodes :: !Int,
-    -- | How many build accounts it made, or set the password of.
-    insAccounts :: !Int
+    -- | How many build accounts of each pool it made, or set the password
+    -- of.
+    insAccounts :: !(Map AccountPool Int)
   }
   deriving (Eq, Show)
 
 -- | Install the service, given the path of the nova-nix executable it runs,
--- the directory of the store it serves, how many build accounts to make and
--- where the system configuration is where the machine has one (the module
+-- the directory of the store it serves, how many build accounts to make in
+-- each pool and where the system configuration is where the machine has one (the module
 -- header says what that does), or why it was refused: a system
 -- with no Windows services, a process that is not elevated, an account
 -- the install is not made for, an executable where an account other than
@@ -336,7 +338,7 @@ data Installation = Installation
 -- not be undone, that the store stays handed over to the service where the
 -- failure came after the store was handed over, and that the service is left
 -- stopped where the install stopped it.
-installService :: FilePath -> FilePath -> SlotCount -> Maybe ConfigPlaces -> IO (Either Text Installation)
+installService :: FilePath -> FilePath -> PoolSizes -> Maybe ConfigPlaces -> IO (Either Text Installation)
 
 -- | What an uninstall did.
 data Removal

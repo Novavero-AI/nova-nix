@@ -25,6 +25,7 @@ module Test.BuildAccounts
   )
 where
 
+import Control.Monad (foldM)
 import Control.Monad.State.Strict (State, modify', runState)
 import qualified Data.ByteString as BS
 import Data.Either (fromLeft, fromRight, isLeft, isRight)
@@ -38,7 +39,8 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32, Word8)
 import Nix.Daemon.BuildAccounts
-  ( Action (..),
+  ( AccountPool (..),
+    Action (..),
     DenyPlace (..),
     DenyTarget (..),
     DirectoryFault (..),
@@ -51,8 +53,10 @@ import Nix.Daemon.BuildAccounts
     Occupant (..),
     Password,
     Plan (..),
+    PoolSurvey (..),
     Progress (..),
     Reading (..),
+    Slot (..),
     StagedEntry (..),
     Step (..),
     Survey (..),
@@ -62,25 +66,32 @@ import Nix.Daemon.BuildAccounts
     accountComment,
     accountCount,
     allDenyTargets,
+    allPools,
     allRights,
     checkBuildAccounts,
+    defaultFixedOutputSlotCount,
+    defaultPoolSizes,
     defaultSlotCount,
     denyMask,
     failureText,
     fileStateOf,
     groupComment,
-    groupName,
     installPlan,
     makeBuildAccounts,
     maxSlotCount,
     minimumWindowsBuild,
+    ourGroups,
     parsePasswordFile,
     parseSlotCount,
+    parseSlotName,
     passwordFromBytes,
     passwordFromText,
     passwordPrefix,
     passwordRandomBytes,
     passwordText,
+    poolName,
+    poolSize,
+    poolSurvey,
     removeBuildAccounts,
     renderPasswordFile,
     rightName,
@@ -88,7 +99,6 @@ import Nix.Daemon.BuildAccounts
     runActions,
     runSteps,
     slotName,
-    slotNumber,
     splitPlan,
     stagedEntryOf,
     stateWalk,
@@ -186,19 +196,56 @@ oldPasswordOf number = passwordFromBytes (BS.replicate passwordRandomBytes (from
 oldPasswordShift :: Word8
 oldPasswordShift = 100
 
--- | The passwords of the accounts 1 to a count, by number.
-passwordsFor :: Int -> Map.Map Int Password
-passwordsFor count = Map.fromList [(number, passwordOf number) | number <- [1 .. count]]
+-- | The account of a number in the pool of the builds that are not
+-- fixed-output, which most of these tests are about.
+ordinarySlot :: Int -> Slot
+ordinarySlot = Slot OrdinaryPool
 
--- | The accounts 1 to a count with their new passwords, as the file is
--- written.
-entriesOf :: Int -> [(Int, Password)]
-entriesOf count = [(number, passwordOf number) | number <- [1 .. count]]
+-- | The account of a number in the pool of the fixed-output builds.
+fixedOutputSlot :: Int -> Slot
+fixedOutputSlot = Slot FixedOutputPool
 
--- | The accounts of these numbers with the passwords an earlier install
--- gave them.
-oldEntriesOf :: [Int] -> [(Int, Password)]
-oldEntriesOf numbers = [(number, oldPasswordOf number) | number <- numbers]
+-- | What the number of an account in the fixed-output pool is moved by to
+-- make its password, so that no two accounts of the two pools share one.
+fixedOutputPasswordShift :: Int
+fixedOutputPasswordShift = 50
+
+-- | The new password of an account.
+newPasswordOf :: Slot -> Password
+newPasswordOf (Slot OrdinaryPool number) = passwordOf number
+newPasswordOf (Slot FixedOutputPool number) = passwordOf (fixedOutputPasswordShift + number)
+
+-- | The password an account had in the file an earlier install wrote.
+oldPasswordOfSlot :: Slot -> Password
+oldPasswordOfSlot (Slot OrdinaryPool number) = oldPasswordOf number
+oldPasswordOfSlot (Slot FixedOutputPool number) = oldPasswordOf (fixedOutputPasswordShift + number)
+
+-- | The accounts 1 to a count of each pool, a pool of none not at all.
+slotsOf :: [(AccountPool, Int)] -> [Slot]
+slotsOf pools = [Slot pool number | (pool, count) <- pools, number <- [1 .. count]]
+
+-- | The passwords of the accounts 1 to a count of the ordinary pool.
+passwordsFor :: Int -> Map.Map Slot Password
+passwordsFor count = passwordsForPools [(OrdinaryPool, count)]
+
+-- | The passwords of the accounts 1 to a count of each pool named.
+passwordsForPools :: [(AccountPool, Int)] -> Map.Map Slot Password
+passwordsForPools pools = Map.fromList [(slot, newPasswordOf slot) | slot <- slotsOf pools]
+
+-- | The accounts 1 to a count of the ordinary pool with their new
+-- passwords, as the file is written.
+entriesOf :: Int -> [(Slot, Password)]
+entriesOf = Map.toAscList . passwordsFor
+
+-- | The accounts of the ordinary pool of these numbers with the passwords
+-- an earlier install gave them.
+oldEntriesOf :: [Int] -> [(Slot, Password)]
+oldEntriesOf = oldEntriesIn OrdinaryPool
+
+-- | The accounts of a pool of these numbers with the passwords an earlier
+-- install gave them.
+oldEntriesIn :: AccountPool -> [Int] -> [(Slot, Password)]
+oldEntriesIn pool numbers = [(slot, oldPasswordOfSlot slot) | number <- numbers, let slot = Slot pool number]
 
 -- | The text a SID in these tests has, for a number: a machine's own
 -- account, which no well-known SID is.
@@ -209,17 +256,45 @@ sidTextOf number = "S-1-5-21-1-2-3-" <> T.pack (show number)
 sidOf :: Int -> Sid
 sidOf = fromMaybe localSystemSid . sidFromText . sidTextOf
 
--- | The SID of the group in these tests.
+-- | The SID of the ordinary pool's group in these tests.
 groupSid :: Sid
 groupSid = sidOf groupSidNumber
 
--- | The number the group's SID is made from, which no account's is.
+-- | The number the ordinary pool's group's SID is made from, which no
+-- account's is.
 groupSidNumber :: Int
 groupSidNumber = 999
 
--- | The SID of the account of a number in these tests.
+-- | The SID of the fixed-output pool's group in these tests.
+fixedOutputGroupSid :: Sid
+fixedOutputGroupSid = sidOf fixedOutputGroupSidNumber
+
+-- | The number the fixed-output pool's group's SID is made from, which no
+-- account's is.
+fixedOutputGroupSidNumber :: Int
+fixedOutputGroupSidNumber = 998
+
+-- | The SID of a pool's group in these tests.
+groupSidOf :: AccountPool -> Sid
+groupSidOf OrdinaryPool = groupSid
+groupSidOf FixedOutputPool = fixedOutputGroupSid
+
+-- | The SID of the account of a number in the ordinary pool in these tests.
 accountSid :: Int -> Sid
-accountSid number = sidOf (accountSidBase + number)
+accountSid number = accountSidOf (ordinarySlot number)
+
+-- | The SID of an account in these tests, which no account of the other
+-- pool has.
+accountSidOf :: Slot -> Sid
+accountSidOf (Slot pool number) = sidOf (accountSidBase + poolShift pool + number)
+  where
+    poolShift OrdinaryPool = 0
+    poolShift FixedOutputPool = fixedOutputAccountShift
+
+-- | How far the SIDs of the fixed-output pool's accounts are from the
+-- ordinary pool's.
+fixedOutputAccountShift :: Int
+fixedOutputAccountShift = 500
 
 -- | What the accounts' SID numbers start from.
 accountSidBase :: Int
@@ -233,13 +308,22 @@ foreignSid = sidOf foreignSidNumber
 foreignSidNumber :: Int
 foreignSidNumber = 7
 
--- | The group nova-nix made, as a survey finds it.
-ownGroup :: Occupant
-ownGroup = Group groupSid groupComment
+-- | A pool's group nova-nix made, as a survey finds it.
+ownGroupOf :: AccountPool -> Occupant
+ownGroupOf pool = Group (groupSidOf pool) groupComment
 
--- | The account of a number that nova-nix made, as a survey finds it.
+-- | The ordinary pool's group nova-nix made, as a survey finds it.
+ownGroup :: Occupant
+ownGroup = ownGroupOf OrdinaryPool
+
+-- | The account that nova-nix made, as a survey finds it.
+ownAccountOf :: Slot -> Occupant
+ownAccountOf slot = Account (accountSidOf slot) accountComment
+
+-- | The account of a number in the ordinary pool that nova-nix made, as a
+-- survey finds it.
 ownAccount :: Int -> Occupant
-ownAccount number = Account (accountSid number) accountComment
+ownAccount = ownAccountOf . ordinarySlot
 
 -- | Whether an occupant is an account nova-nix made.
 isOwnAccount :: Occupant -> Bool
@@ -367,10 +451,7 @@ emptySurvey :: Survey
 emptySurvey =
   Survey
     { svDomain = NotDomainController,
-      svGroup = Vacant,
-      svAccounts = Map.empty,
-      svRights = Set.empty,
-      svDenied = Map.empty,
+      svPools = Map.empty,
       svFaults = Map.empty,
       svComLimits = Map.fromList [(limit, LimitBytes (bareLimit limit)) | limit <- allComLimits],
       svComPolicy = Set.empty,
@@ -379,29 +460,86 @@ emptySurvey =
       svConfig = ConfigUnplaced
     }
 
--- | A machine an install finished on, with accounts of these numbers and
--- the passwords the file holds for them.
+-- | A machine an install of the ordinary pool finished on, with accounts of
+-- these numbers and the passwords the file holds for them.
 installedSurvey :: [Int] -> Survey
-installedSurvey numbers =
+installedSurvey numbers = installedPools [(OrdinaryPool, numbers)]
+
+-- | A machine an install of both pools finished on, with accounts of these
+-- numbers in each and the passwords the file holds for them.
+installedBothSurvey :: [Int] -> [Int] -> Survey
+installedBothSurvey ordinary fixedOutput = installedPools [(OrdinaryPool, ordinary), (FixedOutputPool, fixedOutput)]
+
+-- | A machine an install of these pools finished on, with accounts of
+-- these numbers in each.
+installedPools :: [(AccountPool, [Int])] -> Survey
+installedPools pools =
   Survey
     { svDomain = NotDomainController,
-      svGroup = ownGroup,
-      svAccounts = Map.fromList [(number, ownAccount number) | number <- numbers],
-      svRights = Set.fromList allRights,
-      svDenied = Map.fromList [(target, DenyEffective) | target <- allDenyTargets],
+      svPools = Map.fromList [(pool, installedPool pool numbers) | (pool, numbers) <- pools],
       svFaults = Map.empty,
-      svComLimits = Map.fromList [(limit, LimitBytes (installedLimit limit)) | limit <- allComLimits],
+      svComLimits = Map.fromList [(limit, LimitBytes (installedLimitFor (map fst pools) limit)) | limit <- allComLimits],
       svComPolicy = Set.empty,
-      svFile = FilePresent (Right (oldEntriesOf numbers)),
+      svFile = FilePresent (Right (concat [oldEntriesIn pool numbers | (pool, numbers) <- pools])),
       svStaged = Nothing,
       svConfig = ConfigUnplaced
     }
+
+-- | What a pool has where an install finished: its group, its rights, its
+-- entries and accounts of these numbers.
+installedPool :: AccountPool -> [Int] -> PoolSurvey
+installedPool pool numbers =
+  PoolSurvey
+    { psGroup = ownGroupOf pool,
+      psAccounts = Map.fromList [(number, ownAccountOf (Slot pool number)) | number <- numbers],
+      psRights = Set.fromList allRights,
+      psDenied = Map.fromList [(target, DenyEffective) | target <- allDenyTargets]
+    }
+
+-- | What a pool has where none of it is.
+noPool :: PoolSurvey
+noPool = PoolSurvey Vacant Map.empty Set.empty Map.empty
+
+-- | A survey with one pool's part changed.  A pool left with none of it is
+-- not named, so that two surveys of machines that hold the same are equal.
+onPool :: AccountPool -> (PoolSurvey -> PoolSurvey) -> Survey -> Survey
+onPool pool change survey = survey {svPools = if changed == noPool then Map.delete pool (svPools survey) else Map.insert pool changed (svPools survey)}
+  where
+    changed = change (poolSurvey pool survey)
+
+-- | A survey whose ordinary pool's group is this.
+withGroup :: Occupant -> Survey -> Survey
+withGroup occupant = onPool OrdinaryPool (\surveyed -> surveyed {psGroup = occupant})
+
+-- | A survey whose ordinary pool's names are held by these occupants.
+withAccounts :: [(Int, Occupant)] -> Survey -> Survey
+withAccounts occupants = onPool OrdinaryPool (\surveyed -> surveyed {psAccounts = Map.fromList occupants})
+
+-- | A survey whose ordinary pool's group holds these rights.
+withRights :: [LogonRight] -> Survey -> Survey
+withRights rights = onPool OrdinaryPool (\surveyed -> surveyed {psRights = Set.fromList rights})
+
+-- | A survey whose ordinary pool's group is denied in these directories.
+withDenied :: [(DenyTarget, DenyPlace)] -> Survey -> Survey
+withDenied denied = onPool OrdinaryPool (\surveyed -> surveyed {psDenied = Map.fromList denied})
+
+-- | A survey of the machine as an uninstall leaves it: a pool with its
+-- group, rights and entries gone, and with the accounts that are
+-- nova-nix's gone.
+withoutOurs :: AccountPool -> Survey -> Survey
+withoutOurs pool = onPool pool (\surveyed -> noPool {psAccounts = Map.filter (not . isOwnAccount) (psAccounts surveyed)})
 
 -- | The value a COM limit has where an install wrote it on a machine whose
 -- limit was 'bareLimit': that value with the entry that denies the group
 -- ahead of the entries that allow.
 installedLimit :: ComLimit -> BS.ByteString
-installedLimit limit = fromRight BS.empty (denyEffective limit groupSid (LimitBytes (bareLimit limit)))
+installedLimit = installedLimitFor [OrdinaryPool]
+
+-- | The same where an install wrote it for each of these pools' groups.
+installedLimitFor :: [AccountPool] -> ComLimit -> BS.ByteString
+installedLimitFor pools limit = foldl' put (bareLimit limit) pools
+  where
+    put value pool = fromRight value (denyEffective limit (groupSidOf pool) (LimitBytes value))
 
 -- | What the registry holds for a COM limit in a survey.
 limitOf :: ComLimit -> Survey -> LimitValue
@@ -449,12 +587,26 @@ stagedIdentity = FileIdentity 1 2 3
 
 -- | The steps of an install of this many accounts on 'emptySurvey'.
 freshSteps :: Int -> [Step]
-freshSteps count =
-  [stageStep count, MakeGroup, GrantRights allRights]
-    <> [AddDeny target Nothing | target <- allDenyTargets]
-    <> [AddComDeny limit EntryMissing | limit <- allComLimits]
-    <> [MakeAccount number (passwordOf number) | number <- [1 .. count]]
+freshSteps count = freshStepsOf [(OrdinaryPool, count)]
+
+-- | The steps of an install of this many accounts of each pool named, in
+-- the order of the pools, on 'emptySurvey': the new file, then for each
+-- pool its group, rights, entries and accounts, and last the replacement
+-- of the file.  A pool with no accounts is not installed.
+freshStepsOf :: [(AccountPool, Int)] -> [Step]
+freshStepsOf pools =
+  [StagePasswordFile passwordFile (Map.toAscList (passwordsForPools pools))]
+    <> concat [freshPoolSteps pool count | (pool, count) <- pools, count > 0]
     <> [ReplacePasswordFile passwordFile Nothing]
+
+-- | The steps that make a pool of this many accounts where there is none
+-- of it.
+freshPoolSteps :: AccountPool -> Int -> [Step]
+freshPoolSteps pool count =
+  [MakeGroup pool, GrantRights pool allRights]
+    <> [AddDeny pool target Nothing | target <- allDenyTargets]
+    <> [AddComDeny pool limit EntryMissing | limit <- allComLimits]
+    <> [MakeAccount slot (newPasswordOf slot) | number <- [1 .. count], let slot = Slot pool number]
 
 -- | The step that writes the new password file for the accounts 1 to a
 -- count.
@@ -464,7 +616,11 @@ stageStep count = StagePasswordFile passwordFile (entriesOf count)
 -- | The step that sets the password of the account of a number again,
 -- where the file held the password it had.
 resetStep :: Int -> Step
-resetStep number = ResetAccount passwordFile number (accountSid number) (passwordOf number) (Just (oldPasswordOf number))
+resetStep = resetStepFor . ordinarySlot
+
+-- | The same for an account of either pool.
+resetStepFor :: Slot -> Step
+resetStepFor slot = ResetAccount passwordFile slot (accountSidOf slot) (newPasswordOf slot) (Just (oldPasswordOfSlot slot))
 
 -- | The step that replaces the file an install of 'installedSurvey' of
 -- these numbers found.
@@ -475,6 +631,27 @@ replaceOver numbers = ReplacePasswordFile passwordFile (Just (oldEntriesOf numbe
 -- has the accounts 1 to the same many, its group, rights and entries too.
 resetSteps :: Int -> [Step]
 resetSteps count = [stageStep count] <> map resetStep [1 .. count] <> [replaceOver [1 .. count]]
+
+-- | The actions that remove a pool where an install finished it with
+-- accounts of these numbers: its entries, its COM entries, its rights, its
+-- accounts and its group.
+poolRemovals :: AccountPool -> [Int] -> [Action]
+poolRemovals pool numbers =
+  map (RemoveDeny pool sid) allDenyTargets
+    <> map (RemoveComDeny pool sid) allComLimits
+    <> [RevokeAllRights pool sid]
+    <> [DeleteAccount slot (accountSidOf slot) | number <- numbers, let slot = Slot pool number]
+    <> [DeleteGroup pool sid]
+  where
+    sid = groupSidOf pool
+
+-- | The steps of an install of these accounts over a machine it finished,
+-- which set each password again, to the one the file holds.
+againSteps :: Map.Map Slot Password -> [Step]
+againSteps passwords =
+  [StagePasswordFile passwordFile (Map.toAscList passwords)]
+    <> [ResetAccount passwordFile slot (accountSidOf slot) password (Just password) | (slot, password) <- Map.toAscList passwords]
+    <> [ReplacePasswordFile passwordFile (Just (Map.toAscList passwords))]
 
 -- | The reasons an install is refused, none where it is not.
 refusalsOf :: Either (NonEmpty Text) [Step] -> [Text]
@@ -490,38 +667,46 @@ mentions needle = any (T.isInfixOf needle)
 
 nameTests :: [IO Bool]
 nameTests =
-  [ runTest "an account is named for the group and its number, and a name reads back as the number" $
-      assertEqual "the group" "nixbld" groupName
-        `andThen` assertEqual "an account" "nixbld7" (slotName 7)
-        `andThen` assertEqual "a number" (Just 7) (slotNumber "nixbld7")
-        `andThen` assertEqual "in any case, as Windows compares names" (Just 12) (slotNumber "NixBld12")
-        `andThen` assertEqual "the group's own name" Nothing (slotNumber "nixbld")
-        `andThen` assertEqual "no account 0" Nothing (slotNumber "nixbld0")
-        `andThen` assertEqual "a leading zero names another account" Nothing (slotNumber "nixbld07")
-        `andThen` assertEqual "something after the number" Nothing (slotNumber "nixbld7a")
-        `andThen` assertEqual "a sign" Nothing (slotNumber "nixbld-7")
-        `andThen` assertEqual "another name" Nothing (slotNumber "builder7")
-        `andThen` assertEqual "a number too long to be an account's" Nothing (slotNumber "nixbld1234567890"),
-    runTestM "an account's name reads back as its number, for every number that is one" $
+  [ runTest "a pool's group is named nixbld or nixfod, an account for its group and its number, and a name reads back as the account" $
+      assertEqual "the groups" ["nixbld", "nixfod"] (map poolName allPools)
+        `andThen` assertEqual "an account" "nixbld7" (slotName (ordinarySlot 7))
+        `andThen` assertEqual "a fixed-output account" "nixfod3" (slotName (fixedOutputSlot 3))
+        `andThen` assertEqual "a name" (Just (ordinarySlot 7)) (parseSlotName "nixbld7")
+        `andThen` assertEqual "a fixed-output name" (Just (fixedOutputSlot 3)) (parseSlotName "nixfod3")
+        `andThen` assertEqual "in any case, as Windows compares names" (Just (ordinarySlot 12)) (parseSlotName "NixBld12")
+        `andThen` assertEqual "a fixed-output name in any case" (Just (fixedOutputSlot 12)) (parseSlotName "NIXFOD12")
+        `andThen` assertEqual "a group's own name" [Nothing, Nothing] [parseSlotName "nixbld", parseSlotName "nixfod"]
+        `andThen` assertEqual "no account 0" [Nothing, Nothing] [parseSlotName "nixbld0", parseSlotName "nixfod0"]
+        `andThen` assertEqual "a leading zero names another account" [Nothing, Nothing] [parseSlotName "nixbld07", parseSlotName "nixfod07"]
+        `andThen` assertEqual "something after the number" [Nothing, Nothing] [parseSlotName "nixbld7a", parseSlotName "nixfod7a"]
+        `andThen` assertEqual "a sign" Nothing (parseSlotName "nixbld-7")
+        `andThen` assertEqual "another name" Nothing (parseSlotName "builder7")
+        `andThen` assertEqual "a number too long to be an account's" [Nothing, Nothing] [parseSlotName "nixbld1234567890", parseSlotName "nixfod1234567890"],
+    runTestM "an account's name reads back as the account, for every pool and every number that is one" $
       property $
-        QC.forAll (QC.choose (1, 999999999)) $ \number ->
-          slotNumber (slotName number) QC.=== Just number,
-    runTest "a count is a whole number from 1 to the most there may be, as --build-accounts gives it" $
+        QC.forAll ((,) <$> QC.elements allPools <*> QC.choose (1, 999999999)) $ \(pool, number) ->
+          parseSlotName (slotName (Slot pool number)) QC.=== Just (Slot pool number),
+    runTest "a count is a whole number from 1 to the most there may be, as --build-accounts and --fixed-output-accounts give it" $
       assertEqual "the default" 32 (unSlotCount defaultSlotCount)
+        `andThen` assertEqual "the fixed-output default is fewer, as fixed-output builds are fetches" True (unSlotCount defaultFixedOutputSlotCount < unSlotCount defaultSlotCount)
+        `andThen` assertEqual "each pool's size" (unSlotCount defaultSlotCount, unSlotCount defaultFixedOutputSlotCount) (unSlotCount (poolSize defaultPoolSizes OrdinaryPool), unSlotCount (poolSize defaultPoolSizes FixedOutputPool))
         `andThen` assertEqual "the most" 1024 maxSlotCount
-        `andThen` assertEqual "one" (Right 1) (unSlotCount <$> parseSlotCount "1")
-        `andThen` assertEqual "the default's own" (Right 32) (unSlotCount <$> parseSlotCount "32")
-        `andThen` assertEqual "the most" (Right 1024) (unSlotCount <$> parseSlotCount "1024")
-        `andThen` assertEqual "leading zeros are the number" (Right 7) (unSlotCount <$> parseSlotCount "007")
-        `andThen` assertEqual "none" True (isLeft (parseSlotCount "0"))
-        `andThen` assertEqual "one too many" True (isLeft (parseSlotCount "1025"))
-        `andThen` assertEqual "nothing" True (isLeft (parseSlotCount ""))
-        `andThen` assertEqual "a sign" True (isLeft (parseSlotCount "+3") && isLeft (parseSlotCount "-1"))
-        `andThen` assertEqual "a space" True (isLeft (parseSlotCount " 3"))
-        `andThen` assertEqual "letters" True (isLeft (parseSlotCount "3x"))
-        `andThen` assertEqual "a number that does not fit an Int" True (isLeft (parseSlotCount "99999999999999999999"))
-        `andThen` assertEqual "the message names the flag and what was given" (Left "--build-accounts takes a whole number from 1 to 1024, not 'many'") (parseSlotCount "many")
+        `andThen` assertEqual "one" (Right 1) (unSlotCount <$> parseSlotCount flag "1")
+        `andThen` assertEqual "the default's own" (Right 32) (unSlotCount <$> parseSlotCount flag "32")
+        `andThen` assertEqual "the most" (Right 1024) (unSlotCount <$> parseSlotCount flag "1024")
+        `andThen` assertEqual "leading zeros are the number" (Right 7) (unSlotCount <$> parseSlotCount flag "007")
+        `andThen` assertEqual "none" True (isLeft (parseSlotCount flag "0"))
+        `andThen` assertEqual "one too many" True (isLeft (parseSlotCount flag "1025"))
+        `andThen` assertEqual "nothing" True (isLeft (parseSlotCount flag ""))
+        `andThen` assertEqual "a sign" True (isLeft (parseSlotCount flag "+3") && isLeft (parseSlotCount flag "-1"))
+        `andThen` assertEqual "a space" True (isLeft (parseSlotCount flag " 3"))
+        `andThen` assertEqual "letters" True (isLeft (parseSlotCount flag "3x"))
+        `andThen` assertEqual "a number that does not fit an Int" True (isLeft (parseSlotCount flag "99999999999999999999"))
+        `andThen` assertEqual "the message names the flag and what was given" (Left "--build-accounts takes a whole number from 1 to 1024, not 'many'") (parseSlotCount flag "many")
+        `andThen` assertEqual "whichever flag it was given by" (Left "--fixed-output-accounts takes a whole number from 1 to 1024, not '0'") (parseSlotCount "--fixed-output-accounts" "0")
   ]
+  where
+    flag = "--build-accounts"
 
 -- ---------------------------------------------------------------------------
 -- Passwords
@@ -538,7 +723,7 @@ passwordTests =
     runTest "a password does not show itself" $
       let text = passwordText (passwordOf 9)
        in assertEqual "shown" False (T.isInfixOf text (T.pack (show (passwordOf 9))))
-            `andThen` assertEqual "in a step" False (T.isInfixOf text (T.pack (show (MakeAccount 9 (passwordOf 9)))))
+            `andThen` assertEqual "in a step" False (T.isInfixOf text (T.pack (show (MakeAccount (ordinarySlot 9) (passwordOf 9)))))
             `andThen` assertEqual "in a plan" False (T.isInfixOf text (T.pack (show (installPlan passwordFile (passwordsFor 9) emptySurvey)))),
     runTestM "a password from bytes is one the password file holds, with the four kinds of character a complexity policy counts, and bytes that differ give passwords that do" $
       property $
@@ -582,7 +767,7 @@ fileTests =
       assertEqual "no state directory" (Right StateMissing) (fileStateOf 0 0 Unread)
         `andThen` assertEqual "a link for it" (Right StateNotADirectory) (fileStateOf 1 0 Unread)
         `andThen` assertEqual "no file" (Right FileAbsent) (fileStateOf 2 0 Unread)
-        `andThen` assertEqual "a file" (Right (FilePresent (Right [(1, passwordOf 1)]))) (fileStateOf 3 0 (ownedByAdministrators (renderPasswordFile [(1, passwordOf 1)])))
+        `andThen` assertEqual "a file" (Right (FilePresent (Right [(ordinarySlot 1, passwordOf 1)]))) (fileStateOf 3 0 (ownedByAdministrators (renderPasswordFile [(ordinarySlot 1, passwordOf 1)])))
         `andThen` assertEqual "a file that is not a password file" True (unreadableFile (fileStateOf 3 0 (ownedByAdministrators "not accounts")))
         `andThen` assertEqual "a directory" (Right (FileBlocked FileIsDirectory)) (fileStateOf 4 0 Unread)
         `andThen` assertEqual "a link" (Right (FileBlocked FileIsLink)) (fileStateOf 5 0 Unread)
@@ -596,11 +781,11 @@ fileTests =
         QC.forAll (QC.choose (-4, 16)) $ \status ->
           isRight (fileStateOf status 0 Unread) QC.=== (status >= 0 && status <= 8),
     runTest "a file is a password file only where Administrators own it, the owner the file's descriptor gives it" $
-      let held = renderPasswordFile [(1, passwordOf 1)]
+      let held = renderPasswordFile [(ordinarySlot 1, passwordOf 1)]
           ownedBy owner = fileStateOf 3 0 (Contents owner held)
           refusedFor owner = either (const "answered") stateReason (ownedBy owner)
        in assertEqual "the owner an install gives the file" True (T.isPrefixOf ("O:" <> sidText administratorsSid) passwordFileSddl)
-            `andThen` assertEqual "Administrators" (Right (FilePresent (Right [(1, passwordOf 1)]))) (ownedBy (Just administratorsSid))
+            `andThen` assertEqual "Administrators" (Right (FilePresent (Right [(ordinarySlot 1, passwordOf 1)]))) (ownedBy (Just administratorsSid))
             `andThen` assertEqual "an account of the machine, as the runner is" "it is owned by S-1-5-21-1-2-3-1001, and Administrators own the file an install writes" (refusedFor (Just (sidOf 1001)))
             `andThen` assertEqual "the service, which can read the file and does not own it" True (T.isInfixOf "it is owned by S-1-5-80" (refusedFor (Just novaNixServiceSid)))
             `andThen` assertEqual "SYSTEM" True (T.isInfixOf "it is owned by S-1-5-18" (refusedFor (Just localSystemSid)))
@@ -615,10 +800,10 @@ fileTests =
                   QC.counterexample "the reason depends on what the file holds" (state QC.=== fileStateOf 3 0 (Contents owner ""))
                 ],
     runTest "a file that was not read is a state of its own, which an install does not replace and an uninstall removes" $
-      let survey = emptySurvey {svGroup = ownGroup, svFile = FileUnread}
+      let survey = withGroup ownGroup emptySurvey {svFile = FileUnread}
        in assertEqual "from a status" (Right FileUnread) (fileStateOf 3 0 Unread)
             `andThen` assertEqual "an install is refused" True (mentions "/state/build-account-passwords was not read" (refusalsOf (installPlan passwordFile (passwordsFor 1) survey)))
-            `andThen` assertEqual "an uninstall removes it" [DeletePasswordFile passwordFile, RevokeAllRights groupSid, DeleteGroup groupSid] (uninstallPlan (Just passwordFile) survey),
+            `andThen` assertEqual "an uninstall removes it" [DeletePasswordFile passwordFile, RevokeAllRights OrdinaryPool groupSid, DeleteGroup OrdinaryPool groupSid] (uninstallPlan (Just passwordFile) survey),
     runTest "a file whose bytes cannot be had is a file that is not a password file, and says why" $
       let reasonOf code = either (const "answered") stateReason (fileStateOf 8 code Unread)
        in assertEqual "too long" "it is longer than a password file is" (reasonOf 223)
@@ -647,11 +832,13 @@ fileTests =
       let one = passwordOf 1
           two = passwordOf 2
           rendered = TE.encodeUtf8 ("nixbld1\t" <> passwordText one <> "\nnixbld2\t" <> passwordText two <> "\n")
-       in assertEqual "two" rendered (renderPasswordFile [(1, one), (2, two)])
+       in assertEqual "two" rendered (renderPasswordFile [(ordinarySlot 1, one), (ordinarySlot 2, two)])
             `andThen` assertEqual "none" "" (renderPasswordFile [])
-            `andThen` assertEqual "read back" (Right [(1, one), (2, two)]) (parsePasswordFile rendered)
+            `andThen` assertEqual "read back" (Right [(ordinarySlot 1, one), (ordinarySlot 2, two)]) (parsePasswordFile rendered)
+            `andThen` assertEqual "a line for each pool, the ordinary pool's first, in one file" (TE.encodeUtf8 ("nixbld1\t" <> passwordText one <> "\nnixfod1\t" <> passwordText two <> "\n")) (renderPasswordFile [(ordinarySlot 1, one), (fixedOutputSlot 1, two)])
+            `andThen` assertEqual "read back with the pool each account is in" (Right [(ordinarySlot 1, one), (fixedOutputSlot 1, two)]) (parsePasswordFile (TE.encodeUtf8 ("nixbld1\t" <> passwordText one <> "\nnixfod1\t" <> passwordText two <> "\n")))
             `andThen` assertEqual "an empty file" (Right []) (parsePasswordFile "")
-            `andThen` assertEqual "no line feed at the end" (Right [(3, passwordOf 3)]) (parsePasswordFile (TE.encodeUtf8 ("nixbld3\t" <> passwordText (passwordOf 3)))),
+            `andThen` assertEqual "no line feed at the end" (Right [(ordinarySlot 3, passwordOf 3)]) (parsePasswordFile (TE.encodeUtf8 ("nixbld3\t" <> passwordText (passwordOf 3)))),
     runTestM "a password file reads back as the accounts it was written for" $
       property $
         QC.forAllShow entriesGen (show . map (fmap passwordText)) $ \entries ->
@@ -673,11 +860,12 @@ fileTests =
             `andThen` assertEqual "an account twice is said" "the password file names an account twice" (refused "nixbld1\tSecret!1\nnixbld1\tSecret!2\n")
   ]
 
--- | Accounts by distinct numbers, each with a password of printable ASCII.
-entriesGen :: QC.Gen [(Int, Password)]
+-- | Accounts of both pools by distinct numbers, each with a password of
+-- printable ASCII.
+entriesGen :: QC.Gen [(Slot, Password)]
 entriesGen = do
-  numbers <- Set.toAscList . Set.fromList <$> QC.listOf (QC.choose (1, 999999999))
-  traverse (\number -> (,) number <$> passwordGen) numbers
+  slots <- Set.toAscList . Set.fromList <$> QC.listOf (Slot <$> QC.elements allPools <*> QC.choose (1, 999999999))
+  traverse (\slot -> (,) slot <$> passwordGen) slots
 
 -- | A password of printable ASCII with no space.
 passwordGen :: QC.Gen Password
@@ -693,7 +881,7 @@ planTests =
       assertEqual "all of them" [] [number | number <- groupSidNumber : foreignSidNumber : [accountSidBase .. accountSidBase + accountRange + foreignRange], isNothing (sidFromText (sidTextOf number))],
     runTest "an install on a machine with nothing stages the file, makes the group, grants its rights, denies it four directories, makes each account and last replaces the file" $
       assertEqual "three accounts" (Right (freshSteps 3)) (installPlan passwordFile (passwordsFor 3) emptySurvey)
-        `andThen` assertEqual "the accounts made" 3 (accountCount (freshSteps 3))
+        `andThen` assertEqual "the accounts made" (Map.fromList [(OrdinaryPool, 3)]) (accountCount (freshSteps 3))
         `andThen` assertEqual "the rights" ["SeBatchLogonRight", "SeDenyInteractiveLogonRight", "SeDenyNetworkLogonRight", "SeDenyRemoteInteractiveLogonRight", "SeDenyServiceLogonRight"] (map rightName allRights)
         `andThen` assertEqual "the directories" [DriveRoot, ProgramData, PublicFolder, WindowsTemp] allDenyTargets,
     runTest "every directory's entry denies creating a file and creating a subdirectory" $
@@ -702,30 +890,73 @@ planTests =
         `andThen` assertEqual "both" 0x6 denyMask,
     runTest "an install over its own accounts sets their passwords again, makes what is missing and removes what is above the count" $
       assertEqual "the same count" (Right (resetSteps 3)) (installPlan passwordFile (passwordsFor 3) (installedSurvey [1 .. 3]))
-        `andThen` assertEqual "a smaller count" (Right [stageStep 1, resetStep 1, DropAccount 2 (accountSid 2), DropAccount 3 (accountSid 3), replaceOver [1 .. 3]]) (installPlan passwordFile (passwordsFor 1) (installedSurvey [1 .. 3]))
-        `andThen` assertEqual "a larger count" (Right [stageStep 3, resetStep 1, MakeAccount 2 (passwordOf 2), MakeAccount 3 (passwordOf 3), replaceOver [1]]) (installPlan passwordFile (passwordsFor 3) (installedSurvey [1]))
-        `andThen` assertEqual "a gap" (Right [stageStep 2, MakeAccount 1 (passwordOf 1), resetStep 2, replaceOver [2]]) (installPlan passwordFile (passwordsFor 2) (installedSurvey [2])),
+        `andThen` assertEqual "a smaller count" (Right [stageStep 1, resetStep 1, DropAccount (ordinarySlot 2) (accountSid 2), DropAccount (ordinarySlot 3) (accountSid 3), replaceOver [1 .. 3]]) (installPlan passwordFile (passwordsFor 1) (installedSurvey [1 .. 3]))
+        `andThen` assertEqual "a larger count" (Right [stageStep 3, resetStep 1, MakeAccount (ordinarySlot 2) (passwordOf 2), MakeAccount (ordinarySlot 3) (passwordOf 3), replaceOver [1]]) (installPlan passwordFile (passwordsFor 3) (installedSurvey [1]))
+        `andThen` assertEqual "a gap" (Right [stageStep 2, MakeAccount (ordinarySlot 1) (passwordOf 1), resetStep 2, replaceOver [2]]) (installPlan passwordFile (passwordsFor 2) (installedSurvey [2])),
+    runTest "the groups nova-nix made are found by pool, and a group someone else made is not nova-nix's" $
+      assertEqual "both" (Map.fromList [(OrdinaryPool, groupSid), (FixedOutputPool, fixedOutputGroupSid)]) (ourGroups (installedBothSurvey [1] [1]))
+        `andThen` assertEqual "one" (Map.fromList [(FixedOutputPool, fixedOutputGroupSid)]) (ourGroups (installedPools [(FixedOutputPool, [])]))
+        `andThen` assertEqual "someone else's" Map.empty (ourGroups (withGroup (Group foreignSid "made by hand") emptySurvey))
+        `andThen` assertEqual "none" Map.empty (ourGroups emptySurvey),
+    runTest "an install of both pools stages one file for both, then makes each pool's group, rights, entries and accounts in turn, the ordinary pool's first, and last replaces the file" $
+      let pools = [(OrdinaryPool, 2), (FixedOutputPool, 1)]
+          steps = freshStepsOf pools
+       in assertEqual "both pools" (Right steps) (installPlan passwordFile (passwordsForPools pools) emptySurvey)
+            `andThen` assertEqual "the accounts made in each" (Map.fromList pools) (accountCount steps)
+            `andThen` assertEqual "the one file holds every account" [["nixbld1", "nixbld2", "nixfod1"]] [[slotName slot | (slot, _) <- entries] | StagePasswordFile _ entries <- steps]
+            `andThen` assertEqual "each pool has a group of its own" [OrdinaryPool, FixedOutputPool] [pool | MakeGroup pool <- steps]
+            `andThen` assertEqual "and entries of its own, in each COM limit" [(OrdinaryPool, LaunchLimit), (OrdinaryPool, AccessLimit), (FixedOutputPool, LaunchLimit), (FixedOutputPool, AccessLimit)] [(pool, limit) | AddComDeny pool limit _ <- steps],
+    runTest "an install of both pools over a machine with both sets each pool's passwords again, drops what is above its count, and makes what it lacks, and leaves the other pool's accounts alone" $
+      let pools = [(OrdinaryPool, 1), (FixedOutputPool, 2)]
+          fixedTwo = fixedOutputSlot 2
+          expected =
+            [ StagePasswordFile passwordFile (Map.toAscList (passwordsForPools pools)),
+              resetStepFor (ordinarySlot 1),
+              DropAccount (ordinarySlot 2) (accountSid 2),
+              resetStepFor (fixedOutputSlot 1),
+              MakeAccount fixedTwo (newPasswordOf fixedTwo),
+              ReplacePasswordFile passwordFile (Just (oldEntriesIn OrdinaryPool [1, 2] <> oldEntriesIn FixedOutputPool [1]))
+            ]
+       in assertEqual "each pool" (Right expected) (installPlan passwordFile (passwordsForPools pools) (installedBothSurvey [1, 2] [1])),
+    runTest "an install of both pools where only the ordinary pool was installed makes the fixed-output pool, with its group and entries, and sets the ordinary pool's passwords again" $
+      let pools = [(OrdinaryPool, 1), (FixedOutputPool, 1)]
+          expected =
+            [StagePasswordFile passwordFile (Map.toAscList (passwordsForPools pools)), resetStepFor (ordinarySlot 1)]
+              <> freshPoolSteps FixedOutputPool 1
+              <> [replaceOver [1]]
+       in assertEqual "the fixed-output pool alone is made" (Right expected) (installPlan passwordFile (passwordsForPools pools) (installedSurvey [1])),
+    runTest "a group or an account of a pool that nova-nix did not make is refused by its own name, and the other pool is not refused for it" $
+      let pools = [(OrdinaryPool, 2), (FixedOutputPool, 2)]
+          refusals survey = refusalsOf (installPlan passwordFile (passwordsForPools pools) survey)
+          foreignGroup = onPool FixedOutputPool (\surveyed -> surveyed {psGroup = Group foreignSid "made by hand"}) emptySurvey
+          foreignAccount = onPool FixedOutputPool (\surveyed -> surveyed {psAccounts = Map.fromList [(2, Account foreignSid "someone's")]}) emptySurvey
+          accountAsGroup = onPool FixedOutputPool (\surveyed -> surveyed {psGroup = Account foreignSid "someone's"}) emptySurvey
+       in assertEqual "the group" True (mentions "a local group named nixfod exists that nova-nix did not make" (refusals foreignGroup))
+            `andThen` assertEqual "and only it" 1 (length (refusals foreignGroup))
+            `andThen` assertEqual "an account of the pool" True (mentions "a local account named nixfod2 exists that nova-nix did not make" (refusals foreignAccount))
+            `andThen` assertEqual "an account named as the group" True (mentions "an account is named nixfod" (refusals accountAsGroup))
+            `andThen` assertEqual "a pool that is not installed is not looked at" (Right (freshSteps 2)) (installPlan passwordFile (passwordsFor 2) foreignGroup),
     runTest "an account the file did not hold the password of is reset with no previous password, and a file that is not there has no previous entries" $
       let lacking = (installedSurvey [1]) {svFile = FilePresent (Right [])}
           absent = (installedSurvey [1]) {svFile = FileAbsent}
-          unknown = ResetAccount passwordFile 1 (accountSid 1) (passwordOf 1) Nothing
+          unknown = ResetAccount passwordFile (ordinarySlot 1) (accountSid 1) (passwordOf 1) Nothing
        in assertEqual "lacking" (Right [stageStep 1, unknown, ReplacePasswordFile passwordFile (Just [])]) (installPlan passwordFile (passwordsFor 1) lacking)
             `andThen` assertEqual "absent" (Right [stageStep 1, unknown, ReplacePasswordFile passwordFile Nothing]) (installPlan passwordFile (passwordsFor 1) absent),
     runTest "an install grants only the rights the group lacks, and denies only the directories that have no entry" $
-      let partial = (installedSurvey [1]) {svRights = Set.fromList [BatchLogon], svDenied = Map.fromList [(DriveRoot, DenyEffective), (WindowsTemp, DenyEffective)]}
-       in assertEqual "the rest" (Right [stageStep 1, GrantRights [DenyInteractiveLogon, DenyNetworkLogon, DenyRemoteInteractiveLogon, DenyServiceLogon], AddDeny ProgramData Nothing, AddDeny PublicFolder Nothing, resetStep 1, replaceOver [1]]) (installPlan passwordFile (passwordsFor 1) partial),
+      let partial = withDenied [(DriveRoot, DenyEffective), (WindowsTemp, DenyEffective)] (withRights [BatchLogon] (installedSurvey [1]))
+       in assertEqual "the rest" (Right [stageStep 1, GrantRights OrdinaryPool [DenyInteractiveLogon, DenyNetworkLogon, DenyRemoteInteractiveLogon, DenyServiceLogon], AddDeny OrdinaryPool ProgramData Nothing, AddDeny OrdinaryPool PublicFolder Nothing, resetStep 1, replaceOver [1]]) (installPlan passwordFile (passwordsFor 1) partial),
     runTest "an install denies the group in each COM limit that does not have the entry in effect, and says where the limit had it" $
       let limitsAre launch access = (installedSurvey [1]) {svComLimits = Map.fromList [(LaunchLimit, launch), (AccessLimit, access)]}
           bare limit = LimitBytes (bareLimit limit)
           later limit = LimitBytes (shadowedLimit limit groupSid)
-          comSteps survey = [step | step@(AddComDeny _ _) <- fromRight [] (installPlan passwordFile (passwordsFor 1) survey)]
-          missing = [AddComDeny LaunchLimit EntryMissing, AddComDeny AccessLimit EntryMissing]
+          comSteps survey = [step | step@(AddComDeny {}) <- fromRight [] (installPlan passwordFile (passwordsFor 1) survey)]
+          missing = [AddComDeny OrdinaryPool LaunchLimit EntryMissing, AddComDeny OrdinaryPool AccessLimit EntryMissing]
           -- Both limits hold the entry of the group an install made before.
           oldEntries = svComLimits (installedSurvey [1])
           gone = emptySurvey {svComLimits = oldEntries}
-          remade = emptySurvey {svGroup = Group foreignSid groupComment, svComLimits = oldEntries}
+          remade = withGroup (Group foreignSid groupComment) emptySurvey {svComLimits = oldEntries}
        in assertEqual "values without the entry" missing (comSteps (limitsAre (bare LaunchLimit) (bare AccessLimit)))
-            `andThen` assertEqual "the entry after an entry that allows" [AddComDeny LaunchLimit EntryShadowed] (comSteps (limitsAre (later LaunchLimit) (LimitBytes (installedLimit AccessLimit))))
+            `andThen` assertEqual "the entry after an entry that allows" [AddComDeny OrdinaryPool LaunchLimit EntryShadowed] (comSteps (limitsAre (later LaunchLimit) (LimitBytes (installedLimit AccessLimit))))
             `andThen` assertEqual "the entry in effect in both" [] (comSteps (installedSurvey [1]))
             `andThen` assertEqual "an entry on the SID of a group that is gone is not the group's" missing (comSteps gone)
             `andThen` assertEqual "an entry on the SID a group had before it was made again is not the group's" missing (comSteps remade),
@@ -743,17 +974,17 @@ planTests =
             `andThen` assertEqual "a value that is absent, named" True (mentions ("MachineLaunchRestriction in " <> oleKeyName <> " is absent") (refusals absent))
             `andThen` assertEqual "nothing is planned" [True, True, True, True] (map (isLeft . installPlan passwordFile (passwordsFor 1)) [policy, other, garbage, absent]),
     runTest "a group that nova-nix did not make is refused, naming the comment that marks its own" $
-      let refusals = refusalsOf (installPlan passwordFile (passwordsFor 2) emptySurvey {svGroup = Group foreignSid "made by hand"})
+      let refusals = refusalsOf (installPlan passwordFile (passwordsFor 2) (withGroup (Group foreignSid "made by hand") emptySurvey))
        in assertEqual "one" 1 (length refusals)
             `andThen` assertEqual "the group" True (mentions "a local group named nixbld exists that nova-nix did not make" refusals)
             `andThen` assertEqual "its comment" True (mentions "\"made by hand\"" refusals)
             `andThen` assertEqual "the marker" True (mentions "\"nova-nix build accounts\"" refusals),
     runTest "an account named as the group is refused" $
-      assertEqual "refused" True (mentions "an account is named nixbld" (refusalsOf (installPlan passwordFile (passwordsFor 2) emptySurvey {svGroup = Account foreignSid "someone's"}))),
+      assertEqual "refused" True (mentions "an account is named nixbld" (refusalsOf (installPlan passwordFile (passwordsFor 2) (withGroup (Account foreignSid "someone's") emptySurvey)))),
     runTest "an account that nova-nix did not make is refused where the install would make it, and left alone where it would not" $
-      let foreignTwo = emptySurvey {svAccounts = Map.fromList [(2, Account foreignSid "someone's")]}
+      let foreignTwo = withAccounts [(2, Account foreignSid "someone's")] emptySurvey
           refusals = refusalsOf (installPlan passwordFile (passwordsFor 3) foreignTwo)
-          group = refusalsOf (installPlan passwordFile (passwordsFor 3) emptySurvey {svAccounts = Map.fromList [(2, Group foreignSid "a group")]})
+          group = refusalsOf (installPlan passwordFile (passwordsFor 3) (withAccounts [(2, Group foreignSid "a group")] emptySurvey))
        in assertEqual "in the count" True (mentions "a local account named nixbld2 exists that nova-nix did not make" refusals)
             `andThen` assertEqual "its comment and the marker" True (mentions "\"someone's\"" refusals && mentions "\"nova-nix build account\"" refusals)
             `andThen` assertEqual "a group of its name" True (mentions "a local group is named nixbld2" group)
@@ -780,13 +1011,13 @@ planTests =
             `andThen` assertEqual "a file that is not a password file" True (mentions "is not a password file nova-nix wrote (not accounts)" (refusalWith (FilePresent (Left "not accounts"))))
             `andThen` assertEqual "a password file is replaced" True (isRight (installPlan passwordFile (passwordsFor 1) emptySurvey {svFile = FilePresent (Right [])})),
     runTest "every refusal is given at once, and nothing is planned" $
-      let everything = emptySurvey {svDomain = DomainController, svGroup = Group foreignSid "made by hand", svAccounts = Map.fromList [(1, Account foreignSid "someone's")], svFaults = Map.fromList [(DriveRoot, DirectoryMissing)], svFile = StateMissing}
+      let everything = withGroup (Group foreignSid "made by hand") (withAccounts [(1, Account foreignSid "someone's")] emptySurvey {svDomain = DomainController, svFaults = Map.fromList [(DriveRoot, DirectoryMissing)], svFile = StateMissing})
        in assertEqual "five" 5 (length (refusalsOf (installPlan passwordFile (passwordsFor 2) everything)))
             `andThen` assertEqual "no steps" True (isLeft (installPlan passwordFile (passwordsFor 2) everything)),
     runTestM "an install is refused exactly when an account it would make is another's" $
       property $
         QC.forAll ((,) <$> QC.choose (1, accountRange) <*> anySurveyGen) $ \(count, survey) ->
-          let blocked = or [not (isOwnAccount occupant) | (number, occupant) <- Map.toList (svAccounts survey), number <= count]
+          let blocked = or [not (isOwnAccount occupant) | (number, occupant) <- Map.toList (psAccounts (poolSurvey OrdinaryPool survey)), number <= count]
            in isLeft (installPlan passwordFile (passwordsFor count) survey) QC.=== blocked,
     runTestM "an install again changes nothing but the passwords, which it gives back from the file" $
       property $
@@ -795,8 +1026,14 @@ planTests =
             Left refusals -> QC.counterexample (show refusals) False
             Right steps ->
               let after = applySteps steps survey
-                  again = [stageStep count] <> [ResetAccount passwordFile number (accountSid number) (passwordOf number) (Just (passwordOf number)) | number <- [1 .. count]] <> [ReplacePasswordFile passwordFile (Just (entriesOf count))]
-               in installPlan passwordFile (passwordsFor count) after QC.=== Right again,
+               in installPlan passwordFile (passwordsFor count) after QC.=== Right (againSteps (passwordsFor count)),
+    runTestM "an install again of both pools changes nothing but the passwords, which it gives back from the file, in each pool" $
+      property $
+        QC.forAll ((,,) <$> QC.choose (1, accountRange) <*> QC.choose (1, accountRange) <*> installedBothGen) $ \(ordinary, fixedOutput, survey) ->
+          let passwords = passwordsForPools [(OrdinaryPool, ordinary), (FixedOutputPool, fixedOutput)]
+           in case installPlan passwordFile passwords survey of
+                Left refusals -> QC.counterexample (show refusals) False
+                Right steps -> installPlan passwordFile passwords (applySteps steps survey) QC.=== Right (againSteps passwords),
     runTestM "an install and then an uninstall leaves the machine as it was, but for the accounts that were nova-nix's, which are gone" $
       property $
         QC.forAll ((,) <$> QC.choose (1, accountRange) <*> installedGen) $ \(count, survey) ->
@@ -806,15 +1043,13 @@ planTests =
               let installed = applySteps steps survey
                   removed = foldl' (flip applyAction) installed (uninstallPlan (Just passwordFile) installed)
                in removed
-                    QC.=== survey
-                      { svGroup = Vacant,
-                        svAccounts = Map.filter (not . isOwnAccount) (svAccounts survey),
-                        svRights = Set.empty,
-                        svDenied = Map.empty,
-                        svComLimits = Map.mapWithKey withoutEntry (svComLimits survey),
-                        svFile = FileAbsent,
-                        svStaged = Nothing
-                      },
+                    QC.=== withoutOurs
+                      OrdinaryPool
+                      survey
+                        { svComLimits = Map.mapWithKey (withoutEntries [groupSid]) (svComLimits survey),
+                          svFile = FileAbsent,
+                          svStaged = Nothing
+                        },
     runTestM "the undoing of an install on a machine with none of it leaves the machine as it was" $
       property $
         QC.forAll ((,) <$> QC.choose (1, accountRange) <*> foreignGen) $ \(count, survey) ->
@@ -823,6 +1058,34 @@ planTests =
             Right steps ->
               let installed = applySteps steps survey
                   undone = foldl' (flip applyUndo) installed (undosOf Nothing steps)
+               in undone QC.=== survey,
+    runTestM "an install of both pools and then an uninstall leaves the machine as it was, but for the accounts that were nova-nix's, which are gone" $
+      property $
+        QC.forAll ((,,) <$> QC.choose (1, accountRange) <*> QC.choose (1, accountRange) <*> installedBothGen) $ \(ordinary, fixedOutput, survey) ->
+          case installPlan passwordFile (passwordsForPools [(OrdinaryPool, ordinary), (FixedOutputPool, fixedOutput)]) survey of
+            Left refusals -> QC.counterexample (show refusals) False
+            Right steps ->
+              let installed = applySteps steps survey
+                  removed = foldl' (flip applyAction) installed (uninstallPlan (Just passwordFile) installed)
+               in removed
+                    QC.=== withoutOurs
+                      FixedOutputPool
+                      ( withoutOurs
+                          OrdinaryPool
+                          survey
+                            { svComLimits = Map.mapWithKey (withoutEntries [groupSid, fixedOutputGroupSid]) (svComLimits survey),
+                              svFile = FileAbsent,
+                              svStaged = Nothing
+                            }
+                      ),
+    runTestM "the undoing of an install of both pools on a machine with none of it leaves the machine as it was" $
+      property $
+        QC.forAll ((,,) <$> QC.choose (1, accountRange) <*> QC.choose (1, accountRange) <*> foreignGen) $ \(ordinary, fixedOutput, survey) ->
+          case installPlan passwordFile (passwordsForPools [(OrdinaryPool, ordinary), (FixedOutputPool, fixedOutput)]) survey of
+            Left refusals -> QC.counterexample (show refusals) False
+            Right steps ->
+              let installed = applySteps steps survey
+                  undone = foldl' (flip applyUndo) installed (undosFrom Map.empty steps)
                in undone QC.=== survey,
     runTest "an install makes the system configuration folder where it is not there, before anything else, and gives a folder that is there and is as it should be kept the list it lacks, never touching the file" $
       let plan = installPlan passwordFile (passwordsFor 1)
@@ -834,8 +1097,8 @@ planTests =
             `andThen` assertEqual "a folder and a file that are as they should be need nothing" (Right (freshWithConfig [])) (plan (withConfig exactFolder exactFile))
             `andThen` assertEqual "a folder that is as it should be, and no file" (Right (freshWithConfig [])) (plan (withConfig exactFolder ConfigAbsent))
             `andThen` assertEqual "where the install is not told a folder, nothing" (Right (freshWithConfig [])) (plan emptySurvey)
-            `andThen` assertEqual "the steps of the folder are the plan's apart from the accounts'" (Plan Nothing [MakeConfigFolder configFolder] (freshSteps 1)) (splitPlan Nothing (freshWithConfig [MakeConfigFolder configFolder]))
-            `andThen` assertEqual "none where there are none" (Plan Nothing [] (freshSteps 1)) (splitPlan Nothing (freshSteps 1)),
+            `andThen` assertEqual "the steps of the folder are the plan's apart from the accounts'" (Plan Map.empty [MakeConfigFolder configFolder] (freshSteps 1)) (splitPlan Map.empty (freshWithConfig [MakeConfigFolder configFolder]))
+            `andThen` assertEqual "none where there are none" (Plan Map.empty [] (freshSteps 1)) (splitPlan Map.empty (freshSteps 1)),
     runTest "an install refuses a system configuration it cannot make the machine's, before it changes anything, and says to replace what it refuses, never to repair it" $
       let stranger = sidTextOf foreignSidNumber
           owned :: Text
@@ -894,24 +1157,24 @@ planTests =
                       QC.counterexample "a second install changes it again" (filter isConfigStep (fromRight [] (installPlan passwordFile (passwordsFor 1) installed)) QC.=== [])
                     ],
     runTest "the system configuration folder an install made is kept, empty and protected, by the undo of a later failure, and said to be, and a folder it only gave its list has the list it had put back" $
-      let (failed, failedTrace) = runWith Nothing (failingAt MakeGroup Unchanged) (const False) (freshWithConfig [MakeConfigFolder configFolder])
-          (restored, restoredTrace) = runWith Nothing (failingAt MakeGroup Unchanged) (const False) (freshWithConfig [ProtectConfigFolder configFolder])
+      let (failed, failedTrace) = runWith Nothing (failingAt (MakeGroup OrdinaryPool) Unchanged) (const False) (freshWithConfig [MakeConfigFolder configFolder])
+          (restored, restoredTrace) = runWith Nothing (failingAt (MakeGroup OrdinaryPool) Unchanged) (const False) (freshWithConfig [ProtectConfigFolder configFolder])
           (broken, brokenTrace) = runConfigWith (failingAt (ProtectConfigFolder configFolder) Unchanged) (const False) [ProtectConfigFolder configFolder]
           (brokenAfter, _) = runConfigWith (failingAt (ProtectConfigFolder configFolder) Unchanged) (const False) [MakeConfigFolder configFolder, ProtectConfigFolder configFolder]
           (stuck, _) = runConfigWith (failingAt (MakeConfigFolder configFolder) Unchanged) (== restoring) [ProtectConfigFolder configFolder, MakeConfigFolder configFolder]
           restoring = RestoreConfigFolder configFolder oldFolderSecurity
           kept = "the folder /programdata/nix, which this install made, was kept, empty and protected, so that no other account can make it"
        in assertEqual "a folder it made" (Left ("making the group nixbld: it broke; the changes made to the build accounts were undone except that " <> kept)) failed
-            `andThen` assertEqual "is never removed" [stepped (MakeConfigFolder configFolder), stepped (stageStep 1), stepped MakeGroup, acted (DeleteStagedFile passwordFile stagedIdentity)] failedTrace
+            `andThen` assertEqual "is never removed" [stepped (MakeConfigFolder configFolder), stepped (stageStep 1), stepped (MakeGroup OrdinaryPool), acted (DeleteStagedFile passwordFile stagedIdentity)] failedTrace
             `andThen` assertEqual "a list it gave is put back, and nothing is left" (Left "making the group nixbld: it broke; the changes made to the build accounts were undone") restored
-            `andThen` assertEqual "after the staged file" [stepped (ProtectConfigFolder configFolder), stepped (stageStep 1), stepped MakeGroup, acted (DeleteStagedFile passwordFile stagedIdentity), acted restoring] restoredTrace
+            `andThen` assertEqual "after the staged file" [stepped (ProtectConfigFolder configFolder), stepped (stageStep 1), stepped (MakeGroup OrdinaryPool), acted (DeleteStagedFile passwordFile stagedIdentity), acted restoring] restoredTrace
             `andThen` assertEqual "a folder whose list was not written has nothing to put back, and the failure says the configuration was undone" (Left "giving the system configuration folder /programdata/nix its owner and access list: it broke; the changes made to the system configuration folder were undone") broken
             `andThen` assertEqual "the steps taken" [stepped (ProtectConfigFolder configFolder)] brokenTrace
             `andThen` assertEqual "a folder made by the step before it is kept, and the failure says the configuration folder, not the accounts" (Left ("giving the system configuration folder /programdata/nix its owner and access list: it broke; the changes made to the system configuration folder were undone except that " <> kept)) brokenAfter
             `andThen` assertEqual "what could not be put back is said" (Left "making the system configuration folder /programdata/nix: it broke; the changes made to the system configuration folder were undone except that putting back the owner and access list the system configuration folder /programdata/nix had: it broke") stuck
-            `andThen` assertEqual "a step that did nothing needs nothing undone" [] (stepUndo Nothing Unchanged (MakeConfigFolder configFolder) <> stepUndo Nothing Unchanged (ProtectConfigFolder configFolder))
-            `andThen` assertEqual "a folder that was made is kept, and no action removes it" [Irreversible (T.pack ("the folder " <> configFolder <> ", which this install made, was kept, empty and protected, so that no other account can make it"))] (stepUndo Nothing ConfigMade (MakeConfigFolder configFolder))
-            `andThen` assertEqual "a list that was given is put back, by the descriptor read before" [Reverse restoring] (stepUndo Nothing (ConfigProtected oldFolderSecurity) (ProtectConfigFolder configFolder)),
+            `andThen` assertEqual "a step that did nothing needs nothing undone" [] (undoStep Nothing Unchanged (MakeConfigFolder configFolder) <> undoStep Nothing Unchanged (ProtectConfigFolder configFolder))
+            `andThen` assertEqual "a folder that was made is kept, and no action removes it" [Irreversible (T.pack ("the folder " <> configFolder <> ", which this install made, was kept, empty and protected, so that no other account can make it"))] (undoStep Nothing ConfigMade (MakeConfigFolder configFolder))
+            `andThen` assertEqual "a list that was given is put back, by the descriptor read before" [Reverse restoring] (undoStep Nothing (ConfigProtected oldFolderSecurity) (ProtectConfigFolder configFolder)),
     runTestM "the undoing of an install on a machine with a system configuration leaves the folder as it was, but for a folder the install made, which is kept protected" $
       property $
         QC.forAll configGen $ \survey ->
@@ -932,27 +1195,34 @@ planTests =
             `andThen` assertEqual "a reason given twice is said once" 1 (length (refusalsFor (serving ["the same", "the same"])))
             `andThen` assertEqual "none are none" [] (refusalsFor (serving [])),
     runTest "an uninstall removes the file, the entries, every right of the group, the accounts that are nova-nix's, and the group, each by the SID the survey found, in that order" $
-      assertEqual "all of it" ([DeletePasswordFile passwordFile] <> map (RemoveDeny groupSid) allDenyTargets <> map (RemoveComDeny groupSid) allComLimits <> [RevokeAllRights groupSid, DeleteAccount 1 (accountSid 1), DeleteAccount 2 (accountSid 2), DeleteGroup groupSid]) (uninstallPlan (Just passwordFile) (installedSurvey [1, 2]))
+      assertEqual "all of it" ([DeletePasswordFile passwordFile] <> map (RemoveDeny OrdinaryPool groupSid) allDenyTargets <> map (RemoveComDeny OrdinaryPool groupSid) allComLimits <> [RevokeAllRights OrdinaryPool groupSid, DeleteAccount (ordinarySlot 1) (accountSid 1), DeleteAccount (ordinarySlot 2) (accountSid 2), DeleteGroup OrdinaryPool groupSid]) (uninstallPlan (Just passwordFile) (installedSurvey [1, 2]))
         `andThen` assertEqual "a machine with none of it" [] (uninstallPlan (Just passwordFile) emptySurvey)
-        `andThen` assertEqual "no store is known, so no file" (map (RemoveDeny groupSid) allDenyTargets <> map (RemoveComDeny groupSid) allComLimits <> [RevokeAllRights groupSid, DeleteAccount 1 (accountSid 1), DeleteGroup groupSid]) (uninstallPlan Nothing (installedSurvey [1]))
-        `andThen` assertEqual "a directory in the file's place is no file of ours" [RevokeAllRights groupSid, DeleteGroup groupSid] (uninstallPlan (Just passwordFile) emptySurvey {svGroup = ownGroup, svFile = FileBlocked FileIsDirectory})
-        `andThen` assertEqual "a link in its place is removed as itself" [DeletePasswordFile passwordFile, RevokeAllRights groupSid, DeleteGroup groupSid] (uninstallPlan (Just passwordFile) emptySurvey {svGroup = ownGroup, svFile = FileBlocked FileIsLink})
-        `andThen` assertEqual "a file that cannot be opened is tried" [DeletePasswordFile passwordFile, RevokeAllRights groupSid, DeleteGroup groupSid] (uninstallPlan (Just passwordFile) emptySurvey {svGroup = ownGroup, svFile = FileBlocked (FileNotOpenable 5)})
-        `andThen` assertEqual "the rights are all of the group's, whichever of ours it holds, since a right of another's would be left on a deleted SID" [RevokeAllRights groupSid, DeleteGroup groupSid] (uninstallPlan (Just passwordFile) emptySurvey {svGroup = ownGroup, svRights = Set.fromList [BatchLogon]})
-        `andThen` assertEqual "even where it holds none of ours" [RevokeAllRights groupSid, DeleteGroup groupSid] (uninstallPlan (Just passwordFile) emptySurvey {svGroup = ownGroup}),
+        `andThen` assertEqual "no store is known, so no file" (map (RemoveDeny OrdinaryPool groupSid) allDenyTargets <> map (RemoveComDeny OrdinaryPool groupSid) allComLimits <> [RevokeAllRights OrdinaryPool groupSid, DeleteAccount (ordinarySlot 1) (accountSid 1), DeleteGroup OrdinaryPool groupSid]) (uninstallPlan Nothing (installedSurvey [1]))
+        `andThen` assertEqual "a directory in the file's place is no file of ours" [RevokeAllRights OrdinaryPool groupSid, DeleteGroup OrdinaryPool groupSid] (uninstallPlan (Just passwordFile) ((withGroup ownGroup emptySurvey) {svFile = FileBlocked FileIsDirectory}))
+        `andThen` assertEqual "a link in its place is removed as itself" [DeletePasswordFile passwordFile, RevokeAllRights OrdinaryPool groupSid, DeleteGroup OrdinaryPool groupSid] (uninstallPlan (Just passwordFile) ((withGroup ownGroup emptySurvey) {svFile = FileBlocked FileIsLink}))
+        `andThen` assertEqual "a file that cannot be opened is tried" [DeletePasswordFile passwordFile, RevokeAllRights OrdinaryPool groupSid, DeleteGroup OrdinaryPool groupSid] (uninstallPlan (Just passwordFile) ((withGroup ownGroup emptySurvey) {svFile = FileBlocked (FileNotOpenable 5)}))
+        `andThen` assertEqual "the rights are all of the group's, whichever of ours it holds, since a right of another's would be left on a deleted SID" [RevokeAllRights OrdinaryPool groupSid, DeleteGroup OrdinaryPool groupSid] (uninstallPlan (Just passwordFile) (withRights [BatchLogon] (withGroup ownGroup emptySurvey)))
+        `andThen` assertEqual "even where it holds none of ours" [RevokeAllRights OrdinaryPool groupSid, DeleteGroup OrdinaryPool groupSid] (uninstallPlan (Just passwordFile) (withGroup ownGroup emptySurvey)),
+    runTest "an uninstall of both pools removes the file, then each pool's entries, COM entries, rights, accounts and group, each by the SID the survey found, the ordinary pool's first" $
+      assertEqual "both" ([DeletePasswordFile passwordFile] <> poolRemovals OrdinaryPool [1, 2] <> poolRemovals FixedOutputPool [1]) (uninstallPlan (Just passwordFile) (installedBothSurvey [1, 2] [1]))
+        `andThen` assertEqual "where only the fixed-output pool is installed" ([DeletePasswordFile passwordFile] <> poolRemovals FixedOutputPool [1]) (uninstallPlan (Just passwordFile) (installedPools [(FixedOutputPool, [1])]))
+        `andThen` assertEqual "a pool's group that is not nova-nix's is left, and the other pool is removed" (poolRemovals OrdinaryPool []) (uninstallPlan Nothing (onPool FixedOutputPool (\surveyed -> surveyed {psGroup = Group foreignSid "made by hand"}) (installedPools [(OrdinaryPool, [])])))
+        `andThen` assertEqual "an uninstall on a domain controller removes nothing of either" [] (uninstallPlan (Just passwordFile) (installedBothSurvey [1] [1]) {svDomain = DomainController}),
     runTest "an uninstall takes the entry from each COM limit that has it, wherever it is, and from no limit that has none or is another's, and says a limit that holds no descriptor is left" $
-      let survey limits = emptySurvey {svGroup = ownGroup, svComLimits = Map.fromList limits}
+      let survey limits = withGroup ownGroup emptySurvey {svComLimits = Map.fromList limits}
           later limit = LimitBytes (shadowedLimit limit groupSid)
           removals limits = uninstallPlan (Just passwordFile) (survey limits)
-          groupRemovals = [RevokeAllRights groupSid, DeleteGroup groupSid]
+          groupRemovals = [RevokeAllRights OrdinaryPool groupSid, DeleteGroup OrdinaryPool groupSid]
           unreadableIn limit = fromLeft "" (limitPlace limit (Just groupSid) (LimitBytes BS.empty)) <> "; an entry that denies the group may be in it"
           unreadable = unreadableIn LaunchLimit
-       in assertEqual "in effect, and after an entry that allows" ([RemoveComDeny groupSid LaunchLimit, RemoveComDeny groupSid AccessLimit] <> groupRemovals) (removals [(LaunchLimit, LimitBytes (installedLimit LaunchLimit)), (AccessLimit, later AccessLimit)])
+          unreadableBoth = (installedBothSurvey [] []) {svComLimits = Map.fromList [(limit, LimitBytes BS.empty) | limit <- allComLimits]}
+       in assertEqual "in effect, and after an entry that allows" ([RemoveComDeny OrdinaryPool groupSid LaunchLimit, RemoveComDeny OrdinaryPool groupSid AccessLimit] <> groupRemovals) (removals [(LaunchLimit, LimitBytes (installedLimit LaunchLimit)), (AccessLimit, later AccessLimit)])
             `andThen` assertEqual "no entry, another type, no descriptor" groupRemovals (removals [(LaunchLimit, LimitBytes (bareLimit LaunchLimit)), (AccessLimit, LimitOtherType 1)])
-            `andThen` assertEqual "bytes that are no descriptor may hold the entry, so the limit is left and said to be" ([LeaveComLimit LaunchLimit unreadable] <> groupRemovals) (removals [(LaunchLimit, LimitBytes BS.empty)])
-            `andThen` assertEqual "and so is each other limit that holds such bytes, beside one that has the entry" ([RemoveComDeny groupSid LaunchLimit, LeaveComLimit AccessLimit (unreadableIn AccessLimit)] <> groupRemovals) (removals [(LaunchLimit, LimitBytes (installedLimit LaunchLimit)), (AccessLimit, LimitBytes BS.empty)])
-            `andThen` assertEqual "a group that is not nova-nix's has no entry of ours" [] (uninstallPlan (Just passwordFile) (survey [(LaunchLimit, LimitBytes (installedLimit LaunchLimit))]) {svGroup = Group foreignSid "made by hand"})
-            `andThen` assertEqual "a policy that sets one does not stand in the way" ([RemoveComDeny groupSid LaunchLimit] <> groupRemovals) (uninstallPlan (Just passwordFile) (survey [(LaunchLimit, LimitBytes (installedLimit LaunchLimit))]) {svComPolicy = Set.fromList [LaunchLimit]}),
+            `andThen` assertEqual "bytes that are no descriptor may hold the entry, so the limit is left and said to be" ([LeaveComLimit OrdinaryPool LaunchLimit unreadable] <> groupRemovals) (removals [(LaunchLimit, LimitBytes BS.empty)])
+            `andThen` assertEqual "and so is each other limit that holds such bytes, beside one that has the entry" ([RemoveComDeny OrdinaryPool groupSid LaunchLimit, LeaveComLimit OrdinaryPool AccessLimit (unreadableIn AccessLimit)] <> groupRemovals) (removals [(LaunchLimit, LimitBytes (installedLimit LaunchLimit)), (AccessLimit, LimitBytes BS.empty)])
+            `andThen` assertEqual "each pool's group is looked for in each such limit, the ordinary pool's first" [(pool, limit) | pool <- [OrdinaryPool, FixedOutputPool], limit <- allComLimits] [(pool, limit) | LeaveComLimit pool limit _ <- uninstallPlan Nothing unreadableBoth]
+            `andThen` assertEqual "a group that is not nova-nix's has no entry of ours" [] (uninstallPlan (Just passwordFile) (withGroup (Group foreignSid "made by hand") (survey [(LaunchLimit, LimitBytes (installedLimit LaunchLimit))])))
+            `andThen` assertEqual "a policy that sets one does not stand in the way" ([RemoveComDeny OrdinaryPool groupSid LaunchLimit] <> groupRemovals) (uninstallPlan (Just passwordFile) (survey [(LaunchLimit, LimitBytes (installedLimit LaunchLimit))]) {svComPolicy = Set.fromList [LaunchLimit]}),
     runTest "an uninstall removes the new password file an install that stopped left, by the identity it was found with, and only where the store is known" $
       let stale = (installedSurvey [1]) {svStaged = Just (StagedFile stagedIdentity)}
        in assertEqual "first" [DeleteStagedFile passwordFile stagedIdentity, DeletePasswordFile passwordFile] (take 2 (uninstallPlan (Just passwordFile) stale))
@@ -980,63 +1250,72 @@ planTests =
             `andThen` assertEqual "no state directory" [Nothing, Nothing] [entryOf StateMissing, entryOf StateNotADirectory]
             `andThen` assertEqual "from the statuses of the call, a link and a directory" (Right [Just StagedLinkOrDirectory, Just StagedLinkOrDirectory]) (traverse (\status -> entryOf <$> fileStateOf status 0 Unread) [5, 4]),
     runTest "an uninstall removes the entry that denies the group wherever it is in a list, and an install puts it first" $
-      let behind = emptySurvey {svGroup = ownGroup, svDenied = Map.fromList [(DriveRoot, DenyShadowed), (WindowsTemp, DenyEffective)]}
-       in assertEqual "both removed" [RemoveDeny groupSid DriveRoot, RemoveDeny groupSid WindowsTemp, RevokeAllRights groupSid, DeleteGroup groupSid] (uninstallPlan (Just passwordFile) behind)
-            `andThen` assertEqual "the one that is not in effect is put first, and the plan says where the list had it" [AddDeny DriveRoot (Just DenyShadowed), AddDeny ProgramData Nothing, AddDeny PublicFolder Nothing] [step | step@(AddDeny _ _) <- fromRight [] (installPlan passwordFile (passwordsFor 1) behind)],
+      let behind = withDenied [(DriveRoot, DenyShadowed), (WindowsTemp, DenyEffective)] (withGroup ownGroup emptySurvey)
+       in assertEqual "both removed" [RemoveDeny OrdinaryPool groupSid DriveRoot, RemoveDeny OrdinaryPool groupSid WindowsTemp, RevokeAllRights OrdinaryPool groupSid, DeleteGroup OrdinaryPool groupSid] (uninstallPlan (Just passwordFile) behind)
+            `andThen` assertEqual "the one that is not in effect is put first, and the plan says where the list had it" [AddDeny OrdinaryPool DriveRoot (Just DenyShadowed), AddDeny OrdinaryPool ProgramData Nothing, AddDeny OrdinaryPool PublicFolder Nothing] [step | step@(AddDeny {}) <- fromRight [] (installPlan passwordFile (passwordsFor 1) behind)],
     runTest "an uninstall leaves a group and accounts that nova-nix did not make, and what is denied them" $
-      let others = (installedSurvey []) {svGroup = Group foreignSid "made by hand", svAccounts = Map.fromList [(1, Account foreignSid "someone's"), (2, ownAccount 2), (3, Group foreignSid "a group")]}
-       in assertEqual "only its own account" [DeletePasswordFile passwordFile, DeleteAccount 2 (accountSid 2)] (uninstallPlan (Just passwordFile) others)
+      let others = withGroup (Group foreignSid "made by hand") (withAccounts [(1, Account foreignSid "someone's"), (2, ownAccount 2), (3, Group foreignSid "a group")] (installedSurvey []))
+       in assertEqual "only its own account" [DeletePasswordFile passwordFile, DeleteAccount (ordinarySlot 2) (accountSid 2)] (uninstallPlan (Just passwordFile) others)
             `andThen` assertEqual "nothing of the group" False (any touchesGroup (uninstallPlan (Just passwordFile) others)),
     runTest "an uninstall on a domain controller removes nothing" $
       assertEqual "nothing" [] (uninstallPlan (Just passwordFile) (installedSurvey [1, 2]) {svDomain = DomainController}),
     runTest "each step knows what undoes it, from what it did" $
-      assertEqual "the group" [Reverse (DeleteGroup groupSid)] (stepUndo Nothing (Touched groupSid) MakeGroup)
-        `andThen` assertEqual "a group that was taken is not deleted" [] (stepUndo Nothing Unchanged MakeGroup)
-        `andThen` assertEqual "rights" [Reverse (RevokeRights groupSid [BatchLogon])] (stepUndo (Just groupSid) Unchanged (GrantRights [BatchLogon]))
-        `andThen` assertEqual "no group, no rights or entries to take away" [] (stepUndo Nothing Unchanged (GrantRights [BatchLogon]) <> stepUndo Nothing Denied (AddDeny ProgramData Nothing))
-        `andThen` assertEqual "an account" [Reverse (DeleteAccount 4 (accountSid 4))] (stepUndo (Just groupSid) (Touched (accountSid 4)) (MakeAccount 4 (passwordOf 4)))
-        `andThen` assertEqual "an account that was taken is not deleted" [] (stepUndo (Just groupSid) Unchanged (MakeAccount 4 (passwordOf 4)))
-        `andThen` assertEqual "the new file staged is deleted by the identity it was written with" [Reverse (DeleteStagedFile passwordFile stagedIdentity)] (stepUndo Nothing (Staged stagedIdentity) (stageStep 1))
-        `andThen` assertEqual "a file that was not written is not deleted" [] (stepUndo Nothing Unchanged (stageStep 1))
-        `andThen` assertEqual "a file that was not there" [Reverse (DeletePasswordFile passwordFile)] (stepUndo Nothing Replaced (ReplacePasswordFile passwordFile Nothing))
-        `andThen` assertEqual "a file that was" [Reverse (WritePasswordFile passwordFile (oldEntriesOf [1, 2]))] (stepUndo Nothing Replaced (replaceOver [1, 2]))
-        `andThen` assertEqual "a file that was not replaced is not put back, or deleted" [] (stepUndo Nothing Unchanged (replaceOver [1, 2]) <> stepUndo Nothing Unchanged (ReplacePasswordFile passwordFile Nothing)),
+      assertEqual "the group" [Reverse (DeleteGroup OrdinaryPool groupSid)] (undoStep Nothing (Touched groupSid) (MakeGroup OrdinaryPool))
+        `andThen` assertEqual "a group that was taken is not deleted" [] (undoStep Nothing Unchanged (MakeGroup OrdinaryPool))
+        `andThen` assertEqual "rights" [Reverse (RevokeRights OrdinaryPool groupSid [BatchLogon])] (undoStep (Just groupSid) Unchanged (GrantRights OrdinaryPool [BatchLogon]))
+        `andThen` assertEqual "no group, no rights or entries to take away" [] (undoStep Nothing Unchanged (GrantRights OrdinaryPool [BatchLogon]) <> undoStep Nothing Denied (AddDeny OrdinaryPool ProgramData Nothing))
+        `andThen` assertEqual "an account" [Reverse (DeleteAccount (ordinarySlot 4) (accountSid 4))] (undoStep (Just groupSid) (Touched (accountSid 4)) (MakeAccount (ordinarySlot 4) (passwordOf 4)))
+        `andThen` assertEqual "an account that was taken is not deleted" [] (undoStep (Just groupSid) Unchanged (MakeAccount (ordinarySlot 4) (passwordOf 4)))
+        `andThen` assertEqual "the new file staged is deleted by the identity it was written with" [Reverse (DeleteStagedFile passwordFile stagedIdentity)] (undoStep Nothing (Staged stagedIdentity) (stageStep 1))
+        `andThen` assertEqual "a file that was not written is not deleted" [] (undoStep Nothing Unchanged (stageStep 1))
+        `andThen` assertEqual "a file that was not there" [Reverse (DeletePasswordFile passwordFile)] (undoStep Nothing Replaced (ReplacePasswordFile passwordFile Nothing))
+        `andThen` assertEqual "a file that was" [Reverse (WritePasswordFile passwordFile (oldEntriesOf [1, 2]))] (undoStep Nothing Replaced (replaceOver [1, 2]))
+        `andThen` assertEqual "a file that was not replaced is not put back, or deleted" [] (undoStep Nothing Unchanged (replaceOver [1, 2]) <> undoStep Nothing Unchanged (ReplacePasswordFile passwordFile Nothing)),
+    runTest "a step of a pool is undone by the group of its own pool, and by no other" $
+      let both = Map.fromList [(OrdinaryPool, groupSid), (FixedOutputPool, fixedOutputGroupSid)]
+          onlyOrdinary = Map.fromList [(OrdinaryPool, groupSid)]
+          fixedTwo = fixedOutputSlot 2
+       in assertEqual "the fixed-output group's rights" [Reverse (RevokeRights FixedOutputPool fixedOutputGroupSid [BatchLogon])] (stepUndo both Unchanged (GrantRights FixedOutputPool [BatchLogon]))
+            `andThen` assertEqual "the ordinary group is not the fixed-output pool's" [] (stepUndo onlyOrdinary Unchanged (GrantRights FixedOutputPool [BatchLogon]) <> stepUndo onlyOrdinary Denied (AddDeny FixedOutputPool ProgramData Nothing) <> stepUndo onlyOrdinary Denied (AddComDeny FixedOutputPool LaunchLimit EntryMissing))
+            `andThen` assertEqual "its entries" [Reverse (RemoveDeny FixedOutputPool fixedOutputGroupSid ProgramData), Reverse (RemoveComDeny FixedOutputPool fixedOutputGroupSid LaunchLimit)] (stepUndo both Denied (AddDeny FixedOutputPool ProgramData Nothing) <> stepUndo both Denied (AddComDeny FixedOutputPool LaunchLimit EntryMissing))
+            `andThen` assertEqual "the group it made" [Reverse (DeleteGroup FixedOutputPool fixedOutputGroupSid)] (stepUndo Map.empty (Touched fixedOutputGroupSid) (MakeGroup FixedOutputPool))
+            `andThen` assertEqual "an account of the pool" [Reverse (DeleteAccount fixedTwo (accountSidOf fixedTwo))] (stepUndo onlyOrdinary (Touched (accountSidOf fixedTwo)) (MakeAccount fixedTwo (newPasswordOf fixedTwo))),
     runTest "an entry that denies the group is removed by the undo only where this run wrote it" $
-      let undoOf before effect = stepUndo (Just groupSid) effect (AddDeny ProgramData before)
-       in assertEqual "written by this run" [Reverse (RemoveDeny groupSid ProgramData)] (undoOf Nothing Denied)
+      let undoOf before effect = undoStep (Just groupSid) effect (AddDeny OrdinaryPool ProgramData before)
+       in assertEqual "written by this run" [Reverse (RemoveDeny OrdinaryPool groupSid ProgramData)] (undoOf Nothing Denied)
             `andThen` assertEqual "the list had it, after an entry that does not deny, and the run put it first" [] (undoOf (Just DenyShadowed) Denied)
             `andThen` assertEqual "the list had it in effect" [] (undoOf (Just DenyEffective) Denied)
             `andThen` assertEqual "the step failed, and wrote nothing" [] (undoOf Nothing Unchanged)
             `andThen` assertEqual "the step failed over an entry the list had" [] (undoOf (Just DenyShadowed) Unchanged),
     runTest "an entry in a COM limit is removed by the undo only where this run wrote it, and a step that fails says what it was doing" $
-      let undoOf before effect = stepUndo (Just groupSid) effect (AddComDeny LaunchLimit before)
-          steps = [MakeGroup, AddComDeny LaunchLimit EntryMissing, MakeAccount 1 (passwordOf 1)]
-          (result, trace) = runWith Nothing (failingAt (AddComDeny LaunchLimit EntryMissing) Unchanged) (const False) steps
-       in assertEqual "written beside the others' entries" [Reverse (RemoveComDeny groupSid LaunchLimit)] (undoOf EntryMissing Denied)
+      let undoOf before effect = undoStep (Just groupSid) effect (AddComDeny OrdinaryPool LaunchLimit before)
+          steps = [MakeGroup OrdinaryPool, AddComDeny OrdinaryPool LaunchLimit EntryMissing, MakeAccount (ordinarySlot 1) (passwordOf 1)]
+          (result, trace) = runWith Nothing (failingAt (AddComDeny OrdinaryPool LaunchLimit EntryMissing) Unchanged) (const False) steps
+       in assertEqual "written beside the others' entries" [Reverse (RemoveComDeny OrdinaryPool groupSid LaunchLimit)] (undoOf EntryMissing Denied)
             `andThen` assertEqual "the limit had it after an entry that allows, and the run put it first" [] (undoOf EntryShadowed Denied)
             `andThen` assertEqual "the limit had it in effect" [] (undoOf EntryEffective Denied)
             `andThen` assertEqual "the step failed, and wrote nothing" [] (undoOf EntryMissing Unchanged)
-            `andThen` assertEqual "no group, no entry to take away" [] (stepUndo Nothing Denied (AddComDeny LaunchLimit EntryMissing))
+            `andThen` assertEqual "no group, no entry to take away" [] (undoStep Nothing Denied (AddComDeny OrdinaryPool LaunchLimit EntryMissing))
             `andThen` assertEqual "what it says" (Left "denying the group nixbld every right that MachineLaunchRestriction limits: it broke; the changes made to the build accounts were undone") result
-            `andThen` assertEqual "only the group is undone" (map stepped (take 2 steps) <> [acted (DeleteGroup groupSid)]) trace,
+            `andThen` assertEqual "only the group is undone" (map stepped (take 2 steps) <> [acted (DeleteGroup OrdinaryPool groupSid)]) trace,
     runTest "a group is not deleted after the removal of its entry from a COM limit failed, and is said to be left in place" $
       let steps = freshSteps 1
-          failing = MakeAccount 1 (passwordOf 1)
-          entry = RemoveComDeny groupSid LaunchLimit
+          failing = MakeAccount (ordinarySlot 1) (passwordOf 1)
+          entry = RemoveComDeny OrdinaryPool groupSid LaunchLimit
           (result, trace) = runWith Nothing (failingAt failing Unchanged) (== entry) steps
           reason = "removing the entry that denies the group nixbld in MachineLaunchRestriction"
        in assertEqual "what it says" True (T.isInfixOf ("the group nixbld (S-1-5-21-1-2-3-999) was left in place, because " <> reason <> " failed: it broke") (fromLeft "" result))
-            `andThen` assertEqual "it is not deleted, and the other undos are taken" (False, True) (acted (DeleteGroup groupSid) `elem` trace, acted (RemoveComDeny groupSid AccessLimit) `elem` trace),
+            `andThen` assertEqual "it is not deleted, and the other undos are taken" (False, True) (acted (DeleteGroup OrdinaryPool groupSid) `elem` trace, acted (RemoveComDeny OrdinaryPool groupSid AccessLimit) `elem` trace),
     runTest "a password set again is given back where the file held it, and otherwise kept in the file, and kept there too where it cannot be given back" $
       let known = resetStep 3
-          unknown = ResetAccount passwordFile 3 (accountSid 3) (passwordOf 3) Nothing
+          unknown = ResetAccount passwordFile (ordinarySlot 3) (accountSid 3) (passwordOf 3) Nothing
           kept = "the password of the account nixbld3 was set again, and the new one is in the password file /state/build-account-passwords"
-       in assertEqual "given back, or kept where that fails" [ReverseOrRetain (RestorePassword 3 (accountSid 3) (oldPasswordOf 3)) (KeepPassword passwordFile 3 (passwordOf 3)) kept] (stepUndo (Just groupSid) (Touched (accountSid 3)) known)
-            `andThen` assertEqual "kept" [Retain (KeepPassword passwordFile 3 (passwordOf 3)) kept] (stepUndo (Just groupSid) (Touched (accountSid 3)) unknown)
-            `andThen` assertEqual "a password that was not set is not touched" [] (stepUndo (Just groupSid) Unchanged known <> stepUndo (Just groupSid) Unchanged unknown),
+       in assertEqual "given back, or kept where that fails" [ReverseOrRetain (RestorePassword (ordinarySlot 3) (accountSid 3) (oldPasswordOf 3)) (KeepPassword passwordFile (ordinarySlot 3) (passwordOf 3)) kept] (undoStep (Just groupSid) (Touched (accountSid 3)) known)
+            `andThen` assertEqual "kept" [Retain (KeepPassword passwordFile (ordinarySlot 3) (passwordOf 3)) kept] (undoStep (Just groupSid) (Touched (accountSid 3)) unknown)
+            `andThen` assertEqual "a password that was not set is not touched" [] (undoStep (Just groupSid) Unchanged known <> undoStep (Just groupSid) Unchanged unknown),
     runTest "an account removed is not made again, and one that was not removed is said of nothing" $
-      assertEqual "removed" [Irreversible "the account nixbld5 was removed, and is not made again"] (stepUndo (Just groupSid) (Touched (accountSid 5)) (DropAccount 5 (accountSid 5)))
-        `andThen` assertEqual "not removed" [] (stepUndo (Just groupSid) Unchanged (DropAccount 5 (accountSid 5)))
+      assertEqual "removed" [Irreversible "the account nixbld5 was removed, and is not made again"] (undoStep (Just groupSid) (Touched (accountSid 5)) (DropAccount (ordinarySlot 5) (accountSid 5)))
+        `andThen` assertEqual "not removed" [] (undoStep (Just groupSid) Unchanged (DropAccount (ordinarySlot 5) (accountSid 5)))
   ]
   where
     isDrop (DropAccount _ _) = True
@@ -1046,11 +1325,11 @@ planTests =
     isStagedEntry (DeleteStagedEntry _) = True
     isStagedEntry _ = False
     touchesGroup action = case action of
-      DeleteGroup _ -> True
-      RevokeRights _ _ -> True
-      RevokeAllRights _ -> True
-      RemoveDeny _ _ -> True
-      RemoveComDeny _ _ -> True
+      DeleteGroup _ _ -> True
+      RevokeRights {} -> True
+      RevokeAllRights _ _ -> True
+      RemoveDeny {} -> True
+      RemoveComDeny {} -> True
       _ -> False
 
 -- | The most accounts the properties make.
@@ -1061,31 +1340,48 @@ accountRange = 12
 foreignRange :: Int
 foreignRange = 8
 
--- | A machine in which an install may have been finished, with nova-nix's
--- group, rights and entries or none, some of its accounts, a file with the
--- passwords of some accounts or none, and accounts and groups of other
--- people's above any count the properties use.
+-- | A machine in which an install of the ordinary pool may have been
+-- finished, with nova-nix's group, rights and entries or none, some of its
+-- accounts, a file with the passwords of some accounts or none, and
+-- accounts and groups of other people's above any count the properties
+-- use.
 installedGen :: QC.Gen Survey
-installedGen = do
-  group <- QC.elements [Vacant, ownGroup]
+installedGen = installedGenOf [OrdinaryPool]
+
+-- | The same for both pools, each with what an install may have finished
+-- of it.
+installedBothGen :: QC.Gen Survey
+installedBothGen = installedGenOf allPools
+
+-- | A machine in which an install of these pools may have been finished.
+installedGenOf :: [AccountPool] -> QC.Gen Survey
+installedGenOf pools = do
+  surveyed <- traverse poolGen pools
+  held <- traverse (\pool -> (,) pool <$> QC.sublistOf [1 .. accountRange]) pools
+  file <- QC.elements [FileAbsent, FilePresent (Right (concat [oldEntriesIn pool numbers | (pool, numbers) <- held]))]
+  staged <- QC.elements [Nothing, Just (StagedFile stagedIdentity), Just StagedLinkOrDirectory]
+  survey <- foreignGen
+  let ours = [groupSidOf pool | (pool, found) <- zip pools surveyed, psGroup found /= Vacant]
+  limits <- traverse (\limit -> (,) limit <$> installedLimitGen ours limit) allComLimits
+  let withPool acc (pool, found) = onPool pool (\others -> found {psAccounts = psAccounts others <> psAccounts found}) acc
+      withPools = foldl' withPool survey (zip pools surveyed)
+  pure withPools {svComLimits = Map.fromList limits, svFile = file, svStaged = staged}
+
+-- | What a pool may hold of an install: its group, its rights and entries
+-- where the group is nova-nix's, and some of its accounts.
+poolGen :: AccountPool -> QC.Gen PoolSurvey
+poolGen pool = do
+  group <- QC.elements [Vacant, ownGroupOf pool]
   let ours = group /= Vacant
   rights <- if ours then QC.sublistOf allRights else pure []
   denied <- if ours then traverse (\target -> (,) target <$> QC.elements [DenyEffective, DenyShadowed]) =<< QC.sublistOf allDenyTargets else pure []
   mine <- QC.sublistOf [1 .. accountRange]
-  held <- QC.sublistOf [1 .. accountRange]
-  file <- QC.elements [FileAbsent, FilePresent (Right (oldEntriesOf held))]
-  staged <- QC.elements [Nothing, Just (StagedFile stagedIdentity), Just StagedLinkOrDirectory]
-  survey <- foreignGen
-  limits <- traverse (\limit -> (,) limit <$> installedLimitGen ours limit) allComLimits
   pure
-    survey
-      { svComLimits = Map.fromList limits,
-        svGroup = group,
-        svAccounts = svAccounts survey <> Map.fromList [(number, ownAccount number) | number <- mine],
-        svRights = Set.fromList rights,
-        svDenied = Map.fromList denied,
-        svFile = file,
-        svStaged = staged
+    PoolSurvey
+      { psGroup = group,
+        psAccounts = Map.fromList [(number, ownAccountOf (Slot pool number)) | number <- mine],
+        psRights = Set.fromList rights,
+        psDenied = Map.fromList denied
       }
 
 -- | A machine with none of what an install makes, whose system
@@ -1100,19 +1396,26 @@ configGen = do
   pure (withConfig folder (if folder == ConfigAbsent then ConfigAbsent else file))
 
 -- | What a COM limit holds on a machine an install may have been finished
--- on: a value of another's and, where nova-nix's group is there, that
--- value with the entry that denies it ahead of the entries that allow, or
--- after them.
-installedLimitGen :: Bool -> ComLimit -> QC.Gen LimitValue
+-- on: a value of another's and, for each of nova-nix's groups that is
+-- there, that group's entry that denies it ahead of the entries that
+-- allow, or none.  Where one group is there, its entry may also be after
+-- an entry that allows.
+installedLimitGen :: [Sid] -> ComLimit -> QC.Gen LimitValue
 installedLimitGen ours limit = do
   base <- plainLimitGen
-  shape <- if ours then QC.elements [Bare, Effective, Shadowed] else pure Bare
-  pure $ case shape of
-    Bare -> base
-    Effective -> either (const base) LimitBytes (denyEffective limit groupSid base)
-    -- The group's entry after an entry that allows, which leaves it
-    -- without effect.
-    Shadowed -> LimitBytes (shadowedLimit limit groupSid)
+  foldM put base ours
+  where
+    shapes = case ours of
+      [_] -> [Bare, Effective, Shadowed]
+      _ -> [Bare, Effective]
+    put value sid = do
+      shape <- QC.elements shapes
+      pure $ case shape of
+        Bare -> value
+        Effective -> either (const value) LimitBytes (denyEffective limit sid value)
+        -- The group's entry after an entry that allows, which leaves it
+        -- without effect.
+        Shadowed -> LimitBytes (shadowedLimit limit sid)
 
 -- | How a value holds the entry that denies the group.
 data LimitShape = Bare | Effective | Shadowed
@@ -1130,7 +1433,7 @@ foreignGen = do
   numbers <- QC.sublistOf [accountRange + 1 .. accountRange + foreignRange]
   occupants <- traverse (\number -> (,) number <$> QC.elements [Account (accountSid number) "made by hand", Group (accountSid number) "made by hand"]) numbers
   limits <- traverse (\limit -> (,) limit <$> plainLimitGen) allComLimits
-  pure emptySurvey {svAccounts = Map.fromList occupants, svComLimits = Map.fromList limits}
+  pure (withAccounts occupants emptySurvey) {svComLimits = Map.fromList limits}
 
 -- | A machine with accounts, within the counts the properties use, that
 -- are nova-nix's, someone else's or groups.
@@ -1138,7 +1441,7 @@ anySurveyGen :: QC.Gen Survey
 anySurveyGen = do
   numbers <- QC.sublistOf [1 .. accountRange]
   occupants <- traverse (\number -> (,) number <$> QC.elements [ownAccount number, Account (accountSid number) "made by hand", Group (accountSid number) "made by hand"]) numbers
-  pure emptySurvey {svAccounts = Map.fromList occupants}
+  pure (withAccounts occupants emptySurvey)
 
 -- | What steps that all succeed do to a survey of the machine.
 applySteps :: [Step] -> Survey -> Survey
@@ -1146,44 +1449,46 @@ applySteps steps survey = foldl' (flip (applyStep staged)) survey steps
   where
     staged = concat [entries | StagePasswordFile _ entries <- steps]
 
--- | A COM limit's value as it is once the entry that denies the group is
--- taken out, where it holds one.
-withoutEntry :: ComLimit -> LimitValue -> LimitValue
-withoutEntry limit value = case undeny limit groupSid value of
-  Right (ReplaceValue bytes) -> LimitBytes bytes
-  _ -> value
+-- | A COM limit's value as it is once the entries that deny these groups
+-- are taken out, where it holds them.
+withoutEntries :: [Sid] -> ComLimit -> LimitValue -> LimitValue
+withoutEntries sids limit value = foldl' without value sids
+  where
+    without held sid = case undeny limit sid held of
+      Right (ReplaceValue bytes) -> LimitBytes bytes
+      _ -> held
 
 -- | What a step does to a survey of the machine, given the entries the
 -- new password file holds.
-applyStep :: [(Int, Password)] -> Step -> Survey -> Survey
+applyStep :: [(Slot, Password)] -> Step -> Survey -> Survey
 applyStep staged step survey = case step of
   StagePasswordFile _ _ -> survey {svStaged = Just (StagedFile stagedIdentity)}
-  MakeGroup -> survey {svGroup = ownGroup}
-  GrantRights rights -> survey {svRights = svRights survey <> Set.fromList rights}
-  AddDeny target _ -> survey {svDenied = Map.insert target DenyEffective (svDenied survey)}
-  AddComDeny limit _ -> either (const survey) (\bytes -> withLimit limit (LimitBytes bytes) survey) (denyEffective limit groupSid (limitOf limit survey))
-  MakeAccount number _ -> withAccount number
-  ResetAccount _ number _ _ _ -> withAccount number
-  DropAccount number _ -> survey {svAccounts = Map.delete number (svAccounts survey)}
+  MakeGroup pool -> onPool pool (\surveyed -> surveyed {psGroup = ownGroupOf pool}) survey
+  GrantRights pool rights -> onPool pool (\surveyed -> surveyed {psRights = psRights surveyed <> Set.fromList rights}) survey
+  AddDeny pool target _ -> onPool pool (\surveyed -> surveyed {psDenied = Map.insert target DenyEffective (psDenied surveyed)}) survey
+  AddComDeny pool limit _ -> either (const survey) (\bytes -> withLimit limit (LimitBytes bytes) survey) (denyEffective limit (groupSidOf pool) (limitOf limit survey))
+  MakeAccount slot _ -> withAccount slot
+  ResetAccount _ slot _ _ _ -> withAccount slot
+  DropAccount (Slot pool number) _ -> onPool pool (\surveyed -> surveyed {psAccounts = Map.delete number (psAccounts surveyed)}) survey
   ReplacePasswordFile _ _ -> survey {svFile = FilePresent (Right staged), svStaged = Nothing}
   MakeConfigFolder folder -> survey {svConfig = ConfigAt folder exactFolder ConfigAbsent []}
   ProtectConfigFolder _ -> survey {svConfig = withFolder exactFolder survey}
   where
-    withAccount number = survey {svAccounts = Map.insert number (ownAccount number) (svAccounts survey)}
+    withAccount slot@(Slot pool number) = onPool pool (\surveyed -> surveyed {psAccounts = Map.insert number (ownAccountOf slot) (psAccounts surveyed)}) survey
 
 -- | What an action does to a survey of the machine.  An action that names
 -- a SID changes only what has it.
 applyAction :: Action -> Survey -> Survey
 applyAction action survey = case action of
-  DeleteGroup sid -> survey {svGroup = if occupantSid (svGroup survey) == Just sid then Vacant else svGroup survey}
-  RevokeRights _ rights -> survey {svRights = svRights survey `Set.difference` Set.fromList rights}
-  RevokeAllRights _ -> survey {svRights = Set.empty}
-  RemoveDeny _ target -> survey {svDenied = Map.delete target (svDenied survey)}
-  RemoveComDeny sid limit -> case undeny limit sid (limitOf limit survey) of
+  DeleteGroup pool sid -> onPool pool (\surveyed -> if occupantSid (psGroup surveyed) == Just sid then surveyed {psGroup = Vacant} else surveyed) survey
+  RevokeRights pool _ rights -> onPool pool (\surveyed -> surveyed {psRights = psRights surveyed `Set.difference` Set.fromList rights}) survey
+  RevokeAllRights pool _ -> onPool pool (\surveyed -> surveyed {psRights = Set.empty}) survey
+  RemoveDeny pool _ target -> onPool pool (\surveyed -> surveyed {psDenied = Map.delete target (psDenied surveyed)}) survey
+  RemoveComDeny _ sid limit -> case undeny limit sid (limitOf limit survey) of
     Right (ReplaceValue bytes) -> withLimit limit (LimitBytes bytes) survey
     _ -> survey
-  LeaveComLimit _ _ -> survey
-  DeleteAccount number sid -> survey {svAccounts = Map.update (\occupant -> if occupantSid occupant == Just sid then Nothing else Just occupant) number (svAccounts survey)}
+  LeaveComLimit {} -> survey
+  DeleteAccount (Slot pool number) sid -> onPool pool (\surveyed -> surveyed {psAccounts = Map.update (\occupant -> if occupantSid occupant == Just sid then Nothing else Just occupant) number (psAccounts surveyed)}) survey
   RestorePassword {} -> survey
   KeepPassword {} -> survey
   WritePasswordFile _ entries -> survey {svFile = FilePresent (Right entries)}
@@ -1216,14 +1521,14 @@ occupantSid (Group sid _) = Just sid
 effectOf :: Step -> Effect
 effectOf step = case step of
   StagePasswordFile _ _ -> Staged stagedIdentity
-  MakeGroup -> Touched groupSid
-  MakeAccount number _ -> Touched (accountSid number)
+  MakeGroup pool -> Touched (groupSidOf pool)
+  MakeAccount slot _ -> Touched (accountSidOf slot)
   ResetAccount _ _ sid _ _ -> Touched sid
   DropAccount _ sid -> Touched sid
   ReplacePasswordFile _ _ -> Replaced
-  GrantRights _ -> Unchanged
-  AddDeny _ _ -> Denied
-  AddComDeny _ _ -> Denied
+  GrantRights _ _ -> Unchanged
+  AddDeny {} -> Denied
+  AddComDeny {} -> Denied
   MakeConfigFolder _ -> ConfigMade
   ProtectConfigFolder _ -> ConfigProtected oldFolderSecurity
 
@@ -1239,16 +1544,31 @@ keepingMadeFolder survey = case svConfig survey of
   ConfigAt place ConfigAbsent file serving -> survey {svConfig = ConfigAt place exactFolder file serving}
   _ -> survey
 
+-- | The groups there are, given the SID of the ordinary pool's group where
+-- it is there.
+groupsOf :: Maybe Sid -> Map.Map AccountPool Sid
+groupsOf = maybe Map.empty (Map.singleton OrdinaryPool)
+
+-- | What undoes a step, given the SID of the ordinary pool's group where it
+-- is there.
+undoStep :: Maybe Sid -> Effect -> Step -> [Undo]
+undoStep = stepUndo . groupsOf
+
 -- | The undos of steps that all succeed, the last step's first, given the
--- SID of the group where there is one already.
+-- SID of the ordinary pool's group where it is there already.
 undosOf :: Maybe Sid -> [Step] -> [Undo]
-undosOf initial = concat . snd . foldl' go (initial, [])
+undosOf = undosFrom . groupsOf
+
+-- | The undos of steps that all succeed, the last step's first, given the
+-- SID of each group that is there already.
+undosFrom :: Map.Map AccountPool Sid -> [Step] -> [Undo]
+undosFrom initial = concat . snd . foldl' go (initial, [])
   where
-    go (group, done) step =
+    go (groups, done) step =
       let effect = effectOf step
           known = case (step, effect) of
-            (MakeGroup, Touched sid) -> Just sid
-            _ -> group
+            (MakeGroup pool, Touched sid) -> Map.insert pool sid groups
+            _ -> groups
        in (known, stepUndo known effect step : done)
 
 -- ---------------------------------------------------------------------------
@@ -1272,20 +1592,21 @@ succeeds :: Step -> (Effect, Either Text ())
 succeeds step = (effectOf step, Right ())
 
 -- | A performer that logs each step and answers as the behaviour says.  A
--- step that acts on the group fails where the group is not known, and the
+-- step that acts on a pool's group fails where the group is not known, and the
 -- one that replaces the password file fails where no file was staged, as
 -- the real ones do.
 performStep :: (Step -> (Effect, Either Text ())) -> Progress -> Step -> State Trace (Effect, Either Text ())
 performStep behaviour progress step = do
   modify' (<> [stepped step])
-  pure (if needsGroup step && isNothing (prGroup progress) then (Unchanged, Left "the group is not known") else if needsStaged step && isNothing (prStaged progress) then (Unchanged, Left "the new password file was not written") else behaviour step)
+  pure (if groupMissing then (Unchanged, Left "the group is not known") else if needsStaged step && isNothing (prStaged progress) then (Unchanged, Left "the new password file was not written") else behaviour step)
   where
+    groupMissing = maybe False (`Map.notMember` prGroups progress) (needsGroup step)
     needsGroup taken = case taken of
-      GrantRights _ -> True
-      AddDeny _ _ -> True
-      AddComDeny _ _ -> True
-      MakeAccount _ _ -> True
-      _ -> False
+      GrantRights pool _ -> Just pool
+      AddDeny pool _ _ -> Just pool
+      AddComDeny pool _ _ -> Just pool
+      MakeAccount (Slot pool _) _ -> Just pool
+      _ -> Nothing
     needsStaged taken = case taken of
       ReplacePasswordFile _ _ -> True
       _ -> False
@@ -1296,15 +1617,15 @@ performAction failing action = do
   modify' (<> [acted action])
   pure (if failing action then Left "it broke" else Right ())
 
--- | A run of steps from a group, with the steps and actions that fail as
--- the arguments say, and what it did.
+-- | A run of steps from the ordinary pool's group where there is one, with
+-- the steps and actions that fail as the arguments say, and what it did.
 runWith :: Maybe Sid -> (Step -> (Effect, Either Text ())) -> (Action -> Bool) -> [Step] -> (Either Text [Undo], Trace)
-runWith group behaviour failingAction steps = runState (runSteps UndoingAccounts group (performStep behaviour) (performAction failingAction) steps) []
+runWith group behaviour failingAction steps = runState (runSteps UndoingAccounts (groupsOf group) (performStep behaviour) (performAction failingAction) steps) []
 
 -- | A run of steps that change the system configuration folder alone, as
 -- the install takes them before anything else.
 runConfigWith :: (Step -> (Effect, Either Text ())) -> (Action -> Bool) -> [Step] -> (Either Text [Undo], Trace)
-runConfigWith behaviour failingAction steps = runState (runSteps UndoingConfig Nothing (performStep behaviour) (performAction failingAction) steps) []
+runConfigWith behaviour failingAction steps = runState (runSteps UndoingConfig Map.empty (performStep behaviour) (performAction failingAction) steps) []
 
 -- | A behaviour in which one step fails, having done what the effect says.
 failingAt :: Step -> Effect -> Step -> (Effect, Either Text ())
@@ -1318,106 +1639,124 @@ runTests =
       let (result, trace) = runWith Nothing succeeds (const False) (freshSteps 2)
        in assertEqual "the undos" (Right (undosOf Nothing (freshSteps 2))) result
             `andThen` assertEqual "each taken" (map stepped (freshSteps 2)) trace
-            `andThen` assertEqual "the group made is the one the later steps undo by" True (Reverse (DeleteGroup groupSid) `elem` fromRight [] result),
+            `andThen` assertEqual "the group made is the one the later steps undo by" True (Reverse (DeleteGroup OrdinaryPool groupSid) `elem` fromRight [] result),
     runTest "the group a run starts with is the one its steps act on" $
       let (result, trace) = runWith (Just groupSid) succeeds (const False) (resetSteps 1)
        in assertEqual "the undos" (Right (undosOf (Just groupSid) (resetSteps 1))) result
             `andThen` assertEqual "each taken" (map stepped (resetSteps 1)) trace,
     runTest "a step that fails is undone, and each step before it, the last first, and an entry that was not written is not removed" $
-      let (result, trace) = runWith Nothing (failingAt (AddDeny ProgramData Nothing) Unchanged) (const False) (freshSteps 1)
+      let (result, trace) = runWith Nothing (failingAt (AddDeny OrdinaryPool ProgramData Nothing) Unchanged) (const False) (freshSteps 1)
        in assertEqual "what it says" (Left "denying the group nixbld creating in the ProgramData folder: it broke; the changes made to the build accounts were undone") result
             `andThen` assertEqual
               "what it did"
               [ stepped (stageStep 1),
-                stepped MakeGroup,
-                stepped (GrantRights allRights),
-                stepped (AddDeny DriveRoot Nothing),
-                stepped (AddDeny ProgramData Nothing),
-                acted (RemoveDeny groupSid DriveRoot),
-                acted (RevokeRights groupSid allRights),
-                acted (DeleteGroup groupSid),
+                stepped (MakeGroup OrdinaryPool),
+                stepped (GrantRights OrdinaryPool allRights),
+                stepped (AddDeny OrdinaryPool DriveRoot Nothing),
+                stepped (AddDeny OrdinaryPool ProgramData Nothing),
+                acted (RemoveDeny OrdinaryPool groupSid DriveRoot),
+                acted (RevokeRights OrdinaryPool groupSid allRights),
+                acted (DeleteGroup OrdinaryPool groupSid),
                 acted (DeleteStagedFile passwordFile stagedIdentity)
               ]
               trace,
+    runTest "a step that fails in the second pool is undone with every step before it, each by the group of its own pool, the last first" $
+      let steps = freshStepsOf [(OrdinaryPool, 1), (FixedOutputPool, 1)]
+          failing = MakeAccount (fixedOutputSlot 1) (newPasswordOf (fixedOutputSlot 1))
+          taken = map stepped (takeWhile (/= failing) steps <> [failing])
+          poolUndos pool numbers =
+            [DeleteAccount slot (accountSidOf slot) | number <- reverse numbers, let slot = Slot pool number]
+              <> map (RemoveComDeny pool (groupSidOf pool)) (reverse allComLimits)
+              <> map (RemoveDeny pool (groupSidOf pool)) (reverse allDenyTargets)
+              <> [RevokeRights pool (groupSidOf pool) allRights, DeleteGroup pool (groupSidOf pool)]
+          undone = poolUndos FixedOutputPool [] <> poolUndos OrdinaryPool [1] <> [DeleteStagedFile passwordFile stagedIdentity]
+          (result, trace) = runWith Nothing (failingAt failing Unchanged) (const False) steps
+       in assertEqual "what it says" (Left "making the account nixfod1: it broke; the changes made to the build accounts were undone") result
+            `andThen` assertEqual "each by the group of its own pool" (taken <> map acted undone) trace,
+    runTest "a step that acts on a pool's group fails where that pool's group is not known, though another pool's is" $
+      let step = GrantRights FixedOutputPool [BatchLogon]
+          (result, trace) = runWith (Just groupSid) succeeds (const False) [step]
+       in assertEqual "refused, saying why" True (T.isInfixOf "the group is not known" (fromLeft "" result))
+            `andThen` assertEqual "nothing was done" [stepped step] trace,
     runTest "a group or an account that appeared after the survey is not undone, since the step that found its name taken made nothing" $
-      let (groupResult, groupTrace) = runWith Nothing (failingAt MakeGroup Unchanged) (const False) (freshSteps 1)
-          (accountResult, accountTrace) = runWith (Just groupSid) (failingAt (MakeAccount 2 (passwordOf 2)) Unchanged) (const False) [MakeAccount 1 (passwordOf 1), MakeAccount 2 (passwordOf 2)]
+      let (groupResult, groupTrace) = runWith Nothing (failingAt (MakeGroup OrdinaryPool) Unchanged) (const False) (freshSteps 1)
+          (accountResult, accountTrace) = runWith (Just groupSid) (failingAt (MakeAccount (ordinarySlot 2) (passwordOf 2)) Unchanged) (const False) [MakeAccount (ordinarySlot 1) (passwordOf 1), MakeAccount (ordinarySlot 2) (passwordOf 2)]
        in assertEqual "the group" (Left "making the group nixbld: it broke; the changes made to the build accounts were undone") groupResult
-            `andThen` assertEqual "only the staged file is removed" [stepped (stageStep 1), stepped MakeGroup, acted (DeleteStagedFile passwordFile stagedIdentity)] groupTrace
+            `andThen` assertEqual "only the staged file is removed" [stepped (stageStep 1), stepped (MakeGroup OrdinaryPool), acted (DeleteStagedFile passwordFile stagedIdentity)] groupTrace
             `andThen` assertEqual "the account" (Left "making the account nixbld2: it broke; the changes made to the build accounts were undone") accountResult
-            `andThen` assertEqual "only the first account is removed" [stepped (MakeAccount 1 (passwordOf 1)), stepped (MakeAccount 2 (passwordOf 2)), acted (DeleteAccount 1 (accountSid 1))] accountTrace,
+            `andThen` assertEqual "only the first account is removed" [stepped (MakeAccount (ordinarySlot 1) (passwordOf 1)), stepped (MakeAccount (ordinarySlot 2) (passwordOf 2)), acted (DeleteAccount (ordinarySlot 1) (accountSid 1))] accountTrace,
     runTest "a password set again is given back where the file held it, and kept where it did not" $
       let given = [resetStep 1, resetStep 2]
           (givenResult, givenTrace) = runWith (Just groupSid) (failingAt (resetStep 2) (Touched (accountSid 2))) (const False) given
-          unknown number = ResetAccount passwordFile number (accountSid number) (passwordOf number) Nothing
+          unknown number = ResetAccount passwordFile (ordinarySlot number) (accountSid number) (passwordOf number) Nothing
           (keptResult, keptTrace) = runWith (Just groupSid) (failingAt (unknown 2) (Touched (accountSid 2))) (const False) [unknown 1, unknown 2, unknown 3]
           kept :: Int -> Text
           kept number = "the password of the account nixbld" <> T.pack (show number) <> " was set again, and the new one is in the password file /state/build-account-passwords"
        in assertEqual "given back" (Left "setting the password of the account nixbld2: it broke; the changes made to the build accounts were undone") givenResult
-            `andThen` assertEqual "in turn" (map stepped given <> [acted (RestorePassword 2 (accountSid 2) (oldPasswordOf 2)), acted (RestorePassword 1 (accountSid 1) (oldPasswordOf 1))]) givenTrace
+            `andThen` assertEqual "in turn" (map stepped given <> [acted (RestorePassword (ordinarySlot 2) (accountSid 2) (oldPasswordOf 2)), acted (RestorePassword (ordinarySlot 1) (accountSid 1) (oldPasswordOf 1))]) givenTrace
             `andThen` assertEqual "kept, and said" (Left ("setting the password of the account nixbld2: it broke; the changes made to the build accounts were undone except that " <> kept 2 <> "; " <> kept 1)) keptResult
-            `andThen` assertEqual "the third was not taken, and each kept" [stepped (unknown 1), stepped (unknown 2), acted (KeepPassword passwordFile 2 (passwordOf 2)), acted (KeepPassword passwordFile 1 (passwordOf 1))] keptTrace,
+            `andThen` assertEqual "the third was not taken, and each kept" [stepped (unknown 1), stepped (unknown 2), acted (KeepPassword passwordFile (ordinarySlot 2) (passwordOf 2)), acted (KeepPassword passwordFile (ordinarySlot 1) (passwordOf 1))] keptTrace,
     runTest "a password that was not set is not undone" $
       let given = [resetStep 1, resetStep 2]
           (result, trace) = runWith (Just groupSid) (failingAt (resetStep 2) Unchanged) (const False) given
        in assertEqual "what it says" (Left "setting the password of the account nixbld2: it broke; the changes made to the build accounts were undone") result
-            `andThen` assertEqual "only the first is given back" (map stepped given <> [acted (RestorePassword 1 (accountSid 1) (oldPasswordOf 1))]) trace,
+            `andThen` assertEqual "only the first is given back" (map stepped given <> [acted (RestorePassword (ordinarySlot 1) (accountSid 1) (oldPasswordOf 1))]) trace,
     runTest "a password that cannot be given back is kept in the password file, so that the file holds the password the account has" $
       let given = [resetStep 1, resetStep 2]
-          restoreTwo = RestorePassword 2 (accountSid 2) (oldPasswordOf 2)
-          keepTwo = KeepPassword passwordFile 2 (passwordOf 2)
+          restoreTwo = RestorePassword (ordinarySlot 2) (accountSid 2) (oldPasswordOf 2)
+          keepTwo = KeepPassword passwordFile (ordinarySlot 2) (passwordOf 2)
           kept = "the password of the account nixbld2 was set again, and the new one is in the password file /state/build-account-passwords"
           start = "setting the password of the account nixbld2: it broke; the changes made to the build accounts were undone except that giving the account nixbld2 the password it had: it broke"
           behaviour = failingAt (resetStep 2) (Touched (accountSid 2))
           (result, trace) = runWith (Just groupSid) behaviour (== restoreTwo) given
           (neither, neitherTrace) = runWith (Just groupSid) behaviour (`elem` [restoreTwo, keepTwo]) given
        in assertEqual "what it says" (Left (start <> "; " <> kept)) result
-            `andThen` assertEqual "the new password is kept and the earlier account is given back all the same" (map stepped given <> [acted restoreTwo, acted keepTwo, acted (RestorePassword 1 (accountSid 1) (oldPasswordOf 1))]) trace
+            `andThen` assertEqual "the new password is kept and the earlier account is given back all the same" (map stepped given <> [acted restoreTwo, acted keepTwo, acted (RestorePassword (ordinarySlot 1) (accountSid 1) (oldPasswordOf 1))]) trace
             `andThen` assertEqual "where it cannot be kept either, both failures are said" (Left (start <> "; keeping the password of the account nixbld2 in the password file /state/build-account-passwords: it broke")) neither
-            `andThen` assertEqual "and the rest is undone" (map stepped given <> [acted restoreTwo, acted keepTwo, acted (RestorePassword 1 (accountSid 1) (oldPasswordOf 1))]) neitherTrace,
+            `andThen` assertEqual "and the rest is undone" (map stepped given <> [acted restoreTwo, acted keepTwo, acted (RestorePassword (ordinarySlot 1) (accountSid 1) (oldPasswordOf 1))]) neitherTrace,
     runTest "a step that fails undoes what it had done: a file not written is not deleted, and one not replaced does not put the old one back" $
       let replaceStep = ReplacePasswordFile passwordFile Nothing
           (stageFails, stageTrace) = runWith Nothing (failingAt (stageStep 1) Unchanged) (const False) (freshSteps 1)
           (replaceFails, replaceTrace) = runWith Nothing (failingAt replaceStep Unchanged) (const False) (freshSteps 1)
-          (laterFails, laterTrace) = runWith (Just groupSid) (failingAt (MakeAccount 2 (passwordOf 2)) Unchanged) (const False) [stageStep 1, replaceStep, MakeAccount 2 (passwordOf 2)]
+          (laterFails, laterTrace) = runWith (Just groupSid) (failingAt (MakeAccount (ordinarySlot 2) (passwordOf 2)) Unchanged) (const False) [stageStep 1, replaceStep, MakeAccount (ordinarySlot 2) (passwordOf 2)]
        in assertEqual "a file that was not written is not deleted" (Left "writing the new password file beside /state/build-account-passwords: it broke; the changes made to the build accounts were undone", [stepped (stageStep 1)]) (stageFails, stageTrace)
             `andThen` assertEqual "a file that was not replaced is not put back, and the staged one is deleted by its identity" (True, True, False) (isLeft replaceFails, acted (DeleteStagedFile passwordFile stagedIdentity) `elem` replaceTrace, acted (DeletePasswordFile passwordFile) `elem` replaceTrace)
-            `andThen` assertEqual "one that was replaced is put back before the staged one is looked for" ([stepped (stageStep 1), stepped replaceStep, stepped (MakeAccount 2 (passwordOf 2)), acted (DeletePasswordFile passwordFile), acted (DeleteStagedFile passwordFile stagedIdentity)], True) (laterTrace, isLeft laterFails),
+            `andThen` assertEqual "one that was replaced is put back before the staged one is looked for" ([stepped (stageStep 1), stepped replaceStep, stepped (MakeAccount (ordinarySlot 2) (passwordOf 2)), acted (DeletePasswordFile passwordFile), acted (DeleteStagedFile passwordFile stagedIdentity)], True) (laterTrace, isLeft laterFails),
     runTest "the file that replaces the password file is the one that was written, whose identity the step that wrote it gave" $
       let (result, trace) = runWith Nothing succeeds (const False) [ReplacePasswordFile passwordFile Nothing]
        in assertEqual "no file was written, so none is replaced" (Left "replacing the password file /state/build-account-passwords: the new password file was not written; the changes made to the build accounts were undone", [stepped (ReplacePasswordFile passwordFile Nothing)]) (result, trace)
             `andThen` assertEqual "one that was is" True (isRight (fst (runWith Nothing succeeds (const False) [stageStep 1, ReplacePasswordFile passwordFile Nothing]))),
     runTest "a password that cannot be kept is said, with the action that failed" $
-      let unknown = ResetAccount passwordFile 1 (accountSid 1) (passwordOf 1) Nothing
-          (result, _) = runWith (Just groupSid) (failingAt (MakeAccount 2 (passwordOf 2)) Unchanged) (== KeepPassword passwordFile 1 (passwordOf 1)) [unknown, MakeAccount 2 (passwordOf 2)]
+      let unknown = ResetAccount passwordFile (ordinarySlot 1) (accountSid 1) (passwordOf 1) Nothing
+          (result, _) = runWith (Just groupSid) (failingAt (MakeAccount (ordinarySlot 2) (passwordOf 2)) Unchanged) (== KeepPassword passwordFile (ordinarySlot 1) (passwordOf 1)) [unknown, MakeAccount (ordinarySlot 2) (passwordOf 2)]
        in assertEqual "what it says" (Left "making the account nixbld2: it broke; the changes made to the build accounts were undone except that keeping the password of the account nixbld1 in the password file /state/build-account-passwords: it broke") result,
     runTest "an undoing that fails does not stop the rest, and is said" $
-      let steps = [MakeAccount number (passwordOf number) | number <- [1 .. 3]]
-          (result, trace) = runWith (Just groupSid) (failingAt (MakeAccount 3 (passwordOf 3)) (Touched (accountSid 3))) (== DeleteAccount 2 (accountSid 2)) steps
+      let steps = [MakeAccount (ordinarySlot number) (passwordOf number) | number <- [1 .. 3]]
+          (result, trace) = runWith (Just groupSid) (failingAt (MakeAccount (ordinarySlot 3) (passwordOf 3)) (Touched (accountSid 3))) (== DeleteAccount (ordinarySlot 2) (accountSid 2)) steps
        in assertEqual "what it says" (Left "making the account nixbld3: it broke; the changes made to the build accounts were undone except that removing the account nixbld2: it broke") result
-            `andThen` assertEqual "each undone" (map acted [DeleteAccount 3 (accountSid 3), DeleteAccount 2 (accountSid 2), DeleteAccount 1 (accountSid 1)]) (drop 3 trace),
+            `andThen` assertEqual "each undone" (map acted [DeleteAccount (ordinarySlot 3) (accountSid 3), DeleteAccount (ordinarySlot 2) (accountSid 2), DeleteAccount (ordinarySlot 1) (accountSid 1)]) (drop 3 trace),
     runTest "an account removed is said where a later step fails" $
-      let steps = [DropAccount 2 (accountSid 2), MakeAccount 1 (passwordOf 1)]
-          (result, _) = runWith (Just groupSid) (failingAt (MakeAccount 1 (passwordOf 1)) Unchanged) (const False) steps
+      let steps = [DropAccount (ordinarySlot 2) (accountSid 2), MakeAccount (ordinarySlot 1) (passwordOf 1)]
+          (result, _) = runWith (Just groupSid) (failingAt (MakeAccount (ordinarySlot 1) (passwordOf 1)) Unchanged) (const False) steps
        in assertEqual "what it says" (Left "making the account nixbld1: it broke; the changes made to the build accounts were undone except that the account nixbld2 was removed, and is not made again") result,
     runTest "an entry the list had is not removed where a later step fails, and one this run wrote is" $
-      let steps = [MakeGroup, AddDeny DriveRoot (Just DenyShadowed), AddDeny ProgramData Nothing, MakeAccount 1 (passwordOf 1)]
-          (result, trace) = runWith Nothing (failingAt (MakeAccount 1 (passwordOf 1)) Unchanged) (const False) steps
+      let steps = [MakeGroup OrdinaryPool, AddDeny OrdinaryPool DriveRoot (Just DenyShadowed), AddDeny OrdinaryPool ProgramData Nothing, MakeAccount (ordinarySlot 1) (passwordOf 1)]
+          (result, trace) = runWith Nothing (failingAt (MakeAccount (ordinarySlot 1) (passwordOf 1)) Unchanged) (const False) steps
        in assertEqual "what it says" (Left "making the account nixbld1: it broke; the changes made to the build accounts were undone") result
-            `andThen` assertEqual "only the entry this run wrote is removed" (map stepped steps <> map acted [RemoveDeny groupSid ProgramData, DeleteGroup groupSid]) trace,
+            `andThen` assertEqual "only the entry this run wrote is removed" (map stepped steps <> map acted [RemoveDeny OrdinaryPool groupSid ProgramData, DeleteGroup OrdinaryPool groupSid]) trace,
     runTest "a group is not deleted after an undo that names its SID failed, and is said to be left in place with the SID and why" $
       let steps = freshSteps 1
-          failing = MakeAccount 1 (passwordOf 1)
+          failing = MakeAccount (ordinarySlot 1) (passwordOf 1)
           taken = map stepped (takeWhile (/= failing) steps <> [failing])
-          entry = RemoveDeny groupSid ProgramData
-          rights = RevokeRights groupSid allRights
-          undone = [RemoveComDeny groupSid AccessLimit, RemoveComDeny groupSid LaunchLimit, RemoveDeny groupSid WindowsTemp, RemoveDeny groupSid PublicFolder, entry, RemoveDeny groupSid DriveRoot, rights, DeleteStagedFile passwordFile stagedIdentity]
+          entry = RemoveDeny OrdinaryPool groupSid ProgramData
+          rights = RevokeRights OrdinaryPool groupSid allRights
+          undone = [RemoveComDeny OrdinaryPool groupSid AccessLimit, RemoveComDeny OrdinaryPool groupSid LaunchLimit, RemoveDeny OrdinaryPool groupSid WindowsTemp, RemoveDeny OrdinaryPool groupSid PublicFolder, entry, RemoveDeny OrdinaryPool groupSid DriveRoot, rights, DeleteStagedFile passwordFile stagedIdentity]
           entryReason = "removing the entry that denies the group nixbld creating in the ProgramData folder"
           rightsReason = "taking the rights SeBatchLogonRight, SeDenyInteractiveLogonRight, SeDenyNetworkLogonRight, SeDenyRemoteInteractiveLogonRight, SeDenyServiceLogonRight from the group nixbld"
           leftInPlace reason = "the group nixbld (S-1-5-21-1-2-3-999) was left in place, because " <> reason <> " failed: it broke"
           (entryResult, entryTrace) = runWith Nothing (failingAt failing Unchanged) (== entry) steps
           (rightsResult, rightsTrace) = runWith Nothing (failingAt failing Unchanged) (== rights) steps
-          (accountResult, accountTrace) = runWith Nothing (failingAt (MakeAccount 2 (passwordOf 2)) Unchanged) (== DeleteAccount 1 (accountSid 1)) [MakeGroup, MakeAccount 1 (passwordOf 1), MakeAccount 2 (passwordOf 2)]
+          (accountResult, accountTrace) = runWith Nothing (failingAt (MakeAccount (ordinarySlot 2) (passwordOf 2)) Unchanged) (== DeleteAccount (ordinarySlot 1) (accountSid 1)) [MakeGroup OrdinaryPool, MakeAccount (ordinarySlot 1) (passwordOf 1), MakeAccount (ordinarySlot 2) (passwordOf 2)]
        in assertEqual
             "an entry that could not be removed leaves the group, and says why"
             (Left ("making the account nixbld1: it broke; the changes made to the build accounts were undone except that " <> entryReason <> ": it broke; " <> leftInPlace entryReason))
@@ -1428,31 +1767,31 @@ runTests =
               (Left ("making the account nixbld1: it broke; the changes made to the build accounts were undone except that " <> rightsReason <> ": it broke; " <> leftInPlace rightsReason))
               rightsResult
             `andThen` assertEqual "and every other undo is taken" (taken <> map acted undone) rightsTrace
-            `andThen` assertEqual "an undo that names an account does not strand the group" (False, [stepped MakeGroup, stepped (MakeAccount 1 (passwordOf 1)), stepped (MakeAccount 2 (passwordOf 2)), acted (DeleteAccount 1 (accountSid 1)), acted (DeleteGroup groupSid)]) (T.isInfixOf "left in place" (fromLeft "" accountResult), accountTrace),
+            `andThen` assertEqual "an undo that names an account does not strand the group" (False, [stepped (MakeGroup OrdinaryPool), stepped (MakeAccount (ordinarySlot 1) (passwordOf 1)), stepped (MakeAccount (ordinarySlot 2) (passwordOf 2)), acted (DeleteAccount (ordinarySlot 1) (accountSid 1)), acted (DeleteGroup OrdinaryPool groupSid)]) (T.isInfixOf "left in place" (fromLeft "" accountResult), accountTrace),
     runTest "actions are taken in order up to the first that fails, which is said" $
-      let actions = [DeletePasswordFile passwordFile, RemoveDeny groupSid DriveRoot, DeleteGroup groupSid]
-          (result, trace) = runState (runActions (performAction (== RemoveDeny groupSid DriveRoot)) actions) []
+      let actions = [DeletePasswordFile passwordFile, RemoveDeny OrdinaryPool groupSid DriveRoot, DeleteGroup OrdinaryPool groupSid]
+          (result, trace) = runState (runActions (performAction (== RemoveDeny OrdinaryPool groupSid DriveRoot)) actions) []
        in assertEqual "what it says" (Left "removing the entry that denies the group nixbld creating in the root of the system drive: it broke") result
-            `andThen` assertEqual "what it did" (map acted [DeletePasswordFile passwordFile, RemoveDeny groupSid DriveRoot]) trace
+            `andThen` assertEqual "what it did" (map acted [DeletePasswordFile passwordFile, RemoveDeny OrdinaryPool groupSid DriveRoot]) trace
             `andThen` assertEqual "all of them, where none fails" (Right [], map acted actions) (runState (runActions (performAction (const False)) actions) []),
     runTest "a new password file that cannot be removed is said, and the rest is removed" $
-      let actions = [DeleteStagedFile passwordFile stagedIdentity, DeletePasswordFile passwordFile, DeleteGroup groupSid]
+      let actions = [DeleteStagedFile passwordFile stagedIdentity, DeletePasswordFile passwordFile, DeleteGroup OrdinaryPool groupSid]
           (result, trace) = runState (runActions (performAction (== DeleteStagedFile passwordFile stagedIdentity)) actions) []
        in assertEqual "what it says" (Right ["removing the new password file staged beside /state/build-account-passwords: it broke"]) result
             `andThen` assertEqual "all of them taken" (map acted actions) trace,
     runTest "a link or a directory at the staged name that cannot be removed is said, and the rest is removed" $
-      let actions = [DeleteStagedEntry passwordFile, DeletePasswordFile passwordFile, DeleteGroup groupSid]
+      let actions = [DeleteStagedEntry passwordFile, DeletePasswordFile passwordFile, DeleteGroup OrdinaryPool groupSid]
           (result, trace) = runState (runActions (performAction (== DeleteStagedEntry passwordFile)) actions) []
        in assertEqual "what it says" (Right ["removing the entry at the name of the new password file staged beside /state/build-account-passwords: it broke"]) result
             `andThen` assertEqual "all of them taken" (map acted actions) trace,
     runTest "a COM limit that holds no descriptor to look in is said, and the rest is removed" $
       let reason = "it holds no descriptor"
-          actions = [LeaveComLimit LaunchLimit reason, RevokeAllRights groupSid, DeleteGroup groupSid]
-          (result, trace) = runState (runActions (performAction (== LeaveComLimit LaunchLimit reason)) actions) []
+          actions = [LeaveComLimit OrdinaryPool LaunchLimit reason, RevokeAllRights OrdinaryPool groupSid, DeleteGroup OrdinaryPool groupSid]
+          (result, trace) = runState (runActions (performAction (== LeaveComLimit OrdinaryPool LaunchLimit reason)) actions) []
        in assertEqual "what it says" (Right ["looking in MachineLaunchRestriction for the entry that denies the group nixbld: it broke"]) result
             `andThen` assertEqual "all of them taken" (map acted actions) trace,
     runTest "a password file that cannot be removed is said, and the rest is removed" $
-      let actions = [DeletePasswordFile passwordFile, RemoveDeny groupSid DriveRoot, DeleteGroup groupSid]
+      let actions = [DeletePasswordFile passwordFile, RemoveDeny OrdinaryPool groupSid DriveRoot, DeleteGroup OrdinaryPool groupSid]
           (result, trace) = runState (runActions (performAction (== DeletePasswordFile passwordFile)) actions) []
           (both, _) = runState (runActions (performAction (const True)) actions) []
        in assertEqual "what it says" (Right ["removing the password file /state/build-account-passwords: it broke"]) result
@@ -1493,8 +1832,8 @@ descriptorTests =
 refusalTests :: [IO Bool]
 refusalTests =
   [ runTestM "the build accounts are refused where there are no Windows accounts" $ do
-      checked <- checkBuildAccounts defaultSlotCount "/nix/store" Nothing
-      made <- makeBuildAccounts (Plan Nothing [] [])
+      checked <- checkBuildAccounts defaultPoolSizes "/nix/store" Nothing
+      made <- makeBuildAccounts (Plan Map.empty [] [])
       removed <- removeBuildAccounts []
       pure $
         assertEqual "check" True (refusedForWindows checked)
@@ -1517,18 +1856,19 @@ buildAccountsLogonFlag :: String
 buildAccountsLogonFlag = "--build-accounts-logon"
 
 -- | Read the password file of the store whose directory is the first
--- argument, check that it holds the accounts 1 to the number the second
--- gives, each with a password of its own, and log each account on as a
--- batch job with its password, as the service logs a build account on.
--- Acting as each account, it tries to create a file and a directory in
--- each of the four directories the group is denied creating in, and in a
--- directory made for the purpose that grants Users those rights, and
--- counts the accounts that were refused with access denied in the first
--- four and not refused in the last.  It reads whether each account's
--- token holds Users.
+-- argument, check that it holds the accounts of the ordinary pool 1 to the
+-- number the second gives and those of the fixed-output pool 1 to the
+-- number the third gives, each with a password of its own, and log each
+-- account on as a batch job with its password, as the service logs a build
+-- account on.  Acting as each account, it tries to create a file and a
+-- directory in each of the four directories the groups are denied creating
+-- in, and in a directory made for the purpose that grants Users those
+-- rights, and counts the accounts that were refused with access denied in
+-- the first four and not refused in the last.  It reads whether each
+-- account's token holds Users.
 --
--- A refusal in the four directories comes from the group's entry only
--- where an account outside the group is let create there, so the same
+-- A refusal in the four directories comes from a group's entry only
+-- where an account outside the groups is let create there, so the same
 -- tries are made first as such an account, a batch account made for the
 -- purpose that is in Users alone, which the entries do not name.  The run
 -- fails unless that account creates a file or a directory in each of the
@@ -1541,7 +1881,7 @@ buildAccountsLogonFlag = "--build-accounts-logon"
 buildAccountsLogon :: [String] -> IO ()
 #if defined(mingw32_HOST_OS)
 buildAccountsLogon args = case args of
-  [store, expected] | Just count <- readMaybe expected -> do
+  [store, ordinary, fixedOutput] | Just ordinaryCount <- readMaybe ordinary, Just fixedOutputCount <- readMaybe fixedOutput -> do
     bytes <- BS.readFile (Accounts.passwordFilePath store)
     case parsePasswordFile bytes of
       Left problem -> putStrLn (buildAccountsLogonFlag <> ": " <> T.unpack problem) >> exitFailure
@@ -1549,7 +1889,7 @@ buildAccountsLogon args = case args of
         denied <- traverse Accounts.denyDirectory allDenyTargets
         public <- Accounts.denyDirectory PublicFolder
         let control = public </> controlName
-            numbers = map fst entries
+            slots = map fst entries
             distinct = Set.size (Set.fromList (map (passwordText . snd) entries)) == length entries
         baseline <- probeBaseline denied
         outcomes <- withControl control (mapM (actAs (length denied) (denied <> [control])) entries)
@@ -1560,10 +1900,14 @@ buildAccountsLogon args = case args of
         unless (baselinePassed baseline) exitFailure
         counted "refused creating a file and a directory in the four denied directories" refusedDenied
         counted "created in the directory that grants Users the right" createdControl
-        unless (numbers == [1 .. count :: Int]) (putStrLn (buildAccountsLogonFlag <> ": the file does not hold the accounts 1 to " <> show count) >> exitFailure)
+        unless (slots == slotsOf [(OrdinaryPool, ordinaryCount), (FixedOutputPool, fixedOutputCount)]) (putStrLn (buildAccountsLogonFlag <> ": the file does not hold the accounts " <> expectedAccounts ordinaryCount fixedOutputCount) >> exitFailure)
         unless distinct (putStrLn (buildAccountsLogonFlag <> ": two accounts have one password") >> exitFailure)
         unless (all passedAll outcomes) exitFailure
-  _ -> putStrLn (buildAccountsLogonFlag <> ": expected the store's directory and the number of accounts") >> exitFailure
+  _ -> putStrLn (buildAccountsLogonFlag <> ": expected the store's directory and the number of accounts of each pool") >> exitFailure
+
+-- | Which accounts the password file is to hold, in words.
+expectedAccounts :: Int -> Int -> String
+expectedAccounts ordinary fixedOutput = T.unpack (slotName (ordinarySlot 1)) <> " to " <> T.unpack (slotName (ordinarySlot ordinary)) <> " and " <> T.unpack (slotName (fixedOutputSlot 1)) <> " to " <> T.unpack (slotName (fixedOutputSlot fixedOutput))
 
 -- | What one account did when it acted.
 data Outcome = Outcome
@@ -1674,10 +2018,10 @@ probeAs name secret directories =
 -- | Log the account on, act as it in the directories, the first of the
 -- given count being the ones that are denied, and print and give what it
 -- did.
-actAs :: Int -> [FilePath] -> (Int, Password) -> IO Outcome
-actAs deniedCount directories (number, password) = do
+actAs :: Int -> [FilePath] -> (Slot, Password) -> IO Outcome
+actAs deniedCount directories (slot, password) = do
   (code, member, errors) <-
-    withCWString (T.unpack (slotName number)) $ \name ->
+    withCWString (T.unpack (slotName slot)) $ \name ->
       withCWString (T.unpack (passwordText password)) $ \secret ->
         probeAs name secret directories
   let (deniedErrors, controlErrors) = splitAt (2 * deniedCount) errors
@@ -1688,7 +2032,7 @@ actAs deniedCount directories (number, password) = do
             refusedDenied = code == 0 && all (== errorAccessDenied) deniedErrors,
             createdControl = code == 0 && all (== 0) controlErrors
           }
-  putStrLn (T.unpack (slotName number) <> ": " <> (if code == 0 then "logged on as a batch job; token holds Users: " <> show member <> "; creating in the denied directories answered " <> show deniedErrors <> "; in the directory that grants Users the right " <> show controlErrors else "logon or probe failed, error " <> show code))
+  putStrLn (T.unpack (slotName slot) <> ": " <> (if code == 0 then "logged on as a batch job; token holds Users: " <> show member <> "; creating in the denied directories answered " <> show deniedErrors <> "; in the directory that grants Users the right " <> show controlErrors else "logon or probe failed, error " <> show code))
   pure outcome
 
 -- A logon waits on the security authority, so it is a safe call.
