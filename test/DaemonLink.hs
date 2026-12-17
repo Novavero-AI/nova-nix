@@ -145,15 +145,18 @@ listenerOpenToUsers address = assertEqual "mode" (Just 0o666) . fmap nsPermissio
 -- channels directory would be a default search path entry, is one under
 -- that root as well, so the machine's root channels are not found; the
 -- download cache (@NIX_CACHE_HOME@) is one under that root too, so a fetch
--- neither reads the machine's nor leaves entries in it; and the daemon's
--- address (@NIX_DAEMON_SOCKET_PATH@) is one
--- under that root, or on Windows a pipe name of the run's own, at which
--- nothing listens, so a store command given no @--store@ never reaches a
--- daemon of the machine's.  The directories and the socket are named and
--- not made.  @NIX_CONFIG@ names no substituter and no trusted key, which
--- nova-nix's defaults would otherwise name, so no command reaches a
--- cache.  A test that sets any of these itself filters it out of what
--- this returns.
+-- neither reads the machine's nor leaves entries in it; the user's
+-- configuration files (@NIX_USER_CONF_FILES@) are one file under that root,
+-- so the nix.conf of whoever runs the suite, in the XDG config home or
+-- @NIX_CONFIG_HOME@, is not read; there is no @NIX_PATH@, so the runner's
+-- search path adds no entries; and the daemon's address
+-- (@NIX_DAEMON_SOCKET_PATH@) is one under that root, or on Windows a pipe
+-- name of the run's own, at which nothing listens, so a store command given
+-- no @--store@ never reaches a daemon of the machine's.  The directories,
+-- the file and the socket are named and not made.  @NIX_CONFIG@ names no
+-- substituter and no trusted key, which nova-nix's defaults would
+-- otherwise name, so no command reaches a cache.  A test that sets any of
+-- these itself filters it out of what this returns.
 isolatedStoreEnvironment :: FilePath -> IO [(String, String)]
 isolatedStoreEnvironment root = do
   ambient <- getEnvironment
@@ -163,8 +166,9 @@ isolatedStoreEnvironment root = do
         ++ [("NIX_CONF_DIR", root </> "empty-system-config")]
         ++ [("NIX_STATE_DIR", root </> "empty-system-state")]
         ++ [("NIX_CACHE_HOME", root </> "empty-download-cache")]
+        ++ [("NIX_USER_CONF_FILES", root </> "empty-user-config" </> "nix.conf")]
         ++ [("NIX_CONFIG", noCachesConfig)]
-        ++ filter ((`notElem` ["NIX_REMOTE", "NIX_DAEMON_SOCKET_PATH", "NIX_CONF_DIR", "NIX_STATE_DIR", "NIX_CACHE_HOME", "NIX_CONFIG"]) . fst) ambient
+        ++ filter ((`notElem` ["NIX_REMOTE", "NIX_DAEMON_SOCKET_PATH", "NIX_CONF_DIR", "NIX_STATE_DIR", "NIX_CACHE_HOME", "NIX_USER_CONF_FILES", "NIX_PATH", "NIX_CONFIG"]) . fst) ambient
     )
 
 -- | An environment whose home is a directory under the root that holds
