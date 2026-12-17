@@ -20,7 +20,7 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
-import Nix.Store.Access (AclEntry (..), DirSecurity (..), Distrust (..), StoreAccounts (..), administratorsSid, localSystemSid, novaNixServiceSid, sidFromText, slotOutputDistrust)
+import Nix.Store.Access (AclEntry (..), DirSecurity (..), Distrust (..), SlotIdentity (..), StoreAccounts (..), administratorsSid, localSystemSid, novaNixServiceSid, sidFromText, slotOutputDistrust)
 import Nix.Store.TreeWalk (Entry (..), Facts (..), Order (..), TreeKind (..), TreeOps (..), attributeDirectory, attributeReparsePoint, heldNodeWaitSeconds, heldOpenError, heldOpenOfStatus, heldOpenStatus, isHeldOpenError, kindOfAttributes, posixSemanticsUnsupported, walkTree)
 import Numeric (readHex)
 import System.Directory (listDirectory)
@@ -255,15 +255,18 @@ testTreeWalkPure = do
             `andThen` assertEqual "no two share a value" (length values) (Set.size (Set.fromList values))
             `andThen` assertEqual "no other header defines one" [] (concat elsewhere)
             `andThen` assertEqual "the held status" (Just (toInteger heldOpenStatus)) (lookup "NN_NODE_HELD" listed),
-      runTest "an output is the slot's to register only when it owns every node and no other account but the service, SYSTEM and Administrators may change one" $
-        case traverse sidFromText [slotText, otherText, usersText, everyoneText] of
-          Just [slot, other, users, everyone] ->
+      runTest "an output is the slot's to register only when its account owns every node and no other account but the build's logon, the service, SYSTEM and Administrators may change one" $
+        case traverse sidFromText [slotText, logonText, otherText, usersText, everyoneText, ownerRightsText] of
+          Just [slot, logon, other, users, everyone, ownerRights] ->
             let accounts = StoreAccounts novaNixServiceSid Nothing
-                judged owner entries = slotOutputDistrust accounts slot (DirSecurity owner entries)
+                judged owner entries = slotOutputDistrust accounts (SlotIdentity slot logon) (DirSecurity owner entries)
                 owned = Just slot
                 grant = AllowEntry 0x3
-                trustedEntries = [grant fullControl slot, grant fullControl novaNixServiceSid, grant fullControl localSystemSid, grant fullControl administratorsSid]
-             in assertEqual "the slot's own" Nothing (judged owned (Just trustedEntries))
+                trustedEntries = [grant fullControl logon, grant fullControl novaNixServiceSid, grant fullControl localSystemSid, grant fullControl administratorsSid]
+             in assertEqual "the build's own" Nothing (judged owned (Just trustedEntries))
+                  `andThen` assertEqual "the entries a build's token gives what it makes, the slot's account named only to read the list" Nothing (judged owned (Just (trustedEntries ++ [grant readControl ownerRights])))
+                  `andThen` assertEqual "the slot's account may not change it" (Just (WritableBy slot)) (judged owned (Just (grant fullControl slot : trustedEntries)))
+                  `andThen` assertEqual "nor may its owner rights" (Just (WritableBy ownerRights)) (judged owned (Just (trustedEntries ++ [grant 0x40000 ownerRights])))
                   `andThen` assertEqual "readable by users" Nothing (judged owned (Just (trustedEntries ++ [grant readAndExecute users, grant readAndExecute everyone])))
                   `andThen` assertEqual "another slot owns it" (Just (OwnedBy (Just other))) (judged (Just other) (Just trustedEntries))
                   `andThen` assertEqual "no owner" (Just (OwnedBy Nothing)) (judged Nothing (Just trustedEntries))
@@ -281,14 +284,14 @@ testTreeWalkPure = do
                     | (name, rights) <- changingRights
                     ]
           _ -> Fail "the tests' SIDs do not read as SIDs",
-      runTestM "an access list is trusted exactly when no account it grants a right that changes the node to is outside the slot, the service, SYSTEM and Administrators" $
-        case traverse sidFromText [slotText, otherText, usersText] of
-          Just [slot, other, users] ->
+      runTestM "an access list is trusted exactly when no account it grants a right that changes the node to is outside the build's logon, the service, SYSTEM and Administrators" $
+        case traverse sidFromText [slotText, logonText, otherText, usersText] of
+          Just [slot, logon, other, users] ->
             let accounts = StoreAccounts novaNixServiceSid Nothing
-                trusted = [slot, novaNixServiceSid, localSystemSid, administratorsSid]
+                trusted = [logon, novaNixServiceSid, localSystemSid, administratorsSid]
                 entryFor = QC.oneof [AllowEntry <$> QC.elements [0, 0x3, 0xB] <*> rights <*> account, pure OtherEntry]
                 rights = QC.oneof [QC.elements (map snd changingRights), QC.elements [0x1, 0x20, 0x80, 0x120089, 0x1200A9]]
-                account = QC.elements (trusted ++ [other, users])
+                account = QC.elements (trusted ++ [slot, other, users])
                 changeMask = foldr ((.|.) . snd) 0 changingRights
                 changes granted = granted .&. changeMask /= 0
                 grantsOutside entry = case entry of
@@ -296,16 +299,19 @@ testTreeWalkPure = do
                   _ -> False
              in passes $
                   QC.forAll (QC.listOf entryFor) $ \entries ->
-                    isNothing (slotOutputDistrust accounts slot (DirSecurity (Just slot) (Just entries))) QC.=== not (any grantsOutside entries)
+                    isNothing (slotOutputDistrust accounts (SlotIdentity slot logon) (DirSecurity (Just slot) (Just entries))) QC.=== not (any grantsOutside entries)
           _ -> pure (Fail "the tests' SIDs do not read as SIDs")
     ]
   where
     slotText = "S-1-5-21-1-2-3-1001"
+    logonText = "S-1-5-5-0-123456"
+    ownerRightsText = "S-1-3-4"
     otherText = "S-1-5-21-1-2-3-1002"
     usersText = "S-1-5-32-545"
     everyoneText = "S-1-1-0"
     fullControl = 0x1F01FF
     readAndExecute = 0x1200A9
+    readControl = 0x20000
     -- The rights that change a node, by the name Windows gives them.
     changingRights :: [(String, Word32)]
     changingRights =

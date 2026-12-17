@@ -43,6 +43,7 @@ module Test.WindowsSandbox
     withAccount,
     makeAccount,
     removeAccount,
+    LoggedOn (..),
     withLogon,
 
     -- * Directories with a DACL of their own
@@ -90,7 +91,7 @@ import Nix.Daemon.BuildAccounts (passwordFilePath, passwordFromText, renderPassw
 import Nix.Derivation (Derivation (..))
 import Nix.Logger (Level (..), Logger, plainLogger)
 import Nix.Store (Store (..), canonicalizeMetadata, closeStore, openStore, rewriteStoreHashes)
-import Nix.Store.Access (Sid, createStoreDirectory, sidFromText, sidText)
+import Nix.Store.Access (Sid, SlotIdentity (..), createStoreDirectory, sidFromText, sidText)
 import Nix.Store.CaseSensitive (processCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (OutputOwner (..), canonicalizeOutput, ownedByAnother, writableByOthers)
@@ -169,7 +170,7 @@ foreign import ccall safe "nova_test_service_dispatch"
 
 -- The production calls a service makes for a slot (cbits/nn_build_slots.c).
 foreign import ccall unsafe "nn_slot_logon"
-  c_slot_logon :: CWString -> CWString -> CWString -> Ptr CWString -> Ptr (Ptr ()) -> Ptr CWString -> Ptr CString -> IO Word32
+  c_slot_logon :: CWString -> CWString -> CWString -> Ptr CWString -> Ptr CWString -> Ptr (Ptr ()) -> Ptr CWString -> Ptr CString -> IO Word32
 
 foreign import ccall unsafe "nn_slot_lock_open"
   c_slot_lock_open :: CWString -> Ptr (Ptr ()) -> Ptr CString -> IO Word32
@@ -848,15 +849,29 @@ redirectOutput logHandle = do
   hDuplicateTo logHandle stderr
   hSetBuffering stdout LineBuffering
 
--- | A build slot: its account, the account's SID, its primary token,
--- which this process holds and no helper it starts inherits, and the
--- directory its builds start in.
+-- | A build slot: its account, the account's SID, the SID of the logon
+-- session its token belongs to, its primary token, which this process
+-- holds and no helper it starts inherits, and the directory its builds
+-- start in.
 data Slot = Slot
   { slotAccount :: !SlotAccount,
     slotSid :: !Sid,
+    slotLogon :: !Sid,
     slotToken :: !(Ptr ()),
     slotBuildDir :: !FilePath
   }
+
+-- | What a logon of a slot's account made: the account's SID, the logon
+-- session's SID, and the primary token.
+data LoggedOn = LoggedOn
+  { loggedAccount :: !Sid,
+    loggedSession :: !Sid,
+    loggedToken :: !(Ptr ())
+  }
+
+-- | The owner of the output a slot's build wrote, as the service names it.
+slotOwner :: Slot -> OutputOwner
+slotOwner slot = OwnedBySlot (SlotIdentity (slotSid slot) (slotLogon slot))
 
 -- | What every check runs with: the helper, the suite's copy every slot
 -- may run as the builder, the directory the runs lay out, the service's
@@ -892,14 +907,14 @@ mebibyte = 1024 * 1024
 -- alone, so the slots reach their directories and the tools but not what
 -- the checks are given; the tools grant the service full control and
 -- Users read and execute, passing both down; and a slot's build directory
--- grants the service and that slot's account full control, passing both
--- down.
+-- grants the service and the slot's logon session full control, passing
+-- both down, as the service's own does.
 rootSddl, toolsSddl :: Sid -> Text
 rootSddl service = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText service <> ")(A;;0x1200a9;;;BU)"
 toolsSddl service = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText service <> ")(A;OICI;0x1200a9;;;BU)"
 
 slotSddl :: Sid -> Sid -> Text
-slotSddl service sid = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText service <> ")(A;OICI;FA;;;" <> sidText sid <> ")"
+slotSddl service logon = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText service <> ")(A;OICI;FA;;;" <> sidText logon <> ")"
 
 -- | The DACL of a builder's image that one account alone, beside SYSTEM
 -- and administrators, may read and run.
@@ -955,23 +970,24 @@ setSddl path sddl =
 -- own; its token is closed after it.
 withSlot :: Fixture -> SlotAccount -> (Slot -> IO a) -> IO a
 withSlot fixture account use =
-  withLogon account $ \(sid, token) -> do
+  withLogon account $ \made -> do
     let buildDir = fxRoot fixture </> T.unpack (saName account)
-    makeDirectory buildDir (slotSddl (fxService fixture) sid)
-    use (Slot account sid token buildDir)
+    makeDirectory buildDir (slotSddl (fxService fixture) (loggedSession made))
+    use (Slot account (loggedAccount made) (loggedSession made) (loggedToken made) buildDir)
 
 -- | Run an action with a slot's account logged on as the service logs it
--- on for a build, given its SID and its token, which is closed after it.
-withLogon :: SlotAccount -> ((Sid, Ptr ()) -> IO a) -> IO a
-withLogon account = bracket (logOn account) (void . c_close_handle . snd)
+-- on for a build, given what the logon made, whose token is closed after
+-- it.
+withLogon :: SlotAccount -> (LoggedOn -> IO a) -> IO a
+withLogon account = bracket (logOn account) (void . c_close_handle . loggedToken)
 
-logOn :: SlotAccount -> IO (Sid, Ptr ())
+logOn :: SlotAccount -> IO LoggedOn
 logOn account =
   withCWString (T.unpack (saName account)) $ \wideName -> withCWString (T.unpack (saPassword account)) $ \widePassword -> withBuildersGroupSid $ \wideGroup ->
-    alloca $ \sidOut -> alloca $ \tokenOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
+    alloca $ \sidOut -> alloca $ \logonOut -> alloca $ \tokenOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
       poke whyOut nullPtr
       poke failedOut nullPtr
-      code <- c_slot_logon wideName widePassword wideGroup sidOut tokenOut whyOut failedOut
+      code <- c_slot_logon wideName widePassword wideGroup sidOut logonOut tokenOut whyOut failedOut
       unless (code == 0) $ do
         failed <- peek failedOut
         named <- if failed == nullPtr then pure "nn_slot_logon" else peekCString failed
@@ -979,10 +995,11 @@ logOn account =
         why <- if whyText == nullPtr then pure "" else (\what -> " (" <> T.unpack what <> ")") <$> takeWide whyText
         ioError (userError (named <> why <> " for " <> T.unpack (saName account) <> " failed with Win32 error " <> show code))
       sidString <- takeWide =<< peek sidOut
+      logonString <- takeWide =<< peek logonOut
       token <- peek tokenOut
-      case sidFromText sidString of
-        Just sid -> pure (sid, token)
-        Nothing -> c_close_handle token *> ioError (userError ("not a SID: " <> T.unpack sidString))
+      case (sidFromText sidString, sidFromText logonString) of
+        (Just sid, Just logon) -> pure (LoggedOn sid logon token)
+        _ -> c_close_handle token *> ioError (userError ("not a SID: " <> T.unpack sidString <> " or " <> T.unpack logonString))
 
 -- | What a run of the helper came to: how it exited, what it wrote on its
 -- status channel, and the build log.
@@ -1326,7 +1343,11 @@ accountCheckList fixture checks one two =
       runTestM "a build runs as its slot's account, on the window station of its logon, with a console, and each logon's station is its own" $ do
         first <- runBuilder fixture one id ["identity"]
         other <- runBuilder fixture two id ["identity"]
-        again <- withLogon (slotAccount one) $ \(_, token) -> runBuilderHanding fixture one (duplicating token) id ["identity"]
+        -- The directory is open to the logon of the slot's own token and to
+        -- no other logon, so the second one is let into it for its run.
+        again <- withLogon (slotAccount one) $ \second -> do
+          setSddl (slotBuildDir one) (slotSddl (fxService fixture) (loggedSession second))
+          runBuilderHanding fixture one (duplicating (loggedToken second)) id ["identity"] <* setSddl (slotBuildDir one) (slotSddl (fxService fixture) (slotLogon one))
         let stations = traverse (logged "station") [first, other, again]
         pure $
           ranOnLogonStation one first
@@ -1746,7 +1767,7 @@ storeAccountChecks fixture builders one two = do
         runTestM "an output is the slot's to register only where the slot owns every node and no account but the service, SYSTEM and Administrators may change one" $ do
           steps <- traverse (runBuilder fixture one id) [["mkdir", owned], ["create", owned </> "file"], ["mkdir", plantedIn], ["mkdir", granted], ["create", granted </> "file"], ["open-to", granted </> "file", T.unpack service, T.unpack usersSid]]
           BS.writeFile (plantedIn </> "by-service") "the service wrote this"
-          let slot = OwnedBySlot (slotSid one)
+          let slot = slotOwner one
           serviceOwned <- ownedByAnother slot (plantedIn </> "by-service")
           ownOwned <- ownedByAnother slot (owned </> "file")
           grantedWritable <- writableByOthers slot (granted </> "file")
@@ -1774,7 +1795,7 @@ storeAccountChecks fixture builders one two = do
           BS.writeFile (multiple </> "by-service") "the service wrote this"
           opened <- openedTo (multiple </> "by-service") (T.unpack service) (T.unpack (sidText (slotSid one)))
           hardLinked <- runBuilder fixture one id ["hard-link", multiple </> "by-service-too", multiple </> "by-service"]
-          refused <- canonicalizeOutput (OwnedBySlot (slotSid one)) multiple
+          refused <- canonicalizeOutput (slotOwner one) multiple
           removeTree multiple
           pure $
             assertEqual "the build's steps" [Just 0, Just 0] (map attempt steps)
@@ -1902,7 +1923,7 @@ storeAccountChecks fixture builders one two = do
               ]
           before <- (,) <$> streamPresent (streamedFile <> ":extra") <*> streamPresent (streamed <> ":on-the-directory")
           attributesBefore <- traverse extendedAttributeBytes [streamedFile, streamed]
-          refused <- canonicalizeOutput (OwnedBySlot (slotSid one)) streamed
+          refused <- canonicalizeOutput (slotOwner one) streamed
           after <- (,) <$> streamPresent (streamedFile <> ":extra") <*> streamPresent (streamed <> ":on-the-directory")
           attributesAfter <- traverse extendedAttributeBytes [streamedFile, streamed]
           executable <- ExecBit.isExecutable streamedFile
@@ -1998,10 +2019,11 @@ storeAccountChecks fixture builders one two = do
 logonOutcome :: SlotAccount -> IO (Word32, Text)
 logonOutcome account =
   withCWString (T.unpack (saName account)) $ \wideName -> withCWString (T.unpack (saPassword account)) $ \widePassword -> withBuildersGroupSid $ \wideGroup ->
-    alloca $ \sidOut -> alloca $ \tokenOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
-      code <- c_slot_logon wideName widePassword wideGroup sidOut tokenOut whyOut failedOut
+    alloca $ \sidOut -> alloca $ \logonOut -> alloca $ \tokenOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
+      code <- c_slot_logon wideName widePassword wideGroup sidOut logonOut tokenOut whyOut failedOut
       when (code == 0) $ do
         void (takeWide =<< peek sidOut)
+        void (takeWide =<< peek logonOut)
         void (c_close_handle =<< peek tokenOut)
       why <- peek whyOut
       named <- if why == nullPtr then pure "" else takeWide why
@@ -2261,7 +2283,8 @@ buildChecks fixture checks one two = do
           result <- BuildUser.logOn (passwordFilePath (unStoreDir storeDir)) member
           case result of
             Left reason -> pure (assertEqual ("the refusal, " <> reason) True ("renamed or made again" `T.isInfixOf` reason))
-            Right (BuildUser.SlotToken token) -> do
+            Right made -> do
+              let BuildUser.SlotToken token = BuildUser.logonToken made
               void (c_close_handle token)
               pure (Fail "the logon was made"),
         runTestM "a helper that sits in a directory an account other than SYSTEM, Administrators and TrustedInstaller owns is not run with the privileges that start a build as a build account: the build is refused with the reason" $ do
@@ -2300,11 +2323,14 @@ buildChecks fixture checks one two = do
                 pure $ case dacl of
                   Left (failure :: IOException) -> Left (T.pack (show failure))
                   Right found -> Right (Set.fromList (mapMaybe DirDacl.deSid (maybe [] DirDacl.daclEntries found)))
-              -- The service and one slot, on the directory and on a file made
-              -- in it, which no other account is named on.
+              -- The service and one logon session, on the directory and on a
+              -- file made in it, which no other account is named on, the
+              -- slot's own among them: a logon session's SID is under
+              -- S-1-5-5.
               closed during = case during of
-                [Right onDir, Right onFile] -> onDir == onFile && Set.delete service onDir `elem` map Set.singleton slotSids
+                [Right onDir, Right onFile] -> onDir == onFile && sessionOnly (Set.delete service onDir)
                 _ -> False
+              sessionOnly named = Set.size named == 1 && all ("S-1-5-5-" `T.isPrefixOf`) named
               -- Users and no slot, on the directory and on a file made in it.
               opened after = case after of
                 [Right onDir, Right onFile] -> all (\named -> Set.member usersSid named && not (any (`Set.member` named) slotSids)) [onDir, onFile]
@@ -2327,7 +2353,7 @@ buildChecks fixture checks one two = do
             kept <- Dir.doesDirectoryExist dir
             pure $
               assertEqual ("the build held its directory, and ended: " <> endedWith result) True started
-                `andThen` assertEqual ("the service and one slot alone are named while the build runs, which read " <> T.pack (show during)) True (closed during)
+                `andThen` assertEqual ("the service and one logon session alone are named while the build runs, which read " <> T.pack (show during)) True (closed during)
                 `andThen` assertEqual "the build failed" True (case result of Just (Builder.BuildFailure _ _) -> True; _ -> False)
                 `andThen` assertEqual "its directory is kept" True kept
                 `andThen` assertEqual ("Users and no slot are named once it is kept, which read " <> T.pack (show after)) True (opened after)

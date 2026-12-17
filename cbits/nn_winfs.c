@@ -423,15 +423,36 @@ static unsigned long descriptor_parts(void *descriptor, PSID *owner, PACL *dacl,
   return ERROR_SUCCESS;
 }
 
-/* Give the open node the DACL, protected, and the owner where there is one.
- * The handle holds WRITE_DAC, and WRITE_OWNER where an owner is given. */
-static unsigned long write_owner_dacl(HANDLE node, PSID owner, PACL dacl,
+/* The system access list of a security descriptor, NULL where it holds none:
+ * the list a mandatory label is in. */
+static unsigned long descriptor_label(void *descriptor, PACL *label,
                                       const char **failed) {
+  BOOL present = FALSE;
+  BOOL defaulted = FALSE;
+
+  *label = NULL;
+  if (!GetSecurityDescriptorSacl(descriptor, &present, label, &defaulted)) {
+    *failed = "GetSecurityDescriptorSacl";
+    return GetLastError();
+  }
+  if (!present) {
+    *label = NULL;
+  }
+  return ERROR_SUCCESS;
+}
+
+/* Give the open node the DACL, protected, and the owner where there is one,
+ * and the mandatory label the system access list holds where there is one.
+ * The handle holds WRITE_DAC, and WRITE_OWNER where an owner or a label is
+ * given. */
+static unsigned long write_owner_dacl(HANDLE node, PSID owner, PACL dacl,
+                                      PACL label, const char **failed) {
   DWORD error = SetSecurityInfo(node, SE_FILE_OBJECT,
                                 (owner ? OWNER_SECURITY_INFORMATION : 0) |
                                     DACL_SECURITY_INFORMATION |
-                                    PROTECTED_DACL_SECURITY_INFORMATION,
-                                owner, NULL, dacl, NULL);
+                                    PROTECTED_DACL_SECURITY_INFORMATION |
+                                    (label ? LABEL_SECURITY_INFORMATION : 0),
+                                owner, NULL, dacl, label);
 
   if (error != ERROR_SUCCESS) {
     *failed = "SetSecurityInfo";
@@ -443,20 +464,27 @@ unsigned long nn_entry_set_owner_dacl(const wchar_t *path, void *descriptor,
                                       const char **failed) {
   PSID owner = NULL;
   PACL dacl = NULL;
+  PACL label = NULL;
   HANDLE entry;
   DWORD error;
 
   *failed = NULL;
   error = descriptor_parts(descriptor, &owner, &dacl, failed);
+  if (error == ERROR_SUCCESS) {
+    error = descriptor_label(descriptor, &label, failed);
+  }
   if (error != ERROR_SUCCESS) {
     return error;
   }
   /* WRITE_DAC is the right the DACL's write takes, and WRITE_OWNER the
-   * owner's, asked for only when there is an owner to write: an owner
-   * other than the caller is one only some accounts may write.
+   * owner's and a label's, asked for only when there is an owner or a label
+   * to write: an owner other than the caller is one only some accounts may
+   * write.
    * READ_CONTROL lets the write read what it keeps.  The flags open a
    * directory, and a link itself rather than what it leads to. */
-  entry = CreateFileW(path, READ_CONTROL | WRITE_DAC | (owner ? WRITE_OWNER : 0),
+  entry = CreateFileW(path,
+                      READ_CONTROL | WRITE_DAC |
+                          ((owner || label) ? WRITE_OWNER : 0),
                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                       NULL, OPEN_EXISTING,
                       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -465,7 +493,7 @@ unsigned long nn_entry_set_owner_dacl(const wchar_t *path, void *descriptor,
     *failed = "CreateFileW";
     return GetLastError();
   }
-  error = write_owner_dacl(entry, owner, dacl, failed);
+  error = write_owner_dacl(entry, owner, dacl, label, failed);
   CloseHandle(entry);
   return error;
 }
@@ -2888,12 +2916,16 @@ unsigned long nn_node_set_security(void *node, void *descriptor,
                                    const char **failed) {
   PSID owner = NULL;
   PACL dacl = NULL;
+  PACL label = NULL;
   struct held_wait wait;
   unsigned long error;
   BOOL done;
 
   *failed = NULL;
   error = descriptor_parts(descriptor, &owner, &dacl, failed);
+  if (error == ERROR_SUCCESS) {
+    error = descriptor_label(descriptor, &label, failed);
+  }
   if (error != ERROR_SUCCESS) {
     return error;
   }
@@ -2911,8 +2943,12 @@ unsigned long nn_node_set_security(void *node, void *descriptor,
    * merging the parent's inheritable entries, passing them down and
    * marking the DACL as inherited.  Each DACL written here is protected and
    * holds no inherited entry, and nothing is to be passed down, so none of
-   * that applies.  The call can wait for the holder of an oplock on the
-   * node, as a deletion can, and is bounded. */
+   * that applies.  The owner, the DACL and the label are set by this one
+   * call, so there is no moment at which a node has one and not another.  A
+   * system access list with no entry, as the label alone, takes the node's
+   * mandatory label away and leaves its audit entries, which this call does
+   * not touch, as they were.  The call can wait for the holder of an oplock
+   * on the node, as a deletion can, and is bounded. */
   error = held_wait_begin(&wait, failed);
   if (error != ERROR_SUCCESS) {
     return error;
@@ -2920,7 +2956,8 @@ unsigned long nn_node_set_security(void *node, void *descriptor,
   done = SetKernelObjectSecurity(node,
                                  (owner ? OWNER_SECURITY_INFORMATION : 0) |
                                      DACL_SECURITY_INFORMATION |
-                                     PROTECTED_DACL_SECURITY_INFORMATION,
+                                     PROTECTED_DACL_SECURITY_INFORMATION |
+                                     (label ? LABEL_SECURITY_INFORMATION : 0),
                                  descriptor);
   error = done ? ERROR_SUCCESS : GetLastError();
   error = held_error(held_wait_end(&wait), error);

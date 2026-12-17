@@ -63,8 +63,8 @@ static const wchar_t *const STANDARD_GROUP_SIDS[] = {
 #define LOCAL_DOMAIN L"."
 
 /* How many SIDs the default DACL of a slot's token names: SYSTEM, the
- * service and the slot. */
-#define DEFAULT_DACL_GRANTEES 3
+ * service, the build's logon and OWNER RIGHTS. */
+#define DEFAULT_DACL_GRANTEES 4
 
 /* A token's user: a TOKEN_USER and the SID it points at, which follows it
  * in the buffer and is at most SECURITY_MAX_SID_SIZE bytes, so one call
@@ -107,16 +107,22 @@ static void *token_buffer(HANDLE token, TOKEN_INFORMATION_CLASS kind,
   return buffer;
 }
 
-/* An ACL granting all access to each of the COUNT SIDS, in a buffer of
- * its own, or NULL. */
-static PACL grant_all(PSID *sids, size_t count) {
+/* An account an ACL grants rights to. */
+struct grant {
+  PSID sid;
+  DWORD rights;
+};
+
+/* An ACL granting each of the COUNT GRANTS its rights, in order, in a
+ * buffer of its own, or NULL. */
+static PACL grant_rights(const struct grant *grants, size_t count) {
   DWORD size = (DWORD)sizeof(ACL);
   PACL acl;
   size_t i;
 
   for (i = 0; i < count; i++) {
     size += (DWORD)(sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD)) +
-            GetLengthSid(sids[i]);
+            GetLengthSid(grants[i].sid);
   }
   acl = malloc(size);
   if (acl == NULL) {
@@ -127,7 +133,8 @@ static PACL grant_all(PSID *sids, size_t count) {
     return NULL;
   }
   for (i = 0; i < count; i++) {
-    if (!AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, sids[i])) {
+    if (!AddAccessAllowedAce(acl, ACL_REVISION, grants[i].rights,
+                             grants[i].sid)) {
       free(acl);
       return NULL;
     }
@@ -157,26 +164,36 @@ static DWORD holds_group(HANDLE token, PSID group, int *found,
 }
 
 /* Give the slot's token LOGGED the default DACL described at
- * nn_slot_logon, given the SIDs of this process's user and the slot's. */
-static DWORD set_default_dacl(HANDLE logged, PSID own, PSID slot,
+ * nn_slot_logon, given the SIDs of this process's user and of the build's
+ * logon. */
+static DWORD set_default_dacl(HANDLE logged, PSID own, PSID logon,
                               const char **failed) {
   BYTE system_bytes[SECURITY_MAX_SID_SIZE];
   DWORD system_size = sizeof system_bytes;
-  PSID grantees[DEFAULT_DACL_GRANTEES];
+  BYTE owner_rights_bytes[SECURITY_MAX_SID_SIZE];
+  DWORD owner_rights_size = sizeof owner_rights_bytes;
+  struct grant grants[DEFAULT_DACL_GRANTEES];
   TOKEN_DEFAULT_DACL dacl;
   DWORD error = ERROR_SUCCESS;
 
   if (!CreateWellKnownSid(WinLocalSystemSid, NULL, system_bytes,
-                          &system_size)) {
+                          &system_size) ||
+      !CreateWellKnownSid(WinCreatorOwnerRightsSid, NULL, owner_rights_bytes,
+                          &owner_rights_size)) {
     *failed = "CreateWellKnownSid";
     return GetLastError();
   }
-  grantees[0] = system_bytes;
-  grantees[1] = own;
-  grantees[2] = slot;
-  dacl.DefaultDacl = grant_all(grantees, DEFAULT_DACL_GRANTEES);
+  grants[0].sid = system_bytes;
+  grants[0].rights = GENERIC_ALL;
+  grants[1].sid = own;
+  grants[1].rights = GENERIC_ALL;
+  grants[2].sid = logon;
+  grants[2].rights = GENERIC_ALL;
+  grants[3].sid = owner_rights_bytes;
+  grants[3].rights = READ_CONTROL;
+  dacl.DefaultDacl = grant_rights(grants, DEFAULT_DACL_GRANTEES);
   if (dacl.DefaultDacl == NULL) {
-    *failed = "grant_all";
+    *failed = "grant_rights";
     return ERROR_NOT_ENOUGH_MEMORY;
   }
   if (!SetTokenInformation(logged, TokenDefaultDacl, &dacl, sizeof dacl)) {
@@ -435,14 +452,43 @@ static DWORD check_slot(HANDLE logged, PSID own, PSID slot, PSID builders,
   return check_integrity(logged, failed);
 }
 
+/* The SID of the logon session the token LOGGED belongs to, which the system
+ * puts among the token's groups with the attribute SE_GROUP_LOGON_ID, in
+ * the buffer *GROUPS for the caller to free: the SID points into it, and is
+ * NULL with *ERROR the Win32 error and *FAILED the call that failed where
+ * the token has none. */
+static PSID logon_sid(HANDLE logged, TOKEN_GROUPS **groups, DWORD *error,
+                      const char **failed) {
+  DWORD i;
+
+  *groups = token_buffer(logged, TokenGroups, error, failed);
+  if (*groups == NULL) {
+    return NULL;
+  }
+  for (i = 0; i < (*groups)->GroupCount; i++) {
+    if (((*groups)->Groups[i].Attributes & SE_GROUP_LOGON_ID) ==
+        SE_GROUP_LOGON_ID) {
+      return (*groups)->Groups[i].Sid;
+    }
+  }
+  free(*groups);
+  *groups = NULL;
+  *failed = "the account's token holds no logon SID";
+  *error = ERROR_NO_SUCH_LOGON_SESSION;
+  return NULL;
+}
+
 /* Make LOGGED the token nn_slot_logon answers: refuse an account that
  * may not be a slot's, given the build accounts' group BUILDERS, give the
  * token its default DACL and make it not inheritable, and write the
- * account's SID to *sid. */
+ * account's SID to *sid and the logon's to *logon. */
 static DWORD prepare_token(HANDLE logged, PSID builders, wchar_t **sid,
-                           wchar_t **why, const char **failed) {
+                           wchar_t **logon, wchar_t **why,
+                           const char **failed) {
   union token_user own;
   union token_user slot;
+  TOKEN_GROUPS *groups = NULL;
+  PSID logon_group;
   HANDLE self = NULL;
   DWORD size = 0;
   DWORD error;
@@ -467,31 +513,46 @@ static DWORD prepare_token(HANDLE logged, PSID builders, wchar_t **sid,
   if (error != ERROR_SUCCESS) {
     return error;
   }
-  error = set_default_dacl(logged, own.user.User.Sid, slot.user.User.Sid,
-                           failed);
-  if (error != ERROR_SUCCESS) {
+  logon_group = logon_sid(logged, &groups, &error, failed);
+  if (logon_group == NULL) {
     return error;
   }
-  if (!SetHandleInformation(logged, HANDLE_FLAG_INHERIT, 0)) {
+  error = set_default_dacl(logged, own.user.User.Sid, logon_group, failed);
+  if (error == ERROR_SUCCESS && !SetHandleInformation(logged,
+                                                      HANDLE_FLAG_INHERIT, 0)) {
     *failed = "SetHandleInformation";
-    return GetLastError();
+    error = GetLastError();
+  }
+  if (error == ERROR_SUCCESS &&
+      !ConvertSidToStringSidW(logon_group, logon)) {
+    *logon = NULL;
+    *failed = "ConvertSidToStringSidW";
+    error = GetLastError();
+  }
+  free(groups);
+  if (error != ERROR_SUCCESS) {
+    return error;
   }
   if (!ConvertSidToStringSidW(slot.user.User.Sid, sid)) {
     *sid = NULL;
     *failed = "ConvertSidToStringSidW";
-    return GetLastError();
+    error = GetLastError();
+    LocalFree(*logon);
+    *logon = NULL;
+    return error;
   }
   return ERROR_SUCCESS;
 }
 
 uint32_t nn_slot_logon(const wchar_t *name, const wchar_t *password,
-                       const wchar_t *group, wchar_t **sid, void **token,
-                       wchar_t **why, const char **failed) {
+                       const wchar_t *group, wchar_t **sid, wchar_t **logon,
+                       void **token, wchar_t **why, const char **failed) {
   HANDLE logged = NULL;
   PSID builders = NULL;
   DWORD error;
 
   *sid = NULL;
+  *logon = NULL;
   *token = NULL;
   *why = NULL;
   *failed = NULL;
@@ -506,7 +567,7 @@ uint32_t nn_slot_logon(const wchar_t *name, const wchar_t *password,
     LocalFree(builders);
     return error;
   }
-  error = prepare_token(logged, builders, sid, why, failed);
+  error = prepare_token(logged, builders, sid, logon, why, failed);
   LocalFree(builders);
   if (error != ERROR_SUCCESS) {
     CloseHandle(logged);
@@ -680,12 +741,13 @@ uint32_t nn_slot_members(const wchar_t *group, wchar_t **names,
 #else /* !_WIN32 */
 
 uint32_t nn_slot_logon(const wchar_t *name, const wchar_t *password,
-                       const wchar_t *group, wchar_t **sid, void **token,
-                       wchar_t **why, const char **failed) {
+                       const wchar_t *group, wchar_t **sid, wchar_t **logon,
+                       void **token, wchar_t **why, const char **failed) {
   (void)name;
   (void)password;
   (void)group;
   *sid = NULL;
+  *logon = NULL;
   *token = NULL;
   *why = NULL;
   *failed = NULL;

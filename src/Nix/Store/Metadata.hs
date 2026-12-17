@@ -33,27 +33,28 @@
 -- is set as on POSIX.  The attribute keeps a file from being written; on
 -- a directory it does not stop an entry being added or removed, which
 -- only an access control list can.  So every node, a symlink included,
--- is also given the store's service as its owner, as upstream gives a
--- node to the store's user, and a valid path's protected DACL
--- ('Nix.Store.Access.validPathSddl'), which lets no build account change
--- it.  An access control list is no part of a NAR, so a path's NAR hash
--- is the same before and after.  A node's extended attributes and its
--- alternate data streams, but for the stream that is a regular file's
+-- is also given the store's service as its owner, as upstream gives a node to
+-- the store's user, and a valid path's protected DACL
+-- ('Nix.Store.Access.validPathSddl'), which lets no build account change it,
+-- and has no mandatory label: a node a build slot of Low integrity made
+-- carries the Low label, which the same call through the node's handle takes
+-- away.  An access control list and a label are no part of a NAR, so a path's
+-- NAR hash is the same before and after.  A node's extended attributes and
+-- its alternate data streams, but for the stream that is a regular file's
 -- executable bit ("Nix.Store.ExecBit"), are removed through the node's
 -- handle, since a NAR carries neither, and an output whose stream or
--- attribute cannot be removed is
--- refused where the removal is denied, and fails the build where it fails
--- for another reason.  The walk that does it opens each node
--- once, as itself and by its name below the root, and changes it through
--- its handle, so a junction or a link a build planted in the tree is
--- changed as the link and what it leads to is never touched
+-- attribute cannot be removed is refused where the removal is denied, and
+-- fails the build where it fails for another reason.  The walk that does it
+-- opens each node once, as itself and by its name below the root, and changes
+-- it through its handle, so a junction or a link a build planted in the tree
+-- is changed as the link and what it leads to is never touched
 -- (@Nix.Store.NodeTree@).  A directory is changed before its entries are
 -- listed, so that the slot that wrote it can add and remove nothing in it
 -- from then on.  A build slot's output is checked by that same walk, node
 -- by node on the handle that changes it, before the node is changed: it
--- must belong to the slot and no account but the slot, the service,
--- SYSTEM and Administrators may be granted a right that changes it
--- ('canonicalizeOutput').
+-- must belong to the slot's account and no account but the build's logon
+-- session, the service, SYSTEM and Administrators may be granted a right
+-- that changes it ('canonicalizeOutput').
 --
 -- 'metadataChanges' decides what one node needs from what it reads of
 -- it, without touching the filesystem, and 'canonicalizeMetadata' walks
@@ -86,7 +87,7 @@ where
 
 import Data.Int (Int64)
 import Data.Word (Word32)
-import Nix.Store.Access (Sid)
+import Nix.Store.Access (SlotIdentity)
 import qualified Nix.Store.ExecBit as ExecBit
 
 #if defined(mingw32_HOST_OS)
@@ -307,9 +308,9 @@ isPlainFile :: FilePath -> IO Bool
 -- mode.  There the
 -- output of the user nova-nix runs as is never writable by others, and a
 -- node of a build slot's output is when its DACL grants a right that
--- changes it to an account other than the slot, the service, SYSTEM and
--- Administrators, or when the DACL cannot be read; a build user's output
--- does not exist there, and counts as writable.
+-- changes it to an account other than the build's logon session, the
+-- service, SYSTEM and Administrators, or when the DACL cannot be read; a
+-- build user's output does not exist there, and counts as writable.
 writableByOthers :: OutputOwner -> FilePath -> IO Bool
 
 -- | Whom a build's output belongs to while its builder writes it.
@@ -318,10 +319,11 @@ data OutputOwner
     OwnedByInvoker
   | -- | The build user, by uid, as whom the builder ran.
     OwnedByBuildUser !Word32
-  | -- | The build slot, by its SID, as whom the builder ran on Windows,
-    -- where an account is no number.  Nothing belongs to it on POSIX, whose
-    -- users are numbers, so every node there is another's.
-    OwnedBySlot !Sid
+  | -- | The build slot, by its account's SID and its logon session's, as
+    -- whom the builder ran on Windows, where an account is no number.
+    -- Nothing belongs to it on POSIX, whose users are numbers, so every
+    -- node there is another's.
+    OwnedBySlot !SlotIdentity
   deriving (Eq, Show)
 
 -- | Whether a node, read without following a symlink, belongs to a user
@@ -383,7 +385,7 @@ ownerFault fault = case fault of
 -- | What is wrong with the node at the path for the output of the slot
 -- given, read through its handle with the link there not followed: a
 -- node the service is refused the reading of is another's.
-nodeFaultAt :: Sid -> FilePath -> IO (Maybe Distrust)
+nodeFaultAt :: SlotIdentity -> FilePath -> IO (Maybe Distrust)
 nodeFaultAt slot path = do
   judge <- slotOutputJudge
   opened <- try (withNodeAtAs checkAccess path (nodeFault judge slot path))
@@ -395,7 +397,7 @@ nodeFaultAt slot path = do
 
 -- | What is wrong with an open node of the output of the slot given, if
 -- anything, by the judge 'slotOutputJudge' gives.
-nodeFault :: (Sid -> DirSecurity -> Maybe Distrust) -> Sid -> FilePath -> Node -> IO (Maybe Distrust)
+nodeFault :: (SlotIdentity -> DirSecurity -> Maybe Distrust) -> SlotIdentity -> FilePath -> Node -> IO (Maybe Distrust)
 nodeFault judge slot path node = do
   descriptor <- nodeSecurity path node
   pure (maybe (Just UnreadableDescriptor) (judge slot) (parseSecurityDescriptor descriptor))
@@ -423,15 +425,18 @@ canonicalAccess = accessReadControl .|. accessWriteDac .|. accessWriteOwner .|. 
 -- time.  Its extended attributes and streams are removed first
 -- ('stripNodeExtras'), as upstream removes a node's extended attributes,
 -- then its time is set, then a file or a directory is given the read-only
--- attribute, which a link keeps as it is, then its owner and protected DACL,
--- which pass nothing on to what it holds.
+-- attribute, which a link keeps as it is, and last its owner, protected
+-- DACL and an empty mandatory label in one call, which pass nothing on to
+-- what it holds: a node a build of Low integrity made carries the Low
+-- label, and a path in the store has none.
 canonicalizeHeld :: (ValidNode -> Ptr ()) -> Facts -> Held -> IO ()
 canonicalizeHeld descriptorFor facts held@(Held path node _) = stripNodeExtras facts held *> case factKind facts of
-  TreeLink -> setTime *> setNodeSecurity path node (descriptorFor ValidLeaf)
-  TreeDirectory -> setTime *> setNodeReadOnly path node SetReadOnly *> setNodeSecurity path node (descriptorFor ValidDirectory)
-  TreeFile -> setTime *> setNodeReadOnly path node SetReadOnly *> setNodeSecurity path node (descriptorFor ValidLeaf)
+  TreeLink -> setTime *> secured ValidLeaf
+  TreeDirectory -> setTime *> setNodeReadOnly path node SetReadOnly *> secured ValidDirectory
+  TreeFile -> setTime *> setNodeReadOnly path node SetReadOnly *> secured ValidLeaf
   where
     setTime = setNodeWriteTime path node storeTicks
+    secured kind = setNodeSecurity path node (descriptorFor kind)
 
 -- | 'storeModificationTime' as the ticks of a Windows file time.
 storeTicks :: Word64
