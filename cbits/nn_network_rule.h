@@ -188,6 +188,15 @@ unsigned long nn_net_add(const wchar_t *group, const wchar_t *principals,
 unsigned long nn_net_remove(int provider, int sublayer, const int *filters,
                             const char **failed);
 
+/* Whether the machine's setting EveryoneIncludesAnonymous, under the key of
+ * the Local Security Authority, puts Everyone in the token of an anonymous
+ * logon: *INCLUDED is 1 for a value other than 0, and 0 for the value 0 and
+ * where the value is absent, which is the setting's default.  A value that
+ * is not a DWORD, or a key that cannot be read, is an error, and FAILED names
+ * the call. */
+unsigned long nn_net_anonymous_includes_everyone(int *included,
+                                                 const char **failed);
+
 #endif /* _WIN32 */
 
 #endif

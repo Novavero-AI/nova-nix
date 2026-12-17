@@ -51,6 +51,13 @@
 -- machine, or serve one of their own, as upstream's builds can inside their
 -- private network.
 --
+-- The token of an anonymous logon holds Everyone only where the machine's
+-- setting @EveryoneIncludesAnonymous@ puts it there.  A token that holds
+-- Everyone and not the group is one the permit filters match, so with the
+-- setting on a build that impersonates an anonymous logon would not be
+-- blocked, and the service refuses a build as a build account for as long
+-- as it is on ('anonymousGap').
+--
 -- The filters are persistent: the engine keeps them across restarts and
 -- applies them whether or not the service runs, so a service that crashes
 -- leaves the rule in place.  The provider names the service
@@ -136,6 +143,7 @@ module Nix.Daemon.NetworkRule
     isNoAddition,
     ruleRefusals,
     ruleGap,
+    anonymousGap,
 
     -- * On the machine
     afdPrincipals,
@@ -156,6 +164,7 @@ import qualified Data.Text as T
 import Nix.Daemon.Service (serviceName)
 import Nix.Store.Access (Sid, sidText)
 #if defined(mingw32_HOST_OS)
+import Control.Applicative ((<|>))
 import Control.Exception (bracket)
 import Control.Monad (forM, void, when)
 import Data.Bifunctor (first)
@@ -457,6 +466,14 @@ ruleGap group fresh survey = case problems of
                   else Nothing
         | otherwise -> Just (filterName filt <> " was changed")
 
+-- | Why the machine's setting that puts Everyone in the token of an
+-- anonymous logon refuses a build as a build account, given whether it is
+-- on, or 'Nothing' where it is off.
+anonymousGap :: Bool -> Maybe Text
+anonymousGap includesEveryone
+  | includesEveryone = Just "the machine's setting EveryoneIncludesAnonymous, under HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa, puts Everyone in the token of an anonymous logon, which the filters that keep the build accounts off the network take for no build account's, so a build could reach the network by impersonating one; set it to 0 and run the build again"
+  | otherwise = Nothing
+
 -- | Who may open the socket driver, which every token that makes a socket
 -- must be able to do: the principals its access list allows, as the
 -- install writes them into the filters, or why they could not be read.  An
@@ -490,11 +507,13 @@ addRule :: Sid -> RuleAddition -> Sid -> IO RuleParts
 removeRule :: RuleParts -> IO ()
 
 -- | Why the rule does not hold for the group with this SID, or 'Nothing'
--- where it does: the engine holds the rule whole, it names that group, and
--- it allows the principals the socket driver allows now.  The engine and
--- the driver are asked each time, as the caller, and one that cannot be
--- asked is a refusal that says so, saying access denied where that is what
--- it answered.  POSIX has no rule and refuses nothing.
+-- where it does: the engine holds the rule whole, it names that group, it
+-- allows the principals the socket driver allows now, and the machine's
+-- setting does not put Everyone in the token of an anonymous logon
+-- ('anonymousGap').  The engine, the driver and the setting are asked each
+-- time, as the caller, and one that cannot be asked is a refusal that says
+-- so, saying access denied where that is what the engine answered.  POSIX
+-- has no rule and refuses nothing.
 networkRuleRefusal :: Sid -> IO (Maybe Text)
 
 #if defined(mingw32_HOST_OS)
@@ -526,10 +545,21 @@ removeRule parts =
 networkRuleRefusal group = do
   asked <- surveyEngine Nothing
   allowed <- afdPrincipals
-  pure $ case (asked, allowed) of
-    (Left problem, _) -> Just (cannotAsk problem)
-    (_, Left problem) -> Just ("the filters that keep the build accounts off the network cannot be compared with who may open the socket driver: " <> problem)
-    (Right survey, Right principals) -> (\gap -> "the filters that keep the build accounts off the network are not in place: " <> gap <> "; 'nova-nix daemon install' adds them") <$> ruleGap group principals survey
+  everyone <- anonymousIncludesEveryone
+  pure $ case (asked, allowed, everyone) of
+    (Left problem, _, _) -> Just (cannotAsk problem)
+    (_, Left problem, _) -> Just ("the filters that keep the build accounts off the network cannot be compared with who may open the socket driver: " <> problem)
+    (_, _, Left problem) -> Just ("the machine's setting that puts Everyone in the token of an anonymous logon cannot be read: " <> engineFailureText problem)
+    (Right survey, Right principals, Right included) -> ((\gap -> "the filters that keep the build accounts off the network are not in place: " <> gap <> "; 'nova-nix daemon install' adds them") <$> ruleGap group principals survey) <|> anonymousGap included
+
+-- | Whether the machine puts Everyone in the token of an anonymous logon, or
+-- which call could not say.
+anonymousIncludesEveryone :: IO (Either EngineFailure Bool)
+anonymousIncludesEveryone = alloca $ \includedOut -> alloca $ \failedOut -> do
+  code <- c_anonymous includedOut failedOut
+  if code /= 0
+    then Left <$> engineFailure failedOut code
+    else Right . (/= 0) <$> peek includedOut
 
 -- | A call to the engine that failed: the call, the error and the system's
 -- message for it, which the filtering platform's own errors have none of.
@@ -696,6 +726,10 @@ foreign import ccall safe "nn_network_rule.h nn_net_add"
 
 foreign import ccall safe "nn_network_rule.h nn_net_remove"
   c_remove :: CInt -> CInt -> Ptr CInt -> Ptr CString -> IO ErrCode
+
+-- One read of a registry value of the machine, which returns promptly.
+foreign import ccall unsafe "nn_network_rule.h nn_net_anonymous_includes_everyone"
+  c_anonymous :: Ptr CInt -> Ptr CString -> IO ErrCode
 
 foreign import capi unsafe "nn_network_rule.h value NN_NET_LAYER_CONNECT_V4"
   c_NN_NET_LAYER_CONNECT_V4 :: CInt
