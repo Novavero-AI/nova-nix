@@ -6,7 +6,7 @@
 -- group, @nixbld@, and the accounts @nixbld1@ to @nixbldN@, each in the
 -- group, which run the builds that are not fixed-output, and a local group,
 -- @nixfod@, and the accounts @nixfod1@ to @nixfodM@, which run the
--- fixed-output builds, the only ones that may reach the network.  Each
+-- fixed-output builds, the only ones whose sockets may reach the network.  Each
 -- account is the identity one build at a time is to run as: one that is
 -- not the service's, and that can change nothing of the store.  What an
 -- install makes of one pool it makes of the other.
@@ -118,6 +118,26 @@
 --   absent, and a value Group Policy sets, which COM reads in place of this
 --   one, an install refuses.
 --
+-- * The rule that keeps the group @nixbld@ off the network
+--   ("Nix.Daemon.NetworkRule"): a provider and a sub-layer of the
+--   Windows Filtering Platform, and twelve persistent filters in it, a permit
+--   and a block at each of six layers, that stop a token that holds the group
+--   binding, connecting, accepting and receiving, which the engine keeps
+--   across restarts.  Each object carries an access list that lets the
+--   service read it, written when the object is made.  The rule is added
+--   after the group's entries and before its accounts, in one transaction of
+--   the engine, so that it is whole or not there, and a filter that
+--   allows other principals than the socket driver does now is replaced in
+--   the same transaction.  An uninstall removes the rule after the group's
+--   accounts and before the group, so that no account of the group is ever
+--   without it.  An install refuses where the engine cannot be opened, so
+--   that no account is made that the rule cannot keep off the network, where
+--   who may open the socket driver cannot be read, which the filters name,
+--   and where a part of the rule was changed, names another group or has a
+--   fault ('Nix.Daemon.NetworkRule.ruleRefusals').  The group @nixfod@ has
+--   none, and its sockets reach the network, as the fixed-output builds that
+--   run as them are to.
+--
 -- * The store's directory, given the owner Administrators, a protected list
 --   with an entry for the group of each pool and the Low label, which is the
 --   layout of a store the service makes, whatever the directory had before
@@ -179,10 +199,11 @@
 -- again and could not be given back, and an account that was removed.  An
 -- uninstall removes what an install that stopped left at the new password
 -- file's name, a file, a link or a directory, each as itself, then the file,
--- the entries, the COM entries, the rights, the accounts and the group, in
--- that order for each pool in turn, each already gone being no failure, so
--- that a run again carries on from where one stopped ('uninstallPlan'); only
--- a file or a left entry that cannot be removed is reported and passed over.
+-- and then the entries, the COM entries, the rights, the accounts, for the
+-- ordinary pool the network rule, and the group, in that order for each pool
+-- in turn, each already gone being no failure, so that a run again carries on
+-- from where one stopped ('uninstallPlan'); only a file or a left entry that
+-- cannot be removed is reported and passed over.
 -- The rights are all of the group's, those that others gave it too, since
 -- the group is deleted next; an install that is undone takes back only the
 -- rights it granted.
@@ -264,6 +285,8 @@ module Nix.Daemon.BuildAccounts
     splitPlan,
     stepUndo,
     uninstallPlan,
+    removalRefusal,
+    planPrincipals,
     accountCount,
 
     -- * Carrying a plan out
@@ -307,7 +330,7 @@ import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isNothing, listToMaybe, mapMaybe, maybeToList)
+import Data.Maybe (isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -315,6 +338,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32, Word64)
 import Nix.Daemon.ComLimit (ComLimit (..), EntryPlace (..), LimitValue (..), MachineKey (..), allComLimits, limitPlace, limitValueName, oleKeyName, policyKeyName)
+import Nix.Daemon.NetworkRule (RuleAddition (..), RuleParts, RuleSurvey, isNoAddition, isNoParts, presentParts, ruleAddition, ruleRefusals)
 import Nix.Store.Access (ConfigEntry (..), ConfigFound (..), ConfigNode (..), DirSecurity, HandoverLayout (..), SavedSecurity, SavedStore, Sid, administratorsSid, buildersGroupName, configFileName, configNodePath, configNodeRefusals, fileAddFile, fileAddSubdirectory, fixedOutputGroupName, handoverLayout, sidText, storeDirectorySecurity, systemConfigFolderSecurity, unopenedRefusal)
 import Nix.Store.DB (metaDirName)
 import qualified NovaCache.Base64 as B64
@@ -338,7 +362,8 @@ import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
 import Nix.Daemon.ComLimit (Removal (..), denyEffective, limitsRefusal, oleKey, policyKey, undeny)
-import Nix.Store.Access (configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, handBackStoreDirectory, inspectConfigEntry, passwordFileSddl, protectConfigFolder, readStoreDirectory, resetStoreDirectory, restoreConfigFolder, restoreStoreDirectory, sidFromText)
+import Nix.Daemon.NetworkRule (addRule, afdPrincipals, removeRule, surveyRule)
+import Nix.Store.Access (configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, handBackStoreDirectory, inspectConfigEntry, novaNixServiceSid, passwordFileSddl, protectConfigFolder, readStoreDirectory, resetStoreDirectory, restoreConfigFolder, restoreStoreDirectory, sidFromText)
 import Nix.Store.TreeWalk (heldOpenOfStatus)
 import Nix.Store.Win32Path (win32FilePath)
 import System.FilePath (takeFileName)
@@ -880,7 +905,13 @@ data Survey = Survey
     svConfig :: !SystemConfig,
     -- | The store's directory, which an install looks at to give it the
     -- layout of a service's store and an uninstall to hand it back.
-    svStore :: !StoreDirectory
+    svStore :: !StoreDirectory,
+    -- | What the filtering engine holds of the network rule, or why it
+    -- could not be asked.
+    svNetwork :: !(Either Text RuleSurvey),
+    -- | The principals the socket driver's access list allows, which the
+    -- network rule's filters name, or why they could not be read.
+    svPrincipals :: !(Either Text [Sid])
   }
   deriving (Eq, Show)
 
@@ -988,6 +1019,12 @@ data Step
     -- limit had behind an entry that allows is put first and is not the
     -- install's to take away again.
     AddComDeny !AccountPool !ComLimit !EntryPlace
+  | -- | Add to the filtering engine the parts of the network rule it lacks,
+    -- and replace the filters whose principals are stale, for the group of
+    -- the ordinary pool, with the principals the socket driver's access list
+    -- allows.  A part that is there is left as it is and is not the
+    -- install's to take away again, and neither is a filter it replaced.
+    AddNetworkRule !RuleAddition
   | -- | Make this account, with this password.
     MakeAccount !Slot !Password
   | -- | Give this account, whose SID is this and which is nova-nix's, this
@@ -1026,6 +1063,10 @@ data Action
     -- is not taken away.  It is performed as the failure with the reason,
     -- which an uninstall passes over and says at its end.
     LeaveComLimit !AccountPool !ComLimit !Text
+  | -- | Remove these parts of the network rule from the filtering engine,
+    -- which block the group of the ordinary pool with this SID, where it is
+    -- there.
+    RemoveNetworkRule !(Maybe Sid) !RuleParts
   | -- | Delete this account, which has this SID.
     DeleteAccount !Slot !Sid
   | -- | Give this account, which has this SID, this password.
@@ -1085,6 +1126,9 @@ data Effect
     -- list or a COM limit: written where there was none, or moved from where
     -- it was.
     Denied
+  | -- | These parts of the network rule were added to the filtering engine,
+    -- where it had none of them.
+    RuleMade !RuleParts
   | -- | The staged file was put in the password file's place.
     Replaced
   | -- | The system configuration folder was made.
@@ -1140,6 +1184,16 @@ installRefusals file passwords survey =
     <> [reason | limit <- allComLimits, Left reason <- [limitPlace limit Nothing (limitValueOf limit survey)]]
     <> fileRefusal file (svFile survey)
     <> configRefusals (svConfig survey)
+    <> concat [networkRefusals survey | OrdinaryPool `elem` pooled passwords]
+
+-- | Why the network rule cannot be added: the filtering engine cannot be
+-- asked, it holds a part of the rule that was changed, that names a group
+-- other than the one the install makes or that has a fault, or the
+-- principals its filters name cannot be read.
+networkRefusals :: Survey -> [Text]
+networkRefusals survey = either pure refusals (svNetwork survey)
+  where
+    refusals rule = ruleRefusals (ourGroup (psGroup (poolSurvey OrdinaryPool survey))) rule <> either pure (const []) (svPrincipals survey)
 
 -- | Why a domain controller is refused.
 domainRefusal :: Text
@@ -1277,6 +1331,7 @@ installSteps file passwords survey =
         <> [GrantRights pool missingRights | not (null missingRights)]
         <> [AddDeny pool target before | target <- allDenyTargets, let before = Map.lookup target (psDenied surveyed), before /= Just DenyEffective]
         <> [AddComDeny pool limit place | limit <- allComLimits, Right place <- [limitPlace limit (ourGroup (psGroup surveyed)) (limitValueOf limit survey)], place /= EntryEffective]
+        <> [AddNetworkRule addition | pool == OrdinaryPool, Right rule <- [svNetwork survey], Right principals <- [svPrincipals survey], let addition = ruleAddition principals rule, not (isNoAddition addition)]
         <> [accountStep slot password | (slot@(Slot owner _), password) <- Map.toAscList passwords, owner == pool]
         <> [DropAccount (Slot pool number) sid | (number, occupant) <- Map.toAscList (psAccounts surveyed), Slot pool number `Map.notMember` passwords, Just sid <- [ourAccount occupant]]
       where
@@ -1332,6 +1387,7 @@ stepUndo groups effect step = case step of
   AddComDeny pool limit before -> case (effect, before) of
     (Denied, EntryMissing) -> [Reverse (RemoveComDeny pool sid limit) | sid <- groupOf pool]
     _ -> []
+  AddNetworkRule _ -> [Reverse (RemoveNetworkRule (Map.lookup OrdinaryPool groups) made) | RuleMade made <- [effect], not (isNoParts made)]
   MakeAccount slot _ -> [Reverse (DeleteAccount slot sid) | Touched sid <- [effect]]
   ResetAccount file slot sid password previous -> case (effect, previous) of
     (Touched _, Just before) -> [ReverseOrRetain (RestorePassword slot sid before) (KeepPassword file slot password) (keptPassword file slot)]
@@ -1359,19 +1415,23 @@ keptPassword file slot = "the password of the account " <> slotName slot <> " wa
 -- at the name of the new password file, the file, and for each pool the
 -- entries, the COM entries, every right of the group, the accounts that are
 -- nova-nix's, and the group, if it is nova-nix's, each by the SID it has,
--- and a staged file by the identity it was found to have.  An entry in a COM
--- limit goes where the limit has one that denies the group exactly as an
--- install writes it, and where the limit holds bytes that are no descriptor
--- to edit, which may hold one, the limit is left and said to be.
--- The group's rights are all taken, those of others too, since the group is
--- deleted next and a right left on its SID would have no group to name it.
--- The files go first, so that no handback of the store walks over them.  The
--- store's directory, where it still has exactly the owner, entries and label
--- an install gives it for the groups that are nova-nix's, is handed back
--- before any group is deleted, so that a run again, which finds the groups,
--- finishes it and no entry is left naming a group that is gone.  What is not
--- nova-nix's is not touched, and on a domain controller, where nothing
--- of nova-nix's was made, nothing is.
+-- and a staged file by the identity it was found to have.  Every part of the
+-- network rule the engine holds under the rule's keys goes after the
+-- ordinary pool's accounts and before its group, so that no account of the
+-- group is left without the rule, and the group stays to say, where the
+-- engine cannot be asked, that the rule was made.  An entry in a COM limit
+-- goes where the limit has one that denies the group exactly as an install
+-- writes it, and where the limit holds bytes that are no descriptor to edit,
+-- which may hold one, the limit is left and said to be.  The group's rights
+-- are all taken, those of others too, since the group is deleted next and a
+-- right left on its SID would have no group to name it.  The files go first,
+-- so that no handback of the store walks over them.  The store's directory,
+-- where it still has exactly the owner, entries and label an install gives
+-- it for the groups that are nova-nix's, is handed back before any group is
+-- deleted, so that a run again, which finds the groups, finishes it and no
+-- entry is left naming a group that is gone.  What is not nova-nix's
+-- is not touched, and on a domain controller, where nothing of nova-nix's was
+-- made, nothing is.
 uninstallPlan :: Maybe FilePath -> Survey -> [Action]
 uninstallPlan file survey
   | svDomain survey == DomainController = []
@@ -1392,6 +1452,7 @@ uninstallPlan file survey
         <> concat [comActions pool sid limit | sid <- groupSids, limit <- allComLimits]
         <> [RevokeAllRights pool sid | sid <- groupSids]
         <> [DeleteAccount (Slot pool number) sid | (number, occupant) <- Map.toAscList (psAccounts surveyed), sid <- maybeToList (ourAccount occupant)]
+        <> [RemoveNetworkRule (ourGroup (psGroup surveyed)) parts | pool == OrdinaryPool, Right rule <- [svNetwork survey], let parts = presentParts rule, not (isNoParts parts)]
         <> [DeleteGroup pool sid | sid <- groupSids]
       where
         surveyed = poolSurvey pool survey
@@ -1409,6 +1470,25 @@ uninstallPlan file survey
       FileBlocked _ -> True
       _ -> False
 
+-- | Why an uninstall is refused where the filtering engine cannot be asked,
+-- which is the one way it removes the network rule: the machine holds the
+-- ordinary pool's group or an account of it that is nova-nix's, which an
+-- install made after the rule was there, so the rule may be.  A machine that
+-- holds neither has no rule to remove, and an engine that is stopped does
+-- not stop its uninstall.
+removalRefusal :: Survey -> Maybe Text
+removalRefusal survey = case svNetwork survey of
+  Left reason | svDomain survey /= DomainController && ruleKnown -> Just (reason <> "; start the Base Filtering Engine service and run uninstall again, since the filters of the network rule are removed through it")
+  _ -> Nothing
+  where
+    ordinary = poolSurvey OrdinaryPool survey
+    ruleKnown = isJust (ourGroup (psGroup ordinary)) || any (isJust . ourAccount) (Map.elems (psAccounts ordinary))
+
+-- | The principals the plan's filters of the network rule name, which the
+-- install shows, or none where the plan adds no filter.
+planPrincipals :: Plan -> [Sid]
+planPrincipals plan = concat [raPrincipals addition | AddNetworkRule addition <- planSteps plan]
+
 -- | How many accounts of each pool the steps make or set the password of.
 accountCount :: [Step] -> Map AccountPool Int
 accountCount steps = Map.fromListWith (+) ([(pool, 1) | MakeAccount (Slot pool _) _ <- steps] <> [(pool, 1) | ResetAccount _ (Slot pool _) _ _ _ <- steps])
@@ -1423,6 +1503,7 @@ describeStep (MakeGroup pool) = "making the group " <> poolName pool
 describeStep (GrantRights pool rights) = "granting the group " <> poolName pool <> " the rights " <> T.intercalate ", " (map rightName rights)
 describeStep (AddDeny pool target _) = "denying the group " <> poolName pool <> " creating in " <> denyTargetName target
 describeStep (AddComDeny pool limit _) = "denying the group " <> poolName pool <> " every right that " <> limitValueName limit <> " limits"
+describeStep (AddNetworkRule _) = "adding the filters that keep the group " <> poolName OrdinaryPool <> " off the network"
 describeStep (MakeAccount slot _) = "making the account " <> slotName slot
 describeStep (ResetAccount _ slot _ _ _) = "setting the password of the account " <> slotName slot
 describeStep (DropAccount slot _) = "removing the account " <> slotName slot
@@ -1436,6 +1517,7 @@ describeAction (RevokeAllRights pool _) = "taking every right from the group " <
 describeAction (RemoveDeny pool _ target) = "removing the entry that denies the group " <> poolName pool <> " creating in " <> denyTargetName target
 describeAction (RemoveComDeny pool _ limit) = "removing the entry that denies the group " <> poolName pool <> " in " <> limitValueName limit
 describeAction (LeaveComLimit pool limit _) = "looking in " <> limitValueName limit <> " for the entry that denies the group " <> poolName pool
+describeAction (RemoveNetworkRule _ _) = "removing the filters that keep the group " <> poolName OrdinaryPool <> " off the network"
 describeAction (DeleteAccount slot _) = "removing the account " <> slotName slot
 describeAction (RestorePassword slot _ _) = "giving the account " <> slotName slot <> " the password it had"
 describeAction (KeepPassword file slot _) = "keeping the password of the account " <> slotName slot <> " in the password file " <> T.pack file
@@ -1549,7 +1631,8 @@ undoAction act stranded action = case action of
       _ -> stranded
 
 -- | The SID of the group an action names: the group itself, and what is
--- kept in its name, its rights and the entries that deny it.
+-- kept in its name, its rights, the entries that deny it and the filters
+-- that block it.
 namedGroup :: Action -> Maybe Sid
 namedGroup action = case action of
   DeleteGroup _ sid -> Just sid
@@ -1558,6 +1641,7 @@ namedGroup action = case action of
   RemoveDeny _ sid _ -> Just sid
   RemoveComDeny _ sid _ -> Just sid
   LeaveComLimit {} -> Nothing
+  RemoveNetworkRule sid _ -> sid
   DeleteAccount _ _ -> Nothing
   RestorePassword {} -> Nothing
   KeepPassword {} -> Nothing
@@ -1711,11 +1795,12 @@ makeBuildAccounts :: Plan -> IO (Either Text Made)
 undoMade :: Made -> Text -> [Text] -> IO Text
 
 -- | Look at the machine and plan an uninstall, given the store's directory
--- where it is known ('uninstallPlan').  Nothing is changed, and the password
--- file is not read: the plan needs only that it can be removed, and the
--- passwords stay out of the uninstall's memory.  A failure of a call to
--- Windows is thrown as the error it is.
-planRemoval :: Maybe FilePath -> IO [Action]
+-- where it is known ('uninstallPlan'), or say why it is refused
+-- ('removalRefusal').  Nothing is changed, and the password file is not
+-- read: the plan needs only that it can be removed, and the passwords stay
+-- out of the uninstall's memory.  A failure of a call to Windows is thrown
+-- as the error it is.
+planRemoval :: Maybe FilePath -> IO (Either Text [Action])
 
 -- | Take the actions of an uninstall, and say how many accounts it removed
 -- and what it passed over, or what failed ('runActions').
@@ -1765,7 +1850,7 @@ checkBuildAccounts sizes store configPlaces = do
     Nothing -> do
       passwords <- generatePasswords sizes
       let file = passwordFilePath store
-      survey <- surveyMachine IdentityAndContents (Map.keys passwords) (Just file) (Just store) configPlaces
+      survey <- surveyMachine IdentityAndContents (Just novaNixServiceSid) (Map.keys passwords) (Just file) (Just store) configPlaces
       pure (first joinRefusals (splitPlan (ourGroups survey) <$> installPlan file passwords survey))
 
 makeSystemConfig plan = do
@@ -1786,8 +1871,8 @@ undoMade (Made _ undos) cause leftovers = do
 
 planRemoval store = do
   let file = passwordFilePath <$> store
-  survey <- surveyMachine IdentityOnly [] file store Nothing
-  pure (uninstallPlan file survey)
+  survey <- surveyMachine IdentityOnly Nothing [] file store Nothing
+  pure (maybe (Right (uninstallPlan file survey)) Left (removalRefusal survey))
 
 removeBuildAccounts actions = do
   outcome <- runActions performActionSafely actions
@@ -1837,9 +1922,12 @@ windowsBuild = alloca $ \buildOut -> do
 -- and the directories, then the COM limits and the policy that sets them,
 -- and the password file, read or not as the inspection says, and the file
 -- staged beside it, where the store is known, and the system configuration
--- where its places are given.
-surveyMachine :: Inspection -> [Slot] -> Maybe FilePath -> Maybe FilePath -> Maybe ConfigPlaces -> IO Survey
-surveyMachine inspection slots file store configPlaces = do
+-- where its places are given.  The network rule's access lists are checked
+-- against what an install writes for the reader given, an account that may
+-- read them, and not where there is none: an uninstall removes the rule
+-- whatever its lists are.
+surveyMachine :: Inspection -> Maybe Sid -> [Slot] -> Maybe FilePath -> Maybe FilePath -> Maybe ConfigPlaces -> IO Survey
+surveyMachine inspection ruleReader slots file store configPlaces = do
   domain <- domainRole
   existing <- existingSlots
   pools <- forM allPools $ \pool -> do
@@ -1855,6 +1943,8 @@ surveyMachine inspection slots file store configPlaces = do
   staged <- maybe (pure Nothing) stagedEntry file
   config <- maybe (pure ConfigUnplaced) systemConfigOf configPlaces
   storeFound <- maybe (pure StoreUnplaced) (\dir -> StoreAt dir <$> readStoreDirectory dir) store
+  network <- surveyRule ruleReader
+  principals <- afdPrincipals
   pure
     Survey
       { svDomain = domain,
@@ -1865,7 +1955,9 @@ surveyMachine inspection slots file store configPlaces = do
         svFile = fileState,
         svStaged = staged,
         svConfig = config,
-        svStore = storeFound
+        svStore = storeFound,
+        svNetwork = network,
+        svPrincipals = principals
       }
 
 -- | The system configuration folder and the @nix.conf@ in it, each as it
@@ -2160,6 +2252,9 @@ performStep progress step = case step of
   AddComDeny pool limit _ -> acting pool $ \sid -> do
     added <- attempt (addLimitEntry limit sid)
     pure (either (const Unchanged) (const Denied) added, void added)
+  AddNetworkRule addition -> acting OrdinaryPool $ \sid -> do
+    added <- attempt (addRule sid addition novaNixServiceSid)
+    pure (either (const Unchanged) RuleMade added, void added)
   MakeAccount slot@(Slot pool _) password -> acting pool $ \sid -> do
     made <- attempt (makeAccount slot password)
     case made of
@@ -2190,6 +2285,7 @@ performAction action = case action of
   RemoveDeny _ sid target -> editDeny c_deny_remove sid target
   RemoveComDeny _ sid limit -> removeLimitEntry limit sid
   LeaveComLimit _ _ reason -> ioError (userError (T.unpack reason))
+  RemoveNetworkRule _ parts -> removeRule parts
   DeleteAccount slot sid -> removeAccount slot sid
   RestorePassword slot sid password -> verifyAccount slot sid Nothing >> setPassword slot password
   KeepPassword file slot password -> keepPassword file slot password
@@ -2542,7 +2638,7 @@ makeBuildAccounts _ = pure (Left notWindows)
 
 undoMade _ cause leftovers = pure (rolledBack UndoingAccounts cause leftovers)
 
-planRemoval _ = pure []
+planRemoval _ = pure (Right [])
 
 removeBuildAccounts _ = pure (Left notWindows)
 
