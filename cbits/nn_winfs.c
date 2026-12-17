@@ -2956,6 +2956,28 @@ unsigned long nn_node_restore_security(void *node, void *descriptor,
   return error;
 }
 
+unsigned long nn_node_clear_label(void *node, const char **failed) {
+  void *descriptor = NULL;
+  unsigned long error;
+
+  *failed = NULL;
+  /* A system access list with no entry, written as the label alone, takes
+   * the label away.  nn_node_set_security cannot do it by itself: it always
+   * writes the DACL, and a descriptor with no DACL would give the node a
+   * list that grants every account every right. */
+  error = nn_descriptor_from_sddl(L"S:", &descriptor);
+  if (error != ERROR_SUCCESS) {
+    *failed = "ConvertStringSecurityDescriptorToSecurityDescriptorW";
+    return error;
+  }
+  if (!SetKernelObjectSecurity(node, LABEL_SECURITY_INFORMATION, descriptor)) {
+    error = GetLastError();
+    *failed = "SetKernelObjectSecurity";
+  }
+  LocalFree(descriptor);
+  return error;
+}
+
 unsigned long nn_node_set_security(void *node, void *descriptor,
                                    const char **failed) {
   PSID owner = NULL;

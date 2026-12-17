@@ -574,6 +574,12 @@ unsigned long nn_node_restore_security(void *node, void *descriptor,
                                        unsigned long length,
                                        const char **failed);
 
+/* Take the mandatory label of the node, through its handle, away, so that it
+ * has none and counts as Medium, and change nothing else of its security.
+ * The handle holds WRITE_OWNER.  Returns 0, or the Win32 error code of the
+ * call that failed, with *failed naming that call (a static string). */
+unsigned long nn_node_clear_label(void *node, const char **failed);
+
 /* The whole of the file the node is, read from offset zero, each read naming
  * its offset, through the handle, which was opened to read its data
  * (nn_walk_entry with read_data), written to *bytes for the caller to release

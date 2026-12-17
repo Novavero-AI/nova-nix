@@ -314,9 +314,10 @@ SYSTEM and Administrators, since an account that could change one could
 replace the root. The root holds the store directory alone, so that
 handing over everything in it hands over nothing else. The store must
 exist, which the install does not make: use the store once with nova-nix
-first. The root, the store directory and its state directory must pass the
-service's own check of a store as the install leaves them, so that an
-install cannot leave a store the service refuses.
+first. The root and the state directory must pass the service's own check of
+a store as the install leaves them, so that an install cannot leave a store
+the service refuses; the store directory is not checked, since the install
+gives it the owner, list and label of a service's store whatever it holds.
 
 Each node is opened once, for reading its attributes and its owner and
 access list, for changing the last two, and for listing a directory, and

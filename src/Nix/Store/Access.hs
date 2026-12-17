@@ -87,8 +87,14 @@
 -- names an account it trusts, and gives it its own DACL, which adds read
 -- and execute for Users.
 --
--- nova-nix never changes the list of a directory that already exists;
--- the next section says when it uses one.
+-- nova-nix changes the list of a directory that already exists in one
+-- place, the store's directory, which @nova-nix daemon install@ gives the
+-- owner, the list and the label above for the groups of the build accounts
+-- ('resetStoreDirectory'), so a store made before a group, or before the
+-- label, has the layout of one made after, and which @nova-nix daemon
+-- uninstall@ takes those entries and the label off again
+-- ('handBackStoreDirectory'), so that no entry names a group that is gone.
+-- The next section says when it uses a directory as it is.
 --
 -- == A directory already there
 --
@@ -158,9 +164,13 @@
 -- Each must already be closed to every account but the service, SYSTEM and
 -- Administrators, which 'checkHandover' says, since an account that can
 -- change one can replace the root.  The volume's root is not one.  The
--- root, the store's directory and its state directory must also pass the
--- service's own check of a store ('securityDistrust') as the handover
--- leaves them, so that no handover leaves a store the service refuses.
+-- root, where it is not the store's directory, and the state directory must
+-- also pass the service's own check of a store ('securityDistrust') as the
+-- handover leaves them, so that no handover leaves a store the service
+-- refuses.  The store's directory is not checked: an install gives it the
+-- owner, list and label of a service's store itself ('resetStoreDirectory'),
+-- whatever it holds, so what it holds now, an entry for a group that is gone
+-- among it, is no reason to refuse the install that replaces it.
 --
 -- A node is opened once, with the right to read and to change its
 -- attributes' and security's owner and DACL and no right to its data or to
@@ -390,6 +400,13 @@ module Nix.Store.Access
     noSavedSecurity,
     protectConfigFolder,
     restoreConfigFolder,
+    SavedStore,
+    noSavedStore,
+    storeDirectorySecurity,
+    readStoreDirectory,
+    resetStoreDirectory,
+    restoreStoreDirectory,
+    handBackStoreDirectory,
     systemConfigFolderSecurity,
 
     -- * The Windows access control list
@@ -1897,10 +1914,11 @@ linkedInside directories = all (`Set.member` directories)
 -- exist; the directories above the root closed to every account but the
 -- service, SYSTEM and Administrators already, since none is changed; the
 -- root to hold nothing but the store's directory ('rootForeignEntry'); and
--- the root, the store's directory and its state directory to pass the
--- service's own check of a store ('securityDistrust') as the handover
--- leaves them, so that an install cannot succeed with a store the service
--- then refuses.  A handover back of a root that does not exist hands
+-- the root, where it is not the store's directory, and the state directory
+-- to pass the service's own check of a store ('securityDistrust') as the
+-- handover leaves them, so that an install cannot succeed with a store the
+-- service then refuses, the store's directory aside, which an install
+-- rewrites.  A handover back of a root that does not exist hands
 -- nothing back.  Every node must be open to the process for reading and
 -- changing its owner and DACL, a file with more than one name must have
 -- every name under the root, and the volume must be NTFS, whose file IDs
@@ -2003,14 +2021,17 @@ handoverPass pass direction stateDir = do
 missingStore :: FilePath -> String
 missingStore store = store <> " does not exist, and install hands over a store that is there and makes none; use the store once with nova-nix, which makes it, and run install again"
 
--- | The directories the service checks of a store before it serves it, by
--- path, given the layout of the handover and the store's state directory:
--- the root, where it is not the store's directory, and the store's
--- directory and its state directory, each with the access the service
--- requires of it ('storeDirectories', 'stateDirectories').
+-- | The directories a handover to the service checks against what the
+-- service requires of a store, by path, given the layout of the handover and
+-- the store's state directory: the root, where it is not the store's
+-- directory, and the state directory, each with the access the service
+-- requires of it ('storeDirectories', 'stateDirectories').  The store's
+-- directory is not among them: an install replaces its owner and list
+-- ('resetStoreDirectory'), so what it holds now does not decide whether the
+-- service accepts the store.
 serviceChecks :: HandoverLayout -> FilePath -> [(FilePath, DirAccess)]
 serviceChecks layout state =
-  [(hlRoot layout, ParentAccess) | hlRoot layout /= hlStore layout] <> [(hlStore layout, StoreAccess), (state, StateAccess)]
+  [(hlRoot layout, ParentAccess) | hlRoot layout /= hlStore layout] <> [(state, StateAccess)]
 
 -- | Fail where a directory above the root of a handover could be changed
 -- by an account other than the service, SYSTEM and Administrators, which
@@ -3078,6 +3099,64 @@ protectConfigFolder :: FilePath -> IO SavedSecurity
 -- On POSIX it does nothing.
 restoreConfigFolder :: FilePath -> SavedSecurity -> IO ()
 
+-- | A store directory's owner and DACL as they were read, and whether it
+-- carried the Low mandatory label, to put them back after
+-- 'resetStoreDirectory'.  Only that makes one, so it holds a descriptor
+-- Windows wrote.  The label is kept by its level alone: a directory that
+-- had the Low level keeps the label the reset wrote, and one that had no
+-- label or another level has it taken away.
+data SavedStore = SavedStore !SavedSecurity !Bool
+  deriving (Eq, Show)
+
+-- | No owner and list: what 'resetStoreDirectory' answers where there is
+-- none to keep, as on POSIX, and putting it back changes nothing.
+noSavedStore :: SavedStore
+noSavedStore = SavedStore noSavedSecurity False
+
+-- | The owner and DACL a store's directory has once 'resetStoreDirectory'
+-- has written it for these build accounts' groups, in the order the
+-- install finds their local groups, as Windows reads them back
+-- ('parseSecurityDescriptor'): Administrators as the owner, and the entries
+-- 'accessSddl' gives the directory of a service's store that has these
+-- groups.
+storeDirectorySecurity :: [Sid] -> DirSecurity
+storeDirectorySecurity builders = DirSecurity (Just administratorsSid) (Just (map grantEntry (accessGrants (storeAccountsFor novaNixServiceSid builders) StoreAccess)))
+
+-- | What a store's directory has now: its owner and DACL as Windows reads
+-- them back and whether it carries the Low mandatory label, or 'Nothing'
+-- where there is no such directory or it cannot be read.  On POSIX it is
+-- 'Nothing'.
+readStoreDirectory :: FilePath -> IO (Maybe (DirSecurity, Bool))
+
+-- | Give the store's directory, which is there, the owner and the protected
+-- DACL and the Low label that 'storeDirectorySecurity' describes for these
+-- build accounts' groups, in one call through a handle opened without
+-- following a link, and answer what it had.  The entries of other accounts
+-- and a label it had are replaced, as a store's directory the service makes
+-- has exactly these, so that a store made before a group, or before the
+-- label, has the layout of one made after.  Nothing is passed on to what the
+-- directory holds.  A link, or a node that is no directory, is a user error
+-- naming it.  On POSIX it does nothing.
+resetStoreDirectory :: FilePath -> [Sid] -> IO SavedStore
+
+-- | Put back the owner, the DACL and the label a store's directory had
+-- before 'resetStoreDirectory' wrote it for these build accounts' groups,
+-- the owner too where it is one the process could not assign itself, for
+-- which the process enables the privilege that allows it for that one call.
+-- A directory that no longer has what 'resetStoreDirectory' gave it is left
+-- as it is, and the failure says it has changed.  On POSIX it does nothing.
+restoreStoreDirectory :: FilePath -> [Sid] -> SavedStore -> IO ()
+
+-- | Take from a store's directory the entries of the build accounts' groups
+-- with these SIDs and the Low label, which 'resetStoreDirectory' gave it for
+-- them, so that it is the directory of a store that names no group: the
+-- owner Administrators and the entries of the service, SYSTEM,
+-- Administrators and Users.  A directory that no longer has what
+-- 'resetStoreDirectory' gave it for these groups is left as it is, and the
+-- failure says it has changed.  Nothing is passed on to what the directory
+-- holds.  On POSIX it does nothing.
+handBackStoreDirectory :: FilePath -> [Sid] -> IO ()
+
 #if defined(mingw32_HOST_OS)
 
 readConfigFileChecked checkedFor place installed given = case walkableConfigPath given of
@@ -3331,12 +3410,58 @@ restoreConfigFolder path (SavedSecurity saved)
   | otherwise = withNodeAt path $ \handle@(Node raw) -> do
       now <- parseSecurityDescriptor <$> nodeSecurity path handle
       if now == Just systemConfigFolderSecurity
-        then BSU.unsafeUseAsCStringLen saved $ \(source, size) -> case toIntegralSized size of
-          Nothing -> ioError (userError (path <> " has a saved owner and access list too long to put back"))
-          Just wanted -> allocaBytesAligned size descriptorAlignment $ \copy -> do
-            copyBytes copy (castPtr source) size
-            nodeCall path "nn_node_restore_security" (c_nn_node_restore_security raw copy wanted)
+        then putBackSecurity path raw saved
         else ioError (userError (path <> " no longer has the owner and access list the install gave it, so its old ones are not put back"))
+
+-- | Put the owner and DACL of a descriptor 'nodeSecurity' read back on the
+-- node whose handle is given, flags included.
+putBackSecurity :: FilePath -> HANDLE -> ByteString -> IO ()
+putBackSecurity path raw saved = BSU.unsafeUseAsCStringLen saved $ \(source, size) -> case toIntegralSized size of
+  Nothing -> ioError (userError (path <> " has a saved owner and access list too long to put back"))
+  Just wanted -> allocaBytesAligned size descriptorAlignment $ \copy -> do
+    copyBytes copy (castPtr source) size
+    nodeCall path "nn_node_restore_security" (c_nn_node_restore_security raw copy wanted)
+
+foreign import ccall unsafe "nn_winfs.h nn_node_clear_label"
+  c_nn_node_clear_label :: HANDLE -> Ptr CString -> IO ErrCode
+
+readStoreDirectory dir = either (const Nothing) Just <$> (try (storeSecurity dir) :: IO (Either IOException (DirSecurity, Bool)))
+
+resetStoreDirectory dir builders = withNodeAt dir $ \handle -> do
+  info <- nodeInfo dir handle
+  case nodeKind (niAttributes info) of
+    LeafNode -> ioError (userError (dir <> " is a link, or not a directory, and is not given the owner and access list of a store's directory"))
+    DirectoryNode -> do
+      (_, labelled) <- storeSecurity dir
+      before <- nodeSecurity dir handle
+      withSddlDescriptor (storeDirectorySddl builders) (setNodeSecurity dir handle)
+      pure (SavedStore (SavedSecurity before) labelled)
+
+restoreStoreDirectory dir builders (SavedStore (SavedSecurity saved) labelled)
+  | BS.null saved = pure ()
+  | otherwise = whereGiven dir builders "its old ones are not put back" $ \(Node raw) -> do
+      putBackSecurity dir raw saved
+      unless labelled (nodeCall dir "nn_node_clear_label" (c_nn_node_clear_label raw))
+
+handBackStoreDirectory dir builders = whereGiven dir builders "it is not handed back" $ \handle@(Node raw) -> do
+  withSddlDescriptor (storeDirectorySddl []) (setNodeSecurity dir handle)
+  nodeCall dir "nn_node_clear_label" (c_nn_node_clear_label raw)
+
+-- | Run an action on the store's directory, open without following a link,
+-- where it still has the owner and access list 'resetStoreDirectory' gave
+-- it for these groups, and fail, saying what is not done, where it has not.
+whereGiven :: FilePath -> [Sid] -> String -> (Node -> IO ()) -> IO ()
+whereGiven dir builders notDone use = withNodeAt dir $ \handle -> do
+  now <- parseSecurityDescriptor <$> nodeSecurity dir handle
+  if now == Just (storeDirectorySecurity builders)
+    then use handle
+    else ioError (userError (dir <> " no longer has the owner and access list the install gave it, so " <> notDone))
+
+-- | The descriptor, in SDDL, 'resetStoreDirectory' gives a store's directory
+-- for these build accounts' groups: the owner Administrators, and what
+-- 'accessSddl' writes for a service's store that has them.
+storeDirectorySddl :: [Sid] -> Text
+storeDirectorySddl builders = "O:" <> sidText administratorsSid <> accessSddl (storeAccountsFor novaNixServiceSid builders) StoreAccess
 
 #else
 
@@ -3351,6 +3476,14 @@ createSystemConfigFolder _ = pure ()
 protectConfigFolder _ = pure noSavedSecurity
 
 restoreConfigFolder _ _ = pure ()
+
+readStoreDirectory _ = pure Nothing
+
+resetStoreDirectory _ _ = pure noSavedStore
+
+restoreStoreDirectory _ _ _ = pure ()
+
+handBackStoreDirectory _ _ = pure ()
 
 #endif
 

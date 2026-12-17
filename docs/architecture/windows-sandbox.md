@@ -809,12 +809,22 @@ registration takes the label away ([A valid path](#a-valid-path)). The
 group's entry and the label are the layout of a store directory the service
 creates, as its virtual account, and no other: a user's own store on a
 machine where the service is installed has the single-user layout, whatever
-groups the machine holds. nova-nix never changes the list of a directory that
-exists, so a store directory made before the group was has neither the
-group's entry nor the label, and a slot makes no output in it. The service
-checks for both before it logs a slot on, and refuses the build, saying the
-store was not handed to a service by `nova-nix daemon install`, where
-either is missing: an account that holds the privileges that start a build
+groups the machine holds. `nova-nix daemon install` gives the store
+directory that layout whatever it was before: the owner Administrators, the
+list above with an entry for the group of each pool, and the label, so a
+store made before a group, or before the label, has them. It is the one
+directory whose list the install rewrites, and the install writes it alone:
+what the directory holds is not touched, and a path registered before the
+install stays readable to a slot, which holds Users. A later step of the
+install that fails puts the owner, the list and the label back. An uninstall
+takes the groups' entries and the label off the directory, before it deletes
+the groups, where the directory still has exactly what the install gave it,
+and leaves a directory that has changed since as it is; it then hands the
+store back by replacing the service's entry with the user's. The next
+install replaces the owner, the list and the label whatever the directory
+holds, and does not refuse the store for what it holds. The service checks
+for both before it logs a slot on, and refuses the build, saying the store was not handed to
+a service by `nova-nix daemon install`, where either is missing: an account that holds the privileges that start a build
 as another account but keeps a store of its own, SYSTEM, LocalService or
 NetworkService, is refused so, and not by a build that cannot create its
 output. A single-user store whose directory grants the group rights to
