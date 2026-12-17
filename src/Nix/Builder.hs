@@ -185,13 +185,13 @@ import Data.Text.Encoding.Error (lenientDecode)
 import Data.Word (Word32, Word64)
 import qualified Network.HTTP.Client as HTTP
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, removeBuildDir, sandboxedBuildDir, withBuildDir, workDirIn)
-import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), ProcessPrivilege (CanStartAsAccount), buGid, buUid, buildUserSid, buildUserSlot, endSlotLogon, giveBuildDirToBuildUser, giveToBuildUser, handOverSlot, invokingUserIds, killBuildUser, openStoreToBuildUsers, processPrivilege, quarantineSlot, runAsBuildUser, runAsInvoker, signalDescription, withBuildUser, worldWritableAncestor, worldWritableMessage)
+import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), ProcessPrivilege (CanStartAsAccount), buGid, buUid, buildUserSid, buildUserSlot, endSlotLogon, fixedOutputUsers, giveBuildDirToBuildUser, giveToBuildUser, handOverSlot, invokingUserIds, killBuildUser, openStoreToBuildUsers, processPrivilege, quarantineSlot, runAsBuildUser, runAsInvoker, signalDescription, withBuildUser, worldWritableAncestor, worldWritableMessage)
 import Nix.Builder.Buildenv (buildenvLabel, builtinBuildenvBuilder, runBuiltinBuildenv)
 import Nix.Builder.Fetchzip (attrIsTrue, builtinFetchzipBuilder, rootFor, rootedTree, unpackFailure)
 import Nix.Builder.Job (dieOnUnhandledException)
 import Nix.Builder.Log (childErrorStatus, defaultLogLines, errorOutput, execFailureOutput, logOutput, messageArgument, openLogPipe, streamBuildLog, withLogTail)
 import Nix.Builder.Protection (NewPrivileges (..), Protections (..), SyscallFilter (..), hostPersonalityFor)
-import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network, PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), SetupStage (..), Unavailability (..), WindowsPlan (..), backendFallback, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, renderDarwinPlan, renderPlan, renderWindowsPlan, rootRefusal, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, slotBuildRefusal, stopsBuilder, unavailableMessage, windowsHelperOutcome)
+import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network (..), PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), SetupStage (..), Unavailability (..), WindowsPlan (..), backendFallback, buildNetwork, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, renderDarwinPlan, renderPlan, renderWindowsPlan, rootRefusal, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, slotBuildRefusal, stopsBuilder, unavailableMessage, windowsHelperOutcome)
 import Nix.Builder.Sandbox.Spawn (HelperRun (..), bytesFilePath, filePathBytes, processIsRoot, profileFilters, resolvedPath, runHelperWith, sandboxAvailability, sealChroot, warnFallback, withChroot)
 import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, runBuiltinUnpack, unpackLabel)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts)
@@ -1076,30 +1076,35 @@ buildUnderLock config store drvPath drv redirected succeeded finish = runExceptT
   --    directory the builder works in that user's, and remove it however
   --    the build ends, unless it failed and keeps it ('failedBuildsFor').
   ExceptT $
-    asBuilder config context run (takeDirectory (buildDirFor (bcStoreDir config) (doPath firstOutput))) $ \identity ->
+    asBuilder config context drv run (takeDirectory (buildDirFor (bcStoreDir config) (doPath firstOutput))) $ \identity ->
       withBuildDir (stLogger store) (bcStoreDir config) (doPath firstOutput) (runWorkDir run) (failedBuildsFor config run) (keptOpening identity) (setAsideForHeldNode (stLogger store) identity) (either stoppedEnding succeeded) $ \buildDir -> do
         for_ (buildUserOf identity) (\user -> giveBuildDirToBuildUser user (workDirIn (runWorkDir run) buildDir))
         runPlannedBuild config context drv run identity buildDir plans (keptAfter redirected) (finish inputPaths plans)
   where
     stopped reason = BuildStop reason ordinaryFailureStatus
 
--- | Run a build as whom its builder runs as, given the directory that
--- holds build directories: for a spawned builder under build users, a build
--- user taken for the build ('withBuildUser'), as upstream takes one, given
+-- | Run a build of a derivation as whom its builder runs as, given the
+-- directory that holds build directories: for a spawned builder under
+-- build users, a build user taken for the build ('withBuildUser'), as
+-- upstream takes one, from the build users of fixed-output builds where the
+-- derivation is fixed-output ('fixedOutputUsers'), given
 -- another where the one taken is refused before the builder starts, with
 -- every process the user has killed first ('killBuildUser'), the store's
 -- directory opened to the build users ('openStoreToBuildUsers'), and the
 -- directory holding builds made and refused when it or an ancestor is one
 -- every user may write ('worldWritableAncestor'); otherwise the user
 -- nova-nix runs as, who runs every builtin.
-asBuilder :: BuildConfig -> BuildContext -> BuilderRun -> FilePath -> (BuilderIdentity -> IO (Either BuildStop a)) -> IO (Either BuildStop a)
-asBuilder config context run buildsDir action = case run of
+asBuilder :: BuildConfig -> BuildContext -> Derivation -> BuilderRun -> FilePath -> (BuilderIdentity -> IO (Either BuildStop a)) -> IO (Either BuildStop a)
+asBuilder config context drv run buildsDir action = case run of
   RunsBuiltin _ -> action AsInvoker
   RunsSpawned _ -> do
-    taken <- withBuildUser (buildLogger context) (bcBuildUsers config) (storePathToText defaultStoreDir (bxDrvPath context)) slotRefusal (maybe (action AsInvoker) asUser)
+    taken <- withBuildUser (buildLogger context) (usersFor drv) (storePathToText defaultStoreDir (bxDrvPath context)) slotRefusal (maybe (action AsInvoker) asUser)
     pure (either (Left . stopped) id taken)
   where
     stopped reason = BuildStop reason ordinaryFailureStatus
+    usersFor derivation = case buildNetwork derivation of
+      HostNetwork -> fixedOutputUsers (bcBuildUsers config)
+      PrivateNetwork -> bcBuildUsers config
     slotRefusal result = case result of
       Left (SlotUnusable reason) -> Just reason
       _ -> Nothing

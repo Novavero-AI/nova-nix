@@ -63,7 +63,7 @@ import Nix.Builder
     stopReported,
     substituteFromCaches,
   )
-import Nix.Builder.BuildUser (buildUsersRefusal)
+import Nix.Builder.BuildUser (buildUsersRefusal, fixedOutputUsers)
 import Nix.Builder.Buildenv (Activity (..))
 import Nix.Builder.Protection (adoptPersonality, hostPersonalityFor)
 import Nix.Builder.Sandbox (renderSandboxMode)
@@ -2555,7 +2555,8 @@ daemonCommand config opts trust socketPathArg = void . withServiceHost serviceNa
   auth <- authSettingsFor config
   bracket (openDaemonStore logger storeDir >>= either (refuse . ("daemon: " <>)) pure) closeStore $ \store -> do
     defaults <- machineDefaults readKernelFile >>= either (refuse . ("daemon: " <>)) pure
-    buildUsersRefusal (settingsBuildUsers defaults config storeDir) >>= mapM_ (logWarning logger . ("daemon: " <>))
+    let users = settingsBuildUsers defaults config storeDir
+    forM_ [users, fixedOutputUsers users] (buildUsersRefusal >=> mapM_ (logWarning logger . ("daemon: " <>)))
     serving <- myThreadId
     served <- newServedStore serving defaults store
     let server =
