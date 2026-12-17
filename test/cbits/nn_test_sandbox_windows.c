@@ -9,9 +9,11 @@
  * as a slot's account: what the builder is, and what it may reach.  Each
  * answers 0 or the Win32 error code of the call that failed.  An
  * unsandboxed builder's test (test/Test/Builder.hs) reads the limits of
- * the job it runs in here too.  The suite compiles this file on every OS;
- * off Windows each call answers NOT_ON_WINDOWS, and the tests never make
- * one there.
+ * the job it runs in here too, and the build accounts' tests
+ * (test/Test/BuildAccounts.hs) make accounts and directories with it, and
+ * the scratch registry key their COM limit checks read and write.  The
+ * suite compiles this file on every OS; off Windows each call answers
+ * NOT_ON_WINDOWS, and the tests never make one there.
  */
 
 #include <stddef.h>
@@ -1200,6 +1202,81 @@ unsigned long nova_test_open_key(const wchar_t *path)
     return 0;
 }
 
+/* The keys below are scratch keys of the COM limit checks, each beneath
+ * HKEY_LOCAL_MACHINE in the 64-bit registry view the build accounts read the
+ * limits in, so that a check meets a key where the product does. */
+
+/* Say in *EXISTS whether the key PATH is there. */
+unsigned long nova_test_key_exists(const wchar_t *path, int *exists)
+{
+    HKEY key = NULL;
+    LONG status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
+
+    *exists = 0;
+    if (status == ERROR_SUCCESS) {
+        *exists = 1;
+        RegCloseKey(key);
+        return 0;
+    }
+    return status == ERROR_FILE_NOT_FOUND ? 0 : (unsigned long)status;
+}
+
+/* Make the key PATH.  It succeeds only where the call made PATH new: a key
+ * that is there already (the root itself, where PATH is empty) is
+ * ERROR_ALREADY_EXISTS and is left as it is, so that nova_test_key_delete is
+ * only ever given a key this made.  Keys above PATH that are missing are made
+ * as well and are not deleted, so the caller gives a key whose parent is
+ * there. */
+unsigned long nova_test_key_make(const wchar_t *path)
+{
+    HKEY key = NULL;
+    DWORD disposition = 0;
+    LONG status = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, REG_OPTION_NON_VOLATILE,
+                                  KEY_CREATE_SUB_KEY | KEY_WOW64_64KEY, NULL, &key, &disposition);
+
+    if (status != ERROR_SUCCESS)
+        return (unsigned long)status;
+    RegCloseKey(key);
+    return disposition == REG_CREATED_NEW_KEY ? 0 : ERROR_ALREADY_EXISTS;
+}
+
+/* Set the value NAME of the key PATH, which is there, to a text: a value
+ * whose type is not binary. */
+unsigned long nova_test_key_plant_text(const wchar_t *path, const wchar_t *name)
+{
+    static const wchar_t text[] = L"not a security descriptor";
+    HKEY key = NULL;
+    LONG status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &key);
+
+    if (status != ERROR_SUCCESS)
+        return (unsigned long)status;
+    status = RegSetValueExW(key, name, 0, REG_SZ, (const BYTE *)text, (DWORD)sizeof text);
+    RegCloseKey(key);
+    return (unsigned long)status;
+}
+
+/* Delete the key PATH with every subkey and value under it, whatever it
+ * holds, so a caller gives only a key nova_test_key_make made.  A key that is
+ * not there is deleted already. */
+unsigned long nova_test_key_delete(const wchar_t *path)
+{
+    HKEY key = NULL;
+    LONG status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0,
+                                DELETE | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, &key);
+
+    if (status == ERROR_FILE_NOT_FOUND)
+        return 0;
+    if (status != ERROR_SUCCESS)
+        return (unsigned long)status;
+    /* Deleting the tree leaves the key itself, which is deleted next. */
+    status = RegDeleteTreeW(key, NULL);
+    RegCloseKey(key);
+    if (status != ERROR_SUCCESS)
+        return (unsigned long)status;
+    status = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, path, KEY_WOW64_64KEY, 0);
+    return status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND ? 0 : (unsigned long)status;
+}
+
 /* Open the process PID to read its memory. */
 unsigned long nova_test_open_process(unsigned long pid)
 {
@@ -2109,6 +2186,32 @@ unsigned long nova_test_list(const wchar_t *pattern)
 }
 
 unsigned long nova_test_open_key(const wchar_t *path)
+{
+    (void)path;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_key_exists(const wchar_t *path, int *exists)
+{
+    (void)path;
+    *exists = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_key_make(const wchar_t *path)
+{
+    (void)path;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_key_plant_text(const wchar_t *path, const wchar_t *name)
+{
+    (void)path;
+    (void)name;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_key_delete(const wchar_t *path)
 {
     (void)path;
     return NOT_ON_WINDOWS;

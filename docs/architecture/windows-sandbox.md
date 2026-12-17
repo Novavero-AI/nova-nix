@@ -765,6 +765,23 @@ slot](#who-builds-as-a-slot)). An install makes:
   covers the directory itself: a subdirectory of ProgramData, of
   `Windows\Temp` or of Public keeps the right to create that it inherited
   for Users from that directory, which a slot holds through Users.
+- **Two entries that deny the group the machine's COM limits**, one first in
+  the list of each of the values `MachineLaunchRestriction` and
+  `MachineAccessRestriction` under `HKLM\SOFTWARE\Microsoft\Ole`. COM
+  checks these two lists before the access list of any server it starts or
+  calls, so an entry that denies a group every right in them refuses that
+  group WMI's `Win32_Process.Create`, which is what the entry is shown to
+  stop; the Task Scheduler and BITS are not stopped by it. The entry denies every right a limit knows: `0x1F`
+  (execute, local and remote execute, local and remote activation) in the
+  launch limit and `0x07` (execute, local and remote execute) in the access
+  limit. Every other byte of a
+  value is kept: the entry is inserted at the start of the list and the
+  offsets of the parts behind it move with it, so removing it again gives
+  back the bytes that were there. A value that is absent is refused: the
+  install writes no limit of its own. An entry for the
+  group that is already in the list is moved to the first place, which an
+  uninstall removes and an undo of the install does not. The uninstall
+  removes only an entry that denies the group exactly these rights.
 
 An install also gives back the slots a build set aside ([A slot set
 aside](#a-slot-set-aside)), which is no change to the machine to undo.
@@ -775,13 +792,21 @@ failure says what could not be undone. An install is refused on a Windows
 build older than 17763, that of Windows 10 version 1809 and Windows Server
 2019, the first whose rename and deletion can replace and remove a
 read-only file with its attribute left as it is; on a domain controller,
-whose accounts are the domain's; and where a group or an account of these
+whose accounts are the domain's; where Group Policy sets
+`MachineLaunchRestriction` or `MachineAccessRestriction` under
+`HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DCOM`, which COM reads in
+place of the value under `Ole`, so that an entry there would deny the group
+nothing; where a value under `Ole` is absent, or is not a security
+descriptor COM can use (a value of another type, a null or missing access list, an entry that does
+not hold `COM_RIGHTS_EXECUTE`, or the old format of entries, which holds that
+right alone and cannot be mixed with the new); and where a group or an account of these
 names exists that nova-nix did not make: the comment is what says who made
 one, and the SID of each group and account is checked just before each
 change, so one that appears after the install looked is not taken for
 nova-nix's. An uninstall removes what an install that stopped left at the
 password file's temporary name, a file, a link or a directory, then the
-password file, the entries, the rights, the accounts and the group, and
+password file, the entries, the COM entries, the rights, the accounts and
+the group, and
 leaves a group or an account of these names that nova-nix did not make. It
 takes every right the group holds, those other parties gave it too, since
 the group is deleted next, and carries on from where an earlier run stopped

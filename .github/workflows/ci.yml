@@ -1020,6 +1020,9 @@ jobs:
           # the call that opens an entry and to the one that renames a file:
           # six names, each to both.
           $walkInvalidNames = 12
+          # The key below HKLM that the COM limit read and write checks make, so
+          # that they never change the machine's own key.
+          $comKeyScratch = "SOFTWARE\nova-nix-ci-com-$PID"
           $work = Join-Path $env:SystemDrive "$id-user"
           # The binary cache the service substitutes from, its file:// URL
           # (a slash before the drive and a slash for each separator), the
@@ -1084,6 +1087,22 @@ jobs:
           # FILE_ADD_FILE (2) and FILE_ADD_SUBDIRECTORY (4), the rights to create
           # a file in a directory and a directory in it.
           $createRights = 6
+          # The machine's two COM limits (src/Nix/Daemon/ComLimit.hs): the values
+          # that hold them, as binary security descriptors, the rights the entry
+          # that denies the group holds in each (0x1F in the launch limit, 0x07
+          # in the access limit), and where Group Policy sets the same names,
+          # which COM reads in place of these.  An install puts its entry in the
+          # list a value holds and writes no value of its own, so a runner that
+          # holds none has one planted: the SDDL here, as a machine that had set
+          # the limit would hold it.
+          $oleSubKey = 'SOFTWARE\Microsoft\Ole'
+          $policySubKey = 'SOFTWARE\Policies\Microsoft\Windows NT\DCOM'
+          $policyKey = "HKLM:\$policySubKey"
+          $comLimits = @(
+            [pscustomobject]@{ Name = 'MachineLaunchRestriction'; Right = 0x1F; Default = 'O:BAG:BAD:(A;;0x1f;;;BA)(A;;0xb;;;WD)' },
+            [pscustomobject]@{ Name = 'MachineAccessRestriction'; Right = 0x07; Default = 'O:BAG:BAD:(A;;0x7;;;WD)(A;;0x3;;;AN)' }
+          )
+          $guestsSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-546')
           $denials = @(
             [pscustomobject]@{ Path = [IO.Path]::GetPathRoot($env:SystemRoot); Right = $createRights },
             [pscustomobject]@{ Path = $env:ProgramData; Right = $createRights },
@@ -1244,9 +1263,106 @@ jobs:
             return $holders
           }
 
+          # The key that holds the COM limits, open for writing in the 64-bit
+          # view an install reads.  The values are read, removed and written
+          # through the registry API below and never through the provider's
+          # cmdlets, so that every step meets the value by the path and in the
+          # view the install does.  The caller disposes the key.
+          function Open-OleKey {
+            $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+            try {
+              $key = $hive.OpenSubKey($oleSubKey, $true)
+              if ($null -eq $key) { throw "HKLM\$oleSubKey does not open in the 64-bit view" }
+              return $key
+            } finally {
+              $hive.Dispose()
+            }
+          }
+          # The bytes a COM limit's value holds, or $null where the key holds no
+          # value of that name.
+          function Get-ComBytes($Limit) {
+            $key = Open-OleKey
+            try {
+              $value = $key.GetValue($Limit.Name, $null)
+            } finally {
+              $key.Dispose()
+            }
+            if ($null -eq $value) { return $null }
+            if ($value -isnot [byte[]]) { throw "$($Limit.Name) in HKLM\$oleSubKey is not a binary value" }
+            # The comma keeps the array whole through the function's output.
+            return , $value
+          }
+          # Take a COM limit's value away, which is a failure where it is not there.
+          function Remove-ComLimit($Limit) {
+            $key = Open-OleKey
+            try {
+              $key.DeleteValue($Limit.Name)
+            } finally {
+              $key.Dispose()
+            }
+          }
+          # Write the bytes as a COM limit's value.
+          function Write-ComBytes($Limit, [byte[]]$Bytes) {
+            $key = Open-OleKey
+            try {
+              $key.SetValue($Limit.Name, $Bytes, [Microsoft.Win32.RegistryValueKind]::Binary)
+            } finally {
+              $key.Dispose()
+            }
+          }
+          # What the registry holds for the COM limits, as one text to compare:
+          # each value's bytes, or that it is absent.
+          function Get-ComLimits {
+            $lines = foreach ($limit in $comLimits) {
+              $bytes = Get-ComBytes $limit
+              if ($null -eq $bytes) { "$($limit.Name): absent" } else { "$($limit.Name): $([BitConverter]::ToString($bytes))" }
+            }
+            return $lines -join "`n"
+          }
+          # Write a COM limit's value from a descriptor.
+          function Set-ComLimit($Limit, $Descriptor) {
+            $bytes = New-Object byte[] $Descriptor.BinaryLength
+            $Descriptor.GetBinaryForm($bytes, 0)
+            Write-ComBytes $Limit $bytes
+          }
+          # The descriptor a COM limit holds now.
+          function Get-ComDescriptor($Limit) {
+            $bytes = Get-ComBytes $Limit
+            if ($null -eq $bytes) { throw "$($Limit.Name) is absent from HKLM\$oleSubKey" }
+            return New-Object System.Security.AccessControl.RawSecurityDescriptor($bytes, 0)
+          }
+          # An entry as one text, to compare lists of them.
+          function Format-ComEntry($Entry) {
+            return '{0} {1} {2} {3}' -f $Entry.AceQualifier, $Entry.SecurityIdentifier.Value, $Entry.AccessMask, $Entry.AceFlags
+          }
+          # An entry that denies the group each right of a COM limit is the
+          # first of its list, once, and the entries after it are those the
+          # list held before (the text of each, in order).
+          function Assert-ComDenials([string]$Label, $Before) {
+            foreach ($limit in $comLimits) {
+              $entries = @((Get-ComDescriptor $limit).DiscretionaryAcl | ForEach-Object { Format-ComEntry $_ })
+              $denies = '{0} {1} {2} {3}' -f 'AccessDenied', $buildGroupSid, $limit.Right, 'None'
+              if ($entries.Count -eq 0 -or $entries[0] -ne $denies) { throw "$Label did not put the entry that denies $groupName first in $($limit.Name): $($entries -join '; ')" }
+              if (@($entries | Where-Object { $_ -like "* $buildGroupSid *" }).Count -ne 1) { throw "$Label put more than one entry for $groupName in $($limit.Name): $($entries -join '; ')" }
+              $kept = @($entries | Select-Object -Skip 1)
+              $held = @($Before[$limit.Name])
+              if (($kept -join '; ') -ne ($held -join '; ')) { throw "$Label changed the other entries of $($limit.Name): they were $($held -join '; ') and are $($kept -join '; ')" }
+            }
+            "ok    $Label put one entry that denies $groupName first in each COM limit, and kept the entries that were there"
+          }
+          # The entries each limit holds now, as text, by name.
+          function Get-ComEntries {
+            $held = @{}
+            foreach ($limit in $comLimits) {
+              $held[$limit.Name] = @((Get-ComDescriptor $limit).DiscretionaryAcl | ForEach-Object { Format-ComEntry $_ })
+            }
+            return $held
+          }
+
           # What the build accounts leave of the machine, as one text to compare:
           # the group, the accounts named like them, the password file, who holds
-          # the group's rights, and the access lists of the four directories.
+          # the group's rights, the access lists of the four directories and the
+          # COM limits.
           function Get-BuildState {
             $group = Get-LocalGroup -Name $groupName -ErrorAction SilentlyContinue
             $accounts = @(Get-LocalUser | Where-Object { $_.Name -like "$groupName*" } | ForEach-Object { $_.Name } | Sort-Object)
@@ -1257,7 +1373,8 @@ jobs:
               "accounts: $($accounts -join ',')",
               "password file: $(Test-Path -LiteralPath $passwordFile)",
               ($rights -join "`n"),
-              (Get-Sddls @($denials | ForEach-Object { $_.Path }))
+              (Get-Sddls @($denials | ForEach-Object { $_.Path })),
+              (Get-ComLimits)
             ) -join "`n"
           }
 
@@ -1348,10 +1465,12 @@ jobs:
               if ($holders[$right] -contains $buildGroupSid) { throw "$Label left $groupName the right $right" }
             }
             Assert-Denials $Label $false
+            $comAfter = Get-ComLimits
+            if ($comAfter -ne $comExpected) { throw "$Label left the COM limits changed; before:`n$comExpected`nafter:`n$comAfter" }
             $denialsAfter = Get-Sddls ($denials | ForEach-Object { $_.Path })
             if ($denialsAfter -ne $denialsBefore) { throw "$Label left the access lists of the four directories changed; before:`n$denialsBefore`nafter:`n$denialsAfter" }
             if ((Get-Sddls $beneath) -ne $beneathBefore) { throw "$Label left the access lists below the four directories changed" }
-            "ok    $Label removed the group, the accounts, the entries that hide them, the password file, the group's rights and its entries, and left the four access lists as they were"
+            "ok    $Label removed the group, the accounts, the entries that hide them, the password file, the group's rights and its entries, and left the four access lists and both COM limits byte for byte as they were"
           }
 
           # The password of each account from the file, in order, which holds a
@@ -1444,6 +1563,10 @@ jobs:
             $denialsBefore = Get-Sddls @($denials | ForEach-Object { $_.Path })
             $daclFlagsBefore = @($denials | ForEach-Object { Get-DaclFlags $_.Path })
             $beneathBefore = Get-Sddls $beneath
+            $comOriginal = @{}
+            foreach ($limit in $comLimits) {
+              $comOriginal[$limit.Name] = Get-ComBytes $limit
+            }
 
             # Installs that are refused, each before anything changes.
             $refused = Invoke-Native (Join-Path $weak 'nova-nix.exe') @('daemon', 'install', '--store', $store)
@@ -1458,6 +1581,18 @@ jobs:
             Assert-Match 'the refusal names the file' $refused.Error ([regex]::Escape($outsideLink))
             Assert-Unchanged 'the install over a file with a name outside the store' $snapshot
             Remove-Item -LiteralPath $outsideLink
+
+            # A runner that holds no value for a COM limit has one planted, as
+            # a machine that had set the limit would hold it, so that the
+            # installs below have a list to put the entry in.  The cleanup
+            # takes it away again.
+            foreach ($limit in $comLimits) {
+              if ($null -eq $comOriginal[$limit.Name]) {
+                Set-ComLimit $limit (New-Object System.Security.AccessControl.RawSecurityDescriptor($limit.Default))
+              }
+            }
+            $comExpected = Get-ComLimits
+            $comEntriesBefore = Get-ComEntries
             $snapshot = Get-Snapshot
             $refused = Invoke-Native $installed @('daemon', 'install', '--store', $looseStore)
             Assert-Refused 'an install under a directory any user can change' $refused 'it is above'
@@ -1714,6 +1849,26 @@ jobs:
               Remove-Item -LiteralPath $confDir -Recurse -Force
             }
 
+            # Group Policy's value of a COM limit, which COM reads in place of
+            # the one an install changes, is refused whatever its type, and
+            # nothing is changed: the install says which limit, and goes
+            # through once the policy is gone.
+            $policyKeyExisted = Test-Path -LiteralPath $policyKey
+            try {
+              foreach ($limit in $comLimits) {
+                if (-not (Test-Path -LiteralPath $policyKey)) { New-Item -Path $policyKey -Force | Out-Null }
+                Set-ItemProperty -LiteralPath $policyKey -Name $limit.Name -Value $limit.Default -Type String
+                $snapshot = Get-Snapshot
+                $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+                Assert-Refused "an install where Group Policy sets $($limit.Name)" $refused ("Group Policy sets $($limit.Name) in ")
+                Assert-Unchanged "the install where Group Policy sets $($limit.Name)" $snapshot
+                Remove-ItemProperty -LiteralPath $policyKey -Name $limit.Name
+              }
+            } finally {
+              foreach ($limit in $comLimits) { Remove-ItemProperty -LiteralPath $policyKey -Name $limit.Name -ErrorAction SilentlyContinue }
+              if (-not $policyKeyExisted) { Remove-Item -LiteralPath $policyKey -ErrorAction SilentlyContinue }
+            }
+
             # The walk down to the state directory, read without the install's
             # check of the handover in front of it, does not open through a
             # junction in the place of the store directory or of the state
@@ -1736,6 +1891,33 @@ jobs:
             $refusedNames = [regex]::Matches($walk.Output, '(?m)^--build-accounts-walk: ok (opening|renaming to) .* is an invalid name\r?$').Count
             if ($refusedNames -ne $walkInvalidNames) { throw "the walk of the build accounts refused $refusedNames names, not $walkInvalidNames" }
             if (Test-Path -LiteralPath $walkScratch) { throw 'the walk of the build accounts left its trees' }
+
+            # The calls that read and write a COM limit's value, run on a key
+            # made for the check and never on the machine's own, for each
+            # limit: a value that is not there and is no policy value, a key
+            # that is not there, a value of another type, the bytes of a
+            # descriptor, bytes that are no descriptor, two descriptors whose
+            # parts lie past the bytes given, which the check of each part
+            # against the bytes refuses, and a write to a key that is not
+            # there.
+            $comKeyRun = Invoke-Native $suite @('--build-accounts-com-key', $comKeyScratch)
+            if ($comKeyRun.ExitCode -ne 0) { throw "the checks of the COM limits in a key of their own exited $($comKeyRun.ExitCode)" }
+            $comKeyChecks = @(
+              'a value that is not there reads as absent and is no policy value',
+              'a key that is not there reads as absent and holds no policy value',
+              'a value of another type is told by its type and counts as set by policy',
+              'the bytes of a security descriptor are written and read back as they were',
+              'bytes that are no security descriptor are refused and leave the value as it was',
+              'a descriptor whose parts lie past the bytes given is refused by the check within them and leaves the value as it was',
+              'a descriptor whose length fits the bytes given and whose group runs past them is refused by the check within them and leaves the value as it was',
+              'a write to a key that is not there fails and does not make the key'
+            )
+            foreach ($limit in $comLimits) {
+              foreach ($result in $comKeyChecks) {
+                Assert-Match "the checks of the COM limits in a key of their own, $($limit.Name): $result" $comKeyRun.Output ('(?m)^--build-accounts-com-key: ok ' + [regex]::Escape("$($limit.Name): $result") + '\r?$')
+              }
+            }
+            if (Test-Path -LiteralPath "HKLM:\$comKeyScratch") { throw 'the checks of the COM limits in a key of their own left the key' }
 
             # A symbolic link at the name the new password file is written
             # under, as an install that stopped may have left, is deleted as
@@ -1801,6 +1983,7 @@ jobs:
             Assert-GroupRights 'the install'
             Assert-Denials 'the install' $true
             Assert-DenialProtection 'the install'
+            Assert-ComDenials 'the install' $comEntriesBefore
             if ((Get-Sddls $beneath) -ne $beneathBefore) { throw 'the install changed the access lists below the four directories' }
             'ok    the access lists below the four directories are as they were'
             $passwords = @(Read-Passwords 'the install' $defaultAccounts)
@@ -1861,6 +2044,7 @@ jobs:
             Assert-GroupRights 'the second install'
             Assert-Denials 'the second install' $true
             Assert-DenialProtection 'the second install'
+            Assert-ComDenials 'the second install' $comEntriesBefore
             $reset = @(Read-Passwords 'the second install' $fewerAccounts)
             for ($index = 0; $index -lt $fewerAccounts; $index++) {
               if ($reset[$index] -ceq $passwords[$index]) { throw "the second install kept the password of nixbld$($index + 1)" }
@@ -2155,6 +2339,17 @@ jobs:
             # An uninstall that names the store, which hands it back where
             # the service is already gone, and is refused for another store
             # than the service's.
+            # An entry that denies another group each right of a COM limit,
+            # first in its list, is the machine's, not the install's: the
+            # install puts its own before it, and the uninstall takes only its
+            # own out, which leaves each value as it was planted.
+            foreach ($limit in $comLimits) {
+              $plant = Get-ComDescriptor $limit
+              $plant.DiscretionaryAcl.InsertAce(0, (New-Object System.Security.AccessControl.CommonAce([System.Security.AccessControl.AceFlags]::None, [System.Security.AccessControl.AceQualifier]::AccessDenied, $limit.Right, $guestsSid, $false, $null)))
+              Set-ComLimit $limit $plant
+            }
+            $comExpected = Get-ComLimits
+            $comEntriesBefore = Get-ComEntries
             $installedAgain = Invoke-Native $installed @('daemon', 'install', '--store', $store)
             if ($installedAgain.ExitCode -ne 0) { throw "the daemon install after the uninstall failed with $($installedAgain.ExitCode)" }
             Assert-Match 'the install after an uninstall registers the service' $installedAgain.Output '^Registered the service nova-nix'
@@ -2165,6 +2360,41 @@ jobs:
             Assert-GroupRights 'the install after an uninstall'
             Assert-Denials 'the install after an uninstall' $true
             Assert-DenialProtection 'the install after an uninstall'
+            Assert-ComDenials 'the install after an uninstall' $comEntriesBefore
+
+            # Entries for the group itself that the install did not write, put in
+            # front of its own, which is then no longer first: a denial of the
+            # rights to execute and to execute remotely (0x5), and an allowance
+            # of all of them.  The denial's mask is of the new format, as the
+            # install's own entry is: a mask of 1 is of the old format, which
+            # cannot be mixed with the new, and an install refuses a value that
+            # holds it.  Another install puts its own entry first again, keeps
+            # both and changes no other.  Each value is put back byte for byte
+            # afterwards, so that the uninstall below finds what the install
+            # after the uninstall left.
+            $groupSidObject = New-Object System.Security.Principal.SecurityIdentifier($buildGroupSid)
+            $installedBytes = @{}
+            foreach ($limit in $comLimits) {
+              $installedBytes[$limit.Name] = Get-ComBytes $limit
+              $plant = Get-ComDescriptor $limit
+              $plant.DiscretionaryAcl.InsertAce(0, (New-Object System.Security.AccessControl.CommonAce([System.Security.AccessControl.AceFlags]::None, [System.Security.AccessControl.AceQualifier]::AccessAllowed, $limit.Right, $groupSidObject, $false, $null)))
+              $plant.DiscretionaryAcl.InsertAce(0, (New-Object System.Security.AccessControl.CommonAce([System.Security.AccessControl.AceFlags]::None, [System.Security.AccessControl.AceQualifier]::AccessDenied, 0x5, $groupSidObject, $false, $null)))
+              Set-ComLimit $limit $plant
+            }
+            $plantedEntries = Get-ComEntries
+            $repeated = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+            if ($repeated.ExitCode -ne 0) { throw "the daemon install over entries for the group that are not its own failed with $($repeated.ExitCode)" }
+            foreach ($limit in $comLimits) {
+              $held = @($plantedEntries[$limit.Name])
+              $denies = '{0} {1} {2} {3}' -f 'AccessDenied', $buildGroupSid, $limit.Right, 'None'
+              $want = @($denies) + @($held[0], $held[1]) + @($held | Select-Object -Skip 3)
+              $entries = @((Get-ComDescriptor $limit).DiscretionaryAcl | ForEach-Object { Format-ComEntry $_ })
+              if (($entries -join '; ') -ne ($want -join '; ')) { throw "an install over entries for $groupName that are not its own left $($limit.Name) as $($entries -join '; '), not $($want -join '; ')" }
+            }
+            "ok    an install over entries for $groupName that are not its own put its entry first and changed no other"
+            foreach ($limit in $comLimits) {
+              Write-ComBytes $limit $installedBytes[$limit.Name]
+            }
             $elsewhere = Invoke-Native $installed @('daemon', 'uninstall', '--store', $other)
             Assert-Refused 'an uninstall for another store' $elsewhere ('installed for the store ' + [regex]::Escape($store))
 
@@ -2305,6 +2535,17 @@ jobs:
               }
             }
             Remove-Item -LiteralPath $sourceKey -ErrorAction SilentlyContinue
+            # The COM limits go back to the values the runner had, as bytes,
+            # or to none, where a check planted an entry in them.
+            if (Test-Path -Path variable:comOriginal) {
+              foreach ($limit in $comLimits) {
+                if ($null -eq $comOriginal[$limit.Name]) {
+                  if ($null -ne (Get-ComBytes $limit)) { Remove-ComLimit $limit }
+                } else {
+                  Write-ComBytes $limit $comOriginal[$limit.Name]
+                }
+              }
+            }
             # A junction is removed itself, so that removing the store does
             # not follow it.
             if ([IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
@@ -2316,21 +2557,22 @@ jobs:
       # daemon as a service and install it remove their own; this removes
       # any a run that ended early left, by the name prefixes the checks
       # give them (test/Test/WindowsSandbox.hs, which the daemon pipe's
-      # checks use too), nova-nix-ci- for the daemon's test service, the
-      # installed service's own name and the Event Log source it
-      # registers, nnuser for the standard user the install check runs a
-      # task as, the directories under Program Files the service, sandbox
-      # helper and install checks make, nixbld for the build accounts the install
-      # makes and the entries that hide them from the sign-in screen, and
-      # the group's name, which the checks' other groups, the empty one
-      # among them, share the nnslot prefix with.  A service that does not
-      # stop when asked has its process ended, so that it can be deleted.
-      # It leaves such an account's or service's rights on its SID, and the
-      # entries that deny the group creating in four directories, which the
-      # discarded runner takes with it.  Windows PowerShell carries the
-      # LocalAccounts module itself, where PowerShell 7 loads it through a
-      # compatibility session, and sc.exe deletes a service, for which it
-      # has no cmdlet.
+      # checks use too), nova-nix-ci- for the daemon's test service,
+      # nova-nix-ci-com- for the registry key below HKLM\SOFTWARE that the
+      # COM limit checks make, the installed service's own name and the
+      # Event Log source it registers, nnuser for the standard user the
+      # install check runs a task as, the directories under Program Files
+      # the service, sandbox helper and install checks make, nixbld for the
+      # build accounts the install makes and the entries that hide them
+      # from the sign-in screen, and the group's name, which the checks'
+      # other groups, the empty one among them, share the nnslot prefix
+      # with.  A service that does not stop when asked has its process
+      # ended, so that it can be deleted.  It leaves such an account's or
+      # service's rights on its SID, and the entries that deny the group
+      # creating in four directories, which the discarded runner takes with
+      # it.  Windows PowerShell carries the LocalAccounts module itself,
+      # where PowerShell 7 loads it through a compatibility session, and
+      # sc.exe deletes a service, for which it has no cmdlet.
       - name: Remove leftover build accounts and test services (Windows)
         if: always() && runner.os == 'Windows'
         shell: powershell
@@ -2373,6 +2615,10 @@ jobs:
             Where-Object { $_.Name -like 'nova-nix-install-*' -or $_.Name -like 'nova-nix-ci-*' }) | ForEach-Object {
             "removing the leftover directory $($_.FullName)"
             Remove-Item -LiteralPath $_.FullName -Recurse -Force
+          }
+          @(Get-Item -Path 'HKLM:\SOFTWARE\nova-nix-ci-com-*' -ErrorAction SilentlyContinue) | ForEach-Object {
+            "removing the leftover registry key $($_.Name)"
+            Remove-Item -LiteralPath $_.PSPath -Recurse -Force
           }
           # The runner has no nixbld group of its own, so one here is the
           # checks'.

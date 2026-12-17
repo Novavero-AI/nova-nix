@@ -91,7 +91,8 @@
 -- walks the store ("Nix.Daemon.BuildAccounts" says what is removed), each
 -- only where nova-nix made it.  A password file that cannot be removed is
 -- reported and the rest is removed; where no store is known the file is left,
--- and that is said too.  Any other failure to remove the build accounts
+-- and that is said too, and so is a COM limit whose value holds no
+-- descriptor to look in, which is left as it is.  Any other failure to remove the build accounts
 -- stops the uninstall, and says the service is left stopped.  The store is
 -- then handed back: in the store's root and every node in it, the service is
 -- replaced by the user who runs the uninstall in the access list, and in the
@@ -357,8 +358,8 @@ data Removal
 -- for, a service that did not stop in time, a store that cannot be handed
 -- back, or a build account that could not be removed, which says the
 -- service is left stopped.  A password file that could not be removed, or
--- that was not looked for for want of a store, does not stop it: what it
--- left is in the result.  A failure of a call to Windows is thrown as the
+-- that was not looked for for want of a store, or a COM limit that holds no
+-- descriptor to look in, does not stop it: what it left is in the result.  A failure of a call to Windows is thrown as the
 -- error it is.
 uninstallService :: Maybe FilePath -> IO (Either Text Removal)
 
