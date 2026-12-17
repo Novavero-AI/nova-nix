@@ -24,12 +24,13 @@ local `nixbld` group gets the layout for build accounts
 as a Windows service when the Service Control Manager starts it, and
 `nova-nix daemon install` registers it as one that runs as
 `NT SERVICE\nova-nix`, keeps the store
-([Windows](windows.md#the-daemon-and-the-service)), and makes the group
-`nixbld` and the build accounts in it ([The build accounts the install
-makes](#the-build-accounts-the-install-makes)); the service it registers
-does not yet hold the two privileges, so it does not yet build as one of
-them, and the second pool of accounts and the network rule are designed
-and not built ([What is open](#what-is-open)).
+([Windows](windows.md#the-daemon-and-the-service)), and makes the groups
+`nixbld` and `nixfod`, the build accounts in them and the filters that stop
+the sockets of `nixbld` ([The build accounts the install
+makes](#the-build-accounts-the-install-makes), [The network
+rule](#the-network-rule)); the service it registers does not yet hold the
+two privileges, so it does not yet build as one of them ([What is
+open](#what-is-open)).
 
 ## What a build may reach
 
@@ -54,17 +55,20 @@ What it may not reach, and what keeps it out:
 | reach the user's TEMP, profile or APPDATA, a file only the user may read, the user's registry hive or the user's processes | running as an account that is not the user |
 | open another build's window station | each logon having a station of its own ([The slot's logon](#the-slots-logon-and-its-window-station)) |
 | leave a process running once it ends | the job, and the sweep of the slot's processes, within its limit ([The sweep](#the-sweep)) |
-| reach the network, unless it is fixed-output | filters on the `nixbld` group (designed, [The network rule](#the-network-rule)) |
+| bind, connect, accept or receive on a socket of its own, loopback included, unless it is fixed-output | persistent filters on the `nixbld` group, which the accounts of fixed-output builds are not in ([The network rule](#the-network-rule)); what a service does for it is open ([What is open](#what-is-open)) |
 | create a file or a directory at the system drive's root, in ProgramData, in Public or in `Windows\Temp` | deny entries for `nixbld` ([The build accounts the install makes](#the-build-accounts-the-install-makes)) |
 
-The user is whoever asked for the build. Each row above the network's is pinned
-by the Windows account checks, which a builder runs as a slot account
-against the CI runner's own user ([How a build runs](#how-a-build-runs)
-says how CI runs them); the user's processes only at High integrity
-([What is open](#what-is-open)). The last row holds where `nova-nix daemon
-install` has added the entries, and in the four directories they name
-alone: a build account may create in any other directory whose list lets
-Users create there ([What is open](#what-is-open)).
+The user is whoever asked for the build. The Windows account checks run a
+builder as a slot account against the CI runner's own user ([How a build
+runs](#how-a-build-runs) says how CI runs them), and each check's name in
+[`test/Test/WindowsSandbox.hs`][checks] says what it pins; the user's
+processes are kept out only at High integrity ([What is
+open](#what-is-open)). The network's row holds for a build that runs as a
+slot, which the service `nova-nix daemon install` registers does not yet do,
+and where the install has added the filters; the last row holds where it has
+added the entries, and in the four directories they name alone: a build
+account may create in any other directory whose list lets Users create there
+([What is open](#what-is-open)).
 
 ## Why build accounts
 
@@ -107,9 +111,10 @@ bash, runs gcc when gcc has a console, writes the store through its group's
 entry, and is refused everything of the user's and of other builds' that
 the table names. Its token is lowered to the Low integrity level, and still
 runs MSYS2's bash, gcc and Python there. It is a local account per build
-slot in the local group `nixbld`, as upstream's Linux builds run as
-`nixbld` users ([Build users](store-and-builds.md#build-users)), named
-`nixbld1` to `nixbldN`. The service logs a slot on with `LogonUserW`, as a
+slot in a local group, `nixbld` for a build that is not fixed-output and
+`nixfod` for a fixed-output one, as upstream's Linux builds run as `nixbld`
+users ([Build users](store-and-builds.md#build-users)), named `nixbld1` to
+`nixbldN` and `nixfod1` to `nixfodM`. The service logs a slot on with `LogonUserW`, as a
 batch logon with the slot's password, which takes the batch logon right on
 the slot's account. Starting the builder under the token that returns
 (`CreateProcessAsUserW`) takes `SeAssignPrimaryTokenPrivilege` and
@@ -141,8 +146,13 @@ service does not start builders itself.
 The CI step "The sandbox helper runs builds as build accounts, checked as
 a service (Windows)" in [`ci.yml`][ci] plays the service's part. As the
 runner's administrator it makes a `nixbld` group, two slot accounts in it
-named `nixbld1` and `nixbld2` with the batch logon right, an administrator
-account in no group of build accounts, two accounts in none that each hold
+named `nixbld1` and `nixbld2` with the batch logon right, a `nixfod` group
+with two such accounts, `nixfod1` and `nixfod2`, one more account in each
+group, which only the checks of what the system does for a build use, since
+the system's services may keep a logon session of an account they acted
+for, the filters that stop the sockets of `nixbld`, a listener on the loopback address over IPv4
+and over IPv6, which CI's runner has, a file shared through the machine's
+own SMB server, an administrator account in no group of build accounts, two accounts in none that each hold
 a privilege a standard user does not (one that raises a logon's integrity
 level and one that does not), an account in a group of its own, and a
 test service running as its virtual account, which runs the helper from a
@@ -153,10 +163,11 @@ starts the service, whose checks log each slot on as the service does, hand its 
 to the helper by duplication and run the helper over the plans
 [`renderWindowsPlan`][sandbox-hs] writes, with the test suite itself as
 the builder, and then build a derivation through `Nix.Builder` as the
-service does, in a store of their own with the two slots' passwords in its
-password file. It removes the service, the accounts, their rights and the
-group however the checks end. The checks, `accountCheckList`,
-`storeAccountChecks`, `slotChecks` and `buildChecks` in
+service does, in a store of their own with the slots' passwords in its
+password file. It removes the service, the accounts, their rights, the
+filters and the groups however the checks end. The checks,
+`accountCheckList`, `storeAccountChecks`, `slotChecks`, `networkChecks`,
+`systemChecks` and `buildChecks` in
 [`test/Test/WindowsSandbox.hs`][checks], pin each behaviour of the helper,
 the service's part and the store below.
 
@@ -357,10 +368,11 @@ refuses a slot each of the four differs, as CI's checks show it:
   machine is a network logon, which the denied network logon right an
   install gives the group refuses too, and the checks' accounts hold no
   such right. The service reads both limits and the policy key when it
-  starts, and warns where the entry is not first in both or a policy sets
-  either, and again before each slot's logon, where it refuses the build: a
-  build is not made as a slot where the limits do not deny the group. A
-  change of the limits while a build runs is not seen until the next logon.
+  starts, and warns where the entry is missing from either limit or is
+  behind an entry that allows, or a policy sets either, and again before
+  each slot's logon, where it refuses the build: a build is not made as a
+  slot where the limits do not deny the group. A change of the limits while
+  a build runs is not seen until the next logon.
 - **The Low integrity level** refuses Secondary Logon: a process of a slot's
   account at Low integrity is refused a process started through the
   service, with Win32 error 5 (access denied), and one at Medium integrity,
@@ -450,11 +462,16 @@ privileges, not an unsupported platform.
 
 ### The pool
 
-The slots are the members of the local group `build-users-group` names
-that are build accounts, in the order Windows lists them, as upstream's
-build users are the members of its group: those named `nixbldN` that the
-password file holds a password for. A member of the group that is neither,
-an administrator's own account put there, is passed over and never logged
+A build takes its slot from the pool its derivation's kind names: a
+fixed-output derivation from the local group `nixfod`, and every other
+from the group `build-users-group` names, `nixbld` by default, so that
+neither kind waits for the other's slots. The fixed-output pool's group is
+always `nixfod`, and `build-users-group` names the other's alone. A pool's
+slots are the members of its group that are build accounts, in the order
+Windows lists them, as upstream's build users are the members of its group:
+those named for the group, `nixbldN` or `nixfodN`, that the password file
+holds a password for. A member of the group that is neither, an
+administrator's own account put there, is passed over and never logged
 on. The pool is the directory `userpool` in the store's state directory,
 beside the password file, which only the service, SYSTEM and
 Administrators may open. It is the store's: one service serves one store
@@ -785,16 +802,16 @@ does a user's own store on a machine that has one. Where the machine has
 the group and nova-nix runs as the service's virtual account, the service
 keeps the store, and a store directory it creates is laid out for build
 accounts ([`StoreAccounts`][access]). Every registered path gets a
-valid path's owner and list on either kind of machine. The lists name
-`nixbld` alone; `nixfod` is the network rule's
-([The network rule](#the-network-rule)). The descriptors
-are golden SDDL strings in [`test/Test/Store.hs`][store-tests].
+valid path's owner and list on either kind of machine. The lists name each
+of the groups `nixbld` and `nixfod` that the machine has, and treat them
+alike. The descriptors are golden SDDL strings in
+[`test/Test/Store.hs`][store-tests].
 
 ### The store directory
 
 Its protected access list applies to the directory alone and passes nothing
 down: full control for the service, SYSTEM and Administrators, read and
-execute for Users, and for `nixbld` the right to create files and
+execute for Users, and for each build group the right to create files and
 directories and nothing else (`FILE_ADD_FILE`, `FILE_ADD_SUBDIRECTORY`,
 traverse, read attributes and synchronize, `0x1000a6`). A build can add an
 entry, its output, but cannot delete, rename or change another's, nor
@@ -824,7 +841,8 @@ store back by replacing the service's entry with the user's. The next
 install replaces the owner, the list and the label whatever the directory
 holds, and does not refuse the store for what it holds. The service checks
 for both before it logs a slot on, and refuses the build, saying the store was not handed to
-a service by `nova-nix daemon install`, where either is missing: an account that holds the privileges that start a build
+a service by `nova-nix daemon install`, where either is missing: an account
+that holds the privileges that start a build
 as another account but keeps a store of its own, SYSTEM, LocalService or
 NetworkService, is refused so, and not by a build that cannot create its
 output. A single-user store whose directory grants the group rights to
@@ -869,7 +887,7 @@ and the store's modification time, and then each node, in one call through
 its handle, the service as its owner, a protected access list and an empty
 label list ([`validPathSddl`][access]). The list is full control for the
 service, SYSTEM and Administrators, read and execute for Users and
-`nixbld`, and read-control alone for OWNER RIGHTS, which takes the place of
+each build group, and read-control alone for OWNER RIGHTS, which takes the place of
 the rights a node's owner otherwise holds whatever its list says. A
 directory's entries pass down; a file's or a link's carry no inheritance
 flags, which Windows keeps on no such node. The empty label list takes away
@@ -929,8 +947,9 @@ records.
 
 ## The build accounts the install makes
 
-`nova-nix daemon install` makes the group and the accounts of the slots,
-and `nova-nix daemon uninstall` removes what it made. The header of
+`nova-nix daemon install` makes the groups and the accounts of the slots
+and the filters that stop one group's sockets, and `nova-nix daemon
+uninstall` removes what it made. The header of
 [`src/Nix/Daemon/BuildAccounts.hs`][build-accounts] says what an install
 makes and how one goes wrong, and its `installPlan` and `uninstallPlan` give
 the steps in order; the
@@ -939,18 +958,23 @@ each command checks and refuses. A build runs as one of them where the
 process holds the two privileges ([Who builds as a
 slot](#who-builds-as-a-slot)). An install makes:
 
-- **The group `nixbld`**, with the comment `nova-nix build accounts`. A
-  machine with the group lays out a store directory nova-nix creates for
-  build accounts ([The store's access lists](#the-stores-access-lists)).
-- **The accounts `nixbld1` to `nixbldN`**, as many as `--build-accounts`
-  sets, 32 by default. Each is a member of `nixbld` and is kept off the
-  sign-in screen. Windows puts each account in Users too, and every logon
-  carries Users and Authenticated Users, so a slot's token holds both: what
-  keeps a slot out of a place is an entry that names `nixbld`, which a slot
-  cannot shed.
+- **The groups `nixbld` and `nixfod`**, each with the comment `nova-nix
+  build accounts`: `nixbld` for the builds that are not fixed-output and
+  `nixfod` for the fixed-output ones ([The pool](#the-pool)). A machine with
+  a group lays out a store directory nova-nix creates for its build accounts
+  ([The store's access lists](#the-stores-access-lists)).
+- **The accounts `nixbld1` to `nixbldN` and `nixfod1` to `nixfodM`**, as
+  many as `--build-accounts` and `--fixed-output-accounts` set, 32 and 8 by
+  default: a fixed-output build holds its slot for a download and not for a
+  compile, so its pool is the smaller. Each is a member of the group of its
+  pool and is kept off the sign-in screen. Windows puts each account in
+  Users too, and every logon carries Users and Authenticated Users, so a
+  slot's token holds both: what keeps a slot out of a place is an entry that
+  names its group, which a slot cannot shed.
 - **A password for each account**, random, in the file
   `build-account-passwords` in the store's state directory, `.nova-nix`, one
-  line for each account: its name, a tab and its password. The file is
+  line for each account of both pools, the `nixbld` accounts first: its
+  name, a tab and its password. The file is
   created owned by Administrators, with a protected access list that gives
   SYSTEM and Administrators full control and `NT SERVICE\nova-nix` read
   access, and no other account anything. The list is the file's from the call
@@ -961,7 +985,7 @@ slot](#who-builds-as-a-slot)). An install makes:
   the install reaches the file through handles that follow no link, and
   replaces it by a rename made through a handle on the file it wrote. No
   password is logged, put on a command line or written in a message.
-- **Five rights for the group**, set in the local security policy:
+- **Five rights for each group**, set in the local security policy:
   `SeBatchLogonRight`, which a build's logon is, and
   `SeDenyInteractiveLogonRight`, `SeDenyNetworkLogonRight`,
   `SeDenyRemoteInteractiveLogonRight` and `SeDenyServiceLogonRight`, so that
@@ -969,19 +993,20 @@ slot](#who-builds-as-a-slot)). An install makes:
   Control Manager cannot start a service as a slot. A domain-joined machine can undo this: a Group
   Policy that defines these user rights replaces the local setting at its
   next refresh.
-- **Four entries that deny the group creating**, one in the access list of
+- **Four entries that deny each group creating**, one in the access list of
   each of the root of the system drive, ProgramData, `C:\Users\Public` and
   `%SystemRoot%\Temp`: creating a file and creating a subdirectory, both.
-  An entry is first in its list, since one after an entry that allows the
-  group has no effect, applies to its directory alone and passes nothing
-  down; it is written through a handle to the directory, as the kernel's
+  An entry is ahead of every entry that allows, since one after an entry
+  that allows the group has no effect, and behind only entries that deny,
+  which the other group's are; it applies to its directory alone and passes
+  nothing down; it is written through a handle to the directory, as the kernel's
   call that changes the directory and nothing below it, and the list keeps
   the protection and the inherited entries the directory's had. The entry
   covers the directory itself: a subdirectory of ProgramData, of
   `Windows\Temp` or of Public keeps the right to create that it inherited
   for Users from that directory, which a slot holds through Users.
-- **Two entries that deny the group the machine's COM limits**, one first in
-  the list of each of the values `MachineLaunchRestriction` and
+- **Two entries that deny each group the machine's COM limits**, one ahead of
+  every entry that allows in the list of each of the values `MachineLaunchRestriction` and
   `MachineAccessRestriction` under `HKLM\SOFTWARE\Microsoft\Ole`. COM
   checks these two lists before the access list of any server it starts or
   calls, so an entry that denies a group every right in them refuses that
@@ -998,16 +1023,24 @@ slot](#who-builds-as-a-slot)). An install makes:
   offsets of the parts behind it move with it, so removing it again gives
   back the bytes that were there. A value that is absent is refused: the
   install writes no limit of its own. An entry for the
-  group that is already in the list is moved to the first place, which an
+  group that is already in the list is moved to the head of it, which an
   uninstall removes and an undo of the install does not. The uninstall
   removes only an entry that denies the group exactly these rights.
+- **Twelve filters in the Windows Filtering Platform**, a permit and a block
+  at each of six layers, which stop the sockets of `nixbld` ([The network
+  rule](#the-network-rule)). They are added after the group's entries and
+  before its accounts, in one transaction, with the principals the socket
+  driver allows, which the install reads and prints, and each object's
+  access list lets the service read it.
 
 An install also gives back the slots a build set aside ([A slot set
 aside](#a-slot-set-aside)), which is no change to the machine to undo. The
 service checks the two limits and the policy key itself, when it starts and
-before it logs a slot on, and builds as a slot only where the entry is first
-in both and no policy sets either ([Starting a process outside the
-job](#starting-a-process-outside-the-job)).
+before it logs a slot on, and builds as a slot only where the group's entry
+denies it in both, behind no entry that allows, and no policy sets either
+([Starting a process outside the job](#starting-a-process-outside-the-job)).
+It reads the network rule's filters the same way before it logs a slot of
+`nixbld` on ([The network rule](#the-network-rule)).
 
 Everything that refuses is found before the first change, and a step that
 fails undoes itself and each step before it, the last first, and the
@@ -1022,15 +1055,20 @@ place of the value under `Ole`, so that an entry there would deny the group
 nothing; where a value under `Ole` is absent, or is not a security
 descriptor COM can use (a value of another type, a null or missing access list, an entry that does
 not hold `COM_RIGHTS_EXECUTE`, or the old format of entries, which holds that
-right alone and cannot be mixed with the new); and where a group or an account of these
-names exists that nova-nix did not make: the comment is what says who made
+right alone and cannot be mixed with the new); where the Base Filtering
+Engine, through which the filters are added, cannot be asked, who may open
+the socket driver cannot be read where the filters are to be added, or an
+object under the rule's keys is not what an install makes; and where a group
+or an account of these names exists that nova-nix did not make: the comment is what says who made
 one, and the SID of each group and account is checked just before each
 change, so one that appears after the install looked is not taken for
 nova-nix's. An uninstall removes what an install that stopped left at the
 password file's temporary name, a file, a link or a directory, then the
-password file, the entries, the COM entries, the rights, the accounts and
-the group, and
-leaves a group or an account of these names that nova-nix did not make. It
+password file, the entries, the COM entries, the rights, the accounts, the
+filters of the network rule and the groups, and leaves a group or an
+account of these names that nova-nix did not make. It is refused where the
+Base Filtering Engine cannot be asked and the group `nixbld` or an account
+of it is nova-nix's, since the filters are removed through it. It
 takes every right the group holds, those other parties gave it too, since
 the group is deleted next, and carries on from where an earlier run stopped
 when it is run again. With no service and no `--store` the store is
@@ -1039,37 +1077,130 @@ the uninstall says so.
 
 ## The network rule
 
-The rule is designed and not built. Upstream gives a build the
-network only when it is fixed-output, as the Linux sandbox does here
-([The sandbox](store-and-builds.md#the-sandbox)). On Windows nothing
-decides it: a build account reaches the network, loopback included, as
-any local account does.
+Upstream gives a build the network only when it is fixed-output, as the
+Linux sandbox does here ([The sandbox](store-and-builds.md#the-sandbox)).
+On Windows the rule is the account's: a build that is not fixed-output runs
+as a member of `nixbld`, which twelve persistent filters in the Windows
+Filtering Platform keep from using sockets, and a fixed-output build runs as
+a member of `nixfod`, which no filter names ([The pool](#the-pool)). The
+install adds the filters ([The build accounts the install
+makes](#the-build-accounts-the-install-makes)) and the uninstall removes
+them. What the filters do is stop the build's own sockets: they cannot bind,
+connect, accept or receive. What they do not stop is under [What is
+open](#what-is-open).
 
-The slots are to come in two pools: `nixbld1` to `nixbldN` in `nixbld`
-for builds that are not fixed-output, and `nixfod1` to `nixfodN` in
-`nixfod` for fixed-output ones, so neither kind waits on the other's pool.
-The install makes the first pool, as many accounts as `--build-accounts`
-says, 32 by default and not tied to `max-jobs`
-([The build accounts the install makes](#the-build-accounts-the-install-makes)),
-and not the second. Both groups get the store's entries and the deny
-entries. The install is to add persistent Windows Filtering Platform
-block filters keyed on `nixbld`'s SID, at the ALE connect and
-receive-accept layers for IPv4 and IPv6, leaving loopback alone, in a
-provider and sublayer of nova-nix's own, and the uninstall removes them.
-The service picks a slot from the pool the derivation's kind names, and
-never touches the filtering engine. The rule is the account's, not the
-job's, so it holds whether the service runs or not, and is to hold for a
-process that left its build's job as well, until the sweep ends it.
+There are two filters at each of the six layers where the system authorises
+the use of a socket: a connection made, a connection or datagram accepted,
+and a local address bound, which an implicit bind by a connect or a send
+goes through as well, each for IPv4 and for IPv6. The condition on the
+account behind a socket checks the token against a security descriptor, so a
+token that holds the group fails a check that denies it, in whatever form
+the group takes, a deny-only group of a restricted token included, which an
+entry that allows the group does not match. The two filters are a pair:
 
-In a trial, such a filter on a slot's SID, or on the slots' group, refused
-a build's TCP, by address and by name, dropped its UDP and left its
-loopback open. Two gaps showed, with no fix tried. A `nixbld` build
-still reaches every loopback listener on the machine, other accounts'
-included, since a filter on the far end's account blocks nothing, where
-upstream's private network namespace gives a build a loopback of its own.
-And name resolution stays open: the DNS Client service resolves a name as
-itself, so a build learns addresses and can put data in the names it asks
-for.
+- the permit, of the higher weight, matches a descriptor that denies
+  `nixbld` and then allows the principals that may open the socket driver
+  (`\Device\Afd`), so any token that can make a socket and does not hold
+  the group is permitted;
+- the block matches a descriptor that allows those principals and then
+  `nixbld`, so a token that failed the permit's check passes this one and is
+  blocked, and so is a token that holds the group enabled, whatever the
+  list of principals says.
+
+Neither descriptor carries a mandatory label, which the engine refuses in a
+condition's descriptor, so the check treats it as one of Medium integrity.
+The token of a slot's build is of Low integrity, and the tests that run
+builds as a slot assert that the block holds for it.
+
+Binding is filtered as well as connecting, so a socket of a build cannot
+bind to receive a broadcast or a multicast datagram, or be bound implicitly
+by a send, and the loopback interface is closed to it whole.
+
+The principals are the ones the driver's own access list allows, which the
+install reads from the driver and prints, and which it writes into every
+descriptor, so that a token the driver admits to open a socket is one the
+block's descriptor matches. An access list that is absent, one with an allow
+entry that is not a plain one (a callback, an object or a compound entry),
+and one that allows no one are not read, and the install is refused. A filter
+that stands with other principals than the driver allows now is replaced in
+the same transaction, and the service refuses a build that is not
+fixed-output for as long as they differ. The permit decides only within the
+rule's sub-layer, and a block in another sub-layer still stands against it.
+The sub-layer has the highest weight there is, so that a hard permit of a
+sub-layer evaluated before it cannot win over its block.
+
+The objects are nova-nix's own, a provider and a sub-layer found by fixed
+keys and listed under the name `nova-nix build accounts network rule`. The
+provider names the service `nova-nix`: the engine disables the filters of a
+provider at its start unless the service the provider names starts
+automatically. The permit's weight is 15 and the block's 14, so within the
+sub-layer the permit is evaluated first. Persistent filters outlive a
+restart: the Base Filtering Engine loads them when it starts, and the service
+refuses a build that is not fixed-output while it cannot read them. They are
+the account's and not the job's, so they hold whether the service runs or
+not, and for a process that left its build's job, until the sweep ends it.
+
+The engine's default security lets an account that is not an administrator
+open the engine and have a connection classified, and read nothing. So each
+object the install makes carries an access list that lets the service read
+it (`FWPM_ACTRL_READ`) beside Administrators and SYSTEM, which have all
+rights, and an object whose list is anything else counts as changed.
+
+The install adds what is missing in one engine transaction, so that a
+failure leaves the engine as it was, and the undo of the step removes only
+what it added. It is refused where an object under the rule's keys is not
+what an install makes: a filter that was changed, one that names another
+group, a provider that names another service or is disabled, or a sub-layer
+of another weight, provider or persistence. The uninstall removes every
+object under the rule's keys, one that was changed too, after the accounts of
+`nixbld` and before the group, so that no account is ever without it; where
+the engine cannot be asked, it is refused if the group or an account of it is
+nova-nix's, and goes on otherwise.
+
+The service never modifies the engine. It opens it as itself and reads each
+object by its key, at start and before it logs a slot of `nixbld` on, as it
+reads the machine's COM limits, and refuses a build that is not fixed-output,
+saying why, where a part of the rule is missing or was changed, where a
+filter names another group or allows other principals than the driver does
+now, where the provider is disabled or the sub-layer is not as an install
+makes it, or where the engine cannot be asked, saying access denied where
+that is what it answered. It refuses the build too where the machine's
+setting `EveryoneIncludesAnonymous`, under
+`HKLM\SYSTEM\CurrentControlSet\Control\Lsa`, is on, or cannot be read: the
+setting puts Everyone in the token of an anonymous logon, which the permit
+matches and the filters take for no build account's, so a build that
+impersonates one could use the network, and the refusal names the setting. A
+slot's logon is refused unless its token holds the group of its pool as a
+mandatory, enabled group and no group of the other pool. A fixed-output build
+is not asked about the rule.
+
+What a build that is not fixed-output cannot do is make a socket of its own
+bind, connect over TCP to a public address or to a listener on the loopback
+address, over IPv4 or IPv6, its own included, accept a connection, or receive
+a datagram, and a thread of it that impersonates the anonymous token
+connects no more: a socket made before the impersonation is blocked at the
+connection, and the system refuses to make one under that token, as under
+one whose every group is deny-only. A fixed-output build is under no filter:
+it reaches the network as upstream's does.
+
+Two other ways to the network are closed by the system and not by the rule.
+An echo request, made through `IcmpCreateFile` and `IcmpSendEcho`, fails with
+access denied for a slot of either pool, a slot of `nixfod` included, and
+the call that creates a child in an AppContainer with the internet
+capability, of either kind, answers it the same, so a build cannot start
+one to use the capability. The checks assert both answers for each pool,
+and the service's own request is answered.
+
+Where this differs from upstream: upstream's sandbox gives a build that is
+not fixed-output a network namespace of its own, whose loopback its processes
+can use to reach each other. A filter on the account cannot tell a build's
+own loopback from the machine's or another account's, so no socket of a build
+that is not fixed-output on Windows reaches the loopback address. What other
+accounts do for a build is not stopped ([What is open](#what-is-open)).
+Which builds get the network is also the pool's, and so the derivation's kind
+alone: upstream gives it too to a build under `sandbox = false`, one relaxed
+with `__noChroot` and one marked `__impure`, which on Windows run as
+`nixbld` and get none.
 
 Rejected:
 
@@ -1079,9 +1210,11 @@ Rejected:
   live in the service's state: a dynamic session's filters go when the
   service ends, even mid-build, and a persistent one has to be put back
   after a crash.
-- **Windows Firewall rules.** Their interfaces are for administrators,
-  which the service is not, and they act only while the firewall's
-  profiles are on.
+- **Windows Firewall rules.** They act only while the firewall's profiles
+  are on, which the engine's own filters do not depend on.
+- **A single block per layer on the group.** A restricted token in which the
+  group is deny-only does not match a filter that allows the group, so the
+  process it was made for would not be blocked.
 - **An AppContainer**, which denies the network unless a capability grants
   it, but runs no TinyCC image ([Why build accounts](#why-build-accounts)).
 
@@ -1113,6 +1246,36 @@ install is not to grant them until the gaps below are closed:
   survivor fails the build before its outputs are scanned ([A slot set
   aside](#a-slot-set-aside)), so the stall is possible only for a holder
   those checks miss.
+- **A build can send data out and take data in through name resolution.**
+  The filters do not stop it: the DNS Client service resolves a name as
+  itself, so a build that is not fixed-output reaches the machine's resolver
+  through it, and a name it asks for goes to the network. A build can send
+  data out in the names, and the answers carry data back, in the text
+  records and in the addresses. A check asserts that a name resolves from a
+  slot, so that a change in what is open shows.
+- **The system acts for a build in a few ways that are not a socket of its
+  own.** The WebClient service reaches a server for WebDAV, where it runs,
+  and the WinHTTP proxy auto-discovery service fetches a script for a caller
+  that asks. A check asserts that a file read over SMB from the loopback
+  address is refused to a slot of either pool, as network access denied. The
+  rule is not what refuses it, since a slot of `nixfod` is refused alike.
+  What does is not shown: the denied network logon right an install gives
+  each group is not among what the checks' accounts hold. A read from
+  another machine is not tried. The Background Intelligent Transfer Service and the
+  Task Scheduler are shown to refuse a process for a build, and not why
+  ([Starting a process outside the job](#starting-a-process-outside-the-job)),
+  so what they could carry for it is not known.
+- **A fixed-output build that runs at the same time can carry data for a
+  build that is not.** The filters see sockets, and a named pipe in the
+  session of the service or a Unix domain socket between two accounts is not
+  one, so a slot of `nixfod` that has the network can relay it for a slot of
+  `nixbld`.
+- **The filters decide within their own sub-layer.** Its weight is the
+  highest a sub-layer has, so a hard permit of a sub-layer evaluated before it
+  cannot win, and a sub-layer of the same weight, which another product may
+  add, has no documented order against it. Whether the filters hold across a
+  restart of the machine is not tested: the provider names the service so that
+  the engine keeps them enabled, and nothing checks that it does.
 - **The sweep passes over a process it cannot open or whose token it cannot
   query.** A process of the build that gives itself an access list granting
   the service nothing is not ended ([The sweep](#the-sweep)): the logon
@@ -1138,14 +1301,11 @@ install is not to grant them until the gaps below are closed:
   logon, which asks about the account's other sessions, naming the logon
   that failed, and the slot stays in the pool.
 
-Not built: the `nixfod` group and its accounts, and the network rule's
-filters, which the install is to add and the uninstall to remove; the
-daemon's serving a client it does not trust a program or a
+Not built: the daemon's serving a client it does not trust a program or a
 builtin that decodes data the client supplies, which it refuses on Windows
 whatever its builds run as; the probe that the service and its slots are
-there; the pool a build's kind names; a Windows test that pins the refusal
-under `sandbox-fallback = false`; a build of nova-pkgs in the sandbox; and
-the network rule.
+there; a Windows test that pins the refusal under `sandbox-fallback =
+false`; and a build of nova-pkgs in the sandbox.
 
 Not designed:
 
@@ -1155,9 +1315,10 @@ Not designed:
   starts and before each slot's logon, and refuses the build then, so a
   policy that appears while a build runs is seen at the next logon and not
   before.
-- **A group deleted by hand.** The uninstall finds the group by name, so if
-  an administrator deleted `nixbld` by hand, its deny entries and rights stay
-  on the unresolvable SID.
+- **A group deleted by hand.** The uninstall finds each group by name, so if
+  an administrator deleted `nixbld` or `nixfod` by hand, its deny entries and
+  rights stay on the unresolvable SID, and the filters of the network rule
+  stay on `nixbld`'s.
 - **A directory other than the four that grants Users the right to
   create.** A slot's token carries Users, and the deny entries are in the
   access lists of four directories and apply to each alone, so a directory

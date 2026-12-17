@@ -160,6 +160,21 @@ exceptions noted below.
   process holds the privileges that start a process as another account
   (SYSTEM, LocalService and NetworkService do): it then runs it as a build
   account, as upstream's root runs one as a build user.
+- A socket of a build that is not fixed-output cannot bind, connect, accept or
+  receive on Windows, loopback included, where the service builds as a build
+  account. Upstream's sandbox gives it a loopback of its own, which its
+  processes can use to reach each other; a filter on a build account cannot
+  tell that from the machine's loopback, so the filters that stop the sockets
+  stop all of it. What other accounts do for the build is not stopped: name
+  resolution, which carries data both ways. [The Windows
+  sandbox](../architecture/windows-sandbox.md#the-network-rule) describes the
+  filters.
+- On Windows the network follows the derivation's kind alone: a fixed-output
+  build runs as a build account of the group `nixfod`, which is not filtered,
+  and any other build as one of `nixbld`, which is. Upstream gives the network
+  to a build under `sandbox = false`, to one relaxed with `__noChroot` and to
+  an `__impure` one as well, which on Windows get none. The difference fails
+  closed: no build is given a network that upstream withholds.
 - A daemon on Windows ignores a client's `build-users-group`, trusted or not,
   and warns of it. Upstream's daemon applies a trusted client's, which would
   let a client change who builds.

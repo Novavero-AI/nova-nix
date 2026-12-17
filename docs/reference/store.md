@@ -66,12 +66,18 @@ removes the service and gives the store back to you, and with `--store DIR` give
 already removed. The [command-line reference](https://novavero.ai/docs/nova-nix/cli)
 says what each command checks, refuses and changes.
 
-The install also makes the local group `nixbld` and the accounts `nixbld1`,
-`nixbld2` and on in it, which builds are to run as; `--build-accounts` sets
-how many. Their passwords are in `.nova-nix\build-account-passwords` in the
-store directory, readable by Administrators, SYSTEM and the service alone. A
-domain controller, and a group or an account of those names that nova-nix did
-not make, are refused before anything changes. Builds do not yet run as these accounts
+The install also makes the local groups `nixbld` and `nixfod` and the accounts
+in them, `nixbld1`, `nixbld2` and on for builds that are not fixed-output and
+`nixfod1` and on for fixed-output builds, which builds are to run as;
+`--build-accounts` and `--fixed-output-accounts` set how many of each. Their
+passwords are in `.nova-nix\build-account-passwords` in the store directory,
+readable by Administrators, SYSTEM and the service alone. It adds filters to
+the Windows Filtering Platform that stop the sockets of `nixbld`, so that
+where a build that is not fixed-output runs as one of these accounts, its
+sockets cannot bind, connect, accept or receive; name resolution and what the
+system does for a build are not stopped. A domain controller, a group or an account of those names that
+nova-nix did not make, and a machine whose Base Filtering Engine is not
+running, are refused before anything changes. Builds do not yet run as these accounts
 ([The Windows sandbox](../architecture/windows-sandbox.md#the-build-accounts-the-install-makes)).
 The install also gives the store directory the owner, the access list and the
 label of a store the service keeps, which name the build accounts' groups,
