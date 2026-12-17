@@ -4710,7 +4710,9 @@ testNixConfig = do
         assertEqual "nbsp-bool" (Left "Boolean setting 'pure-eval' has invalid value 'true\xA0'") (ncPureEval <$> resolveTexts ["pure-eval = true\xC2\xA0"]),
       -- Bytes with no UTF-8 reading in a setting.
       runTest "a comment and an unknown setting holding a byte with no UTF-8 reading are never decoded" $
-        assertEqual "bytes-ignored" (Right ["https://a"]) (substitutersOf Map.empty [] (Just ("max-jobs = " <> latin1 <> "\nsubstituters = https://a # " <> latin1))),
+        -- nova-nix #1037 adds @max-jobs@ as a known scalar setting, so
+        -- an unknown-setting probe here uses a name no setting ever has.
+        assertEqual "bytes-ignored" (Right ["https://a"]) (substitutersOf Map.empty [] (Just ("nonesuch-setting = " <> latin1 <> "\nsubstituters = https://a # " <> latin1))),
       runTest "a list setting holding a byte with no UTF-8 reading is refused under its own name" $
         let expected = "setting 'substituters' has invalid value 'https://caf\xFFFD.example': not valid UTF-8"
          in assertEqual "list-bytes" (Left expected) (substitutersOf Map.empty [] (Just ("extra-binary-caches = https://" <> latin1 <> ".example"))),
@@ -6245,7 +6247,9 @@ testConfigBytesCLI = do
             (const (expectImpure "conf-dir-decoy" (decoyDir </> confName) "")),
         envCase
           "CLI NIX_CONFIG holding such a byte in a comment and an unknown setting applies the rest"
-          ("max-jobs = " <> latin1 <> "\npure-eval = true # " <> latin1 <> "\n")
+          -- nova-nix #1037 adds @max-jobs@ as a known scalar setting,
+          -- so an unknown-setting probe uses a name no setting ever has.
+          ("nonesuch-setting = " <> latin1 <> "\npure-eval = true # " <> latin1 <> "\n")
           (expectPure "env-bytes-ignored" noConfDir),
         envCase
           "CLI NIX_CONFIG holding such a byte in a list setting is refused"

@@ -472,6 +472,12 @@ data BuildConfig = BuildConfig
     -- derivation that requires one no machine advertises is refused in
     -- upstream's words ('MissingSystemFeatures' in 'BuilderRefusalReason').
     bcSystemFeatures :: !(Set Text),
+    -- | Upstream's @max-jobs@: the number of local builds that run at
+    -- once.  At 0 every local build is refused in upstream's words
+    -- ('LocalBuildsDisabled' in 'BuilderRefusalReason').  nova-nix
+    -- reads the value for upstream parity but schedules a single
+    -- builder at a time whatever the setting; only 0 is acted on.
+    bcMaxJobs :: !Word32,
     -- | Launchers for derivations whose @system@ this machine cannot execute
     -- directly, keyed by that system string exactly as
     -- 'Nix.Derivation.platformToText' spells it (@x86_64-windows@ -> a wine
@@ -645,6 +651,7 @@ defaultBuildConfig dir =
       bcCores = baselineCores,
       bcExtraPlatforms = Set.fromList (extraPlatforms currentPlatform (plainMachine currentPlatform)),
       bcSystemFeatures = Set.empty,
+      bcMaxJobs = 1,
       bcExecWrappers = Map.empty,
       bcUnpackLimits = defaultUnpackLimits,
       bcFetchRetry = defaultFetchRetryPolicy,
@@ -3938,11 +3945,18 @@ builderRefusalFor config drv = case builderRefusalReasonsFor config drv of
 -- upstream's order.
 builderRefusalReasonsFor :: BuildConfig -> Derivation -> [BuilderRefusalReason]
 builderRefusalReasonsFor config drv =
-  admissionReasons <> platformReasons <> featureReasons
+  admissionReasons <> maxJobsReasons <> platformReasons <> featureReasons
   where
     admissionReasons = case (bcBuilderAdmission config, action) of
       (BuildersRefused refusal, SpawnsProgram) -> NE.toList (refusalReasons refusal)
       (BuildersRefused refusal, DecodesInProcess) -> NE.toList (refusalReasons refusal)
+      _ -> []
+    -- @max-jobs = 0@ disables local builds for every spawned builder.
+    -- A builtin runs in this process and is not subject to the setting
+    -- (upstream's local-build check is on local-derivation-goal, the
+    -- spawned-program path).
+    maxJobsReasons = case action of
+      SpawnsProgram | bcMaxJobs config == 0 -> [LocalBuildsDisabled]
       _ -> []
     platformReasons = case (execWrapperFor config drv, action) of
       (SpawnUnsupported required, SpawnsProgram) ->

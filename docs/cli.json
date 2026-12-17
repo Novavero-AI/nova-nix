@@ -1332,6 +1332,11 @@
         "description": "Features this machine advertises to a derivation's `requiredSystemFeatures`; one the derivation names that no machine advertises refuses the build in upstream's words (default: `nixos-test`, `benchmark` and `big-parallel` on every system; on Linux also `uid-range`, and `kvm` where this machine has `/dev/kvm` readable and writable)",
         "flag": null,
         "name": "system-features"
+      },
+      {
+        "description": "The number of local builds that run at once; 0 refuses every local build in upstream's words, with a hint to set it non-zero or configure `builders` (default: `1`). nova-nix reads the setting but does not yet schedule more than one builder at a time, so only `0` is acted on",
+        "flag": null,
+        "name": "max-jobs"
       }
     ]
   },

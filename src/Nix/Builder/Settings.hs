@@ -148,6 +148,7 @@ settingsBuildConfig defaults scope config storeDir =
       bcCores = settingsCores defaults config,
       bcExtraPlatforms = settingsExtraPlatforms defaults config,
       bcSystemFeatures = settingsSystemFeatures defaults config,
+      bcMaxJobs = ncMaxJobs config,
       bcSandbox = sandboxConfig defaults config,
       bcSyscallFilter = if ncFilterSyscalls config then SyscallsFiltered else SyscallsUnfiltered,
       bcNewPrivileges = if ncAllowNewPrivileges config then NewPrivilegesAllowed else NewPrivilegesRefused,

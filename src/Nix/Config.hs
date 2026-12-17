@@ -244,6 +244,14 @@ data NixConfig = NixConfig
     -- and the steps of a walk over a value ("Nix.Eval.CallDepth"), may be
     -- active around a new one before evaluation refuses it.
     ncMaxCallDepth :: !Word32,
+    -- | Upstream's @max-jobs@: the number of local builds that run at
+    -- once, which at 0 refuses every local build in upstream's words
+    -- (@LocalBuildsDisabled@ in 'Nix.Builder.BuilderRefusalReason').
+    -- Upstream's default is 1.  nova-nix reads the setting but does
+    -- not yet schedule more than one builder at a time, so only the
+    -- 0-value is acted on; the other values are carried for upstream
+    -- parity and for a scheduler that honours them later.
+    ncMaxJobs :: !Word32,
     -- | URI prefixes a fetch may reach under @restrict-eval@.
     ncAllowedUris :: ![Text],
     -- | Upstream's @nix-path@: the entries of the lookup path a source
@@ -423,6 +431,7 @@ defaultNixConfigFor host =
       ncAlwaysAllowSubstitutes = False,
       ncCores = Nothing,
       ncMaxCallDepth = defaultMaxCallDepth,
+      ncMaxJobs = 1,
       ncAllowedUris = [],
       ncNixPath = [],
       ncRestrictEval = False,
@@ -1021,6 +1030,7 @@ resolveName name = case baseSetting name of
       | n == allowImportFromDerivationKey = Just (BoolSetting AllowImportFromDerivationField)
       | n == traceImportFromDerivationKey = Just (BoolSetting TraceImportFromDerivationField)
       | n == maxCallDepthKey = Just (ScalarSetting MaxCallDepthField)
+      | n == maxJobsKey = Just (ScalarSetting MaxJobsField)
       | n == coresKey || n == coresAlias = Just (ScalarSetting CoresField)
       | n == downloadAttemptsKey || n == downloadAttemptsAlias = Just (ScalarSetting DownloadAttemptsField)
       | n == tarballTtlKey = Just (ScalarSetting TarballTtlField)
@@ -1123,7 +1133,7 @@ data BytesField
   deriving (Eq, Show)
 
 -- | The scalar settings, which only ever replace.
-data ScalarField = MaxCallDepthField | CoresField | DownloadAttemptsField | TarballTtlField | RetryDelayField | RateLimitedDelayField | MaxRetryDelayField
+data ScalarField = MaxCallDepthField | MaxJobsField | CoresField | DownloadAttemptsField | TarballTtlField | RetryDelayField | RateLimitedDelayField | MaxRetryDelayField
   deriving (Eq, Show)
 
 -- | The size settings, upstream's @size_t@ ones, which only ever replace.
@@ -1191,6 +1201,7 @@ listFieldKey TrustedSubstitutersField = trustedSubstitutersKey
 -- default only IO can find.
 getScalar :: ScalarField -> NixConfig -> Maybe Word32
 getScalar MaxCallDepthField = Just . ncMaxCallDepth
+getScalar MaxJobsField = Just . ncMaxJobs
 getScalar CoresField = ncCores
 getScalar DownloadAttemptsField = Just . ncDownloadAttempts
 getScalar TarballTtlField = Just . ncTarballTtl
@@ -1200,6 +1211,7 @@ getScalar MaxRetryDelayField = Just . ncMaxRetryDelayMs
 
 setScalar :: ScalarField -> Word32 -> NixConfig -> NixConfig
 setScalar MaxCallDepthField v config = config {ncMaxCallDepth = v}
+setScalar MaxJobsField v config = config {ncMaxJobs = v}
 setScalar CoresField v config = config {ncCores = Just v}
 setScalar DownloadAttemptsField v config = config {ncDownloadAttempts = v}
 setScalar TarballTtlField v config = config {ncTarballTtl = v}
@@ -1216,6 +1228,7 @@ setSize LogLinesField v config = config {ncLogLines = v}
 
 scalarFieldKey :: ScalarField -> ByteString
 scalarFieldKey MaxCallDepthField = maxCallDepthKey
+scalarFieldKey MaxJobsField = maxJobsKey
 scalarFieldKey CoresField = coresKey
 scalarFieldKey DownloadAttemptsField = downloadAttemptsKey
 scalarFieldKey TarballTtlField = tarballTtlKey
@@ -1579,6 +1592,7 @@ boolCarriage RequireSigsField = everySystem
 
 scalarCarriage :: ScalarField -> Carriage
 scalarCarriage MaxCallDepthField = ClientsOwn
+scalarCarriage MaxJobsField = everySystem
 scalarCarriage CoresField = InOptions
 scalarCarriage DownloadAttemptsField = everySystem
 scalarCarriage TarballTtlField = ClientsOwn
@@ -1693,9 +1707,16 @@ allowedUrisKey = "allowed-uris"
 nixPathKey = "nix-path"
 alwaysAllowSubstitutesKey = "always-allow-substitutes"
 maxCallDepthKey = "max-call-depth"
+
+maxJobsKey :: ByteString
+maxJobsKey = "max-jobs"
+
 pureEvalKey = "pure-eval"
+
 restrictEvalKey = "restrict-eval"
+
 traceImportFromDerivationKey = "trace-import-from-derivation"
+
 traceVerboseKey = "trace-verbose"
 
 sandboxKey, sandboxFallbackKey, sandboxPathsKey, sandboxBuildDirKey, sandboxDevShmSizeKey, requireDropGroupsKey, sslCertFileKey :: ByteString
