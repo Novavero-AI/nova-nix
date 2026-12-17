@@ -19,6 +19,7 @@ module Nix.Builder.Settings
     machineDefaults,
     helperCandidates,
     settingsBuildConfig,
+    settingsBuildUsers,
     configToCaches,
     settingsFallback,
     settingsSubstitutes,
@@ -156,13 +157,20 @@ settingsBuildConfig defaults scope config storeDir =
       bcSandbox = sandboxConfig defaults config,
       bcSyscallFilter = if ncFilterSyscalls config then SyscallsFiltered else SyscallsUnfiltered,
       bcNewPrivileges = if ncAllowNewPrivileges config then NewPrivilegesAllowed else NewPrivilegesRefused,
-      bcBuildUsers = maybe NoBuildUsers (\pool -> buildUsersFor privilege (poolDirectory pool) (fromMaybe (defaultBuildUsersGroup privilege) (ncBuildUsersGroup config))) (mdUserPool defaults),
+      bcBuildUsers = settingsBuildUsers defaults config storeDir,
       bcSecretKeyFiles = ncSecretKeyFiles config,
       bcFailedBuilds = if ncKeepFailed config then KeepFailed else RemoveFailed,
       bcLogLines = ncLogLines config,
       bcExperimentalFeatures = ncExperimentalFeatures config,
       bcCacheOpenings = scope
     }
+
+-- | Whom the builds of a store run as on a machine, as settings give it:
+-- the members of the build users' group that the pool, where the machine
+-- has one, holds the locks of.
+settingsBuildUsers :: MachineDefaults -> NixConfig -> StoreDir -> BuildUsers
+settingsBuildUsers defaults config storeDir =
+  maybe NoBuildUsers (\pool -> buildUsersFor privilege (poolDirectory pool) (fromMaybe (defaultBuildUsersGroup privilege) (ncBuildUsersGroup config))) (mdUserPool defaults)
   where
     privilege = mdPrivilege defaults
     poolDirectory pool = case pool of

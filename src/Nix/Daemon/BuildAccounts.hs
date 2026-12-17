@@ -244,6 +244,7 @@ module Nix.Daemon.BuildAccounts
     removeLimitEntry,
     minimumWindowsBuild,
     windowsBuildRefusal,
+    comLimitsRefusal,
     passwordFileState,
     readLimit,
     writeLimit,
@@ -302,7 +303,7 @@ import Foreign.Marshal.Array (advancePtr, allocaArray, lengthArray0, peekArray, 
 import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
-import Nix.Daemon.ComLimit (Removal (..), denyFirst, oleKey, policyKey, undeny)
+import Nix.Daemon.ComLimit (Removal (..), denyFirst, limitsRefusal, oleKey, policyKey, undeny)
 import Nix.Store.Access (configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, inspectConfigEntry, passwordFileSddl, protectConfigFolder, restoreConfigFolder, sidFromText)
 import Nix.Store.TreeWalk (heldOpenOfStatus)
 import Nix.Store.Win32Path (win32FilePath)
@@ -1491,6 +1492,15 @@ passwordFileState :: FilePath -> IO FileState
 -- call to Windows is thrown as the error it is.
 checkBuildAccounts :: SlotCount -> FilePath -> Maybe ConfigPlaces -> IO (Either Text Plan)
 
+-- | Why the build accounts' group with the SID given is not kept from
+-- asking COM to start a server by the machine's COM limits, or 'Nothing'
+-- where it is: the entry that denies it is first in both limits and Group
+-- Policy sets neither, as an install leaves them
+-- ('Nix.Daemon.ComLimit.limitsRefusal').  The registry is read now, each
+-- time, and a registry that cannot be read is a refusal that says so.  POSIX
+-- has no COM limits, and refuses nothing.
+comLimitsRefusal :: Sid -> IO (Maybe Text)
+
 -- | Take the steps of an install that make the system configuration folder,
 -- which an install takes before it stops the service and hands the store
 -- over.  A step that fails undoes itself, and the failure says what could not
@@ -2079,6 +2089,12 @@ limitPolicySet key limit =
     checked (c_com_policy keyPath name presentOut)
     (/= 0) <$> peek presentOut
 
+comLimitsRefusal group = do
+  surveyed <- try ((,) <$> forM allComLimits (\limit -> (,) limit <$> readLimit oleKey limit) <*> filterM (limitPolicySet policyKey) allComLimits)
+  pure $ case surveyed of
+    Left problem -> Just ("the machine's COM limits could not be read: " <> T.strip (T.pack (displayException (problem :: IOException))))
+    Right (limits, policy) -> limitsRefusal group (\limit -> Map.findWithDefault LimitAbsent limit (Map.fromList limits)) (`elem` policy)
+
 -- | Change a COM limit: what the registry holds now is given to the
 -- function, which answers the bytes to write.  The value is read again for
 -- each change, so that one made since the machine was looked at is kept.
@@ -2319,6 +2335,8 @@ foreign import capi unsafe "nn_build_accounts.h value NN_BUILD_NOT_STAGED_FILE"
 #else
 
 passwordFileState _ = ioError (userError (T.unpack notWindows))
+
+comLimitsRefusal _ = pure Nothing
 
 checkBuildAccounts _ _ _ = pure (Left notWindows)
 

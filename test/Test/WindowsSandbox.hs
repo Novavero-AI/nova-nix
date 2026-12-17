@@ -2061,6 +2061,17 @@ withComDenied action = do
     (traverse_ (`removeLimitEntry` group) allComLimits)
     action
 
+-- | Run an action with the entry that denies the build accounts' group
+-- taken out of the machine's COM limits, as a machine that has not had the
+-- install has them, and put back after it however it ends.
+withComAllowed :: IO a -> IO a
+withComAllowed action = do
+  group <- buildersGroupSid
+  bracket_
+    (traverse_ (`removeLimitEntry` group) allComLimits)
+    (traverse_ (`addLimitEntry` group) allComLimits)
+    action
+
 -- ---------------------------------------------------------------------------
 -- The store, as build accounts meet it
 -- ---------------------------------------------------------------------------
@@ -3260,6 +3271,21 @@ buildChecks fixture checks one two = do
               `andThen` assertEqual "the build succeeded, as the other slot" (Just (sidText (bareSid spared))) user
               `andThen` assertEqual ("the slot with the logon is the one set aside, naming the session, which read " <> T.pack (show aside)) True (case aside of [(sid, reason)] -> sid == bareSid taken && sessionText (LogonSession session) `T.isInfixOf` reason; _ -> False)
               `andThen` assertEqual "giving the slots back" (Right ()) cleared,
+        -- The service reads the machine's COM limits before it logs a slot on.
+        runTestM "a build is refused, naming the COM limits, where they do not deny the build accounts' group, and takes no slot" $ do
+          let path = output '1'
+              settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
+          refused <- withComAllowed (built settings (derivation path))
+          made <- Dir.doesPathExist (onDisk path)
+          aside <- slotsAside
+          given <- slotsFree
+          pure $ case refused of
+            Builder.BuildFailure message _ ->
+              assertEqual ("the reason, " <> bytesText message) True (all (`T.isInfixOf` bytesText message) ["COM limits", "holds no entry that denies the group"])
+                `andThen` assertEqual "its output made" False made
+                `andThen` assertEqual ("no slot is set aside, which read " <> T.pack (show aside)) [] (map fst aside)
+                `andThen` assertEqual "each slot's lock free again" True given
+            Builder.BuildSuccess _ -> Fail "a build ran as a slot with the group not denied in the machine's COM limits",
         -- The logon's end is checked and the slot set aside on the way out of
         -- a build whose action threw as on the way out of one that returned.
         runTestM "a slot whose account has another logon session because the build's action made one and threw is set aside as one whose action returned is, and the exception goes on" $ do

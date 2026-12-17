@@ -42,6 +42,7 @@ module Nix.Daemon.ComLimit
     LimitValue (..),
     EntryPlace (..),
     limitPlace,
+    limitsRefusal,
     denyEntry,
     denyFirst,
     Removal (..),
@@ -167,6 +168,29 @@ limitPlace limit group value = case value of
       Nothing -> EntryMissing
       Just 0 -> EntryFirst
       Just _ -> EntryLater
+
+-- | Why the machine's COM limits do not keep the group with the SID given
+-- from asking COM to start a server for a build account, or 'Nothing' where
+-- they do, given the value each limit holds and whether Group Policy sets
+-- it.  They do when the entry that denies the group every right of a limit
+-- is the first of each value, and no policy value takes the place of the
+-- one under 'oleKeyName'; a value the entry cannot be read from fails them
+-- with the reason 'limitPlace' gives.  Each way they fail is named.
+limitsRefusal :: Sid -> (ComLimit -> LimitValue) -> (ComLimit -> Bool) -> Maybe Text
+limitsRefusal group valueOf policySet = case concatMap faults allComLimits of
+  [] -> Nothing
+  found -> Just ("the machine's COM limits do not keep the build accounts' group from asking COM to start a server: " <> T.intercalate "; " found <> "; 'nova-nix daemon install' puts the entry first, and refuses where Group Policy sets a limit")
+  where
+    faults limit = [policyFault limit | policySet limit] <> placeFault limit
+    policyFault limit = "Group Policy sets " <> limitValueName limit <> " in " <> policyKeyName <> ", which COM reads in place of the value in " <> oleKeyName
+    -- A value that cannot be read refuses the build, though the entry may
+    -- be in it: the limits are shown to deny the group only where they are
+    -- read, so a build is never admitted on a value that was not.
+    placeFault limit = case limitPlace limit (Just group) (valueOf limit) of
+      Left reason -> [reason]
+      Right EntryFirst -> []
+      Right EntryMissing -> [limitValueName limit <> " in " <> oleKeyName <> " holds no entry that denies the group"]
+      Right EntryLater -> [limitValueName limit <> " in " <> oleKeyName <> " holds the entry that denies the group, but not first, so an entry before it may allow the group"]
 
 -- | Why a limit whose value is absent is refused.
 absentRefusal :: ComLimit -> Text

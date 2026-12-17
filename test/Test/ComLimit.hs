@@ -19,7 +19,7 @@ where
 import Data.Bits (shiftR, (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Either (fromLeft, isLeft)
+import Data.Either (fromLeft, fromRight, isLeft)
 import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
 import Data.Word (Word32, Word8)
@@ -34,6 +34,7 @@ import Nix.Daemon.ComLimit
     limitDenyMask,
     limitPlace,
     limitValueName,
+    limitsRefusal,
     undeny,
   )
 import Nix.Store.Access
@@ -309,6 +310,21 @@ limitTests =
           let refusals = [fromLeft "" (limitPlace limit (Just groupSidForLimits) LimitAbsent), fromLeft "" (denyFirst limit groupSidForLimits LimitAbsent)]
            in QC.conjoin [QC.counterexample (T.unpack refusal) (all (`T.isInfixOf` refusal) [limitValueName limit, "is absent", "Component Services", "Edit Limits", "'nova-nix daemon install' again"]) | refusal <- refusals]
                 QC..&&. (undeny limit groupSidForLimits LimitAbsent QC.=== Right NothingToRemove),
+    runTest "the limits keep the group out only where its entry is first in both and no policy sets either, and each way they fail is named" $
+      let installed limit = fromRight BS.empty (denyFirst limit groupSidForLimits (LimitBytes (bareLimit limit)))
+          later limit = plainDescriptor [aceOf 0 0 0x1F administratorsSid, denyEntry limit groupSidForLimits]
+          held values limit = maybe LimitAbsent LimitBytes (lookup limit values)
+          refusal values policy = limitsRefusal groupSidForLimits (held values) (`elem` policy)
+          both = [(limit, installed limit) | limit <- allComLimits]
+          named limit text = maybe False (\reason -> all (`T.isInfixOf` reason) [limitValueName limit, text])
+       in assertEqual "an install's own entries" Nothing (refusal both [])
+            `andThen` assertEqual "no entry in a value" True (named LaunchLimit "holds no entry" (refusal [(LaunchLimit, bareLimit LaunchLimit), (AccessLimit, installed AccessLimit)] []))
+            `andThen` assertEqual "the entry after another" True (named AccessLimit "not first" (refusal [(LaunchLimit, installed LaunchLimit), (AccessLimit, later AccessLimit)] []))
+            `andThen` assertEqual "a value that is absent" True (named LaunchLimit "is absent" (refusal [(AccessLimit, installed AccessLimit)] []))
+            `andThen` assertEqual "a value that is no descriptor" True (named AccessLimit "MachineAccessRestriction" (refusal [(LaunchLimit, installed LaunchLimit), (AccessLimit, BS.empty)] []))
+            `andThen` assertEqual "a policy value" True (named LaunchLimit "Group Policy sets" (refusal both [LaunchLimit]))
+            `andThen` assertEqual "a failure of each limit, both named" [True, True] [named limit "holds no entry" (refusal [(LaunchLimit, bareLimit LaunchLimit), (AccessLimit, bareLimit AccessLimit)] []) | limit <- allComLimits]
+            `andThen` assertEqual "the way out is named" True (maybe False (T.isInfixOf "nova-nix daemon install") (refusal [] [])),
     runTest "only the entry goes out of a value that holds others, and the value is replaced" $
       let limit = LaunchLimit
           extra = aceOf 0 0 0x1F localSystemSid
