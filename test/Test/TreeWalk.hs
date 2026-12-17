@@ -258,7 +258,7 @@ testTreeWalkPure = do
       runTest "an output is the slot's to register only when its account owns every node and no other account but the build's logon, the service, SYSTEM and Administrators may change one" $
         case traverse sidFromText [slotText, logonText, otherText, usersText, everyoneText, ownerRightsText] of
           Just [slot, logon, other, users, everyone, ownerRights] ->
-            let accounts = StoreAccounts novaNixServiceSid Nothing
+            let accounts = StoreAccounts novaNixServiceSid []
                 judged owner entries = slotOutputDistrust accounts (SlotIdentity slot logon) (DirSecurity owner entries)
                 owned = Just slot
                 grant = AllowEntry 0x3
@@ -295,7 +295,7 @@ testTreeWalkPure = do
       runTestM "an access list is trusted exactly when no account it grants a right that changes the node to is outside the build's logon, the service, SYSTEM and Administrators, and an entry for OWNER RIGHTS that applies to the node grants read control alone" $
         case traverse sidFromText [slotText, logonText, otherText, usersText, ownerRightsText] of
           Just [slot, logon, other, users, ownerRights] ->
-            let accounts = StoreAccounts novaNixServiceSid Nothing
+            let accounts = StoreAccounts novaNixServiceSid []
                 trusted = [logon, novaNixServiceSid, localSystemSid, administratorsSid]
                 entryFor = QC.oneof [AllowEntry <$> QC.elements [0, 0x3, 0xB] <*> rights <*> account, pure OtherEntry]
                 rights = QC.oneof [QC.elements (map snd changingRights), QC.elements [0x1, 0x20, 0x80, 0x120089, 0x1200A9, readControl]]

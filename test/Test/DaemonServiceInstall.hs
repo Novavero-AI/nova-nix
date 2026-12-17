@@ -618,7 +618,7 @@ readControl = 0x20000
 -- does not change is judged as it is.
 afterHandover :: Sid -> DirAccess -> DirSecurity -> Either String (Maybe Distrust)
 afterHandover user access security =
-  securityDistrust (StoreAccounts novaNixServiceSid Nothing) access . fromMaybe security
+  securityDistrust (StoreAccounts novaNixServiceSid []) access . fromMaybe security
     <$> handoverResult (handoverFor ToService user) security
 
 -- | The entries of the list Windows gives ProgramData: SYSTEM and
