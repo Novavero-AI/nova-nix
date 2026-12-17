@@ -240,6 +240,8 @@ module Nix.Daemon.BuildAccounts
     rolledBack,
 
     -- * On the machine
+    addLimitEntry,
+    removeLimitEntry,
     minimumWindowsBuild,
     windowsBuildRefusal,
     passwordFileState,
@@ -1547,6 +1549,18 @@ limitPolicySet :: MachineKey -> ComLimit -> IO Bool
 -- | The path of a directory the group is denied creating in.
 denyDirectory :: DenyTarget -> IO FilePath
 
+-- | Put the entry that denies the group with the SID every right first in
+-- a COM limit, which the value the registry holds now is changed to carry.
+-- A limit with no value is refused, as the install refuses it.  The
+-- registry is written as the install does, and 'removeLimitEntry' undoes
+-- it.  Windows only: POSIX throws.
+addLimitEntry :: ComLimit -> Sid -> IO ()
+
+-- | Take the entry that denies the group with the SID out of a COM limit,
+-- writing the value without it; a limit with no value, or none of the
+-- entry, is left as it is.  Windows only: POSIX throws.
+removeLimitEntry :: ComLimit -> Sid -> IO ()
+
 #if defined(mingw32_HOST_OS)
 
 checkBuildAccounts count store configPlaces = do
@@ -1941,7 +1955,7 @@ performStep progress step = case step of
     added <- attempt (editDeny c_deny_add sid target)
     pure (either (const Unchanged) (const Denied) added, void added)
   AddComDeny limit _ -> acting $ \sid -> do
-    added <- attempt (changeLimit limit (denyFirst limit sid))
+    added <- attempt (addLimitEntry limit sid)
     pure (either (const Unchanged) (const Denied) added, void added)
   MakeAccount number password -> acting $ \sid -> do
     made <- attempt (makeAccount number password)
@@ -2077,10 +2091,8 @@ writeLimit key limit bytes =
   withKeyPath key $ \keyPath -> withCWString (T.unpack (limitValueName limit)) $ \name -> BS.useAsCStringLen bytes $ \(held, size) ->
     checked (c_com_write keyPath name (castPtr held) (fromIntegral size))
 
--- | Take the entry that denies the group out of a COM limit: the value is
--- deleted where only the default is left with it, and otherwise written
--- without the entry.
-removeLimitEntry :: ComLimit -> Sid -> IO ()
+addLimitEntry limit sid = changeLimit limit (denyFirst limit sid)
+
 removeLimitEntry limit sid = do
   current <- readLimit oleKey limit
   case undeny limit sid current of
@@ -2329,6 +2341,10 @@ writeLimit _ _ _ = ioError (userError (T.unpack notWindows))
 limitPolicySet _ _ = ioError (userError (T.unpack notWindows))
 
 denyDirectory _ = ioError (userError (T.unpack notWindows))
+
+addLimitEntry _ _ = ioError (userError (T.unpack notWindows))
+
+removeLimitEntry _ _ = ioError (userError (T.unpack notWindows))
 
 -- | Why a system with no Windows accounts refuses.
 notWindows :: Text
