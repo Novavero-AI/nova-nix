@@ -123,5 +123,65 @@ builds "a builder for the machine's own system" x86_64-linux "" "$writesProtecti
 builds "a builder for a 32-bit system" i686-linux "" "$writesProtections"
 echo
 
+# Build a derivation whose requiredSystemFeatures attribute asks for the
+# feature given, on the machine's own system so the build is refused
+# only for the feature and not for the system.  Both nova-nix and
+# upstream refuse the build under upstream's 'missing system features'
+# block ('reject' in src/libstore/build/derivation-building-goal.cc at
+# 2.36.0); both logs name the required feature.
+buildFeature() {
+  label=$1
+  local required=$2
+  local config=$3
+  local name="parity-build-$$-$checked"
+  # shellcheck disable=SC2016
+  local expr='derivation { name = "'$name'"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo built > $out" ]; requiredSystemFeatures = [ "'$required'" ]; }'
+  checked=$((checked + 1))
+  upstreamPath=$(NIX_CONFIG=$config nix-build --no-out-link -E "$expr" 2>"$scratch/upstream.log")
+  upstreamStatus=$?
+  novaPath=$(NIX_CONFIG=$config "$novaBin" build --no-out-link --store "$scratch/store" --expr "$expr" 2>"$scratch/nova.log")
+  novaStatus=$?
+  novaPath=$(printf '%s\n' "$novaPath" | tail -n1)
+  if [ "$upstreamStatus" -ne 0 ] && [ "$novaStatus" -ne 0 ] &&
+    grep -qF "$required" "$scratch/upstream.log" && grep -qF "$required" "$scratch/nova.log"; then
+    printf '  ok    %s\n' "$label"
+  else
+    system=$required
+    differs
+  fi
+}
+
+echo "== the features a machine advertises =="
+buildFeature "a feature nothing advertises is required" parity-none-feature ""
+echo
+
+# Both upstream and nova-nix refuse every local build when max-jobs = 0
+# with upstream's 'local builds are disabled (max-jobs = 0)' block, and
+# both logs name 'max-jobs'.
+buildDisabled() {
+  label=$1
+  local name="parity-build-$$-$checked"
+  # shellcheck disable=SC2016
+  local expr='derivation { name = "'$name'"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo built > $out" ]; }'
+  local config="max-jobs = 0"
+  checked=$((checked + 1))
+  upstreamPath=$(NIX_CONFIG=$config nix-build --no-out-link -E "$expr" 2>"$scratch/upstream.log")
+  upstreamStatus=$?
+  novaPath=$(NIX_CONFIG=$config "$novaBin" build --no-out-link --store "$scratch/store" --expr "$expr" 2>"$scratch/nova.log")
+  novaStatus=$?
+  novaPath=$(printf '%s\n' "$novaPath" | tail -n1)
+  if [ "$upstreamStatus" -ne 0 ] && [ "$novaStatus" -ne 0 ] &&
+    grep -qF "max-jobs" "$scratch/upstream.log" && grep -qF "max-jobs" "$scratch/nova.log"; then
+    printf '  ok    %s\n' "$label"
+  else
+    system=max-jobs
+    differs
+  fi
+}
+
+echo "== local builds disabled =="
+buildDisabled "max-jobs = 0 refuses every local build"
+echo
+
 printf '%d checked, %d differing\n' "$checked" "$failures"
 [ "$failures" -eq 0 ]
