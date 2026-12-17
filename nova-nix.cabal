@@ -603,11 +603,13 @@ test-suite nova-nix-test
   -- which the daemon's socket tests find a thread asleep in, the run of the
   -- builder's system call filter over one call, and the Windows calls the
   -- Windows sandbox tests make, which build elsewhere as stubs and take the
-  -- service's privilege list from a header of cbits.  No -std or -pedantic:
-  -- GHC compiles the C it generates for the executable's link with these
-  -- options too, and the RTS headers it includes are not strict C99; the
-  -- C99-strict CI job compiles these sources that way.
-  c-sources:        sandbox/plan.c sandbox/mountinfo.c test/cbits/sandbox_check.c test/cbits/keyring.c test/cbits/process_wait.c test/cbits/connect_syscall.c test/cbits/filter_check.c test/cbits/nn_test_sandbox_windows.c
+  -- service's privilege list from a header of cbits, and the network calls
+  -- those tests try a build account's reach with, which build elsewhere as
+  -- stubs too.  No -std or -pedantic: GHC compiles the C it generates for
+  -- the executable's link with these options too, and the RTS headers it
+  -- includes are not strict C99; the C99-strict CI job compiles these
+  -- sources that way.
+  c-sources:        sandbox/plan.c sandbox/mountinfo.c test/cbits/sandbox_check.c test/cbits/keyring.c test/cbits/process_wait.c test/cbits/connect_syscall.c test/cbits/filter_check.c test/cbits/nn_test_sandbox_windows.c test/cbits/nn_test_network_windows.c
   include-dirs:     sandbox cbits
   cc-options:       -Wall -Wextra
 
@@ -644,8 +646,10 @@ test-suite nova-nix-test
   -- pipes with the owners they name through advapi32 (Test.DaemonPipe),
   -- and the sandbox tests make build accounts through netapi32 and
   -- advapi32, their passwords through bcrypt, and a test service through
-  -- advapi32, connect to WMI through ole32 and oleaut32, and read and open
-  -- window stations through user32;
+  -- advapi32, connect to WMI through ole32 and oleaut32, read and open
+  -- window stations through user32, and try what a build account can reach
+  -- through ws2_32, its echo requests through iphlpapi and its changes to
+  -- the network rule's filters through fwpuclnt;
   -- elsewhere the store metadata tests read lstat (NodeStatus): a node's
   -- group and other bits, and a symlink's own time.
   if os(windows)
@@ -660,6 +664,9 @@ test-suite nova-nix-test
         ole32
         oleaut32
         user32
+        ws2_32
+        iphlpapi
+        fwpuclnt
   else
     build-depends:
         unix              >= 2.8 && < 2.9

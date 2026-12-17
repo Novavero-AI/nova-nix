@@ -70,7 +70,7 @@ import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Daemon (buildableConfig, builtDrvPath, builtPath, fooPath, helloOver, holdDerivation, holdValid, refusedBuildReport, socketTestMicros, withSocketDaemon)
 import Test.Harness (TestResult (..), andThen, assertEqual, mkTestBuildDrv, runTest, runTestM, testWithShell)
-import Test.WindowsSandbox (LoggedOn (..), SlotAccount (..), accountPrefix, makeAccount, removeAccount, withAccount, withBuildersGroup, withLogon, withPlainLogon)
+import Test.WindowsSandbox (SlotAccount (..), accountPrefix, makeAccount, removeAccount, withAccount, withBuildersGroup, withPlainLogon)
 #else
 import System.Exit (die)
 #endif
@@ -150,16 +150,16 @@ daemonPipeAccounts _ = do
         bracket (makeAccount outsider) (const (removeAccount outsider)) $ \notInGroup ->
           withPlainLogon inGroup $ \memberToken ->
             withPlainLogon notInGroup $ \outsiderToken ->
-              withLogon notInGroup $ \lowered ->
-                sequence (accountChecks (saName notInGroup) memberToken outsiderToken (loggedToken lowered))
+              withIntegrityToken outsiderToken lowIntegrity $ \lowered ->
+                sequence (accountChecks (saName notInGroup) memberToken outsiderToken lowered)
   putStrLn (show (length (filter id results)) <> " of " <> show (length results) <> " checks passed")
   exitWith (if and results then ExitSuccess else ExitFailure 1)
 
 -- | What the daemon makes of the account in the build users' group and of
 -- the one outside it, given the name of the second, each one's token as a
--- client has it, at the Medium integrity level, and the second's token as a
--- slot's is, lowered to Low, for a daemon run by the administrator that
--- runs the checks, with @trusted-users@ at its default.  The daemon's pipe
+-- client has it, at the Medium integrity level, and a copy of the second's
+-- token lowered to Low as a slot's is, for a daemon run by the administrator
+-- that runs the checks, with @trusted-users@ at its default.  The daemon's pipe
 -- has no label, so it is at Medium: a token at Low is refused by Windows
 -- when it opens the pipe to write, before the daemon sees it, and so tells
 -- nothing of what the daemon does with an account.
