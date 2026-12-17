@@ -908,15 +908,16 @@ mebibyte = 1024 * 1024
 -- alone, so the slots reach their directories and the tools but not what
 -- the checks are given; the tools grant the service full control and
 -- Users read and execute, passing both down; and a slot's build directory
--- grants the service and the slot's logon session full control, passing
--- both down, and carries the Low mandatory label, passed down too, which a
--- process of Low integrity needs to write there, as the service's own does.
+-- grants the service and the slot's logon session full control and OWNER
+-- RIGHTS read control, passing each down, and carries the Low mandatory
+-- label, passed down too, which a process of Low integrity needs to write
+-- there, as the service's own does.
 rootSddl, toolsSddl :: Sid -> Text
 rootSddl service = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText service <> ")(A;;0x1200a9;;;BU)"
 toolsSddl service = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText service <> ")(A;OICI;0x1200a9;;;BU)"
 
 slotSddl :: Sid -> Sid -> Text
-slotSddl service logon = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText service <> ")(A;OICI;FA;;;" <> sidText logon <> ")S:(ML;OICI;NW;;;LW)"
+slotSddl service logon = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText service <> ")(A;OICI;FA;;;" <> sidText logon <> ")(A;OICI;0x20000;;;OW)S:(ML;OICI;NW;;;LW)"
 
 -- | The DACL of a builder's image that one account alone, beside SYSTEM
 -- and administrators, may read and run.
@@ -2326,12 +2327,12 @@ buildChecks fixture checks one two = do
                 pure $ case dacl of
                   Left (failure :: IOException) -> Left (T.pack (show failure))
                   Right found -> Right (Set.fromList (mapMaybe DirDacl.deSid (maybe [] DirDacl.daclEntries found)))
-              -- The service and one logon session, on the directory and on a
-              -- file made in it, which no other account is named on, the
-              -- slot's own among them: a logon session's SID is under
-              -- S-1-5-5.
+              -- The service, one logon session and OWNER RIGHTS, on the
+              -- directory and on a file made in it, which no other account
+              -- is named on, the slot's own among them: a logon session's
+              -- SID is under S-1-5-5.
               closed during = case during of
-                [Right onDir, Right onFile] -> onDir == onFile && sessionOnly (Set.delete service onDir)
+                [Right onDir, Right onFile] -> onDir == onFile && sessionOnly (Set.delete ownerRightsSid (Set.delete service onDir))
                 _ -> False
               sessionOnly named = Set.size named == 1 && all ("S-1-5-5-" `T.isPrefixOf`) named
               -- Users and no slot, on the directory and on a file made in it.

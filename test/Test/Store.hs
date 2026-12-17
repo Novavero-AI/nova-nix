@@ -2907,14 +2907,14 @@ testStoreAccessIO = do
           (sddlFor localSystem StoreAccess),
       runTest "a build directory's DACL is protected, with full control for the user alone, passed down" $
         assertEqual "SDDL" "D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)" (sddlFor someUser OwnerAccess),
-      runTest "a slot's build directory's DACL is protected, with full control for the service and the build's logon session alone, passed down, with the Low label passed down, and names no owner" $
+      runTest "a slot's build directory's DACL is protected, with full control for the service and the build's logon session and read control for OWNER RIGHTS, passed down, with the Low label passed down, and names no owner" $
         assertEqual
           "SDDL"
-          (Just "D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;OICI;0x1f01ff;;;S-1-5-5-0-1201)S:(ML;OICI;NW;;;LW)")
+          (Just "D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;OICI;0x1f01ff;;;S-1-5-5-0-1201)(A;OICI;0x20000;;;S-1-3-4)S:(ML;OICI;NW;;;LW)")
           (slotDirSddl <$> sidFromText someUser <*> sidFromText "S-1-5-5-0-1201")
           `andThen` assertEqual
             "as SYSTEM"
-            (Just "D:P(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-5-0-1201)S:(ML;OICI;NW;;;LW)")
+            (Just "D:P(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-5-0-1201)(A;OICI;0x20000;;;S-1-3-4)S:(ML;OICI;NW;;;LW)")
             (slotDirSddl <$> sidFromText localSystem <*> sidFromText "S-1-5-5-0-1201"),
       runTest "a lock file's DACL is protected, with full control for the user, SYSTEM and Administrators alone, passing nothing down, and names SYSTEM once when nova-nix runs as SYSTEM" $
         assertEqual "SDDL" (Just "D:P(A;;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)") (trustedFileSddl <$> sidFromText someUser)
