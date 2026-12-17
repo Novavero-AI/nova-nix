@@ -135,7 +135,7 @@ import Data.Map.Strict (Map)
 import Data.Text (Text)
 import Nix.Daemon.BuildAccounts (AccountPool, ConfigPlaces, PoolSizes)
 import Nix.Daemon.Service (serviceName)
-import Nix.Store.Access (sameDirectory)
+import Nix.Store.Access (Sid, sameDirectory)
 #if defined(mingw32_HOST_OS)
 import Control.Exception (IOException, bracket, try)
 import Control.Monad (forM, forM_, unless, void, when)
@@ -151,7 +151,7 @@ import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
 import Nix.Builder.BuildUser (userPoolDir)
 import Nix.Builder.Quarantine (giveSlotsBack)
-import Nix.Daemon.BuildAccounts (AccountsRemoval (..), Made, checkBuildAccounts, failureText, madeAccounts, makeBuildAccounts, makeSystemConfig, passwordFileName, planRemoval, removeBuildAccounts, stateDirectory, undoConfigMade, undoMade)
+import Nix.Daemon.BuildAccounts (AccountsRemoval (..), Made, checkBuildAccounts, failureText, madeAccounts, makeBuildAccounts, makeSystemConfig, passwordFileName, planPrincipals, planRemoval, removeBuildAccounts, stateDirectory, undoConfigMade, undoMade)
 import Nix.Daemon.Service (stopWaitSeconds)
 import Nix.Store.Access (HandoverDirection (..), HandoverPlan, checkHandover, checkServiceBinary, handStore)
 import System.Win32.Types (ErrCode, failWith, localFree)
@@ -319,7 +319,10 @@ data Installation = Installation
     insNodes :: !Int,
     -- | How many build accounts of each pool it made, or set the password
     -- of.
-    insAccounts :: !(Map AccountPool Int)
+    insAccounts :: !(Map AccountPool Int),
+    -- | The principals the filters it added to the network rule name, as the
+    -- socket driver's access list allows them: none where it added none.
+    insPrincipals :: ![Sid]
   }
   deriving (Eq, Show)
 
@@ -387,7 +390,7 @@ installService executable store accounts configPlaces = runExceptT $ do
       keepingHandover store $ do
         made <- ExceptT (makeBuildAccounts accountPlan)
         registration <- ExceptT (registerAndSource made (serviceCommandLine path store))
-        pure (Installation registration nodes (madeAccounts made))
+        pure (Installation registration nodes (madeAccounts made) (planPrincipals accountPlan))
 
 uninstallService given = runExceptT $ do
   requireElevated
@@ -399,7 +402,7 @@ uninstallService given = runExceptT $ do
     (Just wanted, _) -> pure (Just wanted)
     (Nothing, _) -> pure registered
   planned <- forM target $ \store -> (,) store <$> handover (checkHandover FromService (stateDirectory store))
-  removals <- liftIO (planRemoval (fst <$> planned))
+  removals <- ExceptT (planRemoval (fst <$> planned))
   when (isJust existing) (ExceptT stopService)
   AccountsRemoval accounts passedOver <- leavingStopped (stopOf existing) (ExceptT (removeBuildAccounts removals))
   nodes <- maybe (pure 0) (\(store, plan) -> handedNodes (handStore plan FromService (stateDirectory store))) planned

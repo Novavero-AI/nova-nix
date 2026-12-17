@@ -168,6 +168,7 @@ library
     Nix.Daemon.Gate
     Nix.Daemon.Listen
     Nix.Daemon.LocalStore
+    Nix.Daemon.NetworkRule
     Nix.Daemon.Ops
     Nix.Daemon.Protocol
     Nix.Daemon.Service
@@ -323,7 +324,11 @@ library
   -- and the local group's member list of netapi32, for a build that runs
   -- as a build account (Nix.Builder.BuildUser), and the list of the
   -- machine's logon sessions of secur32 (the LSA calls), which says
-  -- whether a build's session has ended.
+  -- whether a build's session has ended.  cbits/nn_network_rule.c, which only
+  -- Windows builds, makes the filtering platform's calls of fwpuclnt, which
+  -- add, find and remove the filters that keep the build accounts off the
+  -- network (Nix.Daemon.NetworkRule), and reads who may open the socket
+  -- driver through the native interface.
   if os(windows)
     build-depends:
         Win32             >= 2.12 && < 2.15
@@ -337,10 +342,13 @@ library
         advapi32
         authz
         bcrypt
+        fwpuclnt
         netapi32
         ole32
         secur32
         shell32
+    c-sources:
+        cbits/nn_network_rule.c
   else
     build-depends:
         unix              >= 2.8.8 && < 2.9

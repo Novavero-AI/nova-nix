@@ -114,7 +114,8 @@ import Nix.Cli.Reference
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.BuildAccounts
-  ( ConfigPlaces (..),
+  ( AccountPool (OrdinaryPool),
+    ConfigPlaces (..),
     DenyTarget (ProgramData),
     PoolSizes (..),
     Slot (..),
@@ -430,7 +431,7 @@ import Nix.Store
     upstreamManagedRefusal,
     useStoreFileMask,
   )
-import Nix.Store.Access (CheckedFor (..), ConfigFileRead (..), ConfigPlace (..), checkServiceBinary, configFileName, probeStoreWriting, readConfigFileChecked)
+import Nix.Store.Access (CheckedFor (..), ConfigFileRead (..), ConfigPlace (..), checkServiceBinary, configFileName, probeStoreWriting, readConfigFileChecked, sidText)
 import Nix.Store.DB (metaDirName)
 import Nix.Store.Ops
   ( Derivers (..),
@@ -2621,6 +2622,7 @@ daemonInstallCommand given givenFixedOutput opts = do
       T.pack (show (insNodes installation)) <> " entries of the store were handed to the service.",
       "Set up the build accounts " <> T.intercalate " and " [accountRange pool made <> " in the group " <> poolName pool | (pool, made) <- Map.toAscList (insAccounts installation)] <> "; their passwords are in " <> T.pack (passwordFilePath (unStoreDir storeDir)) <> "."
     ]
+      <> ["Added the filters that keep the group " <> poolName OrdinaryPool <> " off the network, which match the principals the socket driver allows: " <> T.intercalate ", " (map sidText (insPrincipals installation)) <> "." | not (null (insPrincipals installation))]
       <> ["The system configuration folder " <> T.pack configFolder <> " can be changed by administrators alone; the service reads the system nix.conf from it, or from the folder NIX_CONF_DIR names."]
       <> ["It starts at boot; start it now with: Start-Service " <> serviceName]
   where

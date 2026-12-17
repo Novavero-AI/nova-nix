@@ -90,9 +90,11 @@ import Nix.Daemon.BuildAccounts
     passwordPrefix,
     passwordRandomBytes,
     passwordText,
+    planPrincipals,
     poolName,
     poolSize,
     poolSurvey,
+    removalRefusal,
     removeBuildAccounts,
     renderPasswordFile,
     rightName,
@@ -120,6 +122,29 @@ import Nix.Daemon.ComLimit
     policyKeyName,
     undeny,
   )
+import Nix.Daemon.NetworkRule
+  ( ContainerFault (..),
+    FilterRole (..),
+    FilterState (..),
+    NetworkLayer (..),
+    RuleAddition (..),
+    RuleContainer (..),
+    RuleFilter (..),
+    RuleParts (..),
+    RuleSurvey (..),
+    allFilters,
+    allParts,
+    completeRule,
+    emptyRule,
+    isNoParts,
+    missingParts,
+    noParts,
+    presentParts,
+    ruleGap,
+    ruleRefusals,
+    staleFilters,
+  )
+import Nix.Daemon.Service (serviceName)
 import Nix.Store.Access
   ( AclEntry (..),
     ConfigEntry (..),
@@ -131,6 +156,7 @@ import Nix.Store.Access
     administratorAccounts,
     administratorsSid,
     configFileName,
+    everyoneSid,
     fileAddFile,
     fileAddSubdirectory,
     localSystemSid,
@@ -179,7 +205,7 @@ property prop = do
 testBuildAccounts :: IO [Bool]
 testBuildAccounts = do
   putStrLn "daemon/build-accounts"
-  sequence (nameTests <> passwordTests <> fileTests <> planTests <> runTests <> descriptorTests <> refusalTests)
+  sequence (nameTests <> passwordTests <> fileTests <> planTests <> networkTests <> runTests <> descriptorTests <> refusalTests)
 
 -- ---------------------------------------------------------------------------
 -- Fixtures
@@ -310,6 +336,21 @@ foreignSid = sidOf foreignSidNumber
 -- | The number the SID of what someone else made is made from.
 foreignSidNumber :: Int
 foreignSidNumber = 7
+
+-- | The principals the socket driver's access list allows in these tests,
+-- which the filters of the network rule name.
+driverPrincipals :: [Sid]
+driverPrincipals = [administratorsSid, localSystemSid, everyoneSid]
+
+-- | A principal list other than the driver's, which a filter of an earlier
+-- reading may hold.
+otherPrincipals :: [Sid]
+otherPrincipals = [everyoneSid]
+
+-- | What an install adds where the engine holds none of the rule: every
+-- part, and no filter to replace.
+wholeAddition :: RuleAddition
+wholeAddition = RuleAddition allParts Set.empty driverPrincipals
 
 -- | A pool's group nova-nix made, as a survey finds it.
 ownGroupOf :: AccountPool -> Occupant
@@ -489,7 +530,9 @@ emptySurvey =
       svFile = FileAbsent,
       svStaged = Nothing,
       svConfig = ConfigUnplaced,
-      svStore = StoreUnplaced
+      svStore = StoreUnplaced,
+      svNetwork = Right emptyRule,
+      svPrincipals = Right driverPrincipals
     }
 
 -- | A machine an install of the ordinary pool finished on, with accounts of
@@ -515,7 +558,9 @@ installedPools pools =
       svFile = FilePresent (Right (concat [oldEntriesIn pool numbers | (pool, numbers) <- pools])),
       svStaged = Nothing,
       svConfig = ConfigUnplaced,
-      svStore = StoreUnplaced
+      svStore = StoreUnplaced,
+      svNetwork = Right (if OrdinaryPool `elem` map fst pools then completeRule groupSid driverPrincipals else emptyRule),
+      svPrincipals = Right driverPrincipals
     }
 
 -- | What a pool has where an install finished: its group, its rights, its
@@ -633,12 +678,14 @@ freshStepsOf pools =
     <> [ReplacePasswordFile passwordFile Nothing]
 
 -- | The steps that make a pool of this many accounts where there is none
--- of it.
+-- of it: the ordinary pool's include the network rule, whole, after its
+-- entries and before its accounts.
 freshPoolSteps :: AccountPool -> Int -> [Step]
 freshPoolSteps pool count =
   [MakeGroup pool, GrantRights pool allRights]
     <> [AddDeny pool target Nothing | target <- allDenyTargets]
     <> [AddComDeny pool limit EntryMissing | limit <- allComLimits]
+    <> [AddNetworkRule wholeAddition | pool == OrdinaryPool]
     <> [MakeAccount slot (newPasswordOf slot) | number <- [1 .. count], let slot = Slot pool number]
 
 -- | The step that writes the new password file for the accounts 1 to a
@@ -667,16 +714,22 @@ resetSteps count = [stageStep count] <> map resetStep [1 .. count] <> [replaceOv
 
 -- | The actions that remove a pool where an install finished it with
 -- accounts of these numbers: its entries, its COM entries, its rights, its
--- accounts and its group.
+-- accounts, for the ordinary pool the network rule, and its group.
 poolRemovals :: AccountPool -> [Int] -> [Action]
 poolRemovals pool numbers =
   map (RemoveDeny pool sid) allDenyTargets
     <> map (RemoveComDeny pool sid) allComLimits
     <> [RevokeAllRights pool sid]
     <> [DeleteAccount slot (accountSidOf slot) | number <- numbers, let slot = Slot pool number]
+    <> [networkRemoval | pool == OrdinaryPool]
     <> [DeleteGroup pool sid]
   where
     sid = groupSidOf pool
+
+-- | The action that removes the network rule where an install finished it
+-- whole, for the ordinary pool's group.
+networkRemoval :: Action
+networkRemoval = RemoveNetworkRule (Just groupSid) allParts
 
 -- | The steps of an install of these accounts over a machine it finished,
 -- which set each password again, to the one the file holds.
@@ -1081,7 +1134,8 @@ planTests =
                       survey
                         { svComLimits = Map.mapWithKey (withoutEntries [groupSid]) (svComLimits survey),
                           svFile = FileAbsent,
-                          svStaged = Nothing
+                          svStaged = Nothing,
+                          svNetwork = Right emptyRule
                         },
     runTestM "the undoing of an install on a machine with none of it leaves the machine as it was" $
       property $
@@ -1108,7 +1162,8 @@ planTests =
                           survey
                             { svComLimits = Map.mapWithKey (withoutEntries [groupSid, fixedOutputGroupSid]) (svComLimits survey),
                               svFile = FileAbsent,
-                              svStaged = Nothing
+                              svStaged = Nothing,
+                              svNetwork = Right emptyRule
                             }
                       ),
     runTestM "the undoing of an install of both pools on a machine with none of it leaves the machine as it was" $
@@ -1246,10 +1301,10 @@ planTests =
             `andThen` assertEqual "a reason the service would refuse a folder above" ["C:\\ProgramData belongs to S-1-5-32-545, so it is refused"] (refusalsFor (serving ["C:\\ProgramData belongs to S-1-5-32-545, so it is refused"]))
             `andThen` assertEqual "a reason given twice is said once" 1 (length (refusalsFor (serving ["the same", "the same"])))
             `andThen` assertEqual "none are none" [] (refusalsFor (serving [])),
-    runTest "an uninstall removes the file, the entries, every right of the group, the accounts that are nova-nix's, and the group, each by the SID the survey found, in that order" $
-      assertEqual "all of it" ([DeletePasswordFile passwordFile] <> map (RemoveDeny OrdinaryPool groupSid) allDenyTargets <> map (RemoveComDeny OrdinaryPool groupSid) allComLimits <> [RevokeAllRights OrdinaryPool groupSid, DeleteAccount (ordinarySlot 1) (accountSid 1), DeleteAccount (ordinarySlot 2) (accountSid 2), DeleteGroup OrdinaryPool groupSid]) (uninstallPlan (Just passwordFile) (installedSurvey [1, 2]))
+    runTest "an uninstall removes the file, the entries, every right of the group, the accounts that are nova-nix's, the network rule, and the group, each by the SID the survey found, in that order" $
+      assertEqual "all of it" ([DeletePasswordFile passwordFile] <> map (RemoveDeny OrdinaryPool groupSid) allDenyTargets <> map (RemoveComDeny OrdinaryPool groupSid) allComLimits <> [RevokeAllRights OrdinaryPool groupSid, DeleteAccount (ordinarySlot 1) (accountSid 1), DeleteAccount (ordinarySlot 2) (accountSid 2), networkRemoval, DeleteGroup OrdinaryPool groupSid]) (uninstallPlan (Just passwordFile) (installedSurvey [1, 2]))
         `andThen` assertEqual "a machine with none of it" [] (uninstallPlan (Just passwordFile) emptySurvey)
-        `andThen` assertEqual "no store is known, so no file" (map (RemoveDeny OrdinaryPool groupSid) allDenyTargets <> map (RemoveComDeny OrdinaryPool groupSid) allComLimits <> [RevokeAllRights OrdinaryPool groupSid, DeleteAccount (ordinarySlot 1) (accountSid 1), DeleteGroup OrdinaryPool groupSid]) (uninstallPlan Nothing (installedSurvey [1]))
+        `andThen` assertEqual "no store is known, so no file" (map (RemoveDeny OrdinaryPool groupSid) allDenyTargets <> map (RemoveComDeny OrdinaryPool groupSid) allComLimits <> [RevokeAllRights OrdinaryPool groupSid, DeleteAccount (ordinarySlot 1) (accountSid 1), networkRemoval, DeleteGroup OrdinaryPool groupSid]) (uninstallPlan Nothing (installedSurvey [1]))
         `andThen` assertEqual "a directory in the file's place is no file of ours" [RevokeAllRights OrdinaryPool groupSid, DeleteGroup OrdinaryPool groupSid] (uninstallPlan (Just passwordFile) ((withGroup ownGroup emptySurvey) {svFile = FileBlocked FileIsDirectory}))
         `andThen` assertEqual "a link in its place is removed as itself" [DeletePasswordFile passwordFile, RevokeAllRights OrdinaryPool groupSid, DeleteGroup OrdinaryPool groupSid] (uninstallPlan (Just passwordFile) ((withGroup ownGroup emptySurvey) {svFile = FileBlocked FileIsLink}))
         `andThen` assertEqual "a file that cannot be opened is tried" [DeletePasswordFile passwordFile, RevokeAllRights OrdinaryPool groupSid, DeleteGroup OrdinaryPool groupSid] (uninstallPlan (Just passwordFile) ((withGroup ownGroup emptySurvey) {svFile = FileBlocked (FileNotOpenable 5)}))
@@ -1333,7 +1388,7 @@ planTests =
             `andThen` assertEqual "the one that is not in effect is put first, and the plan says where the list had it" [AddDeny OrdinaryPool DriveRoot (Just DenyShadowed), AddDeny OrdinaryPool ProgramData Nothing, AddDeny OrdinaryPool PublicFolder Nothing] [step | step@(AddDeny {}) <- fromRight [] (installPlan passwordFile (passwordsFor 1) behind)],
     runTest "an uninstall leaves a group and accounts that nova-nix did not make, and what is denied them" $
       let others = withGroup (Group foreignSid "made by hand") (withAccounts [(1, Account foreignSid "someone's"), (2, ownAccount 2), (3, Group foreignSid "a group")] (installedSurvey []))
-       in assertEqual "only its own account" [DeletePasswordFile passwordFile, DeleteAccount (ordinarySlot 2) (accountSid 2)] (uninstallPlan (Just passwordFile) others)
+       in assertEqual "only its own account" [DeletePasswordFile passwordFile, DeleteAccount (ordinarySlot 2) (accountSid 2), RemoveNetworkRule Nothing allParts] (uninstallPlan (Just passwordFile) others)
             `andThen` assertEqual "nothing of the group" False (any touchesGroup (uninstallPlan (Just passwordFile) others)),
     runTest "an uninstall on a domain controller removes nothing" $
       assertEqual "nothing" [] (uninstallPlan (Just passwordFile) (installedSurvey [1, 2]) {svDomain = DomainController}),
@@ -1408,6 +1463,7 @@ planTests =
       RevokeAllRights _ _ -> True
       RemoveDeny {} -> True
       RemoveComDeny {} -> True
+      RemoveNetworkRule (Just _) _ -> True
       _ -> False
 
 -- | The most accounts the properties make.
@@ -1440,10 +1496,39 @@ installedGenOf pools = do
   staged <- QC.elements [Nothing, Just (StagedFile stagedIdentity), Just StagedLinkOrDirectory]
   survey <- foreignGen
   let ours = [groupSidOf pool | (pool, found) <- zip pools surveyed, psGroup found /= Vacant]
+      ordinaryOurs = or [psGroup found /= Vacant | (OrdinaryPool, found) <- zip pools surveyed]
   limits <- traverse (\limit -> (,) limit <$> installedLimitGen ours limit) allComLimits
+  network <- if ordinaryOurs then networkGen else pure emptyRule
   let withPool acc (pool, found) = onPool pool (\others -> found {psAccounts = psAccounts others <> psAccounts found}) acc
       withPools = foldl' withPool survey (zip pools surveyed)
-  pure withPools {svComLimits = Map.fromList limits, svFile = file, svStaged = staged}
+  pure withPools {svComLimits = Map.fromList limits, svFile = file, svStaged = staged, svNetwork = Right network}
+
+-- | What the engine may hold of the rule where the ordinary pool's group is
+-- nova-nix's and nothing refuses an install: the provider, the sub-layer and
+-- the filters that an install made of it, each there or not, and each
+-- allowing the principals of the driver or those of an earlier reading.
+networkGen :: QC.Gen RuleSurvey
+networkGen = do
+  provider <- QC.arbitrary
+  sublayer <- QC.arbitrary
+  filters <- QC.sublistOf allFilters
+  stood <- traverse (\filt -> (,) filt <$> QC.elements (standings [groupSid] [driverPrincipals, otherPrincipals])) filters
+  pure (RuleSurvey provider sublayer Set.empty (Map.fromList stood))
+
+-- | The states a filter may stand in for one of these groups and one of
+-- these lists of principals.
+standings :: [Sid] -> [[Sid]] -> [FilterState]
+standings groups lists = [FilterStands group principals | group <- groups, principals <- lists]
+
+-- | What the engine may hold of the rule, whoever's it is and whatever
+-- state it is in.
+anyRuleGen :: QC.Gen RuleSurvey
+anyRuleGen = do
+  provider <- QC.arbitrary
+  sublayer <- QC.arbitrary
+  faults <- Set.fromList <$> QC.sublistOf [(container, fault) | container <- [minBound .. maxBound], fault <- [minBound .. maxBound]]
+  filters <- traverse (\filt -> (,) filt <$> QC.elements (FilterAbsent : FilterChanged : standings [groupSid, foreignSid] [driverPrincipals, otherPrincipals])) allFilters
+  pure (RuleSurvey provider sublayer faults (Map.fromList [(filt, state) | (filt, state) <- filters, state /= FilterAbsent]))
 
 -- | What a pool may hold of an install: its group, its rights and entries
 -- where the group is nova-nix's, and some of its accounts.
@@ -1545,6 +1630,7 @@ applyStep staged step survey = case step of
   GrantRights pool rights -> onPool pool (\surveyed -> surveyed {psRights = psRights surveyed <> Set.fromList rights}) survey
   AddDeny pool target _ -> onPool pool (\surveyed -> surveyed {psDenied = Map.insert target DenyEffective (psDenied surveyed)}) survey
   AddComDeny pool limit _ -> either (const survey) (\bytes -> withLimit limit (LimitBytes bytes) survey) (denyEffective limit (groupSidOf pool) (limitOf limit survey))
+  AddNetworkRule _ -> survey {svNetwork = completeRule groupSid driverPrincipals <$ svNetwork survey}
   MakeAccount slot _ -> withAccount slot
   ResetAccount _ slot _ _ _ -> withAccount slot
   DropAccount (Slot pool number) _ -> onPool pool (\surveyed -> surveyed {psAccounts = Map.delete number (psAccounts surveyed)}) survey
@@ -1567,6 +1653,7 @@ applyAction action survey = case action of
     Right (ReplaceValue bytes) -> withLimit limit (LimitBytes bytes) survey
     _ -> survey
   LeaveComLimit {} -> survey
+  RemoveNetworkRule _ parts -> survey {svNetwork = withoutParts parts <$> svNetwork survey}
   DeleteAccount (Slot pool number) sid -> onPool pool (\surveyed -> surveyed {psAccounts = Map.update (\occupant -> if occupantSid occupant == Just sid then Nothing else Just occupant) number (psAccounts surveyed)}) survey
   RestorePassword {} -> survey
   KeepPassword {} -> survey
@@ -1577,6 +1664,20 @@ applyAction action survey = case action of
   RestoreConfigFolder _ _ -> survey {svConfig = withFolder plainFolder survey}
   RestoreStoreDirectory dir _ _ -> survey {svStore = StoreAt dir (Just previousStore)}
   HandBackStoreDirectory dir _ -> survey {svStore = StoreAt dir (Just (storeDirectorySecurity [], False))}
+
+-- | What the engine holds of the rule once these parts are gone from it.
+withoutParts :: RuleParts -> RuleSurvey -> RuleSurvey
+withoutParts parts rule =
+  RuleSurvey
+    { rsProvider = rsProvider rule && not (partProvider parts),
+      rsSublayer = rsSublayer rule && not (partSublayer parts),
+      rsFaults = Set.filter (not . gone . fst) (rsFaults rule),
+      rsFilters = Map.withoutKeys (rsFilters rule) (partFilters parts)
+    }
+  where
+    gone container = case container of
+      RuleProvider -> partProvider parts
+      RuleSublayer -> partSublayer parts
 
 -- | The system configuration of a survey with this entry in the folder's place,
 -- or none where the machine has none.
@@ -1610,6 +1711,7 @@ effectOf step = case step of
   GrantRights _ _ -> Unchanged
   AddDeny {} -> Denied
   AddComDeny {} -> Denied
+  AddNetworkRule addition -> RuleMade (raMissing addition)
   MakeConfigFolder _ -> ConfigMade
   ProtectConfigFolder _ -> ConfigProtected oldFolderSecurity
   ResetStoreDirectory _ -> StoreReset noSavedStore
@@ -1687,6 +1789,7 @@ performStep behaviour progress step = do
       GrantRights pool _ -> Just pool
       AddDeny pool _ _ -> Just pool
       AddComDeny pool _ _ -> Just pool
+      AddNetworkRule _ -> Just OrdinaryPool
       MakeAccount (Slot pool _) _ -> Just pool
       _ -> Nothing
     needsStaged taken = case taken of
@@ -1768,6 +1871,7 @@ runTests =
           taken = map stepped (takeWhile (/= failing) steps <> [failing])
           poolUndos pool numbers =
             [DeleteAccount slot (accountSidOf slot) | number <- reverse numbers, let slot = Slot pool number]
+              <> [networkRemoval | pool == OrdinaryPool]
               <> map (RemoveComDeny pool (groupSidOf pool)) (reverse allComLimits)
               <> map (RemoveDeny pool (groupSidOf pool)) (reverse allDenyTargets)
               <> [RevokeRights pool (groupSidOf pool) allRights, DeleteGroup pool (groupSidOf pool)]
@@ -1852,7 +1956,7 @@ runTests =
           taken = map stepped (takeWhile (/= failing) steps <> [failing])
           entry = RemoveDeny OrdinaryPool groupSid ProgramData
           rights = RevokeRights OrdinaryPool groupSid allRights
-          undone = [RemoveComDeny OrdinaryPool groupSid AccessLimit, RemoveComDeny OrdinaryPool groupSid LaunchLimit, RemoveDeny OrdinaryPool groupSid WindowsTemp, RemoveDeny OrdinaryPool groupSid PublicFolder, entry, RemoveDeny OrdinaryPool groupSid DriveRoot, rights, DeleteStagedFile passwordFile stagedIdentity]
+          undone = [networkRemoval, RemoveComDeny OrdinaryPool groupSid AccessLimit, RemoveComDeny OrdinaryPool groupSid LaunchLimit, RemoveDeny OrdinaryPool groupSid WindowsTemp, RemoveDeny OrdinaryPool groupSid PublicFolder, entry, RemoveDeny OrdinaryPool groupSid DriveRoot, rights, DeleteStagedFile passwordFile stagedIdentity]
           entryReason = "removing the entry that denies the group nixbld creating in the ProgramData folder"
           rightsReason = "taking the rights SeBatchLogonRight, SeDenyInteractiveLogonRight, SeDenyNetworkLogonRight, SeDenyRemoteInteractiveLogonRight, SeDenyServiceLogonRight from the group nixbld"
           leftInPlace reason = "the group nixbld (S-1-5-21-1-2-3-999) was left in place, because " <> reason <> " failed: it broke"
@@ -1913,6 +2017,167 @@ runTests =
 -- ---------------------------------------------------------------------------
 -- The password file's descriptor
 -- ---------------------------------------------------------------------------
+
+-- ---------------------------------------------------------------------------
+-- The network rule
+-- ---------------------------------------------------------------------------
+
+-- | The tests of the plan and the undo of the filters that keep the
+-- ordinary pool's group off the network, and of what the engine's state of
+-- them says.
+networkTests :: [IO Bool]
+networkTests =
+  [ runTest "an install adds the network rule for the ordinary pool's group after its entries and before its accounts, once, with the principals the socket driver allows, and none for the fixed-output pool" $
+      let steps = fromRight [] (installPlan passwordFile (passwordsForPools [(OrdinaryPool, 1), (FixedOutputPool, 1)]) emptySurvey)
+          pairs = zip steps (drop 1 steps)
+          isOrdinaryComDeny step = case step of
+            AddComDeny OrdinaryPool _ _ -> True
+            _ -> False
+       in assertEqual "once, whole" [AddNetworkRule wholeAddition] [step | step@(AddNetworkRule _) <- steps]
+            `andThen` assertEqual "after the last entry of the group" [True] [isOrdinaryComDeny before | (before, AddNetworkRule _) <- pairs]
+            `andThen` assertEqual "before the first account" [MakeAccount (ordinarySlot 1) (newPasswordOf (ordinarySlot 1))] [after | (AddNetworkRule _, after) <- pairs]
+            `andThen` assertEqual "none without the ordinary pool" [] [step | step@(AddNetworkRule _) <- fromRight [] (installPlan passwordFile (passwordsForPools [(FixedOutputPool, 1)]) emptySurvey)]
+            `andThen` assertEqual "the principals are the plan's" driverPrincipals (planPrincipals (Plan Map.empty [] steps)),
+    runTest "an install adds exactly the parts the engine lacks and replaces the filters whose principals are stale, and none where the rule is whole and current" $
+      let whole = completeRule groupSid driverPrincipals
+          planned survey = [addition | AddNetworkRule addition <- fromRight [] (installPlan passwordFile (passwordsFor 1) survey)]
+          permit = RuleFilter AcceptV6 PermitOthers
+          block = RuleFilter AcceptV6 BlockGroup
+          lacking = whole {rsSublayer = False, rsFilters = Map.delete permit (Map.delete block (rsFilters whole))}
+          changed = whole {rsFilters = Map.insert (RuleFilter ConnectV4 BlockGroup) FilterChanged (rsFilters whole)}
+          stale = RuleFilter ConnectV4 BlockGroup
+          withStale = whole {rsFilters = Map.insert stale (FilterStands groupSid otherPrincipals) (rsFilters whole)}
+       in assertEqual "whole" [] (planned (installedSurvey [1]))
+            `andThen` assertEqual "none of it" [wholeAddition] (planned emptySurvey)
+            `andThen` assertEqual "the sub-layer and the pair of a layer" [RuleAddition (RuleParts False True (Set.fromList [permit, block])) Set.empty driverPrincipals] (planned (installedSurvey [1]) {svNetwork = Right lacking})
+            `andThen` assertEqual "a filter that was changed is not added over" [] (planned (installedSurvey [1]) {svNetwork = Right changed})
+            `andThen` assertEqual "a filter with other principals is replaced" [RuleAddition noParts (Set.singleton stale) driverPrincipals] (planned (installedSurvey [1]) {svNetwork = Right withStale})
+            `andThen` assertEqual "every filter, where the driver allows others now" [RuleAddition noParts (Set.fromList allFilters) otherPrincipals] (planned (installedSurvey [1]) {svPrincipals = Right otherPrincipals})
+            `andThen` assertEqual "the order of the principals is no change" [] (planned (installedSurvey [1]) {svPrincipals = Right (reverse driverPrincipals)}),
+    runTest "an install is refused where the engine cannot be asked, where the principals cannot be read, and where a part of the rule was changed, names another group or has a fault, naming why, and plans nothing" $
+      let reason = "the Windows Filtering Platform cannot be asked about nova-nix's network rule"
+          unread = "who may open the socket driver cannot be read"
+          whole = completeRule groupSid driverPrincipals
+          changed = emptyRule {rsFilters = Map.fromList [(RuleFilter ConnectV6 BlockGroup, FilterChanged)]}
+          stale = whole {rsFilters = Map.insert (RuleFilter AcceptV4 BlockGroup) (FilterStands groupSid otherPrincipals) (rsFilters whole)}
+          refusalsWith rule = refusalsOf (installPlan passwordFile (passwordsFor 1) (installedSurvey [1]) {svNetwork = rule})
+          faulty fault = whole {rsFaults = Set.singleton fault}
+          counts = [length (filter (T.isSuffixOf "of nova-nix's network rule; 'nova-nix daemon uninstall' removes it") (refusalsWith (Right (faulty (container, fault))))) | container <- [minBound .. maxBound], fault <- [minBound .. maxBound]]
+       in assertEqual "no engine" [reason] (refusalsOf (installPlan passwordFile (passwordsFor 1) emptySurvey {svNetwork = Left reason}))
+            `andThen` assertEqual "the fixed-output pool alone needs none" True (isRight (installPlan passwordFile (passwordsForPools [(FixedOutputPool, 1)]) emptySurvey {svNetwork = Left reason, svPrincipals = Left unread}))
+            `andThen` assertEqual "no principals, for a rule to add" [unread] (refusalsOf (installPlan passwordFile (passwordsFor 1) emptySurvey {svPrincipals = Left unread}))
+            `andThen` assertEqual "no principals, for a rule that is there, which they say is current or not" [unread] (refusalsOf (installPlan passwordFile (passwordsFor 1) (installedSurvey [1]) {svPrincipals = Left unread}))
+            `andThen` assertEqual "a filter that was changed" True (mentions "outgoing IPv6 connections" (refusalsWith (Right changed)))
+            `andThen` assertEqual "another group's, each layer's permit and block" (length allFilters) (length (filter (T.isInfixOf "names the group with the SID") (refusalsWith (Right (completeRule foreignSid driverPrincipals)))))
+            `andThen` assertEqual "the group's own" [] (refusalsWith (Right whole))
+            `andThen` assertEqual "other principals in one filter are replaced and not refused" [] (refusalsWith (Right stale))
+            `andThen` assertEqual "each fault of a container, once, with what to do" (replicate (length counts) 1) counts
+            `andThen` assertEqual "the group is not there yet, and filters name a group that is gone" (length allFilters) (length (refusalsOf (installPlan passwordFile (passwordsFor 1) emptySurvey {svNetwork = Right whole})))
+            `andThen` assertEqual "nothing is planned" True (isLeft (installPlan passwordFile (passwordsFor 1) emptySurvey {svNetwork = Right changed})),
+    runTest "an uninstall removes every part of the rule under its keys, a changed filter too, after the accounts and before the group, and nothing where there is none or the engine cannot be asked" $
+      let held = RuleSurvey True True Set.empty (Map.fromList [(RuleFilter ConnectV4 BlockGroup, FilterChanged), (RuleFilter AcceptV6 PermitOthers, FilterStands groupSid driverPrincipals)])
+          removals rule = [action | action@(RemoveNetworkRule _ _) <- uninstallPlan (Just passwordFile) (installedSurvey [1]) {svNetwork = rule}]
+          parts = RuleParts True True (Set.fromList [RuleFilter ConnectV4 BlockGroup, RuleFilter AcceptV6 PermitOthers])
+       in assertEqual "what is there" [RemoveNetworkRule (Just groupSid) parts] (removals (Right held))
+            `andThen` assertEqual "only a provider" [RemoveNetworkRule (Just groupSid) (RuleParts True False Set.empty)] (removals (Right emptyRule {rsProvider = True}))
+            `andThen` assertEqual "a part with a fault is removed too" [RemoveNetworkRule (Just groupSid) (RuleParts True False Set.empty)] (removals (Right emptyRule {rsProvider = True, rsFaults = Set.singleton (RuleProvider, FaultDisabled)}))
+            `andThen` assertEqual "none" [] (removals (Right emptyRule))
+            `andThen` assertEqual "no engine" [] (removals (Left "the engine cannot be asked"))
+            `andThen` assertEqual "after the last account and before the group" [DeleteAccount (ordinarySlot 2) (accountSid 2), networkRemoval, DeleteGroup OrdinaryPool groupSid] (drop (length (uninstallPlan (Just passwordFile) (installedSurvey [1, 2])) - 3) (uninstallPlan (Just passwordFile) (installedSurvey [1, 2])))
+            `andThen` assertEqual "a rule is removed whoever holds the group's name, and then names no group" [RemoveNetworkRule Nothing allParts] (uninstallPlan Nothing (withGroup (Group foreignSid "made by hand") emptySurvey) {svNetwork = Right (completeRule groupSid driverPrincipals)}),
+    runTest "an uninstall is refused where the engine cannot be asked and a group or an account of the ordinary pool is nova-nix's, and not where none is, or the engine answers, or the machine is a domain controller" $
+      let reason = "the Windows Filtering Platform cannot be asked about nova-nix's network rule"
+          unasked survey = survey {svNetwork = Left reason}
+          oneAccount = onPool OrdinaryPool (\surveyed -> surveyed {psAccounts = Map.singleton 1 (ownAccountOf (ordinarySlot 1))}) emptySurvey
+       in assertEqual "an installed machine" True (maybe False (T.isInfixOf reason) (removalRefusal (unasked (installedSurvey [1]))))
+            `andThen` assertEqual "it says what to do" True (maybe False (T.isInfixOf "start the Base Filtering Engine service and run uninstall again") (removalRefusal (unasked (installedSurvey [1]))))
+            `andThen` assertEqual "a group of ours with no account" True (isJust (removalRefusal (unasked (withGroup ownGroup emptySurvey))))
+            `andThen` assertEqual "an account of ours with no group" True (isJust (removalRefusal (unasked oneAccount)))
+            `andThen` assertEqual "a machine with none of it" Nothing (removalRefusal (unasked emptySurvey))
+            `andThen` assertEqual "a group that is not ours" Nothing (removalRefusal (unasked (withGroup (Group foreignSid "made by hand") emptySurvey)))
+            `andThen` assertEqual "the fixed-output pool alone" Nothing (removalRefusal (unasked (installedPools [(FixedOutputPool, [1])])))
+            `andThen` assertEqual "an engine that answers" Nothing (removalRefusal (installedSurvey [1]))
+            `andThen` assertEqual "a domain controller" Nothing (removalRefusal (unasked (installedSurvey [1])) {svDomain = DomainController}),
+    runTest "the undo of the step that adds the rule removes what the step made, by the group's SID, and nothing where it made nothing" $
+      let made = RuleParts True False (Set.fromList [RuleFilter ConnectV4 PermitOthers, RuleFilter AcceptV4 BlockGroup])
+          adding = AddNetworkRule wholeAddition
+       in assertEqual "what it made" [Reverse (RemoveNetworkRule (Just groupSid) made)] (undoStep (Just groupSid) (RuleMade made) adding)
+            `andThen` assertEqual "no group is known" [Reverse (RemoveNetworkRule Nothing made)] (undoStep Nothing (RuleMade made) adding)
+            `andThen` assertEqual "it made nothing" [] (undoStep (Just groupSid) (RuleMade noParts) adding)
+            `andThen` assertEqual "it failed having done nothing" [] (undoStep (Just groupSid) Unchanged adding),
+    runTest "a step after the rule that fails removes the rule before the group is deleted, and a rule that cannot be removed leaves the group in place" $
+      let account = MakeAccount (ordinarySlot 1) (passwordOf 1)
+          adding = AddNetworkRule wholeAddition
+          steps = [MakeGroup OrdinaryPool, adding, account]
+          (result, trace) = runWith Nothing (failingAt account Unchanged) (const False) steps
+          (stranded, _) = runWith Nothing (failingAt account Unchanged) (== networkRemoval) steps
+       in assertEqual "in that order" [stepped (MakeGroup OrdinaryPool), stepped adding, stepped account, acted networkRemoval, acted (DeleteGroup OrdinaryPool groupSid)] trace
+            `andThen` assertEqual "it failed" True (isLeft result)
+            `andThen` assertEqual "the group is left, with its SID" True (either (T.isInfixOf ("the group nixbld (" <> sidText groupSid <> ") was left in place")) (const False) stranded),
+    runTest "what is missing and what is there of the rule are what the engine's filters say, and the rule holds for a group where nothing is missing, nothing is at fault and every filter allows what the socket driver does" $
+      let whole = completeRule groupSid driverPrincipals
+          withFilter filt state = whole {rsFilters = Map.insert filt state (rsFilters whole)}
+          gapOf = ruleGap groupSid driverPrincipals
+          faultMessages = [gapOf whole {rsFaults = Set.singleton (container, fault)} | container <- [minBound .. maxBound], fault <- [minBound .. maxBound]]
+       in assertEqual "an engine with none" allParts (missingParts emptyRule)
+            `andThen` assertEqual "none is there" noParts (presentParts emptyRule)
+            `andThen` assertEqual "a whole rule lacks none" noParts (missingParts whole)
+            `andThen` assertEqual "and has every part" allParts (presentParts whole)
+            `andThen` assertEqual "the whole rule is a gap of none" Nothing (gapOf whole)
+            `andThen` assertEqual "a missing filter is named" (Just "the block filter for incoming IPv6 connections is missing") (gapOf whole {rsFilters = Map.delete (RuleFilter AcceptV6 BlockGroup) (rsFilters whole)})
+            `andThen` assertEqual "a missing bind filter is named" (Just "the permit filter for local IPv4 addresses bound is missing") (gapOf whole {rsFilters = Map.delete (RuleFilter BindV4 PermitOthers) (rsFilters whole)})
+            `andThen` assertEqual "a changed filter is named" (Just "the permit filter for outgoing IPv4 connections was changed") (gapOf (withFilter (RuleFilter ConnectV4 PermitOthers) FilterChanged))
+            `andThen` assertEqual "a rule that names another group is a gap in each filter" (length allFilters) (length (T.splitOn ", " (fromMaybe "" (gapOf (completeRule foreignSid driverPrincipals)))))
+            `andThen` assertEqual "a missing provider and sub-layer are named" (Just "the provider is missing, the sub-layer is missing") (gapOf whole {rsProvider = False, rsSublayer = False})
+            `andThen` assertEqual "a filter that allows what the driver no longer does is told" (Just "the block filter for incoming IPv4 connections allows other principals than the socket driver does now") (gapOf (withFilter (RuleFilter AcceptV4 BlockGroup) (FilterStands groupSid otherPrincipals)))
+            `andThen` assertEqual "the same rule is a gap where the driver allows others" True (isJust (ruleGap groupSid otherPrincipals whole))
+            `andThen` assertEqual "a disabled provider is named" (Just "the provider is disabled, which the filtering platform does at startup to a provider whose service does not start automatically") (gapOf whole {rsFaults = Set.singleton (RuleProvider, FaultDisabled)})
+            `andThen` assertEqual "a provider of another service is named" (Just ("the provider does not name the service " <> serviceName)) (gapOf whole {rsFaults = Set.singleton (RuleProvider, FaultService)})
+            `andThen` assertEqual "a sub-layer of another weight is named" (Just "the sub-layer does not have the highest weight") (gapOf whole {rsFaults = Set.singleton (RuleSublayer, FaultWeight)})
+            `andThen` assertEqual "each fault has a message of its own" (length faultMessages) (Set.size (Set.fromList faultMessages))
+            `andThen` assertEqual "no refusal for an engine with none, for a group that is there" [] (ruleRefusals (Just groupSid) emptyRule),
+    runTestM "a part is missing or is there, and never both: the engine's survey is told apart by the parts, whatever state each is in" $
+      property $
+        QC.forAll anyRuleGen $ \rule ->
+          let missing = missingParts rule
+              there = presentParts rule
+           in QC.conjoin
+                [ QC.counterexample "the provider" (partProvider missing /= partProvider there),
+                  QC.counterexample "the sub-layer" (partSublayer missing /= partSublayer there),
+                  QC.counterexample "the filters are told apart" (Set.disjoint (partFilters missing) (partFilters there)),
+                  QC.counterexample "and cover every filter" (partFilters missing <> partFilters there QC.=== Set.fromList allFilters),
+                  QC.counterexample "a rule has no gap exactly where nothing is missing, nothing is at fault and every filter is what an install adds for the driver's principals" (isNothing (ruleGap groupSid driverPrincipals rule) == (isNoParts missing && Set.null (rsFaults rule) && standsFor driverPrincipals rule))
+                ],
+    runTestM "a filter is stale exactly where it stands with principals other than the driver's, whatever their order, and a filter that does not stand is never stale" $
+      property $
+        QC.forAll ((,) <$> anyRuleGen <*> QC.shuffle driverPrincipals) $ \(rule, reordered) ->
+          let wanted = Set.fromList [filt | (filt, state) <- Map.toList (rsFilters rule), isStandingWith otherPrincipals state]
+           in QC.conjoin
+                [ staleFilters driverPrincipals rule QC.=== wanted,
+                  QC.counterexample "the order of the principals is no change" (staleFilters reordered rule QC.=== wanted),
+                  QC.counterexample "a rule is not stale for the principals it holds" (staleFilters otherPrincipals rule QC.=== Set.fromList [filt | (filt, state) <- Map.toList (rsFilters rule), isStandingWith driverPrincipals state])
+                ],
+    runTestM "an install over any state of the rule that is not refused leaves it whole for the group, and installing again adds none" $
+      property $
+        QC.forAll installedGen $ \survey ->
+          case installPlan passwordFile (passwordsFor 1) survey of
+            Left refusals -> QC.counterexample (show refusals) False
+            Right steps ->
+              let installed = applySteps steps survey
+               in (svNetwork installed QC.=== Right (completeRule groupSid driverPrincipals))
+                    QC..&&. ([step | step@(AddNetworkRule _) <- fromRight [] (installPlan passwordFile (passwordsFor 1) installed)] QC.=== [])
+  ]
+
+-- | Whether every filter of the survey is what an install adds for the
+-- group of these tests and these principals.
+standsFor :: [Sid] -> RuleSurvey -> Bool
+standsFor principals = all (== FilterStands groupSid principals) . Map.elems . rsFilters
+
+-- | Whether a filter stands, naming whichever group, with these principals.
+isStandingWith :: [Sid] -> FilterState -> Bool
+isStandingWith principals state = case state of
+  FilterStands _ held -> held == principals
+  _ -> False
 
 descriptorTests :: [IO Bool]
 descriptorTests =
