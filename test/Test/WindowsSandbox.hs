@@ -170,7 +170,7 @@ foreign import ccall safe "nova_test_service_dispatch"
 
 -- The production calls a service makes for a slot (cbits/nn_build_slots.c).
 foreign import ccall unsafe "nn_slot_logon"
-  c_slot_logon :: CWString -> CWString -> CWString -> Ptr CWString -> Ptr CWString -> Ptr (Ptr ()) -> Ptr CWString -> Ptr CString -> IO Word32
+  c_slot_logon :: CWString -> CWString -> CWString -> Ptr CWString -> Ptr CWString -> Ptr Word64 -> Ptr (Ptr ()) -> Ptr CWString -> Ptr CString -> IO Word32
 
 foreign import ccall unsafe "nn_slot_lock_open"
   c_slot_lock_open :: CWString -> Ptr (Ptr ()) -> Ptr CString -> IO Word32
@@ -862,10 +862,11 @@ data Slot = Slot
   }
 
 -- | What a logon of a slot's account made: the account's SID, the logon
--- session's SID, and the primary token.
+-- session's SID, the session's identifier, and the primary token.
 data LoggedOn = LoggedOn
   { loggedAccount :: !Sid,
-    loggedSession :: !Sid,
+    loggedLogon :: !Sid,
+    loggedSession :: !Word64,
     loggedToken :: !(Ptr ())
   }
 
@@ -908,13 +909,14 @@ mebibyte = 1024 * 1024
 -- the checks are given; the tools grant the service full control and
 -- Users read and execute, passing both down; and a slot's build directory
 -- grants the service and the slot's logon session full control, passing
--- both down, as the service's own does.
+-- both down, and carries the Low mandatory label, passed down too, which a
+-- process of Low integrity needs to write there, as the service's own does.
 rootSddl, toolsSddl :: Sid -> Text
 rootSddl service = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText service <> ")(A;;0x1200a9;;;BU)"
 toolsSddl service = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText service <> ")(A;OICI;0x1200a9;;;BU)"
 
 slotSddl :: Sid -> Sid -> Text
-slotSddl service logon = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText service <> ")(A;OICI;FA;;;" <> sidText logon <> ")"
+slotSddl service logon = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText service <> ")(A;OICI;FA;;;" <> sidText logon <> ")S:(ML;OICI;NW;;;LW)"
 
 -- | The DACL of a builder's image that one account alone, beside SYSTEM
 -- and administrators, may read and run.
@@ -972,8 +974,8 @@ withSlot :: Fixture -> SlotAccount -> (Slot -> IO a) -> IO a
 withSlot fixture account use =
   withLogon account $ \made -> do
     let buildDir = fxRoot fixture </> T.unpack (saName account)
-    makeDirectory buildDir (slotSddl (fxService fixture) (loggedSession made))
-    use (Slot account (loggedAccount made) (loggedSession made) (loggedToken made) buildDir)
+    makeDirectory buildDir (slotSddl (fxService fixture) (loggedLogon made))
+    use (Slot account (loggedAccount made) (loggedLogon made) (loggedToken made) buildDir)
 
 -- | Run an action with a slot's account logged on as the service logs it
 -- on for a build, given what the logon made, whose token is closed after
@@ -984,10 +986,10 @@ withLogon account = bracket (logOn account) (void . c_close_handle . loggedToken
 logOn :: SlotAccount -> IO LoggedOn
 logOn account =
   withCWString (T.unpack (saName account)) $ \wideName -> withCWString (T.unpack (saPassword account)) $ \widePassword -> withBuildersGroupSid $ \wideGroup ->
-    alloca $ \sidOut -> alloca $ \logonOut -> alloca $ \tokenOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
+    alloca $ \sidOut -> alloca $ \logonOut -> alloca $ \sessionOut -> alloca $ \tokenOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
       poke whyOut nullPtr
       poke failedOut nullPtr
-      code <- c_slot_logon wideName widePassword wideGroup sidOut logonOut tokenOut whyOut failedOut
+      code <- c_slot_logon wideName widePassword wideGroup sidOut logonOut sessionOut tokenOut whyOut failedOut
       unless (code == 0) $ do
         failed <- peek failedOut
         named <- if failed == nullPtr then pure "nn_slot_logon" else peekCString failed
@@ -996,9 +998,10 @@ logOn account =
         ioError (userError (named <> why <> " for " <> T.unpack (saName account) <> " failed with Win32 error " <> show code))
       sidString <- takeWide =<< peek sidOut
       logonString <- takeWide =<< peek logonOut
+      session <- peek sessionOut
       token <- peek tokenOut
       case (sidFromText sidString, sidFromText logonString) of
-        (Just sid, Just logon) -> pure (LoggedOn sid logon token)
+        (Just sid, Just logon) -> pure (LoggedOn sid logon session token)
         _ -> c_close_handle token *> ioError (userError ("not a SID: " <> T.unpack sidString <> " or " <> T.unpack logonString))
 
 -- | What a run of the helper came to: how it exited, what it wrote on its
@@ -1346,7 +1349,7 @@ accountCheckList fixture checks one two =
         -- The directory is open to the logon of the slot's own token and to
         -- no other logon, so the second one is let into it for its run.
         again <- withLogon (slotAccount one) $ \second -> do
-          setSddl (slotBuildDir one) (slotSddl (fxService fixture) (loggedSession second))
+          setSddl (slotBuildDir one) (slotSddl (fxService fixture) (loggedLogon second))
           runBuilderHanding fixture one (duplicating (loggedToken second)) id ["identity"] <* setSddl (slotBuildDir one) (slotSddl (fxService fixture) (slotLogon one))
         let stations = traverse (logged "station") [first, other, again]
         pure $
@@ -2019,8 +2022,8 @@ storeAccountChecks fixture builders one two = do
 logonOutcome :: SlotAccount -> IO (Word32, Text)
 logonOutcome account =
   withCWString (T.unpack (saName account)) $ \wideName -> withCWString (T.unpack (saPassword account)) $ \widePassword -> withBuildersGroupSid $ \wideGroup ->
-    alloca $ \sidOut -> alloca $ \logonOut -> alloca $ \tokenOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
-      code <- c_slot_logon wideName widePassword wideGroup sidOut logonOut tokenOut whyOut failedOut
+    alloca $ \sidOut -> alloca $ \logonOut -> alloca $ \sessionOut -> alloca $ \tokenOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
+      code <- c_slot_logon wideName widePassword wideGroup sidOut logonOut sessionOut tokenOut whyOut failedOut
       when (code == 0) $ do
         void (takeWide =<< peek sidOut)
         void (takeWide =<< peek logonOut)

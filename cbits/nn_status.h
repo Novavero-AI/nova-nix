@@ -29,4 +29,8 @@
  * too long on another process. */
 #define NN_NODE_HELD 0x20000007UL
 
+/* nn_slot_logon, for a token that is not at the Low integrity level once it
+ * has been lowered there. */
+#define NN_SLOT_NOT_LOW 0x20000008UL
+
 #endif /* NN_STATUS_H */

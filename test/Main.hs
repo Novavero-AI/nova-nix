@@ -376,6 +376,7 @@ import Test.Fetchzip (testFetchzipBuild, testFetchzipRoot)
 import Test.GetDrvs (testDerivedTargets, testDerivedTargetsIO, testGetDrvs, testGetDrvsIO)
 import Test.Harness (evalChild, evalChildFlag, inTestSession, inTestSessionUnder, purePolicy)
 import Test.Key (testKeys)
+import Test.LogonSession (testLogonSession)
 import Test.Parser
   ( testCurPos,
     testExprTypes,
@@ -816,6 +817,7 @@ runSuite = do
           testDaemonServiceInstall,
           testBuildAccounts,
           testComLimit,
+          testLogonSession,
           testDaemonBuilds,
           testDaemonAdds,
           testDaemonClient,

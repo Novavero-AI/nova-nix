@@ -83,6 +83,7 @@ import qualified Nix.Config as Config
 import Nix.Daemon.Dial (AddressPresence (..), addressPresence)
 import qualified Nix.Daemon.Ops as Ops
 import qualified Nix.Daemon.Protocol as Proto
+import Nix.Daemon.Service (stopWaitSeconds)
 import Nix.Derivation (Platform (..), currentPlatform, platformToText)
 import Nix.Develop.Environment (BuildEnvironment (..), Variable (..), parseBuildEnvironment)
 import Nix.Eval.CanonPath (canonPathValue)
@@ -4273,6 +4274,9 @@ testCliReference = do
                 `andThen` assertEqual "printed" [] (filter (T.any (== Ref.codeMark)) Ref.helpLines),
         runTest "help fits its width" $
           assertEqual "longer" [] (filter ((> Ref.helpWidth) . T.length) Ref.helpLines),
+        runTest "the reference says how long daemon uninstall waits for the service to stop, which is how long the service is given" $
+          let waiting = "waiting up to " <> T.pack (show stopWaitSeconds) <> " seconds for it to stop"
+           in assertEqual "the wait" True (waiting `T.isInfixOf` Ref.commandDescription (Ref.command Ref.DaemonUninstallCommand)),
         runTest "an example reads as it is typed" $
           assertEqual "shell" "nova-nix eval --expr '1 + 2'" (Ref.exampleCommandLine (Ref.Example "" ("eval" :| ["--expr", "1 + 2"]) []))
             `andThen` assertEqual "quote" "'it'\\''s'" (Ref.shellQuote "it's")

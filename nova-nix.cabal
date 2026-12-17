@@ -146,6 +146,7 @@ library
     Nix.Builder.Fetchzip
     Nix.Builder.Log
     Nix.Builder.LogMessage
+    Nix.Builder.LogonSession
     Nix.Builder.Protection
     Nix.Builder.Quarantine
     Nix.Builder.Sandbox
@@ -320,7 +321,9 @@ library
   -- same advapi32.  cbits/nn_build_slots.c makes the logon, the token's
   -- default access list and the handle duplication of the same advapi32
   -- and the local group's member list of netapi32, for a build that runs
-  -- as a build account (Nix.Builder.BuildUser).
+  -- as a build account (Nix.Builder.BuildUser), and the list of the
+  -- machine's logon sessions of secur32 (the LSA calls), which says
+  -- whether a build's session has ended.
   if os(windows)
     build-depends:
         Win32             >= 2.12 && < 2.15
@@ -336,6 +339,7 @@ library
         bcrypt
         netapi32
         ole32
+        secur32
         shell32
   else
     build-depends:
@@ -378,6 +382,7 @@ library
     cbits/nn_service_admin.c
     cbits/nn_build_accounts.c
     cbits/nn_build_slots.c
+    cbits/nn_sweep.c
   -- nova-nix's side of the sandbox helper's lifeline, a pipe elsewhere.
   if os(linux)
     c-sources:
@@ -494,7 +499,9 @@ executable nova-nix
 -- sandbox/posix.c.  On Windows, sandbox/windows.c starts the builder as a
 -- build slot's account, on the window station of the slot's logon, in a
 -- job, and ends the slot's processes before and after the build, which
--- takes advapi32's token calls.  The runtime it links is never started.
+-- takes advapi32's token calls; the sweep that ends them is
+-- cbits/nn_sweep.c, which the service runs too.  The runtime it links is
+-- never started.
 -- nova-nix finds it beside itself.
 -- ---------------------------------------------------------------------------
 
@@ -512,7 +519,8 @@ executable nova-nix-sandbox
   elif os(darwin)
     c-sources:      sandbox/darwin.c sandbox/posix.c
   elif os(windows)
-    c-sources:      sandbox/windows.c
+    c-sources:      sandbox/windows.c cbits/nn_sweep.c
+    include-dirs:   cbits
     extra-libraries:
         advapi32
   else
@@ -557,6 +565,7 @@ test-suite nova-nix-test
     Test.GetDrvs
     Test.Harness
     Test.Key
+    Test.LogonSession
     Test.Parser
     Test.Proxy
     Test.Push

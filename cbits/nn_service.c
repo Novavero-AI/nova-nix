@@ -20,11 +20,10 @@ typedef char join_timeout_is_error_timeout[SAME_TIMEOUT ? 1 : -1];
 #define SERVICE_NAME_CHARS 256
 
 /* How long, in milliseconds, the Service Control Manager is told to wait
- * for the service to start and to stop before it counts either as hung, as
- * the wait hint of the pending state it reports.  Its own default wait for
- * a start is 30 seconds. */
+ * for the service to start before it counts it as hung, as the wait hint of
+ * the pending state it reports.  Its own default wait for a start is 30
+ * seconds.  The wait for a stop is the one nn_service_start is given. */
 #define START_WAIT_HINT_MS 30000
-#define STOP_WAIT_HINT_MS 30000
 
 /* The check point of a pending state: the service reports each pending
  * state once and makes no progress to report in it. */
@@ -61,6 +60,8 @@ enum { PHASE_FRESH = 0, PHASE_BUSY, PHASE_CONSOLE, PHASE_SPENT };
  * stopped, and that it has made that report.  start_error is what started says of the start, exit_win32 and
  * exit_specific the exit code of the stop, and stopped_error the result of
  * the report that the service has stopped, which only service_main makes.
+ * stop_wait_hint is the wait the report that the service is stopping tells
+ * the Service Control Manager to allow, which nn_service_start is given.
  * Three kinds of thread meet here: the callers of nn_service_*, the
  * dispatcher thread this file makes, on which the Service Control Manager
  * calls service_control, and the thread the dispatcher makes for
@@ -78,6 +79,7 @@ static DWORD start_error;
 static DWORD exit_win32;
 static DWORD exit_specific;
 static DWORD stopped_error;
+static DWORD stop_wait_hint;
 
 /* Set EVENT, one of the events above.  SetEvent fails only for a handle
  * that is no event, which none of these is while it is open. */
@@ -140,7 +142,7 @@ static DWORD await_release(void) {
   events[1] = released;
   woken = WaitForMultipleObjects(2, events, FALSE, INFINITE);
   if (woken == WAIT_OBJECT_0) {
-    (void)report_status(SERVICE_STOP_PENDING, STOP_WAIT_HINT_MS);
+    (void)report_status(SERVICE_STOP_PENDING, stop_wait_hint);
     return WaitForSingleObject(released, INFINITE) == WAIT_OBJECT_0
                ? NO_ERROR
                : GetLastError();
@@ -268,7 +270,8 @@ static DWORD make_events(void) {
   return NO_ERROR;
 }
 
-unsigned long nn_service_start(const wchar_t *name) {
+unsigned long nn_service_start(const wchar_t *name,
+                               unsigned long stop_wait_ms) {
   size_t length = wcslen(name);
   LONG before;
   DWORD error;
@@ -284,6 +287,7 @@ unsigned long nn_service_start(const wchar_t *name) {
     return ERROR_SERVICE_ALREADY_RUNNING;
   }
   memcpy(service_name, name, (length + 1) * sizeof *name);
+  stop_wait_hint = stop_wait_ms;
   status_handle = NULL;
   start_error = NO_ERROR;
   exit_win32 = NO_ERROR;
@@ -381,8 +385,10 @@ void nn_service_log(int level, const wchar_t *message) {
 
 #else /* !_WIN32 */
 
-unsigned long nn_service_start(const wchar_t *name) {
+unsigned long nn_service_start(const wchar_t *name,
+                               unsigned long stop_wait_ms) {
   (void)name;
+  (void)stop_wait_ms;
   return NN_SERVICE_NOT_A_SERVICE;
 }
 
