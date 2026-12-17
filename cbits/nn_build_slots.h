@@ -30,10 +30,10 @@
 #define NN_SLOT_NOT_ON_WINDOWS 120UL
 
 /* NN_SLOT_OWN_ACCOUNT, NN_SLOT_ADMINISTRATOR, NN_SLOT_PRIVILEGED,
- * NN_SLOT_INTEGRITY, NN_SLOT_GROUP and NN_SLOT_NOT_LOW (nn_status.h) are the
- * errors nn_slot_logon answers for an account it logged on and will not
- * give.  The account is the service's own, or its token is a member of
- * Administrators, a group that can change the store; or it holds a
+ * NN_SLOT_INTEGRITY, NN_SLOT_GROUP, NN_SLOT_LACKS_GROUP and NN_SLOT_NOT_LOW
+ * (nn_status.h) are the errors nn_slot_logon answers for an account it logged
+ * on and will not give.  The account is the service's own, or its token is a
+ * member of Administrators, a group that can change the store; or it holds a
  * privilege a standard user's token does not (*why names the first), or a
  * group other than the ones a batch logon of a local account holds and the
  * build accounts' group (*why names the first), or runs above the Medium
@@ -62,12 +62,14 @@
  * account's own, its primary group, GROUP, the logon's own, and Users,
  * Everyone, Authenticated Users, BATCH, LOCAL, CONSOLE LOGON, This
  * Organization, Local account, the NTLM authentication SID and the Medium
- * mandatory label, NN_SLOT_GROUP, with the group's name in *why; and one
- * whose token's integrity level is above Medium NN_SLOT_INTEGRITY.  The
+ * mandatory label, NN_SLOT_GROUP, with the group's name in *why; one whose
+ * token does not hold GROUP as a mandatory, enabled group,
+ * NN_SLOT_LACKS_GROUP, with its name in *why; and one whose token's
+ * integrity level is above Medium NN_SLOT_INTEGRITY.  The
  * privileges are checked before the integrity level, which a privilege can
  * raise.  *token, *sid and *logon are NULL for every failure, and *why is
- * too but for NN_SLOT_PRIVILEGED and NN_SLOT_GROUP.  *sid and *logon are
- * released with LocalFree. */
+ * too but for NN_SLOT_PRIVILEGED, NN_SLOT_GROUP and NN_SLOT_LACKS_GROUP.
+ * *sid and *logon are released with LocalFree. */
 uint32_t nn_slot_logon(const wchar_t *name, const wchar_t *password,
                        const wchar_t *group, wchar_t **sid, wchar_t **logon,
                        uint64_t *session, void **token, wchar_t **why,

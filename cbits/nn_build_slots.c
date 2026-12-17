@@ -345,10 +345,17 @@ static wchar_t *group_name(PSID group) {
   return copy;
 }
 
+/* What the group of a slot's pool must be in the token: a group the token
+ * cannot drop (mandatory) and that is enabled, so that the filters and the
+ * entries that name the group apply to every process of the slot. */
+#define POOL_GROUP_ATTRIBUTES (SE_GROUP_MANDATORY | SE_GROUP_ENABLED)
+
 /* Check that the token LOGGED, whose user is SLOT, holds no group but the
  * account's own, its primary group, the group of build accounts BUILDERS,
- * the logon's and the standard ones (STANDARD_GROUP_SIDS).  A group it holds
- * beyond them answers NN_SLOT_GROUP, with its name in *WHY. */
+ * the logon's and the standard ones (STANDARD_GROUP_SIDS), and that it holds
+ * BUILDERS as a mandatory, enabled group.  A group it holds beyond the
+ * allowed ones answers NN_SLOT_GROUP, and one that lacks BUILDERS
+ * NN_SLOT_LACKS_GROUP, each with the group's name in *WHY. */
 static DWORD check_groups(HANDLE logged, PSID slot, PSID builders,
                           wchar_t **why, const char **failed) {
   DWORD error = ERROR_SUCCESS;
@@ -356,6 +363,7 @@ static DWORD check_groups(HANDLE logged, PSID slot, PSID builders,
       token_buffer(logged, TokenPrimaryGroup, &error, failed);
   TOKEN_GROUPS *groups;
   DWORD i;
+  int holds_builders = 0;
 
   if (primary == NULL) {
     return error;
@@ -382,9 +390,19 @@ static DWORD check_groups(HANDLE logged, PSID slot, PSID builders,
       *failed = "the account's token holds a group a build account's does not";
       return NN_SLOT_GROUP;
     }
+    if (EqualSid(groups->Groups[i].Sid, builders) &&
+        (groups->Groups[i].Attributes & POOL_GROUP_ATTRIBUTES) ==
+            POOL_GROUP_ATTRIBUTES) {
+      holds_builders = 1;
+    }
   }
   free(groups);
   free(primary);
+  if (!holds_builders) {
+    *why = group_name(builders);
+    *failed = "the account's token lacks the group of its pool";
+    return NN_SLOT_LACKS_GROUP;
+  }
   return ERROR_SUCCESS;
 }
 

@@ -53,8 +53,11 @@
 -- its state directory beside the password file: one service serves one
 -- store on a machine, and the services of two stores would share the
 -- accounts and take no lock of each other's.  Only the members of the
--- group that are build accounts, which the password file holds a
--- password for, are slots ('poolMembers').
+-- group that are build accounts of its pool, which the password file holds
+-- a password for, are slots ('poolMembers').  A fixed-output build takes
+-- its slot from the pool of the group @nixfod@ and any other build from
+-- the pool of @build-users-group@, so that neither waits on the other
+-- ('fixedOutputUsers').
 --
 -- The slot's account is then logged on as a batch job with the password
 -- the install wrote to the password file.  The password is read at each
@@ -135,6 +138,7 @@ module Nix.Builder.BuildUser
     defaultBuildUsersGroup,
     BuildUsers (NoBuildUsers),
     buildUsersFor,
+    fixedOutputUsers,
     buildUsersSupported,
     userPoolDir,
     quarantineSlot,
@@ -195,7 +199,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Foreign.Ptr (Ptr, nullPtr)
 import Nix.Builder.LogonSession (LogonSession (..))
-import Nix.Daemon.BuildAccounts (Slot, parseSlotName)
+import Nix.Daemon.BuildAccounts (AccountPool (..), Slot (..), parseSlotName)
 import Nix.Logger (Logger, logMessage)
 import Nix.Store.Access (Sid, SlotIdentity (..), sidText)
 import System.Exit (ExitCode (..))
@@ -223,7 +227,7 @@ import Foreign.Storable (peek)
 import Nix.Builder.LogonSession (awaitAbsent, logonSessionEndSeconds, processSweepSeconds, sessionPollMicros, sessionText)
 import Nix.Builder.Protection (Protections)
 import Nix.Builder.Quarantine (allSetAsideMessage, setSlotAside, slotSetAside)
-import Nix.Daemon.BuildAccounts (Password, comLimitsRefusal, parsePasswordFile, passwordFileName, passwordText)
+import Nix.Daemon.BuildAccounts (Password, comLimitsRefusal, parsePasswordFile, passwordFileName, passwordText, poolName)
 import Nix.Logger (logWarning)
 import Nix.Store.Access (DirAccess (ParentAccess), createDirectoryWith, giveSlotDirectory, sidFromText, storeSlotsRefusal)
 import Nix.Store.Win32Path (win32FilePath)
@@ -330,8 +334,12 @@ defaultBuildUsersGroup privilege = case privilege of
 -- a build user is taken only where builds are to run as one
 -- ('withBuildUser').
 data BuildUsers
-  = -- | A member of this group, taken from the pool in this directory.
-    BuildUsersOf !ByteString !FilePath
+  = -- | A member of this group, taken from the pool in this directory.  On
+    -- Windows the member is an account of this pool of build accounts, the
+    -- one that runs builds that are not fixed-output or the one that runs
+    -- those that are; elsewhere there is one group, and the pool says
+    -- nothing.
+    BuildUsersOf !AccountPool !ByteString !FilePath
   | -- | The user nova-nix runs as.
     NoBuildUsers
   deriving (Eq, Show)
@@ -344,8 +352,16 @@ data BuildUsers
 -- another user's.
 buildUsersFor :: ProcessPrivilege -> FilePath -> ByteString -> BuildUsers
 buildUsersFor privilege pool group
-  | buildUsersSupported, privilege /= RunsUnprivileged, not (BS.null group) = BuildUsersOf group pool
+  | buildUsersSupported, privilege /= RunsUnprivileged, not (BS.null group) = BuildUsersOf OrdinaryPool group pool
   | otherwise = NoBuildUsers
+
+-- | Whom a fixed-output build runs as, given whom builds run as.  On
+-- Windows a fixed-output build is the one build that may reach the network,
+-- which the account decides, so it runs as a member of the group @nixfod@,
+-- from a pool of its own beside the one the other builds take theirs from.
+-- Elsewhere there is one group, as upstream's, and a fixed-output build
+-- runs as whom every build does.
+fixedOutputUsers :: BuildUsers -> BuildUsers
 
 -- | Whether this system has build users: Linux and macOS, as upstream's,
 -- and Windows, where they are build slots.
@@ -623,16 +639,16 @@ groupMissingMessage group = "the group '" <> shownName group <> "' specified in 
 groupEmptyMessage :: ByteString -> Text
 groupEmptyMessage group = "the build users group '" <> shownName group <> "' has no members"
 
--- | The members of a build users' group that are build accounts, in the
--- group's order, given the accounts the password file holds a password
--- for: a name that is not a build account's ('parseSlotName'), or
--- is one the file has no password for, is a member of the group that is no
--- slot, and a build neither takes it nor fails for it.  A name that is not
--- UTF-8 names no account.
-poolMembers :: [Slot] -> [ByteString] -> [ByteString]
-poolMembers accounts = filter isSlot
+-- | The members of a build users' group that are build accounts of a pool,
+-- in the group's order, given the accounts the password file holds a
+-- password for: a name that is not a build account's ('parseSlotName'), or
+-- is one of the other pool, or is one the file has no password for, is a
+-- member of the group that is no slot, and a build neither takes it nor
+-- fails for it.  A name that is not UTF-8 names no account.
+poolMembers :: AccountPool -> [Slot] -> [ByteString] -> [ByteString]
+poolMembers pool accounts = filter isSlot
   where
-    slots = Set.fromList accounts
+    slots = Set.fromList [slot | slot@(Slot owner _) <- accounts, owner == pool]
     isSlot name = either (const False) holdsPassword (TE.decodeUtf8' name)
     holdsPassword name = maybe False (`Set.member` slots) (parseSlotName name)
 
@@ -840,10 +856,10 @@ groupNoSlotsMessage group = "the build users group '" <> shownName group <> "' h
 
 withBuildUser logger users drvPath refusal action = case users of
   NoBuildUsers -> Right <$> action Nothing
-  BuildUsersOf group pool -> do
+  BuildUsersOf accounts group pool -> do
     privilege <- processPrivilege
     case privilege of
-      CanStartAsAccount -> takeSlot logger group pool drvPath refusal action
+      CanStartAsAccount -> takeSlot logger accounts group pool drvPath refusal action
       _ -> pure (Left ("builds run as the members of '" <> shownName group <> "' only for a process that can start one as another account, and this process cannot"))
 
 -- | Run an action in the first free slot of the group, making the pool
@@ -857,8 +873,8 @@ withBuildUser logger users drvPath refusal action = case users of
 -- session than the build's, which is set aside, and one the action's
 -- result says was refused ('withBuildUser'); one whose account is locked
 -- out is passed over for this call alone.
-takeSlot :: Logger -> ByteString -> FilePath -> Text -> (a -> Maybe Text) -> (Maybe BuildUser -> IO a) -> IO (Either Text a)
-takeSlot logger group pool drvPath refusal action = do
+takeSlot :: Logger -> AccountPool -> ByteString -> FilePath -> Text -> (a -> Maybe Text) -> (Maybe BuildUser -> IO a) -> IO (Either Text a)
+takeSlot logger accounts group pool drvPath refusal action = do
   prepared <- try (createPool pool *> ownSid)
   case prepared of
     Left problem -> pure (Left (slotFailure problem))
@@ -866,7 +882,7 @@ takeSlot logger group pool drvPath refusal action = do
   where
     passwordFile = passwordFileIn pool
     attempt own announced lockedOut = mask $ \restore -> do
-      found <- try (acquireBuildUser (skippingSetAside (slotSetAside pool) (slotDatabase pool passwordFile lockedOut)) [own] group)
+      found <- try (acquireBuildUser (skippingSetAside (slotSetAside pool) (slotDatabase accounts pool passwordFile lockedOut)) [own] group)
       case found of
         Left (problem :: IOException) -> pure (Left (withWaysOut (slotFailure problem)))
         Right (Left reason) -> pure (Left (withWaysOut reason))
@@ -916,8 +932,13 @@ takeSlot logger group pool drvPath refusal action = do
       marked <- quarantineSlot user reason
       either (\problem -> SlotRan outcome <$ logWarning logger problem) (const (pure SlotPassedOver)) marked
     withWaysOut reason
-      | reason `elem` [groupMissingMessage group, groupEmptyMessage group, groupNoSlotsMessage group] = reason <> "; " <> waysOut
+      | reason `elem` [groupMissingMessage group, groupEmptyMessage group, groupNoSlotsMessage group] = namingPool reason <> "; " <> waysOut
       | otherwise = reason
+    -- The group of fixed-output builds is not the one @build-users-group@
+    -- names, so the refusal for its absence does not say it is.
+    namingPool reason = case accounts of
+      FixedOutputPool | reason == groupMissingMessage group -> fixedOutputGroupMissingMessage group
+      _ -> reason
 
 -- | What taking a slot and running in it came to.
 data SlotTry a
@@ -949,14 +970,19 @@ poolStoreDirectory = takeDirectory . takeDirectory
 lockedOutMessage :: Text -> Text
 lockedOutMessage reason = reason <> "; the slot is passed over for this build and stays in the pool, and an administrator unlocks the account, or the machine's lockout policy does after its duration"
 
--- | What a refusal for a group with no build account to take, because it
--- is missing, empty or holds none, adds: that this process holds the
--- privileges that start a build as another account, which is why it takes
--- a build account, and the two ways out: the command that makes the
--- accounts and the group that holds them, or no group at all, which builds
+-- | Why there is no group of fixed-output builds to take a build account
+-- from, which the install makes beside the group of the other builds.
+fixedOutputGroupMissingMessage :: ByteString -> Text
+fixedOutputGroupMissingMessage group = "the group '" <> shownName group <> "' of the build accounts of fixed-output builds does not exist"
+
+-- | What a refusal for a group of a pool with no build account to take,
+-- because it is missing, empty or holds none, adds: that this process holds
+-- the privileges that start a build as another account, which is why it
+-- takes a build account, and the two ways out: the command that makes the
+-- accounts and the groups that hold them, or no group at all, which builds
 -- as this process's own account.
 waysOut :: Text
-waysOut = "this process holds SeAssignPrimaryTokenPrivilege and SeIncreaseQuotaPrivilege, so it builds as a build account; 'nova-nix daemon install' makes the build accounts and the group that holds them, or 'build-users-group =' in nix.conf builds as this account"
+waysOut = "this process holds SeAssignPrimaryTokenPrivilege and SeIncreaseQuotaPrivilege, so it builds as a build account; 'nova-nix daemon install' makes the build accounts and the groups that hold them, or 'build-users-group =' in nix.conf builds as this account"
 
 -- | The file of the build accounts' passwords, which the pool's directory
 -- is beside: both are in the store's state directory.
@@ -974,16 +1000,17 @@ createPool pool = do
     _ -> pure ()
 
 -- | The pool, as the system's accounts and the lock files in the pool's
--- directory give it, given the password file whose accounts are its slots.
+-- directory give it, given which accounts it holds and the password file
+-- whose accounts are its slots.
 -- A member's lock file is named by its SID and opened with no sharing
 -- ('lockOpen'), so a holder in any process excludes the next.  A user is
 -- its own primary group: Windows has none, and a build slot keeps no group
 -- but the build accounts'.  A password file that cannot be read fails the
 -- choice, with the reason.
-slotDatabase :: FilePath -> FilePath -> [ByteString] -> UserDatabase IO Sid SlotLock
-slotDatabase pool passwordFile lockedOut =
+slotDatabase :: AccountPool -> FilePath -> FilePath -> [ByteString] -> UserDatabase IO Sid SlotLock
+slotDatabase accounts pool passwordFile lockedOut =
   UserDatabase
-    { udGroup = slotGroup pool passwordFile lockedOut,
+    { udGroup = slotGroup accounts pool passwordFile lockedOut,
       udUser = fmap (fmap (\sid -> (sid, sid))) . accountSid,
       udGroups = \_ _ -> pure [],
       udTryLock = lockOpen pool,
@@ -998,12 +1025,12 @@ slotDatabase pool passwordFile lockedOut =
 -- with 'allSetAsideMessage', or all set aside or locked out, with
 -- 'allUnavailableMessage', where a group with no members at all is the
 -- choice's to refuse ('groupEmptyMessage').
-slotGroup :: FilePath -> FilePath -> [ByteString] -> ByteString -> IO (Maybe (Sid, [ByteString]))
-slotGroup pool passwordFile lockedOut name = do
+slotGroup :: AccountPool -> FilePath -> FilePath -> [ByteString] -> ByteString -> IO (Maybe (Sid, [ByteString]))
+slotGroup accounts pool passwordFile lockedOut name = do
   found <- localGroup name
   for found $ \(sid, members) -> do
-    accounts <- readPasswordFile passwordFile
-    slots <- either (ioError . userError . T.unpack) (\entries -> pure (poolMembers (map fst entries) members)) accounts
+    held <- readPasswordFile passwordFile
+    slots <- either (ioError . userError . T.unpack) (\entries -> pure (poolMembers accounts (map fst entries) members)) held
     when (null slots && not (null members)) (ioError (userError (T.unpack (groupNoSlotsMessage name))))
     kept <- filterM (fmap not . accountSetAside pool) slots
     let available = filter (`notElem` lockedOut) kept
@@ -1390,6 +1417,9 @@ attemptLogon passwordFile member = do
       | code == groupRefusal = do
           group <- nameFound "a group" whyOut
           pure ("its token holds the group " <> group <> ", which a build account's does not, and no build slot may be in")
+      | code == lacksGroupRefusal = do
+          group <- nameFound "the group of its pool" whyOut
+          pure ("its token does not hold the group " <> group <> " as a mandatory, enabled group, which every build slot's of its pool does")
       | otherwise = failureReason failedOut code
     -- The name a refusal gives in *why, which the caller releases, or the
     -- words given where it gave none.
@@ -1423,9 +1453,13 @@ giveToBuildUser _ _ = pure ()
 
 giveBuildDirToBuildUser user path = for_ (siLogon <$> buildUserSlot user) (`giveSlotDirectory` path)
 
+fixedOutputUsers users = case users of
+  NoBuildUsers -> NoBuildUsers
+  BuildUsersOf _ _ pool -> BuildUsersOf FixedOutputPool (TE.encodeUtf8 (poolName FixedOutputPool)) pool
+
 buildUsersRefusal users = case users of
   NoBuildUsers -> pure Nothing
-  BuildUsersOf group pool -> do
+  BuildUsersOf _ group pool -> do
     found <- try (localGroup group)
     case found of
       Left (problem :: IOException) -> pure (Just ("the build accounts' group '" <> shownName group <> "' cannot be looked up: " <> slotFailure problem))
@@ -1501,11 +1535,12 @@ errorAccountLockedOut = 1909
 
 -- | What 'logOn' is told of an account it refuses, which are the values of
 -- the @NN_SLOT_@ errors of @cbits\/nn_build_slots.h@, read from it.
-ownAccountRefusal, administratorRefusal, privilegedRefusal, groupRefusal, integrityRefusal, notLowRefusal :: ErrCode
+ownAccountRefusal, administratorRefusal, privilegedRefusal, groupRefusal, lacksGroupRefusal, integrityRefusal, notLowRefusal :: ErrCode
 ownAccountRefusal = c_NN_SLOT_OWN_ACCOUNT
 administratorRefusal = c_NN_SLOT_ADMINISTRATOR
 privilegedRefusal = c_NN_SLOT_PRIVILEGED
 groupRefusal = c_NN_SLOT_GROUP
+lacksGroupRefusal = c_NN_SLOT_LACKS_GROUP
 integrityRefusal = c_NN_SLOT_INTEGRITY
 notLowRefusal = c_NN_SLOT_NOT_LOW
 
@@ -1580,6 +1615,9 @@ foreign import capi unsafe "nn_build_slots.h value NN_SLOT_PRIVILEGED"
 foreign import capi unsafe "nn_build_slots.h value NN_SLOT_GROUP"
   c_NN_SLOT_GROUP :: ErrCode
 
+foreign import capi unsafe "nn_build_slots.h value NN_SLOT_LACKS_GROUP"
+  c_NN_SLOT_LACKS_GROUP :: ErrCode
+
 foreign import capi unsafe "nn_build_slots.h value NN_SLOT_INTEGRITY"
   c_NN_SLOT_INTEGRITY :: ErrCode
 
@@ -1599,7 +1637,7 @@ foreign import ccall unsafe "nn_winfs.h nn_token_user_sid"
 
 withBuildUser logger users drvPath _ action = case users of
   NoBuildUsers -> Right <$> action Nothing
-  BuildUsersOf group pool -> do
+  BuildUsersOf _ group pool -> do
     ownUids <- traverse (fmap fromIntegral) [User.getRealUserID, User.getEffectiveUserID]
     if any (/= 0) ownUids
       then pure (Left ("builds run as the members of '" <> TE.decodeUtf8Lenient group <> "' only for root, and this process is not root"))
@@ -1670,6 +1708,8 @@ giveToBuildUser user path = setOwnerAndGroup path (fromIntegral (buUid user)) (f
 giveBuildDirToBuildUser = giveToBuildUser
 
 quarantineSlot _ _ = pure (Right ())
+
+fixedOutputUsers = id
 
 buildUsersRefusal _ = pure Nothing
 

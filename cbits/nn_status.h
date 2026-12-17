@@ -33,4 +33,8 @@
  * has been lowered there. */
 #define NN_SLOT_NOT_LOW 0x20000008UL
 
+/* nn_slot_logon, for a token that does not hold the group of its pool as a
+ * mandatory, enabled group. */
+#define NN_SLOT_LACKS_GROUP 0x20000009UL
+
 #endif /* NN_STATUS_H */
