@@ -116,6 +116,7 @@ import Data.Foldable (foldlM, traverse_)
 import Data.Functor ((<&>))
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.Int (Int64)
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
@@ -125,7 +126,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
 import Database.SQLite.Simple (SQLError)
-import Nix.Builder (BuildConfig (..), BuildStop, BuilderAdmission (..), BuilderRefusal (..), buildRequests, buildRequestsEach, checkRequests, planMissingPaths, readDrvFromStore, stopReported, substitutablePaths, substituteFromCaches)
+import Nix.Builder (BuildConfig (..), BuildStop, BuilderAdmission (..), BuilderRefusal (..), BuilderRefusalReason (..), buildRequests, buildRequestsEach, checkRequests, planMissingPaths, readDrvFromStore, stopReported, substitutablePaths, substituteFromCaches)
 import qualified Nix.Builder as Builder
 import Nix.Builder.BuildUser (pollIntervalMicros)
 import Nix.Builder.Settings (MachineDefaults, settingsBuildConfig)
@@ -574,16 +575,15 @@ builderAdmission account trust = case (account, trust) of
   (OnlyTrustedRunBuilders, Trusted) -> BuildersAdmitted
   (AdmittedRunBuilders, _) -> BuildersAdmitted
 
--- | What a client the daemon does not trust is told where only a client it
--- trusts may have its builders run.  Upstream's daemon has no such rule, so
--- the words are nova-nix's, laid out as upstream lays out its refusal of a
--- build because local builds are disabled.
+-- | What a client the daemon does not trust is told where only a client
+-- it trusts may have its builders run.  Upstream's daemon has no such
+-- rule, so the words are nova-nix's; nova-nix #1037 frames the Windows
+-- untrusted-client case as \"one more reason in the same place\" as
+-- upstream's three local-build refusals, so it joins the aggregator
+-- through 'WindowsUntrustedClient' and is rendered by
+-- 'renderBuilderRefusal' alongside them.
 untrustedBuilderRefusal :: BuilderRefusal
-untrustedBuilderRefusal =
-  BuilderRefusal
-    { brReason = "this daemon runs builders as its own account, so only a user in 'trusted-users' may have it run one",
-      brHint = "ask the daemon's administrator to add you to 'trusted-users'"
-    }
+untrustedBuilderRefusal = BuilderRefusal (WindowsUntrustedClient :| [])
 
 -- | The settings a connection's store works under, given the daemon's:
 -- the connection's, with the daemon's own @require-sigs@.  Upstream's

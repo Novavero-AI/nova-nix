@@ -2831,6 +2831,7 @@ servedDefaults =
   MachineDefaults
     { mdCores = 1,
       mdExtraPlatforms = Set.empty,
+      mdSystemFeatures = Set.empty,
       mdSandboxHelper = Nothing,
       mdSandboxShell = Set.empty,
       mdPrivilege = RunsUnprivileged,

@@ -72,7 +72,7 @@ import Nix.Daemon.LocalStore (ServedStore, newServedStore, serveLocal)
 import qualified Nix.Daemon.Ops as Ops
 import qualified Nix.Daemon.Protocol as Proto
 import qualified Nix.Daemon.Wire as Wire
-import Nix.Derivation (Derivation (..), DerivationOutput (..), DrvFile, Platform (..), drvFileATerm, drvFileDerivation, drvFilePath, inputAddressed, toATerm)
+import Nix.Derivation (Derivation (..), DerivationOutput (..), DrvFile, Platform (..), currentPlatform, drvFileATerm, drvFileDerivation, drvFilePath, inputAddressed, toATerm)
 import Nix.Environment (argumentBytes)
 import Nix.ExperimentalFeature (noFeatures, parseFeatures)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest)
@@ -2694,7 +2694,12 @@ testDaemonBuilds = do
         -- want of attributes.
         runTestM "where only a client the daemon trusts may have its builders run, one it does not trust is refused a builder that spawns a program or decodes data it supplies, and is served a builtin that decodes none, which a client the daemon trusts has run as well" $ do
           let refusal = TE.encodeUtf8 (refusedBuildReport builtDrvPath)
-              builtinDrv builder attrs = (mkTestBuildDrv shell builtPath "exit 0") {drvBuilder = builder, drvArgs = [], drvPlatform = OtherPlatform "builtin", drvEnv = Map.fromList attrs}
+              -- The platform is this machine's, so the daemon's refusal
+              -- of the untrusted client's builder is the only reason the
+              -- build is refused for; a platform this machine cannot run
+              -- would add 'PlatformMismatch' to the aggregator as well
+              -- (nova-nix #1037), which this test is not about.
+              builtinDrv builder attrs = (mkTestBuildDrv shell builtPath "exit 0") {drvBuilder = builder, drvArgs = [], drvPlatform = currentPlatform, drvEnv = Map.fromList attrs}
               failureOf reply = case snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply of
                 Right [Proto.KeyedBuildResult _ (Proto.BuildResult (Proto.Failed failure) _ _ _ _ _)] -> Right failure
                 other -> Left ("expected a failed result, got " <> T.pack (show other))
@@ -3131,6 +3136,7 @@ testDefaults =
   MachineDefaults
     { mdCores = 1,
       mdExtraPlatforms = Set.empty,
+      mdSystemFeatures = Set.empty,
       mdSandboxHelper = Nothing,
       mdSandboxShell = Set.empty,
       mdPrivilege = RunsUnprivileged,

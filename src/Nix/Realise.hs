@@ -793,15 +793,20 @@ cannotBuildMessage drvPath drv reason =
       paths -> "\nOutput paths:" <> foldMap (("\n  " <>) . spelled) paths
 
 -- | The report of a build refused before any builder runs, given the
--- derivation, why it is refused and what to do about it: the derivation
--- named under the logical store directory as 'cannotBuildMessage' names one,
--- then a @Reason:@ line and a @Hint:@ line, which is the layout of
--- upstream's refusal of a build because local builds are disabled
--- (@max-jobs = 0@).  It lists no output paths and ends without a full
--- stop.  The message is plain, as 'cannotBuildMessage' is.
-refusedBuildMessage :: StorePath -> Text -> Text -> Text
-refusedBuildMessage drvPath reason hint =
-  "Cannot build '" <> storePathToText defaultStoreDir drvPath <> "'.\nReason: " <> reason <> "\nHint: " <> hint
+-- derivation and the already-rendered body naming its reasons: the
+-- derivation named under the logical store directory as
+-- 'cannotBuildMessage' names one, then upstream's one-or-more
+-- @Reason:@ \/ @Hint:@ blocks, each on its own set of lines, as
+-- upstream's @reject@ composes them (see
+-- @src/libstore/build/derivation-building-goal.cc@ at 2.36.0).  It
+-- lists no output paths and ends without a full stop.  The message is
+-- plain, as 'cannotBuildMessage' is.  The body is produced by
+-- @renderBuilderRefusal@ in "Nix.Builder", which knows the sum of
+-- reasons; keeping the renderer in "Nix.Builder" keeps the dependency
+-- direction (Builder depends on Realise, never the other way).
+refusedBuildMessage :: StorePath -> Text -> Text
+refusedBuildMessage drvPath body =
+  "Cannot build '" <> storePathToText defaultStoreDir drvPath <> "'." <> body
 
 -- | The command that shows a build's whole log: upstream's @nix log@ when
 -- its @nix-command@ experimental feature is enabled, and otherwise

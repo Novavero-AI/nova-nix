@@ -104,6 +104,7 @@ module Nix.Builder
     SubstitutionAccess (..),
     BuilderAdmission (..),
     BuilderRefusal (..),
+    BuilderRefusalReason (..),
     BuilderAction (..),
     defaultBuildConfig,
 
@@ -131,6 +132,8 @@ module Nix.Builder
     spawnFor,
     builderActionOf,
     builderRefusalFor,
+    builderRefusalReasonsFor,
+    renderBuilderRefusal,
     ReferenceCycle (..),
     orderByReferences,
     rewriteEnv,
@@ -464,6 +467,17 @@ data BuildConfig = BuildConfig
     -- | Upstream's @extra-platforms@: the systems besides its own whose
     -- builders this machine executes directly.
     bcExtraPlatforms :: !(Set Platform),
+    -- | Upstream's @system-features@: the features this machine
+    -- advertises to a derivation's @requiredSystemFeatures@.  A
+    -- derivation that requires one no machine advertises is refused in
+    -- upstream's words ('MissingSystemFeatures' in 'BuilderRefusalReason').
+    bcSystemFeatures :: !(Set Text),
+    -- | Upstream's @max-jobs@: the number of local builds that run at
+    -- once.  At 0 every local build is refused in upstream's words
+    -- ('LocalBuildsDisabled' in 'BuilderRefusalReason').  nova-nix
+    -- reads the value for upstream parity but schedules a single
+    -- builder at a time whatever the setting; only 0 is acted on.
+    bcMaxJobs :: !Word32,
     -- | Launchers for derivations whose @system@ this machine cannot execute
     -- directly, keyed by that system string exactly as
     -- 'Nix.Derivation.platformToText' spells it (@x86_64-windows@ -> a wine
@@ -540,7 +554,48 @@ data BuilderAdmission
     BuildersRefused !BuilderRefusal
   deriving (Eq, Show)
 
--- | Why a build is refused, and what to do about it, as the two lines that
+-- | Why a build is refused.  Reasons compose additively into one message,
+-- as upstream's @reject@ composes them via @+=@ on one @msg@ in
+-- @src/libstore/build/derivation-building-goal.cc@ at 2.36.0: a build
+-- may be refused for several of 'LocalBuildsDisabled',
+-- 'PlatformMismatch' and 'MissingSystemFeatures' at once, and each
+-- contributes its own lines under the derivation's name in
+-- 'Nix.Realise.refusedBuildMessage'.
+newtype BuilderRefusal = BuilderRefusal
+  { refusalReasons :: NonEmpty BuilderRefusalReason
+  }
+  deriving (Eq, Show)
+
+-- | One reason upstream refuses a local build, each in upstream's own
+-- words at 2.36.0 (see @reject@ in
+-- @src/libstore/build/derivation-building-goal.cc@).
+data BuilderRefusalReason
+  = -- | @max-jobs = 0@: local builds are disabled.  Upstream's hint
+    -- names 'builders' as the alternative.
+    LocalBuildsDisabled
+  | -- | The derivation targets a system this host cannot execute and
+    -- no launcher is configured for it ('bcExecWrappers').  The
+    -- payloads are the required system and this host's.
+    PlatformMismatch !Text !Text
+  | -- | The derivation names system features this host does not
+    -- advertise ('bcSystemFeatures').  The payloads are the required
+    -- features and those available.
+    MissingSystemFeatures !(Set Text) !(Set Text)
+  | -- | On Windows, the daemon runs builds as its own account, so only
+    -- a client in @trusted-users@ may ask for one.  Upstream's daemon
+    -- has no such rule, so the words are nova-nix's; the issue frames
+    -- it as \"one more reason in the same place\" (#1037), so it joins
+    -- the aggregator alongside upstream's three.
+    WindowsUntrustedClient
+  deriving (Eq, Show)
+
+{- OLD, SUPERSEDED by the sum of reasons above.  Upstream's @reject@
+emits several reasons into ONE message; a single (reason, hint) pair
+could not represent @max-jobs = 0 AND platform mismatch AND missing
+features@ in one refused-build report.  Kept commented for the record,
+per the never-delete-without-direction rule.
+
+-- \| Why a build is refused, and what to do about it, as the two lines that
 -- follow the derivation's name in the report of a refused build
 -- ('refusedBuildMessage').
 data BuilderRefusal = BuilderRefusal
@@ -548,6 +603,7 @@ data BuilderRefusal = BuilderRefusal
     brHint :: !Text
   }
   deriving (Eq, Show)
+-}
 
 -- | Whether a build may substitute what it needs.
 data SubstitutionAccess
@@ -594,6 +650,8 @@ defaultBuildConfig dir =
       bcMode = BuildNormal,
       bcCores = baselineCores,
       bcExtraPlatforms = Set.fromList (extraPlatforms currentPlatform (plainMachine currentPlatform)),
+      bcSystemFeatures = Set.empty,
+      bcMaxJobs = 1,
       bcExecWrappers = Map.empty,
       bcUnpackLimits = defaultUnpackLimits,
       bcFetchRetry = defaultFetchRetryPolicy,
@@ -3867,16 +3925,117 @@ realiseEffects config store =
 -- outputs' locks first ('refusedUnlessFinished'), as upstream's does before
 -- it finds it has no builder to run.
 builderRefusalFor :: BuildConfig -> Derivation -> Maybe BuilderRefusal
-builderRefusalFor config drv = case (bcBuilderAdmission config, builderActionOf drv) of
-  (BuildersRefused refusal, SpawnsProgram) -> Just refusal
-  (BuildersRefused refusal, DecodesInProcess) -> Just refusal
-  (BuildersRefused _, RunsInProcess) -> Nothing
-  (BuildersAdmitted, _) -> Nothing
+builderRefusalFor config drv = case builderRefusalReasonsFor config drv of
+  [] -> Nothing
+  (r : rs) -> Just (BuilderRefusal (r :| rs))
+
+-- | Every refusal reason that applies to running this derivation under
+-- this configuration, in upstream's order (admission first, then
+-- platform mismatch) so 'renderBuilderRefusal' emits them the way
+-- upstream's @reject@ does in
+-- @src/libstore/build/derivation-building-goal.cc@ at 2.36.0.
+-- Admission-level refusals come from 'bcBuilderAdmission' and apply
+-- to a derivation whose builder spawns a program or decodes data a
+-- client supplies ('SpawnsProgram', 'DecodesInProcess').
+-- Per-derivation refusals, like 'PlatformMismatch', apply only to a
+-- derivation whose builder spawns a program -- a builtin runs in this
+-- process, so its platform does not matter ('execWrapperFor' asks
+-- nothing of a builtin either).  Future phases of nova-nix #1037 add
+-- 'LocalBuildsDisabled' and 'MissingSystemFeatures' here, in
+-- upstream's order.
+builderRefusalReasonsFor :: BuildConfig -> Derivation -> [BuilderRefusalReason]
+builderRefusalReasonsFor config drv =
+  admissionReasons <> maxJobsReasons <> platformReasons <> featureReasons
+  where
+    admissionReasons = case (bcBuilderAdmission config, action) of
+      (BuildersRefused refusal, SpawnsProgram) -> NE.toList (refusalReasons refusal)
+      (BuildersRefused refusal, DecodesInProcess) -> NE.toList (refusalReasons refusal)
+      _ -> []
+    -- @max-jobs = 0@ disables local builds for every spawned builder.
+    -- A builtin runs in this process and is not subject to the setting
+    -- (upstream's local-build check is on local-derivation-goal, the
+    -- spawned-program path).
+    maxJobsReasons = case action of
+      SpawnsProgram | bcMaxJobs config == 0 -> [LocalBuildsDisabled]
+      _ -> []
+    platformReasons = case (execWrapperFor config drv, action) of
+      (SpawnUnsupported required, SpawnsProgram) ->
+        [PlatformMismatch required (platformToText currentPlatform)]
+      _ -> []
+    -- A derivation's required features are a refusal reason only when
+    -- its builder spawns a program; a builtin that runs in this process
+    -- carries no platform- or host-feature invariants ('bcSystemFeatures'
+    -- is for the host's builder-visible features, not for builtins).
+    featureReasons = case action of
+      SpawnsProgram ->
+        let required = requiredSystemFeaturesOf drv
+            available = bcSystemFeatures config
+            missing = Set.difference required available
+         in [MissingSystemFeatures required available | not (Set.null missing)]
+      _ -> []
+    action = builderActionOf drv
+
+-- | The features a derivation names in its @requiredSystemFeatures@
+-- environment variable, whitespace-separated as upstream tokenizes
+-- them (@getStringSetAttr(env, parsed, \"requiredSystemFeatures\")@ in
+-- @src/libstore/derivation-options.cc@ at 2.36.0).  A derivation whose
+-- @drvEnv@ has no @requiredSystemFeatures@ key, or an empty one, requires
+-- no feature.  A value that is not UTF-8 is read as Latin-1, so no
+-- feature is dropped for an unreadable byte (upstream treats the value
+-- as a string).
+requiredSystemFeaturesOf :: Derivation -> Set Text
+requiredSystemFeaturesOf drv = case Map.lookup requiredSystemFeaturesAttr (drvEnv drv) of
+  Nothing -> Set.empty
+  Just raw -> Set.fromList (T.words (TE.decodeUtf8With lenientDecode raw))
+
+-- | The @drvEnv@ key whose value upstream reads as a derivation's
+-- @requiredSystemFeatures@.
+requiredSystemFeaturesAttr :: Text
+requiredSystemFeaturesAttr = "requiredSystemFeatures"
 
 -- | A build refused before any builder was run, as the failure of the
--- build that "Nix.Realise" reports it as.
+-- build that "Nix.Realise" reports it as.  The message's body is the
+-- sum of reasons rendered in upstream's layout
+-- ('renderBuilderRefusal'), and 'Nix.Realise.refusedBuildMessage'
+-- prefixes @Cannot build \'DRV\'.@.
 refusedBuild :: StorePath -> BuilderRefusal -> FailedBuild
-refusedBuild drvPath refusal = BuilderStopped InputRejectedFault (TE.encodeUtf8 (refusedBuildMessage drvPath (brReason refusal) (brHint refusal)))
+refusedBuild drvPath refusal =
+  BuilderStopped InputRejectedFault (TE.encodeUtf8 (refusedBuildMessage drvPath (renderBuilderRefusal refusal)))
+
+-- | The body of a refused-build report under its @Cannot build '...':@
+-- prefix: one @Reason: ...@ block per 'BuilderRefusalReason', each
+-- preceded by a newline, in the order the refusal lists them.  The
+-- layout matches upstream's @reject@ in
+-- @src/libstore/build/derivation-building-goal.cc@ at 2.36.0, which
+-- appends each reason via @+=@ to one @msg@.  Lives here, where
+-- 'BuilderRefusalReason' is defined, so "Nix.Realise" needs no new
+-- import of the sum.
+renderBuilderRefusal :: BuilderRefusal -> Text
+renderBuilderRefusal (BuilderRefusal reasons) =
+  foldMap (\reason -> "\n" <> renderReason reason) (NE.toList reasons)
+  where
+    renderReason LocalBuildsDisabled =
+      "Reason: local builds are disabled (max-jobs = 0)"
+        <> "\nHint: set 'max-jobs' to a non-zero value to enable local builds, or configure remote builders via 'builders'"
+    renderReason (PlatformMismatch required current) =
+      "Reason: platform mismatch"
+        <> "\nRequired system: '"
+        <> required
+        <> "'"
+        <> "\nCurrent system: '"
+        <> current
+        <> "'"
+    renderReason (MissingSystemFeatures required available) =
+      "Reason: missing system features"
+        <> "\nRequired features: {"
+        <> T.intercalate ", " (Set.toAscList required)
+        <> "}"
+        <> "\nAvailable features: {"
+        <> T.intercalate ", " (Set.toAscList available)
+        <> "}"
+    renderReason WindowsUntrustedClient =
+      "Reason: this daemon runs builders as its own account, so only a user in 'trusted-users' may have it run one"
+        <> "\nHint: ask the daemon's administrator to add you to 'trusted-users'"
 
 -- | A build refused under 'bcBuilderAdmission', made as upstream makes one
 -- it will not run: under the outputs' locks, which are taken and the

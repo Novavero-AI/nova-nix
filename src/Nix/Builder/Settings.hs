@@ -25,6 +25,8 @@ module Nix.Builder.Settings
 where
 
 import Control.Applicative ((<|>))
+import Control.Exception (IOException)
+import qualified Control.Exception
 import Control.Monad (filterM)
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Control.Monad.IO.Class (liftIO)
@@ -35,6 +37,7 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
+import Data.Text.Encoding.Error (lenientDecode)
 import Data.Word (Word32)
 import Nix.Builder (BuildConfig (..), defaultBuildConfig)
 import Nix.Builder.BuildDir (FailedBuilds (..))
@@ -55,6 +58,7 @@ import Paths_nova_nix (getBinDir)
 import System.Directory (doesFileExist)
 import System.Environment (getExecutablePath)
 import System.FilePath (takeDirectory, (</>))
+import qualified System.IO as IO
 import qualified System.Info
 
 -- ---------------------------------------------------------------------------
@@ -70,6 +74,14 @@ data MachineDefaults = MachineDefaults
     mdCores :: !Word32,
     -- | Upstream's default for @extra-platforms@ ('extraPlatforms').
     mdExtraPlatforms :: !(Set Platform),
+    -- | Upstream's default for @system-features@ at 2.36.0
+    -- (@getDefaultSystemFeatures@ in globals.cc): always
+    -- @nixos-test@, @benchmark@ and @big-parallel@; on Linux also
+    -- @uid-range@, and @kvm@ where this machine has @\/dev\/kvm@
+    -- readable and writable.  (Upstream's Darwin default adds
+    -- @apple-virt@ where the hardware supports virtualization, which
+    -- takes an IOReg query nova-nix does not yet make.)
+    mdSystemFeatures :: !(Set Text),
     -- | The sandbox helper: beside the executable, as a release archive
     -- and a @cabal install@ put it, or in Cabal's install directory.
     mdSandboxHelper :: !(Maybe FilePath),
@@ -104,6 +116,7 @@ machineDefaults readKernelFile = runExceptT $ do
     MachineDefaults
       <$> (Cores.defaultCores <$> cgroupLimit <*> Cores.hardwareConcurrency)
       <*> (Set.fromList . extraPlatforms currentPlatform <$> Cores.readMachine)
+      <*> defaultSystemFeatures
       <*> (listToMaybe <$> filterM doesFileExist [exeDir </> sandboxHelperName, binDir </> sandboxHelperName])
       <*> bundledSandboxShell exeDir
       <*> processPrivilege
@@ -134,6 +147,8 @@ settingsBuildConfig defaults scope config storeDir =
       bcFetchRetry = settingsFetchRetry config,
       bcCores = settingsCores defaults config,
       bcExtraPlatforms = settingsExtraPlatforms defaults config,
+      bcSystemFeatures = settingsSystemFeatures defaults config,
+      bcMaxJobs = ncMaxJobs config,
       bcSandbox = sandboxConfig defaults config,
       bcSyscallFilter = if ncFilterSyscalls config then SyscallsFiltered else SyscallsUnfiltered,
       bcNewPrivileges = if ncAllowNewPrivileges config then NewPrivilegesAllowed else NewPrivilegesRefused,
@@ -156,6 +171,48 @@ settingsExtraPlatforms defaults config =
   where
     machines = Set.map (TE.encodeUtf8 . platformToText) (mdExtraPlatforms defaults)
     platform = either (const Nothing) (Just . textToPlatform) . TE.decodeUtf8'
+
+-- | The features this machine advertises to a derivation's
+-- @requiredSystemFeatures@: the machine's defaults, which
+-- @extra-system-features@ adds to and @system-features@ replaces, and
+-- in both cases the configured value is merged with the default per
+-- 'StringSetValue'.  A feature whose bytes are not UTF-8 is read as
+-- Latin-1, so no feature is dropped for an unreadable byte.
+settingsSystemFeatures :: MachineDefaults -> NixConfig -> Set Text
+settingsSystemFeatures defaults config =
+  Set.map (TE.decodeUtf8With lenientDecode) (withDefault machines (ncSystemFeatures config))
+  where
+    machines = Set.map TE.encodeUtf8 (mdSystemFeatures defaults)
+
+-- | Upstream's default for @system-features@ at 2.36.0
+-- (@getDefaultSystemFeatures@ in globals.cc): always @nixos-test@,
+-- @benchmark@ and @big-parallel@; on Linux also @uid-range@, and
+-- @kvm@ where @\/dev\/kvm@ is readable and writable; on Darwin
+-- @apple-virt@ where the hardware supports virtualization (a Fork:
+-- the IOReg query upstream makes is not yet ported).
+defaultSystemFeatures :: IO (Set Text)
+defaultSystemFeatures = do
+  let always = ["nixos-test", "benchmark", "big-parallel"] :: [Text]
+      linuxExtra = ["uid-range"] :: [Text]
+  linuxPart <-
+    if System.Info.os == "linux"
+      then do
+        kvm <- kvmAccessible
+        pure (linuxExtra <> ["kvm" | kvm])
+      else pure []
+  pure (Set.fromList (always <> linuxPart))
+
+-- | Whether @\/dev\/kvm@ opens for reading and writing, as upstream's
+-- @access(\"/dev/kvm\", R_OK | W_OK)@ answers.  A path that opens is
+-- closed at once; a path that does not open is @False@, whatever the
+-- error.  Safe on hosts that have no @\/dev\/kvm@: the open fails and
+-- the exception is caught.
+kvmAccessible :: IO Bool
+kvmAccessible = either (const False) (const True) <$> try opened
+  where
+    opened = IO.openFile "/dev/kvm" IO.ReadWriteMode >>= IO.hClose
+    try :: IO a -> IO (Either IOException a)
+    try = Control.Exception.try
 
 -- | The strings of a set setting, its default among them unless a plain
 -- assignment replaced it.

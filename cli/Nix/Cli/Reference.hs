@@ -1103,7 +1103,9 @@ configuration =
                Setting "bash-prompt-suffix" "Text put after the prompt of an interactive `develop` shell" Nothing,
                Setting "trusted-users" "The users the daemon trusts, each a name, `@GROUP` for a group's members, or `*` for everyone; on Windows an account's name, `NAME` for one of this machine, `DOMAIN\\NAME` or `NAME@DOMAIN` for another, or its SID (default `root`, and on Windows `@S-1-5-32-544`, the machine's administrators)" Nothing,
                Setting "allowed-users" "The users who may connect to the daemon, named as `trusted-users` names them; a trusted user always may (default `*`)" Nothing,
-               Setting "trusted-substituters" "Substituters a client the daemon does not trust may ask it for, besides those it uses" Nothing
+               Setting "trusted-substituters" "Substituters a client the daemon does not trust may ask it for, besides those it uses" Nothing,
+               Setting "system-features" "Features this machine advertises to a derivation's `requiredSystemFeatures`; one the derivation names that no machine advertises refuses the build in upstream's words (default: `nixos-test`, `benchmark` and `big-parallel` on every system; on Linux also `uid-range`, and `kvm` where this machine has `/dev/kvm` readable and writable)" Nothing,
+               Setting "max-jobs" "The number of local builds that run at once; 0 refuses every local build in upstream's words, with a hint to set it non-zero or configure `builders` (default: `1`). nova-nix reads the setting but does not yet schedule more than one builder at a time, so only `0` is acted on" Nothing
              ],
       configDescription =
         "`nix.conf` is read in upstream's order: `$NIX_CONF_DIR/nix.conf`, where `NIX_CONF_DIR` defaults to "

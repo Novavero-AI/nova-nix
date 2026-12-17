@@ -244,6 +244,14 @@ data NixConfig = NixConfig
     -- and the steps of a walk over a value ("Nix.Eval.CallDepth"), may be
     -- active around a new one before evaluation refuses it.
     ncMaxCallDepth :: !Word32,
+    -- | Upstream's @max-jobs@: the number of local builds that run at
+    -- once, which at 0 refuses every local build in upstream's words
+    -- (@LocalBuildsDisabled@ in 'Nix.Builder.BuilderRefusalReason').
+    -- Upstream's default is 1.  nova-nix reads the setting but does
+    -- not yet schedule more than one builder at a time, so only the
+    -- 0-value is acted on; the other values are carried for upstream
+    -- parity and for a scheduler that honours them later.
+    ncMaxJobs :: !Word32,
     -- | URI prefixes a fetch may reach under @restrict-eval@.
     ncAllowedUris :: ![Text],
     -- | Upstream's @nix-path@: the entries of the lookup path a source
@@ -316,6 +324,17 @@ data NixConfig = NixConfig
     -- builders the machine runs, as bytes.  Its default is the machine's
     -- ('Nix.Derivation.extraPlatforms'), the caller's to apply.
     ncExtraPlatforms :: !StringSetValue,
+    -- | Upstream's @system-features@: the features this machine advertises
+    -- to a derivation's @requiredSystemFeatures@, as bytes.  A derivation
+    -- whose required features name one no machine advertises is refused
+    -- in upstream's words at 2.36.0 (@MissingSystemFeatures@ in
+    -- 'Nix.Builder.BuilderRefusalReason').  Its default is the machine's,
+    -- the caller's to apply (upstream's @getDefaultSystemFeatures@ in
+    -- globals.cc: always @nixos-test@, @benchmark@, @big-parallel@; on
+    -- Linux @uid-range@ as well, and @kvm@ where @\/dev\/kvm@ is read-
+    -- and writable; on Darwin @apple-virt@ where the hardware supports
+    -- virtualization).
+    ncSystemFeatures :: !StringSetValue,
     -- | Upstream's @keep-failed@: a build that fails keeps its directory,
     -- and a check its rebuild of an output that differs.
     ncKeepFailed :: !Bool,
@@ -412,6 +431,7 @@ defaultNixConfigFor host =
       ncAlwaysAllowSubstitutes = False,
       ncCores = Nothing,
       ncMaxCallDepth = defaultMaxCallDepth,
+      ncMaxJobs = 1,
       ncAllowedUris = [],
       ncNixPath = [],
       ncRestrictEval = False,
@@ -438,6 +458,7 @@ defaultNixConfigFor host =
       ncAllowedImpureHostDeps = StringSetValue KeepsDefault Set.empty,
       ncDarwinLogSandboxViolations = False,
       ncExtraPlatforms = StringSetValue KeepsDefault Set.empty,
+      ncSystemFeatures = StringSetValue KeepsDefault Set.empty,
       ncKeepFailed = False,
       ncExperimentalFeatures = noFeatures,
       ncTrustedUsers = defaultTrustedUsers host,
@@ -1009,6 +1030,7 @@ resolveName name = case baseSetting name of
       | n == allowImportFromDerivationKey = Just (BoolSetting AllowImportFromDerivationField)
       | n == traceImportFromDerivationKey = Just (BoolSetting TraceImportFromDerivationField)
       | n == maxCallDepthKey = Just (ScalarSetting MaxCallDepthField)
+      | n == maxJobsKey = Just (ScalarSetting MaxJobsField)
       | n == coresKey || n == coresAlias = Just (ScalarSetting CoresField)
       | n == downloadAttemptsKey || n == downloadAttemptsAlias = Just (ScalarSetting DownloadAttemptsField)
       | n == tarballTtlKey = Just (ScalarSetting TarballTtlField)
@@ -1022,6 +1044,7 @@ resolveName name = case baseSetting name of
       | n == sandboxPathsKey || n `elem` sandboxPathsAliases = Just (StringSetSetting SandboxPathsField)
       | n == allowedImpureHostDepsKey = Just (StringSetSetting AllowedImpureHostDepsField)
       | n == extraPlatformsKey = Just (StringSetSetting ExtraPlatformsField)
+      | n == systemFeaturesKey = Just (StringSetSetting SystemFeaturesField)
       | n == darwinLogSandboxViolationsKey = Just (BoolSetting DarwinLogSandboxViolationsField)
       | n == keepFailedKey = Just (BoolSetting KeepFailedField)
       | n == sandboxBuildDirKey = Just (BytesSetting SandboxBuildDirField)
@@ -1058,7 +1081,7 @@ data Setting
   deriving (Eq, Show)
 
 -- | The settings whose value is a set of strings, kept as bytes.
-data StringSetField = SandboxPathsField | AllowedImpureHostDepsField | ExtraPlatformsField
+data StringSetField = SandboxPathsField | AllowedImpureHostDepsField | ExtraPlatformsField | SystemFeaturesField
   deriving (Eq, Show)
 
 -- | The list settings.
@@ -1110,7 +1133,7 @@ data BytesField
   deriving (Eq, Show)
 
 -- | The scalar settings, which only ever replace.
-data ScalarField = MaxCallDepthField | CoresField | DownloadAttemptsField | TarballTtlField | RetryDelayField | RateLimitedDelayField | MaxRetryDelayField
+data ScalarField = MaxCallDepthField | MaxJobsField | CoresField | DownloadAttemptsField | TarballTtlField | RetryDelayField | RateLimitedDelayField | MaxRetryDelayField
   deriving (Eq, Show)
 
 -- | The size settings, upstream's @size_t@ ones, which only ever replace.
@@ -1166,6 +1189,7 @@ stringSetFieldKey :: StringSetField -> ByteString
 stringSetFieldKey SandboxPathsField = sandboxPathsKey
 stringSetFieldKey AllowedImpureHostDepsField = allowedImpureHostDepsKey
 stringSetFieldKey ExtraPlatformsField = extraPlatformsKey
+stringSetFieldKey SystemFeaturesField = systemFeaturesKey
 
 listFieldKey :: ListField -> ByteString
 listFieldKey SubstitutersField = substitutersKey
@@ -1177,6 +1201,7 @@ listFieldKey TrustedSubstitutersField = trustedSubstitutersKey
 -- default only IO can find.
 getScalar :: ScalarField -> NixConfig -> Maybe Word32
 getScalar MaxCallDepthField = Just . ncMaxCallDepth
+getScalar MaxJobsField = Just . ncMaxJobs
 getScalar CoresField = ncCores
 getScalar DownloadAttemptsField = Just . ncDownloadAttempts
 getScalar TarballTtlField = Just . ncTarballTtl
@@ -1186,6 +1211,7 @@ getScalar MaxRetryDelayField = Just . ncMaxRetryDelayMs
 
 setScalar :: ScalarField -> Word32 -> NixConfig -> NixConfig
 setScalar MaxCallDepthField v config = config {ncMaxCallDepth = v}
+setScalar MaxJobsField v config = config {ncMaxJobs = v}
 setScalar CoresField v config = config {ncCores = Just v}
 setScalar DownloadAttemptsField v config = config {ncDownloadAttempts = v}
 setScalar TarballTtlField v config = config {ncTarballTtl = v}
@@ -1202,6 +1228,7 @@ setSize LogLinesField v config = config {ncLogLines = v}
 
 scalarFieldKey :: ScalarField -> ByteString
 scalarFieldKey MaxCallDepthField = maxCallDepthKey
+scalarFieldKey MaxJobsField = maxJobsKey
 scalarFieldKey CoresField = coresKey
 scalarFieldKey DownloadAttemptsField = downloadAttemptsKey
 scalarFieldKey TarballTtlField = tarballTtlKey
@@ -1275,11 +1302,13 @@ getStringSet :: StringSetField -> NixConfig -> StringSetValue
 getStringSet SandboxPathsField = ncSandboxPaths
 getStringSet AllowedImpureHostDepsField = ncAllowedImpureHostDeps
 getStringSet ExtraPlatformsField = ncExtraPlatforms
+getStringSet SystemFeaturesField = ncSystemFeatures
 
 setStringSet :: StringSetField -> StringSetValue -> NixConfig -> NixConfig
 setStringSet SandboxPathsField v config = config {ncSandboxPaths = v}
 setStringSet AllowedImpureHostDepsField v config = config {ncAllowedImpureHostDeps = v}
 setStringSet ExtraPlatformsField v config = config {ncExtraPlatforms = v}
+setStringSet SystemFeaturesField v config = config {ncSystemFeatures = v}
 
 -- | What a string setting holds, none for one no source has set whose
 -- default only IO can find.
@@ -1563,6 +1592,7 @@ boolCarriage RequireSigsField = everySystem
 
 scalarCarriage :: ScalarField -> Carriage
 scalarCarriage MaxCallDepthField = ClientsOwn
+scalarCarriage MaxJobsField = everySystem
 scalarCarriage CoresField = InOptions
 scalarCarriage DownloadAttemptsField = everySystem
 scalarCarriage TarballTtlField = ClientsOwn
@@ -1591,6 +1621,7 @@ stringSetCarriage :: StringSetField -> Carriage
 stringSetCarriage SandboxPathsField = everySystem
 stringSetCarriage AllowedImpureHostDepsField = everySystem
 stringSetCarriage ExtraPlatformsField = everySystem
+stringSetCarriage SystemFeaturesField = everySystem
 
 -- | The name a setting is known by, which an alias and an @extra-@
 -- spelling both resolve to.
@@ -1676,9 +1707,16 @@ allowedUrisKey = "allowed-uris"
 nixPathKey = "nix-path"
 alwaysAllowSubstitutesKey = "always-allow-substitutes"
 maxCallDepthKey = "max-call-depth"
+
+maxJobsKey :: ByteString
+maxJobsKey = "max-jobs"
+
 pureEvalKey = "pure-eval"
+
 restrictEvalKey = "restrict-eval"
+
 traceImportFromDerivationKey = "trace-import-from-derivation"
+
 traceVerboseKey = "trace-verbose"
 
 sandboxKey, sandboxFallbackKey, sandboxPathsKey, sandboxBuildDirKey, sandboxDevShmSizeKey, requireDropGroupsKey, sslCertFileKey :: ByteString
@@ -1739,6 +1777,9 @@ darwinLogSandboxViolationsKey = "darwin-log-sandbox-violations"
 
 extraPlatformsKey :: ByteString
 extraPlatformsKey = "extra-platforms"
+
+systemFeaturesKey :: ByteString
+systemFeaturesKey = "system-features"
 
 experimentalFeaturesKey :: ByteString
 experimentalFeaturesKey = "experimental-features"
