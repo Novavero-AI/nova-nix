@@ -134,6 +134,7 @@ import Nix.Daemon.NetworkRule
     RuleSurvey (..),
     allFilters,
     allParts,
+    anonymousGap,
     completeRule,
     emptyRule,
     isNoParts,
@@ -2136,6 +2137,13 @@ networkTests =
             `andThen` assertEqual "a sub-layer of another weight is named" (Just "the sub-layer does not have the highest weight") (gapOf whole {rsFaults = Set.singleton (RuleSublayer, FaultWeight)})
             `andThen` assertEqual "each fault has a message of its own" (length faultMessages) (Set.size (Set.fromList faultMessages))
             `andThen` assertEqual "no refusal for an engine with none, for a group that is there" [] (ruleRefusals (Just groupSid) emptyRule),
+    runTest "the machine's setting that puts Everyone in the token of an anonymous logon is a refusal that names the setting and what to set it to, and no refusal where it is off" $
+      let refusal = fromMaybe "" (anonymousGap True)
+       in assertEqual "off" Nothing (anonymousGap False)
+            `andThen` assertEqual "on is a refusal" True (isJust (anonymousGap True))
+            `andThen` assertEqual "it names the setting" True (T.isInfixOf "EveryoneIncludesAnonymous" refusal)
+            `andThen` assertEqual "it names the key" True (T.isInfixOf "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa" refusal)
+            `andThen` assertEqual "it says what to do" True (T.isInfixOf "set it to 0" refusal),
     runTestM "a part is missing or is there, and never both: the engine's survey is told apart by the parts, whatever state each is in" $
       property $
         QC.forAll anyRuleGen $ \rule ->

@@ -1501,4 +1501,44 @@ unsigned long nn_net_remove(int provider, int sublayer, const int *filters,
   return error;
 }
 
+/* The machine's setting that puts Everyone in the token of an anonymous
+ * logon, a DWORD under the key of the Local Security Authority, which is 0
+ * where it is absent.  The 64-bit view is the one the Authority reads. */
+static const wchar_t lsa_key[] = L"SYSTEM\\CurrentControlSet\\Control\\Lsa";
+static const wchar_t anonymous_value[] = L"EveryoneIncludesAnonymous";
+
+unsigned long nn_net_anonymous_includes_everyone(int *included,
+                                                 const char **failed) {
+  HKEY key = NULL;
+  DWORD type = 0;
+  DWORD data = 0;
+  DWORD size = sizeof data;
+  LONG error;
+
+  *failed = NULL;
+  *included = 0;
+  error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, lsa_key, 0,
+                        KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
+  if (error != ERROR_SUCCESS) {
+    *failed = "RegOpenKeyExW of the key of the Local Security Authority";
+    return (unsigned long)error;
+  }
+  error =
+      RegQueryValueExW(key, anonymous_value, NULL, &type, (BYTE *)&data, &size);
+  RegCloseKey(key);
+  if (error == ERROR_FILE_NOT_FOUND) {
+    return ERROR_SUCCESS;
+  }
+  if (error != ERROR_SUCCESS) {
+    *failed = "RegQueryValueExW of EveryoneIncludesAnonymous";
+    return (unsigned long)error;
+  }
+  if (type != REG_DWORD || size != sizeof data) {
+    *failed = "the type of EveryoneIncludesAnonymous";
+    return ERROR_INVALID_DATA;
+  }
+  *included = data != 0;
+  return ERROR_SUCCESS;
+}
+
 #endif /* _WIN32 */
