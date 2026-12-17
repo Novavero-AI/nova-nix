@@ -913,8 +913,10 @@ jobs:
       # user, made for the step and run as a scheduled task, then reads the
       # store, is refused a write into it and into its state directory,
       # refused the install, adds a file through the daemon's pipe, whose
-      # result the service owns, and is refused a build through it.  The
-      # runner's administrator, a trusted user, builds through the pipe.
+      # result the service owns, has the service substitute a path from its
+      # cache, which a build for that user cannot supply, and is refused a
+      # build of a path the cache lacks.  The runner's administrator, a
+      # trusted user, builds through the pipe.
       # The service's event log entries show their messages, not a note
       # that the source has no description.  The install also makes the
       # build accounts, which the step checks as Windows reports them: the
@@ -958,10 +960,13 @@ jobs:
       # account, its task, the service, the build
       # accounts and the directories are removed however the step ends; the
       # step that removes leftovers below takes what a killed step left.
-      # The service runs with no substituter named, so a build runs
-      # rather than being looked for in a cache.  Windows PowerShell
-      # passes a native program's arguments with their double quotes
-      # dropped, so expressions go in files.
+      # The service's one substituter is a signed file:// cache the step
+      # makes, so a path outside it is built or refused and never looked for
+      # in another cache.  The standard user's client names no substituter,
+      # since the setting of an untrusted client replaces the service's for
+      # its connection.  Windows PowerShell passes a native program's
+      # arguments with their double quotes dropped, so expressions go in
+      # files.
       - name: The installed service takes the store, serves a standard user, and the uninstall gives the store back (Windows)
         if: runner.os == 'Windows'
         timeout-minutes: 25
@@ -1016,6 +1021,19 @@ jobs:
           # six names, each to both.
           $walkInvalidNames = 12
           $work = Join-Path $env:SystemDrive "$id-user"
+          # The binary cache the service substitutes from, its file:// URL
+          # (a slash before the drive and a slash for each separator), the
+          # scratch store its path is built in and the key that signs it,
+          # which the standard user cannot read.  The scratch store's
+          # directory is one nova-nix makes, since it refuses a store below
+          # a directory another account can change, as the work directory
+          # under the drive's root is.
+          $cache = Join-Path $work 'cache'
+          $cacheUrl = 'file:///' + $cache.Replace('\', '/')
+          $scratch = Join-Path $env:SystemDrive "$id-scratch"
+          $scratchStore = Join-Path $scratch 'store'
+          $secretKeyFile = Join-Path $env:RUNNER_TEMP 'cache-secret-key'
+          $cacheKeyName = 'nova-nix-ci-1'
           $weak = Join-Path $env:SystemDrive "$id-weak"
           $loose = Join-Path $env:SystemDrive "$id-loose"
           $looseStore = Join-Path $loose 'root\store'
@@ -1875,8 +1893,42 @@ jobs:
             Assert-Logons 'the install over a read-only password file' $fewerAccounts $replaced
             'ok    a read-only password file and a read-only file at the name of the new one were replaced, with the descriptor of the new file'
 
-            # The daemon's environment, which the service reads when it starts.
-            Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName" -Name Environment -Type MultiString -Value @('NIX_CONFIG=substituters =')
+            # A signed binary cache of one path, which the service substitutes
+            # from: the path is built in a scratch store, so the service's
+            # store lacks it, and its builder logs a line that a build shows
+            # and a substitution does not.  The cache's access list names
+            # SYSTEM, administrators and the service alone.
+            New-Item -ItemType Directory -Path $cache | Out-Null
+            icacls $cache /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' ('*{0}:(OI)(CI)RX' -f $serviceSid) | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            Assert-Grants 'the binary cache' $cache @((New-Grant $administrators $fullControl), (New-Grant $system $fullControl), (New-Grant $account $readAndExecute))
+            $cachedExpr = Join-Path $work 'cached.nix'
+            [IO.File]::WriteAllText($cachedExpr, 'derivation { name = "from-cache"; system = builtins.currentSystem; builder = "cmd.exe"; args = [ "/c" "echo the builder ran & echo built for the cache>%out%" ]; }')
+            $made = Invoke-Native $exe @('build', '--store', $scratchStore, '--no-out-link', $cachedExpr)
+            if ($made.ExitCode -ne 0) { throw "the build in the scratch store exited $($made.ExitCode): $($made.Error)" }
+            Assert-Match 'the build in the scratch store shows the line its builder logs' $made.Error 'the builder ran'
+            $cachedPath = Get-StorePath (($made.Output -split "`n")[-1]) 'from-cache'
+            $cachedBase = Split-Path -Leaf $cachedPath
+            # The secret key is read here and not through Invoke-Native, which
+            # prints what a program writes.
+            $secretKey = & $exe key generate-secret --key-name $cacheKeyName
+            if ($LASTEXITCODE -ne 0) { throw "key generate-secret failed with $LASTEXITCODE" }
+            [IO.File]::WriteAllText($secretKeyFile, $secretKey)
+            $publicKey = $secretKey | & $exe key convert-secret-to-public
+            if ($LASTEXITCODE -ne 0) { throw "key convert-secret-to-public failed with $LASTEXITCODE" }
+            $pushed = Invoke-Native $exe @('push', '--store', $scratchStore, '--cache', $cacheUrl, '--secret-key-file', $secretKeyFile, $cachedBase)
+            if ($pushed.ExitCode -ne 0) { throw "the push to the cache exited $($pushed.ExitCode): $($pushed.Error)" }
+            $narinfo = Join-Path $cache (($cachedBase -split '-')[0] + '.narinfo')
+            if (-not (Test-Path -LiteralPath $narinfo)) { throw "the push left no narinfo at $narinfo" }
+            if ((Get-Allowed $narinfo) -notcontains $account) { throw "$narinfo does not name $account, which has to read it" }
+            "ok    the cache holds $cachedBase, signed by $cacheKeyName, in a list that names $account"
+
+            # The daemon's environment, which the service reads when it starts:
+            # the cache as its one substituter, and the key that signed it.  A
+            # variable's value holds the line feed that separates the two
+            # settings.
+            $serviceConfig = "substituters = $cacheUrl`ntrusted-public-keys = $publicKey"
+            Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName" -Name Environment -Type MultiString -Value @("NIX_CONFIG=$serviceConfig")
             sc.exe start $serviceName | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "sc start failed with $LASTEXITCODE" }
             Wait-ServiceStatus 'Running'
@@ -1888,9 +1940,8 @@ jobs:
             [IO.File]::WriteAllText($addExpr, 'builtins.toFile "user-added" "added through the service"')
             [IO.File]::WriteAllText($buildExpr, 'derivation { name = "user-built"; system = builtins.currentSystem; builder = "cmd.exe"; args = [ "/c" "echo built for a standard user>%out%" ]; }')
             Set-Content -LiteralPath (Join-Path $work 'client.ps1') -Value @'
-          param([string]$Exe, [string]$Store, [string]$Seeded, [string]$Work)
+          param([string]$Exe, [string]$Store, [string]$Seeded, [string]$Work, [string]$Cached)
           $ErrorActionPreference = 'Stop'
-          $env:NIX_CONFIG = 'substituters ='
           $out = Join-Path $Work 'out'
           $log = Join-Path $out 'client.log'
           function Say([string]$Line) { Add-Content -LiteralPath $log -Value $Line }
@@ -1953,11 +2004,32 @@ jobs:
             if ((Get-Content -Raw -LiteralPath $addedPath).Trim() -ne 'added through the service') { throw "$addedPath does not hold what was added" }
             Say "ok    a file added through the service is in the store"
 
+            # A path the service's cache holds.  The service runs no builder
+            # for an untrusted user, so a path it realises for this one came
+            # from the cache, and a builder that ran would have logged the
+            # line the administrator's build of it showed.  This client names
+            # no substituter: one an untrusted client sends replaces the
+            # service's for its connection, which would leave the cache
+            # unasked.  A build that substitutes nothing then finds the path
+            # valid in the store.
+            $substituted = Invoke-Native $Exe @('build', '--store', 'daemon', '--no-out-link', (Join-Path $Work 'cached.nix'))
+            if ($substituted.ExitCode -ne 0) { throw "a build through the service of a path its cache holds exited $($substituted.ExitCode): $($substituted.Error)" }
+            $substitutedPath = Get-StorePath $substituted.Output 'from-cache'
+            if ($substitutedPath -ne $Cached) { throw "the build printed $substitutedPath, not $Cached, the path the cache holds" }
+            if ((Get-Content -Raw -LiteralPath $substitutedPath).Trim() -ne 'built for the cache') { throw "$substitutedPath does not hold what the cache holds" }
+            if ("$($substituted.Output)`n$($substituted.Error)" -match 'the builder ran') { throw "a builder ran for a path its cache holds: $($substituted.Error)" }
+            $held = Invoke-Native $Exe @('build', '--store', 'daemon', '--no-substitute', '--no-out-link', (Join-Path $Work 'cached.nix'))
+            if ($held.ExitCode -ne 0 -or (Get-StorePath $held.Output 'from-cache') -ne $Cached) { throw "the path the cache holds is not valid in the service's store: $($held.Error)" }
+            Say "ok    a path the service's cache holds is substituted for a standard user, is valid in the store and holds what the cache holds, and no builder ran"
+
+            # The cache does not hold this one, so it is a build, which the
+            # service runs for a trusted user alone.
             $built = Invoke-Native $Exe @('build', '--store', 'daemon', '--no-out-link', (Join-Path $Work 'build.nix'))
             if ($built.ExitCode -eq 0) { throw "a build through the service by an untrusted user succeeded: $($built.Output)" }
-            Say "ok    a build through the service by an untrusted user is refused: $($built.Error)"
+            if ($built.Error -notmatch 'may have it run one') { throw "a build through the service by an untrusted user was refused, but not as one the service runs for a trusted user alone: $($built.Error)" }
+            Say "ok    a build through the service by an untrusted user of a path its cache lacks is refused: $($built.Error)"
 
-            Set-Content -LiteralPath (Join-Path $out 'paths.txt') -Value @($addedPath)
+            Set-Content -LiteralPath (Join-Path $out 'paths.txt') -Value @($addedPath, $substitutedPath)
             $code = 0
           } catch {
             Say "failed: $($_ | Out-String)"
@@ -1990,7 +2062,7 @@ jobs:
             secedit /configure /db $database /cfg $policy /areas USER_RIGHTS | Out-Null
             if ($LASTEXITCODE -ne 0) { throw 'could not give the user the right to log on as a batch job' }
 
-            $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Exe "{1}" -Store "{2}" -Seeded "{3}" -Work "{4}"' -f (Join-Path $work 'client.ps1'), $installed, $store, $seededPath, $work
+            $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Exe "{1}" -Store "{2}" -Seeded "{3}" -Work "{4}" -Cached "{5}"' -f (Join-Path $work 'client.ps1'), $installed, $store, $seededPath, $work, $cachedPath
             $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arguments
             [void](Register-ScheduledTask -TaskName $userName -Action $action -User $userName -Password $password -RunLevel Limited)
             $lastRun = (Get-ScheduledTaskInfo -TaskName $userName).LastRunTime
@@ -2236,7 +2308,7 @@ jobs:
             # A junction is removed itself, so that removing the store does
             # not follow it.
             if ([IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
-            Remove-Item -LiteralPath $parent, $outside, $stateAside, $walkScratch, $work, $weak, $loose, $open, $crowded, $programFiles, $percent, $configFolder -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $parent, $outside, $stateAside, $walkScratch, $work, $weak, $loose, $open, $crowded, $programFiles, $percent, $configFolder, $secretKeyFile, $scratch -Recurse -Force -ErrorAction SilentlyContinue
           }
 
       # The account checks remove the accounts, the group and the test

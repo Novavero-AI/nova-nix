@@ -395,8 +395,9 @@ that a store under a directory another account could change is refused,
 runs the sandbox helper as build accounts under a test service, runs the
 daemon as a service started and stopped through the Service Control
 Manager, installs it as the service `daemon install` registers and
-checks the build accounts it makes, has a standard user read and add to the store through it and
-uninstalls it, and with each
+checks the build accounts it makes, has a standard user read the store,
+add to it and substitute into it through the service, and uninstalls it,
+and with each
 change that lands builds the start of nova-pkgs' bootstrap chain,
 from its seed to `kaem`, on x64 and Arm, and GNU Hello on x64. A pull
 request that changes only light paths, such as documentation and the
