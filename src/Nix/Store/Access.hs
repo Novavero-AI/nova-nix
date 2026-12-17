@@ -120,7 +120,11 @@
 -- The directory of a store that has no build accounts, a single-user
 -- store's whatever the machine holds, that grants the build accounts' group
 -- a right that changes it is refused for that entry, which the message
--- names with the command that removes it ('buildersGrantMessage').
+-- names with the command that removes it ('buildersGrantMessage').  A
+-- store is built in as build accounts only if its directory carries what
+-- 'accessSddl' gives the directory of a store that has them, the group's
+-- create grant and the Low label, which a store another account keeps by
+-- itself lacks; 'storeSlotsRefusal' says so before a build.
 --
 -- On POSIX nothing is checked, as upstream checks nothing: there only
 -- root can create a directory in @/@.
@@ -309,6 +313,10 @@ module Nix.Store.Access
     descriptorDistrust,
     distrustMessage,
     buildersGrantMessage,
+    StoreLacks (..),
+    storeLacks,
+    storeSlotsMessage,
+    storeSlotsRefusal,
 
     -- * A registered path
     ValidNode (..),
@@ -753,6 +761,49 @@ checkStateDirectory stateDir = do
 checkStateDirectory _ = pure ()
 #endif
 
+-- | Why the store whose directory is given cannot be built in as build
+-- accounts, given the SID of their group, or 'Nothing' where it can: the
+-- directory carries what 'accessSddl' gives the directory of a store that
+-- has them ('storeLacks'), which only a store that 'nova-nix daemon
+-- install' handed to the service does.  An account that holds the
+-- privileges to start a build as another account but keeps a store of its
+-- own, SYSTEM, LocalService and NetworkService among them, has not, and is
+-- told so here, not by a build's failure to create its output.  A
+-- directory that cannot be read is a refusal that says so.  POSIX has no
+-- such directories, and refuses nothing.
+storeSlotsRefusal :: Sid -> FilePath -> IO (Maybe Text)
+#if defined(mingw32_HOST_OS)
+storeSlotsRefusal group store = catchIOError (refusal <$> storeSecurity store) (pure . Just . unchecked)
+  where
+    refusal (security, labelledLow) = case storeLacks group security labelledLow of
+      [] -> Nothing
+      lacks -> Just (storeSlotsMessage store lacks)
+    unchecked problem = "the store in " <> T.pack store <> " cannot be checked for builds as build accounts: " <> T.pack (show problem)
+
+-- | The owner and DACL of a directory, as 'storeLacks' reads them, and
+-- whether it has the Low mandatory label.  A directory that is not there,
+-- or whose descriptor does not parse, has none of it.
+storeSecurity :: FilePath -> IO (DirSecurity, Bool)
+storeSecurity dir = do
+  security <- (>>= parseSecurityDescriptor) <$> entrySecurity dir
+  target <- win32FilePath dir
+  level <- withCWString target $ \cTarget -> alloca $ \levelOut -> alloca $ \failedOut -> do
+    code <- c_nn_entry_integrity cTarget levelOut failedOut
+    when (code /= 0) $ do
+      call <- maybePeek peekCString =<< peek failedOut
+      failWith (fromMaybe "nn_entry_integrity" call) code
+    peek levelOut
+  pure (fromMaybe (DirSecurity Nothing Nothing) security, level == lowIntegrityLevel)
+
+-- | @SECURITY_MANDATORY_LOW_RID@ (winnt.h): the integrity level of a
+-- build slot's token, and the level a directory's mandatory label gives a
+-- process of Low integrity the right to create entries in.
+lowIntegrityLevel :: CULong
+lowIntegrityLevel = 0x1000
+#else
+storeSlotsRefusal _ _ = pure Nothing
+#endif
+
 -- ---------------------------------------------------------------------------
 -- Creating a file
 -- ---------------------------------------------------------------------------
@@ -836,6 +887,9 @@ writingOf False = StoreNotWritable
 
 foreign import ccall unsafe "nn_winfs.h nn_token_user_sid"
   c_nn_token_user_sid :: Ptr CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall unsafe "nn_winfs.h nn_entry_integrity"
+  c_nn_entry_integrity :: CWString -> Ptr CULong -> Ptr CString -> IO ErrCode
 
 foreign import ccall unsafe "nn_winfs.h nn_dir_create_sddl"
   c_nn_dir_create_sddl :: CWString -> CWString -> IO ErrCode
@@ -1267,6 +1321,46 @@ buildersGrantMessage dir store group =
   dir <> " grants the group " <> buildersGroupName <> " (" <> sid <> ") rights to change it, which a store kept by one user does not take, so the store in " <> store <> " cannot be trusted; remove the entry and leave the rest as it is: icacls \"" <> dir <> "\" /remove:g *" <> sid
   where
     sid = T.unpack (sidText group)
+
+-- | What a store's directory lacks of what 'accessSddl' gives the directory
+-- of a store that has build accounts, which is what slots are taken for.
+data StoreLacks
+  = -- | No allow entry that applies to the directory itself and not to what
+    -- it holds gives the build accounts' group the right to add files and
+    -- subdirectories, so a build cannot create its output there.
+    LacksCreateGrant
+  | -- | The directory does not have the Low mandatory label, so a build of
+    -- Low integrity cannot create entries in it, whatever its access list
+    -- says.
+    LacksLowLabel
+  deriving (Eq, Show)
+
+-- | What the directory of a store lacks for builds as slots, given the SID
+-- of the build accounts' group, the directory's security descriptor and
+-- whether it has the Low mandatory label: nothing when it was handed to
+-- the service as 'accessSddl' writes it.
+storeLacks :: Sid -> DirSecurity -> Bool -> [StoreLacks]
+storeLacks group (DirSecurity _ dacl) labelledLow =
+  [LacksCreateGrant | not (maybe False (any creates) dacl)] <> [LacksLowLabel | not labelledLow]
+  where
+    creates entry = case entry of
+      AllowEntry flags rights sid -> sid == group && rights .&. addEntries == addEntries && flags .&. inheritOnlyAce == 0
+      _ -> False
+
+-- | @FILE_ADD_FILE@ and @FILE_ADD_SUBDIRECTORY@ (winnt.h): adding a file to
+-- a directory and a subdirectory to it, which a build does to create its
+-- output.
+addEntries :: Word32
+addEntries = 0x2 .|. 0x4
+
+-- | Why a build is refused as a slot for a store whose directory, given,
+-- lacks what is given.
+storeSlotsMessage :: FilePath -> [StoreLacks] -> Text
+storeSlotsMessage store lacks =
+  "the store in " <> T.pack store <> " was not handed to a service by 'nova-nix daemon install', so it cannot be built in as build accounts: it " <> T.intercalate " and " (map lacking lacks) <> "; a store another account keeps by itself, as one that SYSTEM, LocalService or NetworkService keeps, has none of that, and builds as this process's own account with 'build-users-group =' in nix.conf"
+  where
+    lacking LacksCreateGrant = "gives the build accounts' group no right to create files and directories in it"
+    lacking LacksLowLabel = "does not have the Low mandatory label that lets a build of Low integrity create entries in it"
 
 -- | What is wrong with a directory or file that 'Distrust' says, to
 -- follow its path, given the accounts that may own it, as the phrase that

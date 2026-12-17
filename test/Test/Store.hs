@@ -76,7 +76,7 @@ import Nix.Push (computeClosure)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
 import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockedPathOf, locksDirName, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, showFreedBytes, signRegistration, specificStillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
-import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), Standing (..), StoreAccounts (..), TrustedAccounts (..), ValidNode (..), accessSddl, buildersGrantMessage, configFileDistrust, configNodeRefusals, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, inspectConfigEntry, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeDirectories, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
+import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, buildersGrantMessage, configFileDistrust, configNodeRefusals, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, inspectConfigEntry, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
 import Nix.Store.EntryName (NameRules (..), checkEntryName, checkLinkTarget)
@@ -3340,6 +3340,28 @@ testStoreAccessIO = do
             assertEqual "the group's entry is what a single-user store is refused for" (Just (WritableBy group)) (securityDistrust (singleUser user) StoreAccess security)
               `andThen` assertEqual "where the store has build accounts it is trusted" Nothing (securityDistrust (StoreAccounts user (Just group)) StoreAccess security)
               `andThen` assertEqual "the message names the entry and the command that removes it, and keeps the directory" True (all (`isInfixOf` message) [groupText, "icacls \"C:\\nix\\store\" /remove:g *" <> groupText] && not ("aside" `isInfixOf` message)),
+      runTest "a store's directory lacks the build accounts' group's create grant where no entry that applies to the directory gives it the right to add files and subdirectories, and the Low label where it has none" $
+        fromMaybe (Fail "not a SID") $
+          do
+            group <- sidFromText buildersGroup
+            other <- sidFromText someUser
+            let lacking entries = storeLacks group (DirSecurity (Just other) entries)
+                grant flags rights = Just [AllowEntry 0 0x1F01FF other, AllowEntry flags rights group]
+                handed = grant 0 0x1200A6
+            pure $
+              assertEqual "a store handed to the service lacks nothing" [] (lacking handed True)
+                `andThen` assertEqual "no label" [LacksLowLabel] (lacking handed False)
+                `andThen` assertEqual "no entry for the group" [LacksCreateGrant] (lacking (Just [AllowEntry 0 0x1F01FF other]) True)
+                `andThen` assertEqual "no DACL" [LacksCreateGrant, LacksLowLabel] (lacking Nothing False)
+                `andThen` assertEqual "an entry that applies only to what the directory holds" [LacksCreateGrant] (lacking (grant 0x8 0x1200A6) True)
+                `andThen` assertEqual "an entry without the right to add a subdirectory" [LacksCreateGrant] (lacking (grant 0 0x2) True)
+                `andThen` assertEqual "an entry for another account" [LacksCreateGrant] (lacking (Just [AllowEntry 0 0x1200A6 other]) True),
+      runTest
+        "the refusal of a build in a store that lacks what a service is handed names the store and each thing it lacks"
+        $ let message = storeSlotsMessage "C:\\nix\\store" [LacksCreateGrant, LacksLowLabel]
+              only = storeSlotsMessage "C:\\nix\\store" [LacksLowLabel]
+           in assertEqual "both" True (all (`T.isInfixOf` message) ["C:\\nix\\store", "was not handed to a service", "no right to create files and directories", "Low mandatory label"])
+                `andThen` assertEqual "the label alone" True ("Low mandatory label" `T.isInfixOf` only && not ("no right to create" `T.isInfixOf` only)),
       -- The first open checks every directory above the store's parents
       -- in the temporary directory, which nova-nix did not make; the
       -- second checks those it made.

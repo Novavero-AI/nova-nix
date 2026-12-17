@@ -1001,11 +1001,42 @@ unsigned long nn_pipe_owner(void *pipe, wchar_t **sid, const char **failed) {
   return error;
 }
 
+/* The integrity level the mandatory label in SACL gives, written to *LEVEL:
+ * the last subauthority of the SID of the label's entry that applies to the
+ * object itself, or Medium where the list holds none, as Windows reads an
+ * object with no label.  An entry for what the object holds alone, which
+ * is inherit-only, gives the object itself no label.  The list was read for
+ * the label alone, so it holds no other kind of entry. */
+static unsigned long sacl_integrity(PACL sacl, unsigned long *level,
+                                    const char **failed) {
+  DWORD index;
+
+  *level = SECURITY_MANDATORY_MEDIUM_RID;
+  for (index = 0; sacl != NULL && index < sacl->AceCount; index++) {
+    void *entry;
+    SYSTEM_MANDATORY_LABEL_ACE *label;
+    PSID sid;
+
+    if (!GetAce(sacl, index, &entry)) {
+      *failed = "GetAce";
+      return GetLastError();
+    }
+    label = entry;
+    if (label->Header.AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE &&
+        (label->Header.AceFlags & INHERIT_ONLY_ACE) == 0) {
+      sid = (PSID)&label->SidStart;
+      *level = *GetSidSubAuthority(
+          sid, (DWORD)(*GetSidSubAuthorityCount(sid) - 1));
+      break;
+    }
+  }
+  return ERROR_SUCCESS;
+}
+
 unsigned long nn_pipe_integrity(void *pipe, unsigned long *level,
                                 const char **failed) {
   PACL sacl = NULL;
   PSECURITY_DESCRIPTOR descriptor = NULL;
-  DWORD index;
   DWORD error;
 
   *level = SECURITY_MANDATORY_MEDIUM_RID;
@@ -1016,26 +1047,39 @@ unsigned long nn_pipe_integrity(void *pipe, unsigned long *level,
     *failed = "GetSecurityInfo";
     return error;
   }
-  /* The label is an entry of the SACL whose SID's last subauthority is the
-   * level; the SACL read for the label alone holds no other kind. */
-  for (index = 0; sacl != NULL && index < sacl->AceCount; index++) {
-    void *entry;
-    SYSTEM_MANDATORY_LABEL_ACE *label;
-    PSID sid;
+  error = sacl_integrity(sacl, level, failed);
+  LocalFree(descriptor);
+  return error;
+}
 
-    if (!GetAce(sacl, index, &entry)) {
-      *failed = "GetAce";
-      error = GetLastError();
-      break;
-    }
-    label = entry;
-    if (label->Header.AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE) {
-      sid = (PSID)&label->SidStart;
-      *level = *GetSidSubAuthority(
-          sid, (DWORD)(*GetSidSubAuthorityCount(sid) - 1));
-      break;
-    }
+unsigned long nn_entry_integrity(const wchar_t *path, unsigned long *level,
+                                 const char **failed) {
+  HANDLE entry;
+  PACL sacl = NULL;
+  PSECURITY_DESCRIPTOR descriptor = NULL;
+  DWORD error;
+
+  *level = SECURITY_MANDATORY_MEDIUM_RID;
+  *failed = NULL;
+  /* READ_CONTROL is the one right reading a label takes, and the open is
+   * of the entry itself, as nn_entry_security's is. */
+  entry = CreateFileW(path, READ_CONTROL,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                      NULL, OPEN_EXISTING,
+                      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                      NULL);
+  if (entry == INVALID_HANDLE_VALUE) {
+    *failed = "CreateFileW";
+    return GetLastError();
   }
+  error = GetSecurityInfo(entry, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION,
+                          NULL, NULL, NULL, &sacl, &descriptor);
+  CloseHandle(entry);
+  if (error != ERROR_SUCCESS) {
+    *failed = "GetSecurityInfo";
+    return error;
+  }
+  error = sacl_integrity(sacl, level, failed);
   LocalFree(descriptor);
   return error;
 }
