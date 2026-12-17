@@ -1147,6 +1147,11 @@ data Distrust
     -- Administrators, which would make it one: the account, the rights and
     -- what failed.
     GranteeUnverified !Sid !Word32 !String
+  | -- | A node a build slot made, whose owner is the slot's account, has no
+    -- entry for @OWNER RIGHTS@ that applies to it and grants read control
+    -- alone, so its owner holds the right to rewrite its access list
+    -- ('slotOutputDistrust').
+    OwnerNotLimited
   deriving (Eq, Show)
 
 -- | Why a directory with the owner and DACL given, of the access given,
@@ -1188,16 +1193,28 @@ securityDistrust accounts access (DirSecurity owner dacl)
 -- and grants nothing on the node that holds it.  @OWNER RIGHTS@ stands for
 -- the node's owner, which is the slot's account here, so an entry for it
 -- that grants a right that changes the node grants it to the slot's
--- account and is refused as that entry is; the entry the token's default
--- DACL gives it, to read the DACL, grants no such right.  The node's
--- mandatory label is no part of what is read, so a label a build of Low
--- integrity left on it does not count.
+-- account and is refused as that entry is.  A node's owner holds the right
+-- to read and to rewrite its access list whatever the list grants, unless
+-- an entry for @OWNER RIGHTS@ that applies to the node, not one that is
+-- inherit-only, takes the place of those rights: so a node with none that
+-- grants read control alone, as the one the token's default DACL gives, is
+-- refused ('OwnerNotLimited') where nothing else is wrong with it.  The
+-- node's mandatory label is no part of what is read, so a label a build of
+-- Low integrity left on it does not count.
 slotOutputDistrust :: StoreAccounts -> SlotIdentity -> DirSecurity -> Maybe Distrust
 slotOutputDistrust accounts slot (DirSecurity owner dacl)
   | owner /= Just (siAccount slot) = Just (OwnedBy owner)
-  | otherwise = maybe (Just NoDacl) (listToMaybe . mapMaybe (entryDistrust trusted (\_ _ _ -> False))) dacl
+  | otherwise = case dacl of
+      Nothing -> Just NoDacl
+      Just entries
+        | Just refused <- listToMaybe (mapMaybe (entryDistrust trusted (\_ _ _ -> False)) entries) -> Just refused
+        | any limitsOwner entries -> Nothing
+        | otherwise -> Just OwnerNotLimited
   where
     trusted sid = sid `elem` [siLogon slot, saService accounts, localSystemSid, administratorsSid, creatorOwnerSid]
+    limitsOwner entry = case entry of
+      AllowEntry flags rights sid -> sid == ownerRightsSid && flags .&. inheritOnlyAce == 0 && rights == readControl
+      _ -> False
 
 -- | Why a node of a tree at a store path that no registration vouches for
 -- cannot be taken as the service's own, or 'Nothing' when it can: the
@@ -1265,6 +1282,7 @@ distrustWhy trusted reason = case reason of
   NotOpenToService -> "is not open for reading and running to the service: no entry grants it to the service itself, Users, Everyone, Authenticated Users or SERVICE"
   OwnerUnverified owner why -> "belongs to " <> T.unpack (sidText owner) <> ", and whether that account is a member of Administrators could not be found out (" <> why <> "), so it is not known to be " <> trusted
   GranteeUnverified sid rights why -> "lets " <> T.unpack (sidText sid) <> " change it, granting " <> intercalate ", " (namedRights changeRightNames rights) <> ", and whether that account is a member of Administrators could not be found out (" <> why <> "), so it is not known to be " <> trusted
+  OwnerNotLimited -> "leaves its owner the right to change its access list, as no entry for OWNER RIGHTS that applies to it grants read control alone"
 
 -- | The rights that let an account change a directory, install-nova-nix's
 -- write rights (winnt.h).  The generic two are among them because an
@@ -3377,18 +3395,21 @@ validPathSddl accounts node =
 -- | The security descriptor, in SDDL, that a build directory is given when
 -- a slot is to build in it, for the account nova-nix runs as and the SID
 -- of the build's logon session: a protected DACL (@D:P@) that grants full
--- control to the service and then to the logon session, each inherited by
--- what is made below (@OICI@), and nothing to anyone else, SYSTEM,
--- Administrators and the slot's account included, so no other account and
--- no other logon of the slot's can read or change what the build makes
--- while it runs, and the Low mandatory label, which the directory and
--- what is made below it carry ('lowLabelPassedDown'), which a process of
--- Low integrity needs to write there.  It names no owner, which stays the
--- service's.
+-- control to the service and then to the logon session, and read control
+-- alone to OWNER RIGHTS, each inherited by what is made below (@OICI@), and
+-- nothing to anyone else, SYSTEM, Administrators and the slot's account
+-- included, and the Low mandatory label, which the directory and what is
+-- made below it carry ('lowLabelPassedDown'), which a process of Low
+-- integrity needs to write there.  What the build makes is owned by the
+-- slot's account, whose owner's right to rewrite an access list holds
+-- unless an entry for OWNER RIGHTS is there, so that entry is what keeps
+-- another logon of the account from changing the lists of what the build
+-- makes while it runs, and from reading it.  The directory names no owner,
+-- which stays the service's.
 slotDirSddl :: Sid -> Sid -> Text
 slotDirSddl service logon = protectedDacl <> foldMap grantSddl grants <> lowLabelPassedDown
   where
-    grants = [Grant PassedDown fileAllAccess service, Grant PassedDown fileAllAccess logon]
+    grants = [Grant PassedDown fileAllAccess service, Grant PassedDown fileAllAccess logon, Grant PassedDown readControl ownerRightsSid]
 
 -- | The security descriptor, in SDDL, that a file 'createTrustedFile'
 -- makes is created with on Windows, for the account nova-nix runs as: a
