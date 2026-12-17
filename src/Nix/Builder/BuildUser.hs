@@ -138,6 +138,7 @@ module Nix.Builder.BuildUser
     buildUsersSupported,
     userPoolDir,
     quarantineSlot,
+    buildUsersRefusal,
 
     -- * Who may not connect
     peerInBuildUsersGroup,
@@ -222,7 +223,7 @@ import Foreign.Storable (peek)
 import Nix.Builder.LogonSession (awaitAbsent, logonSessionEndSeconds, processSweepSeconds, sessionPollMicros, sessionText)
 import Nix.Builder.Protection (Protections)
 import Nix.Builder.Quarantine (allSetAsideMessage, setSlotAside, slotSetAside)
-import Nix.Daemon.BuildAccounts (Password, parsePasswordFile, passwordFileName, passwordText)
+import Nix.Daemon.BuildAccounts (Password, comLimitsRefusal, parsePasswordFile, passwordFileName, passwordText)
 import Nix.Logger (logWarning)
 import Nix.Store.Access (DirAccess (ParentAccess), createDirectoryWith, giveSlotDirectory, sidFromText)
 import Nix.Store.Win32Path (win32FilePath)
@@ -675,12 +676,14 @@ pollIntervalMicros = 5 * 1000000
 -- process running does not fail every build; where the slot cannot be set
 -- aside the result is the build's.  The same is done for a slot whose
 -- account has another logon session than the build's when the build is
--- about to start.  A slot whose account is locked out is passed over for
--- this build alone, and the build fails when every slot is.  However the
--- action ends, returned or threw, the logon's sessions are checked and the
--- slot is set aside if another session of the account was found
--- ('endSlotLogon'), with asynchronous exceptions masked.  POSIX has no
--- slots to refuse.
+-- about to start.  A slot is also refused where the machine's COM limits do
+-- not keep the group from asking COM to start a server
+-- ('buildUsersRefusal'), which fails the build and leaves the slot.  A slot
+-- whose account is locked out is passed over for this build alone, and the
+-- build fails when every slot is.  However the action ends, returned or
+-- threw, the logon's sessions are checked and the slot is set aside if
+-- another session of the account was found ('endSlotLogon'), with
+-- asynchronous exceptions masked.  POSIX has no slots to refuse.
 withBuildUser :: Logger -> BuildUsers -> Text -> (a -> Maybe Text) -> (Maybe BuildUser -> IO a) -> IO (Either Text a)
 
 -- | Kill every process of a build user, as upstream kills them before and
@@ -691,6 +694,15 @@ withBuildUser :: Logger -> BuildUsers -> Text -> (a -> Maybe Text) -> (Maybe Bui
 -- builder and after the build, and the slot stays taken, by its lock,
 -- until the build has ended.
 killBuildUser :: BuildUser -> IO (Either Text ())
+
+-- | Why the machine's COM limits do not keep the build accounts' group from
+-- asking COM to start a server, or 'Nothing' where builds are not run as
+-- build accounts or they do ('Nix.Daemon.BuildAccounts.comLimitsRefusal'):
+-- what a daemon says as it starts, which 'withBuildUser' enforces by
+-- refusing a build as a slot, each time one is to be logged on.  The
+-- group's lookup that fails is a refusal that says so.  POSIX has no COM
+-- limits, and refuses nothing.
+buildUsersRefusal :: BuildUsers -> IO (Maybe Text)
 
 -- | Give a file or directory nova-nix made for a build to its build user,
 -- as upstream gives a build its directory and the files it writes there.
@@ -865,10 +877,13 @@ takeSlot logger group pool drvPath refusal action = do
           unless announced (logMessage logger (waitingForBuildUserMessage drvPath))
           threadDelay pollIntervalMicros
           attempt own True lockedOut
+    inSlot restore member lock = do
+      refused <- comLimitsRefusal (memberGid member)
+      maybe (loggedOn restore member lock) (pure . SlotRan . Left) refused
     -- A logon that fails because the account is locked out says nothing
     -- of the slot, and trying every other slot, as a wrong password would
     -- be, adds no failed logon to an account that is not locked out.
-    inSlot restore member lock = do
+    loggedOn restore member lock = do
       logged <- attemptLogon passwordFile member
       case logged of
         Left (AccountLockedOut reason) -> SlotLockedOut <$ logWarning logger (lockedOutMessage reason)
@@ -1391,6 +1406,14 @@ giveToBuildUser _ _ = pure ()
 
 giveBuildDirToBuildUser user path = for_ (siLogon <$> buildUserSlot user) (`giveSlotDirectory` path)
 
+buildUsersRefusal users = case users of
+  NoBuildUsers -> pure Nothing
+  BuildUsersOf group _ -> do
+    found <- try (localGroup group)
+    case found of
+      Left (problem :: IOException) -> pure (Just ("the build accounts' group '" <> shownName group <> "' cannot be looked up: " <> slotFailure problem))
+      Right looked -> maybe (pure Nothing) (comLimitsRefusal . fst) looked
+
 quarantineSlot user reason = uninterruptibleMask_ $ do
   swept <- endSlotProcesses (memberUid (slotMember user))
   let kept = maybe reason (\unended -> reason <> "; " <> unended) swept
@@ -1630,6 +1653,8 @@ giveToBuildUser user path = setOwnerAndGroup path (fromIntegral (buUid user)) (f
 giveBuildDirToBuildUser = giveToBuildUser
 
 quarantineSlot _ _ = pure (Right ())
+
+buildUsersRefusal _ = pure Nothing
 
 logOn _ _ = pure (Left unsupported)
 
