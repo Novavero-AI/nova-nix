@@ -102,8 +102,10 @@ unsigned long nn_descriptor_from_sddl(const wchar_t *sddl, void **descriptor);
 
 /* Give the entry at path itself, a link not followed, the DACL,
  * protected, of the security descriptor given, and its owner when it
- * names one; an entry given no owner keeps its own.  Returns 0, or the
- * Win32 error code of the call that failed, with *failed naming that
+ * names one; an entry given no owner keeps its own.  A mandatory label
+ * in the descriptor's system access list is written too, which needs the
+ * caller's integrity level to be at least the label's.  Returns 0, or
+ * the Win32 error code of the call that failed, with *failed naming that
  * call (a static string). */
 unsigned long nn_entry_set_owner_dacl(const wchar_t *path, void *descriptor,
                                       const char **failed);
@@ -536,11 +538,14 @@ unsigned long nn_node_security(void *node, void **descriptor,
                                unsigned long *length, const char **failed);
 
 /* Give the node, through its handle, the DACL, protected, of the security
- * descriptor given, and its owner when it names one, as
- * nn_entry_set_owner_dacl does by path, except that no entry of the list is
- * passed on to the node's children.  Where the node is a directory Windows
- * freezes the entries its children inherited: they become the children's
- * own and their lists are protected, with no entry added or removed. */
+ * descriptor given, its owner when it names one, and its mandatory label
+ * when it holds a system access list, which an access list with no entry
+ * takes away, in one call, as nn_entry_set_owner_dacl does by path, except
+ * that no entry of the list is passed on to the node's children.  Where the
+ * node is a directory Windows freezes the entries its children inherited:
+ * they become the children's own and their lists are protected, with no
+ * entry added or removed.  The handle holds WRITE_DAC, and WRITE_OWNER
+ * where an owner or a label is given. */
 unsigned long nn_node_set_security(void *node, void *descriptor,
                                    const char **failed);
 

@@ -44,7 +44,7 @@ import Data.Char (isDigit, toUpper)
 import Data.Either (fromLeft, isLeft, isRight)
 import Data.Foldable (traverse_)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (isPrefixOf, nub, sort)
+import Data.List (isInfixOf, isPrefixOf, nub, sort)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
@@ -76,7 +76,7 @@ import Nix.Push (computeClosure)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
 import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockedPathOf, locksDirName, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, showFreedBytes, signRegistration, specificStillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
-import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), Standing (..), StoreAccounts (..), TrustedAccounts (..), ValidNode (..), accessSddl, configFileDistrust, configNodeRefusals, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, inspectConfigEntry, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, restoreConfigFolder, securityDistrust, sidFromText, slotDirSddl, stateDirectories, storeDirectories, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
+import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), Standing (..), StoreAccounts (..), TrustedAccounts (..), ValidNode (..), accessSddl, buildersGrantMessage, configFileDistrust, configNodeRefusals, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, inspectConfigEntry, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeDirectories, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
 import Nix.Store.EntryName (NameRules (..), checkEntryName, checkLinkTarget)
@@ -2599,9 +2599,10 @@ testStoreAccessIO = do
       -- The case with someUser as the service and buildersGroup as the
       -- build accounts' group.
       withBuilders check = maybe (Fail "a SID in the case is not one") check (StoreAccounts <$> sidFromText someUser <*> (Just <$> sidFromText buildersGroup))
-      -- An SDDL's entries, each as its fields, when it is a protected
-      -- DACL of entries and nothing else.
-      sddlEntries sddl = map (T.splitOn ";") . T.splitOn ")(" <$> (T.stripPrefix "D:P(" sddl >>= T.stripSuffix ")")
+      -- An SDDL's DACL entries, each as its fields, when its DACL is
+      -- protected and holds entries.  A system access list, which only a
+      -- mandatory label is in, comes after it and is no part of them.
+      sddlEntries sddl = map (T.splitOn ";") . T.splitOn ")(" <$> (T.stripPrefix "D:P(" (fst (T.breakOn "S:" sddl)) >>= T.stripSuffix ")")
       sddlEntry rights sid = ["A", "OICI", rights, "", "", sid]
       trustedEntries user =
         [sddlEntry "0x1f01ff" user | user /= localSystem]
@@ -2906,15 +2907,15 @@ testStoreAccessIO = do
           (sddlFor localSystem StoreAccess),
       runTest "a build directory's DACL is protected, with full control for the user alone, passed down" $
         assertEqual "SDDL" "D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)" (sddlFor someUser OwnerAccess),
-      runTest "a slot's build directory's DACL is protected, with full control for the service and the slot alone, passed down, and names no owner" $
+      runTest "a slot's build directory's DACL is protected, with full control for the service and the build's logon session alone, passed down, with the Low label passed down, and names no owner" $
         assertEqual
           "SDDL"
-          (Just "D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1201)")
-          (slotDirSddl <$> sidFromText someUser <*> sidFromText "S-1-5-21-1-2-3-1201")
+          (Just "D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;OICI;0x1f01ff;;;S-1-5-5-0-1201)S:(ML;OICI;NW;;;LW)")
+          (slotDirSddl <$> sidFromText someUser <*> sidFromText "S-1-5-5-0-1201")
           `andThen` assertEqual
             "as SYSTEM"
-            (Just "D:P(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1201)")
-            (slotDirSddl <$> sidFromText localSystem <*> sidFromText "S-1-5-21-1-2-3-1201"),
+            (Just "D:P(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-5-0-1201)S:(ML;OICI;NW;;;LW)")
+            (slotDirSddl <$> sidFromText localSystem <*> sidFromText "S-1-5-5-0-1201"),
       runTest "a lock file's DACL is protected, with full control for the user, SYSTEM and Administrators alone, passing nothing down, and names SYSTEM once when nova-nix runs as SYSTEM" $
         assertEqual "SDDL" (Just "D:P(A;;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)") (trustedFileSddl <$> sidFromText someUser)
           `andThen` assertEqual "as SYSTEM" (Just "D:P(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)") (trustedFileSddl <$> sidFromText localSystem),
@@ -2937,31 +2938,66 @@ testStoreAccessIO = do
         withBuilders $ \accounts ->
           assertEqual
             "SDDL"
-            "D:P(A;;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)(A;;0x1200a9;;;S-1-5-32-545)(A;;0x1000a6;;;S-1-5-21-1-2-3-1100)"
+            "D:P(A;;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)(A;;0x1200a9;;;S-1-5-32-545)(A;;0x1000a6;;;S-1-5-21-1-2-3-1100)S:(ML;;NW;;;LW)"
             (accessSddl accounts StoreAccess),
-      runTest "a store's state directory passes the store's grants down, with a build accounts' group or none" $
+      runTest "the Low label is on a store's directory alone, and only where there is a build accounts' group, and on no other directory" $
         withBuilders $ \accounts ->
+          let labelled = T.isInfixOf "S:(ML;;NW;;;LW)"
+           in assertEqual "with the group" [True, False, False, False] [labelled (accessSddl accounts access) | access <- everyAccess]
+                `andThen` assertEqual
+                  "without it"
+                  [False, False, False, False]
+                  [labelled (accessSddl accounts {saBuilders = Nothing} access) | access <- everyAccess],
+      -- A user's own store on a machine that has the group, because the
+      -- service is installed, is as a single-user store's always is: no
+      -- label and no grant for the group.  A service's virtual account's
+      -- store keeps the group.
+      runTestM "the build accounts' group is part of a store only where the account that keeps it is a service's, so a user's store on a machine with the group is as a single-user store's" $
+        let userSid = do
+              subauthorities <- QC.vectorOf 4 (QC.arbitrary :: QC.Gen Word32)
+              pure (T.intercalate "-" ("S-1-5-21" : map (T.pack . show) subauthorities))
+            nameChars = ['A' .. 'Z'] <> ['a' .. 'z'] <> ['0' .. '9'] <> "-_"
+         in property $
+              QC.forAll ((,) <$> userSid <*> QC.listOf1 (QC.elements nameChars)) $ \(userText, serviceName) ->
+                case (sidFromText userText, sidFromText buildersGroup) of
+                  (Just user, Just group) ->
+                    let userStore = storeAccountsFor user (Just group)
+                        alone = StoreAccounts user Nothing
+                        serviceStore = storeAccountsFor (serviceSid (T.pack serviceName)) (Just group)
+                     in QC.conjoin
+                          [ QC.counterexample "a user's store has no group" (userStore QC.=== alone),
+                            QC.counterexample "a user's directories" ([accessSddl userStore access | access <- everyAccess] QC.=== [accessSddl alone access | access <- everyAccess]),
+                            QC.counterexample "a user's registered nodes" ([validPathSddl userStore node | node <- [ValidDirectory, ValidLeaf]] QC.=== [validPathSddl alone node | node <- [ValidDirectory, ValidLeaf]]),
+                            QC.counterexample "a user's store directory has no label" (QC.property (not (T.isInfixOf "S:" (accessSddl userStore StoreAccess)))),
+                            QC.counterexample "a service's store keeps the group" (saBuilders serviceStore QC.=== Just group),
+                            QC.counterexample "a service's store directory has the label" (QC.property (T.isInfixOf "S:(ML;;NW;;;LW)" (accessSddl serviceStore StoreAccess)))
+                          ]
+                  _ -> QC.counterexample ("refused " <> T.unpack userText) False,
+      runTest
+        "a store's state directory passes the store's grants down, with a build accounts' group or none"
+        $ withBuilders
+        $ \accounts ->
           assertEqual "SDDL" (sddlFor someUser StoreAccess) (accessSddl accounts StateAccess)
             `andThen` assertEqual "SDDL" (sddlFor someUser StoreAccess) (sddlFor someUser StateAccess),
-      runTest "a registered path is the service's, with a protected DACL for the service, SYSTEM and Administrators, read and execute for Users and the build accounts' group, and read-control for its owner, passed down from a directory alone" $
+      runTest "a registered path is the service's, with a protected DACL for the service, SYSTEM and Administrators, read and execute for Users and the build accounts' group, and read-control for its owner, passed down from a directory alone, and an empty system access list that takes any label away" $
         withBuilders $ \accounts ->
           assertEqual
             "single user"
-            "O:S-1-5-21-1-2-3-1001D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)(A;OICI;0x1200a9;;;S-1-5-32-545)(A;OICI;0x20000;;;S-1-3-4)"
+            "O:S-1-5-21-1-2-3-1001D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)(A;OICI;0x1200a9;;;S-1-5-32-545)(A;OICI;0x20000;;;S-1-3-4)S:"
             (validPathSddl accounts {saBuilders = Nothing} ValidDirectory)
             `andThen` assertEqual
               "build accounts"
-              "O:S-1-5-21-1-2-3-1001D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)(A;OICI;0x1200a9;;;S-1-5-32-545)(A;OICI;0x1200a9;;;S-1-5-21-1-2-3-1100)(A;OICI;0x20000;;;S-1-3-4)"
+              "O:S-1-5-21-1-2-3-1001D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)(A;OICI;0x1200a9;;;S-1-5-32-545)(A;OICI;0x1200a9;;;S-1-5-21-1-2-3-1100)(A;OICI;0x20000;;;S-1-3-4)S:"
               (validPathSddl accounts ValidDirectory)
             `andThen` assertEqual
               "a file or a link, with no inheritance flags"
-              "O:S-1-5-21-1-2-3-1001D:P(A;;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)(A;;0x1200a9;;;S-1-5-32-545)(A;;0x1200a9;;;S-1-5-21-1-2-3-1100)(A;;0x20000;;;S-1-3-4)"
+              "O:S-1-5-21-1-2-3-1001D:P(A;;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)(A;;0x1200a9;;;S-1-5-32-545)(A;;0x1200a9;;;S-1-5-21-1-2-3-1100)(A;;0x20000;;;S-1-3-4)S:"
               (validPathSddl accounts ValidLeaf)
             `andThen` maybe
               (Fail "SYSTEM is not a SID")
               ( assertEqual
                   "SYSTEM as the service"
-                  "O:S-1-5-18D:P(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)(A;OICI;0x1200a9;;;S-1-5-32-545)(A;OICI;0x20000;;;S-1-3-4)"
+                  "O:S-1-5-18D:P(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)(A;OICI;0x1200a9;;;S-1-5-32-545)(A;OICI;0x20000;;;S-1-3-4)S:"
                   . (`validPathSddl` ValidDirectory)
                   . singleUser
               )
@@ -3175,6 +3211,30 @@ testStoreAccessIO = do
           pure $
             assertEqual "the fixture" (Just (DirSecurity (Just owner) (Just [AllowEntry passedDownFlags fullControl system]))) (parseSecurityDescriptor fixture)
               `andThen` assertEqual "the fixture as built" fixture (descriptorOf (Just administratorsBytes) (Just (Just (aclOf [common 0x0 0x03 fullControl systemBytes BS.empty])))),
+      runTest "a mandatory label in a descriptor's system access list is no part of what is read, so a directory with the Low label is trusted as one without" $
+        fromMaybe (Fail "not a SID") $ do
+          user <- sidFromText someUser
+          let dacl = aclOf [common 0x0 0x03 fullControl systemBytes BS.empty]
+              -- The label entry's type, SYSTEM_MANDATORY_LABEL_ACE_TYPE, its
+              -- mask, no write up, and the Low integrity level's SID.
+              label = entryOf 0x11 0 (le32 0x1 <> BS.pack [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x10, 0, 0])
+              sacl = aclOf [label]
+              daclAt = 20 + BS.length userBytes
+              withLabel =
+                BS.pack [1, 0]
+                  <> le16 (0x8000 .|. 0x4 .|. 0x10)
+                  <> le32 20
+                  <> le32 0
+                  <> le32 (fromIntegral (daclAt + BS.length dacl))
+                  <> le32 (fromIntegral daclAt)
+                  <> userBytes
+                  <> dacl
+                  <> sacl
+              without = descriptorOf (Just userBytes) (Just (Just dacl))
+          pure $
+            assertEqual "read as it is without" (parseSecurityDescriptor without) (parseSecurityDescriptor withLabel)
+              `andThen` assertEqual "the descriptor reads" True (isJust (parseSecurityDescriptor withLabel))
+              `andThen` assertEqual "trusted" Nothing (descriptorDistrust (singleUser user) StoreAccess withLabel),
       runTest "an inherit-only entry granting another account a change is refused" $
         fromMaybe (Fail "not a SID") $ do
           user <- sidFromText someUser
@@ -3265,6 +3325,21 @@ testStoreAccessIO = do
               `andThen` assertEqual "an unreadable entry" ("C:\\nix carries an access entry of a kind nova-nix cannot read" <> advice) (refusal UnreadableEntry)
               `andThen` assertEqual "a grant" ("C:\\nix lets S-1-5-11 change it" <> advice) (refusal (WritableBy grantee))
               `andThen` assertEqual "an unreadable descriptor" ("C:\\nix has a security descriptor nova-nix cannot read" <> advice) (refusal UnreadableDescriptor),
+      -- A store kept by one user has no build accounts, so the group's
+      -- create entry on its directory is one more account that can change
+      -- it: the refusal names the entry and the command that removes it,
+      -- and does not say to move the directory aside.
+      runTest "a single-user store's directory that grants the build accounts' group the right to create entries is refused for the entry, with the command that removes it" $
+        fromMaybe (Fail "not a SID") $ do
+          user <- sidFromText someUser
+          group <- sidFromText buildersGroup
+          let security = DirSecurity (Just user) (Just [AllowEntry 0 fullControl user, AllowEntry 0 0x6 group])
+              message = buildersGrantMessage "C:\\nix\\store" "C:\\nix\\store" group
+              groupText = T.unpack buildersGroup
+          pure $
+            assertEqual "the group's entry is what a single-user store is refused for" (Just (WritableBy group)) (securityDistrust (singleUser user) StoreAccess security)
+              `andThen` assertEqual "where the store has build accounts it is trusted" Nothing (securityDistrust (StoreAccounts user (Just group)) StoreAccess security)
+              `andThen` assertEqual "the message names the entry and the command that removes it, and keeps the directory" True (all (`isInfixOf` message) [groupText, "icacls \"C:\\nix\\store\" /remove:g *" <> groupText] && not ("aside" `isInfixOf` message)),
       -- The first open checks every directory above the store's parents
       -- in the temporary directory, which nova-nix did not make; the
       -- second checks those it made.

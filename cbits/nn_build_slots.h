@@ -43,12 +43,14 @@
 /* Log the local account NAME on with PASSWORD as a batch job, as one
  * build's logon, given the SID, in the string form, of the build accounts'
  * group GROUP the account was taken from, and give the primary token in
- * *token and the account's SID, in the string form
- * ConvertSidToStringSidW writes, in *sid.  The
- * token's default DACL grants all access to SYSTEM, to the user this
- * process runs as, and to the account, which every process started with
- * the token takes for what it makes.  The token is not inheritable and no
- * profile is loaded.  An account that is the one this process runs as
+ * *token, the account's SID, in the string form ConvertSidToStringSidW
+ * writes, in *sid, and the SID of the logon session, which the token holds
+ * as a group, in *logon.  The token's default DACL grants all access to
+ * SYSTEM, to the user this process runs as and to the logon session, and
+ * read access to its own DACL to OWNER RIGHTS, which every process started
+ * with the token takes for what it makes: a process of the account in
+ * another logon session holds none of them, and can open nothing the
+ * build made.  The token is not inheritable and no profile is loaded.  An account that is the one this process runs as
  * answers NN_SLOT_OWN_ACCOUNT; one whose token holds Administrators as a
  * group, whether or not the group is enabled, NN_SLOT_ADMINISTRATOR; one
  * whose token holds a privilege other than a standard user's, enabled or
@@ -60,11 +62,12 @@
  * the group's name in *why; and one
  * whose token's integrity level is above Medium NN_SLOT_INTEGRITY.  The
  * privileges are checked before the integrity level, which a privilege can
- * raise.  *token and *sid are NULL for every failure, and *why is too but
- * for NN_SLOT_PRIVILEGED and NN_SLOT_GROUP. */
+ * raise.  *token, *sid and *logon are NULL for every failure, and *why is
+ * too but for NN_SLOT_PRIVILEGED and NN_SLOT_GROUP.  *sid and *logon are
+ * released with LocalFree. */
 uint32_t nn_slot_logon(const wchar_t *name, const wchar_t *password,
-                       const wchar_t *group, wchar_t **sid, void **token,
-                       wchar_t **why, const char **failed);
+                       const wchar_t *group, wchar_t **sid, wchar_t **logon,
+                       void **token, wchar_t **why, const char **failed);
 
 /* Open, making it where it is missing, the lock file at PATH, with no
  * sharing at all, and give the handle in *lock.  A file that another open

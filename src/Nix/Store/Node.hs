@@ -613,13 +613,17 @@ isLinkNode path (Node handle) = alloca $ \linkOut -> do
 -- Changing a node
 -- ---------------------------------------------------------------------------
 
--- | Give a node the DACL, protected, and the owner of a security
--- descriptor.  No entry of the list is passed on to the node's children, but
--- where the node is a directory Windows freezes the entries they inherited
--- from it: they become the children's own, and their lists are protected,
--- with no entry added or removed.  A caller that reads a child's list does so
--- before it sets the directory.  The call waits for another process that
--- holds an oplock on the node at most 'Nix.Store.TreeWalk.heldNodeWaitSeconds'.
+-- | Give a node the DACL, protected, the owner and the mandatory label of
+-- a security descriptor, in one call: the owner where the descriptor names
+-- one, and the label where it holds a system access list, which one with
+-- no entry empties, so that the node has none.  No entry of the list is
+-- passed on to the node's children, but where the node is a directory
+-- Windows freezes the entries they inherited from it: they become the
+-- children's own, and their lists are protected, with no entry added or
+-- removed.  A caller that reads a child's list does so before it sets the
+-- directory.  A node an owner or a label is given to is opened with
+-- 'accessWriteOwner'.  The call waits for another process that holds an
+-- oplock on the node at most 'Nix.Store.TreeWalk.heldNodeWaitSeconds'.
 setNodeSecurity :: FilePath -> Node -> Ptr () -> IO ()
 setNodeSecurity path (Node handle) descriptor =
   nodeCall path "nn_node_set_security" (c_nn_node_set_security handle descriptor)

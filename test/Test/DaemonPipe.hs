@@ -70,7 +70,7 @@ import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Daemon (buildableConfig, builtDrvPath, builtPath, fooPath, helloOver, holdDerivation, holdValid, refusedBuildReport, socketTestMicros, withSocketDaemon)
 import Test.Harness (TestResult (..), andThen, assertEqual, mkTestBuildDrv, runTest, runTestM, testWithShell)
-import Test.WindowsSandbox (SlotAccount (..), accountPrefix, makeAccount, removeAccount, withAccount, withBuildersGroup, withLogon)
+import Test.WindowsSandbox (LoggedOn (..), SlotAccount (..), accountPrefix, makeAccount, removeAccount, withAccount, withBuildersGroup, withLogon)
 #else
 import System.Exit (die)
 #endif
@@ -148,9 +148,9 @@ daemonPipeAccounts _ = do
     withBuildersGroup $
       withAccount member $ \inGroup ->
         bracket (makeAccount outsider) (const (removeAccount outsider)) $ \notInGroup ->
-          withLogon inGroup $ \(_, memberToken) ->
-            withLogon notInGroup $ \(_, outsiderToken) ->
-              sequence (accountChecks (saName notInGroup) memberToken outsiderToken)
+          withLogon inGroup $ \memberLogon ->
+            withLogon notInGroup $ \outsiderLogon ->
+              sequence (accountChecks (saName notInGroup) (loggedToken memberLogon) (loggedToken outsiderLogon))
   putStrLn (show (length (filter id results)) <> " of " <> show (length results) <> " checks passed")
   exitWith (if and results then ExitSuccess else ExitFailure 1)
 

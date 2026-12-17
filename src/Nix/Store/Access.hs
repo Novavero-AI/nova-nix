@@ -53,23 +53,31 @@
 --
 -- Where builds run as build accounts, the local group @nixbld@'s, the
 -- account nova-nix runs as is the service that keeps the store, and it
--- plays the part of the user above, as a t'StoreAccounts' value says.
--- The store's directory
--- then grants its entries to itself alone, and the group the right to
--- create files and directories in it and nothing else, so what a build
--- makes there takes its own token's default DACL rather than the store's.
--- Registering a path (@withValidPathDescriptors@, on Windows) gives each of its nodes the
--- service as owner and a protected DACL that grants the service, SYSTEM
--- and Administrators full control, Users and the group read and execute,
--- and the node's owner read-control alone ('validPathSddl'), so no build
--- changes a valid path, the build account that made it included.  A
--- machine with no such group, a single-user store's, has no build
--- accounts to grant: the store's directory passes its entries down as it
--- always has, and a registered path's DACL grants what it would inherit
--- from it, with the user as its owner.  A build directory a slot builds in
--- is given to it ('giveSlotDirectory'): a protected DACL that grants full
--- control to the service and the slot alone, passed down to what the build
--- makes, so no other account reads or changes the build while it runs.
+-- plays the part of the user above, as a t'StoreAccounts' value says.  The
+-- store's directory then grants its entries to itself alone, and the group
+-- the right to create files and directories in it and nothing else, so
+-- what a build makes there takes its own token's default DACL rather than
+-- the store's.  The store's directory carries the Low mandatory label,
+-- which a build's token, of Low integrity, needs to create entries in it.
+-- Registering a path (@withValidPathDescriptors@, on Windows) gives each
+-- of its nodes, in one call, the service as owner, a protected DACL that
+-- grants the service, SYSTEM and Administrators full control, Users and
+-- the group read and execute, and the node's owner read-control alone, and
+-- no mandatory label ('validPathSddl'), so no build changes a valid path,
+-- the build account that made it included.
+--
+-- Only the service's store has build accounts ('storeAccountsFor'), and a
+-- machine on which the service is installed has the group whoever keeps a
+-- store.  A store with no such group in its accounts, a single-user store's
+-- whatever the machine holds, has no build accounts to grant: the store's
+-- directory passes its entries down as it always has, and a registered
+-- path's DACL grants what it would inherit from it, with the user as its
+-- owner.  A build directory a slot builds in is given to its logon session
+-- ('giveSlotDirectory'): a protected DACL that grants full control to the
+-- service and the build's logon session alone, passed down to what the
+-- build makes with the Low mandatory label, so no other account, and no
+-- other logon of the slot's account, reads or changes the build while it
+-- runs.
 --
 -- A parent created on the way to a store grants full control to the
 -- user, SYSTEM and Administrators and nothing to other users, so no
@@ -108,6 +116,11 @@
 -- creates passes by construction.  A link is checked as itself and not
 -- followed: one another account made is refused, and where one the user
 -- made leads is the user's to choose.
+--
+-- The directory of a store that has no build accounts, a single-user
+-- store's whatever the machine holds, that grants the build accounts' group
+-- a right that changes it is refused for that entry, which the message
+-- names with the command that removes it ('buildersGrantMessage').
 --
 -- On POSIX nothing is checked, as upstream checks nothing: there only
 -- root can create a directory in @/@.
@@ -262,6 +275,8 @@ module Nix.Store.Access
   ( -- * Who a directory is open to
     DirAccess (..),
     StoreAccounts (..),
+    storeAccountsFor,
+    SlotIdentity (..),
 
     -- * Creating a directory
     createDirectoryWith,
@@ -293,6 +308,7 @@ module Nix.Store.Access
     ownedNodeDistrust,
     descriptorDistrust,
     distrustMessage,
+    buildersGrantMessage,
 
     -- * A registered path
     ValidNode (..),
@@ -435,7 +451,7 @@ import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Data.Bits (toIntegralSized)
 import Control.Monad.IO.Class (liftIO)
 import Data.Either (fromRight)
-import Data.Foldable (traverse_)
+import Data.Foldable (for_, traverse_)
 import qualified Data.ByteString.Unsafe as BSU
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (fromMaybe, isJust)
@@ -528,6 +544,37 @@ data StoreAccounts = StoreAccounts
   }
   deriving (Eq, Show)
 
+-- | The accounts of a store kept by the account given, where the machine
+-- has the build accounts' local group given.  Build accounts are the
+-- Windows service's, which runs as a service's virtual account, so the
+-- group is part of the store only where the account is one: a user's own
+-- store on a machine the service is installed on has no build accounts to
+-- grant, and its directories are as a single-user store's always are.
+storeAccountsFor :: Sid -> Maybe Sid -> StoreAccounts
+storeAccountsFor service builders
+  | isServiceAccount service = StoreAccounts service builders
+  | otherwise = StoreAccounts service Nothing
+
+-- | Whether the SID is a service's virtual account's: five subauthorities
+-- after @S-1-5-80@, as 'serviceSid' makes one.
+isServiceAccount :: Sid -> Bool
+isServiceAccount sid = case T.stripPrefix serviceSidPrefix (sidText sid) of
+  Just subauthorities -> length (T.splitOn "-" subauthorities) == serviceSidSubAuthorities
+  Nothing -> False
+
+-- | The two SIDs that name a build slot's build on Windows.  The slot's
+-- account owns what the build makes.  The build's logon session is what a
+-- process of the build holds as a group, and what grants a right over the
+-- build's files: another logon of the same account, which the system
+-- gives no other session's SID, is not let in by it.
+data SlotIdentity = SlotIdentity
+  { -- | The slot's account.
+    siAccount :: !Sid,
+    -- | The SID of the logon session the build's token belongs to.
+    siLogon :: !Sid
+  }
+  deriving (Eq, Show)
+
 -- ---------------------------------------------------------------------------
 -- Creating a directory
 -- ---------------------------------------------------------------------------
@@ -552,16 +599,17 @@ createDirectoryWith access path = Posix.createDirectory path $ case access of
   OwnerAccess -> ownerModes
 #endif
 
--- | Give a build directory, already made and empty, to the slot whose SID
--- is given, on Windows: the protected DACL 'slotDirSddl' describes
--- replaces its list, set on the directory itself and not on a link in its
--- place, which is not followed, and its owner stays the service.  On POSIX
--- it does nothing: a build user's directory is given by owner and group.
+-- | Give a build directory, already made and empty, to the logon session
+-- whose SID is given, on Windows: the protected DACL 'slotDirSddl'
+-- describes replaces its list and the mandatory label it describes is
+-- added, set on the directory itself and not on a link in its place, which
+-- is not followed, and its owner stays the service.  On POSIX it does
+-- nothing: a build user's directory is given by owner and group.
 giveSlotDirectory :: Sid -> FilePath -> IO ()
 #if defined(mingw32_HOST_OS)
-giveSlotDirectory slot path = do
+giveSlotDirectory logon path = do
   service <- tokenUserSid
-  withSddlDescriptor (slotDirSddl service slot) (`setEntrySecurity` path)
+  withSddlDescriptor (slotDirSddl service logon) (`setEntrySecurity` path)
 #else
 giveSlotDirectory _ _ = pure ()
 #endif
@@ -609,7 +657,7 @@ withValidPathDescriptors use = use (const Ptr.nullPtr)
 -- are read once: what is wrong with a node of the output of a slot, given
 -- the slot and the node's owner and DACL.  POSIX has no slots, and finds
 -- nothing wrong.
-slotOutputJudge :: IO (Sid -> DirSecurity -> Maybe Distrust)
+slotOutputJudge :: IO (SlotIdentity -> DirSecurity -> Maybe Distrust)
 #if defined(mingw32_HOST_OS)
 slotOutputJudge = slotOutputDistrust <$> storeAccounts
 #else
@@ -697,8 +745,10 @@ createStateSubdirectory = createDirectoryIfMissing False
 -- that does not exist is passed over.  On POSIX it checks nothing.
 checkStateDirectory :: FilePath -> IO ()
 #if defined(mingw32_HOST_OS)
-checkStateDirectory stateDir =
-  distrustedStateDirectory stateDir >>= traverse_ (\(dir, store, reason) -> ioError (userError (distrustMessage dir store reason)))
+checkStateDirectory stateDir = do
+  accounts <- storeAccounts
+  distrusted <- distrustedStateDirectory accounts stateDir
+  for_ distrusted $ \(dir, store, reason) -> distrustRefusal accounts dir store reason >>= ioError . userError
 #else
 checkStateDirectory _ = pure ()
 #endif
@@ -766,7 +816,7 @@ probeStoreWriting :: FilePath -> IO StoreWriting
 probeStoreWriting stateDir = either (const StoreNotWritable) writingOf <$> (try allowed :: IO (Either IOException Bool))
   where
     allowed = directoryChangeable stateDir >>= changeable
-    changeable True = isNothing <$> distrustedStateDirectory stateDir
+    changeable True = storeAccounts >>= \accounts -> isNothing <$> distrustedStateDirectory accounts stateDir
     changeable False = pure False
 #else
 probeStoreWriting stateDir = either (const StoreNotWritable) writingOf <$> (try (fileAccess stateDir readable writable searchable) :: IO (Either IOException Bool))
@@ -809,9 +859,10 @@ foreign import ccall unsafe "nn_winfs.h nn_entry_set_owner_dacl"
   c_nn_entry_set_owner_dacl :: CWString -> Ptr () -> Ptr CString -> IO ErrCode
 
 -- | The accounts this machine's store names: the one this process runs
--- as, and the local group 'buildersGroupName' where there is one.
+-- as, and the local group 'buildersGroupName' where there is one and
+-- that account is the service's ('storeAccountsFor').
 storeAccounts :: IO StoreAccounts
-storeAccounts = StoreAccounts <$> tokenUserSid <*> localGroupSid buildersGroupName
+storeAccounts = storeAccountsFor <$> tokenUserSid <*> localGroupSid buildersGroupName
 
 -- | The SID of the local group the name names on this machine, or
 -- 'Nothing' where it has no local group of that name: none at all, or an
@@ -887,13 +938,12 @@ createDirectorySddl path sddl =
         failUnlessSuccess "CreateDirectory" (c_nn_dir_create_sddl cTarget cSddl)
 
 -- | The first directory on the way to a store that exists and cannot be
--- trusted with it, given the store's state directory, the store's
--- directory it is on the way to and why, or 'Nothing' when every
--- directory that exists can ('checkStateDirectory' refuses a store for
--- the first).
-distrustedStateDirectory :: FilePath -> IO (Maybe (FilePath, FilePath, Distrust))
-distrustedStateDirectory stateDir = do
-  accounts <- storeAccounts
+-- trusted with it for the accounts given, given the store's state
+-- directory, the store's directory it is on the way to and why, or
+-- 'Nothing' when every directory that exists can ('checkStateDirectory'
+-- refuses a store for the first).
+distrustedStateDirectory :: StoreAccounts -> FilePath -> IO (Maybe (FilePath, FilePath, Distrust))
+distrustedStateDirectory accounts stateDir = do
   full <- getFullPathName stateDir
   fmap (\(dir, reason) -> (dir, takeDirectory full, reason)) <$> distrustedDirectories accounts (stateDirectories full)
 
@@ -957,7 +1007,21 @@ prepareDirectory accounts store (dir, access) =
 -- security descriptor are given cannot be trusted with it.
 refuseUntrusted :: StoreAccounts -> DirAccess -> FilePath -> FilePath -> ByteString -> IO ()
 refuseUntrusted accounts access store dir descriptor =
-  traverse_ (ioError . userError . distrustMessage dir store) (descriptorDistrust accounts access descriptor)
+  for_ (descriptorDistrust accounts access descriptor) (\reason -> distrustRefusal accounts dir store reason >>= ioError . userError)
+
+-- | The refusal of a store for a directory on the way to it that cannot be
+-- trusted with it, as 'distrustMessage' words it, except where the
+-- directory grants the build accounts' group rights to change it in a
+-- store that has no build accounts: the group's entry is the cause, and
+-- the message names it and the command that removes it
+-- ('buildersGrantMessage').  Where the group cannot be looked up, the
+-- general message is the answer: the refusal stands whatever is said of it.
+distrustRefusal :: StoreAccounts -> FilePath -> FilePath -> Distrust -> IO String
+distrustRefusal accounts dir store reason = case reason of
+  WritableBy sid | isNothing (saBuilders accounts) -> do
+    builders <- try (localGroupSid buildersGroupName)
+    pure (if either (const False) (== Just sid) (builders :: Either IOException (Maybe Sid)) then buildersGrantMessage dir store sid else distrustMessage dir store reason)
+  _ -> pure (distrustMessage dir store reason)
 
 -- | The security descriptor of the entry at the path itself, a link read
 -- as itself and not followed, holding its owner and DACL, or 'Nothing'
@@ -1105,27 +1169,35 @@ securityDistrust accounts access (DirSecurity owner dacl)
         && rights .&. complement createOnly == 0
         && flags .&. passingDown == 0
 
--- | Why a node of the output of a build that ran as the slot with the SID
--- given cannot be taken as the build's own, or 'Nothing' when it can: the
--- slot owns it, and its DACL grants a right that changes it (writing,
+-- | Why a node of the output of a build that ran as the slot given cannot
+-- be taken as the build's own, or 'Nothing' when it can: the slot's
+-- account owns it, and its DACL grants a right that changes it (writing,
 -- appending, deleting, changing its DACL or its owner, in an entry that
--- applies to it or that it passes down) to no account but the slot, the
--- service, SYSTEM and Administrators.  A node another account owns may be a
--- link to a file the build had no business changing, and one another
--- account can write may have been changed after the build ended.  Of the
--- entries that fail the rule, the first is named.
+-- applies to it or that it passes down) to no account but the build's
+-- logon session, the service, SYSTEM and Administrators.  The slot's
+-- account is not among them: a process of the account that is not of the
+-- build holds none of the others, and an entry that grants it a right
+-- would let it change what the build made after the build ended.  A node
+-- another account owns may be a link to a file the build had no business
+-- changing, and one another account can write may have been changed after
+-- the build ended.  Of the entries that fail the rule, the first is
+-- named.
 --
--- Two entries are never another account's.  @CREATOR OWNER@ is a
--- placeholder the system replaces with the creator's SID in what a
--- directory passes down and which grants nothing on the node that holds
--- it, and @OWNER RIGHTS@ stands for the node's owner, which is the slot
--- here.
-slotOutputDistrust :: StoreAccounts -> Sid -> DirSecurity -> Maybe Distrust
+-- @CREATOR OWNER@ is never another account's: it is a placeholder the
+-- system replaces with the creator's SID in what a directory passes down,
+-- and grants nothing on the node that holds it.  @OWNER RIGHTS@ stands for
+-- the node's owner, which is the slot's account here, so an entry for it
+-- that grants a right that changes the node grants it to the slot's
+-- account and is refused as that entry is; the entry the token's default
+-- DACL gives it, to read the DACL, grants no such right.  The node's
+-- mandatory label is no part of what is read, so a label a build of Low
+-- integrity left on it does not count.
+slotOutputDistrust :: StoreAccounts -> SlotIdentity -> DirSecurity -> Maybe Distrust
 slotOutputDistrust accounts slot (DirSecurity owner dacl)
-  | owner /= Just slot = Just (OwnedBy owner)
+  | owner /= Just (siAccount slot) = Just (OwnedBy owner)
   | otherwise = maybe (Just NoDacl) (listToMaybe . mapMaybe (entryDistrust trusted (\_ _ _ -> False))) dacl
   where
-    trusted sid = sid `elem` [slot, saService accounts, localSystemSid, administratorsSid, creatorOwnerSid, ownerRightsSid]
+    trusted sid = sid `elem` [siLogon slot, saService accounts, localSystemSid, administratorsSid, creatorOwnerSid]
 
 -- | Why a node of a tree at a store path that no registration vouches for
 -- cannot be taken as the service's own, or 'Nothing' when it can: the
@@ -1167,6 +1239,17 @@ passingDown = 0x1 .|. 0x2 .|. 0x8
 distrustMessage :: FilePath -> FilePath -> Distrust -> String
 distrustMessage dir store reason =
   dir <> " " <> distrustWhy "you, SYSTEM or Administrators" reason <> ", so the store in " <> store <> " cannot be trusted; move " <> dir <> " aside and let nova-nix or install-nova-nix create it"
+
+-- | The refusal of a single-user store whose directory carries the build
+-- accounts' group's entry, as the directory of a store the service keeps
+-- does, given the directory, the store's directory and the group's SID.
+-- The entry is the one thing wrong with it, so the message names it and
+-- the command that removes it, and the directory is not moved aside.
+buildersGrantMessage :: FilePath -> FilePath -> Sid -> String
+buildersGrantMessage dir store group =
+  dir <> " grants the group " <> buildersGroupName <> " (" <> sid <> ") rights to change it, which a store kept by one user does not take, so the store in " <> store <> " cannot be trusted; remove the entry and leave the rest as it is: icacls \"" <> dir <> "\" /remove:g *" <> sid
+  where
+    sid = T.unpack (sidText group)
 
 -- | What is wrong with a directory or file that 'Distrust' says, to
 -- follow its path, given the accounts that may own it, as the phrase that
@@ -1777,7 +1860,7 @@ handoverPass pass direction stateDir = do
       let checks = case pass of
             Preview -> serviceChecks layout state
             Apply _ -> []
-      walkStore (Env pass (handoverFor direction user) layout checks (StoreAccounts novaNixServiceSid builders))
+      walkStore (Env pass (handoverFor direction user) layout checks (storeAccountsFor novaNixServiceSid builders))
     FromService
       | rootThere -> walkStore (Env pass (handoverFor direction user) layout [] serviceAlone)
       | otherwise -> pure (HandoverPlan 0 Set.empty)
@@ -3246,15 +3329,22 @@ wideHighDigits = 4
 -- in that order, naming the service once when it is SYSTEM itself, each
 -- inherited by files and directories below (@OICI@), as install-nova-nix
 -- grants them on @C:\\nix@.  'StoreAccess' grants the same where the
--- machine has no build accounts' group, so a single-user store is as it
--- always was.  Where it has one, each of those entries applies to the
+-- accounts have no build accounts' group, so a single-user store is as it
+-- always was.  Where they have one, each of those entries applies to the
 -- store's directory alone, so what a build makes there takes its token's
 -- own default DACL rather than one passed down, and the group gets the
--- right to create files and directories there and nothing else.
+-- right to create files and directories there and nothing else.  The
+-- directory itself, and nothing it holds, has the Low mandatory label
+-- (@S:(ML;;NW;;;LW)@), which lets a process of Low integrity create
+-- entries in it that the DACL lets it create.
 -- 'ParentAccess' grants what 'StateAccess' does less Users' entry, and
 -- 'OwnerAccess' grants full control to the service alone.
 accessSddl :: StoreAccounts -> DirAccess -> Text
-accessSddl accounts access = protectedDacl <> foldMap grantSddl (accessGrants accounts access)
+accessSddl accounts access = protectedDacl <> foldMap grantSddl (accessGrants accounts access) <> label
+  where
+    label = case (access, saBuilders accounts) of
+      (StoreAccess, Just _) -> lowLabelItself
+      _ -> ""
 
 -- | The security descriptor, in SDDL, that a node of a path of the kind
 -- given is given when the path is registered, on Windows: the service as
@@ -3266,10 +3356,14 @@ accessSddl accounts access = protectedDacl <> foldMap grantSddl (accessGrants ac
 -- says.  A directory's entries are inherited below (@OICI@), and a file's
 -- or a link's carry no inheritance flags, which Windows would not keep on
 -- them.  A build account that made a node, and owns it where the service
--- has not taken it, can then change nothing of it.
+-- has not taken it, can then change nothing of it.  The descriptor ends
+-- with a system access list that holds no entry, which written with the
+-- owner and the DACL, in one call, takes away the Low mandatory label a
+-- node a build made carries, so that there is no moment at which a path's
+-- node is readable by Users and still labelled.
 validPathSddl :: StoreAccounts -> ValidNode -> Text
 validPathSddl accounts node =
-  "O:" <> sidText (saService accounts) <> protectedDacl <> foldMap grantSddl grants
+  "O:" <> sidText (saService accounts) <> protectedDacl <> foldMap grantSddl grants <> noLabel
   where
     inheritance = case node of
       ValidDirectory -> PassedDown
@@ -3281,16 +3375,20 @@ validPathSddl accounts node =
         <> [Grant inheritance readControl ownerRightsSid]
 
 -- | The security descriptor, in SDDL, that a build directory is given when
--- a slot is to build in it, for the account nova-nix runs as and the
--- slot's: a protected DACL (@D:P@) that grants full control to the
--- service and then to the slot, each inherited by what is made below
--- (@OICI@), and nothing to anyone else, SYSTEM and Administrators
--- included, so no other account can read or change what the build makes
--- while it runs.  It names no owner, which stays the service's.
+-- a slot is to build in it, for the account nova-nix runs as and the SID
+-- of the build's logon session: a protected DACL (@D:P@) that grants full
+-- control to the service and then to the logon session, each inherited by
+-- what is made below (@OICI@), and nothing to anyone else, SYSTEM,
+-- Administrators and the slot's account included, so no other account and
+-- no other logon of the slot's can read or change what the build makes
+-- while it runs, and the Low mandatory label, which the directory and
+-- what is made below it carry ('lowLabelPassedDown'), which a process of
+-- Low integrity needs to write there.  It names no owner, which stays the
+-- service's.
 slotDirSddl :: Sid -> Sid -> Text
-slotDirSddl service slot = protectedDacl <> foldMap grantSddl grants
+slotDirSddl service logon = protectedDacl <> foldMap grantSddl grants <> lowLabelPassedDown
   where
-    grants = [Grant PassedDown fileAllAccess service, Grant PassedDown fileAllAccess slot]
+    grants = [Grant PassedDown fileAllAccess service, Grant PassedDown fileAllAccess logon]
 
 -- | The security descriptor, in SDDL, that a file 'createTrustedFile'
 -- makes is created with on Windows, for the account nova-nix runs as: a
@@ -3425,6 +3523,23 @@ grantEntry (Grant inheritance rights sid) = AllowEntry flags rights sid
 -- makes its own.
 protectedDacl :: Text
 protectedDacl = "D:P"
+
+-- | SDDL's system access list (@S:@) holding one mandatory label entry
+-- (@ML@) that gives a node the Low integrity level (@LW@) and the policy
+-- that a process of lower integrity may not write it (@NW@): applying to
+-- the node alone, which is how a store's directory is labelled, so that
+-- a process of Low integrity can create entries in it, which are then
+-- labelled by the system as its own and are cleared by canonicalization,
+-- and, passed to files and directories below (@OICI@), how a build
+-- directory is, so that what a build makes there is its to write.
+lowLabelItself, lowLabelPassedDown :: Text
+lowLabelItself = "S:(ML;;NW;;;LW)"
+lowLabelPassedDown = "S:(ML;OICI;NW;;;LW)"
+
+-- | SDDL's system access list (@S:@) with no entry: written as the label
+-- alone, it leaves the node with no mandatory label.
+noLabel :: Text
+noLabel = "S:"
 
 -- | The rights to create files and directories in a directory and
 -- nothing else: @FILE_ADD_FILE@, @FILE_ADD_SUBDIRECTORY@,
