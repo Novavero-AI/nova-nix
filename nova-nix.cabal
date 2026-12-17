@@ -636,7 +636,8 @@ test-suite nova-nix-test
   -- pipes with the owners they name through advapi32 (Test.DaemonPipe),
   -- and the sandbox tests make build accounts through netapi32 and
   -- advapi32, their passwords through bcrypt, and a test service through
-  -- advapi32, and read and open window stations through user32;
+  -- advapi32, connect to WMI through ole32 and oleaut32, and read and open
+  -- window stations through user32;
   -- elsewhere the store metadata tests read lstat (NodeStatus): a node's
   -- group and other bits, and a symlink's own time.
   if os(windows)
@@ -648,6 +649,8 @@ test-suite nova-nix-test
         advapi32
         bcrypt
         netapi32
+        ole32
+        oleaut32
         user32
   else
     build-depends:

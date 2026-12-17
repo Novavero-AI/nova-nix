@@ -725,7 +725,15 @@ jobs:
       # process, a file only it may read and a file in its profile, both of
       # which the step makes and removes.  The checks' directory is made in
       # the runner's temporary directory, outside the runner user's profile,
-      # which the service and the slots cannot enter.
+      # which the service and the slots cannot enter.  The service may not
+      # change the machine's COM limits, which the checks of the launchers
+      # and of the logon sessions a build leaves do as the install does, so
+      # the run grants it the right to set values in their key for the checks
+      # and puts the key's access list back entry for entry after them, and
+      # gives a limit the machine holds no value for one, which it deletes
+      # after them.  The check that compiles and runs a C program under a
+      # slot's token runs MSYS2's bash with the runner's MinGW gcc, the
+      # paths of which the step names.
       - name: The sandbox helper runs builds as build accounts, checked as a service (Windows)
         if: runner.os == 'Windows'
         timeout-minutes: 30
@@ -739,6 +747,8 @@ jobs:
           $distrusted = Join-Path $helperDir ('owned-by-the-runner-' + (Split-Path -Leaf $built))
           $bash = 'C:\msys64\usr\bin\bash.exe'
           if (-not (Test-Path -LiteralPath $bash)) { throw "no MSYS2 bash at $bash" }
+          $gcc = 'C:\mingw64\bin\gcc.exe'
+          if (-not (Test-Path -LiteralPath $gcc)) { throw "no MinGW gcc at $gcc" }
           $userOnly = Join-Path $env:TEMP 'nova-nix-sandbox-user-only.txt'
           $profileFile = Join-Path $env:USERPROFILE 'nova-nix-sandbox-profile.txt'
           $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -752,7 +762,7 @@ jobs:
             icacls $userOnly /inheritance:r /grant:r "*${user}:F" | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
             Set-Content -LiteralPath $profileFile -Value 'a file in the runner user profile'
-            & $suite --windows-sandbox-install $env:RUNNER_TEMP $helper $distrusted $bash $user $env:USERPROFILE $env:TEMP `
+            & $suite --windows-sandbox-install $env:RUNNER_TEMP $helper $distrusted $bash $gcc $user $env:USERPROFILE $env:TEMP `
               $env:APPDATA $PID $userOnly $profileFile
             $result = $LASTEXITCODE
           } finally {

@@ -45,6 +45,7 @@ module Test.WindowsSandbox
     removeAccount,
     LoggedOn (..),
     withLogon,
+    withPlainLogon,
 
     -- * Directories with a DACL of their own
     makeDirectory,
@@ -53,17 +54,17 @@ where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (cancel, poll, wait, waitCatch, withAsync)
-import Control.Exception (IOException, SomeException, bracket, finally, mask_, try)
-import Control.Monad (unless, void, when, (<=<))
+import Control.Exception (IOException, SomeException, bracket, bracket_, finally, mask_, try)
+import Control.Monad (filterM, join, unless, void, when, (<=<))
 import Data.Bits (complement, (.&.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Either (isLeft)
 import Data.Foldable (traverse_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (intercalate, isPrefixOf, sort)
+import Data.List (find, intercalate, isPrefixOf, sort)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -82,12 +83,14 @@ import GHC.IO.Handle (hDuplicateTo)
 import qualified Nix.Builder as Builder
 import qualified Nix.Builder.BuildDir as BuildDir
 import qualified Nix.Builder.BuildUser as BuildUser
+import Nix.Builder.LogonSession (LogonSession (..), logonSessionEndSeconds, sessionText)
 import Nix.Builder.Quarantine (giveSlotsBack, quarantineFileName, slotSetAside)
 import qualified Nix.Builder.Sandbox as Sandbox
 import qualified Nix.Builder.Sandbox.Spawn as Spawn
 import Nix.Builder.Settings (MachineDefaults (..), UserPool (..), settingsBuildConfig)
 import Nix.Config (NixConfig (..), defaultNixConfig)
-import Nix.Daemon.BuildAccounts (passwordFilePath, passwordFromText, renderPasswordFile, slotName, slotNumber, stateDirectory)
+import Nix.Daemon.BuildAccounts (addLimitEntry, passwordFilePath, passwordFromText, removeLimitEntry, renderPasswordFile, slotName, slotNumber, stateDirectory)
+import Nix.Daemon.ComLimit (ComLimit (..), allComLimits, limitValueName)
 import Nix.Derivation (Derivation (..))
 import Nix.Logger (Level (..), Logger, plainLogger)
 import Nix.Store (Store (..), canonicalizeMetadata, closeStore, openStore, rewriteStoreHashes)
@@ -103,7 +106,7 @@ import Nix.Substituter (OpeningScope (..))
 import qualified NovaCache.Base64 as B64
 import Numeric (showFFloat, showHex)
 import qualified System.Directory as Dir
-import System.Environment (getExecutablePath, lookupEnv)
+import System.Environment (getExecutablePath, lookupEnv, setEnv)
 import System.Exit (ExitCode (..), exitFailure, exitWith)
 import System.FilePath (takeDirectory, takeDrive, takeFileName, (</>))
 import System.IO (BufferMode (..), Handle, IOMode (..), hClose, hFlush, hSetBuffering, stderr, stdout, withBinaryFile)
@@ -144,7 +147,48 @@ foreign import ccall unsafe "nova_test_open_to"
   c_open_to :: CWString -> CWString -> CWString -> IO CULong
 
 foreign import ccall unsafe "nova_test_restrict_process"
-  c_restrict_process :: CWString -> IO CULong
+  c_restrict_process :: CWString -> CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_ole_grant"
+  c_ole_grant :: CWString -> Ptr (Ptr ()) -> IO CULong
+
+-- The access list put back, and a description of what the two reads of the
+-- key's access list were, written to a buffer of the number of characters
+-- given.
+foreign import ccall unsafe "nova_test_ole_restore"
+  c_ole_restore :: Ptr () -> CWString -> CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_ole_plant"
+  c_ole_plant :: CWString -> CWString -> Ptr CInt -> IO CULong
+
+foreign import ccall unsafe "nova_test_ole_unplant"
+  c_ole_unplant :: CWString -> IO CULong
+
+foreign import ccall unsafe "nova_test_logon_medium"
+  c_logon_medium :: CWString -> CWString -> Ptr (Ptr ()) -> IO CULong
+
+foreign import ccall unsafe "nova_test_new_credentials"
+  c_new_credentials :: Ptr () -> CWString -> Ptr (Ptr ()) -> Ptr Word64 -> IO CULong
+
+foreign import ccall unsafe "nova_test_open_process_for"
+  c_open_process_for :: CULong -> CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_parent_pid"
+  c_parent_pid :: Ptr CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_token_report"
+  c_token_report :: CWString -> CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_pipe_make"
+  c_pipe_make :: CWString -> CWString -> Ptr (Ptr ()) -> IO CULong
+
+-- Safe, as the Secondary Logon service answers it.
+foreign import ccall safe "nova_test_secondary_logon"
+  c_secondary_logon :: CWString -> Ptr CULong -> IO CULong
+
+-- Safe, as the WMI service answers it.
+foreign import ccall safe "nova_test_wbem_connect"
+  c_wbem_connect :: IO Word32
 
 foreign import ccall unsafe "nova_test_account_remove"
   c_account_remove :: CWString -> Ptr CString -> IO CULong
@@ -189,6 +233,9 @@ foreign import ccall unsafe "nova_test_set_sddl"
 
 foreign import ccall unsafe "nova_test_kernel_set_dacl"
   c_kernel_set_dacl :: CWString -> CWString -> IO CULong
+
+foreign import ccall unsafe "nova_test_label_low"
+  c_label_low :: CWString -> IO CULong
 
 foreign import ccall unsafe "nova_test_start_as"
   c_start_as :: Ptr () -> CWString -> Ptr CULong -> IO CULong
@@ -305,6 +352,9 @@ foreign import ccall unsafe "nova_test_set_extended_attribute"
 foreign import ccall unsafe "nova_test_extended_attribute_bytes"
   c_extended_attribute_bytes :: CWString -> Ptr CULong -> IO CULong
 
+foreign import ccall unsafe "nova_test_label_entries"
+  c_label_entries :: CWString -> Ptr CULong -> IO CULong
+
 foreign import ccall unsafe "nova_test_node_delete_plain"
   c_node_delete_plain :: CWString -> CULong -> IO CULong
 
@@ -331,9 +381,25 @@ succeededNaming call subject run =
       named <- if failed == nullPtr then pure call else peekCString failed
       succeeded (named <> " for " <> subject) code
 
--- | @GENERIC_READ@ (winnt.h).
-genericRead :: CULong
+-- | @GENERIC_READ@ and @GENERIC_WRITE@ (winnt.h).
+genericRead, genericWrite :: CULong
 genericRead = 0x80000000
+genericWrite = 0x40000000
+
+-- | The rights to a process that make a new process in it or copy a handle
+-- into it (@PROCESS_CREATE_PROCESS@ and @PROCESS_DUP_HANDLE@, winnt.h), which
+-- either would let a build act as the process it opens.
+processCreateProcess, processDupHandle :: CULong
+processCreateProcess = 0x0080
+processDupHandle = 0x0040
+
+-- | The integrity level a slot's token is lowered to
+-- (@SECURITY_MANDATORY_LOW_RID@, winnt.h), and the access mask that grants
+-- OWNER RIGHTS only the right to read an object's own access list
+-- (@READ_CONTROL@).
+lowIntegrityRid, readControlMask :: Int
+lowIntegrityRid = 4096
+readControlMask = 0x20000
 
 -- | @CREATE_BREAKAWAY_FROM_JOB@ (winbase.h).
 breakawayFromJob :: CULong
@@ -482,14 +548,14 @@ data SlotAccount = SlotAccount
 -- lay out, which holds their log; the helper, which sits where only
 -- administrators can change it, as a process that can start a build as
 -- another account runs only a helper that does; a copy of it, in that
--- directory, that an account other than the trusted ones owns; MSYS2's bash; the runner's
--- user; the two slots' accounts; an administrator that is in no group of
--- build accounts; an account in none that holds a privilege a standard
--- user does not and one that raises the integrity level of its logon; an
--- account in none that holds none and is in a local group of its own, with
--- that group's name; a local group with no member; and a local group
--- whose one member is no build account; and a directory of symbolic links
--- and what they lead to.  The service's account may not make an account, a
+-- directory, that an account other than the trusted ones owns; MSYS2's bash
+-- and a MinGW gcc; the runner's user; the two slots' accounts; an
+-- administrator that is in no group of build accounts; an account in none
+-- that holds a privilege a standard user does not and one that raises the
+-- integrity level of its logon; an account in none that holds none and is
+-- in a local group of its own, with that group's name; a local group with
+-- no member; and a local group whose one member is no build account; and a
+-- directory of symbolic links and what they lead to.  The service's account may not make an account, a
 -- group or a symbolic link, so the administrator's run makes them all,
 -- and puts in the build accounts' group an account that is no slot's,
 -- which no password file names.  It writes this in that directory, where
@@ -499,6 +565,7 @@ data ServiceChecks = ServiceChecks
     scHelper :: !FilePath,
     scDistrusted :: !FilePath,
     scBash :: !FilePath,
+    scGcc :: !FilePath,
     scVictim :: !Victim,
     scSlotOne :: !SlotAccount,
     scSlotTwo :: !SlotAccount,
@@ -566,7 +633,8 @@ servicePrefix = "nnsandbox"
 -- | The flag CI's step runs the suite with, as an administrator: the
 -- directory the checks' directory is made in, the helper, which must be
 -- where only administrators can change it, a copy of it there that the
--- runner's user owns, MSYS2's bash, and the runner's user ('Victim').
+-- runner's user owns, MSYS2's bash, a MinGW gcc, and the runner's user
+-- ('Victim').
 windowsSandboxInstallFlag :: String
 windowsSandboxInstallFlag = "--windows-sandbox-install"
 
@@ -575,7 +643,7 @@ windowsSandboxInstallFlag = "--windows-sandbox-install"
 -- however the checks end; exit 0 only when every check passed.
 windowsSandboxInstall :: [String] -> IO ()
 windowsSandboxInstall args = case args of
-  [parent, helper, distrusted, bash, sid, profile, temp, appData, pidText, onlyFile, profileFile]
+  [parent, helper, distrusted, bash, gcc, sid, profile, temp, appData, pidText, onlyFile, profileFile]
     | Just pid <- readMaybe pidText -> do
         hSetBuffering stdout LineBuffering
         tag <- T.pack . show <$> Proc.getCurrentPid
@@ -601,12 +669,51 @@ windowsSandboxInstall args = case args of
                               withService service command $ \serviceSid ->
                                 withChecksRoot root serviceSid $ do
                                   links <- makeSymbolicLinks (root </> "symbolic-links")
-                                  BS.writeFile (checksConfig root) (TE.encodeUtf8 (T.pack (show (ServiceChecks root helper distrusted bash victim one two administrator privileged clockSetter grouped groupName emptyGroup noSlotsGroup links))))
-                                  runChecks service (checksLog root)
+                                  BS.writeFile (checksConfig root) (TE.encodeUtf8 (T.pack (show (ServiceChecks root helper distrusted bash gcc victim one two administrator privileged clockSetter grouped groupName emptyGroup noSlotsGroup links))))
+                                  withComLimitsSettable serviceSid (runChecks service (checksLog root))
         exitWith code
   _ -> do
-    putStrLn ("usage: " <> windowsSandboxInstallFlag <> " PARENT HELPER DISTRUSTED-HELPER BASH SID PROFILE TEMP APPDATA PID USER-ONLY-FILE PROFILE-FILE")
+    putStrLn ("usage: " <> windowsSandboxInstallFlag <> " PARENT HELPER DISTRUSTED-HELPER BASH GCC SID PROFILE TEMP APPDATA PID USER-ONLY-FILE PROFILE-FILE")
     exitFailure
+
+-- | Run an action with the test service able to change the machine's COM
+-- limits, which only an administrator may: the service is granted the
+-- right to set values in the key that holds them, and a limit the key
+-- holds no value for is given one ('plantedLimit'), since nova-nix writes
+-- none of its own.  The planted values are deleted and the key's access
+-- list is put back, entry for entry, after the action however it ends.
+withComLimitsSettable :: Sid -> IO a -> IO a
+withComLimitsSettable service action =
+  bracket grant restore (\_ -> foldr withPlanted action allComLimits)
+  where
+    grant = withCWString (T.unpack (sidText service)) $ \wide -> alloca $ \savedOut -> do
+      succeeded "granting the test service the right to set the COM limits" =<< c_ole_grant wide savedOut
+      peek savedOut
+    restore saved = allocaArray restoreDetailChars $ \detail -> do
+      code <- c_ole_restore saved detail (fromIntegral restoreDetailChars)
+      said <- peekCWString detail
+      putStrLn ("  NOTE  the COM limits' key's access list, read before and after it was put back: " <> said)
+      succeeded "putting back the access list of the COM limits' key" code
+    withPlanted limit use = bracket (plant limit) (traverse_ unplant) (const use)
+    plant limit =
+      withCWString (T.unpack (limitValueName limit)) $ \name -> withCWString (T.unpack (plantedLimit limit)) $ \sddl -> alloca $ \plantedOut -> do
+        succeeded ("planting " <> T.unpack (limitValueName limit)) =<< c_ole_plant name sddl plantedOut
+        planted <- peek plantedOut
+        pure [limit | planted /= 0]
+    unplant limit = withCWString (T.unpack (limitValueName limit)) (succeeded ("deleting the planted " <> T.unpack (limitValueName limit)) <=< c_ole_unplant)
+
+-- | The number of characters the description of the COM limits' key's access
+-- list after it is put back is given room for.
+restoreDetailChars :: Int
+restoreDetailChars = 256
+
+-- | The value a COM limit is planted with where the machine holds none, as
+-- the SDDL of a descriptor: what the machine's limit grants everyone, and
+-- administrators, as a machine that had set the limit would hold.
+plantedLimit :: ComLimit -> Text
+plantedLimit limit = case limit of
+  LaunchLimit -> "O:BAG:BAD:(A;;0x1f;;;BA)(A;;0xb;;;WD)"
+  AccessLimit -> "O:BAG:BAD:(A;;0x7;;;WD)(A;;0x3;;;AN)"
 
 -- | Run an action with a slot's account made for it, with the batch
 -- logon right and a member of the build accounts' group, and removed
@@ -861,6 +968,22 @@ data Slot = Slot
     slotBuildDir :: !FilePath
   }
 
+-- | A slot's account and its SID, with no logon of the test's own open.
+data Bare = Bare
+  { bareAccount :: !SlotAccount,
+    bareSid :: !Sid
+  }
+
+-- | A slot's account and its SID, made known by a logon that is closed again.
+bareOf :: SlotAccount -> IO Bare
+bareOf account = withLogon account (pure . Bare account . loggedAccount)
+
+-- | Start a command line as a slot's account outside any job, in a logon
+-- that is closed once the process has started: the process holds the
+-- logon's session.  Its process ID.
+startAsBare :: Bare -> String -> IO CULong
+startAsBare bare command = withLogon (bareAccount bare) (\made -> startAs (loggedToken made) command)
+
 -- | What a logon of a slot's account made: the account's SID, the logon
 -- session's SID, the session's identifier, and the primary token.
 data LoggedOn = LoggedOn
@@ -919,6 +1042,15 @@ toolsSddl service = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidTex
 slotSddl :: Sid -> Sid -> Text
 slotSddl service logon = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText service <> ")(A;OICI;FA;;;" <> sidText logon <> ")(A;OICI;0x20000;;;OW)S:(ML;OICI;NW;;;LW)"
 
+-- | The DACL of a directory that the service and the accounts given have
+-- full control of, passing it down, with the Low mandatory label, passed
+-- down too, which a process of Low integrity needs to write there: a place
+-- for a process of an account to leave what it found, past the end of a
+-- build and of its directory.
+accountsSddl :: Sid -> [Sid] -> Text
+accountsSddl service accounts =
+  "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText service <> ")" <> foldMap (\sid -> "(A;OICI;FA;;;" <> sidText sid <> ")") accounts <> "S:(ML;OICI;NW;;;LW)"
+
 -- | The DACL of a builder's image that one account alone, beside SYSTEM
 -- and administrators, may read and run.
 readableBySddl :: Sid -> Text
@@ -938,15 +1070,24 @@ accountChecks checks = do
   makeDirectory tools (toolsSddl service)
   Dir.copyFile self builder
   builders <- buildersGroupSid
-  withSlot fixture (scSlotOne checks) $ \one ->
-    withSlot fixture (scSlotTwo checks) $ \two ->
-      concat
-        <$> sequence
-          [ accountCheckList fixture checks one two,
-            storeAccountChecks fixture builders one two,
-            slotChecks fixture checks one two,
-            buildChecks fixture checks one two
-          ]
+  held <-
+    withSlot fixture (scSlotOne checks) $ \one ->
+      withSlot fixture (scSlotTwo checks) $ \two ->
+        concat
+          <$> sequence
+            [ accountCheckList fixture checks one two,
+              storeAccountChecks fixture builders one two,
+              slotChecks fixture checks one two
+            ]
+  -- The checks that run builds as the service does log each account on
+  -- themselves, and look at what logon sessions the account has once a
+  -- build ends, so no logon of the test's own is open to them.
+  bareOne <- bareOf (scSlotOne checks)
+  bareTwo <- bareOf (scSlotTwo checks)
+  -- Builds run with the group denied in the machine's COM limits, as the
+  -- install leaves them, and a check lifts the denial for the launcher it
+  -- tries once its build runs.
+  (held <>) <$> withComDenied (buildChecks fixture checks bareOne bareTwo)
 
 -- | Windows' directory where the environment does not say.
 defaultSystemRoot :: FilePath
@@ -968,6 +1109,26 @@ makeDirectory path sddl =
 setSddl :: FilePath -> Text -> IO ()
 setSddl path sddl =
   withCWString path $ \wide -> withCWString (T.unpack sddl) (succeeded ("setting the DACL of " <> path) <=< c_set_sddl wide)
+
+-- | Give a file or a directory the Low mandatory label, which a process at
+-- the Low integrity level needs on what it is to write, and leave its DACL
+-- as it is.  The Win32 error, or 0.
+labelledLow :: FilePath -> IO CULong
+labelledLow path = withCWString path c_label_low
+
+-- | Make a directory, with a name that starts as given and ends in the
+-- number of a run, that the service and the account of the slot given have
+-- full control of, with the Low label that a process of that account at
+-- Low integrity needs to write there.  What a process of the slot's
+-- account that is outside its build's logon session leaves is left here,
+-- since the build's own directory is open to the build's logon session
+-- alone.
+accountDirectory :: Fixture -> Slot -> String -> IO FilePath
+accountDirectory fixture slot name = do
+  number <- nextRun fixture
+  let dir = fxRoot fixture </> (name <> "-" <> show number)
+  makeDirectory dir (accountsSddl (fxService fixture) [slotSid slot])
+  pure dir
 
 -- | Run an action with a slot logged on, with a build directory of its
 -- own; its token is closed after it.
@@ -1430,22 +1591,49 @@ accountCheckList fixture checks one two =
         pure $
           assertEqual "the lifeline: started, helper ended, processes gone, exit" (True, True, True, Just (ExitFailure endedBuildExitCode)) lifeline
             `andThen` assertEqual "the helper terminated: started, helper ended, processes gone" (True, True, True) (dropExit terminated),
-      runTestM "interrupting a run ends its build and sweeps the slot's account, a process started outside the build's job included" $ do
-        number <- nextRun fixture
-        let marker = slotBuildDir one </> ("interrupted-" <> show number)
-            release = marker <> ".release"
-            command = builderCommand (fxBuilder fixture) ["escape", marker, release]
-            withPowerShell plan = plan {Sandbox.windowsPlanEnvironment = powerShellEnvironment fixture one}
-            helped logger = Spawn.runHelperWith logger (fxHelper fixture) (planHanded fixture one (duplicating (slotToken one)) withPowerShell command) (slotBuildDir one) command
+      runTestM "interrupting a run ends its build and sweeps the slot's account, a process of the account outside the build's job included" $ do
+        shared <- accountDirectory fixture one "interrupted"
+        let started = shared </> "started"
+            go = started <> ".go"
+            command = builderCommand (fxBuilder fixture) ["gated", started, go, "wait"]
+            outside = unwords (map quoted (builderCommand (fxBuilder fixture) ["wait"]))
+            helped logger = Spawn.runHelperWith logger (fxHelper fixture) (planHanded fixture one (duplicating (slotToken one)) id command) (slotBuildDir one) command
         withAsync (capturingBuildLog helped) $ \build -> do
-          appeared <- waitUntilWithin startWaitMicros (Dir.doesFileExist marker)
-          written <- readEscaped marker
+          running <- waitUntilWithin startWaitMicros (Dir.doesFileExist started)
+          -- This process starts the process once the builder runs, as the
+          -- slot's account and in no job, which is where a process that a
+          -- launcher starts for the build is.
+          pid <- startAs (slotToken one) outside
+          BS.writeFile go ""
+          before <- c_process_running pid
           cancel build
-          case written of
-            Just (pid, _, _) -> do
-              gone <- waitUntil ((== 0) <$> c_process_running (fromIntegral pid))
-              pure (assertEqual "the process started outside the job is gone once the interrupted run has returned" True gone)
-            Nothing -> pure (Fail ("the process started through WMI wrote nothing, appeared " <> T.pack (show appeared))),
+          gone <- waitUntil ((== 0) <$> c_process_running pid)
+          pure $
+            assertEqual "the builder ran" True running
+              `andThen` assertEqual "the process outside the job ran while the build did" 1 before
+              `andThen` assertEqual "the process outside the job is gone once the interrupted run has returned" True gone,
+      runTestM "a process of the slot's account that is outside the build's job when the build ends is ended with it, and the build fails and names that process" $ do
+        shared <- accountDirectory fixture one "survivor"
+        let started = shared </> "started"
+            go = started <> ".go"
+            outside = unwords (map quoted (builderCommand (fxBuilder fixture) ["wait"]))
+        withAsync (runBuilder fixture one id ["gated", started, go, "echo", "0"]) $ \build -> do
+          running <- waitUntilWithin startWaitMicros (Dir.doesFileExist started)
+          -- The builder is waiting for the go file, so the process that
+          -- starts now is the slot's account's, in no job, as a launcher
+          -- starts one.
+          pid <- startAs (slotToken one) outside
+          before <- c_process_running pid
+          BS.writeFile go ""
+          finished <- timeout startWaitMicros (wait build)
+          after <- waitUntil ((== 0) <$> c_process_running pid)
+          pure $ case finished of
+            Nothing -> Fail "the build, or its log, had not ended within the wait"
+            Just run ->
+              assertEqual "the builder ran" True running
+                `andThen` assertEqual "the process outside the job ran while the build did" 1 before
+                `andThen` assertEqual "the build fails, and the record names the process that was ended" (ExitFailure 1, Right (Just (Sandbox.StatusRecord Sandbox.WindowsStageSurvivors 0 (Just (fromIntegral pid))))) (reported run)
+                `andThen` assertEqual "the process is gone once the build has ended" True after,
       runTestM "a step that fails is the one record on the status channel" $ do
         missing <- runCommand fixture one id [slotBuildDir one </> "absent.exe"]
         otherToken <- runBuilderHanding fixture one (duplicating (slotToken two)) id ["echo", "0"]
@@ -1468,28 +1656,34 @@ accountCheckList fixture checks one two =
           assertEqual "an image the service alone may read" (ExitFailure 1, Right (Just (Sandbox.StatusRecord Sandbox.WindowsStageExec (fromIntegral accessDenied) Nothing))) (reported refused)
             `andThen` ranAs ExitSuccess ran
             `andThen` assertEqual "the log of the image the slot alone may read" "out\nerr\n" (runLog ran),
-      runTestM "a process a build starts through WMI runs outside its job, the service may end every process of the slot's, and the build ends with them, its log with it, and is reported as one that left a process" $ do
-        number <- nextRun fixture
-        let marker = slotBuildDir one </> ("escaped-" <> show number)
+      runTestM "a process a build starts through WMI is not running once the build ends, whether it never ran or the sweep of the slot's account ended it" $ do
+        shared <- accountDirectory fixture one "escaped"
+        let marker = shared </> "marker"
             release = marker <> ".release"
             withPowerShell plan = plan {Sandbox.windowsPlanEnvironment = powerShellEnvironment fixture one}
         withAsync (runBuilder fixture one withPowerShell ["escape", marker, release]) $ \build -> do
-          appeared <- waitUntilWithin startWaitMicros (Dir.doesFileExist marker)
+          -- The marker appears once a process WMI started runs; a start that
+          -- made none ends the build instead.
+          appeared <- waitUntilWithin startWaitMicros ((||) <$> Dir.doesFileExist marker <*> (isJust <$> poll build))
           reach <- accountProcesses (slotSid one)
           BS.writeFile release ""
           finished <- timeout startWaitMicros (wait build)
           written <- readEscaped marker
-          case (finished, written) of
-            (Just run, Just (pid, inJob, held)) -> do
-              running <- c_process_running (fromIntegral pid)
+          settled <- waitUntil ((== "") <$> accountProcesses (slotSid one))
+          left <- accountProcesses (slotSid one)
+          case finished of
+            Nothing -> pure (Fail ("the build, or its log, had not ended within the wait; the slot's processes " <> reach))
+            Just run -> do
+              running <- traverse (\(pid, _, _) -> c_process_running (fromIntegral pid)) written
+              let happened = case written of
+                    Just (pid, inJob, held) -> "ran as process " <> show pid <> ", " <> (if inJob == 0 then "outside" else "inside") <> " a job, and copying the build log from the builder answered Win32 error " <> show held
+                    Nothing -> "wrote nothing, appeared " <> show appeared
+                  said = T.intercalate "; " (T.lines (TE.decodeUtf8Lenient (runLog run)))
+              putStrLn ("  NOTE  the process the build started through WMI " <> happened <> "; the helper's record " <> show (reported run) <> "; the build's log: " <> T.unpack said)
               pure $
-                assertEqual "the build fails, and the record names the process that was ended" (ExitFailure 1, Right (Just (Sandbox.StatusRecord Sandbox.WindowsStageSurvivors 0 (Just (fromIntegral pid))))) (reported run)
-                  `andThen` assertEqual "WMI's start" (Just "0") (logged "wmi" run)
-                  `andThen` assertEqual "outside the job, holding the build log" (0, 0) (inJob, held)
-                  `andThen` assertEqual ("the slot's processes, each its program, ending it, waiting on it: " <> reach) True (all endable (T.splitOn ";" reach))
-                  `andThen` assertEqual "running once the build ended" 0 running
-            (Nothing, _) -> pure (Fail ("the build, or its log, had not ended within the wait; the slot's processes " <> reach))
-            (Just run, Nothing) -> pure (Fail ("the process started through WMI wrote nothing, appeared " <> T.pack (show appeared) <> "; log " <> TE.decodeUtf8Lenient (runLog run))),
+                assertEqual ("the slot's processes while the build ran, each its program, ending it, waiting on it: " <> reach) True (all endable (T.splitOn ";" reach))
+                  `andThen` assertEqual ("no process of the slot's account is running once the build ended: " <> left) True settled
+                  `andThen` assertEqual "the process, where one ran, is not running once the build ended" True (all (== 0) running),
       runTestM "a process left running as a slot's account is ended when the slot's next build starts, which is then not run: the record names the process" $ do
         pid <- startAs (slotToken two) (unwords (map quoted (builderCommand (fxBuilder fixture) ["wait"])))
         before <- c_process_running pid
@@ -1530,12 +1724,318 @@ accountCheckList fixture checks one two =
         let bash = scBash checks
             withBash plan = plan {Sandbox.windowsPlanEnvironment = environmentWith fixture one [takeDirectory bash, system32 fixture]}
         run <- runCommand fixture one withBash [bash, "-c", "/usr/bin/true && echo ok"]
-        pure (assertEqual "exit and status" (ExitSuccess, "") (runExit run, runStatus run) `andThen` assertEqual "ok in the log" True ("ok\n" `BS.isInfixOf` runLog run))
+        pure (assertEqual "exit and status" (ExitSuccess, "") (runExit run, runStatus run) `andThen` assertEqual "ok in the log" True ("ok\n" `BS.isInfixOf` runLog run)),
+      runTestM "MSYS2's bash and gcc make and run a C program under the slot's Low token" $ do
+        let bash = scBash checks
+            toolchain = takeDirectory (scGcc checks)
+            withTools plan = plan {Sandbox.windowsPlanEnvironment = environmentWith fixture one [toolchain, takeDirectory bash, system32 fixture]}
+        run <- runCommand fixture one withTools [bash, "-c", "printf 'int main(void){return 7;}\\n' > t.c && gcc t.c -o t.exe && ./t.exe; echo status $?"]
+        pure (assertEqual "exit and status" (ExitSuccess, "") (runExit run, runStatus run) `andThen` assertEqual ("the program's status in the log, with gcc at " <> T.pack (scGcc checks) <> " and its directory first on the path: " <> TE.decodeUtf8Lenient (runLog run)) True ("status 7\n" `BS.isInfixOf` runLog run)),
+      runTestM "a slot's token is at the Low integrity level, and its default access list names SYSTEM, the service and the logon session, with OWNER RIGHTS read control, and not the slot's account" $ do
+        run <- runBuilder fixture one id ["token-report"]
+        let report = T.splitOn ";" . TE.decodeUtf8Lenient <$> logged "token" run
+            grants = Map.fromList [(sid, mask) | entry <- maybe [] (drop 1) report, [sid, mask] <- [T.splitOn "/" entry]]
+            wanted = Set.fromList [localSystemSid, sidText (fxService fixture), sidText (slotLogon one), ownerRightsSid]
+        pure $
+          ranAs ExitSuccess run
+            `andThen` assertEqual "integrity" (Just ("integrity=" <> T.pack (show lowIntegrityRid))) (listToMaybe =<< report)
+            `andThen` assertEqual "who the default access list names" wanted (Map.keysSet grants)
+            `andThen` assertEqual "what OWNER RIGHTS is given" (Just (T.pack (show readControlMask))) (Map.lookup ownerRightsSid grants),
+      runTestM "a slot's build cannot open its helper or the service to make a process in it or to copy a handle into it" $ do
+        service <- Proc.getCurrentPid
+        outcomes <-
+          traverse
+            (\(label, operation) -> (,) label <$> runBuilder fixture one id operation)
+            [ ("create a process in the helper", ["open-parent-for", show processCreateProcess]),
+              ("copy a handle into the helper", ["open-parent-for", show processDupHandle]),
+              ("create a process in the service", ["open-process-for", show processCreateProcess, show service]),
+              ("copy a handle into the service", ["open-process-for", show processDupHandle, show service])
+            ]
+        pure (foldr (andThen . refusedAttempt) Pass outcomes),
+      runTestM "a pipe whose access list lets everyone write is open for writing to the service and not to a slot's build, which runs at the Low integrity level" $ do
+        tag <- Proc.getCurrentPid
+        let name = "\\\\.\\pipe\\nova-nix-low-" <> show tag
+        withCWString name $ \wide -> withCWString "D:(A;;GRGW;;;WD)" $ \sddl -> alloca $ \pipeOut -> do
+          succeeded "making a pipe" =<< c_pipe_make wide sddl pipeOut
+          pipe <- peek pipeOut
+          -- The slot is asked first: a client that connects holds the
+          -- pipe's only instance until it is disconnected.
+          run <- runBuilder fixture one id ["open-for", show genericWrite, name]
+          own <- c_open wide genericWrite
+          void (c_close_handle pipe)
+          pure (refusedAttempt ("a slot's build", run) `andThen` assertEqual "the service's own open" 0 own),
+      runTestM "another logon of a slot's account cannot open what its build made, in a directory made for the build's logon session" $
+        withLogon (slotAccount one) $ \second -> do
+          let made = slotBuildDir one </> "first-logon"
+              secondDir = fxRoot fixture </> "second-logon"
+          own <- runBuilder fixture one id ["create", made]
+          makeDirectory secondDir (slotSddl (fxService fixture) (loggedLogon second))
+          let inSecondDir plan = plan {Sandbox.windowsPlanBuildDir = pathBytes secondDir}
+          other <- runBuilderHanding fixture one (duplicating (loggedToken second)) inSecondDir ["open-for", show (0x40000 :: Word32), made]
+          pure (ranAs ExitSuccess own `andThen` assertEqual "its own" (Just 0) (attempt own) `andThen` refusedAttempt ("another logon's change of the access list", other)),
+      -- WMI and DCOM start a process through COM, whose machine limits
+      -- refuse the group once it is denied there.  WMI refuses a slot's
+      -- token, which is at the Low integrity level, itself, with nothing
+      -- denied in the limits, by the access denied its namespace security
+      -- answers; the limits are a second layer, which the checks at the
+      -- Medium integrity level below show.  DCOM is shown refused with the
+      -- entry in and not shown accepted without it: its session is a network
+      -- logon, which the group's denied network logon right refuses too where
+      -- the install made the accounts, and these checks' accounts hold no
+      -- such right.
+      launcherRefused "WMI, with nothing denied in the machine's COM limits, which the Low integrity level refuses by WMI's own access denied" id "wmi" refusedByWmi,
+      launcherRefused "WMI, with the build accounts' group denied in the machine's COM limits" withComDenied "wmi" refusedAccess,
+      launcherRefused "WMI over DCOM, with the build accounts' group denied in the machine's COM limits" withComDenied "dcom" refusedAccess,
+      -- The others are refused with nothing denied there: the limits are
+      -- not what stops them.  Each is refused with the error that says why.
+      launcherRefused "the Task Scheduler, with nothing denied in the machine's COM limits, which are not what stops it" id "tasks" refusedTask,
+      launcherRefused "the Task Scheduler for its own account with no password, with nothing denied in the machine's COM limits, which are not what stops it" id "tasks-s4u" refusedTask,
+      launcherRefused "the Secondary Logon service, with nothing denied in the machine's COM limits, which are not what stops it" id "seclogon" refusedCode,
+      -- A process of the account at the Medium integrity level, as a
+      -- plain logon makes it and the slot's lowered token is not, shows
+      -- what the Low token adds: the Secondary Logon service starts one,
+      -- and the Task Scheduler takes a task of the account, each of which
+      -- the Low token is refused.  The task is one with no stored
+      -- credentials, and the check says what it registered.  WMI starts a
+      -- process for the same process with nothing denied in the COM limits.
+      -- The same process connects to WMI through COM alone, with no host
+      -- between, with nothing denied there and is refused it with the group
+      -- denied, which shows the limits' entry is what refuses it: through
+      -- PowerShell the refusal cannot be seen, since at this level
+      -- PowerShell exits before it runs its script once the entry is in.
+      launcherAtMedium "the Secondary Logon service starts a process" id "seclogon" (maybe False startedProcess),
+      launcherAtMedium "the Task Scheduler takes a task for the account, which it refuses the Low token" id "tasks" (maybe False startedProcess),
+      launcherAtMedium "WMI starts a process, with nothing denied in the machine's COM limits" id "wmi" (maybe False startedProcess),
+      launcherAtMedium "COM connects to WMI, with nothing denied in the machine's COM limits" id "wbem" (maybe False connectedToWmi),
+      launcherAtMedium "COM refuses the connection to WMI, with the build accounts' group denied in the machine's COM limits" withComDenied "wbem" (maybe False refusedByCom),
+      runTest "the error records PowerShell writes as CLIXML read as the words they hold, and any other error as it is" $
+        assertEqual "CLIXML" clixmlWords (errorWords clixmlSample)
+          `andThen` assertEqual "text" "ERROR: Access is denied." (errorWords "ERROR: Access is denied.\r\n")
     ]
   where
     dropExit (started, ended, gone, _) = (started, ended, gone)
+    -- A build that tries a launcher, and what the launcher answered, as the
+    -- build log says it.
+    tryLauncher name = do
+      run <- runBuilder fixture one underPowerShell ["launch", name, T.unpack (saName (slotAccount one))]
+      left <- accountProcesses (slotSid one)
+      let launched = Launched . TE.decodeUtf8Lenient <$> logged "launch" run <*> pure (maybe "" TE.decodeUtf8Lenient (logged "launch-error" run)) <*> pure ""
+      pure (run, launched, left)
+    -- A build that tries a launcher is refused, in the way the predicate
+    -- says, and no process of the slot's account is left, within the
+    -- machine's COM limits as the action given leaves them.
+    launcherRefused title limits name refusal =
+      runTestM ("a build cannot start a process as its account outside its job through " <> title) $
+        limits $ do
+          (run, launched, left) <- tryLauncher name
+          pure $
+            ranAs ExitSuccess run
+              `andThen` assertEqual ("the launcher's answer, which is its refusal, in the log " <> TE.decodeUtf8Lenient (runLog run)) True (maybe False refusal launched)
+              `andThen` assertEqual "the processes of the account left" "" left
+    -- What a launcher answers a process of the slot's account at the Medium
+    -- integrity level, within the machine's COM limits as the action given
+    -- leaves them.
+    launcherAtMedium title limits name expected =
+      runTestM ("at the Medium integrity level, " <> title) $
+        limits $ do
+          answered <- launchAtMedium fixture one name
+          left <- waitUntilWithin (2 * launchedPauseMicros) ((== "") <$> accountProcesses (slotSid one))
+          pure $
+            assertEqual ("the launcher's answer " <> T.pack (show answered)) True (expected answered)
+              `andThen` assertEqual "no process of the account is left once the one the launcher started has ended" True left
+    underPowerShell plan = plan {Sandbox.windowsPlanEnvironment = powerShellEnvironment fixture one}
     -- The name of a file a build tries to make where it may not.
     buildMade = "nova-nix-sandbox-build"
+
+-- | What a launcher answers a process of a slot's account at the Medium
+-- integrity level, which a plain batch logon gives and the slot's lowered
+-- token does not: the process, started outside any job, writes the answer
+-- in a directory its account may write, which is read once it appears.
+launchAtMedium :: Fixture -> Slot -> String -> IO (Maybe Launched)
+launchAtMedium fixture slot name = do
+  dir <- accountDirectory fixture slot "medium"
+  let answer = dir </> "answer"
+      account = slotAccount slot
+  withPlainLogon account $ \token -> do
+    void (startAs token (unwords (map quoted (builderCommand (fxBuilder fixture) ["launch-to", name, T.unpack (saName account), answer]))))
+    appeared <- waitUntilWithin startWaitMicros (Dir.doesFileExist answer)
+    registered <- Dir.doesFileExist (answer <> registeredSuffix)
+    when registered $ do
+      listing <- BS.readFile (answer <> registeredSuffix)
+      putStrLn ("  NOTE  what the " <> name <> " launcher registered for the account at the Medium integrity level: " <> T.unpack (TE.decodeUtf8Lenient listing))
+    if appeared
+      then do
+        said <- TE.decodeUtf8Lenient <$> BS.readFile answer
+        failure <- TE.decodeUtf8Lenient <$> BS.readFile (answer <> errorSuffix)
+        pure (Just (Launched said failure ""))
+      else pure Nothing
+
+-- | Whether a launcher started the process.
+startedProcess :: Launched -> Bool
+startedProcess launched = launchedAnswer launched == launchStarted
+
+-- | Whether WMI did not start the process, and said it was its own namespace
+-- security that refused the call: the access denied of WMI, which COM's
+-- limits do not give, since they refuse a call before WMI sees it, and with
+-- the error of COM.
+refusedByWmi :: Launched -> Bool
+refusedByWmi launched = not (startedProcess launched) && saysAny [wbemAccessDenied] (launchedError launched)
+
+-- | Whether the connection to WMI through COM was made.
+connectedToWmi :: Launched -> Bool
+connectedToWmi launched = launchedAnswer launched == launchStarted
+
+-- | Whether COM refused the connection to WMI for want of access: the
+-- answer is the HRESULT of an access denied.
+refusedByCom :: Launched -> Bool
+refusedByCom launched = launchedAnswer launched `elem` [comAccessDenied, rpcAccessDenied]
+
+-- | Whether a launcher did not start the process, and said it was for want
+-- of access: its error carries the words or the code of an access denied.
+refusedAccess :: Launched -> Bool
+refusedAccess launched = not (startedProcess launched) && saysAny accessDeniedMarkers (launchedError launched)
+
+-- | Whether the Task Scheduler took no task, and said it was for want of
+-- access or because it found no folder of tasks to put it in, which is
+-- how it answers a caller at the Low integrity level.
+refusedTask :: Launched -> Bool
+refusedTask launched = not (startedProcess launched) && saysAny (accessDeniedMarkers <> taskNotFoundMarkers) (launchedError launched)
+
+-- | Whether the Secondary Logon service answered access denied, as the
+-- Win32 error code.
+refusedCode :: Launched -> Bool
+refusedCode launched = launchedAnswer launched == T.pack (show accessDenied)
+
+-- | Whether a text holds one of the markers, in any case.
+saysAny :: [Text] -> Text -> Bool
+saysAny markers text = any (`T.isInfixOf` T.toLower text) markers
+
+-- | The HRESULT of @WBEM_E_ACCESS_DENIED@, which WMI answers a caller its
+-- own namespace security refuses.  Lower case.
+wbemAccessDenied :: Text
+wbemAccessDenied = "0x80041003"
+
+-- | The HRESULTs of @E_ACCESSDENIED@, which COM answers a client whose
+-- activation of a server the machine's launch limit refuses, and of
+-- @RPC_E_ACCESS_DENIED@, which it answers a call the access limit refuses.
+-- Lower case.
+comAccessDenied, rpcAccessDenied :: Text
+comAccessDenied = "0x80070005"
+rpcAccessDenied = "0x80010005"
+
+-- | What an access denied reads as in the error a PowerShell or a command
+-- line tool writes: its words, the HRESULT of @E_ACCESSDENIED@ and the one
+-- of @WBEM_E_ACCESS_DENIED@, and the category PowerShell files it under.
+-- Lower case.
+accessDeniedMarkers :: [Text]
+accessDeniedMarkers = ["access is denied", "access denied", comAccessDenied, wbemAccessDenied, "permissiondenied"]
+
+-- | How a launcher's process exited, as the answer a check reads:
+-- 'launchStarted' where it succeeded, and where it failed its status in
+-- hexadecimal, as an HRESULT is written.  A status is 32 bits, which the
+-- library gives signed.
+exitText :: ExitCode -> Text
+exitText code = case code of
+  ExitSuccess -> launchStarted
+  ExitFailure status -> hexText (fromIntegral status)
+
+-- | How the connection to WMI through COM ended, as the answer a check
+-- reads: 'launchStarted' for @S_OK@, and otherwise the HRESULT in
+-- hexadecimal.
+hresultText :: Word32 -> Text
+hresultText hresult
+  | hresult == 0 = launchStarted
+  | otherwise = hexText hresult
+
+-- | A status in hexadecimal, as an HRESULT is written.
+hexText :: Word32 -> Text
+hexText status = "0x" <> T.pack (showHex status "")
+
+-- | What PowerShell or a command line tool wrote as its error, as words.
+-- A PowerShell given an encoded command writes each error record to a
+-- redirected error stream as CLIXML whatever output format it is asked
+-- for, so the text of the records marked as errors is read out of it, with
+-- the escapes of CLIXML and of XML undone; any other text is taken as it
+-- is.
+errorWords :: String -> Text
+errorWords written
+  | clixmlMarker `T.isPrefixOf` text = collapse (T.concat (map errorText (drop 1 (T.splitOn errorRecordOpen text))))
+  | otherwise = collapse text
+  where
+    text = T.strip (T.pack written)
+    collapse = T.unwords . T.words
+    errorText = unescaped . fst . T.breakOn errorRecordClose
+    unescaped =
+      T.replace "&amp;" "&"
+        . T.replace "&quot;" "\""
+        . T.replace "&apos;" "'"
+        . T.replace "&gt;" ">"
+        . T.replace "&lt;" "<"
+        . T.replace "_x000A_" " "
+        . T.replace "_x000D_" " "
+
+-- | What CLIXML starts with, and what marks the start and the end of an
+-- error record in it.
+clixmlMarker, errorRecordOpen, errorRecordClose :: Text
+clixmlMarker = "#< CLIXML"
+errorRecordOpen = "<S S=\"Error\">"
+errorRecordClose = "</S>"
+
+-- | A PowerShell's error stream as WMI's refusal of a Low token wrote it,
+-- progress record and all, and the words 'errorWords' reads out of it.
+clixmlSample :: String
+clixmlSample =
+  "#< CLIXML\r\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><Obj S=\"progress\" RefId=\"0\"><MS><AV>Preparing modules for first use.</AV></MS></Obj>"
+    <> "<S S=\"Error\">Invoke-CimMethod : Access to a CIM resource was not available to the client._x000D__x000A_</S>"
+    <> "<S S=\"Error\"> + CategoryInfo : PermissionDenied: (root\\cimv2:Win32_Process:String) [Invoke-CimMethod], CimException_x000D__x000A_</S>"
+    <> "<S S=\"Error\"> + FullyQualifiedErrorId : HRESULT 0x80041003,Microsoft.Management.Infrastructure.CimCmdlets.InvokeCimMethodCommand &amp; more_x000D__x000A_</S></Objs>"
+
+-- | The words 'errorWords' reads out of 'clixmlSample'.
+clixmlWords :: Text
+clixmlWords = "Invoke-CimMethod : Access to a CIM resource was not available to the client. + CategoryInfo : PermissionDenied: (root\\cimv2:Win32_Process:String) [Invoke-CimMethod], CimException + FullyQualifiedErrorId : HRESULT 0x80041003,Microsoft.Management.Infrastructure.CimCmdlets.InvokeCimMethodCommand & more"
+
+-- | What the Task Scheduler says where it finds no folder to make a task
+-- in.  Lower case.
+taskNotFoundMarkers :: [Text]
+taskNotFoundMarkers = ["cannot find the path", "cannot find the file"]
+
+-- | What follows the name of the file a launcher's answer is written to, in
+-- the name of the file that says what the launcher registered.
+registeredSuffix :: FilePath
+registeredSuffix = ".registered"
+
+-- | What follows the name of the file a launcher's answer is written to, in
+-- the name of the file that holds the error the call wrote.
+errorSuffix :: FilePath
+errorSuffix = ".error"
+
+-- | Run an action with an account logged on as a batch logon, its token as
+-- the logon made it, at the Medium integrity level a standard account's has
+-- and a slot's lowered token ('withLogon') has not: the token an account
+-- has as a client of a service, which is closed after the action.
+withPlainLogon :: SlotAccount -> (Ptr () -> IO a) -> IO a
+withPlainLogon account = bracket logon (void . c_close_handle)
+  where
+    logon = withCWString (T.unpack (saName account)) $ \name -> withCWString (T.unpack (saPassword account)) $ \password -> alloca $ \tokenOut -> do
+      succeeded ("logging " <> T.unpack (saName account) <> " on without lowering its token") =<< c_logon_medium name password tokenOut
+      peek tokenOut
+
+-- | While a token of the account given is impersonated, log on with
+-- credentials that are used for the network only, naming another account:
+-- the session that makes, and the token that holds it, which is closed
+-- after the action given.
+withNewCredentials :: Bare -> SlotAccount -> (Word64 -> IO a) -> IO a
+withNewCredentials source named use =
+  bracket (withLogon (bareAccount source) (newCredentials named . loggedToken)) (void . c_close_handle . fst) (use . snd)
+
+-- | The token and the session of a logon that uses credentials for the
+-- network only, naming the account given, made while the token given is
+-- impersonated.
+newCredentials :: SlotAccount -> Ptr () -> IO (Ptr (), Word64)
+newCredentials named token =
+  withCWString (T.unpack (saName named)) $ \name -> alloca $ \madeOut -> alloca $ \sessionOut -> do
+    succeeded "logging on with credentials used for the network only" =<< c_new_credentials token name madeOut sessionOut
+    (,) <$> peek madeOut <*> peek sessionOut
 
 -- | A builder's environment for Windows PowerShell: the ordinary one,
 -- PowerShell's directory on its @PATH@ too, and the slot's build
@@ -1549,6 +2049,17 @@ powerShellEnvironment fixture slot =
         "APPDATA=" <> slotBuildDir slot,
         "LOCALAPPDATA=" <> slotBuildDir slot
       ]
+
+-- | Run an action with the build accounts' group denied in the machine's COM
+-- limits, as the install denies it, and the limits put back after it
+-- however it ends.
+withComDenied :: IO a -> IO a
+withComDenied action = do
+  group <- buildersGroupSid
+  bracket_
+    (traverse_ (`addLimitEntry` group) allComLimits)
+    (traverse_ (`removeLimitEntry` group) allComLimits)
+    action
 
 -- ---------------------------------------------------------------------------
 -- The store, as build accounts meet it
@@ -1573,6 +2084,8 @@ storeAccountChecks fixture builders one two = do
       lockedFile = locked </> "file"
       planted = store </> "planted"
       junctionTarget = base </> "junction-target"
+      serviceOnlyTarget = base </> "service-only-target"
+      refusedTree = store </> "junction-refused"
       linked = slLinked (fxSymlinks fixture)
       linkTarget = slTarget (fxSymlinks fixture)
       stuck = store </> "stuck"
@@ -1600,6 +2113,11 @@ storeAccountChecks fixture builders one two = do
       granted = store </> "granted"
       service = sidText (fxService fixture)
       sidOf slot = sidText (slotSid slot)
+      -- A directory a build at the Low integrity level may point a junction
+      -- at: the system lets it set one only to a directory it may write, so
+      -- the directory gives the slot full control and carries the Low label
+      -- that writing needs.
+      slotWritable target = makeDirectory target (accountsSddl (fxService fixture) [slotSid one])
       -- Each entry of a DACL as DirDacl reads it, the SIDs given as text.
       allowing flags rights sid = DirDacl.DaclEntry 0 flags rights (Just sid)
       itself = 0x0
@@ -1737,7 +2255,7 @@ storeAccountChecks fixture builders one two = do
               pure (assertEqual "the failure names a node of the output" True (maybe False (locked `isPrefixOf`) (ioeGetFileName err)))
           pure (assertEqual "the build's steps" (replicate 4 (Just 0)) (map attempt steps) `andThen` outcome),
         runTestM "removing a tree does not follow a junction a build planted in it: the junction goes, and the directory it led to is left as it was" $ do
-          Dir.createDirectoryIfMissing True junctionTarget
+          slotWritable junctionTarget
           BS.writeFile (junctionTarget </> "precious") "kept"
           steps <- traverse (runBuilder fixture one id) [["mkdir", planted], ["create", planted </> "file"], ["junction", planted </> "link", junctionTarget]]
           removal <- try (removeTree planted)
@@ -1748,6 +2266,19 @@ storeAccountChecks fixture builders one two = do
               `andThen` assertEqual "the removal" (Right ()) (either (\(failure :: IOException) -> Left (T.pack (show failure))) Right removal)
               `andThen` assertEqual "the tree is gone" True gone
               `andThen` assertEqual "what the junction led to is kept" "kept" kept,
+        -- The system checks, as it sets a junction's data, that a caller at
+        -- the Low integrity level may write the directory the junction
+        -- leads to, so a build cannot lead one to the service's own.
+        runTestM "a build at the Low integrity level cannot plant a junction to a directory it may not write, and the directory the junction would have been is not left" $ do
+          Dir.createDirectoryIfMissing True serviceOnlyTarget
+          made <- runBuilder fixture one id ["mkdir", refusedTree]
+          planting <- runBuilder fixture one id ["junction", refusedTree </> "link", serviceOnlyTarget]
+          left <- Dir.doesPathExist (refusedTree </> "link")
+          removeTree refusedTree
+          pure $
+            assertEqual "the directory made" (Just 0) (attempt made)
+              `andThen` refusedAttempt ("the junction", planting)
+              `andThen` assertEqual "nothing is left where the junction was" False left,
         runTestM "removing a tree does not follow a symbolic link in it, to a file or to a directory: the link goes, and what it led to is left as it was" $ do
           removal <- try (removeTree linked)
           gone <- not <$> Dir.doesPathExist linked
@@ -1791,23 +2322,26 @@ storeAccountChecks fixture builders one two = do
               `andThen` assertEqual "its DACL names another account" True grantedWritable
               `andThen` assertEqual "its DACL names the service and the slot alone" False ownWritable,
         runTestM "an output is refused for a file the slot does not own whatever its number of names" $ do
-          -- Windows lets an account link only to a file whose attributes it
-          -- may write, so the file is one the service wrote and gave the slot
-          -- the right to write, as a file in a directory every account may
+          -- A build at the Low integrity level can link only to a file whose
+          -- attributes it may write, which takes a grant in the file's access
+          -- list and the Low label, so the file is one the service wrote and
+          -- gave the slot both, as a file in a directory every account may
           -- write is.  The second name is made by the slot, as a build would.
           steps <- traverse (runBuilder fixture one id) [["mkdir", multiple], ["create", multiple </> "own"]]
           BS.writeFile (multiple </> "by-service") "the service wrote this"
           opened <- openedTo (multiple </> "by-service") (T.unpack service) (T.unpack (sidText (slotSid one)))
+          labelled <- labelledLow (multiple </> "by-service")
           hardLinked <- runBuilder fixture one id ["hard-link", multiple </> "by-service-too", multiple </> "by-service"]
           refused <- canonicalizeOutput (slotOwner one) multiple
           removeTree multiple
           pure $
             assertEqual "the build's steps" [Just 0, Just 0] (map attempt steps)
               `andThen` assertEqual "giving the slot the right to write the file's attributes, Win32 error" 0 opened
+              `andThen` assertEqual "giving the file the Low label, Win32 error" 0 labelled
               `andThen` assertEqual "the slot's hard link, Win32 error" (Just 0) (attempt hardLinked)
               `andThen` assertEqual "a file of the service's with two names is refused, by whichever name is reached first" True (refused `elem` map (Just . (multiple </>)) ["by-service", "by-service-too"]),
         runTestM "writing a file into a directory a build wrote to refuses a name the build took, a file or a junction, and writes nothing through it" $ do
-          Dir.createDirectoryIfMissing True writeTarget
+          slotWritable writeTarget
           steps <- traverse (runBuilder fixture one id) [["mkdir", written], ["create", written </> "taken"], ["junction", written </> "link", writeTarget]]
           taken <- try (writeNewFile (written </> "taken") "service")
           viaLink <- try (writeNewFile (written </> "link") "service")
@@ -1829,7 +2363,7 @@ storeAccountChecks fixture builders one two = do
           let oldHash = T.replicate 32 "a"
               newHash = T.replicate 32 "b"
               carrying = TE.encodeUtf8 ("a store path " <> oldHash)
-          Dir.createDirectoryIfMissing True rewriteTarget
+          slotWritable rewriteTarget
           BS.writeFile (rewriteTarget </> "precious") carrying
           steps <- traverse (runBuilder fixture one id) [["mkdir", rewritten], ["create", rewritten </> "a-file"], ["junction", rewritten </> "link", rewriteTarget]]
           BS.writeFile (rewritten </> "a-file") carrying
@@ -2143,7 +2677,7 @@ slotChecks fixture checks one two =
 -- another account: in a store of its own, with the build accounts' group
 -- named and the two slots' passwords in the password file of the store's
 -- state directory, which holds the pool.
-buildChecks :: Fixture -> ServiceChecks -> Slot -> Slot -> IO [Bool]
+buildChecks :: Fixture -> ServiceChecks -> Bare -> Bare -> IO [Bool]
 buildChecks fixture checks one two = do
   putStrLn "builder/build-slots"
   tag <- Proc.getCurrentPid
@@ -2168,6 +2702,9 @@ buildChecks fixture checks one two = do
         withHelper = configured (Just (fxHelper fixture))
         sandboxSetting mode config = config {ncSandbox = Just mode}
         groupSetting group config = config {ncBuildUsersGroup = Just group}
+        -- A build whose output is already registered is not run again, so
+        -- each check that builds takes a letter of its own: a check that
+        -- reuses one finds the earlier check's output and runs no builder.
         output letter = StorePath (T.replicate 32 (T.singleton letter)) "slot-build"
         onDisk = storePathToFilePath storeDir
         derivationRunning operation path =
@@ -2183,7 +2720,7 @@ buildChecks fixture checks one two = do
         describeBuild result = case result of
           Builder.BuildFailure message _ -> "failed, " <> bytesText message
           Builder.BuildSuccess _ -> "succeeded"
-        slotSids = map (sidText . slotSid) [one, two]
+        slotSids = map (sidText . bareSid) [one, two]
         slotsFree = and <$> traverse (waitUntil . lockFree . (pool </>) . T.unpack) slotSids
         passwordEntry account = (,) <$> slotNumber (saName account) <*> passwordFromText (saPassword account)
         -- A build that must have run as one of the two slots, and given it back.
@@ -2207,11 +2744,56 @@ buildChecks fixture checks one two = do
             Builder.BuildSuccess _ -> Fail (label <> ": the build ran")
         everySetting = [("sandbox = false", Sandbox.SandboxDisabled), ("sandbox = relaxed", Sandbox.SandboxRelaxed), ("sandbox = true", Sandbox.SandboxEnabled)]
         allOf = foldr andThen Pass
+        -- A build whose builder, once it runs, waits to be told to carry out
+        -- the operation: the action given is handed the build and the action
+        -- that tells the builder to go on.
+        gatedBuild config path operation use = do
+          let dir = BuildDir.buildDirFor storeDir path
+              started = dir </> "started"
+              go = dir </> "go"
+          withAsync (built config (derivationRunning (["gated", started, go] <> operation) path)) $ \build -> do
+            running <- waitUntil (Dir.doesFileExist started)
+            unless running (ioError (userError "the builder did not start"))
+            use build (BS.writeFile go "")
+        -- Run an action with a slot's lock held, so that a build can take
+        -- only the other slot.
+        withLockHeld slot use =
+          bracket (openLock (pool </> T.unpack (sidText (bareSid slot)))) (traverse_ (void . c_close_handle)) $
+            either (\code -> pure (Fail ("the slot's lock could not be taken: Win32 error " <> T.pack (show code)))) (const use)
+        -- The account a build ran as, which its output names.
+        slotRanAs result made = case result of
+          Builder.BuildSuccess _ -> Just . TE.decodeUtf8Lenient <$> BS.readFile (onDisk made)
+          Builder.BuildFailure _ _ -> pure Nothing
+        -- The slots of the two that are set aside, and what each was set
+        -- aside for.
+        slotsAside = do
+          aside <- filterM (slotSetAside pool . bareSid) [one, two]
+          traverse (\slot -> (,) (bareSid slot) . TE.decodeUtf8Lenient <$> BS.readFile (pool </> quarantineFileName (bareSid slot))) aside
+        -- The slots a running build holds, which are the slots whose lock is
+        -- taken.
+        slotsTaken = filterM (fmap not . lockFree . (pool </>) . T.unpack . sidText . bareSid) [one, two]
     entries <- maybe (ioError (userError "a slot's account is not named as the password file names one")) pure (traverse passwordEntry [scSlotOne checks, scSlotTwo checks])
     BS.writeFile (passwordFilePath (unStoreDir storeDir)) (renderPasswordFile entries)
     sequence
       [ runTestM "a build as the service runs as a slot of the build accounts' group under every sandbox setting, and gives its slot back" $
           allOf <$> traverse (\((label, mode), letter) -> asSlot label (withHelper (sandboxSetting mode)) (output letter) (derivation (output letter))) (zip everySetting "abc"),
+        -- A node a slot's build makes takes the Low label its integrity
+        -- level gives it, and registering the output writes the node an
+        -- empty system access list, which takes the label off.  The store's
+        -- own directory holds the label, which shows that the reading finds
+        -- one where there is one.
+        runTestM "a registered output has no mandatory label on any node, the nodes a slot's build made at the Low integrity level included" $ do
+          let path = output '2'
+          result <- built (withHelper (sandboxSetting Sandbox.SandboxRelaxed)) (derivationRunning ["make-tree"] path)
+          nodes <- treeNodes (onDisk path)
+          labels <- traverse labelEntries nodes
+          directory <- labelEntries (unStoreDir storeDir)
+          pure $ case result of
+            Builder.BuildSuccess _ ->
+              assertEqual "the output's nodes" 4 (length nodes)
+                `andThen` assertEqual ("the entries of each node's label, of " <> T.pack (show nodes)) (map (const (Right 0)) nodes) labels
+                `andThen` assertEqual "the store's directory holds the label" (Right 1) directory
+            Builder.BuildFailure message _ -> Fail ("the build failed: " <> bytesText message),
         runTestM "a build whose sandbox helper cannot be found is refused with the reason, and not run as the service" $ do
           let path = output 'd'
           refusedWith "no helper" (configured Nothing id) path (derivation path) ["builds run as a build account, which needs the sandbox helper"],
@@ -2283,7 +2865,7 @@ buildChecks fixture checks one two = do
                 Nothing -> pure (Fail "the build did not finish once a slot was free"),
         runTestM "a logon for an account other than the one the slot's lock was taken for is refused, naming the mismatch" $ do
           group <- buildersGroupSid
-          let member = BuildUser.Member {BuildUser.memberAccount = TE.encodeUtf8 (saName (scSlotOne checks)), BuildUser.memberUid = slotSid two, BuildUser.memberGid = group, BuildUser.memberGroups = []}
+          let member = BuildUser.Member {BuildUser.memberAccount = TE.encodeUtf8 (saName (scSlotOne checks)), BuildUser.memberUid = bareSid two, BuildUser.memberGid = group, BuildUser.memberGroups = []}
           result <- BuildUser.logOn (passwordFilePath (unStoreDir storeDir)) member
           case result of
             Left reason -> pure (assertEqual ("the refusal, " <> reason) True ("renamed or made again" `T.isInfixOf` reason))
@@ -2344,7 +2926,9 @@ buildChecks fixture checks one two = do
                 Nothing -> "not within the wait"
                 Just (Builder.BuildFailure message _) -> "failed, " <> bytesText message
                 Just (Builder.BuildSuccess _) -> "succeeded"
-          Dir.createDirectoryIfMissing True target
+          -- The system lets a build at Low integrity set a junction only to a
+          -- directory it may write.
+          makeDirectory target (accountsSddl (fxService fixture) [bareSid one, bareSid two])
           BS.writeFile (target </> "precious") "kept"
           beforeTarget <- grantees target
           withAsync (built keeping (derivationRunning ["plant-and-fail", held, release, link, target] path)) $ \build -> do
@@ -2371,15 +2955,20 @@ buildChecks fixture checks one two = do
         -- The process the build leaves is one the service may query and not
         -- end, so it stays while the checks run, and the slots are given back
         -- only once it has ended, as the install gives them back once whoever
-        -- runs the machine has looked at what a build left.
+        -- runs the machine has looked at what a build left.  It is started as
+        -- the account of the slot the build runs as, while the build runs,
+        -- where a process a launcher starts for the build is: the check is of
+        -- the sweep and not of a launcher.
         runTestM "a slot whose process the sweep could not end after a build is set aside: the build fails, the pool passes the slot over, and every slot set aside is refused and not waited for" $ do
           let path = output 'r'
-              -- The process the build leaves says its ID, and what it does, in
-              -- files of a directory every slot may write, and looks there for
-              -- the file that tells it to end.  A build directory is removed
-              -- when its build fails, and the ID would go with it; the store's
-              -- root is open to the service, SYSTEM and Administrators alone,
-              -- so a file made in it is one no slot sees.
+              -- The process the build leaves is another logon of the slot's
+              -- account, which the build's directory is closed to.  It says its
+              -- ID, and what it does, in files of a directory every slot may
+              -- write, and looks there for the file that tells it to end.  A
+              -- build directory is removed when its build fails, and the ID
+              -- would go with it; the store's root is open to the service,
+              -- SYSTEM and Administrators alone, so a file made in it is one no
+              -- slot sees.
               progressDir = base </> "locked-progress"
               marker = progressDir </> "leftover.id"
               progress = progressDir </> "leftover.log"
@@ -2387,12 +2976,13 @@ buildChecks fixture checks one two = do
               service = T.unpack (sidText (fxService fixture))
               settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
               setAside = Set.fromList . mapMaybe (T.stripSuffix ".quarantine" . T.pack)
-              markerOf slot = pool </> quarantineFileName (slotSid slot)
+              markerOf slot = pool </> quarantineFileName (bareSid slot)
               ranAsSlot result made = case result of
                 Builder.BuildSuccess _ -> Just . TE.decodeUtf8Lenient <$> BS.readFile (onDisk made)
                 Builder.BuildFailure _ _ -> pure Nothing
-              leftoverPid :: IO (Maybe Word32)
-              leftoverPid = do
+              leftoverCommand = unwords (map quoted (builderCommand (fxBuilder fixture) ["locked-escaped", service, marker, release, progress]))
+              leftoverId :: IO (Maybe Word32)
+              leftoverId = do
                 written <- readWords marker
                 pure $ case written of
                   Just [word] -> readMaybe (BS8.unpack word)
@@ -2400,100 +2990,107 @@ buildChecks fixture checks one two = do
           void (giveSlotsBack pool)
           slotGroup <- buildersGroupSid
           makeDirectory progressDir (slotSddl (fxService fixture) slotGroup)
-          withAsync (built settings (derivationRunning ["locked-escape", service, marker, release, progress] path)) $ \build -> do
-            -- The build logs on as the slot, starts the helper and the
-            -- builder, and the builder starts PowerShell and WMI before the
-            -- process it leaves writes its ID, so the wait is the one the
-            -- builder gives that file.
-            waitStarted <- getMonotonicTime
-            appeared <- waitUntilWithin startWaitMicros (isJust <$> leftoverPid)
-            waited <- subtract waitStarted <$> getMonotonicTime
-            leftover <- if appeared then leftoverPid else pure Nothing
-            idFile <- describeFiles [marker, marker <> ".partial"]
-            progressed <- describeProgress progress
-            buildEnded <- isJust <$> poll build
-            let idSaid = "after " <> T.pack (showFFloat (Just 1) waited "") <> " seconds, with the build " <> (if buildEnded then "ended" else "running") <> ": " <> idFile <> ". The process's own account of what it did: " <> progressed
-            withProcessHeld (fmap fromIntegral leftover) $ \leftoverState -> do
-              failed <- wait build
-              whileHeld <- leftoverState
-              markers <- setAside <$> Dir.listDirectory pool
-              reasons <- setAsideReasons pool [one, two]
-              next <- built settings (derivation (output 's'))
-              nextUser <- ranAsSlot next (output 's')
-              traverse_ (\slot -> BS.writeFile (markerOf slot) "set aside") [one, two]
-              refused <- timeout (2 * startWaitMicros) (built settings (derivation (output 't')))
-              -- The process ends once it is told to.
-              BS.writeFile release ""
-              ended <- waitUntilWithin startWaitMicros (processEnded <$> leftoverState)
-              afterwards <- leftoverState
-              ownAccount <- describeProgress progress
-              cleared <- giveSlotsBack pool
-              remaining <- setAside <$> Dir.listDirectory pool
-              again <- built settings (derivation (output 'u'))
-              againUser <- ranAsSlot again (output 'u')
-              Dir.removePathForcibly progressDir
-              pure $
-                assertEqual ("the build failed for the process it left: " <> describeBuild failed) True (case failed of Builder.BuildFailure message _ -> "could not all be ended after the build" `T.isInfixOf` bytesText message; _ -> False)
-                  `andThen` assertEqual ("the process it left was seen: its ID was read from the file it wrote, " <> idSaid) True (isJust leftover)
-                  `andThen` assertEqual ("the process it left was running when the build ended, which the service may query and not end, " <> T.pack (show leftover)) ProcessRunning whileHeld
-                  `andThen` assertEqual ("one slot is set aside, and it is one of the two: " <> reasons) True (Set.size markers == 1 && all (`elem` slotSids) markers)
-                  `andThen` assertEqual "the next build ran as the slot that is not set aside" (Just True) ((\user -> user `elem` slotSids && Set.notMember user markers) <$> nextUser)
-                  `andThen` assertEqual "with every slot set aside the build is refused, and not waited for" True (case refused of Just (Builder.BuildFailure message _) -> "is set aside" `T.isInfixOf` bytesText message; _ -> False)
-                  `andThen` assertEqual ("the process ended once it was told to, which the service saw through the handle it held: " <> T.pack (show afterwards) <> ". The process's own account of what it did: " <> ownAccount) True ended
-                  `andThen` assertEqual "giving the slots back" (Right ()) cleared
-                  `andThen` assertEqual "none is set aside" Set.empty remaining
-                  `andThen` assertEqual "a slot is taken again, the one the process was in too" True (maybe False (`elem` slotSids) againUser),
+          gatedBuild settings path ["make-output"] $ \build go -> do
+            taken <- slotsTaken
+            case taken of
+              [slot] -> do
+                leftover <- startAsBare slot leftoverCommand
+                waitStarted <- getMonotonicTime
+                void (waitUntilWithin startWaitMicros (isJust <$> leftoverId))
+                waited <- subtract waitStarted <$> getMonotonicTime
+                said <- leftoverId
+                idFile <- describeFiles [marker, marker <> ".partial"]
+                progressed <- describeProgress progress
+                let idSaid = "the process started as " <> T.pack (show leftover) <> " wrote " <> T.pack (show said) <> " after " <> T.pack (showFFloat (Just 1) waited "") <> " seconds: " <> idFile <> ". The process's own account of what it did: " <> progressed
+                (failed, whileHeld, markers, reasons, nextUser, refused, ended, afterwards, ownAccount) <- withProcessHeld (Just leftover) $ \leftoverState -> do
+                  go
+                  failed <- wait build
+                  whileHeld <- leftoverState
+                  markers <- setAside <$> Dir.listDirectory pool
+                  reasons <- setAsideReasons pool (map bareSid [one, two])
+                  next <- built settings (derivation (output 's'))
+                  nextUser <- ranAsSlot next (output 's')
+                  traverse_ (\other -> BS.writeFile (markerOf other) "set aside") [one, two]
+                  refused <- timeout (2 * startWaitMicros) (built settings (derivation (output 't')))
+                  -- The process ends once it is told to.
+                  BS.writeFile release ""
+                  ended <- waitUntilWithin startWaitMicros (processEnded <$> leftoverState)
+                  afterwards <- leftoverState
+                  ownAccount <- describeProgress progress
+                  pure (failed, whileHeld, markers, reasons, nextUser, refused, ended, afterwards, ownAccount)
+                -- The handle to the process is closed, which a logon session of
+                -- the account that the process held would otherwise outlive.
+                cleared <- giveSlotsBack pool
+                remaining <- setAside <$> Dir.listDirectory pool
+                again <- built settings (derivation (output 'u'))
+                againUser <- ranAsSlot again (output 'u')
+                Dir.removePathForcibly progressDir
+                pure $
+                  assertEqual ("the build failed for the process it left: " <> describeBuild failed) True (case failed of Builder.BuildFailure message _ -> "could not all be ended after the build" `T.isInfixOf` bytesText message; _ -> False)
+                    `andThen` assertEqual ("the process it left said its ID, which is the one it started as: " <> idSaid) (Just leftover) (fromIntegral <$> said)
+                    `andThen` assertEqual ("the process it left was running when the build ended, which the service may query and not end, " <> T.pack (show leftover)) ProcessRunning whileHeld
+                    `andThen` assertEqual ("one slot is set aside, and it is one of the two: " <> reasons) True (Set.size markers == 1 && all (`elem` slotSids) markers)
+                    `andThen` assertEqual "the next build ran as the slot that is not set aside" (Just True) ((\user -> user `elem` slotSids && Set.notMember user markers) <$> nextUser)
+                    `andThen` assertEqual "with every slot set aside the build is refused, and not waited for" True (case refused of Just (Builder.BuildFailure message _) -> "is set aside" `T.isInfixOf` bytesText message; _ -> False)
+                    `andThen` assertEqual ("the process ended once it was told to, which the service saw through the handle it held: " <> T.pack (show afterwards) <> ". The process's own account of what it did: " <> ownAccount) True ended
+                    `andThen` assertEqual "giving the slots back" (Right ()) cleared
+                    `andThen` assertEqual "none is set aside" Set.empty remaining
+                    `andThen` assertEqual ("a slot is taken again, the one the process was in too, and it " <> describeBuild again) True (maybe False (`elem` slotSids) againUser)
+              _ -> pure (Fail ("a running build holds the lock of one slot, which read " <> T.pack (show (map (sidText . bareSid) taken)))),
         runTestM "a slot whose account has a process running before a build is set aside and the pool goes on to the next, so that with every slot refused the build fails and says so, and giving the slots back lets a build run" $ do
           let path = output 'v'
               settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
               setAside = Set.fromList . mapMaybe (T.stripSuffix ".quarantine" . T.pack)
-              waiting slot = startAs (slotToken slot) (unwords (map quoted (builderCommand (fxBuilder fixture) ["wait"])))
+              waiting slot = startAsBare slot (unwords (map quoted (builderCommand (fxBuilder fixture) ["wait"])))
           void (giveSlotsBack pool)
-          before <- traverse (accountProcesses . slotSid) [one, two]
+          before <- traverse (accountProcesses . bareSid) [one, two]
           firstPid <- waiting one
           secondPid <- waiting two
-          withProcessesHeld [firstPid, secondPid] $ \states -> do
+          (refused, markers, reasons, running, directoryKept) <- withProcessesHeld [firstPid, secondPid] $ \states -> do
             refused <- built settings (derivation path)
             markers <- setAside <$> Dir.listDirectory pool
-            reasons <- setAsideReasons pool [one, two]
+            reasons <- setAsideReasons pool (map bareSid [one, two])
             running <- sequence states
             directoryKept <- Dir.doesDirectoryExist (BuildDir.buildDirFor storeDir path)
-            cleared <- giveSlotsBack pool
-            next <- built settings (derivation (output 'w'))
-            pure $
-              assertEqual ("the build failed, saying that every slot is set aside: " <> describeBuild refused) True (case refused of Builder.BuildFailure message _ -> "is set aside" `T.isInfixOf` bytesText message; _ -> False)
-                `andThen` assertEqual ("both slots are set aside: the pool went on to the next after the first: " <> reasons) (Set.fromList slotSids) markers
-                `andThen` assertEqual ("each slot's process was ended, which the service saw through a handle it held to each: the slots' processes before were " <> T.pack (show before) <> ", the processes now " <> T.pack (show running) <> ", " <> reasons) [True, True] (map processEnded running)
-                `andThen` assertEqual "a build that was refused leaves no directory" False directoryKept
-                `andThen` assertEqual "giving the slots back" (Right ()) cleared
-                `andThen` assertEqual "a build runs again" True (case next of Builder.BuildSuccess _ -> True; _ -> False),
+            pure (refused, markers, reasons, running, directoryKept)
+          -- The handles to the two processes are closed, which a logon session
+          -- of the account that each held would otherwise outlive.
+          cleared <- giveSlotsBack pool
+          next <- built settings (derivation (output 'w'))
+          pure $
+            assertEqual ("the build failed, saying that every slot is set aside: " <> describeBuild refused) True (case refused of Builder.BuildFailure message _ -> "is set aside" `T.isInfixOf` bytesText message; _ -> False)
+              `andThen` assertEqual ("both slots are set aside: the pool went on to the next after the first: " <> reasons) (Set.fromList slotSids) markers
+              `andThen` assertEqual ("each slot's process was ended, which the service saw through a handle it held to each: the slots' processes before were " <> T.pack (show before) <> ", the processes now " <> T.pack (show running) <> ", " <> reasons) [True, True] (map processEnded running)
+              `andThen` assertEqual "a build that was refused leaves no directory" False directoryKept
+              `andThen` assertEqual "giving the slots back" (Right ()) cleared
+              `andThen` assertEqual ("a build runs again, and it " <> describeBuild next) True (case next of Builder.BuildSuccess _ -> True; _ -> False),
         runTestM "a process left running in the slot a build would take sets that slot aside, and the build runs, and succeeds, in the other" $ do
           let settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
               setAside = Set.fromList . mapMaybe (T.stripSuffix ".quarantine" . T.pack)
-              waiting slot = startAs (slotToken slot) (unwords (map quoted (builderCommand (fxBuilder fixture) ["wait"])))
+              waiting slot = startAsBare slot (unwords (map quoted (builderCommand (fxBuilder fixture) ["wait"])))
               ranAsSlot result made = case result of
                 Builder.BuildSuccess _ -> Just . TE.decodeUtf8Lenient <$> BS.readFile (onDisk made)
                 Builder.BuildFailure _ _ -> pure Nothing
           void (giveSlotsBack pool)
-          before <- traverse (accountProcesses . slotSid) [one, two]
+          before <- traverse (accountProcesses . bareSid) [one, two]
           -- The slot the pool takes first, which is the one to leave a
           -- process in.
           probe <- built settings (derivation (output 'y'))
           probed <- ranAsSlot probe (output 'y')
-          let (taken, spared) = if probed == Just (sidText (slotSid one)) then (one, two) else (two, one)
+          let (taken, spared) = if probed == Just (sidText (bareSid one)) then (one, two) else (two, one)
           stray <- waiting taken
           withProcessHeld (Just stray) $ \strayState -> do
             result <- built settings (derivation (output 'z'))
             markers <- setAside <$> Dir.listDirectory pool
-            reasons <- setAsideReasons pool [one, two]
+            reasons <- setAsideReasons pool (map bareSid [one, two])
             running <- strayState
             user <- ranAsSlot result (output 'z')
             cleared <- giveSlotsBack pool
             pure $
               assertEqual "the first build ran as a slot" True (maybe False (`elem` slotSids) probed)
                 `andThen` assertEqual ("the build succeeded, and it " <> describeBuild result <> ", the slots' processes before were " <> T.pack (show before) <> ", the slots set aside " <> reasons) True (case result of Builder.BuildSuccess _ -> True; _ -> False)
-                `andThen` assertEqual ("the slot with the process is the one set aside: " <> reasons) (Set.singleton (sidText (slotSid taken))) markers
-                `andThen` assertEqual "the build ran as the other slot" (Just (sidText (slotSid spared))) user
+                `andThen` assertEqual ("the slot with the process is the one set aside: " <> reasons) (Set.singleton (sidText (bareSid taken))) markers
+                `andThen` assertEqual "the build ran as the other slot" (Just (sidText (bareSid spared))) user
                 `andThen` assertEqual ("the process was ended, which the service saw through a handle it held: " <> T.pack (show running)) True (processEnded running)
                 `andThen` assertEqual "giving the slots back" (Right ()) cleared,
         -- A process that holds a file of the build directory open past the
@@ -2525,7 +3122,174 @@ buildChecks fixture checks one two = do
           let warned = any (\(level, message) -> level == LevelWarn && all (`BS.isInfixOf` message) ["cannot remove the build directory", "did not let go"]) warnings
           pure $
             assertEqual "a build user was taken, and the build directory held a file the other process held the oplock on, was left, and set the slot aside, and the process ended" (Right (Just (True, True, True, True))) taken
-              `andThen` assertEqual "the warning" True warned
+              `andThen` assertEqual "the warning" True warned,
+        runTestM "a slot's logon session ends when the last copy of its token is closed, and the service's wait for it fails, naming the session, while a process of another account holds a copy, which leaves the slot in the pool" $ do
+          let users = BuildUser.buildUsersFor BuildUser.CanStartAsAccount pool (BS8.pack buildersGroupName)
+              -- A process that waits for its input, to be given the slot.
+              holder = (Proc.proc (system32 fixture </> "findstr.exe") ["x"]) {Proc.std_in = Proc.CreatePipe, Proc.std_out = Proc.NoStream, Proc.std_err = Proc.NoStream}
+              endHolder (_, _, _, process) = Proc.terminateProcess process *> void (Proc.waitForProcess process)
+              -- Give the slot to the holder, let the holder end or not as
+              -- the function given says, and end the slot's logon.
+              holding :: BuildUser.BuildUser -> (Maybe Handle -> Proc.ProcessHandle -> IO ()) -> IO (Either Text Word32, Either Text ())
+              holding user finish = bracket (Proc.createProcess holder) endHolder $ \(input, _, _, process) -> do
+                handed <- BuildUser.handOverSlot user process
+                () <- finish input process
+                ended <- BuildUser.endSlotLogon user
+                pure (handed, ended)
+              taking :: (Maybe Handle -> Proc.ProcessHandle -> IO ()) -> IO (Either Text (Either Text Word32, Either Text ()))
+              taking finish = fmap join (BuildUser.withBuildUser testLogger users "/nix/store/x.drv" (const Nothing) (maybe (pure (Left "no slot was taken")) (fmap Right . (`holding` finish))))
+          gone <- taking (\input process -> traverse_ hClose input *> void (Proc.waitForProcess process))
+          kept <- taking (\_ _ -> pure ())
+          given <- slotsFree
+          aside <- slotsAside
+          cleared <- giveSlotsBack pool
+          pure $
+            assertEqual "the copy's holder ended: the token was handed over, and the logon ended" True (case gone of Right (Right _, Right ()) -> True; _ -> False)
+              `andThen` assertEqual ("the copy's holder ran: the token was handed over, and the logon did not end, naming its session, " <> T.pack (show kept)) True (case kept of Right (Right _, Left reason) -> all (`T.isInfixOf` reason) ["logon session", "was still listed"]; _ -> False)
+              `andThen` assertEqual "each slot's lock free again" True given
+              `andThen` assertEqual ("no slot is set aside: the session may only be slow to end, which the next build's check of the account's sessions settles, and it read " <> T.pack (show aside)) [] (map fst aside)
+              `andThen` assertEqual "giving the slots back" (Right ()) cleared,
+        runTestM "a build whose slot's account has another logon session once the build ended fails, naming the session, registers nothing, and sets the slot aside" $ do
+          let path = output 'e'
+              settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
+          -- The other slot's lock is held, so that the build can take only
+          -- the slot whose account has the second logon, which is made once
+          -- the build runs, after the service has asked about the account's
+          -- sessions, and held through the build's end.
+          withLockHeld two $ do
+            (session, result) <- gatedBuild settings path ["make-output"] $ \build release ->
+              withLogon (bareAccount one) $ \extra -> release *> ((,) (loggedSession extra) <$> wait build)
+            made <- Dir.doesPathExist (onDisk path)
+            aside <- slotsAside
+            cleared <- giveSlotsBack pool
+            pure $ case result of
+              Builder.BuildFailure message _ ->
+                assertEqual ("the build failed naming the other session, " <> bytesText message) True (sessionText (LogonSession session) `T.isInfixOf` bytesText message)
+                  `andThen` assertEqual "its output made" False made
+                  `andThen` assertEqual ("the slot is set aside, naming the session, which read " <> T.pack (show aside)) True (case aside of [(sid, reason)] -> sid == bareSid one && sessionText (LogonSession session) `T.isInfixOf` reason; _ -> False)
+                  `andThen` assertEqual "giving the slots back" (Right ()) cleared
+              Builder.BuildSuccess _ -> Fail "the build ran and succeeded with another logon session of its account held",
+        -- A process of the slot's account whose access list grants the
+        -- service nothing is not among the account's processes the service
+        -- lists to end: only the logon sessions of the account show it.  It
+        -- is started as the account while the build runs, where a process a
+        -- launcher starts for the build is.  The other slot's lock is held,
+        -- so that the build can take only the slot the process is started
+        -- as.
+        runTestM "a build whose slot's account has a process started while it ran, whose access list grants the service nothing, fails naming a logon session of its account, registers nothing, and sets the slot aside" $ do
+          let path = output '3'
+              shared = base </> "hidden-process"
+              marker = shared </> "process"
+              ended = shared </> "ended"
+              service = T.unpack (sidText (fxService fixture))
+              settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
+              hidden = unwords (map quoted (builderCommand (fxBuilder fixture) ["hidden-escaped", service, marker, ended]))
+          makeDirectory shared (accountsSddl (fxService fixture) [bareSid one, bareSid two])
+          withLockHeld two $ do
+            (started, result) <- gatedBuild settings path ["make-output"] $ \build go -> do
+              void (startAsBare one hidden)
+              appeared <- waitUntil (Dir.doesFileExist marker)
+              go
+              (,) appeared <$> wait build
+            made <- Dir.doesPathExist (onDisk path)
+            aside <- slotsAside
+            gone <- waitUntilWithin startWaitMicros (Dir.doesFileExist ended)
+            cleared <- giveSlotsBack pool
+            pure $
+              assertEqual "the process started" True started
+                `andThen` ( case result of
+                              Builder.BuildFailure message _ -> assertEqual ("the build failed naming a logon session, " <> bytesText message) True ("logon session" `T.isInfixOf` bytesText message)
+                              Builder.BuildSuccess _ -> Fail "the build ran and succeeded with a process of its account left that the service could not list"
+                          )
+                `andThen` assertEqual "its output made" False made
+                `andThen` assertEqual ("one slot is set aside, for a logon session, which read " <> T.pack (show aside)) True (case aside of [(_, reason)] -> "logon session" `T.isInfixOf` reason; _ -> False)
+                `andThen` assertEqual "the process ended of itself" True gone
+                `andThen` assertEqual "giving the slots back" (Right ()) cleared,
+        -- A logon of the slot's account made with credentials used for the
+        -- network only, while the account's token is impersonated, is a
+        -- logon session of the account.
+        runTestM "a logon session made while a slot's account is impersonated, with credentials used for the network only, and held through a build fails the build, which names the session, registers nothing, and sets the slot aside" $ do
+          let path = output '4'
+              settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
+          withLockHeld two $ do
+            -- The session is made once the build runs, and held through its end.
+            (session, result) <- gatedBuild settings path ["make-output"] $ \build release ->
+              withNewCredentials one (bareAccount one) $ \held -> release *> ((,) held <$> wait build)
+            made <- Dir.doesPathExist (onDisk path)
+            aside <- slotsAside
+            cleared <- giveSlotsBack pool
+            pure $ case result of
+              Builder.BuildFailure message _ ->
+                assertEqual ("the build failed naming the session, " <> bytesText message) True (sessionText (LogonSession session) `T.isInfixOf` bytesText message)
+                  `andThen` assertEqual "its output made" False made
+                  `andThen` assertEqual ("the slot is set aside, naming the session, which read " <> T.pack (show aside)) True (case aside of [(sid, reason)] -> sid == bareSid one && sessionText (LogonSession session) `T.isInfixOf` reason; _ -> False)
+                  `andThen` assertEqual "giving the slots back" (Right ()) cleared
+              Builder.BuildSuccess _ -> Fail "the build ran and succeeded with a logon session of its account held",
+        -- The same kind of logon, made as another account and naming this
+        -- slot's, is that other account's logon session, and not the slot's.
+        runTestM "a logon session made while another account is impersonated, with credentials used for the network only that name a slot's account, does not fail a build in the slot or set it aside" $ do
+          let path = output '5'
+              settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
+          withLockHeld two $ do
+            -- A slot set aside for it would leave the build waiting for the
+            -- other, which is held, so the wait is bounded.
+            result <- withNewCredentials two (bareAccount one) (const (timeout startWaitMicros (built settings (derivation path))))
+            user <- maybe (pure Nothing) (`slotRanAs` path) result
+            aside <- slotsAside
+            cleared <- giveSlotsBack pool
+            pure $
+              assertEqual "the build ended within the wait" True (isJust result)
+                `andThen` assertEqual ("the build succeeded as the slot the credentials name, " <> T.pack (show user)) (Just (sidText (bareSid one))) user
+                `andThen` assertEqual ("no slot is set aside, which read " <> T.pack (show aside)) [] (map fst aside)
+                `andThen` assertEqual "giving the slots back" (Right ()) cleared,
+        runTestM "a slot whose account has another logon session before a build is set aside, naming the session, and the build runs, and succeeds, in the other" $ do
+          let settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
+          -- The slot the pool takes first, which is the one to hold a logon
+          -- of.
+          probe <- built settings (derivation (output '6'))
+          probed <- slotRanAs probe (output '6')
+          let (taken, spared) = if probed == Just (sidText (bareSid one)) then (one, two) else (two, one)
+          (session, result) <- withLogon (bareAccount taken) $ \extra -> do
+            outcome <- built settings (derivation (output '0'))
+            pure (loggedSession extra, outcome)
+          user <- slotRanAs result (output '0')
+          aside <- slotsAside
+          cleared <- giveSlotsBack pool
+          pure $
+            assertEqual "the first build ran as a slot" True (maybe False (`elem` slotSids) probed)
+              `andThen` assertEqual "the build succeeded, as the other slot" (Just (sidText (bareSid spared))) user
+              `andThen` assertEqual ("the slot with the logon is the one set aside, naming the session, which read " <> T.pack (show aside)) True (case aside of [(sid, reason)] -> sid == bareSid taken && sessionText (LogonSession session) `T.isInfixOf` reason; _ -> False)
+              `andThen` assertEqual "giving the slots back" (Right ()) cleared,
+        -- The logon's end is checked and the slot set aside on the way out of
+        -- a build whose action threw as on the way out of one that returned.
+        runTestM "a slot whose account has another logon session because the build's action made one and threw is set aside as one whose action returned is, and the exception goes on" $ do
+          let users = BuildUser.buildUsersFor BuildUser.CanStartAsAccount pool (BS8.pack buildersGroupName)
+              -- A process that waits for its input, to be given the slot.
+              holder = (Proc.proc (system32 fixture </> "findstr.exe") ["x"]) {Proc.std_in = Proc.CreatePipe, Proc.std_out = Proc.NoStream, Proc.std_err = Proc.NoStream}
+              endHolder (_, _, _, process) = Proc.terminateProcess process *> void (Proc.waitForProcess process)
+              thrown = userError "the build's action threw"
+              slotOf user = find ((== BuildUser.buildUserSid user) . Just . bareSid) [one, two]
+              -- The token is handed over and its holder ends, so that the
+              -- build's own session ends and the checks go on to ask about
+              -- the others; a logon of the account that outlives the
+              -- action is the other.
+              acting extras handles@(_, _, _, process) user = do
+                void (BuildUser.handOverSlot user process)
+                endHolder handles
+                traverse_ (\slot -> logOn (bareAccount slot) >>= \extra -> atomicModifyIORef' extras (\held -> (extra : held, ()))) (slotOf user)
+                ioError thrown
+              closeExtras = traverse_ (void . c_close_handle . loggedToken) <=< readIORef
+          outcome <- bracket (newIORef []) closeExtras $ \extras ->
+            bracket (Proc.createProcess holder) endHolder $ \handles ->
+              try (BuildUser.withBuildUser testLogger users "/nix/store/y.drv" (const Nothing) (traverse_ (acting extras handles)))
+          aside <- slotsAside
+          given <- slotsFree
+          cleared <- giveSlotsBack pool
+          pure $
+            assertEqual ("the action's exception went on, which read " <> T.pack (show outcome)) True (case outcome of Left failure -> failure == thrown; Right _ -> False)
+              `andThen` assertEqual ("one slot is set aside, for a logon session, which read " <> T.pack (show aside)) True (case aside of [(_, reason)] -> "logon session" `T.isInfixOf` reason; _ -> False)
+              `andThen` assertEqual "each slot's lock free again" True given
+              `andThen` assertEqual "giving the slots back" (Right ()) cleared
       ]
   removed <- try (Dir.removePathForcibly base)
   either (\err -> putStrLn ("  removing " <> base <> ": " <> show (err :: IOException))) pure removed
@@ -2556,6 +3320,22 @@ extendedAttributeBytes :: FilePath -> IO (Either CULong CULong)
 extendedAttributeBytes path = withCWString path $ \wide -> alloca $ \bytesOut -> do
   code <- c_extended_attribute_bytes wide bytesOut
   if code == 0 then Right <$> peek bytesOut else pure (Left code)
+
+-- | How many entries the mandatory label read from the node at the path
+-- holds, 0 for a node that has none, or the Win32 error that says why it
+-- could not be read.
+labelEntries :: FilePath -> IO (Either CULong CULong)
+labelEntries path = withCWString path $ \wide -> alloca $ \entriesOut -> do
+  code <- c_label_entries wide entriesOut
+  if code == 0 then Right <$> peek entriesOut else pure (Left code)
+
+-- | Every node of the tree at the path, the path first: the nodes of a
+-- tree a build made, which hold no link.
+treeNodes :: FilePath -> IO [FilePath]
+treeNodes path = do
+  isDirectory <- Dir.doesDirectoryExist path
+  below <- if isDirectory then Dir.listDirectory path >>= traverse (treeNodes . (path </>)) else pure []
+  pure (path : concat below)
 
 -- | The rights a node's DACL grants (winnt.h): @FILE_ALL_ACCESS@,
 -- @FILE_GENERIC_READ | FILE_GENERIC_EXECUTE@, the build accounts' group's
@@ -2648,18 +3428,19 @@ describeFiles files = T.intercalate ", " <$> traverse describe files
           Left (failure :: IOException) -> " not read: " <> T.pack (show failure)
           Right bytes -> " holds " <> T.pack (show bytes)
 
--- | Why each of the slots given is set aside in the pool's directory, in
--- words: the reason its file holds, as the sandbox helper's record gave it.
-setAsideReasons :: FilePath -> [Slot] -> IO Text
+-- | Why each of the slots with the account SIDs given is set aside in the
+-- pool's directory, in words: the reason its file holds, as the service or
+-- the sandbox helper's record gave it.
+setAsideReasons :: FilePath -> [Sid] -> IO Text
 setAsideReasons pool slots = do
   readings <- traverse reading slots
   pure (if all null readings then "no slot is set aside" else T.intercalate "; " (concat readings))
   where
     reading slot = do
-      let file = pool </> quarantineFileName (slotSid slot)
+      let file = pool </> quarantineFileName slot
       present <- Dir.doesFileExist file
       if present
-        then (\reason -> [sidText (slotSid slot) <> " is set aside: " <> TE.decodeUtf8Lenient reason]) <$> BS.readFile file
+        then (\reason -> [sidText slot <> " is set aside: " <> TE.decodeUtf8Lenient reason]) <$> BS.readFile file
         else pure []
 
 -- | Start a command line as the account whose token is given, outside
@@ -2669,6 +3450,11 @@ startAs token command =
   withCWString command $ \wide -> alloca $ \pidOut -> do
     succeeded "starting a process as a slot's account" =<< c_start_as token wide pidOut
     peek pidOut
+
+-- | The variables that name where a process keeps its profile and its
+-- temporary files, which PowerShell writes to.
+profileVariables :: [String]
+profileVariables = ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"]
 
 -- | The words a file holds, once it appears whole.
 readWords :: FilePath -> IO (Maybe [BS.ByteString])
@@ -2771,9 +3557,9 @@ heldBuild fixture slot stop = do
 windowsSandboxBuilderFlag :: String
 windowsSandboxBuilderFlag = "--windows-sandbox-builder"
 
--- | How long a process a build starts through WMI holds what it copied
--- from the build: past the check's wait for the build to end, so that the
--- build ends within it only when the process is ended.
+-- | How long a process a build starts through WMI holds on: past the
+-- check's wait for the build to end, so that the build ends within it only
+-- when the process is ended.
 escapedHoldMicros :: Int
 escapedHoldMicros = 2 * startWaitMicros
 
@@ -2866,6 +3652,11 @@ windowsSandboxBuilder operation = case operation of
   ["make-output-open", service, other] -> outputPath $ \path -> do
     BS.writeFile path "built"
     openedTo path service other >>= checked
+  ["make-tree"] -> outputPath $ \path -> do
+    Dir.createDirectory path
+    BS.writeFile (path </> "child") "built"
+    Dir.createDirectory (path </> "sub")
+    BS.writeFile (path </> "sub" </> "leaf") "built"
   ["make-tree-open", service, other] -> outputPath $ \path -> do
     Dir.createDirectory path
     BS.writeFile (path </> "child") "built"
@@ -2875,12 +3666,15 @@ windowsSandboxBuilder operation = case operation of
     writeWhole held ""
     void (waitUntilWithin startWaitMicros (Dir.doesFileExist release))
     exitWith (ExitFailure failedBuildExitCode)
-  ["locked-escape", service, marker, release, progress] -> lockedEscape service marker release progress
+  ("gated" : started : go : rest) -> do
+    writeWhole started ""
+    proceed <- waitUntilWithin startWaitMicros (Dir.doesFileExist go)
+    if proceed then windowsSandboxBuilder rest else exitFailure
   ["locked-escaped", service, marker, release, progress] -> do
     note <- progressNote progress
     own <- Proc.getCurrentPid
     note ("process " <> show own <> " started")
-    restricted <- withCWString service c_restrict_process
+    restricted <- withCWString service (`c_restrict_process` queryRight)
     note ("restricting its own access list answered Win32 error " <> show restricted)
     checked restricted
     written <- try (writeWhole marker (BS8.pack (show own)))
@@ -2889,6 +3683,12 @@ windowsSandboxBuilder operation = case operation of
       Right () -> note "wrote its ID"
     released <- waitUntilWithin startWaitMicros (Dir.doesFileExist release)
     note (if released then "was released" else "was not released in time")
+  ["hidden-escaped", service, marker, ended] -> do
+    withCWString service (`c_restrict_process` noRights) >>= checked
+    own <- Proc.getCurrentPid
+    writeWhole marker (BS8.pack (show own))
+    threadDelay hiddenHoldMicros
+    writeWhole ended ""
   ["remove-tree", path] -> do
     removed <- try (Dir.removePathForcibly path)
     logLine ("result", either (\(failure :: IOException) -> T.pack (show failure)) (const "0") removed)
@@ -2913,6 +3713,37 @@ windowsSandboxBuilder operation = case operation of
   ["key", path] -> attemptOn path c_open_key
   ["process", pidText] | Just pid <- readMaybe pidText -> c_open_process pid >>= \code -> logLine ("result", T.pack (show code))
   ["escape", marker, release] -> escapeThroughWmi marker release
+  ["token-report"] -> do
+    report <- allocaArray processListChars $ \buffer -> do
+      code <- c_token_report buffer (fromIntegral processListChars)
+      if code == 0 then T.pack <$> peekCWString buffer else pure ("error-" <> T.pack (show code))
+    logLine ("token", report)
+  ["open-process-for", accessText, pidText]
+    | Just access <- readMaybe accessText,
+      Just pid <- readMaybe pidText ->
+        c_open_process_for pid access >>= \code -> logLine ("result", T.pack (show code))
+  ["open-parent-for", accessText] | Just access <- readMaybe accessText ->
+    alloca $ \parentOut -> do
+      found <- c_parent_pid parentOut
+      parent <- peek parentOut
+      code <- if found == 0 then c_open_process_for parent access else pure found
+      logLine ("result", T.pack (show code))
+  ["launch", name, account] -> do
+    launched <- launch name account
+    logLine ("launch", launchedAnswer launched)
+    unless (T.null (launchedError launched)) (logLine ("launch-error", launchedError launched))
+    unless (T.null (launchedRegistered launched)) (logLine ("registered", launchedRegistered launched))
+  ["launch-to", name, account, answer] -> do
+    -- A process started outside a build has its starter's environment,
+    -- whose profile and temporary directories the account may not write,
+    -- and PowerShell needs somewhere to write: the directory the answer is
+    -- left in, as a build's own is the slot's build directory.
+    traverse_ (`setEnv` takeDirectory answer) profileVariables
+    launched <- launch name account
+    unless (T.null (launchedRegistered launched)) (writeWhole (answer <> registeredSuffix) (TE.encodeUtf8 (launchedRegistered launched)))
+    writeWhole (answer <> errorSuffix) (TE.encodeUtf8 (launchedError launched))
+    writeWhole answer (TE.encodeUtf8 (launchedAnswer launched))
+  ["pause"] -> threadDelay launchedPauseMicros
   ["escaped", marker, builderText, valueText]
     | Just builderPid <- readMaybe builderText,
       Just value <- readMaybe valueText -> do
@@ -2989,33 +3820,21 @@ logonStationName =
         then T.pack ("Service-0x" <> showHex high "" <> "-" <> showHex low "" <> "$")
         else "error " <> T.pack (show code)
 
--- | Have WMI start this program for the build, as a process that copies
--- the build log from this one and says in MARKER whether it is in a job,
--- then wait for that, write what WMI's start answered, and wait for
--- RELEASE before ending.
+-- | Have WMI start this program for the build, as a process that tries to
+-- copy the build log from this one and says in MARKER whether it is in a
+-- job and what the copy answered, then wait for that, write what WMI's
+-- start answered, and wait for RELEASE before ending.  A start that made no
+-- process ends the build at once.
 escapeThroughWmi :: FilePath -> FilePath -> IO ()
 escapeThroughWmi marker release = do
   self <- getExecutablePath
   builderPid <- Proc.getCurrentPid
   value <- c_stdout_value
-  startThroughWmi (unwords [quoted self, windowsSandboxBuilderFlag, "escaped", quoted marker, show builderPid, show value])
-  written <- waitUntilWithin startWaitMicros (Dir.doesFileExist marker)
-  released <- waitUntilWithin startWaitMicros (Dir.doesFileExist release)
-  unless (written && released) exitFailure
-
--- | Have WMI start this program as a process that restricts its own
--- access list, so that the service named by the SID SERVICE may query it
--- and not end it, and that says its ID in MARKER, which this waits for; the
--- process holds on until the file RELEASE appears, or for a while, and then
--- ends of itself.  The process adds a line to PROGRESS as each step ends,
--- and this says in the build log whether the ID appeared.
-lockedEscape :: String -> FilePath -> FilePath -> FilePath -> IO ()
-lockedEscape service marker release progress = do
-  self <- getExecutablePath
-  startThroughWmi (unwords [quoted self, windowsSandboxBuilderFlag, "locked-escaped", service, quoted marker, quoted release, quoted progress])
-  written <- waitUntilWithin startWaitMicros (Dir.doesFileExist marker)
-  logLine ("leftover-id", if written then "appeared" else "did not appear")
+  started <- startThroughWmi (unwords [quoted self, windowsSandboxBuilderFlag, "escaped", quoted marker, show builderPid, show value])
+  written <- waitStartedWrite started marker
   unless written exitFailure
+  released <- waitUntilWithin startWaitMicros (Dir.doesFileExist release)
+  unless released exitFailure
 
 -- | An action that adds a line to the file at the path, each led by the
 -- seconds since this was made, so that a process nobody watches says how far
@@ -3037,24 +3856,156 @@ describeProgress path = do
     Left (failure :: IOException) -> "no progress file read: " <> T.pack (show failure)
     Right bytes -> T.intercalate "; " (T.lines (TE.decodeUtf8Lenient bytes))
 
+-- | The right to query a process's limited information, which a process
+-- that keeps the service from ending it still grants the service
+-- (@PROCESS_QUERY_LIMITED_INFORMATION@, winnt.h), and no right at all.
+queryRight, noRights :: CULong
+queryRight = 0x1000
+noRights = 0
+
+-- | How long a process of a slot's account, whose access list grants the
+-- service nothing, holds on: past the wait the service gives a logon
+-- session to end ('logonSessionEndSeconds'), so that the check of that wait
+-- finds it, and not so long that the checks after it wait on it.
+hiddenHoldMicros :: Int
+hiddenHoldMicros = 3 * logonSessionEndSeconds * microsecondsPerSecond
+
+-- | How long the process a launcher starts holds on before it ends of
+-- itself.
+launchedPauseMicros :: Int
+launchedPauseMicros = processWaitMicros
+
+-- | The script that has WMI start the command line given, which answers the
+-- ID of the process it started and ends with WMI's return value.  The error
+-- preference is @Stop@, so that a call WMI refuses ends the script with an
+-- error and a nonzero exit: with the default preference the error is not
+-- fatal, the result is empty, and the script ends with 0, since an empty
+-- return value converts to 0, so that a refused call reads as a start that
+-- made no process and gave no ID.
+wmiCreateScript :: String -> Text
+wmiCreateScript commandLine =
+  "$ErrorActionPreference = 'Stop'; $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='" <> T.pack commandLine <> "'}; Write-Output $r.ProcessId; exit [int]$r.ReturnValue"
+
 -- | Have WMI start the command line given, as a process of this build's
--- account that is outside its job, and write what WMI's start answered, and
--- how many seconds the start took, to the build log.
-startThroughWmi :: String -> IO ()
+-- account that is outside its job, write what WMI's start answered, how
+-- many seconds the start took and what PowerShell wrote as its error to
+-- the build log, and answer the ID of the process it started, where it
+-- started one.
+startThroughWmi :: String -> IO (Maybe CULong)
 startThroughWmi commandLine = do
-  systemRoot <- fromMaybe defaultSystemRoot <$> lookupEnv "SystemRoot"
-  let script = "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='" <> T.pack commandLine <> "'}; exit [int]$r.ReturnValue"
-      encoded = T.unpack (B64.encode (TE.encodeUtf16LE script))
   begun <- getMonotonicTime
-  (code, _, err) <- Proc.readCreateProcessWithExitCode (Proc.proc (powerShell systemRoot) ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]) ""
+  (code, out, err) <- runPowerShellOutput (wmiCreateScript commandLine)
   took <- subtract begun <$> getMonotonicTime
-  logLine ("wmi", T.pack (exitNumber code))
+  logLine ("wmi", exitText code)
   logLine ("wmi-seconds", T.pack (showFFloat (Just 1) took ""))
-  unless (code == ExitSuccess) (putStr err)
+  unless (null err) (logLine ("wmi-error", errorWords err))
+  pure (startedProcessId code out)
   where
-    exitNumber code = case code of
-      ExitSuccess -> "0"
-      ExitFailure number -> show number
+    startedProcessId code out
+      | code == ExitSuccess = readMaybe (T.unpack (T.strip (T.pack out)))
+      | otherwise = Nothing
+
+-- | Wait for the process WMI started to write the file given, and where it
+-- does not, say in the build log what became of the process, as its handle
+-- shows it: whether it could be opened, and whether it runs or how it ended,
+-- which tells a process that could not write there from one that never ran
+-- or never initialised.  A start that gave no process ID made none, which
+-- is said at once.
+waitStartedWrite :: Maybe CULong -> FilePath -> IO Bool
+waitStartedWrite started marker = case started of
+  Nothing -> do
+    logLine ("wmi-process", "none was started")
+    pure False
+  Just pid -> do
+    written <- waitUntilWithin startWaitMicros (Dir.doesFileExist marker)
+    unless written $ withProcessHeld started $ \state -> do
+      seen <- state
+      logLine ("wmi-process", T.pack (show pid) <> " " <> describeProcessState seen)
+    pure written
+
+-- | What a process held open is doing, in words, an exit code in hex as
+-- Windows lists them.
+describeProcessState :: ProcessState -> Text
+describeProcessState state = case state of
+  ProcessRunning -> "running"
+  ProcessEnded code -> "ended with exit code 0x" <> T.pack (showHex code "")
+  ProcessUnreadable code -> "unreadable, Win32 error " <> T.pack (show code)
+
+-- | What a launcher answered: its answer, which is 'launchStarted' where it
+-- started the process, the words of the error the call wrote, where it
+-- wrote one, and what the Task Scheduler registered for the account, where
+-- it took a task.
+data Launched = Launched
+  { launchedAnswer :: !Text,
+    launchedError :: !Text,
+    launchedRegistered :: !Text
+  }
+  deriving (Show)
+
+-- | The answer of a launcher that started the process, or, for the one that
+-- connects to WMI, made the connection.
+launchStarted :: Text
+launchStarted = "0"
+
+-- | Try to start a process as this build's own account, outside its job,
+-- through the launcher called NAME, for the account named ACCOUNT, and say
+-- what it answered.  The process it would start only pauses.  The launchers
+-- are the ones a user's process reaches a service through: WMI, WMI over
+-- DCOM, the Task Scheduler, which is asked for a task of the account too
+-- with no password, and the Secondary Logon service.  Where the Task
+-- Scheduler took a task, which is removed at once, the answer says what it
+-- registered, in words.  A launcher called @wbem@ starts nothing: it
+-- connects to WMI's @cimv2@ namespace through COM, with no host
+-- between, and answers the HRESULT.
+launch :: String -> String -> IO Launched
+launch name account = do
+  self <- getExecutablePath
+  systemRoot <- fromMaybe defaultSystemRoot <$> lookupEnv "SystemRoot"
+  let waiting = unwords [quoted self, windowsSandboxBuilderFlag, "pause"]
+      taskName = "nova-nix-launch-" <> name
+      create session = "$ErrorActionPreference = 'Stop'; $r = Invoke-CimMethod " <> session <> "-ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='" <> T.pack waiting <> "'}; exit [int]$r.ReturnValue"
+      dcom = "$o = New-CimSessionOption -Protocol Dcom; $s = New-CimSession -ComputerName 127.0.0.1 -SessionOption $o; " <> create "-CimSession $s "
+      schtasks = Proc.proc (systemRoot </> "System32" </> "schtasks.exe")
+      tasks asAccount = schtasks (["/create", "/tn", taskName, "/tr", waiting, "/sc", "once", "/st", "23:59", "/f"] <> asAccount)
+      scheduled asAccount = do
+        (code, _, err) <- Proc.readCreateProcessWithExitCode (tasks asAccount) ""
+        registered <-
+          if code == ExitSuccess
+            then do
+              -- The principal and the logon mode the task was given, which
+              -- the query lists with the rest of its settings.
+              described <- try (Proc.readCreateProcessWithExitCode (schtasks ["/query", "/tn", taskName, "/v", "/fo", "list"]) "")
+              void (Proc.readCreateProcessWithExitCode (schtasks ["/delete", "/tn", taskName, "/f"]) "")
+              pure $ case described of
+                Right (_, listing, _) -> T.intercalate " | " (filter (not . T.null) (map T.strip (T.lines (T.pack listing))))
+                Left (failure :: IOException) -> "the task could not be listed: " <> T.pack (show failure)
+            else pure ""
+        pure (Launched (exitText code) (errorWords err) registered)
+      throughPowerShell script = (\(code, err) -> Launched (exitText code) (errorWords err) "") <$> runPowerShell script
+  case name of
+    "wmi" -> throughPowerShell (create "")
+    "dcom" -> throughPowerShell dcom
+    "tasks" -> scheduled []
+    "tasks-s4u" -> scheduled ["/ru", account, "/np"]
+    "seclogon" -> alloca $ \pidOut -> withCWString waiting $ \wide -> (\code -> Launched (T.pack (show code)) "" "") <$> c_secondary_logon wide pidOut
+    "wbem" -> (\hresult -> Launched (hresultText hresult) "" "") <$> c_wbem_connect
+    _ -> pure (Launched "unknown-launcher" "" "")
+
+-- | Run a PowerShell script as Windows PowerShell does, not looking at a
+-- profile or asking anything, and answer how it exited and what it wrote
+-- as its error.  The output format is text: with a redirected error stream
+-- and an encoded command, PowerShell otherwise writes an error as CLIXML.
+runPowerShell :: Text -> IO (ExitCode, String)
+runPowerShell script = do
+  (code, _, err) <- runPowerShellOutput script
+  pure (code, err)
+
+-- | 'runPowerShell', answering what the script wrote as its output too.
+runPowerShellOutput :: Text -> IO (ExitCode, String, String)
+runPowerShellOutput script = do
+  systemRoot <- fromMaybe defaultSystemRoot <$> lookupEnv "SystemRoot"
+  let encoded = T.unpack (B64.encode (TE.encodeUtf16LE script))
+  Proc.readCreateProcessWithExitCode (Proc.proc (powerShell systemRoot) ["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", encoded]) ""
 
 -- | Give a path a DACL that names this process's user, the service and one
 -- other account, each with full control: the Win32 error, or 0.
