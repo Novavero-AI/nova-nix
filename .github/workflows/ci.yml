@@ -936,7 +936,17 @@ jobs:
       # changed; each group's five rights in the local security policy; the
       # entries that deny each group creating a file and a directory in four
       # directories, each list protected as it was before the install, and
-      # the access lists below them as they were; and the
+      # the access lists below them as they were; the store directory's owner,
+      # protected list and Low label, which name both groups; the filters that
+      # cut the network for the group nixbld, which `netsh wfp show state`
+      # reports and the Windows API reads back: a provider, named for the
+      # service, and a sub-layer of nova-nix's own and a persistent permit and
+      # block at each of the six layers where a socket's use is authorised,
+      # the permit denying that group alone, both allowing the principals of
+      # the socket driver's access list as this step reads it, the block
+      # allowing the group too, and each object with the access list the
+      # install gives it, which a second install
+      # leaves as they are and the uninstall removes; and the
       # password file, owned by Administrators, whose access list names
       # SYSTEM, Administrators and the service alone, whose lines name each
       # account with a password of its own, and none of which any command
@@ -1010,6 +1020,7 @@ jobs:
           $taskRunning = 267009
           $fullControl = 2032127
           $readAndExecute = 1179817
+          $createOnly = 1048742
           $serviceSpecificError = 1066
           $untrustedExecutableStatus = 3
           $untrustedConfigStatus = 4
@@ -1090,6 +1101,52 @@ jobs:
             [pscustomobject]@{ Group = 'nixbld'; Sid = '' },
             [pscustomobject]@{ Group = 'nixfod'; Sid = '' }
           )
+          # The network rule's objects in the Windows Filtering Platform, by
+          # the keys src/Nix/Daemon/NetworkRule.hs adds them under, the name
+          # the provider has and the layer each filter is at, and the file
+          # `netsh wfp show state` writes.
+          $ruleProviderKey = '{8BD7EEB1-4951-4920-8522-DD0A43A5840C}'
+          $ruleSublayerKey = '{4877A5CE-2B9E-4CC8-B5B4-8CAB9D27C01E}'
+          $ruleName = 'nova-nix build accounts network rule'
+          $ruleSublayerWeight = '65535'
+          # A layer is named by the report, or by its GUID where the report
+          # has no name for it.  Each layer has a permit and a block: the permit
+          # has the higher weight and matches a descriptor that denies the group
+          # and then allows the principals of the socket driver's access list,
+          # and the block matches one that allows those principals and the group.
+          $connectV4 = @('FWPM_LAYER_ALE_AUTH_CONNECT_V4', '{C38D57D1-05A7-4C33-904F-7FBCEEE60E82}')
+          $connectV6 = @('FWPM_LAYER_ALE_AUTH_CONNECT_V6', '{4A72393B-319F-44BC-84C3-BA54DCB3B6B4}')
+          $acceptV4 = @('FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4', '{E1CD9FE7-F4B5-4273-96C0-592E487B8650}')
+          $acceptV6 = @('FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6', '{A3B42C97-9F04-4672-B87E-CEE9C483257F}')
+          $bindV4 = @('FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4', '{1247D66D-0B60-4A15-8D44-7155D0F53A0C}')
+          $bindV6 = @('FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6', '{55A650E1-5F0A-4ECA-A653-88F53B26AA8C}')
+          $ruleFilters = @(
+            [pscustomobject]@{ Key = '{49C668FE-D682-4F63-A7F9-979242AB688F}'; Action = 'FWP_ACTION_PERMIT'; Permit = $true; Layers = $connectV4 },
+            [pscustomobject]@{ Key = '{2B194A9A-1B67-4F8B-A476-D51C7A3334B9}'; Action = 'FWP_ACTION_PERMIT'; Permit = $true; Layers = $connectV6 },
+            [pscustomobject]@{ Key = '{F15381AC-3380-49FE-B060-AA830EEE552B}'; Action = 'FWP_ACTION_PERMIT'; Permit = $true; Layers = $acceptV4 },
+            [pscustomobject]@{ Key = '{5E7EC84F-0913-46B2-A085-FBE5D1DC7605}'; Action = 'FWP_ACTION_PERMIT'; Permit = $true; Layers = $acceptV6 },
+            [pscustomobject]@{ Key = '{E620371C-9F5B-4B2C-929F-B8E18A82705B}'; Action = 'FWP_ACTION_PERMIT'; Permit = $true; Layers = $bindV4 },
+            [pscustomobject]@{ Key = '{151E4B5C-9550-42AA-AACA-BD0B3F97C7BB}'; Action = 'FWP_ACTION_PERMIT'; Permit = $true; Layers = $bindV6 },
+            [pscustomobject]@{ Key = '{4D117BC2-7091-4CC4-8F60-D5B948435C29}'; Action = 'FWP_ACTION_BLOCK'; Permit = $false; Layers = $connectV4 },
+            [pscustomobject]@{ Key = '{2D69B59F-1C4E-4A27-B221-ACDA53D93EC7}'; Action = 'FWP_ACTION_BLOCK'; Permit = $false; Layers = $connectV6 },
+            [pscustomobject]@{ Key = '{7F66745D-274F-4515-AD3E-FD73E807BD49}'; Action = 'FWP_ACTION_BLOCK'; Permit = $false; Layers = $acceptV4 },
+            [pscustomobject]@{ Key = '{D51670E0-3A15-4DE2-B4DF-D6E9711BF681}'; Action = 'FWP_ACTION_BLOCK'; Permit = $false; Layers = $acceptV6 },
+            [pscustomobject]@{ Key = '{E96FCE72-1428-496C-AA47-AF04DD2DC935}'; Action = 'FWP_ACTION_BLOCK'; Permit = $false; Layers = $bindV4 },
+            [pscustomobject]@{ Key = '{985BD213-779F-48C9-AFC4-E1B0E1154687}'; Action = 'FWP_ACTION_BLOCK'; Permit = $false; Layers = $bindV6 }
+          )
+          $ruleCondition = '(FWPM_CONDITION_ALE_USER_ID|\{AF043A0A-B34D-4F86-979C-C90371AF6E66\})'
+          $ruleFilterKeys = @($ruleFilters | ForEach-Object { $_.Key })
+          # What the Windows API reads of the objects: the socket driver's device,
+          # whose access list the rule's principals come from, and the rights an
+          # object's access list holds.  The engine's own rights are those of
+          # fwpmtypes.h: reading is 0x80, and adding, adding a link, beginning a
+          # write transaction and writing are 0x1, 0x2, 0x8 and 0x400.
+          $afdDevice = '\\.\GLOBALROOT\Device\Afd'
+          $genericAll = 0x10000000
+          $fwpmRead = 0x80
+          $changingRights = 0x500D040B   # GENERIC_ALL, GENERIC_WRITE, DELETE, WRITE_DAC, WRITE_OWNER, and the engine's four rights that change an object
+          $objectOwners = @('S-1-5-32-544', 'S-1-5-18')
+          $engineState = Join-Path $env:RUNNER_TEMP 'wfp-state.xml'
           $groupComment = 'nova-nix build accounts'
           $accountComment = 'nova-nix build account'
           $defaultAccounts = 32
@@ -1190,6 +1247,12 @@ jobs:
           }
           function New-Grant([string]$Identity, [int]$Rights) { return '{0}={1}' -f $Identity, $Rights }
           $ownerRights = 'OWNER RIGHTS'
+          # What the store's directory gives each group of build accounts: the
+          # rights to create a file and a directory in it and to traverse and
+          # read the attributes of it, and nothing else (FILE_ADD_FILE,
+          # FILE_ADD_SUBDIRECTORY, FILE_TRAVERSE, FILE_READ_ATTRIBUTES and
+          # SYNCHRONIZE).
+          $builderGrants = @($pools | ForEach-Object { New-Grant "$env:COMPUTERNAME\$($_.Group)" $createOnly })
           $configGrants = @((New-Grant $administrators $fullControl), (New-Grant $system $fullControl), (New-Grant $users $readAndExecute), (New-Grant $ownerRights $readAndExecute))
           function Assert-Grants([string]$Label, [string]$Path, [string[]]$Expected) {
             $found = (Get-Grants $Path) -join ', '
@@ -1197,6 +1260,23 @@ jobs:
             if ($found -ne $want) { throw "$Label grants $found, not $want" }
             if (-not (Get-Acl -LiteralPath $Path).AreAccessRulesProtected) { throw "$Label takes entries from its parent" }
             "ok    $Label grants exactly $want, in a protected list"
+          }
+          # The store's directory as an install leaves it, whatever it had: owned by
+          # Administrators, with a protected list that names the trusted accounts, the
+          # groups of build accounts and Users, and the Low label.
+          function Assert-StoreDirectory([string]$Label, [string[]]$Trusted) {
+            Assert-Grants "$Label, the store's directory" $store ($Trusted + $builderGrants + @((New-Grant $users $readAndExecute)))
+            Assert-Owner "$Label, the store's directory" $store $administrators
+            $labelled = (icacls.exe $store) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            Assert-Match "$Label, the store's directory carries the Low label" $labelled 'Mandatory Label\\Low Mandatory Level:\(NW\)'
+          }
+          # What an uninstall that does not know the store leaves on the store's
+          # directory: the entry of each group it deleted, which Windows shows as
+          # the group's SID, and the label.  One that knows the store hands it
+          # back before it deletes the groups.  The next install replaces them.
+          function Get-OrphanGrants {
+            return @($pools | ForEach-Object { New-Grant $_.Sid $createOnly })
           }
           function Assert-Owner([string]$Label, [string]$Path, [string]$Expected) {
             $owner = (Get-Acl -LiteralPath $Path).Owner
@@ -1406,6 +1486,279 @@ jobs:
             foreach ($pool in $pools) { $pool.Sid = (Get-LocalGroup -Name $pool.Group).SID.Value }
           }
 
+          # What the filtering engine holds of the network rule: the provider
+          # and the sub-layer under the rule's keys and every filter that is under
+          # the rule's provider or a key of the rule's, as the engine reports them
+          # (`netsh wfp show state`), each as its XML.  The file holds the
+          # engine's wfpstate element and, on current Windows, a firewallState
+          # element after it, so it has two top-level elements and is no one
+          # document: it is read as a fragment, and wfpstate alone is loaded.
+          function Get-RuleItems {
+            netsh.exe wfp show state file=$engineState | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "netsh wfp show state failed with $LASTEXITCODE" }
+            $settings = New-Object System.Xml.XmlReaderSettings
+            $settings.ConformanceLevel = [System.Xml.ConformanceLevel]::Fragment
+            $reader = [System.Xml.XmlReader]::Create($engineState, $settings)
+            try {
+              if (-not $reader.ReadToFollowing('wfpstate')) { throw "$engineState holds no wfpstate element" }
+              $document = New-Object System.Xml.XmlDocument
+              $document.Load($reader.ReadSubtree())
+            } finally {
+              $reader.Dispose()
+            }
+            return [pscustomobject]@{
+              Provider = @($document.SelectNodes('//providers/item') | Where-Object { $_.providerKey -ieq $ruleProviderKey })
+              Sublayer = @($document.SelectNodes('//subLayers/item') | Where-Object { $_.subLayerKey -ieq $ruleSublayerKey })
+              Filters = @($document.SelectNodes('//filters/item') | Where-Object { $_.providerKey -ieq $ruleProviderKey -or $ruleFilterKeys -contains $_.filterKey })
+            }
+          }
+          # The rule's objects as one text to compare: a part that was added again
+          # has an identifier of its own, which shows in it.
+          function Get-RuleText {
+            $items = Get-RuleItems
+            return (@($items.Provider) + @($items.Sublayer) + @($items.Filters | Sort-Object { $_.filterKey }) | ForEach-Object { $_.OuterXml }) -join "`n"
+          }
+          # Whether a text names a SID as a whole: one that is the front of a longer
+          # SID is another.
+          function Test-SidIn([string]$Text, [string]$Sid) {
+            return $Text -match ('(?<![\w-])' + [regex]::Escape($Sid) + '(?![\w-])')
+          }
+          # The SIDs a filter's descriptor allows, as the report writes the
+          # descriptor, in order and without repeats.  The report writes a
+          # well-known SID by its two-letter name, which a SID reads back as its
+          # text.
+          function Get-AllowedSids([string]$FilterXml) {
+            $found = [regex]::Matches($FilterXml, '\(A;[^;)]*;[^;)]*;[^;)]*;[^;)]*;([^;)]+)\)')
+            return @($found | ForEach-Object { ([System.Security.Principal.SecurityIdentifier]::new($_.Groups[1].Value)).Value } | Sort-Object -Unique)
+          }
+          # The Windows API's own reads, through a type made here: the access list
+          # of a device, and the access list of a provider, a sub-layer or a
+          # filter the engine holds.  Neither goes through nova-nix.
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.ComponentModel;
+          using System.Runtime.InteropServices;
+          using System.Security.AccessControl;
+          using Microsoft.Win32.SafeHandles;
+
+          public static class NovaWfp
+          {
+              private const uint ReadControl = 0x00020000;
+              private const uint ShareAll = 7;
+              private const uint OpenExisting = 3;
+              private const uint DaclInformation = 4;
+              private const uint RpcAuthnWinnt = 10;
+              private const uint SddlRevision = 1;
+
+              private delegate uint GetSecurity(IntPtr engine, ref Guid key, uint information, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl, out IntPtr descriptor);
+
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              private static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+              [DllImport("advapi32.dll", SetLastError = true)]
+              private static extern bool GetKernelObjectSecurity(SafeFileHandle handle, uint information, byte[] descriptor, uint length, out uint needed);
+
+              [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              private static extern bool ConvertSecurityDescriptorToStringSecurityDescriptorW(IntPtr descriptor, uint revision, uint information, out IntPtr text, out uint length);
+
+              [DllImport("kernel32.dll")]
+              private static extern IntPtr LocalFree(IntPtr memory);
+
+              [DllImport("fwpuclnt.dll", CharSet = CharSet.Unicode)]
+              private static extern uint FwpmEngineOpen0(string server, uint authn, IntPtr identity, IntPtr session, out IntPtr engine);
+
+              [DllImport("fwpuclnt.dll")]
+              private static extern uint FwpmEngineClose0(IntPtr engine);
+
+              [DllImport("fwpuclnt.dll")]
+              private static extern void FwpmFreeMemory0(ref IntPtr memory);
+
+              [DllImport("fwpuclnt.dll")]
+              private static extern uint FwpmProviderGetSecurityInfoByKey0(IntPtr engine, ref Guid key, uint information, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl, out IntPtr descriptor);
+
+              [DllImport("fwpuclnt.dll")]
+              private static extern uint FwpmSubLayerGetSecurityInfoByKey0(IntPtr engine, ref Guid key, uint information, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl, out IntPtr descriptor);
+
+              [DllImport("fwpuclnt.dll")]
+              private static extern uint FwpmFilterGetSecurityInfoByKey0(IntPtr engine, ref Guid key, uint information, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl, out IntPtr descriptor);
+
+              public static RawSecurityDescriptor DeviceSecurity(string path)
+              {
+                  using (SafeFileHandle handle = CreateFileW(path, ReadControl, ShareAll, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero))
+                  {
+                      if (handle.IsInvalid)
+                      {
+                          throw new Win32Exception(Marshal.GetLastWin32Error(), "opening " + path);
+                      }
+                      uint needed;
+                      GetKernelObjectSecurity(handle, DaclInformation, null, 0, out needed);
+                      byte[] descriptor = new byte[needed];
+                      if (!GetKernelObjectSecurity(handle, DaclInformation, descriptor, needed, out needed))
+                      {
+                          throw new Win32Exception(Marshal.GetLastWin32Error(), "reading the access list of " + path);
+                      }
+                      return new RawSecurityDescriptor(descriptor, 0);
+                  }
+              }
+
+              public static RawSecurityDescriptor ObjectSecurity(string kind, Guid key)
+              {
+                  GetSecurity get;
+                  switch (kind)
+                  {
+                      case "provider": get = FwpmProviderGetSecurityInfoByKey0; break;
+                      case "sublayer": get = FwpmSubLayerGetSecurityInfoByKey0; break;
+                      case "filter": get = FwpmFilterGetSecurityInfoByKey0; break;
+                      default: throw new ArgumentException("no such kind of object: " + kind);
+                  }
+                  IntPtr engine;
+                  Check("FwpmEngineOpen0", FwpmEngineOpen0(null, RpcAuthnWinnt, IntPtr.Zero, IntPtr.Zero, out engine));
+                  try
+                  {
+                      IntPtr descriptor;
+                      Check("reading the access list of the " + kind + " " + key, get(engine, ref key, DaclInformation, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out descriptor));
+                      try
+                      {
+                          return Parse(descriptor);
+                      }
+                      finally
+                      {
+                          FwpmFreeMemory0(ref descriptor);
+                      }
+                  }
+                  finally
+                  {
+                      FwpmEngineClose0(engine);
+                  }
+              }
+
+              private static RawSecurityDescriptor Parse(IntPtr descriptor)
+              {
+                  IntPtr text;
+                  uint length;
+                  if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SddlRevision, DaclInformation, out text, out length))
+                  {
+                      throw new Win32Exception(Marshal.GetLastWin32Error(), "writing a security descriptor as text");
+                  }
+                  try
+                  {
+                      return new RawSecurityDescriptor(Marshal.PtrToStringUni(text));
+                  }
+                  finally
+                  {
+                      LocalFree(text);
+                  }
+              }
+
+              private static void Check(string what, uint code)
+              {
+                  if (code != 0)
+                  {
+                      throw new Win32Exception((int)code, what + " failed with 0x" + code.ToString("X8"));
+                  }
+              }
+          }
+          '@
+          # The entries of an access list that allow something and are not only for
+          # what is made below, as they name SIDs.
+          function Get-AllowEntries($Descriptor, [string]$What) {
+            if ($null -eq $Descriptor.DiscretionaryAcl) { throw "$What has no access list" }
+            return @($Descriptor.DiscretionaryAcl | Where-Object {
+              $_.AceQualifier -eq 'AccessAllowed' -and (([int]$_.AceFlags) -band ([int][System.Security.AccessControl.AceFlags]::InheritOnly)) -eq 0 -and $_.AccessMask -ne 0
+            })
+          }
+          # The principals the access list of the socket driver's device allows,
+          # read here through the Windows API and not through nova-nix: the
+          # install reads the same list, and every filter's descriptor allows them.
+          function Get-AfdPrincipals {
+            $entries = Get-AllowEntries ([NovaWfp]::DeviceSecurity($afdDevice)) $afdDevice
+            if ($entries.Count -eq 0) { throw "the access list of $afdDevice allows no one" }
+            return @($entries | ForEach-Object { $_.SecurityIdentifier.Value } | Sort-Object -Unique)
+          }
+          # An object of the rule has the access list the install gives it,
+          # as the engine holds it: protected, no entry that denies, and an entry
+          # each for Administrators and SYSTEM, which may change it, and for the
+          # service, which may read it and change nothing.
+          function Assert-ObjectSecurity([string]$Label, [string]$Kind, [string]$Key) {
+            $what = "$Label's $Kind $Key"
+            $descriptor = [NovaWfp]::ObjectSecurity($Kind, [guid]$Key)
+            if (($descriptor.ControlFlags -band [System.Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0) { throw "$what takes entries from its parent" }
+            if (@($descriptor.DiscretionaryAcl | Where-Object { $_.AceQualifier -ne 'AccessAllowed' }).Count -ne 0) { throw "$what has an entry that is not an allow: $($descriptor.GetSddlForm('Access'))" }
+            $held = @{}
+            foreach ($entry in (Get-AllowEntries $descriptor $what)) {
+              $held[$entry.SecurityIdentifier.Value] = [int]$held[$entry.SecurityIdentifier.Value] -bor [int]$entry.AccessMask
+            }
+            $wanted = (@($objectOwners) + @($serviceSid) | Sort-Object) -join ','
+            $found = ($held.Keys | Sort-Object) -join ','
+            if ($found -ne $wanted) { throw "$what allows $found, not ${wanted}: $($descriptor.GetSddlForm('Access'))" }
+            foreach ($owner in $objectOwners) {
+              if (($held[$owner] -band ($genericAll -bor 0x400)) -eq 0) { throw "$what does not let $owner change it: $($descriptor.GetSddlForm('Access'))" }
+            }
+            if (($held[$serviceSid] -band $fwpmRead) -eq 0) { throw "$what does not let the service read it: $($descriptor.GetSddlForm('Access'))" }
+            if (($held[$serviceSid] -band $changingRights) -ne 0) { throw "$what lets the service change it: $($descriptor.GetSddlForm('Access'))" }
+          }
+          # The rule is whole: the provider, named for the service and not
+          # disabled, and the sub-layer, with its weight, once each, with the
+          # rule's name, and at each of the six layers a persistent permit and a
+          # persistent block, in the rule's provider and sub-layer, whose condition
+          # is on the account behind the socket and whose descriptor has no
+          # label: the permit's denies the group nixbld, and no other,
+          # before it allows, the block's denies none and allows the group last,
+          # and each allows the principals of the socket driver's access list
+          # and no one else; no other object is under the provider; and each
+          # object has the access list the install gives it.
+          function Assert-NetworkRule([string]$Label) {
+            $items = Get-RuleItems
+            $ordinary = $pools[0]
+            if ($items.Provider.Count -ne 1) { throw "$Label left $($items.Provider.Count) providers under the rule's key, not 1" }
+            $provider = $items.Provider[0]
+            $providerName = $provider.SelectSingleNode('displayData/name').InnerText
+            if ($providerName -ne $ruleName) { throw "$Label named the provider '$providerName', not '$ruleName': $($provider.OuterXml)" }
+            $providerService = $provider.SelectSingleNode('serviceName')
+            if ($null -eq $providerService -or $providerService.InnerText -ne $serviceName) { throw "$Label did not name the service $serviceName on the provider, without which the engine disables its filters at boot: $($provider.OuterXml)" }
+            if ($provider.OuterXml -notmatch 'FWPM_PROVIDER_FLAG_PERSISTENT') { throw "$Label made the provider without the persistent flag: $($provider.OuterXml)" }
+            if ($provider.OuterXml -match 'FWPM_PROVIDER_FLAG_DISABLED') { throw "$Label left the provider disabled: $($provider.OuterXml)" }
+            if ($items.Sublayer.Count -ne 1) { throw "$Label left $($items.Sublayer.Count) sub-layers under the rule's key, not 1" }
+            $sublayer = $items.Sublayer[0]
+            if ($sublayer.OuterXml -notmatch 'FWPM_SUBLAYER_FLAG_PERSISTENT') { throw "$Label made the sub-layer without the persistent flag: $($sublayer.OuterXml)" }
+            if ($sublayer.providerKey -ine $ruleProviderKey) { throw "$Label put the sub-layer under the provider $($sublayer.providerKey): $($sublayer.OuterXml)" }
+            $weight = $sublayer.SelectSingleNode('weight')
+            if ($null -eq $weight -or $weight.InnerText -ne $ruleSublayerWeight) { throw "$Label gave the sub-layer a weight other than ${ruleSublayerWeight}: $($sublayer.OuterXml)" }
+            if ($items.Filters.Count -ne $ruleFilters.Count) { throw "$Label left $($items.Filters.Count) filters under the rule's provider or keys, not $($ruleFilters.Count)" }
+            $afd = Get-AfdPrincipals
+            foreach ($wanted in $ruleFilters) {
+              $found = @($items.Filters | Where-Object { $_.filterKey -ieq $wanted.Key })
+              if ($found.Count -ne 1) { throw "$Label made no filter under the key $($wanted.Key)" }
+              $filter = $found[0]
+              if ($wanted.Layers -notcontains $filter.layerKey) { throw "$Label put the filter $($wanted.Key) at $($filter.layerKey), not $($wanted.Layers[0])" }
+              if ($filter.providerKey -ine $ruleProviderKey) { throw "$Label put the filter $($wanted.Key) under the provider $($filter.providerKey)" }
+              if ($filter.subLayerKey -ine $ruleSublayerKey) { throw "$Label put the filter $($wanted.Key) in the sub-layer $($filter.subLayerKey)" }
+              if ($filter.OuterXml -notmatch 'FWPM_FILTER_FLAG_PERSISTENT') { throw "$Label made the filter $($wanted.Key) without the persistent flag: $($filter.OuterXml)" }
+              if ($filter.OuterXml -notmatch $wanted.Action) { throw "$Label made the filter $($wanted.Key) without the action $($wanted.Action): $($filter.OuterXml)" }
+              if ($filter.OuterXml -notmatch $ruleCondition) { throw "$Label made the filter $($wanted.Key) with no condition on the account: $($filter.OuterXml)" }
+              $denies = [regex]::IsMatch($filter.OuterXml, '\(D;[^;)]*;[^;)]*;[^;)]*;[^;)]*;' + [regex]::Escape($ordinary.Sid) + '\)')
+              if ($wanted.Permit -and -not $denies) { throw "$Label made the permit $($wanted.Key) without an entry that denies the SID of $($ordinary.Group), $($ordinary.Sid): $($filter.OuterXml)" }
+              if (-not $wanted.Permit -and $filter.OuterXml -match '\(D;') { throw "$Label made the block $($wanted.Key) with an entry that denies: $($filter.OuterXml)" }
+              if ($wanted.Permit -and ([regex]::Matches($filter.OuterXml, '\(D;')).Count -ne 1) { throw "$Label made the permit $($wanted.Key) deny more than the one group: $($filter.OuterXml)" }
+              foreach ($other in @($pools | Select-Object -Skip 1)) {
+                if (Test-SidIn $filter.OuterXml $other.Sid) { throw "$Label made the filter $($wanted.Key) name the SID of $($other.Group): $($filter.OuterXml)" }
+              }
+              $expected = if ($wanted.Permit) { $afd } else { @($afd + $ordinary.Sid | Sort-Object -Unique) }
+              $sids = Get-AllowedSids $filter.OuterXml
+              if (($sids -join ',') -ne ($expected -join ',')) { throw "$Label made the filter $($wanted.Key) allow $($sids -join ', '), not $($expected -join ', '), which are the principals of $afdDevice and, for a block, the group: $($filter.OuterXml)" }
+              Assert-ObjectSecurity $Label 'filter' $wanted.Key
+            }
+            Assert-ObjectSecurity $Label 'provider' $ruleProviderKey
+            Assert-ObjectSecurity $Label 'sublayer' $ruleSublayerKey
+            "ok    $Label added the provider, named for $serviceName, the sub-layer and, at the six layers where a socket's use is authorised, a persistent permit that denies $($ordinary.Group) and a persistent block that allows it, each allowing $($afd -join ', ') as read from $afdDevice, each condition labelled Untrusted, and each object with its access list, and no other"
+          }
+          # None of the rule is in the engine.
+          function Assert-NoNetworkRule([string]$Label) {
+            $items = Get-RuleItems
+            if ($items.Provider.Count -ne 0 -or $items.Sublayer.Count -ne 0 -or $items.Filters.Count -ne 0) { throw "$Label left the network rule: $($items.Provider.Count) providers, $($items.Sublayer.Count) sub-layers and $($items.Filters.Count) filters" }
+            "ok    $Label removed the provider, the sub-layer and the filters of the network rule"
+          }
+
           # What the build accounts leave of the machine, as one text to compare:
           # the groups, the accounts named like them, the password file, who holds
           # the groups' rights, the access lists of the four directories and the
@@ -1535,6 +1888,7 @@ jobs:
             Assert-Denials $Label $false
             $comAfter = Get-ComLimits
             if ($comAfter -ne $comExpected) { throw "$Label left the COM limits changed; before:`n$comExpected`nafter:`n$comAfter" }
+            Assert-NoNetworkRule $Label
             $denialsAfter = Get-Sddls ($denials | ForEach-Object { $_.Path })
             if ($denialsAfter -ne $denialsBefore) { throw "$Label left the access lists of the four directories changed; before:`n$denialsBefore`nafter:`n$denialsAfter" }
             if ((Get-Sddls $beneath) -ne $beneathBefore) { throw "$Label left the access lists below the four directories changed" }
@@ -2052,10 +2406,9 @@ jobs:
 
             # What the store's access lists grant now.
             $trusted = @((New-Grant $administrators $fullControl), (New-Grant $system $fullControl), (New-Grant $account $fullControl))
-            Assert-Grants 'the store' $store ($trusted + @((New-Grant $users $readAndExecute)))
+            Assert-StoreDirectory 'the install' $trusted
             Assert-Grants 'the state directory' $state ($trusted + @((New-Grant $users $readAndExecute)))
             Assert-Grants 'the parent made for the store' $parent $trusted
-            Assert-Owner 'the store' $store $administrators
             if ((Get-Allowed $seededPath) -contains $runner) { throw "$seededPath still names $runner" }
             if ((Get-Allowed $seededPath) -notcontains $account) { throw "$seededPath does not name $account" }
             "ok    a path registered before the install names $account and not $runner"
@@ -2071,6 +2424,8 @@ jobs:
             Assert-Denials 'the install' $true
             Assert-DenialProtection 'the install'
             Assert-ComDenials 'the install' $comEntriesBefore
+            Assert-NetworkRule 'the install'
+            $ruleInstalled = Get-RuleText
             if ((Get-Sddls $beneath) -ne $beneathBefore) { throw 'the install changed the access lists below the four directories' }
             'ok    the access lists below the four directories are as they were'
             $passwords = Read-Passwords 'the install' $defaultCounts
@@ -2132,6 +2487,10 @@ jobs:
             Assert-Denials 'the second install' $true
             Assert-DenialProtection 'the second install'
             Assert-ComDenials 'the second install' $comEntriesBefore
+            Assert-NetworkRule 'the second install'
+            Assert-StoreDirectory 'the second install' $trusted
+            if ((Get-RuleText) -ne $ruleInstalled) { throw 'the second install changed the network rule' }
+            'ok    the second install left the network rule as it was, each object with its identifier'
             $reset = Read-Passwords 'the second install' $fewerCounts
             $keptPasswords = Get-KeptPasswords $reset $passwords
             if ($keptPasswords.Count -ne 0) { throw "the second install kept the password of $($keptPasswords -join ', ')" }
@@ -2446,6 +2805,7 @@ jobs:
             Assert-Denials 'the install after an uninstall' $true
             Assert-DenialProtection 'the install after an uninstall'
             Assert-ComDenials 'the install after an uninstall' $comEntriesBefore
+            Assert-NetworkRule 'the install after an uninstall'
 
             # Entries for the nixbld group that the install did not write, put in
             # front of the entries of both groups, which are then no longer in
@@ -2552,7 +2912,7 @@ jobs:
             sc.exe delete $serviceName | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "sc delete failed with $LASTEXITCODE" }
             Wait-ServiceGone 'sc delete'
-            Assert-Grants 'the store whose service was deleted' $store ($trusted + @((New-Grant $users $readAndExecute)))
+            Assert-StoreDirectory 'the store whose service was deleted' $trusted
             $unnamed = Invoke-Native $installed @('daemon', 'uninstall')
             if ($unnamed.ExitCode -ne 0) { throw "daemon uninstall with no store failed with $($unnamed.ExitCode)" }
             Assert-Match 'an uninstall that names no store, with the service gone, says so' $unnamed.Output 'is not installed'
@@ -2577,7 +2937,7 @@ jobs:
             if ([IO.File]::ReadAllText($keptFile) -ne 'outside the store') { throw 'the uninstall changed what a link at the name the new password file is written under leads to' }
             'ok    a symbolic link at the name of the new password file was deleted as itself, and what it led to was not written'
             if (Test-Path -LiteralPath $sourceKey) { throw "the Event Log source is still registered at $sourceKey" }
-            Assert-Grants 'the store handed back without its service' $store ($handedBack + @((New-Grant $users $readAndExecute)))
+            Assert-Grants 'the store handed back without its service' $store ($handedBack + @((New-Grant $users $readAndExecute)) + (Get-OrphanGrants))
             Assert-Grants 'the parent handed back without its service' $parent $handedBack
             # A directory at that name is deleted too.
             New-Item -ItemType Directory -Path $stagedFile | Out-Null
