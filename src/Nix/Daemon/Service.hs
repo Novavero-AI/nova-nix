@@ -37,6 +37,13 @@
 -- as it ended the work.  The threads wait beside one another only under
 -- GHC's threaded runtime, which nova-nix is built with.
 --
+-- == The wait to stop
+--
+-- A service that is asked to stop waits for every build that is running to
+-- end.  'stopWaitSeconds' is how long the Service Control Manager is told to
+-- wait for that, and how long an install and an uninstall wait for the
+-- service to stop.
+--
 -- == The event log
 --
 -- A service has no console, so 'hostLogger' gives it a logger that writes
@@ -53,6 +60,9 @@ module Nix.Daemon.Service
     withServiceHost,
     reportRunning,
 
+    -- * The wait to stop
+    stopWaitSeconds,
+
     -- * What the service says
     hostLogger,
 
@@ -66,6 +76,9 @@ where
 import Data.Bits (toIntegralSized)
 import Data.Text (Text)
 import Data.Word (Word32)
+import Nix.Builder.LogonSession (slotLogonSeconds, slotReleaseSeconds)
+import Nix.Builder.Sandbox.Spawn (helperEndSeconds)
+import Nix.Store.TreeWalk (heldNodeWaitSeconds)
 import System.Exit (ExitCode (..))
 #if defined(mingw32_HOST_OS)
 import Control.Concurrent (forkIO, killThread)
@@ -131,7 +144,7 @@ serviceName = "nova-nix"
 withServiceHost :: Text -> (ServiceHost -> IO a) -> IO (Maybe a)
 #if defined(mingw32_HOST_OS)
 withServiceHost name action = do
-  started <- withCWString (T.unpack name) c_service_start
+  started <- withCWString (T.unpack name) (`c_service_start` stopWaitMillis)
   case started of
     0 -> runAsService (action HostService)
     code
@@ -209,6 +222,21 @@ endingOutcome (WorkEnded result) = Just <$> result
 endingOutcome (StopRequested result) = case result of
   Left failure | Just ThreadKilled <- fromException failure -> Right Nothing
   _ -> Just <$> result
+
+-- ---------------------------------------------------------------------------
+-- The wait to stop
+-- ---------------------------------------------------------------------------
+
+-- | How long, in seconds, a service that is asked to stop is given to stop:
+-- the time it tells the Service Control Manager to wait, and the time an
+-- install and an uninstall wait for it.  It waits for each build that is
+-- running, which takes these in turn: the build's helper ends the build and
+-- sweeps the slot's processes ('helperEndSeconds'), the build directory is
+-- removed, giving up at a node that a process holds open after
+-- 'heldNodeWaitSeconds', and the slot is released ('slotReleaseSeconds',
+-- and the one logon the release makes, 'slotLogonSeconds').
+stopWaitSeconds :: Int
+stopWaitSeconds = fromIntegral helperEndSeconds + heldNodeWaitSeconds + slotReleaseSeconds + slotLogonSeconds
 
 #if defined(mingw32_HOST_OS)
 -- ---------------------------------------------------------------------------
@@ -293,6 +321,15 @@ errorNotAService = 1063
 errorJoinTimeout :: ErrCode
 errorJoinTimeout = 1460
 
+-- | 'stopWaitSeconds' in milliseconds, as the Service Control Manager is
+-- told it.
+stopWaitMillis :: CULong
+stopWaitMillis = fromIntegral (stopWaitSeconds * millisecondsPerSecond)
+
+-- | Milliseconds in a second.
+millisecondsPerSecond :: Int
+millisecondsPerSecond = 1000
+
 -- ---------------------------------------------------------------------------
 -- The event log
 -- ---------------------------------------------------------------------------
@@ -345,7 +382,7 @@ eventStringLimit = 31839
 -- the thread that makes them.
 
 foreign import ccall safe "nn_service.h nn_service_start"
-  c_service_start :: CWString -> IO ErrCode
+  c_service_start :: CWString -> CULong -> IO ErrCode
 
 foreign import ccall safe "nn_service.h nn_service_running"
   c_service_running :: IO ErrCode

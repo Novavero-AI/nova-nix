@@ -30,36 +30,39 @@
 #define NN_SLOT_NOT_ON_WINDOWS 120UL
 
 /* NN_SLOT_OWN_ACCOUNT, NN_SLOT_ADMINISTRATOR, NN_SLOT_PRIVILEGED,
- * NN_SLOT_INTEGRITY and NN_SLOT_GROUP (nn_status.h) are the errors
- * nn_slot_logon answers for an account it logged on and will not give.  The
- * account is the service's own, or its token is a member of Administrators,
- * a group that can change the store; or it holds a privilege a standard
- * user's token does not (*why names the first), or a group other than the
- * ones a batch logon of a local account holds and the build accounts' group
- * (*why names the first), or runs above the Medium integrity level, as a
- * process that may act outside its own build could.  No slot may be any of
- * them. */
+ * NN_SLOT_INTEGRITY, NN_SLOT_GROUP and NN_SLOT_NOT_LOW (nn_status.h) are the
+ * errors nn_slot_logon answers for an account it logged on and will not
+ * give.  The account is the service's own, or its token is a member of
+ * Administrators, a group that can change the store; or it holds a
+ * privilege a standard user's token does not (*why names the first), or a
+ * group other than the ones a batch logon of a local account holds and the
+ * build accounts' group (*why names the first), or runs above the Medium
+ * integrity level, as a process that may act outside its own build could.
+ * No slot may be any of them.  A token that is not at the Low integrity
+ * level once nn_slot_logon has lowered it there answers NN_SLOT_NOT_LOW. */
 
 /* Log the local account NAME on with PASSWORD as a batch job, as one
  * build's logon, given the SID, in the string form, of the build accounts'
  * group GROUP the account was taken from, and give the primary token in
  * *token, the account's SID, in the string form ConvertSidToStringSidW
- * writes, in *sid, and the SID of the logon session, which the token holds
- * as a group, in *logon.  The token's default DACL grants all access to
- * SYSTEM, to the user this process runs as and to the logon session, and
- * read access to its own DACL to OWNER RIGHTS, which every process started
- * with the token takes for what it makes: a process of the account in
- * another logon session holds none of them, and can open nothing the
- * build made.  The token is not inheritable and no profile is loaded.  An account that is the one this process runs as
- * answers NN_SLOT_OWN_ACCOUNT; one whose token holds Administrators as a
- * group, whether or not the group is enabled, NN_SLOT_ADMINISTRATOR; one
- * whose token holds a privilege other than a standard user's, enabled or
- * not, NN_SLOT_PRIVILEGED, with the privilege's name in *why; one whose
- * token holds a group other than the account's own, its primary group,
- * GROUP, the logon's own, and Users, Everyone, Authenticated Users, BATCH,
- * LOCAL, CONSOLE LOGON, This Organization, Local account, the NTLM
- * authentication SID and the Medium mandatory label, NN_SLOT_GROUP, with
- * the group's name in *why; and one
+ * writes, in *sid, the SID of the logon session, which the token holds as
+ * a group, in *logon, and the session's identifier, its high part above
+ * its low part, in *session.  The token is lowered to the Low integrity
+ * level.  Its default DACL grants all access to SYSTEM, to the user this
+ * process runs as and to the logon session, and read access to its own
+ * DACL to OWNER RIGHTS, which every process started with the token takes
+ * for what it makes: a process of the account in another logon session
+ * holds none of them, and can open nothing the build made.  The token is
+ * not inheritable and no profile is loaded.  An account that is the one
+ * this process runs as answers NN_SLOT_OWN_ACCOUNT; one whose token holds
+ * Administrators as a group, whether or not the group is enabled,
+ * NN_SLOT_ADMINISTRATOR; one whose token holds a privilege other than a
+ * standard user's, enabled or not, NN_SLOT_PRIVILEGED, with the
+ * privilege's name in *why; one whose token holds a group other than the
+ * account's own, its primary group, GROUP, the logon's own, and Users,
+ * Everyone, Authenticated Users, BATCH, LOCAL, CONSOLE LOGON, This
+ * Organization, Local account, the NTLM authentication SID and the Medium
+ * mandatory label, NN_SLOT_GROUP, with the group's name in *why; and one
  * whose token's integrity level is above Medium NN_SLOT_INTEGRITY.  The
  * privileges are checked before the integrity level, which a privilege can
  * raise.  *token, *sid and *logon are NULL for every failure, and *why is
@@ -67,7 +70,8 @@
  * released with LocalFree. */
 uint32_t nn_slot_logon(const wchar_t *name, const wchar_t *password,
                        const wchar_t *group, wchar_t **sid, wchar_t **logon,
-                       void **token, wchar_t **why, const char **failed);
+                       uint64_t *session, void **token, wchar_t **why,
+                       const char **failed);
 
 /* Open, making it where it is missing, the lock file at PATH, with no
  * sharing at all, and give the handle in *lock.  A file that another open
@@ -84,6 +88,49 @@ uint32_t nn_slot_lock_open(const wchar_t *path, void **lock,
  * in that process in *copy.  The value means nothing in this one. */
 uint32_t nn_slot_duplicate_into(void *process, void *source, void **copy,
                                 const char **failed);
+
+/* Whether the logon session whose identifier is SESSION is listed by the
+ * system: *present is 1 or 0.  A session ends within moments of the last
+ * handle to its token closing and the last process in it ending, so a
+ * session that is still listed some time after is held by something. */
+uint32_t nn_slot_session_present(uint64_t session, int *present,
+                                 const char **failed);
+
+/* Whether the account with the SID ACCOUNT, in the string form, is logged
+ * on in a session other than OWN, the session of the primary token TOKEN,
+ * which is the account's: *found is 1 or 0, and *other the first such
+ * session's identifier.  The sessions are asked of the system while this
+ * thread answers for the account, and a session whose user the system will
+ * not tell to that impersonation, which it is taken to refuse for every
+ * account but this one's, is passed over as another account's.  An answer
+ * of none is worth only as much as that: nn_slot_session_of asks the same of
+ * a session known to be the account's, to show at run time that the system
+ * does tell it. */
+uint32_t nn_slot_other_logon(void *token, uint64_t own, const wchar_t *account,
+                             int *found, uint64_t *other,
+                             const char **failed);
+
+/* Whether the logon session SESSION is the account's, the account with the
+ * SID ACCOUNT in the string form, as the system tells it to a thread that
+ * impersonates the primary token TOKEN: *of is 1 or 0.  A session the
+ * system refuses to tell, or that has ended, is the system's error, since
+ * the question was about a session known to be the account's, and one it
+ * does not tell of is an answer that nn_slot_other_logon cannot be relied
+ * on for. */
+uint32_t nn_slot_session_of(void *token, uint64_t session,
+                            const wchar_t *account, int *of,
+                            const char **failed);
+
+/* End every process that runs as the account with the SID ACCOUNT, in the
+ * string form, that this process may end, as the sandbox helper's sweep
+ * does (nn_sweep.h), waiting up to WAIT_SECONDS in all: *ended is how many
+ * it ended.  Answers 0 where a listing found none left running, and
+ * otherwise the Win32 error of what it could not do, with *failed naming it
+ * and *pid the process it concerns, or ERROR_TIMEOUT where processes were
+ * still running when the wait ran out. */
+uint32_t nn_slot_end_processes(const wchar_t *account, uint32_t wait_seconds,
+                               uint64_t *ended, uint32_t *pid,
+                               const char **failed);
 
 /* Whether this process's token holds the two privileges that start a
  * process as another account, SeAssignPrimaryTokenPrivilege and

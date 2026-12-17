@@ -64,26 +64,53 @@
 -- grants full control to SYSTEM, the service and the logon session's own
 -- SID, which the token holds as a group, and read access to its own list
 -- to its owner: a process of the same account in another logon session
--- holds none of those, and can open nothing the build made.  The logon is
+-- holds none of those, and can open nothing the build made but to read its
+-- access list, which the entry for OWNER RIGHTS leaves the owner, and which
+-- shows the build's logon SID.  A launcher that makes a new logon of the
+-- account can do that much, and no more: it is accepted.  The logon is
 -- refused for an account that is the service's own, whose token holds
 -- Administrators, a privilege a standard user's does not, or a group but
 -- the build accounts' and the ones a batch logon of a local account
 -- holds, or runs above the Medium integrity level, and for one that is
 -- not the account the slot's lock was taken for ('checkLogonSid'), which
--- a rename of the account while a build waited would make.  The token is
--- never inheritable: the helper is started, and then the token and the lock are
--- duplicated into the helper's process ('handOverSlot') before the plan
--- that names the token is written, so a helper that ends first takes them
--- with it and no other process the service starts holds them.  When the
--- build ends and the helper is gone, the build directory is removed or
--- kept, the service closes the token, and its own handle on the lock last.
+-- a rename of the account while a build waited would make.  The service
+-- then lowers the token to the Low integrity level, at which a process
+-- cannot write what is labelled above it, whatever an access list grants
+-- its account, and the sandbox helper refuses a token that is not Low.  The
+-- token is never inheritable: the helper is started, and then the token and
+-- the lock are duplicated into the helper's process ('handOverSlot')
+-- before the plan that names the token is written, so a helper that ends
+-- first takes them with it and no other process the service starts holds
+-- them.  When the build ends and the helper is gone, the service logs the
+-- account on a second time, asks that logon whether the build's own session
+-- is the account's, closes the build's token and asks whether the build's
+-- session ended, and asks the second logon whether the account has any
+-- session but its own ('endSlotLogon'), before anything the build wrote is
+-- registered and before the build directory is removed or kept, and its own
+-- handle on the lock last.  A token that was never handed over is closed
+-- and nothing is asked: only the service held it.  The same questions are
+-- asked, and the slot set aside for what they find, where the build did not
+-- end in the ordinary way: a build the service stopped, one whose lease was
+-- lost, one that threw.
 --
 -- == A slot set aside
 --
 -- A slot whose account had a process running when no build of it was is set
 -- aside, so that the pool passes over it ('quarantineSlot',
 -- "Nix.Builder.Quarantine"): the sandbox helper says so after a build, which
--- fails, and before one, which is then made again in the next free slot.
+-- fails, and before one, which is then made again in the next free slot.  So
+-- is a slot whose account has another logon session than the build's, which
+-- the system still lists after the build ended ('endSlotLogon'), which fails
+-- the build, or before a build started in it, which goes on to the next free
+-- slot.  Setting a slot aside ends every process of its account that the
+-- service can end, and says which it could not.  A build whose own logon
+-- session the system still lists after the build ended fails and leaves the
+-- slot in the pool: the next build to take it finds that session among the
+-- account's other sessions, and sets the slot aside if it is still listed.
+-- A logon that fails because the account is locked out skips the slot for
+-- that build, says so in the log and sets nothing aside; a build can lock
+-- its own account out, by logging on as it with a wrong password, where the
+-- machine's policy locks an account out.
 --
 -- == The processes
 --
@@ -136,6 +163,7 @@ module Nix.Builder.BuildUser
     SlotLock (..),
     logOn,
     handOverSlot,
+    endSlotLogon,
     duplicateToken,
     duplicateLock,
     checkLogonSid,
@@ -165,6 +193,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Foreign.Ptr (Ptr, nullPtr)
+import Nix.Builder.LogonSession (LogonSession (..))
 import Nix.Daemon.BuildAccounts (slotNumber)
 import Nix.Logger (Logger, logMessage)
 import Nix.Store.Access (Sid, SlotIdentity (..), sidText)
@@ -173,12 +202,16 @@ import qualified System.Process as Proc
 
 #if defined(mingw32_HOST_OS)
 
-import Control.Exception (IOException, bracket, displayException, finally, mask, onException, try)
+import Control.Exception (IOException, bracket, displayException, finally, mask, mask_, onException, try, uninterruptibleMask_)
 import Control.Monad (filterM, unless, void, when)
 import Data.Bits (toIntegralSized)
-import Data.Foldable (for_)
+import Data.Bifunctor (first)
+import Data.Either (isRight)
+import Data.Foldable (for_, traverse_)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Maybe (fromMaybe)
 import Data.Traversable (for)
+import Data.Word (Word64)
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, peekCWStringLen, withCWString)
 import Foreign.C.Types (CInt (..))
 import Foreign.Marshal.Alloc (alloca)
@@ -186,6 +219,7 @@ import Foreign.Marshal.Array (advancePtr, lengthArray0)
 import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (ptrToWordPtr)
 import Foreign.Storable (peek)
+import Nix.Builder.LogonSession (awaitAbsent, logonSessionEndSeconds, processSweepSeconds, sessionPollMicros, sessionText)
 import Nix.Builder.Protection (Protections)
 import Nix.Builder.Quarantine (allSetAsideMessage, setSlotAside, slotSetAside)
 import Nix.Daemon.BuildAccounts (Password, parsePasswordFile, passwordFileName, passwordText)
@@ -331,9 +365,12 @@ userPoolDir stateDir = stateDir </> "userpool"
 
 -- | Set the slot of a build user aside, given the reason, which the file
 -- keeps: the pool passes over the slot until the file is removed
--- ("Nix.Builder.Quarantine").  A slot already set aside stays so.  'Left'
--- is why the file could not be written, which leaves the slot in the pool.
--- POSIX has no slots, and sets none aside.
+-- ("Nix.Builder.Quarantine").  Every process of the slot's account that
+-- this process may end is ended first, and the reason says which could not
+-- be.  A slot already set aside stays so.  'Left' is why the file could not
+-- be written, which leaves the slot in the pool.  The slot's logon is then
+-- taken as ended for the reason given, so that 'endSlotLogon' waits for
+-- nothing.  POSIX has no slots, and sets none aside.
 quarantineSlot :: BuildUser -> Text -> IO (Either Text ())
 
 -- ---------------------------------------------------------------------------
@@ -374,14 +411,18 @@ data Member ident = Member
 -- the sandbox helper is given a copy of ('duplicateToken').
 newtype SlotToken = SlotToken (Ptr ())
 
--- | What a slot's logon made: its primary token, and the SID of the logon
--- session the token belongs to, which the build's files are open to
--- ('Nix.Store.Access.SlotIdentity').
+-- | What a slot's logon made: its primary token, the SID of the logon
+-- session the token belongs to, which the build's files are open to (a
+-- t'Nix.Store.Access.SlotIdentity'), and the session's identifier, which
+-- the system lists until the last handle to the token is closed and the
+-- last process in the session ends ('endSlotLogon').
 data SlotLogon = SlotLogon
   { -- | The logon's primary token.
     logonToken :: !SlotToken,
     -- | The logon session's SID, a group of the token.
-    logonSid :: !Sid
+    logonSid :: !Sid,
+    -- | The logon session's identifier.
+    logonSession :: !LogonSession
   }
 
 -- | The handle of the lock file of a slot, held open with no sharing for as
@@ -399,13 +440,56 @@ newtype SlotLock = SlotLock (Ptr ())
 #if defined(mingw32_HOST_OS)
 data BuildUser = BuildUser
   { slotMember :: !(Member Sid),
-    slotToken :: !SlotToken,
+    -- | The primary token its logon made, until 'endSlotLogon' or the
+    -- release of the slot closes it, and nothing after.  The reference is
+    -- the one place that says whether the handle is still open.
+    slotToken :: !(IORef (Maybe SlotToken)),
     -- | The SID of the logon session the token belongs to.
     slotLogonSid :: !Sid,
+    -- | The logon session's identifier.
+    slotSession :: !LogonSession,
     slotLock :: !SlotLock,
     -- | The pool the slot is taken from, where it is set aside.
-    slotPool :: !FilePath
+    slotPool :: !FilePath,
+    -- | Whether the token was duplicated into another process
+    -- ('handOverSlot'): until it is, only this process held it, so no
+    -- process of the account can have started in its session and no copy of
+    -- it can be held, and there is nothing to check when the slot is
+    -- released.
+    slotHandedOver :: !(IORef Bool),
+    -- | How the slot's logon ended once it has, or that the slot was set
+    -- aside, and nothing before: the one place that says whether the
+    -- checks of the logon's sessions have run, and what they found.  The
+    -- build runs them before it registers anything, and the release of the
+    -- slot runs them where the build did not, on every path, so each is
+    -- asked once between the two, by the build's own thread.
+    slotEnded :: !(IORef (Maybe LogonEnding))
   }
+
+-- | How a slot's logon ended, which says what the build and the pool do
+-- about it.
+data LogonEnding
+  = -- | The checks found nothing, or there was nothing to check.
+    LogonEnded
+  | -- | The build fails and the slot stays in the pool, for this reason:
+    -- the system could not be asked, or the build's own session was still
+    -- listed after the wait, which another build's check of the account's
+    -- sessions settles.
+    LogonUnsure !Text
+  | -- | The build fails and the slot is to be set aside, for this reason:
+    -- another session of the account was found.
+    LogonFound !Text
+  | -- | The slot was set aside, for this reason.
+    LogonAside !Text
+
+-- | What a build's logon came to, as 'endSlotLogon' answers it: 'Right' for
+-- one that ended with nothing found.
+endingResult :: LogonEnding -> Either Text ()
+endingResult ending = case ending of
+  LogonEnded -> Right ()
+  LogonUnsure reason -> Left reason
+  LogonFound reason -> Left reason
+  LogonAside reason -> Left reason
 #else
 newtype BuildUser = BuildUser (Member Word32)
   deriving (Eq, Show)
@@ -589,7 +673,14 @@ pollIntervalMicros = 5 * 1000000
 -- the function given: the slot is then set aside ('quarantineSlot') and the
 -- action is run again in the next free one, so a slot whose account has a
 -- process running does not fail every build; where the slot cannot be set
--- aside the result is the build's.  POSIX has no slots to refuse.
+-- aside the result is the build's.  The same is done for a slot whose
+-- account has another logon session than the build's when the build is
+-- about to start.  A slot whose account is locked out is passed over for
+-- this build alone, and the build fails when every slot is.  However the
+-- action ends, returned or threw, the logon's sessions are checked and the
+-- slot is set aside if another session of the account was found
+-- ('endSlotLogon'), with asynchronous exceptions masked.  POSIX has no
+-- slots to refuse.
 withBuildUser :: Logger -> BuildUsers -> Text -> (a -> Maybe Text) -> (Maybe BuildUser -> IO a) -> IO (Either Text a)
 
 -- | Kill every process of a build user, as upstream kills them before and
@@ -628,6 +719,34 @@ logOn :: FilePath -> Member Sid -> IO (Either Text SlotLogon)
 -- running and must not yet have read its plan; a helper that ends first
 -- takes both handles with it.  Windows only: 'Left' is why it could not.
 handOverSlot :: BuildUser -> Proc.ProcessHandle -> IO (Either Text Word32)
+
+-- | End a slot's logon once the sandbox helper that was given its token has
+-- ended and its post-build sweep with it.  A token that was handed over
+-- ('handOverSlot') is checked: the account is logged on a second time,
+-- before the build's token is closed, and that logon must be told the
+-- build's own session is the account's, as the check of the others depends
+-- on it; the build's token is closed and its session is to end; and the
+-- second logon is to find no session of the account but its own, and is
+-- closed and its session waited for too.  A session the system still lists
+-- after a wait is held by something the build's job did not hold: a process
+-- the build started through a service, in a logon of its own, or a copy of
+-- a token.  Either keeps the access it had, so 'Left' names the session, for
+-- the caller to fail the build, which is to do so before it registers
+-- anything; it is also why the system could not be asked.  Only another
+-- session of the account sets the slot aside, when the slot is released: the
+-- build's own session still listed, or a system that could not be asked,
+-- leaves the slot where it is for the next build's check of the account's
+-- sessions, and the processes of the account that can be ended are ended.  A
+-- token never handed over is closed and nothing is asked, since only the
+-- service held it.  The checks run once: a later call, and the release of
+-- the slot when 'withBuildUser' ends, which runs them if the build did not,
+-- answer what the first found.  A slot set aside ('quarantineSlot') is the
+-- answer too, with no wait.  They are uninterruptible, and bounded by
+-- 'Nix.Builder.LogonSession.logonSessionEndSeconds' for each session asked
+-- about.  The token's handle is closed at most once, here or when
+-- 'withBuildUser' ends, whichever is first.  Windows only: POSIX has no
+-- sessions and succeeds.
+endSlotLogon :: BuildUser -> IO (Either Text ())
 
 -- | Duplicate a slot's token into a process this one started, not
 -- inheritable, and answer its value there, which is meaningless here.
@@ -714,47 +833,88 @@ withBuildUser logger users drvPath refusal action = case users of
 
 -- | Run an action in the first free slot of the group, making the pool
 -- where it is missing and waiting while every slot is taken.  The account
--- is logged on and its token closed with asynchronous exceptions masked,
--- and the action runs with the state the caller's had, so neither the
--- token nor the lock outlives the call however it ends.  A slot found set
--- aside once its lock is held is passed over ('skippingSetAside'), and so
--- is one the action's result says was refused ('withBuildUser').
+-- is logged on with asynchronous exceptions masked, and the action runs
+-- with the state the caller's had, so neither the token nor the lock
+-- outlives the call however it ends: once the action has ended, returned
+-- or thrown, the slot is released ('releaseSlot') with the exceptions
+-- masked again.  A slot found set aside once its lock is held is passed
+-- over ('skippingSetAside'), and so is one whose account has another logon
+-- session than the build's, which is set aside, and one the action's
+-- result says was refused ('withBuildUser'); one whose account is locked
+-- out is passed over for this call alone.
 takeSlot :: Logger -> ByteString -> FilePath -> Text -> (a -> Maybe Text) -> (Maybe BuildUser -> IO a) -> IO (Either Text a)
 takeSlot logger group pool drvPath refusal action = do
   prepared <- try (createPool pool *> ownSid)
   case prepared of
     Left problem -> pure (Left (slotFailure problem))
-    Right own -> attempt own False
+    Right own -> attempt own False []
   where
     passwordFile = passwordFileIn pool
-    attempt own announced = mask $ \restore -> do
-      found <- try (acquireBuildUser (skippingSetAside (slotSetAside pool) (slotDatabase pool passwordFile)) [own] group)
+    attempt own announced lockedOut = mask $ \restore -> do
+      found <- try (acquireBuildUser (skippingSetAside (slotSetAside pool) (slotDatabase pool passwordFile lockedOut)) [own] group)
       case found of
         Left (problem :: IOException) -> pure (Left (withWaysOut (slotFailure problem)))
         Right (Left reason) -> pure (Left (withWaysOut reason))
         Right (Right (Just (member, lock))) -> do
           ran <- inSlot restore member lock `finally` closeLock lock
-          maybe (restore (attempt own announced)) pure ran
+          case ran of
+            SlotRan result -> pure result
+            SlotPassedOver -> restore (attempt own announced lockedOut)
+            SlotLockedOut -> restore (attempt own announced (memberAccount member : lockedOut))
         Right (Right Nothing) -> restore $ do
           unless announced (logMessage logger (waitingForBuildUserMessage drvPath))
           threadDelay pollIntervalMicros
-          attempt own True
-    -- 'Nothing' is a slot to pass over.
+          attempt own True lockedOut
+    -- A logon that fails because the account is locked out says nothing
+    -- of the slot, and trying every other slot, as a wrong password would
+    -- be, adds no failed logon to an account that is not locked out.
     inSlot restore member lock = do
-      logged <- logOn passwordFile member
+      logged <- attemptLogon passwordFile member
       case logged of
-        Left reason -> pure (Just (Left reason))
+        Left (AccountLockedOut reason) -> SlotLockedOut <$ logWarning logger (lockedOutMessage reason)
+        Left (LogonRefused reason) -> pure (SlotRan (Left reason))
         Right logon -> do
-          let token = logonToken logon
-          result <- restore (action (Just (BuildUser member token (logonSid logon) lock pool))) `finally` closeToken token
+          user <- slotUserOf member logon lock pool
+          inLogon restore user `finally` releaseSlot logger user
+    -- The account's other logon sessions are asked about before the build
+    -- starts: another one is a process that outlived an earlier build or a
+    -- restart of this service, and its slot is set aside, as one the helper
+    -- finds a process in is.  Where the system cannot be asked the build
+    -- fails and the slot stays, as it does where the helper cannot list the
+    -- processes.
+    inLogon restore user = do
+      before <- awaitAbsent (otherLogon user) (threadDelay sessionPollMicros)
+      case before of
+        Left reason -> pure (SlotRan (Left reason))
+        Right (Just other) -> let reason = otherLogonBeforeMessage (memberUid (slotMember user)) other in passOver user (Left reason) reason
+        Right Nothing -> do
+          result <- restore (action (Just user))
           case refusal result of
-            Nothing -> pure (Just (Right result))
-            Just reason -> do
-              marked <- setSlotAside pool (memberUid member) reason
-              either (\problem -> Just (Right result) <$ logWarning logger problem) (const (pure Nothing)) marked
+            Nothing -> pure (SlotRan (Right result))
+            Just reason -> passOver user (Right result) reason
+    -- Set the slot aside and take the next, or give the outcome given where
+    -- it cannot be set aside.
+    passOver user outcome reason = do
+      marked <- quarantineSlot user reason
+      either (\problem -> SlotRan outcome <$ logWarning logger problem) (const (pure SlotPassedOver)) marked
     withWaysOut reason
       | reason `elem` [groupMissingMessage group, groupEmptyMessage group, groupNoSlotsMessage group] = reason <> "; " <> waysOut
       | otherwise = reason
+
+-- | What taking a slot and running in it came to.
+data SlotTry a
+  = -- | The action ran, or the build is refused for a reason that is no slot's:
+    -- this is the result.
+    SlotRan !(Either Text a)
+  | -- | The slot was set aside, so the next one is taken.
+    SlotPassedOver
+  | -- | The slot's account is locked out, so the next one is taken, and
+    -- this one is not asked for again by this call.
+    SlotLockedOut
+
+-- | What the log says of a build account that is locked out and passed over.
+lockedOutMessage :: Text -> Text
+lockedOutMessage reason = reason <> "; the slot is passed over for this build and stays in the pool, and an administrator unlocks the account, or the machine's lockout policy does after its duration"
 
 -- | What a refusal for a group with no build account to take, because it
 -- is missing, empty or holds none, adds: that this process holds the
@@ -787,10 +947,10 @@ createPool pool = do
 -- its own primary group: Windows has none, and a build slot keeps no group
 -- but the build accounts'.  A password file that cannot be read fails the
 -- choice, with the reason.
-slotDatabase :: FilePath -> FilePath -> UserDatabase IO Sid SlotLock
-slotDatabase pool passwordFile =
+slotDatabase :: FilePath -> FilePath -> [ByteString] -> UserDatabase IO Sid SlotLock
+slotDatabase pool passwordFile lockedOut =
   UserDatabase
-    { udGroup = slotGroup pool passwordFile,
+    { udGroup = slotGroup pool passwordFile lockedOut,
       udUser = fmap (fmap (\sid -> (sid, sid))) . accountSid,
       udGroups = \_ _ -> pure [],
       udTryLock = lockOpen pool,
@@ -798,21 +958,31 @@ slotDatabase pool passwordFile =
     }
 
 -- | A group's SID and its members that are slots ('poolMembers') and not
--- set aside ('quarantineSlot'), or 'Nothing' for a name that is no local
--- group.  A group with members of which none is a slot is refused, with
--- 'groupNoSlotsMessage', and so is one whose slots are all set aside, with
--- 'allSetAsideMessage', where a group with no members at all is the
+-- set aside ('quarantineSlot') or locked out, given the names of the
+-- accounts a build found locked out, or 'Nothing' for a name that is no
+-- local group.  A group with members of which none is a slot is refused,
+-- with 'groupNoSlotsMessage', and so is one whose slots are all set aside,
+-- with 'allSetAsideMessage', or all set aside or locked out, with
+-- 'allUnavailableMessage', where a group with no members at all is the
 -- choice's to refuse ('groupEmptyMessage').
-slotGroup :: FilePath -> FilePath -> ByteString -> IO (Maybe (Sid, [ByteString]))
-slotGroup pool passwordFile name = do
+slotGroup :: FilePath -> FilePath -> [ByteString] -> ByteString -> IO (Maybe (Sid, [ByteString]))
+slotGroup pool passwordFile lockedOut name = do
   found <- localGroup name
   for found $ \(sid, members) -> do
     accounts <- readPasswordFile passwordFile
     slots <- either (ioError . userError . T.unpack) (\entries -> pure (poolMembers (map fst entries) members)) accounts
     when (null slots && not (null members)) (ioError (userError (T.unpack (groupNoSlotsMessage name))))
-    available <- filterM (fmap not . accountSetAside pool) slots
-    when (null available && not (null slots)) (ioError (userError (T.unpack (allSetAsideMessage name pool))))
+    kept <- filterM (fmap not . accountSetAside pool) slots
+    let available = filter (`notElem` lockedOut) kept
+    when (null kept && not (null slots)) (ioError (userError (T.unpack (allSetAsideMessage name pool))))
+    when (null available && not (null kept)) (ioError (userError (T.unpack (allUnavailableMessage name lockedOut))))
     pure (sid, available)
+
+-- | Why a build is refused where every build account that is not set aside
+-- is locked out, given the group's name and the names of the accounts that
+-- were.
+allUnavailableMessage :: ByteString -> [ByteString] -> Text
+allUnavailableMessage group lockedOut = "every build account of the group '" <> shownName group <> "' that is not set aside is locked out (" <> T.intercalate ", " (map shownName lockedOut) <> "): a lockout ends by itself where the machine's policy gives it a duration, and an administrator ends it otherwise"
 
 -- | Whether a slot, given its account's name, is set aside.  A name that
 -- names no account is not: the choice refuses it, saying so.
@@ -910,31 +1080,277 @@ closeLock (SlotLock handle) = closeHandle handle
 closeToken :: SlotToken -> IO ()
 closeToken (SlotToken handle) = closeHandle handle
 
-logOn passwordFile member = do
+-- | Close the token a build user holds, once: the reference is emptied
+-- first, so a second call, or one that races the first, closes nothing.
+closeSlotToken :: BuildUser -> IO ()
+closeSlotToken user = mask_ $ do
+  held <- atomicModifyIORef' (slotToken user) (\token -> (Nothing, token))
+  for_ held closeToken
+
+endSlotLogon user = endingResult <$> recordedEnding user
+
+-- | How the slot's logon ended: what the first call found, or the checks of
+-- a first call, which are made once, uninterruptibly.
+recordedEnding :: BuildUser -> IO LogonEnding
+recordedEnding user = uninterruptibleMask_ $ do
+  recorded <- readIORef (slotEnded user)
+  case recorded of
+    Just ending -> pure ending
+    Nothing -> do
+      ending <- logonEnding user
+      atomicModifyIORef' (slotEnded user) (const (Just ending, ()))
+      pure ending
+
+-- | The checks 'endSlotLogon' makes, once.  A token that was never handed
+-- to another process is closed, and nothing is asked.  Otherwise the account
+-- is logged on a second time while the build's token is still held, and that
+-- logon is asked whether the build's own session is the account's, which
+-- the question about other sessions depends on and which fails the check
+-- where the system does not say so.  The build's token is then closed and
+-- its session waited for; where it is gone the second logon is asked for
+-- any session of the account but its own, closed, and its session waited
+-- for as well.  A session of the account that a process starts after the
+-- build's token is closed is found by the second logon, which asks after
+-- the build's session is gone.
+logonEnding :: BuildUser -> IO LogonEnding
+logonEnding user = do
+  handed <- readIORef (slotHandedOver user)
+  if handed then checkedEnding user else LogonEnded <$ closeSlotToken user
+
+-- | 'logonEnding' for a token that was handed over.
+checkedEnding :: BuildUser -> IO LogonEnding
+checkedEnding user = do
+  logged <- logOn (passwordFileIn (slotPool user)) (slotMember user)
+  case logged of
+    Left reason -> unsure (secondLogonFailedMessage reason)
+    Right second -> withClosableToken (logonToken second) (checkedBy second)
+  where
+    account = memberUid (slotMember user)
+    pause = threadDelay sessionPollMicros
+    unsure reason = LogonUnsure reason <$ closeSlotToken user
+    checkedBy :: SlotLogon -> IO () -> IO LogonEnding
+    checkedBy second closeSecond = do
+      sees <- sessionOf (logonToken second) (slotSession user) account
+      case sees of
+        Left reason -> unsure (sessionLookupFailedMessage reason)
+        Right False -> unsure sessionNotToldMessage
+        Right True -> do
+          closeSlotToken user
+          remains <- awaitAbsent (sessionListed (slotSession user)) pause
+          case remains of
+            Left reason -> pure (LogonUnsure reason)
+            Right (Just session) -> do
+              swept <- endSlotProcesses account
+              pure (LogonUnsure (sessionRemainsMessage account session <> maybe "" ("; " <>) swept))
+            Right Nothing -> do
+              others <- awaitAbsent (otherLogonIn account (logonToken second) (logonSession second)) pause
+              closeSecond
+              lingers <- awaitAbsent (sessionListed (logonSession second)) pause
+              pure (secondOutcome others lingers)
+    secondOutcome others lingers = case (others, lingers) of
+      (Left reason, _) -> LogonUnsure reason
+      (Right (Just other), _) -> LogonFound (otherLogonAfterMessage account other)
+      (_, Left reason) -> LogonUnsure reason
+      (_, Right (Just session)) -> LogonUnsure (sessionRemainsMessage account session)
+      (Right Nothing, Right Nothing) -> LogonEnded
+
+-- | Run an action given a way to close a token it holds, which closes it
+-- once however many times it is called, and once more after the action if
+-- it has not: a handle closed twice could be another's by then.
+withClosableToken :: SlotToken -> (IO () -> IO a) -> IO a
+withClosableToken token use = do
+  held <- newIORef (Just token)
+  let close = mask_ (atomicModifyIORef' held (\kept -> (Nothing, kept)) >>= traverse_ closeToken)
+  use close `finally` close
+
+-- | End a slot's hold on its logon when its build is over, however it
+-- ended: the checks of its sessions run if the build did not run them
+-- ('endSlotLogon'), the slot is set aside where they found another
+-- session of the account ('quarantineSlot'), and the token is closed.  The
+-- whole release is uninterruptible and every wait in it is bounded
+-- ('Nix.Builder.LogonSession.slotReleaseSeconds'), so a build that was
+-- stopped, or whose lease on the slot was lost, or that threw, leaves
+-- nothing the next build can run in.
+releaseSlot :: Logger -> BuildUser -> IO ()
+releaseSlot logger user = uninterruptibleMask_ $ (recordedEnding user >>= setAside) `finally` closeSlotToken user
+  where
+    setAside ending = case ending of
+      LogonFound reason -> quarantineSlot user reason >>= either (logWarning logger) pure
+      _ -> pure ()
+
+-- | A slot's user once it is logged on: its logon's token held, never handed
+-- over, and nothing yet said of how the logon ends.
+slotUserOf :: Member Sid -> SlotLogon -> SlotLock -> FilePath -> IO BuildUser
+slotUserOf member logon lock pool = do
+  held <- newIORef (Just (logonToken logon))
+  handed <- newIORef False
+  ended <- newIORef Nothing
+  pure (BuildUser member held (logonSid logon) (logonSession logon) lock pool handed ended)
+
+-- | What a build fails with when a logon session of its account outlives the
+-- build, given the account's SID and the session: the build's own, or the
+-- second logon's that asked about the others.  The slot stays in the pool.
+sessionRemainsMessage :: Sid -> LogonSession -> Text
+sessionRemainsMessage account session =
+  "the logon session " <> sessionText session <> " of the build account " <> sidText account <> " was still listed " <> secondsWaited <> " after the build ended, so a process of the account or a copy of its token outlived the build; the slot stays in the pool, and the next build to take it sets it aside if the session is still listed"
+
+-- | What a slot is set aside for when its account has another logon
+-- session than the build's before the build starts, given the account's
+-- SID and that session.
+otherLogonBeforeMessage :: Sid -> LogonSession -> Text
+otherLogonBeforeMessage account session =
+  "the build account " <> sidText account <> " has the logon session " <> sessionText session <> " besides the build's before a build started in it, which the system still listed " <> secondsWaited <> " after the build account was logged on, so a process of the account outlived an earlier build or a restart of the service"
+
+-- | What a build fails with when, the build's own session gone, the account
+-- has a session besides the second logon's that asked, given the account's
+-- SID and that session.  The slot is set aside.
+otherLogonAfterMessage :: Sid -> LogonSession -> Text
+otherLogonAfterMessage account session =
+  "the build account " <> sidText account <> " has the logon session " <> sessionText session <> " after the build's own ended, which the system still listed " <> secondsWaited <> " after, so a process that was started in a logon of its own, or a copy of that logon's token, outlived the build"
+
+-- | What a build fails with when the account cannot be logged on a second
+-- time to ask about its sessions, given why.
+secondLogonFailedMessage :: Text -> Text
+secondLogonFailedMessage reason = "the build account could not be logged on a second time to ask whether the build left a logon session of its own, so the build is not trusted: " <> reason
+
+-- | What a build fails with when the system cannot be asked about the
+-- account's sessions, given why.
+sessionLookupFailedMessage :: Text -> Text
+sessionLookupFailedMessage reason = "the system could not be asked which logon sessions the build account has, so the build is not trusted: " <> reason
+
+-- | What a build fails with when the system does not tell a second logon of
+-- the account that the build's own session is the account's, which every
+-- answer about its other sessions depends on.
+sessionNotToldMessage :: Text
+sessionNotToldMessage = "the system does not tell a second logon of the build account that the build's own logon session is the account's, so it cannot be asked whether the build left another session of the account, and the build is not trusted"
+
+-- | How long the sessions are waited for, as the messages say it.
+secondsWaited :: Text
+secondsWaited = T.pack (show logonSessionEndSeconds) <> " seconds"
+
+-- | The logon session whose identifier is given, if the system lists it,
+-- or why the system could not be asked.
+sessionListed :: LogonSession -> IO (Either Text (Maybe LogonSession))
+sessionListed session@(LogonSession identifier) = alloca $ \presentOut -> alloca $ \failedOut -> do
+  code <- c_nn_slot_session_present identifier presentOut failedOut
+  if code == 0
+    then (\present -> Right (if present /= 0 then Just session else Nothing)) <$> peek presentOut
+    else Left <$> failureReason failedOut code
+
+-- | Another logon session of the slot's account than the build's, if the
+-- system lists one, or why it could not be asked.  The system answers
+-- what account a session is of only to a thread that answers for the
+-- account, so the call impersonates the slot's token, and what it is told
+-- of a session of another account, the service's own among them, is that
+-- it may not know.
+otherLogon :: BuildUser -> IO (Either Text (Maybe LogonSession))
+otherLogon user = do
+  held <- readIORef (slotToken user)
+  case held of
+    Nothing -> pure (Left "the slot's logon has ended")
+    Just token -> otherLogonIn (memberUid (slotMember user)) token (slotSession user)
+
+-- | Whether the logon session given is the account's, as the system tells it
+-- to a thread that impersonates the token given: the question about the
+-- build's own session that the question about the others is trusted only
+-- after, since an answer of none from a system that tells nothing would pass
+-- for a clean account.
+sessionOf :: SlotToken -> LogonSession -> Sid -> IO (Either Text Bool)
+sessionOf (SlotToken handle) (LogonSession session) account = withCWString (T.unpack (sidText account)) $ \cAccount ->
+  alloca $ \ofOut -> alloca $ \failedOut -> do
+    code <- c_nn_slot_session_of handle session cAccount ofOut failedOut
+    if code == 0
+      then Right . (/= 0) <$> peek ofOut
+      else Left <$> failureReason failedOut code
+
+-- | End every process of the account with the SID given that this process
+-- may end ('Nix.Builder.LogonSession.processSweepSeconds' at most), and say
+-- which it could not, or 'Nothing' where it ended each that it found.
+endSlotProcesses :: Sid -> IO (Maybe Text)
+endSlotProcesses account = withCWString (T.unpack (sidText account)) $ \cAccount ->
+  alloca $ \endedOut -> alloca $ \pidOut -> alloca $ \failedOut -> do
+    code <- c_nn_slot_end_processes cAccount (fromIntegral processSweepSeconds) endedOut pidOut failedOut
+    if code == 0
+      then pure Nothing
+      else do
+        pid <- peek pidOut
+        reason <- failureReason failedOut code
+        pure (Just (unendedMessage pid reason))
+
+-- | What is said of the processes of a slot's account that could not all be
+-- ended, given the process that was the one, where one was, and why.
+unendedMessage :: Word32 -> Text -> Text
+unendedMessage pid reason = "the processes of the build account could not all be ended" <> which <> ": " <> reason
+  where
+    which = if pid == 0 then "" else " (process " <> T.pack (show pid) <> ")"
+
+-- | 'otherLogon' for the logon whose token and session are given, for the
+-- account with the SID given.
+otherLogonIn :: Sid -> SlotToken -> LogonSession -> IO (Either Text (Maybe LogonSession))
+otherLogonIn account (SlotToken handle) (LogonSession own) = withCWString (T.unpack (sidText account)) $ \cAccount ->
+  alloca $ \foundOut -> alloca $ \otherOut -> alloca $ \failedOut -> do
+    code <- c_nn_slot_other_logon handle own cAccount foundOut otherOut failedOut
+    if code == 0
+      then do
+        found <- peek foundOut
+        other <- peek otherOut
+        pure (Right (if found /= 0 then Just (LogonSession other) else Nothing))
+      else Left <$> failureReason failedOut code
+
+logOn passwordFile member = first logonFailureText <$> attemptLogon passwordFile member
+
+-- | Why a slot's account cannot be logged on: it is locked out, which says
+-- nothing of the slot, or the logon is refused for another reason, which
+-- fails the build.
+data LogonFailure
+  = AccountLockedOut !Text
+  | LogonRefused !Text
+
+-- | The reason a logon failed, as text.
+logonFailureText :: LogonFailure -> Text
+logonFailureText failed = case failed of
+  AccountLockedOut reason -> reason
+  LogonRefused reason -> reason
+
+-- | 'logOn', with the failure that says the account is locked out told from
+-- the others.
+attemptLogon :: FilePath -> Member Sid -> IO (Either LogonFailure SlotLogon)
+attemptLogon passwordFile member = do
   named <- try (windowsName (memberAccount member))
   case named of
-    Left (problem :: IOException) -> pure (Left (cannotLogOn (shownName (memberAccount member)) (slotFailure problem)))
+    Left (problem :: IOException) -> pure (Left (LogonRefused (cannotLogOn (shownName (memberAccount member)) (slotFailure problem))))
     Right account -> do
       password <- readPassword passwordFile account
-      either (pure . Left) (logOnWith account) password
+      either (pure . Left . LogonRefused) (logOnWith account) password
   where
     logOnWith account secret = withCWString (T.unpack account) $ \cName -> withCWString (T.unpack secret) $ \cPassword -> withCWString (T.unpack (sidText (memberGid member))) $ \cGroup ->
-      alloca $ \sidOut -> alloca $ \logonOut -> alloca $ \tokenOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
-        code <- c_nn_slot_logon cName cPassword cGroup sidOut logonOut tokenOut whyOut failedOut
+      alloca $ \sidOut -> alloca $ \logonOut -> alloca $ \sessionOut -> alloca $ \tokenOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
+        code <- c_nn_slot_logon cName cPassword cGroup sidOut logonOut sessionOut tokenOut whyOut failedOut
         if code == 0
           then do
             token <- SlotToken <$> peek tokenOut
-            found <- ((,) <$> (takeSid =<< peek sidOut) <*> (takeSid =<< peek logonOut)) `onException` closeToken token
+            found <- takeSids sidOut logonOut `onException` closeToken token
+            session <- LogonSession <$> peek sessionOut
             case found of
               (Just sid, Just logon) -> case checkLogonSid account (memberUid member) sid of
-                Left reason -> Left reason <$ closeToken token
-                Right _ -> pure (Right (SlotLogon token logon))
-              _ -> Left (cannotLogOn account "Windows gave no SID for the account or its logon") <$ closeToken token
-          else Left . cannotLogOn account <$> refusal code whyOut failedOut
+                Left reason -> Left (LogonRefused reason) <$ closeToken token
+                Right _ -> pure (Right (SlotLogon token logon session))
+              _ -> Left (LogonRefused (cannotLogOn account "Windows gave no SID for the account or its logon")) <$ closeToken token
+          else do
+            reason <- cannotLogOn account <$> refusal code whyOut failedOut
+            pure (Left (if code == errorAccountLockedOut then AccountLockedOut reason else LogonRefused reason))
+    -- The account's SID and the logon's, each released once read.  The
+    -- logon's string is released too where the account's is no SID, so that
+    -- the read that throws leaves neither.
+    takeSids sidOut logonOut = do
+      sid <- (takeSid =<< peek sidOut) `onException` (peek logonOut >>= void . localFree)
+      logon <- takeSid =<< peek logonOut
+      pure (sid, logon)
     refusal code whyOut failedOut
       | code == ownAccountRefusal = pure "it is the account this process runs as, which may not be a build slot"
       | code == administratorRefusal = pure "its token is a member of Administrators, which no build slot may be"
       | code == integrityRefusal = pure "its token runs above the Medium integrity level, which no build slot may"
+      | code == notLowRefusal = pure "its token is not at the Low integrity level once it is lowered, which every build slot's is"
       | code == privilegedRefusal = do
           privilege <- nameFound "a privilege" whyOut
           pure ("its token holds " <> privilege <> ", which a standard user's does not, and no build slot may hold")
@@ -975,13 +1391,22 @@ giveToBuildUser _ _ = pure ()
 
 giveBuildDirToBuildUser user path = for_ (siLogon <$> buildUserSlot user) (`giveSlotDirectory` path)
 
-quarantineSlot user reason = setSlotAside (slotPool user) (memberUid (slotMember user)) reason
+quarantineSlot user reason = uninterruptibleMask_ $ do
+  swept <- endSlotProcesses (memberUid (slotMember user))
+  let kept = maybe reason (\unended -> reason <> "; " <> unended) swept
+  written <- setSlotAside (slotPool user) (memberUid (slotMember user)) kept
+  atomicModifyIORef' (slotEnded user) (const (Just (LogonAside kept), ()))
+  pure written
 
 handOverSlot user child = do
-  token <- duplicateToken child (slotToken user)
-  case token of
-    Left reason -> pure (Left reason)
-    Right value -> fmap (value <$) (duplicateLock child (slotLock user))
+  held <- readIORef (slotToken user)
+  case held of
+    Nothing -> pure (Left "the slot's logon has ended")
+    Just token -> do
+      duplicated <- mask_ (duplicateToken child token >>= \done -> done <$ when (isRight done) (atomicModifyIORef' (slotHandedOver user) (const (True, ()))))
+      case duplicated of
+        Left reason -> pure (Left reason)
+        Right value -> fmap (value <$) (duplicateLock child (slotLock user))
 
 duplicateToken child (SlotToken handle) = withProcessHandle child (duplicatedInto handle)
 
@@ -1029,14 +1454,20 @@ unsupported = "a build slot runs builders through the sandbox helper only"
 errorSharingViolation :: ErrCode
 errorSharingViolation = 32
 
+-- | @ERROR_ACCOUNT_LOCKED_OUT@ (winerror.h): the account is locked out, which
+-- is how a logon with its password answers while a lockout lasts.
+errorAccountLockedOut :: ErrCode
+errorAccountLockedOut = 1909
+
 -- | What 'logOn' is told of an account it refuses, which are the values of
 -- the @NN_SLOT_@ errors of @cbits\/nn_build_slots.h@, read from it.
-ownAccountRefusal, administratorRefusal, privilegedRefusal, groupRefusal, integrityRefusal :: ErrCode
+ownAccountRefusal, administratorRefusal, privilegedRefusal, groupRefusal, integrityRefusal, notLowRefusal :: ErrCode
 ownAccountRefusal = c_NN_SLOT_OWN_ACCOUNT
 administratorRefusal = c_NN_SLOT_ADMINISTRATOR
 privilegedRefusal = c_NN_SLOT_PRIVILEGED
 groupRefusal = c_NN_SLOT_GROUP
 integrityRefusal = c_NN_SLOT_INTEGRITY
+notLowRefusal = c_NN_SLOT_NOT_LOW
 
 -- | The kind of account @nn_account_sid@ looks for: a user, which is
 -- @NN_ACCOUNT_USER@ in @cbits\/nn_winfs.h@, read from it.
@@ -1080,7 +1511,19 @@ foreign import ccall safe "nn_build_slots.h nn_slot_lock_open"
   c_nn_slot_lock_open :: CWString -> Ptr (Ptr ()) -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_build_slots.h nn_slot_logon"
-  c_nn_slot_logon :: CWString -> CWString -> CWString -> Ptr CWString -> Ptr CWString -> Ptr (Ptr ()) -> Ptr CWString -> Ptr CString -> IO ErrCode
+  c_nn_slot_logon :: CWString -> CWString -> CWString -> Ptr CWString -> Ptr CWString -> Ptr Word64 -> Ptr (Ptr ()) -> Ptr CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_slots.h nn_slot_session_present"
+  c_nn_slot_session_present :: Word64 -> Ptr CInt -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_slots.h nn_slot_other_logon"
+  c_nn_slot_other_logon :: Ptr () -> Word64 -> CWString -> Ptr CInt -> Ptr Word64 -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_slots.h nn_slot_session_of"
+  c_nn_slot_session_of :: Ptr () -> Word64 -> CWString -> Ptr CInt -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_slots.h nn_slot_end_processes"
+  c_nn_slot_end_processes :: CWString -> Word32 -> Ptr Word64 -> Ptr Word32 -> Ptr CString -> IO ErrCode
 
 foreign import ccall unsafe "nn_build_slots.h nn_slot_duplicate_into"
   c_nn_slot_duplicate_into :: Ptr () -> Ptr () -> Ptr (Ptr ()) -> Ptr CString -> IO ErrCode
@@ -1099,6 +1542,9 @@ foreign import capi unsafe "nn_build_slots.h value NN_SLOT_GROUP"
 
 foreign import capi unsafe "nn_build_slots.h value NN_SLOT_INTEGRITY"
   c_NN_SLOT_INTEGRITY :: ErrCode
+
+foreign import capi unsafe "nn_build_slots.h value NN_SLOT_NOT_LOW"
+  c_NN_SLOT_NOT_LOW :: ErrCode
 
 foreign import ccall safe "nn_winfs.h nn_local_group_sid"
   c_nn_local_group_sid :: CWString -> Ptr CWString -> Ptr CString -> IO ErrCode
@@ -1188,6 +1634,8 @@ quarantineSlot _ _ = pure (Right ())
 logOn _ _ = pure (Left unsupported)
 
 handOverSlot _ _ = pure (Left unsupported)
+
+endSlotLogon _ = pure (Right ())
 
 duplicateToken _ _ = pure (Left unsupported)
 

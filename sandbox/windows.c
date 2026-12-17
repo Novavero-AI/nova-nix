@@ -112,9 +112,9 @@
 
 #include <windows.h>
 #include <sddl.h>
-#include <tlhelp32.h>
 
 #include "backend.h"
+#include "nn_sweep.h"
 #include "plan.h"
 
 /* The exit code the build's processes are ended with when the lifeline
@@ -154,12 +154,11 @@ const enum plan_backend backend_plan = PLAN_WINDOWS;
  * narrow without UNICODE, so they are spelled here. */
 static const WCHAR *const start_privileges[] = {L"SeAssignPrimaryTokenPrivilege", L"SeIncreaseQuotaPrivilege"};
 
-/* A token's user: a TOKEN_USER and the SID it points at, which follows it
- * in the buffer and is at most SECURITY_MAX_SID_SIZE bytes, so one call
- * fills it.  The union aligns the buffer for the structure. */
-union token_user {
-    TOKEN_USER user;
-    BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+/* A token's mandatory label: a TOKEN_MANDATORY_LABEL and the SID it points
+ * at, as nn_token_user holds a user. */
+union token_label {
+    TOKEN_MANDATORY_LABEL label;
+    BYTE bytes[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
 };
 
 /* The pseudoconsole and its pipes: the write end of its input, the read
@@ -170,32 +169,6 @@ struct console {
     HANDLE input;
     HANDLE output;
     HANDLE drain;
-};
-
-/* How a sweep of the slot's processes ended. */
-enum sweep_outcome {
-    /* A listing found none of the slot's processes still running. */
-    SWEEP_DONE,
-    /* The processes could not be listed. */
-    SWEEP_UNLISTED,
-    /* A process running as the slot's account could not be ended. */
-    SWEEP_UNENDED,
-    /* Listings still found the slot's processes running
-     * SWEEP_WAIT_SECONDS after the sweep began. */
-    SWEEP_LINGERING
-};
-
-/* What a sweep came to: how it ended, the Win32 error behind
- * SWEEP_UNLISTED or SWEEP_UNENDED, how many processes running as the slot's
- * account its passes ended in all, and the process that matters: the one
- * SWEEP_UNENDED concerns, otherwise the first one ended, its ID and its
- * program's name. */
-struct sweep {
-    enum sweep_outcome outcome;
-    DWORD error;
-    long ended;
-    DWORD pid;
-    WCHAR program[MAX_PATH];
 };
 
 /* The window station and desktop name the builder starts with: an empty
@@ -341,14 +314,29 @@ static DWORD enable_own_privileges(void)
     return error;
 }
 
+/* Whether TOKEN runs at the Low integrity level exactly, which the service
+ * makes every slot's token before it hands it over.  A token that was not
+ * lowered, or that was given back its level, would let the builder write
+ * where only a Medium process may. */
+static int runs_at_low(HANDLE token)
+{
+    union token_label label;
+    DWORD size = 0;
+    DWORD parts;
+    if (!GetTokenInformation(token, TokenIntegrityLevel, &label, sizeof label, &size))
+        status_fail("token", (int)GetLastError(), NO_INDEX);
+    parts = *GetSidSubAuthorityCount(label.label.Label.Sid);
+    return parts != 0 && *GetSidSubAuthority(label.label.Label.Sid, parts - 1) == SECURITY_MANDATORY_LOW_RID;
+}
+
 /* The slot's token the plan names, kept from every process this one
  * starts but the builder, once it is known to be a primary token whose
- * user is the plan's slot, whose SID goes in *SLOT for the caller to
- * release with LocalFree. */
+ * user is the plan's slot and that runs at the Low integrity level, whose
+ * SID goes in *SLOT for the caller to release with LocalFree. */
 static HANDLE slot_token(const struct plan *plan, PSID *slot)
 {
     HANDLE token = (HANDLE)(ULONG_PTR)plan->token_handle;
-    union token_user user;
+    union nn_token_user user;
     TOKEN_TYPE type;
     DWORD size = 0;
     WCHAR *slot_text;
@@ -366,6 +354,8 @@ static HANDLE slot_token(const struct plan *plan, PSID *slot)
     free(slot_text);
     if (!EqualSid(user.user.User.Sid, *slot))
         status_fail("token-user", 0, NO_INDEX);
+    if (!runs_at_low(token))
+        status_fail("token-integrity", 0, NO_INDEX);
     return token;
 }
 
@@ -373,153 +363,13 @@ static HANDLE slot_token(const struct plan *plan, PSID *slot)
  * The slot's processes
  * ------------------------------------------------------------------------ */
 
-/* Whether PROCESS, open to query, runs as SLOT.  A process whose token
- * this one may not query counts as another account's, since the sweep reads
- * whose a process is from its token and cannot tell it from one it may
- * not end. */
-static int runs_as(HANDLE process, PSID slot)
+/* End every process running as SLOT until a listing finds none still
+ * running, for up to SWEEP_WAIT_SECONDS.  The service's own sweep of a slot
+ * is the same function (nn_sweep_account), so one rule says which processes
+ * are the slot's. */
+static struct nn_sweep sweep_slot(PSID slot)
 {
-    HANDLE token = NULL;
-    union token_user user;
-    DWORD size = 0;
-    int same;
-    if (!OpenProcessToken(process, TOKEN_QUERY, &token))
-        return 0;
-    same = GetTokenInformation(token, TokenUser, &user, sizeof user, &size) && EqualSid(user.user.User.Sid, slot);
-    CloseHandle(token);
-    return same;
-}
-
-/* Whether the process PROCESS, open to query, has not ended.  One whose
- * exit code cannot be read counts as running, and so does one that ended
- * with STILL_ACTIVE's value as its code, which the sweep cannot tell from
- * one running: it ends the build that left it a failure. */
-static int still_running(HANDLE process)
-{
-    DWORD code = 0;
-    return !GetExitCodeProcess(process, &code) || code == STILL_ACTIVE;
-}
-
-/* Record in *SWEEP that the process ENTRY names, which runs as the slot's
- * account, could not be ended, for the Win32 error ERROR. */
-static void unended(struct sweep *sweep, const PROCESSENTRY32W *entry, DWORD error)
-{
-    sweep->outcome = SWEEP_UNENDED;
-    sweep->error = error;
-    sweep->pid = entry->th32ProcessID;
-    memcpy(sweep->program, entry->szExeFile, sizeof sweep->program);
-}
-
-/* End the process ENTRY names, which runs as the slot's account and which
- * QUERY, the caller's handle to it, keeps from giving its ID to another,
- * and wait until DEADLINE for it to end where this process may wait on it.
- * Answers 1 when it was running, 0 when it had already ended, or -1 with
- * *SWEEP saying why it could not be ended or did not end in time.  The
- * rights to end a process and to wait on it are asked for apart, as a
- * process's DACL can grant the one and not the other; one this process
- * may end but not wait on is counted running, for the next listing to
- * find ended. */
-static int end_process(HANDLE query, const PROCESSENTRY32W *entry, ULONGLONG deadline, struct sweep *sweep)
-{
-    HANDLE ending;
-    HANDLE waitable;
-    if (!still_running(query))
-        return 0;
-    ending = OpenProcess(PROCESS_TERMINATE, FALSE, entry->th32ProcessID);
-    if (ending == NULL) {
-        unended(sweep, entry, GetLastError());
-        return -1;
-    }
-    /* With a handle that may end the process, TerminateProcess refuses
-     * only one that has ended or is ending. */
-    if (!TerminateProcess(ending, ENDED_BUILD_EXIT_CODE) && GetLastError() != ERROR_ACCESS_DENIED) {
-        unended(sweep, entry, GetLastError());
-        CloseHandle(ending);
-        return -1;
-    }
-    CloseHandle(ending);
-    waitable = OpenProcess(SYNCHRONIZE, FALSE, entry->th32ProcessID);
-    if (waitable != NULL) {
-        ULONGLONG now = GetTickCount64();
-        DWORD waited = WaitForSingleObject(waitable, now < deadline ? (DWORD)(deadline - now) : 0);
-        DWORD error = GetLastError();
-        CloseHandle(waitable);
-        if (waited == WAIT_TIMEOUT) {
-            sweep->outcome = SWEEP_LINGERING;
-            return -1;
-        }
-        if (waited != WAIT_OBJECT_0) {
-            unended(sweep, entry, error);
-            return -1;
-        }
-    }
-    return 1;
-}
-
-/* List the processes and end each that runs as SLOT, waiting until
- * DEADLINE for each to end.  Answers how many were running, or -1 with
- * *SWEEP saying why the pass failed. */
-static long sweep_pass(PSID slot, ULONGLONG deadline, struct sweep *sweep)
-{
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    PROCESSENTRY32W entry;
-    long running = 0;
-    BOOL listed;
-    if (snapshot == INVALID_HANDLE_VALUE) {
-        sweep->outcome = SWEEP_UNLISTED;
-        sweep->error = GetLastError();
-        return -1;
-    }
-    entry.dwSize = sizeof entry;
-    for (listed = Process32FirstW(snapshot, &entry); listed; listed = Process32NextW(snapshot, &entry)) {
-        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
-        int ended;
-        /* The account a process runs as is read from its token, which a
-         * process this one may not open does not give. */
-        if (process == NULL)
-            continue;
-        ended = runs_as(process, slot) ? end_process(process, &entry, deadline, sweep) : 0;
-        CloseHandle(process);
-        if (ended < 0) {
-            CloseHandle(snapshot);
-            return -1;
-        }
-        if (ended > 0 && sweep->ended == 0) {
-            sweep->pid = entry.th32ProcessID;
-            memcpy(sweep->program, entry.szExeFile, sizeof sweep->program);
-        }
-        sweep->ended += ended;
-        running += ended;
-    }
-    if (GetLastError() != ERROR_NO_MORE_FILES) {
-        sweep->outcome = SWEEP_UNLISTED;
-        sweep->error = GetLastError();
-        CloseHandle(snapshot);
-        return -1;
-    }
-    CloseHandle(snapshot);
-    return running;
-}
-
-/* End every process running as SLOT: list them and end each, until a
- * listing finds none still running, for up to SWEEP_WAIT_SECONDS.  The
- * sweep says how many it ended in all: a process of the slot's account that
- * is running when no build of it is was started outside the build's job. */
-static struct sweep sweep_slot(PSID slot)
-{
-    struct sweep sweep;
-    ULONGLONG deadline = GetTickCount64() + SWEEP_WAIT_SECONDS * 1000ULL;
-    memset(&sweep, 0, sizeof sweep);
-    sweep.outcome = SWEEP_DONE;
-    for (;;) {
-        long running = sweep_pass(slot, deadline, &sweep);
-        if (running <= 0)
-            return sweep;
-        if (GetTickCount64() >= deadline) {
-            sweep.outcome = SWEEP_LINGERING;
-            return sweep;
-        }
-    }
+    return nn_sweep_account(slot, ENDED_BUILD_EXIT_CODE, SWEEP_WAIT_SECONDS);
 }
 
 /* End every process running as SLOT before the builder starts, and report on
@@ -532,12 +382,12 @@ static struct sweep sweep_slot(PSID slot)
  * says nothing of the slot. */
 static void sweep_before_build(PSID slot)
 {
-    struct sweep sweep = sweep_slot(slot);
-    if (sweep.outcome == SWEEP_UNLISTED)
+    struct nn_sweep sweep = sweep_slot(slot);
+    if (sweep.outcome == NN_SWEEP_UNLISTED)
         status_fail("process-list", (int)sweep.error, NO_INDEX);
-    if (sweep.outcome == SWEEP_UNENDED)
+    if (sweep.outcome == NN_SWEEP_UNENDED)
         status_fail("sweep", (int)sweep.error, (long)sweep.pid);
-    if (sweep.outcome == SWEEP_LINGERING)
+    if (sweep.outcome == NN_SWEEP_LINGERING)
         status_fail("sweep", SWEEP_TIMEOUT_ERROR, NO_INDEX);
     if (sweep.ended > 0) {
         fprintf(stderr, "nova-nix-sandbox: process %lu (%ls) was running as the build's account before the build and was ended\n",
@@ -558,9 +408,9 @@ static void sweep_before_build(PSID slot)
  * passed over, as whose it is cannot be told, so it is not reported. */
 static int sweep_after_build(PSID slot)
 {
-    struct sweep sweep = sweep_slot(slot);
+    struct nn_sweep sweep = sweep_slot(slot);
     switch (sweep.outcome) {
-    case SWEEP_DONE:
+    case NN_SWEEP_DONE:
         if (sweep.ended == 0)
             return 1;
         fprintf(stderr,
@@ -568,18 +418,18 @@ static int sweep_after_build(PSID slot)
                 (unsigned long)sweep.pid, sweep.program);
         status_report("survivors", 0, (long)sweep.pid);
         return 0;
-    case SWEEP_UNLISTED:
+    case NN_SWEEP_UNLISTED:
         fprintf(stderr, "nova-nix-sandbox: cannot list the processes running as the build's account: Win32 error %lu\n",
                 (unsigned long)sweep.error);
         status_report("survivors", (int)sweep.error, NO_INDEX);
         return 0;
-    case SWEEP_UNENDED:
+    case NN_SWEEP_UNENDED:
         fprintf(stderr,
                 "nova-nix-sandbox: cannot end process %lu (%ls), which runs as the build's account: Win32 error %lu\n",
                 (unsigned long)sweep.pid, sweep.program, (unsigned long)sweep.error);
         status_report("survivors", (int)sweep.error, (long)sweep.pid);
         return 0;
-    case SWEEP_LINGERING:
+    case NN_SWEEP_LINGERING:
         fprintf(stderr, "nova-nix-sandbox: processes were still running as the build's account %d seconds after it ended\n",
                 SWEEP_WAIT_SECONDS);
         status_report("survivors", SWEEP_TIMEOUT_ERROR, NO_INDEX);

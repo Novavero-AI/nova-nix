@@ -151,6 +151,7 @@ import Foreign.Storable (peek)
 import Nix.Builder.BuildUser (userPoolDir)
 import Nix.Builder.Quarantine (giveSlotsBack)
 import Nix.Daemon.BuildAccounts (AccountsRemoval (..), Made, checkBuildAccounts, failureText, madeAccounts, makeBuildAccounts, makeSystemConfig, passwordFileName, planRemoval, removeBuildAccounts, stateDirectory, undoConfigMade, undoMade)
+import Nix.Daemon.Service (stopWaitSeconds)
 import Nix.Store.Access (HandoverDirection (..), HandoverPlan, checkHandover, checkServiceBinary, handStore)
 import System.Win32.Types (ErrCode, failWith, localFree)
 #endif
@@ -531,11 +532,6 @@ uninstallElsewhere wanted other =
 -- The calls to Windows
 -- ---------------------------------------------------------------------------
 
--- | How long, in seconds, an install or an uninstall waits for the service
--- to stop.
-stopTimeoutSeconds :: Int
-stopTimeoutSeconds = 30
-
 -- | Milliseconds in a second, which the wait is given in.
 millisecondsPerSecond :: Int
 millisecondsPerSecond = 1000
@@ -605,17 +601,17 @@ registerService command =
               created <- peek createdOut
               pure (if created /= 0 then Registered else Updated)
 
--- | Stop the service, waiting at most 'stopTimeoutSeconds'; it is stopped
+-- | Stop the service, waiting at most 'stopWaitSeconds'; it is stopped
 -- already, or there is none, when this answers a success.
 stopService :: IO (Either Text ())
 stopService =
   withServiceName $ \name -> alloca $ \failedOut -> do
-    code <- c_stop name (fromIntegral (stopTimeoutSeconds * millisecondsPerSecond)) failedOut
+    code <- c_stop name (fromIntegral (stopWaitSeconds * millisecondsPerSecond)) failedOut
     case code of
       0 -> pure (Right ())
       _
         | code == errorServiceDoesNotExist -> pure (Right ())
-        | code == errorTimeout -> pure (Left (stoppingTimedOut stopTimeoutSeconds))
+        | code == errorTimeout -> pure (Left (stoppingTimedOut stopWaitSeconds))
         | otherwise -> failure failedOut code
 
 -- | Why an install or an uninstall stopped when the service did not stop

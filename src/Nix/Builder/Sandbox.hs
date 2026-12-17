@@ -1438,6 +1438,7 @@ windowsSetupFailureMessage buildDir program record =
     WindowsStageToken -> win "the sandbox helper was not given the build account's token"
     WindowsStageSlotSid -> win "the sandbox helper cannot read the build account's SID"
     WindowsStageTokenUser -> win "the token the sandbox helper was given is not the build account's"
+    WindowsStageTokenIntegrity -> win "the token the sandbox helper was given does not run at the Low integrity level"
     WindowsStageSweep
       | recordErrno record == 0 -> "the build account had a process running before the build" <> process <> ", which the sandbox helper ended"
       | otherwise -> win "the sandbox helper cannot end the build account's processes"
@@ -1607,6 +1608,8 @@ data WindowsStage
   | WindowsStageSlotSid
   | -- | The token's user is not the plan's slot.
     WindowsStageTokenUser
+  | -- | The token does not run at the Low integrity level.
+    WindowsStageTokenIntegrity
   | -- | Ending the processes running as the slot's account before the
     -- builder starts.  The record's index is the process that could not
     -- be ended, and a sweep that outlasts its wait carries
@@ -1659,6 +1662,7 @@ windowsStageName stage = case stage of
   WindowsStageToken -> "token"
   WindowsStageSlotSid -> "slot-sid"
   WindowsStageTokenUser -> "token-user"
+  WindowsStageTokenIntegrity -> "token-integrity"
   WindowsStageSweep -> "sweep"
   WindowsStageProcessList -> "process-list"
   WindowsStageStdin -> "stdin"

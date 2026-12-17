@@ -185,7 +185,7 @@ import Data.Text.Encoding.Error (lenientDecode)
 import Data.Word (Word32, Word64)
 import qualified Network.HTTP.Client as HTTP
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, removeBuildDir, sandboxedBuildDir, withBuildDir, workDirIn)
-import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), ProcessPrivilege (CanStartAsAccount), buGid, buUid, buildUserSid, buildUserSlot, giveBuildDirToBuildUser, giveToBuildUser, handOverSlot, invokingUserIds, killBuildUser, openStoreToBuildUsers, processPrivilege, quarantineSlot, runAsBuildUser, runAsInvoker, signalDescription, withBuildUser, worldWritableAncestor, worldWritableMessage)
+import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), ProcessPrivilege (CanStartAsAccount), buGid, buUid, buildUserSid, buildUserSlot, endSlotLogon, giveBuildDirToBuildUser, giveToBuildUser, handOverSlot, invokingUserIds, killBuildUser, openStoreToBuildUsers, processPrivilege, quarantineSlot, runAsBuildUser, runAsInvoker, signalDescription, withBuildUser, worldWritableAncestor, worldWritableMessage)
 import Nix.Builder.Buildenv (buildenvLabel, builtinBuildenvBuilder, runBuiltinBuildenv)
 import Nix.Builder.Fetchzip (attrIsTrue, builtinFetchzipBuilder, rootFor, rootedTree, unpackFailure)
 import Nix.Builder.Job (dieOnUnhandledException)
@@ -1957,7 +1957,14 @@ runDarwinSandboxedBuild config context drv identity buildDir plans helper networ
 -- it before the plan that names the token is written ('handOverSlot'),
 -- which names no memory cap.  A step the helper reports failed fails the
 -- build with its reason ('windowsHelperOutcome'), a program that cannot be
--- executed included.
+-- executed included.  Once the helper has ended the slot's logon is ended
+-- ('endSlotLogon'), before anything the builder wrote is registered: a
+-- build whose logon session outlives it, because a process of the account
+-- or a copy of its token outlived the build, fails, and so does one whose
+-- account has another logon session.  A slot with another session is set
+-- aside when it is released, which also does so for a build that did not
+-- get so far, because it threw or was stopped ('withBuildUser'); one whose
+-- own session lingers stays in the pool.
 runWindowsSandboxedBuild :: BuildConfig -> BuildContext -> Derivation -> BuilderIdentity -> FilePath -> [OutputPlan] -> FilePath -> (Written -> IO r) -> IO (Either BuilderFailure r)
 runWindowsSandboxedBuild config context drv identity buildDir plans helper continue = runExceptT $ do
   user <- maybe (throwError (BuilderSandboxFailed noSlotMessage)) pure (buildUserOf identity)
@@ -1980,8 +1987,9 @@ runWindowsSandboxedBuild config context drv identity buildDir plans helper conti
       planFor child = fmap planWith <$> handOverSlot user child
   liftIO (writeBuilderFiles identity invocation)
   ran <- liftIO (endingBuildUser identity (runSandboxedBuilderWith (buildLogger context) helper planFor (windowsHelperOutcome buildBytes) invocation))
+  ended <- liftIO (endLogonAfter user ran)
   liftIO (setAsideIfProcessesRemain (buildLogger context) user ran)
-  liftEither ran
+  liftEither (withLogonEnd ran ended)
   liftIO (continue (Written (scratchPathOf config) (writableByOthers (outputOwnerOf identity) . scratchPathOf config) (outputOwnerOf identity)))
   where
     noSlotMessage = "a build in the Windows sandbox needs a build slot, and none was taken"
@@ -1989,11 +1997,33 @@ runWindowsSandboxedBuild config context drv identity buildDir plans helper conti
 -- | Set a build user's slot aside where the builder step failed for
 -- processes that remain, so that no later build is run as its account
 -- ('quarantineSlot'), and say in the log, as a warning, why it could not
--- be where it could not: the build has failed either way.
+-- be where it could not: the build has failed either way.  A slot whose
+-- account has another logon session once the build ended is set aside when
+-- it is released.
 setAsideIfProcessesRemain :: Logger -> BuildUser -> Either BuilderFailure a -> IO ()
 setAsideIfProcessesRemain logger user ran = case ran of
   Left (BuilderNotEnded reason) -> quarantineSlot user reason >>= either (logWarning logger) pure
   _ -> pure ()
+
+-- | End the slot's logon after the builder step ('endSlotLogon'), unless
+-- the step already left processes of the account running or refused the
+-- slot for them: they hold the logon's session, so a wait for it would
+-- end the same way, and the slot is set aside for them.  The token is
+-- closed when the slot is released either way.
+endLogonAfter :: BuildUser -> Either BuilderFailure a -> IO (Either Text ())
+endLogonAfter user ran = case ran of
+  Left (BuilderNotEnded _) -> pure (Right ())
+  Left (BuilderSlotRefused _) -> pure (Right ())
+  _ -> endSlotLogon user
+
+-- | The builder step's outcome given whether the slot's logon ended
+-- ('endSlotLogon'): a build that ran to the end whose logon session
+-- remains fails, as one whose processes remain does, and one that failed
+-- already fails as it did.
+withLogonEnd :: Either BuilderFailure a -> Either Text () -> Either BuilderFailure a
+withLogonEnd ran ended = case (ran, ended) of
+  (Right _, Left reason) -> Left (BuilderNotEnded reason)
+  _ -> ran
 
 -- | Why the builder step of a build failed, with the exit code the
 -- build reports.
@@ -2014,7 +2044,8 @@ data BuilderFailure
     BuilderSandboxFailed !Text
   | -- | The build user's processes could not all be killed once the
     -- builder ended, for the reason given ('killBuildUser'), or on Windows
-    -- those the sandbox helper's sweep found remaining.
+    -- those the sandbox helper's sweep found remaining, or the logon session
+    -- of the account that outlived the build ('endSlotLogon').
     BuilderNotEnded !Text
   | -- | The builder was not started, because the slot it was to run as was
     -- refused, for the reason given: a Windows helper found a process of

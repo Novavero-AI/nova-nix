@@ -51,6 +51,7 @@ module Nix.Builder.Sandbox.Spawn
     runHelper,
     runHelperWith,
     closesInheritedDescriptors,
+    helperEndSeconds,
 
     -- * The chroot
     chrootDirFor,
@@ -308,6 +309,14 @@ runHelperWith logger helper planFor workDir command =
 hCloseQuietly :: Handle -> IO ()
 hCloseQuietly handle = hClose handle `E.catch` \(_ :: IOException) -> pure ()
 
+-- | How long, in seconds, a Windows helper that has lost its lifeline is
+-- given to end the build, sweep the slot's processes and exit: more than the
+-- two sweeps it makes of up to ten seconds each (@SWEEP_WAIT_SECONDS@ in
+-- @sandbox\/windows.c@), so that a sweep that takes its time is not cut
+-- short.  A POSIX helper is terminated, which ends it at once.
+helperEndSeconds :: Word32
+helperEndSeconds = 30
+
 -- | End a helper that is still running, given its lifeline, and wait for
 -- it, however many asynchronous exceptions come: on POSIX it is
 -- terminated, which it answers by ending the build.  On Windows its
@@ -322,14 +331,6 @@ endHelper lifeline process = E.uninterruptibleMask_ $ do
   exited <- exitsWithin (helperEndSeconds * millisPerSecond) process
   unless exited (Proc.terminateProcess process)
   void (Proc.waitForProcess process)
-
--- | How long a helper that has lost its lifeline is given to end the
--- build, sweep the slot's processes and exit: more than the two sweeps it
--- makes of up to ten seconds each (@SWEEP_WAIT_SECONDS@ in
--- @sandbox\/windows.c@), so that a sweep that takes its time is not cut
--- short.
-helperEndSeconds :: Word32
-helperEndSeconds = 30
 
 -- | Milliseconds in a second, the unit a wait on a handle takes.
 millisPerSecond :: Word32

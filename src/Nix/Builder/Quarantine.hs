@@ -20,19 +20,40 @@
 -- not one a slot is set aside for.  The install gives the slots back
 -- ('giveSlotsBack'), and so does removing a file by hand.
 --
--- Setting a slot aside is a check and not a confinement.  A user allowed to
--- build can set every slot aside by starting a process outside a build's job
--- as each slot's account (WMI, DCOM, the Task Scheduler, Secondary Logon
--- and BITS are the services that may), and builds then fail until the
--- slots are given back.  A process of a slot that opened a node of the
--- build's output before the service made the node canonical keeps the
--- access it was given then, since access is checked when a node is opened
--- and not at each write, so until a build's processes cannot start a
--- process outside the job a slot gives no integrity to what it built: not
--- across builds, and not after the output is registered.  When the file
--- that sets a slot aside cannot be written, the slot stays in the pool, the
--- build's refusal is returned as it is and the reason the file could not be
--- written is logged.
+-- A slot is also set aside for its logon sessions
+-- ("Nix.Builder.LogonSession"): when, once a build ended and its own session
+-- is gone, the account is logged on once more and has a session besides that
+-- logon's, which says that a process the build started in a logon of its own,
+-- or a copy of a token, outlived the build; and when the account has a
+-- session besides the one it was just logged on for, before a build started
+-- in it, which says that a process outlived an earlier build or a restart of
+-- the service, and the build goes on to the next free slot.  A build's own
+-- session still listed some seconds after it ended fails the build and
+-- leaves the slot in the pool, for the second of these checks to settle in
+-- the next build that takes it.  The sessions are
+-- asked about on every path a build can end by, a build that threw or was
+-- stopped included, and a build that fails for them fails before anything it
+-- wrote is registered, so the access a lingering process kept is not the
+-- access to a registered output.
+--
+-- Setting a slot aside is the check that finds what a build left, and not
+-- what keeps a build from leaving anything.  A build's processes can start
+-- a process as their account outside the build's job through a service that
+-- starts processes for a client, and the slot's token and the machine's
+-- settings stop some such routes and not all.  A slot's token is at the Low
+-- integrity level, which WMI, the Secondary Logon service and a Task
+-- Scheduler task of the account's own principal each refuse, and which
+-- cannot write the store or open the service's processes for more than
+-- reading.  The install denies the build accounts' group the right to log
+-- on as a service and the launch and access rights of COM
+-- ("Nix.Daemon.ComLimit"), which refuse the group's accounts WMI whatever
+-- their integrity level.  No check tries BITS.  A raw RPC call to a
+-- launcher none of these refuses is not stopped, and what it starts is
+-- found by the check.  A user allowed to build who finds a route that
+-- stays open can set every slot aside, and builds then fail until the
+-- slots are given back.  When the file that sets a slot aside cannot be
+-- written, the slot stays in the pool, the build's refusal is returned as
+-- it is and the reason the file could not be written is logged.
 --
 -- The module is built on every platform so that the names and the removal
 -- are tested everywhere; only Windows has slots to set aside.

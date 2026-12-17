@@ -15,9 +15,18 @@
 #include <lmaccess.h>
 #include <lmapibuf.h>
 #include <lmerr.h>
+#include <ntsecapi.h>
 #include <sddl.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "nn_assert.h"
+#include "nn_sweep.h"
+
+/* The exit code a process of a slot is ended with by the service's sweep:
+ * 1, as the sandbox helper ends the processes of a build. */
+#define SWEEP_EXIT_CODE 1
 
 /* The privileges a process that starts a process as another account
  * holds, which winnt.h spells narrow without UNICODE. */
@@ -379,32 +388,103 @@ static DWORD check_groups(HANDLE logged, PSID slot, PSID builders,
   return ERROR_SUCCESS;
 }
 
-/* Check that the token LOGGED runs at the Medium integrity level or
- * below. */
-static DWORD check_integrity(HANDLE logged, const char **failed) {
+/* The integrity level of the token LOGGED, the last part of its label's
+ * SID, in *LEVEL. */
+static DWORD integrity_level(HANDLE logged, DWORD *level,
+                             const char **failed) {
   DWORD error = ERROR_SUCCESS;
   TOKEN_MANDATORY_LABEL *label =
       token_buffer(logged, TokenIntegrityLevel, &error, failed);
-  PSID level_sid;
   DWORD parts;
-  DWORD level;
 
   if (label == NULL) {
     return error;
   }
-  level_sid = label->Label.Sid;
-  parts = *GetSidSubAuthorityCount(level_sid);
+  parts = *GetSidSubAuthorityCount(label->Label.Sid);
   if (parts == 0) {
     free(label);
     *failed = "the account's integrity level is not a SID";
     return ERROR_INVALID_SID;
   }
-  level = *GetSidSubAuthority(level_sid, parts - 1);
+  *level = *GetSidSubAuthority(label->Label.Sid, parts - 1);
   free(label);
+  return ERROR_SUCCESS;
+}
+
+/* Check that the token LOGGED runs at the Medium integrity level or
+ * below. */
+static DWORD check_integrity(HANDLE logged, const char **failed) {
+  DWORD level = 0;
+  DWORD error = integrity_level(logged, &level, failed);
+
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
   if (level > SECURITY_MANDATORY_MEDIUM_RID) {
     *failed = "the account's token runs above the Medium integrity level";
     return NN_SLOT_INTEGRITY;
   }
+  return ERROR_SUCCESS;
+}
+
+/* The SID of the Low mandatory label, S-1-16-4096, in its string form. */
+#define LOW_INTEGRITY_SID L"S-1-16-4096"
+
+/* Lower the token LOGGED to the Low integrity level.  A process at Low
+ * cannot write what is labelled above it (the store's paths, the profile
+ * of any user, the registry's machine keys) whatever an access list grants
+ * its account, and cannot open a process of higher integrity for anything
+ * but reading. */
+static DWORD lower_integrity(HANDLE logged, const char **failed) {
+  PSID low = NULL;
+  TOKEN_MANDATORY_LABEL label;
+  DWORD error = ERROR_SUCCESS;
+
+  if (!ConvertStringSidToSidW(LOW_INTEGRITY_SID, &low)) {
+    *failed = "ConvertStringSidToSidW";
+    return GetLastError();
+  }
+  label.Label.Sid = low;
+  label.Label.Attributes = SE_GROUP_INTEGRITY;
+  if (!SetTokenInformation(logged, TokenIntegrityLevel, &label,
+                           (DWORD)(sizeof label + GetLengthSid(low)))) {
+    *failed = "SetTokenInformation";
+    error = GetLastError();
+  }
+  LocalFree(low);
+  return error;
+}
+
+/* Check that the token LOGGED runs at the Low integrity level exactly, as
+ * it does once lower_integrity has set it. */
+static DWORD check_low(HANDLE logged, const char **failed) {
+  DWORD level = 0;
+  DWORD error = integrity_level(logged, &level, failed);
+
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  if (level != SECURITY_MANDATORY_LOW_RID) {
+    *failed = "the account's token does not run at the Low integrity level";
+    return NN_SLOT_NOT_LOW;
+  }
+  return ERROR_SUCCESS;
+}
+
+/* The logon session of the token LOGGED, its locally unique identifier as
+ * one number, the high part above the low. */
+static DWORD logon_session(HANDLE logged, uint64_t *session,
+                           const char **failed) {
+  TOKEN_STATISTICS statistics;
+  DWORD size = 0;
+
+  if (!GetTokenInformation(logged, TokenStatistics, &statistics,
+                           sizeof statistics, &size)) {
+    *failed = "GetTokenInformation";
+    return GetLastError();
+  }
+  *session = ((uint64_t)(uint32_t)statistics.AuthenticationId.HighPart << 32) |
+             (uint64_t)statistics.AuthenticationId.LowPart;
   return ERROR_SUCCESS;
 }
 
@@ -481,9 +561,10 @@ static PSID logon_sid(HANDLE logged, TOKEN_GROUPS **groups, DWORD *error,
 /* Make LOGGED the token nn_slot_logon answers: refuse an account that
  * may not be a slot's, given the build accounts' group BUILDERS, give the
  * token its default DACL and make it not inheritable, and write the
- * account's SID to *sid and the logon's to *logon. */
+ * account's SID to *sid, the logon's to *logon and its session to
+ * *session. */
 static DWORD prepare_token(HANDLE logged, PSID builders, wchar_t **sid,
-                           wchar_t **logon, wchar_t **why,
+                           wchar_t **logon, uint64_t *session, wchar_t **why,
                            const char **failed) {
   union token_user own;
   union token_user slot;
@@ -510,6 +591,16 @@ static DWORD prepare_token(HANDLE logged, PSID builders, wchar_t **sid,
   }
   error = check_slot(logged, own.user.User.Sid, slot.user.User.Sid, builders,
                      why, failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  error = lower_integrity(logged, failed);
+  if (error == ERROR_SUCCESS) {
+    error = check_low(logged, failed);
+  }
+  if (error == ERROR_SUCCESS) {
+    error = logon_session(logged, session, failed);
+  }
   if (error != ERROR_SUCCESS) {
     return error;
   }
@@ -546,13 +637,15 @@ static DWORD prepare_token(HANDLE logged, PSID builders, wchar_t **sid,
 
 uint32_t nn_slot_logon(const wchar_t *name, const wchar_t *password,
                        const wchar_t *group, wchar_t **sid, wchar_t **logon,
-                       void **token, wchar_t **why, const char **failed) {
+                       uint64_t *session, void **token, wchar_t **why,
+                       const char **failed) {
   HANDLE logged = NULL;
   PSID builders = NULL;
   DWORD error;
 
   *sid = NULL;
   *logon = NULL;
+  *session = 0;
   *token = NULL;
   *why = NULL;
   *failed = NULL;
@@ -567,7 +660,7 @@ uint32_t nn_slot_logon(const wchar_t *name, const wchar_t *password,
     LocalFree(builders);
     return error;
   }
-  error = prepare_token(logged, builders, sid, logon, why, failed);
+  error = prepare_token(logged, builders, sid, logon, session, why, failed);
   LocalFree(builders);
   if (error != ERROR_SUCCESS) {
     CloseHandle(logged);
@@ -652,6 +745,225 @@ uint32_t nn_slot_privileges(int *held, const char **failed) {
   }
   free(privileges);
   return error;
+}
+
+/* A logon session's identifier as the number nn_slot_logon answers. */
+static uint64_t luid_value(const LUID *luid) {
+  return ((uint64_t)(uint32_t)luid->HighPart << 32) | (uint64_t)luid->LowPart;
+}
+
+uint32_t nn_slot_session_present(uint64_t session, int *present,
+                                 const char **failed) {
+  ULONG count = 0;
+  PLUID sessions = NULL;
+  NTSTATUS status;
+  ULONG i;
+
+  *present = 0;
+  *failed = NULL;
+  status = LsaEnumerateLogonSessions(&count, &sessions);
+  if (status < 0) {
+    *failed = "LsaEnumerateLogonSessions";
+    return LsaNtStatusToWinError(status);
+  }
+  for (i = 0; i < count; i++) {
+    if (luid_value(&sessions[i]) == session) {
+      *present = 1;
+    }
+  }
+  LsaFreeReturnBuffer(sessions);
+  return ERROR_SUCCESS;
+}
+
+/* Check that the impersonation this thread is under lets it act as the
+ * account it impersonates and not only name it.  A process that may not
+ * impersonate gets a token that identifies the account, which the system
+ * answers no question for, and a question answered with silence would read
+ * as there being nothing to find. */
+static DWORD check_impersonating(const char **failed) {
+  HANDLE thread = NULL;
+  SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous;
+  DWORD size = 0;
+  DWORD error = ERROR_SUCCESS;
+
+  if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thread)) {
+    *failed = "OpenThreadToken";
+    return GetLastError();
+  }
+  if (!GetTokenInformation(thread, TokenImpersonationLevel, &level,
+                           sizeof level, &size)) {
+    *failed = "GetTokenInformation";
+    error = GetLastError();
+  } else if (level < SecurityImpersonation) {
+    *failed = "this process may impersonate a build account to identify it only";
+    error = ERROR_BAD_IMPERSONATION_LEVEL;
+  }
+  CloseHandle(thread);
+  return error;
+}
+
+/* Whether the logon session SESSION answers, to the impersonation this
+ * thread is under, with the SID ACCOUNT as its user: *of is 1 or 0.  An
+ * answer that the system refuses or that is for a session that has ended
+ * is the error the system gave, which the caller reads for what it means. */
+static DWORD session_is_of(PLUID session, PSID account, int *of,
+                           const char **failed) {
+  PSECURITY_LOGON_SESSION_DATA data = NULL;
+  NTSTATUS status;
+
+  *of = 0;
+  status = LsaGetLogonSessionData(session, &data);
+  if (status < 0) {
+    *failed = "LsaGetLogonSessionData";
+    return LsaNtStatusToWinError(status);
+  }
+  if (data == NULL) {
+    *failed = "LsaGetLogonSessionData answered no data";
+    return ERROR_INVALID_DATA;
+  }
+  *of = data->Sid != NULL && EqualSid(data->Sid, account);
+  LsaFreeReturnBuffer(data);
+  return ERROR_SUCCESS;
+}
+
+/* Look through the sessions SESSIONS lists, COUNT of them, for one other
+ * than OWN that answers, to the impersonation this thread is under, with
+ * the SID ACCOUNT.  A session of another account is refused to the
+ * impersonation, and one that ended since the listing is gone: neither is
+ * an answer. */
+static DWORD find_other_logon(PLUID sessions, ULONG count, uint64_t own,
+                              PSID account, int *found, uint64_t *other,
+                              const char **failed) {
+  ULONG i;
+
+  for (i = 0; i < count && !*found; i++) {
+    int of;
+    DWORD error;
+
+    if (luid_value(&sessions[i]) == own) {
+      continue;
+    }
+    error = session_is_of(&sessions[i], account, &of, failed);
+    if (error == ERROR_ACCESS_DENIED || error == ERROR_NO_SUCH_LOGON_SESSION) {
+      *failed = NULL;
+      continue;
+    }
+    if (error != ERROR_SUCCESS) {
+      return error;
+    }
+    if (of) {
+      *found = 1;
+      *other = luid_value(&sessions[i]);
+    }
+  }
+  return ERROR_SUCCESS;
+}
+
+uint32_t nn_slot_other_logon(void *token, uint64_t own, const wchar_t *account,
+                             int *found, uint64_t *other,
+                             const char **failed) {
+  ULONG count = 0;
+  PLUID sessions = NULL;
+  PSID slot = NULL;
+  NTSTATUS status;
+  DWORD error;
+  BOOL reverted;
+
+  *found = 0;
+  *other = 0;
+  *failed = NULL;
+  if (!ConvertStringSidToSidW(account, &slot)) {
+    *failed = "ConvertStringSidToSidW";
+    return GetLastError();
+  }
+  status = LsaEnumerateLogonSessions(&count, &sessions);
+  if (status < 0) {
+    LocalFree(slot);
+    *failed = "LsaEnumerateLogonSessions";
+    return LsaNtStatusToWinError(status);
+  }
+  if (!ImpersonateLoggedOnUser((HANDLE)token)) {
+    error = GetLastError();
+    *failed = "ImpersonateLoggedOnUser";
+  } else {
+    error = check_impersonating(failed);
+    if (error == ERROR_SUCCESS) {
+      error = find_other_logon(sessions, count, own, slot, found, other, failed);
+    }
+    reverted = RevertToSelf();
+    /* A thread that cannot stop answering for the slot would go on to act
+     * as it in the next call it is handed, so the process ends. */
+    NN_ASSERT(reverted, "RevertToSelf failed after impersonating a slot");
+  }
+  LsaFreeReturnBuffer(sessions);
+  LocalFree(slot);
+  return error;
+}
+
+uint32_t nn_slot_session_of(void *token, uint64_t session,
+                            const wchar_t *account, int *of,
+                            const char **failed) {
+  PSID slot = NULL;
+  LUID luid;
+  DWORD error;
+  BOOL reverted;
+
+  *of = 0;
+  *failed = NULL;
+  if (!ConvertStringSidToSidW(account, &slot)) {
+    *failed = "ConvertStringSidToSidW";
+    return GetLastError();
+  }
+  luid.LowPart = (DWORD)(session & 0xffffffffu);
+  luid.HighPart = (LONG)(uint32_t)(session >> 32);
+  if (!ImpersonateLoggedOnUser((HANDLE)token)) {
+    error = GetLastError();
+    *failed = "ImpersonateLoggedOnUser";
+  } else {
+    error = check_impersonating(failed);
+    if (error == ERROR_SUCCESS) {
+      error = session_is_of(&luid, slot, of, failed);
+    }
+    reverted = RevertToSelf();
+    /* A thread that cannot stop answering for the slot would go on to act
+     * as it in the next call it is handed, so the process ends. */
+    NN_ASSERT(reverted, "RevertToSelf failed after impersonating a slot");
+  }
+  LocalFree(slot);
+  return error;
+}
+
+uint32_t nn_slot_end_processes(const wchar_t *account, uint32_t wait_seconds,
+                               uint64_t *ended, uint32_t *pid,
+                               const char **failed) {
+  PSID slot = NULL;
+  struct nn_sweep sweep;
+
+  *ended = 0;
+  *pid = 0;
+  *failed = NULL;
+  if (!ConvertStringSidToSidW(account, &slot)) {
+    *failed = "ConvertStringSidToSidW";
+    return GetLastError();
+  }
+  sweep = nn_sweep_account(slot, SWEEP_EXIT_CODE, wait_seconds);
+  LocalFree(slot);
+  *ended = sweep.ended > 0 ? (uint64_t)sweep.ended : 0;
+  *pid = sweep.pid;
+  switch (sweep.outcome) {
+  case NN_SWEEP_DONE:
+    return ERROR_SUCCESS;
+  case NN_SWEEP_UNLISTED:
+    *failed = "listing the processes";
+    return sweep.error;
+  case NN_SWEEP_UNENDED:
+    *failed = "ending a process";
+    return sweep.error;
+  case NN_SWEEP_LINGERING:
+    *failed = "waiting for the processes to end";
+    return ERROR_TIMEOUT;
+  }
+  return ERROR_GEN_FAILURE;
 }
 
 /* The name a member is known by without its domain: what follows the last
@@ -742,12 +1054,14 @@ uint32_t nn_slot_members(const wchar_t *group, wchar_t **names,
 
 uint32_t nn_slot_logon(const wchar_t *name, const wchar_t *password,
                        const wchar_t *group, wchar_t **sid, wchar_t **logon,
-                       void **token, wchar_t **why, const char **failed) {
+                       uint64_t *session, void **token, wchar_t **why,
+                       const char **failed) {
   (void)name;
   (void)password;
   (void)group;
   *sid = NULL;
   *logon = NULL;
+  *session = 0;
   *token = NULL;
   *why = NULL;
   *failed = NULL;

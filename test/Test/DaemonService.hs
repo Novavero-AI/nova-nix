@@ -14,8 +14,11 @@ import Control.Exception (AsyncException (ThreadKilled), IOException, toExceptio
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Text as T
 import Data.Word (Word32)
-import Nix.Daemon.Service (Ending (..), ServiceHost (..), endingOutcome, hostLogger, reportRunning, serviceExitCode, serviceName, withServiceHost)
+import Nix.Builder.LogonSession (slotLogonSeconds, slotReleaseSeconds)
+import Nix.Builder.Sandbox.Spawn (helperEndSeconds)
+import Nix.Daemon.Service (Ending (..), ServiceHost (..), endingOutcome, hostLogger, reportRunning, serviceExitCode, serviceName, stopWaitSeconds, withServiceHost)
 import Nix.Logger (Level (..), Logger (..), plainLogger)
+import Nix.Store.TreeWalk (heldNodeWaitSeconds)
 import Nix.Utf16 (takeUtf16, utf16Length)
 import System.Exit (ExitCode (..))
 import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
@@ -40,6 +43,9 @@ testDaemonService = do
           `andThen` assertEqual "a status no code holds" 1 (codeOf (ExitFailure (fromIntegral maxCode + 1)))
           `andThen` assertEqual "a negative status" 1 (codeOf (ExitFailure (-1)))
           `andThen` assertEqual "another exception" 1 (serviceExitCode (toException (userError "no"))),
+      runTest "a service is given the time of each part of a stop in turn: the helper ending the build, the removal of the build directory, which gives up at a held node, and the release of the slot with its logon" $
+        assertEqual "the sum" (fromIntegral helperEndSeconds + heldNodeWaitSeconds + slotReleaseSeconds + slotLogonSeconds) stopWaitSeconds
+          `andThen` assertEqual "more than any part alone" True (all (< stopWaitSeconds) [fromIntegral helperEndSeconds, heldNodeWaitSeconds, slotReleaseSeconds, slotLogonSeconds]),
       runTestM "an exit status a code can hold is that code, and any other status is 1"
         $ property
         $ QC.conjoin

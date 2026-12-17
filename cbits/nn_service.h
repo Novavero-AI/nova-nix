@@ -29,8 +29,11 @@
  * and wait until it has started the service, which it has reported as
  * starting by then.  NAME is the dispatch table's, which the Service Control
  * Manager ignores for a service with a process of its own, and the event
- * source nn_service_log writes under.  A process connects once, as Windows
- * allows no more.  Answers
+ * source nn_service_log writes under.  STOP_WAIT_MS is how long, in
+ * milliseconds, the Service Control Manager is told to wait for the service
+ * to stop once it is asked to, which the caller works out from the time a
+ * stop takes (Nix.Daemon.Service.stopWaitSeconds).  A process connects
+ * once, as Windows allows no more.  Answers
  *   0 once the service has started;
  *   NN_SERVICE_NOT_A_SERVICE where the Service Control Manager did not
  *     start this process, and for every later call, without connecting
@@ -44,7 +47,7 @@
  * start failed after its control handler was registered has been reported
  * stopped, with the error as its exit code, and the connection has ended, bar one that does not end
  * within ten seconds, which is left to end by itself. */
-unsigned long nn_service_start(const wchar_t *name);
+unsigned long nn_service_start(const wchar_t *name, unsigned long stop_wait_ms);
 
 #ifdef _WIN32
 
