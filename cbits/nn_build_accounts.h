@@ -65,12 +65,13 @@ unsigned long nn_build_random(unsigned char *bytes, unsigned long length,
 /* The rights the build accounts' group is granted, as the bits of the
  * masks nn_build_rights_held, nn_build_rights_add and
  * nn_build_rights_remove take: a batch logon, which a slot's logon is, and
- * the denial of the three kinds of logon that reach a desktop or the
- * network. */
+ * the denial of the four kinds of logon that reach a desktop, the network
+ * or the Service Control Manager. */
 #define NN_BUILD_RIGHT_BATCH 0x1UL
 #define NN_BUILD_RIGHT_DENY_INTERACTIVE 0x2UL
 #define NN_BUILD_RIGHT_DENY_NETWORK 0x4UL
 #define NN_BUILD_RIGHT_DENY_REMOTE_INTERACTIVE 0x8UL
+#define NN_BUILD_RIGHT_DENY_SERVICE 0x10UL
 
 /* The directories the group is denied creating a file or a subdirectory in
  * (mask 6, at the top level of each and inherited by nothing below), as

@@ -922,7 +922,7 @@ jobs:
       # build accounts, which the step checks as Windows reports them: the
       # group nixbld and the accounts nixbld1 to nixbld32 in it, hidden from
       # the sign-in screen, with passwords that never expire and cannot be
-      # changed; the group's four rights in the local security policy; the
+      # changed; the group's five rights in the local security policy; the
       # entries that deny the group creating a file and a directory in four
       # directories, each list protected as it was before the install, and
       # the access lists below them as they were; and the
@@ -1062,7 +1062,7 @@ jobs:
           # nova-nix's, how many accounts an install makes unless it is asked for
           # others and how many the second install asks for, the key whose values
           # name the accounts the sign-in screen does not list, the file that holds
-          # their passwords, the group's four rights, and the rights of the password
+          # their passwords, the group's five rights, and the rights of the password
           # file's entry for the service as Windows reports them: FILE_GENERIC_READ
           # (SYSTEM and Administrators hold $fullControl).  A password is Aa1! and 43
           # characters of base64url.  The group is denied FILE_ADD_FILE (2) and
@@ -1078,7 +1078,7 @@ jobs:
           $passwordFile = Join-Path $state 'build-account-passwords'
           $stagedFile = "$passwordFile.new"
           $keptFile = Join-Path $outside 'kept.txt'
-          $groupRights = @('SeBatchLogonRight', 'SeDenyInteractiveLogonRight', 'SeDenyNetworkLogonRight', 'SeDenyRemoteInteractiveLogonRight')
+          $groupRights = @('SeBatchLogonRight', 'SeDenyInteractiveLogonRight', 'SeDenyNetworkLogonRight', 'SeDenyRemoteInteractiveLogonRight', 'SeDenyServiceLogonRight')
           $fileGenericRead = 1179785
           $passwordPattern = '^Aa1![A-Za-z0-9_-]{43}$'
           # FILE_ADD_FILE (2) and FILE_ADD_SUBDIRECTORY (4), the rights to create
@@ -1288,7 +1288,7 @@ jobs:
             "ok    $Label made the group $groupName and $Count accounts in it, hidden, with passwords that never expire and cannot be changed"
           }
 
-          # The group holds each of its four rights.
+          # The group holds each of its five rights.
           function Assert-GroupRights([string]$Label) {
             $holders = Get-RightHolders
             foreach ($right in $groupRights) {
