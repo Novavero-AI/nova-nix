@@ -48,9 +48,9 @@
 --   No password is logged, put on a command line or written into a
 --   message.
 --
--- * Four rights of the group: to log on as a batch job, which a build's
---   logon is, and denials of interactive, network and remote interactive
---   logon ('LogonRight').
+-- * Five rights of the group: to log on as a batch job, which a build's
+--   logon is, and denials of interactive, network, remote interactive and
+--   service logon ('LogonRight').
 --
 -- * Entries in the access control lists of four directories that every
 --   account may create in, which deny the group creating a file or a
@@ -517,6 +517,9 @@ data LogonRight
     DenyNetworkLogon
   | -- | Denial of a logon through Remote Desktop.
     DenyRemoteInteractiveLogon
+  | -- | Denial of a logon as a service, which keeps the Service Control
+    -- Manager from starting a service as one of the accounts.
+    DenyServiceLogon
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 -- | Every right the group is granted, in the order an install grants them.
@@ -530,6 +533,7 @@ rightName BatchLogon = "SeBatchLogonRight"
 rightName DenyInteractiveLogon = "SeDenyInteractiveLogonRight"
 rightName DenyNetworkLogon = "SeDenyNetworkLogonRight"
 rightName DenyRemoteInteractiveLogon = "SeDenyRemoteInteractiveLogonRight"
+rightName DenyServiceLogon = "SeDenyServiceLogonRight"
 
 -- | A directory that every account may create in, and in which the group
 -- is denied creating.
@@ -1662,6 +1666,7 @@ rightBit BatchLogon = 0x1
 rightBit DenyInteractiveLogon = 0x2
 rightBit DenyNetworkLogon = 0x4
 rightBit DenyRemoteInteractiveLogon = 0x8
+rightBit DenyServiceLogon = 0x10
 
 rightMask :: [LogonRight] -> CULong
 rightMask = foldr ((.|.) . rightBit) 0

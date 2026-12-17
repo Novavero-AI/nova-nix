@@ -746,11 +746,12 @@ slot](#who-builds-as-a-slot)). An install makes:
   the install reaches the file through handles that follow no link, and
   replaces it by a rename made through a handle on the file it wrote. No
   password is logged, put on a command line or written in a message.
-- **Four rights for the group**, set in the local security policy:
+- **Five rights for the group**, set in the local security policy:
   `SeBatchLogonRight`, which a build's logon is, and
-  `SeDenyInteractiveLogonRight`, `SeDenyNetworkLogonRight` and
-  `SeDenyRemoteInteractiveLogonRight`, so that a slot logs on as a batch
-  job and in no other way. A domain-joined machine can undo this: a Group
+  `SeDenyInteractiveLogonRight`, `SeDenyNetworkLogonRight`,
+  `SeDenyRemoteInteractiveLogonRight` and `SeDenyServiceLogonRight`, so that
+  a slot logs on as a batch job and in no other way, and the Service
+  Control Manager cannot start a service as a slot. A domain-joined machine can undo this: a Group
   Policy that defines these user rights replaces the local setting at its
   next refresh.
 - **Four entries that deny the group creating**, one in the access list of

@@ -78,6 +78,7 @@ static const struct right RIGHTS[] = {
     {NN_BUILD_RIGHT_DENY_NETWORK, L"SeDenyNetworkLogonRight"},
     {NN_BUILD_RIGHT_DENY_REMOTE_INTERACTIVE,
      L"SeDenyRemoteInteractiveLogonRight"},
+    {NN_BUILD_RIGHT_DENY_SERVICE, L"SeDenyServiceLogonRight"},
 };
 #define RIGHT_COUNT (sizeof RIGHTS / sizeof RIGHTS[0])
 

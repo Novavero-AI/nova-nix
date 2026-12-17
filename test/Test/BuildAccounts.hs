@@ -650,7 +650,7 @@ planTests =
     runTest "an install on a machine with nothing stages the file, makes the group, grants its rights, denies it four directories, makes each account and last replaces the file" $
       assertEqual "three accounts" (Right (freshSteps 3)) (installPlan passwordFile (passwordsFor 3) emptySurvey)
         `andThen` assertEqual "the accounts made" 3 (accountCount (freshSteps 3))
-        `andThen` assertEqual "the rights" ["SeBatchLogonRight", "SeDenyInteractiveLogonRight", "SeDenyNetworkLogonRight", "SeDenyRemoteInteractiveLogonRight"] (map rightName allRights)
+        `andThen` assertEqual "the rights" ["SeBatchLogonRight", "SeDenyInteractiveLogonRight", "SeDenyNetworkLogonRight", "SeDenyRemoteInteractiveLogonRight", "SeDenyServiceLogonRight"] (map rightName allRights)
         `andThen` assertEqual "the directories" [DriveRoot, ProgramData, PublicFolder, WindowsTemp] allDenyTargets,
     runTest "every directory's entry denies creating a file and creating a subdirectory" $
       assertEqual "a file" 0x2 fileAddFile
@@ -669,7 +669,7 @@ planTests =
             `andThen` assertEqual "absent" (Right [stageStep 1, unknown, ReplacePasswordFile passwordFile Nothing]) (installPlan passwordFile (passwordsFor 1) absent),
     runTest "an install grants only the rights the group lacks, and denies only the directories that have no entry" $
       let partial = (installedSurvey [1]) {svRights = Set.fromList [BatchLogon], svDenied = Map.fromList [(DriveRoot, DenyFirst), (WindowsTemp, DenyFirst)]}
-       in assertEqual "the rest" (Right [stageStep 1, GrantRights [DenyInteractiveLogon, DenyNetworkLogon, DenyRemoteInteractiveLogon], AddDeny ProgramData Nothing, AddDeny PublicFolder Nothing, resetStep 1, replaceOver [1]]) (installPlan passwordFile (passwordsFor 1) partial),
+       in assertEqual "the rest" (Right [stageStep 1, GrantRights [DenyInteractiveLogon, DenyNetworkLogon, DenyRemoteInteractiveLogon, DenyServiceLogon], AddDeny ProgramData Nothing, AddDeny PublicFolder Nothing, resetStep 1, replaceOver [1]]) (installPlan passwordFile (passwordsFor 1) partial),
     runTest "a group that nova-nix did not make is refused, naming the comment that marks its own" $
       let refusals = refusalsOf (installPlan passwordFile (passwordsFor 2) emptySurvey {svGroup = Group foreignSid "made by hand"})
        in assertEqual "one" 1 (length refusals)
@@ -1266,7 +1266,7 @@ runTests =
           rights = RevokeRights groupSid allRights
           undone = [RemoveDeny groupSid WindowsTemp, RemoveDeny groupSid PublicFolder, entry, RemoveDeny groupSid DriveRoot, rights, DeleteStagedFile passwordFile stagedIdentity]
           entryReason = "removing the entry that denies the group nixbld creating in the ProgramData folder"
-          rightsReason = "taking the rights SeBatchLogonRight, SeDenyInteractiveLogonRight, SeDenyNetworkLogonRight, SeDenyRemoteInteractiveLogonRight from the group nixbld"
+          rightsReason = "taking the rights SeBatchLogonRight, SeDenyInteractiveLogonRight, SeDenyNetworkLogonRight, SeDenyRemoteInteractiveLogonRight, SeDenyServiceLogonRight from the group nixbld"
           leftInPlace reason = "the group nixbld (S-1-5-21-1-2-3-999) was left in place, because " <> reason <> " failed: it broke"
           (entryResult, entryTrace) = runWith Nothing (failingAt failing Unchanged) (== entry) steps
           (rightsResult, rightsTrace) = runWith Nothing (failingAt failing Unchanged) (== rights) steps
