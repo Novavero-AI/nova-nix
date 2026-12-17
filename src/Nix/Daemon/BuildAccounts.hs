@@ -118,6 +118,17 @@
 --   absent, and a value Group Policy sets, which COM reads in place of this
 --   one, an install refuses.
 --
+-- * The store's directory, given the owner Administrators, a protected list
+--   with an entry for the group of each pool and the Low label, which is the
+--   layout of a store the service makes, whatever the directory had before
+--   ('storeDirectorySecurity' of "Nix.Store.Access"), so that a store made
+--   before a group or before the label does not refuse a build.  Only the
+--   directory is written: a path registered in it stays readable to a slot,
+--   which holds Users.  An undo puts the owner, the list and the label back.
+--   An uninstall takes the groups' entries and the label off the directory,
+--   where it still has exactly what the install gave it, before it deletes
+--   the groups, and leaves one that has changed since as it is.
+--
 -- A group or an account of these names that nova-nix did not make is never
 -- touched: the comment is what says who made one, and an install that finds
 -- another's refuses, before it changes anything.  So is a domain controller,
@@ -236,6 +247,7 @@ module Nix.Daemon.BuildAccounts
     stagedEntryOf,
     ConfigPlaces (..),
     SystemConfig (..),
+    StoreDirectory (..),
     PoolSurvey (..),
     Survey (..),
     poolSurvey,
@@ -303,7 +315,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32, Word64)
 import Nix.Daemon.ComLimit (ComLimit (..), EntryPlace (..), LimitValue (..), MachineKey (..), allComLimits, limitPlace, limitValueName, oleKeyName, policyKeyName)
-import Nix.Store.Access (ConfigEntry (..), ConfigFound (..), ConfigNode (..), HandoverLayout (..), SavedSecurity, Sid, administratorsSid, buildersGroupName, configFileName, configNodePath, configNodeRefusals, fileAddFile, fileAddSubdirectory, fixedOutputGroupName, handoverLayout, sidText, systemConfigFolderSecurity, unopenedRefusal)
+import Nix.Store.Access (ConfigEntry (..), ConfigFound (..), ConfigNode (..), DirSecurity, HandoverLayout (..), SavedSecurity, SavedStore, Sid, administratorsSid, buildersGroupName, configFileName, configNodePath, configNodeRefusals, fileAddFile, fileAddSubdirectory, fixedOutputGroupName, handoverLayout, sidText, storeDirectorySecurity, systemConfigFolderSecurity, unopenedRefusal)
 import Nix.Store.DB (metaDirName)
 import qualified NovaCache.Base64 as B64
 import System.FilePath (takeDirectory, (</>))
@@ -326,7 +338,7 @@ import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
 import Nix.Daemon.ComLimit (Removal (..), denyEffective, limitsRefusal, oleKey, policyKey, undeny)
-import Nix.Store.Access (configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, inspectConfigEntry, passwordFileSddl, protectConfigFolder, restoreConfigFolder, sidFromText)
+import Nix.Store.Access (configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, handBackStoreDirectory, inspectConfigEntry, passwordFileSddl, protectConfigFolder, readStoreDirectory, resetStoreDirectory, restoreConfigFolder, restoreStoreDirectory, sidFromText)
 import Nix.Store.TreeWalk (heldOpenOfStatus)
 import Nix.Store.Win32Path (win32FilePath)
 import System.FilePath (takeFileName)
@@ -865,8 +877,22 @@ data Survey = Survey
     svStaged :: !(Maybe StagedEntry),
     -- | The system configuration folder and the @nix.conf@ in it, which an
     -- install looks at and an uninstall does not.
-    svConfig :: !SystemConfig
+    svConfig :: !SystemConfig,
+    -- | The store's directory, which an install looks at to give it the
+    -- layout of a service's store and an uninstall to hand it back.
+    svStore :: !StoreDirectory
   }
+  deriving (Eq, Show)
+
+-- | What an install looks at of the store's directory, which it gives the
+-- owner, the access list and the label of a store the service makes.
+data StoreDirectory
+  = -- | Nothing: no store is known, or the run does not look.
+    StoreUnplaced
+  | -- | The directory at this path, with its owner and access list as
+    -- Windows reads them back and whether it carries the Low label, or
+    -- 'Nothing' where it is not there or cannot be read.
+    StoreAt !FilePath !(Maybe (DirSecurity, Bool))
   deriving (Eq, Show)
 
 -- | What a survey found of a pool: nothing where it did not look at it.
@@ -944,6 +970,10 @@ data Step
   | -- | Give the system configuration folder at this path, which is there
     -- and which nothing refuses, its owner and its protected access list.
     ProtectConfigFolder !FilePath
+  | -- | Give the store's directory at this path, which is there, the owner,
+    -- the access list and the label a service's store has for the groups of
+    -- the pools, so that it names both groups whatever it named before.
+    ResetStoreDirectory !FilePath
   | -- | Make the group of the pool.
     MakeGroup !AccountPool
   | -- | Grant the pool's group these rights.
@@ -1016,6 +1046,15 @@ data Action
   | -- | Put the owner and access list the system configuration folder at
     -- this path had back on it, where it still has those the install gave it.
     RestoreConfigFolder !FilePath !SavedSecurity
+  | -- | Put the owner, the access list and the label the store's directory
+    -- at this path had back on it, where it still has those the install gave
+    -- it for the groups with these SIDs.
+    RestoreStoreDirectory !FilePath ![Sid] !SavedStore
+  | -- | Take the entries of the groups with these SIDs, which are nova-nix's,
+    -- and the label from the store's directory at this path, where it still
+    -- has the owner, access list and label the install gave it for them, so
+    -- that no entry names a group an uninstall deletes next.
+    HandBackStoreDirectory !FilePath ![Sid]
   deriving (Eq, Show)
 
 -- | What undoes a step.
@@ -1053,6 +1092,9 @@ data Effect
   | -- | The system configuration folder was given its owner and its access
     -- list, and had these before.
     ConfigProtected !SavedSecurity
+  | -- | The store's directory was given the owner, the access list and the
+    -- label of a service's store, and had these before.
+    StoreReset !SavedStore
   deriving (Eq, Show)
 
 -- | What the steps taken so far leave for those after them.
@@ -1223,6 +1265,7 @@ installSteps file passwords survey =
   configSteps (svConfig survey)
     <> [StagePasswordFile file (Map.toAscList passwords)]
     <> concatMap poolSteps (pooled passwords)
+    <> storeSteps survey (pooled passwords)
     <> [ReplacePasswordFile file previous]
   where
     previous = case svFile survey of
@@ -1243,6 +1286,25 @@ installSteps file passwords survey =
       Just sid -> ResetAccount file slot sid password (Map.lookup slot held)
       Nothing -> MakeAccount slot password
 
+-- | The step that gives the store's directory the owner, the access list and
+-- the label of a service's store for the groups of the pools, where the
+-- directory is there and has not got them: a group the install makes has a
+-- SID the directory cannot name yet, so the directory is given them then.  A
+-- store made before a group, before the label, or by another account has
+-- what it had, and an install gives it what a store the service makes has.
+storeSteps :: Survey -> [AccountPool] -> [Step]
+storeSteps survey installed = case svStore survey of
+  StoreAt dir (Just found) | not (stands found) -> [ResetStoreDirectory dir]
+  _ -> []
+  where
+    groups = ourGroups survey
+    stands found = all (`Map.member` groups) installed && found == (storeDirectorySecurity (poolSids groups), True)
+
+-- | The SIDs of the groups of the pools that are known, in the order of
+-- 'allPools', which is the order a store's directory names the groups in.
+poolSids :: Map AccountPool Sid -> [Sid]
+poolSids groups = [sid | pool <- allPools, Just sid <- [Map.lookup pool groups]]
+
 -- | What puts back what a step changed, given the SID of each group there is
 -- for the step to act on, and what the step did: the group or
 -- account it made, the account whose password it set again or the account
@@ -1261,6 +1323,7 @@ stepUndo groups effect step = case step of
   StagePasswordFile file _ -> [Reverse (DeleteStagedFile file identity) | Staged identity <- [effect]]
   MakeConfigFolder folder -> [Irreversible (keptConfigFolder folder) | ConfigMade <- [effect]]
   ProtectConfigFolder folder -> [Reverse (RestoreConfigFolder folder before) | ConfigProtected before <- [effect]]
+  ResetStoreDirectory dir -> [Reverse (RestoreStoreDirectory dir (poolSids groups) before) | StoreReset before <- [effect]]
   MakeGroup pool -> [Reverse (DeleteGroup pool sid) | Touched sid <- [effect]]
   GrantRights pool rights -> [Reverse (RevokeRights pool sid rights) | sid <- groupOf pool]
   AddDeny pool target before -> case (effect, before) of
@@ -1302,8 +1365,12 @@ keptPassword file slot = "the password of the account " <> slotName slot <> " wa
 -- to edit, which may hold one, the limit is left and said to be.
 -- The group's rights are all taken, those of others too, since the group is
 -- deleted next and a right left on its SID would have no group to name it.
--- The files go first, so that no handback of the store walks over them.  What
--- is not nova-nix's is not touched, and on a domain controller, where nothing
+-- The files go first, so that no handback of the store walks over them.  The
+-- store's directory, where it still has exactly the owner, entries and label
+-- an install gives it for the groups that are nova-nix's, is handed back
+-- before any group is deleted, so that a run again, which finds the groups,
+-- finishes it and no entry is left naming a group that is gone.  What is not
+-- nova-nix's is not touched, and on a domain controller, where nothing
 -- of nova-nix's was made, nothing is.
 uninstallPlan :: Maybe FilePath -> Survey -> [Action]
 uninstallPlan file survey
@@ -1311,8 +1378,13 @@ uninstallPlan file survey
   | otherwise =
       [stagedRemoval path staged | path <- maybeToList file, staged <- maybeToList (svStaged survey)]
         <> [DeletePasswordFile path | removable (svFile survey), path <- maybeToList file]
+        <> storeHandBack
         <> concatMap poolRemoval allPools
   where
+    groups = poolSids (ourGroups survey)
+    storeHandBack = case svStore survey of
+      StoreAt dir (Just found) | not (null groups), found == (storeDirectorySecurity groups, True) -> [HandBackStoreDirectory dir groups]
+      _ -> []
     stagedRemoval path (StagedFile identity) = DeleteStagedFile path identity
     stagedRemoval path StagedLinkOrDirectory = DeleteStagedEntry path
     poolRemoval pool =
@@ -1346,6 +1418,7 @@ describeStep :: Step -> Text
 describeStep (StagePasswordFile file _) = "writing the new password file beside " <> T.pack file
 describeStep (MakeConfigFolder folder) = "making the system configuration folder " <> T.pack folder
 describeStep (ProtectConfigFolder folder) = "giving the system configuration folder " <> T.pack folder <> " its owner and access list"
+describeStep (ResetStoreDirectory dir) = "giving the store's directory " <> T.pack dir <> " the owner, access list and label of a service's store, which name both groups"
 describeStep (MakeGroup pool) = "making the group " <> poolName pool
 describeStep (GrantRights pool rights) = "granting the group " <> poolName pool <> " the rights " <> T.intercalate ", " (map rightName rights)
 describeStep (AddDeny pool target _) = "denying the group " <> poolName pool <> " creating in " <> denyTargetName target
@@ -1371,6 +1444,8 @@ describeAction (DeleteStagedFile file _) = "removing the new password file stage
 describeAction (DeleteStagedEntry file) = "removing the entry at the name of the new password file staged beside " <> T.pack file
 describeAction (DeletePasswordFile file) = "removing the password file " <> T.pack file
 describeAction (RestoreConfigFolder folder _) = "putting back the owner and access list the system configuration folder " <> T.pack folder <> " had"
+describeAction (RestoreStoreDirectory dir _ _) = "putting back the owner, access list and label the store's directory " <> T.pack dir <> " had"
+describeAction (HandBackStoreDirectory dir _) = "taking the entries of the build accounts' groups and the label from the store's directory " <> T.pack dir
 
 -- | Whether a failure of an action leaves the uninstall to go on, as the
 -- failure to remove the password file or what is staged beside it does:
@@ -1491,6 +1566,8 @@ namedGroup action = case action of
   DeleteStagedEntry _ -> Nothing
   DeletePasswordFile _ -> Nothing
   RestoreConfigFolder _ _ -> Nothing
+  RestoreStoreDirectory {} -> Nothing
+  HandBackStoreDirectory {} -> Nothing
 
 -- | What is said of a group that is not deleted, given its pool, its SID
 -- and the failure that stands in the way.
@@ -1688,7 +1765,7 @@ checkBuildAccounts sizes store configPlaces = do
     Nothing -> do
       passwords <- generatePasswords sizes
       let file = passwordFilePath store
-      survey <- surveyMachine IdentityAndContents (Map.keys passwords) (Just file) configPlaces
+      survey <- surveyMachine IdentityAndContents (Map.keys passwords) (Just file) (Just store) configPlaces
       pure (first joinRefusals (splitPlan (ourGroups survey) <$> installPlan file passwords survey))
 
 makeSystemConfig plan = do
@@ -1709,7 +1786,7 @@ undoMade (Made _ undos) cause leftovers = do
 
 planRemoval store = do
   let file = passwordFilePath <$> store
-  survey <- surveyMachine IdentityOnly [] file Nothing
+  survey <- surveyMachine IdentityOnly [] file store Nothing
   pure (uninstallPlan file survey)
 
 removeBuildAccounts actions = do
@@ -1761,8 +1838,8 @@ windowsBuild = alloca $ \buildOut -> do
 -- and the password file, read or not as the inspection says, and the file
 -- staged beside it, where the store is known, and the system configuration
 -- where its places are given.
-surveyMachine :: Inspection -> [Slot] -> Maybe FilePath -> Maybe ConfigPlaces -> IO Survey
-surveyMachine inspection slots file configPlaces = do
+surveyMachine :: Inspection -> [Slot] -> Maybe FilePath -> Maybe FilePath -> Maybe ConfigPlaces -> IO Survey
+surveyMachine inspection slots file store configPlaces = do
   domain <- domainRole
   existing <- existingSlots
   pools <- forM allPools $ \pool -> do
@@ -1777,6 +1854,7 @@ surveyMachine inspection slots file configPlaces = do
   fileState <- maybe (pure StateMissing) (fileStateBy inspection) file
   staged <- maybe (pure Nothing) stagedEntry file
   config <- maybe (pure ConfigUnplaced) systemConfigOf configPlaces
+  storeFound <- maybe (pure StoreUnplaced) (\dir -> StoreAt dir <$> readStoreDirectory dir) store
   pure
     Survey
       { svDomain = domain,
@@ -1786,7 +1864,8 @@ surveyMachine inspection slots file configPlaces = do
         svComPolicy = Set.fromList policy,
         svFile = fileState,
         svStaged = staged,
-        svConfig = config
+        svConfig = config,
+        svStore = storeFound
       }
 
 -- | The system configuration folder and the @nix.conf@ in it, each as it
@@ -2068,6 +2147,9 @@ performStep progress step = case step of
   ProtectConfigFolder folder -> do
     protected <- attempt (protectConfigFolder folder)
     pure (either (const Unchanged) ConfigProtected protected, void protected)
+  ResetStoreDirectory dir -> do
+    reset <- attempt (resetStoreDirectory dir (poolSids (prGroups progress)))
+    pure (either (const Unchanged) StoreReset reset, void reset)
   MakeGroup pool -> do
     made <- attempt (makeGroup pool)
     pure (either (const Unchanged) Touched made, void made)
@@ -2116,6 +2198,8 @@ performAction action = case action of
   DeleteStagedEntry file -> removeFileEntry file (stagedName (takeFileName file)) Nothing
   DeletePasswordFile file -> removeFileEntry file (takeFileName file) Nothing
   RestoreConfigFolder folder saved -> restoreConfigFolder folder saved
+  RestoreStoreDirectory dir sids saved -> restoreStoreDirectory dir sids saved
+  HandBackStoreDirectory dir sids -> handBackStoreDirectory dir sids
 
 -- | Run an action given the name of a pool's group as Windows takes it.
 withGroup :: AccountPool -> (CWString -> IO a) -> IO a

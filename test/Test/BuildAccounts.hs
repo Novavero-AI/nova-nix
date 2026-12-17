@@ -59,6 +59,7 @@ import Nix.Daemon.BuildAccounts
     Slot (..),
     StagedEntry (..),
     Step (..),
+    StoreDirectory (..),
     Survey (..),
     SystemConfig (..),
     Undo (..),
@@ -134,10 +135,12 @@ import Nix.Store.Access
     fileAddSubdirectory,
     localSystemSid,
     noSavedSecurity,
+    noSavedStore,
     novaNixServiceSid,
     passwordFileSddl,
     sidFromText,
     sidText,
+    storeDirectorySecurity,
     systemConfigFolderSecurity,
   )
 import System.Exit (exitFailure)
@@ -334,6 +337,34 @@ isOwnAccount _ = False
 passwordFile :: FilePath
 passwordFile = "/state/build-account-passwords"
 
+-- | Where the store's directory is in the plans.
+storeDirectory :: FilePath
+storeDirectory = "/nix/store"
+
+-- | The owner and list of a store's directory as it is where the service
+-- made it before the group nixfod, which names the group nixbld alone, and
+-- carries the label.
+nixbldOnlyStore :: (DirSecurity, Bool)
+nixbldOnlyStore = (storeDirectorySecurity [groupSid], True)
+
+-- | The owner and list of a store's directory as it is once an install has
+-- given it both groups, and the label.
+bothGroupsStore :: (DirSecurity, Bool)
+bothGroupsStore = (storeDirectorySecurity [groupSid, fixedOutputGroupSid], True)
+
+-- | The owner and list the model of the machine gives back to a store's
+-- directory where the reset of it is undone: none of the install's.
+previousStore :: (DirSecurity, Bool)
+previousStore = (DirSecurity (Just localSystemSid) (Just [AllowEntry 0x0 0x1F01FF administratorsSid]), False)
+
+-- | A machine with the store's directory as this, as the survey says.
+withStore :: Maybe (DirSecurity, Bool) -> Survey -> Survey
+withStore found survey = survey {svStore = StoreAt storeDirectory found}
+
+-- | The steps with those that reset the store's directory.
+storeResets :: [Step] -> [Step]
+storeResets steps = [step | step@(ResetStoreDirectory _) <- steps]
+
 -- | Where the system configuration folder is in the plans.
 configFolder :: FilePath
 configFolder = "/programdata/nix"
@@ -457,7 +488,8 @@ emptySurvey =
       svComPolicy = Set.empty,
       svFile = FileAbsent,
       svStaged = Nothing,
-      svConfig = ConfigUnplaced
+      svConfig = ConfigUnplaced,
+      svStore = StoreUnplaced
     }
 
 -- | A machine an install of the ordinary pool finished on, with accounts of
@@ -482,7 +514,8 @@ installedPools pools =
       svComPolicy = Set.empty,
       svFile = FilePresent (Right (concat [oldEntriesIn pool numbers | (pool, numbers) <- pools])),
       svStaged = Nothing,
-      svConfig = ConfigUnplaced
+      svConfig = ConfigUnplaced,
+      svStore = StoreUnplaced
     }
 
 -- | What a pool has where an install finished: its group, its rights, its
@@ -1087,6 +1120,25 @@ planTests =
               let installed = applySteps steps survey
                   undone = foldl' (flip applyUndo) installed (undosFrom Map.empty steps)
                in undone QC.=== survey,
+    runTest "an install gives the store's directory the owner, list and label of a service's store after the pools are made and before the password file is replaced, naming both groups, and leaves one that has them as it is" $
+      let bothPools = [(OrdinaryPool, 1), (FixedOutputPool, 1)]
+          plan = installPlan passwordFile (passwordsForPools bothPools)
+          resets = fmap storeResets . plan
+          installedBoth = installedBothSurvey [1] [1]
+          beforeReplace extra steps = let (before, after) = splitAt (length steps - 1) steps in before <> extra <> after
+          namedBy (found, _) = [sid | Just entries <- [dsDacl found], AllowEntry _ _ sid <- entries]
+       in assertEqual "the store of an earlier install, with nixbld's entries alone" (Right (beforeReplace [ResetStoreDirectory storeDirectory] (freshStepsOf bothPools))) (plan (withStore (Just nixbldOnlyStore) emptySurvey))
+            `andThen` assertEqual "a store whose owner, list and label are another's" (Right [ResetStoreDirectory storeDirectory]) (resets (withStore (Just previousStore) emptySurvey))
+            `andThen` assertEqual "no directory" (Right (freshStepsOf bothPools)) (plan (withStore Nothing emptySurvey))
+            `andThen` assertEqual "a run that is told no store" (Right (freshStepsOf bothPools)) (plan emptySurvey)
+            `andThen` assertEqual "both groups' entries, the owner and the label, and no more" (Right []) (resets (withStore (Just bothGroupsStore) installedBoth))
+            `andThen` assertEqual "nixbld's entries alone where both groups are there" (Right [ResetStoreDirectory storeDirectory]) (resets (withStore (Just nixbldOnlyStore) installedBoth))
+            `andThen` assertEqual "no label" (Right [ResetStoreDirectory storeDirectory]) (resets (withStore (Just (fst bothGroupsStore, False)) installedBoth))
+            `andThen` assertEqual "a pool whose group is not there yet" (Right [ResetStoreDirectory storeDirectory]) (resets (withStore (Just bothGroupsStore) emptySurvey))
+            `andThen` assertEqual "the ordinary pool alone, whose entry the store has" (Right []) (fmap storeResets (installPlan passwordFile (passwordsFor 1) (withStore (Just nixbldOnlyStore) (installedSurvey [1]))))
+            `andThen` assertEqual "the owner is Administrators" (Just administratorsSid) (dsOwner (fst bothGroupsStore))
+            `andThen` assertEqual "the list names each group once" [groupSid, fixedOutputGroupSid] (filter (`elem` [groupSid, fixedOutputGroupSid]) (namedBy bothGroupsStore))
+            `andThen` assertEqual "the list of the earlier store names nixbld and not nixfod" ([groupSid], []) (let named = namedBy nixbldOnlyStore in (filter (== groupSid) named, filter (== fixedOutputGroupSid) named)),
     runTest "an install makes the system configuration folder where it is not there, before anything else, and gives a folder that is there and is as it should be kept the list it lacks, never touching the file" $
       let plan = installPlan passwordFile (passwordsFor 1)
        in assertEqual "no folder" (Right (freshWithConfig [MakeConfigFolder configFolder])) (plan (withConfig ConfigAbsent ConfigAbsent))
@@ -1208,6 +1260,32 @@ planTests =
         `andThen` assertEqual "where only the fixed-output pool is installed" ([DeletePasswordFile passwordFile] <> poolRemovals FixedOutputPool [1]) (uninstallPlan (Just passwordFile) (installedPools [(FixedOutputPool, [1])]))
         `andThen` assertEqual "a pool's group that is not nova-nix's is left, and the other pool is removed" (poolRemovals OrdinaryPool []) (uninstallPlan Nothing (onPool FixedOutputPool (\surveyed -> surveyed {psGroup = Group foreignSid "made by hand"}) (installedPools [(OrdinaryPool, [])])))
         `andThen` assertEqual "an uninstall on a domain controller removes nothing of either" [] (uninstallPlan (Just passwordFile) (installedBothSurvey [1] [1]) {svDomain = DomainController}),
+    runTest "an uninstall hands the store's directory back after the file and before any pool's removal, where it has exactly what an install gives it for the groups that are nova-nix's, and leaves it where it has anything else" $
+      let plan = uninstallPlan (Just passwordFile)
+          both = installedBothSurvey [1] [1]
+          withoutHandBack = [DeletePasswordFile passwordFile] <> poolRemovals OrdinaryPool [1] <> poolRemovals FixedOutputPool [1]
+          handedBack = HandBackStoreDirectory storeDirectory
+       in assertEqual "both groups' entries, the owner and the label" ([DeletePasswordFile passwordFile, handedBack [groupSid, fixedOutputGroupSid]] <> poolRemovals OrdinaryPool [1] <> poolRemovals FixedOutputPool [1]) (plan (withStore (Just bothGroupsStore) both))
+            `andThen` assertEqual "the ordinary pool alone, whose entry the store has" ([DeletePasswordFile passwordFile, handedBack [groupSid]] <> poolRemovals OrdinaryPool [1]) (plan (withStore (Just nixbldOnlyStore) (installedPools [(OrdinaryPool, [1])])))
+            `andThen` assertEqual "no store is known" withoutHandBack (plan both)
+            `andThen` assertEqual "no directory" withoutHandBack (plan (withStore Nothing both))
+            `andThen` assertEqual "nixbld's entries alone where both groups are there" withoutHandBack (plan (withStore (Just nixbldOnlyStore) both))
+            `andThen` assertEqual "no label" withoutHandBack (plan (withStore (Just (fst bothGroupsStore, False)) both))
+            `andThen` assertEqual "a store whose owner, list and label are another's" withoutHandBack (plan (withStore (Just previousStore) both))
+            `andThen` assertEqual "the directory of a store that names no group" withoutHandBack (plan (withStore (Just (storeDirectorySecurity [], False)) both))
+            `andThen` assertEqual "a group that is not nova-nix's has no entry of ours" [] (plan (withStore (Just bothGroupsStore) (onPool OrdinaryPool (\surveyed -> surveyed {psGroup = Group foreignSid "made by hand"}) emptySurvey)))
+            `andThen` assertEqual "a domain controller's is not touched" [] (plan (withStore (Just bothGroupsStore) both) {svDomain = DomainController}),
+    runTest "an install over a store's directory and then an uninstall leaves the directory of a store that names no group, which the next install gives its entries again" $
+      let bothPools = [(OrdinaryPool, 1), (FixedOutputPool, 1)]
+          installPlanFor = installPlan passwordFile (passwordsForPools bothPools)
+          afterInstall = fmap (\steps -> applySteps steps (withStore (Just previousStore) emptySurvey)) (installPlanFor (withStore (Just previousStore) emptySurvey))
+          afterUninstall = fmap (\installed -> foldl' (flip applyAction) installed (uninstallPlan (Just passwordFile) installed)) afterInstall
+          namedBy (found, _) = [sid | Just entries <- [dsDacl found], AllowEntry _ _ sid <- entries]
+          layout = svStore <$> afterUninstall
+       in assertEqual "the directory an install gave" (Right (StoreAt storeDirectory (Just bothGroupsStore))) (svStore <$> afterInstall)
+            `andThen` assertEqual "the directory once the groups are gone" (Right (StoreAt storeDirectory (Just (storeDirectorySecurity [], False)))) layout
+            `andThen` assertEqual "no entry names a group" (Right []) (fmap (\after -> [sid | StoreAt _ (Just found) <- [after], sid <- namedBy found, sid `elem` [groupSid, fixedOutputGroupSid]]) layout)
+            `andThen` assertEqual "the next install gives it the layout again" (Right [ResetStoreDirectory storeDirectory]) (fmap (\after -> storeResets (fromRight [] (installPlanFor emptySurvey {svStore = after}))) layout),
     runTest "an uninstall takes the entry from each COM limit that has it, wherever it is, and from no limit that has none or is another's, and says a limit that holds no descriptor is left" $
       let survey limits = withGroup ownGroup emptySurvey {svComLimits = Map.fromList limits}
           later limit = LimitBytes (shadowedLimit limit groupSid)
@@ -1473,6 +1551,7 @@ applyStep staged step survey = case step of
   ReplacePasswordFile _ _ -> survey {svFile = FilePresent (Right staged), svStaged = Nothing}
   MakeConfigFolder folder -> survey {svConfig = ConfigAt folder exactFolder ConfigAbsent []}
   ProtectConfigFolder _ -> survey {svConfig = withFolder exactFolder survey}
+  ResetStoreDirectory dir -> survey {svStore = StoreAt dir (Just (storeDirectorySecurity [sid | pool <- allPools, Just sid <- [Map.lookup pool (ourGroups survey)]], True))}
   where
     withAccount slot@(Slot pool number) = onPool pool (\surveyed -> surveyed {psAccounts = Map.insert number (ownAccountOf slot) (psAccounts surveyed)}) survey
 
@@ -1496,6 +1575,8 @@ applyAction action survey = case action of
   DeleteStagedEntry _ -> survey {svStaged = Nothing}
   DeletePasswordFile _ -> survey {svFile = FileAbsent}
   RestoreConfigFolder _ _ -> survey {svConfig = withFolder plainFolder survey}
+  RestoreStoreDirectory dir _ _ -> survey {svStore = StoreAt dir (Just previousStore)}
+  HandBackStoreDirectory dir _ -> survey {svStore = StoreAt dir (Just (storeDirectorySecurity [], False))}
 
 -- | The system configuration of a survey with this entry in the folder's place,
 -- or none where the machine has none.
@@ -1531,6 +1612,7 @@ effectOf step = case step of
   AddComDeny {} -> Denied
   MakeConfigFolder _ -> ConfigMade
   ProtectConfigFolder _ -> ConfigProtected oldFolderSecurity
+  ResetStoreDirectory _ -> StoreReset noSavedStore
 
 -- | The owner and list the system configuration folder had before it was given
 -- its own, which the model of the machine puts back as 'plainFolder'.
@@ -1660,6 +1742,26 @@ runTests =
                 acted (DeleteStagedFile passwordFile stagedIdentity)
               ]
               trace,
+    runTest "the owner, list and label an install gave the store's directory are put back by the ones it had where a later step fails, with the groups the install knows by then, and an install that is undone leaves the machine as it was" $
+      let bothPools = [(OrdinaryPool, 1), (FixedOutputPool, 1)]
+          survey = withStore (Just previousStore) emptySurvey
+          bothGroups = Map.fromList [(OrdinaryPool, groupSid), (FixedOutputPool, fixedOutputGroupSid)]
+          restoring = RestoreStoreDirectory storeDirectory [groupSid, fixedOutputGroupSid] noSavedStore
+          resetting = ResetStoreDirectory storeDirectory
+          steps = fromRight [] (installPlan passwordFile (passwordsForPools bothPools) survey)
+          (failed, failedTrace) = runWith Nothing (failingAt (ReplacePasswordFile passwordFile Nothing) Unchanged) (const False) steps
+          (broken, brokenTrace) = runWith Nothing (failingAt resetting Unchanged) (const False) steps
+          undone = foldl' (flip applyUndo) (applySteps steps survey) (undosFrom Map.empty steps)
+          taken = filter ("action " `T.isPrefixOf`)
+       in assertEqual "the groups in the order of the pools" [Reverse restoring] (stepUndo bothGroups (StoreReset noSavedStore) resetting)
+            `andThen` assertEqual "the groups known so far" [Reverse (RestoreStoreDirectory storeDirectory [groupSid] noSavedStore)] (stepUndo (Map.singleton OrdinaryPool groupSid) (StoreReset noSavedStore) resetting)
+            `andThen` assertEqual "a reset that changed nothing needs nothing undone" [] (stepUndo bothGroups Unchanged resetting)
+            `andThen` assertEqual "the reset is the last step before the new file replaces the old" [resetting, ReplacePasswordFile passwordFile Nothing] (drop (length steps - 2) steps)
+            `andThen` assertEqual "a failure after it puts the store back first" [acted restoring] (take 1 (taken failedTrace))
+            `andThen` assertEqual "it is undone with the steps before it" True (isLeft failed)
+            `andThen` assertEqual "a reset that fails puts nothing back" [] (filter (== acted restoring) brokenTrace)
+            `andThen` assertEqual "and fails the install" True (isLeft broken)
+            `andThen` assertEqual "the machine an install that is undone left" survey undone,
     runTest "a step that fails in the second pool is undone with every step before it, each by the group of its own pool, the last first" $
       let steps = freshStepsOf [(OrdinaryPool, 1), (FixedOutputPool, 1)]
           failing = MakeAccount (fixedOutputSlot 1) (newPasswordOf (fixedOutputSlot 1))

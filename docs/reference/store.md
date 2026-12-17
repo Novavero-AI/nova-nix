@@ -73,6 +73,10 @@ store directory, readable by Administrators, SYSTEM and the service alone. A
 domain controller, and a group or an account of those names that nova-nix did
 not make, are refused before anything changes. Builds do not yet run as these accounts
 ([The Windows sandbox](../architecture/windows-sandbox.md#the-build-accounts-the-install-makes)).
+The install also gives the store directory the owner, the access list and the
+label of a store the service keeps, which name the build accounts' groups,
+whatever it had before
+([The store's access lists](../architecture/windows-sandbox.md#the-store-directory)).
 
 The install also makes `%ProgramData%\nix`, the folder of the system `nix.conf`,
 and the service stops rather than read a system `nix.conf` that another account
