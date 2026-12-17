@@ -74,13 +74,13 @@
     <text class="title" x="76" y="547">the processes it starts</text>
     <text class="muted" x="76" y="569">as nixbld1, sharing its console</text>
 
-    <!-- A process WMI starts for the build -->
+    <!-- A process started for the build outside its job -->
     <path class="edge" d="M300,582 L300,668" marker-end="url(#edgearrow)"/>
-    <text class="muted" x="312" y="646">WMI's Win32_Process.Create</text>
+    <text class="muted" x="312" y="646">started by another service</text>
     <rect class="process" x="60" y="670" width="308" height="80" rx="6"/>
-    <text class="title" x="76" y="695">a process WMI starts</text>
-    <text class="muted" x="76" y="717">as nixbld1 in session 0, in no job;</text>
-    <text class="muted" x="76" y="737">its logon and station not recorded</text>
+    <text class="title" x="76" y="695">a process started for it</text>
+    <text class="muted" x="76" y="717">as nixbld1, in no job of the build;</text>
+    <text class="muted" x="76" y="737">the sweep ends it</text>
 
     <!-- The sweep -->
     <path class="sweep" d="M60,186 L14,186 L14,700 L58,700" marker-end="url(#mainarrow)"/>
