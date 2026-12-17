@@ -6084,10 +6084,12 @@ testResultPrinterCLI = do
 -- | The user's @nix.conf@ in @NIX_CONFIG_HOME@, as upstream 2.36.0 reads
 -- it: the file there is read in place of the XDG config home's, the XDG
 -- config home's is read when the variable is unset, and an empty one
--- names @nix.conf@ in the working directory.  @pure-eval@ in the file read
--- is what each run sees.  Every place a run reads a config file from is
--- under the test's root, the home and @ZDOTDIR@ included, so the binary is
--- found by @cabal@ first and run by its path.
+-- names @nix.conf@ in the working directory.  The environment
+-- 'isolatedStoreEnvironment' gives reads no user nix.conf at all, so a
+-- test does not see the settings of whoever runs the suite.  @pure-eval@
+-- in the file read is what each run sees.  Every place a run reads a
+-- config file from is under the test's root, the home and @ZDOTDIR@
+-- included, so the binary is found by @cabal@ first and run by its path.
 testNixConfigHomeCLI :: IO [Bool]
 testNixConfigHomeCLI = do
   putStrLn "cli/nix-config-home"
@@ -6109,11 +6111,15 @@ testNixConfigHomeCLI = do
         ]
           ++ [("NIX_CONFIG_HOME", dir) | Just dir <- [nixConfigHome]]
           ++ filter ((`notElem` isolatedNames) . fst) ambient
+      -- The isolated environment, its user file list kept, with the XDG
+      -- config home moved.
+      isolated configHome = environment configHome Nothing ++ filter ((== "NIX_USER_CONF_FILES") . fst) ambient
+      expect label expected cwd configHome nixConfigHome = expectIn label expected cwd (environment configHome nixConfigHome)
       -- What @builtins ? currentSystem@ prints: false under pure-eval.
-      expect label expected cwd configHome nixConfigHome = runTestM label $ do
+      expectIn label expected cwd given = runTestM label $ do
         (code, out, err) <-
           Proc.readCreateProcessWithExitCode
-            ((Proc.proc exe ["eval", "--expr", "builtins ? currentSystem"]) {Proc.env = Just (environment configHome nixConfigHome), Proc.cwd = Just cwd})
+            ((Proc.proc exe ["eval", "--expr", "builtins ? currentSystem"]) {Proc.env = Just given, Proc.cwd = Just cwd})
             ""
         pure $ case (code, lines out) of
           (ExitSuccess, line : _) -> assertEqual label expected line
@@ -6138,7 +6144,8 @@ testNixConfigHomeCLI = do
         expect "with NIX_CONFIG_HOME unset, a nix.conf in the directory it would name is not read" "true" work plainHome Nothing,
         expect "with NIX_CONFIG_HOME unset, the XDG config home's nix.conf is read" "false" work pureHome Nothing,
         expect "NIX_CONFIG_HOME takes the XDG config home's place" "true" work pureHome (Just emptyNixHome),
-        expect "an empty NIX_CONFIG_HOME names nix.conf in the working directory" "false" pureWork plainHome (Just "")
+        expect "an empty NIX_CONFIG_HOME names nix.conf in the working directory" "false" pureWork plainHome (Just ""),
+        expectIn "a test's isolated environment reads no nix.conf from the XDG config home" "true" work (isolated pureHome)
       ]
 
 -- | nix.conf bytes through the binary: an include target, the
