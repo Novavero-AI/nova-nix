@@ -1,7 +1,7 @@
 -- | Tests of the machine-wide COM limits an install denies the build
--- accounts' group ("Nix.Daemon.ComLimit"): the descriptor bytes they edit,
--- the entry they put first and take away again, and the values they
--- refuse.  The bytes are laid out here by a writer of the tests' own, with
+-- accounts' groups ("Nix.Daemon.ComLimit"): the descriptor bytes they edit,
+-- the entries they put ahead of those that allow and take away again, and
+-- the values they refuse.  The bytes are laid out here by a writer of the tests' own, with
 -- the owner, the group and the system access list in any order and
 -- padding between them, as a descriptor may be laid out, so that an edit
 -- that moved a part wrongly leaves a descriptor that no longer reads back.
@@ -11,11 +11,13 @@ module Test.ComLimit
     limitBytesGen,
     bareLimit,
     overreachingLimit,
+    shadowedLimit,
     descriptorHeaderBytes,
     groupSidForLimits,
   )
 where
 
+import Control.Monad (foldM)
 import Data.Bits (shiftR, (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -29,8 +31,8 @@ import Nix.Daemon.ComLimit
     LimitValue (..),
     Removal (..),
     allComLimits,
+    denyEffective,
     denyEntry,
-    denyFirst,
     limitDenyMask,
     limitPlace,
     limitValueName,
@@ -71,6 +73,11 @@ testComLimit = do
 -- write names.
 groupSidForLimits :: Sid
 groupSidForLimits = fromMaybe localSystemSid (sidFromText "S-1-5-21-11-22-33-999")
+
+-- | The SID of a second group in these tests, which no entry the
+-- generators write names.
+otherGroupSidForLimits :: Sid
+otherGroupSidForLimits = fromMaybe localSystemSid (sidFromText "S-1-5-21-11-22-33-998")
 
 -- | A SID: an account's, a well-known one, or one whose authority takes
 -- more than 32 bits, which Windows writes in hexadecimal.
@@ -122,6 +129,10 @@ entryGen = do
   flags <- QC.elements [0, 0, 0, 0x3, 0x10]
   others <- QC.choose (1, 15)
   aceOf kind flags (1 + 2 * others) <$> sidGen
+
+-- | Whether an entry of a COM limit denies.
+isDenial :: ByteString -> Bool
+isDenial entry = BS.indexMaybe entry 0 == Just 1
 
 -- | The entries of a limit.
 entriesGen :: QC.Gen [ByteString]
@@ -181,6 +192,11 @@ overreachingLimit limit = BS.take (BS.length laid - groupPadding) laid
     -- A multiple of four, so that the group starts aligned as Windows lays
     -- out every part.
     groupPadding = 4
+
+-- | A limit as 'bareLimit' holds it, with the entry that denies the group
+-- with the SID after its entries that allow, where it has no effect.
+shadowedLimit :: ComLimit -> Sid -> ByteString
+shadowedLimit limit sid = plainDescriptor (bareEntries limit <> [denyEntry limit sid])
 
 -- | A self-relative descriptor that has an access list.
 plainControl :: Word32
@@ -275,43 +291,63 @@ limitTests =
       property $
         QC.forAll (QC.elements allComLimits) $ \limit ->
           QC.forAll limitBytesGen $ \bytes ->
-            case denyFirst limit groupSidForLimits (LimitBytes bytes) of
+            case denyEffective limit groupSidForLimits (LimitBytes bytes) of
               Left refusal -> QC.counterexample (T.unpack refusal) False
               Right edited ->
                 (entriesOf edited QC.=== denyEntry limit groupSidForLimits : entriesOf bytes)
                   QC..&&. (partsOf edited QC.=== partsOf bytes)
                   QC..&&. (ownerOf edited QC.=== ownerOf bytes)
-                  QC..&&. (limitPlace limit (Just groupSidForLimits) (LimitBytes edited) QC.=== Right EntryFirst)
+                  QC..&&. (limitPlace limit (Just groupSidForLimits) (LimitBytes edited) QC.=== Right EntryEffective)
                   QC..&&. (BS.length edited QC.=== BS.length bytes + BS.length (denyEntry limit groupSidForLimits)),
     runTestM "an entry put first and taken away again leaves the value byte for byte as it was" $
       property $
         QC.forAll (QC.elements allComLimits) $ \limit ->
           QC.forAll limitBytesGen $ \bytes ->
-            (denyFirst limit groupSidForLimits (LimitBytes bytes) >>= undeny limit groupSidForLimits . LimitBytes)
+            (denyEffective limit groupSidForLimits (LimitBytes bytes) >>= undeny limit groupSidForLimits . LimitBytes)
               QC.=== Right (ReplaceValue bytes),
-    runTestM "an entry the value has after another is moved first, the others keep their order, and a value that has it first is not changed" $
+    runTestM "an entry the value has behind one that allows is moved first, the others keep their order, and a value that has it with only entries that deny before it is not changed" $
       property $
         QC.forAll (QC.elements allComLimits) $ \limit ->
           QC.forAll entriesGen $ \before ->
             QC.forAll entriesGen $ \after ->
               let entry = denyEntry limit groupSidForLimits
+                  effective = all isDenial before
                in QC.forAll (descriptorWith (before <> [entry] <> after)) $ \bytes ->
-                    case denyFirst limit groupSidForLimits (LimitBytes bytes) of
+                    case denyEffective limit groupSidForLimits (LimitBytes bytes) of
                       Left refusal -> QC.counterexample (T.unpack refusal) False
                       Right moved ->
-                        (limitPlace limit (Just groupSidForLimits) (LimitBytes bytes) QC.=== Right (if null before then EntryFirst else EntryLater))
-                          QC..&&. (limitPlace limit (Just groupSidForLimits) (LimitBytes moved) QC.=== Right EntryFirst)
-                          QC..&&. (entriesOf moved QC.=== entry : (before <> after))
+                        (limitPlace limit (Just groupSidForLimits) (LimitBytes bytes) QC.=== Right (if effective then EntryEffective else EntryShadowed))
+                          QC..&&. (limitPlace limit (Just groupSidForLimits) (LimitBytes moved) QC.=== Right EntryEffective)
+                          QC..&&. (entriesOf moved QC.=== (if effective then before <> [entry] <> after else entry : (before <> after)))
                           QC..&&. (partsOf moved QC.=== partsOf bytes)
-                          QC..&&. (if null before then moved QC.=== bytes else QC.property True),
+                          QC..&&. (if effective then moved QC.=== bytes else QC.property True),
+    runTestM "the entries of two groups are both in effect, whichever goes first, and taking them away in either order leaves the value as it was" $
+      property $
+        QC.forAll (QC.elements allComLimits) $ \limit ->
+          QC.forAll limitBytesGen $ \bytes ->
+            let put value sid = denyEffective limit sid (LimitBytes value)
+                placeOf value sid = limitPlace limit (Just sid) (LimitBytes value)
+                takeAway value sid = editedOr value <$> undeny limit sid (LimitBytes value)
+                editedOr value removal = case removal of
+                  ReplaceValue edited -> edited
+                  NothingToRemove -> value
+                groups = [groupSidForLimits, otherGroupSidForLimits]
+                placed = foldM put bytes
+                effectiveIn value = traverse (placeOf value) groups
+             in QC.conjoin
+                  [ QC.counterexample ("put in the order " <> show order) (fmap effectiveIn (placed order) QC.=== Right (Right [EntryEffective, EntryEffective]))
+                      QC..&&. QC.counterexample ("put again, in the order " <> show order) ((placed order >>= \value -> foldM put value order) QC.=== placed order)
+                      QC..&&. QC.counterexample ("taken away in the order " <> show order) ((placed order >>= \value -> foldM takeAway value order) QC.=== Right bytes)
+                  | order <- [groups, reverse groups]
+                  ],
     runTestM "a value that is absent is refused, naming it and the way to make it, by an install, and has nothing to take away" $
       property $
         QC.forAll (QC.elements allComLimits) $ \limit ->
-          let refusals = [fromLeft "" (limitPlace limit (Just groupSidForLimits) LimitAbsent), fromLeft "" (denyFirst limit groupSidForLimits LimitAbsent)]
+          let refusals = [fromLeft "" (limitPlace limit (Just groupSidForLimits) LimitAbsent), fromLeft "" (denyEffective limit groupSidForLimits LimitAbsent)]
            in QC.conjoin [QC.counterexample (T.unpack refusal) (all (`T.isInfixOf` refusal) [limitValueName limit, "is absent", "Component Services", "Edit Limits", "'nova-nix daemon install' again"]) | refusal <- refusals]
                 QC..&&. (undeny limit groupSidForLimits LimitAbsent QC.=== Right NothingToRemove),
-    runTest "the limits keep the group out only where its entry is first in both and no policy sets either, and each way they fail is named" $
-      let installed limit = fromRight BS.empty (denyFirst limit groupSidForLimits (LimitBytes (bareLimit limit)))
+    runTest "the limits keep the group out only where its entry has effect in both and no policy sets either, and each way they fail is named" $
+      let installed limit = fromRight BS.empty (denyEffective limit groupSidForLimits (LimitBytes (bareLimit limit)))
           later limit = plainDescriptor [aceOf 0 0 0x1F administratorsSid, denyEntry limit groupSidForLimits]
           held values limit = maybe LimitAbsent LimitBytes (lookup limit values)
           refusal values policy = limitsRefusal groupSidForLimits (held values) (`elem` policy)
@@ -319,7 +355,7 @@ limitTests =
           named limit text = maybe False (\reason -> all (`T.isInfixOf` reason) [limitValueName limit, text])
        in assertEqual "an install's own entries" Nothing (refusal both [])
             `andThen` assertEqual "no entry in a value" True (named LaunchLimit "holds no entry" (refusal [(LaunchLimit, bareLimit LaunchLimit), (AccessLimit, installed AccessLimit)] []))
-            `andThen` assertEqual "the entry after another" True (named AccessLimit "not first" (refusal [(LaunchLimit, installed LaunchLimit), (AccessLimit, later AccessLimit)] []))
+            `andThen` assertEqual "the entry after another" True (named AccessLimit "after an entry that allows" (refusal [(LaunchLimit, installed LaunchLimit), (AccessLimit, later AccessLimit)] []))
             `andThen` assertEqual "a value that is absent" True (named LaunchLimit "is absent" (refusal [(AccessLimit, installed AccessLimit)] []))
             `andThen` assertEqual "a value that is no descriptor" True (named AccessLimit "MachineAccessRestriction" (refusal [(LaunchLimit, installed LaunchLimit), (AccessLimit, BS.empty)] []))
             `andThen` assertEqual "a policy value" True (named LaunchLimit "Group Policy sets" (refusal both [LaunchLimit]))
@@ -343,7 +379,7 @@ limitTests =
           good = plainDescriptor [aceOf 0 0 0x1F administratorsSid]
           refusalOf bytes = fromLeft "" (limitPlace limit (Just groupSidForLimits) (LimitBytes bytes))
           mentions needle bytes = T.isInfixOf needle (refusalOf bytes)
-          unchanged bytes = isLeft (denyFirst limit groupSidForLimits (LimitBytes bytes)) && isLeft (undeny limit groupSidForLimits (LimitBytes bytes))
+          unchanged bytes = isLeft (denyEffective limit groupSidForLimits (LimitBytes bytes)) && isLeft (undeny limit groupSidForLimits (LimitBytes bytes))
           withControl flags = descriptorOf flags [(DaclPart, Just (aclBytes [] 0), 0)]
           withEntries = plainDescriptor
           nullDacl = BS.take 16 good <> littleEndian 4 0 <> BS.drop 20 good
@@ -383,8 +419,8 @@ limitTests =
       let limit = AccessLimit
           crowded = plainDescriptor (replicate 3276 (aceOf 0 0 0x7 localSystemSid))
        in assertEqual "another type" True (either (T.isInfixOf "not a binary value") (const False) (limitPlace limit Nothing (LimitOtherType 1)))
-            `andThen` assertEqual "refused to change" True (isLeft (denyFirst limit groupSidForLimits (LimitOtherType 4)))
-            `andThen` assertEqual "a list too large for another entry" True (either (T.isInfixOf "too large") (const False) (denyFirst limit groupSidForLimits (LimitBytes crowded)))
+            `andThen` assertEqual "refused to change" True (isLeft (denyEffective limit groupSidForLimits (LimitOtherType 4)))
+            `andThen` assertEqual "a list too large for another entry" True (either (T.isInfixOf "too large") (const False) (denyEffective limit groupSidForLimits (LimitBytes crowded)))
             `andThen` assertEqual "an absent value is refused whether or not there is a group" True (isLeft (limitPlace limit Nothing LimitAbsent)),
     runTest "the entry denies every right of its limit, and the limits are the values COM reads" $
       assertEqual "launch" 0x1F (limitDenyMask LaunchLimit)

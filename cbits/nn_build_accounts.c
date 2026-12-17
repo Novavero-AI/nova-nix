@@ -996,10 +996,31 @@ static int denial_at(PACL dacl, WORD index, PSID group, DWORD mask) {
          is_denial((const ACE_HEADER *)ace, group, mask);
 }
 
-/* Whether the entry that denies the group the access in MASK is the first
- * of the list: an entry after one that allows the group has no effect. */
-static int leads_with_denial(PACL dacl, PSID group, DWORD mask) {
-  return dacl->AceCount > 0 && denial_at(dacl, 0, group, mask);
+/* Whether the entry at INDEX of the list denies some account something. */
+static int is_any_denial(PACL dacl, WORD index) {
+  void *ace = NULL;
+
+  return GetAce(dacl, index, &ace) &&
+         ((const ACE_HEADER *)ace)->AceType == ACCESS_DENIED_ACE_TYPE;
+}
+
+/* Whether the entry that denies the group the access in MASK has effect: it
+ * is in the list and every entry before it denies, as an entry after one
+ * that allows the group has none.  An entry that denies another account
+ * takes nothing from it, so the entries of two groups sit one behind the
+ * other. */
+static int denial_has_effect(PACL dacl, PSID group, DWORD mask) {
+  WORD i;
+
+  for (i = 0; i < dacl->AceCount; i++) {
+    if (denial_at(dacl, i, group, mask)) {
+      return 1;
+    }
+    if (!is_any_denial(dacl, i)) {
+      return 0;
+    }
+  }
+  return 0;
 }
 
 /* Whether the list holds the entry that denies the group the access in
@@ -1160,10 +1181,10 @@ unsigned long nn_build_deny_present(const wchar_t *path, const wchar_t *sid,
   if (sid != NULL) {
     error = sid_from_text(sid, &group, failed);
     if (error == ERROR_SUCCESS) {
-      *present = leads_with_denial(dacl, group, (DWORD)mask)
-                     ? NN_BUILD_DENY_FIRST
+      *present = denial_has_effect(dacl, group, (DWORD)mask)
+                     ? NN_BUILD_DENY_EFFECTIVE
                      : has_denial(dacl, group, (DWORD)mask)
-                           ? NN_BUILD_DENY_LATER
+                           ? NN_BUILD_DENY_SHADOWED
                            : NN_BUILD_DENY_NONE;
       LocalFree(group);
     }
@@ -1173,9 +1194,9 @@ unsigned long nn_build_deny_present(const wchar_t *path, const wchar_t *sid,
 }
 
 /* Put the entry that denies the group SID the access in MASK first in the
- * list of the directory PATH where ADD is not 0, wherever the list has it,
- * and take it from the list where ADD is 0.  A list that is as it should be
- * is not written. */
+ * list of the directory PATH where ADD is not 0 and the list has none that
+ * has effect, wherever the list has it, and take it from the list where ADD
+ * is 0.  A list that is as it should be is not written. */
 static unsigned long edit_denial(const wchar_t *path, const wchar_t *sid,
                                  unsigned long mask, int add,
                                  const char **failed) {
@@ -1196,7 +1217,7 @@ static unsigned long edit_denial(const wchar_t *path, const wchar_t *sid,
   if (error == ERROR_SUCCESS) {
     error = read_dacl(directory, &descriptor, &dacl, &control, failed);
     if (error == ERROR_SUCCESS) {
-      int needed = add ? !leads_with_denial(dacl, group, (DWORD)mask)
+      int needed = add ? !denial_has_effect(dacl, group, (DWORD)mask)
                        : has_denial(dacl, group, (DWORD)mask);
 
       if (needed) {

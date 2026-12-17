@@ -54,9 +54,10 @@
 --
 -- * Entries in the access control lists of four directories that every
 --   account may create in, which deny the group creating a file or a
---   subdirectory there ('DenyTarget', 'denyMask').  Each entry is first in
---   its list, since one after an entry that allows the group has no
---   effect, applies to its directory alone and is passed to nothing.  A
+--   subdirectory there ('DenyTarget', 'denyMask').  Each entry is put first
+--   in its list, since one after an entry that allows the group has no
+--   effect, and one with only entries that deny before it has, applies to
+--   its directory alone and is passed to nothing.  A
 --   subdirectory of ProgramData, of @Windows\\Temp@ or of Public keeps the
 --   right to create that it inherited for Users from that directory, which
 --   an account of the group holds through Users, so the entry covers the
@@ -104,9 +105,10 @@
 --   the access limit, that denies the group every COM right the limit
 --   knows ("Nix.Daemon.ComLimit").  COM checks both before a server's own
 --   access list, so a process of a build account cannot ask WMI to start a
---   process outside the build's job.  Each entry is first in its list and
---   every other byte of the value is kept.  A value that is absent, and a value Group Policy
---   sets, which COM reads in place of this one, an install refuses.
+--   process outside the build's job.  Each entry is put ahead of every entry
+--   that allows, and every other byte of the value is kept.  A value that is
+--   absent, and a value Group Policy sets, which COM reads in place of this
+--   one, an install refuses.
 --
 -- A group or an account of these names that nova-nix did not make is never
 -- touched: the comment is what says who made one, and an install that finds
@@ -303,7 +305,7 @@ import Foreign.Marshal.Array (advancePtr, allocaArray, lengthArray0, peekArray, 
 import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
-import Nix.Daemon.ComLimit (Removal (..), denyFirst, limitsRefusal, oleKey, policyKey, undeny)
+import Nix.Daemon.ComLimit (Removal (..), denyEffective, limitsRefusal, oleKey, policyKey, undeny)
 import Nix.Store.Access (configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, inspectConfigEntry, passwordFileSddl, protectConfigFolder, restoreConfigFolder, sidFromText)
 import Nix.Store.TreeWalk (heldOpenOfStatus)
 import Nix.Store.Win32Path (win32FilePath)
@@ -589,11 +591,11 @@ denyTargetName WindowsTemp = "the Windows temporary directory"
 -- | Where in the access list of a directory the entry that denies the group
 -- is.
 data DenyPlace
-  = -- | First, where it has effect.
-    DenyFirst
-  | -- | After another entry, where an entry that allows the group what it
-    -- denies leaves it without effect.
-    DenyLater
+  = -- | With only entries that deny before it, where it has effect.
+    DenyEffective
+  | -- | After an entry that does not deny, where an entry that allows the
+    -- group what it denies leaves it without effect.
+    DenyShadowed
   deriving (Eq, Show)
 
 -- | What holds a local name: its SID, which is how a later step is sure it
@@ -860,12 +862,13 @@ data Step
     GrantRights ![LogonRight]
   | -- | Deny the group creating in a directory, where the directory's list
     -- had the entry that does so at this place, or none.  An entry the list
-    -- had is put first and is not the install's to take away again.
+    -- had behind an entry that does not deny is put first and is not the
+    -- install's to take away again.
     AddDeny !DenyTarget !(Maybe DenyPlace)
-  | -- | Deny the group every right of a COM limit, by the entry that is
-    -- first in its list, where the limit had the entry at this place.  An
-    -- entry the limit had is put first and is not the install's to take
-    -- away again.
+  | -- | Deny the group every right of a COM limit, by an entry that has
+    -- effect, where the limit had the entry at this place.  An entry the
+    -- limit had behind an entry that allows is put first and is not the
+    -- install's to take away again.
     AddComDeny !ComLimit !EntryPlace
   | -- | Make the account of this number, with this password.
     MakeAccount !Int !Password
@@ -1126,8 +1129,8 @@ installSteps file passwords survey =
     <> [StagePasswordFile file (Map.toAscList passwords)]
     <> [MakeGroup | svGroup survey == Vacant]
     <> [GrantRights missingRights | not (null missingRights)]
-    <> [AddDeny target before | target <- allDenyTargets, let before = Map.lookup target (svDenied survey), before /= Just DenyFirst]
-    <> [AddComDeny limit place | limit <- allComLimits, Right place <- [limitPlace limit (ourGroup (svGroup survey)) (limitValueOf limit survey)], place /= EntryFirst]
+    <> [AddDeny target before | target <- allDenyTargets, let before = Map.lookup target (svDenied survey), before /= Just DenyEffective]
+    <> [AddComDeny limit place | limit <- allComLimits, Right place <- [limitPlace limit (ourGroup (svGroup survey)) (limitValueOf limit survey)], place /= EntryEffective]
     <> [accountStep number password | (number, password) <- Map.toAscList passwords]
     <> [DropAccount number sid | (number, occupant) <- Map.toAscList (svAccounts survey), number `Map.notMember` passwords, Just sid <- [ourAccount occupant]]
     <> [ReplacePasswordFile file previous]
@@ -1217,7 +1220,7 @@ uninstallPlan file survey
     stagedRemoval path StagedLinkOrDirectory = DeleteStagedEntry path
     groupSids = maybeToList (ourGroup (svGroup survey))
     comActions sid limit = case (limitPlace limit (Just sid) value, value) of
-      (Right place, _) | place `elem` [EntryFirst, EntryLater] -> [RemoveComDeny sid limit]
+      (Right place, _) | place `elem` [EntryEffective, EntryShadowed] -> [RemoveComDeny sid limit]
       (Left reason, LimitBytes _) -> [LeaveComLimit limit (reason <> "; an entry that denies the group may be in it")]
       _ -> []
       where
@@ -1494,7 +1497,7 @@ checkBuildAccounts :: SlotCount -> FilePath -> Maybe ConfigPlaces -> IO (Either 
 
 -- | Why the build accounts' group with the SID given is not kept from
 -- asking COM to start a server by the machine's COM limits, or 'Nothing'
--- where it is: the entry that denies it is first in both limits and Group
+-- where it is: the entry that denies it has effect in both limits and Group
 -- Policy sets neither, as an install leaves them
 -- ('Nix.Daemon.ComLimit.limitsRefusal').  The registry is read now, each
 -- time, and a registry that cannot be read is a refusal that says so.  POSIX
@@ -1559,11 +1562,11 @@ limitPolicySet :: MachineKey -> ComLimit -> IO Bool
 -- | The path of a directory the group is denied creating in.
 denyDirectory :: DenyTarget -> IO FilePath
 
--- | Put the entry that denies the group with the SID every right first in
--- a COM limit, which the value the registry holds now is changed to carry.
--- A limit with no value is refused, as the install refuses it.  The
--- registry is written as the install does, and 'removeLimitEntry' undoes
--- it.  Windows only: POSIX throws.
+-- | Put the entry that denies the group with the SID every right ahead of
+-- every entry that allows in a COM limit, which the value the registry
+-- holds now is changed to carry.  A limit with no value is refused, as the
+-- install refuses it.  The registry is written as the install does, and
+-- 'removeLimitEntry' undoes it.  Windows only: POSIX throws.
 addLimitEntry :: ComLimit -> Sid -> IO ()
 
 -- | Take the entry that denies the group with the SID out of a COM limit,
@@ -1818,18 +1821,18 @@ denyState group target = do
         | otherwise -> failure failedOut code
 
 -- | Where the entry is, given the answer of @nn_build_deny_present@
--- (@NN_BUILD_DENY_NONE@, @NN_BUILD_DENY_FIRST@ and @NN_BUILD_DENY_LATER@),
+-- (@NN_BUILD_DENY_NONE@, @NN_BUILD_DENY_EFFECTIVE@ and @NN_BUILD_DENY_SHADOWED@),
 -- or an error for an answer it does not have.
 denyPlace :: CInt -> Either Text (Maybe DenyPlace)
 denyPlace answer
   | answer == placeNone = Right Nothing
-  | answer == placeFirst = Right (Just DenyFirst)
-  | answer == placeLater = Right (Just DenyLater)
+  | answer == placeEffective = Right (Just DenyEffective)
+  | answer == placeShadowed = Right (Just DenyShadowed)
   | otherwise = Left ("nn_build_deny_present answered a place it does not have: " <> T.pack (show answer))
   where
     placeNone = 0
-    placeFirst = 1
-    placeLater = 2
+    placeEffective = 1
+    placeShadowed = 2
 
 -- | @ERROR_DIRECTORY@ (winerror.h): the path is no directory, or is a link,
 -- which is not opened through.
@@ -2107,7 +2110,7 @@ writeLimit key limit bytes =
   withKeyPath key $ \keyPath -> withCWString (T.unpack (limitValueName limit)) $ \name -> BS.useAsCStringLen bytes $ \(held, size) ->
     checked (c_com_write keyPath name (castPtr held) (fromIntegral size))
 
-addLimitEntry limit sid = changeLimit limit (denyFirst limit sid)
+addLimitEntry limit sid = changeLimit limit (denyEffective limit sid)
 
 removeLimitEntry limit sid = do
   current <- readLimit oleKey limit

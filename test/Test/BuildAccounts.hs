@@ -103,7 +103,7 @@ import Nix.Daemon.ComLimit
     LimitValue (..),
     Removal (..),
     allComLimits,
-    denyFirst,
+    denyEffective,
     limitPlace,
     oleKeyName,
     policyKeyName,
@@ -134,7 +134,7 @@ import System.Exit (exitFailure)
 import System.FilePath ((</>))
 import System.IO.Error (doesNotExistErrorType, mkIOError)
 import qualified System.Info as Info
-import Test.ComLimit (bareLimit, limitBytesGen)
+import Test.ComLimit (bareLimit, limitBytesGen, shadowedLimit)
 import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 #if defined(mingw32_HOST_OS)
@@ -388,7 +388,7 @@ installedSurvey numbers =
       svGroup = ownGroup,
       svAccounts = Map.fromList [(number, ownAccount number) | number <- numbers],
       svRights = Set.fromList allRights,
-      svDenied = Map.fromList [(target, DenyFirst) | target <- allDenyTargets],
+      svDenied = Map.fromList [(target, DenyEffective) | target <- allDenyTargets],
       svFaults = Map.empty,
       svComLimits = Map.fromList [(limit, LimitBytes (installedLimit limit)) | limit <- allComLimits],
       svComPolicy = Set.empty,
@@ -399,9 +399,9 @@ installedSurvey numbers =
 
 -- | The value a COM limit has where an install wrote it on a machine whose
 -- limit was 'bareLimit': that value with the entry that denies the group
--- first.
+-- ahead of the entries that allow.
 installedLimit :: ComLimit -> BS.ByteString
-installedLimit limit = fromRight BS.empty (denyFirst limit groupSid (LimitBytes (bareLimit limit)))
+installedLimit limit = fromRight BS.empty (denyEffective limit groupSid (LimitBytes (bareLimit limit)))
 
 -- | What the registry holds for a COM limit in a survey.
 limitOf :: ComLimit -> Survey -> LimitValue
@@ -712,12 +712,12 @@ planTests =
        in assertEqual "lacking" (Right [stageStep 1, unknown, ReplacePasswordFile passwordFile (Just [])]) (installPlan passwordFile (passwordsFor 1) lacking)
             `andThen` assertEqual "absent" (Right [stageStep 1, unknown, ReplacePasswordFile passwordFile Nothing]) (installPlan passwordFile (passwordsFor 1) absent),
     runTest "an install grants only the rights the group lacks, and denies only the directories that have no entry" $
-      let partial = (installedSurvey [1]) {svRights = Set.fromList [BatchLogon], svDenied = Map.fromList [(DriveRoot, DenyFirst), (WindowsTemp, DenyFirst)]}
+      let partial = (installedSurvey [1]) {svRights = Set.fromList [BatchLogon], svDenied = Map.fromList [(DriveRoot, DenyEffective), (WindowsTemp, DenyEffective)]}
        in assertEqual "the rest" (Right [stageStep 1, GrantRights [DenyInteractiveLogon, DenyNetworkLogon, DenyRemoteInteractiveLogon, DenyServiceLogon], AddDeny ProgramData Nothing, AddDeny PublicFolder Nothing, resetStep 1, replaceOver [1]]) (installPlan passwordFile (passwordsFor 1) partial),
-    runTest "an install denies the group in each COM limit that does not have the entry first, and says where the limit had it" $
+    runTest "an install denies the group in each COM limit that does not have the entry in effect, and says where the limit had it" $
       let limitsAre launch access = (installedSurvey [1]) {svComLimits = Map.fromList [(LaunchLimit, launch), (AccessLimit, access)]}
           bare limit = LimitBytes (bareLimit limit)
-          later limit = LimitBytes (fromRight BS.empty (denyFirst limit groupSid (bare limit) >>= denyFirst limit foreignSid . LimitBytes))
+          later limit = LimitBytes (shadowedLimit limit groupSid)
           comSteps survey = [step | step@(AddComDeny _ _) <- fromRight [] (installPlan passwordFile (passwordsFor 1) survey)]
           missing = [AddComDeny LaunchLimit EntryMissing, AddComDeny AccessLimit EntryMissing]
           -- Both limits hold the entry of the group an install made before.
@@ -725,8 +725,8 @@ planTests =
           gone = emptySurvey {svComLimits = oldEntries}
           remade = emptySurvey {svGroup = Group foreignSid groupComment, svComLimits = oldEntries}
        in assertEqual "values without the entry" missing (comSteps (limitsAre (bare LaunchLimit) (bare AccessLimit)))
-            `andThen` assertEqual "the entry after another's" [AddComDeny LaunchLimit EntryLater] (comSteps (limitsAre (later LaunchLimit) (LimitBytes (installedLimit AccessLimit))))
-            `andThen` assertEqual "the entry first in both" [] (comSteps (installedSurvey [1]))
+            `andThen` assertEqual "the entry after an entry that allows" [AddComDeny LaunchLimit EntryShadowed] (comSteps (limitsAre (later LaunchLimit) (LimitBytes (installedLimit AccessLimit))))
+            `andThen` assertEqual "the entry in effect in both" [] (comSteps (installedSurvey [1]))
             `andThen` assertEqual "an entry on the SID of a group that is gone is not the group's" missing (comSteps gone)
             `andThen` assertEqual "an entry on the SID a group had before it was made again is not the group's" missing (comSteps remade),
     runTest "an install is refused where Group Policy sets a COM limit, a limit is absent or a limit cannot take the entry, and plans nothing" $
@@ -942,12 +942,12 @@ planTests =
         `andThen` assertEqual "even where it holds none of ours" [RevokeAllRights groupSid, DeleteGroup groupSid] (uninstallPlan (Just passwordFile) emptySurvey {svGroup = ownGroup}),
     runTest "an uninstall takes the entry from each COM limit that has it, wherever it is, and from no limit that has none or is another's, and says a limit that holds no descriptor is left" $
       let survey limits = emptySurvey {svGroup = ownGroup, svComLimits = Map.fromList limits}
-          later limit = LimitBytes (fromRight BS.empty (denyFirst limit groupSid (LimitBytes (bareLimit limit)) >>= denyFirst limit foreignSid . LimitBytes))
+          later limit = LimitBytes (shadowedLimit limit groupSid)
           removals limits = uninstallPlan (Just passwordFile) (survey limits)
           groupRemovals = [RevokeAllRights groupSid, DeleteGroup groupSid]
           unreadableIn limit = fromLeft "" (limitPlace limit (Just groupSid) (LimitBytes BS.empty)) <> "; an entry that denies the group may be in it"
           unreadable = unreadableIn LaunchLimit
-       in assertEqual "first and after another" ([RemoveComDeny groupSid LaunchLimit, RemoveComDeny groupSid AccessLimit] <> groupRemovals) (removals [(LaunchLimit, LimitBytes (installedLimit LaunchLimit)), (AccessLimit, later AccessLimit)])
+       in assertEqual "in effect, and after an entry that allows" ([RemoveComDeny groupSid LaunchLimit, RemoveComDeny groupSid AccessLimit] <> groupRemovals) (removals [(LaunchLimit, LimitBytes (installedLimit LaunchLimit)), (AccessLimit, later AccessLimit)])
             `andThen` assertEqual "no entry, another type, no descriptor" groupRemovals (removals [(LaunchLimit, LimitBytes (bareLimit LaunchLimit)), (AccessLimit, LimitOtherType 1)])
             `andThen` assertEqual "bytes that are no descriptor may hold the entry, so the limit is left and said to be" ([LeaveComLimit LaunchLimit unreadable] <> groupRemovals) (removals [(LaunchLimit, LimitBytes BS.empty)])
             `andThen` assertEqual "and so is each other limit that holds such bytes, beside one that has the entry" ([RemoveComDeny groupSid LaunchLimit, LeaveComLimit AccessLimit (unreadableIn AccessLimit)] <> groupRemovals) (removals [(LaunchLimit, LimitBytes (installedLimit LaunchLimit)), (AccessLimit, LimitBytes BS.empty)])
@@ -980,9 +980,9 @@ planTests =
             `andThen` assertEqual "no state directory" [Nothing, Nothing] [entryOf StateMissing, entryOf StateNotADirectory]
             `andThen` assertEqual "from the statuses of the call, a link and a directory" (Right [Just StagedLinkOrDirectory, Just StagedLinkOrDirectory]) (traverse (\status -> entryOf <$> fileStateOf status 0 Unread) [5, 4]),
     runTest "an uninstall removes the entry that denies the group wherever it is in a list, and an install puts it first" $
-      let behind = emptySurvey {svGroup = ownGroup, svDenied = Map.fromList [(DriveRoot, DenyLater), (WindowsTemp, DenyFirst)]}
+      let behind = emptySurvey {svGroup = ownGroup, svDenied = Map.fromList [(DriveRoot, DenyShadowed), (WindowsTemp, DenyEffective)]}
        in assertEqual "both removed" [RemoveDeny groupSid DriveRoot, RemoveDeny groupSid WindowsTemp, RevokeAllRights groupSid, DeleteGroup groupSid] (uninstallPlan (Just passwordFile) behind)
-            `andThen` assertEqual "the one that is not first is put first, and the plan says where the list had it" [AddDeny DriveRoot (Just DenyLater), AddDeny ProgramData Nothing, AddDeny PublicFolder Nothing] [step | step@(AddDeny _ _) <- fromRight [] (installPlan passwordFile (passwordsFor 1) behind)],
+            `andThen` assertEqual "the one that is not in effect is put first, and the plan says where the list had it" [AddDeny DriveRoot (Just DenyShadowed), AddDeny ProgramData Nothing, AddDeny PublicFolder Nothing] [step | step@(AddDeny _ _) <- fromRight [] (installPlan passwordFile (passwordsFor 1) behind)],
     runTest "an uninstall leaves a group and accounts that nova-nix did not make, and what is denied them" $
       let others = (installedSurvey []) {svGroup = Group foreignSid "made by hand", svAccounts = Map.fromList [(1, Account foreignSid "someone's"), (2, ownAccount 2), (3, Group foreignSid "a group")]}
        in assertEqual "only its own account" [DeletePasswordFile passwordFile, DeleteAccount 2 (accountSid 2)] (uninstallPlan (Just passwordFile) others)
@@ -1004,17 +1004,17 @@ planTests =
     runTest "an entry that denies the group is removed by the undo only where this run wrote it" $
       let undoOf before effect = stepUndo (Just groupSid) effect (AddDeny ProgramData before)
        in assertEqual "written by this run" [Reverse (RemoveDeny groupSid ProgramData)] (undoOf Nothing Denied)
-            `andThen` assertEqual "the list had it, after another entry, and the run put it first" [] (undoOf (Just DenyLater) Denied)
-            `andThen` assertEqual "the list had it first" [] (undoOf (Just DenyFirst) Denied)
+            `andThen` assertEqual "the list had it, after an entry that does not deny, and the run put it first" [] (undoOf (Just DenyShadowed) Denied)
+            `andThen` assertEqual "the list had it in effect" [] (undoOf (Just DenyEffective) Denied)
             `andThen` assertEqual "the step failed, and wrote nothing" [] (undoOf Nothing Unchanged)
-            `andThen` assertEqual "the step failed over an entry the list had" [] (undoOf (Just DenyLater) Unchanged),
+            `andThen` assertEqual "the step failed over an entry the list had" [] (undoOf (Just DenyShadowed) Unchanged),
     runTest "an entry in a COM limit is removed by the undo only where this run wrote it, and a step that fails says what it was doing" $
       let undoOf before effect = stepUndo (Just groupSid) effect (AddComDeny LaunchLimit before)
           steps = [MakeGroup, AddComDeny LaunchLimit EntryMissing, MakeAccount 1 (passwordOf 1)]
           (result, trace) = runWith Nothing (failingAt (AddComDeny LaunchLimit EntryMissing) Unchanged) (const False) steps
        in assertEqual "written beside the others' entries" [Reverse (RemoveComDeny groupSid LaunchLimit)] (undoOf EntryMissing Denied)
-            `andThen` assertEqual "the limit had it after another's, and the run put it first" [] (undoOf EntryLater Denied)
-            `andThen` assertEqual "the limit had it first" [] (undoOf EntryFirst Denied)
+            `andThen` assertEqual "the limit had it after an entry that allows, and the run put it first" [] (undoOf EntryShadowed Denied)
+            `andThen` assertEqual "the limit had it in effect" [] (undoOf EntryEffective Denied)
             `andThen` assertEqual "the step failed, and wrote nothing" [] (undoOf EntryMissing Unchanged)
             `andThen` assertEqual "no group, no entry to take away" [] (stepUndo Nothing Denied (AddComDeny LaunchLimit EntryMissing))
             `andThen` assertEqual "what it says" (Left "denying the group nixbld every right that MachineLaunchRestriction limits: it broke; the changes made to the build accounts were undone") result
@@ -1070,7 +1070,7 @@ installedGen = do
   group <- QC.elements [Vacant, ownGroup]
   let ours = group /= Vacant
   rights <- if ours then QC.sublistOf allRights else pure []
-  denied <- if ours then traverse (\target -> (,) target <$> QC.elements [DenyFirst, DenyLater]) =<< QC.sublistOf allDenyTargets else pure []
+  denied <- if ours then traverse (\target -> (,) target <$> QC.elements [DenyEffective, DenyShadowed]) =<< QC.sublistOf allDenyTargets else pure []
   mine <- QC.sublistOf [1 .. accountRange]
   held <- QC.sublistOf [1 .. accountRange]
   file <- QC.elements [FileAbsent, FilePresent (Right (oldEntriesOf held))]
@@ -1101,19 +1101,21 @@ configGen = do
 
 -- | What a COM limit holds on a machine an install may have been finished
 -- on: a value of another's and, where nova-nix's group is there, that
--- value with the entry that denies it first, or after another entry.
+-- value with the entry that denies it ahead of the entries that allow, or
+-- after them.
 installedLimitGen :: Bool -> ComLimit -> QC.Gen LimitValue
 installedLimitGen ours limit = do
   base <- plainLimitGen
-  shape <- if ours then QC.elements [Bare, First, Later] else pure Bare
+  shape <- if ours then QC.elements [Bare, Effective, Shadowed] else pure Bare
   pure $ case shape of
     Bare -> base
-    First -> either (const base) LimitBytes (denyFirst limit groupSid base)
-    -- Another's entry put first, so that the group's is after it.
-    Later -> either (const base) LimitBytes (denyFirst limit groupSid base >>= denyFirst limit foreignSid . LimitBytes)
+    Effective -> either (const base) LimitBytes (denyEffective limit groupSid base)
+    -- The group's entry after an entry that allows, which leaves it
+    -- without effect.
+    Shadowed -> LimitBytes (shadowedLimit limit groupSid)
 
 -- | How a value holds the entry that denies the group.
-data LimitShape = Bare | First | Later
+data LimitShape = Bare | Effective | Shadowed
   deriving (Eq, Show)
 
 -- | The value of another's.
@@ -1158,8 +1160,8 @@ applyStep staged step survey = case step of
   StagePasswordFile _ _ -> survey {svStaged = Just (StagedFile stagedIdentity)}
   MakeGroup -> survey {svGroup = ownGroup}
   GrantRights rights -> survey {svRights = svRights survey <> Set.fromList rights}
-  AddDeny target _ -> survey {svDenied = Map.insert target DenyFirst (svDenied survey)}
-  AddComDeny limit _ -> either (const survey) (\bytes -> withLimit limit (LimitBytes bytes) survey) (denyFirst limit groupSid (limitOf limit survey))
+  AddDeny target _ -> survey {svDenied = Map.insert target DenyEffective (svDenied survey)}
+  AddComDeny limit _ -> either (const survey) (\bytes -> withLimit limit (LimitBytes bytes) survey) (denyEffective limit groupSid (limitOf limit survey))
   MakeAccount number _ -> withAccount number
   ResetAccount _ number _ _ _ -> withAccount number
   DropAccount number _ -> survey {svAccounts = Map.delete number (svAccounts survey)}
@@ -1399,7 +1401,7 @@ runTests =
           (result, _) = runWith (Just groupSid) (failingAt (MakeAccount 1 (passwordOf 1)) Unchanged) (const False) steps
        in assertEqual "what it says" (Left "making the account nixbld1: it broke; the changes made to the build accounts were undone except that the account nixbld2 was removed, and is not made again") result,
     runTest "an entry the list had is not removed where a later step fails, and one this run wrote is" $
-      let steps = [MakeGroup, AddDeny DriveRoot (Just DenyLater), AddDeny ProgramData Nothing, MakeAccount 1 (passwordOf 1)]
+      let steps = [MakeGroup, AddDeny DriveRoot (Just DenyShadowed), AddDeny ProgramData Nothing, MakeAccount 1 (passwordOf 1)]
           (result, trace) = runWith Nothing (failingAt (MakeAccount 1 (passwordOf 1)) Unchanged) (const False) steps
        in assertEqual "what it says" (Left "making the account nixbld1: it broke; the changes made to the build accounts were undone") result
             `andThen` assertEqual "only the entry this run wrote is removed" (map stepped steps <> map acted [RemoveDeny groupSid ProgramData, DeleteGroup groupSid]) trace,
