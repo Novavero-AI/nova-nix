@@ -1,5 +1,5 @@
 -- | The machine-wide COM limits that a daemon install denies the build
--- accounts' group.
+-- accounts' groups.
 --
 -- COM checks every launch, activation and call against two limits before
 -- it looks at the server's own access list: the launch limit, the
@@ -7,13 +7,15 @@
 -- @MachineAccessRestriction@, both in @HKLM\\SOFTWARE\\Microsoft\\Ole@.
 -- Each is a binary self-relative security descriptor, and an account that
 -- an entry of its list denies holds none of the rights the entry names.  An
--- install puts one entry first in each list that denies the build
--- accounts' group every COM right the limit knows ('limitDenyMask'), and
--- keeps every other byte of the value; an uninstall takes that entry away
--- and leaves the value as it found it.  What the entry refuses a build
--- account is WMI's @Win32_Process.Create@, whatever the integrity level of
--- its token; a slot's own token, at the Low integrity level, is refused it
--- by WMI itself, so the entry is a second layer.
+-- install puts one entry in each list for each build accounts' group, which
+-- denies the group every COM right the limit knows ('limitDenyMask'), ahead
+-- of every entry that allows, and keeps every other byte of the value; an
+-- uninstall takes each entry away and leaves the value as it found it.  An
+-- entry has effect behind entries that deny, since those take nothing from
+-- it, so the entries of the groups sit one behind another.  What the entry
+-- refuses a build account is WMI's @Win32_Process.Create@, whatever the
+-- integrity level of its token; a slot's own token, at the Low integrity
+-- level, is refused it by WMI itself, so the entry is a second layer.
 --
 -- Everything here is a function of bytes, so that the plan of an install
 -- is checked without a machine.  A value is edited in place, by inserting
@@ -44,7 +46,7 @@ module Nix.Daemon.ComLimit
     limitPlace,
     limitsRefusal,
     denyEntry,
-    denyFirst,
+    denyEffective,
     Removal (..),
     undeny,
   )
@@ -143,11 +145,12 @@ data LimitValue
 data EntryPlace
   = -- | The value has no such entry.
     EntryMissing
-  | -- | The value has it first, where it has effect.
-    EntryFirst
-  | -- | The value has it after another entry, where an entry that allows
-    -- the group what it denies leaves it without effect.
-    EntryLater
+  | -- | The value has it with no entry that allows before it, where it has
+    -- effect: the entries before it, if any, deny.
+    EntryEffective
+  | -- | The value has it after an entry that allows, which may allow the
+    -- group what it denies and so leave it without effect.
+    EntryShadowed
   deriving (Eq, Show)
 
 -- | Where the entry that denies the group is in a limit, given the group's
@@ -162,24 +165,25 @@ limitPlace limit group value = case value of
   LimitOtherType kind -> Left (limitValueName limit <> " in " <> oleKeyName <> " is not a binary value (its registry type is " <> T.pack (show kind) <> ")")
   LimitBytes bytes -> do
     descriptor <- parseLimit limit bytes
-    pure (placeOf (group >>= \sid -> elemIndex (denyEntry limit sid) (descriptorEntries descriptor)))
+    pure (maybe EntryMissing (placeIn (descriptorEntries descriptor)) group)
   where
-    placeOf found = case found of
-      Nothing -> EntryMissing
-      Just 0 -> EntryFirst
-      Just _ -> EntryLater
+    placeIn entries sid = case break (== denyEntry limit sid) entries of
+      (_, []) -> EntryMissing
+      (before, _) | all isDenial before -> EntryEffective
+      _ -> EntryShadowed
 
 -- | Why the machine's COM limits do not keep the group with the SID given
 -- from asking COM to start a server for a build account, or 'Nothing' where
 -- they do, given the value each limit holds and whether Group Policy sets
 -- it.  They do when the entry that denies the group every right of a limit
--- is the first of each value, and no policy value takes the place of the
--- one under 'oleKeyName'; a value the entry cannot be read from fails them
--- with the reason 'limitPlace' gives.  Each way they fail is named.
+-- is in each value with no entry that allows before it, and no policy value
+-- takes the place of the one under 'oleKeyName'; a value the entry cannot
+-- be read from fails them with the reason 'limitPlace' gives.  Each way
+-- they fail is named.
 limitsRefusal :: Sid -> (ComLimit -> LimitValue) -> (ComLimit -> Bool) -> Maybe Text
 limitsRefusal group valueOf policySet = case concatMap faults allComLimits of
   [] -> Nothing
-  found -> Just ("the machine's COM limits do not keep the build accounts' group from asking COM to start a server: " <> T.intercalate "; " found <> "; 'nova-nix daemon install' puts the entry first, and refuses where Group Policy sets a limit")
+  found -> Just ("the machine's COM limits do not keep the build accounts' group from asking COM to start a server: " <> T.intercalate "; " found <> "; 'nova-nix daemon install' puts the entry ahead of every entry that allows, and refuses where Group Policy sets a limit")
   where
     faults limit = [policyFault limit | policySet limit] <> placeFault limit
     policyFault limit = "Group Policy sets " <> limitValueName limit <> " in " <> policyKeyName <> ", which COM reads in place of the value in " <> oleKeyName
@@ -188,9 +192,9 @@ limitsRefusal group valueOf policySet = case concatMap faults allComLimits of
     -- read, so a build is never admitted on a value that was not.
     placeFault limit = case limitPlace limit (Just group) (valueOf limit) of
       Left reason -> [reason]
-      Right EntryFirst -> []
+      Right EntryEffective -> []
       Right EntryMissing -> [limitValueName limit <> " in " <> oleKeyName <> " holds no entry that denies the group"]
-      Right EntryLater -> [limitValueName limit <> " in " <> oleKeyName <> " holds the entry that denies the group, but not first, so an entry before it may allow the group"]
+      Right EntryShadowed -> [limitValueName limit <> " in " <> oleKeyName <> " holds the entry that denies the group, but after an entry that allows, so that entry may allow the group"]
 
 -- | Why a limit whose value is absent is refused.
 absentRefusal :: ComLimit -> Text
@@ -200,22 +204,31 @@ absentRefusal limit = limitValueName limit <> " in " <> oleKeyName <> " is absen
 denyEntry :: ComLimit -> Sid -> ByteString
 denyEntry limit = entryOf deniedType (limitDenyMask limit)
 
--- | Put the entry that denies the group first in the limit, given the
--- limit, the group's SID and what the registry holds: the bytes to write.
--- Every other entry stays, in its place and its bytes, behind it; where the
--- group's entry is already there it is moved, and where it is first the
--- value is as it was.  An absent value is refused.
-denyFirst :: ComLimit -> Sid -> LimitValue -> Either Text ByteString
-denyFirst limit sid value = do
+-- | Whether an entry denies, as one before the entry that denies a group
+-- takes nothing from it.
+isDenial :: ByteString -> Bool
+isDenial entry = BS.indexMaybe entry 0 == Just deniedType
+
+-- | Put the entry that denies the group in front of every entry that
+-- allows in the limit, given the limit, the group's SID and what the
+-- registry holds: the bytes to write.  The entry goes first.  Every other
+-- entry stays, in its place and its bytes, behind it; where the group's
+-- entry is already there behind an entry that allows it is moved, and where
+-- nothing that allows is before it the value is as it was, so that the
+-- entry of another group that is before it stays there.  An absent value is
+-- refused.
+denyEffective :: ComLimit -> Sid -> LimitValue -> Either Text ByteString
+denyEffective limit sid value = do
   start <- case value of
     LimitAbsent -> Left (absentRefusal limit)
     LimitBytes bytes -> Right bytes
     LimitOtherType _ -> Left (limitValueName limit <> " in " <> oleKeyName <> " is not a binary value")
   descriptor <- parseLimit limit start
-  placed <- case elemIndex entry (descriptorEntries descriptor) of
-    Just 0 -> Right start
-    Just index -> removeEntry descriptor index start >>= insertFirst
-    Nothing -> insertFirst start
+  placed <- case break (== entry) (descriptorEntries descriptor) of
+    (before, _ : _)
+      | all isDenial before -> Right start
+      | otherwise -> removeEntry descriptor (length before) start >>= insertFirst
+    (_, []) -> insertFirst start
   placed <$ parseLimit limit placed
   where
     entry = denyEntry limit sid

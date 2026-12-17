@@ -85,12 +85,13 @@ unsigned long nn_build_random(unsigned char *bytes, unsigned long length,
 #define NN_BUILD_DIR_WINDOWS_TEMP 3
 
 /* Where in the access control list of a directory the entry that denies
- * the group is, as nn_build_deny_present reports it: nowhere, first, or
- * after another entry, which can allow the group what it denies and so
- * leaves the entry without effect. */
+ * the group is, as nn_build_deny_present reports it: nowhere, with only
+ * entries that deny before it, where it has effect, or after an entry that
+ * does not, which can allow the group what it denies and so leaves the
+ * entry without effect. */
 #define NN_BUILD_DENY_NONE 0
-#define NN_BUILD_DENY_FIRST 1
-#define NN_BUILD_DENY_LATER 2
+#define NN_BUILD_DENY_EFFECTIVE 1
+#define NN_BUILD_DENY_SHADOWED 2
 
 /* NN_BUILD_NOT_STAGED_FILE (nn_status.h) is the error of a call that finds
  * that the file it was to act on is not the file this library wrote. */
@@ -225,10 +226,10 @@ unsigned long nn_build_directory(int which, wchar_t **path,
  * denies the group with the SID SID the access in MASK, written to
  * *present as one of the NN_BUILD_DENY_ values; SID may be NULL, for a
  * group that is not there, and *present is NN_BUILD_DENY_NONE.  An entry
- * that is not first is reported as such, as it has no effect where an
- * entry before it allows the group what it denies, and nn_build_deny_remove
- * takes it from where it is.  The directory is opened for reading and
- * changing its access control list, as nn_build_deny_add and
+ * after one that does not deny is reported as such, as it has no effect
+ * where that entry allows the group what it denies, and
+ * nn_build_deny_remove takes it from where it is.  The directory is opened
+ * for reading and changing its access control list, as nn_build_deny_add and
  * nn_build_deny_remove open it, so that a directory they could not change
  * is reported here.  ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND for a
  * directory that is not there, and ERROR_DIRECTORY for a path that is a
@@ -240,9 +241,10 @@ unsigned long nn_build_deny_present(const wchar_t *path, const wchar_t *sid,
 
 /* Put the entry that denies the group with the SID SID the access in MASK
  * first in the access control list of the directory PATH: where the same
- * entry is elsewhere in it, it is moved.  It applies to the directory
- * alone: it is passed to nothing inside it, and no other entry of the list
- * or of anything inside is changed. */
+ * entry is behind an entry that does not deny, it is moved, and where only
+ * entries that deny are before it, the list is as it was.  It applies to the
+ * directory alone: it is passed to nothing inside it, and no other entry of
+ * the list or of anything inside is changed. */
 unsigned long nn_build_deny_add(const wchar_t *path, const wchar_t *sid,
                                 unsigned long mask, const char **failed);
 
