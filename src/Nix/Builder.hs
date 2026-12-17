@@ -467,6 +467,11 @@ data BuildConfig = BuildConfig
     -- | Upstream's @extra-platforms@: the systems besides its own whose
     -- builders this machine executes directly.
     bcExtraPlatforms :: !(Set Platform),
+    -- | Upstream's @system-features@: the features this machine
+    -- advertises to a derivation's @requiredSystemFeatures@.  A
+    -- derivation that requires one no machine advertises is refused in
+    -- upstream's words ('MissingSystemFeatures' in 'BuilderRefusalReason').
+    bcSystemFeatures :: !(Set Text),
     -- | Launchers for derivations whose @system@ this machine cannot execute
     -- directly, keyed by that system string exactly as
     -- 'Nix.Derivation.platformToText' spells it (@x86_64-windows@ -> a wine
@@ -639,6 +644,7 @@ defaultBuildConfig dir =
       bcMode = BuildNormal,
       bcCores = baselineCores,
       bcExtraPlatforms = Set.fromList (extraPlatforms currentPlatform (plainMachine currentPlatform)),
+      bcSystemFeatures = Set.empty,
       bcExecWrappers = Map.empty,
       bcUnpackLimits = defaultUnpackLimits,
       bcFetchRetry = defaultFetchRetryPolicy,
@@ -3932,7 +3938,7 @@ builderRefusalFor config drv = case builderRefusalReasonsFor config drv of
 -- upstream's order.
 builderRefusalReasonsFor :: BuildConfig -> Derivation -> [BuilderRefusalReason]
 builderRefusalReasonsFor config drv =
-  admissionReasons <> platformReasons
+  admissionReasons <> platformReasons <> featureReasons
   where
     admissionReasons = case (bcBuilderAdmission config, action) of
       (BuildersRefused refusal, SpawnsProgram) -> NE.toList (refusalReasons refusal)
@@ -3942,7 +3948,36 @@ builderRefusalReasonsFor config drv =
       (SpawnUnsupported required, SpawnsProgram) ->
         [PlatformMismatch required (platformToText currentPlatform)]
       _ -> []
+    -- A derivation's required features are a refusal reason only when
+    -- its builder spawns a program; a builtin that runs in this process
+    -- carries no platform- or host-feature invariants ('bcSystemFeatures'
+    -- is for the host's builder-visible features, not for builtins).
+    featureReasons = case action of
+      SpawnsProgram ->
+        let required = requiredSystemFeaturesOf drv
+            available = bcSystemFeatures config
+            missing = Set.difference required available
+         in [MissingSystemFeatures required available | not (Set.null missing)]
+      _ -> []
     action = builderActionOf drv
+
+-- | The features a derivation names in its @requiredSystemFeatures@
+-- environment variable, whitespace-separated as upstream tokenizes
+-- them (@getStringSetAttr(env, parsed, \"requiredSystemFeatures\")@ in
+-- @src/libstore/derivation-options.cc@ at 2.36.0).  A derivation whose
+-- @drvEnv@ has no @requiredSystemFeatures@ key, or an empty one, requires
+-- no feature.  A value that is not UTF-8 is read as Latin-1, so no
+-- feature is dropped for an unreadable byte (upstream treats the value
+-- as a string).
+requiredSystemFeaturesOf :: Derivation -> Set Text
+requiredSystemFeaturesOf drv = case Map.lookup requiredSystemFeaturesAttr (drvEnv drv) of
+  Nothing -> Set.empty
+  Just raw -> Set.fromList (T.words (TE.decodeUtf8With lenientDecode raw))
+
+-- | The @drvEnv@ key whose value upstream reads as a derivation's
+-- @requiredSystemFeatures@.
+requiredSystemFeaturesAttr :: Text
+requiredSystemFeaturesAttr = "requiredSystemFeatures"
 
 -- | A build refused before any builder was run, as the failure of the
 -- build that "Nix.Realise" reports it as.  The message's body is the

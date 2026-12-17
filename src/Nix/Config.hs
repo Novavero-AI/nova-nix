@@ -316,6 +316,17 @@ data NixConfig = NixConfig
     -- builders the machine runs, as bytes.  Its default is the machine's
     -- ('Nix.Derivation.extraPlatforms'), the caller's to apply.
     ncExtraPlatforms :: !StringSetValue,
+    -- | Upstream's @system-features@: the features this machine advertises
+    -- to a derivation's @requiredSystemFeatures@, as bytes.  A derivation
+    -- whose required features name one no machine advertises is refused
+    -- in upstream's words at 2.36.0 (@MissingSystemFeatures@ in
+    -- 'Nix.Builder.BuilderRefusalReason').  Its default is the machine's,
+    -- the caller's to apply (upstream's @getDefaultSystemFeatures@ in
+    -- globals.cc: always @nixos-test@, @benchmark@, @big-parallel@; on
+    -- Linux @uid-range@ as well, and @kvm@ where @\/dev\/kvm@ is read-
+    -- and writable; on Darwin @apple-virt@ where the hardware supports
+    -- virtualization).
+    ncSystemFeatures :: !StringSetValue,
     -- | Upstream's @keep-failed@: a build that fails keeps its directory,
     -- and a check its rebuild of an output that differs.
     ncKeepFailed :: !Bool,
@@ -438,6 +449,7 @@ defaultNixConfigFor host =
       ncAllowedImpureHostDeps = StringSetValue KeepsDefault Set.empty,
       ncDarwinLogSandboxViolations = False,
       ncExtraPlatforms = StringSetValue KeepsDefault Set.empty,
+      ncSystemFeatures = StringSetValue KeepsDefault Set.empty,
       ncKeepFailed = False,
       ncExperimentalFeatures = noFeatures,
       ncTrustedUsers = defaultTrustedUsers host,
@@ -1022,6 +1034,7 @@ resolveName name = case baseSetting name of
       | n == sandboxPathsKey || n `elem` sandboxPathsAliases = Just (StringSetSetting SandboxPathsField)
       | n == allowedImpureHostDepsKey = Just (StringSetSetting AllowedImpureHostDepsField)
       | n == extraPlatformsKey = Just (StringSetSetting ExtraPlatformsField)
+      | n == systemFeaturesKey = Just (StringSetSetting SystemFeaturesField)
       | n == darwinLogSandboxViolationsKey = Just (BoolSetting DarwinLogSandboxViolationsField)
       | n == keepFailedKey = Just (BoolSetting KeepFailedField)
       | n == sandboxBuildDirKey = Just (BytesSetting SandboxBuildDirField)
@@ -1058,7 +1071,7 @@ data Setting
   deriving (Eq, Show)
 
 -- | The settings whose value is a set of strings, kept as bytes.
-data StringSetField = SandboxPathsField | AllowedImpureHostDepsField | ExtraPlatformsField
+data StringSetField = SandboxPathsField | AllowedImpureHostDepsField | ExtraPlatformsField | SystemFeaturesField
   deriving (Eq, Show)
 
 -- | The list settings.
@@ -1166,6 +1179,7 @@ stringSetFieldKey :: StringSetField -> ByteString
 stringSetFieldKey SandboxPathsField = sandboxPathsKey
 stringSetFieldKey AllowedImpureHostDepsField = allowedImpureHostDepsKey
 stringSetFieldKey ExtraPlatformsField = extraPlatformsKey
+stringSetFieldKey SystemFeaturesField = systemFeaturesKey
 
 listFieldKey :: ListField -> ByteString
 listFieldKey SubstitutersField = substitutersKey
@@ -1275,11 +1289,13 @@ getStringSet :: StringSetField -> NixConfig -> StringSetValue
 getStringSet SandboxPathsField = ncSandboxPaths
 getStringSet AllowedImpureHostDepsField = ncAllowedImpureHostDeps
 getStringSet ExtraPlatformsField = ncExtraPlatforms
+getStringSet SystemFeaturesField = ncSystemFeatures
 
 setStringSet :: StringSetField -> StringSetValue -> NixConfig -> NixConfig
 setStringSet SandboxPathsField v config = config {ncSandboxPaths = v}
 setStringSet AllowedImpureHostDepsField v config = config {ncAllowedImpureHostDeps = v}
 setStringSet ExtraPlatformsField v config = config {ncExtraPlatforms = v}
+setStringSet SystemFeaturesField v config = config {ncSystemFeatures = v}
 
 -- | What a string setting holds, none for one no source has set whose
 -- default only IO can find.
@@ -1591,6 +1607,7 @@ stringSetCarriage :: StringSetField -> Carriage
 stringSetCarriage SandboxPathsField = everySystem
 stringSetCarriage AllowedImpureHostDepsField = everySystem
 stringSetCarriage ExtraPlatformsField = everySystem
+stringSetCarriage SystemFeaturesField = everySystem
 
 -- | The name a setting is known by, which an alias and an @extra-@
 -- spelling both resolve to.
@@ -1739,6 +1756,9 @@ darwinLogSandboxViolationsKey = "darwin-log-sandbox-violations"
 
 extraPlatformsKey :: ByteString
 extraPlatformsKey = "extra-platforms"
+
+systemFeaturesKey :: ByteString
+systemFeaturesKey = "system-features"
 
 experimentalFeaturesKey :: ByteString
 experimentalFeaturesKey = "experimental-features"
