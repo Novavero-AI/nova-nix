@@ -17,6 +17,7 @@
  */
 
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -34,7 +35,10 @@
 #include <lmaccess.h>
 #include <lmerr.h>
 #include <ntsecapi.h>
+#include <objbase.h>
+#include <oleauto.h>
 #include <sddl.h>
+#include <wbemcli.h>
 #include <winternl.h>
 
 #include "nn_service_admin.h"
@@ -65,6 +69,13 @@ static const WCHAR *const start_privileges[] = {L"SeAssignPrimaryTokenPrivilege"
  * random letters and digits. */
 #define PASSWORD_PREFIX L"Aa1!"
 #define PASSWORD_RANDOM_CHARS 24
+
+/* The class and the interface of WMI's locator, and the namespace the
+ * test connects to.  The GUIDs are spelled out so that the test links no
+ * library of them. */
+static const GUID wbem_locator_class = {0x4590f811, 0x1d3a, 0x11d0, {0x89, 0x1f, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24}};
+static const GUID wbem_locator_interface = {0xdc12a687, 0x737f, 0x11cf, {0x88, 0x4d, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24}};
+#define WBEM_NAMESPACE L"ROOT\\CIMV2"
 
 /* The room a domain name and a window station's or desktop's name are
  * given. */
@@ -772,6 +783,31 @@ unsigned long nova_test_kernel_set_dacl(const wchar_t *path, const wchar_t *sddl
     return error;
 }
 
+/* The system access list that holds the Low mandatory label alone, as a
+ * directory a build writes in is given it: no process of a lower level than
+ * Medium may write what has none. */
+#define LOW_LABEL_SDDL L"S:(ML;;NW;;;LW)"
+
+/* Give the file or directory PATH the Low mandatory label, which a process
+ * at the Low integrity level needs on whatever it is to write, and leave
+ * its access list as it is. */
+unsigned long nova_test_label_low(const wchar_t *path)
+{
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    PACL label = NULL;
+    BOOL present = FALSE;
+    BOOL defaulted = FALSE;
+    unsigned long error;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(LOW_LABEL_SDDL, SDDL_REVISION_1, &descriptor, NULL))
+        return GetLastError();
+    if (!GetSecurityDescriptorSacl(descriptor, &present, &label, &defaulted))
+        error = GetLastError();
+    else
+        error = SetNamedSecurityInfoW((LPWSTR)path, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, NULL, NULL, NULL, label);
+    LocalFree(descriptor);
+    return error;
+}
+
 /* Start COMMAND as the account whose primary TOKEN this is, with no
  * console, as a process a build left running is, outside the build's
  * job; *PID gets its ID.  The privileges that takes are enabled in this
@@ -1287,6 +1323,186 @@ unsigned long nova_test_open_process(unsigned long pid)
     return 0;
 }
 
+/* Open the process PID for the access ACCESS. */
+unsigned long nova_test_open_process_for(unsigned long pid, unsigned long access)
+{
+    HANDLE process = OpenProcess(access, FALSE, pid);
+    if (process == NULL)
+        return GetLastError();
+    CloseHandle(process);
+    return 0;
+}
+
+/* The ID of the process that started this one, in *PARENT. */
+unsigned long nova_test_parent_pid(unsigned long *parent)
+{
+    PROCESSENTRY32W entry;
+    DWORD own = GetCurrentProcessId();
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    unsigned long error = ERROR_NOT_FOUND;
+    *parent = 0;
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    entry.dwSize = sizeof entry;
+    if (!Process32FirstW(snapshot, &entry)) {
+        error = GetLastError();
+    } else {
+        do {
+            if (entry.th32ProcessID == own) {
+                *parent = entry.th32ParentProcessID;
+                error = 0;
+                break;
+            }
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return error;
+}
+
+/* Describe this process's token as one line of text in TEXT, CAPACITY
+ * characters: its integrity level's last SID part as "integrity=N", then
+ * the entries of its default DACL, each as the SID and the access mask,
+ * as ";SID/MASK", in the order the list holds them. */
+unsigned long nova_test_token_report(wchar_t *text, unsigned long capacity)
+{
+    HANDLE token = NULL;
+    union token_label {
+        TOKEN_MANDATORY_LABEL label;
+        BYTE bytes[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
+    } label;
+    BYTE *buffer = NULL;
+    DWORD size = 0;
+    DWORD parts;
+    unsigned long error = 0;
+    size_t used;
+    int wrote;
+    WORD i;
+    ACL *acl;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return GetLastError();
+    if (!GetTokenInformation(token, TokenIntegrityLevel, &label, sizeof label, &size)) {
+        error = GetLastError();
+        CloseHandle(token);
+        return error;
+    }
+    parts = *GetSidSubAuthorityCount(label.label.Label.Sid);
+    if (parts == 0) {
+        CloseHandle(token);
+        return ERROR_INVALID_SID;
+    }
+    wrote = swprintf(text, capacity, L"integrity=%lu", (unsigned long)*GetSidSubAuthority(label.label.Label.Sid, parts - 1));
+    if (wrote < 0) {
+        CloseHandle(token);
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    used = (size_t)wrote;
+    GetTokenInformation(token, TokenDefaultDacl, NULL, 0, &size);
+    buffer = malloc(size);
+    if (buffer == NULL) {
+        CloseHandle(token);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    if (!GetTokenInformation(token, TokenDefaultDacl, buffer, size, &size)) {
+        error = GetLastError();
+    } else if (((TOKEN_DEFAULT_DACL *)buffer)->DefaultDacl != NULL) {
+        acl = ((TOKEN_DEFAULT_DACL *)buffer)->DefaultDacl;
+        for (i = 0; i < acl->AceCount && error == 0; i++) {
+            ACCESS_ALLOWED_ACE *ace = NULL;
+            WCHAR *sid_text = NULL;
+            if (!GetAce(acl, i, (void **)&ace)) {
+                error = GetLastError();
+            } else if (!ConvertSidToStringSidW((PSID)&ace->SidStart, &sid_text)) {
+                error = GetLastError();
+            } else {
+                wrote = swprintf(text + used, capacity - used, L";%ls/%lu", sid_text, (unsigned long)ace->Mask);
+                LocalFree(sid_text);
+                if (wrote < 0)
+                    error = ERROR_INSUFFICIENT_BUFFER;
+                else
+                    used += (size_t)wrote;
+            }
+        }
+    }
+    free(buffer);
+    CloseHandle(token);
+    return error;
+}
+
+/* Make a named pipe NAME (\\.\pipe\...) with the access list SDDL
+ * describes, and give its server end in *PIPE, for nova_test_close_handle.
+ * The pipe's label is the one a pipe made by this process is given. */
+unsigned long nova_test_pipe_make(const wchar_t *name, const wchar_t *sddl, void **pipe)
+{
+    SECURITY_ATTRIBUTES attributes;
+    HANDLE handle;
+    *pipe = NULL;
+    memset(&attributes, 0, sizeof attributes);
+    attributes.nLength = sizeof attributes;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &attributes.lpSecurityDescriptor, NULL))
+        return GetLastError();
+    handle = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 512, 512, 0, &attributes);
+    LocalFree(attributes.lpSecurityDescriptor);
+    if (handle == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    *pipe = handle;
+    return 0;
+}
+
+/* Start the command line COMMAND through the Secondary Logon service with
+ * credentials that are used for the network only, which starts it as the
+ * caller's own account and outside the caller's job: its process ID in
+ * *PID, or the Win32 error that kept it from starting.  The process is not
+ * waited for. */
+unsigned long nova_test_secondary_logon(const wchar_t *command, unsigned long *pid)
+{
+    STARTUPINFOW startup;
+    PROCESS_INFORMATION process;
+    WCHAR line[MAX_PATH * 2];
+    size_t length = wcslen(command);
+    *pid = 0;
+    if (length >= sizeof line / sizeof line[0])
+        return ERROR_INSUFFICIENT_BUFFER;
+    memcpy(line, command, (length + 1) * sizeof line[0]);
+    memset(&startup, 0, sizeof startup);
+    startup.cb = sizeof startup;
+    if (!CreateProcessWithLogonW(L"nova-nix-network-only", L".", L"unused", LOGON_NETCREDENTIALS_ONLY, NULL, line, 0, NULL, NULL,
+                                 &startup, &process))
+        return GetLastError();
+    *pid = process.dwProcessId;
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return 0;
+}
+
+/* Connect to WMI's root\cimv2 namespace as the caller does, through COM
+ * and nothing else: the HRESULT of the connection, 0 for S_OK.  The
+ * locator is in this process, and ConnectServer asks the WMI service, which
+ * COM activates and calls as the machine's launch and access limits allow
+ * the caller.  The connection is dropped, and COM left, on every path. */
+uint32_t nova_test_wbem_connect(void)
+{
+    HRESULT result = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IWbemLocator *locator = NULL;
+    if (FAILED(result))
+        return (uint32_t)result;
+    result = CoCreateInstance(&wbem_locator_class, NULL, CLSCTX_INPROC_SERVER, &wbem_locator_interface, (void **)&locator);
+    if (SUCCEEDED(result)) {
+        BSTR path = SysAllocString(WBEM_NAMESPACE);
+        if (path == NULL) {
+            result = E_OUTOFMEMORY;
+        } else {
+            IWbemServices *services = NULL;
+            result = locator->lpVtbl->ConnectServer(locator, path, NULL, NULL, NULL, 0, NULL, NULL, &services);
+            if (SUCCEEDED(result))
+                services->lpVtbl->Release(services);
+            SysFreeString(path);
+        }
+        locator->lpVtbl->Release(locator);
+    }
+    CoUninitialize();
+    return (uint32_t)result;
+}
+
 /* Make the local group NAME, which the build accounts are made members
  * of; one already there is a failure, ERROR_ALIAS_EXISTS, so a machine's
  * own group is never taken for the tests'. */
@@ -1422,10 +1638,11 @@ unsigned long nova_test_open_to(const wchar_t *path, const wchar_t *service, con
 }
 
 /* Restrict this process's own access list so that the account whose SID is
- * the string SERVICE may only query it, as a build that has set its own
- * process's DACL to keep the service from ending it would: this process's
+ * the string SERVICE has only the rights SERVICE_RIGHTS in it, none at all
+ * where they are 0, as a build that has set its own process's DACL to keep
+ * the service from ending it, or from opening it, would: this process's
  * user keeps every right. */
-unsigned long nova_test_restrict_process(const wchar_t *service)
+unsigned long nova_test_restrict_process(const wchar_t *service, unsigned long service_rights)
 {
     union {
         TOKEN_USER user;
@@ -1451,7 +1668,7 @@ unsigned long nova_test_restrict_process(const wchar_t *service)
         return GetLastError();
     if (!InitializeAcl(&list.acl, sizeof list, ACL_REVISION)
         || !AddAccessAllowedAce(&list.acl, ACL_REVISION, PROCESS_ALL_ACCESS, buffer.user.User.Sid)
-        || !AddAccessAllowedAce(&list.acl, ACL_REVISION, PROCESS_QUERY_LIMITED_INFORMATION, service_sid))
+        || (service_rights != 0 && !AddAccessAllowedAce(&list.acl, ACL_REVISION, service_rights, service_sid)))
         error = GetLastError();
     if (error == 0)
         error = SetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT,
@@ -1459,6 +1676,303 @@ unsigned long nova_test_restrict_process(const wchar_t *service)
                                 NULL);
     LocalFree(service_sid);
     return error;
+}
+
+/* The key, beneath HKEY_LOCAL_MACHINE, that holds the COM limits. */
+#define OLE_KEY_PATH L"SOFTWARE\\Microsoft\\Ole"
+
+/* The control flags of a key's access list that nova_test_ole_grant and
+ * nova_test_ole_restore keep: that it is protected from inheritance, and
+ * that automatic inheritance made it. */
+#define OLE_KEPT_CONTROL (SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED)
+
+/* Write LIST as the access list of KEY, with the control flags of CONTROL
+ * that OLE_KEPT_CONTROL names.  A write marks the list as made by automatic
+ * inheritance only where it asks for automatic inheritance too, so a list
+ * that was marked is written with SE_DACL_AUTO_INHERIT_REQ as well.  The
+ * error, or 0. */
+static unsigned long write_key_list(HKEY key, PACL list, SECURITY_DESCRIPTOR_CONTROL control)
+{
+    SECURITY_DESCRIPTOR written;
+    SECURITY_DESCRIPTOR_CONTROL kept = control & OLE_KEPT_CONTROL;
+    SECURITY_DESCRIPTOR_CONTROL asked = (kept & SE_DACL_AUTO_INHERITED) ? SE_DACL_AUTO_INHERIT_REQ : 0;
+    LONG status;
+
+    if (!InitializeSecurityDescriptor(&written, SECURITY_DESCRIPTOR_REVISION)
+        || !SetSecurityDescriptorDacl(&written, TRUE, list, FALSE)
+        || !SetSecurityDescriptorControl(&written, OLE_KEPT_CONTROL | SE_DACL_AUTO_INHERIT_REQ,
+                                         (SECURITY_DESCRIPTOR_CONTROL)(kept | asked)))
+        return GetLastError();
+    status = RegSetKeySecurity(key, DACL_SECURITY_INFORMATION, &written);
+    return status == ERROR_SUCCESS ? 0 : (unsigned long)status;
+}
+
+/* Give the account whose SID is the string SID the right to set values in
+ * the key that holds the machine's COM limits, as the test service needs to
+ * add and remove the entry that denies the build accounts' group.  *SAVED
+ * gets the key's access list as it was, which nova_test_ole_restore puts
+ * back, entry for entry, and frees.  The key's own entries and the control
+ * flags OLE_KEPT_CONTROL names are kept. */
+unsigned long nova_test_ole_grant(const wchar_t *sid_text, void **saved)
+{
+    HKEY key = NULL;
+    DWORD length = 0;
+    SECURITY_DESCRIPTOR *original = NULL;
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    PACL current = NULL;
+    PACL wider = NULL;
+    PSID grantee = NULL;
+    BOOL present = FALSE;
+    BOOL defaulted = FALSE;
+    EXPLICIT_ACCESSW access;
+    LONG status;
+    unsigned long error = 0;
+
+    *saved = NULL;
+    status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, OLE_KEY_PATH, 0, READ_CONTROL | WRITE_DAC, &key);
+    if (status != ERROR_SUCCESS)
+        return (unsigned long)status;
+    status = RegGetKeySecurity(key, DACL_SECURITY_INFORMATION, NULL, &length);
+    if (status != ERROR_INSUFFICIENT_BUFFER) {
+        error = status == ERROR_SUCCESS ? ERROR_INVALID_DATA : (unsigned long)status;
+        goto done;
+    }
+    original = malloc(length);
+    if (original == NULL) {
+        error = ERROR_NOT_ENOUGH_MEMORY;
+        goto done;
+    }
+    status = RegGetKeySecurity(key, DACL_SECURITY_INFORMATION, original, &length);
+    if (status != ERROR_SUCCESS) {
+        error = (unsigned long)status;
+        goto done;
+    }
+    if (!GetSecurityDescriptorDacl(original, &present, &current, &defaulted)
+        || !GetSecurityDescriptorControl(original, &control, &revision) || !ConvertStringSidToSidW(sid_text, &grantee)) {
+        error = GetLastError();
+        goto done;
+    }
+    if (!present || current == NULL) {
+        error = ERROR_INVALID_DATA;
+        goto done;
+    }
+    memset(&access, 0, sizeof access);
+    access.grfAccessPermissions = KEY_SET_VALUE;
+    access.grfAccessMode = GRANT_ACCESS;
+    access.grfInheritance = NO_INHERITANCE;
+    access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    access.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+    access.Trustee.ptstrName = (LPWSTR)grantee;
+    error = SetEntriesInAclW(1, &access, current, &wider);
+    if (error != ERROR_SUCCESS)
+        goto done;
+    error = write_key_list(key, wider, control);
+    if (error != 0)
+        goto done;
+    *saved = original;
+    original = NULL;
+done:
+    free(original);
+    if (wider != NULL)
+        LocalFree(wider);
+    if (grantee != NULL)
+        LocalFree(grantee);
+    RegCloseKey(key);
+    return error;
+}
+
+/* The index of the first entry at which two access lists differ, or -1 where
+ * they hold the same entries in the same order, each byte for byte, and are
+ * of one revision.  A list that is longer than the other differs at the
+ * index of its first entry past the other's. */
+static long first_acl_difference(PACL first, PACL second)
+{
+    WORD i;
+
+    if (first == NULL || second == NULL)
+        return first == second ? -1 : 0;
+    if (first->AclRevision != second->AclRevision)
+        return 0;
+    for (i = 0; i < first->AceCount && i < second->AceCount; i++) {
+        void *one = NULL;
+        void *two = NULL;
+        WORD size;
+
+        if (!GetAce(first, i, &one) || !GetAce(second, i, &two))
+            return i;
+        size = ((ACE_HEADER *)one)->AceSize;
+        if (size != ((ACE_HEADER *)two)->AceSize || memcmp(one, two, size) != 0)
+            return i;
+    }
+    return first->AceCount == second->AceCount ? -1 : (long)i;
+}
+
+/* Put back the access list nova_test_ole_grant saved, and free it, then read
+ * the key's access list again: ERROR_INVALID_DATA where its entries are not
+ * the saved ones, byte for byte, or the flags OLE_KEPT_CONTROL names are
+ * not the saved list's.  DETAIL, which holds DETAIL_CHARS characters, says
+ * what the two reads were: their control flags, the number of entries in
+ * each and the first entry that differs. */
+unsigned long nova_test_ole_restore(void *saved, wchar_t *detail, unsigned long detail_chars)
+{
+    SECURITY_DESCRIPTOR *original = saved;
+    SECURITY_DESCRIPTOR *now = NULL;
+    SECURITY_DESCRIPTOR_CONTROL control_original = 0;
+    SECURITY_DESCRIPTOR_CONTROL control_now = 0;
+    PACL list_original = NULL;
+    PACL list_now = NULL;
+    BOOL present = FALSE;
+    BOOL defaulted = FALSE;
+    DWORD revision = 0;
+    HKEY key = NULL;
+    DWORD length = 0;
+    LONG status;
+    long difference;
+    unsigned long error = 0;
+
+    if (detail_chars > 0)
+        detail[0] = L'\0';
+    status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, OLE_KEY_PATH, 0, READ_CONTROL | WRITE_DAC, &key);
+    if (status != ERROR_SUCCESS) {
+        free(original);
+        return (unsigned long)status;
+    }
+    if (!GetSecurityDescriptorControl(original, &control_original, &revision)
+        || !GetSecurityDescriptorDacl(original, &present, &list_original, &defaulted))
+        error = GetLastError();
+    if (error == 0)
+        error = write_key_list(key, list_original, control_original);
+    if (error == 0) {
+        status = RegGetKeySecurity(key, DACL_SECURITY_INFORMATION, NULL, &length);
+        if (status != ERROR_INSUFFICIENT_BUFFER)
+            error = status == ERROR_SUCCESS ? ERROR_INVALID_DATA : (unsigned long)status;
+    }
+    if (error == 0) {
+        now = malloc(length);
+        if (now == NULL)
+            error = ERROR_NOT_ENOUGH_MEMORY;
+    }
+    if (error == 0) {
+        status = RegGetKeySecurity(key, DACL_SECURITY_INFORMATION, now, &length);
+        if (status != ERROR_SUCCESS)
+            error = (unsigned long)status;
+    }
+    if (error == 0
+        && (!GetSecurityDescriptorControl(now, &control_now, &revision)
+            || !GetSecurityDescriptorDacl(now, &present, &list_now, &defaulted)))
+        error = GetLastError();
+    if (error == 0) {
+        difference = first_acl_difference(list_original, list_now);
+        if (difference >= 0 || (control_original & OLE_KEPT_CONTROL) != (control_now & OLE_KEPT_CONTROL))
+            error = ERROR_INVALID_DATA;
+        if (detail_chars > 0)
+            swprintf(detail, detail_chars, L"control flags 0x%lx before and 0x%lx after, %u entries before and %u after, first difference at entry %ld",
+                     (unsigned long)control_original, (unsigned long)control_now,
+                     list_original == NULL ? 0U : (unsigned)list_original->AceCount,
+                     list_now == NULL ? 0U : (unsigned)list_now->AceCount, difference);
+    }
+    free(now);
+    free(original);
+    RegCloseKey(key);
+    return error;
+}
+
+/* Write the value NAME of the COM limits' key as the binary form of the
+ * security descriptor the SDDL text gives, where the key holds no value of
+ * that name, and say with *PLANTED whether it did. */
+unsigned long nova_test_ole_plant(const wchar_t *name, const wchar_t *sddl, int *planted)
+{
+    HKEY key = NULL;
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    ULONG length = 0;
+    LONG status;
+    unsigned long error = 0;
+
+    *planted = 0;
+    status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, OLE_KEY_PATH, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
+    if (status != ERROR_SUCCESS)
+        return (unsigned long)status;
+    status = RegQueryValueExW(key, name, NULL, NULL, NULL, NULL);
+    if (status == ERROR_FILE_NOT_FOUND) {
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &descriptor, &length))
+            error = GetLastError();
+        else {
+            status = RegSetValueExW(key, name, 0, REG_BINARY, (const BYTE *)descriptor, length);
+            if (status == ERROR_SUCCESS)
+                *planted = 1;
+            else
+                error = (unsigned long)status;
+            LocalFree(descriptor);
+        }
+    } else if (status != ERROR_SUCCESS)
+        error = (unsigned long)status;
+    RegCloseKey(key);
+    return error;
+}
+
+/* Delete the value NAME of the COM limits' key; one already gone is no
+ * failure. */
+unsigned long nova_test_ole_unplant(const wchar_t *name)
+{
+    HKEY key = NULL;
+    LONG status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, OLE_KEY_PATH, 0, KEY_SET_VALUE, &key);
+    if (status != ERROR_SUCCESS)
+        return (unsigned long)status;
+    status = RegDeleteValueW(key, name);
+    RegCloseKey(key);
+    return status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND ? 0 : (unsigned long)status;
+}
+
+/* Log the account NAME on as a batch logon and leave its token as the
+ * logon made it: at the Medium integrity level a standard account's token
+ * has, which a slot's token, lowered, does not.  The token in *TOKEN, for
+ * the caller to close. */
+unsigned long nova_test_logon_medium(const wchar_t *name, const wchar_t *password, void **token)
+{
+    HANDLE logon = NULL;
+    *token = NULL;
+    if (!LogonUserW(name, L".", password, LOGON32_LOGON_BATCH, LOGON32_PROVIDER_DEFAULT, &logon))
+        return GetLastError();
+    *token = logon;
+    return 0;
+}
+
+/* While impersonating the account the token TOKEN belongs to, log on with
+ * credentials that are used for the network only, naming the account NAME:
+ * no password is checked, and the logon session it makes belongs to the
+ * account impersonated, which the logon takes as its identity, not to the
+ * one named.  The new token in *MADE, which the caller closes, and its
+ * session's identifier in *SESSION, as nn_slot_logon answers one. */
+unsigned long nova_test_new_credentials(void *token, const wchar_t *name, void **made, uint64_t *session)
+{
+    HANDLE logon = NULL;
+    TOKEN_STATISTICS statistics;
+    DWORD size = 0;
+    unsigned long error = 0;
+
+    *made = NULL;
+    *session = 0;
+    if (!ImpersonateLoggedOnUser(token))
+        return GetLastError();
+    if (!LogonUserW(name, L".", L"unused", LOGON32_LOGON_NEW_CREDENTIALS, LOGON32_PROVIDER_WINNT50, &logon))
+        error = GetLastError();
+    if (!RevertToSelf()) {
+        unsigned long reverting = GetLastError();
+        if (logon != NULL)
+            CloseHandle(logon);
+        return reverting;
+    }
+    if (error != 0)
+        return error;
+    if (!GetTokenInformation(logon, TokenStatistics, &statistics, sizeof statistics, &size)) {
+        error = GetLastError();
+        CloseHandle(logon);
+        return error;
+    }
+    *session = ((uint64_t)(uint32_t)statistics.AuthenticationId.HighPart << 32) | statistics.AuthenticationId.LowPart;
+    *made = logon;
+    return 0;
 }
 
 /* Request a read-write-handle oplock on the file at PATH and keep it,
@@ -1591,8 +2105,9 @@ unsigned long nova_test_process_exit_code(void *process, unsigned long *code)
     return 0;
 }
 
-/* Make a hard link at LINK to the file TARGET names, which Windows allows
- * an account that may write the file's attributes. */
+/* Make a hard link at LINK to the file TARGET names.  A caller at the Low
+ * integrity level needs the right to write the file's attributes, which
+ * takes a grant in the file's access list and the Low label. */
 unsigned long nova_test_hard_link(const wchar_t *link, const wchar_t *target)
 {
     return CreateHardLinkW(link, target, NULL) ? 0 : GetLastError();
@@ -1671,9 +2186,11 @@ union mount_point_data {
 /* Make a junction at LINK to the directory TARGET names, as mklink /J does
  * and as a build may: the directory is made, which takes the right to add
  * to the one it is in, and given the reparse data, which takes no privilege.
- * The target is not opened, so it need not be one the caller can reach.
- * Answers 0 or the Win32 error of the step that failed, and leaves no
- * directory behind where it failed. */
+ * A caller at the Low integrity level also needs the right to write the
+ * target directory, which the system checks as it sets the data, so it can
+ * point a junction only at a directory it may write.  Answers 0 or the
+ * Win32 error of the step that failed, and leaves no directory behind where
+ * it failed. */
 unsigned long nova_test_junction(const wchar_t *link, const wchar_t *target)
 {
     union mount_point_data data;
@@ -1888,7 +2405,72 @@ unsigned long nova_test_extended_attribute_bytes(const wchar_t *path, unsigned l
     return 0;
 }
 
+/* How many entries the system access list of the node at PATH holds when
+ * only its mandatory label is read, a link read as itself and not followed,
+ * to *ENTRIES: 0 for a node with no label, 1 for one that has the label. */
+unsigned long nova_test_label_entries(const wchar_t *path, unsigned long *entries)
+{
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    PACL sacl = NULL;
+    HANDLE node;
+    DWORD error;
+
+    *entries = 0;
+    node = CreateFileW(path, READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (node == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    error = GetSecurityInfo(node, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, NULL, NULL, NULL, &sacl, &descriptor);
+    CloseHandle(node);
+    if (error != ERROR_SUCCESS)
+        return error;
+    if (sacl != NULL)
+        *entries = sacl->AceCount;
+    LocalFree(descriptor);
+    return 0;
+}
+
 #else
+
+unsigned long nova_test_secondary_logon(const wchar_t *command, unsigned long *pid)
+{
+    (void)command;
+    *pid = 0;
+    return NOT_ON_WINDOWS;
+}
+
+uint32_t nova_test_wbem_connect(void)
+{
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_open_process_for(unsigned long pid, unsigned long access)
+{
+    (void)pid;
+    (void)access;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_parent_pid(unsigned long *parent)
+{
+    *parent = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_token_report(wchar_t *text, unsigned long capacity)
+{
+    (void)capacity;
+    text[0] = L'\0';
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_pipe_make(const wchar_t *name, const wchar_t *sddl, void **pipe)
+{
+    (void)name;
+    (void)sddl;
+    *pipe = NULL;
+    return NOT_ON_WINDOWS;
+}
 
 unsigned long nova_test_group_make(const wchar_t *name)
 {
@@ -1936,9 +2518,56 @@ unsigned long nova_test_open_to(const wchar_t *path, const wchar_t *service, con
     return NOT_ON_WINDOWS;
 }
 
-unsigned long nova_test_restrict_process(const wchar_t *service)
+unsigned long nova_test_restrict_process(const wchar_t *service, unsigned long service_rights)
 {
     (void)service;
+    (void)service_rights;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_ole_grant(const wchar_t *sid_text, void **saved)
+{
+    (void)sid_text;
+    *saved = NULL;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_ole_restore(void *saved, wchar_t *detail, unsigned long detail_chars)
+{
+    (void)saved;
+    if (detail_chars > 0)
+        detail[0] = L'\0';
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_ole_plant(const wchar_t *name, const wchar_t *sddl, int *planted)
+{
+    (void)name;
+    (void)sddl;
+    *planted = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_ole_unplant(const wchar_t *name)
+{
+    (void)name;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_logon_medium(const wchar_t *name, const wchar_t *password, void **token)
+{
+    (void)name;
+    (void)password;
+    *token = NULL;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_new_credentials(void *token, const wchar_t *name, void **made, uint64_t *session)
+{
+    (void)token;
+    (void)name;
+    *made = NULL;
+    *session = 0;
     return NOT_ON_WINDOWS;
 }
 
@@ -2038,6 +2667,12 @@ unsigned long nova_test_kernel_set_dacl(const wchar_t *path, const wchar_t *sddl
 {
     (void)path;
     (void)sddl;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_label_low(const wchar_t *path)
+{
+    (void)path;
     return NOT_ON_WINDOWS;
 }
 
@@ -2312,6 +2947,13 @@ unsigned long nova_test_extended_attribute_bytes(const wchar_t *path, unsigned l
 {
     (void)path;
     *bytes = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_label_entries(const wchar_t *path, unsigned long *entries)
+{
+    (void)path;
+    *entries = 0;
     return NOT_ON_WINDOWS;
 }
 
