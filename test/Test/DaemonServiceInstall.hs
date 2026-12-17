@@ -20,7 +20,7 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import Data.Word (Word32, Word64)
 import Nix.Cli.Args (CliOpts (..), Command (..), parseArgs)
-import Nix.Daemon.BuildAccounts (defaultSlotCount)
+import Nix.Daemon.BuildAccounts (defaultPoolSizes)
 import Nix.Daemon.Listen (TrustOverride (..))
 import Nix.Daemon.ServiceInstall (commandLineRefusal, installService, installedStore, quoteArgument, sameDirectory, serviceAccount, serviceCommandLine, splitCommandLine, uninstallService)
 import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), ConfigWayNode (..), DirAccess (..), DirSecurity (..), Distrust (..), FolderOrigin (..), HandoverDirection (..), HandoverLayout (..), NodeLink (..), NodeShown (..), Sid, Standing (..), StoreAccounts (..), TrustedAccounts (..), Unopened (..), WayProblem (..), administratorAccounts, administratorsSid, ancestorDistrust, binaryDistrust, configFileDistrust, configFolderDistrust, configNodeRefusals, configWay, distrustMessage, handoverEntries, handoverFor, handoverLayout, handoverResult, handoverSddl, handoverUserRefusal, linkedInside, localSystemSid, noTrustedAccounts, nodeProblem, novaNixServiceSid, plainFinalPath, reparseAsLink, rootForeignEntry, securityDistrust, sidFromText, sidText, startingTrust, systemConfigFolderSecurity, trustFound, trustedInstallerSid, unopenedRefusal, walkableConfigPath, wayMessage, wayPath)
@@ -101,15 +101,18 @@ pureTests =
                   sameDirectory path (map slash path) QC.=== True
                 ],
     runTest "daemon install and daemon uninstall are commands of their own, and daemon still takes its flags" $
-      assertEqual "install" (Right (CmdDaemonInstall Nothing)) (command ["daemon", "install"])
+      assertEqual "install" (Right (CmdDaemonInstall Nothing Nothing)) (command ["daemon", "install"])
         `andThen` assertEqual "uninstall" (Right CmdDaemonUninstall) (command ["daemon", "uninstall"])
         `andThen` assertEqual "install takes --store" (Right (Just "D:\\nix\\store")) (optStore <$> parseArgs ["daemon", "install", "--store", "D:\\nix\\store"])
         `andThen` assertEqual "install takes --store before the command" (Right (Just "S")) (optStore <$> parseArgs ["--store", "S", "daemon", "install"])
         `andThen` assertEqual "install needs a value for --store" (Left "--store requires a value") (command ["daemon", "install", "--store"])
-        `andThen` assertEqual "install takes the number of build accounts as it is written" (Right (CmdDaemonInstall (Just "8"))) (command ["daemon", "install", "--build-accounts", "8"])
-        `andThen` assertEqual "install takes a number that is out of range, which the command refuses" (Right (CmdDaemonInstall (Just "0"))) (command ["daemon", "install", "--build-accounts", "0"])
-        `andThen` assertEqual "install takes the number, then the store" (Right (CmdDaemonInstall (Just "2"), Just "S")) (commandAndStore ["daemon", "install", "--build-accounts", "2", "--store", "S"])
-        `andThen` assertEqual "install takes the store, then the number" (Right (CmdDaemonInstall (Just "2"), Just "S")) (commandAndStore ["daemon", "install", "--store", "S", "--build-accounts", "2"])
+        `andThen` assertEqual "install takes the number of build accounts as it is written" (Right (CmdDaemonInstall (Just "8") Nothing)) (command ["daemon", "install", "--build-accounts", "8"])
+        `andThen` assertEqual "install takes a number that is out of range, which the command refuses" (Right (CmdDaemonInstall (Just "0") Nothing)) (command ["daemon", "install", "--build-accounts", "0"])
+        `andThen` assertEqual "install takes the number, then the store" (Right (CmdDaemonInstall (Just "2") Nothing, Just "S")) (commandAndStore ["daemon", "install", "--build-accounts", "2", "--store", "S"])
+        `andThen` assertEqual "install takes the store, then the number" (Right (CmdDaemonInstall (Just "2") Nothing, Just "S")) (commandAndStore ["daemon", "install", "--store", "S", "--build-accounts", "2"])
+        `andThen` assertEqual "install takes the number of fixed-output build accounts as it is written, in either order with the other" (Right (CmdDaemonInstall (Just "4") (Just "3")), Right (CmdDaemonInstall (Just "4") (Just "3"))) (command ["daemon", "install", "--fixed-output-accounts", "3", "--build-accounts", "4"], command ["daemon", "install", "--build-accounts", "4", "--fixed-output-accounts", "3"])
+        `andThen` assertEqual "install takes the fixed-output number alone, and one out of range, which the command refuses" (Right (CmdDaemonInstall Nothing (Just "0"))) (command ["daemon", "install", "--fixed-output-accounts", "0"])
+        `andThen` assertEqual "install needs a value for --fixed-output-accounts" (Left "--fixed-output-accounts requires a value") (command ["daemon", "install", "--fixed-output-accounts"])
         `andThen` assertEqual "install needs a value for --build-accounts" (Left "--build-accounts requires a value") (command ["daemon", "install", "--build-accounts"])
         `andThen` assertEqual "install takes no daemon flag" (Left "unknown daemon install argument: --force-trusted") (command ["daemon", "install", "--force-trusted"])
         `andThen` assertEqual "uninstall takes --store, for a store whose service is gone" (Right (Just "S")) (optStore <$> parseArgs ["daemon", "uninstall", "--store", "S"])
@@ -581,7 +584,7 @@ pureTests =
 refusalTests :: [IO Bool]
 refusalTests =
   [ runTestM "installing and removing the service are refused where there are no Windows services" $ do
-      installed <- installService "/usr/bin/nova-nix" "/nix/store" defaultSlotCount Nothing
+      installed <- installService "/usr/bin/nova-nix" "/nix/store" defaultPoolSizes Nothing
       removed <- uninstallService Nothing
       pure $
         assertEqual "install" True (refusedForWindows installed)

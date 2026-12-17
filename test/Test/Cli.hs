@@ -4431,7 +4431,7 @@ cliSelects name parsed = case (name, parsed) of
   (Ref.KeyGenerateSecretCommand, Cli.CmdKeyGenerateSecret _) -> True
   (Ref.KeyConvertSecretToPublicCommand, Cli.CmdKeyConvertSecretToPublic) -> True
   (Ref.DaemonCommand, Cli.CmdDaemon {}) -> True
-  (Ref.DaemonInstallCommand, Cli.CmdDaemonInstall _) -> True
+  (Ref.DaemonInstallCommand, Cli.CmdDaemonInstall {}) -> True
   (Ref.DaemonUninstallCommand, Cli.CmdDaemonUninstall) -> True
   _ -> False
 

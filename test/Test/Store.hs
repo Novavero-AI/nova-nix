@@ -3718,13 +3718,13 @@ testStoreAccessIO = do
                 case made of
                   Left refusal -> pure (Left refusal)
                   Right changes -> Right <$> undoConfigMade changes cause
-          madeThenUndone <- undoing (splitPlan Nothing [MakeConfigFolder folder])
+          madeThenUndone <- undoing (splitPlan Map.empty [MakeConfigFolder folder])
           keptEntry <- inspectConfigEntry (ConfigFolder folder)
           keptNames <- Dir.listDirectory folder
           createSystemConfigFolder given
           (code, said) <- icacls [given, "/remove:g", "*S-1-3-4"]
           lacking <- inspectConfigEntry (ConfigFolder given)
-          protectedThenUndone <- undoing (splitPlan Nothing [ProtectConfigFolder given])
+          protectedThenUndone <- undoing (splitPlan Map.empty [ProtectConfigFolder given])
           restored <- inspectConfigEntry (ConfigFolder given)
           pure $ case code of
             ExitFailure _ -> Fail ("icacls could not remove the entry: " <> T.pack said)

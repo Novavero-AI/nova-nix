@@ -89,7 +89,8 @@ import qualified Nix.Builder.Sandbox as Sandbox
 import qualified Nix.Builder.Sandbox.Spawn as Spawn
 import Nix.Builder.Settings (MachineDefaults (..), UserPool (..), settingsBuildConfig)
 import Nix.Config (NixConfig (..), defaultNixConfig)
-import Nix.Daemon.BuildAccounts (addLimitEntry, passwordFilePath, passwordFromText, removeLimitEntry, renderPasswordFile, slotName, slotNumber, stateDirectory)
+import Nix.Daemon.BuildAccounts (AccountPool (..), addLimitEntry, parseSlotName, passwordFilePath, passwordFromText, removeLimitEntry, renderPasswordFile, slotName, stateDirectory)
+import qualified Nix.Daemon.BuildAccounts as Accounts (Slot (..))
 import Nix.Daemon.ComLimit (ComLimit (..), allComLimits, limitValueName)
 import Nix.Derivation (Derivation (..))
 import Nix.Logger (Level (..), Logger, plainLogger)
@@ -660,8 +661,8 @@ windowsSandboxInstall args = case args of
             noSlotsGroup = T.unpack (accountPrefix <> "noslots" <> tag)
         code <-
           withBuildersGroup $
-            withAccount (slotName firstSlot) $ \one ->
-              withAccount (slotName secondSlot) $ \two ->
+            withAccount (slotName (Accounts.Slot OrdinaryPool firstSlot)) $ \one ->
+              withAccount (slotName (Accounts.Slot OrdinaryPool secondSlot)) $ \two ->
                 withAdministrator (accountPrefix <> tag <> "x") $ \administrator ->
                   withPrivileged raisingPrivilege (accountPrefix <> tag <> "p") $ \privileged ->
                     withPrivileged plainPrivilege (accountPrefix <> tag <> "c") $ \clockSetter ->
@@ -2736,7 +2737,7 @@ buildChecks fixture checks one two = do
           Builder.BuildSuccess _ -> "succeeded"
         slotSids = map (sidText . bareSid) [one, two]
         slotsFree = and <$> traverse (waitUntil . lockFree . (pool </>) . T.unpack) slotSids
-        passwordEntry account = (,) <$> slotNumber (saName account) <*> passwordFromText (saPassword account)
+        passwordEntry account = (,) <$> parseSlotName (saName account) <*> passwordFromText (saPassword account)
         -- A build that must have run as one of the two slots, and given it back.
         asSlot label config path drv = do
           result <- built config drv

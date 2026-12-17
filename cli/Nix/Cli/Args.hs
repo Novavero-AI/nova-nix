@@ -212,10 +212,11 @@ data Command
     -- spells it, or the default one.
     CmdDaemon !TrustOverride !(Maybe String)
   | -- | @daemon install@: register the daemon as a Windows service for
-    -- the selected store and make the build accounts, as many as the count
-    -- given, as the command line spells it, or the default.  The count is
-    -- checked when the command runs.
-    CmdDaemonInstall !(Maybe String)
+    -- the selected store and make the build accounts, as many as the counts
+    -- given, as the command line spells them, or the defaults: the first
+    -- for builds that are not fixed-output, the second for fixed-output
+    -- builds.  The counts are checked when the command runs.
+    CmdDaemonInstall !(Maybe String) !(Maybe String)
   | -- | @daemon uninstall@: remove that service, handing back the store it
     -- serves or, with @--store@, the one that flag names.
     CmdDaemonUninstall
@@ -993,19 +994,21 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goStoreGc _ _ (arg : _) = Left ("unknown store gc argument: " ++ arg)
     -- The daemon's verbs, which nova-nix adds to upstream's daemon command:
     -- a first argument that is not one is a flag of the daemon itself.
-    goDaemonWord opts ("install" : rest) = goDaemonInstall opts Nothing rest
+    goDaemonWord opts ("install" : rest) = goDaemonInstall opts Nothing Nothing rest
     goDaemonWord opts ("uninstall" : rest) = goDaemonUninstall opts rest
     goDaemonWord opts args = goDaemon opts DefaultTrust Nothing args
-    -- The install takes the store and how many build accounts to make, as
-    -- the text it was given: the count is not read here, so that a
-    -- number out of range is refused by the command with its own message.
-    goDaemonInstall opts accounts [] = Right opts {optCommand = CmdDaemonInstall accounts}
-    goDaemonInstall opts _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
-    goDaemonInstall opts accounts ("--store" : dir : rest) = goDaemonInstall (opts {optStore = Just dir}) accounts rest
-    goDaemonInstall opts _ ("--build-accounts" : count : rest) = goDaemonInstall opts (Just count) rest
-    goDaemonInstall _ _ [flag]
+    -- The install takes the store and how many build accounts to make of
+    -- each kind, as the text it was given: the counts are not read here, so
+    -- that a number out of range is refused by the command with its own
+    -- message.
+    goDaemonInstall opts accounts fixedOutput [] = Right opts {optCommand = CmdDaemonInstall accounts fixedOutput}
+    goDaemonInstall opts _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goDaemonInstall opts accounts fixedOutput ("--store" : dir : rest) = goDaemonInstall (opts {optStore = Just dir}) accounts fixedOutput rest
+    goDaemonInstall opts _ fixedOutput ("--build-accounts" : count : rest) = goDaemonInstall opts (Just count) fixedOutput rest
+    goDaemonInstall opts accounts _ ("--fixed-output-accounts" : count : rest) = goDaemonInstall opts accounts (Just count) rest
+    goDaemonInstall _ _ _ [flag]
       | flag `elem` valueFlags = Left (flag ++ " requires a value")
-    goDaemonInstall _ _ (arg : _) = Left ("unknown daemon install argument: " ++ arg)
+    goDaemonInstall _ _ _ (arg : _) = Left ("unknown daemon install argument: " ++ arg)
     -- The uninstall takes the store alone.
     goDaemonUninstall opts [] = Right opts {optCommand = CmdDaemonUninstall}
     goDaemonUninstall opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
@@ -1176,7 +1179,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     substituteFlag _ = Nothing
     -- Flags that consume the following argument as their value.
     valueFlags =
-      [extraFeaturesFlag, "-I", "--include", "--nix-path", "--extra-nix-path", "--store", "--substituter", "--trusted-key", "--exec-wrapper", "--expr", "--add-root", "--cache", "--key-file", "--secret-key-file", "--compression", "--profile", "--priority", "--regex", "--to", "--older-than", "--key-name", "--socket-path", "--build-accounts"]
+      [extraFeaturesFlag, "-I", "--include", "--nix-path", "--extra-nix-path", "--store", "--substituter", "--trusted-key", "--exec-wrapper", "--expr", "--add-root", "--cache", "--key-file", "--secret-key-file", "--compression", "--profile", "--priority", "--regex", "--to", "--older-than", "--key-name", "--socket-path", "--build-accounts", "--fixed-output-accounts"]
         ++ attrFlags
         ++ outLinkFlags
     -- Attribute selection, under both of upstream's spellings.

@@ -116,11 +116,14 @@ import qualified Nix.Config as Config
 import Nix.Daemon.BuildAccounts
   ( ConfigPlaces (..),
     DenyTarget (ProgramData),
+    PoolSizes (..),
+    Slot (..),
+    defaultFixedOutputSlotCount,
     defaultSlotCount,
     denyDirectory,
-    groupName,
     parseSlotCount,
     passwordFilePath,
+    poolName,
     slotName,
   )
 import Nix.Daemon.ClientStore
@@ -664,7 +667,7 @@ main = withUtf8Console $ \console -> do
     CmdKeyGenerateSecret keyName -> keyGenerateSecretCommand keyName
     CmdKeyConvertSecretToPublic -> keyConvertSecretToPublicCommand
     CmdDaemon trust socketPath -> daemonCommand config opts trust socketPath
-    CmdDaemonInstall accounts -> daemonInstallCommand accounts opts
+    CmdDaemonInstall accounts fixedOutput -> daemonInstallCommand accounts fixedOutput opts
     CmdDaemonUninstall -> daemonUninstallCommand opts
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
@@ -2594,15 +2597,19 @@ shuttingDownLine = "\rshutting down\ESC[K"
 -- as 'daemonStoreDir' resolves it, make the system configuration folder,
 -- @nix@ in the ProgramData folder Windows names, one only administrators can
 -- change, refusing where that folder cannot be found, hand the store to the
--- service, and make the build accounts, as many as @--build-accounts@ says.
+-- service, and make the build accounts, as many as @--build-accounts@ and
+-- @--fixed-output-accounts@ say.
 -- The folder is that one whether or not @NIX_CONF_DIR@ names another, which
 -- moves the file the service reads and checks.  A store directory upstream
 -- Nix's database also manages is refused, as the daemon would refuse it when
 -- the service starts.
-daemonInstallCommand :: Maybe String -> CliOpts -> IO ()
-daemonInstallCommand given opts = do
+daemonInstallCommand :: Maybe String -> Maybe String -> CliOpts -> IO ()
+daemonInstallCommand given givenFixedOutput opts = do
   storeDir <- daemonStoreDir "daemon install" failWith opts
-  accounts <- maybe (pure defaultSlotCount) (either (failWith . ("daemon install: " <>)) pure . parseSlotCount . T.pack) given
+  let readCount flag fallback = maybe (pure fallback) (either (failWith . ("daemon install: " <>)) pure . parseSlotCount flag . T.pack)
+  ordinary <- readCount "--build-accounts" defaultSlotCount given
+  fixedOutput <- readCount "--fixed-output-accounts" defaultFixedOutputSlotCount givenFixedOutput
+  let accounts = PoolSizes ordinary fixedOutput
   upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (failWith . ("daemon install: " <>))
   self <- getExecutablePath
   configFolder <- platformSystemConfDir >>= either (failWith . ("daemon install: " <>)) OP.decodeFS
@@ -2611,7 +2618,7 @@ daemonInstallCommand given opts = do
   toStdout . mapM_ TIO.putStrLn $
     [ registered (insRegistration installation) <> " the service " <> serviceName <> ", which runs the daemon for the store " <> T.pack (unStoreDir storeDir) <> " as " <> serviceAccount <> ".",
       T.pack (show (insNodes installation)) <> " entries of the store were handed to the service.",
-      "Set up the build accounts " <> accountRange (insAccounts installation) <> " in the group " <> groupName <> "; their passwords are in " <> T.pack (passwordFilePath (unStoreDir storeDir)) <> "."
+      "Set up the build accounts " <> T.intercalate " and " [accountRange pool made <> " in the group " <> poolName pool | (pool, made) <- Map.toAscList (insAccounts installation)] <> "; their passwords are in " <> T.pack (passwordFilePath (unStoreDir storeDir)) <> "."
     ]
       <> ["The system configuration folder " <> T.pack configFolder <> " can be changed by administrators alone; the service reads the system nix.conf from it, or from the folder NIX_CONF_DIR names."]
       <> ["It starts at boot; start it now with: Start-Service " <> serviceName]
@@ -2619,9 +2626,9 @@ daemonInstallCommand given opts = do
     registered = \case
       Registered -> "Registered"
       Updated -> "Updated"
-    accountRange count
-      | count <= 1 = slotName 1
-      | otherwise = slotName 1 <> " to " <> slotName count
+    accountRange pool count
+      | count <= 1 = slotName (Slot pool 1)
+      | otherwise = slotName (Slot pool 1) <> " to " <> slotName (Slot pool count)
 
 -- | Why the service would refuse the system configuration it will read, given
 -- the folder the install makes: the files it includes, and the file itself

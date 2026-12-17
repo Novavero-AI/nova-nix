@@ -2,21 +2,28 @@
 {-# LANGUAGE CPP #-}
 
 -- | The build accounts that @nova-nix daemon install@ makes on Windows and
--- @nova-nix daemon uninstall@ removes: a local group, @nixbld@, and the
--- accounts @nixbld1@ to @nixbldN@, each in the group.  Each account is the
--- identity one build at a time is to run as: one that is not the service's,
--- and that can change nothing of the store.
+-- @nova-nix daemon uninstall@ removes, in two pools ('AccountPool'): a local
+-- group, @nixbld@, and the accounts @nixbld1@ to @nixbldN@, each in the
+-- group, which run the builds that are not fixed-output, and a local group,
+-- @nixfod@, and the accounts @nixfod1@ to @nixfodM@, which run the
+-- fixed-output builds, the only ones that may reach the network.  Each
+-- account is the identity one build at a time is to run as: one that is
+-- not the service's, and that can change nothing of the store.  What an
+-- install makes of one pool it makes of the other.
 --
 -- == What an install makes
 --
--- * The group @nixbld@, with a comment that marks it as nova-nix's.
+-- * The groups @nixbld@ and @nixfod@, each with a comment that marks it as
+--   nova-nix's.
 --
--- * The accounts, 32 by default and as many as @--build-accounts@ says.
---   Each is in the group, has a password that never expires and that it
+-- * The accounts, 32 of @nixbld@ by default and as many as
+--   @--build-accounts@ says, and 8 of @nixfod@ by default and as many as
+--   @--fixed-output-accounts@ says.
+--   Each is in its pool's group, has a password that never expires and that it
 --   cannot change, has a comment that marks it as nova-nix's, and is kept
 --   off the sign-in screen.  Windows puts each account in Users too, and
 --   every logon carries Users and Authenticated Users, so a slot's token
---   holds them; the entries below name @nixbld@, which no slot can shed.
+--   holds them; the entries below name the groups, which no slot can shed.
 --   The accounts are made through the Network Management API, and no
 --   command line holds anything of them.
 --
@@ -48,16 +55,17 @@
 --   No password is logged, put on a command line or written into a
 --   message.
 --
--- * Five rights of the group: to log on as a batch job, which a build's
+-- * Five rights of each group: to log on as a batch job, which a build's
 --   logon is, and denials of interactive, network, remote interactive and
 --   service logon ('LogonRight').
 --
 -- * Entries in the access control lists of four directories that every
 --   account may create in, which deny the group creating a file or a
---   subdirectory there ('DenyTarget', 'denyMask').  Each entry is put first
---   in its list, since one after an entry that allows the group has no
---   effect, and one with only entries that deny before it has, applies to
---   its directory alone and is passed to nothing.  A
+--   subdirectory there ('DenyTarget', 'denyMask'), one entry for each
+--   group.  Each entry is put first in its list, since one after an entry
+--   that allows the group has no effect, and one with only entries that
+--   deny before it has, applies to its directory alone and is passed to
+--   nothing.  A
 --   subdirectory of ProgramData, of @Windows\\Temp@ or of Public keeps the
 --   right to create that it inherited for Users from that directory, which
 --   an account of the group holds through Users, so the entry covers the
@@ -101,9 +109,9 @@
 --   ('makeSystemConfig').  An uninstall leaves the folder and the file, which
 --   are the machine's settings.
 --
--- * One entry in each of the machine's two COM limits, the launch limit and
---   the access limit, that denies the group every COM right the limit
---   knows ("Nix.Daemon.ComLimit").  COM checks both before a server's own
+-- * One entry for each group in each of the machine's two COM limits, the
+--   launch limit and the access limit, that denies the group every COM right
+--   the limit knows ("Nix.Daemon.ComLimit").  COM checks both before a server's own
 --   access list, so a process of a build account cannot ask WMI to start a
 --   process outside the build's job.  Each entry is put ahead of every entry
 --   that allows, and every other byte of the value is kept.  A value that is
@@ -120,7 +128,8 @@
 -- deletion made later is refused for one whose SID is another's.
 --
 -- An install over its own accounts sets their passwords again, makes any
--- that are missing and removes those above the count asked for.  It writes
+-- that are missing and removes those above the count asked for, in each
+-- pool.  It writes
 -- the new password file under a temporary name first and replaces the old
 -- one, a read-only one too, as its last change to the accounts.  A step
 -- that fails gives back the password an account had, where the old file
@@ -131,11 +140,12 @@
 -- == The password file
 --
 -- UTF-8 text with one line for each account: its name, a tab, its
--- password, and a line feed.  A name is the group's, @nixbld@, and the
--- account's number; a password is printable ASCII with no space.
+-- password, and a line feed.  A name is its group's, @nixbld@ or @nixfod@,
+-- and the account's number; a password is printable ASCII with no space.
 --
 -- > nixbld1<TAB>Aa1!...
 -- > nixbld2<TAB>Aa1!...
+-- > nixfod1<TAB>Aa1!...
 --
 -- A password is @Aa1!@ and then 32 random bytes in base64url without
 -- padding: the four characters are one of each kind a password policy
@@ -159,25 +169,32 @@
 -- uninstall removes what an install that stopped left at the new password
 -- file's name, a file, a link or a directory, each as itself, then the file,
 -- the entries, the COM entries, the rights, the accounts and the group, in
--- that order, each already gone being no failure, so that a run again
--- carries on from where one stopped ('uninstallPlan'); only a file or a
--- left entry that cannot be removed is reported and passed over.  The
--- rights are all of the group's, those that others gave it too, since the
--- group is deleted next; an install that is undone takes back only the
+-- that order for each pool in turn, each already gone being no failure, so
+-- that a run again carries on from where one stopped ('uninstallPlan'); only
+-- a file or a left entry that cannot be removed is reported and passed over.
+-- The rights are all of the group's, those that others gave it too, since
+-- the group is deleted next; an install that is undone takes back only the
 -- rights it granted.
 module Nix.Daemon.BuildAccounts
   ( -- * Names
-    groupName,
+    AccountPool (..),
+    allPools,
+    poolName,
     groupComment,
     accountComment,
+    Slot (..),
     slotName,
-    slotNumber,
+    parseSlotName,
     SlotCount,
     slotCount,
     parseSlotCount,
     unSlotCount,
     defaultSlotCount,
+    defaultFixedOutputSlotCount,
     maxSlotCount,
+    PoolSizes (..),
+    defaultPoolSizes,
+    poolSize,
 
     -- * Passwords
     Password,
@@ -219,7 +236,10 @@ module Nix.Daemon.BuildAccounts
     stagedEntryOf,
     ConfigPlaces (..),
     SystemConfig (..),
+    PoolSurvey (..),
     Survey (..),
+    poolSurvey,
+    ourGroups,
 
     -- * What an install and an uninstall do
     Plan (..),
@@ -275,7 +295,7 @@ import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isNothing, maybeToList)
+import Data.Maybe (isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -283,7 +303,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32, Word64)
 import Nix.Daemon.ComLimit (ComLimit (..), EntryPlace (..), LimitValue (..), MachineKey (..), allComLimits, limitPlace, limitValueName, oleKeyName, policyKeyName)
-import Nix.Store.Access (ConfigEntry (..), ConfigFound (..), ConfigNode (..), HandoverLayout (..), SavedSecurity, Sid, administratorsSid, buildersGroupName, configFileName, configNodePath, configNodeRefusals, fileAddFile, fileAddSubdirectory, handoverLayout, sidText, systemConfigFolderSecurity, unopenedRefusal)
+import Nix.Store.Access (ConfigEntry (..), ConfigFound (..), ConfigNode (..), HandoverLayout (..), SavedSecurity, Sid, administratorsSid, buildersGroupName, configFileName, configNodePath, configNodeRefusals, fileAddFile, fileAddSubdirectory, fixedOutputGroupName, handoverLayout, sidText, systemConfigFolderSecurity, unopenedRefusal)
 import Nix.Store.DB (metaDirName)
 import qualified NovaCache.Base64 as B64
 import System.FilePath (takeDirectory, (</>))
@@ -295,7 +315,7 @@ import Control.Monad (filterM, forM, void, when)
 import Data.Bits ((.&.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Internal as BSI
-import Data.Maybe (fromMaybe, mapMaybe)
+import Data.Maybe (fromMaybe)
 import Data.List (intercalate)
 import Data.Word (Word8)
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, peekCWStringLen, withCWString)
@@ -318,10 +338,26 @@ import System.Win32.Types (ErrCode, failWith, localFree)
 -- Names
 -- ---------------------------------------------------------------------------
 
--- | The name of the accounts' local group, @nixbld@, as upstream names its
--- Linux build users' group.
-groupName :: Text
-groupName = T.pack buildersGroupName
+-- | One of the two sets of build accounts, each with a local group of its
+-- own.
+data AccountPool
+  = -- | The accounts that run a build that is not fixed-output, in the
+    -- group @nixbld@ as upstream names its Linux build users' group.
+    OrdinaryPool
+  | -- | The accounts that run a fixed-output build, in the group @nixfod@:
+    -- the only builds that may reach the network.
+    FixedOutputPool
+  deriving (Eq, Ord, Show, Enum, Bounded)
+
+-- | Both pools, in the order an install makes them.
+allPools :: [AccountPool]
+allPools = [minBound .. maxBound]
+
+-- | The name of a pool's local group, which its accounts' names begin
+-- with.
+poolName :: AccountPool -> Text
+poolName OrdinaryPool = T.pack buildersGroupName
+poolName FixedOutputPool = T.pack fixedOutputGroupName
 
 -- | The comment a group made here has, which is how a later run tells it
 -- from a group of the same name that someone else made.
@@ -333,20 +369,26 @@ groupComment = "nova-nix build accounts"
 accountComment :: Text
 accountComment = "nova-nix build account"
 
--- | The name of the account of a number, the group's name and the number:
--- @nixbld1@.
-slotName :: Int -> Text
-slotName number = groupName <> T.pack (show number)
+-- | A build account: the pool it is in and its number in the pool.
+data Slot = Slot !AccountPool !Int
+  deriving (Eq, Ord, Show)
 
--- | The number a name of an account is of, or 'Nothing' for a name that is
--- not one of a build account: the group's name, in any case, and a number
--- from 1 on that has no leading zero.
-slotNumber :: Text -> Maybe Int
-slotNumber name = do
-  digits <- T.stripPrefix groupName (T.toLower name)
-  case T.uncons digits of
-    Just ('0', _) -> Nothing
-    _ -> decimalValue digits
+-- | The name of a build account, its pool's group name and its number:
+-- @nixbld1@.
+slotName :: Slot -> Text
+slotName (Slot pool number) = poolName pool <> T.pack (show number)
+
+-- | The build account a name is of, or 'Nothing' for a name that is not one:
+-- a pool's group name, in any case, and a number from 1 on that has no
+-- leading zero.
+parseSlotName :: Text -> Maybe Slot
+parseSlotName name = listToMaybe (mapMaybe slotOf allPools)
+  where
+    slotOf pool = do
+      digits <- T.stripPrefix (T.toLower (poolName pool)) (T.toLower name)
+      case T.uncons digits of
+        Just ('0', _) -> Nothing
+        _ -> Slot pool <$> decimalValue digits
 
 -- | How many decimal digits a number is read from at most, which keeps its
 -- value in an 'Int'.
@@ -374,31 +416,62 @@ slotCount wanted
   | wanted >= 1 && wanted <= maxSlotCount = Just (SlotCount wanted)
   | otherwise = Nothing
 
--- | The count a text of digits names, as @--build-accounts@ gives it, or
--- why it is not one.
-parseSlotCount :: Text -> Either Text SlotCount
-parseSlotCount text = maybe (Left refusal) Right (decimalValue text >>= slotCount)
+-- | The count a text of digits names, as the flag given (@--build-accounts@)
+-- gives it, or why it is not one.
+parseSlotCount :: Text -> Text -> Either Text SlotCount
+parseSlotCount flag text = maybe (Left refusal) Right (decimalValue text >>= slotCount)
   where
-    refusal = "--build-accounts takes a whole number from 1 to " <> T.pack (show maxSlotCount) <> ", not '" <> text <> "'"
+    refusal = flag <> " takes a whole number from 1 to " <> T.pack (show maxSlotCount) <> ", not '" <> text <> "'"
 
 -- | The count as a number of accounts, which 'slotCount' keeps from 1 to
 -- 'maxSlotCount'.
 unSlotCount :: SlotCount -> Int
 unSlotCount (SlotCount number) = number
 
--- | The count an install makes where it is asked for no other.
+-- | The count of @nixbld@ accounts an install makes where it is asked for no
+-- other.
 defaultSlotCount :: SlotCount
 defaultSlotCount = SlotCount defaultSlots
 
--- | How many accounts an install makes where it is asked for no other
--- count.
+-- | How many @nixbld@ accounts an install makes where it is asked for no
+-- other count.
 defaultSlots :: Int
 defaultSlots = 32
 
--- | The most accounts an install makes, so that a number mistyped does not
--- make thousands of them.
+-- | The count of @nixfod@ accounts an install makes where it is asked for no
+-- other.
+defaultFixedOutputSlotCount :: SlotCount
+defaultFixedOutputSlotCount = SlotCount defaultFixedOutputSlots
+
+-- | How many @nixfod@ accounts an install makes where it is asked for no
+-- other count: a quarter of the others, since a fixed-output build fetches
+-- what it is given, and waits on the network where another build uses the
+-- machine's processors.
+defaultFixedOutputSlots :: Int
+defaultFixedOutputSlots = 8
+
+-- | The most accounts an install makes of a pool, so that a number
+-- mistyped does not make thousands of them.
 maxSlotCount :: Int
 maxSlotCount = 1024
+
+-- | How many accounts each pool has.
+data PoolSizes = PoolSizes
+  { -- | The accounts of 'OrdinaryPool'.
+    ordinarySlots :: !SlotCount,
+    -- | The accounts of 'FixedOutputPool'.
+    fixedOutputSlots :: !SlotCount
+  }
+  deriving (Eq, Show)
+
+-- | The sizes an install makes where it is asked for no other.
+defaultPoolSizes :: PoolSizes
+defaultPoolSizes = PoolSizes defaultSlotCount defaultFixedOutputSlotCount
+
+-- | How many accounts a pool has.
+poolSize :: PoolSizes -> AccountPool -> SlotCount
+poolSize sizes OrdinaryPool = ordinarySlots sizes
+poolSize sizes FixedOutputPool = fixedOutputSlots sizes
 
 -- ---------------------------------------------------------------------------
 -- Passwords
@@ -494,18 +567,18 @@ stateWalk store = do
 data FileIdentity = FileIdentity !Word64 !Word64 !Word64
   deriving (Eq, Show)
 
--- | The password file for the accounts given by number: for each, its
--- name ('slotName'), a tab, its password and a line feed, in UTF-8.
-renderPasswordFile :: [(Int, Password)] -> ByteString
+-- | The password file for the accounts given: for each, its name
+-- ('slotName'), a tab, its password and a line feed, in UTF-8.
+renderPasswordFile :: [(Slot, Password)] -> ByteString
 renderPasswordFile = TE.encodeUtf8 . foldMap line
   where
-    line (number, Password password) = slotName number <> "\t" <> password <> "\n"
+    line (slot, Password password) = slotName slot <> "\t" <> password <> "\n"
 
--- | The accounts a password file holds, by number, or why it is not one:
+-- | The accounts a password file holds, or why it is not a password file:
 -- text that is not UTF-8, a line that is not an account's name and its
 -- password, or an account named twice.  A message never holds a line's
 -- text, which has a password in it.
-parsePasswordFile :: ByteString -> Either Text [(Int, Password)]
+parsePasswordFile :: ByteString -> Either Text [(Slot, Password)]
 parsePasswordFile bytes = do
   text <- first (const "the password file is not UTF-8 text") (TE.decodeUtf8' bytes)
   entries <- traverse parseLine (zip [1 :: Int ..] (T.lines text))
@@ -514,12 +587,12 @@ parsePasswordFile bytes = do
     else Left "the password file names an account twice"
 
 -- | One line of a password file, given with its number in the file.
-parseLine :: (Int, Text) -> Either Text (Int, Password)
+parseLine :: (Int, Text) -> Either Text (Slot, Password)
 parseLine (lineNumber, line) = case T.splitOn "\t" line of
   [name, password]
-    | Just number <- slotNumber name,
+    | Just slot <- parseSlotName name,
       Just secret <- passwordFromText password ->
-        Right (number, secret)
+        Right (slot, secret)
   _ -> Left ("line " <> T.pack (show lineNumber) <> " of the password file is not an account's name and its password, separated by a tab")
 
 -- ---------------------------------------------------------------------------
@@ -655,7 +728,7 @@ data FileState
   | -- | The file exists and was read: the accounts and passwords it holds,
     -- or why it is not a file nova-nix wrote.  Passwords are taken from a
     -- file that Administrators own alone.
-    FilePresent !(Either Text [(Int, Password)])
+    FilePresent !(Either Text [(Slot, Password)])
   | -- | A regular file with one name exists and was not read, as a survey
     -- that needs to know only that it can be removed does not read it.  An
     -- install never replaces one, since it does not know what is in it.
@@ -756,21 +829,28 @@ stagedEntryOf state identity = case state of
   FileBlocked FileIsDirectory -> Just StagedLinkOrDirectory
   _ -> Nothing
 
+-- | What an install or an uninstall looks at of one pool.
+data PoolSurvey = PoolSurvey
+  { -- | What holds the group's name.
+    psGroup :: !Occupant,
+    -- | What holds the name of each account that is there and is named
+    -- like a build account of the pool, by number.
+    psAccounts :: !(Map Int Occupant),
+    -- | The rights the group holds.
+    psRights :: !(Set LogonRight),
+    -- | The directories whose lists have the entry that denies the group,
+    -- and where in the list it is.
+    psDenied :: !(Map DenyTarget DenyPlace)
+  }
+  deriving (Eq, Show)
+
 -- | What an install or an uninstall looks at before it plans.
 data Survey = Survey
   { -- | Whether the machine is a domain controller.
     svDomain :: !DomainRole,
-    -- | What holds the group's name.
-    svGroup :: !Occupant,
-    -- | What holds the name of each account that is there and is named
-    -- like a build account, by number.
-    svAccounts :: !(Map Int Occupant),
-    -- | The rights the group holds.
-    svRights :: !(Set LogonRight),
-    -- | The directories whose lists have the entry that denies the group,
-    -- and where in the list it is.
-    svDenied :: !(Map DenyTarget DenyPlace),
-    -- | The directories that cannot have it.
+    -- | What there is of each pool; a pool not named has nothing.
+    svPools :: !(Map AccountPool PoolSurvey),
+    -- | The directories that cannot have the entries that deny the groups.
     svFaults :: !(Map DenyTarget DirectoryFault),
     -- | What the registry holds for each COM limit; one not named is
     -- absent, which an install refuses.
@@ -788,6 +868,10 @@ data Survey = Survey
     svConfig :: !SystemConfig
   }
   deriving (Eq, Show)
+
+-- | What a survey found of a pool: nothing where it did not look at it.
+poolSurvey :: AccountPool -> Survey -> PoolSurvey
+poolSurvey pool = Map.findWithDefault (PoolSurvey Vacant Map.empty Set.empty Map.empty) pool . svPools
 
 -- | Where an install looks at the system configuration: the folder it makes,
 -- and why the service would refuse the files it reads beyond what the install
@@ -825,18 +909,22 @@ ourAccount :: Occupant -> Maybe Sid
 ourAccount (Account sid comment) | comment == accountComment = Just sid
 ourAccount _ = Nothing
 
+-- | The SID of the group of each pool whose group is one nova-nix made.
+ourGroups :: Survey -> Map AccountPool Sid
+ourGroups survey = Map.fromList [(pool, sid) | pool <- allPools, Just sid <- [ourGroup (psGroup (poolSurvey pool survey))]]
+
 -- ---------------------------------------------------------------------------
 -- What an install and an uninstall do
 -- ---------------------------------------------------------------------------
 
--- | An install's steps and the SID of the group where it is there already,
--- which the steps that act on the group are given before one makes it.  The
+-- | An install's steps and the SID of each group that is there already,
+-- which the steps that act on a group are given before one makes it.  The
 -- steps of the system configuration are apart from those of the accounts
 -- because an install takes them before it stops the service and hands the
 -- store over, and the others after.
 data Plan = Plan
-  { -- | The SID of the group, where nova-nix's own is there.
-    planGroup :: !(Maybe Sid),
+  { -- | The SID of the group of each pool whose group nova-nix made.
+    planGroups :: !(Map AccountPool Sid),
     -- | The steps that make the system configuration folder, in the order
     -- they are taken.
     planConfig :: ![Step],
@@ -849,75 +937,74 @@ data Plan = Plan
 data Step
   = -- | Write the new password file, for these accounts, under a name of
     -- its own beside the file at this path.
-    StagePasswordFile !FilePath ![(Int, Password)]
+    StagePasswordFile !FilePath ![(Slot, Password)]
   | -- | Make the system configuration folder at this path, which is not
     -- there, with its owner and its protected access list.
     MakeConfigFolder !FilePath
   | -- | Give the system configuration folder at this path, which is there
     -- and which nothing refuses, its owner and its protected access list.
     ProtectConfigFolder !FilePath
-  | -- | Make the group.
-    MakeGroup
-  | -- | Grant the group these rights.
-    GrantRights ![LogonRight]
-  | -- | Deny the group creating in a directory, where the directory's list
+  | -- | Make the group of the pool.
+    MakeGroup !AccountPool
+  | -- | Grant the pool's group these rights.
+    GrantRights !AccountPool ![LogonRight]
+  | -- | Deny the pool's group creating in a directory, where the directory's list
     -- had the entry that does so at this place, or none.  An entry the list
     -- had behind an entry that does not deny is put first and is not the
     -- install's to take away again.
-    AddDeny !DenyTarget !(Maybe DenyPlace)
-  | -- | Deny the group every right of a COM limit, by an entry that has
+    AddDeny !AccountPool !DenyTarget !(Maybe DenyPlace)
+  | -- | Deny the pool's group every right of a COM limit, by an entry that has
     -- effect, where the limit had the entry at this place.  An entry the
     -- limit had behind an entry that allows is put first and is not the
     -- install's to take away again.
-    AddComDeny !ComLimit !EntryPlace
-  | -- | Make the account of this number, with this password.
-    MakeAccount !Int !Password
-  | -- | Give the account of this number, whose SID is this and which is
-    -- nova-nix's, this password, where the password file at this path held
-    -- the one it has, if it did.
-    ResetAccount !FilePath !Int !Sid !Password !(Maybe Password)
-  | -- | Remove the account of this number, whose SID is this, which is
-    -- nova-nix's and is above the count.
-    DropAccount !Int !Sid
+    AddComDeny !AccountPool !ComLimit !EntryPlace
+  | -- | Make this account, with this password.
+    MakeAccount !Slot !Password
+  | -- | Give this account, whose SID is this and which is nova-nix's, this
+    -- password, where the password file at this path held the one it has,
+    -- if it did.
+    ResetAccount !FilePath !Slot !Sid !Password !(Maybe Password)
+  | -- | Remove this account, whose SID is this, which is nova-nix's and is
+    -- above the count.
+    DropAccount !Slot !Sid
   | -- | Replace the password file at this path, which held these accounts
     -- if it was there, with the one staged beside it.
-    ReplacePasswordFile !FilePath !(Maybe [(Int, Password)])
+    ReplacePasswordFile !FilePath !(Maybe [(Slot, Password)])
   deriving (Eq, Show)
 
 -- | One change an uninstall makes, or an install makes to undo a step.
 -- Each is no failure for what it removes being gone already.
 data Action
-  = -- | Delete the group, which has this SID.
-    DeleteGroup !Sid
-  | -- | Take these rights, and no others, from the group with this SID:
-    -- what an install granted, where the group stays.
-    RevokeRights !Sid ![LogonRight]
-  | -- | Take every right the group with this SID holds, those of others
-    -- too, which an uninstall does as the group is deleted next, so that no
-    -- right is left on the SID of a group that is gone.
-    RevokeAllRights !Sid
-  | -- | Take away the entry that denies the group with this SID creating
-    -- in a directory.
-    RemoveDeny !Sid !DenyTarget
-  | -- | Take away the entry that denies the group with this SID in a COM
-    -- limit.
-    RemoveComDeny !Sid !ComLimit
+  = -- | Delete the group of the pool, which has this SID.
+    DeleteGroup !AccountPool !Sid
+  | -- | Take these rights, and no others, from the group of the pool with
+    -- this SID: what an install granted, where the group stays.
+    RevokeRights !AccountPool !Sid ![LogonRight]
+  | -- | Take every right the group of the pool with this SID holds, those
+    -- of others too, which an uninstall does as the group is deleted next,
+    -- so that no right is left on the SID of a group that is gone.
+    RevokeAllRights !AccountPool !Sid
+  | -- | Take away the entry that denies the group of the pool with this SID
+    -- creating in a directory.
+    RemoveDeny !AccountPool !Sid !DenyTarget
+  | -- | Take away the entry that denies the group of the pool with this SID
+    -- in a COM limit.
+    RemoveComDeny !AccountPool !Sid !ComLimit
   | -- | Leave a COM limit as it is, for this reason, which says what is
     -- left: its value is bytes that are no descriptor to edit, so the entry
-    -- that denies the group, if it has one, cannot be found and is not taken
-    -- away.  It is performed as the failure with the reason, which an
-    -- uninstall passes over and says at its end.
-    LeaveComLimit !ComLimit !Text
-  | -- | Delete the account of this number, which has this SID.
-    DeleteAccount !Int !Sid
-  | -- | Give the account of this number, which has this SID, this
-    -- password.
-    RestorePassword !Int !Sid !Password
-  | -- | Put this password of the account of this number in the password
-    -- file at this path, which is made if it is not there.
-    KeepPassword !FilePath !Int !Password
+    -- that denies the group of the pool, if it has one, cannot be found and
+    -- is not taken away.  It is performed as the failure with the reason,
+    -- which an uninstall passes over and says at its end.
+    LeaveComLimit !AccountPool !ComLimit !Text
+  | -- | Delete this account, which has this SID.
+    DeleteAccount !Slot !Sid
+  | -- | Give this account, which has this SID, this password.
+    RestorePassword !Slot !Sid !Password
+  | -- | Put this password of this account in the password file at this
+    -- path, which is made if it is not there.
+    KeepPassword !FilePath !Slot !Password
   | -- | Make the password file at this path hold these accounts.
-    WritePasswordFile !FilePath ![(Int, Password)]
+    WritePasswordFile !FilePath ![(Slot, Password)]
   | -- | Delete the file staged beside the password file at this path, which
     -- has this identity, and no other file of its name.
     DeleteStagedFile !FilePath !FileIdentity
@@ -970,40 +1057,45 @@ data Effect
 
 -- | What the steps taken so far leave for those after them.
 data Progress = Progress
-  { -- | The SID of the group, where it is known.
-    prGroup :: !(Maybe Sid),
+  { -- | The SID of the group of each pool whose group is known.
+    prGroups :: !(Map AccountPool Sid),
     -- | The identity of the new password file, once it is written.
     prStaged :: !(Maybe FileIdentity)
   }
   deriving (Eq, Show)
 
 -- | The steps of an install, given the path of the password file, the
--- passwords of the accounts it makes by their numbers, and what is there,
--- or each reason it is refused.  The steps are in the order they are
--- taken: the system configuration folder, which an install makes before it
--- stops the service and hands the store over, so that a node that is not what
--- the survey saw fails the install before the service or the store has changed,
--- the new password file, which can fail for want of room or of rights before
--- anything of the accounts has changed, the group, its rights, the entries,
--- each account, the surplus accounts, and last the replacement of the old
+-- passwords of the accounts it makes and what is there, or each reason it
+-- is refused.  The pools it installs are those the passwords are for.  The
+-- steps are in the order they are taken: the system configuration folder,
+-- which an install makes before it stops the service and hands the store
+-- over, so that a node that is not what the survey saw fails the install
+-- before the service or the store has changed, the new password file, which
+-- can fail for want of room or of rights before anything of the accounts has
+-- changed, then for each pool its group, its rights, the entries, each
+-- account and the surplus accounts, and last the replacement of the old
 -- file.  The accounts are the ones the passwords are for.
-installPlan :: FilePath -> Map Int Password -> Survey -> Either (NonEmpty Text) [Step]
+installPlan :: FilePath -> Map Slot Password -> Survey -> Either (NonEmpty Text) [Step]
 installPlan file passwords survey = case NE.nonEmpty (installRefusals file passwords survey) of
   Just refusals -> Left refusals
   Nothing -> Right (installSteps file passwords survey)
+
+-- | The pools the passwords are for.
+pooled :: Map Slot Password -> [AccountPool]
+pooled passwords = [pool | pool <- allPools, any (\(Slot owner _) -> owner == pool) (Map.keys passwords)]
 
 -- | Everything that stops an install: a machine whose accounts are a
 -- domain's, a group or an account that is not nova-nix's, a directory that
 -- cannot have its entry, a place the password file cannot go, and a system
 -- configuration that cannot be made the machine's.
-installRefusals :: FilePath -> Map Int Password -> Survey -> [Text]
+installRefusals :: FilePath -> Map Slot Password -> Survey -> [Text]
 installRefusals file passwords survey =
   [domainRefusal | svDomain survey == DomainController]
-    <> maybeToList (groupRefusal (svGroup survey))
-    <> [refusal | (number, occupant) <- Map.toAscList (svAccounts survey), Map.member number passwords, refusal <- maybeToList (accountRefusal number occupant)]
+    <> concat [maybeToList (groupRefusal pool (psGroup surveyed)) | pool <- pooled passwords, let surveyed = poolSurvey pool survey]
+    <> [refusal | pool <- pooled passwords, (number, occupant) <- Map.toAscList (psAccounts (poolSurvey pool survey)), Map.member (Slot pool number) passwords, refusal <- maybeToList (accountRefusal (Slot pool number) occupant)]
     <> [directoryRefusal target fault | (target, fault) <- Map.toAscList (svFaults survey)]
     <> [policyRefusal limit | limit <- allComLimits, limit `Set.member` svComPolicy survey]
-    <> [reason | limit <- allComLimits, Left reason <- [limitPlace limit (ourGroup (svGroup survey)) (limitValueOf limit survey)]]
+    <> [reason | limit <- allComLimits, Left reason <- [limitPlace limit Nothing (limitValueOf limit survey)]]
     <> fileRefusal file (svFile survey)
     <> configRefusals (svConfig survey)
 
@@ -1011,25 +1103,27 @@ installRefusals file passwords survey =
 domainRefusal :: Text
 domainRefusal = "this machine is a domain controller, where a local account is an account of the domain, so nova-nix does not make the build accounts here; use a machine that is not one"
 
--- | Why the group's name is taken, or 'Nothing' where it is free or the
+-- | Why a pool's group name is taken, or 'Nothing' where it is free or the
 -- group is nova-nix's.
-groupRefusal :: Occupant -> Maybe Text
-groupRefusal occupant = case occupant of
-  Account _ _ -> Just ("an account is named " <> groupName <> ", which the build accounts' group needs the name of; rename or remove it first")
+groupRefusal :: AccountPool -> Occupant -> Maybe Text
+groupRefusal pool occupant = case occupant of
+  Account _ _ -> Just ("an account is named " <> name <> ", which the build accounts' group needs the name of; rename or remove it first")
   Group _ comment
-    | comment /= groupComment -> Just ("a local group named " <> groupName <> " exists that nova-nix did not make: its comment is " <> quoted comment <> ", and the groups nova-nix makes have the comment " <> quoted groupComment <> "; rename or remove it first")
+    | comment /= groupComment -> Just ("a local group named " <> name <> " exists that nova-nix did not make: its comment is " <> quoted comment <> ", and the groups nova-nix makes have the comment " <> quoted groupComment <> "; rename or remove it first")
   _ -> Nothing
+  where
+    name = poolName pool
 
--- | Why the name of the account of a number is taken, or 'Nothing' where
--- it is free or the account is nova-nix's.
-accountRefusal :: Int -> Occupant -> Maybe Text
-accountRefusal number occupant = case occupant of
+-- | Why the name of an account is taken, or 'Nothing' where it is free or
+-- the account is nova-nix's.
+accountRefusal :: Slot -> Occupant -> Maybe Text
+accountRefusal slot occupant = case occupant of
   Group _ _ -> Just ("a local group is named " <> name <> ", which the build account of that name needs; rename or remove it first")
   Account _ comment
     | comment /= accountComment -> Just ("a local account named " <> name <> " exists that nova-nix did not make: its comment is " <> quoted comment <> ", and the accounts nova-nix makes have the comment " <> quoted accountComment <> "; rename or remove it first")
   _ -> Nothing
   where
-    name = slotName number
+    name = slotName slot
 
 -- | A comment in a message.
 quoted :: Text -> Text
@@ -1047,9 +1141,9 @@ limitValueOf limit = Map.findWithDefault LimitAbsent limit . svComLimits
 
 -- | Why a COM limit that Group Policy sets is refused: COM reads the
 -- policy's value in place of the one an install changes, so an entry put
--- there would deny the group nothing.
+-- there would deny the groups nothing.
 policyRefusal :: ComLimit -> Text
-policyRefusal limit = "Group Policy sets " <> limitValueName limit <> " in " <> policyKeyName <> ", which COM reads in place of the one in " <> oleKeyName <> " that the group nixbld is to be denied in; remove the policy setting"
+policyRefusal limit = "Group Policy sets " <> limitValueName limit <> " in " <> policyKeyName <> ", which COM reads in place of the one in " <> oleKeyName <> " that the build accounts' groups are to be denied in; remove the policy setting"
 
 -- | Why the password file cannot go where it goes, given its path, or
 -- nothing where it can.
@@ -1111,10 +1205,11 @@ configSteps (ConfigAt folder folderEntry _ _) = case folderEntry of
   ConfigBlocked -> []
   ConfigUnopened _ -> []
 
--- | The plan of the steps of an install, given the SID of the group: the
--- steps of the system configuration, which come first, and then the rest.
-splitPlan :: Maybe Sid -> [Step] -> Plan
-splitPlan group steps = Plan group config accounts
+-- | The plan of the steps of an install, given the SID of each group that is
+-- there: the steps of the system configuration, which come first, and then
+-- the rest.
+splitPlan :: Map AccountPool Sid -> [Step] -> Plan
+splitPlan groups steps = Plan groups config accounts
   where
     (config, accounts) = span isConfigStep steps
     isConfigStep step = case step of
@@ -1123,29 +1218,33 @@ splitPlan group steps = Plan group config accounts
       _ -> False
 
 -- | The steps of an install that nothing refuses.
-installSteps :: FilePath -> Map Int Password -> Survey -> [Step]
+installSteps :: FilePath -> Map Slot Password -> Survey -> [Step]
 installSteps file passwords survey =
   configSteps (svConfig survey)
     <> [StagePasswordFile file (Map.toAscList passwords)]
-    <> [MakeGroup | svGroup survey == Vacant]
-    <> [GrantRights missingRights | not (null missingRights)]
-    <> [AddDeny target before | target <- allDenyTargets, let before = Map.lookup target (svDenied survey), before /= Just DenyEffective]
-    <> [AddComDeny limit place | limit <- allComLimits, Right place <- [limitPlace limit (ourGroup (svGroup survey)) (limitValueOf limit survey)], place /= EntryEffective]
-    <> [accountStep number password | (number, password) <- Map.toAscList passwords]
-    <> [DropAccount number sid | (number, occupant) <- Map.toAscList (svAccounts survey), number `Map.notMember` passwords, Just sid <- [ourAccount occupant]]
+    <> concatMap poolSteps (pooled passwords)
     <> [ReplacePasswordFile file previous]
   where
-    missingRights = [right | right <- allRights, right `Set.notMember` svRights survey]
     previous = case svFile survey of
       FilePresent (Right entries) -> Just entries
       _ -> Nothing
     held = maybe Map.empty Map.fromList previous
-    accountStep number password = case Map.lookup number (svAccounts survey) >>= ourAccount of
-      Just sid -> ResetAccount file number sid password (Map.lookup number held)
-      Nothing -> MakeAccount number password
+    poolSteps pool =
+      [MakeGroup pool | psGroup surveyed == Vacant]
+        <> [GrantRights pool missingRights | not (null missingRights)]
+        <> [AddDeny pool target before | target <- allDenyTargets, let before = Map.lookup target (psDenied surveyed), before /= Just DenyEffective]
+        <> [AddComDeny pool limit place | limit <- allComLimits, Right place <- [limitPlace limit (ourGroup (psGroup surveyed)) (limitValueOf limit survey)], place /= EntryEffective]
+        <> [accountStep slot password | (slot@(Slot owner _), password) <- Map.toAscList passwords, owner == pool]
+        <> [DropAccount (Slot pool number) sid | (number, occupant) <- Map.toAscList (psAccounts surveyed), Slot pool number `Map.notMember` passwords, Just sid <- [ourAccount occupant]]
+      where
+        surveyed = poolSurvey pool survey
+        missingRights = [right | right <- allRights, right `Set.notMember` psRights surveyed]
+    accountStep slot@(Slot pool number) password = case Map.lookup number (psAccounts (poolSurvey pool survey)) >>= ourAccount of
+      Just sid -> ResetAccount file slot sid password (Map.lookup slot held)
+      Nothing -> MakeAccount slot password
 
--- | What puts back what a step changed, given the SID of the group the
--- step acted on, where there is one, and what the step did: the group or
+-- | What puts back what a step changed, given the SID of each group there is
+-- for the step to act on, and what the step did: the group or
 -- account it made, the account whose password it set again or the account
 -- it removed, once it had, the file it wrote, or the file it replaced.  A
 -- step that did nothing needs nothing undone, so a name that was taken, a
@@ -1157,26 +1256,28 @@ installSteps file passwords survey =
 -- wrote it, and not where the list had it already and the run only put it
 -- first.  The undo of the new password file names the file it wrote, so that
 -- no other file of that name is deleted.
-stepUndo :: Maybe Sid -> Effect -> Step -> [Undo]
-stepUndo group effect step = case step of
+stepUndo :: Map AccountPool Sid -> Effect -> Step -> [Undo]
+stepUndo groups effect step = case step of
   StagePasswordFile file _ -> [Reverse (DeleteStagedFile file identity) | Staged identity <- [effect]]
   MakeConfigFolder folder -> [Irreversible (keptConfigFolder folder) | ConfigMade <- [effect]]
   ProtectConfigFolder folder -> [Reverse (RestoreConfigFolder folder before) | ConfigProtected before <- [effect]]
-  MakeGroup -> [Reverse (DeleteGroup sid) | Touched sid <- [effect]]
-  GrantRights rights -> [Reverse (RevokeRights sid rights) | sid <- maybeToList group]
-  AddDeny target before -> case (effect, before) of
-    (Denied, Nothing) -> [Reverse (RemoveDeny sid target) | sid <- maybeToList group]
+  MakeGroup pool -> [Reverse (DeleteGroup pool sid) | Touched sid <- [effect]]
+  GrantRights pool rights -> [Reverse (RevokeRights pool sid rights) | sid <- groupOf pool]
+  AddDeny pool target before -> case (effect, before) of
+    (Denied, Nothing) -> [Reverse (RemoveDeny pool sid target) | sid <- groupOf pool]
     _ -> []
-  AddComDeny limit before -> case (effect, before) of
-    (Denied, EntryMissing) -> [Reverse (RemoveComDeny sid limit) | sid <- maybeToList group]
+  AddComDeny pool limit before -> case (effect, before) of
+    (Denied, EntryMissing) -> [Reverse (RemoveComDeny pool sid limit) | sid <- groupOf pool]
     _ -> []
-  MakeAccount number _ -> [Reverse (DeleteAccount number sid) | Touched sid <- [effect]]
-  ResetAccount file number sid password previous -> case (effect, previous) of
-    (Touched _, Just before) -> [ReverseOrRetain (RestorePassword number sid before) (KeepPassword file number password) (keptPassword file number)]
-    (Touched _, Nothing) -> [Retain (KeepPassword file number password) (keptPassword file number)]
+  MakeAccount slot _ -> [Reverse (DeleteAccount slot sid) | Touched sid <- [effect]]
+  ResetAccount file slot sid password previous -> case (effect, previous) of
+    (Touched _, Just before) -> [ReverseOrRetain (RestorePassword slot sid before) (KeepPassword file slot password) (keptPassword file slot)]
+    (Touched _, Nothing) -> [Retain (KeepPassword file slot password) (keptPassword file slot)]
     _ -> []
-  DropAccount number _ -> [Irreversible ("the account " <> slotName number <> " was removed, and is not made again") | Touched _ <- [effect]]
+  DropAccount slot _ -> [Irreversible ("the account " <> slotName slot <> " was removed, and is not made again") | Touched _ <- [effect]]
   ReplacePasswordFile file previous -> [Reverse (maybe (DeletePasswordFile file) (WritePasswordFile file) previous) | Replaced <- [effect]]
+  where
+    groupOf pool = maybeToList (Map.lookup pool groups)
 
 -- | What is said of the system configuration folder a failed install made,
 -- which is kept: it is empty and only administrators can change it, so it
@@ -1187,18 +1288,18 @@ keptConfigFolder folder = "the folder " <> T.pack folder <> ", which this instal
 
 -- | What is said of a password that stays the one the account has, in the
 -- password file at the path.
-keptPassword :: FilePath -> Int -> Text
-keptPassword file number = "the password of the account " <> slotName number <> " was set again, and the new one is in the password file " <> T.pack file
+keptPassword :: FilePath -> Slot -> Text
+keptPassword file slot = "the password of the account " <> slotName slot <> " was set again, and the new one is in the password file " <> T.pack file
 
 -- | The actions of an uninstall, given the path of the password file where
 -- the store is known, and what is there: what an install that stopped left
--- at the name of the new password file, the file, the entries, the COM
--- entries, every right of the group, the accounts that are nova-nix's, and
--- the group, if it is nova-nix's, each by the SID it has, and a staged file
--- by the identity it was found to have.  An entry in a COM limit goes where
--- the limit has one that denies the group exactly as an install writes it,
--- and where the limit holds bytes that are no descriptor to edit, which may
--- hold one, the limit is left and said to be.
+-- at the name of the new password file, the file, and for each pool the
+-- entries, the COM entries, every right of the group, the accounts that are
+-- nova-nix's, and the group, if it is nova-nix's, each by the SID it has,
+-- and a staged file by the identity it was found to have.  An entry in a COM
+-- limit goes where the limit has one that denies the group exactly as an
+-- install writes it, and where the limit holds bytes that are no descriptor
+-- to edit, which may hold one, the limit is left and said to be.
 -- The group's rights are all taken, those of others too, since the group is
 -- deleted next and a right left on its SID would have no group to name it.
 -- The files go first, so that no handback of the store walks over them.  What
@@ -1210,18 +1311,22 @@ uninstallPlan file survey
   | otherwise =
       [stagedRemoval path staged | path <- maybeToList file, staged <- maybeToList (svStaged survey)]
         <> [DeletePasswordFile path | removable (svFile survey), path <- maybeToList file]
-        <> [RemoveDeny sid target | sid <- groupSids, target <- allDenyTargets, target `Map.member` svDenied survey]
-        <> concat [comActions sid limit | sid <- groupSids, limit <- allComLimits]
-        <> [RevokeAllRights sid | sid <- groupSids]
-        <> [DeleteAccount number sid | (number, occupant) <- Map.toAscList (svAccounts survey), sid <- maybeToList (ourAccount occupant)]
-        <> [DeleteGroup sid | sid <- groupSids]
+        <> concatMap poolRemoval allPools
   where
     stagedRemoval path (StagedFile identity) = DeleteStagedFile path identity
     stagedRemoval path StagedLinkOrDirectory = DeleteStagedEntry path
-    groupSids = maybeToList (ourGroup (svGroup survey))
-    comActions sid limit = case (limitPlace limit (Just sid) value, value) of
-      (Right place, _) | place `elem` [EntryEffective, EntryShadowed] -> [RemoveComDeny sid limit]
-      (Left reason, LimitBytes _) -> [LeaveComLimit limit (reason <> "; an entry that denies the group may be in it")]
+    poolRemoval pool =
+      [RemoveDeny pool sid target | sid <- groupSids, target <- allDenyTargets, target `Map.member` psDenied surveyed]
+        <> concat [comActions pool sid limit | sid <- groupSids, limit <- allComLimits]
+        <> [RevokeAllRights pool sid | sid <- groupSids]
+        <> [DeleteAccount (Slot pool number) sid | (number, occupant) <- Map.toAscList (psAccounts surveyed), sid <- maybeToList (ourAccount occupant)]
+        <> [DeleteGroup pool sid | sid <- groupSids]
+      where
+        surveyed = poolSurvey pool survey
+        groupSids = maybeToList (ourGroup (psGroup surveyed))
+    comActions pool sid limit = case (limitPlace limit (Just sid) value, value) of
+      (Right place, _) | place `elem` [EntryEffective, EntryShadowed] -> [RemoveComDeny pool sid limit]
+      (Left reason, LimitBytes _) -> [LeaveComLimit pool limit (reason <> "; an entry that denies the group may be in it")]
       _ -> []
       where
         value = limitValueOf limit survey
@@ -1232,35 +1337,35 @@ uninstallPlan file survey
       FileBlocked _ -> True
       _ -> False
 
--- | How many accounts the steps make or set the password of.
-accountCount :: [Step] -> Int
-accountCount steps = length [() | MakeAccount _ _ <- steps] + length [() | ResetAccount {} <- steps]
+-- | How many accounts of each pool the steps make or set the password of.
+accountCount :: [Step] -> Map AccountPool Int
+accountCount steps = Map.fromListWith (+) ([(pool, 1) | MakeAccount (Slot pool _) _ <- steps] <> [(pool, 1) | ResetAccount _ (Slot pool _) _ _ _ <- steps])
 
 -- | What a step is, in a message.
 describeStep :: Step -> Text
 describeStep (StagePasswordFile file _) = "writing the new password file beside " <> T.pack file
 describeStep (MakeConfigFolder folder) = "making the system configuration folder " <> T.pack folder
 describeStep (ProtectConfigFolder folder) = "giving the system configuration folder " <> T.pack folder <> " its owner and access list"
-describeStep MakeGroup = "making the group " <> groupName
-describeStep (GrantRights rights) = "granting the group " <> groupName <> " the rights " <> T.intercalate ", " (map rightName rights)
-describeStep (AddDeny target _) = "denying the group " <> groupName <> " creating in " <> denyTargetName target
-describeStep (AddComDeny limit _) = "denying the group " <> groupName <> " every right that " <> limitValueName limit <> " limits"
-describeStep (MakeAccount number _) = "making the account " <> slotName number
-describeStep (ResetAccount _ number _ _ _) = "setting the password of the account " <> slotName number
-describeStep (DropAccount number _) = "removing the account " <> slotName number
+describeStep (MakeGroup pool) = "making the group " <> poolName pool
+describeStep (GrantRights pool rights) = "granting the group " <> poolName pool <> " the rights " <> T.intercalate ", " (map rightName rights)
+describeStep (AddDeny pool target _) = "denying the group " <> poolName pool <> " creating in " <> denyTargetName target
+describeStep (AddComDeny pool limit _) = "denying the group " <> poolName pool <> " every right that " <> limitValueName limit <> " limits"
+describeStep (MakeAccount slot _) = "making the account " <> slotName slot
+describeStep (ResetAccount _ slot _ _ _) = "setting the password of the account " <> slotName slot
+describeStep (DropAccount slot _) = "removing the account " <> slotName slot
 describeStep (ReplacePasswordFile file _) = "replacing the password file " <> T.pack file
 
 -- | What an action is, in a message.
 describeAction :: Action -> Text
-describeAction (DeleteGroup _) = "removing the group " <> groupName
-describeAction (RevokeRights _ rights) = "taking the rights " <> T.intercalate ", " (map rightName rights) <> " from the group " <> groupName
-describeAction (RevokeAllRights _) = "taking every right from the group " <> groupName
-describeAction (RemoveDeny _ target) = "removing the entry that denies the group " <> groupName <> " creating in " <> denyTargetName target
-describeAction (RemoveComDeny _ limit) = "removing the entry that denies the group " <> groupName <> " in " <> limitValueName limit
-describeAction (LeaveComLimit limit _) = "looking in " <> limitValueName limit <> " for the entry that denies the group " <> groupName
-describeAction (DeleteAccount number _) = "removing the account " <> slotName number
-describeAction (RestorePassword number _ _) = "giving the account " <> slotName number <> " the password it had"
-describeAction (KeepPassword file number _) = "keeping the password of the account " <> slotName number <> " in the password file " <> T.pack file
+describeAction (DeleteGroup pool _) = "removing the group " <> poolName pool
+describeAction (RevokeRights pool _ rights) = "taking the rights " <> T.intercalate ", " (map rightName rights) <> " from the group " <> poolName pool
+describeAction (RevokeAllRights pool _) = "taking every right from the group " <> poolName pool
+describeAction (RemoveDeny pool _ target) = "removing the entry that denies the group " <> poolName pool <> " creating in " <> denyTargetName target
+describeAction (RemoveComDeny pool _ limit) = "removing the entry that denies the group " <> poolName pool <> " in " <> limitValueName limit
+describeAction (LeaveComLimit pool limit _) = "looking in " <> limitValueName limit <> " for the entry that denies the group " <> poolName pool
+describeAction (DeleteAccount slot _) = "removing the account " <> slotName slot
+describeAction (RestorePassword slot _ _) = "giving the account " <> slotName slot <> " the password it had"
+describeAction (KeepPassword file slot _) = "keeping the password of the account " <> slotName slot <> " in the password file " <> T.pack file
 describeAction (WritePasswordFile file _) = "putting back the password file " <> T.pack file
 describeAction (DeleteStagedFile file _) = "removing the new password file staged beside " <> T.pack file
 describeAction (DeleteStagedEntry file) = "removing the entry at the name of the new password file staged beside " <> T.pack file
@@ -1277,7 +1382,7 @@ passedOver :: Action -> Bool
 passedOver (DeletePasswordFile _) = True
 passedOver (DeleteStagedFile _ _) = True
 passedOver (DeleteStagedEntry _) = True
-passedOver (LeaveComLimit _ _) = True
+passedOver (LeaveComLimit {}) = True
 passedOver _ = False
 
 -- ---------------------------------------------------------------------------
@@ -1286,29 +1391,29 @@ passedOver _ = False
 
 -- | Take the steps in order with the function that performs one, given
 -- what the steps before it left, a t'Progress', and the step, which answers
--- what the step did, as 'stepUndo' says, and how it ended.  The group is the
--- one given until a step makes one, and the staged file is the one the
+-- what the step did, as 'stepUndo' says, and how it ended.  The groups are
+-- the ones given until a step makes one, and the staged file is the one the
 -- step that wrote it did.  Where a step fails, undo it, as far as it had
 -- gone, and each step before it ('unwind'), and give the failure and what
 -- could not be undone ('rolledBack', worded for what the steps change); the
 -- undos of the steps taken, the last first, where none fails.  The function
 -- that performs an action is the one that undoes.
-runSteps :: (Monad m) => Undoing -> Maybe Sid -> (Progress -> Step -> m (Effect, Either Text ())) -> (Action -> m (Either Text ())) -> [Step] -> m (Either Text [Undo])
+runSteps :: (Monad m) => Undoing -> Map AccountPool Sid -> (Progress -> Step -> m (Effect, Either Text ())) -> (Action -> m (Either Text ())) -> [Step] -> m (Either Text [Undo])
 runSteps undoing initial perform act = go (Progress initial Nothing) []
   where
     go _ done [] = pure (Right (concat done))
     go progress done (step : rest) = do
       (effect, outcome) <- perform progress step
-      let known = Progress (knownGroup progress step effect) (knownStaged progress effect)
-          undos = stepUndo (prGroup known) effect step
+      let known = Progress (knownGroups progress step effect) (knownStaged progress effect)
+          undos = stepUndo (prGroups known) effect step
       case outcome of
         Right () -> go known (undos : done) rest
         Left cause -> do
           leftovers <- unwind act (concat (undos : done))
           pure (Left (rolledBack undoing (describeStep step <> ": " <> cause) leftovers))
-    knownGroup progress step effect = case (step, effect) of
-      (MakeGroup, Touched sid) -> Just sid
-      _ -> prGroup progress
+    knownGroups progress step effect = case (step, effect) of
+      (MakeGroup pool, Touched sid) -> Map.insert pool sid (prGroups progress)
+      _ -> prGroups progress
     knownStaged progress effect = case effect of
       Staged identity -> Just identity
       _ -> prStaged progress
@@ -1357,7 +1462,7 @@ undoOne act stranded (ReverseOrRetain action fallback kept) = do
 -- fails strands the group, with the first failure that did.
 undoAction :: (Monad m) => (Action -> m (Either Text ())) -> Stranded -> Action -> m (Maybe Text, Stranded)
 undoAction act stranded action = case action of
-  DeleteGroup sid | Just reason <- lookup sid stranded -> pure (Just (leftInPlace sid reason), stranded)
+  DeleteGroup pool sid | Just reason <- lookup sid stranded -> pure (Just (leftInPlace pool sid reason), stranded)
   _ -> do
     outcome <- act action
     pure $ case outcome of
@@ -1372,12 +1477,12 @@ undoAction act stranded action = case action of
 -- kept in its name, its rights and the entries that deny it.
 namedGroup :: Action -> Maybe Sid
 namedGroup action = case action of
-  DeleteGroup sid -> Just sid
-  RevokeRights sid _ -> Just sid
-  RevokeAllRights sid -> Just sid
-  RemoveDeny sid _ -> Just sid
-  RemoveComDeny sid _ -> Just sid
-  LeaveComLimit _ _ -> Nothing
+  DeleteGroup _ sid -> Just sid
+  RevokeRights _ sid _ -> Just sid
+  RevokeAllRights _ sid -> Just sid
+  RemoveDeny _ sid _ -> Just sid
+  RemoveComDeny _ sid _ -> Just sid
+  LeaveComLimit {} -> Nothing
   DeleteAccount _ _ -> Nothing
   RestorePassword {} -> Nothing
   KeepPassword {} -> Nothing
@@ -1387,10 +1492,10 @@ namedGroup action = case action of
   DeletePasswordFile _ -> Nothing
   RestoreConfigFolder _ _ -> Nothing
 
--- | What is said of a group that is not deleted, given its SID and the
--- failure that stands in the way.
-leftInPlace :: Sid -> Text -> Text
-leftInPlace sid reason = "the group " <> groupName <> " (" <> sidText sid <> ") was left in place, because " <> reason
+-- | What is said of a group that is not deleted, given its pool, its SID
+-- and the failure that stands in the way.
+leftInPlace :: AccountPool -> Sid -> Text -> Text
+leftInPlace pool sid reason = "the group " <> poolName pool <> " (" <> sidText sid <> ") was left in place, because " <> reason
 
 -- | Take the actions in order with the function that performs one.  A
 -- failure of an action stops the run, which is the failure, with what it
@@ -1443,15 +1548,15 @@ failureText problem
 -- ---------------------------------------------------------------------------
 
 -- | What an install made of the build accounts and the system
--- configuration, which a later failure undoes: how many accounts it made or
--- set the password of, and the undo of each step it took, the last step's
--- first.
-data Made = Made !Int ![Undo]
+-- configuration, which a later failure undoes: how many accounts of each
+-- pool it made or set the password of, and the undo of each step it took,
+-- the last step's first.
+data Made = Made !(Map AccountPool Int) ![Undo]
 
--- | The number of accounts the install made or set the password of, which
--- its report says.
-madeAccounts :: Made -> Int
-madeAccounts (Made count _) = count
+-- | The number of accounts of each pool the install made or set the
+-- password of, which its report says.
+madeAccounts :: Made -> Map AccountPool Int
+madeAccounts (Made counts _) = counts
 
 -- | What an uninstall of the build accounts did.
 data AccountsRemoval = AccountsRemoval
@@ -1486,14 +1591,14 @@ windowsBuildRefusal build
 -- of a call to Windows is thrown as the error it is.
 passwordFileState :: FilePath -> IO FileState
 
--- | Look at the machine and plan an install of this many accounts for the
--- store whose directory is given, or say why it is refused ('installPlan'):
+-- | Look at the machine and plan an install of this many accounts in each
+-- pool for the store whose directory is given, or say why it is refused ('installPlan'):
 -- a Windows build older than 'minimumWindowsBuild' is, before the machine is
 -- looked at further.  The system configuration is looked at where its places
 -- are given.  Nothing is changed.  Each account is given a password of
 -- its own, which is made here and never leaves the steps.  A failure of a
 -- call to Windows is thrown as the error it is.
-checkBuildAccounts :: SlotCount -> FilePath -> Maybe ConfigPlaces -> IO (Either Text Plan)
+checkBuildAccounts :: PoolSizes -> FilePath -> Maybe ConfigPlaces -> IO (Either Text Plan)
 
 -- | Why the build accounts' group with the SID given is not kept from
 -- asking COM to start a server by the machine's COM limits, or 'Nothing'
@@ -1576,26 +1681,26 @@ removeLimitEntry :: ComLimit -> Sid -> IO ()
 
 #if defined(mingw32_HOST_OS)
 
-checkBuildAccounts count store configPlaces = do
+checkBuildAccounts sizes store configPlaces = do
   build <- windowsBuild
   case windowsBuildRefusal build of
     Just refusal -> pure (Left refusal)
     Nothing -> do
-      passwords <- generatePasswords count
+      passwords <- generatePasswords sizes
       let file = passwordFilePath store
       survey <- surveyMachine IdentityAndContents (Map.keys passwords) (Just file) configPlaces
-      pure (first joinRefusals (splitPlan (ourGroup (svGroup survey)) <$> installPlan file passwords survey))
+      pure (first joinRefusals (splitPlan (ourGroups survey) <$> installPlan file passwords survey))
 
 makeSystemConfig plan = do
-  outcome <- runSteps UndoingConfig Nothing performStep performActionSafely (planConfig plan)
-  pure (Made 0 <$> outcome)
+  outcome <- runSteps UndoingConfig Map.empty performStep performActionSafely (planConfig plan)
+  pure (Made Map.empty <$> outcome)
 
 undoConfigMade (Made _ undos) cause
   | null undos = pure cause
   | otherwise = rolledBack UndoingConfig cause <$> unwind performActionSafely undos
 
 makeBuildAccounts plan = do
-  outcome <- runSteps UndoingAccounts (planGroup plan) performStep performActionSafely (planSteps plan)
+  outcome <- runSteps UndoingAccounts (planGroups plan) performStep performActionSafely (planSteps plan)
   pure (Made (accountCount (planSteps plan)) <$> outcome)
 
 undoMade (Made _ undos) cause leftovers = do
@@ -1626,11 +1731,12 @@ attempt action = either (Left . failureText) Right <$> try action
 performActionSafely :: Action -> IO (Either Text ())
 performActionSafely = attempt . performAction
 
--- | Give each of the accounts of a count a password of its own, by number.
-generatePasswords :: SlotCount -> IO (Map Int Password)
-generatePasswords count = do
-  generated <- forM [1 .. unSlotCount count] $ \number ->
-    (,) number . passwordFromBytes <$> randomBytes passwordRandomBytes
+-- | Give each of the accounts of each pool, as many as its size says, a
+-- password of its own.
+generatePasswords :: PoolSizes -> IO (Map Slot Password)
+generatePasswords sizes = do
+  generated <- forM [Slot pool number | pool <- allPools, number <- [1 .. unSlotCount (poolSize sizes pool)]] $ \slot ->
+    (,) slot . passwordFromBytes <$> randomBytes passwordRandomBytes
   pure (Map.fromList generated)
 
 -- | Random bytes from the system's generator.
@@ -1649,20 +1755,23 @@ windowsBuild = alloca $ \buildOut -> do
   fromIntegral <$> peek buildOut
 
 -- | Look at what an install or an uninstall depends on: whether the machine
--- is a domain controller, the group, the accounts of the numbers given and
--- every other that is named like one, the group's rights, the directories,
--- the COM limits and the policy that sets them, and the password file, read
--- or not as the inspection says, and the file staged beside it, where the
--- store is known, and the system configuration where its places are given.
-surveyMachine :: Inspection -> [Int] -> Maybe FilePath -> Maybe ConfigPlaces -> IO Survey
-surveyMachine inspection numbers file configPlaces = do
+-- is a domain controller, for each pool the group, the accounts of the
+-- numbers given and every other that is named like one, the group's rights
+-- and the directories, then the COM limits and the policy that sets them,
+-- and the password file, read or not as the inspection says, and the file
+-- staged beside it, where the store is known, and the system configuration
+-- where its places are given.
+surveyMachine :: Inspection -> [Slot] -> Maybe FilePath -> Maybe ConfigPlaces -> IO Survey
+surveyMachine inspection slots file configPlaces = do
   domain <- domainRole
-  group <- occupantOf groupName
   existing <- existingSlots
-  occupied <- forM (Set.toAscList (Set.fromList numbers <> Set.fromList existing)) $ \number ->
-    (,) number <$> occupantOf (slotName number)
-  held <- heldRights group
-  denied <- forM allDenyTargets $ \target -> (,) target <$> denyState (groupSid group) target
+  pools <- forM allPools $ \pool -> do
+    group <- occupantOf (poolName pool)
+    occupied <- forM (Set.toAscList (Set.fromList [number | Slot owner number <- slots <> existing, owner == pool])) $ \number ->
+      (,) number <$> occupantOf (slotName (Slot pool number))
+    held <- heldRights group
+    denied <- forM allDenyTargets $ \target -> (,) target <$> denyState (groupSid group) target
+    pure (pool, PoolSurvey group (Map.fromList [(number, occupant) | (number, occupant) <- occupied, occupant /= Vacant]) held (Map.fromList [(target, place) | (target, Right (Just place)) <- denied]), denied)
   limits <- forM allComLimits $ \limit -> (,) limit <$> readLimit oleKey limit
   policy <- filterM (limitPolicySet policyKey) allComLimits
   fileState <- maybe (pure StateMissing) (fileStateBy inspection) file
@@ -1671,11 +1780,8 @@ surveyMachine inspection numbers file configPlaces = do
   pure
     Survey
       { svDomain = domain,
-        svGroup = group,
-        svAccounts = Map.fromList [(number, occupant) | (number, occupant) <- occupied, occupant /= Vacant],
-        svRights = held,
-        svDenied = Map.fromList [(target, place) | (target, Right (Just place)) <- denied],
-        svFaults = Map.fromList [(target, fault) | (target, Left fault) <- denied],
+        svPools = Map.fromList [(pool, surveyed) | (pool, surveyed, _) <- pools],
+        svFaults = Map.fromList [(target, fault) | (_, _, denied) <- pools, (target, Left fault) <- denied],
         svComLimits = Map.fromList [(limit, value) | (limit, value) <- limits, value /= LimitAbsent],
         svComPolicy = Set.fromList policy,
         svFile = fileState,
@@ -1751,13 +1857,15 @@ takeSid pointer
 withSid :: Sid -> (CWString -> IO a) -> IO a
 withSid = withCWString . T.unpack . sidText
 
--- | The numbers of the accounts that are named like build accounts.
-existingSlots :: IO [Int]
-existingSlots =
-  withCWString (T.unpack groupName) $ \prefix -> alloca $ \namesOut -> alloca $ \failedOut -> do
-    code <- c_account_names prefix namesOut failedOut
-    when (code /= 0) (failure failedOut code)
-    bracket (peek namesOut) (void . localFree) (fmap (mapMaybe (slotNumber . T.pack)) . peekMultiString)
+-- | The accounts that are named like build accounts, in either pool.
+existingSlots :: IO [Slot]
+existingSlots = concat <$> forM allPools existingIn
+  where
+    existingIn pool =
+      withCWString (T.unpack (poolName pool)) $ \prefix -> alloca $ \namesOut -> alloca $ \failedOut -> do
+        code <- c_account_names prefix namesOut failedOut
+        when (code /= 0) (failure failedOut code)
+        bracket (peek namesOut) (void . localFree) (fmap (mapMaybe (parseSlotName . T.pack)) . peekMultiString)
 
 -- | The strings of a multi-string: each ends with a NUL and the list with
 -- another.
@@ -1960,29 +2068,29 @@ performStep progress step = case step of
   ProtectConfigFolder folder -> do
     protected <- attempt (protectConfigFolder folder)
     pure (either (const Unchanged) ConfigProtected protected, void protected)
-  MakeGroup -> do
-    made <- attempt makeGroup
+  MakeGroup pool -> do
+    made <- attempt (makeGroup pool)
     pure (either (const Unchanged) Touched made, void made)
-  GrantRights rights -> acting $ \sid -> (,) Unchanged <$> attempt (grantRights sid rights)
-  AddDeny target _ -> acting $ \sid -> do
+  GrantRights pool rights -> acting pool $ \sid -> (,) Unchanged <$> attempt (grantRights pool sid rights)
+  AddDeny pool target _ -> acting pool $ \sid -> do
     added <- attempt (editDeny c_deny_add sid target)
     pure (either (const Unchanged) (const Denied) added, void added)
-  AddComDeny limit _ -> acting $ \sid -> do
+  AddComDeny pool limit _ -> acting pool $ \sid -> do
     added <- attempt (addLimitEntry limit sid)
     pure (either (const Unchanged) (const Denied) added, void added)
-  MakeAccount number password -> acting $ \sid -> do
-    made <- attempt (makeAccount number password)
+  MakeAccount slot@(Slot pool _) password -> acting pool $ \sid -> do
+    made <- attempt (makeAccount slot password)
     case made of
       Left cause -> pure (Unchanged, Left cause)
-      Right account -> (,) (Touched account) <$> attempt (configureAccount number account sid)
-  ResetAccount _ number account password _ -> acting $ \sid -> do
-    verified <- attempt (verifyAccount number account (Just accountComment))
-    set <- either (pure . Left) (const (attempt (setPassword number password))) verified
+      Right account -> (,) (Touched account) <$> attempt (configureAccount slot account sid)
+  ResetAccount _ slot@(Slot pool _) account password _ -> acting pool $ \sid -> do
+    verified <- attempt (verifyAccount slot account (Just accountComment))
+    set <- either (pure . Left) (const (attempt (setPassword slot password))) verified
     case set of
       Left cause -> pure (Unchanged, Left cause)
-      Right () -> (,) (Touched account) <$> attempt (configureAccount number account sid)
-  DropAccount number account -> do
-    removed <- attempt (removeAccount number account)
+      Right () -> (,) (Touched account) <$> attempt (configureAccount slot account sid)
+  DropAccount slot account -> do
+    removed <- attempt (removeAccount slot account)
     pure (either (const Unchanged) (const (Touched account)) removed, removed)
   ReplacePasswordFile file _ -> case prStaged progress of
     Nothing -> pure (Unchanged, Left "the new password file was not written")
@@ -1990,27 +2098,28 @@ performStep progress step = case step of
       replaced <- attempt (replacePasswordFile file identity)
       pure (either (const Unchanged) (const Replaced) replaced, replaced)
   where
-    acting body = maybe (pure (Unchanged, Left ("the group " <> groupName <> " is not known"))) body (prGroup progress)
+    acting pool body = maybe (pure (Unchanged, Left ("the group " <> poolName pool <> " is not known"))) body (Map.lookup pool (prGroups progress))
 
 performAction :: Action -> IO ()
 performAction action = case action of
-  DeleteGroup sid -> deleteGroup sid
-  RevokeRights sid rights -> revokeRights sid rights
-  RevokeAllRights sid -> revokeAllRights sid
-  RemoveDeny sid target -> editDeny c_deny_remove sid target
-  RemoveComDeny sid limit -> removeLimitEntry limit sid
-  LeaveComLimit _ reason -> ioError (userError (T.unpack reason))
-  DeleteAccount number sid -> removeAccount number sid
-  RestorePassword number sid password -> verifyAccount number sid Nothing >> setPassword number password
-  KeepPassword file number password -> keepPassword file number password
+  DeleteGroup pool sid -> deleteGroup pool sid
+  RevokeRights _ sid rights -> revokeRights sid rights
+  RevokeAllRights _ sid -> revokeAllRights sid
+  RemoveDeny _ sid target -> editDeny c_deny_remove sid target
+  RemoveComDeny _ sid limit -> removeLimitEntry limit sid
+  LeaveComLimit _ _ reason -> ioError (userError (T.unpack reason))
+  DeleteAccount slot sid -> removeAccount slot sid
+  RestorePassword slot sid password -> verifyAccount slot sid Nothing >> setPassword slot password
+  KeepPassword file slot password -> keepPassword file slot password
   WritePasswordFile file entries -> writePasswordFile file entries
   DeleteStagedFile file identity -> removeStagedFile file identity
   DeleteStagedEntry file -> removeFileEntry file (stagedName (takeFileName file)) Nothing
   DeletePasswordFile file -> removeFileEntry file (takeFileName file) Nothing
   RestoreConfigFolder folder saved -> restoreConfigFolder folder saved
 
-withGroup :: (CWString -> IO a) -> IO a
-withGroup = withCWString (T.unpack groupName)
+-- | Run an action given the name of a pool's group as Windows takes it.
+withGroup :: AccountPool -> (CWString -> IO a) -> IO a
+withGroup = withCWString . T.unpack . poolName
 
 -- | The errors a call that makes a group or an account answers when the
 -- name is taken: @ERROR_ALIAS_EXISTS@ (winerror.h), and @NERR_GroupExists@
@@ -2029,18 +2138,18 @@ failureToMake what failedOut code
       ioError (userError (T.unpack what <> " appeared after nova-nix looked at the machine, so nothing was made or changed (Windows error " <> show code <> ")"))
   | otherwise = failure failedOut code
 
-makeGroup :: IO Sid
-makeGroup =
-  withGroup $ \group -> withCWString (T.unpack groupComment) $ \comment -> alloca $ \sidOut -> alloca $ \failedOut -> do
+makeGroup :: AccountPool -> IO Sid
+makeGroup pool =
+  withGroup pool $ \group -> withCWString (T.unpack groupComment) $ \comment -> alloca $ \sidOut -> alloca $ \failedOut -> do
     code <- c_group_make group comment sidOut failedOut
-    when (code /= 0) (failureToMake ("a group or an account named " <> groupName) failedOut code)
+    when (code /= 0) (failureToMake ("a group or an account named " <> poolName pool) failedOut code)
     peek sidOut >>= takeSid >>= maybe (ioError (userError "nn_build_group_make did not answer the SID of the group")) pure
 
-deleteGroup :: Sid -> IO ()
-deleteGroup sid = withGroup $ \group -> withSid sid $ \cSid -> checked (c_group_remove group cSid)
+deleteGroup :: AccountPool -> Sid -> IO ()
+deleteGroup pool sid = withGroup pool $ \group -> withSid sid $ \cSid -> checked (c_group_remove group cSid)
 
-grantRights :: Sid -> [LogonRight] -> IO ()
-grantRights sid rights = withGroup $ \group -> withSid sid $ \cSid -> checked (c_rights_add group cSid (rightMask rights))
+grantRights :: AccountPool -> Sid -> [LogonRight] -> IO ()
+grantRights pool sid rights = withGroup pool $ \group -> withSid sid $ \cSid -> checked (c_rights_add group cSid (rightMask rights))
 
 revokeRights :: Sid -> [LogonRight] -> IO ()
 revokeRights sid rights = withSid sid $ \cSid -> checked (c_rights_remove cSid (rightMask rights))
@@ -2119,48 +2228,46 @@ removeLimitEntry limit sid = do
     Right NothingToRemove -> pure ()
     Right (ReplaceValue bytes) -> writeLimit oleKey limit bytes
 
--- | Make the account of a number with a password, and its SID, in no group
--- yet.
-makeAccount :: Int -> Password -> IO Sid
-makeAccount number password =
-  withCWString (T.unpack (slotName number)) $ \name ->
+-- | Make an account with a password, and its SID, in no group yet.
+makeAccount :: Slot -> Password -> IO Sid
+makeAccount slot password =
+  withCWString (T.unpack (slotName slot)) $ \name ->
     withCWString (T.unpack (passwordText password)) $ \secret ->
       withCWString (T.unpack accountComment) $ \comment -> alloca $ \sidOut -> alloca $ \failedOut -> do
         code <- c_account_make name secret comment sidOut failedOut
-        when (code /= 0) (failureToMake ("a local account or group named " <> slotName number) failedOut code)
+        when (code /= 0) (failureToMake ("a local account or group named " <> slotName slot) failedOut code)
         peek sidOut >>= takeSid >>= maybe (ioError (userError "nn_build_account_make did not answer the SID of the account")) pure
 
--- | Check that the account of a number has the SID, and the comment where
--- one is given.
-verifyAccount :: Int -> Sid -> Maybe Text -> IO ()
-verifyAccount number sid comment =
-  withCWString (T.unpack (slotName number)) $ \name -> withSid sid $ \cSid ->
+-- | Check that an account has the SID, and the comment where one is given.
+verifyAccount :: Slot -> Sid -> Maybe Text -> IO ()
+verifyAccount slot sid comment =
+  withCWString (T.unpack (slotName slot)) $ \name -> withSid sid $ \cSid ->
     maybe ($ nullPtr) (withCWString . T.unpack) comment $ \cComment ->
       checked (c_account_verify name cSid cComment)
 
-setPassword :: Int -> Password -> IO ()
-setPassword number password =
-  withCWString (T.unpack (slotName number)) $ \name ->
+setPassword :: Slot -> Password -> IO ()
+setPassword slot password =
+  withCWString (T.unpack (slotName slot)) $ \name ->
     withCWString (T.unpack (passwordText password)) $ \secret ->
       checked (c_account_password name secret)
 
--- | Give the account of a number, which has the SID and is nova-nix's, what
--- a build account is besides its password: membership of the group, which
+-- | Give an account, which has the SID and is nova-nix's, what a build
+-- account is besides its password: membership of its pool's group, which
 -- has the other SID, a password it cannot change, and a place off the
 -- sign-in screen.
-configureAccount :: Int -> Sid -> Sid -> IO ()
-configureAccount number account group =
-  withCWString (T.unpack (slotName number)) $ \name -> withSid account $ \cAccount -> withGroup $ \cGroup -> withSid group $ \cGroupSid ->
+configureAccount :: Slot -> Sid -> Sid -> IO ()
+configureAccount slot@(Slot pool _) account group =
+  withCWString (T.unpack (slotName slot)) $ \name -> withSid account $ \cAccount -> withGroup pool $ \cGroup -> withSid group $ \cGroupSid ->
     checked (c_account_configure name cAccount cGroup cGroupSid)
 
-removeAccount :: Int -> Sid -> IO ()
-removeAccount number sid =
-  withCWString (T.unpack (slotName number)) $ \name -> withSid sid $ \cSid -> checked (c_account_remove name cSid)
+removeAccount :: Slot -> Sid -> IO ()
+removeAccount slot sid =
+  withCWString (T.unpack (slotName slot)) $ \name -> withSid sid $ \cSid -> checked (c_account_remove name cSid)
 
 -- | Write the new password file under its own name, beside the one at the
 -- path, created with the descriptor that keeps every account but the ones
 -- it names from it, and give its identity.
-stagePasswordFile :: FilePath -> [(Int, Password)] -> IO FileIdentity
+stagePasswordFile :: FilePath -> [(Slot, Password)] -> IO FileIdentity
 stagePasswordFile file entries =
   withState file $ \root below -> withCWString (stagedName (takeFileName file)) $ \staged -> withCWString (T.unpack passwordFileSddl) $ \sddl ->
     BS.useAsCStringLen (renderPasswordFile entries) $ \(bytes, size) ->
@@ -2177,21 +2284,21 @@ replacePasswordFile file identity =
 
 -- | Make the password file hold the accounts: stage them, and replace the
 -- file, the staged file removed where that fails.
-writePasswordFile :: FilePath -> [(Int, Password)] -> IO ()
+writePasswordFile :: FilePath -> [(Slot, Password)] -> IO ()
 writePasswordFile file entries = do
   identity <- stagePasswordFile file entries
   replacePasswordFile file identity `onException` removeStagedFile file identity
 
 -- | Put the password of an account in the password file, which is made
 -- where it is not there, with the other accounts' passwords it holds.
-keepPassword :: FilePath -> Int -> Password -> IO ()
-keepPassword file number password = do
+keepPassword :: FilePath -> Slot -> Password -> IO ()
+keepPassword file slot password = do
   state <- passwordFileState file
   held <- case state of
     FileAbsent -> pure []
     FilePresent (Right entries) -> pure entries
     _ -> ioError (userError ("the password file " <> file <> " cannot be read, to keep a password in it"))
-  writePasswordFile file (Map.toAscList (Map.insert number password (Map.fromList held)))
+  writePasswordFile file (Map.toAscList (Map.insert slot password (Map.fromList held)))
 
 -- | Delete the entry of the password file's directory with the name, as
 -- itself, whatever it is and a read-only file too, where it is the file
