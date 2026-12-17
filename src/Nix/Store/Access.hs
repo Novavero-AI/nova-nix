@@ -51,23 +51,23 @@
 --
 -- == Build accounts
 --
--- Where builds run as build accounts, the local group @nixbld@'s, the
--- account nova-nix runs as is the service that keeps the store, and it
--- plays the part of the user above, as a t'StoreAccounts' value says.  The
--- store's directory then grants its entries to itself alone, and the group
--- the right to create files and directories in it and nothing else, so
--- what a build makes there takes its own token's default DACL rather than
--- the store's.  The store's directory carries the Low mandatory label,
+-- Where builds run as build accounts, those of the local groups @nixbld@
+-- and @nixfod@, the account nova-nix runs as is the service that keeps the
+-- store, and it plays the part of the user above, as a t'StoreAccounts'
+-- value says.  The store's directory then grants its entries to itself
+-- alone, and each group the right to create files and directories in it
+-- and nothing else, so what a build makes there takes its own token's
+-- default DACL rather than the store's.  The store's directory carries the Low mandatory label,
 -- which a build's token, of Low integrity, needs to create entries in it.
 -- Registering a path (@withValidPathDescriptors@, on Windows) gives each
 -- of its nodes, in one call, the service as owner, a protected DACL that
 -- grants the service, SYSTEM and Administrators full control, Users and
--- the group read and execute, and the node's owner read-control alone, and
+-- the groups read and execute, and the node's owner read-control alone, and
 -- no mandatory label ('validPathSddl'), so no build changes a valid path,
 -- the build account that made it included.
 --
 -- Only the service's store has build accounts ('storeAccountsFor'), and a
--- machine on which the service is installed has the group whoever keeps a
+-- machine on which the service is installed has the groups whoever keeps a
 -- store.  A store with no such group in its accounts, a single-user store's
 -- whatever the machine holds, has no build accounts to grant: the store's
 -- directory passes its entries down as it always has, and a registered
@@ -414,6 +414,7 @@ module Nix.Store.Access
 
     -- * Well-known accounts
     buildersGroupName,
+    fixedOutputGroupName,
     localSystemSid,
     administratorsSid,
     everyoneSid,
@@ -433,7 +434,6 @@ import qualified Data.ByteArray as BA
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isHexDigit, toLower)
-import Data.Foldable (toList)
 import Data.List (elemIndex, find, intercalate, nub, stripPrefix)
 import Data.Maybe (isNothing, listToMaybe, mapMaybe)
 import Data.Set (Set)
@@ -462,7 +462,7 @@ import Data.Either (fromRight)
 import Data.Foldable (for_, traverse_)
 import qualified Data.ByteString.Unsafe as BSU
 import Data.List.NonEmpty (NonEmpty (..))
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (catMaybes, fromMaybe, isJust)
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, withCWString)
 import Foreign.C.Types (CInt (..), CULong (..))
 import Foreign.Marshal.Alloc (alloca, allocaBytesAligned)
@@ -546,22 +546,23 @@ data StoreAccounts = StoreAccounts
     -- user in a single-user store and the service where builds run as
     -- build accounts.
     saService :: !Sid,
-    -- | The build accounts' local group, @nixbld@, where the machine has
-    -- one, and 'Nothing' where it does not, as in a single-user store.
-    saBuilders :: !(Maybe Sid)
+    -- | The build accounts' local groups, @nixbld@ and @nixfod@, each
+    -- where the machine has it, and none where it has neither, as in a
+    -- single-user store.
+    saBuilders :: ![Sid]
   }
   deriving (Eq, Show)
 
 -- | The accounts of a store kept by the account given, where the machine
--- has the build accounts' local group given.  Build accounts are the
+-- has the build accounts' local groups given.  Build accounts are the
 -- Windows service's, which runs as a service's virtual account, so the
--- group is part of the store only where the account is one: a user's own
+-- groups are part of the store only where the account is one: a user's own
 -- store on a machine the service is installed on has no build accounts to
 -- grant, and its directories are as a single-user store's always are.
-storeAccountsFor :: Sid -> Maybe Sid -> StoreAccounts
+storeAccountsFor :: Sid -> [Sid] -> StoreAccounts
 storeAccountsFor service builders
   | isServiceAccount service = StoreAccounts service builders
-  | otherwise = StoreAccounts service Nothing
+  | otherwise = StoreAccounts service []
 
 -- | Whether the SID is a service's virtual account's: five subauthorities
 -- after @S-1-5-80@, as 'serviceSid' makes one.
@@ -913,10 +914,20 @@ foreign import ccall unsafe "nn_winfs.h nn_entry_set_owner_dacl"
   c_nn_entry_set_owner_dacl :: CWString -> Ptr () -> Ptr CString -> IO ErrCode
 
 -- | The accounts this machine's store names: the one this process runs
--- as, and the local group 'buildersGroupName' where there is one and
--- that account is the service's ('storeAccountsFor').
+-- as, and the local groups 'buildersGroupName' and 'fixedOutputGroupName'
+-- where there are any and that account is the service's
+-- ('storeAccountsFor').
 storeAccounts :: IO StoreAccounts
-storeAccounts = storeAccountsFor <$> tokenUserSid <*> localGroupSid buildersGroupName
+storeAccounts = storeAccountsFor <$> tokenUserSid <*> localGroupSids
+
+-- | The names of the build accounts' local groups.
+buildGroupNames :: [String]
+buildGroupNames = [buildersGroupName, fixedOutputGroupName]
+
+-- | The SIDs of the build accounts' local groups this machine has, in the
+-- order of 'buildGroupNames'.
+localGroupSids :: IO [Sid]
+localGroupSids = catMaybes <$> traverse localGroupSid buildGroupNames
 
 -- | The SID of the local group the name names on this machine, or
 -- 'Nothing' where it has no local group of that name: none at all, or an
@@ -933,6 +944,11 @@ localGroupSid name =
     readSid sid = (`finally` localFree sid) $ do
       text <- T.pack <$> peekCWString sid
       maybe (ioError (userError ("the group " <> name <> " has a SID that is not one: " <> show text))) pure (sidFromText text)
+
+-- | The name of the build accounts' local group this SID is, where it is
+-- one of them.
+groupNamed :: Sid -> IO (Maybe String)
+groupNamed sid = listToMaybe <$> filterM (fmap (== Just sid) . localGroupSid) buildGroupNames
 
 -- | How many times 'createTrustedFile' tries to create a file while
 -- another process holds it open without sharing it, as a scanner reading
@@ -1072,9 +1088,11 @@ refuseUntrusted accounts access store dir descriptor =
 -- general message is the answer: the refusal stands whatever is said of it.
 distrustRefusal :: StoreAccounts -> FilePath -> FilePath -> Distrust -> IO String
 distrustRefusal accounts dir store reason = case reason of
-  WritableBy sid | isNothing (saBuilders accounts) -> do
-    builders <- try (localGroupSid buildersGroupName)
-    pure (if either (const False) (== Just sid) (builders :: Either IOException (Maybe Sid)) then buildersGrantMessage dir store sid else distrustMessage dir store reason)
+  WritableBy sid | null (saBuilders accounts) -> do
+    named <- try (groupNamed sid)
+    pure $ case named :: Either IOException (Maybe String) of
+      Right (Just group) -> buildersGrantMessage group dir store sid
+      _ -> distrustMessage dir store reason
   _ -> pure (distrustMessage dir store reason)
 
 -- | The security descriptor of the entry at the path itself, a link read
@@ -1224,7 +1242,7 @@ securityDistrust accounts access (DirSecurity owner dacl)
     trusted sid = sid `elem` [saService accounts, localSystemSid, administratorsSid]
     buildersCreating flags rights sid =
       access == StoreAccess
-        && Just sid == saBuilders accounts
+        && sid `elem` saBuilders accounts
         && rights .&. complement createOnly == 0
         && flags .&. passingDown == 0
 
@@ -1311,14 +1329,15 @@ distrustMessage :: FilePath -> FilePath -> Distrust -> String
 distrustMessage dir store reason =
   dir <> " " <> distrustWhy "you, SYSTEM or Administrators" reason <> ", so the store in " <> store <> " cannot be trusted; move " <> dir <> " aside and let nova-nix or install-nova-nix create it"
 
--- | The refusal of a single-user store whose directory carries the build
+-- | The refusal of a single-user store whose directory carries a build
 -- accounts' group's entry, as the directory of a store the service keeps
--- does, given the directory, the store's directory and the group's SID.
--- The entry is the one thing wrong with it, so the message names it and
--- the command that removes it, and the directory is not moved aside.
-buildersGrantMessage :: FilePath -> FilePath -> Sid -> String
-buildersGrantMessage dir store group =
-  dir <> " grants the group " <> buildersGroupName <> " (" <> sid <> ") rights to change it, which a store kept by one user does not take, so the store in " <> store <> " cannot be trusted; remove the entry and leave the rest as it is: icacls \"" <> dir <> "\" /remove:g *" <> sid
+-- does, given the group's name, the directory, the store's directory and
+-- the group's SID.  The entry is the one thing wrong with it, so the
+-- message names it and the command that removes it, and the directory is
+-- not moved aside.
+buildersGrantMessage :: String -> FilePath -> FilePath -> Sid -> String
+buildersGrantMessage name dir store group =
+  dir <> " grants the group " <> name <> " (" <> sid <> ") rights to change it, which a store kept by one user does not take, so the store in " <> store <> " cannot be trusted; remove the entry and leave the rest as it is: icacls \"" <> dir <> "\" /remove:g *" <> sid
   where
     sid = T.unpack (sidText group)
 
@@ -1968,7 +1987,7 @@ handoverPass pass direction stateDir = do
       storeThere <- liftIO (doesPathExist (hlStore layout))
       unless (rootThere && storeThere) (throwError (missingStore (hlStore layout)))
       closedAbove layout
-      builders <- liftIO (localGroupSid buildersGroupName)
+      builders <- liftIO localGroupSids
       let checks = case pass of
             Preview -> serviceChecks layout state
             Apply _ -> []
@@ -1977,7 +1996,7 @@ handoverPass pass direction stateDir = do
       | rootThere -> walkStore (Env pass (handoverFor direction user) layout [] serviceAlone)
       | otherwise -> pure (HandoverPlan 0 Set.empty)
   where
-    serviceAlone = StoreAccounts novaNixServiceSid Nothing
+    serviceAlone = StoreAccounts novaNixServiceSid []
 
 -- | Why a store that does not exist is refused a handover to the service,
 -- given its directory.
@@ -1999,7 +2018,7 @@ serviceChecks layout state =
 -- own check of a store accepts above it.
 closedAbove :: HandoverLayout -> ExceptT String IO ()
 closedAbove layout = do
-  found <- liftIO (distrustedDirectories (StoreAccounts novaNixServiceSid Nothing) [(dir, ParentAccess) | dir <- hlAbove layout])
+  found <- liftIO (distrustedDirectories (StoreAccounts novaNixServiceSid []) [(dir, ParentAccess) | dir <- hlAbove layout])
   forM_ found $ \(dir, reason) ->
     throwError (dir <> " " <> distrustWhy "the service, SYSTEM or Administrators" reason <> ", and it is above " <> hlRoot layout <> ", which the service is to keep: a handover changes no directory above the root, and an account that can change one can replace the root; make it changeable by administrators alone first")
 
@@ -3454,9 +3473,9 @@ wideHighDigits = 4
 accessSddl :: StoreAccounts -> DirAccess -> Text
 accessSddl accounts access = protectedDacl <> foldMap grantSddl (accessGrants accounts access) <> label
   where
-    label = case (access, saBuilders accounts) of
-      (StoreAccess, Just _) -> lowLabelItself
-      _ -> ""
+    label
+      | access == StoreAccess, not (null (saBuilders accounts)) = lowLabelItself
+      | otherwise = ""
 
 -- | The security descriptor, in SDDL, that a node of a path of the kind
 -- given is given when the path is registered, on Windows: the service as
@@ -3483,7 +3502,7 @@ validPathSddl accounts node =
     grants =
       map (Grant inheritance fileAllAccess) (trustedAccounts accounts)
         <> [Grant inheritance readAndExecute usersSid]
-        <> [Grant inheritance readAndExecute builders | builders <- toList (saBuilders accounts)]
+        <> [Grant inheritance readAndExecute builders | builders <- saBuilders accounts]
         <> [Grant inheritance readControl ownerRightsSid]
 
 -- | The security descriptor, in SDDL, that a build directory is given when
@@ -3587,9 +3606,9 @@ data Inheritance = PassedDown | PassedToChildren | ItselfAlone
 -- | Each entry a directory of the given access is created with.
 accessGrants :: StoreAccounts -> DirAccess -> [Grant]
 accessGrants accounts access = case access of
-  StoreAccess -> case saBuilders accounts of
-    Nothing -> stateGrants
-    Just builders -> map (Grant ItselfAlone fileAllAccess) trusted <> [Grant ItselfAlone readAndExecute usersSid, Grant ItselfAlone createOnly builders]
+  StoreAccess
+    | null (saBuilders accounts) -> stateGrants
+    | otherwise -> map (Grant ItselfAlone fileAllAccess) trusted <> [Grant ItselfAlone readAndExecute usersSid] <> map (Grant ItselfAlone createOnly) (saBuilders accounts)
   StateAccess -> stateGrants
   ParentAccess -> map (Grant PassedDown fileAllAccess) trusted
   OwnerAccess -> [Grant PassedDown fileAllAccess (saService accounts)]
@@ -3718,10 +3737,16 @@ subauthorityBytes = 4
 novaNixServiceSid :: Sid
 novaNixServiceSid = serviceSid "nova-nix"
 
--- | The name of the build accounts' local group, as upstream names its
--- Linux build users' group.
+-- | The name of the local group of the build accounts that run a build
+-- that is not fixed-output, as upstream names its Linux build users'
+-- group.
 buildersGroupName :: String
 buildersGroupName = "nixbld"
+
+-- | The name of the local group of the build accounts that run a
+-- fixed-output build, the only builds that may reach the network.
+fixedOutputGroupName :: String
+fixedOutputGroupName = "nixfod"
 
 -- | The local Administrators group, the installer's
 -- @BuiltinAdministratorsSid@.

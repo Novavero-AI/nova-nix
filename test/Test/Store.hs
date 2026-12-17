@@ -2594,11 +2594,12 @@ testStoreAccessIO = do
       sddlFor user access = maybe ("refused: " <> user) (\sid -> accessSddl (singleUser sid) access) (sidFromText user)
       -- A store's accounts where the machine has no build accounts'
       -- group: the user alone.
-      singleUser sid = StoreAccounts sid Nothing
+      singleUser sid = StoreAccounts sid []
       buildersGroup = "S-1-5-21-1-2-3-1100"
-      -- The case with someUser as the service and buildersGroup as the
-      -- build accounts' group.
-      withBuilders check = maybe (Fail "a SID in the case is not one") check (StoreAccounts <$> sidFromText someUser <*> (Just <$> sidFromText buildersGroup))
+      fixedOutputGroup = "S-1-5-21-1-2-3-1101"
+      -- The case with someUser as the service and buildersGroup and
+      -- fixedOutputGroup as the build accounts' groups.
+      withBuilders check = maybe (Fail "a SID in the case is not one") check (StoreAccounts <$> sidFromText someUser <*> traverse sidFromText [buildersGroup, fixedOutputGroup])
       -- An SDDL's DACL entries, each as its fields, when its DACL is
       -- protected and holds entries.  A system access list, which only a
       -- mandatory label is in, comes after it and is no part of them.
@@ -2934,11 +2935,11 @@ testStoreAccessIO = do
         let entries flags = [AllowEntry flags fullControl sid | Just sid <- map sidFromText [localSystem, administrators]] <> [AllowEntry flags readAndExecute sid | Just sid <- [sidFromText users]]
             ownerRightsEntry = [AllowEntry 0xB readAndExecute sid | Just sid <- [sidFromText "S-1-3-4"]]
          in assertEqual "the folder" (DirSecurity (sidFromText administrators) (Just (entries passedDown <> ownerRightsEntry))) systemConfigFolderSecurity,
-      runTest "with a build accounts' group, a store directory's entries apply to it alone, and the group may only create entries in it" $
+      runTest "with the build accounts' groups, a store directory's entries apply to it alone, and each group may only create entries in it" $
         withBuilders $ \accounts ->
           assertEqual
             "SDDL"
-            "D:P(A;;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)(A;;0x1200a9;;;S-1-5-32-545)(A;;0x1000a6;;;S-1-5-21-1-2-3-1100)S:(ML;;NW;;;LW)"
+            "D:P(A;;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)(A;;0x1200a9;;;S-1-5-32-545)(A;;0x1000a6;;;S-1-5-21-1-2-3-1100)(A;;0x1000a6;;;S-1-5-21-1-2-3-1101)S:(ML;;NW;;;LW)"
             (accessSddl accounts StoreAccess),
       runTest "the Low label is on a store's directory alone, and only where there is a build accounts' group, and on no other directory" $
         withBuilders $ \accounts ->
@@ -2947,7 +2948,7 @@ testStoreAccessIO = do
                 `andThen` assertEqual
                   "without it"
                   [False, False, False, False]
-                  [labelled (accessSddl accounts {saBuilders = Nothing} access) | access <- everyAccess],
+                  [labelled (accessSddl accounts {saBuilders = []} access) | access <- everyAccess],
       -- A user's own store on a machine that has the group, because the
       -- service is installed, is as a single-user store's always is: no
       -- label and no grant for the group.  A service's virtual account's
@@ -2959,17 +2960,17 @@ testStoreAccessIO = do
             nameChars = ['A' .. 'Z'] <> ['a' .. 'z'] <> ['0' .. '9'] <> "-_"
          in property $
               QC.forAll ((,) <$> userSid <*> QC.listOf1 (QC.elements nameChars)) $ \(userText, serviceName) ->
-                case (sidFromText userText, sidFromText buildersGroup) of
-                  (Just user, Just group) ->
-                    let userStore = storeAccountsFor user (Just group)
-                        alone = StoreAccounts user Nothing
-                        serviceStore = storeAccountsFor (serviceSid (T.pack serviceName)) (Just group)
+                case (sidFromText userText, traverse sidFromText [buildersGroup, fixedOutputGroup]) of
+                  (Just user, Just groups) ->
+                    let userStore = storeAccountsFor user groups
+                        alone = StoreAccounts user []
+                        serviceStore = storeAccountsFor (serviceSid (T.pack serviceName)) groups
                      in QC.conjoin
                           [ QC.counterexample "a user's store has no group" (userStore QC.=== alone),
                             QC.counterexample "a user's directories" ([accessSddl userStore access | access <- everyAccess] QC.=== [accessSddl alone access | access <- everyAccess]),
                             QC.counterexample "a user's registered nodes" ([validPathSddl userStore node | node <- [ValidDirectory, ValidLeaf]] QC.=== [validPathSddl alone node | node <- [ValidDirectory, ValidLeaf]]),
                             QC.counterexample "a user's store directory has no label" (QC.property (not (T.isInfixOf "S:" (accessSddl userStore StoreAccess)))),
-                            QC.counterexample "a service's store keeps the group" (saBuilders serviceStore QC.=== Just group),
+                            QC.counterexample "a service's store keeps the group" (saBuilders serviceStore QC.=== groups),
                             QC.counterexample "a service's store directory has the label" (QC.property (T.isInfixOf "S:(ML;;NW;;;LW)" (accessSddl serviceStore StoreAccess)))
                           ]
                   _ -> QC.counterexample ("refused " <> T.unpack userText) False,
@@ -2984,14 +2985,14 @@ testStoreAccessIO = do
           assertEqual
             "single user"
             "O:S-1-5-21-1-2-3-1001D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)(A;OICI;0x1200a9;;;S-1-5-32-545)(A;OICI;0x20000;;;S-1-3-4)S:"
-            (validPathSddl accounts {saBuilders = Nothing} ValidDirectory)
+            (validPathSddl accounts {saBuilders = []} ValidDirectory)
             `andThen` assertEqual
               "build accounts"
-              "O:S-1-5-21-1-2-3-1001D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)(A;OICI;0x1200a9;;;S-1-5-32-545)(A;OICI;0x1200a9;;;S-1-5-21-1-2-3-1100)(A;OICI;0x20000;;;S-1-3-4)S:"
+              "O:S-1-5-21-1-2-3-1001D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)(A;OICI;0x1200a9;;;S-1-5-32-545)(A;OICI;0x1200a9;;;S-1-5-21-1-2-3-1100)(A;OICI;0x1200a9;;;S-1-5-21-1-2-3-1101)(A;OICI;0x20000;;;S-1-3-4)S:"
               (validPathSddl accounts ValidDirectory)
             `andThen` assertEqual
               "a file or a link, with no inheritance flags"
-              "O:S-1-5-21-1-2-3-1001D:P(A;;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)(A;;0x1200a9;;;S-1-5-32-545)(A;;0x1200a9;;;S-1-5-21-1-2-3-1100)(A;;0x20000;;;S-1-3-4)S:"
+              "O:S-1-5-21-1-2-3-1001D:P(A;;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)(A;;0x1200a9;;;S-1-5-32-545)(A;;0x1200a9;;;S-1-5-21-1-2-3-1100)(A;;0x1200a9;;;S-1-5-21-1-2-3-1101)(A;;0x20000;;;S-1-3-4)S:"
               (validPathSddl accounts ValidLeaf)
             `andThen` maybe
               (Fail "SYSTEM is not a SID")
@@ -3200,7 +3201,7 @@ testStoreAccessIO = do
                 (Just user, Just builders) ->
                   QC.conjoin
                     [ QC.counterexample (show (access, accounts)) (fmap (securityDistrust accounts access) (readBack user (accessSddl accounts access)) QC.=== Just Nothing)
-                    | accounts <- [singleUser user, StoreAccounts user (Just builders)],
+                    | accounts <- [singleUser user, StoreAccounts user [builders]],
                       access <- everyAccess
                     ]
                 _ -> QC.counterexample ("refused " <> T.unpack text <> " or " <> T.unpack groupText) False,
@@ -3334,12 +3335,12 @@ testStoreAccessIO = do
           user <- sidFromText someUser
           group <- sidFromText buildersGroup
           let security = DirSecurity (Just user) (Just [AllowEntry 0 fullControl user, AllowEntry 0 0x6 group])
-              message = buildersGrantMessage "C:\\nix\\store" "C:\\nix\\store" group
+              message = buildersGrantMessage "nixfod" "C:\\nix\\store" "C:\\nix\\store" group
               groupText = T.unpack buildersGroup
           pure $
             assertEqual "the group's entry is what a single-user store is refused for" (Just (WritableBy group)) (securityDistrust (singleUser user) StoreAccess security)
-              `andThen` assertEqual "where the store has build accounts it is trusted" Nothing (securityDistrust (StoreAccounts user (Just group)) StoreAccess security)
-              `andThen` assertEqual "the message names the entry and the command that removes it, and keeps the directory" True (all (`isInfixOf` message) [groupText, "icacls \"C:\\nix\\store\" /remove:g *" <> groupText] && not ("aside" `isInfixOf` message)),
+              `andThen` assertEqual "where the store has build accounts it is trusted" Nothing (securityDistrust (StoreAccounts user [group]) StoreAccess security)
+              `andThen` assertEqual "the message names the entry and the command that removes it, and keeps the directory" True (all (`isInfixOf` message) ["nixfod", groupText, "icacls \"C:\\nix\\store\" /remove:g *" <> groupText] && not ("aside" `isInfixOf` message)),
       runTest "a store's directory lacks the build accounts' group's create grant where no entry that applies to the directory gives it the right to add files and subdirectories, and the Low label where it has none" $
         fromMaybe (Fail "not a SID") $
           do
