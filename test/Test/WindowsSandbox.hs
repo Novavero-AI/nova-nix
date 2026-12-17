@@ -11,11 +11,14 @@
 -- accounts' group, two slot accounts in it, named as the installer names
 -- them and with the batch logon right, an administrator that is in no
 -- such group, and a test service that runs as its virtual account with
--- those privileges; lays out a directory that only the service, SYSTEM
--- and administrators may use, and writes there what the checks are given,
--- the accounts' passwords among it; starts the service, waits for it to
--- stop, and prints the checks' log.  It removes the service and the
--- accounts, each one's rights first, however the checks end.  The service
+-- those privileges; adds the filters that keep that group off the
+-- network, which a build that is not fixed-output is refused a slot
+-- without and which the service may read; lays out a directory that only
+-- the service, SYSTEM and administrators may use, and writes there what
+-- the checks are given, the accounts' passwords among it; starts the
+-- service, waits for it to stop, and prints the checks' log.  It removes
+-- the service, the filters and the accounts, each one's rights first,
+-- however the checks end.  The service
 -- ('windowsSandboxService') runs the checks as a process of its own
 -- ('windowsSandboxAccounts'), which logs each slot on as the service that
 -- runs builds does ('Nix.Builder.BuildUser'), hands its token to the
@@ -92,6 +95,7 @@ import Nix.Config (NixConfig (..), defaultNixConfig)
 import Nix.Daemon.BuildAccounts (AccountPool (..), addLimitEntry, parseSlotName, passwordFilePath, passwordFromText, removeLimitEntry, renderPasswordFile, slotName, stateDirectory)
 import qualified Nix.Daemon.BuildAccounts as Accounts (Slot (..))
 import Nix.Daemon.ComLimit (ComLimit (..), allComLimits, limitValueName)
+import Nix.Daemon.NetworkRule (addRule, afdPrincipals, emptyRule, removeRule, ruleAddition)
 import Nix.Derivation (Derivation (..))
 import Nix.Logger (Level (..), Logger, plainLogger)
 import Nix.Store (Store (..), canonicalizeMetadata, closeStore, openStore, rewriteStoreHashes)
@@ -671,10 +675,11 @@ windowsSandboxInstall args = case args of
                           withGroup emptyGroup $
                             withGrouped (accountPrefix <> tag <> "n") noSlotsGroup $ \_ ->
                               withService service command $ \serviceSid ->
-                                withChecksRoot root serviceSid $ do
-                                  links <- makeSymbolicLinks (root </> "symbolic-links")
-                                  BS.writeFile (checksConfig root) (TE.encodeUtf8 (T.pack (show (ServiceChecks root helper distrusted bash gcc victim one two administrator privileged clockSetter grouped groupName emptyGroup noSlotsGroup links))))
-                                  withComLimitsSettable serviceSid (runChecks service (checksLog root))
+                                withNetworkRule serviceSid $
+                                  withChecksRoot root serviceSid $ do
+                                    links <- makeSymbolicLinks (root </> "symbolic-links")
+                                    BS.writeFile (checksConfig root) (TE.encodeUtf8 (T.pack (show (ServiceChecks root helper distrusted bash gcc victim one two administrator privileged clockSetter grouped groupName emptyGroup noSlotsGroup links))))
+                                    withComLimitsSettable serviceSid (runChecks service (checksLog root))
         exitWith code
   _ -> do
     putStrLn ("usage: " <> windowsSandboxInstallFlag <> " PARENT HELPER DISTRUSTED-HELPER BASH GCC SID PROFILE TEMP APPDATA PID USER-ONLY-FILE PROFILE-FILE")
@@ -790,6 +795,17 @@ buildersGroupName = "nixbld"
 -- machine fails the checks rather than being taken for theirs.
 withBuildersGroup :: IO a -> IO a
 withBuildersGroup = withGroup buildersGroupName
+
+-- | Run an action with the filters that keep the build accounts' group off
+-- the network in the filtering engine, as the install adds them, readable
+-- by the account with this SID, which is the test service's, and taken out
+-- again after it however it ends.  A build that is not fixed-output is
+-- refused a slot without them.
+withNetworkRule :: Sid -> IO a -> IO a
+withNetworkRule reader action = do
+  group <- buildersGroupSid
+  principals <- afdPrincipals >>= either (ioError . userError . T.unpack) pure
+  bracket (addRule group (ruleAddition principals emptyRule) reader) removeRule (const action)
 
 -- | Run an action with a local group of the given name made for it, with
 -- no member, and removed after it however the action ends.  A group of

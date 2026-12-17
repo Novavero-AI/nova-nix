@@ -228,6 +228,7 @@ import Nix.Builder.LogonSession (awaitAbsent, logonSessionEndSeconds, processSwe
 import Nix.Builder.Protection (Protections)
 import Nix.Builder.Quarantine (allSetAsideMessage, setSlotAside, slotSetAside)
 import Nix.Daemon.BuildAccounts (Password, comLimitsRefusal, parsePasswordFile, passwordFileName, passwordText, poolName)
+import Nix.Daemon.NetworkRule (networkRuleRefusal)
 import Nix.Logger (logWarning)
 import Nix.Store.Access (DirAccess (ParentAccess), createDirectoryWith, giveSlotDirectory, sidFromText, storeSlotsRefusal)
 import Nix.Store.Win32Path (win32FilePath)
@@ -693,9 +694,10 @@ pollIntervalMicros = 5 * 1000000
 -- aside the result is the build's.  The same is done for a slot whose
 -- account has another logon session than the build's when the build is
 -- about to start.  A slot is also refused where the machine's COM limits do
--- not keep the group from asking COM to start a server, or the store was
--- not handed to the service ('buildUsersRefusal'), which fails the build
--- and leaves the slot.  A slot whose account is locked out is passed over
+-- not keep the group from asking COM to start a server, or, for a build
+-- that is not fixed-output, the filters that keep the group off the
+-- network are not in place, or the store was not handed to the service
+-- ('buildUsersRefusal'), which fails the build and leaves the slot.  A slot whose account is locked out is passed over
 -- for this build alone, and the build fails when every slot is.  However
 -- the action ends, returned or threw, the logon's sessions are checked and
 -- the slot is set aside if another session of the account was found
@@ -715,8 +717,10 @@ killBuildUser :: BuildUser -> IO (Either Text ())
 -- | Why a build cannot run as a build account, or 'Nothing' where builds are
 -- not run as build accounts or they can: the machine's COM limits do not
 -- keep the build accounts' group from asking COM to start a server
--- ('Nix.Daemon.BuildAccounts.comLimitsRefusal'), or the store's directory
--- lacks what the install gives it for the group
+-- ('Nix.Daemon.BuildAccounts.comLimitsRefusal'), the filters that keep the
+-- group of the builds that are not fixed-output off the network are not in
+-- place ('Nix.Daemon.NetworkRule.networkRuleRefusal'), or the store's
+-- directory lacks what the install gives it for the group
 -- ('Nix.Store.Access.storeSlotsRefusal').  It is what a daemon says as it
 -- starts, which 'withBuildUser' enforces by refusing a build as a slot, each
 -- time one is to be logged on.  The group's lookup that fails is a refusal
@@ -897,7 +901,7 @@ takeSlot logger accounts group pool drvPath refusal action = do
           threadDelay pollIntervalMicros
           attempt own True lockedOut
     inSlot restore member lock = do
-      refused <- slotRefusal (poolStoreDirectory pool) (memberGid member)
+      refused <- slotRefusal accounts (poolStoreDirectory pool) (memberGid member)
       maybe (loggedOn restore member lock) (pure . SlotRan . Left) refused
     -- A logon that fails because the account is locked out says nothing
     -- of the slot, and trying every other slot, as a wrong password would
@@ -951,13 +955,34 @@ data SlotTry a
     -- this one is not asked for again by this call.
     SlotLockedOut
 
--- | Why a build is refused as a build account of the group with the SID
--- given, whatever the slot: the machine's COM limits do not deny the
--- group, or the directory of the store given was not handed to the service.
-slotRefusal :: FilePath -> Sid -> IO (Maybe Text)
-slotRefusal store group = do
-  limits <- comLimitsRefusal group
-  maybe (storeSlotsRefusal group store) (pure . Just) limits
+-- | Why a build is refused as a build account of the pool and of the group
+-- with the SID given, whatever the slot: the machine's COM limits do not
+-- deny the group, the pool is the one that runs the builds that are not
+-- fixed-output and the filters that keep its group off the network are not
+-- in place ('networkRuleRefusal'), or the directory of the store given was
+-- not handed to the service.  Each is asked about in that order, and only
+-- until one refuses.
+slotRefusal :: AccountPool -> FilePath -> Sid -> IO (Maybe Text)
+slotRefusal accounts store group =
+  firstRefusal
+    [ comLimitsRefusal group,
+      networkRefusal accounts group,
+      storeSlotsRefusal group store
+    ]
+
+-- | The first refusal the checks give, asking each in turn and none after
+-- one refuses.
+firstRefusal :: [IO (Maybe Text)] -> IO (Maybe Text)
+firstRefusal = foldr (\check rest -> check >>= maybe rest (pure . Just)) (pure Nothing)
+
+-- | Why the pool's builds may not run, for want of the network rule: the
+-- pool that runs the builds that are not fixed-output needs the filters
+-- that keep its group off the network, and the pool that runs the
+-- fixed-output builds, which reach the network, none.
+networkRefusal :: AccountPool -> Sid -> IO (Maybe Text)
+networkRefusal accounts group = case accounts of
+  OrdinaryPool -> networkRuleRefusal group
+  FixedOutputPool -> pure Nothing
 
 -- | The directory of the store whose state directory holds a user pool: the
 -- pool is @userpool@ in the store's state directory, which is a directory
@@ -1459,11 +1484,11 @@ fixedOutputUsers users = case users of
 
 buildUsersRefusal users = case users of
   NoBuildUsers -> pure Nothing
-  BuildUsersOf _ group pool -> do
+  BuildUsersOf accounts group pool -> do
     found <- try (localGroup group)
     case found of
       Left (problem :: IOException) -> pure (Just ("the build accounts' group '" <> shownName group <> "' cannot be looked up: " <> slotFailure problem))
-      Right looked -> maybe (pure Nothing) (slotRefusal (poolStoreDirectory pool) . fst) looked
+      Right looked -> maybe (pure Nothing) (slotRefusal accounts (poolStoreDirectory pool) . fst) looked
 
 quarantineSlot user reason = uninterruptibleMask_ $ do
   swept <- endSlotProcesses (memberUid (slotMember user))
