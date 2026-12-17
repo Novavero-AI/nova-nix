@@ -9,23 +9,27 @@
 -- ('windowsSandboxInstall'), given the runner's user, whose files, hive
 -- and processes a build must not reach.  That run makes the build
 -- accounts' group, two slot accounts in it, named as the installer names
--- them and with the batch logon right, an administrator that is in no
--- such group, and a test service that runs as its virtual account with
--- those privileges; adds the filters that keep that group off the
--- network, which a build that is not fixed-output is refused a slot
--- without and which the service may read; lays out a directory that only
--- the service, SYSTEM and administrators may use, and writes there what
--- the checks are given, the accounts' passwords among it; starts the
--- service, waits for it to stop, and prints the checks' log.  It removes
--- the service, the filters and the accounts, each one's rights first,
--- however the checks end.  The service
+-- them and with the batch logon right, the group of the fixed-output
+-- builds' accounts with two of its own, an account in neither group, the
+-- filters that keep the first group off the network, a listener on the
+-- loopback address, an administrator that is in no such group, and a test
+-- service that runs as its virtual account with those privileges; checks
+-- what an install gives a store's directory ('storeDirectoryChecks'); lays
+-- out a directory that
+-- only the service, SYSTEM and administrators may use, and writes there
+-- what the checks are given, the accounts' passwords among it; starts the
+-- service, waits for it to stop, answering its requests to take the
+-- filters out of the engine and put them back, and prints the checks'
+-- log.  It removes the service and the accounts, each one's rights first,
+-- and the filters, however the checks end.  The service
 -- ('windowsSandboxService') runs the checks as a process of its own
 -- ('windowsSandboxAccounts'), which logs each slot on as the service that
 -- runs builds does ('Nix.Builder.BuildUser'), hands its token to the
 -- helper by duplication, and runs the helper over the plans
 -- 'Sandbox.renderWindowsPlan' writes, with the suite itself as the
 -- builder ('windowsSandboxBuilder'); and builds a derivation through
--- "Nix.Builder" as the service does, in a slot of the group.  The suite's
+-- "Nix.Builder" as the service does, in a slot of the pool its derivation's
+-- kind names.  The suite's
 -- own run, as a user without those privileges, checks that the probe and
 -- a run report the step that needs them ('testWindowsSandboxIO').
 module Test.WindowsSandbox
@@ -46,8 +50,6 @@ module Test.WindowsSandbox
     withAccount,
     makeAccount,
     removeAccount,
-    LoggedOn (..),
-    withLogon,
     withPlainLogon,
 
     -- * Directories with a DACL of their own
@@ -62,10 +64,11 @@ import Control.Monad (filterM, join, unless, void, when, (<=<))
 import Data.Bits (complement, (.&.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
+import Data.Char (chr, isDigit, ord)
 import Data.Either (isLeft)
 import Data.Foldable (traverse_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (find, intercalate, isPrefixOf, sort)
+import Data.List (find, intercalate, isPrefixOf, sort, stripPrefix)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import qualified Data.Set as Set
@@ -95,11 +98,12 @@ import Nix.Config (NixConfig (..), defaultNixConfig)
 import Nix.Daemon.BuildAccounts (AccountPool (..), addLimitEntry, parseSlotName, passwordFilePath, passwordFromText, removeLimitEntry, renderPasswordFile, slotName, stateDirectory)
 import qualified Nix.Daemon.BuildAccounts as Accounts (Slot (..))
 import Nix.Daemon.ComLimit (ComLimit (..), allComLimits, limitValueName)
-import Nix.Daemon.NetworkRule (addRule, afdPrincipals, emptyRule, removeRule, ruleAddition)
-import Nix.Derivation (Derivation (..))
+import Nix.Daemon.NetworkRule (addRule, afdPrincipals, emptyRule, networkRuleRefusal, presentParts, removeRule, ruleAddition, surveyRule)
+import Nix.Derivation (Derivation (..), DerivationOutput (..))
+import qualified Nix.Hash as Hash
 import Nix.Logger (Level (..), Logger, plainLogger)
 import Nix.Store (Store (..), canonicalizeMetadata, closeStore, openStore, rewriteStoreHashes)
-import Nix.Store.Access (DirAccess (..), Sid, SlotIdentity (..), createDirectoryWith, createStoreDirectory, sidFromText, sidText)
+import Nix.Store.Access (DirAccess (..), Sid, SlotIdentity (..), createDirectoryWith, createStoreDirectory, fixedOutputGroupName, handBackStoreDirectory, readStoreDirectory, resetStoreDirectory, sidFromText, sidText, storeDirectorySecurity, storeSlotsRefusal)
 import Nix.Store.CaseSensitive (processCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (OutputOwner (..), canonicalizeOutput, ownedByAnother, writableByOthers)
@@ -197,6 +201,50 @@ foreign import ccall safe "nova_test_wbem_connect"
 
 foreign import ccall unsafe "nova_test_account_remove"
   c_account_remove :: CWString -> Ptr CString -> IO CULong
+
+-- What a build account can reach (test/cbits/nn_test_network_windows.c).
+-- Safe, as each waits on the network until it has an answer.
+foreign import ccall safe "nova_test_net_tcp"
+  c_net_tcp :: CString -> CString -> Ptr CULong -> IO CULong
+
+foreign import ccall safe "nova_test_net_udp"
+  c_net_udp :: CString -> CString -> Ptr CULong -> IO CULong
+
+foreign import ccall safe "nova_test_net_own"
+  c_net_own :: CInt -> Ptr CULong -> IO CULong
+
+foreign import ccall safe "nova_test_net_accepts"
+  c_net_accepts :: Ptr () -> Ptr CULong -> IO CULong
+
+foreign import ccall safe "nova_test_net_datagram"
+  c_net_datagram :: CInt -> Ptr CULong -> IO CULong
+
+foreign import ccall safe "nova_test_net_echo"
+  c_net_echo :: CString -> Ptr CULong -> IO CULong
+
+foreign import ccall safe "nova_test_net_change"
+  c_net_change :: CInt -> Ptr CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_net_listen"
+  c_net_listen :: Ptr CULong -> Ptr (Ptr ()) -> IO CULong
+
+foreign import ccall unsafe "nova_test_net_listen6"
+  c_net_listen6 :: Ptr CULong -> Ptr (Ptr ()) -> IO CULong
+
+foreign import ccall safe "nova_test_net_resolve"
+  c_net_resolve :: CString -> Ptr CULong -> IO CULong
+
+foreign import ccall safe "nova_test_net_impersonating"
+  c_net_impersonating :: CInt -> CInt -> CString -> CString -> Ptr CULong -> IO CULong
+
+foreign import ccall safe "nova_test_net_restricted"
+  c_net_restricted :: CWString -> CWString -> Ptr CULong -> IO CULong
+
+foreign import ccall safe "nova_test_net_container"
+  c_net_container :: CWString -> CInt -> Ptr CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_net_listen_close"
+  c_net_listen_close :: Ptr () -> IO CULong
 
 foreign import ccall unsafe "nova_test_account_grant"
   c_account_grant :: CWString -> CWString -> Ptr CString -> IO CULong
@@ -437,12 +485,14 @@ sharingViolation = 32
 -- production calls name (cbits/nn_build_slots.h): the account this process
 -- runs as, one that is an administrator, one whose token holds a
 -- privilege a standard user's does not and one whose token holds a group
--- a build account's does not.
-ownAccountRefusal, administratorRefusal, privilegedRefusal, groupRefusal :: Word32
+-- a build account's does not, and one whose token lacks the group of the
+-- pool the logon is for.
+ownAccountRefusal, administratorRefusal, privilegedRefusal, groupRefusal, lacksGroupRefusal :: Word32
 ownAccountRefusal = 0x20000001
 administratorRefusal = 0x20000002
 privilegedRefusal = 0x20000003
 groupRefusal = 0x20000005
+lacksGroupRefusal = 0x20000009
 
 -- | @SERVICE_STOPPED@ (winsvc.h).
 serviceStopped :: CULong
@@ -566,8 +616,15 @@ data SlotAccount = SlotAccount
 -- directory of symbolic links and what they lead to.  The service's account may not make an account, a
 -- group or a symbolic link, so the administrator's run makes them all,
 -- and puts in the build accounts' group an account that is no slot's,
--- which no password file names.  It writes this in that directory, where
--- the service, SYSTEM and administrators alone may read it.
+-- which no password file names.  It makes the group of the fixed-output
+-- builds' accounts too, with two accounts in it, and the filters that keep
+-- the build accounts' group off the network, which the service reads and
+-- may not change; and it holds a listener on the loopback address, over
+-- IPv4 and over IPv6 where the machine has it, whose ports it gives, for
+-- the builds to try, and a file that every account may read through a
+-- network share of the machine, whose path it gives.  It writes this in that
+-- directory, where the service, SYSTEM and administrators alone may read
+-- it.
 data ServiceChecks = ServiceChecks
   { scRoot :: !FilePath,
     scHelper :: !FilePath,
@@ -584,7 +641,15 @@ data ServiceChecks = ServiceChecks
     scGroupName :: !String,
     scEmptyGroup :: !String,
     scNoSlotsGroup :: !String,
-    scSymlinks :: !SymbolicLinks
+    scSymlinks :: !SymbolicLinks,
+    scFixedOutputOne :: !SlotAccount,
+    scFixedOutputTwo :: !SlotAccount,
+    scListenerPort :: !CULong,
+    scListenerPort6 :: !CULong,
+    scSharePath :: !String,
+    scUnpooled :: !SlotAccount,
+    scSystemOrdinary :: !SlotAccount,
+    scSystemFixedOutput :: !SlotAccount
   }
   deriving (Show, Read)
 
@@ -646,9 +711,11 @@ servicePrefix = "nnsandbox"
 windowsSandboxInstallFlag :: String
 windowsSandboxInstallFlag = "--windows-sandbox-install"
 
--- | Make the slot accounts and the test service, run the checks through
--- the service, print their log, and remove the service and the accounts
--- however the checks end; exit 0 only when every check passed.
+-- | Make the slot accounts of both pools, the filters that keep the first
+-- pool's group off the network and the test service, run the checks
+-- through the service, print their log, and remove the service, the
+-- filters and the accounts however the checks end; exit 0 only when every
+-- check passed.
 windowsSandboxInstall :: [String] -> IO ()
 windowsSandboxInstall args = case args of
   [parent, helper, distrusted, bash, gcc, sid, profile, temp, appData, pidText, onlyFile, profileFile]
@@ -665,21 +732,33 @@ windowsSandboxInstall args = case args of
             noSlotsGroup = T.unpack (accountPrefix <> "noslots" <> tag)
         code <-
           withBuildersGroup $
-            withAccount (slotName (Accounts.Slot OrdinaryPool firstSlot)) $ \one ->
-              withAccount (slotName (Accounts.Slot OrdinaryPool secondSlot)) $ \two ->
-                withAdministrator (accountPrefix <> tag <> "x") $ \administrator ->
-                  withPrivileged raisingPrivilege (accountPrefix <> tag <> "p") $ \privileged ->
-                    withPrivileged plainPrivilege (accountPrefix <> tag <> "c") $ \clockSetter ->
-                      withGrouped (accountPrefix <> tag <> "g") groupName $ \grouped ->
-                        withAccount (accountPrefix <> tag <> "s") $ \_ ->
-                          withGroup emptyGroup $
-                            withGrouped (accountPrefix <> tag <> "n") noSlotsGroup $ \_ ->
-                              withService service command $ \serviceSid ->
-                                withNetworkRule serviceSid $
-                                  withChecksRoot root serviceSid $ do
-                                    links <- makeSymbolicLinks (root </> "symbolic-links")
-                                    BS.writeFile (checksConfig root) (TE.encodeUtf8 (T.pack (show (ServiceChecks root helper distrusted bash gcc victim one two administrator privileged clockSetter grouped groupName emptyGroup noSlotsGroup links))))
-                                    withComLimitsSettable serviceSid (runChecks service (checksLog root))
+            withGroup fixedOutputGroupName $
+              withAccount (slotName (Accounts.Slot OrdinaryPool firstSlot)) $ \one ->
+                withAccount (slotName (Accounts.Slot OrdinaryPool secondSlot)) $ \two ->
+                  withAccountIn fixedOutputGroupName (slotName (Accounts.Slot FixedOutputPool firstSlot)) $ \fixedOne ->
+                    withAccountIn fixedOutputGroupName (slotName (Accounts.Slot FixedOutputPool secondSlot)) $ \fixedTwo ->
+                      withAdministrator (accountPrefix <> tag <> "x") $ \administrator ->
+                        withPrivileged raisingPrivilege (accountPrefix <> tag <> "p") $ \privileged ->
+                          withPrivileged plainPrivilege (accountPrefix <> tag <> "c") $ \clockSetter ->
+                            withGrouped (accountPrefix <> tag <> "g") groupName $ \grouped ->
+                              withAccount (accountPrefix <> tag <> "s") $ \_ ->
+                                withUnpooledAccount (accountPrefix <> tag <> "u") $ \unpooled ->
+                                  withAccount (accountPrefix <> tag <> "m") $ \systemOrdinary ->
+                                    withAccountIn fixedOutputGroupName (accountPrefix <> tag <> "o") $ \systemFixedOutput ->
+                                      withGroup emptyGroup $
+                                        withGrouped (accountPrefix <> tag <> "n") noSlotsGroup $ \_ ->
+                                          withLoopbackListener $ \port ->
+                                            withLoopbackListener6 $ \port6 ->
+                                              withSmbShare tag $ \share ->
+                                                withService service command $ \serviceSid ->
+                                                  withNetworkRule serviceSid $
+                                                    withChecksRoot root serviceSid $ do
+                                                      links <- makeSymbolicLinks (root </> "symbolic-links")
+                                                      BS.writeFile (checksConfig root) (TE.encodeUtf8 (T.pack (show (ServiceChecks root helper distrusted bash gcc victim one two administrator privileged clockSetter grouped groupName emptyGroup noSlotsGroup links fixedOne fixedTwo port port6 share unpooled systemOrdinary systemFixedOutput))))
+                                                      group <- groupSidNamed buildersGroupName
+                                                      storeResets <- storeDirectoryChecks tag
+                                                      served <- withComLimitsSettable serviceSid (withAsync (answerRequests root group serviceSid) (const (runChecks service (checksLog root))))
+                                                      pure (if and storeResets then served else ExitFailure 1)
         exitWith code
   _ -> do
     putStrLn ("usage: " <> windowsSandboxInstallFlag <> " PARENT HELPER DISTRUSTED-HELPER BASH GCC SID PROFILE TEMP APPDATA PID USER-ONLY-FILE PROFILE-FILE")
@@ -729,11 +808,16 @@ plantedLimit limit = case limit of
 -- after it, its right first, however the action ends, a failure to make
 -- it included.
 withAccount :: Text -> (SlotAccount -> IO a) -> IO a
-withAccount name use = (makeAccount name >>= joined >>= use) `finally` removeAccount name
+withAccount = withAccountIn buildersGroupName
+
+-- | 'withAccount' with the account made a member of the group named, which
+-- the checks made: a pool's.
+withAccountIn :: String -> Text -> (SlotAccount -> IO a) -> IO a
+withAccountIn group name use = (makeAccount name >>= joined >>= use) `finally` removeAccount name
   where
     joined account = do
-      withCWString buildersGroupName $ \group ->
-        withCWString (T.unpack name) (succeeded ("adding " <> T.unpack name <> " to the group " <> buildersGroupName) <=< c_group_add group)
+      withCWString group $ \wideGroup ->
+        withCWString (T.unpack name) (succeeded ("adding " <> T.unpack name <> " to the group " <> group) <=< c_group_add wideGroup)
       pure account
 
 -- | The numbers of the two slots the checks make, which name their
@@ -784,6 +868,11 @@ withGrouped name group use = withGroup group ((makeAccount name >>= joined >>= u
         withCWString (T.unpack name) (succeeded ("adding " <> T.unpack name <> " to the group " <> group) <=< c_group_add wide)
       pure account
 
+-- | Run an action given an account that is in neither pool's group, which
+-- is no slot's, and remove it after, however the action ends.
+withUnpooledAccount :: Text -> (SlotAccount -> IO a) -> IO a
+withUnpooledAccount name use = (makeAccount name >>= use) `finally` removeAccount name
+
 -- | The build accounts' local group, the one the store names
 -- ("Nix.Store.Access"), which the checks make and every slot's account
 -- is a member of.
@@ -820,19 +909,23 @@ withGroup name action =
     reportRemoval code =
       unless (code == 0) (putStrLn ("  removing the group " <> name <> " failed with Win32 error " <> show code))
 
--- | Run an action given the SID of the build accounts' group as the
--- logon call takes it, the string form.
-withBuildersGroupSid :: (CWString -> IO a) -> IO a
-withBuildersGroupSid use = do
-  group <- buildersGroupSid
+-- | Run an action given the SID of a pool's group as the logon call takes
+-- it, the string form.
+withGroupSid :: String -> (CWString -> IO a) -> IO a
+withGroupSid name use = do
+  group <- groupSidNamed name
   withCWString (T.unpack (sidText group)) use
 
 -- | The SID of the build accounts' group, which the administrator's run
 -- made.
 buildersGroupSid :: IO Sid
-buildersGroupSid = do
-  text <- withCWString buildersGroupName $ \wide -> wideResult (c_account_sid wide)
-  maybe (ioError (userError ("the group " <> buildersGroupName <> " has no SID: " <> T.unpack text))) pure (sidFromText text)
+buildersGroupSid = groupSidNamed buildersGroupName
+
+-- | The SID of a local group the administrator's run made.
+groupSidNamed :: String -> IO Sid
+groupSidNamed name = do
+  text <- withCWString name $ \wide -> wideResult (c_account_sid wide)
+  maybe (ioError (userError ("the group " <> name <> " has no SID: " <> T.unpack text))) pure (sidFromText text)
 
 makeAccount :: Text -> IO SlotAccount
 makeAccount name =
@@ -996,7 +1089,11 @@ data Bare = Bare
 
 -- | A slot's account and its SID, made known by a logon that is closed again.
 bareOf :: SlotAccount -> IO Bare
-bareOf account = withLogon account (pure . Bare account . loggedAccount)
+bareOf = bareOfIn buildersGroupName
+
+-- | 'bareOf' for an account of the pool whose group is named.
+bareOfIn :: String -> SlotAccount -> IO Bare
+bareOfIn group account = withLogonIn group account (pure . Bare account . loggedAccount)
 
 -- | Start a command line as a slot's account outside any job, in a logon
 -- that is closed once the process has started: the process holds the
@@ -1090,24 +1187,29 @@ accountChecks checks = do
   makeDirectory tools (toolsSddl service)
   Dir.copyFile self builder
   builders <- buildersGroupSid
+  fixedOutput <- groupSidNamed fixedOutputGroupName
   held <-
     withSlot fixture (scSlotOne checks) $ \one ->
       withSlot fixture (scSlotTwo checks) $ \two ->
         concat
           <$> sequence
             [ accountCheckList fixture checks one two,
-              storeAccountChecks fixture builders one two,
-              slotChecks fixture checks one two
+              storeAccountChecks fixture [builders, fixedOutput] one two,
+              slotChecks fixture checks one two,
+              withSlotIn fixedOutputGroupName fixture (scFixedOutputOne checks) (networkChecks fixture checks one),
+              withSlot fixture (scSystemOrdinary checks) $ \ordinary ->
+                withSlotIn fixedOutputGroupName fixture (scSystemFixedOutput checks) (systemChecks fixture checks ordinary)
             ]
   -- The checks that run builds as the service does log each account on
   -- themselves, and look at what logon sessions the account has once a
   -- build ends, so no logon of the test's own is open to them.
   bareOne <- bareOf (scSlotOne checks)
   bareTwo <- bareOf (scSlotTwo checks)
+  fixedOutputBare <- traverse (bareOfIn fixedOutputGroupName) [scFixedOutputOne checks, scFixedOutputTwo checks]
   -- Builds run with the group denied in the machine's COM limits, as the
   -- install leaves them, and a check lifts the denial for the launcher it
   -- tries once its build runs.
-  (held <>) <$> withComDenied (buildChecks fixture checks bareOne bareTwo)
+  (held <>) <$> withComDenied (buildChecks fixture checks bareOne bareTwo fixedOutputBare)
 
 -- | Windows' directory where the environment does not say.
 defaultSystemRoot :: FilePath
@@ -1153,8 +1255,12 @@ accountDirectory fixture slot name = do
 -- | Run an action with a slot logged on, with a build directory of its
 -- own; its token is closed after it.
 withSlot :: Fixture -> SlotAccount -> (Slot -> IO a) -> IO a
-withSlot fixture account use =
-  withLogon account $ \made -> do
+withSlot = withSlotIn buildersGroupName
+
+-- | 'withSlot' for an account of the pool whose group is named.
+withSlotIn :: String -> Fixture -> SlotAccount -> (Slot -> IO a) -> IO a
+withSlotIn group fixture account use =
+  withLogonIn group account $ \made -> do
     let buildDir = fxRoot fixture </> T.unpack (saName account)
     makeDirectory buildDir (slotSddl (fxService fixture) (loggedLogon made))
     use (Slot account (loggedAccount made) (loggedLogon made) (loggedToken made) buildDir)
@@ -1163,11 +1269,18 @@ withSlot fixture account use =
 -- on for a build, given what the logon made, whose token is closed after
 -- it.
 withLogon :: SlotAccount -> (LoggedOn -> IO a) -> IO a
-withLogon account = bracket (logOn account) (void . c_close_handle . loggedToken)
+withLogon = withLogonIn buildersGroupName
+
+-- | 'withLogon' for an account of the pool whose group is named.
+withLogonIn :: String -> SlotAccount -> (LoggedOn -> IO a) -> IO a
+withLogonIn group account = bracket (logOnIn group account) (void . c_close_handle . loggedToken)
 
 logOn :: SlotAccount -> IO LoggedOn
-logOn account =
-  withCWString (T.unpack (saName account)) $ \wideName -> withCWString (T.unpack (saPassword account)) $ \widePassword -> withBuildersGroupSid $ \wideGroup ->
+logOn = logOnIn buildersGroupName
+
+logOnIn :: String -> SlotAccount -> IO LoggedOn
+logOnIn group account =
+  withCWString (T.unpack (saName account)) $ \wideName -> withCWString (T.unpack (saPassword account)) $ \widePassword -> withGroupSid group $ \wideGroup ->
     alloca $ \sidOut -> alloca $ \logonOut -> alloca $ \sessionOut -> alloca $ \tokenOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
       poke whyOut nullPtr
       poke failedOut nullPtr
@@ -2061,8 +2174,13 @@ newCredentials named token =
 -- PowerShell's directory on its @PATH@ too, and the slot's build
 -- directory as its profile and application data.
 powerShellEnvironment :: Fixture -> Slot -> [BS.ByteString]
-powerShellEnvironment fixture slot =
-  environmentWith fixture slot [system32 fixture, takeDirectory (powerShell (fxSystemRoot fixture))]
+powerShellEnvironment fixture slot = profileEnvironment fixture slot [system32 fixture, takeDirectory (powerShell (fxSystemRoot fixture))]
+
+-- | A builder's environment ('environmentWith') with the slot's build
+-- directory as its profile and application data too, as a build's is.
+profileEnvironment :: Fixture -> Slot -> [FilePath] -> [BS.ByteString]
+profileEnvironment fixture slot path =
+  environmentWith fixture slot path
     <> map
       pathBytes
       [ "USERPROFILE=" <> slotBuildDir slot,
@@ -2070,15 +2188,15 @@ powerShellEnvironment fixture slot =
         "LOCALAPPDATA=" <> slotBuildDir slot
       ]
 
--- | Run an action with the build accounts' group denied in the machine's COM
--- limits, as the install denies it, and the limits put back after it
+-- | Run an action with both pools' groups denied in the machine's COM
+-- limits, as the install denies them, and the limits put back after it
 -- however it ends.
 withComDenied :: IO a -> IO a
 withComDenied action = do
-  group <- buildersGroupSid
+  groups <- traverse groupSidNamed [buildersGroupName, fixedOutputGroupName]
   bracket_
-    (traverse_ (`addLimitEntry` group) allComLimits)
-    (traverse_ (`removeLimitEntry` group) allComLimits)
+    (sequence_ [addLimitEntry limit group | group <- groups, limit <- allComLimits])
+    (sequence_ [removeLimitEntry limit group | group <- groups, limit <- allComLimits])
     action
 
 -- | Run an action with the entry that denies the build accounts' group
@@ -2093,6 +2211,643 @@ withComAllowed action = do
     action
 
 -- ---------------------------------------------------------------------------
+-- The network rule
+-- ---------------------------------------------------------------------------
+
+-- | What a build account is tried with: public addresses that answer, a
+-- resolver that answers a datagram, the loopback addresses, a name that
+-- resolves and a page, as text, and the ports of the connections and of the
+-- datagram.
+publicIPv4, publicResolver, loopbackAddress, loopbackAddress6, resolvedName, containerUrl, httpsPort, dnsPort :: String
+publicIPv4 = "1.1.1.1"
+publicResolver = "8.8.8.8"
+loopbackAddress = "127.0.0.1"
+loopbackAddress6 = "::1"
+resolvedName = "example.com"
+containerUrl = "https://1.1.1.1/"
+httpsPort = "443"
+dnsPort = "53"
+
+-- | The Winsock error a connection that the rule blocks ends with, which is
+-- WSAEACCES.
+blockedByRule :: CULong
+blockedByRule = 10013
+
+-- | The Winsock error a datagram that an unbound socket sends ends with where
+-- the rule blocks the bind the send makes, which is WSAEINVAL.  The bind
+-- layer is matched for an implicit bind as for an explicit one, and an
+-- explicit bind the rule blocks answers 'blockedByRule'; Windows documents
+-- no error for the send, so the check pins the one the system gives.
+blockedImplicitBind :: CULong
+blockedImplicitBind = 10022
+
+-- | The Winsock error a socket that a thread makes under a token that is
+-- not among the socket driver's principals ends with, which is
+-- WSAEPROVIDERFAILEDINIT: the system loads the socket provider for the
+-- first socket the thread makes, and cannot under such a token.  The token
+-- cannot make a socket, so there is no connection for the rule to stop.
+socketRefusedForToken :: CULong
+socketRefusedForToken = 10106
+
+-- | The Win32 error a path on an SMB share answers where the open is
+-- refused, which is ERROR_NETWORK_ACCESS_DENIED.
+networkAccessDenied :: CULong
+networkAccessDenied = 65
+
+-- | The code a child that was to make a connection ends with where the call
+-- that makes it failed, which no Winsock error is.
+childSetupFailedCode :: Int
+childSetupFailedCode = 2
+
+-- | The port that stands for the IPv6 loopback listener the machine could not
+-- make, which no listener has.
+noIPv6Listener :: CULong
+noIPv6Listener = 0
+
+-- | The name the file the machine shares has, with the name its share has
+-- and what it holds.
+shareFileName, shareNamePrefix, shareFileContents :: String
+shareFileName = "probe"
+shareNamePrefix = "nnsmb"
+shareFileContents = "shared\n"
+
+-- | What a fixed-output build writes where it reached the network, which
+-- fixes the output's hash.
+fetchedPayload :: String
+fetchedPayload = "fetched"
+
+-- | The outputs that checks of the build register by a name and not by a
+-- letter.  A build whose output is already registered is not run again, so
+-- each output of a check has a store path no other check's has, and
+-- 'namedHashPart' gives each constructor one that no other constructor has
+-- and no letter's path is.  A check that builds takes a constructor of its
+-- own here.
+data NamedOutput
+  = -- | The fixed-output derivation that reaches the network.
+    FetchedFixedOutput
+  | -- | The derivation that is not fixed-output, whose output says the
+    -- connection was refused.
+    FetchedOrdinary
+  | -- | The derivation that is not fixed-output, built with the network
+    -- rule out of the filtering engine, which is refused.
+    RuleOutOrdinary
+  | -- | The fixed-output derivation built with the network rule out of the
+    -- filtering engine.
+    RuleOutFixedOutput
+  deriving (Eq, Show, Enum, Bounded)
+
+-- | The length of the hash part of a store path.
+storeHashPartLength :: Int
+storeHashPartLength = 32
+
+-- | How many digits a named output's hash part is made of, which are
+-- characters of the store hash alphabet.  The pairs of two different digits
+-- number 'digitCount' times one fewer, which bounds the constructors of
+-- 'NamedOutput'.
+digitCount :: Int
+digitCount = 10
+
+-- | The hash part of a named output: two different digits, repeated to the
+-- length of a hash part.  The pair is the constructor's position counted
+-- as a first digit and how far past it the second is, so no two
+-- constructors have the same pair, and a pair of different digits is never
+-- the one character repeated that a letter's path is.
+namedHashPart :: NamedOutput -> Text
+namedHashPart named = T.replicate (storeHashPartLength `div` 2) (T.pack [digit first, digit second])
+  where
+    position = fromEnum named
+    first = position `mod` digitCount
+    second = (first + 1 + position `div` digitCount) `mod` digitCount
+    digit offset = chr (ord '0' + offset)
+
+-- | What the fetching builder writes where the connection was not made: the
+-- word and the outcome the attempt came to, 'Nothing' where the call that
+-- makes it failed.
+refusedOutput :: Maybe CULong -> BS.ByteString
+refusedOutput outcome = BS8.pack ("refused " <> maybe "without an outcome" show outcome)
+
+-- | Run an action with a listener on the loopback address, given its port,
+-- which a build tries to connect to.  Its connections wait to be accepted,
+-- and none is: a connection is made once the system queues it.
+withLoopbackListener :: (CULong -> IO a) -> IO a
+withLoopbackListener use = bracket open (c_net_listen_close . fst) (use . snd)
+  where
+    open = alloca $ \portOut -> alloca $ \handleOut -> do
+      succeeded "listening on the loopback address" =<< c_net_listen portOut handleOut
+      (,) <$> peek handleOut <*> peek portOut
+
+-- | What an attempt to reach the network came to, made by this process: the
+-- outcome of the attempt, 0 where it connected or was answered and the error
+-- that ended it otherwise, or the error of the call that kept it from being
+-- made.
+reachedBy :: (Ptr CULong -> IO CULong) -> IO (Either CULong CULong)
+reachedBy call = alloca $ \outcomeOut -> do
+  ran <- call outcomeOut
+  if ran == 0 then Right <$> peek outcomeOut else pure (Left ran)
+
+-- | 'reachedBy' for a call that takes the address and the port it is to reach.
+reachingBy :: (CString -> CString -> Ptr CULong -> IO CULong) -> String -> String -> IO (Either CULong CULong)
+reachingBy call host port = withCString host $ \narrowHost -> withCString port $ \narrowPort -> reachedBy (call narrowHost narrowPort)
+
+-- | 'withLoopbackListener' on the IPv6 loopback address, which gives
+-- 'noIPv6Listener' where the machine cannot listen on it, except on CI,
+-- whose runners have it and where a missing listener would leave the IPv6
+-- layers untried: there it fails the run.
+withLoopbackListener6 :: (CULong -> IO a) -> IO a
+withLoopbackListener6 use = alloca $ \portOut -> alloca $ \handleOut -> do
+  code <- c_net_listen6 portOut handleOut
+  if code == 0
+    then do
+      handle <- peek handleOut
+      port <- peek portOut
+      use port `finally` c_net_listen_close handle
+    else do
+      onCi <- isJust <$> lookupEnv ciVariable
+      if onCi
+        then ioError (userError ("no listener on the IPv6 loopback address, which a CI runner has: Winsock error " <> show code))
+        else do
+          putStrLn ("  no listener on the IPv6 loopback address: Winsock error " <> show code)
+          use noIPv6Listener
+
+-- | The environment variable GitHub Actions sets for every step of a run.
+ciVariable :: String
+ciVariable = "GITHUB_ACTIONS"
+
+-- | Run an action given the path, through the machine's own network share,
+-- of a file that every account may read, or the empty path where the share
+-- could not be made, and the share and the file removed after it however it
+-- ends.  The path names the loopback address, so what reads it reaches the
+-- machine through the SMB client and not through a socket of its own.
+withSmbShare :: Text -> (FilePath -> IO a) -> IO a
+withSmbShare tag use = do
+  systemRoot <- fromMaybe defaultSystemRoot <$> lookupEnv "SystemRoot"
+  let directory = takeDrive systemRoot </> ("nova-nix-share-" <> T.unpack tag)
+      name = shareNamePrefix <> T.unpack tag
+      unc = "\\\\" <> loopbackAddress <> "\\" <> name <> "\\" <> shareFileName
+      net arguments = Proc.readProcessWithExitCode "net" arguments ""
+      sharing = do
+        Dir.createDirectoryIfMissing True directory
+        BS.writeFile (directory </> shareFileName) (BS8.pack shareFileContents)
+        net ["share", name <> "=" <> directory, "/GRANT:Everyone,READ"]
+      unsharing = do
+        _ <- try (net ["share", name, "/delete"]) :: IO (Either IOException (ExitCode, String, String))
+        removed <- try (Dir.removePathForcibly directory)
+        either (\failure -> putStrLn ("  removing " <> directory <> ": " <> show (failure :: IOException))) pure removed
+  made <- try sharing
+  case made of
+    Right (ExitSuccess, _, _) -> use unc `finally` unsharing
+    Right (code, output, errors) -> do
+      putStrLn ("  sharing " <> directory <> " ended with " <> show code <> ": " <> output <> errors)
+      unsharing
+      use ""
+    Left (failure :: IOException) -> do
+      putStrLn ("  sharing " <> directory <> ": " <> show failure)
+      unsharing
+      use ""
+
+-- | What the service asks of the administrator's run, which alone may
+-- change the filtering engine: the rule's parts taken out of it, and put
+-- back.
+data RuleRequest = WithdrawRule | RestoreRule
+  deriving (Eq, Show, Read)
+
+-- | The files a request and its answer are written in, in the checks'
+-- directory, which the request's number names.
+requestFileName, answerFileName :: Int -> FilePath
+requestFileName number = "ask-" <> show number
+answerFileName number = "answer-" <> show number
+
+-- | The number a request's file name holds, where it is one.
+requestNumber :: FilePath -> Maybe Int
+requestNumber name = stripPrefix "ask-" name >>= readMaybe
+
+-- | The words an answer holds where the request was carried out.
+requestDone :: BS.ByteString
+requestDone = "done"
+
+-- | How often the administrator's run looks for a request, and how long
+-- the service waits for its answer.
+requestPollMicros, requestAnswerMicros :: Int
+requestPollMicros = 200 * 1000
+requestAnswerMicros = 5 * 60 * 1000000
+
+-- | Carry out the requests the service writes in the checks' directory, one
+-- after the other and each once, for as long as this runs: take the rule's
+-- parts out of the engine, where it asks, and add those it lacks, readable
+-- by the account with the second SID, which is the service's, where it
+-- asks for them back.  What failed is the answer.
+answerRequests :: FilePath -> Sid -> Sid -> IO ()
+answerRequests root group reader = go Set.empty
+  where
+    go answered = do
+      names <- Dir.listDirectory root
+      let pending = sort [number | Just number <- map requestNumber names, number `Set.notMember` answered]
+      traverse_ answer pending
+      threadDelay requestPollMicros
+      go (answered <> Set.fromList pending)
+    answer number = do
+      asked <- readMaybe . BS8.unpack <$> BS.readFile (root </> requestFileName number)
+      outcome <- try (maybe (ioError (userError "a request that is not one")) carryOut asked)
+      writeWhole (root </> answerFileName number) (either (\(failure :: IOException) -> TE.encodeUtf8 (T.pack (show failure))) (const requestDone) outcome)
+    carryOut request = case request of
+      WithdrawRule -> surveyRule Nothing >>= either (ioError . userError . T.unpack) (removeRule . presentParts)
+      RestoreRule -> do
+        principals <- afdPrincipals >>= either (ioError . userError . T.unpack) pure
+        void (addRule group (ruleAddition principals emptyRule) reader)
+
+-- | Ask the administrator's run to change the filtering engine, and wait
+-- for its answer: 'Nothing' where it was done, or why it was not.
+askAdministrator :: Fixture -> RuleRequest -> IO (Maybe Text)
+askAdministrator fixture request = do
+  number <- nextRun fixture
+  let answer = fxRoot fixture </> answerFileName number
+  writeWhole (fxRoot fixture </> requestFileName number) (BS8.pack (show request))
+  answered <- waitUntilWithin requestAnswerMicros (Dir.doesFileExist answer)
+  if answered
+    then (\held -> if held == requestDone then Nothing else Just (TE.decodeUtf8Lenient held)) <$> BS.readFile answer
+    else pure (Just "the administrator's run did not answer")
+
+-- | Run an action with the rule's filters taken out of the engine, and put
+-- back after it however it ends.  The reason where they could not be taken
+-- out, which the action then does not run for.
+withRuleWithdrawn :: Fixture -> IO a -> IO (Either Text a)
+withRuleWithdrawn fixture action = do
+  withdrawn <- askAdministrator fixture WithdrawRule
+  case withdrawn of
+    Just reason -> pure (Left ("taking the rule out of the engine: " <> reason))
+    Nothing -> (Right <$> action) `finally` (askAdministrator fixture RestoreRule >>= traverse_ (\reason -> putStrLn ("  putting the rule back: " <> T.unpack reason)))
+
+-- | Which loopback address a listener is on, and what the machine calls it.
+data Family = IPv4 | IPv6
+  deriving (Eq, Show, Enum, Bounded)
+
+-- | The words, the argument a builder operation takes and the loopback
+-- address of a family.
+familyWords, familyArgument, familyLoopback :: Family -> String
+familyWords family = case family of
+  IPv4 -> "IPv4"
+  IPv6 -> "IPv6"
+familyArgument family = case family of
+  IPv4 -> "4"
+  IPv6 -> "6"
+familyLoopback family = case family of
+  IPv4 -> loopbackAddress
+  IPv6 -> loopbackAddress6
+
+-- | The tokens a thread of a build impersonates, in the order of the macros
+-- the C side numbers them by: the anonymous token, the build's own with
+-- every group and the user made deny-only, and the build's own at Untrusted
+-- integrity.
+data Impersonated = AnonymousToken | EveryGroupDenyOnly | UntrustedLevel
+  deriving (Eq, Show, Enum, Bounded)
+
+-- | The words and the argument of a token a builder operation takes.
+impersonatedWords, impersonatedArgument :: Impersonated -> String
+impersonatedWords token = case token of
+  AnonymousToken -> "the anonymous token"
+  EveryGroupDenyOnly -> "its own token with every group and the user deny-only"
+  UntrustedLevel -> "its own token at Untrusted integrity"
+impersonatedArgument token = case token of
+  AnonymousToken -> "anonymous"
+  EveryGroupDenyOnly -> "deny-only"
+  UntrustedLevel -> "untrusted"
+
+-- | Whether the thread makes its socket before it takes the token, as the
+-- build, or after, as the token.
+data SocketMadeBy = MadeByBuild | MadeByToken
+  deriving (Eq, Show, Enum, Bounded)
+
+-- | The words and the argument of who made the socket.
+madeByWords, madeByArgument :: SocketMadeBy -> String
+madeByWords made = case made of
+  MadeByBuild -> "the build, and connects as the token"
+  MadeByToken -> "the token"
+madeByArgument made = case made of
+  MadeByBuild -> "build"
+  MadeByToken -> "token"
+
+-- | The datagram sockets an attempt makes, in the order of the macros the C
+-- side numbers them by: one bound to every address, one that has joined a
+-- multicast group and sends to it, and one that sends to the limited
+-- broadcast address; each receives what it sent where the machine delivers
+-- it.
+data DatagramKind = BindOnly | MulticastGroup | LimitedBroadcast
+  deriving (Eq, Show, Enum, Bounded)
+
+-- | The words and the argument of a datagram socket.
+datagramWords, datagramArgument :: DatagramKind -> String
+datagramWords kind = case kind of
+  BindOnly -> "bind to every address"
+  MulticastGroup -> "bind to every address and receive a multicast datagram"
+  LimitedBroadcast -> "bind to every address and receive a broadcast datagram"
+datagramArgument kind = case kind of
+  BindOnly -> "bind"
+  MulticastGroup -> "multicast"
+  LimitedBroadcast -> "broadcast"
+
+-- | The changes to the network rule an attempt makes as an account that
+-- may not, in the order of the macros the C side numbers them by.
+data RuleChange = DeleteFilter | ReplaceAccessList | AddFilter
+  deriving (Eq, Show, Enum, Bounded)
+
+-- | The argument of a change a builder operation takes.
+changeArgument :: RuleChange -> String
+changeArgument change = case change of
+  DeleteFilter -> "delete"
+  ReplaceAccessList -> "access-list"
+  AddFilter -> "add"
+
+-- | The kinds of AppContainer a child is run in: the ordinary kind, which
+-- holds the package group every AppContainer does, and the less privileged
+-- kind, which does not.
+data ContainerKind = PlainContainer | LessPrivilegedContainer
+  deriving (Eq, Show, Enum, Bounded)
+
+-- | The flag the C side is given for a kind of container: 1 for the less
+-- privileged kind.
+containerFlag :: ContainerKind -> CInt
+containerFlag kind = case kind of
+  PlainContainer -> 0
+  LessPrivilegedContainer -> 1
+
+-- | The words and the argument of a kind of AppContainer.
+containerWords, containerArgument :: ContainerKind -> String
+containerWords kind = case kind of
+  PlainContainer -> "an AppContainer with the internet capability"
+  LessPrivilegedContainer -> "a less privileged AppContainer with the internet capability"
+containerArgument kind = case kind of
+  PlainContainer -> "plain"
+  LessPrivilegedContainer -> "less-privileged"
+
+-- | What a listener that a build holds met: what the build's attempt to
+-- listen came to, the port it listened at or the error that refused it;
+-- what the service's attempt to connect to it came to; and what the
+-- build's accept came to afterwards.  Each is 'Nothing' where it did not
+-- happen.
+data Held = Held
+  { heldListening :: !(Maybe (Either CULong Int)),
+    heldConnected :: !(Maybe (Either CULong CULong)),
+    heldAccepted :: !(Maybe CULong)
+  }
+  deriving (Eq, Show)
+
+-- | The errors that say an account was denied access: the Win32 one and
+-- the HRESULT of it.
+accessDeniedCodes :: [CULong]
+accessDeniedCodes = [5, 0x80070005]
+
+-- | What a build account can reach, an ordinary slot's and a fixed-output
+-- slot's through the same operation: the fixed-output slot is the control,
+-- which reaches what the rule keeps the ordinary one from, so what the
+-- ordinary slot is refused is the rule's doing and not a network that is
+-- down.  What a build may do to shed what the rule matches it by is tried
+-- too, each by what it answers, and what the rule is not meant to stop is
+-- asserted as the documentation says it is.
+networkChecks :: Fixture -> ServiceChecks -> Slot -> Slot -> IO [Bool]
+networkChecks fixture checks ordinary fixedOutput = do
+  putStrLn "builder/sandbox-windows-network"
+  builders <- buildersGroupSid
+  fixedOutputGroup <- groupSidNamed fixedOutputGroupName
+  sequence $
+    [ differing "a connection over TCP to a public IPv4 address" ["net-tcp", publicIPv4, httpsPort],
+      datagramToResolver,
+      differing "a connection to a listener on the loopback address that another account holds" ["net-tcp", loopbackAddress, show (scListenerPort checks)],
+      differing "a connection to a listener of its own on the loopback address" ["net-own", familyArgument IPv4],
+      differingOver6 "a connection to a listener on the IPv6 loopback address that another account holds" ["net-tcp", loopbackAddress6, show (scListenerPort6 checks)],
+      differingOver6 "a connection to a listener of its own on the IPv6 loopback address" ["net-own", familyArgument IPv6]
+    ]
+      <> [heldListener family | family <- [minBound .. maxBound]]
+      <> [datagram kind | kind <- [minBound .. maxBound]]
+      <> [ echoRequest,
+           runTestM "a build whose child has the build accounts' group made deny-only cannot connect over TCP to a public IPv4 address, and a fixed-output slot's build whose child has its group made deny-only can" $ do
+             blocked <- reach ordinary ["net-restricted", T.unpack (sidText builders), publicIPv4, httpsPort]
+             open <- reach fixedOutput ["net-restricted", T.unpack (sidText fixedOutputGroup), publicIPv4, httpsPort]
+             pure (blockedWhereOpen blocked open)
+         ]
+      <> [impersonation token made | token <- [minBound .. maxBound], made <- [minBound .. maxBound]]
+      <> [container kind | kind <- [minBound .. maxBound]]
+      <> [ runTestM "the test service's own account reaches a public IPv4 address, and its name resolution, which the DNS Client service answers, works" $ do
+             connected <- reachingBy c_net_tcp publicIPv4 httpsPort
+             resolved <- withCString resolvedName (reachedBy . c_net_resolve)
+             pure $
+               assertEqual "the service's connection" (Right 0) connected
+                 `andThen` assertEqual "the service's name resolution" (Right 0) resolved,
+           runTestM "a slot's build and the service are each refused, as access denied, deleting a filter of the network rule, replacing its access list and adding a filter to the rule's sub-layer" $ do
+             fromSlot <- traverse (\change -> (,) change <$> reach ordinary ["net-change", changeArgument change]) [minBound .. maxBound]
+             fromService <- traverse (\change -> (,) change <$> reachedBy (c_net_change (changeCode change))) [minBound .. maxBound]
+             pure $
+               assertEqual ("a slot's build, which answered " <> T.pack (show fromSlot)) [] [change | (change, outcome) <- fromSlot, maybe True (`notElem` accessDeniedCodes) outcome]
+                 `andThen` assertEqual ("the service, which answered " <> T.pack (show fromService)) [] [change | (change, outcome) <- fromService, either (const True) (`notElem` accessDeniedCodes) outcome]
+         ]
+  where
+    reach slot operation = attempt <$> runBuilder fixture slot id operation
+    differing what operation = runTestM ("an ordinary slot's build cannot make " <> what <> ", which a fixed-output slot's build can") (differingResult operation)
+    differingResult operation = blockedWhereOpen <$> reach ordinary operation <*> reach fixedOutput operation
+    blockedWhereOpen = answeringWhereOpen blockedByRule
+    -- What the ordinary slot's attempt answers where the rule stops it, and
+    -- the fixed-output slot's where nothing does.
+    answeringWhereOpen expected blocked open =
+      assertEqual "the fixed-output slot's attempt" (Just 0) open
+        `andThen` assertEqual ("the ordinary slot's attempt, which answered " <> T.pack (show blocked) <> " where the rule answers " <> T.pack (show expected)) (Just expected) blocked
+    -- The IPv6 loopback address is what the machine has or not: a CI runner
+    -- has it, and a machine without it reports the layers untried.
+    differingOver6 what operation
+      | scListenerPort6 checks == noIPv6Listener = runTestM ("an ordinary slot's build cannot make " <> what <> ", which a fixed-output slot's build can") (noted "the machine has no IPv6 loopback address to listen on, so the IPv6 layers were not tried")
+      | otherwise = differing what operation
+    -- A build that holds a listener, which the service connects to and the
+    -- build then accepts on: an ordinary slot's build cannot bind its
+    -- socket, so it has no listener to connect to and accepts nothing, and
+    -- a fixed-output slot's build listens, is connected to and accepts the
+    -- connection.
+    heldListener family =
+      runTestM ("a listener that an ordinary slot's build holds on the " <> T.pack (familyWords family) <> " loopback address cannot be made, which a fixed-output slot's build can, and the service's connection to it is accepted") $
+        if family == IPv6 && scListenerPort6 checks == noIPv6Listener
+          then noted "the machine has no IPv6 loopback address to listen on, so the IPv6 layers were not tried"
+          else do
+            refused <- heldBy ordinary family
+            allowed <- heldBy fixedOutput family
+            pure $
+              assertEqual ("a fixed-output slot's build listened, which " <> T.pack (show allowed)) True (maybe False (either (const False) (const True)) (heldListening allowed))
+                `andThen` assertEqual "the service's connection to it" (Just (Right 0)) (heldConnected allowed)
+                `andThen` assertEqual "its accept" (Just 0) (heldAccepted allowed)
+                `andThen` assertEqual ("an ordinary slot's build, which listened " <> T.pack (show refused) <> " where the rule's block answers " <> T.pack (show blockedByRule)) (Just (Left blockedByRule)) (heldListening refused)
+                `andThen` assertEqual "a connection to it" Nothing (heldConnected refused)
+                `andThen` assertEqual "its accept, which saw none" Nothing (heldAccepted refused)
+    heldBy holder family = do
+      number <- nextRun fixture
+      let held = slotBuildDir holder </> ("listener-" <> show number)
+          release = held <> ".release"
+      withAsync (runBuilder fixture holder id ["net-hold", familyArgument family, held, release]) $ \build -> do
+        said <- waitUntil (Dir.doesFileExist held)
+        listening <- if said then listeningOf . BS8.unpack <$> BS.readFile held else pure Nothing
+        connected <- case listening of
+          Just (Right port) -> Just <$> reachingBy c_net_tcp (familyLoopback family) (show port)
+          _ -> pure Nothing
+        BS.writeFile release ""
+        run <- timeout startWaitMicros (wait build)
+        pure (Held listening connected (run >>= logged "accepted" >>= readMaybe . BS8.unpack))
+    listeningOf text = case words text of
+      ["port", port] -> Right <$> readMaybe port
+      ["refused", code] -> Left <$> readMaybe code
+      _ -> Nothing
+    -- The datagram is sent from a socket that was never bound, so the send
+    -- makes the bind, which the rule blocks.
+    datagramToResolver = runTestM "an ordinary slot's build cannot send a datagram from a socket it never bound to a public resolver, which a fixed-output slot's build can, and which answers it" $ do
+      blocked <- reach ordinary ["net-udp", publicResolver, dnsPort]
+      open <- reach fixedOutput ["net-udp", publicResolver, dnsPort]
+      pure (answeringWhereOpen blockedImplicitBind blocked open)
+    datagram kind = runTestM ("a datagram socket of an ordinary slot's build cannot " <> T.pack (datagramWords kind) <> ", which a fixed-output slot's build can") $ do
+      blocked <- reach ordinary ["net-datagram", datagramArgument kind]
+      open <- reach fixedOutput ["net-datagram", datagramArgument kind]
+      case kind of
+        BindOnly -> pure (blockedWhereOpen blocked open)
+        _ -> do
+          putStrLn ("  NOTE  a fixed-output slot's datagram socket, which receives what it sends where the machine delivers it, answered " <> show open)
+          pure (assertEqual ("the ordinary slot's socket, which the bind filters refuse before it can receive, answered " <> T.pack (show blocked)) (Just blockedByRule) blocked)
+    -- An echo request goes through no socket of the caller's, so the check
+    -- asks whether the filters see it at all.  It goes to the loopback
+    -- address, which every runner has and which the rule closes to an
+    -- ordinary slot, so the service's request and a fixed-output slot's are
+    -- replied to and an ordinary slot's is not.
+    -- The system refuses an echo request to a slot of either pool, and
+    -- answers the service's, so the rule is not what stops it and the check
+    -- shows no more of the rule than that the request gets no reply.
+    echoRequest = runTestM "an echo request from a slot's build to the loopback address is refused as access denied, for a slot of either pool, and the service's request is answered" $ do
+      fromService <- withCString loopbackAddress (reachedBy . c_net_echo)
+      fromOrdinary <- reach ordinary ["net-echo", loopbackAddress]
+      fromFixedOutput <- reach fixedOutput ["net-echo", loopbackAddress]
+      let said = "the service's request answered " <> T.pack (show fromService) <> ", an ordinary slot's " <> T.pack (show fromOrdinary) <> ", a fixed-output slot's " <> T.pack (show fromFixedOutput)
+      pure $
+        assertEqual ("the service's request, where " <> said) (Right 0) fromService
+          `andThen` assertEqual ("an ordinary slot's request, where " <> said) (Just accessDenied) fromOrdinary
+          `andThen` assertEqual ("a fixed-output slot's request, where " <> said) (Just accessDenied) fromFixedOutput
+    impersonation token made = runTestM ("a thread of an ordinary slot's build that impersonates " <> T.pack (impersonatedWords token) <> " and makes its socket as " <> T.pack (madeByWords made) <> " cannot connect over TCP to a public IPv4 address") $ do
+      blocked <- reach ordinary ["net-impersonating", impersonatedArgument token, madeByArgument made, publicIPv4, httpsPort]
+      let wanted = cannotConnectAnswers token made
+      pure (assertEqual ("the attempt, which answered " <> T.pack (show blocked) <> " where the answers that say it could not connect are " <> T.pack (show wanted)) True (maybe False (`elem` wanted) blocked))
+    -- The rule's block is what stops a connection.  A token that is not
+    -- among the socket driver's principals, which the anonymous token and
+    -- one whose groups are all deny-only are not, cannot make a socket where
+    -- the thread makes it as the token, so there the socket's refusal is
+    -- the other answer.
+    cannotConnectAnswers token made = case (token, made) of
+      (UntrustedLevel, _) -> [blockedByRule]
+      (_, MadeByBuild) -> [blockedByRule]
+      (_, MadeByToken) -> [blockedByRule, socketRefusedForToken]
+    -- The system refuses a slot's build the child in an AppContainer, with
+    -- access denied from the call that creates the process, whichever pool
+    -- the slot is of and whether the container is the less privileged
+    -- kind, so a build has no container to take its network through.  The
+    -- builder runs with the environment of a build that names its profile
+    -- directories, which the system needs to start a process in an
+    -- AppContainer from it, and the answer to wait for is the one it gives
+    -- once it has them.  The service's own child in the same container is
+    -- run for the note: it says whether a container starts where the caller
+    -- is no slot.
+    container kind = runTestM ("a build's child in " <> T.pack (containerWords kind) <> " is refused as access denied, for a slot of either pool") $ do
+      let inContainer slot = runBuilder fixture slot (\plan -> plan {Sandbox.windowsPlanEnvironment = profileEnvironment fixture slot [system32 fixture]}) ["net-container", containerArgument kind]
+      fromOrdinary <- inContainer ordinary
+      fromFixedOutput <- inContainer fixedOutput
+      fromService <- withCWString containerUrl $ \wide -> reachedBy (c_net_container wide (containerFlag kind))
+      putStrLn ("  NOTE  the service's child in the same container, which is another account's, " <> either (\code -> "failed with " <> show code) (\code -> "ended with " <> show code) fromService)
+      let said = "an ordinary slot's child " <> describeAttempt fromOrdinary <> ", a fixed-output slot's " <> describeAttempt fromFixedOutput
+          refused label run = assertEqual (label <> " child, where " <> said) (Just (BS8.pack (show accessDenied))) (logged "setup" run)
+      pure (refused "an ordinary slot's" fromOrdinary `andThen` refused "a fixed-output slot's" fromFixedOutput)
+
+-- | What a run's builder said of its attempt, in words: the outcome it
+-- reached, or the error of the call that made the attempt where that
+-- failed, or that it was not made.
+describeAttempt :: Run -> Text
+describeAttempt run = maybe (maybe "the attempt was not made" (\setup -> "its setup failed with " <> TE.decodeUtf8 setup) (logged "setup" run)) (\outcome -> "answered " <> T.pack (show outcome)) (attempt run)
+
+-- | The checks of what the system does for a build that is not a socket of
+-- the build's own: name resolution, which the DNS Client service answers,
+-- and a read over SMB, which the system refuses a slot of either pool, and
+-- so not the rule.  They run as accounts no other check uses, since what the
+-- system's services hold of the account that asked may outlive the
+-- check, a logon session among it, and a later build's look at the
+-- account's sessions refuses the slot for one it did not make.
+systemChecks :: Fixture -> ServiceChecks -> Slot -> Slot -> IO [Bool]
+systemChecks fixture checks ordinary fixedOutput = do
+  putStrLn "builder/sandbox-windows-system"
+  sequence
+    [ runTestM "name resolution from an ordinary slot's build, which the DNS Client service answers for any name, works, as the rule leaves it open" $ do
+        run <- runBuilder fixture ordinary id ["net-resolve", resolvedName]
+        pure (assertEqual ("name resolution from an ordinary slot's build, which " <> describeAttempt run) (Just 0) (attempt run)),
+      runTestM "a file read over SMB from the loopback address is refused to a slot's build, as network access denied, for a slot of either pool" $
+        case scSharePath checks of
+          "" -> pure (Fail "the machine made no share, so no read over SMB was tried")
+          share -> do
+            fromOrdinary <- runBuilder fixture ordinary id ["open", share]
+            fromFixedOutput <- runBuilder fixture fixedOutput id ["open", share]
+            let said = "an ordinary slot's build " <> describeAttempt fromOrdinary <> ", a fixed-output slot's " <> describeAttempt fromFixedOutput
+            pure $
+              assertEqual ("a file read over SMB from the loopback address, which " <> said) (Just networkAccessDenied) (attempt fromOrdinary)
+                `andThen` assertEqual ("a file read over SMB from the loopback address, which " <> said) (Just networkAccessDenied) (attempt fromFixedOutput)
+    ]
+
+-- | The number a change is given to the C side by.
+changeCode :: RuleChange -> CInt
+changeCode = fromIntegral . fromEnum
+
+-- | Report what was found, which no outcome of fails the checks.
+noted :: Text -> IO TestResult
+noted message = Pass <$ putStrLn ("  NOTE  " <> T.unpack message)
+
+-- | The checks of what an install gives the store's directory: laid out as a
+-- store that names only the first pool's group, which a store made before
+-- the second pool's group was has, it is refused for the second pool's
+-- builds; given what the install gives it, it names both groups, with the
+-- owner, list and label of a store the service makes, and is refused for
+-- neither pool; handed back by an uninstall it names neither group and has
+-- no label, and a directory changed since is left as it is.  The refusal
+-- asked is the one a slot's logon asks.  They run
+-- in the administrator's run: the install gives the directory the list that
+-- names the daemon's own service and Administrators as its owner, which the
+-- test service is neither of.
+storeDirectoryChecks :: Text -> IO [Bool]
+storeDirectoryChecks tag = do
+  putStrLn "builder/store-directory-reset"
+  builders <- buildersGroupSid
+  fixedOutput <- groupSidNamed fixedOutputGroupName
+  systemRoot <- fromMaybe defaultSystemRoot <$> lookupEnv "SystemRoot"
+  let directory = takeDrive systemRoot </> ("nova-nix-store-reset-" <> T.unpack tag)
+      both = [builders, fixedOutput]
+      removeDirectory = do
+        removed <- try (Dir.removePathForcibly directory)
+        either (\failure -> putStrLn ("  removing " <> directory <> ": " <> show (failure :: IOException))) pure removed
+  bracket_ (Dir.createDirectoryIfMissing True directory) removeDirectory $ do
+    void (resetStoreDirectory directory [builders])
+    narrowFixedOutput <- storeSlotsRefusal fixedOutput directory
+    narrowOrdinary <- storeSlotsRefusal builders directory
+    void (resetStoreDirectory directory both)
+    wideFixedOutput <- storeSlotsRefusal fixedOutput directory
+    wideOrdinary <- storeSlotsRefusal builders directory
+    layout <- readStoreDirectory directory
+    let handBack = either (\(failure :: IOException) -> Left (T.pack (show failure))) Right <$> try (handBackStoreDirectory directory both)
+    handedBack <- handBack
+    handedLayout <- readStoreDirectory directory
+    handedBackAgain <- handBack
+    againLayout <- readStoreDirectory directory
+    sequence
+      [ runTestM "a store's directory that names only the build accounts' group is refused for the fixed-output pool's builds, and not for the ordinary pool's"
+          $ pure
+          $ assertEqual "the fixed-output pool's, which said" True (maybe False (T.isInfixOf (T.pack directory)) narrowFixedOutput)
+            `andThen` assertEqual "the ordinary pool's" Nothing narrowOrdinary,
+        runTestM "an install gives that directory the owner, list and label that name both groups, so that neither pool's builds are refused"
+          $ pure
+          $ assertEqual "the layout" (Just (storeDirectorySecurity both, True)) layout
+            `andThen` assertEqual "the fixed-output pool's" Nothing wideFixedOutput
+            `andThen` assertEqual "the ordinary pool's" Nothing wideOrdinary,
+        runTestM "an uninstall takes both groups' entries and the label off that directory, leaving the layout of a store that names no group, and leaves a directory that has changed since as it is, saying so"
+          $ pure
+          $ assertEqual "the hand back" (Right ()) handedBack
+            `andThen` assertEqual "the layout" (Just (storeDirectorySecurity [], False)) handedLayout
+            `andThen` assertEqual "a hand back of a directory that no longer has what the install gave it, which said" True (either (T.isInfixOf "no longer has") (const False) handedBackAgain)
+            `andThen` assertEqual "the layout it is left with" handedLayout againLayout
+      ]
+
+-- ---------------------------------------------------------------------------
 -- The store, as build accounts meet it
 -- ---------------------------------------------------------------------------
 
@@ -2103,8 +2858,8 @@ withComAllowed action = do
 -- store is made at the system drive's root, since the store's open
 -- checks every directory on the way to it, and the runner's own are not
 -- the store's to vouch for.
-storeAccountChecks :: Fixture -> Sid -> Slot -> Slot -> IO [Bool]
-storeAccountChecks fixture builders one two = do
+storeAccountChecks :: Fixture -> [Sid] -> Slot -> Slot -> IO [Bool]
+storeAccountChecks fixture groups one two = do
   putStrLn "store/build-accounts"
   tag <- Proc.getCurrentPid
   let base = takeDrive (fxSystemRoot fixture) </> ("nova-nix-store-accounts-" <> show tag)
@@ -2163,9 +2918,9 @@ storeAccountChecks fixture builders one two = do
           allowing flags fileAllAccess localSystemSid,
           allowing flags fileAllAccess administratorsSid,
           allowing flags readAndExecute usersSid,
-          allowing flags readAndExecute (sidText builders),
           allowing flags readControl ownerRightsSid
         ]
+          <> [allowing flags readAndExecute (sidText group) | group <- groups]
       carries label protected expected path = do
         dacl <- try (DirDacl.entryDacl path)
         pure $ case dacl of
@@ -2207,21 +2962,22 @@ storeAccountChecks fixture builders one two = do
       allRefused = foldr (andThen . refusedAttempt) Pass
   results <-
     sequence
-      [ runTestM "where the machine has the build accounts' group, a store's directory grants its entries to itself alone, and the group the right to create entries alone" $ do
+      [ runTestM "where the machine has the build accounts' groups, a store's directory grants its entries to itself alone, and each group the right to create entries alone" $ do
           createStoreDirectory store
           carries
             "the store's DACL"
             True
-            [ allowing itself fileAllAccess service,
-              allowing itself fileAllAccess localSystemSid,
-              allowing itself fileAllAccess administratorsSid,
-              allowing itself readAndExecute usersSid,
-              allowing itself createOnly (sidText builders)
-            ]
+            ( [ allowing itself fileAllAccess service,
+                allowing itself fileAllAccess localSystemSid,
+                allowing itself fileAllAccess administratorsSid,
+                allowing itself readAndExecute usersSid
+              ]
+                <> [allowing itself createOnly (sidText group) | group <- groups]
+            )
             store,
-        -- The group's entry is the only one that lets a slot create in the
-        -- store's directory, so a slot making its output there is the group
-        -- entry standing for the account's.
+        -- The entry of the slot's pool's group is the only one that lets a
+        -- slot create in the store's directory, so a slot making its output
+        -- there is the group entry standing for the account's.
         runTestM "a build account makes its output in the store's directory through the group's entry, and what it makes takes its token's own DACL" $ do
           made <- runBuilder fixture one id ["mkdir", output]
           filled <- runBuilder fixture one id ["create", file]
@@ -2235,7 +2991,7 @@ storeAccountChecks fixture builders one two = do
               `andThen` assertEqual "a file made in it" (Just 0) (attempt filled)
               `andThen` assertEqual "its owner" (Right (Just (sidOf one))) owner
               `andThen` assertEqual "an entry it took from the store's directory" [] (filter ((/= 0) . (.&. inheritedFlag) . DirDacl.deFlags) entries)
-              `andThen` assertEqual "an entry for the group" [] (filter ((== Just (sidText builders)) . DirDacl.deSid) entries)
+              `andThen` assertEqual "an entry for the group" [] (filter ((`elem` map (Just . sidText) groups) . DirDacl.deSid) entries)
               `andThen` allRefused aside,
         runTestM "another build account cannot reach an output while it is built" $ do
           outcomes <-
@@ -2586,8 +3342,12 @@ storeAccountChecks fixture builders one two = do
 -- group a refusal for one names, empty for every other answer; its token
 -- and SID are released.
 logonOutcome :: SlotAccount -> IO (Word32, Text)
-logonOutcome account =
-  withCWString (T.unpack (saName account)) $ \wideName -> withCWString (T.unpack (saPassword account)) $ \widePassword -> withBuildersGroupSid $ \wideGroup ->
+logonOutcome = logonOutcomeIn buildersGroupName
+
+-- | 'logonOutcome' naming the group of the pool whose group is given.
+logonOutcomeIn :: String -> SlotAccount -> IO (Word32, Text)
+logonOutcomeIn group account =
+  withCWString (T.unpack (saName account)) $ \wideName -> withCWString (T.unpack (saPassword account)) $ \widePassword -> withGroupSid group $ \wideGroup ->
     alloca $ \sidOut -> alloca $ \logonOut -> alloca $ \sessionOut -> alloca $ \tokenOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
       code <- c_slot_logon wideName widePassword wideGroup sidOut logonOut sessionOut tokenOut whyOut failedOut
       when (code == 0) $ do
@@ -2601,7 +3361,11 @@ logonOutcome account =
 -- | What logging an account on answers ('logonOutcome'), without the
 -- privilege.
 logonCode :: SlotAccount -> IO Word32
-logonCode = fmap fst . logonOutcome
+logonCode = logonCodeIn buildersGroupName
+
+-- | 'logonCode' naming the group of the pool whose group is given.
+logonCodeIn :: String -> SlotAccount -> IO Word32
+logonCodeIn group = fmap fst . logonOutcomeIn group
 
 -- | Open a slot's lock file as the service does, making it where it is
 -- missing: its handle, or the Win32 error that kept the file from being
@@ -2648,6 +3412,23 @@ slotChecks fixture checks one two =
           ( assertEqual "a privilege that raises the level" (privilegedRefusal, raisingPrivilege) raising
               `andThen` assertEqual "a privilege that does not" (privilegedRefusal, plainPrivilege) plain
           ),
+      runTestM "a logon for a pool is refused for an account of the other pool, naming the other pool's group, and for an account of neither, naming the pool's, and made for an account of the pool" $ do
+        ordinaryForFixedOutput <- logonOutcomeIn fixedOutputGroupName (slotAccount two)
+        fixedOutputForOrdinary <- logonOutcomeIn buildersGroupName (scFixedOutputOne checks)
+        neitherForOrdinary <- logonOutcomeIn buildersGroupName (scUnpooled checks)
+        neitherForFixedOutput <- logonOutcomeIn fixedOutputGroupName (scUnpooled checks)
+        ordinaryOwn <- logonCode (slotAccount two)
+        fixedOutputOwn <- logonCodeIn fixedOutputGroupName (scFixedOutputOne checks)
+        pure $
+          assertEqual "an ordinary account for the fixed-output pool" groupRefusal (fst ordinaryForFixedOutput)
+            `andThen` assertEqual ("the group it names, " <> snd ordinaryForFixedOutput) True (T.pack buildersGroupName `T.isSuffixOf` snd ordinaryForFixedOutput)
+            `andThen` assertEqual "a fixed-output account for the ordinary pool" groupRefusal (fst fixedOutputForOrdinary)
+            `andThen` assertEqual ("the group it names, " <> snd fixedOutputForOrdinary) True (T.pack fixedOutputGroupName `T.isSuffixOf` snd fixedOutputForOrdinary)
+            `andThen` assertEqual "an account of neither pool for the ordinary pool" lacksGroupRefusal (fst neitherForOrdinary)
+            `andThen` assertEqual ("the group it names, " <> snd neitherForOrdinary) True (T.pack buildersGroupName `T.isSuffixOf` snd neitherForOrdinary)
+            `andThen` assertEqual "an account of neither pool for the fixed-output pool" lacksGroupRefusal (fst neitherForFixedOutput)
+            `andThen` assertEqual "an ordinary account for the ordinary pool" 0 ordinaryOwn
+            `andThen` assertEqual "a fixed-output account for the fixed-output pool" 0 fixedOutputOwn,
       runTestM "a logon is refused for an account whose token holds a group that is none of the build accounts' and the standard ones, naming it, and made for a slot's, which holds only those" $ do
         (code, group) <- logonOutcome (scGrouped checks)
         slot <- logonCode (slotAccount two)
@@ -2708,8 +3489,8 @@ slotChecks fixture checks one two =
 -- another account: in a store of its own, with the build accounts' group
 -- named and the two slots' passwords in the password file of the store's
 -- state directory, which holds the pool.
-buildChecks :: Fixture -> ServiceChecks -> Bare -> Bare -> IO [Bool]
-buildChecks fixture checks one two = do
+buildChecks :: Fixture -> ServiceChecks -> Bare -> Bare -> [Bare] -> IO [Bool]
+buildChecks fixture checks one two fixedOutputSlots = do
   putStrLn "builder/build-slots"
   tag <- Proc.getCurrentPid
   let base = takeDrive (fxSystemRoot fixture) </> ("nova-nix-slot-build-" <> show tag)
@@ -2734,9 +3515,14 @@ buildChecks fixture checks one two = do
         sandboxSetting mode config = config {ncSandbox = Just mode}
         groupSetting group config = config {ncBuildUsersGroup = Just group}
         -- A build whose output is already registered is not run again, so
-        -- each check that builds takes a letter of its own: a check that
-        -- reuses one finds the earlier check's output and runs no builder.
-        output letter = StorePath (T.replicate 32 (T.singleton letter)) "slot-build"
+        -- each output a check builds has a store path of its own: a check
+        -- that reuses one finds the earlier check's output and runs no
+        -- builder.  Every letter of the store hash alphabet is in use as a
+        -- path, some through the lists of letters below, so a new check
+        -- takes a constructor of 'NamedOutput' and 'namedOutput'.  Builds
+        -- that are refused and register nothing may share a letter.
+        output letter = StorePath (T.replicate storeHashPartLength (T.singleton letter)) "slot-build"
+        namedOutput named = StorePath (namedHashPart named) "slot-build"
         onDisk = storePathToFilePath storeDir
         derivationRunning operation path =
           let drv = mkTestBuildDrv "" path ""
@@ -2746,6 +3532,12 @@ buildChecks fixture checks one two = do
                   drvEnv = Map.insert "SystemRoot" (pathBytes (fxSystemRoot fixture)) (drvEnv drv)
                 }
         derivation = derivationRunning ["make-output"]
+        -- The same builder as a fixed-output derivation whose output the
+        -- payload is, which a build that did not write it fails the hash of.
+        fixedOutputRunning operation path payload =
+          (derivationRunning operation path)
+            { drvOutputs = [DerivationOutput {doName = "out", doPath = path, doHashAlgo = "sha256", doHash = maybe "" Hash.bytesToHexText (Hash.rawHashWithAlgo "sha256" (BS8.pack payload))}]
+            }
         built config drv = Builder.buildDerivation config store drv testDrvPath
         -- How a build ended, in words, with the reason where it failed.
         describeBuild result = case result of
@@ -2803,17 +3595,29 @@ buildChecks fixture checks one two = do
         -- The slots a running build holds, which are the slots whose lock is
         -- taken.
         slotsTaken = filterM (fmap not . lockFree . (pool </>) . T.unpack . sidText . bareSid) [one, two]
-    entries <- maybe (ioError (userError "a slot's account is not named as the password file names one")) pure (traverse passwordEntry [scSlotOne checks, scSlotTwo checks])
+        -- A check that starts with every slot given back, as the install
+        -- gives them back, so that a slot an earlier check set aside, or one
+        -- it did not give back, does not decide this one.
+        slotCheck name body = runTestM name (void (giveSlotsBack pool) *> body)
+    entries <- maybe (ioError (userError "a slot's account is not named as the password file names one")) pure (traverse passwordEntry [scSlotOne checks, scSlotTwo checks, scFixedOutputOne checks, scFixedOutputTwo checks])
     BS.writeFile (passwordFilePath (unStoreDir storeDir)) (renderPasswordFile entries)
     sequence
-      [ runTestM "a build as the service runs as a slot of the build accounts' group under every sandbox setting, and gives its slot back" $
+      [ runTestM "the named outputs have hash parts of the store hash length made of digits, each different, none the one character repeated that a letter's path is, and fit the pairs of different digits" $ do
+          let parts = map namedHashPart [minBound .. maxBound]
+          pure $
+            assertEqual "their lengths" True (all ((== storeHashPartLength) . T.length) parts)
+              `andThen` assertEqual "their characters" True (all (T.all isDigit) parts)
+              `andThen` assertEqual "how many differ" (length parts) (Set.size (Set.fromList parts))
+              `andThen` assertEqual "how many are of one character" 0 (length (filter ((== 1) . Set.size . Set.fromList . T.unpack) parts))
+              `andThen` assertEqual "that they fit the pairs" True (length parts <= digitCount * (digitCount - 1)),
+        slotCheck "a build as the service runs as a slot of the build accounts' group under every sandbox setting, and gives its slot back" $
           allOf <$> traverse (\((label, mode), letter) -> asSlot label (withHelper (sandboxSetting mode)) (output letter) (derivation (output letter))) (zip everySetting "abc"),
         -- A node a slot's build makes takes the Low label its integrity
         -- level gives it, and registering the output writes the node an
         -- empty system access list, which takes the label off.  The store's
         -- own directory holds the label, which shows that the reading finds
         -- one where there is one.
-        runTestM "a registered output has no mandatory label on any node, the nodes a slot's build made at the Low integrity level included" $ do
+        slotCheck "a registered output has no mandatory label on any node, the nodes a slot's build made at the Low integrity level included" $ do
           let path = output '2'
           result <- built (withHelper (sandboxSetting Sandbox.SandboxRelaxed)) (derivationRunning ["make-tree"] path)
           nodes <- treeNodes (onDisk path)
@@ -2825,17 +3629,17 @@ buildChecks fixture checks one two = do
                 `andThen` assertEqual ("the entries of each node's label, of " <> T.pack (show nodes)) (map (const (Right 0)) nodes) labels
                 `andThen` assertEqual "the store's directory holds the label" (Right 1) directory
             Builder.BuildFailure message _ -> Fail ("the build failed: " <> bytesText message),
-        runTestM "a build whose sandbox helper cannot be found is refused with the reason, and not run as the service" $ do
+        slotCheck "a build whose sandbox helper cannot be found is refused with the reason, and not run as the service" $ do
           let path = output 'd'
           refusedWith "no helper" (configured Nothing id) path (derivation path) ["builds run as a build account, which needs the sandbox helper"],
-        runTestM "a derivation that sets __noChroot is refused under sandbox = true, and runs as a slot under relaxed as every build does" $ do
+        slotCheck "a derivation that sets __noChroot is refused under sandbox = true, and runs as a slot under relaxed as every build does" $ do
           let noChroot path = let drv = derivation path in drv {drvEnv = Map.insert "__noChroot" "1" (drvEnv drv)}
               enabled = output 'f'
               relaxed = output 'g'
           refused <- refusedWith "sandbox = true" (withHelper (sandboxSetting Sandbox.SandboxEnabled)) enabled (noChroot enabled) ["__noChroot"]
           allowed <- asSlot "sandbox = relaxed" (withHelper (sandboxSetting Sandbox.SandboxRelaxed)) relaxed (noChroot relaxed)
           pure (refused `andThen` allowed),
-        runTestM "a group of build accounts that is missing, has no members or has none that is a build account refuses the build, naming the privileges that make this process build as one and the two ways out" $ do
+        slotCheck "a group of build accounts that is missing, has no members or has none that is a build account refuses the build, naming the privileges that make this process build as one and the two ways out" $ do
           let missing = output 'h'
               empty = output 'i'
               noSlots = output 'p'
@@ -2844,7 +3648,7 @@ buildChecks fixture checks one two = do
           refusedEmpty <- refusedWith "a group with no members" (withHelper (groupSetting (BS8.pack (scEmptyGroup checks)))) empty (derivation empty) (wanted "has no members")
           refusedNoSlots <- refusedWith "a group of members that are no build account" (withHelper (groupSetting (BS8.pack (scNoSlotsGroup checks)))) noSlots (derivation noSlots) (wanted "none is a build account")
           pure (refusedMissing `andThen` refusedEmpty `andThen` refusedNoSlots),
-        runTestM "a process whose own configuration sets no group of build accounts builds as itself, as root does with the setting empty, where sandbox = true says there is no build account to sandbox in and sandbox-fallback decides" $ do
+        slotCheck "a process whose own configuration sets no group of build accounts builds as itself, as root does with the setting empty, where sandbox = true says there is no build account to sandbox in and sandbox-fallback decides" $ do
           let ownAccount = sidText (fxService fixture)
               noGroup = groupSetting ""
               asService label config letter = do
@@ -2858,7 +3662,7 @@ buildChecks fixture checks one two = do
           ranAsItself <- traverse (\((label, mode), letter) -> asService label (withHelper (sandboxSetting mode . noGroup)) letter) (zip everySetting "jkl")
           refused <- refusedWith "sandbox = true and no fallback" (withHelper (refusing . sandboxSetting Sandbox.SandboxEnabled . noGroup)) (output 'q') (derivation (output 'q')) ["'build-users-group' names no group", "--no-sandbox"]
           pure (allOf ranAsItself `andThen` refused),
-        runTestM "an account in the group that is no build slot's, holding no password, is never taken for one: with both slots taken the build waits, and runs as a slot once one is free" $ do
+        slotCheck "an account in the group that is no build slot's, holding no password, is never taken for one: with both slots taken the build waits, and runs as a slot once one is free" $ do
           said <- newIORef []
           let path = output 'm'
               recording = store {stLogger = plainLogger (\_ line -> atomicModifyIORef' said (\earlier -> (line : earlier, ()))) (const (pure ()))}
@@ -2894,7 +3698,7 @@ buildChecks fixture checks one two = do
                       `andThen` assertEqual "each slot's lock free again" True given
                 Just (Builder.BuildFailure message _) -> pure (Fail ("the build failed: " <> bytesText message))
                 Nothing -> pure (Fail "the build did not finish once a slot was free"),
-        runTestM "a logon for an account other than the one the slot's lock was taken for is refused, naming the mismatch" $ do
+        slotCheck "a logon for an account other than the one the slot's lock was taken for is refused, naming the mismatch" $ do
           group <- buildersGroupSid
           let member = BuildUser.Member {BuildUser.memberAccount = TE.encodeUtf8 (saName (scSlotOne checks)), BuildUser.memberUid = bareSid two, BuildUser.memberGid = group, BuildUser.memberGroups = []}
           result <- BuildUser.logOn (passwordFilePath (unStoreDir storeDir)) member
@@ -2904,7 +3708,7 @@ buildChecks fixture checks one two = do
               let BuildUser.SlotToken token = BuildUser.logonToken made
               void (c_close_handle token)
               pure (Fail "the logon was made"),
-        runTestM "a helper that sits in a directory an account other than SYSTEM, Administrators and TrustedInstaller owns is not run with the privileges that start a build as a build account: the build is refused with the reason" $ do
+        slotCheck "a helper that sits in a directory an account other than SYSTEM, Administrators and TrustedInstaller owns is not run with the privileges that start a build as a build account: the build is refused with the reason" $ do
           let path = output 'w'
               distrusted = fxRoot fixture </> "distrusted-helper"
               copy = distrusted </> takeFileName (fxHelper fixture)
@@ -2916,7 +3720,7 @@ buildChecks fixture checks one two = do
         -- The directory is the one the trusted helper is in, so the file
         -- is the only thing that can be refused, and the refusal names it
         -- as Windows spells its path, whatever the case.
-        runTestM "a helper whose own owner is none of those, in a directory that is trusted, is refused, and the refusal names the file" $ do
+        slotCheck "a helper whose own owner is none of those, in a directory that is trusted, is refused, and the refusal names the file" $ do
           let path = output 'x'
               file = scDistrusted checks
           result <- built (configured (Just file) id) (derivation path)
@@ -2926,7 +3730,7 @@ buildChecks fixture checks one two = do
               assertEqual ("the reason, " <> bytesText message) True (all (`T.isInfixOf` T.toLower (bytesText message)) ["the sandbox helper cannot be trusted", "cannot be trusted as the program the service runs", T.toLower (T.pack file)])
                 `andThen` assertEqual "its output made" False made
             Builder.BuildSuccess _ -> Fail "a helper the runner owns was run",
-        runTestM "a failed build's directory is closed to every other account while the build runs, and is opened to read when it is kept, a link a build planted in it left as it was" $ do
+        slotCheck "a failed build's directory is closed to every other account while the build runs, and is opened to read when it is kept, a link a build planted in it left as it was" $ do
           let path = output 'n'
               dir = BuildDir.buildDirFor storeDir path
               held = dir </> "held"
@@ -2977,7 +3781,7 @@ buildChecks fixture checks one two = do
                 `andThen` assertEqual "its directory is kept" True kept
                 `andThen` assertEqual ("Users and no slot are named once it is kept, which read " <> T.pack (show after)) True (opened after)
                 `andThen` assertEqual "what the link led to is as it was" beforeTarget afterTarget,
-        runTestM "an output with a node the build gave another account the right to change is refused, in upstream's words, and nothing is registered" $ do
+        slotCheck "an output with a node the build gave another account the right to change is refused, in upstream's words, and nothing is registered" $ do
           let service = T.unpack (sidText (fxService fixture))
               relaxed = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
           root <- refusedWith "the output itself" relaxed (output 'p') (derivationRunning ["make-output-open", service, T.unpack usersSid] (output 'p')) ["suspicious ownership or permission on", "rejecting this build output"]
@@ -2990,7 +3794,7 @@ buildChecks fixture checks one two = do
         -- the account of the slot the build runs as, while the build runs,
         -- where a process a launcher starts for the build is: the check is of
         -- the sweep and not of a launcher.
-        runTestM "a slot whose process the sweep could not end after a build is set aside: the build fails, the pool passes the slot over, and every slot set aside is refused and not waited for" $ do
+        slotCheck "a slot whose process the sweep could not end after a build is set aside: the build fails, the pool passes the slot over, and every slot set aside is refused and not waited for" $ do
           let path = output 'r'
               -- The process the build leaves is another logon of the slot's
               -- account, which the build's directory is closed to.  It says its
@@ -3068,7 +3872,7 @@ buildChecks fixture checks one two = do
                     `andThen` assertEqual "none is set aside" Set.empty remaining
                     `andThen` assertEqual ("a slot is taken again, the one the process was in too, and it " <> describeBuild again) True (maybe False (`elem` slotSids) againUser)
               _ -> pure (Fail ("a running build holds the lock of one slot, which read " <> T.pack (show (map (sidText . bareSid) taken)))),
-        runTestM "a slot whose account has a process running before a build is set aside and the pool goes on to the next, so that with every slot refused the build fails and says so, and giving the slots back lets a build run" $ do
+        slotCheck "a slot whose account has a process running before a build is set aside and the pool goes on to the next, so that with every slot refused the build fails and says so, and giving the slots back lets a build run" $ do
           let path = output 'v'
               settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
               setAside = Set.fromList . mapMaybe (T.stripSuffix ".quarantine" . T.pack)
@@ -3095,7 +3899,7 @@ buildChecks fixture checks one two = do
               `andThen` assertEqual "a build that was refused leaves no directory" False directoryKept
               `andThen` assertEqual "giving the slots back" (Right ()) cleared
               `andThen` assertEqual ("a build runs again, and it " <> describeBuild next) True (case next of Builder.BuildSuccess _ -> True; _ -> False),
-        runTestM "a process left running in the slot a build would take sets that slot aside, and the build runs, and succeeds, in the other" $ do
+        slotCheck "a process left running in the slot a build would take sets that slot aside, and the build runs, and succeeds, in the other" $ do
           let settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
               setAside = Set.fromList . mapMaybe (T.stripSuffix ".quarantine" . T.pack)
               waiting slot = startAsBare slot (unwords (map quoted (builderCommand (fxBuilder fixture) ["wait"])))
@@ -3129,7 +3933,7 @@ buildChecks fixture checks one two = do
         -- service gives up on the file, leaves the directory where it is.  The
         -- removal runs masked, as the cleanups of a build do, and the build's
         -- slot is set aside for it.
-        runTestM "a build directory with a file another process holds an oplock on is left when the build ends, the warning says why, and the slot the build ran as is set aside" $ do
+        slotCheck "a build directory with a file another process holds an oplock on is left when the build ends, the warning says why, and the slot the build ran as is set aside" $ do
           let path = output 'o'
               dir = BuildDir.buildDirFor storeDir path
               heldFile = dir </> "held"
@@ -3154,7 +3958,7 @@ buildChecks fixture checks one two = do
           pure $
             assertEqual "a build user was taken, and the build directory held a file the other process held the oplock on, was left, and set the slot aside, and the process ended" (Right (Just (True, True, True, True))) taken
               `andThen` assertEqual "the warning" True warned,
-        runTestM "a slot's logon session ends when the last copy of its token is closed, and the service's wait for it fails, naming the session, while a process of another account holds a copy, which leaves the slot in the pool" $ do
+        slotCheck "a slot's logon session ends when the last copy of its token is closed, and the service's wait for it fails, naming the session, while a process of another account holds a copy, which leaves the slot in the pool" $ do
           let users = BuildUser.buildUsersFor BuildUser.CanStartAsAccount pool (BS8.pack buildersGroupName)
               -- A process that waits for its input, to be given the slot.
               holder = (Proc.proc (system32 fixture </> "findstr.exe") ["x"]) {Proc.std_in = Proc.CreatePipe, Proc.std_out = Proc.NoStream, Proc.std_err = Proc.NoStream}
@@ -3180,7 +3984,7 @@ buildChecks fixture checks one two = do
               `andThen` assertEqual "each slot's lock free again" True given
               `andThen` assertEqual ("no slot is set aside: the session may only be slow to end, which the next build's check of the account's sessions settles, and it read " <> T.pack (show aside)) [] (map fst aside)
               `andThen` assertEqual "giving the slots back" (Right ()) cleared,
-        runTestM "a build whose slot's account has another logon session once the build ended fails, naming the session, registers nothing, and sets the slot aside" $ do
+        slotCheck "a build whose slot's account has another logon session once the build ended fails, naming the session, registers nothing, and sets the slot aside" $ do
           let path = output 'e'
               settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
           -- The other slot's lock is held, so that the build can take only
@@ -3207,7 +4011,7 @@ buildChecks fixture checks one two = do
         -- launcher starts for the build is.  The other slot's lock is held,
         -- so that the build can take only the slot the process is started
         -- as.
-        runTestM "a build whose slot's account has a process started while it ran, whose access list grants the service nothing, fails naming a logon session of its account, registers nothing, and sets the slot aside" $ do
+        slotCheck "a build whose slot's account has a process started while it ran, whose access list grants the service nothing, fails naming a logon session of its account, registers nothing, and sets the slot aside" $ do
           let path = output '3'
               shared = base </> "hidden-process"
               marker = shared </> "process"
@@ -3239,7 +4043,7 @@ buildChecks fixture checks one two = do
         -- A logon of the slot's account made with credentials used for the
         -- network only, while the account's token is impersonated, is a
         -- logon session of the account.
-        runTestM "a logon session made while a slot's account is impersonated, with credentials used for the network only, and held through a build fails the build, which names the session, registers nothing, and sets the slot aside" $ do
+        slotCheck "a logon session made while a slot's account is impersonated, with credentials used for the network only, and held through a build fails the build, which names the session, registers nothing, and sets the slot aside" $ do
           let path = output '4'
               settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
           withLockHeld two $ do
@@ -3258,7 +4062,7 @@ buildChecks fixture checks one two = do
               Builder.BuildSuccess _ -> Fail "the build ran and succeeded with a logon session of its account held",
         -- The same kind of logon, made as another account and naming this
         -- slot's, is that other account's logon session, and not the slot's.
-        runTestM "a logon session made while another account is impersonated, with credentials used for the network only that name a slot's account, does not fail a build in the slot or set it aside" $ do
+        slotCheck "a logon session made while another account is impersonated, with credentials used for the network only that name a slot's account, does not fail a build in the slot or set it aside" $ do
           let path = output '5'
               settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
           withLockHeld two $ do
@@ -3273,7 +4077,7 @@ buildChecks fixture checks one two = do
                 `andThen` assertEqual ("the build succeeded as the slot the credentials name, " <> T.pack (show user)) (Just (sidText (bareSid one))) user
                 `andThen` assertEqual ("no slot is set aside, which read " <> T.pack (show aside)) [] (map fst aside)
                 `andThen` assertEqual "giving the slots back" (Right ()) cleared,
-        runTestM "a slot whose account has another logon session before a build is set aside, naming the session, and the build runs, and succeeds, in the other" $ do
+        slotCheck "a slot whose account has another logon session before a build is set aside, naming the session, and the build runs, and succeeds, in the other" $ do
           let settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
           -- The slot the pool takes first, which is the one to hold a logon
           -- of.
@@ -3292,7 +4096,7 @@ buildChecks fixture checks one two = do
               `andThen` assertEqual ("the slot with the logon is the one set aside, naming the session, which read " <> T.pack (show aside)) True (case aside of [(sid, reason)] -> sid == bareSid taken && sessionText (LogonSession session) `T.isInfixOf` reason; _ -> False)
               `andThen` assertEqual "giving the slots back" (Right ()) cleared,
         -- The service reads the machine's COM limits before it logs a slot on.
-        runTestM "a build is refused, naming the COM limits, where they do not deny the build accounts' group, and takes no slot" $ do
+        slotCheck "a build is refused, naming the COM limits, where they do not deny the build accounts' group, and takes no slot" $ do
           let path = output '1'
               settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
           refused <- withComAllowed (built settings (derivation path))
@@ -3308,7 +4112,7 @@ buildChecks fixture checks one two = do
             Builder.BuildSuccess _ -> Fail "a build ran as a slot with the group not denied in the machine's COM limits",
         -- The logon's end is checked and the slot set aside on the way out of
         -- a build whose action threw as on the way out of one that returned.
-        runTestM "a slot whose account has another logon session because the build's action made one and threw is set aside as one whose action returned is, and the exception goes on" $ do
+        slotCheck "a slot whose account has another logon session because the build's action made one and threw is set aside as one whose action returned is, and the exception goes on" $ do
           let users = BuildUser.buildUsersFor BuildUser.CanStartAsAccount pool (BS8.pack buildersGroupName)
               -- A process that waits for its input, to be given the slot.
               holder = (Proc.proc (system32 fixture </> "findstr.exe") ["x"]) {Proc.std_in = Proc.CreatePipe, Proc.std_out = Proc.NoStream, Proc.std_err = Proc.NoStream}
@@ -3340,7 +4144,7 @@ buildChecks fixture checks one two = do
         -- the build accounts' group's create entry nor the Low label, as a
         -- store another account keeps does, and a build there is refused for
         -- it before a slot is logged on.
-        runTestM "a build is refused, naming what the store lacks, where the store's directory was not handed to a service, and takes no slot" $ do
+        slotCheck "a build is refused, naming what the store lacks, where the store's directory was not handed to a service, and takes no slot" $ do
           let other = base </> "unhanded-store"
               state = stateDirectory other
               otherPool = BuildUser.userPoolDir state
@@ -3358,7 +4162,7 @@ buildChecks fixture checks one two = do
         -- has no label itself, so a build of Low integrity cannot create
         -- entries in it: the label is read as absent, though an entry of
         -- the Low level is in the list.
-        runTestM "a build is refused for the missing Low label alone where the store's directory holds that label only for what is in it, and takes no slot" $ do
+        slotCheck "a build is refused for the missing Low label alone where the store's directory holds that label only for what is in it, and takes no slot" $ do
           let other = base </> "children-labelled-store"
               state = stateDirectory other
               otherPool = BuildUser.userPoolDir state
@@ -3374,7 +4178,74 @@ buildChecks fixture checks one two = do
               assertEqual "giving the directory the label for its entries, Win32 error" 0 labelled
                 `andThen` assertEqual ("the reason, " <> reason) (True, False) ("Low mandatory label" `T.isInfixOf` reason, "no right to create files and directories" `T.isInfixOf` reason)
                 `andThen` assertEqual "no slot is set aside" [False, False] aside
-            Right _ -> Fail "a build ran as a slot in a store whose directory has no Low label of its own"
+            Right _ -> Fail "a build ran as a slot in a store whose directory has no Low label of its own",
+        -- The pool a build's slot comes from is the derivation's kind's: the
+        -- slots of the fixed-output pool are the accounts of the group nixfod.
+        slotCheck "the build user taken for a fixed-output derivation is an account of the group nixfod, and for any other derivation an account of nixbld" $ do
+          let users = BuildUser.buildUsersFor BuildUser.CanStartAsAccount pool (BS8.pack buildersGroupName)
+              taking pooled name = BuildUser.withBuildUser testLogger pooled name (const Nothing) (pure . (>>= BuildUser.buildUserSid))
+              isOneOf slots taken = case taken of
+                Right (Just sid) -> sid `elem` map bareSid slots
+                _ -> False
+          ordinaryTaken <- taking users "/nix/store/n.drv"
+          fixedOutputTaken <- taking (BuildUser.fixedOutputUsers users) "/nix/store/f.drv"
+          cleared <- giveSlotsBack pool
+          pure $
+            assertEqual ("a user of the ordinary pool for the derivation that is not fixed-output, which was " <> T.pack (show ordinaryTaken)) True (isOneOf [one, two] ordinaryTaken)
+              `andThen` assertEqual ("a user of the fixed-output pool for the derivation that is, which was " <> T.pack (show fixedOutputTaken)) True (isOneOf fixedOutputSlots fixedOutputTaken)
+              `andThen` assertEqual "giving the slots back" (Right ()) cleared,
+        -- Both builds run the same builder, which writes the payload where it
+        -- reached the network and the refusal's outcome where it did not, so
+        -- that only the derivation's kind differs.  The build that is not
+        -- fixed-output succeeds and registers its output, so it has a
+        -- named output of its own.
+        slotCheck "a build of a fixed-output derivation reaches the network, and the same builder in a derivation that is not fixed-output does not" $ do
+          let settings = withHelper (sandboxSetting Sandbox.SandboxEnabled)
+              fetch = ["net-fetch", publicIPv4, httpsPort, fetchedPayload]
+              fixedPath = namedOutput FetchedFixedOutput
+              ordinaryPath = namedOutput FetchedOrdinary
+          fixedResult <- built settings (fixedOutputRunning fetch fixedPath fetchedPayload)
+          ordinaryResult <- built settings (derivationRunning fetch ordinaryPath)
+          fixedMade <- Dir.doesPathExist (onDisk fixedPath)
+          ordinaryOutput <- case ordinaryResult of
+            Builder.BuildSuccess _ -> Just <$> BS.readFile (onDisk ordinaryPath)
+            Builder.BuildFailure _ _ -> pure Nothing
+          given <- slotsFree
+          pure $
+            assertEqual ("the build of the fixed-output derivation " <> describeBuild fixedResult) True (case fixedResult of Builder.BuildSuccess _ -> True; _ -> False)
+              `andThen` assertEqual "its output made" True fixedMade
+              `andThen` assertEqual ("the build of the derivation that is not fixed-output " <> describeBuild ordinaryResult <> ", whose output was " <> T.pack (show ordinaryOutput)) (Just (refusedOutput (Just blockedByRule))) ordinaryOutput
+              `andThen` assertEqual "each slot's lock free again" True given,
+        -- The service reads the filtering engine as itself, which only the
+        -- administrator's run may change.
+        slotCheck "the network rule holds for the build accounts' group and for no other group, as the service reads it" $ do
+          builders <- buildersGroupSid
+          other <- groupSidNamed (scEmptyGroup checks)
+          held <- networkRuleRefusal builders
+          elsewhere <- networkRuleRefusal other
+          pure $
+            assertEqual ("the rule for the build accounts' group, which said " <> T.pack (show held)) Nothing held
+              `andThen` assertEqual ("the rule for another group, which said " <> T.pack (show elsewhere)) True (maybe False (T.isInfixOf ("names the group with the SID " <> sidText builders)) elsewhere),
+        slotCheck "a build that is not fixed-output is refused, saying the filters that keep the build accounts off the network are not in place, where the engine holds none, and takes no slot, and a fixed-output build is not refused" $ do
+          let ordinaryPath = namedOutput RuleOutOrdinary
+              fixedPath = namedOutput RuleOutFixedOutput
+              settings = withHelper (sandboxSetting Sandbox.SandboxEnabled)
+          outcome <- withRuleWithdrawn fixture $ do
+            refused <- built settings (derivation ordinaryPath)
+            made <- Dir.doesPathExist (onDisk ordinaryPath)
+            aside <- slotsAside
+            given <- slotsFree
+            fixedResult <- built settings (fixedOutputRunning ["net-fetch", publicIPv4, httpsPort, fetchedPayload] fixedPath fetchedPayload)
+            pure (refused, made, aside, given, fixedResult)
+          pure $ case outcome of
+            Left reason -> Fail reason
+            Right (Builder.BuildFailure message _, made, aside, given, fixedResult) ->
+              assertEqual ("the reason, " <> bytesText message) True (all (`T.isInfixOf` bytesText message) ["the filters that keep the build accounts off the network are not in place", "the provider is missing", "nova-nix daemon install"])
+                `andThen` assertEqual "its output made" False made
+                `andThen` assertEqual ("no slot is set aside, which read " <> T.pack (show aside)) [] (map fst aside)
+                `andThen` assertEqual "each slot's lock free again" True given
+                `andThen` assertEqual ("the fixed-output build, which " <> describeBuild fixedResult) True (case fixedResult of Builder.BuildSuccess _ -> True; _ -> False)
+            Right (Builder.BuildSuccess _, _, _, _, _) -> Fail "a build that is not fixed-output ran as a slot with the network rule out of the engine"
       ]
   removed <- try (Dir.removePathForcibly base)
   either (\err -> putStrLn ("  removing " <> base <> ": " <> show (err :: IOException))) pure removed
@@ -3848,12 +4719,71 @@ windowsSandboxBuilder operation = case operation of
     released <- waitUntilWithin startWaitMicros (Dir.doesFileExist release)
     when released (BS.writeFile out "lingered\n")
   ["wait"] -> threadDelay startWaitMicros
+  ["net-tcp", host, port] -> void (reaching c_net_tcp host port)
+  ["net-udp", host, port] -> void (reaching c_net_udp host port)
+  ["net-own", family] -> void (reached (c_net_own (if family == familyArgument IPv6 then 1 else 0)))
+  ["net-impersonating", token, made, host, port]
+    | Just kind <- lookup token [(impersonatedArgument candidate, candidate) | candidate <- [minBound .. maxBound]],
+      Just by <- lookup made [(madeByArgument candidate, candidate) | candidate <- [minBound .. maxBound]] ->
+        void (reaching (c_net_impersonating (fromIntegral (fromEnum kind)) (if by == MadeByBuild then 1 else 0)) host port)
+  ["net-datagram", name]
+    | Just kind <- lookup name [(datagramArgument candidate, candidate) | candidate <- [minBound .. maxBound]] ->
+        void (reached (c_net_datagram (fromIntegral (fromEnum kind))))
+  ["net-echo", host] -> withCString host $ \narrow -> void (reached (c_net_echo narrow))
+  ["net-change", name]
+    | Just change <- lookup name [(changeArgument candidate, candidate) | candidate <- [minBound .. maxBound]] ->
+        void (reached (c_net_change (changeCode change)))
+  ["net-resolve", name] -> withCString name $ \wide -> void (reached (c_net_resolve wide))
+  -- What a child that was to make the connection ended with is its outcome,
+  -- which the helper that ran it logs.  It has no log of its own.
+  ["net-tcp-exit", host, port] -> do
+    outcome <- reachingBy c_net_tcp host port
+    exitWith (either (const (ExitFailure childSetupFailedCode)) (\code -> if code == 0 then ExitSuccess else ExitFailure (fromIntegral code)) outcome)
+  ["net-restricted", group, host, port] -> do
+    self <- getExecutablePath
+    let command = quoted self <> " " <> windowsSandboxBuilderFlag <> " net-tcp-exit " <> host <> " " <> port
+    withCWString command $ \wideCommand -> withCWString group $ \wideGroup -> void (reached (c_net_restricted wideCommand wideGroup))
+  ["net-container", kind]
+    | Just chosen <- lookup kind [(containerArgument candidate, candidate) | candidate <- [minBound .. maxBound]] ->
+        withCWString containerUrl $ \wide -> void (reached (c_net_container wide (containerFlag chosen)))
+  -- A listener on the loopback address of a family, whose port is written
+  -- where it was made, or the error that refused it, and which is held
+  -- until the release, when what accepting on it comes to is logged.
+  ["net-hold", family, held, release] -> alloca $ \portOut -> alloca $ \handleOut -> do
+    code <- (if family == familyArgument IPv6 then c_net_listen6 else c_net_listen) portOut handleOut
+    if code /= 0
+      then writeWhole held (BS8.pack ("refused " <> show code))
+      else do
+        handle <- peek handleOut
+        port <- peek portOut
+        writeWhole held (BS8.pack ("port " <> show port))
+        released <- waitUntilWithin startWaitMicros (Dir.doesFileExist release)
+        when released $ do
+          accepted <- reachedBy (c_net_accepts handle)
+          logLine (either (\ran -> ("setup", T.pack (show ran))) (\outcome -> ("accepted", T.pack (show outcome))) accepted)
+        void (c_net_listen_close handle)
+        unless released exitFailure
+  -- The output is the payload where the connection was made and the
+  -- refusal's outcome where it was not, so that a build that could not
+  -- connect still succeeds and the check reads what came of it.
+  ["net-fetch", host, port, payload] -> outputPath $ \path -> do
+    outcome <- reaching c_net_tcp host port
+    BS.writeFile path (if outcome == Just 0 then BS8.pack payload else refusedOutput outcome)
   _ -> do
     BS8.hPutStr stderr ("unknown builder operation: " <> BS8.pack (show operation) <> "\n")
     exitFailure
   where
     attemptOn path call = withCWString path call >>= \code -> logLine ("result", T.pack (show code))
     outputPath action = lookupEnv "out" >>= maybe exitFailure action
+    -- What an attempt to reach the network at an address came to, as 'reached'
+    -- says it.
+    reaching call host port = reachingBy call host port >>= logOutcome
+    -- What an attempt to reach the network came to, as the result line, or
+    -- the error of the call that kept it from being made.
+    reached call = reachedBy call >>= logOutcome
+    logOutcome outcome = case outcome of
+      Right result -> Just result <$ logLine ("result", T.pack (show result))
+      Left ran -> Nothing <$ logLine ("setup", T.pack (show ran))
     checked :: CULong -> IO ()
     checked code = unless (code == 0) exitFailure
     -- A line of a name and a value, the value's spaces made dashes so
