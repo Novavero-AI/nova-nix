@@ -20,7 +20,17 @@
 -- of their names that nova-nix did not make, a directory that cannot have
 -- its entry, a place the password file cannot go, and a system configuration
 -- folder or @nix.conf@ that cannot be made the machine's.  A store that does
--- not exist is refused, since install makes none.
+-- not exist is not refused: the install makes it, as the handover below says,
+-- and refuses only where it cannot, a directory above the store's root that
+-- does not exist being one.  The store's path must be the volume's own, as
+-- upstream Nix requires of a store and its parent directories, which may not
+-- be symlinks: it begins with a drive letter, no part of it ends in a space or
+-- a dot, the drive is a volume's root and not one made by @subst@ or a mapped
+-- network drive, and no directory on it from the drive's root down is a
+-- symlink, a junction or a volume mount point.  A directory of the path that
+-- exists is taken by the name its volume gives it (@longStorePath@ of
+-- "Nix.Store.Access"), so that a short 8.3 name is the long name it stands
+-- for.
 --
 -- Then the system configuration folder, @%ProgramData%\\nix@, is made, or given
 -- its owner and access list where it is there and no account but SYSTEM,
@@ -44,19 +54,30 @@
 -- of the service's own account, so a refusal does not promise that the
 -- service starts, and an install that passes it does not.
 --
--- Then a service already there is stopped, and the build accounts a build set
--- aside, for processes it left running, are given back (@giveSlotsBack@ of
--- "Nix.Builder.Quarantine"), before the store is handed to the service, so that
--- a file that sets an account aside is not among what the handover changes.
--- Removing the files that end in @.quarantine@ in the build accounts'
--- directory gives them back without an install.  The store is then handed to
--- the service (@handStore@): in the store's root and every node in it, the
+-- Then a service already there is stopped, and the store is handed to the
+-- service (@handStoreGivingBack@).  The build accounts a build set aside, for
+-- processes it left running, are given back as that walk enters the build
+-- accounts' directory: each file that sets an account aside is removed
+-- through the handle of the directory that holds it, once the root, the
+-- store's directory and the state directory are each held to the directory
+-- the check found, so that a file that sets an account aside is not among
+-- what the handover changes and no path is followed to it.  Removing the
+-- files that end in @.quarantine@ in the build accounts' directory gives them
+-- back without an install.  In the store's root and every node in it, the
 -- user who runs the install is replaced by the service in the access list, and
--- in
--- the owner too where the user owns the node, which then goes to
+-- in the owner too where the user owns the node, which then goes to
 -- Administrators; a node another account owns keeps its owner.  The
 -- service is then the one account that writes the store, and a user who
 -- cannot write it reads it and has paths added to it through the daemon.
+-- What the store lacks of its root, its directory and its state directory,
+-- each inside the one before, is made as that handover begins, before any
+-- node is changed, by one call each that gives the directory its owner,
+-- Administrators, and its list, so that no account but the service, SYSTEM
+-- and Administrators can change it from its first moment, and a name that
+-- something takes since the check fails the install with nothing of the store
+-- changed.
+-- The database is no part of that: the service makes it when it first
+-- starts.  A failure after a directory is made keeps it, and says so.
 --
 -- Then the build accounts are made ("Nix.Daemon.BuildAccounts" says what each
 -- is), and last of them the service's account is granted the two privileges
@@ -156,6 +177,7 @@ module Nix.Daemon.ServiceInstall
     -- * Installing
     Registration (..),
     Installation (..),
+    installSpellingRefusal,
     installService,
 
     -- * Uninstalling
@@ -170,7 +192,8 @@ import qualified Data.Text as T
 import Nix.Builder.Settings (helperBeside)
 import Nix.Daemon.BuildAccounts (AccountPool, ConfigPlaces, PoolSizes)
 import Nix.Daemon.Service (serviceName)
-import Nix.Store.Access (Sid, checkServiceBinary, sameDirectory)
+import Nix.Host (Host (..))
+import Nix.Store.Access (Sid, checkServiceBinary, sameDirectory, storeSpellingRefusal)
 import System.Directory (doesFileExist)
 import System.FilePath (takeDirectory, takeFileName)
 #if defined(mingw32_HOST_OS)
@@ -186,10 +209,10 @@ import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
 import Nix.Builder.BuildUser (userPoolDir)
-import Nix.Builder.Quarantine (giveSlotsBack)
+import Nix.Builder.Quarantine (quarantineSuffix)
 import Nix.Daemon.BuildAccounts (AccountsRemoval (..), HandBackStage (..), Made, StoreHandBack (handBackStore), Uninstall (uninstallPools), UninstallStop (..), checkBuildAccounts, failureText, handBackDropped, madeAccounts, makeBuildAccounts, makeSystemConfig, passwordFileName, planPrincipals, planRemoval, previewing, removeBuildAccounts, stateDirectory, undoConfigMade, undoMade, uninstallStoreDirectory)
 import Nix.Daemon.Service (stopWaitSeconds)
-import Nix.Store.Access (HandoverDirection (..), HandoverPlan, checkHandover, handStore)
+import Nix.Store.Access (GiveBack (..), Handed (..), HandoverDirection (..), HandoverPlan, checkHandover, handStoreGivingBack, longStorePath, planMaking)
 import System.Win32.Types (ErrCode, failWith, localFree)
 #endif
 
@@ -375,9 +398,15 @@ data Registration
 data Installation = Installation
   { -- | What it did to the service.
     insRegistration :: !Registration,
+    -- | The directory of the store the service is registered for, with each
+    -- directory of its path that exists spelled as its volume spells it.
+    insStore :: !FilePath,
     -- | How many nodes of the store it handed to the service: none for a
     -- store the service already keeps.
     insNodes :: !Int,
+    -- | The directories of the store it made, outermost first: none for a
+    -- store that was there.
+    insMade :: ![FilePath],
     -- | How many build accounts of each pool it made, or set the password
     -- of.
     insAccounts :: !(Map AccountPool Int),
@@ -387,17 +416,37 @@ data Installation = Installation
   }
   deriving (Eq, Show)
 
+-- | Why an install refuses the spelling of the store's path before it reads
+-- it as a path, given the host it runs on, or 'Nothing': a host with no
+-- Windows services refuses every store, saying so, so that a path of
+-- another system is not answered as a misspelt drive; on Windows the path
+-- must be one 'storeSpellingRefusal' takes.
+installSpellingRefusal :: Host -> FilePath -> Maybe Text
+installSpellingRefusal host path = case host of
+  PosixHost -> Just notWindows
+  WindowsHost -> T.pack <$> storeSpellingRefusal path
+
+-- | Why a system with no Windows services refuses.
+notWindows :: Text
+notWindows = "the daemon runs as a service on Windows only"
+
 -- | Install the service, given the path of the nova-nix executable it runs,
 -- the directory of the store it serves, how many build accounts to make in
--- each pool and where the system configuration is where the machine has one (the module
--- header says what that does), or why it was refused: a system
--- with no Windows services, a process that is not elevated, an account
+-- each pool and where the system configuration is where the machine has one
+-- (the module header says what that does), or why it was refused.  The store's
+-- path is spelled as its volume spells it once the process is known to be
+-- elevated, since the names of the directories of a path that is closed to
+-- other accounts are for an administrator to read, and the service is
+-- registered for that spelling ('insStore').  The reasons for a refusal are a
+-- system with no Windows services, a process that is not elevated, an account
 -- the install is not made for, an executable, or the sandbox helper beside
 -- it, that is missing or that an account other than administrators could
--- change, a service installed for another store,
--- a store that does not exist or cannot be handed to the service, a
--- group, an account or a directory that the build accounts cannot be made
--- beside, or a system configuration that cannot be made the machine's.  A
+-- change, a service installed for another store, a store that cannot be
+-- handed to the service or made, a directory above its root that does not
+-- exist or a drive's root another account can replace an entry of among the
+-- reasons, a group, an account or a directory that the build accounts cannot
+-- be made beside, or a system configuration that cannot be made the
+-- machine's.  A
 -- failure of a call to Windows before the system configuration is made is
 -- thrown as the error it is.  One after it is a refusal that says what could
 -- not be undone, that the store stays handed over to the service where the
@@ -419,7 +468,8 @@ data Removal
   deriving (Eq, Show)
 
 -- | Remove the service and the build accounts (the module header says what
--- that does), handing back the store given, or where none is the one the
+-- that does), handing back the store given (spelled as its volume spells it,
+-- after the check that the process is elevated), or where none is the one the
 -- service is installed for, or say why it did not: a system with no
 -- Windows services, a process that is not elevated, an account the removal
 -- is not made for, a store other than the one the service is installed
@@ -438,8 +488,9 @@ uninstallService :: Maybe FilePath -> IO (Either Text Removal)
 
 #if defined(mingw32_HOST_OS)
 
-installService executable store accounts configPlaces = runExceptT $ do
+installService executable given accounts configPlaces = runExceptT $ do
   requireElevated
+  store <- spelledByVolume given
   verdict <- liftIO (checkServiceBinary executable)
   path <- either (throwError . T.pack) pure verdict
   forM_ (commandLineRefusal path store) throwError
@@ -448,23 +499,23 @@ installService executable store accounts configPlaces = runExceptT $ do
   forM_ (existing >>= installedStore) $ \other ->
     unless (sameDirectory other store) (throwError (installedElsewhere other))
   plan <- handover (checkHandover ToService (stateDirectory store))
-  accountPlan <- ExceptT (checkBuildAccounts accounts store configPlaces)
+  accountPlan <- ExceptT (checkBuildAccounts accounts store (planMaking plan) configPlaces)
   configMade <- ExceptT (makeSystemConfig accountPlan)
   undoingConfig configMade $ do
     when (isJust existing) (ExceptT stopService)
     leavingStopped (stopOf existing) $ do
-      ExceptT (giveSlotsBack (userPoolDir (stateDirectory store)))
-      nodes <- handedNodes (handStore plan ToService (stateDirectory store))
-      keepingHandover store $ do
+      handed <- handing (handStoreGivingBack (GiveBack (userPoolDir (stateDirectory store)) quarantineSuffix) plan (stateDirectory store))
+      keepingHandover store (handedMade handed) $ do
         made <- ExceptT (makeBuildAccounts accountPlan)
         registration <- ExceptT (registerAndSource made (serviceCommandLine path store))
-        pure (Installation registration nodes (madeAccounts made) (planPrincipals accountPlan))
+        pure (Installation registration store (handedNodes handed) (handedMade handed) (madeAccounts made) (planPrincipals accountPlan))
 
 uninstallService given = runExceptT $ do
   requireElevated
+  named <- traverse spelledByVolume given
   existing <- liftIO installedCommand
   let registered = existing >>= installedStore
-  target <- case (given, registered) of
+  target <- case (named, registered) of
     (Just wanted, Just other)
       | not (sameDirectory wanted other) -> throwError (uninstallElsewhere wanted other)
     (Just wanted, _) -> pure (Just wanted)
@@ -495,6 +546,12 @@ undoingConfig configMade rest = ExceptT $ do
     Left cause -> Left <$> undoConfigMade configMade cause
     Right done -> pure (Right done)
 
+-- | A store's directory with each directory of its path that exists spelled
+-- as its volume spells it ('longStorePath'), as a step of an install or an
+-- uninstall.
+spelledByVolume :: FilePath -> ExceptT Text IO FilePath
+spelledByVolume = withExceptT T.pack . ExceptT . longStorePath
+
 -- | A check of a handover as a step of an install or an uninstall, its
 -- refusal as the text of one.
 handover :: IO (Either String HandoverPlan) -> ExceptT Text IO HandoverPlan
@@ -502,8 +559,8 @@ handover = withExceptT T.pack . ExceptT
 
 -- | A handover that writes, as a step of an install or an uninstall, its
 -- refusal as the text of one.
-handedNodes :: IO (Either String Int) -> ExceptT Text IO Int
-handedNodes = withExceptT T.pack . ExceptT
+handing :: IO (Either String Handed) -> ExceptT Text IO Handed
+handing = withExceptT T.pack . ExceptT
 
 -- | The result of the steps given, an error they throw being the refusal that
 -- says it.
@@ -511,15 +568,21 @@ settled :: ExceptT Text IO a -> IO (Either Text a)
 settled rest = either (Left . failureText) id <$> tryIO (runExceptT rest)
 
 -- | The rest of an install, which follows the handing of the store to the
--- service: the store stays handed over where it fails, which a failure says,
--- as no step of the install hands it back.
-keepingHandover :: FilePath -> ExceptT Text IO a -> ExceptT Text IO a
-keepingHandover store rest = withExceptT (<> storeStaysHanded store) (ExceptT (settled rest))
+-- service, given the directories that handing made: the store stays handed
+-- over, and what was made stays, where it fails, which a failure says, as no
+-- step of the install hands it back or removes it.
+keepingHandover :: FilePath -> [FilePath] -> ExceptT Text IO a -> ExceptT Text IO a
+keepingHandover store made rest = withExceptT (<> storeStaysHanded store made) (ExceptT (settled rest))
 
 -- | What a failure of an install after it handed the store at the path to the
--- service adds: the store is the service's still, and how to hand it back.
-storeStaysHanded :: FilePath -> Text
-storeStaysHanded store = "; the store was handed to the service, and stays handed over; nova-nix daemon uninstall --store \"" <> T.pack store <> "\" hands it back"
+-- service adds, given the directories it made: the store is the service's
+-- still, those directories stay, and how to hand the store back.
+storeStaysHanded :: FilePath -> [FilePath] -> Text
+storeStaysHanded store made = "; the store was handed to the service, and stays handed over" <> madeStay <> "; nova-nix daemon uninstall --store \"" <> T.pack store <> "\" hands it back"
+  where
+    madeStay
+      | null made = ""
+      | otherwise = " with " <> T.intercalate ", " (map T.pack made) <> ", which the install made and keeps"
 
 -- | Whether a command stopped the service before the steps that follow.
 data ServiceStop
@@ -802,9 +865,5 @@ serviceEnvironmentVariable _ = pure Nothing
 installService _ _ _ _ = pure (Left notWindows)
 
 uninstallService _ = pure (Left notWindows)
-
--- | Why a system with no Windows services refuses.
-notWindows :: Text
-notWindows = "the daemon runs as a service on Windows only"
 
 #endif

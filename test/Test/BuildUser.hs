@@ -30,7 +30,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), Member (..), ProcessPrivilege (..), UserDatabase (..), acquireBuildUser, buildUsersFor, changeNotifyPrivilege, checkLogonSid, classifyPrivileges, defaultBuildUsersGroup, fixedOutputUsers, peerInBuildUsersGroup, poolMembers, privilegesBeyondChangeNotify, skippingSetAside, userPoolDir, waitingForBuildUserMessage, withBuildUser, worldWritableMessage)
-import Nix.Builder.Quarantine (giveSlotsBack, quarantineFileName, slotSetAside)
+import Nix.Builder.Quarantine (quarantineFileName, slotSetAside)
 import Nix.Daemon.BuildAccounts (AccountPool (..), Slot (..), parseSlotName)
 import Nix.Store.Access (Sid, sidFromText, sidText)
 import qualified System.Directory as Dir
@@ -44,7 +44,7 @@ import Control.Exception (IOException, try)
 import System.Directory (doesDirectoryExist, getTemporaryDirectory, removePathForcibly)
 import System.Exit (exitFailure)
 import System.IO (hPutStrLn, stderr)
-import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM, testLogger)
+import Test.Harness (TestResult (..), andThen, assertEqual, giveSlotsBack, runTest, runTestM, testLogger)
 
 #else
 
@@ -74,7 +74,7 @@ import System.IO (hPutStrLn, stderr)
 import System.Posix.Files (fileMode, fileOwner, getSymbolicLinkStatus, setFileMode, setOwnerAndGroup)
 import qualified System.Posix.User.ByteString as User
 import Test.Builder (linuxSandboxConfig, nonesuchBuiltinDrv, nonesuchBuiltinLog)
-import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, exitedMessage, failedText, mkTestBuildDrv, runTest, runTestM, testDrvPath, testLogger, textLogger)
+import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, exitedMessage, failedText, giveSlotsBack, mkTestBuildDrv, runTest, runTestM, testDrvPath, testLogger, textLogger)
 import Text.Read (readMaybe)
 
 #endif

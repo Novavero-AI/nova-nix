@@ -11,8 +11,9 @@
 -- holds, acts as it, and tries to create in the denied directories
 -- ('buildAccountsLogon'), and which reads the password file down a walk
 -- that crosses a junction, offers the calls of that walk names that are
--- no one name of a directory and makes directories by name
--- ('buildAccountsWalk'), and reads and writes
+-- no one name of a directory, makes directories by name, and hands a store
+-- to the service where a name it is to make is taken or a directory it finds
+-- is another account's ('buildAccountsWalk'), and reads and writes
 -- the COM limits' values in a key of its own, never the machine's
 -- ('buildAccountsComKey').
 module Test.BuildAccounts
@@ -170,6 +171,7 @@ import Nix.Store.Access
     DroppedGroup (..),
     SavedSecurity,
     Sid,
+    StoreMaking (..),
     Unopened (..),
     administratorAccounts,
     administratorsSid,
@@ -195,22 +197,28 @@ import Test.ComLimit (bareLimit, limitBytesGen, shadowedLimit)
 import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 #if defined(mingw32_HOST_OS)
-import Control.Exception (IOException, bracket_, finally, try)
+import Control.Exception (IOException, bracket_, finally, onException, try)
 import Control.Monad (filterM, join, unless, void, when)
 import Data.Bits ((.|.))
+import Data.Char (toLower)
 import Data.List (isInfixOf)
 import qualified Nix.Daemon.BuildAccounts as Accounts
 import Nix.Daemon.ComLimit (MachineKey (..), limitValueName)
-import Nix.Store.Access (DirAccess (..), StoreAccounts (..), accessSddl, daclProtected, parseSecurityDescriptor)
+import DirDacl (Dacl, entryDacl, entryOwner, processUserSid)
+import Nix.Store.Access (DirAccess (..), GiveBack (..), Handed (..), HandoverDirection (..), checkHandover, daclProtected, handStore, handStoreGivingBack, longStorePath, madeDirectorySddl, parseSecurityDescriptor, planMaking)
+import Nix.Builder.BuildUser (userPoolDir)
+import Nix.Builder.Quarantine (quarantineSuffix)
 import Test.ComLimit (descriptorHeaderBytes, overreachingLimit)
 import Foreign.C.String (CString, CWString, withCWString)
 import Foreign.C.Types (CInt (..), CULong (..))
-import Foreign.Marshal.Alloc (alloca)
+import Foreign.Marshal.Alloc (alloca, allocaBytes)
 import Foreign.Marshal.Array (peekArray, withArray, withArrayLen)
 import Foreign.Marshal.Utils (withMany)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, listDirectory, removeDirectoryLink, removePathForcibly)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, listDirectory, removeDirectoryLink, removePathForcibly, renameDirectory)
+import System.FilePath (takeDrive)
+import System.IO (hPutStrLn, stderr)
 import qualified System.Process as Proc
 import Text.Read (readMaybe)
 #endif
@@ -598,6 +606,21 @@ isConfigStep step = case step of
   ProtectConfigFolder _ -> True
   _ -> False
 
+-- | What is found at the place of the password file, of each kind.
+fileStates :: [FileState]
+fileStates =
+  [ StateMissing,
+    StateNotADirectory,
+    FileAbsent,
+    FileUnread,
+    FileBlocked FileIsDirectory,
+    FileBlocked FileIsLink,
+    FileBlocked FileHasSeveralNames,
+    FileBlocked (FileNotOpenable 5),
+    FilePresent (Left "not accounts"),
+    FilePresent (Right [])
+  ]
+
 -- | The reasons an install of one account is refused on a machine, or none.
 refusalsFor :: Survey -> [Text]
 refusalsFor = refusalsOf . installPlan passwordFile (passwordsFor 1)
@@ -616,6 +639,7 @@ emptySurvey =
       svStaged = Nothing,
       svConfig = ConfigUnplaced,
       svStore = StoreUnplaced,
+      svMaking = MakesNone,
       svNetwork = Right emptyRule,
       svPrincipals = Right driverPrincipals,
       svService = Set.empty,
@@ -646,6 +670,7 @@ installedPools pools =
       svStaged = Nothing,
       svConfig = ConfigUnplaced,
       svStore = StoreUnplaced,
+      svMaking = MakesNone,
       svNetwork = Right (if OrdinaryPool `elem` map fst pools then completeRule groupSid driverPrincipals else emptyRule),
       svPrincipals = Right driverPrincipals,
       svService = Set.fromList allServicePrivileges,
@@ -1192,6 +1217,36 @@ planTests =
             `andThen` assertEqual "a file that cannot be opened" True (mentions "cannot be opened to read it and delete it (Windows error 5)" (refusalWith (FileBlocked (FileNotOpenable 5))))
             `andThen` assertEqual "a file that is not a password file" True (mentions "is not a password file nova-nix wrote (not accounts)" (refusalWith (FilePresent (Left "not accounts"))))
             `andThen` assertEqual "a password file is replaced" True (isRight (installPlan passwordFile (passwordsFor 1) emptySurvey {svFile = FilePresent (Right [])})),
+    runTest "a state directory the install makes is no refusal, and one the install found and that has gone since is, as a link or a file in its place is whatever the install makes" $
+      let refusalWith making state = refusalsOf (installPlan passwordFile (passwordsFor 1) emptySurvey {svFile = state, svMaking = making})
+          makes = [MakesState, MakesStore, MakesRoot]
+       in assertEqual "a missing state directory, made" [[], [], []] [refusalWith making StateMissing | making <- makes]
+            `andThen` assertEqual "one that was there and has gone is refused, and is made by an install run again" True (mentions "/state does not exist, and the build accounts' passwords are kept in it; it was there when the install looked at the store, and an install run again makes it" (refusalWith MakesNone StateMissing))
+            `andThen` assertEqual "a link or a file in its place, whatever is made" True (all (\making -> mentions "/state is a file or a link" (refusalWith making StateNotADirectory)) (MakesNone : makes))
+            `andThen` assertEqual "the plan of an install that makes the state directory is a plan" True (all (\making -> isRight (installPlan passwordFile (passwordsFor 1) emptySurvey {svFile = StateMissing, svMaking = making})) makes),
+    runTestM "no refusal of an install says to use the store once, whatever the store lacks and whatever is at the password file" $
+      property $
+        QC.forAll ((,,) <$> anySurveyGen <*> QC.elements [MakesNone, MakesState, MakesStore, MakesRoot] <*> QC.elements fileStates) $ \(survey, making, state) ->
+          QC.counterexample "a refusal says to use the store once" (not (mentions "use the store once" (refusalsFor survey {svFile = state, svMaking = making}))),
+    runTest "a store's directory the install makes is given the owner, list and label of a service's store after the groups and before the password file, and one it does not make is not" $
+      let stepsFor making store = fromRight [] (installPlan passwordFile (passwordsFor 1) emptySurvey {svStore = store, svMaking = making})
+          reset = ResetStoreDirectory storeDirectory
+          written = ReplacePasswordFile passwordFile Nothing
+          ordered making store = [step | step <- stepsFor making store, step `elem` [MakeGroup OrdinaryPool, reset, written]]
+          absent = StoreAt storeDirectory Nothing
+       in assertEqual "a store's directory it makes" [MakeGroup OrdinaryPool, reset, written] (ordered MakesStore absent)
+            `andThen` assertEqual "a root it makes, and the store's directory in it" [MakeGroup OrdinaryPool, reset, written] (ordered MakesRoot absent)
+            `andThen` assertEqual "a store's directory that is there, and not made" [MakeGroup OrdinaryPool, written] (ordered MakesNone absent)
+            `andThen` assertEqual "a state directory made in a store's directory that is there" [MakeGroup OrdinaryPool, written] (ordered MakesState absent)
+            `andThen` assertEqual "a store's directory that is there keeps the reset it has for an old layout" [MakeGroup OrdinaryPool, reset, written] (ordered MakesState (StoreAt storeDirectory (Just previousStore)))
+            `andThen` assertEqual "a store's directory that is not known is not reset" [MakeGroup OrdinaryPool, written] (ordered MakesStore StoreUnplaced),
+    runTest "an install that made a store's directory finds, when it is run again, nothing to make and nothing to reset" $
+      let made = emptySurvey {svStore = StoreAt storeDirectory Nothing, svMaking = MakesStore, svFile = StateMissing}
+          installPlanFor = installPlan passwordFile (passwordsFor 1)
+          after = fmap (\steps -> (applySteps steps made) {svMaking = MakesNone, svFile = FileAbsent}) (installPlanFor made)
+       in assertEqual "the first install resets the store's directory once" (Right [ResetStoreDirectory storeDirectory]) (storeResets <$> installPlanFor made)
+            `andThen` assertEqual "the directory it gave" (Right (StoreAt storeDirectory (Just (storeDirectorySecurity [groupSid], True)))) (svStore <$> after)
+            `andThen` assertEqual "the next install plans, and resets nothing" (Right (Right [])) (fmap (fmap storeResets . installPlanFor) after),
     runTest "every refusal is given at once, and nothing is planned" $
       let everything = withGroup (Group foreignSid "made by hand") (withAccounts [(1, Account foreignSid "someone's")] emptySurvey {svDomain = DomainController, svFaults = Map.fromList [(DriveRoot, DirectoryMissing)], svFile = StateMissing})
        in assertEqual "five" 5 (length (refusalsOf (installPlan passwordFile (passwordsFor 2) everything)))
@@ -2696,7 +2751,7 @@ descriptorTests =
 refusalTests :: [IO Bool]
 refusalTests =
   [ runTestM "the build accounts are refused where there are no Windows accounts" $ do
-      checked <- checkBuildAccounts defaultPoolSizes "/nix/store" Nothing
+      checked <- checkBuildAccounts defaultPoolSizes "/nix/store" MakesNone Nothing
       made <- makeBuildAccounts (Plan Map.empty [] [])
       removed <- removeBuildAccounts (Uninstall [] [] (GroupsKept []))
       pure $
@@ -2944,7 +2999,10 @@ buildAccountsWalkFlag = "--build-accounts-walk"
 -- slash or a colon in them or none at all, and for the names that are one,
 -- which are not refused for it, and makes directories by name: one in a
 -- directory, one in a directory just made through its handle, and none
--- where a directory, a file or a junction is.
+-- where a directory, a file or a junction is.  It also hands stores to the
+-- service: one that does not exist, which is made, and ones where a store
+-- directory appears after the check or another account owns the directory
+-- found, which are refused with nothing changed.
 --
 -- It prints a line for each check, and exits with status 0 only when every
 -- one held.  The directory is removed afterwards, the junctions first, so
@@ -2955,7 +3013,7 @@ buildAccountsWalk args = case args of
   [scratch] -> do
     existing <- doesPathExist scratch
     when existing (putStrLn (buildAccountsWalkFlag <> ": " <> scratch <> " exists already") >> exitFailure)
-    checks <- (concat <$> sequence [walkChecks scratch, nameChecks scratch, madeDirectoryChecks scratch]) `finally` removeWalkTrees scratch
+    checks <- (concat <$> sequence [walkChecks scratch, nameChecks scratch, madeDirectoryChecks scratch, storeChecks scratch, realPathChecks scratch, spellingChecks scratch]) `finally` removeWalkTrees scratch
     mapM_ (\(label, held) -> putStrLn (buildAccountsWalkFlag <> ": " <> (if held then "ok " else "FAILED ") <> label)) checks
     unless (all snd checks) exitFailure
   _ -> putStrLn (buildAccountsWalkFlag <> ": expected the directory to make the trees in") >> exitFailure
@@ -2996,14 +3054,14 @@ makeJunction link target =
 
 -- | The junctions of the trees, which are removed as themselves.
 junctionsOf :: FilePath -> [FilePath]
-junctionsOf scratch = [storeLinkTree scratch </> walkStoreName, Accounts.stateDirectory (stateLinkTree scratch </> walkStoreName), madeTree scratch </> madeLinkName]
+junctionsOf scratch = [storeLinkTree scratch </> walkStoreName, Accounts.stateDirectory (stateLinkTree scratch </> walkStoreName), madeTree scratch </> madeLinkName, realLink scratch]
 
 -- | Remove the trees, each junction as itself first.
 removeWalkTrees :: FilePath -> IO ()
 removeWalkTrees scratch = do
   existing <- filterM doesPathExist (junctionsOf scratch)
   mapM_ removeDirectoryLink existing
-  removePathForcibly scratch
+  mapM_ removePathForcibly [scratch, rootedRoot scratch, driveStoreDirectory scratch, substRoot scratch, spelledRoot scratch]
 
 -- | What reading the password file of each tree found, and whether it is
 -- what the walk is to find.
@@ -3055,10 +3113,10 @@ madeFileContents = "kept"
 
 -- | The descriptor, in SDDL, the made-directory checks give each directory:
 -- what an install gives a store's directory where the machine has no build
--- accounts, written out here as the owner Administrators and the entries
--- 'accessSddl' gives it, which an elevated process may assign as an owner.
+-- accounts, with the owner Administrators, which an elevated process may
+-- assign.
 madeSddl :: Text
-madeSddl = "O:" <> sidText administratorsSid <> accessSddl (StoreAccounts novaNixServiceSid []) StoreAccess
+madeSddl = madeDirectorySddl StoreAccess
 
 -- | What a directory is made for: reading its owner and access list, and its
 -- attributes.
@@ -3106,6 +3164,409 @@ madeDirectoryChecks scratch = do
   where
     holdsMade made holds = either (const False) holds made
     isMade bytes = parseSecurityDescriptor bytes == Just (storeDirectorySecurity []) && daclProtected bytes && BS.take 2 (BS.drop controlOffset bytes) == protectedDaclControl
+
+-- | The name of the entry that appears in a root, which holds the store's
+-- directory alone.
+strayName :: FilePath
+strayName = "stray"
+
+-- | The roots of the two stores the checks hand over, each beside the scratch
+-- directory so that it is directly in the drive's root: the root that holds
+-- a store's directory, and a store directory that is its own root.
+rootedRoot, driveStoreDirectory :: FilePath -> FilePath
+rootedRoot scratch = scratch <> "-rooted"
+driveStoreDirectory scratch = scratch <> "-drive"
+
+-- | The root of the store the spelling checks hand over, beside the scratch
+-- directory for the same reason, and the name its store's directory has.
+spelledRoot :: FilePath -> FilePath
+spelledRoot scratch = scratch <> "-spelled"
+
+-- | The name of the spelling checks' store directory, long enough for a
+-- short 8.3 name to stand for it.
+spelledStoreName :: FilePath
+spelledStoreName = "a-store-with-a-long-name"
+
+-- | The short 8.3 names the spelling checks give the root and the store's
+-- directory, which no name of the volume's own makes.
+shortRootAlias, shortStoreAlias :: FilePath
+shortRootAlias = "NVSPLR~1"
+shortStoreAlias = "NVSTOR~1"
+
+-- | The directory that stands for the root of a drive in the checks of what a
+-- drive's root must let no other account do, which they change the list of.
+substRoot :: FilePath -> FilePath
+substRoot scratch = scratch <> "-subst"
+
+-- | An account that is none of the user who runs the checks, Administrators,
+-- SYSTEM and the service: Users, as an account that made a directory in a
+-- drive's root may be.
+foreignOwner :: String
+foreignOwner = "S-1-5-32-545"
+
+-- | What a handover to the service does where something takes a name it is
+-- to make between its check and its write, and where another account owns
+-- the directory it finds: where the store's directory appears in a root, or
+-- a store directory that is its own root appears in a drive's root, the
+-- handover is refused, with advice to inspect what appeared, before it has
+-- handed over or made anything; the directory an account that is none of
+-- the user, Administrators, SYSTEM and the service owns is refused by the
+-- check of the next handover, which an owner Administrators passes.
+storeChecks :: FilePath -> IO [(String, Bool)]
+storeChecks scratch = do
+  mapM_ removePathForcibly [rootedRoot scratch, driveStoreDirectory scratch]
+  rooted <- rootedChecks (rootedRoot scratch)
+  below <- belowChecks (rootedRoot scratch)
+  drive <- driveChecks (driveStoreDirectory scratch)
+  pure (rooted <> below <> drive)
+
+-- | Check a handover of the store whose state directory is given and, where
+-- the check passes, write it.
+handOverNow :: FilePath -> IO (Either String Handed)
+handOverNow state = checkHandover ToService state >>= either (pure . Left) (\plan -> handStore plan ToService state)
+
+-- | Whether a handover was refused with a message that holds every text.
+refusedSaying :: [String] -> Either String a -> Bool
+refusedSaying texts = either (\message -> all (`isInfixOf` message) texts) (const False)
+
+-- | The owner and access list of each path as the system reads them.
+securityOf :: [FilePath] -> IO [(Maybe Text, Maybe Dacl)]
+securityOf = traverse (\path -> (,) <$> entryOwner path <*> entryDacl path)
+
+-- | Give the node at the path the owner given and an access entry that
+-- allows that account the rights given, as an account that made it would
+-- hold it.
+givenTo :: String -> String -> FilePath -> IO ()
+givenTo owner rights path = do
+  Proc.callProcess "icacls" [path, "/setowner", "*" <> owner]
+  Proc.callProcess "icacls" [path, "/grant", "*" <> owner <> ":" <> rights]
+
+-- | A store whose root holds its directory: made by a handover, which is
+-- found to make the store's directory once that is removed.  An entry that
+-- appears in the root after that check fails the handover once it has made
+-- the store's directory, and the failure names what it made.  Then a store
+-- directory, with a file in it, that names the user appears after the check
+-- of the store as it was: the handover is refused and has changed none of
+-- the node's owner and access list, nor made the state directory in it.
+rootedChecks :: FilePath -> IO [(String, Bool)]
+rootedChecks root = do
+  user <- maybe (ioError (userError "the user the checks run as has no SID")) (pure . T.unpack) =<< processUserSid
+  let store = root </> walkStoreName
+      state = Accounts.stateDirectory store
+      file = store </> victimName
+      stray = root </> strayName
+  made <- handOverNow state
+  removePathForcibly store
+  strayed <- checkHandover ToService state
+  BS.writeFile stray madeFileContents
+  failedLater <- either (pure . Left) (\plan -> handStore plan ToService state) strayed
+  keptMade <- traverse doesDirectoryExist [store, state]
+  removePathForcibly stray
+  removePathForcibly store
+  replanned <- checkHandover ToService state
+  createDirectoryIfMissing True store
+  BS.writeFile file madeFileContents
+  givenTo user "(OI)(CI)F" store
+  givenTo user "F" file
+  before <- securityOf [store, file]
+  collided <- either (pure . Left) (\plan -> handStore plan ToService state) replanned
+  after <- securityOf [store, file]
+  inside <- listDirectory store
+  kept <- BS.readFile file
+  -- A store directory that passes the check, which another account's owning it
+  -- since refuses before what it holds is handed over.
+  removePathForcibly store
+  createDirectoryIfMissing True state
+  BS.writeFile file madeFileContents
+  givenTo user "(OI)(CI)F" store
+  givenTo user "F" file
+  ownedPlan <- checkHandover ToService state
+  Proc.callProcess "icacls" [store, "/setowner", "*" <> foreignOwner]
+  ownedBefore <- securityOf [file]
+  disowned <- either (pure . Left) (\plan -> handStore plan ToService state) ownedPlan
+  ownedAfter <- securityOf [file]
+  -- A store's directory missing from its root, which another directory has
+  -- taken the place of since the check.
+  removePathForcibly store
+  swappablePlan <- checkHandover ToService state
+  removePathForcibly root
+  createDirectoryIfMissing True root
+  swapped <- either (pure . Left) (\plan -> handStore plan ToService state) swappablePlan
+  madeInSwapped <- doesPathExist store
+  pure
+    [ ("a store that does not exist is made by a handover, each directory inside the one before", fmap (map (map toLower) . handedMade) made == Right (map (map toLower) [root, store, state])),
+      ("a store whose directory is missing from its root is found to make it", fmap planMaking replanned == Right MakesStore),
+      ("a failure after the install made directories names them, says they stay and belong to the service, and says what hands them back", refusedSaying ["is not the store", "the install made " <> store <> ", " <> state <> " first, which stay and belong to the service now", "nova-nix daemon uninstall --store"] failedLater && keptMade == [True, True]),
+      ("a store directory that appears after the check is refused, with advice to inspect it and remove it", refusedSaying ["appeared after the install looked at the store", "inspect it, and remove it if it is not yours"] collided),
+      ("a store directory that appears after the check is neither handed over nor given a state directory", before == after && inside == [victimName] && kept == madeFileContents),
+      ("a store directory whose owner changed since the check is refused before what it holds is handed over", fmap planMaking ownedPlan == Right MakesNone && refusedSaying ["belongs to " <> foreignOwner] disowned && ownedBefore == ownedAfter),
+      ("a root that another directory has replaced since the check is refused before the store's directory is made in it", fmap planMaking swappablePlan == Right MakesStore && refusedSaying ["is not the directory the check of the store entered at that path", "nothing of the store has changed"] swapped && not madeInSwapped)
+    ]
+
+-- | A store whose root and store directory are there and whose state
+-- directory is not: the handover makes the state directory through the store
+-- directory's handle, and where the store directory is gone since the check
+-- it is refused with nothing made.  A store directory whose list lets
+-- another account delete its entries is refused by the check, naming the
+-- account and the right, and accepted again once that is taken away.  Then a
+-- state directory, with a pool in it, that another directory has replaced
+-- since the check is refused before anything in the pool is touched, and
+-- the pool of one that has not is given back, the files that set a slot
+-- aside removed through the pool's handle and the rest handed over.
+belowChecks :: FilePath -> IO [(String, Bool)]
+belowChecks root = do
+  let store = root </> walkStoreName
+      state = Accounts.stateDirectory store
+      pool = userPoolDir state
+      aside = pool </> ("slot" <> quarantineSuffix)
+      kept = pool </> "kept.txt"
+      away = state <> "-away"
+      giving = GiveBack pool quarantineSuffix
+      handBack plan = handStoreGivingBack giving plan state
+  removePathForcibly root
+  _ <- handOverNow state
+  removePathForcibly state
+  stateMissing <- checkHandover ToService state
+  stateMade <- either (pure . Left) (\plan -> handStore plan ToService state) stateMissing
+  stateThere <- doesDirectoryExist state
+  removePathForcibly state
+  storeGoing <- checkHandover ToService state
+  removePathForcibly store
+  storeGone <- either (pure . Left) (\plan -> handStore plan ToService state) storeGoing
+  storeRemade <- doesPathExist store
+  removePathForcibly root
+  _ <- handOverNow state
+  Proc.callProcess "icacls" [store, "/grant", "*" <> foreignOwner <> ":(DC)"]
+  deletable <- checkHandover ToService state
+  Proc.callProcess "icacls" [store, "/remove:g", "*" <> foreignOwner]
+  Proc.callProcess "icacls" [store, "/grant", "*" <> foreignOwner <> ":(D)"]
+  deletableItself <- checkHandover ToService state
+  Proc.callProcess "icacls" [store, "/remove:g", "*" <> foreignOwner]
+  mended <- checkHandover ToService state
+  createDirectoryIfMissing True pool
+  BS.writeFile aside madeFileContents
+  BS.writeFile kept madeFileContents
+  poolPlan <- checkHandover ToService state
+  givenBack <- either (pure . Left) handBack poolPlan
+  asideLeft <- doesPathExist aside
+  keptLeft <- doesFileExist kept
+  BS.writeFile aside madeFileContents
+  replacedPlan <- checkHandover ToService state
+  renameDirectory state away
+  createDirectoryIfMissing True pool
+  BS.writeFile aside madeFileContents
+  replaced <- either (pure . Left) handBack replacedPlan
+  strangerLeft <- doesPathExist aside
+  originalLeft <- doesPathExist (away </> "userpool" </> ("slot" <> quarantineSuffix))
+  pure
+    [ ("a state directory missing from a store directory that is there is found to make by itself", fmap planMaking stateMissing == Right MakesState),
+      ("a state directory missing from a store directory that is there is made through the store directory's handle", fmap (map (map toLower) . handedMade) stateMade == Right [map toLower state] && stateThere),
+      ("a store directory that is gone since the check is refused as gone, with nothing made", fmap planMaking storeGoing == Right MakesState && refusedSaying ["was there when the install looked at the store and is gone", "nothing of the store was changed"] storeGone && not storeRemade),
+      ("a store directory that lets another account delete its entries is refused by the check, naming the account, the right and the state directory", refusedSaying [store <> " lets " <> foreignOwner <> " change it, granting FILE_DELETE_CHILD", "and it holds " <> state] deletable),
+      ("a store directory that lets another account delete it is refused by the check, naming the account, the right and the state directory, since it can be renamed away with the state directory in it", refusedSaying [store <> " lets " <> foreignOwner <> " change it, granting DELETE", "and it holds " <> state] deletableItself),
+      ("a store directory that no longer lets another account delete its entries is accepted by the check again", fmap planMaking mended == Right MakesNone),
+      ("the slots set aside are given back through the pool's handle, and the rest of the pool is handed over", isRight givenBack && not asideLeft && keptLeft),
+      ("a state directory that another directory has replaced since the check is refused before its pool is touched", refusedSaying ["is not the directory the check of the store entered at that path", "nothing of the store has changed"] replaced && strangerLeft && originalLeft)
+    ]
+
+-- | A store directory that is its own root, directly in the drive's root:
+-- checked while it does not exist, then given a directory, with a file in
+-- it, owned by an account that is none of the user, Administrators, SYSTEM
+-- and the service, which appears after that check.  The handover is refused
+-- and has changed neither; the next check refuses the directory, naming its
+-- owner, then, once Administrators own it, the list the drive's root passed
+-- down to it, and accepts it once it has a list of its own.  A directory that
+-- takes the name's place after that check is refused, and one the install
+-- made is accepted by the next.
+driveChecks :: FilePath -> IO [(String, Bool)]
+driveChecks store = do
+  let state = Accounts.stateDirectory store
+      file = store </> victimName
+  planned <- checkHandover ToService state
+  createDirectoryIfMissing True store
+  BS.writeFile file madeFileContents
+  givenTo foreignOwner "F" file
+  Proc.callProcess "icacls" [store, "/setowner", "*" <> foreignOwner]
+  before <- securityOf [store, file]
+  collided <- either (pure . Left) (\plan -> handStore plan ToService state) planned
+  after <- securityOf [store, file]
+  inside <- listDirectory store
+  strangers <- checkHandover ToService state
+  Proc.callProcess "icacls" [store, "/setowner", "*" <> T.unpack (sidText administratorsSid)]
+  inherited <- checkHandover ToService state
+  Proc.callProcess "icacls" ([store, "/inheritance:r", "/grant:r"] <> map (<> ":(OI)(CI)F") ["*S-1-5-18", "*S-1-5-32-544"] <> ["*S-1-5-32-545:(OI)(CI)RX"])
+  administered <- checkHandover ToService state
+  removePathForcibly store
+  createDirectoryIfMissing True store
+  replaced <- either (pure . Left) (\plan -> handStore plan ToService state) administered
+  madeInReplaced <- doesPathExist state
+  removePathForcibly store
+  made <- handOverNow state
+  again <- checkHandover ToService state
+  pure
+    [ ("a store directory missing from a drive root is found to make with its root", fmap planMaking planned == Right MakesRoot),
+      ("a store directory that appears in a drive root after the check is refused, with advice to inspect it and remove it", refusedSaying ["appeared after the install looked at the store", "inspect it, and remove it if it is not yours"] collided),
+      ("a store directory in a drive root that appears after the check is left as it was, with nothing made in it", before == after && inside == [victimName]),
+      ("a store directory that another account owns is refused by the check, naming the account", refusedSaying ["belongs to " <> foreignOwner, "inspect it, and remove it if it is not yours"] strangers),
+      ("a store directory that Administrators own is refused by the check for the list the drive's root passed down to it", refusedSaying ["as the handover leaves it", "lets S-1-", "if it holds no store, remove it and the install makes it"] inherited),
+      ("a store directory in a drive root that has a list of its own is accepted by the check", fmap planMaking administered == Right MakesState),
+      ("a store directory in a drive root that another directory has replaced since the check is refused before anything is made in it", refusedSaying ["is not the directory the check of the store entered at that path", "nothing of the store has changed"] replaced && not madeInReplaced),
+      ("a store directory in a drive root that the install made is accepted by the check on a run again", fmap handedMade made == Right [store, state] && fmap planMaking again == Right MakesNone)
+    ]
+
+-- | The directory of the checks that a junction leads to, and the junction
+-- that leads to it, from which a store's path is walked.
+realTarget, realLink :: FilePath -> FilePath
+realTarget scratch = scratch </> "real-target"
+realLink scratch = scratch </> "real-link"
+
+-- | The name of the root in the directory a junction leads to.
+realRootName :: FilePath
+realRootName = "root"
+
+-- | What the install holds the path of a store to: that every directory on it,
+-- from the drive's root down, is the volume's own, and that it begins with a
+-- drive letter.  A drive that no volume has, a drive made by @subst@ and a
+-- junction above the root are each refused, in upstream Nix's words for a
+-- store behind a symlink, naming what is a link and where it leads, and an
+-- extended-length path is refused as given; none makes anything.
+realPathChecks :: FilePath -> IO [(String, Bool)]
+realPathChecks scratch = do
+  let directory = substRoot scratch
+      linkedStore = realLink scratch </> realRootName </> walkStoreName
+  createDirectoryIfMissing True directory
+  createDirectoryIfMissing True (realTarget scratch </> realRootName)
+  makeJunction (realLink scratch) (realTarget scratch)
+  letter <- freeDriveLetter
+  let drive = [letter, ':']
+      store = drive <> "\\" <> walkStoreName
+      state = Accounts.stateDirectory store
+  missing <- checkHandover ToService state
+  throughJunction <- checkHandover ToService (Accounts.stateDirectory linkedStore)
+  madeThrough <- listDirectory (realTarget scratch </> realRootName)
+  stateLinked <- checkHandover ToService (Accounts.stateDirectory (stateLinkTree scratch </> walkStoreName))
+  extended <- checkHandover ToService (Accounts.stateDirectory ("\\\\?\\" <> rootedRoot scratch </> walkStoreName))
+  substituted <- withSubst drive directory (checkHandover ToService state)
+  pure
+    [ ("a drive no volume has is refused by the check as a drive that does not exist", refusedSaying ["the drive " <> drive <> " does not exist"] missing),
+      ("a drive made by subst is refused by the check as a symlink, in upstream's words, with where it leads", refusedSaying (map (map toLower) ["the path \"" <> drive <> "\\\" is a symlink; this is not allowed for the Nix store and its parent directories", "a drive letter made by subst or net use", "it leads to \"" <> directory <> "\""]) (mapLeft (map toLower) substituted)),
+      ("a junction above the store's root is refused by the check as a symlink, naming it, and nothing is made through it", refusedSaying ["the path \"" <> realLink scratch <> "\" is a symlink; this is not allowed for the Nix store and its parent directories"] throughJunction && null madeThrough),
+      ("a state directory that is a junction is refused by the check, since the service never opens it through a link", refusedSaying ["is a link, and the service never opens the store's state directory through one"] stateLinked),
+      ("an extended-length path is refused by the check as given", refusedSaying ["begins with a drive letter", "\\\\?\\"] extended)
+    ]
+  where
+    mapLeft convert = either (Left . convert) Right
+
+-- | What the install does with the spelling of a store's path.  A store the
+-- install made is given short 8.3 names for its root and its directory, as
+-- @fsutil file setshortname@ sets them whether or not the volume makes such
+-- names, and the check then runs on the store named by its directory's short
+-- name, by both short names, and by none: the short names are taken for the
+-- long names they stand for, so that a store named by one is found whole and
+-- handed over as the same store, and no directory is made under a short
+-- name.  A junction on a path keeps its name, so that the check refuses it by
+-- that name; a path on a drive no volume has is left as given; and a path
+-- with a part that ends in a space or a dot is refused naming the part, with
+-- nothing made.
+spellingChecks :: FilePath -> IO [(String, Bool)]
+spellingChecks scratch = do
+  let root = spelledRoot scratch
+      store = root </> spelledStoreName
+      state = Accounts.stateDirectory store
+      shortRoot = takeDrive root </> shortRootAlias
+      storeByShortName = root </> shortStoreAlias
+      storeByShortNames = shortRoot </> shortStoreAlias
+      linked = realLink scratch </> realRootName
+      trailing name = scratch </> name </> walkStoreName
+      refusedFor name = refusedSaying ["has a part, \"" <> name <> "\"", "ends in a space or a dot"]
+  removePathForcibly root
+  made <- handOverNow state
+  named <- (&&) <$> setShortName store shortStoreAlias <*> setShortName root shortRootAlias
+  spelledOnce <- longStorePath storeByShortName
+  spelledBoth <- longStorePath storeByShortNames
+  found <- checkHandover ToService (Accounts.stateDirectory storeByShortName)
+  handed <- handOverNow (Accounts.stateDirectory storeByShortNames)
+  entries <- listDirectory root
+  keptLink <- longStorePath linked
+  letter <- freeDriveLetter
+  let absent = [letter] <> ":\\gone\\store"
+  noDrive <- longStorePath absent
+  endsInSpace <- checkHandover ToService (Accounts.stateDirectory (trailing "a "))
+  endsInDots <- checkHandover ToService (Accounts.stateDirectory (trailing "a.."))
+  storeEndsInSpace <- checkHandover ToService (Accounts.stateDirectory (scratch </> "store "))
+  madeFor <- mapM (doesPathExist . (scratch </>)) ["a", "a ", "a..", "store"]
+  pure
+    [ ("a store is made, and the volume gives its root and directory short 8.3 names to check it by", isRight made && named),
+      ("the short 8.3 names of a store's root and directory are spelled as the long names they stand for", spelledOnce == Right store && spelledBoth == Right store),
+      ("a store whose directory is named by its short 8.3 name is found whole by the check, with nothing to make", fmap planMaking found == Right MakesNone),
+      ("a store whose directory is named by its short 8.3 names is handed over as the store the long names name, and no directory is made under a short name", fmap handedMade handed == Right [] && entries == [spelledStoreName]),
+      ("a junction on a path keeps its name when the path is spelled by the names of its volume", keptLink == Right linked),
+      ("a path on a drive no volume has is spelled as it was given", noDrive == Right absent),
+      ("a store whose path has a part that ends in a space is refused by the check, naming the part", refusedFor "a " endsInSpace),
+      ("a store whose path has a part that ends in two dots is refused by the check, naming the part", refusedFor "a.." endsInDots),
+      ("a store whose directory has a name that ends in a space is refused by the check, naming the part, and nothing is made", refusedFor "store " storeEndsInSpace && not (or madeFor))
+    ]
+
+-- | Give the directory a short 8.3 name, where the volume allows one to be
+-- set, whether or not it makes them of itself, and whether that held.
+setShortName :: FilePath -> FilePath -> IO Bool
+setShortName path alias = do
+  set <- try (Proc.callProcess "fsutil" ["file", "setshortname", path, alias])
+  pure (either (const False) (const True) (set :: Either IOException ()))
+
+-- | Run the action with a drive made by @subst@ that leads to the directory
+-- given, and remove the drive after it.  Where the action throws, that is
+-- what is thrown, and a failure to remove the drive is said on the standard
+-- error; where it does not, a failure to remove the drive is thrown, since
+-- a drive left behind is one the next run finds taken.  @subst@ takes @/d@
+-- as a path where the process library has quoted it, so the drive is
+-- removed by a command line.
+withSubst :: String -> FilePath -> IO a -> IO a
+withSubst drive directory body = do
+  Proc.callProcess "subst" [drive, directory]
+  result <- body `onException` removeAfterFailure
+  removeSubst
+  pure result
+  where
+    removeSubst = Proc.callCommand ("subst " <> drive <> " /d")
+    removeAfterFailure = do
+      removed <- try removeSubst
+      either (\problem -> hPutStrLn stderr (buildAccountsWalkFlag <> ": removing the drive " <> drive <> " failed: " <> show (problem :: IOException))) pure removed
+
+-- | A letter no drive has, from the end of the alphabet, which a drive of
+-- the checks is given: one that names no path and that Windows knows no DOS
+-- device by, which a drive that is not ready or a mapping that is
+-- disconnected still is.
+freeDriveLetter :: IO Char
+freeDriveLetter = do
+  free <- filterM unused (reverse ['T' .. 'Z'])
+  case free of
+    letter : _ -> pure letter
+    [] -> ioError (userError "every drive letter from T to Z is in use")
+  where
+    unused letter = do
+      present <- doesPathExist [letter, ':', '\\']
+      known <- isDosDevice [letter, ':']
+      pure (not present && not known)
+
+-- | Whether Windows knows a DOS device by the name given, as @C:@ names a
+-- drive.
+isDosDevice :: String -> IO Bool
+isDosDevice name = withCWString name $ \wide -> allocaBytes dosDeviceBufferBytes $ \target -> do
+  written <- c_query_dos_device wide target dosDeviceBufferChars
+  pure (written /= 0)
+
+-- | The size in wide characters of the buffer that receives the target of a
+-- DOS device, and in bytes (two for a character): more than any drive's
+-- target needs, since only whether there is one is asked.
+dosDeviceBufferChars :: CULong
+dosDeviceBufferChars = 512
+
+dosDeviceBufferBytes :: Int
+dosDeviceBufferBytes = 1024
+
+foreign import ccall unsafe "QueryDosDeviceW"
+  c_query_dos_device :: CWString -> Ptr () -> CULong -> IO CULong
 
 -- | Where a self-relative descriptor holds its control word, and the word
 -- the descriptor of a made directory reads back with: self-relative, with a

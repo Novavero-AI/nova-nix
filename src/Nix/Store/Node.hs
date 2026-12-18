@@ -60,6 +60,7 @@ module Nix.Store.Node
     nodeSize,
     nodeLinkParents,
     nodeVolume,
+    nodeFinalPath,
     nodeChildren,
     nodeSecurity,
     nodeBytes,
@@ -110,7 +111,7 @@ import qualified Data.ByteString.Internal as BSI
 import qualified Data.ByteString.Unsafe as BSU
 import Data.Maybe (fromMaybe)
 import Data.Word (Word32, Word64)
-import Foreign.C.String (CString, CWString, peekCString, peekCWStringLen, withCWString)
+import Foreign.C.String (CString, CWString, peekCString, peekCWString, peekCWStringLen, withCWString)
 import Foreign.C.Types (CInt (..), CULLong (..), CULong (..), CWchar (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Marshal.Array (peekArray)
@@ -209,6 +210,9 @@ foreign import ccall safe "nn_winfs.h nn_node_link_parents"
 
 foreign import ccall safe "nn_winfs.h nn_node_volume"
   c_nn_node_volume :: HANDLE -> Ptr CInt -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_winfs.h nn_node_final_path"
+  c_nn_node_final_path :: HANDLE -> Ptr CWString -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_winfs.h nn_node_children"
   c_nn_node_children :: HANDLE -> Ptr (Ptr ()) -> Ptr CULong -> Ptr CString -> IO ErrCode
@@ -526,6 +530,14 @@ nodeVolume :: FilePath -> Node -> IO Volume
 nodeVolume path (Node handle) = alloca $ \kindOut -> do
   nodeCall path "nn_node_volume" (c_nn_node_volume handle kindOut)
   volumeOf <$> peek kindOut
+
+-- | The final path of the node as the system spells it, with its drive and
+-- the @\\\\?\\@ prefix.  A node opened by a short 8.3 name is named by the
+-- long name it stands for.
+nodeFinalPath :: FilePath -> Node -> IO FilePath
+nodeFinalPath path (Node handle) = alloca $ \finalOut -> do
+  nodeCall path "nn_node_final_path" (c_nn_node_final_path handle finalOut)
+  bracket (peek finalOut) (void . localFree) peekCWString
 
 -- | The file system nn_node_volume's answer stands for.
 volumeOf :: CInt -> Volume

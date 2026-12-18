@@ -118,17 +118,24 @@
 -- holds, move the store aside and put a store and database of their own
 -- in its place.
 --
--- The volume root itself is not checked: its default DACL lets other
--- users create folders in it but not delete or rename one already
--- there, and Windows may own it as TrustedInstaller.  Every directory
--- below it is, wherever @--store@ names the store, so a folder made at a
--- drive root that took the root's DACL, which lets other users change
--- what is made in it, is refused.  A directory is checked before
--- anything is created in it or read from it, since a database another
--- account controls is as dangerous to read as to write.  One nova-nix
--- creates passes by construction.  A link is checked as itself and not
--- followed: one another account made is refused, and where one the user
--- made leads is the user's to choose.
+-- The volume root itself is not held to that rule, since it cannot be: its
+-- default DACL lets other users create folders in it but not delete or
+-- rename one already there, and Windows may own it as TrustedInstaller.
+-- Every directory below it is, wherever @--store@ names the store, so a
+-- folder made at a drive root that took the root's DACL, which lets other
+-- users change what is made in it, is refused.  What an install of a store
+-- for the service asks of the volume root is that no account but SYSTEM,
+-- Administrators, TrustedInstaller, the service and an administrator can
+-- delete or rename an entry of it, change its list or its owner, or own it
+-- ('driveRootDistrust'), which the default lists of the system volume of
+-- Windows Server 2025 and of a volume freshly formatted there satisfy, since
+-- an account that can do any of that can replace the first directory the
+-- install makes or keeps there.  A directory
+-- is checked before anything is created in it or read from it, since a
+-- database another account controls is as dangerous to read as to write.
+-- One nova-nix creates passes by construction.  A link is checked as itself
+-- and not followed: one another account made is refused, and where one the
+-- user made leads is the user's to choose.
 --
 -- The directory of a store that has no build accounts, a single-user
 -- store's whatever the machine holds, that grants the build accounts' group
@@ -165,19 +172,44 @@
 -- them, so it is handed over only where every name is in a directory under
 -- the root, and refused, naming it, where one is elsewhere.
 --
--- The store must exist, which a handover to the service does not make, and
--- the root holds the store's directory alone, since a handover changes all
--- it holds ('rootForeignEntry').  No directory above the root is written.
--- Each must already be closed to every account but the service, SYSTEM and
--- Administrators, which 'checkHandover' says, since an account that can
--- change one can replace the root.  The volume's root is not one.  The
--- root, where it is not the store's directory, and the state directory must
--- also pass the service's own check of a store ('securityDistrust') as the
--- handover leaves them, so that no handover leaves a store the service
--- refuses.  The store's directory is not checked: an install gives it the
--- owner, list and label of a service's store itself ('resetStoreDirectory'),
--- whatever it holds, so what it holds now, an entry for a group that is gone
--- among it, is no reason to refuse the install that replaces it.
+-- What a store lacks of its root, its directory and its state directory,
+-- each inside the one before, is made by the handover to the service
+-- ('StoreMaking'): never the database, which the service makes when it first
+-- starts.  Each directory is made by one call that gives it its owner,
+-- Administrators, and its protected list ('madeDirectorySddl'), so that it
+-- never exists with any other, and those are what a handover leaves on a
+-- directory the user who installs made.  The root holds the store's
+-- directory alone, since a handover changes all it holds
+-- ('rootForeignEntry').  What is missing is made before anything that is
+-- there is handed over, so that a name that something takes between the
+-- check and the write fails the install before any node has changed.  No
+-- directory above the root is made or written.
+-- Each must exist and already be closed to every account but the service,
+-- SYSTEM and Administrators, which 'checkHandover' says, since an account
+-- that can change one can replace the root.  The volume's root is not one,
+-- since any account may create a folder in it, but it must let no account
+-- but those, and TrustedInstaller and an administrator, delete or rename an
+-- entry of it, change its list or its owner, or own it ('driveRootDistrust'),
+-- since an account that can do that can replace the first directory the
+-- install makes or keeps there.
+-- The root and the state directory must also pass the service's own check of
+-- a store ('securityDistrust') as the handover leaves them, so that no
+-- handover leaves a store the service refuses.  A store's directory below the
+-- root is not checked for who can change it: it is an entry of a root only
+-- the service, SYSTEM and Administrators can change, and an install gives it
+-- the owner, list and label of a service's store itself
+-- ('resetStoreDirectory'), whatever it holds, so what it holds now, an entry
+-- for a group that is gone among it, is no reason to refuse the install that
+-- replaces it.  Its owner is checked where the install did not make it: it
+-- is the user who installs, the service, SYSTEM or Administrators
+-- ('storeOwnerDistrust'), since a handover leaves what another account owns in
+-- the directory that account's.  A store's directory directly in a drive's
+-- root is the root, and any account that may create a folder in a drive's
+-- root can make it first, with the list the drive's root passes down, which
+-- lets other accounts add entries to it and rename it away, so it must also
+-- pass the service's check as the handover leaves it, which refuses that list
+-- and accepts the one an earlier install gave it, and an entry for an account
+-- that cannot be resolved is refused, naming its SID.
 --
 -- A node is opened once, with the right to read and to change its
 -- attributes' and security's owner and DACL and no right to its data or to
@@ -357,8 +389,25 @@ module Nix.Store.Access
     rootForeignEntry,
     HandoverPlan,
     planNodes,
+    planMaking,
+    storeSpellingRefusal,
+    spelledAs,
+    longStorePath,
+    symlinkRefusal,
+    rootTrustNames,
+    driveRootRefusal,
+    storeDirectoryDistrust,
+    storeDirectoryRefusal,
+    StoreMaking (..),
+    storeMaking,
+    madeDirectories,
+    madeDirectorySddl,
+    storeOwnerDistrust,
+    Handed (..),
+    GiveBack (..),
     checkHandover,
     handStore,
+    handStoreGivingBack,
     linkedInside,
     sameDirectory,
 
@@ -462,7 +511,9 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isHexDigit, toLower)
 import Data.List (elemIndex, find, intercalate, nub, stripPrefix)
-import Data.Maybe (isNothing, listToMaybe, mapMaybe, maybeToList)
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe, isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -480,7 +531,7 @@ import System.Random (randomIO)
 #if defined(mingw32_HOST_OS)
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (bracket, finally)
+import Control.Exception (bracket, displayException, finally)
 import Control.Monad (filterM, foldM, forM_, unless, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Data.Bits (toIntegralSized)
@@ -488,8 +539,10 @@ import Control.Monad.IO.Class (liftIO)
 import Data.Either (fromRight)
 import Data.Foldable (for_, traverse_)
 import qualified Data.ByteString.Unsafe as BSU
+import Data.List (isSuffixOf, nubBy, partition)
 import Data.List.NonEmpty (NonEmpty (..))
-import Data.Maybe (catMaybes, fromMaybe, isJust)
+import Data.Maybe (catMaybes, isJust)
+import Data.Void (absurd)
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, withCWString)
 import Foreign.C.Types (CInt (..), CULong (..))
 import Foreign.Marshal.Alloc (alloca, allocaBytesAligned)
@@ -501,17 +554,25 @@ import Nix.Store.Node
     FileLook (..),
     LastOpen (..),
     Node (..),
+    NodeFailure,
     NodeInfo (..),
     NodeOpening (..),
     Volume (..),
+    accessDelete,
+    accessReadAttributes,
+    accessReadControl,
     errorAccessDenied,
+    errorAlreadyExists,
     errorInvalidParameter,
     errorSharingViolation,
+    failNode,
     failedCall,
+    deleteNode,
     isLinkNode,
     nodeCall,
     nodeChildren,
     nodeContents,
+    nodeFinalPath,
     nodeInfo,
     nodeLinkParents,
     nodeSecurity,
@@ -519,8 +580,11 @@ import Nix.Store.Node
     setNodeSecurity,
     withChildNode,
     withChildNodeRead,
+    withCreatedDirectory,
+    withEntryNode,
     withFileLook,
     withNodeAt,
+    withNodeAtAs,
     withNodeAtOpening,
     withWalkEntry,
     withWalkRoot,
@@ -529,7 +593,7 @@ import Nix.Store.TreeWalk (TreeKind (..), kindOfAttributes)
 import Nix.Store.Win32Path (win32FilePath)
 import System.Directory (doesDirectoryExist, doesPathExist)
 import System.FilePath (takeDirectory)
-import System.IO.Error (alreadyExistsErrorType, catchIOError, ioeSetFileName, mkIOError, modifyIOError)
+import System.IO.Error (alreadyExistsErrorType, catchIOError, ioeSetFileName, isDoesNotExistError, mkIOError, modifyIOError)
 import System.Win32.Info (getFullPathName)
 import System.Win32.Types (ErrCode, HANDLE, failUnlessSuccess, failWith, localFree)
 
@@ -1007,6 +1071,15 @@ withSddlDescriptor sddl inner =
     alloca $ \descriptorOut -> do
       failUnlessSuccess "ConvertStringSecurityDescriptorToSecurityDescriptorW" (c_nn_descriptor_from_sddl cSddl descriptorOut)
       bracket (peek descriptorOut) (void . localFree) inner
+
+-- | Run an action given the security descriptors the SDDLs describe, in
+-- order, all released after it.  Every descriptor is made before the action
+-- runs, so a failure to make one is a failure before the action has done
+-- anything.
+withSddlDescriptors :: [Text] -> ([Ptr ()] -> IO a) -> IO a
+withSddlDescriptors [] inner = inner []
+withSddlDescriptors (sddl : rest) inner =
+  withSddlDescriptor sddl $ \descriptor -> withSddlDescriptors rest (inner . (descriptor :))
 
 -- | Give the node at the path itself, a link not followed, the protected
 -- DACL of the security descriptor given, and its owner when it names
@@ -1974,13 +2047,98 @@ rootForeignEntry layout entries
 -- ending the path.  Two spellings of one directory that differ in any
 -- other way, as a link does, are two.
 sameDirectory :: FilePath -> FilePath -> Bool
-sameDirectory first second = comparable first == comparable second
+sameDirectory first second = directoryKey first == directoryKey second
+
+-- | A directory's path as 'sameDirectory' compares it: spellings of one
+-- directory that differ only in case, in the separators used or in a
+-- separator ending the path have one key.
+directoryKey :: FilePath -> FilePath
+directoryKey = map toLower . Windows.dropTrailingPathSeparator . Windows.normalise
+
+-- | What an install of a store for the service makes of it, because it is
+-- not there: the directories of a store lie one inside the next (the root,
+-- the store's directory, the state directory), and what is missing is
+-- everything from the first one that is.  The database is no directory
+-- and is not made: the service makes it when it first starts.
+data StoreMaking
+  = -- | Every directory is there.
+    MakesNone
+  | -- | The state directory is missing.
+    MakesState
+  | -- | The store's directory is missing, and the state directory in it.
+    MakesStore
+  | -- | The root is missing, and what is in it: where the root is the
+    -- store's directory, that directory and the state directory, and
+    -- otherwise the store's directory and the state directory too.
+    MakesRoot
+  deriving (Eq, Show)
+
+-- | What an install makes of the store with this layout and this state
+-- directory, given whether a path has an entry (a link counting as the
+-- entry it is, which nothing is made through), or the first directory
+-- above the root that is missing: an install makes the root and what is in
+-- it, and no directory above it, since an account that can change one can
+-- replace the root.
+storeMaking :: HandoverLayout -> FilePath -> (FilePath -> Bool) -> Either FilePath StoreMaking
+storeMaking layout state exists
+  | exists root = Right missing
+  | otherwise = maybe (Right MakesRoot) Left (find (not . exists) (hlAbove layout))
   where
-    comparable = map toLower . Windows.dropTrailingPathSeparator . Windows.normalise
+    root = hlRoot layout
+    store = hlStore layout
+    missing
+      | root /= store, not (exists store) = MakesStore
+      | not (exists state) = MakesState
+      | otherwise = MakesNone
+
+-- | The directories an install makes for a store of this layout and this
+-- state directory, as 'storeMaking' says, each with the access it is
+-- made with, outermost first: the root, only where it is not the store's
+-- directory, with 'ParentAccess'; the store's directory with 'StoreAccess';
+-- and the state directory with 'StateAccess'.
+madeDirectories :: HandoverLayout -> FilePath -> StoreMaking -> [(FilePath, DirAccess)]
+madeDirectories layout state making = case making of
+  MakesNone -> []
+  MakesState -> [stateEntry]
+  MakesStore -> [storeEntry, stateEntry]
+  MakesRoot -> [(hlRoot layout, ParentAccess) | hlRoot layout /= hlStore layout] <> [storeEntry, stateEntry]
+  where
+    storeEntry = (hlStore layout, StoreAccess)
+    stateEntry = (state, StateAccess)
+
+-- | The accounts the directories of a store the service keeps name before
+-- it has any build account: the service, and no group.
+serviceAlone :: StoreAccounts
+serviceAlone = StoreAccounts novaNixServiceSid []
+
+-- | The descriptor, in SDDL, an install gives a directory it makes for the
+-- service: the owner Administrators, which an elevated administrator may
+-- assign where the service's SID is one only a process with the restore
+-- privilege may, and the protected list 'accessSddl' writes for the access
+-- given, with the service as the account that keeps it.  It is what a
+-- handover to the service leaves on a directory the user who installs made
+-- as the same access, byte for byte, so a store made here and one handed
+-- over are alike.  The store's directory is given its groups, and the label,
+-- afterwards ('resetStoreDirectory'), once the groups exist.
+madeDirectorySddl :: DirAccess -> Text
+madeDirectorySddl access = "O:" <> sidText administratorsSid <> accessSddl serviceAlone access
+
+-- | Why the owner of the store's directory is not one a handover takes the
+-- directory from, or 'Nothing' when it is: the user who installs, the
+-- service, SYSTEM or Administrators, given that user.  A handover rewrites
+-- what the user owns and leaves what another account owns that account's,
+-- so a directory another account owns may hold what it put there, which
+-- the service would then keep as that account's.  The directory an install
+-- makes is owned by Administrators, so it passes.
+storeOwnerDistrust :: Sid -> DirSecurity -> Maybe Distrust
+storeOwnerDistrust user (DirSecurity owner _)
+  | maybe False (`elem` [user, novaNixServiceSid, localSystemSid, administratorsSid]) owner = Nothing
+  | otherwise = Just (OwnedBy owner)
 
 -- | What a read-only pass over a store found, which the pass that writes
--- holds to: how many nodes it would rewrite, and which directories the
--- root holds.
+-- holds to: how many nodes it would rewrite, which directories the root
+-- holds, the file ID of each of the root, the store's directory and the
+-- state directory that it found there, and what is to be made of the store.
 data HandoverPlan
   = HandoverPlan
       -- | The nodes the pass would rewrite.
@@ -1988,11 +2146,130 @@ data HandoverPlan
       -- | The record numbers of the root and of every directory below it
       -- that the pass entered.
       !(Set Word64)
+      -- | The record number of each of the root, the store's directory and
+      -- the state directory that the pass entered, by the directory's key
+      -- ('directoryKey'): the pass that writes holds each to its own.
+      !(Map FilePath Word64)
+      -- | What the pass would make of the store.
+      !StoreMaking
   deriving (Eq, Show)
 
 -- | How many nodes the pass that found a plan would rewrite.
 planNodes :: HandoverPlan -> Int
-planNodes (HandoverPlan nodes _) = nodes
+planNodes (HandoverPlan nodes _ _ _) = nodes
+
+-- | What the pass that found a plan would make of the store.
+planMaking :: HandoverPlan -> StoreMaking
+planMaking (HandoverPlan _ _ _ making) = making
+
+-- | Why the install of a store refuses the spelling of its path, or
+-- 'Nothing' for a path that begins with a drive letter and a separator, as
+-- @C:\\nix\\store@ does, and whose parts each end in neither a space nor a
+-- dot.  The store's path and every directory above it must be the volume's
+-- own, with no link on the way ('symlinkRefusal'), which is held on a path
+-- of a drive letter, component by component from the drive's root; a
+-- network path (@\\\\host\\share@), an extended-length path (@\\\\?\\@) and a
+-- device path (@\\\\.\\@) are refused whole, as given and before it is
+-- canonicalised.  A part that ends in a space or a dot is refused, naming
+-- it: Windows drops either from the end of the last part of a path and, but
+-- for a single dot, keeps it in the others, so a check of the path up to that
+-- part and an open of the path through it would look at different
+-- directories, and the install makes a directory by the name it is given.
+storeSpellingRefusal :: FilePath -> Maybe String
+storeSpellingRefusal path = case path of
+  letter : ':' : separator : _
+    | isAsciiLower letter || isAsciiUpper letter, Windows.isPathSeparator separator -> droppedEnd <$> find endsInDropped (Windows.splitDirectories (Windows.dropDrive path))
+  _ -> Just (path <> " is not a path that begins with a drive letter, as C:\\nix\\store does; a store reached by a network path (\\\\host\\share), an extended-length path (\\\\?\\) or a device path (\\\\.\\) is refused, since the store and its parent directories may not be links, and nova-nix holds that on a path of a drive letter, which it walks from the drive's root")
+  where
+    endsInDropped part = not (isRelativePart part) && any (`elem` droppedAtEnd) (take 1 (reverse part))
+    droppedEnd part = path <> " has a part, \"" <> part <> "\", that ends in a space or a dot; Windows drops either from the end of the last part of a path and, but for a single dot, keeps it in the others, so a check of the path up to that part and an open of the path through it would look at different directories; rename the directory, or use a path whose parts end in neither"
+
+-- | The characters Windows drops from the end of the last part of a path.
+droppedAtEnd :: String
+droppedAtEnd = " ."
+
+-- | Whether a part of a path is @.@ or @..@, which names no directory but
+-- the one it is in or the one above.
+isRelativePart :: FilePath -> Bool
+isRelativePart part = part == "." || part == ".."
+
+-- | The path with the name of each directory of it that exists replaced by
+-- the name the lookup gives it, given the lookup: the name the directory at
+-- a path has on its volume, or 'Nothing' where there is none.  Each
+-- directory is asked at the path the names before it make, from the drive's
+-- root, which is not asked.  A part that is @.@ or @..@ is kept as it is,
+-- and what follows a directory that does not exist is kept as given, since
+-- nothing is there to name it.
+spelledAs :: (Monad m) => (FilePath -> m (Maybe FilePath)) -> FilePath -> m FilePath
+spelledAs nameOf path = descend (Windows.takeDrive path) (Windows.splitDirectories (Windows.dropDrive path))
+  where
+    descend built [] = pure built
+    descend built (part : rest)
+      | isRelativePart part = descend (Windows.combine built part) rest
+      | otherwise = do
+          found <- nameOf (Windows.combine built part)
+          case found of
+            Just name -> descend (Windows.combine built name) rest
+            Nothing -> pure (foldl' Windows.combine (Windows.combine built part) rest)
+
+-- | The refusal of a path of the store that is a link, given the path and
+-- where it leads where that is known: upstream Nix's, which refuses a store
+-- whose path or any parent directory is a symlink, and then what nova-nix
+-- counts as one on Windows, which upstream's rule meets in a symlink alone.
+-- A path is quoted as upstream's @PathFmt@ quotes it.
+symlinkRefusal :: FilePath -> Maybe FilePath -> String
+symlinkRefusal path leadsTo = "the path \"" <> path <> "\" is a symlink; this is not allowed for the Nix store and its parent directories (nova-nix counts a junction, a volume mount point and a drive letter made by subst or net use as a symlink" <> maybe "" (\target -> "; it leads to \"" <> target <> "\"") leadsTo <> ")"
+
+-- | The accounts the install of a store trusts with the drive's root and
+-- with a store's directory it did not make, as a refusal names them: the
+-- service's own account, SYSTEM, Administrators, TrustedInstaller, and each
+-- account that is a member of Administrators ('driveRootDistrust',
+-- 'storeDirectoryDistrust').
+rootTrustNames :: String
+rootTrustNames = "SYSTEM, Administrators, TrustedInstaller, the service's own account NT SERVICE\\nova-nix or an account that is a member of Administrators"
+
+-- | The refusal of the drive's root that 'driveRootDistrust' finds a reason
+-- against, given the layout of the store, the accounts trusted and the
+-- root's owner and list: an account that can delete or rename an entry of a
+-- drive's root, or change its list or its owner, can replace the first
+-- directory the install makes or keeps there.
+driveRootRefusal :: HandoverLayout -> TrustedAccounts -> DirSecurity -> Maybe String
+driveRootRefusal layout trust security = refusal <$> driveRootDistrust trust security
+  where
+    drive = Windows.takeDrive (hlRoot layout)
+    firstBelow = fromMaybe (hlRoot layout) (listToMaybe (hlAbove layout))
+    refusal reason = drive <> " " <> distrustWhy rootTrustNames reason <> ", and it holds " <> firstBelow <> ", which the service is to keep: an account that can delete or rename an entry of a drive's root, or change its list or its owner, can replace what the install makes or keeps there, and only " <> rootTrustNames <> " may; make the drive's root changeable by them alone, or keep the store on a drive whose root is"
+
+-- | Why the list of a store's directory that the install did not make, below
+-- the root, lets an account replace what it holds, the state directory
+-- among it, or 'Nothing': no account but the ones 'rootTrustNames' says is
+-- granted the right to delete or rename an entry of it, to delete the
+-- directory itself, to change its list or its owner, or everything.  A
+-- directory that holds an entry cannot be deleted, but one that an account
+-- has the right to delete can be renamed, into a directory that account can
+-- add an entry to, and the state directory goes with it.  The owner is held
+-- to 'storeOwnerDistrust', and the rest of the list is left as it is, since
+-- an install replaces it.
+storeDirectoryDistrust :: TrustedAccounts -> DirSecurity -> Maybe Distrust
+storeDirectoryDistrust trust (DirSecurity _ dacl) = configEntriesDistrust trust appliesHere replaceRights dacl
+
+-- | The refusal of the store's directory that 'storeDirectoryDistrust' finds
+-- a reason against, given the store's directory, its state directory, the
+-- accounts trusted and the directory's owner and list.
+storeDirectoryRefusal :: FilePath -> FilePath -> TrustedAccounts -> DirSecurity -> Maybe String
+storeDirectoryRefusal store state trust security = refusal <$> storeDirectoryDistrust trust security
+  where
+    refusal reason = store <> " " <> distrustWhy rootTrustNames reason <> ", and it holds " <> state <> ", which the service is to keep: an account that can delete or rename an entry of the store's directory, delete the directory, or change its list or its owner, can replace what the service keeps in it, and only " <> rootTrustNames <> " may; remove that entry from its access list first"
+
+-- | What 'handStore' did: how many nodes it rewrote, and the directories
+-- it made, outermost first.
+data Handed = Handed
+  { -- | The nodes it rewrote.
+    handedNodes :: !Int,
+    -- | The directories it made, by path.
+    handedMade :: ![FilePath]
+  }
+  deriving (Eq, Show)
 
 -- | Whether every directory that holds a name of a file is among the
 -- directories of the root, each given by its whole file reference number,
@@ -2011,48 +2288,136 @@ linkedInside directories = all (`Set.member` directories)
 -- changes.  The store is the state directory's parent, and the root is
 -- the store's parent ('handoverLayout').
 --
--- A handover to the service needs the store, which it does not make, to
--- exist; the directories above the root closed to every account but the
--- service, SYSTEM and Administrators already, since none is changed; the
--- root to hold nothing but the store's directory ('rootForeignEntry'); and
--- the root, where it is not the store's directory, and the state directory
--- to pass the service's own check of a store ('securityDistrust') as the
--- handover leaves them, so that an install cannot succeed with a store the
--- service then refuses, the store's directory aside, which an install
--- rewrites.  A handover back of a root that does not exist hands
--- nothing back.  Every node must be open to the process for reading and
--- changing its owner and DACL, a file with more than one name must have
--- every name under the root, and the volume must be NTFS, whose file IDs
--- a directory's entries are opened by.  A handover back that drops groups
--- also refuses a node with an entry that is no plain allow entry and may name
--- one of them.  Either direction is refused to an account no handover is made
--- for ('handoverUserRefusal').  A failure to read a node is thrown, naming
--- it.  On POSIX nothing is handed over, so nothing is refused.
+-- A handover to the service finds what of the store is not there, which it
+-- makes ('StoreMaking', 'planMaking'): the root, the store's directory and
+-- the state directory, each inside the one before.  What is there is held
+-- to what follows.  Every directory above the root must exist, since none
+-- is made, and be closed to every account but the service, SYSTEM and
+-- Administrators already, since none is changed; where the root is to be
+-- made, its parent must be a plain directory, not a link, on an NTFS
+-- volume.  The root holds nothing but the store's directory
+-- ('rootForeignEntry'); and the root, where it is not the store's
+-- directory, and the state directory pass the service's own check of a
+-- store ('securityDistrust') as the handover leaves them, so that an
+-- install cannot succeed with a store the service then refuses, a store's
+-- directory below the root aside, which an install rewrites: a store's
+-- directory that is the root passes it too.  What an install makes passes
+-- that check by construction ('madeDirectorySddl').  The store's directory,
+-- where the install did not make it, must be owned by the user who installs,
+-- the service, SYSTEM or Administrators ('storeOwnerDistrust'), and the
+-- drive's root must let no other account replace an entry of it
+-- ('driveRootDistrust').  A handover back of a root that does not exist hands
+-- nothing back.  Every node must be open
+-- to the process for reading and changing its owner and DACL, a file with
+-- more than one name must have every name under the root, and the volume
+-- must be NTFS, whose file IDs a directory's entries are opened by.  A
+-- handover back that drops groups also refuses a node with an entry that is
+-- no plain allow entry and may name one of them.  Either direction is
+-- refused to an account no handover is made for ('handoverUserRefusal').  A
+-- failure to read a node is thrown, naming it.  On POSIX nothing is handed
+-- over, so nothing is refused.
 checkHandover :: HandoverDirection -> FilePath -> IO (Either String HandoverPlan)
 
 -- | Hand over the store whose state directory is given, in the direction
 -- given (the module header says what it does to each node, and a handover
 -- back also takes the entries of its groups off each), holding to the plan
--- 'checkHandover' made of it, and say how many nodes it rewrote:
--- 0 for a store already handed over, so a second run changes nothing.  The
--- user is the one nova-nix runs as, and its process must hold the rights
--- to change every node: an elevated administrator's does.  A node that
--- cannot be carried over, and a file with a name in a directory the plan
--- did not find under the root, fail the run naming the node, and a node
--- that cannot be written throws; the nodes below it are handed over
--- already, and a run again finishes them.  On POSIX it does nothing.
-handStore :: HandoverPlan -> HandoverDirection -> FilePath -> IO (Either String Int)
+-- 'checkHandover' made of it, and say how many nodes it rewrote (0 for a
+-- store already handed over, so a second run changes nothing) and which
+-- directories it made.  The user is the one nova-nix runs as, and its
+-- process must hold the rights to change every node: an elevated
+-- administrator's does.  A node that cannot be carried over, and a file
+-- with a name in a directory the plan did not find under the root, fail the
+-- run naming the node, and a node that cannot be written throws; the nodes
+-- below it are handed over already, and a run again finishes them.
+--
+-- The root must be one of the directories the plan's walk entered, by its
+-- file ID, so that a path that names another directory since the check is
+-- refused before anything is made or changed.
+--
+-- What the plan says is missing is made before what is there is handed
+-- over, each directory inside the one before, through the handle of the
+-- directory that holds it, with the owner and the access list it keeps
+-- ('madeDirectorySddl') given by the call that makes it, so that it never
+-- exists with any other, and the handover leaves it as it is.  The first is
+-- made through a handle opened once: the root's own, the store's directory
+-- as the root's entry, or the root's parent opened by its path, and no
+-- path is looked up after that.  A name that something has taken since the
+-- check, a link included, fails the run before any node has changed,
+-- naming it and leaving it as it is, with nothing made in it, and the
+-- message says to inspect it and remove it if it is not the user's.  A
+-- failure after a directory was made, of a later one or of a node, names
+-- the directories made, which stay, are the service's now, and are handed
+-- back by @nova-nix daemon uninstall --store@.  On POSIX it does nothing.
+handStore :: HandoverPlan -> HandoverDirection -> FilePath -> IO (Either String Handed)
+
+-- | Entries a handover to the service removes in place of handing them over:
+-- those of the directory at the path whose names end as given, which the
+-- handover walks.  The build accounts' pool holds the files that set a slot
+-- aside, which an install gives back this way.
+data GiveBack = GiveBack
+  { -- | The directory whose entries are removed.
+    giveBackDirectory :: !FilePath,
+    -- | What ends the name of each entry removed.
+    giveBackSuffix :: !String
+  }
+  deriving (Eq, Show)
+
+-- | 'handStore' to the service that also removes the entries t'GiveBack'
+-- names, each through the handle of the directory that holds it, once the
+-- walk has entered that directory below the root, the store's directory and
+-- the state directory, each held to the directory the plan found, so that no
+-- path is followed and nothing outside the store is removed.  They go before
+-- the rest of the directory is handed over.  An entry that cannot be removed
+-- fails the run naming it, the nodes handed over before it staying handed
+-- over, as a node that cannot be written does.
+handStoreGivingBack :: GiveBack -> HandoverPlan -> FilePath -> IO (Either String Handed)
+
+-- | The path with each directory of it that exists spelled as its volume
+-- spells it ('spelledAs'): a short 8.3 name, as @NIX-ST~1@ is for
+-- @nix-store@, becomes the long name it stands for, and a name takes the case
+-- its directory has, so that a store reached by any spelling of its path has
+-- one layout and one registration, and the names in it are the ones a listing
+-- of its root shows.  Each directory is opened as itself, so that no link is
+-- followed, and one that is a link keeps the name it was given, which the
+-- check of the store's path then refuses.  'Left' is why a directory that
+-- exists could not be asked its name, naming the path.  On POSIX the path as
+-- given.
+longStorePath :: FilePath -> IO (Either String FilePath)
 
 #if defined(mingw32_HOST_OS)
+
+longStorePath path = either (Left . failed) Right <$> try (spelledAs volumeName path)
+  where
+    failed :: IOException -> String
+    failed problem = "the names of the directories of " <> path <> " cannot be read: " <> displayException problem
+
+-- | The name a directory has on its volume, asked of the directory opened as
+-- itself, or 'Nothing' where nothing is at the path.  A link keeps the name
+-- it was reached by.
+volumeName :: FilePath -> IO (Maybe FilePath)
+volumeName candidate = do
+  found <- try (withNodeAtAs accessReadAttributes candidate (\node -> (,) <$> nodeIsLink candidate node <*> nodeFinalPath candidate node))
+  case found of
+    Right (NodeIsLink, _) -> pure (Just (Windows.takeFileName candidate))
+    Right (NodeIsNoLink, final) -> pure (Just (Windows.takeFileName (shownFinalPath final)))
+    Left problem
+      | isDoesNotExistError problem -> pure Nothing
+      | otherwise -> ioError problem
 
 -- | What a node's refusal says a file with a name outside the root is,
 -- to follow the file's path.
 linkedOutsideNode :: String
 linkedOutsideNode = "has another name outside the root, and its security is one for every name, so handing it over would hand over that name too; remove the other name first"
 
-checkHandover direction stateDir = runExceptT (handoverPass Preview direction stateDir)
+checkHandover direction stateDir = runExceptT (fst <$> handoverPass Preview direction Nothing stateDir)
 
-handStore plan direction stateDir = fmap planNodes <$> runExceptT (handoverPass (Apply plan) direction stateDir)
+handStore plan direction stateDir = handedBy <$> runExceptT (handoverPass (Apply plan) direction Nothing stateDir)
+
+handStoreGivingBack giveBack plan stateDir = handedBy <$> runExceptT (handoverPass (Apply plan) ToService (Just giveBack) stateDir)
+
+-- | What a pass that writes did, from what it answered.
+handedBy :: Either String (HandoverPlan, [FilePath]) -> Either String Handed
+handedBy = fmap (\(done, made) -> Handed (planNodes done) made)
 
 -- | Whether a pass over the store writes what it works out.
 data Pass
@@ -2067,12 +2432,21 @@ data Env = Env
   { envPass :: !Pass,
     envHandover :: !Handover,
     envLayout :: !HandoverLayout,
+    -- | The store's state directory.
+    envState :: !FilePath,
     -- | The directories the service checks before it serves a store, each
     -- with the access it requires of it, which a preview for the service
     -- checks as the handover leaves them; none otherwise.
     envServiceChecks :: ![(FilePath, DirAccess)],
     -- | The accounts those checks are made for.
-    envAccounts :: !StoreAccounts
+    envAccounts :: !StoreAccounts,
+    -- | The user who installs, where the store's directory is held to the
+    -- owner 'storeOwnerDistrust' says, which is a handover to the service;
+    -- none for a handover back, which takes the directory whoever owns it.
+    envInstaller :: !(Maybe Sid),
+    -- | The entries a pass that writes removes instead of handing them
+    -- over, none for a preview and a handover back.
+    envGiveBack :: !(Maybe GiveBack)
   }
 
 -- | What a walk over a part of the store found.
@@ -2081,6 +2455,9 @@ data Walk = Walk
     wkNodes :: !Int,
     -- | The file reference number of each directory it entered.
     wkDirectories :: !(Set Word64),
+    -- | The file reference number of each of the root, the store's directory
+    -- and the state directory it entered, by the directory's key.
+    wkHeld :: !(Map FilePath Word64),
     -- | The files it found with more than one name, with the file
     -- reference number of the directory each name is in, where it could
     -- not yet tell whether every one is under the root.
@@ -2088,53 +2465,93 @@ data Walk = Walk
   }
 
 instance Semigroup Walk where
-  first <> second = Walk (wkNodes first + wkNodes second) (wkDirectories first <> wkDirectories second) (wkLinked first <> wkLinked second)
+  first <> second = Walk (wkNodes first + wkNodes second) (wkDirectories first <> wkDirectories second) (wkHeld first <> wkHeld second) (wkLinked first <> wkLinked second)
 
 instance Monoid Walk where
-  mempty = Walk 0 Set.empty []
+  mempty = Walk 0 Set.empty Map.empty []
 
 -- | One pass of a handover: the account that runs it, the layout of the
--- store, the directories above its root, and the walk below.
-handoverPass :: Pass -> HandoverDirection -> FilePath -> ExceptT String IO HandoverPlan
-handoverPass pass direction stateDir = do
+-- store, the path of the store, the directories above its root, what is made
+-- of what the store lacks, where the pass writes, and the walk below the
+-- root.  The path of the state directory is given the names its volume spells
+-- its directories with ('longStorePath') before the layout is made of it, so
+-- that the names of the store's directories are the ones a listing of the
+-- root shows.
+handoverPass :: Pass -> HandoverDirection -> Maybe GiveBack -> FilePath -> ExceptT String IO (HandoverPlan, [FilePath])
+handoverPass pass direction giveBack stateDir = do
   user <- liftIO tokenUserSid
   forM_ (handoverUserRefusal user) throwError
-  state <- liftIO (getFullPathName stateDir)
+  given <- liftIO (getFullPathName stateDir)
+  state <- ExceptT (longStorePath given)
   let store = takeDirectory state
   layout <- maybe (throwError (store <> " is a drive's root, which is no store directory to hand over")) pure (handoverLayout store)
-  rootThere <- liftIO (doesPathExist (hlRoot layout))
   case direction of
     ToService -> do
-      storeThere <- liftIO (doesPathExist (hlStore layout))
-      unless (rootThere && storeThere) (throwError (missingStore (hlStore layout)))
+      realStorePath layout state
+      making <- storeMakingOf pass layout state
       closedAbove layout
+      closedDriveRoot layout
+      closedStoreDirectory layout state
       builders <- liftIO localGroupSids
       let checks = case pass of
             Preview -> serviceChecks layout state
             Apply _ -> []
-      walkStore (Env pass (handoverFor direction user) layout checks (storeAccountsFor novaNixServiceSid builders))
-    FromService _
-      | rootThere -> walkStore (Env pass (handoverFor direction user) layout [] serviceAlone)
-      | otherwise -> pure (HandoverPlan 0 Set.empty)
+          env = Env pass (handoverFor direction user) layout state checks (storeAccountsFor novaNixServiceSid builders) (Just user) giveBack
+          missing = madeDirectories layout state making
+      (walked, made) <- case making of
+        MakesRoot -> makeRoot env missing
+        MakesStore -> walkStore env (BelowRoot missing)
+        MakesState
+          | hlRoot layout == hlStore layout -> walkStore env (BelowRoot missing)
+          | otherwise -> walkStore env (BelowStore missing)
+        MakesNone -> walkStore env BelowNothing
+      pure (planOf walked making, made)
+    FromService _ -> do
+      rootThere <- liftIO (doesPathExist (hlRoot layout))
+      if rootThere
+        then do
+          (walked, _) <- walkStore (Env pass (handoverFor direction user) layout state [] serviceAlone Nothing Nothing) BelowNothing
+          pure (planOf walked MakesNone, [])
+        else pure (HandoverPlan 0 Set.empty Map.empty MakesNone, [])
   where
-    serviceAlone = StoreAccounts novaNixServiceSid []
+    planOf walked = HandoverPlan (wkNodes walked) (wkDirectories walked) (wkHeld walked)
 
--- | Why a store that does not exist is refused a handover to the service,
--- given its directory.
-missingStore :: FilePath -> String
-missingStore store = store <> " does not exist, and install hands over a store that is there and makes none; use the store once with nova-nix, which makes it, and run install again"
+-- | What is made of the store: what the plan of a pass that writes says,
+-- and for a preview what is missing of it, each directory looked at as
+-- itself, a link as the link it is, so that an entry a link names is there
+-- whatever it leads to and is refused where it is walked.  Where the root is
+-- missing, so is everything in it, and a directory above it that is missing
+-- is refused.
+storeMakingOf :: Pass -> HandoverLayout -> FilePath -> ExceptT String IO StoreMaking
+storeMakingOf (Apply plan) _ _ = pure (planMaking plan)
+storeMakingOf Preview layout state = do
+  present <- liftIO (Set.fromList <$> filterM (fmap isJust . entrySecurity) (hlAbove layout <> [hlRoot layout, hlStore layout, state]))
+  either (throwError . missingAbove) pure (storeMaking layout state (`Set.member` present))
+  where
+    missingAbove dir = dir <> " does not exist, and it is above " <> hlRoot layout <> ", the store's root, which an install makes: an install makes no directory above the root, since an account that can change one can replace the root; make " <> dir <> " first, changeable by administrators alone"
 
 -- | The directories a handover to the service checks against what the
 -- service requires of a store, by path, given the layout of the handover and
--- the store's state directory: the root, where it is not the store's
--- directory, and the state directory, each with the access the service
--- requires of it ('storeDirectories', 'stateDirectories').  The store's
--- directory is not among them: an install replaces its owner and list
--- ('resetStoreDirectory'), so what it holds now does not decide whether the
--- service accepts the store.
+-- the store's state directory: the root and the state directory, each with
+-- the access the service requires of it ('storeDirectories',
+-- 'stateDirectories'), the root as a store's directory where it is the
+-- store's directory, which stands directly in a drive's root.  The store's
+-- directory below a root is not among them: it is an entry of a root that
+-- only the service, SYSTEM and Administrators can change, so an account that
+-- is none of them did not make it, and an install replaces its owner and
+-- list ('resetStoreDirectory'), so what it holds now does not decide whether
+-- the service accepts the store; only whether an account can replace what it
+-- holds does ('closedStoreDirectory').  A store's directory in a drive's root
+-- is the root, and any account that may create a folder in a drive's root can
+-- make it, with the list the drive's root passes down, which lets other
+-- accounts add entries to it and rename it away; it is held to the list the
+-- handover leaves.
 serviceChecks :: HandoverLayout -> FilePath -> [(FilePath, DirAccess)]
-serviceChecks layout state =
-  [(hlRoot layout, ParentAccess) | hlRoot layout /= hlStore layout] <> [(state, StateAccess)]
+serviceChecks layout state = [(hlRoot layout, rootAccess), (state, StateAccess)]
+  where
+    rootAccess
+      | hlRoot layout == hlStore layout = StoreAccess
+      | otherwise = ParentAccess
 
 -- | Fail where a directory above the root of a handover could be changed
 -- by an account other than the service, SYSTEM and Administrators, which
@@ -2142,29 +2559,343 @@ serviceChecks layout state =
 -- own check of a store accepts above it.
 closedAbove :: HandoverLayout -> ExceptT String IO ()
 closedAbove layout = do
-  found <- liftIO (distrustedDirectories (StoreAccounts novaNixServiceSid []) [(dir, ParentAccess) | dir <- hlAbove layout])
+  found <- liftIO (distrustedDirectories serviceAlone [(dir, ParentAccess) | dir <- hlAbove layout])
   forM_ found $ \(dir, reason) ->
     throwError (dir <> " " <> distrustWhy "the service, SYSTEM or Administrators" reason <> ", and it is above " <> hlRoot layout <> ", which the service is to keep: a handover changes no directory above the root, and an account that can change one can replace the root; make it changeable by administrators alone first")
 
+-- | Fail where the path of the store is not the volume's own: the spelling
+-- is no path of a drive letter ('storeSpellingRefusal'), the drive does not
+-- exist, the drive letter is not the root of a volume but a drive made by
+-- @subst@ or a mapped network drive, or a directory on the way, from the
+-- drive's root to the store's directory, is a link, a junction or a volume
+-- mount point.  Upstream Nix refuses a store whose path or a parent
+-- directory is a symlink, and nova-nix counts what plays a symlink's part
+-- here as one ('symlinkRefusal').  The drive's root is asked for its final
+-- path, which for a drive that is a volume's root is the drive's own and for
+-- a drive made by @subst@ or @net use@ is where it leads, and each directory
+-- below it is opened as itself and asked whether it is a link.  Both are read
+-- from what the system reports of the node and not from the device names a
+-- path is resolved through, so that a reparse point that names another place
+-- is found whatever made it: a symlink, a junction or a volume mount point;
+-- a reparse point of another kind names none, and is none here.  A
+-- directory is not compared with its final path, which spells it in full
+-- where the path given may use a short name.  A directory that does not
+-- exist is passed over: what is below it is missing too, and an install
+-- makes no directory above the root.  The state directory is held to the
+-- same, since the service never opens it through a link.
+realStorePath :: HandoverLayout -> FilePath -> ExceptT String IO ()
+realStorePath layout state = do
+  forM_ (storeSpellingRefusal (hlStore layout)) throwError
+  present <- liftIO (isJust <$> entrySecurity drive)
+  unless present (throwError (missingDrive drive))
+  final <- liftIO (finalPath drive)
+  unless (either (const False) (sameDirectory drive) (plainFinalPath final)) (throwError (symlinkRefusal drive (Just (shownFinalPath final))))
+  mapM_ (notALink (\leadsTo dir -> symlinkRefusal dir leadsTo)) (nubBy sameDirectory (hlAbove layout <> [hlRoot layout, hlStore layout]))
+  notALink (\_ dir -> dir <> " is a link, and the service never opens the store's state directory through one; remove the link, and the install makes the directory") state
+  where
+    drive = Windows.takeDrive (hlRoot layout)
+    notALink :: (Maybe FilePath -> FilePath -> String) -> FilePath -> ExceptT String IO ()
+    notALink refusal dir = do
+      found <- liftIO (try (withNodeAtAs accessReadAttributes dir (nodeIsLink dir)))
+      case found of
+        Right NodeIsLink -> do
+          leads <- liftIO (try (finalPath dir))
+          throwError (refusal (either (const Nothing :: IOException -> Maybe FilePath) (Just . shownFinalPath) leads) dir)
+        Right NodeIsNoLink -> pure ()
+        Left problem
+          | isDoesNotExistError problem -> pure ()
+          | otherwise -> liftIO (ioError problem)
+
+-- | Why a drive is refused that no volume has.
+missingDrive :: FilePath -> String
+missingDrive drive = "the drive " <> take 2 drive <> " does not exist"
+
+-- | A final path as it is shown in a refusal: without the @\\\\?\\@ prefix
+-- the system spells it with, and a network share as @\\\\host\\share@.
+shownFinalPath :: FilePath -> FilePath
+shownFinalPath final = case stripPrefix "\\\\?\\" final of
+  Just rest -> maybe rest ("\\\\" <>) (stripPrefix "UNC\\" rest)
+  Nothing -> final
+
+-- | Fail where the root of the drive the store is on lets an account other
+-- than the ones 'rootTrustNames' says delete or rename an entry of it,
+-- change its list or its owner, or own it: the drive's root is not closed to
+-- every account by default, since any may create a folder in it, and the
+-- install does not close it, but one that can replace an entry of it can
+-- replace the first directory the install makes or keeps there, and
+-- everything in it.  The rule is 'driveRootDistrust', which the system
+-- configuration's walk holds the drive's root to as well.
+closedDriveRoot :: HandoverLayout -> ExceptT String IO ()
+closedDriveRoot layout = do
+  found <- liftIO (entrySecurity drive)
+  security <- maybe (throwError (missingDrive drive)) pure found
+  parsed <- maybe (throwError (drive <> " " <> unreadableNode)) pure (parseSecurityDescriptor security)
+  trust <- liftIO (trustFound accountStanding (`driveRootDistrust` parsed) noTrustedAccounts)
+  forM_ (driveRootRefusal layout trust parsed) throwError
+  where
+    drive = Windows.takeDrive (hlRoot layout)
+
+-- | Fail where the store's directory, below the root, is there and its list
+-- lets an account other than the ones 'rootTrustNames' says delete or rename
+-- an entry of it, or change its list or its owner
+-- ('storeDirectoryDistrust'): such an account can replace the state directory
+-- in it, which the service keeps, before the install hands the store over.
+-- A store's directory that is the root is held to the list a handover leaves
+-- instead ('serviceChecks'), and one that is missing is made by the install.
+closedStoreDirectory :: HandoverLayout -> FilePath -> ExceptT String IO ()
+closedStoreDirectory layout state = when (hlRoot layout /= hlStore layout) $ do
+  found <- liftIO (entrySecurity store)
+  forM_ found $ \bytes -> do
+    security <- maybe (throwError (store <> " " <> unreadableNode)) pure (parseSecurityDescriptor bytes)
+    trust <- liftIO (trustFound accountStanding (`storeDirectoryDistrust` security) noTrustedAccounts)
+    forM_ (storeDirectoryRefusal store state trust security) throwError
+  where
+    store = hlStore layout
+
+-- | What a walk of a store makes below the root it opens, from what the plan
+-- found missing: never the root itself, which is made in its parent
+-- ('makeRoot').
+data Below
+  = -- | Nothing: the store is whole, or is handed back.
+    BelowNothing
+  | -- | These directories, the first in the root: the store's directory and
+    -- the state directory in it, or the state directory alone where the
+    -- root is the store's directory.
+    BelowRoot ![(FilePath, DirAccess)]
+  | -- | These directories, the first in the store's directory, an entry of
+    -- the root: the state directory.
+    BelowStore ![(FilePath, DirAccess)]
+
 -- | Walk the tree below the root of the layout, which must be a directory
--- on an NTFS volume, handing each node over, the entries of a directory
--- before it, and say what was found.  A node is opened once and
--- everything is done through its handle; a directory's entries are
+-- on an NTFS volume, after making what the store lacks below it
+-- ('makeBelow'), handing each node over, the entries of a directory before
+-- it, and say what was found, and which directories were made.  What is
+-- made names the service, so the walk leaves it as it is.  A node is opened
+-- once and everything is done through its handle; a directory's entries are
 -- opened by the file IDs it lists them with and by no name.
-walkStore :: Env -> ExceptT String IO HandoverPlan
-walkStore env = ExceptT . withNodeAt root $ \node -> runExceptT $ do
+walkStore :: Env -> Below -> ExceptT String IO (Walk, [FilePath])
+walkStore env below = ExceptT . withNodeAt root $ \node -> runExceptT $ do
   info <- liftIO (nodeInfo root node)
   case nodeKind (niAttributes info) of
     LeafNode -> throwError (root <> " is not a directory, or is a link, which a handover does not follow")
     DirectoryNode -> pure ()
   volume <- liftIO (nodeVolume root node)
   forM_ (volumeRefusal root volume) throwError
-  walk <- visit env root node
+  holdToPlan env root info
+  vetStoreOwner env root node
+  made <- makeBelow env node below
+  walk <- keepingMade layout made (visit env root node)
   forM_ (find (not . linkedInside (wkDirectories walk) . snd) (wkLinked walk)) $ \(file, _) ->
     throwError (file <> " " <> linkedOutsideNode)
-  pure (HandoverPlan (wkNodes walk) (wkDirectories walk))
+  pure (walk, made)
   where
-    root = hlRoot (envLayout env)
+    layout = envLayout env
+    root = hlRoot layout
+
+-- | On a pass that writes, refuse the directory at the path, whose node has
+-- the information given, unless its whole file reference number is the one
+-- the check recorded for that path, which a path that names another
+-- directory since the check does not have.  The path is one of the root, the
+-- store's directory and the state directory ('heldDirectories'), and nothing
+-- has been made or changed in the directory yet, wherever this is asked.  A
+-- preview is not held to anything.
+holdToPlan :: Env -> FilePath -> NodeInfo -> ExceptT String IO ()
+holdToPlan env path info = case envPass env of
+  Preview -> pure ()
+  Apply (HandoverPlan _ _ held _)
+    | Map.lookup (directoryKey path) held == Just (niId info) -> pure ()
+    | otherwise -> throwError (path <> " is not the directory the check of the store entered at that path, so another directory has the name since, and nothing of the store has changed; inspect it, and run the command again")
+
+-- | The directories a pass that writes holds to the file ID the check found
+-- for each: the root, the store's directory and the state directory, which
+-- the install keeps and makes nothing through that is not one of them.
+heldDirectories :: Env -> [FilePath]
+heldDirectories env = nubBy sameDirectory [hlRoot layout, hlStore layout, envState env]
+  where
+    layout = envLayout env
+
+-- | Whether the directory at the path is one of 'heldDirectories'.
+isHeld :: Env -> FilePath -> Bool
+isHeld env path = any (sameDirectory path) (heldDirectories env)
+
+-- | A walk that entered the directory at the path, which is one of
+-- 'heldDirectories' or none, with the file ID the node shows.
+heldWalk :: Env -> FilePath -> NodeInfo -> Walk
+heldWalk env path info
+  | isHeld env path = mempty {wkHeld = Map.singleton (directoryKey path) (niId info)}
+  | otherwise = mempty
+
+-- | On a pass that writes for the service, hold the entries of the directory
+-- at the path, given what it lists, that are among 'heldDirectories' to the
+-- file ID the check recorded for each, before any entry of the directory is
+-- visited, so that no node below it is written while another directory has
+-- the name of one the install keeps.  An entry the check did not find is
+-- one this pass has made, or is refused.  An entry the check found and that
+-- is gone is refused.
+holdChildren :: Env -> FilePath -> [Child] -> ExceptT String IO ()
+holdChildren env path children = case envPass env of
+  Apply (HandoverPlan _ _ held making) | isJust (envInstaller env) ->
+    forM_ (filter (sameDirectory path . Windows.takeDirectory) (heldDirectories env)) $ \heldPath -> do
+      let named = find (sameName (Windows.takeFileName heldPath) . childName) children
+      case (Map.lookup (directoryKey heldPath) held, named) of
+        (Just recorded, Just child)
+          | childId child == recorded -> pure ()
+          | otherwise -> throwError (heldPath <> " is not the directory the check of the store entered at that path, so another directory has the name since, and nothing of the store has changed; inspect it, and run the command again")
+        (Just _, Nothing) -> throwError (heldPath <> " was there when the install looked at the store and is gone, so nothing of the store was changed; run the install again")
+        (Nothing, Just _)
+          | not (any (sameDirectory heldPath . fst) (madeDirectories (envLayout env) (envState env) making)) -> throwError (heldPath <> " appeared after the install looked at the store, so nothing of the store was changed; inspect it, and remove it if it is not yours, before running the install again")
+        _ -> pure ()
+  _ -> pure ()
+  where
+    sameName first second = map toLower first == map toLower second
+
+-- | Remove the entries of the directory at the path, which is open as given
+-- and listed as given, that the give-back of a pass that writes names, each
+-- through the directory's handle, and answer the entries left.  A pass that
+-- reads removes none, and a directory the give-back does not name loses
+-- none.  An entry that is gone when it is opened is passed over, and one
+-- that cannot be removed fails the run naming it.
+givingBack :: Env -> FilePath -> Node -> [Child] -> ExceptT String IO [Child]
+givingBack env path node children = case (envPass env, envGiveBack env) of
+  (Apply _, Just giving) | sameDirectory path (giveBackDirectory giving) -> do
+    let (given, kept) = partition ((giveBackSuffix giving `isSuffixOf`) . childName) children
+    forM_ given $ \child -> do
+      removed <- liftIO (withEntryNode node (childName child) removeRights (deleteNode (path </> childName child)))
+      case removed of
+        Right () -> pure ()
+        Left failure@(_, code)
+          | code `elem` entryGone || code == errorPathNotFound -> pure ()
+          | otherwise -> liftIO (failNode (path </> childName child) failure)
+    pure kept
+  _ -> pure children
+
+-- | What an entry that is removed is opened for: to delete it and to read its
+-- attributes, which the removal asks about.
+removeRights :: Word32
+removeRights = accessDelete .|. accessReadAttributes
+
+-- | Make what the store lacks below the root, whose handle is given, before
+-- anything is handed over, so that a name that something took since the
+-- check fails the install while nothing has changed: the store's directory
+-- and the state directory in it, or the state directory alone, in the
+-- root, or in the store's directory, which is the root's entry, opened by
+-- its name through the root's handle, and which a pass that writes holds to
+-- the directories the preview found.  A preview opens the store's
+-- directory and makes none.
+makeBelow :: Env -> Node -> Below -> ExceptT String IO [FilePath]
+makeBelow env root below = case below of
+  BelowNothing -> pure []
+  BelowRoot directories -> makeIn env root directories
+  BelowStore directories -> do
+    opened <- liftIO (withEntryNode root (Windows.takeFileName store) (accessReadAttributes .|. accessReadControl) (runExceptT . inStore directories))
+    case opened of
+      Right done -> either throwError pure done
+      Left failure@(_, code)
+        | code `elem` [errorFileNotFound, errorPathNotFound] -> throwError (store <> " was there when the install looked at the store and is gone, so nothing of the store was changed; run the install again, which makes it")
+        | otherwise -> liftIO (failNode store failure)
+  where
+    store = hlStore (envLayout env)
+    inStore directories node = do
+      info <- liftIO (nodeInfo store node)
+      case nodeKind (niAttributes info) of
+        LeafNode -> throwError (store <> " is not a directory, or is a link, which an install does not make anything through")
+        DirectoryNode -> pure ()
+      holdToPlan env store info
+      vetStoreOwner env store node
+      makeIn env node directories
+
+-- | Make the directories given on a pass that writes, each inside the one
+-- before, the first inside the directory whose handle is given, and say
+-- which were made, outermost first.  Each is made by its own name, with the
+-- owner and access list it keeps ('madeDirectorySddl') from its first
+-- moment, and every descriptor is made before the first directory, so that
+-- no directory is made and a later one's descriptor then fails.  A preview
+-- makes none.
+makeIn :: Env -> Node -> [(FilePath, DirAccess)] -> ExceptT String IO [FilePath]
+makeIn env parent directories = case envPass env of
+  Preview -> pure []
+  Apply _ -> ExceptT $
+    withSddlDescriptors (map (madeDirectorySddl . snd) directories) $ \descriptors ->
+      runExceptT (makeEach env parent (zip (map fst directories) descriptors) [])
+
+-- | Make the directories given, each with the descriptor beside it, each
+-- inside the handle the call that made the one before returned, and say
+-- which were made, outermost first, given the ones already made in reverse.
+-- A name that is taken is refused as one that appeared since the install
+-- looked ('appeared').
+makeEach :: Env -> Node -> [(FilePath, Ptr ())] -> [FilePath] -> ExceptT String IO [FilePath]
+makeEach _ _ [] madeSoFar = pure (reverse madeSoFar)
+makeEach env parent ((path, descriptor) : rest) madeSoFar = do
+  attempted <- liftIO $
+    withCreatedDirectory parent (Windows.takeFileName path) descriptor madeRights (\node -> runExceptT (makeEach env node rest (path : madeSoFar)))
+  case attempted of
+    Right done -> either throwError pure done
+    Left failure@(_, code)
+      | code == errorAlreadyExists -> throwError (appeared (envLayout env) path (reverse madeSoFar))
+      | otherwise -> failMaking (envLayout env) path failure (reverse madeSoFar)
+
+-- | The rights a directory an install makes is held open for: reading its
+-- attributes, which is no right the next directory is made with, since that
+-- is checked against the directory's own access list.
+madeRights :: Word32
+madeRights = accessReadAttributes
+
+-- | Why an install stops at a directory it made nothing in because the name
+-- is taken, given the layout of the store, its path and the directories made
+-- before it, outermost first.
+appeared :: HandoverLayout -> FilePath -> [FilePath] -> String
+appeared layout path madeBefore = path <> " appeared after the install looked at the store, so " <> consequence <> "; inspect it, and remove it if it is not yours, before running the install again" <> keptNote layout madeBefore
+  where
+    consequence
+      | null madeBefore = "nothing of the store was changed"
+      | otherwise = "nothing is made in it"
+
+-- | Fail the make of a directory with the error of the call that failed,
+-- where the install made directories before it: the error as text, with
+-- what 'keptNote' says of them.  Where it made none, the error is thrown as
+-- it is.
+failMaking :: HandoverLayout -> FilePath -> NodeFailure -> [FilePath] -> ExceptT String IO a
+failMaking _ path failure [] = liftIO (failNode path failure)
+failMaking layout path failure madeBefore = do
+  thrown <- liftIO (try (failNode path failure))
+  either (\problem -> throwError (displayException (problem :: IOException) <> keptNote layout madeBefore)) absurd thrown
+
+-- | Run the rest of a pass after it made directories: a refusal of it, or an
+-- error it throws, says that the directories stay ('keptNote').  Where none
+-- was made it is run as it is.
+keepingMade :: HandoverLayout -> [FilePath] -> ExceptT String IO a -> ExceptT String IO a
+keepingMade _ [] rest = rest
+keepingMade layout made rest = ExceptT $ do
+  outcome <- try (runExceptT rest)
+  pure $ case outcome of
+    Right (Right done) -> Right done
+    Right (Left refusal) -> Left (refusal <> keptNote layout made)
+    Left problem -> Left (displayException (problem :: IOException) <> keptNote layout made)
+
+-- | What a failure after the install made directories adds, given the layout
+-- of the store and the directories made, outermost first: they stay, they
+-- belong to the service now, and the command that hands them back.
+keptNote :: HandoverLayout -> [FilePath] -> String
+keptNote _ [] = ""
+keptNote layout made = "; the install made " <> intercalate ", " made <> " first, which stay and belong to the service now, and nova-nix daemon uninstall --store \"" <> hlStore layout <> "\" hands them back"
+
+-- | Make the store's root and what is in it, the directories given, where
+-- the root is missing, in the root's parent, opened once by its path: a
+-- directory that is no link, on an NTFS volume.  The root is made inside it,
+-- and each directory after that inside the one before.  A preview opens the
+-- parent and makes nothing.
+makeRoot :: Env -> [(FilePath, DirAccess)] -> ExceptT String IO (Walk, [FilePath])
+makeRoot env directories = ExceptT . withNodeAtAs accessReadAttributes parent $ \node -> runExceptT $ do
+  info <- liftIO (nodeInfo parent node)
+  case nodeKind (niAttributes info) of
+    LeafNode -> throwError (parent <> " is not a directory, or is a link, which an install does not make anything through, and the store's root is to be made in it; keep the store in a directory that is no link")
+    DirectoryNode -> pure ()
+  volume <- liftIO (nodeVolume parent node)
+  forM_ (volumeRefusal parent volume) throwError
+  made <- makeIn env node directories
+  pure (mempty, made)
+  where
+    parent = takeDirectory (hlRoot (envLayout env))
 
 -- | Why a handover is refused for the root on the volume given, or
 -- 'Nothing' for a local NTFS volume.
@@ -2203,13 +2934,16 @@ visit env path node = do
       own <- handoverNode env path node
       pure (linked <> nodesWalk own)
     DirectoryNode -> do
-      children <- liftIO (nodeChildren path node)
+      vetStoreOwner env path node
+      listed <- liftIO (nodeChildren path node)
+      children <- givingBack env path node listed
       vetRoot env path children
       refuseGroupEntries env path node
+      holdChildren env path children
       visited <- traverse (visitChild env path node) children
       confirmGone path node [child | Vanished child <- visited]
       own <- handoverNode env path node
-      pure (mconcat [walked | Visited walked <- visited] <> nodesWalk own <> directoryWalk (niId info))
+      pure (mconcat [walked | Visited walked <- visited] <> nodesWalk own <> directoryWalk (niId info) <> heldWalk env path info)
 
 -- | Refuse a directory that a hand back of the store drops groups from, as
 -- 'handoverNode' would refuse it, before the entries it holds are visited.
@@ -2249,16 +2983,16 @@ linkedStoreRefusal env path
 
 -- | A walk that rewrote the number of nodes given.
 nodesWalk :: Int -> Walk
-nodesWalk count = Walk count Set.empty []
+nodesWalk count = mempty {wkNodes = count}
 
 -- | A walk that entered the directory with the file ID given.
 directoryWalk :: Word64 -> Walk
-directoryWalk identifier = Walk 0 (Set.singleton identifier) []
+directoryWalk identifier = mempty {wkDirectories = Set.singleton identifier}
 
 -- | A walk that found the file at the path, which has a name in each of
 -- the directories with the file reference numbers given.
 linkedWalk :: FilePath -> [Word64] -> Walk
-linkedWalk path parents = Walk 0 Set.empty [(path, parents)]
+linkedWalk path parents = mempty {wkLinked = [(path, parents)]}
 
 -- | Where the other names of a file with more than one are.  A preview
 -- notes them, to compare with the directories it finds in all; the pass
@@ -2276,7 +3010,7 @@ linkedNames env path node info
         throwError (path <> " has " <> show (niNames info) <> " names and Windows listed " <> show (length parents) <> ", so not every name can be checked to be under the root")
       case envPass env of
         Preview -> pure (linkedWalk path parents)
-        Apply (HandoverPlan _ directories) -> do
+        Apply (HandoverPlan _ directories _ _) -> do
           unless (linkedInside directories parents) (throwError (path <> " " <> linkedOutsideNode))
           pure mempty
 
@@ -2346,7 +3080,7 @@ handoverNode env path node = do
   security <- nodeDescriptor path node
   changed <- either (refuseNode path) pure (handoverResult (envHandover env) security)
   forM_ (watchedAccess env path) $ \access ->
-    forM_ (securityDistrust (envAccounts env) access (fromMaybe security changed)) (throwError . serviceRefusal path)
+    forM_ (securityDistrust (envAccounts env) access (fromMaybe security changed)) (throwError . serviceRefusal access path)
   case (envPass env, changed) of
     (Apply _, Just _) -> do
       sddl <- either (refuseNode path) pure (handoverSddl (envHandover env) security)
@@ -2354,16 +3088,41 @@ handoverNode env path node = do
     _ -> pure ()
   pure (maybe 0 (const 1) changed)
 
+-- | Refuse the store's directory where its owner is not one a handover takes
+-- it from ('storeOwnerDistrust'); any other directory, and a handover back,
+-- is passed.  It is asked before anything is made in the directory, where
+-- the store's directory is the root or an entry of it that a directory is
+-- made in, and as the walk enters it, before anything it holds is handed
+-- over.
+vetStoreOwner :: Env -> FilePath -> Node -> ExceptT String IO ()
+vetStoreOwner env path node =
+  forM_ (envInstaller env) $ \installer ->
+    when (sameDirectory path (hlStore (envLayout env))) $ do
+      security <- nodeDescriptor path node
+      forM_ (storeOwnerDistrust installer security) (throwError . storeOwnerRefusal path)
+
 -- | The access the service requires of the directory at the path, where
 -- it is one the service checks.
 watchedAccess :: Env -> FilePath -> Maybe DirAccess
 watchedAccess env path = snd <$> find (sameDirectory path . fst) (envServiceChecks env)
 
 -- | The refusal of a directory the service would refuse once handed over,
--- given its path and why.
-serviceRefusal :: FilePath -> Distrust -> String
-serviceRefusal path reason =
-  path <> " " <> distrustWhy "the service, SYSTEM or Administrators" reason <> " as the handover leaves it, and the service refuses a store whose directories any other account can change; correct that first"
+-- given the access it requires of it, its path and why.  A store's directory
+-- is one only where it stands in a drive's root, and takes the list the
+-- root passes down unless it is given its own.
+serviceRefusal :: DirAccess -> FilePath -> Distrust -> String
+serviceRefusal access path reason =
+  path <> " " <> distrustWhy "the service, SYSTEM or Administrators" reason <> " as the handover leaves it, and the service refuses a store whose directories any other account can change; " <> remedy
+  where
+    remedy
+      | access == StoreAccess = "a store's directory in a drive's root has the list the root passes down unless it is given its own, which lets other accounts add entries to it and rename it away: if it holds no store, remove it and the install makes it, and otherwise give it a protected list that only the service, SYSTEM and Administrators can change"
+      | otherwise = "correct that first"
+
+-- | The refusal of a store's directory whose owner a handover does not take
+-- it from, given its path and why.
+storeOwnerRefusal :: FilePath -> Distrust -> String
+storeOwnerRefusal path reason =
+  path <> " " <> distrustWhy "the user who installs, the service, SYSTEM or Administrators" reason <> ", so it may hold what that account put there, which a handover leaves that account's; inspect it, and remove it if it is not yours, or take ownership of it and of what it holds first, and run the install again"
 
 -- | Whether a node is a link, which names another place and is never
 -- followed: a reparse point of a kind that does.
@@ -2372,9 +3131,13 @@ nodeIsLink path node = (\link -> if link then NodeIsLink else NodeIsNoLink) <$> 
 
 #else
 
-checkHandover _ _ = pure (Right (HandoverPlan 0 Set.empty))
+longStorePath = pure . Right
 
-handStore _ _ _ = pure (Right 0)
+checkHandover _ _ = pure (Right (HandoverPlan 0 Set.empty Map.empty MakesNone))
+
+handStore _ _ _ = pure (Right (Handed 0 []))
+
+handStoreGivingBack _ _ _ = pure (Right (Handed 0 []))
 
 #endif
 
@@ -2523,9 +3286,17 @@ unaskedWhy trust sid = case lookup sid (taAsked trust) of
 -- read is refused, since what it grants is not known.
 configDistrust :: TrustedAccounts -> (Word8 -> Bool) -> Word32 -> DirSecurity -> Maybe Distrust
 configDistrust trust applies rights (DirSecurity owner dacl) = case owner of
-  Just sid | ownsConfig trust sid -> unverifiedGrantee <$> entriesDistrust (configEntryTrusted trust) applies rights dacl
+  Just sid | ownsConfig trust sid -> configEntriesDistrust trust applies rights dacl
   Just sid | Just why <- unaskedWhy trust sid -> Just (OwnerUnverified sid why)
   _ -> Just (OwnedBy owner)
+
+-- | The entries of the rule of the system configuration, which 'configDistrust'
+-- holds with the owner: no entry the predicate counts grants a right of the
+-- mask to an account that 'ownsConfig' does not say, or to the owner by the
+-- name @OWNER RIGHTS@ with a plain entry, and an account that was asked
+-- about and could not be told is named as such.
+configEntriesDistrust :: TrustedAccounts -> (Word8 -> Bool) -> Word32 -> Maybe [AclEntry] -> Maybe Distrust
+configEntriesDistrust trust applies rights dacl = unverifiedGrantee <$> entriesDistrust (configEntryTrusted trust) applies rights dacl
   where
     unverifiedGrantee reason = case reason of
       ChangeableBy sid granted | Just why <- unaskedWhy trust sid -> GranteeUnverified sid granted why

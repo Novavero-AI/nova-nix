@@ -1,20 +1,22 @@
 -- | Tests of what installing the daemon's service computes
 -- ("Nix.Daemon.ServiceInstall"): the command line the service is
 -- registered with and its reading back, the account swap that hands a
--- store to the service and back ("Nix.Store.Access"), the arguments of
+-- store to the service and back and the directories an install makes of a
+-- store that is missing ("Nix.Store.Access"), the arguments of
 -- @daemon install@ and @daemon uninstall@, and the refusal on a system with
 -- no Windows services.  What those do to a machine, the registration, the
--- store's access lists and the removal, is checked by CI's step that
--- installs the service.
+-- store's access lists, the directories made and the removal, is checked by
+-- CI's step that installs the service.
 module Test.DaemonServiceInstall
   ( testDaemonServiceInstall,
   )
 where
 
 import Control.Exception (bracket_)
+import Control.Monad.State.Strict (modify', runState)
 import Data.Char (toUpper)
 import Data.Either (fromLeft, isLeft, isRight)
-import Data.Functor.Identity (Identity (..))
+import Data.Functor.Identity (Identity (..), runIdentity)
 import Data.List (intercalate, isInfixOf, nub)
 import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import qualified Data.Set as Set
@@ -25,8 +27,9 @@ import Nix.Builder.Settings (helperBeside, helperCandidates)
 import Nix.Cli.Args (CliOpts (..), Command (..), parseArgs)
 import Nix.Daemon.BuildAccounts (defaultPoolSizes)
 import Nix.Daemon.Listen (TrustOverride (..))
-import Nix.Daemon.ServiceInstall (checkServiceHelper, commandLineRefusal, installService, installedStore, quoteArgument, sameDirectory, serviceAccount, serviceCommandLine, splitCommandLine, uninstallService)
-import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), ConfigWayNode (..), DirAccess (..), DirSecurity (..), Distrust (..), DroppedGroup (..), FolderOrigin (..), HandoverDirection (..), HandoverLayout (..), NodeLink (..), NodeShown (..), Sid, Standing (..), StoreAccounts (..), TrustedAccounts (..), Unopened (..), WayProblem (..), administratorAccounts, administratorsSid, ancestorDistrust, binaryDistrust, checkServiceBinary, configFileDistrust, configFolderDistrust, configNodeRefusals, configWay, distrustMessage, entryInherited, entryMayName, handoverEntries, handoverFor, handoverLayout, handoverResult, handoverSddl, handoverUserRefusal, linkedInside, localSystemSid, noTrustedAccounts, nodeProblem, novaNixServiceSid, plainFinalPath, reparseAsLink, rootForeignEntry, securityDistrust, sidFromText, sidText, startingTrust, systemConfigFolderSecurity, trustFound, trustedInstallerSid, unopenedRefusal, walkableConfigPath, wayMessage, wayPath)
+import Nix.Daemon.ServiceInstall (checkServiceHelper, commandLineRefusal, installService, installSpellingRefusal, installedStore, quoteArgument, sameDirectory, serviceAccount, serviceCommandLine, splitCommandLine, uninstallService)
+import Nix.Host (Host (..))
+import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), ConfigWayNode (..), DirAccess (..), DirSecurity (..), Distrust (..), DroppedGroup (..), FolderOrigin (..), HandoverDirection (..), HandoverLayout (..), NodeLink (..), NodeShown (..), Sid, Standing (..), StoreAccounts (..), StoreMaking (..), TrustedAccounts (..), Unopened (..), WayProblem (..), administratorAccounts, administratorsSid, ancestorDistrust, binaryDistrust, checkServiceBinary, configFileDistrust, configFolderDistrust, configNodeRefusals, configWay, distrustMessage, driveRootDistrust, driveRootRefusal, entryInherited, entryMayName, handoverEntries, handoverFor, handoverLayout, handoverResult, handoverSddl, handoverUserRefusal, linkedInside, localSystemSid, madeDirectories, madeDirectorySddl, noTrustedAccounts, nodeProblem, novaNixServiceSid, plainFinalPath, reparseAsLink, rootForeignEntry, rootTrustNames, securityDistrust, sidFromText, sidText, spelledAs, startingTrust, storeDirectoryDistrust, storeDirectoryRefusal, storeDirectorySecurity, storeMaking, storeOwnerDistrust, storeSpellingRefusal, symlinkRefusal, systemConfigFolderSecurity, trustFound, trustedInstallerSid, unopenedRefusal, walkableConfigPath, wayMessage, wayPath)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, removePathForcibly)
 import System.FilePath (takeDirectory, (</>))
 import qualified System.FilePath.Windows as Windows
@@ -154,6 +157,251 @@ pureTests =
             `andThen` assertEqual "the first other entry is named" (Just "var") (rootForeignEntry layout ["store", "var", "other"])
             `andThen` assertEqual "a name that only starts like the store's" (Just "store2") (rootForeignEntry layout ["store2"])
             `andThen` assertEqual "a root that is the store holds the store" Nothing (rootForeignEntry (HandoverLayout [] "D:\\store" "D:\\store") ["ab12-name", ".nova-nix"]),
+    runTest "what an install makes of a store is everything from the first of its root, its directory and its state directory that is missing" $
+      let nix = HandoverLayout [] "C:\\nix" "C:\\nix\\store"
+          nixState = "C:\\nix\\store\\.nova-nix"
+          atDrive = HandoverLayout [] "D:\\store" "D:\\store"
+          driveState = "D:\\store\\.nova-nix"
+          deeper = HandoverLayout ["D:\\a"] "D:\\a\\b" "D:\\a\\b\\store"
+          deeperState = "D:\\a\\b\\store\\.nova-nix"
+          deepest = HandoverLayout ["D:\\a", "D:\\a\\b"] "D:\\a\\b\\c" "D:\\a\\b\\c\\store"
+          deepestState = "D:\\a\\b\\c\\store\\.nova-nix"
+          making layout state there = storeMaking layout state (`elem` there)
+       in assertEqual "a store that is whole" (Right MakesNone) (making nix nixState ["C:\\nix", "C:\\nix\\store", nixState])
+            `andThen` assertEqual "a state directory that is missing" (Right MakesState) (making nix nixState ["C:\\nix", "C:\\nix\\store"])
+            `andThen` assertEqual "a store's directory that is missing" (Right MakesStore) (making nix nixState ["C:\\nix"])
+            `andThen` assertEqual "a root that is missing" (Right MakesRoot) (making nix nixState [])
+            `andThen` assertEqual "a root that is the store's directory, whole" (Right MakesNone) (making atDrive driveState ["D:\\store", driveState])
+            `andThen` assertEqual "a root that is the store's directory, without its state directory" (Right MakesState) (making atDrive driveState ["D:\\store"])
+            `andThen` assertEqual "a root that is the store's directory, missing, makes the state directory too and no store of its own" (Right MakesRoot) (making atDrive driveState [])
+            `andThen` assertEqual "a root below a directory that is there" (Right MakesRoot) (making deeper deeperState ["D:\\a"])
+            `andThen` assertEqual "a root below a directory that is not there is refused, naming the directory" (Left "D:\\a") (making deeper deeperState [])
+            `andThen` assertEqual "the first missing directory above the root is the one named" (Left "D:\\a\\b") (making deepest deepestState ["D:\\a"])
+            `andThen` assertEqual "a root made below the directories that are there" (Right MakesRoot) (making deepest deepestState ["D:\\a", "D:\\a\\b"])
+            `andThen` assertEqual "a store's directory below a root that is there" (Right MakesStore) (making deeper deeperState ["D:\\a", "D:\\a\\b"]),
+    runTest "the directories an install makes are the missing ones, each with the access of its place, the root only where it is not the store's directory" $
+      let nix = HandoverLayout [] "C:\\nix" "C:\\nix\\store"
+          nixState = "C:\\nix\\store\\.nova-nix"
+          atDrive = HandoverLayout [] "D:\\store" "D:\\store"
+          driveState = "D:\\store\\.nova-nix"
+       in assertEqual "none" [] (madeDirectories nix nixState MakesNone)
+            `andThen` assertEqual "the state directory" [(nixState, StateAccess)] (madeDirectories nix nixState MakesState)
+            `andThen` assertEqual "the store's directory and the state directory" [("C:\\nix\\store", StoreAccess), (nixState, StateAccess)] (madeDirectories nix nixState MakesStore)
+            `andThen` assertEqual "everything" [("C:\\nix", ParentAccess), ("C:\\nix\\store", StoreAccess), (nixState, StateAccess)] (madeDirectories nix nixState MakesRoot)
+            `andThen` assertEqual "a root that is the store's directory is made once" [("D:\\store", StoreAccess), (driveState, StateAccess)] (madeDirectories atDrive driveState MakesRoot),
+    runTest "the directories an install makes have the owner and list a handover leaves on the ones the user made, in the same bytes" $
+      withAccounts $ \user users _ ->
+        let toService = handoverFor ToService user
+            userMade = userMadeSecurity user users
+            service = sidText novaNixServiceSid
+            parentSddl = "O:S-1-5-32-544D:P(A;OICI;0x1f01ff;;;" <> service <> ")(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)"
+            usersSddl = parentSddl <> "(A;OICI;0x1200a9;;;S-1-5-32-545)"
+         in foldr
+              (\access rest -> assertEqual ("what a handover leaves on a directory the user made as " <> T.pack (show access)) (Right (Just (madeDirectorySddl access))) (handoverSddl toService (userMade access)) `andThen` rest)
+              Pass
+              [ParentAccess, StoreAccess, StateAccess]
+              `andThen` assertEqual "a parent's descriptor" parentSddl (madeDirectorySddl ParentAccess)
+              `andThen` assertEqual "a store's directory's descriptor, which has no label before the groups exist" usersSddl (madeDirectorySddl StoreAccess)
+              `andThen` assertEqual "a state directory's descriptor" usersSddl (madeDirectorySddl StateAccess)
+              `andThen` assertEqual "a store's directory is what a store with no group has" (storeDirectorySecurity []) (leftByHandover user users StoreAccess),
+    runTest "the directories an install makes pass the service's check of a store with and without the build accounts' groups, and the user's once they are handed back, and a second install hands over nothing of them" $
+      withAccounts $ \user users group ->
+        let made = leftByHandover user users
+            serviceSees groups access = securityDistrust (StoreAccounts novaNixServiceSid groups) access (made access)
+            userSees access = securityDistrust (StoreAccounts user []) access . fromMaybe (made access) <$> handoverResult (handoverFor (FromService []) user) (made access)
+            handedAgain access = handoverResult (handoverFor ToService user) (made access)
+            checks access =
+              assertEqual ("the service's check of " <> T.pack (show access)) Nothing (serviceSees [] access)
+                `andThen` assertEqual ("the service's check of " <> T.pack (show access) <> " with a group") Nothing (serviceSees [group] access)
+                `andThen` assertEqual ("the user's check of " <> T.pack (show access) <> " handed back") (Right Nothing) (userSees access)
+                `andThen` assertEqual ("a second handover of " <> T.pack (show access)) (Right Nothing) (handedAgain access)
+         in foldr (andThen . checks) Pass [ParentAccess, StoreAccess, StateAccess],
+    runTest "the owner of a store's directory the install did not make is the user who installs, the service, SYSTEM or Administrators, and no other account, whatever its list says" $
+      withAccounts $ \user users other ->
+        let owned owner = DirSecurity owner (Just (userEntries user users StoreAccess))
+         in assertEqual "the user" Nothing (storeOwnerDistrust user (owned (Just user)))
+              `andThen` assertEqual "the service" Nothing (storeOwnerDistrust user (owned (Just novaNixServiceSid)))
+              `andThen` assertEqual "SYSTEM" Nothing (storeOwnerDistrust user (owned (Just localSystemSid)))
+              `andThen` assertEqual "Administrators" Nothing (storeOwnerDistrust user (owned (Just administratorsSid)))
+              `andThen` assertEqual "another account" (Just (OwnedBy (Just other))) (storeOwnerDistrust user (owned (Just other)))
+              `andThen` assertEqual "an account that is not the installing user, Users" (Just (OwnedBy (Just users))) (storeOwnerDistrust user (owned (Just users)))
+              `andThen` assertEqual "no owner" (Just (OwnedBy Nothing)) (storeOwnerDistrust user (owned Nothing))
+              `andThen` assertEqual "a directory the install made" Nothing (storeOwnerDistrust user (leftByHandover user users StoreAccess)),
+    runTest "a store's directory in a drive's root is held to the list a handover leaves, which the one an earlier install gave it meets and the one a drive's root passes down does not" $
+      withAccounts $ \user users other ->
+        withBinarySids $ \_ _ _ creatorOwner _ _ ->
+          let orphan = other
+              kept groups = securityDistrust (StoreAccounts novaNixServiceSid groups) StoreAccess
+              -- What a folder an administrator makes in a drive's root has: its own entry for
+              -- Administrators and the entries the root passes down, the creator's template, and
+              -- Users' right to add files and folders.
+              madeByHand =
+                [ AllowEntry 0 fullControl administratorsSid,
+                  AllowEntry 0x13 fullControl administratorsSid,
+                  AllowEntry 0x13 fullControl localSystemSid,
+                  AllowEntry 0x1B 0x10000000 creatorOwner,
+                  AllowEntry 0x13 readAndExecute users,
+                  AllowEntry 0x12 0x4 users,
+                  AllowEntry 0x12 0x2 users
+                ]
+              administrators entries = DirSecurity (Just administratorsSid) (Just entries)
+              withoutTemplate = filter (/= AllowEntry 0x1B 0x10000000 creatorOwner)
+           in assertEqual "a store's directory an earlier install gave the groups' entries and the label" Nothing (kept [other] (storeDirectorySecurity [other]))
+                `andThen` assertEqual "a store's directory a handover left, before any group" Nothing (kept [] (leftByHandover user users StoreAccess))
+                `andThen` assertEqual "a folder an administrator made in a drive's root is refused for the template it inherits" (Just (WritableBy creatorOwner)) (kept [] (administrators madeByHand))
+                `andThen` assertEqual "and for the account that may add to it, once the template is passed" (Just (WritableBy users)) (kept [] (administrators (withoutTemplate madeByHand)))
+                `andThen` assertEqual "an entry for an account that does not resolve, which may change it, is refused naming it" (Just (WritableBy orphan)) (kept [] (administrators [AllowEntry 0 fullControl administratorsSid, AllowEntry 0 0x6 orphan]))
+                `andThen` assertEqual "an entry for an account that does not resolve, which may only read it, is not" Nothing (kept [] (administrators [AllowEntry 0 fullControl administratorsSid, AllowEntry 0 readAndExecute orphan]))
+                `andThen` assertEqual "a folder another account owns" (Just (OwnedBy (Just users))) (kept [] (DirSecurity (Just users) (Just [AllowEntry 0 fullControl administratorsSid])))
+                `andThen` assertEqual "a folder with no list" (Just NoDacl) (kept [] (DirSecurity (Just administratorsSid) Nothing)),
+    runTest "the root of a drive is trusted with what an install keeps in it unless an account other than SYSTEM, Administrators, TrustedInstaller, the service's own account and an administrator can delete or rename an entry of it, change its list or its owner, or own it" $
+      withBinarySids $ \users _ everyone creatorOwner packages _ ->
+        let -- The list of the system volume of Windows Server 2025 (build 26100), which TrustedInstaller owns.
+            systemVolume =
+              DirSecurity
+                (Just trustedInstallerSid)
+                ( Just
+                    [ AllowEntry 0xB 0x10000000 creatorOwner,
+                      AllowEntry 0x3 fullControl localSystemSid,
+                      AllowEntry 0x3 fullControl administratorsSid,
+                      AllowEntry 0x3 readAndExecute users,
+                      AllowEntry 0x2 0x4 users,
+                      AllowEntry 0xA 0x2 users,
+                      AllowEntry 0 0x1000A1 packages
+                    ]
+                )
+            -- The list of a volume just formatted on Windows Server 2025 (build 26100), which SYSTEM owns.
+            formatted =
+              DirSecurity
+                (Just localSystemSid)
+                ( Just
+                    [ AllowEntry 0 readAndExecute everyone,
+                      AllowEntry 0xB 0x10000000 creatorOwner,
+                      AllowEntry 0x3 fullControl localSystemSid,
+                      AllowEntry 0x3 fullControl administratorsSid,
+                      AllowEntry 0x2 0x4 users,
+                      AllowEntry 0xA 0x2 users,
+                      AllowEntry 0x3 readAndExecute users
+                    ]
+                )
+            granted rights = DirSecurity (Just localSystemSid) . fmap (<> [AllowEntry 0 rights users]) . dsDacl
+            rule = driveRootDistrust noTrustedAccounts
+         in assertEqual "the system volume's root" Nothing (rule systemVolume)
+              `andThen` assertEqual "a volume just formatted" Nothing (rule formatted)
+              `andThen` assertEqual "Users may delete its entries" (Just (ChangeableBy users 0x40)) (rule (granted 0x40 formatted))
+              `andThen` assertEqual "Users may write its list" (Just (ChangeableBy users 0x40000)) (rule (granted 0x40000 formatted))
+              `andThen` assertEqual "Users may take it" (Just (ChangeableBy users 0x80000)) (rule (granted 0x80000 formatted))
+              `andThen` assertEqual "Users have every right to it" (Just (ChangeableBy users 0x10000000)) (rule (granted 0x10000000 formatted))
+              `andThen` assertEqual "a root cannot be deleted, so the right to delete it counts for nothing" Nothing (rule (granted 0x10000 formatted))
+              `andThen` assertEqual "a right Users have over what the root holds only is none here" Nothing (rule (DirSecurity (Just localSystemSid) (fmap (<> [AllowEntry 0xB 0x40 users]) (dsDacl formatted))))
+              `andThen` assertEqual "owned by a user" (Just (OwnedBy (Just users))) (rule (DirSecurity (Just users) (dsDacl formatted)))
+              `andThen` assertEqual "no list" (Just NoDacl) (rule (DirSecurity (Just localSystemSid) Nothing)),
+    runTest "an install takes a store whose path begins with a drive letter, and refuses a network, an extended-length and a device path as given" $
+      assertEqual "a drive path" Nothing (storeSpellingRefusal "C:\\nix\\store")
+        `andThen` assertEqual "a drive path with a forward slash" Nothing (storeSpellingRefusal "d:/nix/store")
+        `andThen` assertEqual "a drive's root" Nothing (storeSpellingRefusal "Z:\\")
+        `andThen` assertEqual "a path in the drive's current directory" True (isJust (storeSpellingRefusal "C:nix\\store"))
+        `andThen` assertEqual "a network path" True (isJust (storeSpellingRefusal "\\\\host\\share\\nix\\store"))
+        `andThen` assertEqual "an extended-length path" True (isJust (storeSpellingRefusal "\\\\?\\C:\\nix\\store"))
+        `andThen` assertEqual "a device path" True (isJust (storeSpellingRefusal "\\\\.\\C:\\nix\\store"))
+        `andThen` assertEqual "a path with no drive" True (isJust (storeSpellingRefusal "\\nix\\store"))
+        `andThen` assertEqual "a path that is not Windows'" True (isJust (storeSpellingRefusal "/nix/store"))
+        `andThen` assertEqual "the refusal names the path, says what it holds and why" True (maybe False (\message -> all (`isInfixOf` message) ["\\\\?\\C:\\nix\\store", "begins with a drive letter", "may not be links"]) (storeSpellingRefusal "\\\\?\\C:\\nix\\store")),
+    runTest "an install refuses a store with a part that ends in a space or a dot, naming the part" $
+      let namesPart part = maybe False (\message -> all (`isInfixOf` message) [part, "ends in a space or a dot"])
+       in assertEqual "a middle part that ends in a space" True (namesPart "\"a \"" (storeSpellingRefusal "C:\\a \\nix\\store"))
+            `andThen` assertEqual "a middle part that ends in a dot" True (namesPart "\"a.\"" (storeSpellingRefusal "C:\\a.\\nix\\store"))
+            `andThen` assertEqual "the store directory's own part" True (namesPart "\"store.\"" (storeSpellingRefusal "C:\\nix\\store."))
+            `andThen` assertEqual "a part after a forward slash" True (namesPart "\"a \"" (storeSpellingRefusal "d:/a /b"))
+            `andThen` assertEqual "the first of two is named" True (namesPart "\"x.\"" (storeSpellingRefusal "C:\\x.\\y "))
+            `andThen` assertEqual "the path is named" True (maybe False (isInfixOf "C:\\a \\nix\\store") (storeSpellingRefusal "C:\\a \\nix\\store"))
+            `andThen` assertEqual "a part that begins with a dot" Nothing (storeSpellingRefusal "C:\\.hidden\\store")
+            `andThen` assertEqual "a part with a dot inside it" Nothing (storeSpellingRefusal "C:\\a..b\\c")
+            `andThen` assertEqual "the parts that name this directory and the one above are not names" Nothing (storeSpellingRefusal "C:\\a\\.\\..\\b"),
+    runTest "an install refuses the spelling of a store's path on a system with no Windows services as such, and on Windows as the spelling check does" $
+      assertEqual "a path of another system" (Just "the daemon runs as a service on Windows only") (installSpellingRefusal PosixHost "/nix/store")
+        `andThen` assertEqual "a path of a drive letter, which the system cannot install on" (Just "the daemon runs as a service on Windows only") (installSpellingRefusal PosixHost "C:\\nix\\store")
+        `andThen` assertEqual "a drive path on Windows" Nothing (installSpellingRefusal WindowsHost "C:\\nix\\store")
+        `andThen` assertEqual "a path of another system on Windows" (T.pack <$> storeSpellingRefusal "/nix/store") (installSpellingRefusal WindowsHost "/nix/store"),
+    runTest "a store's path is spelled by the names its volume gives each directory of it that exists, and what is not there is left as given" $
+      let volume = [("C:\\PROGRA~1", "Program Files"), ("C:\\nix", "nix"), ("C:\\nix\\NIX-ST~1", "nix-store"), ("C:\\Program Files\\nova", "nova")]
+          spelled = runIdentity . spelledAs (\path -> Identity (lookup path volume))
+          everyOne = runIdentity . spelledAs (const (Identity (Just "x")))
+       in assertEqual "a short name for the store's directory" "C:\\nix\\nix-store" (spelled "C:\\nix\\NIX-ST~1")
+            `andThen` assertEqual "the state directory below it, which is not there" "C:\\nix\\nix-store\\.nova-nix" (spelled "C:\\nix\\NIX-ST~1\\.nova-nix")
+            `andThen` assertEqual "a short name above it, asked by the path the names before it make" "C:\\Program Files\\nova" (spelled "C:\\PROGRA~1\\nova")
+            `andThen` assertEqual "a directory that is not there ends the asking, and the rest is as given" "C:\\gone\\NIX-ST~1\\more" (spelled "C:\\gone\\NIX-ST~1\\more")
+            `andThen` assertEqual "the drive's root is not asked" "C:\\" (everyOne "C:\\")
+            `andThen` assertEqual "a part that is . or .. is kept" "C:\\x\\..\\x\\.\\x" (everyOne "C:\\a\\..\\b\\.\\c"),
+    runTestM "a path whose directories each have the name it gives them is spelled as it is, and the names that are asked are the paths of its parts" $
+      property $
+        QC.forAll (QC.listOf1 (stringOf nameCharacters `QC.suchThat` (not . null))) $ \parts ->
+          let path = intercalate "\\" ("C:" : parts)
+              (spelling, asked) = runState (spelledAs (\candidate -> Just (Windows.takeFileName candidate) <$ modify' (candidate :)) path) []
+              prefixes = drop 1 (scanl (\built part -> built <> "\\" <> part) "C:" parts)
+           in QC.counterexample "the path changed" (spelling QC.=== path)
+                QC..&&. QC.counterexample "a prefix was not asked, or in order" (reverse asked QC.=== prefixes),
+    runTest "a link on the path of a store is refused in the words upstream Nix uses, with what nova-nix counts as one and where it leads" $
+      assertEqual "a path" "the path \"C:\\nix\" is a symlink; this is not allowed for the Nix store and its parent directories (nova-nix counts a junction, a volume mount point and a drive letter made by subst or net use as a symlink)" (symlinkRefusal "C:\\nix" Nothing)
+        `andThen` assertEqual "a path that leads somewhere" "the path \"Z:\\\" is a symlink; this is not allowed for the Nix store and its parent directories (nova-nix counts a junction, a volume mount point and a drive letter made by subst or net use as a symlink; it leads to \"C:\\target\")" (symlinkRefusal "Z:\\" (Just "C:\\target")),
+    runTest "the drive's root is refused for an account that can replace what it holds, in words that name the trust set the check uses" $
+      withBinarySids $ \users _ everyone creatorOwner packages _ ->
+        let layout = HandoverLayout [] "C:\\nix" "C:\\nix\\store"
+            -- The lists of the system volume of Windows Server 2025 (build 26100) and of a volume just formatted on it, which an install accepts.
+            systemVolume =
+              DirSecurity
+                (Just trustedInstallerSid)
+                ( Just
+                    [ AllowEntry 0xB 0x10000000 creatorOwner,
+                      AllowEntry 0x3 fullControl localSystemSid,
+                      AllowEntry 0x3 fullControl administratorsSid,
+                      AllowEntry 0x3 readAndExecute users,
+                      AllowEntry 0x2 0x4 users,
+                      AllowEntry 0xA 0x2 users,
+                      AllowEntry 0 0x1000A1 packages
+                    ]
+                )
+            formatted =
+              DirSecurity
+                (Just localSystemSid)
+                ( Just
+                    [ AllowEntry 0 readAndExecute everyone,
+                      AllowEntry 0xB 0x10000000 creatorOwner,
+                      AllowEntry 0x3 fullControl localSystemSid,
+                      AllowEntry 0x3 fullControl administratorsSid,
+                      AllowEntry 0x2 0x4 users,
+                      AllowEntry 0xA 0x2 users,
+                      AllowEntry 0x3 readAndExecute users
+                    ]
+                )
+            deletable = DirSecurity (Just localSystemSid) (fmap (<> [AllowEntry 0 0x40 users]) (dsDacl formatted))
+            refusal = driveRootRefusal layout noTrustedAccounts
+         in assertEqual "the system volume's root" Nothing (refusal systemVolume)
+              `andThen` assertEqual "a volume just formatted" Nothing (refusal formatted)
+              `andThen` assertEqual "Users may delete its entries" (Just ("C:\\ lets S-1-5-32-545 change it, granting FILE_DELETE_CHILD, and it holds C:\\nix, which the service is to keep: an account that can delete or rename an entry of a drive's root, or change its list or its owner, can replace what the install makes or keeps there, and only " <> rootTrustNames <> " may; make the drive's root changeable by them alone, or keep the store on a drive whose root is")) (refusal deletable)
+              `andThen` assertEqual "the account that owns it is named" True (maybe False (isInfixOf ("not to " <> rootTrustNames)) (driveRootRefusal layout noTrustedAccounts (DirSecurity (Just users) (dsDacl formatted))))
+              `andThen` assertEqual "a store in the drive's root has its own directory below the drive's root" True (maybe False (isInfixOf "it holds C:\\store,") (driveRootRefusal (HandoverLayout [] "C:\\store" "C:\\store") noTrustedAccounts deletable))
+              `andThen` assertEqual "the trust set is the one the check uses" "SYSTEM, Administrators, TrustedInstaller, the service's own account NT SERVICE\\nova-nix or an account that is a member of Administrators" rootTrustNames,
+    runTest "a store's directory below the root is refused for an account that can delete or rename an entry of it, delete it, or change its list or its owner, and not for the list a handover leaves or the right to read" $
+      withAccounts $ \user users other ->
+        let granted rights = fmap (<> [AllowEntry 0 rights users])
+            left = leftByHandover user users StoreAccess
+            made = storeDirectorySecurity []
+            withEntry rights security = security {dsDacl = granted rights (dsDacl security)}
+            rule = storeDirectoryDistrust noTrustedAccounts
+            refusal = storeDirectoryRefusal "C:\\nix\\store" "C:\\nix\\store\\.nova-nix" noTrustedAccounts
+         in assertEqual "the list a handover leaves" Nothing (rule left)
+              `andThen` assertEqual "the list an install gives it" Nothing (rule made)
+              `andThen` assertEqual "Users may delete its entries" (Just (ChangeableBy users 0x40)) (rule (withEntry 0x40 left))
+              `andThen` assertEqual "Users may write its list" (Just (ChangeableBy users 0x40000)) (rule (withEntry 0x40000 left))
+              `andThen` assertEqual "Users may take it" (Just (ChangeableBy users 0x80000)) (rule (withEntry 0x80000 left))
+              `andThen` assertEqual "Users have every right to it" (Just (ChangeableBy users 0x10000000)) (rule (withEntry 0x10000000 left))
+              `andThen` assertEqual "Users may delete the directory itself, which a directory that holds the state directory cannot be, but which can be renamed away with it" (Just (ChangeableBy users 0x10000)) (rule (withEntry 0x10000 left))
+              `andThen` assertEqual "Administrators may delete it" Nothing (rule (left {dsDacl = fmap (<> [AllowEntry 0 0x10000 administratorsSid]) (dsDacl left)}))
+              `andThen` assertEqual "the list an install gives it with a group of build accounts" Nothing (rule (storeDirectorySecurity [other]))
+              `andThen` assertEqual "an account that does not resolve is refused as well" (Just (ChangeableBy other 0x40)) (rule (left {dsDacl = fmap (<> [AllowEntry 0 0x40 other]) (dsDacl left)}))
+              `andThen` assertEqual "the owner is not this rule's" Nothing (rule (DirSecurity (Just users) (dsDacl left)))
+              `andThen` assertEqual "the refusal names the directory, the account, the right and the state directory" (Just ("C:\\nix\\store lets S-1-5-32-545 change it, granting FILE_DELETE_CHILD, and it holds C:\\nix\\store\\.nova-nix, which the service is to keep: an account that can delete or rename an entry of the store's directory, delete the directory, or change its list or its owner, can replace what the service keeps in it, and only " <> rootTrustNames <> " may; remove that entry from its access list first")) (refusal (withEntry 0x40 left)),
     runTest "a file's other names are inside the root when each is in a directory the walk entered, by its whole file reference number" $
       let directories = Set.fromList [0x0001000000000005, 0x000100000000002A]
        in assertEqual "a name in each directory" True (linkedInside directories [0x0001000000000005, 0x000100000000002A])
@@ -733,6 +981,23 @@ command args = optCommand <$> parseArgs args
 commandAndStore :: [String] -> Either String (Command, Maybe FilePath)
 commandAndStore args = (\opts -> (optCommand opts, optStore opts)) <$> parseArgs args
 
+-- | The owner and list of a directory the user made as the access given:
+-- owned by the user, whose entries are 'userEntries'.
+userMadeSecurity :: Sid -> Sid -> DirAccess -> DirSecurity
+userMadeSecurity user users access = DirSecurity (Just user) (Just (userEntries user users access))
+
+-- | What a handover to the service leaves on a directory the user made as the
+-- access given, which an install makes in place ('madeDirectorySddl').
+leftByHandover :: Sid -> Sid -> DirAccess -> DirSecurity
+leftByHandover user users access = either (const made) (fromMaybe made) (handoverResult (handoverFor ToService user) made)
+  where
+    made = userMadeSecurity user users access
+
+-- | The entries a directory has that the user made as the access given, the
+-- user in the place of the service: Windows reads them back as these.
+userEntries :: Sid -> Sid -> DirAccess -> [AclEntry]
+userEntries user users access = [AllowEntry 0x3 fullControl account | account <- [user, localSystemSid, administratorsSid]] <> [AllowEntry 0x3 readAndExecute users | access /= ParentAccess]
+
 -- | The rights nova-nix gives the accounts that keep a store, and Users.
 fullControl, modify, readAndExecute, readControl :: Word32
 fullControl = 0x1F01FF
@@ -840,6 +1105,11 @@ stringOf = QC.listOf . QC.elements
 -- backslashes the quoting is about.
 commandCharacters :: [Char]
 commandCharacters = ['a', 'b', ' ', '\t', '"', '\\', '-']
+
+-- | What a directory's name may hold in a generated path: no separator, no
+-- colon and no dot.
+nameCharacters :: [Char]
+nameCharacters = ['a', 'Z', '0', ' ', '-', '_', '~']
 
 -- | What a path may hold, quotes aside.
 pathCharacters :: [Char]

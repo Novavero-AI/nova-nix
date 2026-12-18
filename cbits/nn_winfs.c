@@ -3465,6 +3465,13 @@ unsigned long nn_final_path(const wchar_t *path, wchar_t **final,
   return error;
 }
 
+unsigned long nn_node_final_path(void *node, wchar_t **final,
+                                 const char **failed) {
+  *final = NULL;
+  *failed = NULL;
+  return final_name((HANDLE)node, final, failed);
+}
+
 unsigned long nn_node_read(void *node, void **bytes, unsigned long *length,
                            const char **failed) {
   LARGE_INTEGER size;

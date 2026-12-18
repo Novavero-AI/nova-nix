@@ -1108,7 +1108,7 @@ jobs:
           $crowded = Join-Path $env:SystemDrive "$id-crowded"
           $crowdedStore = Join-Path $crowded 'store'
           $stray = Join-Path $crowded 'stray'
-          $missingStore = Join-Path $parent 'missing'
+          $besideStore = Join-Path $parent 'beside'
           $nowhereStore = Join-Path $env:SystemDrive "$id-nowhere\store"
           $linkRoot = Join-Path $env:SystemDrive "$id-link"
           $linkStore = Join-Path $linkRoot 'store'
@@ -2223,11 +2223,12 @@ jobs:
             Assert-Refused 'an install under a directory any user can change' $refused 'it is above'
             Assert-Match 'the refusal names the directory' $refused.Error ([regex]::Escape($loose))
             Assert-Unchanged 'the install under a directory any user can change' $snapshot
-            $refused = Invoke-Native $installed @('daemon', 'install', '--store', $missingStore)
-            Assert-Refused 'an install of a store that does not exist' $refused 'does not exist'
-            Assert-Match 'the refusal names the store' $refused.Error ([regex]::Escape($missingStore))
-            if (Test-Path -LiteralPath $missingStore) { throw "the refused install made $missingStore" }
-            Assert-Unchanged 'the install of a store that does not exist' $snapshot
+            $refused = Invoke-Native $installed @('daemon', 'install', '--store', $besideStore)
+            Assert-Refused 'an install of a store that does not exist, in a root that holds another store' $refused 'is not the store'
+            Assert-Match 'the refusal names the store that is there' $refused.Error ([regex]::Escape($store))
+            if ($refused.Error -match 'use the store once') { throw "the refusal sends the user to use the store once: $($refused.Error)" }
+            if (Test-Path -LiteralPath $besideStore) { throw "the refused install made $besideStore" }
+            Assert-Unchanged 'the install of a store that does not exist, in a root that holds another store' $snapshot
             $refused = Invoke-Native $installed @('daemon', 'install', '--store', $crowdedStore)
             Assert-Refused 'an install whose root holds more than the store' $refused 'is not the store'
             Assert-Match 'the refusal names the entry' $refused.Error ([regex]::Escape($stray))
