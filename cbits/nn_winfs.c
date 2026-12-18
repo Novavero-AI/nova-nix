@@ -1672,6 +1672,7 @@ unsigned long nn_node_entry(void *parent, const wchar_t *name, int mode,
                             void **node, const char **failed) {
   size_t chars = wcslen(name);
   int kind = mode & ~NN_ENTRY_EXACT_CASE;
+  int makes = kind == NN_ENTRY_CREATE || kind == NN_ENTRY_CREATE_DIRECTORY;
   ULONG options = NODE_OPEN_BASE_OPTIONS;
   UNICODE_STRING entry;
   HANDLE opened = NULL;
@@ -1685,7 +1686,8 @@ unsigned long nn_node_entry(void *parent, const wchar_t *name, int mode,
   }
   if (kind == NN_ENTRY_CREATE) {
     options |= FILE_NON_DIRECTORY_FILE;
-  } else if (kind == NN_ENTRY_OPEN_DIRECTORY) {
+  } else if (kind == NN_ENTRY_OPEN_DIRECTORY ||
+             kind == NN_ENTRY_CREATE_DIRECTORY) {
     options |= FILE_DIRECTORY_FILE;
   }
   /* NtCreateFile refuses the flag that keeps a file position without the
@@ -1701,9 +1703,9 @@ unsigned long nn_node_entry(void *parent, const wchar_t *name, int mode,
                       (mode & NN_ENTRY_EXACT_CASE) != 0 ? 0
                                                         : OBJ_CASE_INSENSITIVE,
                       (ACCESS_MASK)access,
-                      kind == NN_ENTRY_CREATE ? descriptor : NULL,
-                      kind == NN_ENTRY_CREATE ? FILE_CREATE : FILE_OPEN,
-                      options, &opened, failed);
+                      makes ? descriptor : NULL,
+                      makes ? FILE_CREATE : FILE_OPEN, options, &opened,
+                      failed);
   if (error == ERROR_SUCCESS) {
     *node = opened;
   }

@@ -10,8 +10,9 @@
 -- the service, which also logs each account on with the password the file
 -- holds, acts as it, and tries to create in the denied directories
 -- ('buildAccountsLogon'), and which reads the password file down a walk
--- that crosses a junction and offers the calls of that walk names that are
--- no one name of a directory ('buildAccountsWalk'), and reads and writes
+-- that crosses a junction, offers the calls of that walk names that are
+-- no one name of a directory and makes directories by name
+-- ('buildAccountsWalk'), and reads and writes
 -- the COM limits' values in a key of its own, never the machine's
 -- ('buildAccountsComKey').
 module Test.BuildAccounts
@@ -195,19 +196,21 @@ import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 #if defined(mingw32_HOST_OS)
 import Control.Exception (IOException, bracket_, finally, try)
-import Control.Monad (filterM, unless, void, when)
+import Control.Monad (filterM, join, unless, void, when)
+import Data.Bits ((.|.))
 import Data.List (isInfixOf)
 import qualified Nix.Daemon.BuildAccounts as Accounts
 import Nix.Daemon.ComLimit (MachineKey (..), limitValueName)
+import Nix.Store.Access (DirAccess (..), StoreAccounts (..), accessSddl, daclProtected, parseSecurityDescriptor)
 import Test.ComLimit (descriptorHeaderBytes, overreachingLimit)
 import Foreign.C.String (CString, CWString, withCWString)
 import Foreign.C.Types (CInt (..), CULong (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Marshal.Array (peekArray, withArray, withArrayLen)
 import Foreign.Marshal.Utils (withMany)
-import Foreign.Ptr (Ptr, nullPtr)
+import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
-import System.Directory (createDirectoryIfMissing, doesFileExist, doesPathExist, removeDirectoryLink, removePathForcibly)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, listDirectory, removeDirectoryLink, removePathForcibly)
 import qualified System.Process as Proc
 import Text.Read (readMaybe)
 #endif
@@ -2939,7 +2942,9 @@ buildAccountsWalkFlag = "--build-accounts-walk"
 -- It then asks the calls that open an entry of a directory and rename a
 -- file for names that are not one name of a directory, with a backslash, a
 -- slash or a colon in them or none at all, and for the names that are one,
--- which are not refused for it.
+-- which are not refused for it, and makes directories by name: one in a
+-- directory, one in a directory just made through its handle, and none
+-- where a directory, a file or a junction is.
 --
 -- It prints a line for each check, and exits with status 0 only when every
 -- one held.  The directory is removed afterwards, the junctions first, so
@@ -2950,7 +2955,7 @@ buildAccountsWalk args = case args of
   [scratch] -> do
     existing <- doesPathExist scratch
     when existing (putStrLn (buildAccountsWalkFlag <> ": " <> scratch <> " exists already") >> exitFailure)
-    checks <- ((<>) <$> walkChecks scratch <*> nameChecks scratch) `finally` removeWalkTrees scratch
+    checks <- (concat <$> sequence [walkChecks scratch, nameChecks scratch, madeDirectoryChecks scratch]) `finally` removeWalkTrees scratch
     mapM_ (\(label, held) -> putStrLn (buildAccountsWalkFlag <> ": " <> (if held then "ok " else "FAILED ") <> label)) checks
     unless (all snd checks) exitFailure
   _ -> putStrLn (buildAccountsWalkFlag <> ": expected the directory to make the trees in") >> exitFailure
@@ -2991,7 +2996,7 @@ makeJunction link target =
 
 -- | The junctions of the trees, which are removed as themselves.
 junctionsOf :: FilePath -> [FilePath]
-junctionsOf scratch = [storeLinkTree scratch </> walkStoreName, Accounts.stateDirectory (stateLinkTree scratch </> walkStoreName)]
+junctionsOf scratch = [storeLinkTree scratch </> walkStoreName, Accounts.stateDirectory (stateLinkTree scratch </> walkStoreName), madeTree scratch </> madeLinkName]
 
 -- | Remove the trees, each junction as itself first.
 removeWalkTrees :: FilePath -> IO ()
@@ -3027,6 +3032,128 @@ walkChecks scratch = do
       FilePresent _ -> True
       _ -> False
 
+-- | The directory the made-directory checks make in, and the directory its
+-- junction leads to.
+madeTree, madeTarget :: FilePath -> FilePath
+madeTree scratch = scratch </> "made"
+madeTarget scratch = scratch </> "made-target"
+
+-- | The names the made-directory checks make, and find taken: a directory
+-- made by its name, the outer and the inner directory of a pair, a
+-- directory that is there, a file that is there, and a junction.
+madeName, outerName, innerName, madeTakenDirectory, madeTakenFile, madeLinkName :: FilePath
+madeName = "by-name"
+outerName = "outer"
+innerName = "inner"
+madeTakenDirectory = "taken-directory"
+madeTakenFile = "taken-file"
+madeLinkName = "link"
+
+-- | The contents of the file the made-directory checks find in the way.
+madeFileContents :: BS.ByteString
+madeFileContents = "kept"
+
+-- | The descriptor, in SDDL, the made-directory checks give each directory:
+-- what an install gives a store's directory where the machine has no build
+-- accounts, written out here as the owner Administrators and the entries
+-- 'accessSddl' gives it, which an elevated process may assign as an owner.
+madeSddl :: Text
+madeSddl = "O:" <> sidText administratorsSid <> accessSddl (StoreAccounts novaNixServiceSid []) StoreAccess
+
+-- | What a directory is made for: reading its owner and access list, and its
+-- attributes.
+madeAccess :: CULong
+madeAccess = readControlAccess .|. fileReadAttributes
+
+-- | @READ_CONTROL@ (winnt.h), the right to read an entry's owner and access
+-- list.
+readControlAccess :: CULong
+readControlAccess = 0x20000
+
+-- | What making directories by name finds and does: a directory made in a
+-- directory has the owner and access list of the call that made it, one
+-- made inside it through its handle too, and a name that a directory, a
+-- file or a junction has is refused as taken with nothing changed, nothing
+-- made through the junction.
+madeDirectoryChecks :: FilePath -> IO [(String, Bool)]
+madeDirectoryChecks scratch = do
+  let tree = madeTree scratch
+  createDirectoryIfMissing True (tree </> madeTakenDirectory)
+  BS.writeFile (tree </> madeTakenDirectory </> victimName) madeFileContents
+  BS.writeFile (tree </> madeTakenFile) madeFileContents
+  createDirectoryIfMissing True (madeTarget scratch)
+  makeJunction (tree </> madeLinkName) (madeTarget scratch)
+  withNodeAt tree $ \parent -> withDescriptor madeSddl $ \descriptor -> do
+    byName <- makeDirectory parent madeName descriptor nodeDescriptor
+    nested <- join <$> makeDirectory parent outerName descriptor (\outer -> makeDirectory outer innerName descriptor nodeDescriptor)
+    innerThere <- doesDirectoryExist (tree </> outerName </> innerName)
+    heldBefore <- withEntry parent readControlAccess madeTakenDirectory nodeDescriptor
+    directoryTaken <- makeDirectory parent madeTakenDirectory descriptor (const (pure ()))
+    heldAfter <- withEntry parent readControlAccess madeTakenDirectory nodeDescriptor
+    contentsKept <- BS.readFile (tree </> madeTakenDirectory </> victimName)
+    fileTaken <- makeDirectory parent madeTakenFile descriptor (const (pure ()))
+    fileKept <- BS.readFile (tree </> madeTakenFile)
+    linkTaken <- makeDirectory parent madeLinkName descriptor (const (pure ()))
+    madeThrough <- listDirectory (madeTarget scratch)
+    linkStays <- doesDirectoryExist (tree </> madeLinkName)
+    pure
+      [ ("a directory made by its name has the owner and access list the call gave it", byName `holdsMade` isMade),
+        ("a directory made inside one just made, through its handle, has the owner and access list the call gave it", nested `holdsMade` isMade && innerThere),
+        ("making a directory where a directory is fails as taken and leaves it as it was", directoryTaken == Left errorAlreadyExists && heldAfter == heldBefore && contentsKept == madeFileContents),
+        ("making a directory where a file is fails as taken and leaves it as it was", fileTaken == Left errorAlreadyExists && fileKept == madeFileContents),
+        ("making a directory where a junction is fails as taken and makes nothing through it", linkTaken == Left errorAlreadyExists && null madeThrough && linkStays)
+      ]
+  where
+    holdsMade made holds = either (const False) holds made
+    isMade bytes = parseSecurityDescriptor bytes == Just (storeDirectorySecurity []) && daclProtected bytes && BS.take 2 (BS.drop controlOffset bytes) == protectedDaclControl
+
+-- | Where a self-relative descriptor holds its control word, and the word
+-- the descriptor of a made directory reads back with: self-relative, with a
+-- DACL, protected, as SDDL writes @D:P@.  A DACL the system marked as
+-- inherited as well would read back @D:PAI@, which a handover to the
+-- service does not leave on a directory.
+controlOffset :: Int
+controlOffset = 2
+
+protectedDaclControl :: BS.ByteString
+protectedDaclControl = BS.pack [0x04, 0x90]
+
+-- | @ERROR_ALREADY_EXISTS@ (winerror.h): what making an entry where the
+-- name is taken answers.
+errorAlreadyExists :: CULong
+errorAlreadyExists = 183
+
+-- | The self-relative security descriptor an SDDL text describes, run on by
+-- the action and released after it.
+withDescriptor :: Text -> (Ptr () -> IO a) -> IO a
+withDescriptor sddl action = withCWString (T.unpack sddl) $ \wide -> alloca $ \descriptorOut -> do
+  code <- c_descriptor_from_sddl wide descriptorOut
+  when (code /= 0) (ioError (userError ("reading the descriptor " <> T.unpack sddl <> " failed, error " <> show code)))
+  descriptor <- peek descriptorOut
+  action descriptor `finally` void (c_free_memory descriptor)
+
+-- | Make the directory called name in the directory whose handle is given,
+-- with the descriptor given, and run the action on the handle of the one
+-- made, closing it after; or the error that made none.
+makeDirectory :: Ptr () -> FilePath -> Ptr () -> (Ptr () -> IO a) -> IO (Either CULong a)
+makeDirectory parent name descriptor action = withCWString name $ \wide -> alloca $ \nodeOut -> alloca $ \failedOut -> do
+  code <- c_node_entry parent wide entryCreateDirectory madeAccess descriptor nodeOut failedOut
+  if code /= 0
+    then pure (Left code)
+    else do
+      node <- peek nodeOut
+      Right <$> (action node `finally` void (c_close_handle node))
+
+-- | The owner and access list of the node whose handle is given, as the
+-- bytes of the descriptor the system reads them as.
+nodeDescriptor :: Ptr () -> IO BS.ByteString
+nodeDescriptor node = alloca $ \descriptorOut -> alloca $ \lengthOut -> alloca $ \failedOut -> do
+  code <- c_node_security node descriptorOut lengthOut failedOut
+  when (code /= 0) (ioError (userError ("reading a node's descriptor failed, error " <> show code)))
+  descriptor <- peek descriptorOut
+  size <- peek lengthOut
+  BS.packCStringLen (castPtr descriptor, fromIntegral size) `finally` void (c_free_memory descriptor)
+
 -- | @ERROR_FILE_NOT_FOUND@ and @ERROR_INVALID_NAME@ (winerror.h): what the
 -- call answers for a name that is not there and for one that is no name of
 -- a directory.
@@ -3040,9 +3167,11 @@ fileReadAttributes, deleteAccess :: CULong
 fileReadAttributes = 0x80
 deleteAccess = 0x10000
 
--- | @NN_ENTRY_OPEN@ of nn_winfs.h: open an entry of either kind.
-entryOpen :: CInt
+-- | @NN_ENTRY_OPEN@ and @NN_ENTRY_CREATE_DIRECTORY@ of nn_winfs.h: open an
+-- entry of either kind, and make a directory.
+entryOpen, entryCreateDirectory :: CInt
 entryOpen = 0
+entryCreateDirectory = 3
 
 -- | The name of the file the name checks open and rename, and the name it
 -- is renamed to where the name is fit.
@@ -3128,6 +3257,16 @@ foreign import ccall safe "nn_node_entry"
 
 foreign import ccall safe "nn_node_rename"
   c_node_rename :: Ptr () -> Ptr () -> CWString -> Ptr CString -> IO CULong
+
+foreign import ccall safe "nn_descriptor_from_sddl"
+  c_descriptor_from_sddl :: CWString -> Ptr (Ptr ()) -> IO CULong
+
+foreign import ccall safe "nn_node_security"
+  c_node_security :: Ptr () -> Ptr (Ptr ()) -> Ptr CULong -> Ptr CString -> IO CULong
+
+-- Releases the memory the two calls above allocate.
+foreign import ccall unsafe "LocalFree"
+  c_free_memory :: Ptr () -> IO (Ptr ())
 
 -- Releases a handle the calls above opened.
 foreign import ccall unsafe "CloseHandle"

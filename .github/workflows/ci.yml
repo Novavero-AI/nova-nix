@@ -2514,7 +2514,12 @@ jobs:
               'a refused rename leaves the file where it was',
               'renaming to a name of the directory is made',
               'opening a name that is there opens it',
-              'opening a name that is not there is not found'
+              'opening a name that is not there is not found',
+              'a directory made by its name has the owner and access list the call gave it',
+              'a directory made inside one just made, through its handle, has the owner and access list the call gave it',
+              'making a directory where a directory is fails as taken and leaves it as it was',
+              'making a directory where a file is fails as taken and leaves it as it was',
+              'making a directory where a junction is fails as taken and makes nothing through it'
             )
             foreach ($result in $walkChecks) {
               Assert-Match "the walk of the build accounts, $result" $walk.Output ('(?m)^--build-accounts-walk: ok ' + [regex]::Escape($result) + '\r?$')
