@@ -1,45 +1,64 @@
-# nova-nix's implementation of the <nix/fetchurl.nix> interface.
+# The <nix/fetchurl.nix> expression: one URL, fetched by the builtin:fetchurl
+# builder, as a fixed-output derivation unless impure is set.
 #
-# Nix exposes a built-in fetcher expression under the search-path entry
-# <nix/fetchurl.nix>; nixpkgs' bootstrap imports it directly, so nova-nix
-# must provide one with the exact same interface and derivation output.
-# Every attribute below feeds the .drv ATerm, so the produced derivation
-# (and therefore its store path) byte-matches upstream Nix - this is
-# enforced by the parity CI job.  The argument names, default chains, and
-# derivation attributes are all fixed by that contract; only fetch one
-# thing at a time and let the fixed-output hash do the verifying.
+# What it accepts and what it derives are fixed from outside.  nixpkgs'
+# bootstrap calls it with these arguments, and the derivation it makes is
+# named by a store path every Nix implementation has to compute alike, so an
+# argument's name, its default and each attribute handed to derivation stay
+# as they are.
+let
+  # The hash a fetch is held to and the algorithm that names it.  An SRI hash
+  # carries its algorithm, so it records none.  The older arguments follow,
+  # strongest first, and sha256, which a fetch most often gives, stands when
+  # none is set.  The arguments are looked at one at a time, in this order,
+  # so a later one is not forced when an earlier one is set.
+  hashChoice =
+    arguments:
+    let
+      firstSet =
+        candidates:
+        if candidates == [ ] then
+          {
+            algo = "sha256";
+            value = arguments.sha256;
+          }
+        else
+          let
+            candidate = builtins.head candidates;
+          in
+          if candidate.value != "" then candidate else firstSet (builtins.tail candidates);
+    in
+    firstSet [
+      {
+        algo = "";
+        value = arguments.hash;
+      }
+      {
+        algo = "sha512";
+        value = arguments.sha512;
+      }
+      {
+        algo = "sha1";
+        value = arguments.sha1;
+      }
+      {
+        algo = "md5";
+        value = arguments.md5;
+      }
+    ];
+in
 {
-  system ? "", # ignored; kept for interface compatibility
+  system ? "", # accepted and not used
   url,
-  hash ? "", # an SRI hash
+  hash ? "",
 
-  # Pre-SRI hash arguments, still accepted everywhere in nixpkgs.
+  # The older hash arguments, each named for its algorithm.
   md5 ? "",
   sha1 ? "",
   sha256 ? "",
   sha512 ? "",
-  outputHash ?
-    if hash != "" then
-      hash
-    else if sha512 != "" then
-      sha512
-    else if sha1 != "" then
-      sha1
-    else if md5 != "" then
-      md5
-    else
-      sha256,
-  outputHashAlgo ?
-    if hash != "" then
-      ""
-    else if sha512 != "" then
-      "sha512"
-    else if sha1 != "" then
-      "sha1"
-    else if md5 != "" then
-      "md5"
-    else
-      "sha256",
+  outputHash ? (hashChoice { inherit hash md5 sha1 sha256 sha512; }).value,
+  outputHashAlgo ? (hashChoice { inherit hash md5 sha1 sha256 sha512; }).algo,
 
   executable ? false,
   unpack ? false,
@@ -47,15 +66,18 @@
   impure ? false,
 }:
 
+let
+  # An impure fetch has no hash to hold the result to.
+  hashAttrs = if impure then { __impure = true; } else { inherit outputHash outputHashAlgo; };
+in
 derivation (
   {
-    # Handled in-process by the Builder, not spawned as a subprocess
-    # (see Nix.Builder.runBuiltinFetchurl).
+    # The builtin runs inside nova-nix, so nothing is spawned.
     builder = "builtin:fetchurl";
 
-    # An unpacked output is a tree, and an executable one a file whose
-    # mode only a NAR records, so the fixed-output hash of either is
-    # taken over the NAR serialisation rather than the flat file bytes.
+    # A tree (unpack) or an executable file has a mode only a NAR records,
+    # so its hash is taken over the NAR, and any other output's over the
+    # file's bytes.
     outputHashMode = if unpack || executable then "recursive" else "flat";
 
     inherit
@@ -67,11 +89,12 @@ derivation (
 
     system = "builtin";
 
-    # The fetch is cheaper than copying the result between machines.
+    # Fetching is cheaper than copying the result from another machine.
     preferLocalBuild = true;
 
-    # Proxy configuration may legitimately vary between hosts without
-    # changing what gets fetched, so it is allowed through the env.
+    # Part of the derivation, so of its store path, which every Nix computes
+    # alike.  The builtin downloads from inside nova-nix, which reads its
+    # proxy from its own environment, so nothing reads these names here.
     impureEnvVars = [
       "http_proxy"
       "https_proxy"
@@ -80,9 +103,8 @@ derivation (
       "no_proxy"
     ];
 
-    # Tooling that prefetches (nix-prefetch-url and friends) reads the
-    # candidate URLs from this attribute.
+    # What a prefetching tool reads to learn where the file is.
     urls = [ url ];
   }
-  // (if impure then { __impure = true; } else { inherit outputHashAlgo outputHash; })
+  // hashAttrs
 )
