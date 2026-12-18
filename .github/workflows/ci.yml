@@ -1112,6 +1112,23 @@ jobs:
           $nowhereStore = Join-Path $env:SystemDrive "$id-nowhere\store"
           $linkRoot = Join-Path $env:SystemDrive "$id-link"
           $linkStore = Join-Path $linkRoot 'store'
+          # Stores an install makes: one of which every directory is made, and
+          # one whose root was made beforehand with the store's list and holds
+          # no store; and, of the stores it refuses to make, one below a
+          # directory that does not exist and one below a junction.
+          $freshRoot = Join-Path $env:SystemDrive "$id-fresh"
+          $freshStore = Join-Path $freshRoot 'store'
+          $freshState = Join-Path $freshStore '.nova-nix'
+          $installerRoot = Join-Path $env:SystemDrive "$id-installer"
+          $installerStore = Join-Path $installerRoot 'store'
+          $installerState = Join-Path $installerStore '.nova-nix'
+          # A short 8.3 name the installer's store is given, which no name of
+          # the volume's own is.
+          $shortStoreName = 'NVSTOR~1'
+          $aboveRoot = Join-Path $env:SystemDrive "$id-above"
+          $aboveStore = Join-Path $aboveRoot 'root\store'
+          $linkAbove = Join-Path $env:SystemDrive "$id-above-link"
+          $linkAboveStore = Join-Path $linkAbove 'root\store'
           $programFiles = Join-Path $env:ProgramFiles $id
           $percent = Join-Path $env:ProgramFiles "$id%"
           $bare = Join-Path $env:ProgramFiles "$id-bare"
@@ -1310,10 +1327,10 @@ jobs:
           # The store's directory as an install leaves it, whatever it had: owned by
           # Administrators, with a protected list that names the trusted accounts, the
           # groups of build accounts and Users, and the Low label.
-          function Assert-StoreDirectory([string]$Label, [string[]]$Trusted) {
-            Assert-Grants "$Label, the store's directory" $store ($Trusted + $builderGrants + @((New-Grant $users $readAndExecute)))
-            Assert-Owner "$Label, the store's directory" $store $administrators
-            $labelled = (icacls.exe $store) -join "`n"
+          function Assert-StoreDirectory([string]$Label, [string[]]$Trusted, [string]$Directory = $store) {
+            Assert-Grants "$Label, the store's directory" $Directory ($Trusted + $builderGrants + @((New-Grant $users $readAndExecute)))
+            Assert-Owner "$Label, the store's directory" $Directory $administrators
+            $labelled = (icacls.exe $Directory) -join "`n"
             if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
             Assert-Match "$Label, the store's directory carries the Low label" $labelled 'Mandatory Label\\Low Mandatory Level:\(NW\)'
           }
@@ -1348,6 +1365,19 @@ jobs:
             if (-not $list.Success) { throw "the access list of $Path is not an SDDL list with entries: $sddl" }
             return $list.Groups['flags'].Value
           }
+          # A directory's owner and access list as SDDL, less the entries of
+          # the groups of build accounts, whose SIDs differ from one install to
+          # the next: what two directories share when each was given the same
+          # owner and list, flags included.  The groups' SIDs are read first.
+          function Get-MadeForm([string]$Path) {
+            $sections = [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access
+            $form = (Get-Acl -LiteralPath $Path).GetSecurityDescriptorSddlForm($sections)
+            foreach ($pool in $pools) {
+              if (-not $pool.Sid) { throw "the SID of $($pool.Group) is not read" }
+              $form = [regex]::Replace($form, '\([^()]*;' + [regex]::Escape($pool.Sid) + '\)', '')
+            }
+            return $form
+          }
           function Get-Outside {
             return Get-Sddls @($outside, (Join-Path $outside 'kept.txt'))
           }
@@ -1369,6 +1399,21 @@ jobs:
             icacls $configFolder /setowner '*S-1-5-32-544' | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
           }
+          # A directory made by hand with a protected list of its own: SYSTEM
+          # and Administrators full control and Users read and execute, each
+          # passed down, and the grants given besides.  The list a drive's
+          # root passes down to a new folder differs between client and
+          # server editions of Windows and the runner image, so a case that
+          # refuses a directory for one entry makes the list that has it.
+          function New-ListedDirectory([string]$Path, [string[]]$Grants = @()) {
+            New-Item -ItemType Directory -Path $Path | Out-Null
+            icacls $Path /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            foreach ($grant in $Grants) {
+              icacls $Path /grant $grant | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            }
+          }
           function Get-Snapshot {
             return (Get-Sddls @($parent, $store, $state, $seededPath)) + "`n" + (Get-Outside) + "`n" + (Get-BuildState) + "`n" + (Get-ConfigState)
           }
@@ -1378,9 +1423,9 @@ jobs:
             "ok    $Label changed no access list, made no build account and registered no service"
           }
 
-          function Get-StorePath([string]$Printed, [string]$Name) {
+          function Get-StorePath([string]$Printed, [string]$Name, [string]$Directory = $store) {
             if ($Printed -match "(?<base>[0-9a-df-np-sv-z]{32}-$Name)") {
-              return Join-Path $store $Matches['base']
+              return Join-Path $Directory $Matches['base']
             }
             throw "nova-nix printed $Printed, which names no $Name in the store"
           }
@@ -2067,8 +2112,8 @@ jobs:
           # The password of each account from the file, by the account's name,
           # which holds a line for each, the first pool's accounts first, with its
           # name, a tab and a password of its own.
-          function Read-Passwords([string]$Label, [int[]]$Counts) {
-            $lines = @([IO.File]::ReadAllLines($passwordFile))
+          function Read-Passwords([string]$Label, [int[]]$Counts, [string]$File = $passwordFile) {
+            $lines = @([IO.File]::ReadAllLines($File))
             $total = ($Counts | Measure-Object -Sum).Sum
             if ($lines.Count -ne $total) { throw "$Label wrote $($lines.Count) lines to the password file, not $total" }
             $passwords = [ordered]@{}
@@ -2096,9 +2141,9 @@ jobs:
           # The password file is open to SYSTEM and Administrators in full and to
           # the service to read, to no one else, in a protected list, and
           # Administrators own it.
-          function Assert-PasswordFile([string]$Label) {
-            Assert-Grants "the password file after $Label" $passwordFile @((New-Grant $administrators $fullControl), (New-Grant $system $fullControl), (New-Grant $account $fileGenericRead))
-            Assert-Owner "the password file after $Label" $passwordFile $administrators
+          function Assert-PasswordFile([string]$Label, [string]$File = $passwordFile) {
+            Assert-Grants "the password file after $Label" $File @((New-Grant $administrators $fullControl), (New-Grant $system $fullControl), (New-Grant $account $fileGenericRead))
+            Assert-Owner "the password file after $Label" $File $administrators
           }
 
           # None of the passwords is in any of the texts.
@@ -2140,8 +2185,9 @@ jobs:
             Assert-Owner 'the directory made under Program Files' $programFiles $administrators
             Copy-Item -LiteralPath $exe -Destination $installed
             Copy-Item -LiteralPath $helperBuilt -Destination (Join-Path $programFiles $helperName)
+            New-Item -ItemType Directory -Path $percent | Out-Null
+            New-ListedDirectory $weak @('*S-1-5-32-545:(M)')
             foreach ($directory in $percent, $weak) {
-              New-Item -ItemType Directory -Path $directory | Out-Null
               Copy-Item -LiteralPath $exe -Destination (Join-Path $directory 'nova-nix.exe')
             }
 
@@ -2160,6 +2206,12 @@ jobs:
             New-Item -ItemType HardLink -Path $hardLink -Value $seededPath | Out-Null
             $outsideLink = Join-Path $store 'outside-name'
             New-Item -ItemType HardLink -Path $outsideLink -Value (Join-Path $outside 'kept.txt') | Out-Null
+            # Each root below holds the one defect its case refuses a store
+            # for: Users can change $loose, Users can add folders to $open,
+            # and $crowded holds an entry beside the store.
+            New-ListedDirectory $loose @('*S-1-5-32-545:(M)')
+            New-ListedDirectory $open @('*S-1-5-32-545:(CI)(AD)')
+            New-ListedDirectory $crowded
             foreach ($directory in $looseStore, $openStore, $crowdedStore, $stray) {
               New-Item -ItemType Directory -Path $directory -Force | Out-Null
             }
@@ -2229,6 +2281,40 @@ jobs:
             if ($refused.Error -match 'use the store once') { throw "the refusal sends the user to use the store once: $($refused.Error)" }
             if (Test-Path -LiteralPath $besideStore) { throw "the refused install made $besideStore" }
             Assert-Unchanged 'the install of a store that does not exist, in a root that holds another store' $snapshot
+            $refused = Invoke-Native $installed @('daemon', 'install', '--store', $aboveStore)
+            Assert-Refused 'an install of a store whose root is below a directory that does not exist' $refused 'an install makes no directory above the root'
+            Assert-Match 'the refusal names the directory that is missing' $refused.Error ([regex]::Escape($aboveRoot))
+            if (Test-Path -LiteralPath $aboveRoot) { throw "the refused install made $aboveRoot" }
+            Assert-Unchanged 'the install of a store whose root is below a directory that does not exist' $snapshot
+            # A junction that leads out, below which a store's root is to be
+            # made, which the install refuses as a symlink in upstream's words
+            # whatever its list is, since the install opens the directories of
+            # the store by path.  Nothing is made through it.  An
+            # extended-length path is refused as it is given.
+            New-Item -ItemType Junction -Path $linkAbove -Value $outside | Out-Null
+            try {
+              $refused = Invoke-Native $installed @('daemon', 'install', '--store', $linkAboveStore)
+              Assert-Refused 'an install of a store whose root is to be made below a junction' $refused 'is a symlink; this is not allowed for the Nix store and its parent directories'
+              Assert-Match 'the refusal names the junction' $refused.Error ('the path "' + [regex]::Escape($linkAbove) + '" is a symlink')
+              Assert-Match 'the refusal says a junction counts as a symlink' $refused.Error 'nova-nix counts a junction, a volume mount point and a drive letter made by subst or net use as a symlink'
+              if (@(Get-ChildItem -LiteralPath $outside -Force | Where-Object { $_.Name -ne 'kept.txt' }).Count -ne 0) { throw 'the refused install made something through the junction' }
+              Assert-Unchanged 'the install of a store whose root is to be made below a junction' $snapshot
+            } finally {
+              [IO.Directory]::Delete($linkAbove)
+            }
+            $refused = Invoke-Native $installed @('daemon', 'install', '--store', ('\\?\' + $store))
+            Assert-Refused 'an install of a store given as an extended-length path' $refused 'is not a path that begins with a drive letter'
+            Assert-Unchanged 'the install of a store given as an extended-length path' $snapshot
+            # A part that ends in a space, which Windows keeps in a middle
+            # part of a path and drops from the last, is refused naming it.
+            # Start-Process joins its arguments with spaces and does not
+            # quote them, so the path carries its own quotes.
+            $spacedPart = (Split-Path -Leaf $freshRoot) + ' '
+            $spacedStore = '"' + (Join-Path (Join-Path $env:SystemDrive $spacedPart) 'store') + '"'
+            $refused = Invoke-Native $installed @('daemon', 'install', '--store', $spacedStore)
+            Assert-Refused 'an install of a store whose path has a part that ends in a space' $refused ([regex]::Escape('has a part, "' + $spacedPart + '"'))
+            if (Test-Path -LiteralPath $freshRoot) { throw "the refused install made $freshRoot" }
+            Assert-Unchanged 'the install of a store whose path has a part that ends in a space' $snapshot
             $refused = Invoke-Native $installed @('daemon', 'install', '--store', $crowdedStore)
             Assert-Refused 'an install whose root holds more than the store' $refused 'is not the store'
             Assert-Match 'the refusal names the entry' $refused.Error ([regex]::Escape($stray))
@@ -2251,6 +2337,10 @@ jobs:
                 Assert-Match 'the refusal gives the comment of that group' $refused.Error 'made by hand'
                 Assert-Match 'the refusal gives the comment that marks a group as nova-nix' $refused.Error ([regex]::Escape($groupComment))
                 Assert-Unchanged "the install beside the group $groupName that nova-nix did not make" $snapshot
+                $refused = Invoke-Native $installed @('daemon', 'install', '--store', $freshStore)
+                Assert-Refused "an install of a store that does not exist beside the group $groupName that nova-nix did not make" $refused "a local group named $groupName exists that nova-nix did not make"
+                if (Test-Path -LiteralPath $freshRoot) { throw "the install refused for the group $groupName made $freshRoot" }
+                Assert-Unchanged "the install of a store that does not exist beside the group $groupName" $snapshot
               } finally {
                 Remove-LocalGroup -Name $groupName
               }
@@ -2505,7 +2595,23 @@ jobs:
             # check of the handover in front of it, does not open through a
             # junction in the place of the store directory or of the state
             # directory, and the calls that open and rename an entry of a
-            # directory refuse each name that is a path or a stream.
+            # directory refuse each name that is a path or a stream.  The
+            # directories made by name have the owner and list the install
+            # gives, and a handover of a store refuses, with nothing of the
+            # store changed, a store directory or a root that is another
+            # directory since its check, one that another account owns, and a
+            # store directory in a drive's root that has the list the root
+            # passes down.  A state directory missing from a store directory
+            # that is there is made through its handle, and one replaced after
+            # the check is refused before the pool in it is touched; the
+            # slots a build set aside are given back through the pool's
+            # handle.  A store directory that lets another account delete its
+            # entries, or lets one delete it, is refused.  The path of a
+            # store is refused for a drive that does not exist, a drive made by
+            # subst, a junction above the root, an extended-length spelling and
+            # a part that ends in a space or a dot; a store named by short 8.3
+            # names is the store the long names name, and a junction on a path
+            # keeps its name.
             $walk = Invoke-Native $suite @('--build-accounts-walk', $walkScratch)
             if ($walk.ExitCode -ne 0) { throw "the walk of the build accounts exited $($walk.ExitCode)" }
             $walkChecks = @(
@@ -2520,14 +2626,53 @@ jobs:
               'a directory made inside one just made, through its handle, has the owner and access list the call gave it',
               'making a directory where a directory is fails as taken and leaves it as it was',
               'making a directory where a file is fails as taken and leaves it as it was',
-              'making a directory where a junction is fails as taken and makes nothing through it'
+              'making a directory where a junction is fails as taken and makes nothing through it',
+              'a store that does not exist is made by a handover, each directory inside the one before',
+              'a store whose directory is missing from its root is found to make it',
+              'a failure after the install made directories names them, says they stay and belong to the service, and says what hands them back',
+              'a store directory that appears after the check is refused, with advice to inspect it and remove it',
+              'a store directory that appears after the check is neither handed over nor given a state directory',
+              'a store directory whose owner changed since the check is refused before what it holds is handed over',
+              "a root that another directory has replaced since the check is refused before the store's directory is made in it",
+              'a store directory missing from a drive root is found to make with its root',
+              'a store directory that appears in a drive root after the check is refused, with advice to inspect it and remove it',
+              'a store directory in a drive root that appears after the check is left as it was, with nothing made in it',
+              'a store directory that another account owns is refused by the check, naming the account',
+              "a store directory that Administrators own is refused by the check for the list the drive's root passed down to it",
+              'a store directory in a drive root that has a list of its own is accepted by the check',
+              'a store directory in a drive root that another directory has replaced since the check is refused before anything is made in it',
+              'a store directory in a drive root that the install made is accepted by the check on a run again',
+              'a state directory missing from a store directory that is there is found to make by itself',
+              "a state directory missing from a store directory that is there is made through the store directory's handle",
+              'a store directory that is gone since the check is refused as gone, with nothing made',
+              'a store directory that lets another account delete its entries is refused by the check, naming the account, the right and the state directory',
+              'a store directory that no longer lets another account delete its entries is accepted by the check again',
+              "the slots set aside are given back through the pool's handle, and the rest of the pool is handed over",
+              'a state directory that another directory has replaced since the check is refused before its pool is touched',
+              'a drive no volume has is refused by the check as a drive that does not exist',
+              "a drive made by subst is refused by the check as a symlink, in upstream's words, with where it leads",
+              "a junction above the store's root is refused by the check as a symlink, naming it, and nothing is made through it",
+              "a state directory that is a junction is refused by the check, since the service never opens it through a link",
+              'an extended-length path is refused by the check as given',
+              "a store directory that lets another account delete it is refused by the check, naming the account, the right and the state directory, since it can be renamed away with the state directory in it",
+              "a store is made, and the volume gives its root and directory short 8.3 names to check it by",
+              "the short 8.3 names of a store's root and directory are spelled as the long names they stand for",
+              'a store whose directory is named by its short 8.3 name is found whole by the check, with nothing to make',
+              'a store whose directory is named by its short 8.3 names is handed over as the store the long names name, and no directory is made under a short name',
+              'a junction on a path keeps its name when the path is spelled by the names of its volume',
+              'a path on a drive no volume has is spelled as it was given',
+              'a store whose path has a part that ends in a space is refused by the check, naming the part',
+              'a store whose path has a part that ends in two dots is refused by the check, naming the part',
+              'a store whose directory has a name that ends in a space is refused by the check, naming the part, and nothing is made'
             )
             foreach ($result in $walkChecks) {
               Assert-Match "the walk of the build accounts, $result" $walk.Output ('(?m)^--build-accounts-walk: ok ' + [regex]::Escape($result) + '\r?$')
             }
             $refusedNames = [regex]::Matches($walk.Output, '(?m)^--build-accounts-walk: ok (opening|renaming to) .* is an invalid name\r?$').Count
             if ($refusedNames -ne $walkInvalidNames) { throw "the walk of the build accounts refused $refusedNames names, not $walkInvalidNames" }
-            if (Test-Path -LiteralPath $walkScratch) { throw 'the walk of the build accounts left its trees' }
+            foreach ($left in @($walkScratch, "$walkScratch-rooted", "$walkScratch-drive", "$walkScratch-subst", "$walkScratch-spelled")) {
+              if (Test-Path -LiteralPath $left) { throw "the walk of the build accounts left $left" }
+            }
 
             # The calls that read and write a COM limit's value, run on a key
             # made for the check and never on the machine's own, for each
@@ -2615,6 +2760,13 @@ jobs:
 
             # The build accounts the install made.
             Read-PoolSids
+            # The owner and list a handover left on the parent and the state
+            # directory, which a directory the install makes is compared with
+            # below.  The store's directory is not among them: the install gives
+            # it the layout of a service's store afterwards, so what it is made
+            # with is checked by the walk of the build accounts, which reads it
+            # back before that.
+            $handedForms = [ordered]@{ 'the root' = Get-MadeForm $parent; 'the state directory' = Get-MadeForm $state }
             Assert-BuildAccounts 'the install' $defaultCounts
             Assert-GroupRights 'the install'
             Assert-ServicePrivileges 'the install' $true
@@ -3497,6 +3649,124 @@ jobs:
             if ($nowhere.Output -match 'handed back') { throw "daemon uninstall of a store that does not exist handed something back: $($nowhere.Output)" }
             if ($nowhere.Output -match 'build accounts') { throw "daemon uninstall with no build accounts removed some: $($nowhere.Output)" }
             Assert-Match 'an uninstall of a store that does not exist has nothing to hand back' $nowhere.Output 'is not installed'
+
+            # An install onto a store that does not exist makes the root, the
+            # store's directory and the state directory for the service, each
+            # with the owner and access list a handover leaves on one the user
+            # made, and the service makes the database when it starts.
+            $freshInstall = Invoke-Native $installed @('daemon', 'install', '--store', $freshStore, '--build-accounts', "$fewerAccounts", '--fixed-output-accounts', "$fewerFixedOutputAccounts")
+            if ($freshInstall.ExitCode -ne 0) { throw "the daemon install onto a store that does not exist failed with $($freshInstall.ExitCode): $($freshInstall.Error)" }
+            Assert-Match 'the install onto a store that does not exist registers the service' $freshInstall.Output '^Registered the service nova-nix'
+            Assert-Match 'the install says what it made and who can change it' $freshInstall.Output ('(?m)^Made ' + [regex]::Escape($freshRoot) + ', ' + [regex]::Escape($freshStore) + ' and ' + [regex]::Escape($freshState) + ' for the service\. Only the service, SYSTEM and Administrators can change them, except that the build accounts'' groups can create entries in ' + [regex]::Escape($freshStore) + '\.\r?$')
+            Assert-Match 'the install has nothing in the store to hand over' $freshInstall.Output '(?m)^0 entries of the store'
+            Read-PoolSids
+            Assert-Grants 'the root the install made' $freshRoot $trusted
+            Assert-Owner 'the root the install made' $freshRoot $administrators
+            Assert-StoreDirectory 'the install onto a store that does not exist' $trusted $freshStore
+            Assert-Grants 'the state directory the install made' $freshState ($trusted + @((New-Grant $users $readAndExecute)))
+            Assert-Owner 'the state directory the install made' $freshState $administrators
+            Assert-BuildAccounts 'the install onto a store that does not exist' $fewerCounts
+            $freshPasswordFile = Join-Path $freshState 'build-account-passwords'
+            [void](Read-Passwords 'the install onto a store that does not exist' $fewerCounts $freshPasswordFile)
+            Assert-PasswordFile 'the install onto a store that does not exist' $freshPasswordFile
+            $madeForms = [ordered]@{ 'the root' = Get-MadeForm $freshRoot; 'the state directory' = Get-MadeForm $freshState }
+            foreach ($form in $handedForms.Keys) {
+              if ($madeForms[$form] -cne $handedForms[$form]) { throw "$form the install made has the owner and list $($madeForms[$form]), not $($handedForms[$form]), which a handover left" }
+              Assert-Match "$form the install made is owned by Administrators, in a protected list" $madeForms[$form] '^O:BAD:P\('
+              "ok    $form the install made has the owner and access list, flags included, that a handover leaves"
+            }
+
+            # The service starts on what was made, makes its database and
+            # builds for a trusted user.
+            Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName" -Name Environment -Type MultiString -Value @('NIX_CONFIG=substituters =')
+            sc.exe start $serviceName | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc start failed with $LASTEXITCODE" }
+            Wait-ServiceStatus 'Running'
+            $freshExpr = Join-Path $env:RUNNER_TEMP 'fresh-build.nix'
+            [IO.File]::WriteAllText($freshExpr, 'derivation { name = "fresh-built"; system = builtins.currentSystem; builder = "cmd.exe"; args = [ "/c" "echo built in a store the install made>%out%" ]; }')
+            $freshBuilt = Invoke-Native $exe @('build', '--store', 'daemon', '--no-out-link', $freshExpr)
+            if ($freshBuilt.ExitCode -ne 0) { throw "build through the service in the store the install made exited $($freshBuilt.ExitCode)" }
+            $freshPath = Get-StorePath (($freshBuilt.Output -split "`n")[-1]) 'fresh-built' $freshStore
+            if ((Get-Content -Raw -LiteralPath $freshPath).Trim() -ne 'built in a store the install made') { throw "$freshPath does not hold what was built" }
+            Assert-Owner $freshPath $freshPath $account
+            $freshDatabase = Join-Path $freshState 'db.sqlite'
+            if (-not (Test-Path -LiteralPath $freshDatabase)) { throw "the service made no database at $freshDatabase" }
+            if ((Get-Allowed $freshDatabase) -contains $runner) { throw "$freshDatabase names $runner" }
+            if ((Get-Allowed $freshDatabase) -notcontains $account) { throw "$freshDatabase does not name $account" }
+            "ok    the service started in the store the install made, made its database and built in it"
+
+            # The uninstall gives what the install made to the account that
+            # runs it, and the store is used directly again.
+            $freshRemoved = Invoke-Native $installed @('daemon', 'uninstall')
+            if ($freshRemoved.ExitCode -ne 0) { throw "daemon uninstall of the store the install made failed with $($freshRemoved.ExitCode)" }
+            Wait-ServiceGone 'the uninstall of the store the install made'
+            Assert-NoBuildAccounts 'the uninstall of the store the install made'
+            if (Test-Path -LiteralPath $freshPasswordFile) { throw 'the uninstall left the password file in the store the install made' }
+            Assert-Grants 'the root the install made, after the uninstall' $freshRoot $handedBack
+            Assert-Grants 'the store the install made, after the uninstall' $freshStore ($handedBack + @((New-Grant $users $readAndExecute)))
+            Assert-Grants 'the state directory the install made, after the uninstall' $freshState ($handedBack + @((New-Grant $users $readAndExecute)))
+            Assert-Owner $freshPath $freshPath $runner
+            if ((Get-Allowed $freshDatabase) -contains $account -or (Get-Allowed $freshDatabase) -notcontains $runner) { throw "$freshDatabase does not name $runner in place of $account after the uninstall" }
+            $freshAgain = Invoke-Native $exe @('eval', '--read-write-mode', '--store', $freshStore, $seedExpr)
+            if ($freshAgain.ExitCode -ne 0) { throw "this user cannot use the store the install made directly again: $($freshAgain.ExitCode): $($freshAgain.Error)" }
+            'ok    the store the install made is the runner''s again, and usable directly'
+
+            # A root with the store's list that holds no store: the install
+            # makes the store's directory and the state directory in it, and
+            # hands the root over like any other, with the service in place of
+            # this account.
+            New-Item -ItemType Directory -Path $installerRoot | Out-Null
+            icacls $installerRoot /inheritance:r /grant:r ('{0}:(OI)(CI)F' -f $runner) '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            $inRoot = Invoke-Native $installed @('daemon', 'install', '--store', $installerStore, '--build-accounts', "$fewerAccounts", '--fixed-output-accounts', "$fewerFixedOutputAccounts")
+            if ($inRoot.ExitCode -ne 0) { throw "the daemon install onto a store in an existing root failed with $($inRoot.ExitCode): $($inRoot.Error)" }
+            Assert-Match 'the install says it made the store and the state directory, and not the root' $inRoot.Output ('(?m)^Made ' + [regex]::Escape($installerStore) + ' and ' + [regex]::Escape($installerState) + ' for the service\. Only the service, SYSTEM and Administrators can change them, except that the build accounts'' groups can create entries in ' + [regex]::Escape($installerStore) + '\.\r?$')
+            Read-PoolSids
+            Assert-Grants 'the root that was there' $installerRoot ($trusted + @((New-Grant $users $readAndExecute)))
+            Assert-StoreDirectory 'the install in a root that was there' $trusted $installerStore
+            Assert-Grants 'the state directory made in a root that was there' $installerState ($trusted + @((New-Grant $users $readAndExecute)))
+            $inRootForms = [ordered]@{ 'the state directory' = Get-MadeForm $installerState }
+            foreach ($form in $inRootForms.Keys) {
+              if ($inRootForms[$form] -cne $handedForms[$form]) { throw "$form made in a root that was there has the owner and list $($inRootForms[$form]), not $($handedForms[$form]), which a handover left" }
+              "ok    $form made in a root that was there has the owner and access list, flags included, that a handover leaves"
+            }
+            $inRootRemoved = Invoke-Native $installed @('daemon', 'uninstall', '--store', $installerStore)
+            if ($inRootRemoved.ExitCode -ne 0) { throw "daemon uninstall of the store made in a root that was there failed with $($inRootRemoved.ExitCode)" }
+            Assert-NoBuildAccounts 'the uninstall of the store made in a root that was there'
+            Assert-Grants 'the root that was there, after the uninstall' $installerRoot ($handedBack + @((New-Grant $users $readAndExecute)))
+            $inRootAgain = Invoke-Native $exe @('eval', '--read-write-mode', '--store', $installerStore, $seedExpr)
+            if ($inRootAgain.ExitCode -ne 0) { throw "this user cannot use the store made in a root that was there directly again: $($inRootAgain.ExitCode): $($inRootAgain.Error)" }
+            'ok    the store made in a root that was there is the runner''s again, and usable directly'
+
+            # A store whose state directory alone is missing: the install makes
+            # it through the store directory's handle.
+            Remove-Item -LiteralPath $installerState -Recurse -Force
+            $stateOnly = Invoke-Native $installed @('daemon', 'install', '--store', $installerStore, '--build-accounts', "$fewerAccounts", '--fixed-output-accounts', "$fewerFixedOutputAccounts")
+            if ($stateOnly.ExitCode -ne 0) { throw "the daemon install onto a store whose state directory is missing failed with $($stateOnly.ExitCode): $($stateOnly.Error)" }
+            Assert-Match 'the install says it made the state directory alone' $stateOnly.Output ('(?m)^Made ' + [regex]::Escape($installerState) + ' for the service\. Only the service, SYSTEM and Administrators can change it\.\r?$')
+            Read-PoolSids
+            Assert-Grants 'the state directory made in a store that was there' $installerState ($trusted + @((New-Grant $users $readAndExecute)))
+            if ((Get-MadeForm $installerState) -cne $handedForms['the state directory']) { throw 'the state directory made in a store that was there does not have the owner and list a handover leaves' }
+            $stateOnlyRemoved = Invoke-Native $installed @('daemon', 'uninstall', '--store', $installerStore)
+            if ($stateOnlyRemoved.ExitCode -ne 0) { throw "daemon uninstall of the store whose state directory the install made failed with $($stateOnlyRemoved.ExitCode)" }
+            Assert-NoBuildAccounts 'the uninstall of the store whose state directory the install made'
+            'ok    the state directory made in a store that was there is the service''s, and handed back by the uninstall'
+
+            # A store named by a short 8.3 name is the store its long name
+            # names: the service is registered for the long path, nothing is
+            # made under the short name, and the uninstall by the short name
+            # hands the store back.
+            fsutil file setshortname $installerStore $shortStoreName
+            if ($LASTEXITCODE -ne 0) { throw "fsutil file setshortname failed with $LASTEXITCODE" }
+            $shortStore = Join-Path $installerRoot $shortStoreName
+            $byShortName = Invoke-Native $installed @('daemon', 'install', '--store', $shortStore, '--build-accounts', "$fewerAccounts", '--fixed-output-accounts', "$fewerFixedOutputAccounts")
+            if ($byShortName.ExitCode -ne 0) { throw "the daemon install of a store named by its short name failed with $($byShortName.ExitCode): $($byShortName.Error)" }
+            Assert-Match 'the install of a store named by its short name registers the service for the long name' $byShortName.Output ('(?m)^Registered the service ' + [regex]::Escape($serviceName) + ', which runs the daemon for the store ' + [regex]::Escape($installerStore) + ' as ')
+            if ((@(Get-ChildItem -LiteralPath $installerRoot -Force | ForEach-Object { $_.Name }) -join '|') -cne (Split-Path -Leaf $installerStore)) { throw "the install of a store named by its short name left $installerRoot holding more than the store" }
+            $byShortNameRemoved = Invoke-Native $installed @('daemon', 'uninstall', '--store', $shortStore)
+            if ($byShortNameRemoved.ExitCode -ne 0) { throw "daemon uninstall of a store named by its short name failed with $($byShortNameRemoved.ExitCode): $($byShortNameRemoved.Error)" }
+            Assert-NoBuildAccounts 'the uninstall of a store named by its short name'
+            'ok    a store named by a short 8.3 name is registered, kept and handed back as the store its long name names'
           } catch {
             # The service's state and what it logged, for a failure that
             # leaves no other trace of the service.
@@ -3546,7 +3816,8 @@ jobs:
             # not follow it.
             if ([IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
             if ([IO.Directory]::Exists($linkStore)) { [IO.Directory]::Delete($linkStore) }
-            Remove-Item -LiteralPath $parent, $linkRoot, $outside, $stateAside, $walkScratch, $work, $weak, $loose, $open, $crowded, $programFiles, $percent, $bare, $loosened, $configFolder, $secretKeyFile, $scratch -Recurse -Force -ErrorAction SilentlyContinue
+            if ([IO.Directory]::Exists($linkAbove)) { [IO.Directory]::Delete($linkAbove) }
+            Remove-Item -LiteralPath $parent, $linkRoot, $freshRoot, $installerRoot, $aboveRoot, $outside, $stateAside, $walkScratch, "$walkScratch-rooted", "$walkScratch-drive", "$walkScratch-subst", $work, $weak, $loose, $open, $crowded, $programFiles, $percent, $bare, $loosened, $configFolder, $secretKeyFile, $scratch -Recurse -Force -ErrorAction SilentlyContinue
           }
 
       # The account checks remove the accounts, the group and the test
