@@ -3538,8 +3538,8 @@ testStoreAccessIO = do
           let folder = base </> "nix"
               file = folder </> "nix.conf"
               contents = "trusted-users = root\nsandbox = true\n"
-              linked = base </> "linked"
-              target = base </> "target"
+              linked = folder </> "linked"
+              target = folder </> "target"
               directory = folder </> "directory"
           createSystemConfigFolder folder
           BS.writeFile file contents
