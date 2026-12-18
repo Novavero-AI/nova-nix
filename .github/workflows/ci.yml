@@ -455,6 +455,16 @@ jobs:
       - name: Let the instrumented sandbox helper make namespaces
         uses: ./.github/actions/sandbox-helper
 
+      # The derivation fixtures the suite's derivation groups read, as the
+      # build job fetches them, so the sanitized executable runs
+      # cli/derivation-show too.
+      - name: Fetch upstream's derivation fixtures
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/nix-derivation-fixtures"
+          .github/nix-fixtures/fetch-derivations.sh "$dir"
+          echo "NOVA_NIX_TEST_DERIVATION_DIR=$dir" >> "$GITHUB_ENV"
+
       # detect_leaks=0: LeakSanitizer would report the GHC RTS's deliberate
       # process-lifetime allocations, not cbits defects - the arena's
       # bulk-free discipline is exercised by the suite itself.
@@ -684,6 +694,21 @@ jobs:
             exit 1
           fi
           echo "NOVA_NIX_TEST_WORKER_PROTOCOL_DIR=$dir/src/libstore-tests/data/worker-protocol" >> "$GITHUB_ENV"
+
+      # Upstream's derivation fixtures, LGPL-2.1 and so fetched rather than
+      # kept here, at the release whose derivations the tests were written
+      # against.  The suite's derivation-goldens, derivation-refusals and
+      # cli/derivation-show groups read the directory this names and skip
+      # where it is not named.
+      # RUNNER_TEMP is a Windows path with backslashes there, which the
+      # suite and Git Bash's tools both read once it is written with slashes.
+      - name: Fetch upstream's derivation fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="${RUNNER_TEMP//\\//}/nix-derivation-fixtures"
+          .github/nix-fixtures/fetch-derivations.sh "$dir"
+          echo "NOVA_NIX_TEST_DERIVATION_DIR=$dir" >> "$GITHUB_ENV"
 
       # The suite runs directly rather than through cabal test, which
       # reports a suite killed by a signal as a bare FAIL: its exit status
