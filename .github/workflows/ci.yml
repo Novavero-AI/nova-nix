@@ -1412,11 +1412,14 @@ jobs:
             }
           }
           # What the registry holds for the COM limits, as one text to compare:
-          # each value's bytes, or that it is absent.
+          # each value's descriptor as SDDL, which names its owner, its group
+          # and its entries in their order, or that it is absent.  The bytes
+          # are not compared: Windows' DCOM service saves a limit that changes
+          # again in a layout of its own, the same entries at other offsets.
           function Get-ComLimits {
             $lines = foreach ($limit in $comLimits) {
               $bytes = Get-ComBytes $limit
-              if ($null -eq $bytes) { "$($limit.Name): absent" } else { "$($limit.Name): $([BitConverter]::ToString($bytes))" }
+              if ($null -eq $bytes) { "$($limit.Name): absent" } else { "$($limit.Name): $((New-Object System.Security.AccessControl.RawSecurityDescriptor($bytes, 0)).GetSddlForm('All'))" }
             }
             return $lines -join "`n"
           }
@@ -1892,7 +1895,7 @@ jobs:
             $denialsAfter = Get-Sddls ($denials | ForEach-Object { $_.Path })
             if ($denialsAfter -ne $denialsBefore) { throw "$Label left the access lists of the four directories changed; before:`n$denialsBefore`nafter:`n$denialsAfter" }
             if ((Get-Sddls $beneath) -ne $beneathBefore) { throw "$Label left the access lists below the four directories changed" }
-            "ok    $Label removed the group, the accounts, the entries that hide them, the password file, the group's rights and its entries, and left the four access lists and both COM limits byte for byte as they were"
+            "ok    $Label removed the group, the accounts, the entries that hide them, the password file, the group's rights and its entries, and left the four access lists and both COM limits as they were"
           }
 
           # The password of each account from the file, by the account's name,
