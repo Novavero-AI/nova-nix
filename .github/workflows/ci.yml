@@ -980,7 +980,8 @@ jobs:
       # batch job, acts as it, and checks that its token holds Users, that
       # it is refused creating a file and a directory in each of the four
       # directories, and that it is not refused in a directory that grants
-      # Users those rights.  Installs beside a group or an
+      # Users those rights.  Installs where the sandbox helper beside the
+      # executable is missing or one that Users can change, beside a group or an
       # account of those names that nova-nix did not make, over a password
       # file that the runner owns, whatever it holds, and of a count that is
       # no number of accounts, are refused with nothing changed.  The
@@ -1054,6 +1055,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cabal list-bin failed with $LASTEXITCODE" }
           $suite = cabal list-bin test:nova-nix-test
           if ($LASTEXITCODE -ne 0) { throw "cabal list-bin failed with $LASTEXITCODE" }
+          $helperBuilt = cabal list-bin exe:nova-nix-sandbox
+          if ($LASTEXITCODE -ne 0) { throw "cabal list-bin failed with $LASTEXITCODE" }
+          $helperName = Split-Path -Leaf $helperBuilt
           $id = "nova-nix-install-$PID"
           $parent = Join-Path $env:SystemDrive $id
           $store = Join-Path $parent 'store'
@@ -1099,6 +1103,8 @@ jobs:
           $linkStore = Join-Path $linkRoot 'store'
           $programFiles = Join-Path $env:ProgramFiles $id
           $percent = Join-Path $env:ProgramFiles "$id%"
+          $bare = Join-Path $env:ProgramFiles "$id-bare"
+          $loosened = Join-Path $env:ProgramFiles "$id-loosened"
           $installed = Join-Path $programFiles 'nova-nix.exe'
           $userName = "nnuser$PID"
           $runner = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -2030,12 +2036,14 @@ jobs:
           }
 
           try {
-            # The executable, installed where only administrators can
-            # change it, which the directory made under Program Files
-            # inherits; and copies of it where the install refuses it.
+            # The executable and the sandbox helper beside it, installed
+            # where only administrators can change them, which the directory
+            # made under Program Files inherits; and copies of the
+            # executable where the install refuses it.
             New-Item -ItemType Directory -Path $programFiles | Out-Null
             Assert-Owner 'the directory made under Program Files' $programFiles $administrators
             Copy-Item -LiteralPath $exe -Destination $installed
+            Copy-Item -LiteralPath $helperBuilt -Destination (Join-Path $programFiles $helperName)
             foreach ($directory in $percent, $weak) {
               New-Item -ItemType Directory -Path $directory | Out-Null
               Copy-Item -LiteralPath $exe -Destination (Join-Path $directory 'nova-nix.exe')
@@ -2078,6 +2086,25 @@ jobs:
             $refused = Invoke-Native (Join-Path $percent 'nova-nix.exe') @('daemon', 'install', '--store', $store)
             Assert-Refused 'an install from a path with a percent sign' $refused 'percent sign'
             Assert-Unchanged 'the install from a path with a percent sign' $snapshot
+            # The service runs every program a build starts through the
+            # helper beside its executable, so an install is refused where
+            # there is none, and where an account other than administrators
+            # could change it.
+            foreach ($directory in $bare, $loosened) {
+              New-Item -ItemType Directory -Path $directory | Out-Null
+              Copy-Item -LiteralPath $exe -Destination (Join-Path $directory 'nova-nix.exe')
+            }
+            $refused = Invoke-Native (Join-Path $bare 'nova-nix.exe') @('daemon', 'install', '--store', $store)
+            Assert-Refused 'an install with no sandbox helper beside the executable' $refused 'does not exist'
+            Assert-Match 'the refusal names the helper' $refused.Error ([regex]::Escape((Join-Path $bare $helperName)))
+            Assert-Unchanged 'the install with no sandbox helper beside the executable' $snapshot
+            $loosenedHelper = Join-Path $loosened $helperName
+            Copy-Item -LiteralPath $helperBuilt -Destination $loosenedHelper
+            icacls.exe $loosenedHelper /grant '*S-1-5-32-545:(M)' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            $refused = Invoke-Native (Join-Path $loosened 'nova-nix.exe') @('daemon', 'install', '--store', $store)
+            Assert-Refused 'an install beside a sandbox helper that Users can change' $refused ([regex]::Escape($loosenedHelper) + '.*lets S-1-5-32-545 change it')
+            Assert-Unchanged 'the install beside a sandbox helper that Users can change' $snapshot
             $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store)
             Assert-Refused 'an install over a file with a name outside the store' $refused 'has another name outside the root'
             Assert-Match 'the refusal names the file' $refused.Error ([regex]::Escape($outsideLink))
@@ -3204,7 +3231,7 @@ jobs:
             # not follow it.
             if ([IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
             if ([IO.Directory]::Exists($linkStore)) { [IO.Directory]::Delete($linkStore) }
-            Remove-Item -LiteralPath $parent, $linkRoot, $outside, $stateAside, $walkScratch, $work, $weak, $loose, $open, $crowded, $programFiles, $percent, $configFolder, $secretKeyFile, $scratch -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $parent, $linkRoot, $outside, $stateAside, $walkScratch, $work, $weak, $loose, $open, $crowded, $programFiles, $percent, $bare, $loosened, $configFolder, $secretKeyFile, $scratch -Recurse -Force -ErrorAction SilentlyContinue
           }
 
       # The account checks remove the accounts, the group and the test

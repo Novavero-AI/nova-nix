@@ -11,6 +11,7 @@ module Test.DaemonServiceInstall
   )
 where
 
+import Control.Exception (bracket_)
 import Data.Char (toUpper)
 import Data.Either (fromLeft, isLeft, isRight)
 import Data.Functor.Identity (Identity (..))
@@ -19,11 +20,15 @@ import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import Data.Word (Word32, Word64, Word8)
+import Nix.Builder.BuildUser (ProcessPrivilege (..))
+import Nix.Builder.Settings (helperBeside, helperCandidates)
 import Nix.Cli.Args (CliOpts (..), Command (..), parseArgs)
 import Nix.Daemon.BuildAccounts (defaultPoolSizes)
 import Nix.Daemon.Listen (TrustOverride (..))
-import Nix.Daemon.ServiceInstall (commandLineRefusal, installService, installedStore, quoteArgument, sameDirectory, serviceAccount, serviceCommandLine, splitCommandLine, uninstallService)
-import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), ConfigWayNode (..), DirAccess (..), DirSecurity (..), Distrust (..), DroppedGroup (..), FolderOrigin (..), HandoverDirection (..), HandoverLayout (..), NodeLink (..), NodeShown (..), Sid, Standing (..), StoreAccounts (..), TrustedAccounts (..), Unopened (..), WayProblem (..), administratorAccounts, administratorsSid, ancestorDistrust, binaryDistrust, configFileDistrust, configFolderDistrust, configNodeRefusals, configWay, distrustMessage, entryInherited, entryMayName, handoverEntries, handoverFor, handoverLayout, handoverResult, handoverSddl, handoverUserRefusal, linkedInside, localSystemSid, noTrustedAccounts, nodeProblem, novaNixServiceSid, plainFinalPath, reparseAsLink, rootForeignEntry, securityDistrust, sidFromText, sidText, startingTrust, systemConfigFolderSecurity, trustFound, trustedInstallerSid, unopenedRefusal, walkableConfigPath, wayMessage, wayPath)
+import Nix.Daemon.ServiceInstall (checkServiceHelper, commandLineRefusal, installService, installedStore, quoteArgument, sameDirectory, serviceAccount, serviceCommandLine, splitCommandLine, uninstallService)
+import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), ConfigWayNode (..), DirAccess (..), DirSecurity (..), Distrust (..), DroppedGroup (..), FolderOrigin (..), HandoverDirection (..), HandoverLayout (..), NodeLink (..), NodeShown (..), Sid, Standing (..), StoreAccounts (..), TrustedAccounts (..), Unopened (..), WayProblem (..), administratorAccounts, administratorsSid, ancestorDistrust, binaryDistrust, checkServiceBinary, configFileDistrust, configFolderDistrust, configNodeRefusals, configWay, distrustMessage, entryInherited, entryMayName, handoverEntries, handoverFor, handoverLayout, handoverResult, handoverSddl, handoverUserRefusal, linkedInside, localSystemSid, noTrustedAccounts, nodeProblem, novaNixServiceSid, plainFinalPath, reparseAsLink, rootForeignEntry, securityDistrust, sidFromText, sidText, startingTrust, systemConfigFolderSecurity, trustFound, trustedInstallerSid, unopenedRefusal, walkableConfigPath, wayMessage, wayPath)
+import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, removePathForcibly)
+import System.FilePath (takeDirectory, (</>))
 import qualified System.FilePath.Windows as Windows
 import qualified System.Info as Info
 import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
@@ -39,7 +44,7 @@ property prop = do
 testDaemonServiceInstall :: IO [Bool]
 testDaemonServiceInstall = do
   putStrLn "daemon/service-install"
-  sequence (pureTests <> refusalTests)
+  sequence (pureTests <> helperTests <> refusalTests)
 
 -- | The tests that read nothing of the machine.
 pureTests :: [IO Bool]
@@ -671,6 +676,32 @@ pureTests =
                               QC.counterexample "handing the result back again changes it" (handoverResult handover result QC.=== Right Nothing)
                             ]
   ]
+
+-- | The checks of the sandbox helper an install makes beside the executable,
+-- which read the disk but change nothing of the machine.
+helperTests :: [IO Bool]
+helperTests =
+  [ runTest "the helper an install checks is the one a process that can start a build as another account runs, beside its own executable" $
+      assertEqual "the only candidate" [helperBeside "bin"] (helperCandidates CanStartAsAccount "bin" "installed")
+        `andThen` assertEqual "in the executable's directory" "bin" (takeDirectory (helperBeside "bin")),
+    runTestM "an install is refused where no sandbox helper is beside the executable, and the refusal names where it looked" $
+      withScratchDirectory $ \dir -> do
+        verdict <- checkServiceHelper (dir </> "nova-nix")
+        pure (assertEqual "the refusal names the helper" True (either (T.isInfixOf (T.pack (helperBeside dir))) (const False) verdict)),
+    runTestM "a sandbox helper beside the executable gets the verdict the check of an executable gives it, in the check's own words" $
+      withScratchDirectory $ \dir -> do
+        writeFile (helperBeside dir) ""
+        verdict <- checkServiceHelper (dir </> "nova-nix")
+        direct <- checkServiceBinary (helperBeside dir)
+        pure (assertEqual "the verdict" (either (Left . T.pack) (const (Right ())) direct) verdict)
+  ]
+
+-- | Run an action with a directory of its own, which is removed after.
+withScratchDirectory :: (FilePath -> IO a) -> IO a
+withScratchDirectory action = do
+  base <- getTemporaryDirectory
+  let dir = base </> "nova-nix-test-service-helper"
+  bracket_ (removePathForcibly dir >> createDirectoryIfMissing True dir) (removePathForcibly dir) (action dir)
 
 -- | The refusal where there are no Windows services: the tests of what it
 -- says run on every system but Windows, where installing would change the

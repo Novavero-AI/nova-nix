@@ -18,6 +18,7 @@ module Nix.Builder.Settings
     UserPool (..),
     machineDefaults,
     helperCandidates,
+    helperBeside,
     settingsBuildConfig,
     settingsBuildUsers,
     configToCaches,
@@ -339,8 +340,15 @@ helperCandidates privilege exeDir binDir = case privilege of
   RunsAsRoot -> [beside, installed]
   RunsUnprivileged -> [beside, installed]
   where
-    beside = exeDir </> sandboxHelperName
+    beside = helperBeside exeDir
     installed = binDir </> sandboxHelperName
+
+-- | The sandbox helper beside an executable, given the directory it is in:
+-- the only place a process that can start a build as another account runs
+-- it from ('helperCandidates'), so the place an install that gives the
+-- service that ability checks.
+helperBeside :: FilePath -> FilePath
+helperBeside exeDir = exeDir </> sandboxHelperName
 
 -- | Where a release archive keeps the shell a sandboxed build sees as
 -- @\/bin\/sh@, relative to the directory holding @bin@.

@@ -11,7 +11,9 @@
 -- Everything that can refuse is checked before anything changes: the
 -- account that runs the install, the executable and the directories on
 -- the way to it (@checkServiceBinary@ of "Nix.Store.Access", which gives
--- the path it checked, and that is the path registered), a service
+-- the path it checked, and that is the path registered), the sandbox helper
+-- beside that executable, which must be there and pass the same check
+-- ('checkServiceHelper'), a service
 -- installed for another store, every node of the store (@checkHandover@),
 -- and the build accounts' part (@checkBuildAccounts@ of
 -- "Nix.Daemon.BuildAccounts"): a domain controller, a group or an account
@@ -133,6 +135,7 @@ module Nix.Daemon.ServiceInstall
     serviceDescription,
     serviceCommandLine,
     commandLineRefusal,
+    checkServiceHelper,
     installedStore,
     sameDirectory,
     serviceEnvironmentVariable,
@@ -154,16 +157,19 @@ where
 
 import Data.Map.Strict (Map)
 import Data.Text (Text)
+import qualified Data.Text as T
+import Nix.Builder.Settings (helperBeside)
 import Nix.Daemon.BuildAccounts (AccountPool, ConfigPlaces, PoolSizes)
 import Nix.Daemon.Service (serviceName)
-import Nix.Store.Access (Sid, sameDirectory)
+import Nix.Store.Access (Sid, checkServiceBinary, sameDirectory)
+import System.Directory (doesFileExist)
+import System.FilePath (takeDirectory, takeFileName)
 #if defined(mingw32_HOST_OS)
 import Control.Exception (IOException, bracket, try)
 import Control.Monad (forM_, unless, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.Maybe (fromMaybe, isJust, isNothing)
-import qualified Data.Text as T
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, withCWString)
 import Foreign.C.Types (CInt, CULong (..))
 import Foreign.Marshal.Alloc (alloca)
@@ -174,7 +180,7 @@ import Nix.Builder.BuildUser (userPoolDir)
 import Nix.Builder.Quarantine (giveSlotsBack)
 import Nix.Daemon.BuildAccounts (AccountsRemoval (..), HandBackStage (..), Made, StoreHandBack (handBackStore), Uninstall (uninstallPools), UninstallStop (..), checkBuildAccounts, failureText, handBackDropped, madeAccounts, makeBuildAccounts, makeSystemConfig, passwordFileName, planPrincipals, planRemoval, previewing, removeBuildAccounts, stateDirectory, undoConfigMade, undoMade, uninstallStoreDirectory)
 import Nix.Daemon.Service (stopWaitSeconds)
-import Nix.Store.Access (HandoverDirection (..), HandoverPlan, checkHandover, checkServiceBinary, handStore)
+import Nix.Store.Access (HandoverDirection (..), HandoverPlan, checkHandover, handStore)
 import System.Win32.Types (ErrCode, failWith, localFree)
 #endif
 
@@ -217,6 +223,31 @@ commandLineRefusal :: FilePath -> FilePath -> Maybe Text
 commandLineRefusal executable store
   | any ('%' `elem`) [executable, store] = Just "the service's command line is one Windows expands environment variable references in, and a path with a percent sign in it would be expanded; install nova-nix and the store where no path holds one"
   | otherwise = Nothing
+
+-- | Why the sandbox helper beside the executable at the path, which is the
+-- path 'checkServiceBinary' answered, cannot be run by the service, or
+-- 'Right' where it can.  The service runs every builder through the helper
+-- beside its own executable, with the privileges that start a build as a
+-- build account, and refuses a helper it cannot trust as it refuses its
+-- executable, so the helper is checked here the way the executable is: it
+-- is there, and it and each directory on the way to it are ones only
+-- SYSTEM, Administrators and TrustedInstaller own and change.  A
+-- service registered beside a helper it would refuse would fail every
+-- build that runs a program.  On POSIX there is no service, so only a
+-- helper that is missing is refused.
+checkServiceHelper :: FilePath -> IO (Either Text ())
+checkServiceHelper executable = do
+  let helper = helperBeside (takeDirectory executable)
+  present <- doesFileExist helper
+  if present
+    then either (Left . T.pack) (const (Right ())) <$> checkServiceBinary helper
+    else pure (Left (helperMissing executable helper))
+
+-- | Why a helper that is not beside the executable is refused, given the
+-- executable and where the helper is looked for.
+helperMissing :: FilePath -> FilePath -> Text
+helperMissing executable helper =
+  "the sandbox helper " <> T.pack helper <> " does not exist, and the service runs every builder through the helper beside its own executable; install " <> T.pack (takeFileName helper) <> " beside " <> T.pack (takeFileName executable) <> ", where only administrators can change it, and run daemon install from there"
 
 -- | The store a command line, as 'serviceCommandLine' writes it, serves:
 -- the argument after @--store@ of a command line that runs the daemon.
@@ -352,8 +383,9 @@ data Installation = Installation
 -- each pool and where the system configuration is where the machine has one (the module
 -- header says what that does), or why it was refused: a system
 -- with no Windows services, a process that is not elevated, an account
--- the install is not made for, an executable where an account other than
--- administrators could change it, a service installed for another store,
+-- the install is not made for, an executable, or the sandbox helper beside
+-- it, that is missing or that an account other than administrators could
+-- change, a service installed for another store,
 -- a store that does not exist or cannot be handed to the service, a
 -- group, an account or a directory that the build accounts cannot be made
 -- beside, or a system configuration that cannot be made the machine's.  A
@@ -402,6 +434,7 @@ installService executable store accounts configPlaces = runExceptT $ do
   verdict <- liftIO (checkServiceBinary executable)
   path <- either (throwError . T.pack) pure verdict
   forM_ (commandLineRefusal path store) throwError
+  ExceptT (checkServiceHelper path)
   existing <- liftIO installedCommand
   forM_ (existing >>= installedStore) $ \other ->
     unless (sameDirectory other store) (throwError (installedElsewhere other))
