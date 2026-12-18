@@ -47,6 +47,7 @@ module Nix.Store.Node
     withChildNodeRead,
     withEntryNode,
     withCreatedNode,
+    withCreatedDirectory,
     withNewFile,
     withFileLook,
     withWalkRoot,
@@ -264,14 +265,16 @@ foreign import ccall safe "nn_winfs.h nn_node_set_write_time"
   c_nn_node_set_write_time :: HANDLE -> CULLong -> Ptr CString -> IO ErrCode
 
 -- | What @nn_node_entry@ does with an entry (@NN_ENTRY_OPEN@,
--- @NN_ENTRY_EXACT_CASE@ and @NN_ENTRY_CREATE@ of nn_winfs.h): open it,
--- whichever it is, without asking for a case-insensitive lookup of its
--- name, or make a file, whose name the call refuses to take.  Whether an
--- open without that request matches the name exactly is the directory's
--- to say: it does where its case-sensitivity flag is set.
-entryOpen, entryCreate :: CInt
+-- @NN_ENTRY_EXACT_CASE@, @NN_ENTRY_CREATE@ and @NN_ENTRY_CREATE_DIRECTORY@
+-- of nn_winfs.h): open it, whichever it is, without asking for a
+-- case-insensitive lookup of its name, or make a file or a directory,
+-- whose name the call refuses to take.  Whether an open without that
+-- request matches the name exactly is the directory's to say: it does
+-- where its case-sensitivity flag is set.
+entryOpen, entryCreate, entryCreateDirectory :: CInt
 entryOpen = 0x100
 entryCreate = 2
+entryCreateDirectory = 3
 
 -- | The call a node call named as having failed, or the fallback.
 failedCall :: String -> Ptr CString -> IO String
@@ -379,8 +382,9 @@ openChild open (Node parent) child = openedBy "nn_node_open_child" (open parent 
 
 -- | Open the entry called name of a directory by that name, relative to
 -- the directory's handle, a link not followed, for exactly the access
--- given, with the call's mode ('entryOpen' or 'entryCreate') and, for a
--- file made, its security descriptor; or say why it could not be.
+-- given, with the call's mode ('entryOpen', 'entryCreate' or
+-- 'entryCreateDirectory') and, for an entry made, its security descriptor;
+-- or say why it could not be.
 openEntry :: Node -> FilePath -> CInt -> Word32 -> Ptr () -> IO (Either NodeFailure Node)
 openEntry (Node parent) name mode access descriptor =
   withCWString name $ \cName ->
@@ -404,6 +408,19 @@ withEntryNode parent name access = withOpened (openEntry parent name entryOpen a
 -- replaced in its place.
 withCreatedNode :: Node -> FilePath -> Ptr () -> Word32 -> (Node -> IO a) -> IO (Either NodeFailure a)
 withCreatedNode parent name descriptor access = withOpened (openEntry parent name entryCreate access descriptor)
+
+-- | Make the directory called name in the directory whose node is given, by
+-- one call that gives it the security descriptor given (the access list the
+-- directory passes down, where the descriptor is null) from its first
+-- moment, open it for exactly the access given, run an action on it and
+-- close it after.  The node the action is given is a parent in turn: a
+-- directory made in it is made through it and by no path.  A directory that
+-- cannot be made is reported as the name of the call and its error code, and
+-- the action is not run.  A name that is taken, by an entry of any kind, a
+-- link included, fails with 'errorAlreadyExists', and nothing is opened,
+-- replaced or made through the entry.
+withCreatedDirectory :: Node -> FilePath -> Ptr () -> Word32 -> (Node -> IO a) -> IO (Either NodeFailure a)
+withCreatedDirectory parent name descriptor access = withOpened (openEntry parent name entryCreateDirectory access descriptor)
 
 -- | 'withCreatedNode', where a failure to make the file is thrown naming
 -- the file, whose directory's path is given.

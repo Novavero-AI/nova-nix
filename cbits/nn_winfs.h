@@ -351,15 +351,17 @@ unsigned long nn_node_open_child_read(void *parent, unsigned long long id,
                                       void **node, const char **failed);
 
 /* What nn_node_entry does with the entry: open one of either kind, open
- * one that must be a directory, or make a file.  NN_ENTRY_EXACT_CASE, ORed
- * with one of them, does not ask for a case-insensitive lookup of the name.
- * Whether that gives an exact match is the system's to say: it does in a
- * directory whose per-directory case-sensitivity flag is set, and where
- * the system-wide setting that makes every lookup insensitive is off, and
- * otherwise the volume's own case rules apply. */
+ * one that must be a directory, make a file, or make a directory.
+ * NN_ENTRY_EXACT_CASE, ORed with one of them, does not ask for a
+ * case-insensitive lookup of the name.  Whether that gives an exact match
+ * is the system's to say: it does in a directory whose per-directory
+ * case-sensitivity flag is set, and where the system-wide setting that
+ * makes every lookup insensitive is off, and otherwise the volume's own
+ * case rules apply. */
 #define NN_ENTRY_OPEN 0
 #define NN_ENTRY_OPEN_DIRECTORY 1
 #define NN_ENTRY_CREATE 2
+#define NN_ENTRY_CREATE_DIRECTORY 3
 #define NN_ENTRY_EXACT_CASE 0x100
 
 /* Open the entry called name of the directory whose handle is parent, as
@@ -377,11 +379,14 @@ unsigned long nn_node_open_child_read(void *parent, unsigned long long id,
  * for attributes, a rename, a deletion or a directory to open entries of.
  * name is one name of the directory: a name with a backslash, a slash or a
  * colon in it (a colon names a stream) is ERROR_INVALID_NAME, as is an empty
- * one.  A made entry has the security descriptor
+ * one.  A made entry, a file or a directory, has the security descriptor
  * given, a self-relative one such as nn_descriptor_from_sddl makes, from
- * its first moment, and a name that is taken is ERROR_ALREADY_EXISTS:
- * nothing is opened or replaced in its place.  descriptor is ignored for
- * the other modes.  An entry that is not there is ERROR_FILE_NOT_FOUND. */
+ * its first moment, and a name that is taken, by an entry of any kind and
+ * a link included, is ERROR_ALREADY_EXISTS: nothing is opened or replaced
+ * in its place, and nothing is made through a link.  The handle of a made
+ * directory is open to the rights asked for, and the next entry can be
+ * made relative to it.  descriptor is ignored for the other modes.  An
+ * entry that is not there is ERROR_FILE_NOT_FOUND. */
 unsigned long nn_node_entry(void *parent, const wchar_t *name, int mode,
                             unsigned long access, void *descriptor,
                             void **node, const char **failed);
