@@ -19,6 +19,9 @@ module Test.Builder
     deepTreeChildFlag,
     deepTreeChild,
     testSandboxFallbackIO,
+    windowsFallbackChildFlag,
+    windowsFallbackChild,
+    testWindowsFallbackIO,
     testLinuxSandboxIO,
     testLinuxProtectionsIO,
     testDarwinSandboxIO,
@@ -132,7 +135,7 @@ import Data.Functor.Identity (Identity (..))
 import qualified Data.Graph as Graph
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int32)
-import Data.List (inits, isPrefixOf, mapAccumL, nub, partition, sort, stripPrefix)
+import Data.List (find, inits, isPrefixOf, mapAccumL, nub, partition, sort, stripPrefix)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
@@ -2794,6 +2797,131 @@ testSandboxFallbackIO = do
                 `andThen` assertEqual "the builtin's error" True (nonesuchBuiltinLine `elem` T.lines (T.pack out))
       ]
 
+-- | What a Windows process that cannot start a build as another account
+-- is configured to do about a sandbox, for 'windowsFallbackChild'.
+data WindowsFallback
+  = -- | @sandbox = true@, with @sandbox-fallback@ at its default, on.
+    SandboxFallingBack
+  | -- | @sandbox = true@ and @sandbox-fallback = false@.
+    SandboxRefusing
+  | -- | @sandbox = false@.
+    SandboxOff
+  deriving (Eq, Show, Enum, Bounded)
+
+-- | The flag that makes the test binary a process that runs two builds as a
+-- Windows process that cannot start one as another account does, given a
+-- 'WindowsFallback' by its name, the built sandbox helper and the store's
+-- root.
+windowsFallbackChildFlag :: String
+windowsFallbackChildFlag = "--windows-fallback-child"
+
+-- | Run two builds under the setting, with the helper that is built, and
+-- say on standard output how each ended, one line each: that it ran in its
+-- job, or why it failed.  The messages go to standard error, each behind
+-- the level it was given at.  Exits 0 when both builds succeed.
+windowsFallbackChild :: String -> FilePath -> FilePath -> IO ()
+windowsFallbackChild name helper storeRoot = case find ((== name) . show) [minBound .. maxBound] of
+  Nothing -> TIO.hPutStrLn stderr ("no such setting: " <> T.pack name) *> exitFailure
+  Just setting -> do
+    self <- getExecutablePath >>= Spawn.filePathBytes
+    let config store = (defaultBuildConfig (stDir store)) {bcSandbox = windowsFallbackSandbox helper setting}
+        outPath letter = StorePath (T.replicate 31 "w" <> T.singleton letter) "windows-fallback"
+        levelled = textLogger (\level message -> TIO.hPutStrLn stderr (T.pack (show level) <> ": " <> message)) (const (pure ()))
+    written <- bracket (openStore levelled (StoreDir storeRoot)) closeStore $ \store ->
+      for ['1', '2'] $ \letter -> do
+        result <- buildDerivation (config store) store (jobLimitsDrv self (outPath letter)) testDrvPath
+        case result of
+          BuildSuccess sp -> Right <$> BS.readFile (storePathToFilePath (stDir store) sp)
+          BuildFailure msg _ -> pure (Left (bytesText msg))
+    traverse_ (TIO.putStrLn . windowsBuildLine) written
+    unless (all isRight written) exitFailure
+
+-- | The sandbox a 'WindowsFallback' sets, with the helper that is built.
+windowsFallbackSandbox :: FilePath -> WindowsFallback -> Sandbox.SandboxConfig
+windowsFallbackSandbox helper setting =
+  Sandbox.defaultSandboxConfig
+    { Sandbox.scMode = case setting of
+        SandboxOff -> Sandbox.SandboxDisabled
+        _ -> Sandbox.SandboxEnabled,
+      Sandbox.scFallback = case setting of
+        SandboxRefusing -> Sandbox.RefuseUnsandboxed
+        _ -> Sandbox.FallBackUnsandboxed,
+      Sandbox.scHelper = Just helper
+    }
+
+-- | The line a build of 'windowsFallbackChild' ends in: the builder wrote the
+-- limits of a job that ends its processes when it closes and at an
+-- unhandled exception, which is the job every Windows builder runs in, or
+-- the build failed with the message given.
+windowsBuildLine :: Either Text BS.ByteString -> Text
+windowsBuildLine = \case
+  Left failure -> "failed: " <> failure
+  Right written -> case jobLimitsOf written of
+    Right (0, flags) | flags .&. jobEnding == jobEnding -> "in its job"
+    Right limits -> "outside a job: " <> T.pack (show limits)
+    Left unreadable -> unreadable
+  where
+    jobEnding = killOnJobClose .|. dieOnUnhandledExceptionLimit
+
+-- | Why the helper's probe fails for a process that holds neither of the
+-- privileges that start a build as another account, an administrator's
+-- among them: it cannot enable both.
+cannotEnablePrivileges :: Sandbox.Unavailability
+cannotEnablePrivileges = Sandbox.ProbeFailed (Sandbox.StatusRecord Sandbox.ProbePrivileges notAllAssigned Nothing)
+  where
+    -- ERROR_NOT_ALL_ASSIGNED (winerror.h), the error of enabling a
+    -- privilege the token does not hold.
+    notAllAssigned = 1300
+
+-- | A Windows process whose token lacks the privileges that start a build as
+-- another account, an administrator's, runs its builds in their job as the
+-- user: under @sandbox = true@ it warns once, naming the privileges, however
+-- many builds fall back, and under @sandbox-fallback = false@ it refuses
+-- them in the same words; under @sandbox = false@ it never asks for the
+-- sandbox, and says nothing.  The helper is the one this job built, which
+-- is present and runs, so the warning is its probe's failure and not a
+-- missing file.  Each run is a process of its own, since a process warns once.
+testWindowsFallbackIO :: IO [Bool]
+testWindowsFallbackIO = do
+  putStrLn "builder/sandbox-windows-fallback"
+  named <- lookupEnv sandboxHelperVar
+  case (SI.os, named) of
+    ("mingw32", Just helper) -> do
+      present <- Dir.doesFileExist helper
+      if present
+        then windowsFallbackChecks helper
+        else (: []) <$> runTest (T.pack sandboxHelperVar <> " names a file") (Fail (T.pack helper))
+    ("mingw32", Nothing) -> do
+      putStrLn ("  SKIP  needs " ++ sandboxHelperVar)
+      pure []
+    _ -> do
+      putStrLn "  SKIP  Windows only"
+      pure []
+
+-- | The checks of 'testWindowsFallbackIO', given the built helper.
+windowsFallbackChecks :: FilePath -> IO [Bool]
+windowsFallbackChecks helper = do
+  tmpBase <- getTemporaryDirectory
+  self <- getExecutablePath
+  let storeRoot = tmpBase </> "nova-nix-test-windows-fallback"
+      run setting = bracket_ (forceRemoveIfExists storeRoot) (forceRemoveIfExists storeRoot) $ do
+        (code, out, err) <- Proc.readProcessWithExitCode self [windowsFallbackChildFlag, show setting, helper, storeRoot] ""
+        pure (code, T.lines (T.pack out), T.lines (T.pack err))
+      warning = "LevelWarn: warning: " <> Sandbox.fallbackWarning (Just Sandbox.WindowsBackend) cannotEnablePrivileges
+      refusal = Sandbox.unavailableMessage (Just Sandbox.WindowsBackend) cannotEnablePrivileges
+      ran = replicate 2 "in its job"
+      -- How a run ended, what its builds said and the warnings it gave.
+      summary (code, out, err) = (code, out, filter ("LevelWarn: " `T.isPrefixOf`) err)
+  (fellBack, refused, unsandboxed) <- (,,) <$> run SandboxFallingBack <*> run SandboxRefusing <*> run SandboxOff
+  sequence
+    [ runTest "a Windows process that cannot start a build as another account warns once and runs its builds in their job under sandbox = true" $
+        assertEqual "exit, builds, warnings" (ExitSuccess, ran, [warning]) (summary fellBack),
+      runTest "a Windows process that cannot start a build as another account refuses its builds under sandbox-fallback = false, without a warning" $
+        assertEqual "exit, builds, warnings" (ExitFailure 1, replicate 2 ("failed: " <> refusal), []) (summary refused),
+      runTest "a Windows process that cannot start a build as another account runs its builds in their job under sandbox = false, without a warning" $
+        assertEqual "exit, builds, warnings" (ExitSuccess, ran, []) (summary unsandboxed)
+    ]
+
 -- | The sandbox the macOS sandbox tests build in: on, with no fallback,
 -- the shipped @sandbox-paths@ and @allowed-impure-host-deps@ defaults,
 -- and beside them the programs the tests run and the OpenSSL
@@ -4119,6 +4247,31 @@ foreign import ccall unsafe "nova_test_job_limits"
 foreign import ccall safe "nova_test_list_without_close_range"
   c_nova_test_list_without_close_range :: Ptr CChar -> IO CInt
 
+-- | A derivation whose builder is this test binary, given its path, run as a
+-- builder that writes its job's limits to @$out@ ('builderJobChild'), with
+-- the output given.
+jobLimitsDrv :: BS.ByteString -> StorePath -> Derivation
+jobLimitsDrv self outPath =
+  Derivation
+    { drvOutputs = [DerivationOutput {doName = "out", doPath = outPath, doHashAlgo = "", doHash = ""}],
+      drvInputDrvs = Map.empty,
+      drvInputSrcs = [],
+      drvPlatform = currentPlatform,
+      drvBuilder = self,
+      drvArgs = [BS8.pack builderJobChildFlag],
+      drvEnv = Map.empty
+    }
+
+-- | The result code and the limit flags a builder that reads its job's
+-- limits wrote ('builderJobChild'), or why what it wrote is no such pair.
+jobLimitsOf :: BS.ByteString -> Either Text (CULong, CULong)
+jobLimitsOf written = case BS8.words written of
+  [code, flags]
+    | Just readCode <- readMaybe (BS8.unpack code),
+      Just readFlags <- readMaybe (BS8.unpack flags) ->
+        Right (readCode, readFlags)
+  other -> Left ("unreadable limits: " <> bytesText (BS8.unwords other))
+
 -- | An unsandboxed Windows builder runs in a job that ends a process at an
 -- unhandled exception, so Windows Error Reporting starts no WerFault.exe
 -- in the build, and that still ends its processes when it closes.  The
@@ -4134,24 +4287,11 @@ testBuilderJobIO = do
     else withTempStore $ \store -> do
       self <- getExecutablePath >>= Spawn.filePathBytes
       let outPath = StorePath (T.replicate 31 "j" <> "1") "builder-job"
-          drv =
-            Derivation
-              { drvOutputs = [DerivationOutput {doName = "out", doPath = outPath, doHashAlgo = "", doHash = ""}],
-                drvInputDrvs = Map.empty,
-                drvInputSrcs = [],
-                drvPlatform = currentPlatform,
-                drvBuilder = self,
-                drvArgs = [BS8.pack builderJobChildFlag],
-                drvEnv = Map.empty
-              }
-      result <- buildDerivation (defaultBuildConfig (stDir store)) store drv testDrvPath
+      result <- buildDerivation (defaultBuildConfig (stDir store)) store (jobLimitsDrv self outPath) testDrvPath
       written <- case result of
         BuildSuccess sp -> Right <$> BS.readFile (storePathToFilePath (stDir store) sp)
         BuildFailure msg code -> pure (Left ("build failed (exit " <> T.pack (show code) <> "): " <> bytesText msg))
-      let limits = case BS8.words <$> written of
-            Right [code, flags] -> maybe (Left ("unreadable limits: " <> bytesText (BS8.unwords [code, flags]))) Right ((,) <$> readMaybe (BS8.unpack code) <*> readMaybe (BS8.unpack flags))
-            Right other -> Left ("unreadable limits: " <> bytesText (BS8.unwords other))
-            Left failure -> Left failure
+      let limits = written >>= jobLimitsOf
           held flag = (\(code, flags) -> (code, flags .&. flag == flag)) <$> limits
       sequence
         [ runTest "a builder's job has the limit that ends a process at an unhandled exception without the crash reporter" $
