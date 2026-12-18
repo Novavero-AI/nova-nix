@@ -58,16 +58,19 @@ The service `nova-nix` starts at boot and runs as `NT SERVICE\nova-nix`; start
 it now with `Start-Service nova-nix`. The install gives that account the store, so
 other users read it and add to it through the daemon's pipe and cannot write it
 themselves. It hands over the directory that holds the store directory, `C:\nix`
-for the default store, which must hold nothing else, and everything in it. The
-store must exist already, so use it once before installing, and be on NTFS (a
-ReFS Dev Drive is not). `nova-nix-sandbox.exe` must sit beside `nova-nix.exe`,
-where only administrators can change it and the directories above it: the
-service runs every program a build starts through it, and the install is
-refused where it is missing or another account could change it. `nova-nix daemon install --store DIR` installs it for
-the store `DIR`. `nova-nix daemon uninstall`, from an elevated terminal,
-removes the service and gives the store back to you, and with `--store DIR` gives back the store of a service that is
-already removed. The [command-line reference](https://novavero.ai/docs/nova-nix/cli)
-says what each command checks, refuses and changes.
+for the default store, which must hold nothing else, and everything in it, and
+makes whichever of that directory, the store directory and `.nova-nix` is
+missing, so a store that was never used can be installed. The store must be on
+NTFS (a ReFS Dev Drive is not), and each directory above `C:\nix` must already
+exist. `nova-nix-sandbox.exe` must sit beside `nova-nix.exe`, where only
+administrators can change it and the directories above it: the service runs
+every program a build starts through it, and the install is refused where it is
+missing or another account could change it. `nova-nix daemon install --store DIR`
+installs it for the store `DIR`. `nova-nix daemon uninstall`, from an elevated
+terminal, removes the service and gives the store back to you, and with
+`--store DIR` gives back the store of a service that is already removed. The
+[command-line reference](https://novavero.ai/docs/nova-nix/cli) says what each
+command checks, refuses and changes.
 
 The install also makes the local groups `nixbld` and `nixfod` and the accounts
 in them, `nixbld1`, `nixbld2` and on for builds that are not fixed-output and

@@ -307,7 +307,8 @@ stop the sockets of `nixbld`, which the uninstall removes
 and makes `%ProgramData%\nix`, the folder of the system `nix.conf`, which the
 service requires of the file it reads, of its folder and of the folders above
 it, and opens by a walk from the drive's root that follows no link
-([Configuration](../reference/configuration.md)).
+([Configuration](../reference/configuration.md)). It makes the store too,
+where there is none, and the uninstall hands the store back and keeps it.
 [The command-line reference](https://novavero.ai/docs/nova-nix/cli) lists
 what each command checks, refuses and changes.
 
@@ -323,16 +324,76 @@ its owner. The service is then the one account that writes the store: a
 user who cannot write it reads it and has paths added to it through the
 service, and builds through it if `trusted-users` names them.
 
-Nothing above the root is changed. Each directory above it, the drive's
-root apart, must already be changeable by no account but the service,
-SYSTEM and Administrators, since an account that could change one could
-replace the root. The root holds the store directory alone, so that
-handing over everything in it hands over nothing else. The store must
-exist, which the install does not make: use the store once with nova-nix
-first. The root and the state directory must pass the service's own check of
-a store as the install leaves them, so that an install cannot leave a store
-the service refuses; the store directory is not checked, since the install
-gives it the owner, list and label of a service's store whatever it holds.
+The store's path must be the volume's own, as upstream Nix requires of a store
+and its parent directories, which it refuses as symlinks. It begins with a
+drive letter, so a network, extended-length or device path is refused as given,
+and neither the drive nor any directory on the path from the drive's root down
+may be a link. nova-nix counts what plays a symlink's part on Windows as one: a
+symbolic link, a junction, a volume mount point, and a drive letter made by
+`subst` or `net use`. The first found is refused in upstream's words, naming it
+and where it leads. Each directory below the drive's root is opened as itself
+and asked whether it is a link, and the drive's root is asked for its final
+path, which is the drive's own only where the drive is a volume's root. A
+directory of the path that exists is first taken by the name its volume gives
+it, and the service is registered for the path so spelled, so a short 8.3 name
+is the long name it stands for, the entries of the root are compared by the
+names a listing of it shows, and no directory is made under a short spelling.
+No part of the path may end in a space or a dot, which Windows drops from the
+end of the last part of a path and, but for a single dot, keeps in the others,
+so that a check of the path up to a directory and an open of the path through
+it would not look at the same directory. nova-nix has no `allow-symlinked-store` setting, so a link
+is always refused.
+
+Nothing above the root is changed or made. Each directory above it must
+already exist and be changeable by no account but the service, SYSTEM and
+Administrators, since an account that could change one could replace the root.
+The drive's root is not closed by default, since any account may create a
+folder in it, and the install does not close it, but it must let no account but
+SYSTEM, Administrators, TrustedInstaller, the service's own account
+`NT SERVICE\nova-nix` and an account that is a member of Administrators delete
+or rename an entry of it, change its list or its owner, or own it, since an
+account that could do that could replace the first directory the install makes
+or keeps there; the default lists of the root of the system volume of Windows
+Server 2025 and of a volume just formatted there meet this. The root holds
+the store directory alone, so that handing over everything in it hands over
+nothing else. The root and the state directory must pass the service's own
+check of a store as the install leaves them, so that an install cannot leave a
+store the service refuses. A store directory below the root is given the owner,
+list and label of a service's store whatever its list was, and where it was
+there it must let no account but those the drive's root is held to delete or
+rename an entry of it, delete it, or change its list or its owner, since such
+an account could replace the state directory in it; one the install did not make must also
+be owned by the user who installs, the service, SYSTEM or Administrators, since
+a handover leaves what another account owns in it that account's. A store
+directory directly in a drive's root is the root, and any user can make a
+directory there, which takes the list the drive's root passes down, so that
+other accounts can add entries to it and rename it away; it must pass the
+service's check as the install leaves it, which the list an earlier install
+gave it does and the list a drive's root passes down does not, and the refusal
+says to remove it, where it holds no store, for the install to make it.
+
+A store that does not exist is made, before what exists is handed over: the
+root, the store directory and the state directory `.nova-nix`, whichever are
+missing, each inside the one before. Each is made by its own name through the
+handle of the directory that holds it, by a call that gives it its owner,
+Administrators, and a protected access list, so it never exists with the list
+its parent would pass down. The root is open to the service, SYSTEM and
+Administrators alone, and the state directory and the store directory add read
+and execute for Users; the install then gives the store directory the list of a
+service's store, as it does for one that was there. These are the owner and
+list a handover leaves on a directory the user made. The parent of a root the
+install makes must be a directory, not a link, on an NTFS volume, and the
+database is not made: the service makes it when it first starts.
+
+What is to be made is found before the first change, so a store the install
+cannot make is refused before anything is written, and it is made before
+anything that exists is handed over, so a name that something takes between the
+check and the call that makes it fails the install with nothing of the store
+changed: the name is left as it is, nothing is made in it, and the message
+says to inspect it and to remove it if it is not the user's. A failure after a
+directory is made, of a later directory or of a node, names the directories
+made, which stay closed to every account but the service, SYSTEM and
+Administrators, and `nova-nix daemon uninstall --store` hands them back.
 
 Each node is opened once, for reading its attributes and its owner and
 access list, for changing the last two, and for listing a directory, and
@@ -352,10 +413,19 @@ or with no access list, is refused only where the install would have to
 change it: a node that names the user neither as its owner nor in its access
 list is left as it is. Every node is read and every refusal found before the
 first node is written, and the pass that writes holds to the directories the
-first pass found, so a name made outside the root in between is refused too.
+first pass found. The root, the store directory and the state directory are
+each held to the directory the first pass entered at its path, by its file ID:
+the root as it is opened, and the other two in the listing of the directory
+that holds each, before any node below is written. The directories the first
+pass entered also say which names of a file are inside the root, so a name
+made outside the root in between is refused too. The slots a build set aside,
+each a file ending in `.quarantine` in the build accounts' directory, are
+given back as the pass that writes enters that directory, each removed through
+the directory's handle once the three are held, so a file that sets an account
+aside is not among what the handover changes and no path is followed to it.
 The service is registered last, so a refusal changes nothing, and a run that
-fails while writing leaves nodes handed over, which running it again
-finishes.
+fails while writing leaves nodes handed over and directories made, which
+running it again finishes.
 
 The install refuses the service's executable, and each directory above it
 but the drive's root, unless SYSTEM, Administrators or TrustedInstaller
