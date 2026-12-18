@@ -102,6 +102,9 @@ import Test.Builder
     testUnpackBuildIO,
     testUnpackInputs,
     testWantedOutputsIO,
+    testWindowsFallbackIO,
+    windowsFallbackChild,
+    windowsFallbackChildFlag,
   )
 import Test.CData
   ( arenaGuardChild,
@@ -488,6 +491,7 @@ main = do
     [flag, storeRoot] | flag == sandboxFallbackChildFlag -> sandboxFallbackChild storeRoot
     [flag, root] | flag == deepTreeChildFlag -> deepTreeChild root
     [flag, base] | flag == treeRaceChildFlag -> treeRaceChild base
+    [flag, setting, helper, storeRoot] | flag == windowsFallbackChildFlag -> windowsFallbackChild setting helper storeRoot
     [flag, out, ready] | flag == sandboxEscapeChildFlag -> sandboxEscapeChild out ready
     [flag, marker, ready] | flag == sandboxForkerChildFlag -> sandboxForkerChild marker ready
     [flag, marker, ready] | flag == sandboxThawChildFlag -> sandboxThawChild marker ready
@@ -794,6 +798,7 @@ runSuite = do
           testBuildUsersUnprivilegedIO,
           testSandboxSpawnIO,
           testSandboxFallbackIO,
+          testWindowsFallbackIO,
           testLinuxSandboxIO,
           testLinuxProtectionsIO,
           testSyscallFilter,
