@@ -6,7 +6,11 @@ A copy of the License is provided in the LICENSE file, or at
 http://www.apache.org/licenses/LICENSE-2.0
 
 This product includes material from other projects, under their own
-licenses:
+licenses. A release archive carries data/develop/COPYING, the text of the
+GNU Lesser General Public License, version 2.1, as
+share/nova-nix/develop/COPYING, and the licenses of the software its
+executables are built from as THIRD-PARTY-NOTICES.txt. The material in this
+repository is:
 
 data/develop/get-env.sh
   Copied unchanged from src/nix/get-env.sh in Nix

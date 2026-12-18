@@ -112,6 +112,12 @@ jobs:
 
       # The staged tree, bin/ beside share/, is the layout resolveDataDir
       # looks for, so the archive works unpacked anywhere with nothing set.
+      # The third-party notices are made from dist-newstyle/cache/plan.json,
+      # which cabal install writes when it resolves its targets in the
+      # project's plan.  It then builds an sdist of the package in a
+      # temporary project with the same configuration, whose index-state pins
+      # the package index, so the plan lists the versions the executables
+      # were built from.
       - name: Assemble the archive
         shell: bash
         run: |
@@ -120,6 +126,7 @@ jobs:
           stem="nova-nix-${{ matrix.name }}-${arch}"
           cp -R staged "$stem"
           cp LICENSE NOTICE README.md "$stem/"
+          .github/executables/third-party-notices.sh dist-newstyle/cache/plan.json "$stem/THIRD-PARTY-NOTICES.txt"
           echo "stem=$stem" >> "$GITHUB_ENV"
 
       - name: Drop the apt sources nothing here installs from (Linux)
@@ -252,11 +259,25 @@ jobs:
           merge-multiple: true
           path: assets
 
+      # The source of the GMP an archive's executables link in statically,
+      # which the Lesser General Public License has the release carry.  It is
+      # the file GHC builds GMP from, and the hash it is held to is pinned with
+      # its URL in third-party/ghc-bundled.env, which the archives' notices
+      # name it from too.
+      - name: Fetch the source of GMP
+        working-directory: assets
+        run: |
+          set -euo pipefail
+          # shellcheck source=.github/executables/third-party/ghc-bundled.env
+          . ../.github/executables/third-party/ghc-bundled.env
+          curl --fail --silent --show-error --location --retry 5 --retry-all-errors --remote-name "$GMP_SOURCE_URL"
+          echo "$GMP_SOURCE_SHA256  ${GMP_SOURCE_URL##*/}" | sha256sum --strict -c -
+
       # Generated after the download, so every line hashes the exact bytes
       # that get uploaded.
       - name: Checksums
         working-directory: assets
-        run: sha256sum nova-nix-* > SHA256SUMS
+        run: sha256sum nova-nix-* gmp-* > SHA256SUMS
 
       # Draft first: releases/latest/download is the installer's URL, and a
       # published release with no assets attached yet 404s for every consumer
@@ -282,6 +303,9 @@ jobs:
 
           The Linux archive's \`libexec/nova-nix/sh\` is BusyBox, GPL-2.0;
           its source is the \`busybox\` source asset beside the archives.
+          Where an archive's executables link GMP in statically, its
+          THIRD-PARTY-NOTICES.txt offers GMP's source, which is the \`gmp\`
+          source asset beside the archives.
 
           Verify the archive you downloaded with
           \`sha256sum --ignore-missing -c SHA256SUMS\`, which skips the lines for
@@ -300,8 +324,8 @@ jobs:
         run: |
           set -euo pipefail
           count=$(gh release view "v${VERSION}" --json assets --jq '.assets | length')
-          if [ "$count" -ne 5 ]; then
-            echo "expected 5 assets (3 archives, the Linux archive's busybox source, SHA256SUMS), found ${count}" >&2
+          if [ "$count" -ne 6 ]; then
+            echo "expected 6 assets (3 archives, the Linux archive's busybox source, GMP's source, SHA256SUMS), found ${count}" >&2
             gh release view "v${VERSION}" --json assets --jq '.assets[].name' >&2
             exit 1
           fi
