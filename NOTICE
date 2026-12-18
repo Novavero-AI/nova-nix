@@ -25,3 +25,11 @@ test/data/widecharwidth/widechar_width.h
 src/Nix/Logger/CharacterWidth.hs
   Its ranges of code points are generated from
   test/data/widecharwidth/widechar_width.h.
+
+data/nix/fetchurl.nix
+  The arguments it takes, their defaults and the attributes it passes to
+  derivation follow src/libexpr/fetchurl.nix in Nix
+  (https://github.com/NixOS/nix) at tag 2.36.0, which fixes the derivation
+  it makes and so its store path. The expression is written for nova-nix.
+  That file is licensed under the GNU Lesser General Public License,
+  version 2.1, whose text is data/develop/COPYING.
