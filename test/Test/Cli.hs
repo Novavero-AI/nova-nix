@@ -119,7 +119,7 @@ import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (startWaitMicros, waitUntil, waitUntilWithin)
 import Test.DaemonStore (plantPath, rootPath, withRefusingDaemon)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, exitedReason, fetchedStorePath, fileUrlAt, fileUrlOf, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe, urlPathOf, withTestShell)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, exitedReason, fetchedStorePath, fileUrlAt, fileUrlOf, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe, urlPathOf, withDerivationFixtures, withTestShell)
 import qualified Test.QuickCheck as QC
 import Test.SearchPath (hostEntries)
 import Text.Read (readMaybe)
@@ -3426,10 +3426,18 @@ testInstantiateCLI = do
 -- serves; and the targets it refuses, a store path that is not a
 -- derivation or not valid among them.  The store directory decides every
 -- hash, so the checks read the JSON for what it names and not for its
--- bytes; the encoder's tests hold the bytes.
+-- bytes; the encoder's tests hold the bytes.  The derivations the store
+-- holds are upstream's fixtures ('derivationFixturesVar'), and the group
+-- skips where they are not named.
 testDerivationShowCLI :: IO [Bool]
 testDerivationShowCLI = do
   putStrLn "cli/derivation-show"
+  withDerivationFixtures derivationShowAgainst
+
+-- | The checks of 'testDerivationShowCLI', with the directory of upstream's
+-- derivation fixtures.
+derivationShowAgainst :: FilePath -> IO [Bool]
+derivationShowAgainst fixtures = do
   projectDir <- Dir.getCurrentDirectory
   tmpBase <- getTemporaryDirectory
   let root = tmpBase </> "nova-nix-test-cli-derivation-show"
@@ -3485,7 +3493,7 @@ testDerivationShowCLI = do
         createDirectoryIfMissing True (root </> "stage")
         BS.readFile fixture >>= BS.writeFile staged
         addToStore store staged path Nothing []
-      dataFile name = "test" </> "data" </> "derivation" </> name
+      dataFile name = fixtures </> name
       -- A derivation for the platform of the machine, which pure
       -- evaluation does not name, as a target.
       currentSystemExpression = "derivation { name = \"cs\"; system = builtins.currentSystem; builder = \"/bin/sh\"; }"

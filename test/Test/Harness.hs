@@ -6,6 +6,13 @@
 -- fixtures the tests of more than one module use.
 module Test.Harness
   ( TestResult (..),
+    derivationFixturesVar,
+    DerivationFixtures (..),
+    derivationFixtureFiles,
+    derivationFixtures,
+    fixturesNamed,
+    fixturesIncomplete,
+    withDerivationFixtures,
     runTest,
     runTestM,
     assertEqual,
@@ -144,7 +151,7 @@ where
 
 import qualified Codec.Archive.Tar.Entry as TarEntry
 import Control.Exception (SomeAsyncException (..), SomeException, bracket, bracket_, fromException, throwIO, try)
-import Control.Monad (unless, when)
+import Control.Monad (filterM, unless, when)
 import Data.Bits (shiftR, (.&.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
@@ -224,6 +231,77 @@ import qualified Test.QuickCheck as QC
 -- ---------------------------------------------------------------------------
 
 data TestResult = Pass | Fail !Text
+
+-- | The environment variable naming a directory holding upstream's
+-- derivation fixtures (@src\/libstore-tests\/data\/derivation@ at the tag CI
+-- fetches, each @.drv@ beside its JSON).  Unset, the tests that read them
+-- skip.
+derivationFixturesVar :: String
+derivationFixturesVar = "NOVA_NIX_TEST_DERIVATION_DIR"
+
+-- | The files of that directory the tests read, as the directory lays them
+-- out, which are the files @.github\/nix-fixtures\/fetch-derivations.sh@
+-- fetches.
+derivationFixtureFiles :: [FilePath]
+derivationFixtureFiles =
+  [ "simple-derivation.drv",
+    "simple-derivation.json",
+    "ia" </> "advanced-attributes.drv",
+    "ia" </> "advanced-attributes.json",
+    "ia" </> "advanced-attributes-defaults.drv",
+    "ia" </> "advanced-attributes-defaults.json",
+    "ia" </> "advanced-attributes-structured-attrs.drv",
+    "ia" </> "advanced-attributes-structured-attrs.json",
+    "ia" </> "advanced-attributes-structured-attrs-defaults.drv",
+    "ia" </> "advanced-attributes-structured-attrs-defaults.json",
+    "ca" </> "advanced-attributes.drv",
+    "ca" </> "advanced-attributes-defaults.drv"
+  ]
+
+-- | What 'derivationFixturesVar' leaves the groups that read the fixtures.
+data DerivationFixtures
+  = -- | The variable is unset.
+    FixturesUnset
+  | -- | The variable names a directory holding every fixture.
+    FixturesAt !FilePath
+  | -- | The variable names a directory, or something that is not one, that
+    -- lacks these fixtures.
+    FixturesIncomplete !FilePath ![FilePath]
+  deriving (Eq, Show)
+
+-- | What the variable names.
+derivationFixtures :: IO DerivationFixtures
+derivationFixtures = lookupEnv derivationFixturesVar >>= fixturesNamed
+
+-- | What a directory, or no directory, gives the groups: every fixture is
+-- looked for, so that a wrong directory is one failure and not an exception
+-- in the middle of a group.
+fixturesNamed :: Maybe FilePath -> IO DerivationFixtures
+fixturesNamed Nothing = pure FixturesUnset
+fixturesNamed (Just dir) = do
+  lacking <- filterM (fmap not . Dir.doesFileExist . (dir </>)) derivationFixtureFiles
+  pure $ case lacking of
+    [] -> FixturesAt dir
+    _ -> FixturesIncomplete dir lacking
+
+-- | The failure of a group whose fixtures are named and not all there: one
+-- line, naming the variable and what its directory lacks.
+fixturesIncomplete :: FilePath -> [FilePath] -> IO Bool
+fixturesIncomplete dir lacking =
+  runTest
+    (T.pack derivationFixturesVar <> " names a directory of the fixtures")
+    (Fail (T.pack dir <> " lacks " <> T.intercalate ", " (map T.pack lacking)))
+
+-- | A group that reads upstream's derivation fixtures: it skips, naming the
+-- variable, where that is unset, and gives 'fixturesIncomplete' where the
+-- directory lacks a fixture.
+withDerivationFixtures :: (FilePath -> IO [Bool]) -> IO [Bool]
+withDerivationFixtures group = do
+  fixtures <- derivationFixtures
+  case fixtures of
+    FixturesUnset -> [] <$ putStrLn ("  SKIP  needs " ++ derivationFixturesVar)
+    FixturesIncomplete dir lacking -> (: []) <$> fixturesIncomplete dir lacking
+    FixturesAt dir -> group dir
 
 runTest :: Text -> TestResult -> IO Bool
 runTest name result = case result of

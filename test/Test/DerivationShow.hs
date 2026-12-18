@@ -4,6 +4,7 @@
 -- byte, and the command line that asks for it.
 module Test.DerivationShow
   ( testDerivationJson,
+    testDerivationFixtureLookup,
     testDerivationGoldens,
     testDerivationFormat,
     testDerivationRefusals,
@@ -11,6 +12,7 @@ module Test.DerivationShow
   )
 where
 
+import Control.Exception (bracket_)
 import Control.Monad (void)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -31,9 +33,10 @@ import Nix.Store.Path.Internal (StorePath (..))
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
 import Numeric (showHex)
-import System.FilePath (takeFileName, (</>))
+import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
+import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.Info (os)
-import Test.Harness (TestResult (..), andThen, assertEqual, genDrvName, genFixturePath, runTest, runTestM)
+import Test.Harness (DerivationFixtures (..), TestResult (..), andThen, assertEqual, derivationFixtureFiles, derivationFixtures, derivationFixturesVar, fixturesIncomplete, fixturesNamed, forceRemoveIfExists, genDrvName, genFixturePath, runTest, runTestM, withDerivationFixtures)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 
@@ -414,32 +417,57 @@ environmentRoundTrips environment =
 -- Upstream's goldens
 -- ---------------------------------------------------------------------------
 
--- | The derivations in test/data/derivation, each an ATerm beside the JSON
--- that upstream's own tests pair it with, as @nix derivation show@ prints
--- it.  Reading the ATerm and encoding it
+-- | What the directory 'derivationFixturesVar' names gives the groups that
+-- read upstream's fixtures: none where it is unset, and, where it is not a
+-- directory or lacks a fixture, the fixtures it lacks, so a wrong directory
+-- is one failure of its own.
+testDerivationFixtureLookup :: IO [Bool]
+testDerivationFixtureLookup = do
+  putStrLn "derivation-fixture-lookup"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-derivation-fixture-lookup"
+      whole = root </> "whole"
+      short = root </> "short"
+      absent = root </> "absent"
+      holding dir = mapM_ (\file -> createDirectoryIfMissing True (takeDirectory (dir </> file)) >> BS.writeFile (dir </> file) BS.empty)
+      lookupIs label named expected = runTestM label (assertEqual label expected <$> fixturesNamed named)
+  bracket_
+    (forceRemoveIfExists root >> createDirectoryIfMissing True root)
+    (forceRemoveIfExists root)
+    ( do
+        holding whole derivationFixtureFiles
+        holding short (drop 1 derivationFixtureFiles)
+        sequence
+          [ lookupIs "an unset variable names no fixtures" Nothing FixturesUnset,
+            lookupIs "a directory holding every fixture is the fixtures" (Just whole) (FixturesAt whole),
+            lookupIs "a directory that lacks a fixture names it" (Just short) (FixturesIncomplete short (take 1 derivationFixtureFiles)),
+            lookupIs "a path that is no directory lacks every fixture" (Just absent) (FixturesIncomplete absent derivationFixtureFiles)
+          ]
+    )
+
+-- | The derivations in upstream's fixtures ('derivationFixturesVar'), each
+-- an ATerm beside the JSON that upstream's own tests pair it with, as
+-- @nix derivation show@ prints it.  Reading the ATerm and encoding it
 -- reproduces the JSON byte for byte, in the layout @--pretty@ gives.
 testDerivationGoldens :: IO [Bool]
 testDerivationGoldens = do
   putStrLn "derivation-goldens"
-  mapM
-    golden
-    [ "simple-derivation",
-      "ia" </> "advanced-attributes",
-      "ia" </> "advanced-attributes-defaults",
-      "ia" </> "advanced-attributes-structured-attrs",
-      "ia" </> "advanced-attributes-structured-attrs-defaults"
-    ]
+  withDerivationFixtures $ \fixtures ->
+    mapM
+      (golden fixtures)
+      [ "simple-derivation",
+        "ia" </> "advanced-attributes",
+        "ia" </> "advanced-attributes-defaults",
+        "ia" </> "advanced-attributes-structured-attrs",
+        "ia" </> "advanced-attributes-structured-attrs-defaults"
+      ]
   where
-    golden path = runTestM ("the golden " <> T.pack path <> " is reproduced byte for byte") $ do
-      aterm <- BS.readFile (dataFile (path <> ".drv"))
-      expected <- BS.readFile (dataFile (path <> ".json"))
+    golden fixtures path = runTestM ("the golden " <> T.pack path <> " is reproduced byte for byte") $ do
+      aterm <- BS.readFile (fixtures </> (path <> ".drv"))
+      expected <- BS.readFile (fixtures </> (path <> ".json"))
       pure $ case fromATerm aterm >>= derivationJson (T.pack (takeFileName path)) of
         Left err -> Fail err
         Right json -> assertEqual (T.pack path) expected (renderIndentedJson json)
-
--- | A file of test/data/derivation.
-dataFile :: FilePath -> FilePath
-dataFile path = "test" </> "data" </> "derivation" </> path
 
 -- ---------------------------------------------------------------------------
 -- The format a file is held to
@@ -580,12 +608,25 @@ genFixedFile = do
 testDerivationRefusals :: IO [Bool]
 testDerivationRefusals = do
   putStrLn "derivation-refusals"
-  floating <- BS.readFile (dataFile ("ca" </> "advanced-attributes.drv"))
-  floatingDefaults <- BS.readFile (dataFile ("ca" </> "advanced-attributes-defaults.drv"))
+  fixtures <- derivationFixtures
+  case fixtures of
+    FixturesUnset -> do
+      putStrLn ("  SKIP  the content-addressed goldens need " ++ derivationFixturesVar)
+      refusalsAgainst []
+    FixturesIncomplete dir lacking -> (:) <$> fixturesIncomplete dir lacking <*> refusalsAgainst []
+    FixturesAt dir -> mapM (BS.readFile . (dir </>)) ["ca" </> "advanced-attributes.drv", "ca" </> "advanced-attributes-defaults.drv"] >>= refusalsAgainst
+
+-- | The checks of 'testDerivationRefusals', with the content-addressed
+-- goldens of upstream's fixtures, none where they are not available.
+refusalsAgainst :: [ByteString] -> IO [Bool]
+refusalsAgainst goldens = do
+  let goldenRefused = assertEqual "golden" (Left (featureOff "ca-derivations" "")) . fromATerm
+      -- The first golden alone, which is the one the case that turns the
+      -- feature on reads.
+      firstGolden check = foldr (andThen . check) Pass (take 1 goldens)
   sequence
     [ runTest "an output addressed by its content with no fixed hash needs ca-derivations" $
-        assertEqual "golden" (Left (featureOff "ca-derivations" "")) (fromATerm floating)
-          `andThen` assertEqual "defaults golden" (Left (featureOff "ca-derivations" "")) (fromATerm floatingDefaults)
+        foldr (andThen . goldenRefused) Pass goldens
           `andThen` assertEqual "flat" (Left (featureOff "ca-derivations" "")) (outputRead "\"\",\"sha512\",\"\""),
       runTest "an impure output needs impure-derivations, whether or not it has a path" $
         assertEqual "no path" (Left (featureOff "impure-derivations" "")) (outputRead "\"\",\"r:sha256\",\"impure\"")
@@ -606,7 +647,7 @@ testDerivationRefusals = do
             (outputRead (quoted fixedPath <> ",\"r:sha3\",\"" <> digestHex <> "\"")),
       runTest "a feature that is on is refused as one nova-nix does not implement, and only the one that is on" $
         assertEqual "ca" (Left (unimplemented "ca-derivations")) (outputReadWith "ca-derivations" "\"\",\"sha512\",\"\"")
-          `andThen` assertEqual "ca golden" (Left (unimplemented "ca-derivations")) (readStoredDerivation (parseFeatures "ca-derivations") storedPath floating)
+          `andThen` firstGolden (assertEqual "ca golden" (Left (unimplemented "ca-derivations")) . readStoredDerivation (parseFeatures "ca-derivations") storedPath)
           `andThen` assertEqual "impure" (Left (unimplemented "impure-derivations")) (outputReadWith "impure-derivations" "\"\",\"r:sha256\",\"impure\"")
           `andThen` assertEqual "text" (Left (unimplemented "dynamic-derivations")) (outputReadWith "dynamic-derivations" ("\"\",\"text:sha256\",\"" <> digestHex <> "\""))
           `andThen` assertEqual "git" (Left (unimplemented "git-hashing")) (outputReadWith "git-hashing" ("\"\",\"git:sha1\",\"" <> digestHex <> "\""))

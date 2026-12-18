@@ -191,7 +191,8 @@ import Test.Derivation
     testStructuredAttrs,
   )
 import Test.DerivationShow
-  ( testDerivationFormat,
+  ( testDerivationFixtureLookup,
+    testDerivationFormat,
     testDerivationGoldens,
     testDerivationJson,
     testDerivationRefusals,
@@ -727,6 +728,7 @@ runSuite = do
           testStructuredAttrs,
           testDerivationJson,
           testDerivationShowArgs,
+          testDerivationFixtureLookup,
           testDerivationGoldens,
           testDerivationFormat,
           testDerivationRefusals,
