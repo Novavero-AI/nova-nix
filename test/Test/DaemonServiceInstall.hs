@@ -12,18 +12,18 @@ module Test.DaemonServiceInstall
 where
 
 import Data.Char (toUpper)
-import Data.Either (isLeft)
+import Data.Either (fromLeft, isLeft, isRight)
 import Data.Functor.Identity (Identity (..))
 import Data.List (intercalate, isInfixOf, nub)
 import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
-import Data.Word (Word32, Word64)
+import Data.Word (Word32, Word64, Word8)
 import Nix.Cli.Args (CliOpts (..), Command (..), parseArgs)
 import Nix.Daemon.BuildAccounts (defaultPoolSizes)
 import Nix.Daemon.Listen (TrustOverride (..))
 import Nix.Daemon.ServiceInstall (commandLineRefusal, installService, installedStore, quoteArgument, sameDirectory, serviceAccount, serviceCommandLine, splitCommandLine, uninstallService)
-import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), ConfigWayNode (..), DirAccess (..), DirSecurity (..), Distrust (..), FolderOrigin (..), HandoverDirection (..), HandoverLayout (..), NodeLink (..), NodeShown (..), Sid, Standing (..), StoreAccounts (..), TrustedAccounts (..), Unopened (..), WayProblem (..), administratorAccounts, administratorsSid, ancestorDistrust, binaryDistrust, configFileDistrust, configFolderDistrust, configNodeRefusals, configWay, distrustMessage, handoverEntries, handoverFor, handoverLayout, handoverResult, handoverSddl, handoverUserRefusal, linkedInside, localSystemSid, noTrustedAccounts, nodeProblem, novaNixServiceSid, plainFinalPath, reparseAsLink, rootForeignEntry, securityDistrust, sidFromText, sidText, startingTrust, systemConfigFolderSecurity, trustFound, trustedInstallerSid, unopenedRefusal, walkableConfigPath, wayMessage, wayPath)
+import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), ConfigWayNode (..), DirAccess (..), DirSecurity (..), Distrust (..), DroppedGroup (..), FolderOrigin (..), HandoverDirection (..), HandoverLayout (..), NodeLink (..), NodeShown (..), Sid, Standing (..), StoreAccounts (..), TrustedAccounts (..), Unopened (..), WayProblem (..), administratorAccounts, administratorsSid, ancestorDistrust, binaryDistrust, configFileDistrust, configFolderDistrust, configNodeRefusals, configWay, distrustMessage, entryInherited, entryMayName, handoverEntries, handoverFor, handoverLayout, handoverResult, handoverSddl, handoverUserRefusal, linkedInside, localSystemSid, noTrustedAccounts, nodeProblem, novaNixServiceSid, plainFinalPath, reparseAsLink, rootForeignEntry, securityDistrust, sidFromText, sidText, startingTrust, systemConfigFolderSecurity, trustFound, trustedInstallerSid, unopenedRefusal, walkableConfigPath, wayMessage, wayPath)
 import qualified System.FilePath.Windows as Windows
 import qualified System.Info as Info
 import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
@@ -163,10 +163,10 @@ pureTests =
     runTest "an entry that is not a plain allow entry is not carried over, whichever account it names" $
       withAccounts $ \user _ other ->
         let toService = handoverFor ToService user
-            compound = SpecialAllowEntry 0x4 0 fullControl user
-            callback = SpecialAllowEntry 0x9 0x3 fullControl other
+            compound = SpecialAllowEntry 0x4 0 fullControl user Nothing
+            callback = SpecialAllowEntry 0x9 0x3 fullControl other Nothing
          in assertEqual "naming the user" (Left uncarriable) (handoverSddl toService (DirSecurity (Just user) (Just [AllowEntry 0 fullControl user, compound])))
-              `andThen` assertEqual "only the user, as a callback" (Left uncarriable) (handoverSddl toService (DirSecurity (Just administratorsSid) (Just [SpecialAllowEntry 0x9 0 fullControl user])))
+              `andThen` assertEqual "only the user, as a callback" (Left uncarriable) (handoverSddl toService (DirSecurity (Just administratorsSid) (Just [SpecialAllowEntry 0x9 0 fullControl user Nothing])))
               `andThen` assertEqual "naming another account, beside the user's plain entry" (Left uncarriable) (handoverSddl toService (DirSecurity (Just user) (Just [AllowEntry 0 fullControl user, callback])))
               `andThen` assertEqual "a node naming neither account is left as it is" (Right Nothing) (handoverSddl toService (DirSecurity (Just administratorsSid) (Just [callback, AllowEntry 0 fullControl administratorsSid]))),
     runTest "the service's executable is trusted where only SYSTEM, Administrators and TrustedInstaller change it, and the service or a group its token holds can run it" $
@@ -191,15 +191,15 @@ pureTests =
               `andThen` assertEqual "Everyone's entry" Nothing (binaryDistrust (owned [AllowEntry 0 fullControl administratorsSid, AllowEntry 0 readAndExecute everyone]))
               `andThen` assertEqual "Authenticated Users' entry" Nothing (binaryDistrust (owned [AllowEntry 0 fullControl administratorsSid, AllowEntry 0 readAndExecute authenticated]))
               `andThen` assertEqual "SERVICE's entry" Nothing (binaryDistrust (owned [AllowEntry 0 fullControl administratorsSid, AllowEntry 0 readAndExecute serviceGroup]))
-              `andThen` assertEqual "a deny entry grants nothing" Nothing (binaryDistrust (owned [OtherEntry, AllowEntry 0 readAndExecute users]))
+              `andThen` assertEqual "a deny entry grants nothing" Nothing (binaryDistrust (owned [OtherEntry 0 users, AllowEntry 0 readAndExecute users]))
               `andThen` assertEqual "owned by a user" (Just (OwnedBy (Just users))) (binaryDistrust (DirSecurity (Just users) (Just programFiles)))
               `andThen` assertEqual "owned by no one" (Just (OwnedBy Nothing)) (binaryDistrust (DirSecurity Nothing (Just programFiles)))
               `andThen` assertEqual "no DACL" (Just NoDacl) (binaryDistrust (DirSecurity (Just administratorsSid) Nothing))
               `andThen` assertEqual "Authenticated Users may modify it" (Just (ChangeableBy authenticated modifyChanges)) (binaryDistrust (owned (programFiles <> [AllowEntry 0x3 modify authenticated])))
               `andThen` assertEqual "Everyone may append" (Just (ChangeableBy everyone 0x4)) (binaryDistrust (owned (programFiles <> [AllowEntry 0 0x4 everyone])))
               `andThen` assertEqual "Users may write permissions" (Just (ChangeableBy users 0x40000)) (binaryDistrust (owned (programFiles <> [AllowEntry 0 0x40000 users])))
-              `andThen` assertEqual "Users may write, as a callback entry" (Just (ChangeableBy users modifyChanges)) (binaryDistrust (owned (programFiles <> [SpecialAllowEntry 0x9 0 modify users])))
-              `andThen` assertEqual "an entry of a kind that is not read" (Just UnreadableEntry) (binaryDistrust (owned (programFiles <> [UnknownEntry 0x11])))
+              `andThen` assertEqual "Users may write, as a callback entry" (Just (ChangeableBy users modifyChanges)) (binaryDistrust (owned (programFiles <> [SpecialAllowEntry 0x9 0 modify users Nothing])))
+              `andThen` assertEqual "an entry of a kind that is not read" (Just UnreadableEntry) (binaryDistrust (owned (programFiles <> [UnknownEntry 0x11 0])))
               `andThen` assertEqual "an entry that only what the node holds inherits applies to no one here" Nothing (binaryDistrust (owned (programFiles <> [AllowEntry 0x8 modify authenticated])))
               `andThen` assertEqual "no one may read it" (Just NotOpenToService) (binaryDistrust (owned [AllowEntry 0 fullControl administratorsSid]))
               `andThen` assertEqual "Users may only list it" (Just NotOpenToService) (binaryDistrust (owned [AllowEntry 0 fullControl administratorsSid, AllowEntry 0 0x1 users]))
@@ -228,7 +228,7 @@ pureTests =
               `andThen` assertEqual "a folder with the list ProgramData passes down to a folder made in it is refused, since Users may create in it" (Just (ChangeableBy users 0x116)) (rule (folder (Just (drop 1 (programDataEntries creatorOwner users)))))
               `andThen` assertEqual "owned by a user" (Just (OwnedBy (Just users))) (rule (DirSecurity (Just users) (Just installed)))
               `andThen` assertEqual "no DACL" (Just NoDacl) (rule (folder Nothing))
-              `andThen` assertEqual "an entry of a kind that is not read" (Just UnreadableEntry) (rule (folder (Just (installed <> [UnknownEntry 0x11])))),
+              `andThen` assertEqual "an entry of a kind that is not read" (Just UnreadableEntry) (rule (folder (Just (installed <> [UnknownEntry 0x11 0])))),
     runTest "an owner that is an administrator owns a node of the system configuration, an entry that lets an administrator change it is trusted, and no account that is not one is, whatever an entry for OWNER RIGHTS says" $
       withAccounts $ \admin users other ->
         let installed = [AllowEntry 0x0 fullControl localSystemSid, AllowEntry 0x0 fullControl administratorsSid, AllowEntry 0x0 readAndExecute users]
@@ -259,12 +259,12 @@ pureTests =
               `andThen` assertEqual "a user's file" (Just (OwnedBy (Just users))) (rule (file users installed))
               `andThen` assertEqual "owned by no one" (Just (OwnedBy Nothing)) (rule (DirSecurity Nothing (Just installed)))
               `andThen` assertEqual "an entry for OWNER RIGHTS that changes the file is the owner's, so it passes where the owner is one that may own it" Nothing (rule (file administratorsSid (installed <> [AllowEntry 0 0x2 ownerRights])))
-              `andThen` assertEqual "an entry for OWNER RIGHTS of a kind that is not a plain allow entry is no owner's" (Just (ChangeableBy ownerRights 0x2)) (rule (file administratorsSid (installed <> [SpecialAllowEntry 0x9 0 0x2 ownerRights])))
+              `andThen` assertEqual "an entry for OWNER RIGHTS of a kind that is not a plain allow entry is no owner's" (Just (ChangeableBy ownerRights 0x2)) (rule (file administratorsSid (installed <> [SpecialAllowEntry 0x9 0 0x2 ownerRights Nothing])))
               `andThen` assertEqual "another entry lets another account change it" (Just (ChangeableBy users 0x6)) (rule (file administratorsSid (installed <> [AllowEntry 0 0x6 users])))
               `andThen` assertEqual "an entry that only what a folder holds inherits is no entry of the file's" Nothing (rule (file administratorsSid (installed <> [AllowEntry 0xB 0x6 users])))
               `andThen` assertEqual "a list that lets Users create in a folder lets them write a file there" (Just (ChangeableBy users 0x116)) (rule (file administratorsSid (programDataEntries creatorOwner users)))
               `andThen` assertEqual "no DACL" (Just NoDacl) (rule (DirSecurity (Just administratorsSid) Nothing))
-              `andThen` assertEqual "an entry of a kind that is not read" (Just UnreadableEntry) (rule (file administratorsSid (installed <> [UnknownEntry 0x11]))),
+              `andThen` assertEqual "an entry of a kind that is not read" (Just UnreadableEntry) (rule (file administratorsSid (installed <> [UnknownEntry 0x11 0]))),
     runTest "a folder above the system configuration is trusted unless an account other than SYSTEM, Administrators and TrustedInstaller can replace what it holds" $
       withBinarySids $ \users authenticated everyone creatorOwner _ _ ->
         let above = DirSecurity (Just localSystemSid)
@@ -279,7 +279,7 @@ pureTests =
               `andThen` assertEqual "a right that only what it holds inherits is none here" Nothing (ancestorDistrust noTrustedAccounts (above (Just [AllowEntry 0xB 0x10000000 users])))
               `andThen` assertEqual "owned by a user" (Just (OwnedBy (Just users))) (ancestorDistrust noTrustedAccounts (DirSecurity (Just users) (Just (programDataEntries creatorOwner users))))
               `andThen` assertEqual "no DACL" (Just NoDacl) (ancestorDistrust noTrustedAccounts (above Nothing))
-              `andThen` assertEqual "an entry of a kind that is not read" (Just UnreadableEntry) (ancestorDistrust noTrustedAccounts (above (Just [UnknownEntry 0x11]))),
+              `andThen` assertEqual "an entry of a kind that is not read" (Just UnreadableEntry) (ancestorDistrust noTrustedAccounts (above (Just [UnknownEntry 0x11 0]))),
     runTest "a refusal of the system configuration names the node, the account that may change it, and the advice that fits the node" $
       withBinarySids $ \users _ _ _ _ _ ->
         let file = "C:\\ProgramData\\nix\\nix.conf"
@@ -532,18 +532,18 @@ pureTests =
               `andThen` assertEqual
                 "a node with a deny entry that names the user cannot be carried over"
                 (Left uncarriable)
-                (handoverSddl toService (DirSecurity (Just user) (Just [AllowEntry 0 fullControl user, OtherEntry])))
+                (handoverSddl toService (DirSecurity (Just user) (Just [AllowEntry 0 fullControl user, OtherEntry 0 user])))
               `andThen` assertEqual
                 "a node with a deny entry that names neither account is left as it is"
                 (Right Nothing)
-                (handoverSddl toService (DirSecurity (Just administratorsSid) (Just [OtherEntry, AllowEntry 0 fullControl administratorsSid])))
+                (handoverSddl toService (DirSecurity (Just administratorsSid) (Just [OtherEntry 0 localSystemSid, AllowEntry 0 fullControl administratorsSid])))
               `andThen` assertEqual
                 "a node the user owns with no DACL cannot be carried over"
                 (Left "has no DACL, which lets every account change it")
                 (handoverSddl toService (DirSecurity (Just user) Nothing)),
     runTest "handing a store back replaces the service with the user, and the service's nodes become the user's" $
       withAccounts $ \user _ _ ->
-        let fromService = handoverFor FromService user
+        let fromService = handoverFor (FromService []) user
             userText = sidText user
          in assertEqual
               "a directory the service owns"
@@ -557,6 +557,68 @@ pureTests =
                 "a node Administrators own keeps its owner"
                 (Right (Just ("D:P(A;;0x1f01ff;;;" <> userText <> ")")))
                 (handoverSddl fromService (DirSecurity (Just administratorsSid) (Just [AllowEntry 0 fullControl novaNixServiceSid]))),
+    runTest "handing a store back with the build groups dropped takes their allow entries off each node, whoever owns it, and leaves a node that names neither the service nor a group as it is" $
+      withGroupSids $ \user builders fixedOutput ->
+        let dropping = handoverFor (FromService [DroppedGroup "nixbld" builders, DroppedGroup "nixfod" fixedOutput]) user
+            userText = sidText user
+            administrators = sidText administratorsSid
+            service = DirSecurity (Just novaNixServiceSid) (Just [AllowEntry 0x3 fullControl novaNixServiceSid, AllowEntry 0x3 readAndExecute builders, AllowEntry 0x3 readAndExecute fixedOutput])
+         in assertEqual
+              "a registered directory the service owns: its entries become the user's, and each group's goes"
+              (Right (Just ("O:" <> userText <> "D:P(A;OICI;0x1f01ff;;;" <> userText <> ")")))
+              (handoverSddl dropping service)
+              `andThen` assertEqual
+                "a node Administrators own that names a group alone: the entry goes, and the owner stays"
+                (Right (Just ("D:P(A;;0x1f01ff;;;" <> administrators <> ")")))
+                (handoverSddl dropping (DirSecurity (Just administratorsSid) (Just [AllowEntry 0 fullControl administratorsSid, AllowEntry 0 readAndExecute builders])))
+              `andThen` assertEqual
+                "the same node where no group is dropped is left as it is"
+                (Right Nothing)
+                (handoverSddl (handoverFor (FromService []) user) (DirSecurity (Just administratorsSid) (Just [AllowEntry 0 fullControl administratorsSid, AllowEntry 0 readAndExecute builders])))
+              `andThen` assertEqual
+                "a node that names neither is left as it is"
+                (Right Nothing)
+                (handoverSddl dropping (DirSecurity (Just administratorsSid) (Just [AllowEntry 0 fullControl administratorsSid])))
+              `andThen` assertEqual
+                "a node already handed back is left as it is"
+                (Right Nothing)
+                (handoverSddl dropping (DirSecurity (Just administratorsSid) (Just [AllowEntry 0 fullControl user])))
+              `andThen` assertEqual
+                "a deny entry that names neither group is left as it is"
+                (Right Nothing)
+                (handoverSddl dropping (DirSecurity (Just administratorsSid) (Just [OtherEntry 0 localSystemSid, AllowEntry 0 fullControl administratorsSid])))
+              `andThen` assertEqual
+                "a deny entry that names the service is no more carried than without the groups"
+                (Left uncarriable)
+                (handoverSddl dropping (DirSecurity (Just novaNixServiceSid) (Just [AllowEntry 0 fullControl novaNixServiceSid, OtherEntry 0 novaNixServiceSid]))),
+    runTest "handing a store back refuses a node whose entry that is no plain allow entry may name a group that is dropped, says the group it names and how the entry is removed for its kind, says where an inherited entry is removed, and does not refuse a node whose entry names another account" $
+      withGroupSids $ \user builders fixedOutput ->
+        let dropping = handoverFor (FromService [DroppedGroup "nixbld" builders, DroppedGroup "nixfod" fixedOutput]) user
+            reasonFor node = fromLeft "" (handoverSddl dropping (DirSecurity (Just administratorsSid) (Just (AllowEntry 0 fullControl administratorsSid : node))))
+            general = ["which the uninstall deletes", "remove", "run the uninstall again"]
+            refused node = all (`isInfixOf` reasonFor node) general
+            says node wording = wording `isInfixOf` reasonFor node
+            removedByIcacls node = "icacls /remove:d does" `isInfixOf` reasonFor node
+         in assertEqual "an entry that denies the first group" True (refused [OtherEntry 0 builders])
+              `andThen` assertEqual "an entry that denies the second" True (refused [OtherEntry 0 fixedOutput])
+              `andThen` assertEqual "a compound entry for a group" True (refused [SpecialAllowEntry 0x4 0x0 0x2 builders Nothing])
+              `andThen` assertEqual "a compound entry whose second account is a group" True (refused [SpecialAllowEntry 0x4 0x0 0x2 localSystemSid (Just fixedOutput)])
+              `andThen` assertEqual "an entry nova-nix cannot read, which may name either" True (refused [UnknownEntry 0x11 0])
+              `andThen` assertEqual "an entry that denies another account is no cause" False (refused [OtherEntry 0 localSystemSid])
+              `andThen` assertEqual "the refusal is of the node, whichever entry comes first" True (refused [AllowEntry 0 readAndExecute builders, OtherEntry 0 fixedOutput])
+              `andThen` assertEqual "the first group is named, and not the second" (True, False) (says [OtherEntry 0 builders] "the group nixbld", says [OtherEntry 0 builders] "nixfod")
+              `andThen` assertEqual "the second group is named, and not the first" (True, False) (says [OtherEntry 0 fixedOutput] "the group nixfod", says [OtherEntry 0 fixedOutput] "nixbld")
+              `andThen` assertEqual "a compound entry names the group its second account is" (True, False) (says [SpecialAllowEntry 0x4 0x0 0x2 localSystemSid (Just fixedOutput)] "the group nixfod", says [SpecialAllowEntry 0x4 0x0 0x2 localSystemSid (Just fixedOutput)] "nixbld")
+              `andThen` assertEqual "an entry nova-nix cannot read may name either, which is said" True (says [UnknownEntry 0x11 0] "may name the group nixbld or nixfod")
+              `andThen` assertEqual "icacls /remove:d is said of an entry that denies, which it removes" True (removedByIcacls [OtherEntry 0 builders])
+              `andThen` assertEqual "and not of a compound entry, which it leaves where it is" False (removedByIcacls [SpecialAllowEntry 0x4 0x0 0x2 builders Nothing])
+              `andThen` assertEqual "and not of an entry nova-nix cannot read" False (removedByIcacls [UnknownEntry 0x11 0])
+              `andThen` assertEqual "an inherited entry is to be removed from the directory above that sets it, or the node reset where none does" (True, True) (says [OtherEntry inheritedEntry builders] "from the directory above that sets it", says [OtherEntry inheritedEntry builders] "icacls on this node with /reset")
+              `andThen` assertEqual "an inherited entry nova-nix cannot read is said to be inherited" (True, True) (says [UnknownEntry 0x11 inheritedEntry] "is inherited", says [UnknownEntry 0x11 inheritedEntry] "/reset")
+              `andThen` assertEqual "an entry that is set here is not said to be inherited, or to be reset" (False, False) (says [OtherEntry 0 builders] "inherited", says [OtherEntry 0 builders] "/reset"),
+    runTest "an entry is inherited by its own flag, whatever its type" $
+      withGroupSids $ \user _ _ ->
+        assertEqual "the flag of each kind of entry" [True, True, True, True, False, False, False] (map entryInherited [AllowEntry inheritedEntry fullControl user, SpecialAllowEntry 0x9 inheritedEntry fullControl user Nothing, OtherEntry inheritedEntry user, UnknownEntry 0x11 inheritedEntry, UnknownEntry 0x11 0, AllowEntry 0 fullControl user, OtherEntry 0 user]),
     runTestM "a handover leaves no entry for the account it replaces, changes nothing when repeated, and keeps the other entries" $
       withAccountList $ \user accounts ->
         property $
@@ -575,7 +637,39 @@ pureTests =
       withAccountList $ \user accounts ->
         property $
           QC.forAll (entriesOf accounts) $ \entries ->
-            (handoverEntries (handoverFor ToService user) entries >>= handoverEntries (handoverFor FromService user)) QC.=== Just entries
+            (handoverEntries (handoverFor ToService user) entries >>= handoverEntries (handoverFor (FromService []) user)) QC.=== Just entries,
+    runTestM "a store handed to the service and back with the build groups dropped is as it was without the entries of the groups, and handing it back again changes nothing" $
+      withGroupAccountList $ \user groups accounts ->
+        property $
+          QC.forAll (entriesOf (accounts <> groups)) $ \entries ->
+            let dropping = handoverEntries (handoverFor (FromService (zipWith (DroppedGroup . ("group" <>) . show) [1 :: Int ..] groups)) user)
+                allowsGroup entry = case entry of
+                  AllowEntry _ _ sid -> sid `elem` groups
+                  _ -> False
+                without = filter (not . allowsGroup) entries
+             in QC.conjoin
+                  [ QC.counterexample "not as it was without the groups' entries" ((handoverEntries (handoverFor ToService user) entries >>= dropping) QC.=== Just without),
+                    QC.counterexample "not idempotent" (dropping entries QC.=== (dropping entries >>= dropping))
+                  ],
+    runTestM "a hand back that drops groups refuses a node or leaves no entry that may name one of them, whatever kinds of entries the node holds and whoever owns it, and handing the result back again changes nothing" $
+      withGroupAccountList $ \user groups accounts ->
+        property $
+          QC.checkCoverage $
+            QC.forAllShow (securityOf (novaNixServiceSid : accounts <> groups) [localSystemSid, administratorsSid]) show $ \security ->
+              let handover = handoverFor (FromService (zipWith (DroppedGroup . ("group" <>) . show) [1 :: Int ..] groups)) user
+                  mayNameGroup entry = any (`entryMayName` entry) groups
+                  namingGroup node = any mayNameGroup (fromMaybe [] (dsDacl node))
+                  outcome = handoverResult handover security
+               in QC.cover 15 (isLeft outcome) "node refused" $
+                    QC.cover 15 (isRight outcome) "node handed back" $
+                      case outcome of
+                        Left _ -> QC.property True
+                        Right Nothing -> QC.counterexample "a node left as it is may name a group" (not (namingGroup security))
+                        Right (Just result) ->
+                          QC.conjoin
+                            [ QC.counterexample "an entry that may name a group is left" (not (namingGroup result)),
+                              QC.counterexample "handing the result back again changes it" (handoverResult handover result QC.=== Right Nothing)
+                            ]
   ]
 
 -- | The refusal where there are no Windows services: the tests of what it
@@ -656,6 +750,11 @@ withBinarySids body = case traverse sidFromText ["S-1-5-32-545", "S-1-5-11", "S-
   Just [users, authenticated, everyone, creatorOwner, packages, serviceGroup] -> body users authenticated everyone creatorOwner packages serviceGroup
   _ -> Fail "the SIDs the test names are not SIDs"
 
+-- | @INHERITED_ACE@ (winnt.h) as an entry's flags: the entry came from the
+-- node's parent.
+inheritedEntry :: Word8
+inheritedEntry = 0x10
+
 -- | A user's SID and the accounts a store's entries name, the user among
 -- them.
 withAccountList :: (Sid -> [Sid] -> IO TestResult) -> IO TestResult
@@ -663,10 +762,44 @@ withAccountList body = case traverse sidFromText ["S-1-5-21-111-222-333-1001", "
   Just (user : rest) -> body user (user : localSystemSid : administratorsSid : rest)
   _ -> pure (Fail "the SIDs the test names are not SIDs")
 
+-- | The account of the user and the two build groups' SIDs, which are the
+-- ordinary and the fixed-output pools' in these tests.
+withGroupSids :: (Sid -> Sid -> Sid -> TestResult) -> TestResult
+withGroupSids body = case traverse sidFromText ["S-1-5-21-111-222-333-1001", "S-1-5-21-111-222-333-999", "S-1-5-21-111-222-333-998"] of
+  Just [user, builders, fixedOutput] -> body user builders fixedOutput
+  _ -> Fail "the SIDs the test names are not SIDs"
+
+-- | The user's account, the two build groups' SIDs, and accounts a store's
+-- entries may name, the user among them.
+withGroupAccountList :: (Sid -> [Sid] -> [Sid] -> IO TestResult) -> IO TestResult
+withGroupAccountList body = case traverse sidFromText ["S-1-5-21-111-222-333-1001", "S-1-5-21-111-222-333-999", "S-1-5-21-111-222-333-998"] of
+  Just [user, builders, fixedOutput] -> body user [builders, fixedOutput] [user, localSystemSid, administratorsSid]
+  _ -> pure (Fail "the SIDs the test names are not SIDs")
+
 -- | A DACL of allow entries over the accounts, none repeated, none
 -- inherited.
 entriesOf :: [Sid] -> QC.Gen [AclEntry]
 entriesOf accounts = nub <$> QC.listOf (AllowEntry <$> QC.elements [0, 0x3] <*> QC.elements [fullControl, readAndExecute, readControl] <*> QC.elements accounts)
+
+-- | A DACL of plain allow entries over the accounts, of any inheritance,
+-- and of entries of the kinds a handover cannot carry (compound, deny, audit
+-- and alarm entries) over the other accounts given, none repeated.
+mixedEntriesOf :: [Sid] -> [Sid] -> QC.Gen [AclEntry]
+mixedEntriesOf accounts others = nub <$> QC.listOf entry
+  where
+    entry =
+      QC.frequency
+        [ (6, AllowEntry <$> QC.elements [0, 0x3, 0xB, 0x10, 0x13] <*> QC.elements [fullControl, readAndExecute, readControl] <*> QC.elements accounts),
+          (2, SpecialAllowEntry <$> QC.elements [0x4, 0x5] <*> QC.elements [0, 0x3] <*> QC.elements [fullControl, readAndExecute] <*> QC.elements others <*> QC.oneof [pure Nothing, Just <$> QC.elements others]),
+          (2, OtherEntry <$> QC.elements [0, 0x13] <*> QC.elements others)
+        ]
+
+-- | An owner among the accounts, or none, and a DACL or none: one of
+-- 'mixedEntriesOf' whose entries of other kinds name accounts a handover
+-- may carry them for, one whose entries of other kinds name any account,
+-- and one that holds an entry nova-nix cannot read, which may name any.
+securityOf :: [Sid] -> [Sid] -> QC.Gen DirSecurity
+securityOf accounts others = DirSecurity <$> QC.elements (Nothing : map Just accounts) <*> QC.frequency [(1, pure Nothing), (3, Just <$> mixedEntriesOf accounts others), (3, Just <$> mixedEntriesOf accounts accounts), (1, Just . (UnknownEntry 0x11 0 :) <$> mixedEntriesOf accounts others)]
 
 -- | A string of the characters given.
 stringOf :: [Char] -> QC.Gen String

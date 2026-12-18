@@ -2827,7 +2827,7 @@ testStoreAccessIO = do
         pure (BS.pack (1 : fromIntegral (length subs) : [fromIntegral (value `shiftR` shift) | shift <- [40, 32 .. 0]]) <> foldMap le32 subs)
       entryOf kind flags body = BS.pack [kind, flags] <> le16 (fromIntegral (4 + BS.length body)) <> body
       common kind flags mask sid trailing = entryOf kind flags (le32 mask <> sid <> trailing)
-      compound flags mask sid = entryOf 0x4 flags (le32 mask <> le16 1 <> le16 0 <> sid)
+      compound flags mask sid client = entryOf 0x4 flags (le32 mask <> le16 1 <> le16 0 <> sid <> client)
       object kind flags mask objectFlags sid = entryOf kind flags (le32 mask <> le32 objectFlags <> BS.replicate (16 * popCount objectFlags) 0xAB <> sid)
       aclOf entries = BS.pack [2, 0] <> le16 (fromIntegral (8 + sum (map BS.length entries))) <> le16 (fromIntegral (length entries)) <> le16 0 <> mconcat entries
       -- The DACL is Nothing for a descriptor that says it has none, Just
@@ -2868,20 +2868,23 @@ testStoreAccessIO = do
       allowKinds = [0x0, 0x4, 0x5, 0x9, 0xB]
       -- An entry's bytes and what it is read as, for a generated type,
       -- flags, mask, object flags and SID.
-      encodedEntry (kind, flags, mask, objectFlags, sidText) = do
+      encodedEntry (kind, flags, mask, objectFlags, sidText, clientText) = do
         sid <- sidBytes sidText
         named <- sidFromText sidText
+        client <- sidBytes clientText
+        clientNamed <- sidFromText clientText
         let meaning
               | kind == 0x0 = AllowEntry flags mask named
-              | kind `elem` allowKinds = SpecialAllowEntry kind flags mask named
-              | kind `elem` (0x4 : commonKinds <> objectKinds) = OtherEntry
-              | otherwise = UnknownEntry kind
+              | kind == 0x4 = SpecialAllowEntry kind flags mask named (Just clientNamed)
+              | kind `elem` allowKinds = SpecialAllowEntry kind flags mask named Nothing
+              | kind `elem` (commonKinds <> objectKinds) = OtherEntry flags named
+              | otherwise = UnknownEntry kind flags
             bytes
-              | kind == 0x4 = compound flags mask sid
+              | kind == 0x4 = compound flags mask sid client
               | kind `elem` objectKinds = object kind flags mask objectFlags sid
               | otherwise = common kind flags mask sid BS.empty
         pure (bytes, meaning)
-      genEntry = (,,,,) <$> QC.choose (0, 0x14) <*> QC.arbitrary <*> QC.arbitrary <*> QC.choose (0, 3) <*> genSid
+      genEntry = (,,,,,) <$> QC.choose (0, 0x14) <*> QC.arbitrary <*> QC.arbitrary <*> QC.choose (0, 3) <*> genSid <*> genSid
       genDacl = QC.oneof [pure Nothing, pure (Just Nothing), Just . Just <$> QC.resize 6 (QC.listOf genEntry)]
       -- A generated descriptor's bytes and what they are read as.
       encodedDescriptor (ownerText, daclSpec) = do
@@ -3160,8 +3163,8 @@ testStoreAccessIO = do
         (Just someUser)
         (Just (installerEntries <> [allowing readAndExecute everyone, allowing genericReadExecute everyone]))
         accepted,
-      decides "a deny, audit or alarm entry, whatever it names, is trusted" (Just someUser) (Just (Just OtherEntry : installerEntries)) accepted,
-      decides "an entry of a type nova-nix cannot read is refused" (Just someUser) (Just (installerEntries <> [Just (UnknownEntry 0x11)])) (refusedAs (Just UnreadableEntry)),
+      decides "a deny, audit or alarm entry, whatever it names, is trusted" (Just someUser) (Just ((OtherEntry 0x0 <$> sidFromText someUser) : installerEntries)) accepted,
+      decides "an entry of a type nova-nix cannot read is refused" (Just someUser) (Just (installerEntries <> [Just (UnknownEntry 0x11 0)])) (refusedAs (Just UnreadableEntry)),
       decides
         "of two entries another account could change the directory through, the first is named"
         (Just someUser)
@@ -3272,10 +3275,11 @@ testStoreAccessIO = do
             assertEqual "a null DACL" (Just NoDacl) (descriptorDistrust (singleUser user) ParentAccess (descriptorOf (Just userBytes) (Just Nothing)))
               `andThen` assertEqual "no DACL" (Just NoDacl) (descriptorDistrust (singleUser user) ParentAccess (descriptorOf (Just userBytes) Nothing))
               `andThen` assertEqual "no owner" (Just (OwnedBy Nothing)) (descriptorDistrust (singleUser user) ParentAccess (descriptorOf Nothing (Just (Just (aclOf []))))),
-      runTest "an allow entry of every kind is read with its kind, past a callback's data and an object entry's GUIDs" $
+      runTest "an allow entry of every kind is read with its kind, past a callback's data and an object entry's GUIDs, and a compound entry with both its accounts" $
         fromMaybe (Fail "not a SID") $ do
           user <- sidFromText someUser
           grantee <- sidFromText authenticatedUsers
+          system <- sidFromText "S-1-5-18"
           pure $
             assertEqual
               "the entries"
@@ -3284,10 +3288,10 @@ testStoreAccessIO = do
                       (Just user)
                       ( Just
                           [ AllowEntry 0x0 0x2 grantee,
-                            SpecialAllowEntry 0x9 0x0 0x2 grantee,
-                            SpecialAllowEntry 0x4 0x0 0x2 grantee,
-                            SpecialAllowEntry 0x5 0x0 0x2 grantee,
-                            SpecialAllowEntry 0xB 0x0 0x2 grantee
+                            SpecialAllowEntry 0x9 0x0 0x2 grantee Nothing,
+                            SpecialAllowEntry 0x4 0x0 0x2 grantee (Just system),
+                            SpecialAllowEntry 0x5 0x0 0x2 grantee Nothing,
+                            SpecialAllowEntry 0xB 0x0 0x2 grantee Nothing
                           ]
                       )
                   )
@@ -3296,7 +3300,7 @@ testStoreAccessIO = do
                   ( ownedByUser
                       [ common 0x0 0x0 0x2 authenticatedBytes BS.empty,
                         common 0x9 0x0 0x2 authenticatedBytes "callback data",
-                        compound 0x0 0x2 authenticatedBytes,
+                        compound 0x0 0x2 authenticatedBytes systemBytes,
                         object 0x5 0x0 0x2 3 authenticatedBytes,
                         object 0xB 0x0 0x2 1 authenticatedBytes
                       ]
@@ -3305,12 +3309,13 @@ testStoreAccessIO = do
       runTest "a deny, audit or alarm entry of every kind grants nothing, and an entry of a later type, such as a mandatory label, is unreadable" $
         fromMaybe (Fail "not a SID") $ do
           user <- sidFromText someUser
+          grantee <- sidFromText authenticatedUsers
           let granting kind
                 | kind `elem` objectKinds = object kind 0x0 0xFFFFFFFF 2 authenticatedBytes
                 | otherwise = common kind 0x0 0xFFFFFFFF authenticatedBytes BS.empty
               restricting = [0x1, 0x2, 0x3, 0xA, 0xD, 0xE, 0x6, 0x7, 0x8, 0xC, 0xF, 0x10]
           pure $
-            assertEqual "the entries" (Just (DirSecurity (Just user) (Just (map (const OtherEntry) restricting)))) (parseSecurityDescriptor (ownedByUser (map granting restricting)))
+            assertEqual "the entries" (Just (DirSecurity (Just user) (Just (map (const (OtherEntry 0x0 grantee)) restricting)))) (parseSecurityDescriptor (ownedByUser (map granting restricting)))
               `andThen` assertEqual "a mandatory label" (Just UnreadableEntry) (descriptorDistrust (singleUser user) ParentAccess (ownedByUser [common 0x11 0x0 0x1 authenticatedBytes BS.empty])),
       runTest "bytes that are not a security descriptor are refused as unreadable" $
         fromMaybe (Fail "not a SID") $ do

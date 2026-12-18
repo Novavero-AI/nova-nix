@@ -270,7 +270,7 @@ testTreeWalkPure = do
                   `andThen` assertEqual "an entry for OWNER RIGHTS that is inherit-only limits nothing on the node" (Just OwnerNotLimited) (judged owned (Just (trustedEntries ++ [AllowEntry 0xB readControl ownerRights])))
                   `andThen` assertEqual "an effective entry for OWNER RIGHTS that grants more than read control" (Just OwnerNotLimited) (judged owned (Just (trustedEntries ++ [grant (readControl .|. 0x1) ownerRights])))
                   `andThen` assertEqual "an entry that grants read control to another account is no limit" (Just OwnerNotLimited) (judged owned (Just (trustedEntries ++ [grant readControl users])))
-                  `andThen` assertEqual "a deny entry is no limit either" (Just OwnerNotLimited) (judged owned (Just (OtherEntry : trustedEntries)))
+                  `andThen` assertEqual "a deny entry is no limit either" (Just OwnerNotLimited) (judged owned (Just (OtherEntry 0 users : trustedEntries)))
                   `andThen` assertEqual "one effective entry among an inherit-only one" Nothing (judged owned (Just (trustedEntries ++ [AllowEntry 0xB readControl ownerRights, grant readControl ownerRights])))
                   `andThen` assertEqual "a limit does not excuse a right that changes the node" (Just (WritableBy ownerRights)) (judged owned (Just (limited ++ [grant 0x40000 ownerRights])))
                   `andThen` assertEqual "the slot's account may not change it" (Just (WritableBy slot)) (judged owned (Just (grant fullControl slot : trustedEntries)))
@@ -280,11 +280,11 @@ testTreeWalkPure = do
                   `andThen` assertEqual "no owner" (Just (OwnedBy Nothing)) (judged Nothing (Just trustedEntries))
                   `andThen` assertEqual "the service owns it" (Just (OwnedBy (Just novaNixServiceSid))) (judged (Just novaNixServiceSid) (Just trustedEntries))
                   `andThen` assertEqual "no access list" (Just NoDacl) (judged owned Nothing)
-                  `andThen` assertEqual "an entry that cannot be read" (Just UnreadableEntry) (judged owned (Just (trustedEntries ++ [UnknownEntry 0x11])))
-                  `andThen` assertEqual "a deny entry grants nothing" Nothing (judged owned (Just (OtherEntry : limited)))
+                  `andThen` assertEqual "an entry that cannot be read" (Just UnreadableEntry) (judged owned (Just (trustedEntries ++ [UnknownEntry 0x11 0])))
+                  `andThen` assertEqual "a deny entry grants nothing" Nothing (judged owned (Just (OtherEntry 0 users : limited)))
                   `andThen` assertEqual "another slot may write" (Just (WritableBy other)) (judged owned (Just (trustedEntries ++ [grant 0x2 other])))
                   `andThen` assertEqual "an inherit-only entry that passes writing down" (Just (WritableBy other)) (judged owned (Just (trustedEntries ++ [AllowEntry 0xB 0x2 other])))
-                  `andThen` assertEqual "a compound entry" (Just (WritableBy other)) (judged owned (Just (trustedEntries ++ [SpecialAllowEntry 0x4 0x3 0x2 other])))
+                  `andThen` assertEqual "a compound entry" (Just (WritableBy other)) (judged owned (Just (trustedEntries ++ [SpecialAllowEntry 0x4 0x3 0x2 other Nothing])))
                   `andThen` foldr
                     andThen
                     Pass
@@ -297,7 +297,7 @@ testTreeWalkPure = do
           Just [slot, logon, other, users, ownerRights] ->
             let accounts = StoreAccounts novaNixServiceSid []
                 trusted = [logon, novaNixServiceSid, localSystemSid, administratorsSid]
-                entryFor = QC.oneof [AllowEntry <$> QC.elements [0, 0x3, 0xB] <*> rights <*> account, pure OtherEntry]
+                entryFor = QC.oneof [AllowEntry <$> QC.elements [0, 0x3, 0xB] <*> rights <*> account, OtherEntry 0 <$> account]
                 rights = QC.oneof [QC.elements (map snd changingRights), QC.elements [0x1, 0x20, 0x80, 0x120089, 0x1200A9, readControl]]
                 account = QC.elements (trusted ++ [slot, other, users, ownerRights])
                 changeMask = foldr ((.|.) . snd) 0 changingRights
