@@ -16,6 +16,20 @@ tofile           import ./tofile.nix
 deepContext      import ./deep-context.nix
 fetchgit         import ./fetchgit.nix
 
+# <nix/fetchurl.nix>, which upstream has built in and nova-nix reads from
+# data/nix: each hash argument, the one that wins when several are given,
+# and the flags that make a hash a NAR's.
+fetchurl-sha256  import <nix/fetchurl.nix> { url = "https://example.org/dir/file.tar.gz"; sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; }
+fetchurl-unpack  import <nix/fetchurl.nix> { url = "https://example.org/dir/file.tar.gz"; unpack = true; sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; }
+fetchurl-exec    import <nix/fetchurl.nix> { url = "https://example.org/dir/file.tar.gz"; executable = true; sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; }
+fetchurl-name    import <nix/fetchurl.nix> { url = "https://example.org/dir/file.tar.gz"; name = "renamed"; sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; }
+fetchurl-sri     import <nix/fetchurl.nix> { url = "https://example.org/dir/file.tar.gz"; hash = "sha256-47DEQpj8HBSKTXA6xJbgU1CNMmz7W08F06XOTYP1hmM="; }
+fetchurl-md5     import <nix/fetchurl.nix> { url = "https://example.org/dir/file.tar.gz"; md5 = "d41d8cd98f00b204e9800998ecf8427e"; }
+fetchurl-sha1    import <nix/fetchurl.nix> { url = "https://example.org/dir/file.tar.gz"; sha1 = "da39a3ee5e6b4b0d3255bfef95601890afd80709"; }
+fetchurl-sha512  import <nix/fetchurl.nix> { url = "https://example.org/dir/file.tar.gz"; sha512 = "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"; }
+fetchurl-all     import <nix/fetchurl.nix> { url = "https://example.org/dir/file.tar.gz"; hash = "sha256-47DEQpj8HBSKTXA6xJbgU1CNMmz7W08F06XOTYP1hmM="; sha512 = "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"; sha1 = "da39a3ee5e6b4b0d3255bfef95601890afd80709"; md5 = "d41d8cd98f00b204e9800998ecf8427e"; sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; }
+fetchurl-none    import <nix/fetchurl.nix> { url = "https://example.org/dir/file.tar.gz"; }
+
 # A platform with a line break in it, which a .drv holds as it is, so the
 # path hashes those bytes.
 system-newline   derivation { name = "nl"; system = "x\ny"; builder = "/bin/sh"; }

@@ -6,6 +6,7 @@ module Test.Derivation
   ( testDerivation,
     testBatchG,
     testDerivationWrapper,
+    testFetchurl,
     testStructuredAttrs,
     testFromATerm,
     testInputAddressed,
@@ -249,6 +250,122 @@ testDerivationWrapper = do
           "layers"
           ("let d = " <> drv "outputs = [ \"out\" \"all\" ]; type = \"t\"; all = 1; out = 6;" <> "; in builtins.toJSON [ d.type (builtins.isList d.all) d.out.outputName d.drvAttrs.type d.drvAttrs.all ]")
           (mkStr "[\"derivation\",true,\"out\",\"t\",1]")
+    ]
+
+-- ---------------------------------------------------------------------------
+-- Tests: <nix/fetchurl.nix>
+-- ---------------------------------------------------------------------------
+
+-- | The bundled @<nix/fetchurl.nix>@, whose arguments are fixed by
+-- nixpkgs' bootstrap and whose derivation is named by a store path every
+-- Nix computes alike: the arguments it takes, the order it takes the hash
+-- arguments in, the attributes it hands to @derivation@ for each way of
+-- calling it, and the .drv paths those make.  The file's text is inlined
+-- in each expression, so the pure evaluator, whose store directory is the
+-- one a .drv path is pinned at, evaluates it.
+testFetchurl :: IO [Bool]
+testFetchurl = do
+  putStrLn "derivation/fetchurl"
+  file <- TE.decodeUtf8 <$> BS.readFile ("data" </> "nix" </> "fetchurl.nix")
+  let url = "https://example.org/dir/file.tar.gz"
+      call args = "(" <> file <> ") { url = \"" <> url <> "\"; " <> args <> " }"
+      withoutContext expr = "builtins.unsafeDiscardStringContext " <> expr
+      drvPathIs label args expected =
+        runTest label (assertEval label (withoutContext ("(" <> call args <> ").drvPath")) (mkStr expected))
+      attrsAre label args expected =
+        runTest label (assertEval label ("builtins.toJSON (" <> call args <> ").drvAttrs") (mkStr expected))
+      hashIs label args expected =
+        runTest label (assertEval label ("let d = (" <> call args <> ").drvAttrs; in builtins.toJSON [ d.outputHash d.outputHashAlgo ]") (mkStr expected))
+      -- The attributes in the order toJSON writes them: the mode, whether
+      -- the file is executable and whether it is unpacked, the name, and
+      -- the hash with its algorithm.
+      fetched mode executable unpack name hash algo =
+        "{\"builder\":\"builtin:fetchurl\",\"executable\":"
+          <> executable
+          <> ",\"impureEnvVars\":[\"http_proxy\",\"https_proxy\",\"ftp_proxy\",\"all_proxy\",\"no_proxy\"],\"name\":\""
+          <> name
+          <> "\",\"outputHash\":\""
+          <> hash
+          <> "\",\"outputHashAlgo\":\""
+          <> algo
+          <> "\",\"outputHashMode\":\""
+          <> mode
+          <> "\",\"preferLocalBuild\":true,\"system\":\"builtin\",\"unpack\":"
+          <> unpack
+          <> ",\"url\":\""
+          <> url
+          <> "\",\"urls\":[\""
+          <> url
+          <> "\"]}"
+      -- sha256, sha512, sha1 and md5 are the digests of no bytes under each
+      -- algorithm, and sri is another sha256 digest in SRI form, so a result
+      -- names the argument it came from.
+      sri = "sha256-47DEQpj8HBSKTXA6xJbgU1CNMmz7W08F06XOTYP1hmM="
+      sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      sha512 = "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+      sha1 = "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+      md5 = "d41d8cd98f00b204e9800998ecf8427e"
+      every = "hash = \"" <> sri <> "\"; sha512 = \"" <> sha512 <> "\"; sha1 = \"" <> sha1 <> "\"; md5 = \"" <> md5 <> "\"; sha256 = \"" <> sha256 <> "\";"
+      pair hash algo = "[\"" <> hash <> "\",\"" <> algo <> "\"]"
+  sequence
+    [ runTest "the arguments are the ones nixpkgs passes, and url is the one required" $
+        assertEval
+          "formals"
+          ("builtins.toJSON (builtins.functionArgs (" <> file <> "))")
+          (mkStr "{\"executable\":true,\"hash\":true,\"impure\":true,\"md5\":true,\"name\":true,\"outputHash\":true,\"outputHashAlgo\":true,\"sha1\":true,\"sha256\":true,\"sha512\":true,\"system\":true,\"unpack\":true,\"url\":false}"),
+      attrsAre
+        "a sha256 digest is a flat fetch of the file"
+        ("sha256 = \"" <> sha256 <> "\";")
+        (fetched "flat" "false" "false" "file.tar.gz" sha256 "sha256"),
+      attrsAre
+        "unpack makes the hash a NAR's"
+        ("unpack = true; sha256 = \"" <> sha256 <> "\";")
+        (fetched "recursive" "false" "true" "file.tar.gz" sha256 "sha256"),
+      attrsAre
+        "executable makes the hash a NAR's"
+        ("executable = true; sha256 = \"" <> sha256 <> "\";")
+        (fetched "recursive" "true" "false" "file.tar.gz" sha256 "sha256"),
+      attrsAre
+        "a name replaces the one the url gives"
+        ("name = \"renamed\"; sha256 = \"" <> sha256 <> "\";")
+        (fetched "flat" "false" "false" "renamed" sha256 "sha256"),
+      attrsAre
+        "an SRI hash names its algorithm itself"
+        ("hash = \"" <> sri <> "\";")
+        (fetched "flat" "false" "false" "file.tar.gz" sri ""),
+      attrsAre
+        "no hash is the empty sha256 one"
+        ""
+        (fetched "flat" "false" "false" "file.tar.gz" "" "sha256"),
+      hashIs "hash is chosen over every other argument" every (pair sri ""),
+      hashIs "sha512 is chosen over sha1, md5 and sha256" ("sha512 = \"" <> sha512 <> "\"; sha1 = \"" <> sha1 <> "\"; md5 = \"" <> md5 <> "\"; sha256 = \"" <> sha256 <> "\";") (pair sha512 "sha512"),
+      hashIs "sha1 is chosen over md5 and sha256" ("sha1 = \"" <> sha1 <> "\"; md5 = \"" <> md5 <> "\"; sha256 = \"" <> sha256 <> "\";") (pair sha1 "sha1"),
+      hashIs "md5 is chosen over sha256" ("md5 = \"" <> md5 <> "\"; sha256 = \"" <> sha256 <> "\";") (pair md5 "md5"),
+      hashIs "an outputHash and an outputHashAlgo replace the choice" (every <> " outputHash = \"" <> sha1 <> "\"; outputHashAlgo = \"sha1\";") (pair sha1 "sha1"),
+      hashIs "an outputHash alone keeps the algorithm the other arguments choose" ("outputHash = \"" <> sha1 <> "\"; sha512 = \"" <> sha512 <> "\";") (pair sha1 "sha512"),
+      -- Each argument is looked at only when the stronger ones are empty,
+      -- as an impure fetch, which reads none of them, relies on.
+      hashIs
+        "a hash leaves the other digest arguments unforced"
+        ("hash = \"" <> sri <> "\"; sha512 = throw \"forced\"; sha1 = throw \"forced\"; md5 = throw \"forced\"; sha256 = throw \"forced\";")
+        (pair sri ""),
+      attrsAre
+        "an impure fetch has no hash and reads none of the hash arguments"
+        "impure = true; sha256 = throw \"forced\";"
+        ("{\"__impure\":true,\"builder\":\"builtin:fetchurl\",\"executable\":false,\"impureEnvVars\":[\"http_proxy\",\"https_proxy\",\"ftp_proxy\",\"all_proxy\",\"no_proxy\"],\"name\":\"file.tar.gz\",\"outputHashMode\":\"flat\",\"preferLocalBuild\":true,\"system\":\"builtin\",\"unpack\":false,\"url\":\"" <> url <> "\",\"urls\":[\"" <> url <> "\"]}"),
+      runTest "the system argument does not change the derivation" $
+        assertEval
+          "system"
+          (withoutContext ("(" <> call ("system = \"x86_64-linux\"; sha256 = \"" <> sha256 <> "\";") <> ").drvPath") <> " == " <> withoutContext ("(" <> call ("sha256 = \"" <> sha256 <> "\";") <> ").drvPath"))
+          (VBool True),
+      drvPathIs "the .drv of a sha256 flat fetch" ("sha256 = \"" <> sha256 <> "\";") "/nix/store/ibhb5l5phsl2jjs4kkvpax40rqaiigg8-file.tar.gz.drv",
+      drvPathIs "the .drv of an unpacked fetch" ("unpack = true; sha256 = \"" <> sha256 <> "\";") "/nix/store/vvqmadrfnkgqkifbd65sb799c83b11pc-file.tar.gz.drv",
+      drvPathIs "the .drv of an executable fetch" ("executable = true; sha256 = \"" <> sha256 <> "\";") "/nix/store/awvkapb2jzsjv7h6vvmz8pc11zwbbfpi-file.tar.gz.drv",
+      drvPathIs "the .drv of a named fetch" ("name = \"renamed\"; sha256 = \"" <> sha256 <> "\";") "/nix/store/ajnaxly25ygyghji1r60q4n8bhmgaxvc-renamed.drv",
+      drvPathIs "the .drv of a fetch held to an SRI hash" ("hash = \"" <> sri <> "\";") "/nix/store/mr906p64mxs5nzr64h02127f96gpjg3s-file.tar.gz.drv",
+      drvPathIs "the .drv of a fetch held to an md5 digest" ("md5 = \"" <> md5 <> "\";") "/nix/store/wid656b0fdqpdakq3m9gwzww3jf387mn-file.tar.gz.drv",
+      drvPathIs "the .drv of a fetch held to a sha1 digest" ("sha1 = \"" <> sha1 <> "\";") "/nix/store/67khjlrvijfnqhvr41m029kqynp2pfbi-file.tar.gz.drv",
+      drvPathIs "the .drv of a fetch held to a sha512 digest" ("sha512 = \"" <> sha512 <> "\";") "/nix/store/n7miw343knqrj0qzxg24dvwyf4m6jl71-file.tar.gz.drv"
     ]
 
 -- ---------------------------------------------------------------------------
