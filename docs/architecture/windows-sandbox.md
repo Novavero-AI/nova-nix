@@ -919,7 +919,8 @@ machine where the service is installed has the single-user layout, whatever
 groups the machine holds. `nova-nix daemon install` gives the store
 directory that layout whatever it was before: the owner Administrators, the
 list above with an entry for the group of each pool, and the label, so a
-store made before a group, or before the label, has them. It is the one
+store made before a group, or before the label, has them, and so does a store
+directory the install makes. It is the one
 directory whose list the install rewrites, and the install writes it alone:
 what the directory holds is not touched, and a path registered before the
 install stays readable to a slot, which holds Users. A later step of the
