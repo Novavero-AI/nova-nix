@@ -90,7 +90,7 @@ import qualified Nix.Builder as Builder
 import qualified Nix.Builder.BuildDir as BuildDir
 import qualified Nix.Builder.BuildUser as BuildUser
 import Nix.Builder.LogonSession (LogonSession (..), logonSessionEndSeconds, sessionText)
-import Nix.Builder.Quarantine (giveSlotsBack, quarantineFileName, slotSetAside)
+import Nix.Builder.Quarantine (quarantineFileName, slotSetAside)
 import qualified Nix.Builder.Sandbox as Sandbox
 import qualified Nix.Builder.Sandbox.Spawn as Spawn
 import Nix.Builder.Settings (MachineDefaults (..), UserPool (..), settingsBuildConfig)
@@ -127,7 +127,7 @@ import qualified System.Info as SI
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (processWaitMicros, sandboxHelperVar, startWaitMicros, waitUntil, waitUntilWithin)
-import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, mkTestBuildDrv, runTest, runTestM, testDrvPath, testLogger)
+import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, giveSlotsBack, mkTestBuildDrv, runTest, runTestM, testDrvPath, testLogger)
 import Text.Read (readMaybe)
 
 -- ---------------------------------------------------------------------------

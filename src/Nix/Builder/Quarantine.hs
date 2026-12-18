@@ -17,8 +17,9 @@
 -- free slot.  The file's text says why.  While every slot is set aside a
 -- build fails with a message that says so, and does not wait.  A process
 -- the sweep cannot open is not one it can tell is the account's, and so is
--- not one a slot is set aside for.  The install gives the slots back
--- ('giveSlotsBack'), and so does removing a file by hand.
+-- not one a slot is set aside for.  The install gives the slots back as its
+-- handover walks the pool's directory (@handStoreGivingBack@ of
+-- "Nix.Store.Access"), and so does removing a file by hand.
 --
 -- A slot is also set aside for its logon sessions
 -- ("Nix.Builder.LogonSession"): when, once a build ended and its own session
@@ -55,30 +56,25 @@
 -- written, the slot stays in the pool, the build's refusal is returned as
 -- it is and the reason the file could not be written is logged.
 --
--- The module is built on every platform so that the names and the removal
--- are tested everywhere; only Windows has slots to set aside.
+-- The module is built on every platform so that the names are tested
+-- everywhere; only Windows has slots to set aside.
 module Nix.Builder.Quarantine
   ( quarantineFileName,
     slotSetAside,
     setSlotAside,
-    giveSlotsBack,
+    quarantineSuffix,
     allSetAsideMessage,
   )
 where
 
-import Control.Exception (IOException, displayException, try)
-import Control.Monad (when)
-import Data.Bifunctor (first)
+import Control.Exception (displayException, try)
 import Data.ByteString (ByteString)
-import Data.Foldable (for_)
-import Data.List (isSuffixOf)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Store.Access (Sid, sidText)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
-import Nix.Store.Tree (removeTree, writeNewFile)
-import qualified System.Directory as Dir
+import Nix.Store.Tree (writeNewFile)
 import System.FilePath ((</>))
 import System.IO.Error (isAlreadyExistsError)
 
@@ -109,19 +105,6 @@ setSlotAside pool sid reason = do
     Left problem
       | isAlreadyExistsError problem -> Right ()
       | otherwise -> Left ("setting the build account " <> sidText sid <> " aside: " <> T.strip (T.pack (displayException problem)))
-
--- | Give back every slot set aside in a pool's directory, as the install
--- does, so that the accounts are taken again once whoever runs the machine
--- has looked at what their builds left.  A pool that does not exist has
--- none.  'Left' is why a file could not be removed.
-giveSlotsBack :: FilePath -> IO (Either Text ())
-giveSlotsBack pool = do
-  cleared <- try (Dir.doesDirectoryExist pool >>= \present -> when present (clearAll pool))
-  pure (first (\problem -> "giving back the build accounts set aside in \"" <> T.pack pool <> "\": " <> T.strip (T.pack (displayException (problem :: IOException)))) cleared)
-  where
-    clearAll directory = do
-      names <- Dir.listDirectory directory
-      for_ (filter (quarantineSuffix `isSuffixOf`) names) (removeTree . (directory </>))
 
 -- | Why there is no slot to take where every one is set aside, given the
 -- build users' group and the pool's directory.

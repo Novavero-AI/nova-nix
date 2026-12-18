@@ -389,7 +389,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word32, Word64)
 import Nix.Daemon.ComLimit (ComLimit (..), EntryPlace (..), LimitValue (..), MachineKey (..), allComLimits, limitPlace, limitValueName, oleKeyName, policyKeyName)
 import Nix.Daemon.NetworkRule (RuleAddition (..), RuleParts, RuleSurvey, isNoAddition, isNoParts, presentParts, ruleAddition, ruleRefusals)
-import Nix.Store.Access (ConfigEntry (..), ConfigFound (..), ConfigNode (..), DirSecurity, DroppedGroup (..), HandoverLayout (..), HandoverPlan, SavedSecurity, SavedStore, Sid, administratorsSid, buildersGroupName, configFileName, configNodePath, configNodeRefusals, fileAddFile, fileAddSubdirectory, fixedOutputGroupName, handoverLayout, sidText, storeDirectorySecurity, systemConfigFolderSecurity, unopenedRefusal)
+import Nix.Store.Access (ConfigEntry (..), ConfigFound (..), ConfigNode (..), DirSecurity, DroppedGroup (..), HandoverLayout (..), HandoverPlan, SavedSecurity, SavedStore, Sid, StoreMaking (..), administratorsSid, buildersGroupName, configFileName, configNodePath, configNodeRefusals, fileAddFile, fileAddSubdirectory, fixedOutputGroupName, handoverLayout, sidText, storeDirectorySecurity, systemConfigFolderSecurity, unopenedRefusal)
 import Nix.Store.DB (metaDirName)
 import qualified NovaCache.Base64 as B64
 import System.FilePath (takeDirectory, takeFileName, (</>))
@@ -413,7 +413,7 @@ import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
 import Nix.Daemon.ComLimit (Removal (..), denyEffective, limitsRefusal, oleKey, policyKey, undeny)
 import Nix.Daemon.NetworkRule (addRule, afdPrincipals, removeRule, surveyRule)
-import Nix.Store.Access (HandoverDirection (..), configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, handBackStoreDirectory, handStore, inspectConfigEntry, novaNixServiceSid, passwordFileSddl, protectConfigFolder, readStoreDirectory, resetStoreDirectory, restoreConfigFolder, restoreStoreDirectory, sidFromText)
+import Nix.Store.Access (Handed (..), HandoverDirection (..), configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, handBackStoreDirectory, handStore, inspectConfigEntry, novaNixServiceSid, passwordFileSddl, protectConfigFolder, readStoreDirectory, resetStoreDirectory, restoreConfigFolder, restoreStoreDirectory, sidFromText)
 import Nix.Store.TreeWalk (heldOpenOfStatus)
 import Nix.Store.Win32Path (win32FilePath)
 import System.Win32.Info (getFullPathName)
@@ -987,6 +987,11 @@ data Survey = Survey
     -- | The store's directory, which an install looks at to give it the
     -- layout of a service's store and an uninstall to hand it back.
     svStore :: !StoreDirectory,
+    -- | What the install makes of the store, found when its handover was
+    -- checked: the state directory the password file goes in is missing,
+    -- and is no refusal, where the install makes it.  An uninstall makes
+    -- nothing.
+    svMaking :: !StoreMaking,
     -- | What the filtering engine holds of the network rule, or why it
     -- could not be asked.
     svNetwork :: !(Either Text RuleSurvey),
@@ -1397,7 +1402,7 @@ installRefusals file passwords survey =
     <> [directoryRefusal target fault | (target, fault) <- Map.toAscList (svFaults survey)]
     <> [policyRefusal limit | limit <- allComLimits, limit `Set.member` svComPolicy survey]
     <> [reason | limit <- allComLimits, Left reason <- [limitPlace limit Nothing (limitValueOf limit survey)]]
-    <> fileRefusal file (svFile survey)
+    <> fileRefusal file (svMaking survey) (svFile survey)
     <> configRefusals (svConfig survey)
     <> concat [networkRefusals survey | OrdinaryPool `elem` pooled passwords]
 
@@ -1456,11 +1461,17 @@ limitValueOf limit = Map.findWithDefault LimitAbsent limit . svComLimits
 policyRefusal :: ComLimit -> Text
 policyRefusal limit = "Group Policy sets " <> limitValueName limit <> " in " <> policyKeyName <> ", which COM reads in place of the one in " <> oleKeyName <> " that the build accounts' groups are to be denied in; remove the policy setting"
 
--- | Why the password file cannot go where it goes, given its path, or
--- nothing where it can.
-fileRefusal :: FilePath -> FileState -> [Text]
-fileRefusal file state = case state of
-  StateMissing -> [directory <> " does not exist, and the build accounts' passwords are kept in it; use the store once with nova-nix, which makes it, and run install again"]
+-- | Why the password file cannot go where it goes, given its path, what the
+-- install makes of the store and what is there, or nothing where it can.  A
+-- state directory that is missing is made by the install where it makes any
+-- of the store, so it is no refusal then; where the install found it there
+-- and it has gone since, it is, as a state directory the install does not
+-- make.
+fileRefusal :: FilePath -> StoreMaking -> FileState -> [Text]
+fileRefusal file making state = case state of
+  StateMissing
+    | making == MakesNone -> [directory <> " does not exist, and the build accounts' passwords are kept in it; it was there when the install looked at the store, and an install run again makes it"]
+    | otherwise -> []
   StateNotADirectory -> [directory <> " is a file or a link and no directory, or a directory above it in the store is a link, and the build accounts' passwords are kept in it; a link is not followed, so remove it and run install again"]
   FileBlocked fault -> [blockedRefusal path fault]
   FilePresent (Left problem) -> [path <> " is not a password file nova-nix wrote (" <> problem <> "), and an install replaces it; move it away first"]
@@ -1564,13 +1575,17 @@ installSteps file passwords survey =
 -- SID the directory cannot name yet, so the directory is given them then.  A
 -- store made before a group, before the label, or by another account has
 -- what it had, and an install gives it what a store the service makes has.
+-- A directory the install makes, which is not there to be looked at, is
+-- given them the same way once it is made.
 storeSteps :: Survey -> [AccountPool] -> [Step]
 storeSteps survey installed = case svStore survey of
   StoreAt dir (Just found) | not (stands found) -> [ResetStoreDirectory dir]
+  StoreAt dir Nothing | makesStore -> [ResetStoreDirectory dir]
   _ -> []
   where
     groups = ourGroups survey
     stands found = all (`Map.member` groups) installed && found == (storeDirectorySecurity (poolSids groups), True)
+    makesStore = svMaking survey `elem` [MakesStore, MakesRoot]
 
 -- | The SIDs of the groups of the pools that are known, in the order of
 -- 'allPools', which is the order a store's directory names the groups in.
@@ -2111,13 +2126,16 @@ windowsBuildRefusal build
 passwordFileState :: FilePath -> IO FileState
 
 -- | Look at the machine and plan an install of this many accounts in each
--- pool for the store whose directory is given, or say why it is refused ('installPlan'):
+-- pool for the store whose directory is given, which the install makes
+-- as far as the 'StoreMaking' given says (the directories that are not
+-- there, which are no refusal: its handover makes them first), or say why it
+-- is refused ('installPlan'):
 -- a Windows build older than 'minimumWindowsBuild' is, before the machine is
 -- looked at further.  The system configuration is looked at where its places
 -- are given.  Nothing is changed.  Each account is given a password of
 -- its own, which is made here and never leaves the steps.  A failure of a
 -- call to Windows is thrown as the error it is.
-checkBuildAccounts :: PoolSizes -> FilePath -> Maybe ConfigPlaces -> IO (Either Text Plan)
+checkBuildAccounts :: PoolSizes -> FilePath -> StoreMaking -> Maybe ConfigPlaces -> IO (Either Text Plan)
 
 -- | Why the build accounts' group with the SID given is not kept from
 -- asking COM to start a server by the machine's COM limits, or 'Nothing'
@@ -2202,14 +2220,14 @@ removeLimitEntry :: ComLimit -> Sid -> IO ()
 
 #if defined(mingw32_HOST_OS)
 
-checkBuildAccounts sizes store configPlaces = do
+checkBuildAccounts sizes store making configPlaces = do
   build <- windowsBuild
   case windowsBuildRefusal build of
     Just refusal -> pure (Left refusal)
     Nothing -> do
       passwords <- generatePasswords sizes
       let file = passwordFilePath store
-      survey <- surveyMachine IdentityAndContents (Just novaNixServiceSid) (Map.keys passwords) (Just file) (Just store) configPlaces
+      survey <- surveyMachine IdentityAndContents making (Just novaNixServiceSid) (Map.keys passwords) (Just file) (Just store) configPlaces
       pure (first joinRefusals (splitPlan (ourGroups survey) <$> installPlan file passwords survey))
 
 makeSystemConfig plan = do
@@ -2229,12 +2247,12 @@ undoMade (Made _ undos) cause leftovers = do
   pure (rolledBack UndoingAccounts cause (leftovers <> more))
 
 planRemoval store = do
-  survey <- surveyMachine IdentityOnly Nothing [] (passwordFilePath <$> store) store Nothing
+  survey <- surveyMachine IdentityOnly MakesNone Nothing [] (passwordFilePath <$> store) store Nothing
   pure (uninstallPlan survey)
 
 removeBuildAccounts = runUninstall performChangeSafely handingBack
   where
-    handingBack store = either Left (first T.pack) <$> attempt (handStore (handBackPreview store) (FromService (handBackDropped store)) (stateDirectory (handBackStore store)))
+    handingBack store = either Left (fmap handedNodes . first T.pack) <$> attempt (handStore (handBackPreview store) (FromService (handBackDropped store)) (stateDirectory (handBackStore store)))
 
 denyDirectory target = alloca $ \pathOut -> alloca $ \failedOut -> do
   code <- c_directory (directoryNumber target) pathOut failedOut
@@ -2283,12 +2301,13 @@ windowsBuild = alloca $ \buildOut -> do
 -- and the directories, then the COM limits and the policy that sets them,
 -- and the password file, read or not as the inspection says, and the file
 -- staged beside it, where the store is known, and the system configuration
--- where its places are given.  The network rule's access lists are checked
+-- where its places are given.  The survey records what an install is to make
+-- of the store, as given.  The network rule's access lists are checked
 -- against what an install writes for the reader given, an account that may
 -- read them, and not where there is none: an uninstall removes the rule
 -- whatever its lists are.
-surveyMachine :: Inspection -> Maybe Sid -> [Slot] -> Maybe FilePath -> Maybe FilePath -> Maybe ConfigPlaces -> IO Survey
-surveyMachine inspection ruleReader slots file store configPlaces = do
+surveyMachine :: Inspection -> StoreMaking -> Maybe Sid -> [Slot] -> Maybe FilePath -> Maybe FilePath -> Maybe ConfigPlaces -> IO Survey
+surveyMachine inspection making ruleReader slots file store configPlaces = do
   domain <- domainRole
   existing <- existingSlots
   pools <- forM allPools $ \pool -> do
@@ -2318,6 +2337,7 @@ surveyMachine inspection ruleReader slots file store configPlaces = do
         svStaged = staged,
         svConfig = config,
         svStore = storeFound,
+        svMaking = making,
         svNetwork = network,
         svPrincipals = principals,
         svService = fst service,
@@ -3025,7 +3045,7 @@ passwordFileState _ = ioError (userError (T.unpack notWindows))
 
 comLimitsRefusal _ = pure Nothing
 
-checkBuildAccounts _ _ _ = pure (Left notWindows)
+checkBuildAccounts _ _ _ _ = pure (Left notWindows)
 
 makeSystemConfig _ = pure (Left notWindows)
 

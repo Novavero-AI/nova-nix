@@ -171,6 +171,7 @@ import Nix.Daemon.ServiceInstall
     Registration (..),
     Removal (..),
     installService,
+    installSpellingRefusal,
     serviceAccount,
     serviceEnvironmentVariable,
     uninstallService,
@@ -431,7 +432,7 @@ import Nix.Store
     upstreamManagedRefusal,
     useStoreFileMask,
   )
-import Nix.Store.Access (CheckedFor (..), ConfigFileRead (..), ConfigPlace (..), checkServiceBinary, configFileName, probeStoreWriting, readConfigFileChecked, sidText)
+import Nix.Store.Access (CheckedFor (..), ConfigFileRead (..), ConfigPlace (..), checkServiceBinary, configFileName, probeStoreWriting, readConfigFileChecked, sameDirectory, sidText)
 import Nix.Store.DB (metaDirName)
 import Nix.Store.Ops
   ( Derivers (..),
@@ -1768,16 +1769,21 @@ directoryStore spelling = do
 -- @NIX_REMOTE@ is read, and a store reached through a daemon is refused.
 -- A refusal goes to the function given, which says it where the command
 -- says what it says, and the one for a store reached through a daemon
--- leads with the command's name, given.
-daemonStoreDir :: T.Text -> (T.Text -> IO StoreDir) -> CliOpts -> IO StoreDir
-daemonStoreDir command refuse opts = case optStore opts of
+-- leads with the command's name, given.  A store directory is made absolute
+-- and given to the check of its spelling, which is made before it is
+-- canonicalised, as the command gave it, and refuses it with the reason it
+-- answers.
+daemonStoreDir :: T.Text -> (T.Text -> IO StoreDir) -> (FilePath -> Maybe T.Text) -> CliOpts -> IO StoreDir
+daemonStoreDir command refuse spellingRefusal opts = case optStore opts of
   Nothing -> resolve Nothing
   Just arg -> argumentBytes arg >>= maybe (refuse (unspellableArgument "--store")) (resolve . Just)
   where
     resolve flag = case parseStoreTarget (storeReference flag Nothing Nothing) of
       Left message -> refuse ("error: " <> message)
       Right (DaemonSocket _) -> refuse (command <> ": --store names a store reached through a daemon; the daemon serves a store it opens itself")
-      Right (LocalStore (Just directory)) -> directoryStore directory
+      Right (LocalStore (Just directory)) -> do
+        absolute <- bytesHostPath directory >>= OP.decodeFS >>= makeAbsolute
+        maybe (directoryStore directory) (refuse . ((command <> ": ") <>)) (spellingRefusal absolute)
       Right (LocalStore Nothing) -> canonicalStoreDir platformStoreDir
       Right AutoStore -> canonicalStoreDir platformStoreDir
 
@@ -2561,7 +2567,7 @@ daemonCommand config opts trust socketPathArg = void . withServiceHost serviceNa
   case host of
     InConsole -> pure ()
     AsService -> verifyOwnExecutable logger *> disableOwnStartPrivileges refuse
-  storeDir <- daemonStoreDir "daemon" refuse opts
+  storeDir <- daemonStoreDir "daemon" refuse (const Nothing) opts
   upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (refuse . ("daemon: " <>))
   socketPath <- maybe (daemonSocketPath >>= either (refuse . ("daemon: " <>)) pure) (socketPathBytes refuse) socketPathArg
   auth <- authSettingsFor config
@@ -2623,18 +2629,18 @@ shuttingDownLine :: BS.ByteString
 shuttingDownLine = "\rshutting down\ESC[K"
 
 -- | Register the daemon as a Windows service for the store @--store@ names,
--- as 'daemonStoreDir' resolves it, make the system configuration folder,
--- @nix@ in the ProgramData folder Windows names, one only administrators can
--- change, refusing where that folder cannot be found, hand the store to the
--- service, and make the build accounts, as many as @--build-accounts@ and
--- @--fixed-output-accounts@ say.
+-- as 'daemonStoreDir' resolves it and the volume spells it, make the system
+-- configuration folder, @nix@ in the ProgramData folder Windows names, one
+-- only administrators can change, refusing where that folder cannot be found,
+-- hand the store to the service, and make the build accounts, as many as
+-- @--build-accounts@ and @--fixed-output-accounts@ say.
 -- The folder is that one whether or not @NIX_CONF_DIR@ names another, which
 -- moves the file the service reads and checks.  A store directory upstream
 -- Nix's database also manages is refused, as the daemon would refuse it when
 -- the service starts.
 daemonInstallCommand :: Maybe String -> Maybe String -> CliOpts -> IO ()
 daemonInstallCommand given givenFixedOutput opts = do
-  storeDir <- daemonStoreDir "daemon install" failWith opts
+  storeDir <- daemonStoreDir "daemon install" failWith (installSpellingRefusal currentHost) opts
   let readCount flag fallback = maybe (pure fallback) (either (failWith . ("daemon install: " <>)) pure . parseSlotCount flag . T.pack)
   ordinary <- readCount "--build-accounts" defaultSlotCount given
   fixedOutput <- readCount "--fixed-output-accounts" defaultFixedOutputSlotCount givenFixedOutput
@@ -2645,10 +2651,11 @@ daemonInstallCommand given givenFixedOutput opts = do
   refusals <- serviceConfigRefusals configFolder
   installation <- serviceOutcome "daemon install" (installService self (unStoreDir storeDir) accounts (Just (ConfigPlaces configFolder refusals)))
   toStdout . mapM_ TIO.putStrLn $
-    [ registered (insRegistration installation) <> " the service " <> serviceName <> ", which runs the daemon for the store " <> T.pack (unStoreDir storeDir) <> " as " <> serviceAccount <> ".",
-      T.pack (show (insNodes installation)) <> " entries of the store were handed to the service.",
-      "Set up the build accounts " <> T.intercalate " and " [accountRange pool made <> " in the group " <> poolName pool | (pool, made) <- Map.toAscList (insAccounts installation)] <> "; their passwords are in " <> T.pack (passwordFilePath (unStoreDir storeDir)) <> "."
-    ]
+    [registered (insRegistration installation) <> " the service " <> serviceName <> ", which runs the daemon for the store " <> T.pack (insStore installation) <> " as " <> serviceAccount <> "."]
+      <> madeSentence (insStore installation) (insMade installation)
+      <> [ T.pack (show (insNodes installation)) <> " entries of the store were handed to the service.",
+           "Set up the build accounts " <> T.intercalate " and " [accountRange pool made <> " in the group " <> poolName pool | (pool, made) <- Map.toAscList (insAccounts installation)] <> "; their passwords are in " <> T.pack (passwordFilePath (unStoreDir storeDir)) <> "."
+         ]
       <> ["Added the filters that keep the group " <> poolName OrdinaryPool <> " off the network, which match the principals the socket driver allows: " <> T.intercalate ", " (map sidText (insPrincipals installation)) <> "." | not (null (insPrincipals installation))]
       <> ["The system configuration folder " <> T.pack configFolder <> " can be changed by administrators alone; the service reads the system nix.conf from it, or from the folder NIX_CONF_DIR names."]
       <> ["It starts at boot; start it now with: Start-Service " <> serviceName]
@@ -2659,6 +2666,18 @@ daemonInstallCommand given givenFixedOutput opts = do
     accountRange pool count
       | count <= 1 = slotName (Slot pool 1)
       | otherwise = slotName (Slot pool 1) <> " to " <> slotName (Slot pool count)
+    andList names = case reverse names of
+      final : before@(_ : _) -> T.intercalate ", " (reverse before) <> " and " <> final
+      _ -> T.intercalate ", " names
+    madeSentence store made = case made of
+      [] -> []
+      [_] -> [madeText store made "it"]
+      _ -> [madeText store made "them"]
+    madeText store made them =
+      "Made " <> andList (map T.pack made) <> " for the service. Only the service, SYSTEM and Administrators can change " <> them <> storeCreate store made <> "."
+    storeCreate store made
+      | any (sameDirectory store) made = ", except that the build accounts' groups can create entries in " <> T.pack store
+      | otherwise = ""
 
 -- | Why the service would refuse the system configuration it will read, given
 -- the folder the install makes: the files it includes, and the file itself
@@ -2693,15 +2712,15 @@ serviceConfigRefusals installed = do
 
 -- | Remove the service and the build accounts 'daemonInstallCommand' makes,
 -- handing its store back to the user who runs this.  The store is the one
--- the service is installed for, or the one @--store@ names, which is the
--- only way to hand back a store whose service is already gone.  The system
--- configuration folder and its @nix.conf@ stay as they are, and it says so
--- where the folder is there.
+-- the service is installed for, or the one @--store@ names, spelled as its
+-- volume spells it; @--store@ is the only way to hand back a store whose
+-- service is already gone.  The system configuration folder and its
+-- @nix.conf@ stay as they are, and it says so where the folder is there.
 daemonUninstallCommand :: CliOpts -> IO ()
 daemonUninstallCommand opts = do
   given <- case optStore opts of
     Nothing -> pure Nothing
-    Just _ -> Just . unStoreDir <$> daemonStoreDir "daemon uninstall" failWith opts
+    Just _ -> Just . unStoreDir <$> daemonStoreDir "daemon uninstall" failWith (const Nothing) opts
   removal <- serviceOutcome "daemon uninstall" (uninstallService given)
   folder <- either (const (pure Nothing)) (fmap Just . OP.decodeFS) =<< platformSystemConfDir
   kept <- keptConfig folder

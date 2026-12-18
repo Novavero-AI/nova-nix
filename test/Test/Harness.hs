@@ -79,6 +79,7 @@ module Test.Harness
     pureDepGraph,
     chunkReader,
     removeIfExists,
+    giveSlotsBack,
     quotedAsCxx,
     throwawayKey,
     throwawaySecretKey,
@@ -150,7 +151,7 @@ module Test.Harness
 where
 
 import qualified Codec.Archive.Tar.Entry as TarEntry
-import Control.Exception (SomeAsyncException (..), SomeException, bracket, bracket_, fromException, throwIO, try)
+import Control.Exception (IOException, SomeAsyncException (..), SomeException, bracket, bracket_, displayException, fromException, throwIO, try)
 import Control.Monad (filterM, unless, when)
 import Data.Bits (shiftR, (.&.))
 import qualified Data.ByteString as BS
@@ -160,7 +161,7 @@ import Data.Char (toLower)
 import Data.Functor.Identity (Identity (..))
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
-import Data.List (find, isPrefixOf)
+import Data.List (find, isPrefixOf, isSuffixOf)
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
@@ -175,6 +176,7 @@ import qualified GHC.Foreign as GHCForeign
 import GHC.IO.Encoding (getFileSystemEncoding)
 import HttpFixture (Reply (..), httpResponse)
 import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), buildDerivation, checkDerivation, defaultBuildConfig, exitText, hostStatusReading)
+import Nix.Builder.Quarantine (quarantineSuffix)
 import Nix.Builtins (builtinEnv, rootScopeNames)
 import qualified Nix.Daemon.Protocol as Proto
 import qualified Nix.DependencyGraph as DepGraph
@@ -207,6 +209,7 @@ import Nix.Store.Ops (Derivers (..), EvalWrites (..), StoreOps (..), StoreQuerie
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Refusal (untracedRefusal)
+import Nix.Store.Tree (removeTree)
 import qualified Nix.Substituter as Subst
 import NodeStatus (NodeStatus (..), nodeStatus)
 import qualified NovaCache.Base64 as B64
@@ -907,6 +910,21 @@ removeIfExists :: FilePath -> IO ()
 removeIfExists path = do
   exists <- doesDirectoryExist path
   when exists (removeDirectoryRecursive path)
+
+-- | Give back every slot set aside in a pool's directory, by its path, so
+-- that a test starts with the build accounts taken again: remove each entry
+-- whose name ends 'quarantineSuffix'.  A pool that does not exist has none.
+-- 'Left' is why an entry could not be removed.
+giveSlotsBack :: FilePath -> IO (Either Text ())
+giveSlotsBack pool = do
+  cleared <- try (Dir.doesDirectoryExist pool >>= \present -> when present clearAll)
+  pure (either (Left . unremoved) Right cleared)
+  where
+    clearAll = do
+      names <- Dir.listDirectory pool
+      mapM_ (removeTree . (pool </>)) (filter (quarantineSuffix `isSuffixOf`) names)
+    unremoved :: IOException -> Text
+    unremoved problem = "giving back the build accounts set aside in \"" <> T.pack pool <> "\": " <> T.strip (T.pack (displayException problem))
 
 -- | A path as upstream's formatter streams a @std::filesystem::path@:
 -- through @std::quoted@, in double quotes with a double quote or a

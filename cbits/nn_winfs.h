@@ -637,6 +637,13 @@ unsigned long nn_paths_equal(const wchar_t *left, const wchar_t *right,
 unsigned long nn_final_path(const wchar_t *path, wchar_t **final,
                             const char **failed);
 
+/* The final name of the file or directory the node is open to, as
+ * nn_final_path spells it, written to *final for the caller to release with
+ * LocalFree.  A node opened by a short 8.3 name is answered by the long name
+ * it stands for.  The node must have been opened with FILE_READ_ATTRIBUTES. */
+unsigned long nn_node_final_path(void *node, wchar_t **final,
+                                 const char **failed);
+
 #endif
 
 #endif
