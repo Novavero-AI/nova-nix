@@ -83,28 +83,49 @@
 -- == Uninstall
 --
 -- The store the service was installed for, read from its command line, or the
--- one named where the service is gone, is checked first: a store that cannot
--- be handed back is refused before anything changes, and one that does not
--- exist has nothing to hand back.  Then the service is stopped, waiting a
--- bounded time for it to stop.  The build accounts are removed before the
--- store is handed back, so that the password file is gone when the handback
--- walks the store ("Nix.Daemon.BuildAccounts" says what is removed), each
--- only where nova-nix made it.  A password file that cannot be removed is
--- reported and the rest is removed; where no store is known the file is left,
--- and that is said too, and so is a COM limit whose value holds no
--- descriptor to look in, which is left as it is.  Any other failure to remove the build accounts
--- stops the uninstall, and says the service is left stopped.  The store is
--- then handed back: in the store's root and every node in it, the service is
--- replaced by the user who runs the uninstall in the access list, and in the
--- owner too where the service owns the node; a node another account owns
--- keeps its owner.  The store goes to the user who runs it, and not to
--- whoever installed the service, because nothing records who that was.  The
--- system configuration folder and its @nix.conf@ are left as they are: they
--- hold the machine's settings, and a later install finds them protected.  Last,
--- the service is deleted and the Event Log source is removed.  A run of
--- either command after one that stopped carries on from where it stopped: a
--- service already gone, a store already handed back, build accounts already
--- removed and a source already removed are not failures.
+-- one named where the service is gone, is checked first, before anything
+-- changes.  Where a group of the build accounts that an install made is still
+-- there (a domain controller has none, and one removed by hand is gone), a
+-- named store whose directory is not there or cannot be read is refused, and
+-- so is a store that cannot be handed back, among the reasons an entry that
+-- may name such a group and is anything but a plain allow entry, and a store
+-- directory that is a link; where no such group is there, a store whose
+-- directory is not there has nothing to hand back, and the uninstall goes
+-- on.  Where the service is gone nothing records which store it served, so
+-- the store named is taken as given, and naming another store that exists
+-- hands that one back.  Then the service is stopped, waiting a bounded time
+-- for it to stop.  The password file, and what an install that stopped
+-- staged beside it, are removed first, so that none is in the store when it
+-- is handed back; a password file or a staged file that cannot be removed
+-- stops the uninstall before anything of the store changes, names the file,
+-- and says to close whatever holds it, or to remove it, and to run the
+-- uninstall again, or to start the service, which is left stopped.  A staged
+-- link or directory holds no password, and one that cannot be removed is
+-- left in the store, and said.  Then the store is handed back: in the
+-- store's root and every node in it, the service is replaced by the user who
+-- runs the uninstall in the access list, and in the owner too where the
+-- service owns the node, and the entries of the build accounts' groups are
+-- taken off, so that no node names a group the uninstall then deletes; a node
+-- another account owns keeps its owner.  The store goes to the user who runs
+-- it, and not to whoever installed the service, because nothing records who
+-- that was.  The build accounts are removed after that, each only where
+-- nova-nix made it, and the groups last ("Nix.Daemon.BuildAccounts" says what
+-- is removed and in what order).  Where no store is known no file is looked
+-- for, which is said, and the groups stay, since the store may still name
+-- them, which is said too, and a later run that names the store hands it back
+-- and removes them.  A COM limit whose value holds no descriptor to look in is
+-- left as it is, and said.  Any other failure stops the uninstall.  Where the
+-- hand back had begun, it says the store may have been handed back, in whole
+-- or in part, so that the service is not started again, and to run the
+-- uninstall again, which finishes it from any point; before that, and where no
+-- store is named, it says the service is left stopped, and that
+-- @Start-Service@ starts it.  The system configuration folder and its
+-- @nix.conf@ are left as they are: they hold the machine's settings, and a
+-- later install finds them protected.  Last, the service is deleted and the
+-- Event Log source is removed.  A run of either command after one that stopped
+-- carries on from where it stopped: a service already gone, a store already
+-- handed back, build accounts already removed and a source already removed
+-- are not failures.
 module Nix.Daemon.ServiceInstall
   ( -- * The service's registration
     serviceAccount,
@@ -138,7 +159,7 @@ import Nix.Daemon.Service (serviceName)
 import Nix.Store.Access (Sid, sameDirectory)
 #if defined(mingw32_HOST_OS)
 import Control.Exception (IOException, bracket, try)
-import Control.Monad (forM, forM_, unless, void, when)
+import Control.Monad (forM_, unless, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.Maybe (fromMaybe, isJust, isNothing)
@@ -151,7 +172,7 @@ import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
 import Nix.Builder.BuildUser (userPoolDir)
 import Nix.Builder.Quarantine (giveSlotsBack)
-import Nix.Daemon.BuildAccounts (AccountsRemoval (..), Made, checkBuildAccounts, failureText, madeAccounts, makeBuildAccounts, makeSystemConfig, passwordFileName, planPrincipals, planRemoval, removeBuildAccounts, stateDirectory, undoConfigMade, undoMade)
+import Nix.Daemon.BuildAccounts (AccountsRemoval (..), HandBackStage (..), Made, StoreHandBack (handBackStore), Uninstall (uninstallPools), UninstallStop (..), checkBuildAccounts, failureText, handBackDropped, madeAccounts, makeBuildAccounts, makeSystemConfig, passwordFileName, planPrincipals, planRemoval, previewing, removeBuildAccounts, stateDirectory, undoConfigMade, undoMade, uninstallStoreDirectory)
 import Nix.Daemon.Service (stopWaitSeconds)
 import Nix.Store.Access (HandoverDirection (..), HandoverPlan, checkHandover, checkServiceBinary, handStore)
 import System.Win32.Types (ErrCode, failWith, localFree)
@@ -361,12 +382,17 @@ data Removal
 -- service is installed for, or say why it did not: a system with no
 -- Windows services, a process that is not elevated, an account the removal
 -- is not made for, a store other than the one the service is installed
--- for, a service that did not stop in time, a store that cannot be handed
--- back, or a build account that could not be removed, which says the
--- service is left stopped.  A password file that could not be removed, or
--- that was not looked for for want of a store, or a COM limit that holds no
--- descriptor to look in, does not stop it: what it left is in the result.  A failure of a call to Windows is thrown as the
--- error it is.
+-- for, a store whose directory is not there or cannot be read where a group
+-- of the build accounts is nova-nix's, a service that did not stop in time,
+-- a store that cannot be handed back, a password file that could not be
+-- removed, which says the service is left stopped and to close what holds the
+-- file, or a build account that could not be removed, which says the store
+-- may have been handed back and to run the uninstall again, or where no store
+-- is named that the service is left stopped.  A COM limit that holds no
+-- descriptor to look in, a group of the build accounts that is kept because
+-- no store is named to take its entries off, and a password file that was not
+-- looked for for want of a store, do not stop it: what it left is in the
+-- result.  A failure of a call to Windows is thrown as the error it is.
 uninstallService :: Maybe FilePath -> IO (Either Text Removal)
 
 #if defined(mingw32_HOST_OS)
@@ -401,15 +427,20 @@ uninstallService given = runExceptT $ do
       | not (sameDirectory wanted other) -> throwError (uninstallElsewhere wanted other)
     (Just wanted, _) -> pure (Just wanted)
     (Nothing, _) -> pure registered
-  planned <- forM target $ \store -> (,) store <$> handover (checkHandover FromService (stateDirectory store))
-  removals <- ExceptT (planRemoval (fst <$> planned))
+  removals <- ExceptT (planRemoval target)
+  previewed <- previewing previewHandBack removals
   when (isJust existing) (ExceptT stopService)
-  AccountsRemoval accounts passedOver <- leavingStopped (stopOf existing) (ExceptT (removeBuildAccounts removals))
-  nodes <- maybe (pure 0) (\(store, plan) -> handedNodes (handStore plan FromService (stateDirectory store))) planned
+  AccountsRemoval accounts nodes passedOver <- leavingUninstalled (uninstallStoreDirectory previewed) (stopOf existing) (removeBuildAccounts previewed)
   when (isJust existing) (liftIO deleteService)
   liftIO removeEventSource
-  let left = passedOver <> [passwordFileLeft | isNothing target, not (null removals)]
+  let left = passedOver <> [passwordFileLeft | isNothing target, not (null (uninstallPools removals))]
   pure (if isJust existing then Removed nodes accounts left else NotInstalled nodes accounts left)
+
+-- | The preview of the hand back an uninstall makes of its store: every node
+-- of the store read, and the entries of the groups the hand back takes off,
+-- checked to be ones a hand back can carry.  Nothing is written.
+previewHandBack :: StoreHandBack () -> ExceptT Text IO HandoverPlan
+previewHandBack store = handover (checkHandover (FromService (handBackDropped store)) (stateDirectory (handBackStore store)))
 
 -- | The rest of an install, which follows the making of the system
 -- configuration folder: a failure of it, a refusal or an error thrown,
@@ -462,12 +493,49 @@ stopOf :: Maybe String -> ServiceStop
 stopOf (Just _) = ServiceStopped
 stopOf Nothing = NoServiceToStop
 
--- | The rest of an install or an uninstall, which follows the stop of the
--- service where it stopped one: a failure of it, a refusal or an error
--- thrown, says the service is left stopped.
+-- | The rest of an install, which follows the stop of the service where it
+-- stopped one: a failure of it, a refusal or an error thrown, says the
+-- service is left stopped.
 leavingStopped :: ServiceStop -> ExceptT Text IO a -> ExceptT Text IO a
 leavingStopped ServiceStopped rest = withExceptT (<> serviceLeftStopped) (ExceptT (settled rest))
 leavingStopped NoServiceToStop rest = rest
+
+-- | The rest of an uninstall, which follows the stop of the service where it
+-- stopped one, given the store it hands back where it names one, and its
+-- result.  A failure of it, a refusal or an error thrown, says the service is
+-- left stopped where no store is named, or where the run stopped before the
+-- hand back began ('HandBackNotBegun'), so that the store is as the service
+-- had it.  Where a store is named and the hand back had begun, or an error was
+-- thrown and nothing shows how far the run went, the store may be the user's
+-- by now, in whole or in part, and the failure says so and to run the uninstall
+-- again, and does not say to start the service, which the store is no longer
+-- the service's to serve.
+leavingUninstalled :: Maybe FilePath -> ServiceStop -> IO (Either UninstallStop a) -> ExceptT Text IO a
+leavingUninstalled store stop run = ExceptT (advised <$> tryIO run)
+  where
+    advised outcome = case outcome of
+      Right (Right done) -> Right done
+      Right (Left (UninstallStop stage cause)) -> Left (cause <> uninstallAdvice store stop (Just stage))
+      Left problem -> Left (failureText problem <> uninstallAdvice store stop Nothing)
+
+-- | What a failure of an uninstall adds, given the store it hands back where
+-- it names one, whether it stopped the service, and how far it had gone with
+-- the store, where that is known.
+uninstallAdvice :: Maybe FilePath -> ServiceStop -> Maybe HandBackStage -> Text
+uninstallAdvice (Just store) stop Nothing = storeMayBeHandedBack store stop
+uninstallAdvice (Just store) stop (Just HandBackBegun) = storeMayBeHandedBack store stop
+uninstallAdvice _ ServiceStopped _ = serviceLeftStopped
+uninstallAdvice _ NoServiceToStop _ = ""
+
+-- | What a failure of an uninstall after it began to hand back the store at
+-- the path adds: the store may be the user's, which the uninstall run again
+-- finishes, and the service is left stopped where the uninstall stopped it.
+storeMayBeHandedBack :: FilePath -> ServiceStop -> Text
+storeMayBeHandedBack store stop = "; the store may have been handed back, in whole or in part" <> stopped <> "; run nova-nix daemon uninstall --store \"" <> T.pack store <> "\" again to finish"
+  where
+    stopped = case stop of
+      ServiceStopped -> ", so the service " <> serviceName <> " is left stopped and is not started again"
+      NoServiceToStop -> ""
 
 -- | An I\/O action, with the I\/O error it throws as a value.
 tryIO :: IO a -> IO (Either IOException a)

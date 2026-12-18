@@ -1094,6 +1094,8 @@ jobs:
           $stray = Join-Path $crowded 'stray'
           $missingStore = Join-Path $parent 'missing'
           $nowhereStore = Join-Path $env:SystemDrive "$id-nowhere\store"
+          $linkRoot = Join-Path $env:SystemDrive "$id-link"
+          $linkStore = Join-Path $linkRoot 'store'
           $programFiles = Join-Path $env:ProgramFiles $id
           $percent = Join-Path $env:ProgramFiles "$id%"
           $installed = Join-Path $programFiles 'nova-nix.exe'
@@ -1295,13 +1297,6 @@ jobs:
             $labelled = (icacls.exe $store) -join "`n"
             if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
             Assert-Match "$Label, the store's directory carries the Low label" $labelled 'Mandatory Label\\Low Mandatory Level:\(NW\)'
-          }
-          # What an uninstall that does not know the store leaves on the store's
-          # directory: the entry of each group it deleted, which Windows shows as
-          # the group's SID, and the label.  One that knows the store hands it
-          # back before it deletes the groups.  The next install replaces them.
-          function Get-OrphanGrants {
-            return @($pools | ForEach-Object { New-Grant $_.Sid $createOnly })
           }
           function Assert-Owner([string]$Label, [string]$Path, [string]$Expected) {
             $owner = (Get-Acl -LiteralPath $Path).Owner
@@ -1895,22 +1890,64 @@ jobs:
             "ok    $Label left each of the four directories' access lists protected and marked inherited as it was"
           }
 
-          # The group, the accounts, the entries that hide them, the password
-          # file, the group's rights and its entries in the four directories are
+          # The build groups a path's access list names, by name or by SID.
+          function Get-GroupsNamed([string]$Path) {
+            $names = @((Get-Acl -LiteralPath $Path).Access | ForEach-Object { $_.IdentityReference.Value })
+            return @($pools | Where-Object { $names -contains $_.Sid -or $names -contains "$env:COMPUTERNAME\$($_.Group)" } | ForEach-Object { $_.Group })
+          }
+          # Every node under a directory, the directory first, a link as
+          # itself and not entered: what a link leads to is not the store's,
+          # and Windows PowerShell's -Recurse follows one.  Get-Acl reads a
+          # link's own access list, which the hand back rewrites, and not that
+          # of what it leads to.
+          function Get-Nodes([string]$Root) {
+            $Root
+            foreach ($child in Get-ChildItem -LiteralPath $Root -Force) {
+              if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { $child.FullName }
+              elseif ($child.PSIsContainer) { Get-Nodes $child.FullName }
+              else { $child.FullName }
+            }
+          }
+          # No path's access list names a build group: an entry left for a
+          # deleted group shows as the raw SID the group had, which
+          # Get-GroupsNamed matches by SID.
+          function Assert-NamesNoBuildGroup([string]$Label, [string[]]$Paths) {
+            foreach ($path in $Paths) {
+              $groups = @(Get-GroupsNamed $path)
+              if ($groups.Count -ne 0) { throw "$Label left $path naming the groups $($groups -join ', ')" }
+            }
+            "ok    $Label left none of $($Paths.Count) nodes naming a build group"
+          }
+
+          # The groups, the accounts, the entries that hide them, the password
+          # file, the groups' rights and their entries in the four directories are
           # gone, and the access lists the directories had are the ones they have.
-          function Assert-NoBuildAccounts([string]$Label) {
+          # Where the store is not named, the password file is in the state
+          # directory of a store the uninstall does not know, and each group stays,
+          # with no member and its own SID, since the store's directory and the
+          # paths registered in it may still carry an entry for it.
+          function Assert-NoBuildAccounts([string]$Label, [switch]$StoreNotNamed) {
             foreach ($pool in $pools) {
-              if (Get-LocalGroup -Name $pool.Group -ErrorAction SilentlyContinue) { throw "$Label left the group $($pool.Group)" }
+              $group = Get-LocalGroup -Name $pool.Group -ErrorAction SilentlyContinue
+              if (-not $StoreNotNamed) {
+                if ($group) { throw "$Label left the group $($pool.Group)" }
+                continue
+              }
+              if (-not $group) { throw "$Label removed the group $($pool.Group), which the store's directory may still have an entry for" }
+              if ($group.SID.Value -ne $pool.Sid) { throw "$Label left the group $($pool.Group) as $($group.SID.Value), not $($pool.Sid)" }
+              $members = @(Get-LocalGroupMember -Group $pool.Group | ForEach-Object { $_.Name })
+              if ($members.Count -ne 0) { throw "$Label left the group $($pool.Group) the members $($members -join ', ')" }
             }
             $left = @(Get-LocalUser | Where-Object { Test-BuildAccountName $_.Name } | ForEach-Object { $_.Name })
             if ($left.Count -ne 0) { throw "$Label left the accounts $($left -join ', ')" }
             $hiddenLeft = @((Get-ItemProperty -LiteralPath $hiddenKey -ErrorAction SilentlyContinue).PSObject.Properties | Where-Object { Test-BuildAccountName $_.Name } | ForEach-Object { $_.Name })
             if ($hiddenLeft.Count -ne 0) { throw "$Label left the entries that hide $($hiddenLeft -join ', ')" }
-            if (Test-Path -LiteralPath $passwordFile) { throw "$Label left the password file" }
+            if ($StoreNotNamed -and -not (Test-Path -LiteralPath $passwordFile)) { throw "$Label removed the password file, which is in the state directory of a store it does not know" }
+            if (-not $StoreNotNamed -and (Test-Path -LiteralPath $passwordFile)) { throw "$Label left the password file" }
             $holders = Get-RightHolders
             foreach ($right in $groupRights) {
               foreach ($pool in $pools) {
-                if ($holders[$right] -contains $pool.Sid) { throw "$Label left $($pool.Group) the right $right" }
+                if ($holders[$right] -contains $pool.Sid -or $holders[$right] -contains $pool.Group) { throw "$Label left $($pool.Group) the right $right" }
               }
             }
             Assert-Denials $Label $false
@@ -1920,7 +1957,8 @@ jobs:
             $denialsAfter = Get-Sddls ($denials | ForEach-Object { $_.Path })
             if ($denialsAfter -ne $denialsBefore) { throw "$Label left the access lists of the four directories changed; before:`n$denialsBefore`nafter:`n$denialsAfter" }
             if ((Get-Sddls $beneath) -ne $beneathBefore) { throw "$Label left the access lists below the four directories changed" }
-            "ok    $Label removed the group, the accounts, the entries that hide them, the password file, the group's rights and its entries, and left the four access lists and both COM limits as they were"
+            $removed = if ($StoreNotNamed) { 'the accounts, the entries that hide them, the groups'' rights and their entries, kept the groups with no member and the password file' } else { 'the groups, the accounts, the entries that hide them, the password file, the groups'' rights and their entries' }
+            "ok    $Label removed $removed, and left the four access lists and both COM limits as they were"
           }
 
           # The password of each account from the file, by the account's name,
@@ -2760,8 +2798,18 @@ jobs:
             if ((Get-Content -Raw -LiteralPath $builtPath).Trim() -ne 'built for an administrator') { throw "$builtPath does not hold what was built" }
             'ok    a build through the service by a trusted user is in the store'
 
+            # A directory output, whose nodes below its top carry the entries
+            # of the build groups that the directory passes down to them.
+            $directoryExpr = Join-Path $env:RUNNER_TEMP 'admin-directory.nix'
+            [IO.File]::WriteAllText($directoryExpr, 'derivation { name = "admin-directory"; system = builtins.currentSystem; builder = "cmd.exe"; args = [ "/c" "mkdir %out%\\nested & echo built>%out%\\nested\\file.txt" ]; }')
+            $directoryBuilt = Invoke-Native $exe @('build', '--store', 'daemon', '--no-out-link', $directoryExpr)
+            if ($directoryBuilt.ExitCode -ne 0) { throw "build of a directory through the service by an administrator exited $($directoryBuilt.ExitCode)" }
+            $directoryPath = Get-StorePath (($directoryBuilt.Output -split "`n")[-1]) 'admin-directory'
+            if ((Get-Content -Raw -LiteralPath (Join-Path $directoryPath 'nested\file.txt')).Trim() -ne 'built') { throw "$directoryPath does not hold what was built" }
+            'ok    a build of a directory through the service by a trusted user is in the store'
+
             # The service owns what it made for them.
-            $paths = @(Get-Content -LiteralPath (Join-Path $work 'out\paths.txt')) + @($builtPath)
+            $paths = @(Get-Content -LiteralPath (Join-Path $work 'out\paths.txt')) + @($builtPath, $directoryPath)
             foreach ($path in $paths) {
               Assert-Owner $path $path $account
               if (@(Get-Allowed $path | Where-Object { $_ -like "*\$userName" }).Count -ne 0) { throw "$path names the standard user" }
@@ -2778,6 +2826,46 @@ jobs:
 
             # The uninstall, of the service while it runs, with a file left at
             # the name the new password file is written under.
+            [IO.File]::WriteAllText($stagedFile, 'left by an install that stopped')
+            $namingGroup = @($paths + @($seededPath) | Where-Object { @(Get-GroupsNamed $_).Count -ne 0 })
+            if ($namingGroup.Count -eq 0) { throw 'no path the service registered names a build group, so the uninstall has no entry to take off one' }
+            "ok    $($namingGroup.Count) of the registered paths name a build group before the uninstall"
+            $nestedNaming = @(Get-Nodes $directoryPath | Where-Object { $_ -ne $directoryPath -and @(Get-GroupsNamed $_).Count -ne 0 })
+            if ($nestedNaming.Count -eq 0) { throw 'no node below the directory output names a build group, so the uninstall has no entry of a nested node to take off one' }
+            $groupNames = @($pools | ForEach-Object { $_.Sid; "$env:COMPUTERNAME\$($_.Group)" })
+            $passedDown = @((Get-Acl -LiteralPath $directoryPath).Access | Where-Object { $groupNames -contains $_.IdentityReference.Value -and [int]$_.InheritanceFlags -ne 0 })
+            if ($passedDown.Count -eq 0) { throw 'the directory output passes no entry for a build group down to what it holds' }
+            "ok    $($nestedNaming.Count) nodes below the directory output name a build group before the uninstall"
+            # The junction in the store is a node of its own, which the hand
+            # back opens as itself: the entry for a group on its own access
+            # list (icacls /L acts on the link, and not on what it leads to)
+            # goes with the rest, and what the link leads to is not changed.
+            icacls.exe $junction /L /grant "*$($pools[0].Sid):(RX)" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            if (@(Get-GroupsNamed $junction) -notcontains $pools[0].Group) { throw "the entry for $($pools[0].Group) on $junction, a link in the store, is not on the link's own access list" }
+            # A process that holds the password file open stops the uninstall at
+            # the file, before anything of the store changes: the service is left
+            # stopped, which the failure says, and the store, the accounts and the
+            # groups are as they were.  The service is then started again.
+            $beforeHeld = (Get-Snapshot) + "`n" + (Get-Sddls $namingGroup)
+            $holder = [IO.File]::Open($passwordFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            try {
+              $held = Invoke-Native $installed @('daemon', 'uninstall')
+            } finally {
+              $holder.Dispose()
+            }
+            Assert-Refused 'an uninstall while a process holds the password file open' $held ('removing the password file ' + [regex]::Escape($passwordFile) + ': [^\r\n]*the file is left in place, so close whatever holds it, or remove it, and run the uninstall again; the service ' + $serviceName + ' is left stopped, and starts with: Start-Service ' + $serviceName)
+            Wait-ServiceStatus 'Stopped'
+            if ($held.Error -match 'handed back') { throw "the uninstall that stopped at the password file says the store may be handed back: $($held.Error)" }
+            if (-not (Test-Path -LiteralPath $passwordFile)) { throw 'the uninstall removed the password file it could not remove' }
+            if (Test-Path -LiteralPath $stagedFile) { throw 'the uninstall that stopped at the password file left the file staged beside it, which goes first' }
+            if (((Get-Snapshot) + "`n" + (Get-Sddls $namingGroup)) -ne $beforeHeld) { throw 'the uninstall that stopped at the password file changed an access list, an account or a group' }
+            'ok    an uninstall that cannot remove the password file stops there, names it, leaves the service stopped, and changes no access list, account or group'
+            Start-Service -Name $serviceName
+            Wait-ServiceStatus 'Running'
+            # The run above removed the staged file before it stopped at the
+            # password file, so it is written again for the uninstall below to
+            # remove.
             [IO.File]::WriteAllText($stagedFile, 'left by an install that stopped')
             $removed = Invoke-Native $installed @('daemon', 'uninstall')
             if ($removed.ExitCode -ne 0) { throw "daemon uninstall failed with $($removed.ExitCode)" }
@@ -2801,6 +2889,8 @@ jobs:
             }
             foreach ($path in $paths) { Assert-Owner $path $path $runner }
             'ok    the store names the runner again'
+            Assert-NamesNoBuildGroup 'the uninstall' @(Get-Nodes $parent)
+            if (@(Get-Nodes $parent) -notcontains $junction) { throw "the nodes under $parent do not include the link $junction as itself" }
             if ((Get-Outside) -ne $outsideBefore) { throw 'the uninstall changed what a link in the store leads to' }
             $afterwards = Invoke-Native $exe @('eval', '--read-write-mode', '--store', $store, $seedExpr)
             if ($afterwards.ExitCode -ne 0) { throw "this user cannot use the store directly again: $($afterwards.ExitCode)" }
@@ -2948,10 +3038,80 @@ jobs:
             if ($unnamed.Output -match 'handed back') { throw "an uninstall that names no store handed something back: $($unnamed.Output)" }
             Assert-Match 'an uninstall that names no store says the password file is left' $unnamed.Error '(?s)warning: no store is named.*is left in place.*uninstall --store DIR removes it'
             foreach ($pool in $pools) {
-              if (Get-LocalGroup -Name $pool.Group -ErrorAction SilentlyContinue) { throw "the uninstall that names no store left the group $($pool.Group)" }
+              Assert-Match "an uninstall that names no store says the group $($pool.Group) is kept, and the command that removes it" $unnamed.Error ('keeping the group ' + $pool.Group + ': no store is named[^\r\n]*nova-nix daemon uninstall --store DIR hands the store back, takes those entries off, and removes the group')
             }
-            if (-not (Test-Path -LiteralPath $passwordFile)) { throw 'the uninstall that names no store removed the password file' }
-            'ok    an uninstall that names no store removed the accounts and said the password file is left'
+            Assert-NoBuildAccounts 'the uninstall that names no store' -StoreNotNamed
+            'ok    an uninstall that names no store removed the accounts, kept both groups with no member, and said the password file is left and how to remove the groups'
+            # An entry that allows the group on a path registered in the store,
+            # which the uninstall that names the store takes off, and one that
+            # denies it on another, which that uninstall cannot carry and
+            # refuses before it changes anything: both groups stay and each
+            # path keeps its entry, until the entry that denies is removed.
+            # A store named at a directory that is not there is refused while a
+            # group of the build accounts is nova-nix's, since nothing then
+            # shows whether the store the service served still has entries for
+            # the groups the uninstall deletes: both groups stay.
+            $keptState = Get-Snapshot
+            $missing = Invoke-Native $installed @('daemon', 'uninstall', '--store', $nowhereStore)
+            Assert-Refused 'an uninstall of a store whose directory is not there' $missing ('the store''s directory [^\r\n]* is not there or cannot be read[^\r\n]*groups ' + [regex]::Escape($pools[0].Group) + ' and ' + [regex]::Escape($pools[1].Group) + ', which an uninstall deletes')
+            foreach ($pool in $pools) {
+              if (-not (Get-LocalGroup -Name $pool.Group -ErrorAction SilentlyContinue)) { throw "the refused uninstall removed the group $($pool.Group)" }
+            }
+            Assert-Unchanged 'the uninstall of a store whose directory is not there' $keptState
+            # A store named through a junction is refused: the walk does not
+            # enter a link, so the entries of the store's own nodes would stay
+            # and name the groups the uninstall deletes.  The junction is
+            # removed as itself.
+            New-Item -ItemType Directory -Path $linkRoot | Out-Null
+            New-Item -ItemType Junction -Path $linkStore -Value $store | Out-Null
+            $linked = Invoke-Native $installed @('daemon', 'uninstall', '--store', $linkStore)
+            Assert-Refused 'an uninstall of a store whose directory is a junction' $linked 'is a link, or not a directory, so the entries of the groups the uninstall deletes cannot be taken off the store through it'
+            [IO.Directory]::Delete($linkStore)
+            Remove-Item -LiteralPath $linkRoot -Force
+            foreach ($pool in $pools) {
+              if (-not (Get-LocalGroup -Name $pool.Group -ErrorAction SilentlyContinue)) { throw "the refused uninstall removed the group $($pool.Group)" }
+            }
+            Assert-Unchanged 'the uninstall of a store whose directory is a junction' $keptState
+            icacls.exe $seededPath /grant "*$($pools[0].Sid):(RX)" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            icacls.exe $builtPath /deny "*$($pools[0].Sid):(W)" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            $refusedState = (Get-Snapshot) + "`n" + (Get-Sddls @($builtPath))
+            $blocked = Invoke-Native $installed @('daemon', 'uninstall', '--store', $store)
+            Assert-Refused 'an uninstall of a store with a path that has an entry that denies a group' $blocked ([regex]::Escape((Split-Path -Leaf $builtPath)) + ' carries an access entry that is no plain allow entry and names the group ' + $pools[0].Group + '[^\r\n]*remove that entry, which icacls /remove:d does where it denies the group, and run the uninstall again')
+            foreach ($pool in $pools) {
+              if (-not (Get-LocalGroup -Name $pool.Group -ErrorAction SilentlyContinue)) { throw "the refused uninstall removed the group $($pool.Group)" }
+            }
+            foreach ($path in @($seededPath, $builtPath)) {
+              if (@(Get-GroupsNamed $path) -notcontains $pools[0].Group) { throw "the refused uninstall changed the entries of $path" }
+            }
+            if (((Get-Snapshot) + "`n" + (Get-Sddls @($builtPath))) -ne $refusedState) { throw 'the refused uninstall changed an access list, or the password file, or a group' }
+            if (-not (Test-Path -LiteralPath $passwordFile)) { throw 'the refused uninstall removed the password file' }
+            'ok    an uninstall of a store with a path that has an entry that denies a group is refused, and changed neither the groups nor the paths'
+            icacls.exe $builtPath /remove:d "*$($pools[0].Sid)" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            if (@(Get-GroupsNamed $builtPath).Count -ne 0) { throw "removing the entry that denies a group left $builtPath naming one" }
+            # An entry that denies a group and passes down to what a directory
+            # holds is refused where it is set, which is the one place it is
+            # removed from: the copies below it are not named, and removing the
+            # entry there takes them away too.  The directory is made here, as
+            # the runner, so that what it holds inherits from it.
+            $inheritDir = Join-Path $store 'inherit-probe'
+            $nestedPath = Join-Path $inheritDir 'nested'
+            New-Item -ItemType Directory -Path $nestedPath -Force | Out-Null
+            icacls.exe $inheritDir /deny "*$($pools[0].Sid):(OI)(CI)(W)" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            $copies = @((Get-Acl -LiteralPath $nestedPath).Access | Where-Object { $_.AccessControlType -eq 'Deny' -and $_.IsInherited })
+            if ($copies.Count -eq 0) { throw "the entry that denies a group on $inheritDir did not pass down to $nestedPath" }
+            $passedDownState = (Get-Snapshot) + "`n" + (Get-Sddls @($inheritDir, $nestedPath))
+            $passing = Invoke-Native $installed @('daemon', 'uninstall', '--store', $store)
+            Assert-Refused 'an uninstall of a store with an entry that denies a group and passes down' $passing ([regex]::Escape($inheritDir) + ' carries an access entry that is no plain allow entry and names the group ' + $pools[0].Group + '[^\r\n]*remove that entry, which icacls /remove:d does where it denies the group')
+            if ($passing.Error.Contains($nestedPath)) { throw "the refusal names a node below the directory that sets the entry, which holds only a copy: $($passing.Error)" }
+            if (((Get-Snapshot) + "`n" + (Get-Sddls @($inheritDir, $nestedPath))) -ne $passedDownState) { throw 'the refused uninstall changed an access list, or the password file, or a group' }
+            icacls.exe $inheritDir /remove:d "*$($pools[0].Sid)" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            if (@((Get-Acl -LiteralPath $nestedPath).Access | Where-Object { $_.AccessControlType -eq 'Deny' }).Count -ne 0) { throw "removing the entry that denies a group on $inheritDir left a copy on $nestedPath" }
+            'ok    an entry that denies a group and passes down is refused where it is set, and removed there with its copies'
             # A symbolic link at the name the new password file is written
             # under, which an install that stopped may have left, is deleted as
             # itself, and what it leads to is not written.
@@ -2961,11 +3121,16 @@ jobs:
             Assert-Match 'an uninstall of a store whose service is gone says so' $orphan.Output 'is not installed'
             Assert-Match 'an uninstall of a store whose service is gone hands the store back' $orphan.Output '(?m)^[1-9][0-9]* entries of the store were handed back'
             Assert-NoBuildAccounts 'the uninstall of a store whose service is gone'
+            Assert-NamesNoBuildGroup 'the uninstall of a store whose service is gone' @(Get-Nodes $parent)
             if (Get-Item -LiteralPath $stagedFile -Force -ErrorAction SilentlyContinue) { throw 'the uninstall left a link at the name the new password file is written under' }
             if ([IO.File]::ReadAllText($keptFile) -ne 'outside the store') { throw 'the uninstall changed what a link at the name the new password file is written under leads to' }
             'ok    a symbolic link at the name of the new password file was deleted as itself, and what it led to was not written'
             if (Test-Path -LiteralPath $sourceKey) { throw "the Event Log source is still registered at $sourceKey" }
-            Assert-Grants 'the store handed back without its service' $store ($handedBack + @((New-Grant $users $readAndExecute)) + (Get-OrphanGrants))
+            Assert-Grants 'the store handed back without its service' $store ($handedBack + @((New-Grant $users $readAndExecute)))
+            $handedBackLabel = (icacls.exe $store) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            if ($handedBackLabel -match 'Mandatory Label') { throw "the store handed back without its service still carries a label: $handedBackLabel" }
+            'ok    the store handed back without its service names no group that is gone and carries no label'
             Assert-Grants 'the parent handed back without its service' $parent $handedBack
             # A directory at that name is deleted too.
             New-Item -ItemType Directory -Path $stagedFile | Out-Null
@@ -2973,6 +3138,17 @@ jobs:
             if ($directoryLeft.ExitCode -ne 0) { throw "daemon uninstall over a directory at the name the new password file is written under failed with $($directoryLeft.ExitCode): $($directoryLeft.Error)" }
             if (Get-Item -LiteralPath $stagedFile -Force -ErrorAction SilentlyContinue) { throw 'the uninstall left a directory at the name the new password file is written under' }
             'ok    a directory at the name of the new password file was deleted'
+            # A directory with a file in it at that name cannot be removed, and
+            # holds no password: the uninstall goes on, says the directory is
+            # left, and leaves it as it was.
+            New-Item -ItemType Directory -Path $stagedFile | Out-Null
+            [IO.File]::WriteAllText((Join-Path $stagedFile 'kept.txt'), 'left by an install that stopped')
+            $directoryKept = Invoke-Native $installed @('daemon', 'uninstall', '--store', $store)
+            if ($directoryKept.ExitCode -ne 0) { throw "daemon uninstall over a directory with a file in it at the name the new password file is written under failed with $($directoryKept.ExitCode): $($directoryKept.Error)" }
+            Assert-Match 'an uninstall over a directory with a file in it at the name of the new password file says it is left' $directoryKept.Error ('warning: removing the link or directory at ' + [regex]::Escape($stagedFile) + '[^\r\n]*; it holds no password and is left in place, so remove it yourself')
+            if (-not (Test-Path -LiteralPath (Join-Path $stagedFile 'kept.txt'))) { throw 'the uninstall removed the file in a directory at the name the new password file is written under' }
+            Remove-Item -LiteralPath $stagedFile -Recurse -Force
+            'ok    a directory with a file in it at the name of the new password file was left, and said'
             $nowhere = Invoke-Native $installed @('daemon', 'uninstall', '--store', $nowhereStore)
             if ($nowhere.ExitCode -ne 0) { throw "daemon uninstall of a store that does not exist failed with $($nowhere.ExitCode): $($nowhere.Error)" }
             if ($nowhere.Output -match 'handed back') { throw "daemon uninstall of a store that does not exist handed something back: $($nowhere.Output)" }
@@ -3026,7 +3202,8 @@ jobs:
             # A junction is removed itself, so that removing the store does
             # not follow it.
             if ([IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
-            Remove-Item -LiteralPath $parent, $outside, $stateAside, $walkScratch, $work, $weak, $loose, $open, $crowded, $programFiles, $percent, $configFolder, $secretKeyFile, $scratch -Recurse -Force -ErrorAction SilentlyContinue
+            if ([IO.Directory]::Exists($linkStore)) { [IO.Directory]::Delete($linkStore) }
+            Remove-Item -LiteralPath $parent, $linkRoot, $outside, $stateAside, $walkScratch, $work, $weak, $loose, $open, $crowded, $programFiles, $percent, $configFolder, $secretKeyFile, $scratch -Recurse -Force -ErrorAction SilentlyContinue
           }
 
       # The account checks remove the accounts, the group and the test

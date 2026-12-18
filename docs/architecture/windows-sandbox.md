@@ -834,13 +834,17 @@ directory whose list the install rewrites, and the install writes it alone:
 what the directory holds is not touched, and a path registered before the
 install stays readable to a slot, which holds Users. A later step of the
 install that fails puts the owner, the list and the label back. An uninstall
-takes the groups' entries and the label off the directory, before it deletes
-the groups, where the directory still has exactly what the install gave it,
-and leaves a directory that has changed since as it is; it then hands the
-store back by replacing the service's entry with the user's. The next
-install replaces the owner, the list and the label whatever the directory
-holds, and does not refuse the store for what it holds. The service checks
-for both before it logs a slot on, and refuses the build, saying the store was not handed to
+takes the groups' entries and the label off the directory where it still has
+exactly what the install gave it, and hands the store back by replacing the
+service's entry with the user's on every node under the store's root, taking
+off every node the entries that allow the groups too, the registered paths'
+among them, before it deletes the groups. A node with an entry that may name
+a group and is anything but a plain allow entry, and a store directory that
+is a link, refuse the uninstall before anything changes. The next install
+replaces the owner, the list and the label whatever the directory holds, and
+does not refuse the store for what it holds.
+The service checks for both before it logs a slot
+on, and refuses the build, saying the store was not handed to
 a service by `nova-nix daemon install`, where either is missing: an account
 that holds the privileges that start a build
 as another account but keeps a store of its own, SYSTEM, LocalService or
@@ -1064,16 +1068,29 @@ one, and the SID of each group and account is checked just before each
 change, so one that appears after the install looked is not taken for
 nova-nix's. An uninstall removes what an install that stopped left at the
 password file's temporary name, a file, a link or a directory, then the
-password file, the entries, the COM entries, the rights, the accounts, the
-filters of the network rule and the groups, and leaves a group or an
-account of these names that nova-nix did not make. It is refused where the
-Base Filtering Engine cannot be asked and the group `nixbld` or an account
-of it is nova-nix's, since the filters are removed through it. It
-takes every right the group holds, those other parties gave it too, since
-the group is deleted next, and carries on from where an earlier run stopped
-when it is run again. With no service and no `--store` the store is
-not known, so the password file is left in the store's state directory and
-the uninstall says so.
+password file, before anything of the store changes: a file that cannot be
+removed stops the uninstall there, and the failure says which, and to close
+whatever holds it or remove it and run the uninstall again. A link or a
+directory holds no password, so one that cannot be removed is said and left,
+and the uninstall goes on. It then hands the store back,
+and then removes, for each pool, the entries, the COM entries, the accounts,
+the filters of the network rule and the rights, and last the groups, and
+leaves a group or an account of these names that nova-nix did not make. It is
+refused where the Base Filtering Engine cannot be asked and the group `nixbld`
+or an account of it is nova-nix's, since the filters are removed through it.
+It is refused too where the store it names has a directory that is not there
+or cannot be read and a group that an install made is still there (a domain
+controller has none), since nothing then shows whether the store still has
+entries for the group. It takes every right the group holds, those
+other parties gave it too, so that none stays on a group that is then deleted
+or kept, and carries on from where an earlier run stopped when it is run
+again; a failure once the hand back has begun says the store may have been
+handed back, in whole or in part, and to run the uninstall again. With no
+service and no `--store` the store is not known, so the password file is left
+in the store's state directory and the groups stay, with nothing of their
+own, since the store's directory and the paths registered in it may carry an
+entry for each, and the uninstall says so; a run that names the store hands
+it back, takes those entries off and deletes the groups.
 
 ## The network rule
 

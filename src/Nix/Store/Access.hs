@@ -92,8 +92,15 @@
 -- owner, the list and the label above for the groups of the build accounts
 -- ('resetStoreDirectory'), so a store made before a group, or before the
 -- label, has the layout of one made after, and which @nova-nix daemon
--- uninstall@ takes those entries and the label off again
--- ('handBackStoreDirectory'), so that no entry names a group that is gone.
+-- uninstall@ takes those entries and the label off again, where it still has
+-- what the install gave it ('handBackStoreDirectory').  The uninstall's hand
+-- back of the store then takes the entries of the groups off every node under
+-- the root, the store's directory and the registered paths among them, which
+-- hold entries for the groups too ('handoverEntries'), before it deletes the
+-- groups, so that no node names a group that is gone.  It refuses, before it
+-- changes a node, one that has an entry that is no plain allow entry and may
+-- name a group, and a store whose directory is a link or not a directory,
+-- which a walk of the root does not enter.
 -- The next section says when it uses a directory as it is.
 --
 -- == A directory already there
@@ -336,10 +343,13 @@ module Nix.Store.Access
 
     -- * Handing a store to the service
     HandoverDirection (..),
+    DroppedGroup (..),
     Handover (..),
     handoverFor,
     handoverUserRefusal,
     handoverEntries,
+    entryMayName,
+    entryInherited,
     handoverResult,
     handoverSddl,
     HandoverLayout (..),
@@ -452,7 +462,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isHexDigit, toLower)
 import Data.List (elemIndex, find, intercalate, nub, stripPrefix)
-import Data.Maybe (isNothing, listToMaybe, mapMaybe)
+import Data.Maybe (isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -1191,15 +1201,42 @@ data AclEntry
   | -- | An allow entry of another type: a compound, object or callback
     -- entry, which grants its rights to its account only where its type's
     -- further conditions hold, and which nova-nix does not read beyond the
-    -- account and the rights.  Its type, then what 'AllowEntry' holds.
-    SpecialAllowEntry !Word8 !Word8 !Word32 !Sid
-  | -- | A deny, audit or alarm entry of any kind, which grants nothing.
-    OtherEntry
+    -- accounts and the rights.  Its type, then what 'AllowEntry' holds,
+    -- then the second account a compound entry names, its client, which no
+    -- other type has.
+    SpecialAllowEntry !Word8 !Word8 !Word32 !Sid !(Maybe Sid)
+  | -- | A deny, audit or alarm entry of any kind, which grants nothing: its
+    -- flags, and the account it names.
+    OtherEntry !Word8 !Sid
   | -- | An entry of any other type, given: one winnt.h numbers after the
     -- callback types, such as a mandatory label, which belongs in a
-    -- SACL, or one it does not define.
-    UnknownEntry !Word8
+    -- SACL, or one it does not define.  Its type, then its flags, which
+    -- every entry's header holds whatever its layout.
+    UnknownEntry !Word8 !Word8
   deriving (Eq, Show)
+
+-- | Whether an entry may name the account with this SID: an entry of any
+-- type that names it, an inherit-only entry and a deny entry among them, a
+-- compound entry by either of its two accounts, or an entry of a type
+-- nova-nix cannot read, whose account is not known.
+entryMayName :: Sid -> AclEntry -> Bool
+entryMayName account entry = case entry of
+  AllowEntry _ _ sid -> sid == account
+  SpecialAllowEntry _ _ _ sid client -> account `elem` (sid : maybeToList client)
+  OtherEntry _ sid -> sid == account
+  UnknownEntry _ _ -> True
+
+-- | Whether an entry was inherited from the node's parent, which is the
+-- entry's own flag (@INHERITED_ACE@, 'inheritedAce'), whatever the entry's
+-- type: an inherited entry is removed from the directory it is set on, and
+-- not from the node, and from the node by resetting its list where no
+-- directory sets it any more.
+entryInherited :: AclEntry -> Bool
+entryInherited entry = case entry of
+  AllowEntry flags _ _ -> flags .&. inheritedAce /= 0
+  SpecialAllowEntry _ flags _ _ _ -> flags .&. inheritedAce /= 0
+  OtherEntry flags _ -> flags .&. inheritedAce /= 0
+  UnknownEntry _ flags -> flags .&. inheritedAce /= 0
 
 -- | Why a directory on the way to a store, or the service's executable
 -- and the directories on the way to it, cannot be trusted.
@@ -1321,9 +1358,9 @@ ownedNodeDistrust accounts = securityDistrust accounts StateAccess
 entryDistrust :: (Sid -> Bool) -> (Word8 -> Word32 -> Sid -> Bool) -> AclEntry -> Maybe Distrust
 entryDistrust trusted letThrough entry = case entry of
   AllowEntry flags rights sid -> allowDistrust flags rights sid
-  SpecialAllowEntry _ flags rights sid -> allowDistrust flags rights sid
-  OtherEntry -> Nothing
-  UnknownEntry _ -> Just UnreadableEntry
+  SpecialAllowEntry _ flags rights sid _ -> allowDistrust flags rights sid
+  OtherEntry _ _ -> Nothing
+  UnknownEntry _ _ -> Just UnreadableEntry
   where
     allowDistrust flags rights sid
       | rights .&. changeRights == 0 || trusted sid || letThrough flags rights sid = Nothing
@@ -1555,19 +1592,22 @@ aclEntriesIn bytes = do
 entryIn :: ByteString -> Maybe AclEntry
 entryIn entry = do
   kind <- byteAt 0 entry
+  flags <- byteAt 1 entry
   case entryLayout kind of
-    Nothing -> Just (UnknownEntry kind)
+    Nothing -> Just (UnknownEntry kind flags)
     Just layout -> do
-      flags <- byteAt 1 entry
       rights <- word32At aceHeaderSize entry
       sidStart <- sidOffset layout
       sid <- sidIn (BS.drop sidStart entry)
-      Just (entryOf kind flags rights sid)
+      client <- case layout of
+        CompoundLayout -> Just <$> (byteAt (sidStart + 1) entry >>= \count -> sidIn (BS.drop (sidStart + sidHeaderSize + subauthorityBytes * fromIntegral count) entry))
+        _ -> Just Nothing
+      Just (entryOf kind flags rights sid client)
   where
-    entryOf kind flags rights sid
+    entryOf kind flags rights sid client
       | kind == accessAllowedType = AllowEntry flags rights sid
-      | kind `elem` allowTypes = SpecialAllowEntry kind flags rights sid
-      | otherwise = OtherEntry
+      | kind `elem` allowTypes = SpecialAllowEntry kind flags rights sid client
+      | otherwise = OtherEntry flags sid
     sidOffset layout = case layout of
       CommonLayout -> Just 8
       CompoundLayout -> Just 12
@@ -1694,8 +1734,20 @@ word32At offset bytes = do
 data HandoverDirection
   = -- | The service keeps the store in the user's place.
     ToService
-  | -- | The user keeps the store in the service's place.
-    FromService
+  | -- | The user keeps the store in the service's place, and the entries of
+    -- these groups, which an uninstall then deletes, are taken off every
+    -- node, so that no node names a group that is gone.
+    FromService ![DroppedGroup]
+  deriving (Eq, Show)
+
+-- | A group a hand back of a store takes the entries of off every node: its
+-- name, which a refusal says it by, and its SID, which an entry names it by.
+data DroppedGroup = DroppedGroup
+  { -- | The group's name.
+    droppedName :: !String,
+    -- | The group's SID.
+    droppedSid :: !Sid
+  }
   deriving (Eq, Show)
 
 -- | The accounts one hand over of a store is between: the one that
@@ -1707,7 +1759,10 @@ data Handover = Handover
     hoTo :: !Sid,
     -- | The owner of a node the first account owns: an account the one
     -- that hands the store over may assign.
-    hoOwner :: !Sid
+    hoOwner :: !Sid,
+    -- | The groups whose entries the handover takes off every node it
+    -- carries over, since they are then deleted.
+    hoDropped :: ![DroppedGroup]
   }
   deriving (Eq, Show)
 
@@ -1717,10 +1772,11 @@ data Handover = Handover
 -- change, where the service's SID is one only a process with the restore
 -- privilege may assign.  Back, the service's nodes become the user's, who
 -- may always assign themselves.  A node another account owns keeps its
--- owner either way.
+-- owner either way.  Back, the entries of the groups named are dropped as
+-- well.
 handoverFor :: HandoverDirection -> Sid -> Handover
-handoverFor ToService user = Handover {hoFrom = user, hoTo = novaNixServiceSid, hoOwner = administratorsSid}
-handoverFor FromService user = Handover {hoFrom = novaNixServiceSid, hoTo = user, hoOwner = user}
+handoverFor ToService user = Handover {hoFrom = user, hoTo = novaNixServiceSid, hoOwner = administratorsSid, hoDropped = []}
+handoverFor (FromService groups) user = Handover {hoFrom = novaNixServiceSid, hoTo = user, hoOwner = user, hoDropped = groups}
 
 -- | Why a handover is refused to the account that runs it, or 'Nothing'
 -- for one it is made for: SYSTEM, Administrators and the service are
@@ -1733,18 +1789,21 @@ handoverUserRefusal user
   | otherwise = Nothing
 
 -- | The entries a DACL holds once the account that is replaced is the
--- one that replaces it, in their order, an entry that then repeats an
--- earlier one dropped, and none of them marked inherited, since the DACL
--- they are written in is protected.  'Nothing' when one of them is not a
--- plain allow entry: a deny, audit, alarm, compound, object, callback or
--- unknown entry is not carried over, since its type and conditions are
--- not kept.
+-- one that replaces it and the entries of the groups that are dropped are
+-- gone, in their order, an entry that then repeats an earlier one dropped,
+-- and none of them marked inherited, since the DACL they are written in is
+-- protected.  'Nothing' when one of them is not a plain allow entry: a
+-- deny, audit, alarm, compound, object, callback or unknown entry is not
+-- carried over, since its type and conditions are not kept.
 handoverEntries :: Handover -> [AclEntry] -> Maybe [AclEntry]
-handoverEntries handover = fmap (nub . map replaced) . traverse allowed
+handoverEntries handover = fmap (nub . map replaced . filter (not . dropped)) . traverse allowed
   where
     allowed entry = case entry of
       AllowEntry flags rights sid -> Just (AllowEntry (flags .&. complement inheritedAce) rights sid)
       _ -> Nothing
+    dropped entry = case entry of
+      AllowEntry _ _ sid -> sid `elem` map droppedSid (hoDropped handover)
+      _ -> False
     replaced entry = case entry of
       AllowEntry flags rights sid
         | sid == hoFrom handover -> AllowEntry flags rights (hoTo handover)
@@ -1752,27 +1811,46 @@ handoverEntries handover = fmap (nub . map replaced) . traverse allowed
 
 -- | The owner and DACL a node is to have once the accounts are handed
 -- over, or 'Nothing' when it names neither as its owner or in its DACL,
--- so there is nothing to change.  It is the DACL of the node with the
--- first account in place of the second, and its owner only where that is
--- the first account ('hoOwner').  A reason, to follow the node's path,
--- where the node cannot be carried over: it has no DACL, or an entry that
--- 'handoverEntries' does not carry.
+-- and no entry of it may name a group that is dropped, so there is nothing
+-- to change.  It is the DACL of the node with the first account in place of
+-- the second and without the entries of the groups that are dropped, and
+-- its owner only where that is the first account ('hoOwner').  A reason, to
+-- follow the node's path, where the node cannot be carried over: it has no
+-- DACL, or an entry that 'handoverEntries' does not carry, which is the
+-- group's where the entry may name a group that is dropped, since the group
+-- is deleted and the entry is not carried to name nothing.
 handoverResult :: Handover -> DirSecurity -> Either String (Maybe DirSecurity)
 handoverResult handover (DirSecurity owner dacl)
   | not (ownsNode || namesAccount) = Right Nothing
   | otherwise = case dacl of
       Nothing -> Left noDaclNode
-      Just entries -> maybe (Left uncarriableNode) (Right . Just . DirSecurity newOwner . Just) (handoverEntries handover entries)
+      Just entries -> case handoverEntries handover entries of
+        Just carried -> Right (Just (DirSecurity newOwner (Just carried)))
+        Nothing -> Left (maybe uncarriableNode (groupEntryNode (hoDropped handover)) (listToMaybe (groupEntriesOf handover entries)))
   where
     ownsNode = owner == Just (hoFrom handover)
     namesAccount = maybe False (any names) dacl
-    names entry = case entry of
+    names entry = namesFrom entry || namesDropped handover entry
+    namesFrom entry = case entry of
       AllowEntry _ _ sid -> sid == hoFrom handover
-      SpecialAllowEntry _ _ _ sid -> sid == hoFrom handover
+      SpecialAllowEntry _ _ _ sid client -> hoFrom handover `elem` (sid : maybeToList client)
       _ -> False
     newOwner
       | ownsNode = Just (hoOwner handover)
       | otherwise = owner
+
+-- | Whether an entry may name a group the handover drops.
+namesDropped :: Handover -> AclEntry -> Bool
+namesDropped handover entry = any ((`entryMayName` entry) . droppedSid) (hoDropped handover)
+
+-- | The entries that are no plain allow entry and may name a group the
+-- handover drops, which no handover carries, in their order.
+groupEntriesOf :: Handover -> [AclEntry] -> [AclEntry]
+groupEntriesOf handover = filter (\entry -> namesDropped handover entry && not (isPlainAllow entry))
+  where
+    isPlainAllow entry = case entry of
+      AllowEntry {} -> True
+      _ -> False
 
 -- | The security descriptor, in SDDL, a node is to have once the accounts
 -- are handed over ('handoverResult'), or 'Nothing' when there is nothing
@@ -1825,6 +1903,29 @@ noDaclNode = "has no DACL, which lets every account change it"
 -- to a handover, as a refusal says it, to follow the node's path.
 uncarriableNode :: String
 uncarriableNode = "carries an access entry of a kind nova-nix cannot carry over, as it carries plain allow entries only"
+
+-- | What a node's refusal says of an entry that is no plain allow entry and
+-- may name a group a hand back drops, to follow the node's path, given the
+-- groups and the entry: the group or groups it names, and how it is removed.
+-- An entry that denies is removed with @icacls /remove:d@, which leaves every
+-- other kind of entry where it is, and which removes no entry the node
+-- inherited: that goes from the directory it is set on, or, where none sets
+-- it any more (a node moved in, or a directory changed without passing the
+-- change down), from the node with @icacls /reset@, which replaces its list
+-- with what its directory passes down.
+groupEntryNode :: [DroppedGroup] -> AclEntry -> String
+groupEntryNode groups entry = "carries " <> what <> ", which the uninstall deletes; " <> how <> ", and run the uninstall again"
+  where
+    named = intercalate " or " [droppedName group | group <- groups, entryMayName (droppedSid group) entry]
+    what = case entry of
+      UnknownEntry _ _ -> "an access entry nova-nix cannot read, which may name the group " <> named
+      _ -> "an access entry that is no plain allow entry and names the group " <> named
+    how
+      | entryInherited entry = "the entry is inherited, so remove it from the directory above that sets it" <> removal <> ", or, where no directory above sets it, run icacls on this node with /reset"
+      | otherwise = "remove that entry" <> removal
+    removal = case entry of
+      OtherEntry _ _ -> ", which icacls /remove:d does where it denies the group"
+      _ -> ""
 
 -- | The directories a handover of a store is made of.
 data HandoverLayout = HandoverLayout
@@ -1922,15 +2023,17 @@ linkedInside directories = all (`Set.member` directories)
 -- nothing back.  Every node must be open to the process for reading and
 -- changing its owner and DACL, a file with more than one name must have
 -- every name under the root, and the volume must be NTFS, whose file IDs
--- a directory's entries are opened by.  Either direction is refused to an
--- account no handover is made for ('handoverUserRefusal').  A failure to
--- read a node is thrown, naming it.  On POSIX nothing is handed over, so
--- nothing is refused.
+-- a directory's entries are opened by.  A handover back that drops groups
+-- also refuses a node with an entry that is no plain allow entry and may name
+-- one of them.  Either direction is refused to an account no handover is made
+-- for ('handoverUserRefusal').  A failure to read a node is thrown, naming
+-- it.  On POSIX nothing is handed over, so nothing is refused.
 checkHandover :: HandoverDirection -> FilePath -> IO (Either String HandoverPlan)
 
 -- | Hand over the store whose state directory is given, in the direction
--- given (the module header says what it does to each node), holding to
--- the plan 'checkHandover' made of it, and say how many nodes it rewrote:
+-- given (the module header says what it does to each node, and a handover
+-- back also takes the entries of its groups off each), holding to the plan
+-- 'checkHandover' made of it, and say how many nodes it rewrote:
 -- 0 for a store already handed over, so a second run changes nothing.  The
 -- user is the one nova-nix runs as, and its process must hold the rights
 -- to change every node: an elevated administrator's does.  A node that
@@ -2010,7 +2113,7 @@ handoverPass pass direction stateDir = do
             Preview -> serviceChecks layout state
             Apply _ -> []
       walkStore (Env pass (handoverFor direction user) layout checks (storeAccountsFor novaNixServiceSid builders))
-    FromService
+    FromService _
       | rootThere -> walkStore (Env pass (handoverFor direction user) layout [] serviceAlone)
       | otherwise -> pure (HandoverPlan 0 Set.empty)
   where
@@ -2095,15 +2198,54 @@ visit env path node = do
   info <- liftIO (nodeInfo path node)
   case nodeKind (niAttributes info) of
     LeafNode -> do
+      forM_ (linkedStoreRefusal env path) throwError
       linked <- linkedNames env path node info
       own <- handoverNode env path node
       pure (linked <> nodesWalk own)
     DirectoryNode -> do
       children <- liftIO (nodeChildren path node)
       vetRoot env path children
-      inside <- traverse (visitChild env path node) children
+      refuseGroupEntries env path node
+      visited <- traverse (visitChild env path node) children
+      confirmGone path node [child | Vanished child <- visited]
       own <- handoverNode env path node
-      pure (mconcat inside <> nodesWalk own <> directoryWalk (niId info))
+      pure (mconcat [walked | Visited walked <- visited] <> nodesWalk own <> directoryWalk (niId info))
+
+-- | Refuse a directory that a hand back of the store drops groups from, as
+-- 'handoverNode' would refuse it, before the entries it holds are visited.
+-- An entry that is no plain allow entry and names a group is then refused
+-- on the directory it is set on, and not on what the directory holds, which
+-- inherited a copy of it: the entry is removed there, and not from the
+-- copies.  An entry that a node refuses as inherited is then one the root
+-- inherited from above the store, or one a directory below no longer sets
+-- (a node moved in, or a parent changed without passing the change down),
+-- which its message says how to remove.  A hand over that drops no group
+-- refuses a node only once what it holds is handed over.
+refuseGroupEntries :: Env -> FilePath -> Node -> ExceptT String IO ()
+refuseGroupEntries env path node = unless (null (hoDropped (envHandover env))) $ do
+  security <- nodeDescriptor path node
+  either (refuseNode path) (const (pure ())) (handoverResult (envHandover env) security)
+
+-- | The owner and access list of the node at the path, which is open as
+-- given.
+nodeDescriptor :: FilePath -> Node -> ExceptT String IO DirSecurity
+nodeDescriptor path node = do
+  bytes <- liftIO (nodeSecurity path node)
+  maybe (throwError (path <> " " <> unreadableNode)) pure (parseSecurityDescriptor bytes)
+
+-- | Refuse the node at the path for the reason given, naming it.
+refuseNode :: FilePath -> String -> ExceptT String IO a
+refuseNode path reason = throwError (path <> " " <> reason)
+
+-- | Why the store's directory, which is a leaf to the walk, is refused: where
+-- the handover drops the entries of groups, a store directory that is a link
+-- or not a directory has nothing under it that the walk enters, so the
+-- entries of the store's own nodes would stay, and name a group that is gone.
+-- The root, where it is the store's directory, is refused by 'walkStore'.
+linkedStoreRefusal :: Env -> FilePath -> Maybe String
+linkedStoreRefusal env path
+  | not (null (hoDropped (envHandover env))) && sameDirectory path (hlStore (envLayout env)) = Just (path <> " is a link, or not a directory, so the entries of the groups the uninstall deletes cannot be taken off the store through it; name the directory the link leads to, which is the store's own")
+  | otherwise = Nothing
 
 -- | A walk that rewrote the number of nodes given.
 nodesWalk :: Int -> Walk
@@ -2148,24 +2290,48 @@ vetRoot env path children
   where
     layout = envLayout env
 
+-- | What 'visitChild' found: the walk of an entry, or an entry that was
+-- listed and is gone when it is opened.
+data Visited
+  = -- | The walk of the entry.
+    Visited !Walk
+  | -- | The entry could not be opened by its file ID, which may mean it is
+    -- gone.
+    Vanished !Child
+
 -- | 'visit' of an entry of the directory at the path, opened through the
--- directory's handle.  An entry that was listed and is gone when it is
--- opened is passed over, and one it is refused is a refusal.
-visitChild :: Env -> FilePath -> Node -> Child -> ExceptT String IO Walk
+-- directory's handle.  An entry that is gone when it is opened is passed
+-- back as vanished, for the directory to confirm ('confirmGone'), and one it
+-- is refused is a refusal.
+visitChild :: Env -> FilePath -> Node -> Child -> ExceptT String IO Visited
 visitChild env parent parentNode child = do
   opened <- liftIO (withChildNode parentNode child (runExceptT . visit env path))
   case opened of
-    Right walked -> either throwError pure walked
+    Right walked -> either throwError (pure . Visited) walked
     Left (called, code)
-      | code `elem` entryGone -> pure mempty
+      | code `elem` entryGone -> pure (Vanished child)
       | code == errorAccessDenied -> throwError (path <> " cannot be opened: access is denied")
       | otherwise -> liftIO (modifyIOError (`ioeSetFileName` path) (failWith called code))
   where
     path = parent </> childName child
 
+-- | Confirm that the entries of the directory at the path, open as given,
+-- that could not be opened by their file IDs are gone, by listing the
+-- directory once more, and refuse where one is still listed: the open then
+-- failed for another reason, and the entry is not known to be gone.
+confirmGone :: FilePath -> Node -> [Child] -> ExceptT String IO ()
+confirmGone _ _ [] = pure ()
+confirmGone parent parentNode vanished = do
+  listed <- liftIO (nodeChildren parent parentNode)
+  let stillListed = Set.fromList (map childId listed)
+  forM_ (find ((`Set.member` stillListed) . childId) vanished) $ \child ->
+    throwError (parent </> childName child <> " is listed by its directory and cannot be opened by its file ID, so it is not known to be gone")
+
 -- | The errors opening an entry by its file ID answers when it is no
 -- longer there: @ERROR_FILE_NOT_FOUND@, and @ERROR_INVALID_PARAMETER@ for
--- an ID no file has any more.
+-- an ID no file has any more.  The second is also what a call answers for a
+-- request it finds malformed, so neither shows the entry is gone alone: the
+-- directory is listed again, and an entry it still lists is a refusal.
 entryGone :: [ErrCode]
 entryGone = [errorFileNotFound, errorInvalidParameter]
 
@@ -2177,20 +2343,16 @@ entryGone = [errorFileNotFound, errorInvalidParameter]
 -- and the node is one of the directories the service checks.
 handoverNode :: Env -> FilePath -> Node -> ExceptT String IO Int
 handoverNode env path node = do
-  bytes <- liftIO (nodeSecurity path node)
-  security <- maybe (throwError (path <> " " <> unreadableNode)) pure (parseSecurityDescriptor bytes)
-  changed <- either refuse pure (handoverResult (envHandover env) security)
+  security <- nodeDescriptor path node
+  changed <- either (refuseNode path) pure (handoverResult (envHandover env) security)
   forM_ (watchedAccess env path) $ \access ->
     forM_ (securityDistrust (envAccounts env) access (fromMaybe security changed)) (throwError . serviceRefusal path)
   case (envPass env, changed) of
     (Apply _, Just _) -> do
-      sddl <- either refuse pure (handoverSddl (envHandover env) security)
+      sddl <- either (refuseNode path) pure (handoverSddl (envHandover env) security)
       forM_ sddl (\text -> liftIO (withSddlDescriptor text (setNodeSecurity path node)))
     _ -> pure ()
   pure (maybe 0 (const 1) changed)
-  where
-    refuse :: String -> ExceptT String IO a
-    refuse reason = throwError (path <> " " <> reason)
 
 -- | The access the service requires of the directory at the path, where
 -- it is one the service checks.
@@ -2422,7 +2584,7 @@ entriesDistrust :: (AclEntry -> Sid -> Bool) -> (Word8 -> Bool) -> Word32 -> May
 entriesDistrust trusted applies rights = maybe (Just NoDacl) (listToMaybe . mapMaybe changing)
   where
     changing entry = case entry of
-      UnknownEntry _ -> Just UnreadableEntry
+      UnknownEntry _ _ -> Just UnreadableEntry
       _ -> do
         (flags, granted, sid) <- allowOf entry
         guard (applies flags && granted .&. rights /= 0 && not (trusted entry sid) && not (creatorTemplate flags sid))
@@ -2465,7 +2627,7 @@ binaryReaders = [novaNixServiceSid, usersSid, everyoneSid, authenticatedUsersSid
 allowOf :: AclEntry -> Maybe (Word8, Word32, Sid)
 allowOf entry = case entry of
   AllowEntry flags rights sid -> Just (flags, rights, sid)
-  SpecialAllowEntry _ flags rights sid -> Just (flags, rights, sid)
+  SpecialAllowEntry _ flags rights sid _ -> Just (flags, rights, sid)
   _ -> Nothing
 
 -- | @INHERIT_ONLY_ACE@ (winnt.h): the entry applies to what the node
