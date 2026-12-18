@@ -1,0 +1,26 @@
+GMP
+---
+
+The executables are linked with GMP, the GNU Multiple Precision Arithmetic
+Library, version @GMP_VERSION@, which GHC @GHC_VERSION@ builds into its ghc-internal library,
+where it backs Integer and Natural.  GMP is licensed under the GNU Lesser
+General Public License, version 3 or later, or the GNU General Public License,
+version 2 or later, and nova-nix uses it under the first.  The texts of both
+licenses, and of version 3 of the GNU General Public License, which the Lesser
+General Public License incorporates, follow.
+
+GMP is linked in statically, so the executables are a combined work with it:
+the Lesser General Public License gives you the right to build them again with
+a modified version of GMP.  The source of nova-nix, with which the executables
+are built, is
+  https://github.com/Novavero-AI/nova-nix/tree/@NOVA_NIX_TAG@
+and the source of GMP is the file @GMP_ASSET@, which is an asset of
+the release
+  https://github.com/Novavero-AI/nova-nix/releases/tag/@NOVA_NIX_TAG@
+which is also at
+  @GMP_URL@
+
+That file is the GMP @GMP_VERSION@ release with the doc directory removed and two
+patches of GHC's applied, as GHC builds it.  One patch takes the doc directory
+out of GMP's build files.  The other changes errno.c and invalid.c so that GMP
+builds for targets without signals.

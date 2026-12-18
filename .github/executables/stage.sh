@@ -3,8 +3,9 @@
 # executables a release ships on this runner's OS, and share/nova-nix/ the
 # data files they read, which is the layout resolveDataDir looks for.  CI's
 # executable artifact and Stage0's are this tree, and a release archive is
-# this tree with the license files and the README beside it and, on Linux,
-# the sandbox's shell in libexec/.
+# this tree with the license files, the README and the third-party notices
+# (third-party-notices.sh) beside it and, on Linux, the sandbox's shell in
+# libexec/.
 #
 # cabal install packs the package and copies every executable it has,
 # whatever targets it names, so the ones that ship are copied by name:

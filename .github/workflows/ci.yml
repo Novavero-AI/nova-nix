@@ -3118,6 +3118,25 @@ jobs:
         shell: bash
         run: .github/executables/stage.sh staged
 
+      # The notices a release archive carries, made on every OS from the plan
+      # in dist-newstyle/cache/plan.json, so that a package the generator
+      # finds no license for, or a C source whose notice it lacks, fails here
+      # and not when a release is cut.  cabal install, which the staging step
+      # runs, writes that plan when it resolves its targets in the project's
+      # plan, then builds an sdist of the package in a temporary project with
+      # the same configuration, whose index-state pins the package index, so
+      # the plan lists the versions the executable was built from.  The
+      # generator fetches each package's tarball from Hackage, about 10 MB.
+      # RUNNER_TEMP is a Windows path with backslashes there, which Git Bash's
+      # tools read once it is written with slashes.
+      - name: Generate the third-party notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          notices="${RUNNER_TEMP//\\//}/THIRD-PARTY-NOTICES.txt"
+          .github/executables/third-party-notices.sh dist-newstyle/cache/plan.json "$notices"
+          grep -q '^base-' "$notices"
+
       - name: The executable carries its icon and manifest (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

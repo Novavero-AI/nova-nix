@@ -1,0 +1,5 @@
+The MinGW-w64 runtime
+---------------------
+
+The executables are linked with the MinGW-w64 C runtime, which GHC ships with
+its toolchain.  Its license follows, as GHC's installation carries it.

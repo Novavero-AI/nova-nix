@@ -31,12 +31,13 @@ archive per platform:
 | Linux x86_64 | [`nova-nix-linux-x64.tar.gz`](https://github.com/Novavero-AI/nova-nix/releases/latest/download/nova-nix-linux-x64.tar.gz) |
 
 An archive unpacks to one directory named after it, holding `bin/`,
-`share/nova-nix/`, the README and the license files, and on Linux
-`libexec/nova-nix/`, which holds the shell a sandboxed build runs as
-`/bin/sh`. The executable finds the Nix expressions it bundles in
-`share/nova-nix/` from its own location, so keep the directory together and
-put its `bin/` on `PATH`. `SHA256SUMS`, attached to the same release, lists
-each archive's checksum.
+`share/nova-nix/`, the README, the license files and
+`THIRD-PARTY-NOTICES.txt`, which holds the licenses of the software the
+executables are built from, and on Linux `libexec/nova-nix/`, which holds the
+shell a sandboxed build runs as `/bin/sh`. The executable finds the Nix
+expressions it bundles in `share/nova-nix/` from its own location, so keep the
+directory together and put its `bin/` on `PATH`. `SHA256SUMS`, attached to the
+same release, lists each archive's checksum.
 
 ## Windows
 
