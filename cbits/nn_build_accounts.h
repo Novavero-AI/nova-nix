@@ -63,16 +63,19 @@ unsigned long nn_build_random(unsigned char *bytes, unsigned long length,
 #define NN_BUILD_NAME_USER 1
 #define NN_BUILD_NAME_GROUP 2
 
-/* The rights the build accounts' group is granted, as the bits of the
- * masks nn_build_rights_held, nn_build_rights_add and
- * nn_build_rights_remove take: a batch logon, which a slot's logon is, and
- * the denial of the four kinds of logon that reach a desktop, the network
- * or the Service Control Manager. */
+/* The rights the build accounts' group is granted, and the two privileges
+ * the service's account is granted, as the bits of the masks the
+ * nn_build_rights_ calls take: a batch logon, which a slot's logon is, the
+ * denial of the four kinds of logon that reach a desktop, the network or the
+ * Service Control Manager, and the two privileges that start a process as
+ * another account. */
 #define NN_BUILD_RIGHT_BATCH 0x1UL
 #define NN_BUILD_RIGHT_DENY_INTERACTIVE 0x2UL
 #define NN_BUILD_RIGHT_DENY_NETWORK 0x4UL
 #define NN_BUILD_RIGHT_DENY_REMOTE_INTERACTIVE 0x8UL
 #define NN_BUILD_RIGHT_DENY_SERVICE 0x10UL
+#define NN_BUILD_PRIVILEGE_ASSIGN_PRIMARY_TOKEN 0x20UL
+#define NN_BUILD_PRIVILEGE_INCREASE_QUOTA 0x40UL
 
 /* The directories the group is denied creating a file or a subdirectory in
  * (mask 6, at the top level of each and inherited by nothing below), as
@@ -194,27 +197,38 @@ unsigned long nn_build_account_configure(const wchar_t *name,
 unsigned long nn_build_account_remove(const wchar_t *name, const wchar_t *sid,
                                       const char **failed);
 
-/* Which of the NN_BUILD_RIGHT_ rights the group with the SID SID holds, as
- * a mask in *held. */
+/* Which of the NN_BUILD_RIGHT_ rights and NN_BUILD_PRIVILEGE_ privileges the
+ * group or account with the SID SID holds, as a mask in *held, and in
+ * *total how many rights of every kind the policy holds for it, those no
+ * bit names included. */
 unsigned long nn_build_rights_held(const wchar_t *sid, unsigned long *held,
-                                   const char **failed);
+                                   unsigned long *total, const char **failed);
 
 /* Grant the local group GROUP, which must have the SID SID, the rights in
  * MASK. */
 unsigned long nn_build_rights_add(const wchar_t *group, const wchar_t *sid,
                                   unsigned long mask, const char **failed);
 
-/* Take the rights in MASK from the group with the SID SID, which need not
- * be there still; one that does not hold a right has nothing to lose.  No
- * other right the group holds is taken: this is the undo of an install, which
- * takes back what it granted. */
+/* Grant the account with the SID SID, which need not be one the system can
+ * name, the rights in MASK.  The service's account is granted its privileges
+ * here, by its SID, since the service it is the account of may not be
+ * registered yet. */
+unsigned long nn_build_rights_grant(const wchar_t *sid, unsigned long mask,
+                                    const char **failed);
+
+/* Take the rights in MASK from the group or account with the SID SID, which
+ * need not be there still; one that does not hold a right has nothing to
+ * lose.  No other right it holds is taken: this is the undo of an install,
+ * which takes back what it granted. */
 unsigned long nn_build_rights_remove(const wchar_t *sid, unsigned long mask,
                                      const char **failed);
 
-/* Take every right from the group with the SID SID, those of other parties
- * included, and the policy's record of the group, which need not be there
- * still.  This is the uninstall's, which deletes the group next, so that no
- * right is left on the SID of a group that is gone. */
+/* Take every right from the group or account with the SID SID, those of
+ * other parties included, and the policy's record of it, which need not be
+ * there still.  This is the uninstall's: it deletes a group next, so that no
+ * right is left on the SID of a group that is gone, and takes the rights of
+ * the service's account, which is never deleted, so that none is left for a
+ * service that is not there. */
 unsigned long nn_build_rights_remove_all(const wchar_t *sid,
                                          const char **failed);
 

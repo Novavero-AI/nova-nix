@@ -59,10 +59,12 @@
 -- cannot write it reads it and has paths added to it through the daemon.
 --
 -- Then the build accounts are made ("Nix.Daemon.BuildAccounts" says what each
--- is); a failure after they are made undoes them as far as it can, and says
--- what it could not.  The store stays handed over to the service where a
--- later step fails, which a failure says, and @nova-nix daemon uninstall
--- --store@ hands it back.
+-- is), and last of them the service's account is granted the two privileges
+-- that start a process as another account, which the service needs to run
+-- each build as one of them; a failure after they are made undoes them as
+-- far as it can, and says what it could not.  The store stays handed over to
+-- the service where a later step fails, which a failure says, and
+-- @nova-nix daemon uninstall --store@ hands it back.
 --
 -- Last, the service is registered under 'serviceName': a service with a
 -- process of its own that starts at boot, runs
@@ -103,12 +105,15 @@
 -- and says to close whatever holds it, or to remove it, and to run the
 -- uninstall again, or to start the service, which is left stopped.  A staged
 -- link or directory holds no password, and one that cannot be removed is
--- left in the store, and said.  Then the store is handed back: in the
--- store's root and every node in it, the service is replaced by the user who
--- runs the uninstall in the access list, and in the owner too where the
--- service owns the node, and the entries of the build accounts' groups are
--- taken off, so that no node names a group the uninstall then deletes; a node
--- another account owns keeps its owner.  The store goes to the user who runs
+-- left in the store, and said.  Then every right the policy holds for the
+-- service's account is taken, the two privileges its install granted among
+-- them, whether or not the service is still there, since the account goes
+-- with the service.  Then the store is handed back: in the store's root and
+-- every node in it, the service is replaced by the user who runs the
+-- uninstall in the access list, and in the owner too where the service owns
+-- the node, and the entries of the build accounts' groups are taken off, so
+-- that no node names a group the uninstall then deletes; a node another
+-- account owns keeps its owner.  The store goes to the user who runs
 -- it, and not to whoever installed the service, because nothing records who
 -- that was.  The build accounts are removed after that, each only where
 -- nova-nix made it, and the groups last ("Nix.Daemon.BuildAccounts" says what

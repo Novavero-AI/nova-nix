@@ -152,6 +152,21 @@
 --   the directory and the registered paths among them, before the groups
 --   are deleted.
 --
+-- * Two privileges for the account the service runs as,
+--   @SeAssignPrimaryTokenPrivilege@ and @SeIncreaseQuotaPrivilege@
+--   ('ServicePrivilege'), which start a process as another account and so
+--   let the service run each build as a build account.  They are granted to
+--   the account's SID (@novaNixServiceSid@ of "Nix.Store.Access"), which is
+--   computed from the service's name, so the grant needs no service to be
+--   registered, and only those of them the account lacks.  They are the last
+--   step of the build accounts' part of an install, after every part that
+--   confines a build account, so that the account never holds them while
+--   one is missing.  An undo takes back only what the install granted, and
+--   an uninstall takes every right the policy holds for the account, those
+--   of other kinds and of other parties too, after the files it removes and
+--   before the store is handed back or any part that confines an account
+--   goes, whether or not the service is still there.
+--
 -- A group or an account of these names that nova-nix did not make is never
 -- touched: the comment is what says who made one, and an install that finds
 -- another's refuses, before it changes anything.  So is a domain controller,
@@ -225,7 +240,10 @@
 -- accounts is nova-nix's, since the network rule may be there.
 -- The rights are all of the group's, those that others gave it too, since
 -- the group is then deleted or is kept with none; an install that is undone
--- takes back only the rights it granted.
+-- takes back only the rights it granted.  An uninstall takes every right of
+-- the service's account, the account that goes with the service, after the
+-- files it removes and before the store is handed back or anything of a pool
+-- changes.
 module Nix.Daemon.BuildAccounts
   ( -- * Names
     AccountPool (..),
@@ -268,6 +286,9 @@ module Nix.Daemon.BuildAccounts
     LogonRight (..),
     allRights,
     rightName,
+    ServicePrivilege (..),
+    allServicePrivileges,
+    servicePrivilegeName,
     DenyTarget (..),
     allDenyTargets,
     denyMask,
@@ -701,6 +722,29 @@ rightName DenyNetworkLogon = "SeDenyNetworkLogonRight"
 rightName DenyRemoteInteractiveLogon = "SeDenyRemoteInteractiveLogonRight"
 rightName DenyServiceLogon = "SeDenyServiceLogonRight"
 
+-- | A privilege the account the service runs as is granted: one of the two
+-- that start a process as another account, which a service that builds as
+-- a build account holds.
+data ServicePrivilege
+  = -- | @SeAssignPrimaryTokenPrivilege@, to start a process under another
+    -- account's token.
+    AssignPrimaryToken
+  | -- | @SeIncreaseQuotaPrivilege@, which starting a process under another
+    -- account's token takes too.
+    IncreaseQuota
+  deriving (Eq, Ord, Show, Enum, Bounded)
+
+-- | Every privilege the service's account is granted, in the order an
+-- install grants them.
+allServicePrivileges :: [ServicePrivilege]
+allServicePrivileges = [minBound .. maxBound]
+
+-- | The name Windows gives a privilege, as the Local Security Policy spells
+-- it.
+servicePrivilegeName :: ServicePrivilege -> Text
+servicePrivilegeName AssignPrimaryToken = "SeAssignPrimaryTokenPrivilege"
+servicePrivilegeName IncreaseQuota = "SeIncreaseQuotaPrivilege"
+
 -- | A directory that every account may create in, and in which the group
 -- is denied creating.
 data DenyTarget
@@ -948,7 +992,14 @@ data Survey = Survey
     svNetwork :: !(Either Text RuleSurvey),
     -- | The principals the socket driver's access list allows, which the
     -- network rule's filters name, or why they could not be read.
-    svPrincipals :: !(Either Text [Sid])
+    svPrincipals :: !(Either Text [Sid]),
+    -- | The privileges the service's account holds, found by its SID, which
+    -- a service that is not registered has too.
+    svService :: !(Set ServicePrivilege),
+    -- | How many rights of every kind the policy holds for that account,
+    -- those that are not these privileges and those another party granted
+    -- included.
+    svServiceRights :: !Int
   }
   deriving (Eq, Show)
 
@@ -1074,6 +1125,8 @@ data Step
   | -- | Replace the password file at this path, which held these accounts
     -- if it was there, with the one staged beside it.
     ReplacePasswordFile !FilePath !(Maybe [(Slot, Password)])
+  | -- | Grant the service's account these privileges, which it lacks.
+    GrantServicePrivileges ![ServicePrivilege]
   deriving (Eq, Show)
 
 -- | One change an uninstall makes, or an install makes to undo a step, that
@@ -1092,6 +1145,14 @@ data Action
     -- left.  An uninstall takes it after the pool's other actions, and
     -- before its group is deleted.
     RevokeAllRights !AccountPool !Sid
+  | -- | Take these privileges, and no others, from the service's account:
+    -- what an install granted.
+    RevokeServicePrivileges ![ServicePrivilege]
+  | -- | Take every right the service's account holds, those of others too,
+    -- which an uninstall does as the service and its account go next.  The
+    -- account is the one its SID names, which is there whether or not a
+    -- service is registered.
+    RevokeServiceRights
   | -- | Take away the entry that denies the group of the pool with this SID
     -- creating in a directory.
     RemoveDeny !AccountPool !Sid !DenyTarget
@@ -1154,15 +1215,24 @@ data Change
 -- hand back of the store it names: nothing is done to a store without one,
 -- and a store is handed back only with the preview that found it can be.
 -- 'runUninstall' says in what order the parts are done: where a store is
--- named, its files, then its directory and the store, then the pools, and
--- the groups last; the order of the fields says nothing of it.  What the
+-- named, its files, then the service's rights, then its directory and the
+-- store, then the pools, and the groups last; where none is, the service's
+-- rights, then the pools; the order of the fields says nothing of it.  What the
 -- types hold is that the files and the groups' deletion exist only where a
 -- store is named, as parts of a t'StoreHandBack', and that the pools' part,
 -- an 'Action' list, cannot hold the deletion of a group, which is a
 -- 'Change' of its own and is made only from the groups that a t'StoreHandBack'
 -- holds.
 data Uninstall preview = Uninstall
-  { -- | What is taken of the pools, each pool's in the order of 'allPools':
+  { -- | What is taken of the service's account, which an uninstall does
+    -- whether or not a store is named: every right the policy holds for it,
+    -- where it holds any.  Windows does not start a service whose account
+    -- lacks a privilege its registration names, so these are taken only
+    -- after the files, which a run can stop at and leave the service as it
+    -- was, and before the store and the pools, which a run that stops in
+    -- leaves to be run again.
+    uninstallServiceRights :: ![Action],
+    -- | What is taken of the pools, each pool's in the order of 'allPools':
     -- the entries that deny its group, its entries in the COM limits, its
     -- accounts, for the ordinary pool the network rule, and every right of
     -- its group.  Its group is not among them: 'uninstallGroups' says what
@@ -1232,8 +1302,8 @@ uninstallStoreDirectory uninstall = case uninstallGroups uninstall of
 -- it cannot, so that the uninstall that holds it has a preview for the
 -- hand back it makes.  An uninstall that names no store has none to make.
 previewing :: (Applicative f) => (StoreHandBack () -> f preview) -> Uninstall () -> f (Uninstall preview)
-previewing preview (Uninstall pools ending) =
-  Uninstall pools <$> case ending of
+previewing preview (Uninstall service pools ending) =
+  Uninstall service pools <$> case ending of
     GroupsKept groups -> pure (GroupsKept groups)
     GroupsDeleted store -> (\held -> GroupsDeleted store {handBackPreview = held}) <$> preview store
 
@@ -1280,6 +1350,8 @@ data Effect
   | -- | The store's directory was given the owner, the access list and the
     -- label of a service's store, and had these before.
     StoreReset !SavedStore
+  | -- | The service's account was granted the privileges the step names.
+    Granted
   deriving (Eq, Show)
 
 -- | What the steps taken so far leave for those after them.
@@ -1300,8 +1372,10 @@ data Progress = Progress
 -- before the service or the store has changed, the new password file, which
 -- can fail for want of room or of rights before anything of the accounts has
 -- changed, then for each pool its group, its rights, the entries, each
--- account and the surplus accounts, and last the replacement of the old
--- file.  The accounts are the ones the passwords are for.
+-- account and the surplus accounts, then the replacement of the old file,
+-- and last the grant of the service's privileges it lacks, so that the
+-- service holds them only once everything that confines a build account is
+-- there.  The accounts are the ones the passwords are for.
 installPlan :: FilePath -> Map Slot Password -> Survey -> Either (NonEmpty Text) [Step]
 installPlan file passwords survey = case NE.nonEmpty (installRefusals file passwords survey) of
   Just refusals -> Left refusals
@@ -1462,7 +1536,9 @@ installSteps file passwords survey =
     <> concatMap poolSteps (pooled passwords)
     <> storeSteps survey (pooled passwords)
     <> [ReplacePasswordFile file previous]
+    <> [GrantServicePrivileges missing | not (null missing)]
   where
+    missing = [privilege | privilege <- allServicePrivileges, privilege `Set.notMember` svService survey]
     previous = case svFile survey of
       FilePresent (Right entries) -> Just entries
       _ -> Nothing
@@ -1536,6 +1612,7 @@ stepUndo groups effect step = case step of
     _ -> []
   DropAccount slot _ -> [Irreversible ("the account " <> slotName slot <> " was removed, and is not made again") | Touched _ <- [effect]]
   ReplacePasswordFile file previous -> [Reverse (maybe (DeletePasswordFile file) (WritePasswordFile file) previous) | Replaced <- [effect]]
+  GrantServicePrivileges privileges -> [Reverse (RevokeServicePrivileges privileges) | Granted <- [effect]]
   where
     groupOf pool = maybeToList (Map.lookup pool groups)
 
@@ -1553,7 +1630,8 @@ keptPassword file slot = "the password of the account " <> slotName slot <> " wa
 
 -- | The uninstall of what is there, or why it is refused:
 -- what an install that stopped left at the name of the new password file,
--- the file, the hand back of the store, and for each pool the entries, the
+-- the file, every right of the service's account, the hand back of the
+-- store, and for each pool the entries, the
 -- COM entries, the accounts that are nova-nix's, every right of the group,
 -- and the group, if it is nova-nix's, deleted or kept, each by the SID it
 -- has, and a staged file by the identity it was found to have.  The store is
@@ -1568,8 +1646,13 @@ keptPassword file slot = "the password of the account " <> slotName slot <> " wa
 -- of the pool's actions, since the group is then deleted, or is kept with
 -- none, and a right left on a deleted group's SID would have no group to name
 -- it.  The files go first, so that no hand back of the store walks over
--- them, and only where a store is named.  The store's directory, where
--- it still has exactly the owner, entries and label an install gives it for
+-- them, and only where a store is named.  Where the policy holds any right
+-- for the service's account, every one of them is taken next, so that the
+-- service holds nothing that starts a build as a build account while what
+-- confines one is removed, and so that a run that stops at a file, which
+-- leaves the store and the accounts as they were, leaves a service that
+-- starts; the account is found by its SID, so this is done where the service
+-- is already gone.  The store's directory, where it still has exactly the owner, entries and label an install gives it for
 -- the groups that are nova-nix's, is handed back first ('handBackFirst'),
 -- and then the store, which takes the entries of those groups off every node
 -- under its root, the registered paths among them, before any of a pool
@@ -1586,10 +1669,11 @@ uninstallPlan survey = maybe (Right (planned survey)) Left (removalRefusal surve
 -- | The uninstall of a machine that is not refused.
 planned :: Survey -> Uninstall ()
 planned survey
-  | svDomain survey == DomainController = Uninstall [] (ending files [])
+  | svDomain survey == DomainController = Uninstall [] [] (ending files [])
   | otherwise =
       Uninstall
-        { uninstallPools = concatMap poolRemoval allPools,
+        { uninstallServiceRights = [RevokeServiceRights | svServiceRights survey > 0],
+          uninstallPools = concatMap poolRemoval allPools,
           uninstallGroups = ending files groups
         }
   where
@@ -1687,6 +1771,7 @@ describeStep (MakeAccount slot _) = "making the account " <> slotName slot
 describeStep (ResetAccount _ slot _ _ _) = "setting the password of the account " <> slotName slot
 describeStep (DropAccount slot _) = "removing the account " <> slotName slot
 describeStep (ReplacePasswordFile file _) = "replacing the password file " <> T.pack file
+describeStep (GrantServicePrivileges privileges) = "granting the service's account the privileges " <> T.intercalate ", " (map servicePrivilegeName privileges)
 
 -- | What a change is, in a message.
 describeChange :: Change -> Text
@@ -1697,6 +1782,8 @@ describeChange (DeleteGroup pool _) = "removing the group " <> poolName pool
 describeAction :: Action -> Text
 describeAction (RevokeRights pool _ rights) = "taking the rights " <> T.intercalate ", " (map rightName rights) <> " from the group " <> poolName pool
 describeAction (RevokeAllRights pool _) = "taking every right from the group " <> poolName pool
+describeAction (RevokeServicePrivileges privileges) = "taking the privileges " <> T.intercalate ", " (map servicePrivilegeName privileges) <> " from the service's account"
+describeAction RevokeServiceRights = "taking every right from the service's account"
 describeAction (RemoveDeny pool _ target) = "removing the entry that denies the group " <> poolName pool <> " creating in " <> denyTargetName target
 describeAction (RemoveComDeny pool _ limit) = "removing the entry that denies the group " <> poolName pool <> " in " <> limitValueName limit
 describeAction (LeaveComLimit pool limit _) = "looking in " <> limitValueName limit <> " for the entry that denies the group " <> poolName pool
@@ -1824,6 +1911,8 @@ namedGroup (DeleteGroup _ sid) = Just sid
 namedGroup (Take action) = case action of
   RevokeRights _ sid _ -> Just sid
   RevokeAllRights _ sid -> Just sid
+  RevokeServicePrivileges _ -> Nothing
+  RevokeServiceRights -> Nothing
   RemoveDeny _ sid _ -> Just sid
   RemoveComDeny _ sid _ -> Just sid
   LeaveComLimit {} -> Nothing
@@ -1912,24 +2001,27 @@ leftToRemove = "; it holds no password and is left in place, so remove it yourse
 -- or a staged file that cannot be removed stops the run there, before
 -- anything of the store changes ('HandBackNotBegun'), with the file and what
 -- to do; a staged link or directory that cannot be removed is passed over
--- and said.  Then the store is handed back, before anything of a pool is
--- taken, and its failure says which store.  Then each pool's part, and last
--- the groups the hand back took the entries of, deleted, or said to be kept
--- where no store is named.  A failure stops the run, and a run again carries
--- on.  This is where the order of the parts is, which the fields of
--- t'Uninstall' do not say.
+-- and said.  Then every right of the service's account is taken, where the
+-- run holds any to take, first where no store is named; a failure of that
+-- is a failure before the hand back began.  Then the store is handed back,
+-- before anything of a pool is taken, and its failure says which store.
+-- Then each pool's part, and last the groups the hand back took the entries
+-- of, deleted, or said to be kept where no store is named.  A failure stops
+-- the run, and a run again carries on.  This is where the order of the parts
+-- is, which the fields of t'Uninstall' do not say.
 runUninstall ::
   (Monad m) =>
   (Change -> m (Either Text ())) ->
   (StoreHandBack preview -> m (Either Text Int)) ->
   Uninstall preview ->
   m (Either UninstallStop AccountsRemoval)
-runUninstall act handBack (Uninstall pools ending) = runExceptT $ case ending of
+runUninstall act handBack (Uninstall service pools ending) = runExceptT $ case ending of
   GroupsKept groups -> do
-    done <- stopping HandBackNotBegun (runActions act taken)
+    done <- stopping HandBackNotBegun (runActions act (map Take service <> taken))
     pure (removal 0 (done <> map (keptGroupNote . fst) groups))
   GroupsDeleted store -> do
     kept <- stopping HandBackNotBegun (fmap (first (<> closeAndRunAgain)) (runActions act (map Take (handBackFiles store))))
+    _ <- stopping HandBackNotBegun (runActions act (map Take service))
     _ <- stopping HandBackBegun (runActions act (map Take (handBackFirst store)))
     nodes <- ExceptT (handedBack store <$> handBack store)
     done <- stopping HandBackBegun (runActions act (taken <> [DeleteGroup pool sid | (pool, sid) <- handBackGroups store]))
@@ -2214,6 +2306,7 @@ surveyMachine inspection ruleReader slots file store configPlaces = do
   storeFound <- maybe (pure StoreUnplaced) (\dir -> StoreAt dir <$> readStoreDirectory dir) store
   network <- surveyRule ruleReader
   principals <- afdPrincipals
+  service <- serviceRightsHeld
   pure
     Survey
       { svDomain = domain,
@@ -2226,7 +2319,9 @@ surveyMachine inspection ruleReader slots file store configPlaces = do
         svConfig = config,
         svStore = storeFound,
         svNetwork = network,
-        svPrincipals = principals
+        svPrincipals = principals,
+        svService = fst service,
+        svServiceRights = snd service
       }
 
 -- | The system configuration folder and the @nix.conf@ in it, each as it
@@ -2322,11 +2417,28 @@ peekMultiString pointer = do
 heldRights :: Occupant -> IO (Set LogonRight)
 heldRights occupant = case groupSid occupant of
   Nothing -> pure Set.empty
-  Just sid -> withSid sid $ \cSid -> alloca $ \heldOut -> alloca $ \failedOut -> do
-    code <- c_rights_held cSid heldOut failedOut
-    when (code /= 0) (failure failedOut code)
-    mask <- peek heldOut
+  Just sid -> do
+    (mask, _) <- heldMask sid
     pure (Set.fromList [right | right <- allRights, mask .&. rightBit right /= 0])
+
+-- | The privileges the service's account holds and how many rights of every
+-- kind it holds, found by its SID, which is there whether or not the
+-- service is registered.
+serviceRightsHeld :: IO (Set ServicePrivilege, Int)
+serviceRightsHeld = do
+  (mask, total) <- heldMask novaNixServiceSid
+  pure (Set.fromList [privilege | privilege <- allServicePrivileges, mask .&. privilegeBit privilege /= 0], total)
+
+-- | The bits of the rights and privileges the account or group with the SID
+-- holds, and how many rights of every kind the policy holds for it, none
+-- where the policy knows nothing of it.
+heldMask :: Sid -> IO (CULong, Int)
+heldMask sid = withSid sid $ \cSid -> alloca $ \heldOut -> alloca $ \totalOut -> alloca $ \failedOut -> do
+  code <- c_rights_held cSid heldOut totalOut failedOut
+  when (code /= 0) (failure failedOut code)
+  held <- peek heldOut
+  total <- peek totalOut
+  pure (held, fromIntegral total)
 
 -- | The bit of a right in the masks the rights calls take
 -- (@NN_BUILD_RIGHT_*@).
@@ -2339,6 +2451,14 @@ rightBit DenyServiceLogon = 0x10
 
 rightMask :: [LogonRight] -> CULong
 rightMask = foldr ((.|.) . rightBit) 0
+
+-- | The bit of a privilege in the same masks (@NN_BUILD_PRIVILEGE_*@).
+privilegeBit :: ServicePrivilege -> CULong
+privilegeBit AssignPrimaryToken = 0x20
+privilegeBit IncreaseQuota = 0x40
+
+privilegeMask :: [ServicePrivilege] -> CULong
+privilegeMask = foldr ((.|.) . privilegeBit) 0
 
 -- | The number of a directory in @nn_build_directory@
 -- (@NN_BUILD_DIR_*@).
@@ -2538,6 +2658,9 @@ performStep progress step = case step of
     Just identity -> do
       replaced <- attempt (replacePasswordFile file identity)
       pure (either (const Unchanged) (const Replaced) replaced, replaced)
+  GrantServicePrivileges privileges -> do
+    granted <- attempt (grantServicePrivileges privileges)
+    pure (either (const Unchanged) (const Granted) granted, granted)
   where
     acting pool body = maybe (pure (Unchanged, Left ("the group " <> poolName pool <> " is not known"))) body (Map.lookup pool (prGroups progress))
 
@@ -2545,6 +2668,8 @@ performAction :: Action -> IO ()
 performAction action = case action of
   RevokeRights _ sid rights -> revokeRights sid rights
   RevokeAllRights _ sid -> revokeAllRights sid
+  RevokeServicePrivileges privileges -> revokeMask novaNixServiceSid (privilegeMask privileges)
+  RevokeServiceRights -> revokeAllRights novaNixServiceSid
   RemoveDeny _ sid target -> editDeny c_deny_remove sid target
   RemoveComDeny _ sid limit -> removeLimitEntry limit sid
   LeaveComLimit _ _ reason -> ioError (userError (T.unpack reason))
@@ -2595,7 +2720,17 @@ grantRights :: AccountPool -> Sid -> [LogonRight] -> IO ()
 grantRights pool sid rights = withGroup pool $ \group -> withSid sid $ \cSid -> checked (c_rights_add group cSid (rightMask rights))
 
 revokeRights :: Sid -> [LogonRight] -> IO ()
-revokeRights sid rights = withSid sid $ \cSid -> checked (c_rights_remove cSid (rightMask rights))
+revokeRights sid rights = revokeMask sid (rightMask rights)
+
+-- | Take the rights and privileges of a mask from the group or account with
+-- the SID, which need not hold them.
+revokeMask :: Sid -> CULong -> IO ()
+revokeMask sid mask = withSid sid $ \cSid -> checked (c_rights_remove cSid mask)
+
+-- | Grant the service's account the privileges, by its SID, which is there
+-- before the service is registered.
+grantServicePrivileges :: [ServicePrivilege] -> IO ()
+grantServicePrivileges privileges = withSid novaNixServiceSid $ \cSid -> checked (c_rights_grant cSid (privilegeMask privileges))
 
 -- | Take every right of the group with the SID, which an uninstall does
 -- as it deletes the group next.
@@ -2834,10 +2969,13 @@ foreign import ccall safe "nn_build_accounts.h nn_build_account_remove"
   c_account_remove :: CWString -> CWString -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_build_accounts.h nn_build_rights_held"
-  c_rights_held :: CWString -> Ptr CULong -> Ptr CString -> IO ErrCode
+  c_rights_held :: CWString -> Ptr CULong -> Ptr CULong -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_build_accounts.h nn_build_rights_add"
   c_rights_add :: CWString -> CWString -> CULong -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_rights_grant"
+  c_rights_grant :: CWString -> CULong -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_build_accounts.h nn_build_rights_remove"
   c_rights_remove :: CWString -> CULong -> Ptr CString -> IO ErrCode
@@ -2897,7 +3035,7 @@ makeBuildAccounts _ = pure (Left notWindows)
 
 undoMade _ cause leftovers = pure (rolledBack UndoingAccounts cause leftovers)
 
-planRemoval _ = pure (Right (Uninstall [] (GroupsKept [])))
+planRemoval _ = pure (Right (Uninstall [] [] (GroupsKept [])))
 
 removeBuildAccounts _ = pure (Left (UninstallStop HandBackNotBegun notWindows))
 
