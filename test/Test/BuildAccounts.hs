@@ -61,6 +61,7 @@ import Nix.Daemon.BuildAccounts
     PoolSurvey (..),
     Progress (..),
     Reading (..),
+    ServicePrivilege (..),
     Slot (..),
     StagedEntry (..),
     Step (..),
@@ -77,6 +78,7 @@ import Nix.Daemon.BuildAccounts
     allDenyTargets,
     allPools,
     allRights,
+    allServicePrivileges,
     checkBuildAccounts,
     defaultFixedOutputSlotCount,
     defaultPoolSizes,
@@ -112,6 +114,7 @@ import Nix.Daemon.BuildAccounts
     rolledBack,
     runSteps,
     runUninstall,
+    servicePrivilegeName,
     slotName,
     splitPlan,
     stagedEntryOf,
@@ -434,29 +437,35 @@ uninstalling survey = uninstallPlan placed
 
 -- | An uninstall that hands back the store of the plans, after these files,
 -- and takes these actions of the pools, and then deletes the groups of
--- these pools.
+-- these pools.  It takes nothing of the service's account.
 uninstallNamed :: [Action] -> [Action] -> [AccountPool] -> Uninstall ()
-uninstallNamed files pools groups = Uninstall pools (GroupsDeleted (StoreHandBack storeDirectory files [] [(pool, groupSidOf pool) | pool <- groups] ()))
+uninstallNamed files pools groups = Uninstall [] pools (GroupsDeleted (StoreHandBack storeDirectory files [] [(pool, groupSidOf pool) | pool <- groups] ()))
 
 -- | An uninstall that names no store, takes these actions of the pools and
--- keeps the groups of these pools.
+-- keeps the groups of these pools.  It takes nothing of the service's
+-- account.
 uninstallKept :: [Action] -> [AccountPool] -> Uninstall ()
-uninstallKept pools groups = Uninstall pools (GroupsKept [(pool, groupSidOf pool) | pool <- groups])
+uninstallKept pools groups = Uninstall [] pools (GroupsKept [(pool, groupSidOf pool) | pool <- groups])
+
+-- | The same uninstall, taking every right of the service's account as well,
+-- which an uninstall of a machine that holds some does.
+revoked :: Uninstall preview -> Uninstall preview
+revoked plan = plan {uninstallServiceRights = serviceRevoked}
 
 -- | The uninstall that names the store of the plans where an install
 -- finished the pools with accounts of these numbers and the store's
 -- directory is not as an install gives it: the password file, and each
 -- pool's removal.
 uninstallOf :: [(AccountPool, [Int])] -> Uninstall ()
-uninstallOf pools = uninstallNamed [DeletePasswordFile storedPasswordFile] (concat [poolRemovals pool numbers | (pool, numbers) <- pools]) (map fst pools)
+uninstallOf pools = revoked (uninstallNamed [DeletePasswordFile storedPasswordFile] (concat [poolRemovals pool numbers | (pool, numbers) <- pools]) (map fst pools))
 
 -- | The changes of an uninstall in the order they are carried out, the
 -- store's walk and the notes on the groups it keeps aside: the files, the
 -- store's directory, the pools' actions and the deletion of the groups.
 actionsOf :: Uninstall p -> [Change]
-actionsOf (Uninstall pools ending) = case ending of
-  GroupsKept _ -> map Take pools
-  GroupsDeleted store -> map Take (handBackFiles store <> handBackFirst store <> pools) <> [DeleteGroup pool sid | (pool, sid) <- handBackGroups store]
+actionsOf (Uninstall service pools ending) = case ending of
+  GroupsKept _ -> map Take (service <> pools)
+  GroupsDeleted store -> map Take (handBackFiles store <> service <> handBackFirst store <> pools) <> [DeleteGroup pool sid | (pool, sid) <- handBackGroups store]
 
 -- | The actions of the uninstall of a survey that names the store of the
 -- plans, none where the uninstall is refused.
@@ -605,7 +614,9 @@ emptySurvey =
       svConfig = ConfigUnplaced,
       svStore = StoreUnplaced,
       svNetwork = Right emptyRule,
-      svPrincipals = Right driverPrincipals
+      svPrincipals = Right driverPrincipals,
+      svService = Set.empty,
+      svServiceRights = 0
     }
 
 -- | A machine an install of the ordinary pool finished on, with accounts of
@@ -633,7 +644,9 @@ installedPools pools =
       svConfig = ConfigUnplaced,
       svStore = StoreUnplaced,
       svNetwork = Right (if OrdinaryPool `elem` map fst pools then completeRule groupSid driverPrincipals else emptyRule),
-      svPrincipals = Right driverPrincipals
+      svPrincipals = Right driverPrincipals,
+      svService = Set.fromList allServicePrivileges,
+      svServiceRights = length allServicePrivileges
     }
 
 -- | What a pool has where an install finished: its group, its rights, its
@@ -742,13 +755,15 @@ freshSteps count = freshStepsOf [(OrdinaryPool, count)]
 
 -- | The steps of an install of this many accounts of each pool named, in
 -- the order of the pools, on 'emptySurvey': the new file, then for each
--- pool its group, rights, entries and accounts, and last the replacement
--- of the file.  A pool with no accounts is not installed.
+-- pool its group, rights, entries and accounts, then the replacement of the
+-- file, and last the grant of both privileges to the service's account.  A
+-- pool with no accounts is not installed.
 freshStepsOf :: [(AccountPool, Int)] -> [Step]
 freshStepsOf pools =
   [StagePasswordFile passwordFile (Map.toAscList (passwordsForPools pools))]
     <> concat [freshPoolSteps pool count | (pool, count) <- pools, count > 0]
     <> [ReplacePasswordFile passwordFile Nothing]
+    <> [GrantServicePrivileges allServicePrivileges]
 
 -- | The steps that make a pool of this many accounts where there is none
 -- of it: the ordinary pool's include the network rule, whole, after its
@@ -798,6 +813,11 @@ poolRemovals pool numbers =
     <> [RevokeAllRights pool sid]
   where
     sid = groupSidOf pool
+
+-- | What an uninstall of a machine an install finished takes first: every
+-- right of the service's account, which holds both privileges there.
+serviceRevoked :: [Action]
+serviceRevoked = [RevokeServiceRights]
 
 -- | The action that removes the network rule where an install finished it
 -- whole, for the ordinary pool's group.
@@ -1208,7 +1228,9 @@ planTests =
                         { svComLimits = Map.mapWithKey (withoutEntries [groupSid]) (svComLimits survey),
                           svFile = FileAbsent,
                           svStaged = Nothing,
-                          svNetwork = Right emptyRule
+                          svNetwork = Right emptyRule,
+                          svService = Set.empty,
+                          svServiceRights = 0
                         },
     runTestM "the undoing of an install on a machine with none of it leaves the machine as it was" $
       property $
@@ -1236,7 +1258,9 @@ planTests =
                             { svComLimits = Map.mapWithKey (withoutEntries [groupSid, fixedOutputGroupSid]) (svComLimits survey),
                               svFile = FileAbsent,
                               svStaged = Nothing,
-                              svNetwork = Right emptyRule
+                              svNetwork = Right emptyRule,
+                              svService = Set.empty,
+                              svServiceRights = 0
                             }
                       ),
     runTestM "the undoing of an install of both pools on a machine with none of it leaves the machine as it was" $
@@ -1253,7 +1277,7 @@ planTests =
           plan = installPlan passwordFile (passwordsForPools bothPools)
           resets = fmap storeResets . plan
           installedBoth = installedBothSurvey [1] [1]
-          beforeReplace extra steps = let (before, after) = splitAt (length steps - 1) steps in before <> extra <> after
+          beforeReplace extra steps = let (before, after) = splitAt (length steps - 2) steps in before <> extra <> after
           namedBy (found, _) = [sid | Just entries <- [dsDacl found], AllowEntry _ _ sid <- entries]
        in assertEqual "the store of an earlier install, with nixbld's entries alone" (Right (beforeReplace [ResetStoreDirectory storeDirectory] (freshStepsOf bothPools))) (plan (withStore (Just nixbldOnlyStore) emptySurvey))
             `andThen` assertEqual "a store whose owner, list and label are another's" (Right [ResetStoreDirectory storeDirectory]) (resets (withStore (Just previousStore) emptySurvey))
@@ -1375,9 +1399,9 @@ planTests =
             `andThen` assertEqual "a reason given twice is said once" 1 (length (refusalsFor (serving ["the same", "the same"])))
             `andThen` assertEqual "none are none" [] (refusalsFor (serving [])),
     runTest "an uninstall removes the file, hands the store back, and removes the entries, the accounts that are nova-nix's, the network rule and every right of the group, and then the group, each by the SID the survey found, in that order" $
-      assertEqual "all of it" (Right (uninstallNamed [DeletePasswordFile storedPasswordFile] (map (RemoveDeny OrdinaryPool groupSid) allDenyTargets <> map (RemoveComDeny OrdinaryPool groupSid) allComLimits <> [DeleteAccount (ordinarySlot 1) (accountSid 1), DeleteAccount (ordinarySlot 2) (accountSid 2), networkRemoval, RevokeAllRights OrdinaryPool groupSid]) [OrdinaryPool])) (uninstalling (installedSurvey [1, 2]))
+      assertEqual "all of it" (Right (revoked (uninstallNamed [DeletePasswordFile storedPasswordFile] (map (RemoveDeny OrdinaryPool groupSid) allDenyTargets <> map (RemoveComDeny OrdinaryPool groupSid) allComLimits <> [DeleteAccount (ordinarySlot 1) (accountSid 1), DeleteAccount (ordinarySlot 2) (accountSid 2), networkRemoval, RevokeAllRights OrdinaryPool groupSid]) [OrdinaryPool]))) (uninstalling (installedSurvey [1, 2]))
         `andThen` assertEqual "a machine with none of it, whose store is handed back" (Right (uninstallNamed [] [] [])) (uninstalling emptySurvey)
-        `andThen` assertEqual "no store is named, so no file and no hand back, and the group is kept" (Right (uninstallKept (poolRemovals OrdinaryPool [1]) [OrdinaryPool])) (uninstallPlan (installedSurvey [1]))
+        `andThen` assertEqual "no store is named, so no file and no hand back, and the group is kept" (Right (revoked (uninstallKept (poolRemovals OrdinaryPool [1]) [OrdinaryPool]))) (uninstallPlan (installedSurvey [1]))
         `andThen` assertEqual "a directory in the file's place is no file of ours" (Right (uninstallNamed [] [RevokeAllRights OrdinaryPool groupSid] [OrdinaryPool])) (uninstalling ((withGroup ownGroup emptySurvey) {svFile = FileBlocked FileIsDirectory}))
         `andThen` assertEqual "a link in its place is removed as itself" (Right (uninstallNamed [DeletePasswordFile storedPasswordFile] [RevokeAllRights OrdinaryPool groupSid] [OrdinaryPool])) (uninstalling ((withGroup ownGroup emptySurvey) {svFile = FileBlocked FileIsLink}))
         `andThen` assertEqual "a file that cannot be opened is tried" (Right (uninstallNamed [DeletePasswordFile storedPasswordFile] [RevokeAllRights OrdinaryPool groupSid] [OrdinaryPool])) (uninstalling ((withGroup ownGroup emptySurvey) {svFile = FileBlocked (FileNotOpenable 5)}))
@@ -1393,11 +1417,11 @@ planTests =
       let bothGroups = [groupSid, fixedOutputGroupSid]
           both = installedBothSurvey [1] [1]
           removals = poolRemovals OrdinaryPool [1] <> poolRemovals FixedOutputPool [1]
-          handingBack first groups = Right (Uninstall removals (GroupsDeleted (StoreHandBack storeDirectory [DeletePasswordFile storedPasswordFile] first groups ())))
+          handingBack first groups = Right (Uninstall serviceRevoked removals (GroupsDeleted (StoreHandBack storeDirectory [DeletePasswordFile storedPasswordFile] first groups ())))
           bothHandedBack first = handingBack first [(OrdinaryPool, groupSid), (FixedOutputPool, fixedOutputGroupSid)]
           directoryAs found = uninstallPlan (withStore found both)
        in assertEqual "both groups' entries, the owner and the label" (bothHandedBack [HandBackStoreDirectory storeDirectory bothGroups]) (directoryAs (Just bothGroupsStore))
-            `andThen` assertEqual "the ordinary pool alone, whose entry the store has" (Right (Uninstall (poolRemovals OrdinaryPool [1]) (GroupsDeleted (StoreHandBack storeDirectory [DeletePasswordFile storedPasswordFile] [HandBackStoreDirectory storeDirectory [groupSid]] [(OrdinaryPool, groupSid)] ())))) (uninstallPlan (withStore (Just nixbldOnlyStore) (installedPools [(OrdinaryPool, [1])])))
+            `andThen` assertEqual "the ordinary pool alone, whose entry the store has" (Right (Uninstall serviceRevoked (poolRemovals OrdinaryPool [1]) (GroupsDeleted (StoreHandBack storeDirectory [DeletePasswordFile storedPasswordFile] [HandBackStoreDirectory storeDirectory [groupSid]] [(OrdinaryPool, groupSid)] ())))) (uninstallPlan (withStore (Just nixbldOnlyStore) (installedPools [(OrdinaryPool, [1])])))
             `andThen` assertEqual "nixbld's entries alone where both groups are there: the directory is left to the walk, which takes both groups' entries off" (bothHandedBack []) (directoryAs (Just nixbldOnlyStore))
             `andThen` assertEqual "no label" (bothHandedBack []) (directoryAs (Just (fst bothGroupsStore, False)))
             `andThen` assertEqual "a store whose owner, list and label are another's" (bothHandedBack []) (directoryAs (Just previousStore))
@@ -1409,7 +1433,7 @@ planTests =
       let both = installedBothSurvey [1, 2] [1]
           listed entries = withStore (Just (DirSecurity (Just administratorsSid) (Just entries), True)) both
           bothDeleted = Right (uninstallOf [(OrdinaryPool, [1, 2]), (FixedOutputPool, [1])])
-       in assertEqual "no store is named, so both groups are kept, with nothing of theirs left, and no store is handed back" (Right (uninstallKept (poolRemovals OrdinaryPool [1, 2] <> poolRemovals FixedOutputPool [1]) allPools)) (uninstallPlan both)
+       in assertEqual "no store is named, so both groups are kept, with nothing of theirs left, and no store is handed back" (Right (revoked (uninstallKept (poolRemovals OrdinaryPool [1, 2] <> poolRemovals FixedOutputPool [1]) allPools))) (uninstallPlan both)
             `andThen` assertEqual "a group that has no account is kept as well" (Right (uninstallKept [RevokeAllRights OrdinaryPool groupSid] [OrdinaryPool])) (uninstallPlan (withGroup ownGroup emptySurvey))
             `andThen` assertEqual "a group that is not nova-nix's is neither deleted nor kept" (Right (uninstallKept [] [])) (uninstallPlan (withGroup (Group foreignSid "made by hand") emptySurvey))
             `andThen` assertEqual "a domain controller's is not touched where no store is named" (Right (uninstallKept [] [])) (uninstallPlan both {svDomain = DomainController})
@@ -1490,7 +1514,8 @@ planTests =
                       handBacks = [index | (index, HandedBack _) <- indexed]
                       fileRemovals = [index | (index, Performed action) <- indexed, isFileRemoval action]
                       directoryHandBacks = [index | (index, Performed action) <- indexed, isDirectoryHandBack action]
-                      ofPools = [index | (index, Performed action) <- indexed, not (isFileRemoval action), not (isDirectoryHandBack action)]
+                      serviceRights = [index | (index, Performed RevokeServiceRights) <- indexed]
+                      ofPools = [index | (index, Performed action) <- indexed, not (isFileRemoval action), not (isDirectoryHandBack action), action /= RevokeServiceRights]
                       deletions = [(index, sid) | (index, Deleted _ sid) <- indexed]
                       deleted = [groupSidOf pool | pool <- pools]
                       allowedAfter = case svStore after of
@@ -1502,6 +1527,8 @@ planTests =
                           QC..&&. QC.counterexample "a file removed after the store was handed back" (all (\handBack -> all (< handBack) fileRemovals) handBacks)
                           QC..&&. QC.counterexample "the store's directory is handed back before a file is removed, or after the walk of the store" (all (\directory -> all (< directory) fileRemovals && all (directory <) handBacks) directoryHandBacks)
                           QC..&&. QC.counterexample "something of a pool before the store was handed back" (all (\handBack -> all (> handBack) ofPools) handBacks)
+                          QC..&&. QC.counterexample "the service's rights are taken once, after the files and before the store, the directory and any pool" (length serviceRights QC.=== 1 QC..&&. all (\right -> all (< right) fileRemovals && all (right <) (handBacks <> directoryHandBacks <> ofPools)) serviceRights)
+                          QC..&&. QC.counterexample "the service's account holds a right once it is done" (svServiceRights after QC.=== 0)
                           QC..&&. QC.counterexample "the store is handed back once where it is named and never where it is not" (length handBacks QC.=== (if isNamed then 1 else 0))
                           QC..&&. QC.counterexample "a group is deleted wherever a store is named, and after the hand back that took its entries" (map snd deletions QC.=== (if isNamed then deleted else []))
                           QC..&&. QC.counterexample "a group is deleted before the hand back" (all (\(index, _) -> all (< index) handBacks) deletions)
@@ -1594,11 +1621,58 @@ planTests =
             `andThen` assertEqual "the one that is not in effect is put first, and the plan says where the list had it" [AddDeny OrdinaryPool DriveRoot (Just DenyShadowed), AddDeny OrdinaryPool ProgramData Nothing, AddDeny OrdinaryPool PublicFolder Nothing] [step | step@(AddDeny {}) <- fromRight [] (installPlan passwordFile (passwordsFor 1) behind)],
     runTest "an uninstall leaves a group and accounts that nova-nix did not make, and what is denied them" $
       let others = withGroup (Group foreignSid "made by hand") (withAccounts [(1, Account foreignSid "someone's"), (2, ownAccount 2), (3, Group foreignSid "a group")] (installedSurvey []))
-       in assertEqual "only its own account" (Right (uninstallNamed [DeletePasswordFile storedPasswordFile] [DeleteAccount (ordinarySlot 2) (accountSid 2), RemoveNetworkRule Nothing allParts] [])) (uninstalling others)
+       in assertEqual "only its own account" (Right (revoked (uninstallNamed [DeletePasswordFile storedPasswordFile] [DeleteAccount (ordinarySlot 2) (accountSid 2), RemoveNetworkRule Nothing allParts] []))) (uninstalling others)
             `andThen` assertEqual "nothing of the group" False (any touchesGroup (uninstallingActions others)),
     runTest "an uninstall on a domain controller removes the password file and nothing else, and hands the store back for no group" $
       assertEqual "the file" (Right (uninstallNamed [DeletePasswordFile storedPasswordFile] [] [])) (uninstalling (installedSurvey [1, 2]) {svDomain = DomainController})
         `andThen` assertEqual "and nothing where no store is named" (Right (uninstallKept [] [])) (uninstallPlan (installedSurvey [1, 2]) {svDomain = DomainController}),
+    runTest "an install grants the service's account the privileges it lacks, in one step after the password file is replaced and no other step follows, and none where it holds both" $
+      let plan = installPlan passwordFile (passwordsFor 1)
+          grantsOf = fmap (\steps -> [privileges | GrantServicePrivileges privileges <- steps])
+          withHeld held = withServiceRights held 0
+       in assertEqual "none held, on a machine with none of it" (Right [allServicePrivileges]) (grantsOf (plan emptySurvey))
+            `andThen` assertEqual "the grant is the last step, after the replacement" [ReplacePasswordFile passwordFile Nothing, GrantServicePrivileges allServicePrivileges] (drop (length (freshSteps 1) - 2) (freshSteps 1))
+            `andThen` assertEqual "one held, the other is granted" (Right [[IncreaseQuota]]) (grantsOf (plan (withHeld [AssignPrimaryToken] emptySurvey)))
+            `andThen` assertEqual "the other held, the first is granted" (Right [[AssignPrimaryToken]]) (grantsOf (plan (withHeld [IncreaseQuota] emptySurvey)))
+            `andThen` assertEqual "both held, there is no step" (Right []) (grantsOf (plan (withHeld allServicePrivileges emptySurvey)))
+            `andThen` assertEqual "a re-run on a machine an install finished grants nothing" (Right []) (grantsOf (plan (installedSurvey [1])))
+            `andThen` assertEqual "each privilege has the name Windows gives it" ["SeAssignPrimaryTokenPrivilege", "SeIncreaseQuotaPrivilege"] (map servicePrivilegeName allServicePrivileges),
+    runTest "an uninstall takes every right of the service's account where the policy holds any for it, by its SID, a right that is not one of the privileges too, and none where it holds none, or the machine is a domain controller" $
+      let serviceOf = fmap uninstallServiceRights . uninstalling
+          holding held = withServiceRights held 0
+       in assertEqual "both held" (Right serviceRevoked) (serviceOf (installedSurvey [1]))
+            `andThen` assertEqual "one held" (Right serviceRevoked) (serviceOf (holding [IncreaseQuota] emptySurvey))
+            `andThen` assertEqual "the other held" (Right serviceRevoked) (serviceOf (holding [AssignPrimaryToken] emptySurvey))
+            `andThen` assertEqual "where a service has gone and left only the rights" (Right serviceRevoked) (serviceOf (holding allServicePrivileges emptySurvey))
+            `andThen` assertEqual "a right of another kind alone" (Right serviceRevoked) (serviceOf (withServiceRights [] 1 emptySurvey))
+            `andThen` assertEqual "a privilege and a right of another kind" (Right serviceRevoked) (serviceOf (withServiceRights [IncreaseQuota] 1 emptySurvey))
+            `andThen` assertEqual "where no store is named" (Right serviceRevoked) (fmap uninstallServiceRights (uninstallPlan (installedSurvey [1])))
+            `andThen` assertEqual "none held, none taken" (Right []) (serviceOf (holding [] emptySurvey))
+            `andThen` assertEqual "none held beside the rest of an install, only the rest is" (Right ((uninstallOf [(OrdinaryPool, [1])]) {uninstallServiceRights = []})) (uninstalling (holding [] (installedSurvey [1])))
+            `andThen` assertEqual "a domain controller's is not touched" (Right []) (serviceOf (installedSurvey [1]) {svDomain = DomainController}),
+    runTest "an uninstall takes the service's rights after the files and before the store is handed back, or first where no store is named, and one it cannot take stops the run before the hand back, with what it was taking" $
+      let named = uninstallOf [(OrdinaryPool, [1])]
+          kept = revoked (uninstallKept (poolRemovals OrdinaryPool [1]) [OrdinaryPool])
+          failing broken action = if action == broken then Just "it broke" else Nothing
+          (_, namedTrace) = traceUninstall (const Nothing) Nothing named
+          (_, keptTrace) = traceUninstall (const Nothing) Nothing kept
+          (rightsStop, rightsTrace) = traceUninstall (failing RevokeServiceRights) Nothing named
+          (keptStop, keptStopTrace) = traceUninstall (failing RevokeServiceRights) Nothing kept
+          (fileStop, fileTrace) = traceUninstall (failing (DeletePasswordFile storedPasswordFile)) Nothing named
+          rightsFailure = "taking every right from the service's account: it broke"
+       in assertEqual "after the file, before the hand back and the pools" (map Performed [DeletePasswordFile storedPasswordFile, RevokeServiceRights] <> [HandedBack [groupSid]]) (take 3 namedTrace)
+            `andThen` assertEqual "first where no store is named" (Just (Performed RevokeServiceRights)) (listToMaybe keptTrace)
+            `andThen` assertEqual "a right that cannot be taken stops the run before the hand back began" (Left (UninstallStop HandBackNotBegun rightsFailure)) rightsStop
+            `andThen` assertEqual "and nothing of the store, a pool or a group was done" (map Performed [DeletePasswordFile storedPasswordFile, RevokeServiceRights]) rightsTrace
+            `andThen` assertEqual "where no store is named, it stops there too" (Left (UninstallStop HandBackNotBegun rightsFailure), [Performed RevokeServiceRights]) (keptStop, keptStopTrace)
+            `andThen` assertEqual "a file that cannot be removed stops the run before the rights are taken, so that the service still starts" (True, [Performed (DeletePasswordFile storedPasswordFile)]) (either ((== HandBackNotBegun) . stopStage) (const False) fileStop, fileTrace),
+    runTest "the grant of the service's privileges is undone by taking back only what the run granted, and a grant that changed nothing is not undone" $
+      let grant = GrantServicePrivileges allServicePrivileges
+       in assertEqual "both granted" [Reverse (RevokeServicePrivileges allServicePrivileges)] (undoStep Nothing Granted (GrantServicePrivileges allServicePrivileges))
+            `andThen` assertEqual "one granted" [Reverse (RevokeServicePrivileges [IncreaseQuota])] (undoStep Nothing Granted (GrantServicePrivileges [IncreaseQuota]))
+            `andThen` assertEqual "a grant that failed" [] (undoStep Nothing Unchanged (GrantServicePrivileges allServicePrivileges))
+            `andThen` assertEqual "a grant that fails says what it was granting, and undoes the steps before it" (Left "granting the service's account the privileges SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege: it broke; the changes made to the build accounts were undone") (fst (runWith Nothing (failingAt grant Unchanged) (const False) (freshSteps 1)))
+            `andThen` assertEqual "a grant whose undo fails says what it was taking back" (Left "granting the service's account the privileges SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege: it broke; the changes made to the build accounts were undone except that taking the privileges SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege from the service's account: it broke") (fst (runWith Nothing (failingAt grant Granted) (== RevokeServicePrivileges allServicePrivileges) (freshSteps 1))),
     runTest "each step knows what undoes it, from what it did" $
       assertEqual "the group" [ReverseGroup OrdinaryPool groupSid] (undoStep Nothing (Touched groupSid) (MakeGroup OrdinaryPool))
         `andThen` assertEqual "a group that was taken is not deleted" [] (undoStep Nothing Unchanged (MakeGroup OrdinaryPool))
@@ -1681,6 +1755,16 @@ accountRange = 12
 foreignRange :: Int
 foreignRange = 8
 
+-- | The most rights, besides the two privileges, that the properties give
+-- the service's account: rights another party granted it.
+otherServiceRights :: Int
+otherServiceRights = 2
+
+-- | A machine where the service's account holds these privileges and this
+-- many rights of other kinds.
+withServiceRights :: [ServicePrivilege] -> Int -> Survey -> Survey
+withServiceRights privileges others survey = survey {svService = Set.fromList privileges, svServiceRights = length privileges + others}
+
 -- | A machine in which an install of the ordinary pool may have been
 -- finished, with nova-nix's group, rights and entries or none, some of its
 -- accounts, a file with the passwords of some accounts or none, and
@@ -1706,9 +1790,11 @@ installedGenOf pools = do
       ordinaryOurs = or [psGroup found /= Vacant | (OrdinaryPool, found) <- zip pools surveyed]
   limits <- traverse (\limit -> (,) limit <$> installedLimitGen ours limit) allComLimits
   network <- if ordinaryOurs then networkGen else pure emptyRule
+  privileges <- QC.sublistOf allServicePrivileges
+  granted <- QC.choose (0, otherServiceRights)
   let withPool acc (pool, found) = onPool pool (\others -> found {psAccounts = psAccounts others <> psAccounts found}) acc
       withPools = foldl' withPool survey (zip pools surveyed)
-  pure withPools {svComLimits = Map.fromList limits, svFile = file, svStaged = staged, svNetwork = Right network}
+  pure (withServiceRights privileges granted withPools {svComLimits = Map.fromList limits, svFile = file, svStaged = staged, svNetwork = Right network})
 
 -- | What the engine may hold of the rule where the ordinary pool's group is
 -- nova-nix's and nothing refuses an install: the provider, the sub-layer and
@@ -1803,7 +1889,9 @@ foreignGen = do
   numbers <- QC.sublistOf [accountRange + 1 .. accountRange + foreignRange]
   occupants <- traverse (\number -> (,) number <$> QC.elements [Account (accountSid number) "made by hand", Group (accountSid number) "made by hand"]) numbers
   limits <- traverse (\limit -> (,) limit <$> plainLimitGen) allComLimits
-  pure (withAccounts occupants emptySurvey) {svComLimits = Map.fromList limits}
+  privileges <- QC.sublistOf allServicePrivileges
+  granted <- QC.choose (0, otherServiceRights)
+  pure (withServiceRights privileges granted (withAccounts occupants emptySurvey) {svComLimits = Map.fromList limits})
 
 -- | A machine with accounts, within the counts the properties use, that
 -- are nova-nix's, someone else's or groups.
@@ -1907,7 +1995,7 @@ uninstallRefusal = either Just (const Nothing) . uninstallPlan
 -- store, with the function that performs a change, and say what it passed
 -- over, or what failed.
 runningActions :: (Monad m) => (Change -> m (Either Text ())) -> [Action] -> m (Either Text [Text])
-runningActions act actions = either (Left . stopCause) (Right . passedOverAccounts) <$> runUninstall act (const (pure (Right 0))) (Uninstall actions (GroupsKept []) :: Uninstall ())
+runningActions act actions = either (Left . stopCause) (Right . passedOverAccounts) <$> runUninstall act (const (pure (Right 0))) (Uninstall [] actions (GroupsKept []) :: Uninstall ())
 
 -- | What a run of an uninstall did, in order.
 data Event
@@ -1999,6 +2087,7 @@ applyStep staged step survey = case step of
   ResetAccount _ slot _ _ _ -> withAccount slot
   DropAccount (Slot pool number) _ -> onPool pool (\surveyed -> surveyed {psAccounts = Map.delete number (psAccounts surveyed)}) survey
   ReplacePasswordFile _ _ -> survey {svFile = FilePresent (Right staged), svStaged = Nothing}
+  GrantServicePrivileges privileges -> survey {svService = svService survey <> Set.fromList privileges, svServiceRights = svServiceRights survey + length privileges}
   MakeConfigFolder folder -> survey {svConfig = ConfigAt folder exactFolder ConfigAbsent []}
   ProtectConfigFolder _ -> survey {svConfig = withFolder exactFolder survey}
   ResetStoreDirectory dir -> survey {svStore = StoreAt dir (Just (storeDirectorySecurity [sid | pool <- allPools, Just sid <- [Map.lookup pool (ourGroups survey)]], True))}
@@ -2011,6 +2100,8 @@ applyAction :: Action -> Survey -> Survey
 applyAction action survey = case action of
   RevokeRights pool _ rights -> onPool pool (\surveyed -> surveyed {psRights = psRights surveyed `Set.difference` Set.fromList rights}) survey
   RevokeAllRights pool _ -> onPool pool (\surveyed -> surveyed {psRights = Set.empty}) survey
+  RevokeServicePrivileges privileges -> survey {svService = svService survey `Set.difference` Set.fromList privileges, svServiceRights = svServiceRights survey - Set.size (svService survey `Set.intersection` Set.fromList privileges)}
+  RevokeServiceRights -> survey {svService = Set.empty, svServiceRights = 0}
   RemoveDeny pool _ target -> onPool pool (\surveyed -> surveyed {psDenied = Map.delete target (psDenied surveyed)}) survey
   RemoveComDeny _ sid limit -> case undeny limit sid (limitOf limit survey) of
     Right (ReplaceValue bytes) -> withLimit limit (LimitBytes bytes) survey
@@ -2086,6 +2177,7 @@ effectOf step = case step of
   ResetAccount _ _ sid _ _ -> Touched sid
   DropAccount _ sid -> Touched sid
   ReplacePasswordFile _ _ -> Replaced
+  GrantServicePrivileges _ -> Granted
   GrantRights _ _ -> Unchanged
   AddDeny {} -> Denied
   AddComDeny {} -> Denied
@@ -2247,7 +2339,7 @@ runTests =
        in assertEqual "the groups in the order of the pools" [Reverse restoring] (stepUndo bothGroups (StoreReset noSavedStore) resetting)
             `andThen` assertEqual "the groups known so far" [Reverse (RestoreStoreDirectory storeDirectory [groupSid] noSavedStore)] (stepUndo (Map.singleton OrdinaryPool groupSid) (StoreReset noSavedStore) resetting)
             `andThen` assertEqual "a reset that changed nothing needs nothing undone" [] (stepUndo bothGroups Unchanged resetting)
-            `andThen` assertEqual "the reset is the last step before the new file replaces the old" [resetting, ReplacePasswordFile passwordFile Nothing] (drop (length steps - 2) steps)
+            `andThen` assertEqual "the reset is the last step before the new file replaces the old" [resetting, ReplacePasswordFile passwordFile Nothing] (take 2 (drop (length steps - 3) steps))
             `andThen` assertEqual "a failure after it puts the store back first" [acted restoring] (take 1 (taken failedTrace))
             `andThen` assertEqual "it is undone with the steps before it" True (isLeft failed)
             `andThen` assertEqual "a reset that fails puts nothing back" [] (filter (== acted restoring) brokenTrace)
@@ -2603,7 +2695,7 @@ refusalTests =
   [ runTestM "the build accounts are refused where there are no Windows accounts" $ do
       checked <- checkBuildAccounts defaultPoolSizes "/nix/store" Nothing
       made <- makeBuildAccounts (Plan Map.empty [] [])
-      removed <- removeBuildAccounts (Uninstall [] (GroupsKept []))
+      removed <- removeBuildAccounts (Uninstall [] [] (GroupsKept []))
       pure $
         assertEqual "check" True (refusedForWindows checked)
           `andThen` assertEqual "make" True (refusedForWindows made)

@@ -1200,6 +1200,7 @@ jobs:
           $stagedFile = "$passwordFile.new"
           $keptFile = Join-Path $outside 'kept.txt'
           $groupRights = @('SeBatchLogonRight', 'SeDenyInteractiveLogonRight', 'SeDenyNetworkLogonRight', 'SeDenyRemoteInteractiveLogonRight', 'SeDenyServiceLogonRight')
+          $servicePrivileges = @('SeAssignPrimaryTokenPrivilege', 'SeIncreaseQuotaPrivilege')
           $fileGenericRead = 1179785
           $passwordPattern = '^Aa1![A-Za-z0-9_-]{43}$'
           # FILE_ADD_FILE (2) and FILE_ADD_SUBDIRECTORY (4), the rights to create
@@ -1378,7 +1379,8 @@ jobs:
             }
             throw "nova-nix printed $Printed, which names no $Name in the store"
           }
-          # Who holds each of the group's rights, as the local security policy
+          # Who holds each of the group's rights and each of the two privileges
+          # that start a process as another account, as the local security policy
           # exports them: a SID with a star before it, or a name.
           function Get-RightHolders {
             $export = Join-Path $env:RUNNER_TEMP 'user-rights.inf'
@@ -1387,7 +1389,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "secedit failed with $LASTEXITCODE" }
             $lines = @(Get-Content -LiteralPath $export)
             $holders = @{}
-            foreach ($right in $groupRights) {
+            foreach ($right in @($groupRights) + @($servicePrivileges)) {
               $line = @($lines | Where-Object { $_ -match "^$right\s*=" })
               $holders[$right] = @()
               if ($line.Count -ne 0) {
@@ -1843,18 +1845,20 @@ jobs:
 
           # What the build accounts leave of the machine, as one text to compare:
           # the groups, the accounts named like them, the password file, who holds
-          # the groups' rights, the access lists of the four directories and the
-          # COM limits.
+          # the groups' rights, which of the two privileges the service's account
+          # holds, the access lists of the four directories and the COM limits.
           function Get-BuildState {
             $groups = @($pools | ForEach-Object { $group = Get-LocalGroup -Name $_.Group -ErrorAction SilentlyContinue; "group: $($group.Name) $($group.Description)" })
             $accounts = @(Get-LocalUser | Where-Object { Test-BuildAccountName $_.Name } | ForEach-Object { $_.Name } | Sort-Object)
             $holders = Get-RightHolders
             $rights = @($groupRights | ForEach-Object { '{0}={1}' -f $_, (($holders[$_] | Sort-Object) -join ',') })
+            $serviceHolds = @($servicePrivileges | ForEach-Object { '{0} held by the service: {1}' -f $_, ($holders[$_] -contains $serviceSid -or $holders[$_] -contains $account) })
             return @(
               ($groups -join "`n"),
               "accounts: $($accounts -join ',')",
               "password file: $(Test-Path -LiteralPath $passwordFile)",
               ($rights -join "`n"),
+              ($serviceHolds -join "`n"),
               (Get-Sddls @($denials | ForEach-Object { $_.Path })),
               (Get-ComLimits)
             ) -join "`n"
@@ -1903,6 +1907,20 @@ jobs:
               if ($holders[$right] -notcontains $buildGroupSid -and $holders[$right] -notcontains $groupName) { throw "$Label did not give $groupName the right $right" }
             }
             "ok    $Label gave $groupName $($groupRights -join ', ')"
+          }
+
+          # The service's account, which its SID names whether or not the service
+          # is registered, holds both privileges that start a process as another
+          # account, or holds neither.
+          function Assert-ServicePrivileges([string]$Label, [bool]$Held) {
+            $holders = Get-RightHolders
+            foreach ($privilege in $servicePrivileges) {
+              if (($holders[$privilege] -contains $serviceSid -or $holders[$privilege] -contains $account) -ne $Held) {
+                $verdict = if ($Held) { 'does not hold' } else { 'still holds' }
+                throw "$Label`: the service's account $serviceSid $verdict $privilege; its holders are $($holders[$privilege] -join ', ')"
+              }
+            }
+            if ($Held) { "ok    $Label granted the service's account $($servicePrivileges -join ' and ')" } else { "ok    $Label took every right of the service's account back" }
           }
 
           # An entry that denies each group creating a file and a directory, in
@@ -2567,6 +2585,7 @@ jobs:
             Read-PoolSids
             Assert-BuildAccounts 'the install' $defaultCounts
             Assert-GroupRights 'the install'
+            Assert-ServicePrivileges 'the install' $true
             Assert-Denials 'the install' $true
             Assert-DenialProtection 'the install'
             Assert-ComDenials 'the install' $comEntriesBefore
@@ -2630,6 +2649,7 @@ jobs:
             if ((Get-Sddls @($configFile)) -ne $fileBefore) { throw 'the second install changed the access list of the nix.conf' }
             Assert-BuildAccounts 'the second install' $fewerCounts
             Assert-GroupRights 'the second install'
+            Assert-ServicePrivileges 'the second install' $true
             Assert-Denials 'the second install' $true
             Assert-DenialProtection 'the second install'
             Assert-ComDenials 'the second install' $comEntriesBefore
@@ -2925,8 +2945,9 @@ jobs:
             if (@(Get-GroupsNamed $junction) -notcontains $pools[0].Group) { throw "the entry for $($pools[0].Group) on $junction, a link in the store, is not on the link's own access list" }
             # A process that holds the password file open stops the uninstall at
             # the file, before anything of the store changes: the service is left
-            # stopped, which the failure says, and the store, the accounts and the
-            # groups are as they were.  The service is then started again.
+            # stopped, which the failure says, and the store, the accounts, the
+            # groups and the privileges of the service's account are as they
+            # were, which is why the service is then started again.
             $beforeHeld = (Get-Snapshot) + "`n" + (Get-Sddls $namingGroup)
             $holder = [IO.File]::Open($passwordFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
             try {
@@ -2939,8 +2960,8 @@ jobs:
             if ($held.Error -match 'handed back') { throw "the uninstall that stopped at the password file says the store may be handed back: $($held.Error)" }
             if (-not (Test-Path -LiteralPath $passwordFile)) { throw 'the uninstall removed the password file it could not remove' }
             if (Test-Path -LiteralPath $stagedFile) { throw 'the uninstall that stopped at the password file left the file staged beside it, which goes first' }
-            if (((Get-Snapshot) + "`n" + (Get-Sddls $namingGroup)) -ne $beforeHeld) { throw 'the uninstall that stopped at the password file changed an access list, an account or a group' }
-            'ok    an uninstall that cannot remove the password file stops there, names it, leaves the service stopped, and changes no access list, account or group'
+            if (((Get-Snapshot) + "`n" + (Get-Sddls $namingGroup)) -ne $beforeHeld) { throw 'the uninstall that stopped at the password file changed an access list, an account, a group or the service''s privileges' }
+            'ok    an uninstall that cannot remove the password file stops there, names it, leaves the service stopped, and changes no access list, account, group or privilege of the service''s account'
             Start-Service -Name $serviceName
             Wait-ServiceStatus 'Running'
             # The run above removed the staged file before it stopped at the
@@ -2955,6 +2976,7 @@ jobs:
             'ok    the service and its Event Log source are gone'
             Assert-Match 'the uninstall says how many build accounts it removed' $removed.Output "(?m)^Removed $($fewerAccounts + $fewerFixedOutputAccounts) build accounts\."
             Assert-NoBuildAccounts 'the uninstall'
+            Assert-ServicePrivileges 'the uninstall' $false
             if (Test-Path -LiteralPath $stagedFile) { throw 'the uninstall left the file at the name the new password file is written under' }
             Assert-Match 'the uninstall says it leaves the system configuration' $removed.Output ('(?m)^Left the system configuration folder ' + [regex]::Escape($configFolder) + ' and the nix.conf in it as they are')
             Assert-Grants 'the system configuration folder after the uninstall' $configFolder $configGrants
@@ -3000,6 +3022,7 @@ jobs:
             Read-PoolSids
             Assert-BuildAccounts 'the install after an uninstall' $defaultCounts
             Assert-GroupRights 'the install after an uninstall'
+            Assert-ServicePrivileges 'the install after an uninstall' $true
             Assert-Denials 'the install after an uninstall' $true
             Assert-DenialProtection 'the install after an uninstall'
             Assert-ComDenials 'the install after an uninstall' $comEntriesBefore
@@ -3111,6 +3134,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "sc delete failed with $LASTEXITCODE" }
             Wait-ServiceGone 'sc delete'
             Assert-StoreDirectory 'the store whose service was deleted' $trusted
+            Assert-ServicePrivileges 'a service deleted by hand' $true
             $unnamed = Invoke-Native $installed @('daemon', 'uninstall')
             if ($unnamed.ExitCode -ne 0) { throw "daemon uninstall with no store failed with $($unnamed.ExitCode)" }
             Assert-Match 'an uninstall that names no store, with the service gone, says so' $unnamed.Output 'is not installed'
@@ -3121,6 +3145,7 @@ jobs:
               Assert-Match "an uninstall that names no store says the group $($pool.Group) is kept, and the command that removes it" $unnamed.Error ('keeping the group ' + $pool.Group + ': no store is named[^\r\n]*nova-nix daemon uninstall --store DIR hands the store back, takes those entries off, and removes the group')
             }
             Assert-NoBuildAccounts 'the uninstall that names no store' -StoreNotNamed
+            Assert-ServicePrivileges 'an uninstall that names no store, with the service gone,' $false
             'ok    an uninstall that names no store removed the accounts, kept both groups with no member, and said the password file is left and how to remove the groups'
             # An entry that allows the group on a path registered in the store,
             # which the uninstall that names the store takes off, and one that

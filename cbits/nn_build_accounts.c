@@ -65,7 +65,8 @@ static const GUID PUBLIC_FOLDER = {
     0xDFDF76A2, 0xC82A, 0x4D63,
     {0x90, 0x6A, 0x56, 0x44, 0xAC, 0x45, 0x73, 0x85}};
 
-/* A right of the build accounts' group: its bit in a mask and its name,
+/* A right of the build accounts' group, or a privilege of the service's
+ * account, which the policy holds alike: its bit in a mask and its name,
  * which ntsecapi.h and winnt.h spell narrow without UNICODE. */
 struct right {
   unsigned long bit;
@@ -79,6 +80,8 @@ static const struct right RIGHTS[] = {
     {NN_BUILD_RIGHT_DENY_REMOTE_INTERACTIVE,
      L"SeDenyRemoteInteractiveLogonRight"},
     {NN_BUILD_RIGHT_DENY_SERVICE, L"SeDenyServiceLogonRight"},
+    {NN_BUILD_PRIVILEGE_ASSIGN_PRIMARY_TOKEN, L"SeAssignPrimaryTokenPrivilege"},
+    {NN_BUILD_PRIVILEGE_INCREASE_QUOTA, L"SeIncreaseQuotaPrivilege"},
 };
 #define RIGHT_COUNT (sizeof RIGHTS / sizeof RIGHTS[0])
 
@@ -707,7 +710,7 @@ static unsigned long right_bit(const LSA_UNICODE_STRING *name) {
 }
 
 unsigned long nn_build_rights_held(const wchar_t *sid, unsigned long *held,
-                                   const char **failed) {
+                                   unsigned long *total, const char **failed) {
   PSID group = NULL;
   LSA_HANDLE policy = NULL;
   LSA_UNICODE_STRING *rights = NULL;
@@ -716,6 +719,7 @@ unsigned long nn_build_rights_held(const wchar_t *sid, unsigned long *held,
   DWORD error;
 
   *held = 0;
+  *total = 0;
   *failed = NULL;
   error = sid_from_text(sid, &group, failed);
   if (error != ERROR_SUCCESS) {
@@ -737,10 +741,29 @@ unsigned long nn_build_rights_held(const wchar_t *sid, unsigned long *held,
     for (i = 0; i < count; i++) {
       *held |= right_bit(&rights[i]);
     }
+    *total = count;
     LsaFreeMemory(rights);
   }
   LsaClose(policy);
   LocalFree(group);
+  return error;
+}
+
+/* Grant the account or group with the SID BINARY the COUNT rights of
+ * STRINGS. */
+static DWORD grant_rights(PSID binary, LSA_UNICODE_STRING *strings, ULONG count,
+                          const char **failed) {
+  LSA_HANDLE policy = NULL;
+  DWORD error = open_policy(&policy, failed);
+
+  if (error == ERROR_SUCCESS) {
+    error = LsaNtStatusToWinError(
+        LsaAddAccountRights(policy, binary, strings, count));
+    if (error != ERROR_SUCCESS) {
+      *failed = "LsaAddAccountRights";
+    }
+    LsaClose(policy);
+  }
   return error;
 }
 
@@ -749,7 +772,6 @@ unsigned long nn_build_rights_add(const wchar_t *group, const wchar_t *sid,
   PSID binary = NULL;
   LSA_UNICODE_STRING strings[RIGHT_COUNT];
   ULONG count;
-  LSA_HANDLE policy = NULL;
   DWORD error;
 
   *failed = NULL;
@@ -765,15 +787,28 @@ unsigned long nn_build_rights_add(const wchar_t *group, const wchar_t *sid,
   if (error != ERROR_SUCCESS) {
     return error;
   }
-  error = open_policy(&policy, failed);
-  if (error == ERROR_SUCCESS) {
-    error = LsaNtStatusToWinError(
-        LsaAddAccountRights(policy, binary, strings, count));
-    if (error != ERROR_SUCCESS) {
-      *failed = "LsaAddAccountRights";
-    }
-    LsaClose(policy);
+  error = grant_rights(binary, strings, count, failed);
+  LocalFree(binary);
+  return error;
+}
+
+unsigned long nn_build_rights_grant(const wchar_t *sid, unsigned long mask,
+                                    const char **failed) {
+  PSID binary = NULL;
+  LSA_UNICODE_STRING strings[RIGHT_COUNT];
+  ULONG count;
+  DWORD error;
+
+  *failed = NULL;
+  right_strings(mask, strings, &count);
+  if (count == 0) {
+    return ERROR_SUCCESS;
   }
+  error = sid_from_text(sid, &binary, failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  error = grant_rights(binary, strings, count, failed);
   LocalFree(binary);
   return error;
 }
@@ -809,8 +844,8 @@ static DWORD withdraw_rights(const wchar_t *sid, BOOLEAN all_rights,
 }
 
 /* The undo of an install takes back the rights the install granted and no
- * others: where the group stays, a right it holds that the install did not
- * grant is not the install's to take. */
+ * others: where the group or the account stays, a right it holds that the
+ * install did not grant is not the install's to take. */
 unsigned long nn_build_rights_remove(const wchar_t *sid, unsigned long mask,
                                      const char **failed) {
   LSA_UNICODE_STRING strings[RIGHT_COUNT];
@@ -824,9 +859,12 @@ unsigned long nn_build_rights_remove(const wchar_t *sid, unsigned long mask,
   return withdraw_rights(sid, FALSE, strings, count, failed);
 }
 
-/* An uninstall deletes the group next, so it takes every right the group
- * holds, those of other parties included: a right left on the SID of a
- * deleted group would stay in the policy with no group to name it. */
+/* An uninstall takes every right the group or the account holds, those of
+ * other parties included, and the policy's record of it.  A group is deleted
+ * next, and a right left on the SID of a group that is gone would stay in
+ * the policy with nothing to name it.  The service's account is the one its
+ * SID names, which no uninstall deletes: its rights are taken so that a
+ * machine that has no service holds none for it. */
 unsigned long nn_build_rights_remove_all(const wchar_t *sid,
                                          const char **failed) {
   *failed = NULL;
