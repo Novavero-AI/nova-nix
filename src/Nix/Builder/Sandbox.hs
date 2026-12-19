@@ -1140,9 +1140,11 @@ profileString bytes = "\"" <> BS.concatMap escape bytes <> "\""
     doubleQuote = 0x22
 
 -- | The rules every macOS build's profile holds, after its default
--- refusal (the rules of upstream's @sandbox-defaults.sb@ at 2.36.0).  The
--- parameters are the helper's ('darwinParameters').  @TMPDIR@ is defined
--- as upstream's profile defines it, for a derivation's own text to use.
+-- refusal: the scratch space, starting processes and signalling the build's
+-- own, the standard devices, the system files programs read and local
+-- networking on request, as upstream Nix's profile allows them.  The
+-- parameters are the helper's ('darwinParameters').  @TMPDIR@ is defined as
+-- upstream's profile defines it, for a derivation's own text to use.
 --
 -- Three of upstream's rules are left out, since each reaches the
 -- invoking user's own resources, which upstream's build user cannot:
@@ -1286,9 +1288,10 @@ profileTerminals =
       "\t(literal \"/dev/console\"))"
     ]
 
--- | The rules a fixed-output build's profile adds (the rules of upstream's
--- @sandbox-network.sb@ at 2.36.0): any network, name lookups, and the
--- certificate checks of trustd.
+-- | The rules a fixed-output build's profile adds: any network, name
+-- lookups, and the certificate checks of trustd.  They allow what upstream
+-- Nix's profile for a build with network access allows, which a fetch needs
+-- to resolve a host and check its certificate.
 profileNetwork :: ByteString
 profileNetwork =
   BS8.unlines
