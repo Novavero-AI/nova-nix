@@ -95,8 +95,13 @@ user's own fails one of those:
   and deletes, but opens the user's other processes for reading, and
   cannot write the store either.
 - **An AppContainer**, or a less privileged one (LPAC), runs no image
-  without a base relocation table. No program TinyCC links has one, nor
-  have the stage0-pe32 seeds, so nova-pkgs' bootstrap cannot run in one.
+  without a base relocation table. No stage0 program has one, so
+  nova-pkgs' bootstrap cannot run in one: every derivation a stage0
+  program builds, kaem's scripts included, declares `__noChroot`, which
+  asks to build outside the sandbox, and which `sandbox = true` refuses,
+  as upstream does ([Who builds as a slot](#who-builds-as-a-slot) says
+  what `relaxed` does with it). The programs tinycc-native links carry
+  one, as nova-pkgs links them with `-dynamicbase`.
 - **The limited token** (RESTRICTED, the build's SID, Users and Everyone
   as restricting SIDs, Chromium's `USER_LIMITED` less the logon SID)
   starts processes and compiles when gcc has a console, but reads the
