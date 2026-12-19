@@ -26,10 +26,14 @@
 -- command adds what evaluation made ('soAddEvalObjects'): each copy of a
 -- path, then each derivation after every derivation and source it refers
 -- to ('derivationAddOrder'), a daemon needing each reference valid first.
--- A path the daemon answers is held to the path evaluation computed.  An
--- add the daemon refuses, a tree given as its NAR ('soAddSourceTree')
--- and the derivation of an input trust has the daemon fetch among them,
--- is refused with the lines of context its error carries as traces
+-- A path the daemon answers is held to the path evaluation computed.  A
+-- file system object a command adds ('soAddSource') is read by the client,
+-- which asks the daemon whether it holds the path the object's content
+-- address makes and, when it does not, sends its NAR with what its path
+-- claims, as upstream's client adds one.  An add the daemon refuses, a
+-- tree given as its NAR ('soAddSourceTree') and the derivation of an
+-- input trust has the daemon fetch among them, is refused with the lines
+-- of context its error carries as traces
 -- ("Nix.Store.Refusal"), which upstream's client prints above the
 -- message: the line that names a derivation the daemon's store checked
 -- and refused is one.
@@ -46,7 +50,9 @@
 -- below).  The other queries ('sqValidPaths', 'sqReferences', 'sqValidDerivers') root
 -- nothing, and the path a pinned fetch names is taken as held on an
 -- unrooted answer of 'sqValidPaths', as upstream's early exit for a
--- pinned fetch takes it.
+-- pinned fetch takes it.  Nor does the question an add of a file system
+-- object asks ('soAddSource'), as upstream's client's does not: the path
+-- it is asked of is not used again when the daemon holds it.
 --
 -- == Builds
 --
@@ -191,6 +197,7 @@ import Nix.Daemon.Client
     addIndirectRoot,
     addTempRoot,
     addToStore,
+    addToStoreNar,
     agreedVersion,
     buildPaths,
     buildPathsWithResults,
@@ -198,6 +205,7 @@ import Nix.Daemon.Client
     continueSession,
     ensurePath,
     findRoots,
+    isValidPath,
     newRelay,
     offeredVersion,
     openSession,
@@ -211,7 +219,7 @@ import Nix.Daemon.Client
   )
 import Nix.Daemon.Connection (Transport)
 import qualified Nix.Daemon.Dial as Dial
-import Nix.Daemon.Ops (AddToStoreRequest (..), ClientSettings (..), GCRequest (..), Repair (..), Substitute (..), unsetCores)
+import Nix.Daemon.Ops (AddToStoreRequest (..), CheckSigs (..), ClientSettings (..), GCRequest (..), Repair (..), Substitute (..), unsetCores)
 import Nix.Daemon.Protocol (BuildOutcome (..), BuildResult (..), DaemonError (..), DerivedPath (..), Failure (..), FailureStatus (DependencyFailed, NoSubstituters), GCAction (..), GCPaths (..), GCResult, KeyedBuildResult (..), OutputName (..), OutputsSpec (..), StderrMessage, UnkeyedValidPathInfo (..), ValidPathInfo (..), Verbosity (..), Version (..), featureDisableSetOptions, namedOutputs, narHashDigest, someOutputs)
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.DependencyGraph (DepNode (..))
@@ -226,6 +234,7 @@ import Nix.Store (drvReferences, readRecordedDerivations, sourceTreePath)
 import Nix.Store.CaseSensitive (CaseSensitivity, pathCaseHack, probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.GC (LinkRooting (..), makeOutLinkRoot)
+import Nix.Store.Import (SourceAdd, sourceAddInfo, sourceAddPath, withSourceAddNar)
 import Nix.Store.Ops (BuildStop (..), Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), evalWriteContents, madeAnotherPath, nothingToAdd)
 import Nix.Store.Path (StoreDir (..), StorePath (spName), defaultStoreDir, storePathToFilePath, storePathToText, storeTextToFilePath)
 import Nix.Store.Refusal (StoreRefusal (..), untracedRefusal)
@@ -708,6 +717,7 @@ daemonOps config session =
     { soQueries = StoreQueries {sqValidPaths = validAmong session, sqReferences = referencesOf session, sqValidDerivers = validDeriversOf session},
       soAddEvalObjects = addEvalObjects config session,
       soAddSourceTree = addSourceTree session,
+      soAddSource = addFromSource session,
       soBuild = buildRequested session,
       soEnsurePath = \path -> first buildStop <$> operate session (ensurePath path),
       soCheck = \drv outputs -> buildThrough session [DerivedBuilt drv (someOutputs (NE.map OutputName outputs))] Proto.BuildCheck,
@@ -825,6 +835,20 @@ addSourceTree session name refs entry = runExceptT $ do
   source <- liftIO (chunkSource [nar])
   info <- viaDaemon session (addToStore (AddToStoreRequest (TE.encodeUtf8 name) narMethod refs NoRepair) source)
   expected <$ when (vpiPath info /= expected) (throwError (untracedRefusal (madeAnotherPath (vpiPath info) expected)))
+
+-- | Add a file system object as 'soAddSource' says, as upstream's client
+-- adds an object it has read: the daemon is asked whether it holds the
+-- path, and when it does not, is sent the object's NAR with what the read
+-- made of it, its signatures checked, which the content address passes
+-- since it makes the path.  An object that can no longer be read fails
+-- the add with the failed access's words, whether it fails as the walk
+-- plans the archive or as the upload pulls a file.
+addFromSource :: StoreSession -> SourceAdd -> IO (Either StoreRefusal ())
+addFromSource session add = runExceptT $ do
+  held <- viaDaemon session (isValidPath (sourceAddPath add))
+  unless held $ do
+    sent <- liftIO (try (withSourceAddNar add (operate session . addToStoreNar (sourceAddInfo add) NoRepair CheckSigs)))
+    liftEither (either (Left . untracedRefusal . walkFailureText) (first opFailureRefusal) sent)
 
 -- | Add a tree as evaluation makes it, answering the path the daemon
 -- made, or its refusal with the lines of context its error carries.

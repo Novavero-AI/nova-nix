@@ -6,7 +6,10 @@
 -- itself ('importNar'), a dump made into the path its content address
 -- makes ('beginDumpAdd'), or a text with the references it names
 -- ('addTextToStore'), each held to upstream's checks before it becomes
--- valid, and refused in upstream's words.
+-- valid, and refused in upstream's words.  A file system object is read
+-- first for the path its content address makes ('readSourceAdd'), as
+-- upstream reads one it adds that way, and then imported as its NAR
+-- ('importSourceAdd'), or sent to a daemon as one.
 --
 -- A NAR is taken when one of the caller's keys signed its path's info, or
 -- when its content address and references make exactly its path, which
@@ -54,6 +57,16 @@ module Nix.Store.Import
     -- * Adding a text
     addTextToStore,
 
+    -- * Adding a file system object
+    SourceMethod (..),
+    parseSourceMethod,
+    SourceAdd,
+    readSourceAdd,
+    sourceAddPath,
+    sourceAddInfo,
+    withSourceAddNar,
+    importSourceAdd,
+
     -- * The checks
     checkDerivationOutputs,
 
@@ -79,12 +92,13 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Database.SQLite.Simple (SQLError)
-import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts, renderSignature)
+import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), NarHash, UnkeyedValidPathInfo (..), ValidPathInfo (..), contentAddressFromParts, narHashDigest, narHashFinalize, renderSignature)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), DerivationType (..), derivationType, drvExtension, drvFileDerivation, fixedOutputModulo, inputAddressed, inputAddressedModulo, readStoredDerivation)
-import Nix.ExperimentalFeature (noFeatures)
+import Nix.Eval.SourceError (openingFileMessage)
+import Nix.ExperimentalFeature (gitHashingFeature, noFeatures)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, fixedOutputReferences, hashAlgoRefusal, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, makeFixedOutputPathWithReferences, makeTextPath, sha256Digest)
 import Nix.Logger (Level (..), logTextAt)
-import Nix.Refusal (refusalText)
+import Nix.Refusal (Refusal (..), refusalText)
 import Nix.Store (AddressedPath (..), ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), RegistrationTime (..), SignatureRequirement (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, closeNarUnpack, endNar, feedNar, fingerprintNarInfo, isValid, moveNarUnpack, moveOutput, newNarUnpackSink, notContentAddressed, registerPath, registrationFor, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
 import Nix.Store.Access (NamePrefix (..), createPrivateDirectory)
 import Nix.Store.Exclusive (openNewBinaryFile)
@@ -95,10 +109,11 @@ import Nix.Store.Tree (clearTree, removeTree, writeNewFile)
 import Nix.Substituter (checkContentAddress)
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
+import qualified NovaCache.NAR.Stream as Stream
 import qualified NovaCache.Signing as Signing
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
-import System.IO (Handle, hClose)
+import System.IO (Handle, IOMode (ReadMode), hClose, withBinaryFile)
 import System.IO.Error (ioeGetErrorString, isUserError)
 import qualified System.OsPath as OP
 
@@ -400,16 +415,18 @@ endDumpAdd add = (runExceptT (untraced ending) >>= either (\refusal -> Left refu
       address <- maybe (throwError (refusalText noFeatures (hashAlgoRefusal (daAlgo add)))) pure (contentAddressFromParts (daMethod add) (daAlgo add) digest)
       pure (EndedDump add sp address archive)
 
--- | The path a dump's address makes, given the dump's hash, as
--- upstream's @makeFixedOutputPathFromCA@ makes it (store-dir-config.cc),
--- or upstream's refusal of the name.
+-- | The path a dump's address makes, given the dump's hash
+-- ('addressedPath').
 dumpPath :: DumpAdd -> BS.ByteString -> Either Text StorePath
-dumpPath add digest = case daMethod add of
+dumpPath add = addressedPath (daName add) (daMethod add) (daAlgo add) (daReferences add)
+
+-- | The path a content address makes, given the name, the method and the
+-- algorithm, the paths it refers to and the hash, as upstream makes the
+-- path of a content-addressed object, or upstream's refusal of the name.
+addressedPath :: Text -> ContentAddressMethod -> Text -> Set StorePath -> BS.ByteString -> Either Text StorePath
+addressedPath name method algo refs digest = case method of
   TextMethod -> first badStorePathText (makeTextPath name digest (Set.toAscList refs))
-  FixedMethod ingestion -> makeFixedOutputPathWithReferences name (daAlgo add) ingestion digest refs
-  where
-    name = daName add
-    refs = daReferences add
+  FixedMethod ingestion -> makeFixedOutputPathWithReferences name algo ingestion digest refs
 
 -- | Make an ended dump's path valid, under the path's lock, unless it is
 -- valid by then: the contents are moved to the path, the links a NAR
@@ -594,6 +611,210 @@ addTextToStore store name contents refs = runExceptT $ do
   pure sp
   where
     digest = sha256Digest contents
+
+-- ---------------------------------------------------------------------------
+-- Adding a file system object
+-- ---------------------------------------------------------------------------
+
+-- | A file system object read to be added to a store as the path its
+-- content address makes: where it is and the case hack its archive is read
+-- under, the path, the address, and the hash and size of its NAR, to which
+-- a store holds the archive it is sent.  Only 'readSourceAdd' makes one,
+-- so the path is the one the address makes.
+data SourceAdd = SourceAdd
+  { saSource :: !FilePath,
+    saCaseHack :: !NAR.CaseHack,
+    saPath :: !StorePath,
+    saAddress :: !ContentAddress,
+    saNarHash :: !NarHash,
+    saNarSize :: !Int
+  }
+  deriving (Eq, Show)
+
+-- | The method an object read for an add is addressed by: a content
+-- address's method, or git's hash of the object, which upstream addresses
+-- an object by only under an experimental feature, and nova-nix does not
+-- implement.
+data SourceMethod
+  = -- | A content address's method.
+    AddressedBy !ContentAddressMethod
+  | -- | Git's hash of the object.
+    GitAddressed
+  deriving (Eq, Show)
+
+-- | The method a name names, as upstream reads the name of one: @nar@,
+-- @flat@, @text@ and @git@, any other name refused in upstream's words.
+-- Upstream reads @git@ whatever its experimental features are, and needs
+-- the feature only where it makes the path ('readSourceAdd').
+parseSourceMethod :: Text -> Either Refusal SourceMethod
+parseSourceMethod = \case
+  "nar" -> Right (AddressedBy (FixedMethod NarIngestion))
+  "flat" -> Right (AddressedBy (FixedMethod FlatIngestion))
+  "text" -> Right (AddressedBy TextMethod)
+  "git" -> Right GitAddressed
+  other -> Left (Stated ("Unknown file ingestion method '" <> other <> "', expect `flat`, `nar`, or `git`"))
+
+-- | What the root of an object is.
+data SourceRoot = RootFile | RootDirectory | RootSymlink
+
+-- | Read the file system object at a path to add it to a store, given the
+-- case hack to read it under, the name of its store path, and the method
+-- and the algorithm it is addressed by, as upstream reads an object it
+-- adds this way: in one pass over its NAR, which is hashed with SHA-256
+-- and counted, the address takes the hash under the algorithm of the NAR
+-- for the recursive method, which is the NAR hash under SHA-256, and of
+-- the contents of the file the NAR holds for the flat and text methods.
+-- The object is read as it is, so a symlink at the path is a symlink.
+--
+-- What cannot be added is refused with why ('Refusal'), which a caller
+-- words under the experimental features its configuration enables, in
+-- the order upstream refuses it: an algorithm nova-nix does not hash with
+-- first; then a path that cannot be reached, as
+-- upstream's open of the object refuses it ('openingFileMessage'), a file
+-- that cannot be opened among them; a directory or a symlink the flat
+-- and text methods are given, as upstream's read of its bytes refuses it;
+-- and an entry below that cannot be read, in the words of the access that
+-- failed.  The rest is refused once the object is read, where upstream
+-- makes the path: a text hashed with an algorithm other than SHA-256,
+-- since a text's address is its SHA-256 hash ('addressAdmits'); git's
+-- hash, under an algorithm git does not hash with in upstream's words, and
+-- otherwise for its experimental feature ('gitAddressRefusal'); and a name
+-- the path cannot have, in upstream's words.
+readSourceAdd :: NAR.CaseHack -> Text -> SourceMethod -> Text -> FilePath -> IO (Either Refusal SourceAdd)
+readSourceAdd caseHack name method algo source = runExceptT $ do
+  hashing <- maybe (throwError (hashAlgoRefusal algo)) pure (hashInitWithAlgo algo)
+  root <- stated (ExceptT (openedRoot source))
+  case method of
+    GitAddressed -> archived const () *> throwError (gitAddressRefusal algo)
+    AddressedBy address -> do
+      (narHash, narSize, digest) <- case address of
+        FixedMethod NarIngestion
+          | algo == sha256Algo -> (\(narHash, narSize, ()) -> (narHash, narSize, narHashDigest narHash)) <$> archived const ()
+          | otherwise -> (\(narHash, narSize, archiveHashing) -> (narHash, narSize, hashFinalizeBytes archiveHashing)) <$> archived hashUpdateChunk hashing
+        _ -> do
+          stated (liftEither (fileRoot root))
+          (narHash, narSize, contents) <- archived feedContents (ContentsHashing hashing Stream.narStream)
+          (narHash,narSize,) <$> stated (liftEither (contentsDigest contents))
+      sp <- stated (liftEither (addressAdmits name address algo Set.empty *> addressedPath name address algo Set.empty digest))
+      addressed <- maybe (throwError (hashAlgoRefusal algo)) pure (contentAddressFromParts address algo digest)
+      pure (SourceAdd source caseHack sp addressed narHash narSize)
+  where
+    shown = T.pack source
+    stated :: ExceptT Text IO a -> ExceptT Refusal IO a
+    stated = withExceptT Stated
+    archived :: (a -> BS.ByteString -> a) -> a -> ExceptT Refusal IO (NarHash, Int, a)
+    archived step start = ExceptT ((Right <$> archiveRead caseHack source step start) `catch` \(err :: NAR.NarWalkError) -> pure (Left (Stated (T.pack (displayException err)))))
+    fileRoot = \case
+      RootFile -> Right ()
+      RootDirectory -> Left ("'" <> shown <> "' is not a regular file")
+      RootSymlink -> Left ("file '" <> shown <> "' is a symlink")
+
+-- | Why an object cannot be addressed by git's hash, as upstream refuses
+-- it where it makes the path: under an algorithm git does not hash with,
+-- in upstream's words, and otherwise for the experimental feature git's
+-- hash needs, which nova-nix does not implement.
+gitAddressRefusal :: Text -> Refusal
+gitAddressRefusal algo
+  | algo `elem` gitAlgorithms = NeedsFeature gitHashingFeature Nothing
+  | otherwise = Stated ("Git file ingestion must use SHA-1 or SHA-256 hash, but instead using: " <> algo)
+
+-- | The algorithms git hashes an object with.
+gitAlgorithms :: [Text]
+gitAlgorithms = ["sha1", sha256Algo]
+
+-- | The hash of the contents of the files an archive holds, taken as the
+-- archive's chunks are made, as upstream hashes the bytes of a file it
+-- adds by its contents: each chunk goes through the archive's parser, and
+-- each slice of a file's contents the parser reads goes to the hash.
+data ContentsHashing = ContentsHashing !IncrementalHash !(Stream.NarStep ())
+
+-- | Take the next chunk of an archive, the empty chunk for its end.
+feedContents :: ContentsHashing -> BS.ByteString -> ContentsHashing
+feedContents (ContentsHashing hashing step) chunk = case step of
+  Stream.NarAwait continue -> parsed hashing (continue chunk)
+  settled -> ContentsHashing hashing settled
+  where
+    parsed !taken = \case
+      Stream.NarYield (Stream.EventRegularChunk slice) next -> parsed (hashUpdateChunk taken slice) next
+      Stream.NarYield _ next -> parsed taken next
+      settled -> ContentsHashing taken settled
+
+-- | The hash of the contents once the archive has ended, or the parser's
+-- refusal of an archive it does not take.
+contentsDigest :: ContentsHashing -> Either Text BS.ByteString
+contentsDigest hashed = case feedContents hashed BS.empty of
+  ContentsHashing hashing (Stream.NarDone ()) -> Right (hashFinalizeBytes hashing)
+  ContentsHashing _ (Stream.NarFail reason) -> Left (T.pack reason)
+  ContentsHashing _ _ -> Left "the archive goes on past the end of its input"
+
+-- | What the root of an object is, its symlink not followed, and a file
+-- opened for reading as upstream opens the root of an object it reads, or
+-- upstream's refusal of a root it cannot reach.
+openedRoot :: FilePath -> IO (Either Text SourceRoot)
+openedRoot source =
+  try (Dir.pathIsSymbolicLink source) >>= \case
+    Left err -> pure (Left (openingFileMessage (T.pack source) err))
+    Right True -> pure (Right RootSymlink)
+    Right False ->
+      Dir.doesDirectoryExist source >>= \case
+        True -> pure (Right RootDirectory)
+        False -> either (Left . openingFileMessage (T.pack source)) (const (Right RootFile)) <$> try (withBinaryFile source ReadMode (const (pure ())))
+
+-- | The NAR hash and size of an object, and what a step over the archive's
+-- chunks makes from the start given, from one pass over the archive.
+archiveRead :: NAR.CaseHack -> FilePath -> (a -> BS.ByteString -> a) -> a -> IO (NarHash, Int, a)
+archiveRead caseHack source step start = ExecBit.withNarSource caseHack source (absorb Hash.hashInit 0 start)
+  where
+    absorb !narHashing !size !made pull = do
+      chunk <- pull
+      if BS.null chunk
+        then pure (narHashFinalize narHashing, size, made)
+        else absorb (Hash.hashUpdate narHashing chunk) (size + BS.length chunk) (step made chunk) pull
+
+-- | The store path an object read for an add is made valid at.
+sourceAddPath :: SourceAdd -> StorePath
+sourceAddPath = saPath
+
+-- | What an object read for an add claims of its path, as a store is sent
+-- it with its NAR: the hash and size of the NAR and the content address,
+-- with no deriver, no references, no signature and no registration time,
+-- since the address makes the path.
+sourceAddInfo :: SourceAdd -> ValidPathInfo
+sourceAddInfo add =
+  ValidPathInfo
+    (saPath add)
+    UnkeyedValidPathInfo
+      { upiDeriver = Nothing,
+        upiNarHash = saNarHash add,
+        upiReferences = Set.empty,
+        upiRegistrationTime = 0,
+        upiNarSize = fromIntegral (saNarSize add),
+        upiUltimate = False,
+        upiSignatures = Set.empty,
+        upiContentAddress = Just (saAddress add)
+      }
+
+-- | Run an action with the NAR of an object read for an add, as a chunk
+-- source that gives an empty chunk where the archive ends, read again
+-- from the object under the case hack it was read with.
+withSourceAddNar :: SourceAdd -> (IO BS.ByteString -> IO a) -> IO a
+withSourceAddNar add = ExecBit.withNarSource (saCaseHack add) (saSource add)
+
+-- | Add an object 'readSourceAdd' read to an open store, as upstream's
+-- store adds an object it has read: a valid path is passed over, the
+-- object not read again, and otherwise the object's NAR is imported as
+-- one a store is handed ('importNar'), held to the hash and size the read
+-- found and its tree to the content address, which makes the path, so no
+-- signature is asked for.  An object that can no longer be read is
+-- refused with the words of the access that failed.  A store upstream
+-- Nix's database may also manage is refused ("Nix.Store.Upstream").
+importSourceAdd :: Store -> SourceAdd -> IO (Either StoreRefusal ())
+importSourceAdd store add =
+  isValid store (saPath add) >>= \case
+    True -> pure (Right ())
+    False -> withSourceAddNar add (importNar store SignaturesNotRequired claim) `catch` \(err :: NAR.NarWalkError) -> pure (Left (untracedRefusal (T.pack (displayException err))))
+  where
+    claim = PathRegistration (saPath add) (Hash.formatNixHash (Hash.NixHash (narHashDigest (saNarHash add)))) (saNarSize add) Nothing [] NotUltimate Set.empty (Just (saAddress add)) RegisteredNow
 
 -- ---------------------------------------------------------------------------
 -- Derivations

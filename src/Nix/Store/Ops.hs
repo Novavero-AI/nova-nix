@@ -3,11 +3,12 @@
 
 -- | The store a command works against, as a record of its operations:
 -- what it holds, adding what an evaluation wrote, adding a tree by its
--- content, building, making a path valid, checking, and rooting an
--- out-link, and whether evaluation writes its trees in the store's
--- directory or hands each to the store ('EvalWrites').  A command runs
--- over the record rather than an open t'Nix.Store.Handle.Store', so it
--- runs as well over a store reached some other way
+-- content, adding a file system object read for its content address,
+-- building, making a path valid, checking, and rooting an out-link, and
+-- whether evaluation writes its trees in the store's directory or hands
+-- each to the store ('EvalWrites').  A command runs over the record rather
+-- than an open t'Nix.Store.Handle.Store', so it runs as well over a store
+-- reached some other way
 -- ("Nix.Daemon.ClientStore" reaches one through a daemon), and over a
 -- fake one in tests, in the pattern of "Nix.Realise"'s
 -- 'Nix.Realise.RealiseEffects'.
@@ -72,6 +73,7 @@ import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addOutLinkRoot, addS
 import Nix.Store.Access (checkStateDirectory)
 import Nix.Store.CaseSensitive (probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
+import Nix.Store.Import (SourceAdd, importSourceAdd)
 import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Refusal (StoreRefusal, untracedRefusal)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
@@ -144,6 +146,19 @@ data StoreOps m = StoreOps
     -- or why it was refused ('Nix.Store.addSourceTree'), under the lines
     -- of context a daemon's error carries.  A valid path is passed over.
     soAddSourceTree :: !(Text -> Set StorePath -> NAR.NarEntry -> m (Either StoreRefusal StorePath)),
+    -- | Add a file system object as the path its content address makes,
+    -- as 'Nix.Store.Import.readSourceAdd' read it, or say why the store
+    -- refused, under the lines of context a daemon's error carries.  A
+    -- path the store holds is passed over without the object being read
+    -- again, and another is made valid from the object's NAR, held to the
+    -- hash and size the read found and its tree to the content address.
+    -- The local store imports the NAR as it imports one it is handed
+    -- ('Nix.Store.Import.importSourceAdd'), and a store reached through a
+    -- daemon asks the daemon whether it holds the path and, when it does
+    -- not, sends it the NAR with what the read made of it.  An object that
+    -- can no longer be read is refused with the words of the access that
+    -- failed.
+    soAddSource :: !(SourceAdd -> m (Either StoreRefusal ())),
     -- | Realise each derivation for the outputs a request names, with the
     -- message and status of a build that stops.
     soBuild :: !([(StorePath, Set Text)] -> m (Either BuildStop ())),
@@ -250,7 +265,8 @@ madeAnotherPath made computed = "the store added '" <> storePathToText defaultSt
 -- An add, a build, a check or the rooting of an out-link in a store
 -- upstream Nix's database may also manage is refused before the store is
 -- opened, since opening it would make this store's database there
--- ("Nix.Store.Upstream").  Under 'RefuseSubstitution' a build there opens
+-- ("Nix.Store.Upstream"); an add of a file system object there is refused
+-- whatever the store holds.  Under 'RefuseSubstitution' a build there opens
 -- nothing and refuses only what it would build ('realiseWithoutWriting'),
 -- so a substitution is refused in upstream's read-only words first.  An
 -- ensure there opens nothing: a path whose tree is there is valid, and any
@@ -282,6 +298,7 @@ withLocalStore logger config action = withOpenedOnFirstUse (openStore logger dir
               refusing >>= \case
                 Nothing -> useStore >>= \store -> addSourceTree store name refs entry
                 Just reason -> heldSourceTree dir reason name refs entry,
+          soAddSource = \add -> refusing >>= maybe (useStore >>= (`importSourceAdd` add)) (pure . Left . untracedRefusal),
           soBuild = \requests ->
             refusing >>= \case
               Nothing -> useStore >>= \store -> buildRequests config store requests

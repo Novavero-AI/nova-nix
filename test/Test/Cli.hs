@@ -9,6 +9,7 @@ module Test.Cli
     testExecWrapperCLI,
     testUncaughtIOFailureCLI,
     testClosedStdoutCLI,
+    testStoreAddCLI,
     testKeyCLI,
     testEvalOutputCLI,
     testSourceLineEndingsCLI,
@@ -100,6 +101,7 @@ import Nix.Parser (ParseWarning (..), renderParseWarning)
 import qualified Nix.Profile.Generation as Gen
 import Nix.Store (Store (..), addToStore, canonicalStoreDir, canonicalizeMetadata, closeStore, gcRootsDir, isValid, openStore, pathLockFilePath)
 import Nix.Store.Access (ConfigPlace (..))
+import Nix.Store.DB (queryAllValidPaths)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (executablePermissions, readOnlyPermissions)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePathBaseName, storePathBasename, storePathToFilePath, storePathToText)
@@ -1064,6 +1066,242 @@ testClosedStdoutCLI = do
           left <- filterM (Dir.doesPathExist . (store </>)) doomed
           pure (assertEqual "status, stderr and what is left" (ExitSuccess, ["finding garbage collector roots..."], []) (code, err, left))
       ]
+
+-- | @store add@ and @store add-fixed@ through the binary, in a store opened
+-- directly and through a daemon that does not trust its client.  Each form
+-- adds what it names at the path a fixed output of the same name, method
+-- and hash has, which 'makeFixedOutputPath' and the evaluated @outPath@ of
+-- such a derivation agree on, and prints it under the store's directory:
+-- a file's bytes or a tree's NAR, under each algorithm.  @store add@ names
+-- the path after the last component of what it adds, or as @--name@ says,
+-- and with @--dry-run@ adds nothing; @store add-fixed@ drops the separators
+-- after the last component.  The tree is upstream's documented example,
+-- whose path its manual gives.  A path that cannot be opened is refused in
+-- upstream's words, made absolute against the working directory, and so
+-- are an algorithm and a method upstream does not know, each flag's value
+-- as the flag is read, so the first on the command line is the one
+-- refused; git's hash and a text under another algorithm than SHA-256 are
+-- refused once the path is read, as upstream refuses them where it makes
+-- the path, so a path that is not there is refused first; and no refusal
+-- adds anything.  A derivation shaped as nixpkgs' @requireFile@ makes one,
+-- a fixed output whose builder only says where to get the file, fails to
+-- build until the file is added, and then builds without its builder
+-- running.
+testStoreAddCLI :: IO [Bool]
+testStoreAddCLI = withTestShell $ \shell -> do
+  putStrLn "cli/store-add"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nn-sa"
+      files = root </> "files"
+      installerBytes = "an installer nothing can download\n"
+      installer = files </> "installer.bin"
+      other = files </> "other.bin"
+      otherBytes = "another file\n"
+      -- Upstream's manual adds this tree with nix store add and prints
+      -- the path that follows.
+      tree = files </> "dir"
+      treeNar = NAR.serialise (NAR.NarDirectory [("bar", NAR.NarRegular False "foo\n")])
+      documentedTree = "6pmjx56pm94n66n4qw1nff0y1crm8nqg-dir"
+      store = root </> "store"
+      quiet = noCachesConfig <> "sandbox = false\n"
+  ambient <- isolatedStoreEnvironment root
+  exe <- builtExecutable
+  let environment = ("NIX_CONFIG", quiet) : filter ((/= "NIX_CONFIG") . fst) ambient
+      runIn dir args = do
+        (code, out, err) <- Proc.readCreateProcessWithExitCode ((Proc.proc exe args) {Proc.env = Just environment, Proc.cwd = Just dir}) ""
+        pure (code, lines (filter (/= '\r') out), filter (/= '\r') err)
+      run = runIn files
+      named name algo method digest = either (const "") (T.unpack . storePathBasename) (makeFixedOutputPath name algo method digest)
+      digestOf algo bytes = fromMaybe BS.empty (Hash.rawHashWithAlgo algo bytes)
+      flat name algo bytes = named name algo FlatIngestion (digestOf algo bytes)
+      recursive name algo nar = named name algo NarIngestion (digestOf algo nar)
+      fileNar bytes = NAR.serialise (NAR.NarRegular False bytes)
+      printedNames (code, out, err) = (code, map takeFileName out, err)
+      -- A fixed output of the name, method and hash given, built by a
+      -- builder that fails saying where to get the file, as the
+      -- derivations nixpkgs' requireFile makes are.
+      requireFile name mode algo digest =
+        "derivation { name = \""
+          <> name
+          <> "\"; system = builtins.currentSystem; builder = "
+          <> T.unpack (nixQuotedPath (T.unpack shell))
+          <> "; args = [ \"-c\" \"echo 'Add "
+          <> name
+          <> " to the store with store add-fixed' >&2; exit 1\" ]; outputHashMode = \""
+          <> mode
+          <> "\"; outputHashAlgo = \""
+          <> T.unpack algo
+          <> "\"; outputHash = \""
+          <> T.unpack (Hash.bytesToHexText digest)
+          <> "\"; preferLocalBuild = true; allowSubstitutes = false; }"
+      outPathOf expression = run ["eval", "--store", store, "--raw", "--expr", "(" <> expression <> ").outPath"]
+      validIn dir names = bracket (openStore testLogger (StoreDir dir)) closeStore $ \opened -> traverse (traverse (isValid opened) . parseStorePathBaseName . T.pack) names
+      everyValidIn dir = bracket (openStore testLogger (StoreDir dir)) closeStore (queryAllValidPaths . stDB)
+      -- Each form's flags, what it names, and the path it adds that
+      -- object at, with the outputHashMode, algorithm and hash of the
+      -- fixed output whose path that is.
+      forms =
+        [ ("a file's bytes under SHA-256", [], installer, flat "installer.bin" "sha256" installerBytes, "flat", "sha256", digestOf "sha256" installerBytes),
+          ("a file's bytes under SHA-1", [], installer, flat "installer.bin" "sha1" installerBytes, "flat", "sha1", digestOf "sha1" installerBytes),
+          ("a file's bytes under MD5", [], installer, flat "installer.bin" "md5" installerBytes, "flat", "md5", digestOf "md5" installerBytes),
+          ("a file's NAR under SHA-512", ["--recursive"], installer, recursive "installer.bin" "sha512" (fileNar installerBytes), "recursive", "sha512", digestOf "sha512" (fileNar installerBytes)),
+          ("a tree's NAR under SHA-256", ["--recursive"], tree, documentedTree, "recursive", "sha256", digestOf "sha256" treeNar)
+        ]
+  bracket_
+    ( do
+        forceRemoveIfExists root
+        createDirectoryIfMissing True tree
+        BS.writeFile installer installerBytes
+        BS.writeFile other otherBytes
+        BS.writeFile (tree </> "bar") "foo\n"
+    )
+    (forceRemoveIfExists root)
+    $ do
+      -- The store's own spelling of its directory, which a printed path
+      -- is under.
+      canonicalStore <- unStoreDir <$> canonicalStoreDir (StoreDir store)
+      canonicalFiles <- canonicalizePath files
+      sequence
+        [ runTestM "store add-fixed adds a file's bytes, or with --recursive its NAR, under each algorithm, at the path a fixed output with that hash has, and prints it under the store's directory" $ do
+            results <- for forms $ \(label, flags, source, expected, mode, algo, digest) -> do
+              added <- run (["store", "add-fixed", "--store", store] ++ flags ++ [T.unpack algo, source])
+              evaluated <- outPathOf (requireFile (takeFileName source) mode algo digest)
+              pure (label, added, expected, evaluated)
+            valid <- validIn store [expected | (_, _, expected, _) <- results]
+            pure $
+              allFailures
+                [ assertEqual label (ExitSuccess, [canonicalStore </> expected], "", [expected]) (code, out, err, map takeFileName evaluatedOut)
+                | (label, (code, out, err), expected, (_, evaluatedOut, _)) <- results
+                ]
+                `andThen` assertEqual "each is valid" (map (const (Just True)) forms) valid
+                `andThen` assertEqual "the documented tree's path" documentedTree (recursive "dir" "sha256" treeNar),
+          runTestM "store add-fixed adds each path in order, prints each, and names one for its last component with the separators after it dropped" $ do
+            both <- printedNames <$> run ["store", "add-fixed", "--store", store, "sha256", installer, "other.bin"]
+            slashed <- printedNames <$> run ["store", "add-fixed", "--store", store, "--recursive", "sha256", "dir/"]
+            pure $
+              assertEqual "two paths" (ExitSuccess, [flat "installer.bin" "sha256" installerBytes, flat "other.bin" "sha256" otherBytes], "") both
+                `andThen` assertEqual "a trailing separator" (ExitSuccess, [documentedTree], "") slashed,
+          runTestM "store add adds what is at a path as its NAR under SHA-256, as --mode, --hash-algo and --name say, and with --dry-run only prints the path" $ do
+            plain <- run ["store", "add", "--store", store, "./dir"]
+            renamed <- printedNames <$> run ["store", "add", "--store", store, "--mode", "flat", "--hash-algo", "sha1", "-n", "renamed", installer]
+            text <- printedNames <$> run ["store", "add", "--store", store, "--mode", "text", "installer.bin"]
+            dryRun <- printedNames <$> run ["store", "add", "--store", store, "--dry-run", "--hash-algo", "sha512", "--name", "dry", "dir"]
+            unnamed <- run ["store", "add", "--store", store, "dir/"]
+            let renamedPath = flat "renamed" "sha1" installerBytes
+                textPath = either (const "") (T.unpack . storePathBasename) (makeTextPath "installer.bin" (sha256Digest installerBytes) [])
+                dryPath = recursive "dry" "sha512" treeNar
+                (unnamedCode, unnamedOut, unnamedErr) = unnamed
+            valid <- validIn store [documentedTree, renamedPath, textPath, dryPath]
+            pure $
+              allFailures
+                [ assertEqual "the default, the tree upstream's manual adds" (ExitSuccess, [canonicalStore </> documentedTree], "") plain,
+                  assertEqual "flat, SHA-1 and a name" (ExitSuccess, [renamedPath], "") renamed,
+                  assertEqual "text" (ExitSuccess, [textPath], "") text,
+                  assertEqual "--dry-run" (ExitSuccess, [dryPath], "") dryRun,
+                  assertEqual "a path whose last component is empty names nothing" (ExitFailure 1, [], True) (unnamedCode, unnamedOut, "name must not be empty\n" `isSuffixOf` unnamedErr),
+                  assertEqual "valid but for the dry run's" [Just True, Just True, Just True, Just False] valid
+                ],
+          runTestM "a path that cannot be opened, an algorithm, a method and an object the method cannot read are refused in upstream's words and in upstream's order, and nothing is added" $ do
+            validBefore <- everyValidIn store
+            missingRelative <- run ["store", "add-fixed", "--store", store, "sha256", "missing"]
+            missingAbsolute <- run ["store", "add", "--store", store, files </> "missing"]
+            algorithm <- run ["store", "add-fixed", "--store", store, "sha3", installer]
+            blake <- run ["store", "add", "--store", store, "--hash-algo", "blake3", installer]
+            method <- run ["store", "add", "--store", store, "--mode", "fixed", installer]
+            directory <- run ["store", "add", "--store", store, "--mode", "flat", tree]
+            directoryDryRun <- run ["store", "add", "--store", store, "--dry-run", "--mode", "flat", tree]
+            directoryFixed <- run ["store", "add-fixed", "--store", store, "sha256", tree]
+            -- Each flag's value is read as the flag is, so the first value
+            -- refused is refused whatever follows it, and a later value of
+            -- the same flag does not take its place.
+            repeatedMethod <- run ["store", "add", "--store", store, "--mode", "fixed", "--mode", "nar", installer]
+            repeatedAlgorithm <- run ["store", "add", "--store", store, "--hash-algo", "sha3", "--hash-algo", "sha256", installer]
+            algorithmFirst <- run ["store", "add", "--store", store, "--hash-algo", "sha3", "--mode", "fixed", installer]
+            methodBeforeExtra <- run ["store", "add", "--store", store, "--mode", "fixed", installer, "other.bin"]
+            -- Git's hash and a text's algorithm are refused where the path
+            -- is made, once what is at the path is read.
+            gitMissing <- run ["store", "add", "--store", store, "--mode", "git", files </> "missing"]
+            git <- run ["store", "add", "--store", store, "--mode", "git", installer]
+            gitMd5 <- run ["store", "add", "--store", store, "--mode", "git", "--hash-algo", "md5", installer]
+            textMd5Missing <- run ["store", "add", "--store", store, "--mode", "text", "--hash-algo", "md5", files </> "missing"]
+            textMd5 <- run ["store", "add", "--store", store, "--mode", "text", "--hash-algo", "md5", installer]
+            validAfter <- everyValidIn store
+            let opening path (code, out, err) = (code, out, ("error: opening file \"" <> path <> "\": ") `isPrefixOf` err)
+                unknownMethod = "error: Unknown file ingestion method 'fixed', expect `flat`, `nar`, or `git`\n"
+                unknownAlgorithm = "error: unknown hash algorithm 'sha3', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'\n"
+                -- The working directory a relative path is made absolute
+                -- against is the one the system gives, which on Windows
+                -- may spell the directory otherwise than the test does.
+                relative =
+                  [ assertEqual "store add-fixed of a relative path not there" (ExitFailure 1, [], "error: opening file \"" <> canonicalFiles </> "missing\": No such file or directory\n") missingRelative
+                  | SI.os /= "mingw32"
+                  ]
+            pure . allFailures $
+              relative
+                ++ [ assertEqual "store add of a path not there" (ExitFailure 1, [], True) (opening (files </> "missing") missingAbsolute),
+                     assertEqual "an algorithm upstream does not know" (ExitFailure 1, [], unknownAlgorithm) algorithm,
+                     assertEqual "blake3, which needs an experimental feature" (ExitFailure 1, [], "error: experimental Nix feature 'blake3-hashes' is disabled; add '--extra-experimental-features blake3-hashes' to enable it\n") blake,
+                     assertEqual "a method upstream does not know" (ExitFailure 1, [], unknownMethod) method,
+                     assertEqual "store add of a directory as a file's bytes" (ExitFailure 1, [], "error: '" <> tree <> "' is not a regular file\n") directory,
+                     assertEqual "store add --dry-run of a directory as a file's bytes" (ExitFailure 1, [], "error: '" <> tree <> "' is not a regular file\n") directoryDryRun,
+                     assertEqual "store add-fixed of a directory as a file's bytes" (ExitFailure 1, [], "error: '" <> tree <> "' is not a regular file\n") directoryFixed,
+                     assertEqual "a method refused, then a method that is valid" (ExitFailure 1, [], unknownMethod) repeatedMethod,
+                     assertEqual "an algorithm refused, then an algorithm that is valid" (ExitFailure 1, [], unknownAlgorithm) repeatedAlgorithm,
+                     assertEqual "an algorithm refused before a method that is not valid" (ExitFailure 1, [], unknownAlgorithm) algorithmFirst,
+                     assertEqual "a method refused before a second path" (ExitFailure 1, [], unknownMethod) methodBeforeExtra,
+                     assertEqual "git's hash of a path not there" (ExitFailure 1, [], True) (opening (files </> "missing") gitMissing),
+                     assertEqual "git's hash, which needs an experimental feature" (ExitFailure 1, [], "error: experimental Nix feature 'git-hashing' is disabled; add '--extra-experimental-features git-hashing' to enable it\n") git,
+                     assertEqual "git's hash under MD5" (ExitFailure 1, [], "error: Git file ingestion must use SHA-1 or SHA-256 hash, but instead using: md5\n") gitMd5,
+                     assertEqual "a text under MD5 of a path not there" (ExitFailure 1, [], True) (opening (files </> "missing") textMd5Missing),
+                     assertEqual "a text under MD5" (ExitFailure 1, [], "error: cannot add 'installer.bin' as a text hashed with md5: a text's content address is its sha256 hash\n") textMd5,
+                     assertEqual "the valid paths" validBefore validAfter
+                   ],
+          runTestM "a derivation shaped as nixpkgs' requireFile makes one fails to build until its file is added, and then builds without its builder" $ do
+            let expression = requireFile "installer.bin" "flat" "sha256" (digestOf "sha256" installerBytes)
+                fresh = root </> "required"
+            before <- run ["build", "--no-out-link", "--store", fresh, "--expr", expression]
+            added <- run ["store", "add-fixed", "--store", fresh, "sha256", installer]
+            after <- run ["build", "--no-out-link", "--store", fresh, "--expr", expression]
+            let (beforeCode, beforeOut, beforeErr) = before
+                (_, addedOut, _) = added
+                (afterCode, afterOut, afterErr) = after
+            stored <- traverse (BS.readFile . (fresh </>) . takeFileName) (listToMaybe addedOut)
+            pure $
+              assertEqual "before the add" (ExitFailure 1, [], True) (beforeCode, beforeOut, "Add installer.bin to the store with store add-fixed" `isInfixOf` beforeErr)
+                `andThen` assertEqual "the add" (ExitSuccess, 1) (let (code, out, _) = added in (code, length out))
+                `andThen` assertEqual "after the add, the path the add printed, and no builder ran" (ExitSuccess, addedOut, False) (afterCode, afterOut, "store add-fixed" `isInfixOf` afterErr)
+                `andThen` assertEqual "the output's bytes" (Just installerBytes) stored,
+          runTestM "through a daemon that does not trust the client, store add-fixed and store add add at the same paths, an add of a path the daemon holds succeeds, store add's --store is sent as the store setting, and a requireFile derivation builds once its file is added" $ do
+            let dir = root </> "d"
+                expression = requireFile "installer.bin" "flat" "sha256" (digestOf "sha256" installerBytes)
+            outcome <- withDaemonProcess exe environment dir "--force-untrusted" $ \address -> do
+              let through = ["--store", "unix://" <> address]
+              before <- run (["build", "--no-out-link"] ++ through ++ ["--expr", expression])
+              fixed <- printedNames <$> run (["store", "add-fixed"] ++ through ++ ["sha256", installer])
+              again <- printedNames <$> run (["store", "add-fixed"] ++ through ++ ["sha256", installer])
+              treeAdded <- printedNames <$> run (["store", "add"] ++ through ++ ["dir"])
+              after <- printedNames <$> run (["build", "--no-out-link"] ++ through ++ ["--expr", expression])
+              pure (before, fixed, again, treeAdded, after)
+            case outcome of
+              Left problem -> pure (Fail problem)
+              Right ((beforeCode, beforeOut, _), fixed, again, treeAdded, after) -> do
+                let flatPath = flat "installer.bin" "sha256" installerBytes
+                    -- store add models nix store add, whose --store sets
+                    -- the store setting, which the daemon ignores from a
+                    -- client it does not trust; add-fixed's only gives
+                    -- the setting a value, so it is not sent.
+                    sentStore (code, out, err) = (code, out, "ignoring the client-specified setting 'store', because it is a restricted setting and you are not a trusted user" `isInfixOf` err)
+                valid <- validIn (dir </> "store") [flatPath, documentedTree]
+                pure $
+                  allFailures
+                    [ assertEqual "before the add" (ExitFailure 1, []) (beforeCode, beforeOut),
+                      assertEqual "store add-fixed" (ExitSuccess, [flatPath], False) (sentStore fixed),
+                      assertEqual "the same add again" (ExitSuccess, [flatPath], False) (sentStore again),
+                      assertEqual "store add" (ExitSuccess, [documentedTree], True) (sentStore treeAdded),
+                      assertEqual "the build after the add" (ExitSuccess, [flatPath]) (let (code, out, _) = after in (code, out)),
+                      assertEqual "valid in the daemon's store" [Just True, Just True] valid
+                    ]
+        ]
 
 -- | @key generate-secret@ and @key convert-secret-to-public@ through the
 -- binary: the bytes each writes, with no line feed after them, the
@@ -4366,8 +4604,10 @@ globalAnswer flagName = case flagName of
   Ref.VersionFlag -> Just Cli.CmdVersion
   _ -> Nothing
 
--- | A value for each value a flag needs, which the parser accepts
--- unchecked: one for each name its entry gives outside brackets.
+-- | A value for each value a flag needs: one for each name its entry
+-- gives outside brackets.  Most flags take it unchecked; one whose value
+-- the parser reads as it reads the flag, as @store add@'s @--mode@ and
+-- @--hash-algo@, refuses it, which still selects the command.
 cliValue :: Ref.FlagEntry -> [String]
 cliValue entry = maybe [] (map (const "value") . filter (not . ("[" `T.isPrefixOf`)) . T.words) (Ref.flagArgument entry)
 
@@ -4401,6 +4641,8 @@ cliOperands name flagName = case name of
   Ref.TrustCommand -> expression
   Ref.DerivationShowCommand -> expression
   Ref.PushCommand -> ["--cache", "https://cache.example.org", "hash-name"]
+  Ref.StoreAddCommand -> ["file"]
+  Ref.StoreAddFixedCommand -> ["sha256", "file"]
   Ref.StoreDeleteCommand -> ["hash-name"]
   Ref.StoreGcCommand -> []
   Ref.ProfileAddCommand -> expression
@@ -4428,6 +4670,8 @@ cliSelects name parsed = case (name, parsed) of
   (Ref.TrustCommand, Cli.CmdTrust {}) -> True
   (Ref.DerivationShowCommand, Cli.CmdDerivationShow {}) -> True
   (Ref.PushCommand, Cli.CmdPush _) -> True
+  (Ref.StoreAddCommand, Cli.CmdStoreAdd _) -> True
+  (Ref.StoreAddFixedCommand, Cli.CmdStoreAddFixed {}) -> True
   (Ref.StoreDeleteCommand, Cli.CmdStoreDelete _) -> True
   (Ref.StoreGcCommand, Cli.CmdStoreGc _) -> True
   (Ref.ProfileAddCommand, Cli.CmdProfileAdd {}) -> True
