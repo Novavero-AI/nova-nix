@@ -170,6 +170,7 @@ library
     Nix.Daemon.LocalStore
     Nix.Daemon.NetworkRule
     Nix.Daemon.Ops
+    Nix.Daemon.Pipe
     Nix.Daemon.Protocol
     Nix.Daemon.Service
     Nix.Daemon.ServiceInstall
@@ -332,8 +333,6 @@ library
   if os(windows)
     build-depends:
         Win32             >= 2.12 && < 2.15
-    exposed-modules:
-        Nix.Daemon.Pipe
     other-modules:
         Nix.Store.Node
         Nix.Store.NodeTree
