@@ -50,7 +50,6 @@ module Nix.Builder.Sandbox.Spawn
     HelperRun (..),
     runHelper,
     runHelperWith,
-    closesInheritedDescriptors,
     helperEndSeconds,
 
     -- * The chroot
@@ -85,6 +84,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Nix.Builder.Log (openLogPipe, streamBuildLog)
 import Nix.Logger (Logger, logWarning)
+import qualified Nix.Process as Process
 import System.Exit (ExitCode (..))
 import System.IO (Handle, hClose, hFlush)
 import System.IO.Unsafe (unsafePerformIO)
@@ -168,13 +168,12 @@ sandboxAvailability helper = case (hostSandboxBackend, helper) of
           answer <- probe path
           pure (either (const state) (\passed -> state {psPassed = Set.insert passed (psPassed state)}) answer, answer)
 
--- | Run the helper's probe, with no descriptor of this process past its
--- standard ones, as a run of it starts ('closesInheritedDescriptors'), and
+-- | Run the helper's probe, started as a run of it is ("Nix.Process"), and
 -- with no console and in the helper's own folder, as a run of it has
 -- ('runHelperWith', 'helperDirectory').
 probe :: FilePath -> IO (Either Unavailability FilePath)
 probe helper = do
-  ran <- try (Proc.readCreateProcessWithExitCode ((Proc.proc helper [helperProbeVerb]) {Proc.cwd = helperFolder helper, Proc.env = Just [], Proc.close_fds = closesInheritedDescriptors, Proc.detach_console = True}) "")
+  ran <- try (Process.readCreateProcessWithExitCode ((Proc.proc helper [helperProbeVerb]) {Proc.cwd = helperFolder helper, Proc.env = Just [], Proc.detach_console = True}) "")
   pure $ case ran of
     Left (failure :: IOException) -> Left (HelperUnrunnable (T.pack (show failure)))
     Right (ExitSuccess, "", _) -> Right helper
@@ -228,6 +227,15 @@ data HelperRun = HelperRun
 -- the helper copies into the log, so the log ends when the helper does.
 -- The status is read once the log ends and the helper is gone, since it
 -- holds at most one short record, which the pipe buffers.
+--
+-- The helper starts, for a run and for its probe, with no descriptor of
+-- this process past its standard ones ("Nix.Process").  The builder it
+-- runs closes them before its exec, as upstream's child does, but the
+-- helper itself runs for the whole build, and a descriptor it held would
+-- keep what it names open: a daemon client's socket, which its client
+-- would then not see closed when the daemon closes its end, or another
+-- build's log, which would not end when that build's builder does.  On
+-- Windows the process library starts it as it is.
 --
 -- Whatever ends the run early, an interrupt included, the end of the log
 -- this reads is closed first, so that a helper or builder writing to the
@@ -300,7 +308,6 @@ runHelperWith logger helper planFor workDir command =
           Proc.env = Just [],
           Proc.std_out = Proc.CreatePipe,
           Proc.std_err = Proc.UseHandle toLog,
-          Proc.close_fds = closesInheritedDescriptors,
           Proc.detach_console = True
         }
     closePipe (fromBuilder, toLog) = hClose fromBuilder *> hClose toLog
@@ -419,7 +426,7 @@ startHelper :: Proc.CreateProcess -> IO StartedHelper
 #if defined(linux_HOST_OS)
 startHelper spec =
   E.bracketOnError makeLifeline closeLifeline $ \(lifeline, planIn, helperIn) -> do
-    (_, stdoutEnd, _, process) <- Proc.createProcess spec {Proc.std_in = Proc.UseHandle helperIn}
+    (_, stdoutEnd, _, process) <- Process.createProcess spec {Proc.std_in = Proc.UseHandle helperIn}
     ended <- newEmptyMVar
     -- A watch that fails while the helper runs has it end the build, so
     -- that the failure is not kept until the builder ends by itself.
@@ -502,26 +509,8 @@ foreign import ccall unsafe "nn_lifeline.h nn_builder_kill"
   c_nn_builder_kill :: CInt -> IO CInt
 #else
 startHelper spec = do
-  (stdinEnd, stdoutEnd, _, process) <- Proc.createProcess spec {Proc.std_in = Proc.CreatePipe}
+  (stdinEnd, stdoutEnd, _, process) <- Process.createProcess spec {Proc.std_in = Proc.CreatePipe}
   pure (StartedHelper stdinEnd stdoutEnd process (pure (Right ())))
-#endif
-
--- | Whether a program nova-nix starts closes every descriptor past its
--- standard ones as it starts: the helper, for a run and for its probe, and
--- each program the evaluator runs, as upstream 2.36.0 starts each program
--- it runs (@spawnProgram@ in processes.cc).  The builder it runs
--- closes them before its exec, as upstream's child does, but the helper
--- itself runs for the whole build, and a descriptor it held would keep
--- what it names open: a daemon client's socket, which its client would
--- then not see closed when the daemon closes its end, or another build's
--- log, which would not end when that build's builder does.  On Windows
--- the process library closes them only when the standard handles are
--- inherited, which the helper's are not.
-closesInheritedDescriptors :: Bool
-#if defined(mingw32_HOST_OS)
-closesInheritedDescriptors = False
-#else
-closesInheritedDescriptors = True
 #endif
 
 -- | The helper's verbs: run a builder, and check that this system can

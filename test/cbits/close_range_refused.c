@@ -1,10 +1,12 @@
 /*
- * A builder's start on a Linux kernel that refuses close_range, as one
- * before Linux 5.9 or a container's filter does, so that the child which
- * starts the builder finds the descriptors to close by reading
- * /proc/self/fd.  The test's own child refuses itself the call, holds
- * more descriptors than one read of that directory names, numbered past
- * its soft limit on open files, and starts ls on /dev/fd as a builder.
+ * A builder's start, and the start of another program, on a Linux kernel
+ * that refuses close_range, as one before Linux 5.9 or a container's
+ * filter does, so that the child which starts the program finds the
+ * descriptors to close by reading /proc/self/fd.  The test's own child
+ * refuses itself the call, holds more descriptors than one read of that
+ * directory names, numbered past its soft limit on open files, and starts
+ * ls on /dev/fd, as a builder or as another program.  The refusal is also
+ * what the count of a child's closes (close_calls.c) puts on.
  */
 
 /* glibc declares syscall only past strict C99. */
@@ -27,6 +29,7 @@
 
 #include "nn_buildusers.h"
 #include "nn_filter.h"
+#include "nn_process.h"
 
 /* close_range is newer than some kernel headers, and has one number on
  * every architecture. */
@@ -49,16 +52,35 @@
 static const struct sock_filter refuse_close_range[] = {LOAD(CALL_NUMBER), IF_EQUAL(CLOSE_RANGE, 0, 1),
                                                         REFUSE(ENOSYS), ANSWER(SECCOMP_RET_ALLOW)};
 
-/* The test's child: refuse close_range, hold the descriptors, start ls as
- * a builder writing to LISTING_PATH, and end as CHILD_LISTED once it has
- * listed.  It is forked from the threaded runtime, so it makes only
- * async-signal-safe calls. */
-static void list_without_close_range(const char *listing_path)
+/* How the test's child starts ls: as a builder (nn_buildusers.c), or as
+ * another program (nn_process.c). */
+enum start_kind { START_BUILDER, START_PROGRAM };
+
+/* Put on the calling process, for the rest of its life, a filter that
+ * answers close_range with ENOSYS, and check that the call is refused.
+ * Answers 1 once it is, 0 where the kernel takes no filter, and -1 where
+ * the call is still answered otherwise.  For a child forked from the
+ * threaded runtime: it makes only async-signal-safe calls. */
+int nova_test_refuse_close_range(void)
 {
     /* The kernel copies the program and writes nothing to it, though the
      * field that names it is not const. */
     const struct sock_fprog program = {sizeof refuse_close_range / sizeof refuse_close_range[0],
                                        (struct sock_filter *)refuse_close_range};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program, 0, 0) < 0)
+        return 0;
+    return syscall(CLOSE_RANGE, ~0U, ~0U, 0U) < 0 && errno == ENOSYS ? 1 : -1;
+}
+
+/* The test's child: refuse close_range, hold the descriptors, start ls as
+ * KIND says, writing to LISTING_PATH, and end as CHILD_LISTED once it has
+ * listed.  It is forked from the threaded runtime, so it takes no lock
+ * another thread may have held at the fork but the allocator's, which the
+ * start of another program takes to allocate the shell's arguments:
+ * glibc's fork holds the allocator's locks across the fork and makes them
+ * anew in the child, so the child of a threaded process may allocate. */
+static void list_without_close_range(const char *listing_path, enum start_kind kind)
+{
     static char name[] = "ls";
     static char directory[] = "/dev/fd/";
     char *arguments[] = {name, directory, NULL};
@@ -67,17 +89,19 @@ static void list_without_close_range(const char *listing_path)
     int null_fd;
     int output;
     int i;
-    int builder;
+    int started;
     int step;
+    const char *failed;
     int status;
 
     if (getrlimit(RLIMIT_NOFILE, &limit) < 0
         || (limit.rlim_max != RLIM_INFINITY && limit.rlim_max < (rlim_t)(FIRST_HELD + HELD_COUNT)))
         _exit(CHILD_UNTESTABLE);
-    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program, 0, 0) < 0)
-        _exit(CHILD_UNTESTABLE);
-    if (syscall(CLOSE_RANGE, ~0U, ~0U, 0U) == 0 || errno != ENOSYS)
-        _exit(CHILD_FAILED);
+    switch (nova_test_refuse_close_range()) {
+    case 1: break;
+    case 0: _exit(CHILD_UNTESTABLE);
+    default: _exit(CHILD_FAILED);
+    }
 
     output = open(listing_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     null_fd = open("/dev/null", O_RDONLY);
@@ -93,29 +117,31 @@ static void list_without_close_range(const char *listing_path)
     if (setrlimit(RLIMIT_NOFILE, &limit) < 0)
         _exit(CHILD_FAILED);
 
-    if (nn_spawn_as_invoker("/bin/ls", arguments, environment, "/", null_fd, output, 0, 0, 0, &builder, &step) != 0)
+    if (kind == START_BUILDER
+            ? nn_spawn_as_invoker("/bin/ls", arguments, environment, "/", null_fd, output, 0, 0, 0, &started, &step) != 0
+            : nn_process_start("/bin/ls", arguments, environment, "/", NULL, null_fd, output, output, &started, &failed) != 0)
         _exit(CHILD_FAILED);
-    while (waitpid(builder, &status, 0) < 0)
+    while (waitpid(started, &status, 0) < 0)
         if (errno != EINTR)
             _exit(CHILD_FAILED);
     _exit(WIFEXITED(status) && WEXITSTATUS(status) == 0 ? CHILD_LISTED : CHILD_FAILED);
 }
 
-/* Start ls on /dev/fd as a builder, writing its listing to LISTING_PATH,
+/* Start ls on /dev/fd as KIND says, writing its listing to LISTING_PATH,
  * from a child of this process that refuses itself close_range and holds
  * HELD_COUNT descriptors on the null device from FIRST_HELD up, past its
- * soft limit on open files, beside the one the builder's input is opened
+ * soft limit on open files, beside the one the program's input is opened
  * from.  Answers 1 once ls has listed, 0 where this kernel takes no
  * filter or the hard limit leaves no room for the descriptors, so there is
  * nothing to test, and -1 where anything else failed. */
-int nova_test_list_without_close_range(const char *listing_path)
+static int list_in_child(const char *listing_path, enum start_kind kind)
 {
     pid_t child = fork();
     int status;
     if (child < 0)
         return -1;
     if (child == 0)
-        list_without_close_range(listing_path);
+        list_without_close_range(listing_path, kind);
     while (waitpid(child, &status, 0) < 0)
         if (errno != EINTR)
             return -1;
@@ -128,10 +154,35 @@ int nova_test_list_without_close_range(const char *listing_path)
     }
 }
 
+/* list_in_child for ls started as a builder. */
+int nova_test_list_without_close_range(const char *listing_path)
+{
+    return list_in_child(listing_path, START_BUILDER);
+}
+
+/* list_in_child for ls started as another program. */
+int nova_test_program_list_without_close_range(const char *listing_path)
+{
+    return list_in_child(listing_path, START_PROGRAM);
+}
+
 #else
 
-/* Linux's alone: -1 with errno ENOSYS elsewhere. */
+/* Linux's alone: elsewhere no filter refuses close_range, so there is
+ * nothing to test, and nothing to start. */
+int nova_test_refuse_close_range(void)
+{
+    return 0;
+}
+
 int nova_test_list_without_close_range(const char *listing_path)
+{
+    (void)listing_path;
+    errno = ENOSYS;
+    return -1;
+}
+
+int nova_test_program_list_without_close_range(const char *listing_path)
 {
     (void)listing_path;
     errno = ENOSYS;

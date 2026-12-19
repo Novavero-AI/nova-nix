@@ -654,7 +654,7 @@ import Test.Harness
     withTestShell,
   )
 import qualified Test.QuickCheck as QC
-import UserResources (limitOpenDescriptors)
+import UserResources (limitOpenDescriptors, withDescriptorsPastFileLimit)
 
 -- ---------------------------------------------------------------------------
 -- Test harness
@@ -13033,8 +13033,9 @@ deepScratchChild root = do
 -- | A program the evaluator runs ('runProcess'), as fetchGit runs git,
 -- starts with the descriptors a process started with none of this
 -- process's has, while this process holds a pipe whose ends a process
--- started otherwise inherits.  POSIX only: a Windows process lists no
--- descriptors.
+-- started otherwise inherits, and while it holds descriptors numbered
+-- past its soft limit on open files, more than one listing of them names.
+-- POSIX only: a Windows process lists no descriptors.
 testRunProcessDescriptors :: IO [Bool]
 testRunProcessDescriptors = do
   putStrLn "eval/run-process-descriptors"
@@ -13043,6 +13044,7 @@ testRunProcessDescriptors = do
     else do
       st <- testEvalState platformStoreDir "."
       let listing = Proc.proc "/bin/sh" ["-c", "ls /dev/fd/"]
+      (_, alone, _) <- Proc.readCreateProcessWithExitCode listing {Proc.close_fds = True} ""
       bracket Proc.createPipe (\(readEnd, writeEnd) -> hClose readEnd *> hClose writeEnd) $ \_ -> do
         (_, inherited, _) <- Proc.readCreateProcessWithExitCode listing ""
         (_, closed, _) <- Proc.readCreateProcessWithExitCode listing {Proc.close_fds = True} ""
@@ -13050,7 +13052,32 @@ testRunProcessDescriptors = do
         sequence
           [ runTest "a program the evaluator runs starts with no descriptor of the evaluator's past its standard ones" $
               assertEqual "a process started without closing them inherits the pipe" True (inherited /= closed)
-                `andThen` assertRight "ran" ran (\(code, out, _) -> assertEqual "listing" (0, T.pack closed) (code, out))
+                `andThen` assertRight "ran" ran (\(code, out, _) -> assertEqual "listing" (0, T.pack closed) (code, out)),
+            -- The listing alone is taken before the descriptors are held,
+            -- since the process library closes none numbered past the
+            -- soft limit.
+            runTestM "a program the evaluator runs holds no descriptor of the evaluator's numbered past the soft limit on open files, among them more than one listing names" $ do
+              held <- withDescriptorsPastFileLimit $ \descriptors -> do
+                (_, holding, _) <- Proc.readCreateProcessWithExitCode listing ""
+                listed <- runEvalIO st (runProcess "/bin/sh" ["-c", "ls /dev/fd/"] "")
+                pure (descriptors, holding, listed)
+              case held of
+                Nothing -> Pass <$ putStrLn "  SKIP  no descriptor can be held past the soft limit on open files here"
+                Just (descriptors, holding, listed) ->
+                  pure $
+                    assertEqual "those a program started without closing them does not hold" [] (filter (`Set.notMember` Set.fromList (lines holding)) (map show descriptors))
+                      `andThen` assertRight "ran" listed (\(code, out, _) -> assertEqual "listing" (0, T.pack alone) (code, out)),
+            runTestM "a program a builtin runs with its output folded holds no descriptor of the evaluator's numbered past the soft limit on open files, among them more than one listing names" $ do
+              held <- withDescriptorsPastFileLimit $ \descriptors -> do
+                (_, holding, _) <- Proc.readCreateProcessWithExitCode listing ""
+                listed <- runEvalIO st (runProgram (ProgramRun "/bin/sh" ["-c", "ls /dev/fd/"] [] [] BS.empty))
+                pure (descriptors, holding, listed)
+              case held of
+                Nothing -> Pass <$ putStrLn "  SKIP  no descriptor can be held past the soft limit on open files here"
+                Just (descriptors, holding, listed) ->
+                  pure $
+                    assertEqual "those a program started without closing them does not hold" [] (filter (`Set.notMember` Set.fromList (lines holding)) (map show descriptors))
+                      `andThen` assertRight "ran" listed (\result -> assertEqual "listing" (0, BS8.pack alone) (resultStatus result, resultOutput result))
           ]
 
 -- ---------------------------------------------------------------------------

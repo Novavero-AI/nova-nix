@@ -2522,6 +2522,28 @@ testSandboxSpawnIO = do
                       assertEqual "a process started without closing them inherits the pipe" True (inherited /= closed)
                         `andThen` assertRight "probe" available (const Pass)
                         `andThen` assertEqual "listing" (BS8.pack closed) probed,
+                runTestM "the helper, for its probe and for a run, holds no descriptor of this process numbered past the soft limit on open files, among them more than one listing names" $ do
+                  writeHelper "probing-past" "[ \"$1\" = probe ] || exit 64\nexec /bin/ls /dev/fd/ > \"$(dirname \"$0\")/probe-past-descriptors\"\n"
+                  writeHelper "running-past" ("[ \"$1\" = run ] || exit 64\n" <> readPlanInto "/dev/null" <> "exec /bin/ls /dev/fd/ > \"$(dirname \"$0\")/run-past-descriptors\"\n")
+                  writeHelper "listing-past" "exec /bin/ls /dev/fd/\n"
+                  let listing = Proc.proc (helperAt "listing-past") []
+                  (_, closed, _) <- Proc.readCreateProcessWithExitCode listing {Proc.close_fds = True} ""
+                  held <- withDescriptorsPastFileLimit $ \descriptors -> do
+                    (_, inherited, _) <- Proc.readCreateProcessWithExitCode listing ""
+                    available <- Spawn.sandboxAvailability (Just (helperAt "probing-past"))
+                    (run, _) <- runFake "running-past" (framedPlan "") ["/bin/sh"]
+                    probed <- BS.readFile (root </> "probe-past-descriptors")
+                    ran <- BS.readFile (root </> "run-past-descriptors")
+                    pure (descriptors, inherited, available, run, probed, ran)
+                  case held of
+                    Nothing -> Pass <$ putStrLn "  SKIP  no descriptor can be held past the soft limit on open files here"
+                    Just (descriptors, inherited, available, run, probed, ran) ->
+                      pure $
+                        assertEqual "those a process started without closing them does not hold" [] (filter (`Set.notMember` Set.fromList (lines inherited)) (map show descriptors))
+                          `andThen` assertRight "probe" available (const Pass)
+                          `andThen` assertEqual "run" (Spawn.HelperRun (Right ()) ExitSuccess "") run
+                          `andThen` assertEqual "the probe's listing" (BS8.pack closed) probed
+                          `andThen` assertEqual "the run's listing" (BS8.pack closed) ran,
                 runTestM "a probe that failed is run again by the next build, and one that passed is not" $ do
                   let marker = root </> "probe-ready"
                       runs = root </> "probe-runs"

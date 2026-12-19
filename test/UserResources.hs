@@ -10,15 +10,19 @@
 -- builder's start read: a process's session, a soft limit on core
 -- dumps a builder would inherit, and descriptors numbered past the soft
 -- limit on open files, which a builder must not.  And the limit on open
--- descriptors a removal of a deep tree runs under.  Windows has no sessions,
--- pseudo-terminals, signals or such limits, so those answer that there is
--- none there, or run the action as it is.
+-- descriptors a removal of a deep tree runs under, and whether a process
+-- was started holding a standard input, which the tests of a program's
+-- start read.  Windows has no sessions, pseudo-terminals, signals or such
+-- limits, nor a flag that closes a descriptor at an exec, so those answer
+-- that there is none there, or run the action as it is.
 module UserResources
   ( newSession,
     processSession,
     withCoreDumpsAllowed,
     limitOpenDescriptors,
     withDescriptorsPastFileLimit,
+    startedWithInput,
+    withInputClosedAtExec,
     withPseudoTerminal,
     withUnixListener,
     withHangupIgnored,
@@ -41,9 +45,11 @@ import Data.Either (isRight)
 import Data.Foldable (traverse_)
 import Data.Functor (void)
 import Data.Maybe (mapMaybe)
+import Foreign.C.Error (Errno (..), eBADF)
+import GHC.IO.Exception (IOException (ioe_errno))
 import qualified System.Directory as Dir
 import System.IO.Error (tryIOError)
-import System.Posix.IO (FdOption (CloseOnExec), OpenMode (ReadOnly), closeFd, defaultFileFlags, dupTo, openFd, queryFdOption)
+import System.Posix.IO (FdOption (CloseOnExec), OpenMode (ReadOnly), closeFd, defaultFileFlags, dupTo, openFd, queryFdOption, setFdOption, stdInput)
 import System.Posix.Process (createSession, getProcessID)
 import System.Posix.Resource (Resource (ResourceCoreFileSize, ResourceOpenFiles), ResourceLimit (..), ResourceLimits (..), getResourceLimit, setResourceLimit)
 import System.Posix.Signals (Handler (Ignore), installHandler, sigCONT, sigHUP, sigINT, sigTERM, signalProcess)
@@ -151,6 +157,42 @@ withDescriptorsPastFileLimit action = do
     -- More than the 256 one listing of a builder's start names.
     count :: Integer
     count = 300
+#endif
+
+-- | Whether this process was started holding a standard input, descriptor
+-- 0, or 'Nothing' on Windows.  The threaded runtime opens descriptors of
+-- its own before the program runs, each marked to close at an exec and
+-- numbered the lowest free, so a process started with no input may hold
+-- one of them as 0; one it was started with is unmarked, since the exec
+-- closed every descriptor marked so.
+startedWithInput :: IO (Maybe Bool)
+#if defined(mingw32_HOST_OS)
+startedWithInput = pure Nothing
+#else
+startedWithInput = do
+  closedAtExec <- Exception.tryJust badDescriptor (queryFdOption stdInput CloseOnExec)
+  pure (Just (closedAtExec == Right False))
+#endif
+
+-- | Run an action with this process's standard input marked to close at
+-- an exec, as a descriptor the runtime opens is, and the mark put back
+-- afterwards; or run nothing and answer 'Nothing' where this process has
+-- no standard input, and on Windows.
+withInputClosedAtExec :: IO a -> IO (Maybe a)
+#if defined(mingw32_HOST_OS)
+withInputClosedAtExec _ = pure Nothing
+#else
+withInputClosedAtExec action = do
+  marked <- Exception.tryJust badDescriptor (queryFdOption stdInput CloseOnExec)
+  case marked of
+    Left () -> pure Nothing
+    Right was -> Just <$> Exception.bracket_ (setFdOption stdInput CloseOnExec True) (setFdOption stdInput CloseOnExec was) action
+
+-- | 'Just' for a failure that says the descriptor is not open.
+badDescriptor :: IOException -> Maybe ()
+badDescriptor failure
+  | fmap Errno (ioe_errno failure) == Just eBADF = Just ()
+  | otherwise = Nothing
 #endif
 
 -- | Run an action given the name of a pseudo-terminal's device, which is

@@ -407,6 +407,7 @@ import Test.Parser
     testUndefinedVariables,
     testUndefinedVariablesIO,
   )
+import Test.Process (standardInputChild, standardInputChildFlag, testProcessIO)
 import Test.Proxy
   ( idleProgram,
     idleProgramFlag,
@@ -512,6 +513,7 @@ main = do
     [flag] | flag == sessionChildFlag -> sessionChild
     [flag, record] | flag == environmentChildFlag -> environmentChild record
     [flag] | flag == idleProgramFlag -> idleProgram
+    [flag] | flag == standardInputChildFlag -> standardInputChild
     [flag] | flag == writeCliJsonFlag -> BS.writeFile cliJsonPath Ref.referenceJson
     [flag] | flag == writeCharacterWidthsFlag -> writeCharacterWidths
     flag : rest | flag == windowsSandboxInstallFlag -> windowsSandboxInstall rest
@@ -813,6 +815,7 @@ runSuite = do
           testBuildUsersPure,
           testBuildUsersUnprivilegedIO,
           testSandboxSpawnIO,
+          testProcessIO,
           testSandboxFallbackIO,
           testWindowsFallbackIO,
           testLinuxSandboxIO,
