@@ -48,16 +48,28 @@
 -- 'reachableFrom' is the pure walk over the references map: a root is
 -- live, and so is everything a live path references.  'sweepPlan', also
 -- pure, turns the valid set, the live set and the store directory's
--- entries into what to remove: every dead row, and every directory entry
--- that is neither live nor the metadata directory, as upstream's sweep
--- removes them (a dead path's tree, a tree with no row from a build
--- interrupted before registration, junk, and a dead path's lock file).
+-- entries into what to remove: every dead row, every directory entry that
+-- is neither live, nor the metadata directory, nor a lock file, as
+-- upstream's sweep removes them (a dead path's tree, a tree with no row
+-- from a build interrupted before registration, and junk), and the lock
+-- file of every path that is not live.  'collectGarbage' removes one dead
+-- path at a time, a path after every dead path that references it, and for
+-- each its row and then its tree, for the reason 'deleteStorePathRaw'
+-- gives, and then the lock files of the paths that are gone.
+--
+-- == Lock files
+--
 -- A live path's lock file stays, as holders never delete one
--- ("Nix.Store.Lock"), so it is a live path's normal state; a dead path's
--- is deleted, since under the exclusive lock no holder or waiter exists
--- for the deletion to strand.  'collectGarbage' removes one dead path at a
--- time, a path after every dead path that references it, and for each its
--- row and then its tree, for the reason 'deleteStorePathRaw' gives.
+-- ("Nix.Store.Lock"), so it is a live path's normal state; the lock file
+-- of a path that is neither live nor registered is deleted, since under the
+-- exclusive lock no holder or waiter exists for the deletion to strand.  A
+-- lock file is no store path, so a collection neither announces nor counts
+-- one among the paths it deleted, and a report of the dead paths leaves it
+-- out.  Upstream deletes a path's lock file once the path is valid, so its
+-- collection finds none beside a path it added, built or substituted, where
+-- here each such path keeps one: counted, they would make a collection
+-- report about twice the paths upstream's reports for the same store.  A
+-- lock file is empty, so the bytes freed are the same either way.
 --
 -- 'collectGarbageUpTo' stops once the bytes freed pass a limit, as
 -- upstream's @max-freed@ does.  A path past the one that passed the limit
@@ -726,12 +738,12 @@ validPathsUnder store = do
 -- Collection
 -- ---------------------------------------------------------------------------
 
--- | What a collection removed: every store directory entry deleted, in
--- the order deleted, which is what upstream announces and counts, and the
--- bytes those trees held.  A dead row with no tree is unregistered
--- without either.  An entry is the path as the store directory spells it,
--- kept as the file system names it, so a name that is no text is not
--- altered.
+-- | What a collection removed: every store directory entry deleted but the
+-- lock files, in the order deleted, which is what upstream announces and
+-- counts, and the bytes those trees held.  A dead row with no tree is
+-- unregistered without either.  An entry is the path as the store
+-- directory spells it, kept as the file system names it, so a name that is
+-- no text is not altered.
 data GcResults = GcResults
   { gcrDeleted :: ![FilePath],
     gcrBytesFreed :: !Integer
@@ -743,12 +755,15 @@ data SweepPlan = SweepPlan
   { -- | Every valid path outside the live set, to unregister whether or
     -- not its tree exists.
     spDeadRows :: ![Text],
-    -- | Every store directory entry to delete, in full as the file system
-    -- names it: a dead path's tree, a store-shaped tree with no row (a
-    -- build interrupted before registration), junk, and the lock file of
-    -- a path that is not live.  The metadata directory, every live path
-    -- and a live path's lock file stay.
-    spTrees :: ![FilePath]
+    -- | Every store directory entry to delete and count, in full as the
+    -- file system names it: a dead path's tree, a store-shaped tree with
+    -- no row (a build interrupted before registration), and junk.  The
+    -- metadata directory, every live path and every lock file stay.
+    spTrees :: ![FilePath],
+    -- | The lock file in the store directory of every path that is not
+    -- live, in full, to delete after the trees and not to count, as a lock
+    -- file is no store path.
+    spLockFiles :: ![FilePath]
   }
   deriving (Eq, Show)
 
@@ -763,17 +778,17 @@ sweepPlan :: StoreDir -> Set Text -> Set Text -> [FilePath] -> SweepPlan
 sweepPlan storeDir valid live entries =
   SweepPlan
     { spDeadRows = Set.toAscList (Set.difference valid live),
-      spTrees = Set.toAscList (Set.fromList [fullPath entry | entry <- entries, swept entry])
+      spTrees = sorted [entry | entry <- unkept, not (lockFile entry)],
+      spLockFiles = sorted [entry | entry <- unkept, lockFile entry, not (guardsLivePath entry)]
     }
   where
+    sorted names = Set.toAscList (Set.fromList (map fullPath names))
     fullPath entry = unStoreDir storeDir </> entry
     -- Rows and roots are text, which a store path's name always is, so an
     -- entry whose name is no text matches none of them.
     spelled = T.pack . fullPath
-    swept entry =
-      entry /= metaDirName
-        && not (Set.member (spelled entry) live)
-        && (Set.member (spelled entry) valid || not (guardsLivePath entry))
+    unkept = [entry | entry <- entries, entry /= metaDirName, not (Set.member (spelled entry) live)]
+    lockFile entry = not (Set.member (spelled entry) valid) && isJust (lockedPathOf (T.pack entry))
     guardsLivePath entry = maybe False (\guarded -> Set.member (spelled (T.unpack guarded)) live) (lockedPathOf (T.pack entry))
 
 -- | Collect garbage as a command does: find the roots, the extra roots
@@ -797,7 +812,8 @@ collectGarbage store extraRoots = underLock Collecting store (\held -> collectGa
 -- disk, except where the sweep stops inside a cycle of dead paths: those
 -- are unregistered together, so the ones of the cycle past the limit are
 -- no longer valid, and their trees stay for the next collection.  Only
--- the entries removed are reported.
+-- the entries removed are reported, and then the lock file of each path
+-- that is no longer registered is removed, unreported.
 collectGarbageUpTo :: CollectorLock s -> IO (Set StorePath) -> Maybe Integer -> IO (Either Text GcResults)
 collectGarbageUpTo held extraRoots limit = planned held extraRoots $ \_ holds plan referrers -> do
   logMessage (stLogger store) deletingGarbageMessage
@@ -805,7 +821,7 @@ collectGarbageUpTo held extraRoots limit = planned held extraRoots $ \_ holds pl
       trees = Set.fromList (spTrees plan)
       removing path = Removal {unregister = unregisterDead store dead path, hasTree = Set.member path trees}
   results <- sweep store limit removing (deletionOrder referrers dead (Set.toAscList (Set.union (Set.map T.unpack dead) trees)))
-  removeUnguardedLocks (stLogger store) (stDir store) (\path -> if holds path then pure True else stillRegistered path)
+  removeUnguardedLocks (stLogger store) (stDir store) (spLockFiles plan) (\path -> if holds path then pure True else stillRegistered path)
   pure results
   where
     store = heldStore held
@@ -899,9 +915,9 @@ data Survey = Survey
     surveyLive :: ![Text],
     -- | Every store path a collection would remove, sorted and spelled
     -- the same way, as the file system names them: a dead path's tree,
-    -- and a tree with no row.  An entry that is no store path, which a
-    -- collection also removes, is left out, since a report names store
-    -- paths.
+    -- and a tree with no row.  An entry that is no store path and a lock
+    -- file, which a collection also removes, are left out, since a report
+    -- names store paths.
     surveyDead :: ![FilePath]
   }
   deriving (Eq, Show)

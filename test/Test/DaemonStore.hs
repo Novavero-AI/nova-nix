@@ -107,7 +107,7 @@ import Nix.Push (PushCompression (..), PushSummary (..))
 import Nix.Push.Directory (DirectoryPush (..), pushToDirectory)
 import Nix.Push.Source (PushSource (..), PushedPath (..), localPushSource)
 import Nix.Realise (ClosureOutcome (..))
-import Nix.Store (GcRoot (..), LeaseLost (..), PathRegistration (..), Store (..), addToStore, closeStore, deleteStorePaths, drvReferences, findRoots, gcLockFilePath, gcRootsDir, isValid, openDaemonStore, openStore, queryReferences, registerPath, registrationFor, specificStillAliveMessage, storeEntryName)
+import Nix.Store (GcRoot (..), LeaseLost (..), PathRegistration (..), Store (..), addToStore, closeStore, deleteStorePaths, drvReferences, findRoots, gcLockFilePath, gcRootsDir, isValid, openDaemonStore, openStore, pathLockFilePath, queryReferences, registerPath, registrationFor, specificStillAliveMessage, storeEntryName)
 import Nix.Store.DB (RegistrationTime (..), Ultimate (..))
 import Nix.Store.Ops (Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), madeAnotherPath, withLocalStore)
 import Nix.Store.Path (StoreDir (..), StoreWriteMode (..), badStorePathText, defaultStoreDir, parseStorePath, storePathBasename, storePathToFilePath, storePathToText)
@@ -2139,6 +2139,26 @@ collectionTests =
             assertEqual "collected" (Right (Proto.GCResult (Set.singleton (wireName dead)) (treeBytes dead))) collected
               `andThen` assertEqual "valid" [True, True, False] valid
               `andThen` assertEqual "the dead path's tree is on disk" False treeKept,
+      -- An upload holds its path's lock, whose file stays ("Nix.Store.Lock")
+      -- where upstream's add deletes it, so the collection finds a lock file
+      -- beside each path and must name and count the paths alone, as
+      -- upstream's names and counts them.
+      runTestM "a collection through the daemon of paths uploaded to it names each path once with the bytes it held, and so does a report of the dead paths" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              config = servedConfig served
+              uploads = [(lettered 'm' "uploaded-large", BS.replicate 1024 0), (lettered 'n' "uploaded-small", BS.replicate 512 0)]
+              paths = map fst uploads
+          uploaded <- withDaemonSession (servedConnector served) (dscAddress config) (dscSettings config) (\_ -> pure ()) $ \session ->
+            traverse (uploadTo session) uploads
+          locks <- traverse (Dir.doesPathExist . pathLockFilePath (stDir store)) paths
+          reportedDead <- requesting served (Ops.GCRequest Proto.ReturnDead Proto.WholeStore maxBound)
+          collected <- collecting served colCollectDead
+          pure $
+            assertEqual "the uploads" [Right (), Right ()] uploaded
+              `andThen` assertEqual "each upload left its path's lock file" [True, True] locks
+              `andThen` assertEqual "dead" (Right (Proto.GCResult (Set.fromList (map wireName paths)) 0)) reportedDead
+              `andThen` assertEqual "collected" (Right (Proto.GCResult (Set.fromList (map wireName paths)) 1536)) collected,
       runTestM "a delete of named paths through the daemon deletes a dead path, and refuses a live one in upstream's words and leaves it" $
         withServedDaemon $ \served -> do
           let store = servedStore served
@@ -2327,6 +2347,17 @@ collectionTests =
     wireName = TE.encodeUtf8 . storePathToText defaultStoreDir
     -- The bytes a planted tree holds.
     treeBytes = fromIntegral . T.length . spName
+    -- Upload a file of the contents given as the path given, its NAR sent
+    -- in one chunk.
+    uploadTo session (path, contents) = do
+      let nar = NAR.serialise (NAR.NarRegular False contents)
+      sent <- newIORef False
+      let source = atomicModifyIORef' sent (\done -> (True, if done then BS.empty else nar))
+      case Proto.narHashFromDigest (sha256Digest nar) of
+        Nothing -> pure (Left "a SHA-256 digest made no NAR hash")
+        Just narHash ->
+          let info = Proto.ValidPathInfo path ((sampleInfo narHash Set.empty) {Proto.upiNarSize = fromIntegral (BS.length nar)})
+           in first opFailureText <$> daemonOperation session (pure ()) (Client.addToStoreNar info Ops.NoRepair Ops.NoCheckSigs source)
     collecting served = withDaemonCollector (servedConfig served) (servedConnector served)
     -- A request as 'requesting' makes it, with the lines the daemon said
     -- while it worked.

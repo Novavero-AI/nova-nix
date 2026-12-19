@@ -4721,8 +4721,9 @@ testGcPure = do
       -- Dead rows go whether or not a tree exists; every directory entry
       -- that is not live goes too (a dead tree, a stale build, junk, a
       -- dead path's lock file), while the live path, its lock file and
-      -- the metadata directory stay.
-      runTest "sweepPlan unregisters dead rows and removes every entry that is not live, keeping a live path's lock file" $
+      -- the metadata directory stay.  A lock file goes uncounted, apart
+      -- from the trees.
+      runTest "sweepPlan unregisters dead rows and removes every entry that is not live, keeping a live path's lock file and counting no lock file" $
         let valid = Set.fromList [at liveName, at deadOnDisk, at deadNoTree]
             live = Set.fromList [at liveName]
             entries = [liveName, liveName <> ".lock", deadOnDisk, deadOnDisk <> ".lock", metaDirName, stale, stale <> ".lock", "junk-file"]
@@ -4730,7 +4731,8 @@ testGcPure = do
               "plan"
               SweepPlan
                 { spDeadRows = sort [at deadOnDisk, at deadNoTree],
-                  spTrees = sort (map atFile [deadOnDisk, deadOnDisk <> ".lock", stale, stale <> ".lock", "junk-file"])
+                  spTrees = sort (map atFile [deadOnDisk, stale, "junk-file"]),
+                  spLockFiles = sort (map atFile [deadOnDisk <> ".lock", stale <> ".lock"])
                 }
               (sweepPlan sd valid live entries),
       runTest "sweepPlan removes a dead registered object named like a live path's lock file" $
@@ -4739,12 +4741,12 @@ testGcPure = do
             live = Set.fromList [at liveName]
          in assertEqual
               "plan"
-              SweepPlan {spDeadRows = [at lockNamed], spTrees = [atFile lockNamed]}
+              SweepPlan {spDeadRows = [at lockNamed], spTrees = [atFile lockNamed], spLockFiles = []}
               (sweepPlan sd valid live [liveName, lockNamed]),
       -- A name that is no text reaches the plan as it is.
       runTest "sweepPlan names an entry whose name is no text as it is" $
         let unspellable = "junk-\xDC80-name"
-         in assertEqual "plan" SweepPlan {spDeadRows = [], spTrees = [atFile unspellable]} (sweepPlan sd Set.empty Set.empty [unspellable]),
+         in assertEqual "plan" SweepPlan {spDeadRows = [], spTrees = [atFile unspellable], spLockFiles = []} (sweepPlan sd Set.empty Set.empty [unspellable]),
       -- Nothing registers the rebuild a check keeps under keep-failed, so
       -- a collection removes it even beside a live path, as upstream's
       -- removes it unless the path is a temporary root at the time.
@@ -4752,7 +4754,7 @@ testGcPure = do
         let live = Set.fromList [at liveName]
          in assertEqual
               "plan"
-              SweepPlan {spDeadRows = [], spTrees = [atFile (liveName <> ".check")]}
+              SweepPlan {spDeadRows = [], spTrees = [atFile (liveName <> ".check")], spLockFiles = []}
               (sweepPlan sd live live [liveName, liveName <> ".check"]),
       runTest "parseStorePathPrefix names the path for itself, a trailing separator and anything beneath, and nothing outside" $
         let sp = StorePath (T.replicate 32 "a") "gc-live"
@@ -4825,10 +4827,6 @@ testStoreGC = do
         pathText sp = T.pack (storePathToFilePath sd sp)
         pathFile = storePathToFilePath sd
         lockOf = pathLockFilePath sd
-        -- The lock files the sweep lists among the store directory's
-        -- entries: where a path's lock is kept in the state directory it
-        -- is removed without being listed.
-        listedLock sp = [lockOf sp | takeDirectory (lockOf sp) == unStoreDir sd]
         plant sp bytes = do
           let tree = storePathToFilePath sd sp
           createDirectoryIfMissing True tree
@@ -5024,9 +5022,10 @@ testStoreGC = do
               )
               `finally` (Dir.setPermissions locked listable *> void collect),
           -- Every entry that is not live goes, a dead path's lock file
-          -- with it; a live path's lock file is the one lock file the
-          -- protocol keeps, and it goes once the path does.
-          runTestM "a dead path's lock file is swept with it and a live path's stays until the path goes" $ do
+          -- with it, unnamed and uncounted, as it is no store path; a live
+          -- path's lock file is the one lock file the protocol keeps, and it
+          -- goes once the path does.
+          runTestM "a dead path's lock file is swept with it, uncounted, and a live path's stays until the path goes" $ do
             registerTrio
             BS.writeFile rootFile ""
             let stale = StorePath (T.replicate 32 "f") "gc-stale"
@@ -5043,35 +5042,59 @@ testStoreGC = do
             topLockGone <- not <$> Dir.doesPathExist (lockOf top)
             remaining <- queryAllValidPaths (stDB store)
             pure $
-              if gcrDeleted first == sort ([pathFile orphan, pathFile stale] <> listedLock stale)
+              if gcrDeleted first == sort [pathFile orphan, pathFile stale]
                 && staleGone
                 && staleLockGone
                 && topLockKept
-                && gcrDeleted second == [pathFile top, pathFile dep] <> listedLock top
+                && gcrDeleted second == [pathFile top, pathFile dep]
                 && topLockGone
                 && null remaining
                 then Pass
                 else Fail ("wrong sweep: " <> T.pack (show (first, staleGone, staleLockGone, topLockKept, second, topLockGone, remaining))),
-          -- Where lock files are kept in the state directory, a collection
-          -- removes one once its path is no longer registered, so a
-          -- collection that stops at its limit leaves the lock files of the
-          -- dead paths it did not reach with their paths.
-          runTestM "a collection that stops at its limit keeps the lock file of every dead path it did not reach" $
-            if SI.os /= "mingw32"
-              then pure Pass
-              else do
-                registerTrio
-                prepareLockDirectory sd
-                traverse_ (\sp -> BS.writeFile (lockOf sp) "") [dep, top, orphan]
-                limited <- collectingUpTo store (pure Set.empty) (Just 0)
-                standing <- traverse (\sp -> (,) <$> isValid store sp <*> Dir.doesPathExist (lockOf sp)) [dep, top, orphan]
-                void collect
-                afterwards <- traverse (Dir.doesPathExist . lockOf) [dep, top, orphan]
-                pure $
-                  assertEqual "the sweep removed one path" (Right 1) (length . gcrDeleted <$> limited)
-                    `andThen` assertEqual "a lock file stays exactly while its path is registered" (map fst standing) (map snd standing)
-                    `andThen` assertEqual "two paths are registered" 2 (length (filter fst standing))
-                    `andThen` assertEqual "a collection that goes on removes the lock files that are left" [False, False, False] afterwards,
+          -- Wherever lock files are kept, a collection removes one once its
+          -- path is no longer registered, so a collection that stops at its
+          -- limit leaves the lock files of the dead paths it did not reach
+          -- with their paths.
+          runTestM "a collection that stops at its limit keeps the lock file of every dead path it did not reach" $ do
+            registerTrio
+            prepareLockDirectory sd
+            traverse_ (\sp -> BS.writeFile (lockOf sp) "") [dep, top, orphan]
+            limited <- collectingUpTo store (pure Set.empty) (Just 0)
+            standing <- traverse (\sp -> (,) <$> isValid store sp <*> Dir.doesPathExist (lockOf sp)) [dep, top, orphan]
+            void collect
+            afterwards <- traverse (Dir.doesPathExist . lockOf) [dep, top, orphan]
+            pure $
+              assertEqual "the sweep removed one path" (Right 1) (length . gcrDeleted <$> limited)
+                `andThen` assertEqual "a lock file stays exactly while its path is registered" (map fst standing) (map snd standing)
+                `andThen` assertEqual "two paths are registered" 2 (length (filter fst standing))
+                `andThen` assertEqual "a collection that goes on removes the lock files that are left" [False, False, False] afterwards,
+          -- An add holds its path's lock, whose file stays ("Nix.Store.Lock")
+          -- where upstream's add deletes it, so a collection of what adds
+          -- made finds a lock file beside each path and must name and count
+          -- the paths alone, as upstream's names and counts them.
+          runTestM "a collection of paths that adds made names and counts each path once, and the report of the dead paths names the paths alone" $ do
+            sources <- (</> "nova-nix-test-gc-added") <$> getTemporaryDirectory
+            forceRemoveIfExists sources
+            added <- forM [("gc-added-large", 1024), ("gc-added-small", 512)] $ \(name, bytes) -> do
+              let source = sources </> name
+              createDirectoryIfMissing True source
+              BS.writeFile (source </> "data") (BS.replicate bytes 0)
+              entry <- NAR.serialiseFromPath source
+              either (throwIO . userError . show) (\sp -> pure (sp, T.pack source)) (makeFixedOutputPath (T.pack name) "sha256" NarIngestion (sha256Digest (NAR.serialise entry)))
+            materializeEvalSources store (Map.fromList added)
+            let paths = map fst added
+            locksBefore <- traverse (Dir.doesPathExist . lockOf) paths
+            surveyed <- surveying store (pure Set.empty)
+            (collected, logged) <- withLogged store (`collectGarbage` Set.empty)
+            locksAfter <- traverse (Dir.doesPathExist . lockOf) paths
+            forceRemoveIfExists sources
+            let deleting = ["deleting '" <> defaultStoreDirText <> "/" <> storePathBasename sp <> "'" | sp <- sort paths]
+            pure $
+              assertEqual "each add left its path's lock file" [True, True] locksBefore
+                `andThen` assertEqual "the dead paths reported" (Right (sort (map pathFile paths))) (surveyDead <$> surveyed)
+                `andThen` assertEqual "the paths deleted and the bytes freed" (Right (GcResults (sort (map pathFile paths)) 1536)) collected
+                `andThen` assertEqual "the paths announced" deleting (filter ("deleting '" `T.isPrefixOf`) logged)
+                `andThen` assertEqual "the lock files are gone" [False, False] locksAfter,
           -- Every open handle holds the collector lock shared; the
           -- collector needs it exclusive, so it waits for the other
           -- handle to close and runs the moment it does.
