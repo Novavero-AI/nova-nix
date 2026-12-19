@@ -243,7 +243,7 @@ import Nix.Http.Manager (transferManager)
 import Nix.Key (refusedKeyReport, trustedKeys)
 import Nix.Logger (Level (..), Logger (..), logMessage, logTextAt, logWarning)
 import Nix.Realise (Fallback (..), Offer (..))
-import Nix.Store (AddressedPath (..), ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), SignatureRequirement (..), Store (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, finishNarUnpack, isValid, narHashMismatch, narParseErrorText, narSizeMismatch, newNarUnpackSink, notContentAddressed, sinkNarStream, unpackNarEntry, upstreamManagedRefusal, volumeCaseHack, withPathLock)
+import Nix.Store (AddressedPath (..), ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), SignatureRequirement (..), Store (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, finishNarUnpack, isValid, narHashMismatch, narParseRefusal, narSizeMismatch, newNarUnpackSink, notContentAddressed, sinkNarStream, unpackNarEntry, upstreamManagedRefusal, volumeCaseHack, withPathLock)
 import Nix.Store.DB (PathRegistration (..), RegistrationTime (..), Ultimate (..))
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Path (StoreDir, StorePath (spHash, spName), defaultStoreDir, parseStorePathBaseName, storePathHashLen, storePathToFilePath, storePathToText)
@@ -1004,7 +1004,7 @@ unpackAndVerify store sp narInfo rawNar arrived =
 unpackVerifiedNar :: Store -> StorePath -> VerifiedNar -> [StorePath] -> Maybe Text -> Set Signature -> (PathRegistration -> IO a) -> IO (SubstResult a)
 unpackVerifiedNar store sp verified refs deriver sigs arrived =
   case NAR.deserialise (verifiedNarBytes verified) of
-    Left err -> pure (SubstError ("NAR deserialisation failed: " <> narParseErrorText err))
+    Left err -> pure (SubstError (narParseRefusal "NAR deserialisation failed: " err))
     Right narEntry -> underPathLock store sp (unpackLocked narEntry) arrived
   where
     digest = verifiedNarDigest verified
@@ -1498,14 +1498,19 @@ consumeNarStream sensitivity destPath narInfo declaredDigest narSource = do
         pure (either (Left . FatalFailure) (const (Right narBytes)) finished)
 
 -- | Why a streamed NAR stopped, as the attempt's failure.  A name or
--- shape the store refuses is a property of the archive, not of this
--- transfer, so no retry can change it.  A truncated body and a torn
--- transfer parse-fail the same way, so a parse failure spends the retry
+-- shape the store refuses, and a symlink target the parser refuses, are
+-- properties of the archive, not of this transfer, so no retry can change
+-- them.  A truncated body and a torn transfer parse-fail the same way as
+-- any other malformed archive, so such a parse failure spends the retry
 -- budget.
 narStreamFailure :: NarStreamFailure -> AttemptFailure
 narStreamFailure failure = case failure of
   NarStreamRefused err -> FatalFailure err
-  NarStreamMalformed msg -> TransientFailure noRetryHint ("NAR stream parse failed: " <> msg)
+  NarStreamMalformed err ->
+    let refusal = narParseRefusal "NAR stream parse failed: " err
+     in case err of
+          NAR.NarInvalidSymlinkTarget _ -> FatalFailure refusal
+          NAR.NarMalformed _ -> TransientFailure noRetryHint refusal
 
 -- | Stream a chunk source, an HTTP response body or a file, bounded by
 -- the download cap, which 'downloadCapFor' derives from the NarSize

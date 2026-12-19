@@ -94,7 +94,7 @@ module Nix.Store
     moveNarUnpack,
     abortNarUnpack,
     NarStreamFailure (..),
-    narParseErrorText,
+    narParseRefusal,
     ArchiveEnd (..),
     NarFeed,
     NarFed (..),
@@ -1270,23 +1270,21 @@ data NarStreamFailure
   = -- | The store refused what the archive holds (a name, a taken
     -- path): a property of the archive, not of how it arrived.
     NarStreamRefused !Text
-  | -- | The bytes do not parse as a NAR.  A truncated or torn transfer
-    -- reads the same as a malformed archive.
-    NarStreamMalformed !Text
+  | -- | The bytes do not parse as a NAR, for the parser's reason.  A
+    -- truncated or torn transfer reads the same as a malformed archive
+    -- ('Stream.NarMalformed'), and a refused symlink target is told
+    -- apart ('Stream.NarInvalidSymlinkTarget').
+    NarStreamMalformed !Stream.NarParseError
   deriving (Eq, Show)
 
--- | The words an archive's refusal is reported in, as the strict and the
--- streaming unpack alike report it.  A malformed archive is in the
--- parser's description.  A symlink target the parser refuses is named
--- by what is wrong with it: nova-cache refuses one only when it is empty
--- or holds NUL, so one that is not empty holds NUL, and is shown as
--- Haskell shows a 'BS.ByteString'.
-narParseErrorText :: Stream.NarParseError -> Text
-narParseErrorText = \case
-  Stream.NarMalformed reason -> T.pack reason
-  Stream.NarInvalidSymlinkTarget target
-    | BS.null target -> "empty NAR symlink target"
-    | otherwise -> "NAR symlink target holds NUL: " <> T.pack (show target)
+-- | The refusal of an archive that does not parse.  An invalid symlink
+-- target is refused in upstream's words alone, which upstream gives
+-- wherever it reads an archive, whoever made it; any other failure is the
+-- parser's reason after the words given, which say whose archive it is.
+narParseRefusal :: Text -> Stream.NarParseError -> Text
+narParseRefusal context = \case
+  Stream.NarInvalidSymlinkTarget _ -> "bad archive: NAR contains invalid symlink target"
+  Stream.NarMalformed reason -> context <> T.pack reason
 
 -- | Where a NAR fed to 'sinkNarStream' ends.
 data ArchiveEnd
@@ -1341,7 +1339,7 @@ feedNar sink (NarFeed unconsumed context count held step) chunk =
       Stream.NarYield event next -> do
         sunk <- sinkNarEvent sink event
         either (stopWith . NarStreamRefused) (const (advance pending hashing consumed kept next)) sunk
-      Stream.NarFail refusal -> stopWith (NarStreamMalformed (narParseErrorText refusal))
+      Stream.NarFail err -> stopWith (NarStreamMalformed err)
       Stream.NarDone result ->
         let after = unconsumed result
             archived = BS.take (BS.length kept - BS.length after) kept
@@ -1357,7 +1355,7 @@ endNar sink feed =
   feedNar sink feed BS.empty >>= \case
     Left failure -> pure (Left failure)
     Right (NarEnded digest size _) -> pure (Right (digest, size))
-    Right (NarGoesOn _) -> Left (NarStreamMalformed "the archive goes on past the end of its input") <$ abortNarUnpack sink
+    Right (NarGoesOn _) -> Left (NarStreamMalformed (Stream.NarMalformed "the archive goes on past the end of its input")) <$ abortNarUnpack sink
 
 -- | Feed a chunk source through the streaming NAR parser into a sink
 -- ('feedNar'), hashing and counting exactly the bytes the parser
@@ -1566,7 +1564,7 @@ restoreSource store srcText sp = do
       streamed <- ExecBit.withNarSource caseHack src (sinkNarStream AtEndOfInput sink)
       case streamed of
         Left (NarStreamRefused reason) -> pure (Left reason)
-        Left (NarStreamMalformed reason) -> pure (Left ("the dump of " <> srcText <> " does not parse: " <> reason))
+        Left (NarStreamMalformed err) -> pure (Left (narParseRefusal ("the dump of " <> srcText <> " does not parse: ") err))
         Right (digest, size) -> case sourceAddress sp digest of
           Nothing -> do
             abortNarUnpack sink

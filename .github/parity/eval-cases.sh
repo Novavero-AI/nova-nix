@@ -3486,6 +3486,23 @@ if upstreamAtLeast 2.36.0; then
   refused "a directory given as a tarball" "$(fetchTarballOf plain-directory)"
   refused "a tarball whose tree is not its pin" "builtins.fetchTarball { url = \"file://$tarballs/two.tar.gz\"; sha256 = \"0000000000000000000000000000000000000000000000000000\"; }"
 fi
+# From 2.34.7 the parser refuses a symlink whose target is empty, so a
+# tarball holding one is refused where its tree is written to the store,
+# as a read-write evaluation writes it; from 2.36.0 a read-only one reads
+# the tree without writing it.  Linux's symlink call refuses an empty
+# target, so tar cannot archive such a link and Python's tarfile writes it.
+if upstreamAtLeast 2.34.7; then
+  python3 -I - "$tarballs/emptylink.tar" <<'EOF'
+import sys, tarfile
+with tarfile.open(sys.argv[1], "w", format=tarfile.USTAR_FORMAT) as archive:
+    for name, kind, mode in (("top", tarfile.DIRTYPE, 0o755), ("top/l", tarfile.SYMTYPE, 0o777)):
+        entry = tarfile.TarInfo(name)
+        entry.type = kind
+        entry.mode = mode
+        archive.addfile(entry)
+EOF
+  withNovaStore withFlags --read-write-mode refused "a tarball holding a symlink with an empty target, written to the store" "$(fetchTarballOf emptylink.tar)"
+fi
 echo
 
 echo "== what a copy of a store path refers to =="

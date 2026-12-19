@@ -208,7 +208,7 @@ import Nix.Key (signingKeys)
 import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Logger (logBuildDisplay), logError, logMessage, logWarning, withActivity)
 import Nix.Push (narHashMatches)
 import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome (..), DifferingRebuild (..), EnsureFailure (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), PathEnsured (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noOutputsMessage, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, refusedBuildMessage, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
-import Nix.Store (ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), RegistrationTime (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, signRegistration, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
+import Nix.Store (ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), RegistrationTime (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, narParseRefusal, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, signRegistration, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
 import Nix.Store.Access (checkServiceBinary)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Inputs (newInputClosure)
@@ -3136,7 +3136,7 @@ restoreTree sensitivity scratch outPath tree = do
       streamed <- withTreeNarSource scratch tree (sinkNarStream AtEndOfInput sink)
       case streamed of
         Left (NarStreamRefused reason) -> pure (Left reason)
-        Left (NarStreamMalformed reason) -> pure (Left ("the unpacked tree's NAR does not parse: " <> reason))
+        Left (NarStreamMalformed err) -> pure (Left (narParseRefusal "the unpacked tree's NAR does not parse: " err))
         Right _ -> finishNarUnpack sink
     )
     `finally` abortNarUnpack sink
@@ -3270,10 +3270,11 @@ writeBody outPath ctx0 body = do
 -- store's streaming restore, as the substituter restores one: names are
 -- spelled for the store's volume, and nothing is held whole.  An xz body
 -- is decompressed on the way ('fetchurlXzLimits').  The store refusing
--- what the archive holds is fatal, and a body that ends short of a whole
--- archive is transient ('narStreamFailure').  The archive ends at its
--- root node's close and the body after it is left unread, as upstream's
--- restore stops reading the download there.
+-- what the archive holds, or the parser refusing a symlink's target, is
+-- fatal, and a body that ends short of a whole archive is transient
+-- ('narStreamFailure').  The archive ends at its root node's close and
+-- the body after it is left unread, as upstream's restore stops reading
+-- the download there.
 restoreNarBody :: CaseSensitivity -> FilePath -> NarEncoding -> HTTP.BodyReader -> IO (Either AttemptFailure ())
 restoreNarBody sensitivity outPath encoding body = case encoding of
   PlainNar -> restore (HTTP.brRead body)

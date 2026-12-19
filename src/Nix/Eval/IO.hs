@@ -347,7 +347,7 @@ import Nix.Store
     abortNarUnpack,
     canonicalizeMetadata,
     finishNarUnpack,
-    narParseErrorText,
+    narParseRefusal,
     newNarUnpackSink,
     sinkNarStream,
     unpackNarEntry,
@@ -1737,11 +1737,12 @@ instance MonadEval EvalIO where
       -- The bytes are the NAR of a tree the filter walk just built, so
       -- they fail to parse only when the tree holds what a filesystem can
       -- hold and the parser refuses, such as a name past the length the
-      -- parser holds names to: on Windows a name of 255 UTF-16 units can
-      -- pass 255 bytes of UTF-8.  Upstream's restore of its own dump
-      -- refuses such an archive in its parser's words, and the refusal
-      -- here is the parser's too.
-      Left refusal -> throwEvalError (narParseErrorText refusal)
+      -- parser holds names to (on Windows a name of 255 UTF-16 units can
+      -- pass 255 bytes of UTF-8), or a symlink with an empty target, which
+      -- macOS makes.  Upstream's restore of its own dump refuses such an
+      -- archive as its parser refuses it, and the refusal here is the
+      -- parser's too, an invalid symlink target in upstream's words.
+      Left err -> throwEvalError (narParseRefusal "" err)
       Right entry -> storeNar Computed name refs pin entry narBytes
 
   addFixedOutputFile origin name bytes = do
@@ -3690,7 +3691,7 @@ restoreFetchedTree logger scratch dest tree digest = do
       streamed <- withTreeNarSource scratch tree (sinkNarStream AtEndOfInput sink)
       case streamed of
         Left (NarStreamRefused reason) -> pure (Left reason)
-        Left (NarStreamMalformed reason) -> pure (Left ("the fetched tree's NAR does not parse: " <> reason))
+        Left (NarStreamMalformed err) -> pure (Left (narParseRefusal "the fetched tree's NAR does not parse: " err))
         Right (written, _)
           | written /= digest -> do
               abortNarUnpack sink

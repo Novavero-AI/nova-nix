@@ -3373,6 +3373,11 @@ testDaemonAdds = do
           (_, reply) <- serveAdding served defaultNixConfig Proto.NotTrusted [dumpRequest "trailing" "fixed:r:sha256" [] <> framedIn 16 (regularNar "contents" <> "more")]
           staged <- stagingLeft store
           pure (assertEqual "refused" (msgError "trailing bytes after NAR root node") reply `andThen` assertEqual "staging left" [] staged),
+      runTestM "a dump whose archive holds a symlink with an empty target is refused in upstream's words, and nothing is left of it" $
+        withServedStore $ \_ store served _ _ -> do
+          (_, reply) <- serveAdding served defaultNixConfig Proto.NotTrusted [dumpRequest "linked" "fixed:r:sha256" [] <> framedIn 16 (NAR.serialise (NAR.NarDirectory [("l", NAR.NarSymlink "")]))]
+          staged <- stagingLeft store
+          pure (assertEqual "refused" (msgError "bad archive: NAR contains invalid symlink target") reply `andThen` assertEqual "staging left" [] staged),
       runTestM "the git-hashing method is refused as upstream refuses it without the experimental feature, before the dump is read" $
         withServedStore $ \_ _ served _ _ -> do
           (_, reply) <- serveAdding served defaultNixConfig Proto.Trusted [dumpRequest "git" "fixed:git:sha1" [], reqPath 1 fooPath]
