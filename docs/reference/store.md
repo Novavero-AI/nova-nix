@@ -60,7 +60,10 @@ other users read it and add to it through the daemon's pipe and cannot write it
 themselves. It hands over the directory that holds the store directory, `C:\nix`
 for the default store, which must hold nothing else, and everything in it. The
 store must exist already, so use it once before installing, and be on NTFS (a
-ReFS Dev Drive is not). `nova-nix daemon install --store DIR` installs it for
+ReFS Dev Drive is not). `nova-nix-sandbox.exe` must sit beside `nova-nix.exe`,
+where only administrators can change it and the directories above it: the
+service runs every program a build starts through it, and the install is
+refused where it is missing or another account could change it. `nova-nix daemon install --store DIR` installs it for
 the store `DIR`. `nova-nix daemon uninstall`, from an elevated terminal,
 removes the service and gives the store back to you, and with `--store DIR` gives back the store of a service that is
 already removed. The [command-line reference](https://novavero.ai/docs/nova-nix/cli)
@@ -77,7 +80,10 @@ where a build that is not fixed-output runs as one of these accounts, its
 sockets cannot bind, connect, accept or receive; name resolution and what the
 system does for a build are not stopped. A domain controller, a group or an account of those names that
 nova-nix did not make, and a machine whose Base Filtering Engine is not
-running, are refused before anything changes. Builds do not yet run as these accounts
+running, are refused before anything changes. The install grants the
+service's account the two privileges that start a process as another account,
+so the service runs each build as one of these accounts, a fixed-output build
+as one of `nixfod`
 ([The Windows sandbox](../architecture/windows-sandbox.md#the-build-accounts-the-install-makes)).
 The install also gives the store directory the owner, the access list and the
 label of a store the service keeps, which name the build accounts' groups,

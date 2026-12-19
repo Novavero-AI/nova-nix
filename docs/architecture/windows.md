@@ -380,30 +380,42 @@ how a store is handed back once its service is gone; nothing then records
 which store it served, so `--store` is taken as given, and another store that
 exists is handed back in its place.
 
-The service's token keeps SeChangeNotifyPrivilege and no other privilege;
-the daemon reads a client's identity from the pipe and acts as no client.
+The service's token keeps SeChangeNotifyPrivilege, SeAssignPrimaryTokenPrivilege
+and SeIncreaseQuotaPrivilege and no other privilege, the last two granted to
+its account by the install; the service disables those two in its own token
+as it starts, and the sandbox helper enables them for the call that starts a
+builder alone. The daemon reads a client's identity from the pipe and acts as
+no client.
 
-A build through the daemon runs as the daemon's own account. The service
-`daemon install` registers does not hold the privileges that start a
-process as another account, so it builds no slot; a daemon that holds them,
-as one run as SYSTEM, LocalService or NetworkService does, runs each
-program as a build slot, or as its own account where its own configuration
-sets `build-users-group` to nothing ([Who builds as a
-slot](windows-sandbox.md#who-builds-as-a-slot)). A client's
-`build-users-group` is ignored. The daemon takes every
-Windows daemon to build as its own account, so a client `trusted-users`
-does not name has no program run for it. A builtin runs in the daemon's
-own process as that account, where upstream runs one in a sandboxed child as a build user,
-so a builtin that decodes data the client supplies is refused to such a
-client as a program is, until builds run as build accounts. The daemon
-refuses such a build at the point it would run it, once the outputs are
-found neither valid nor substitutable, as upstream refuses a build it will
-not run, and serves such a client what is valid already or that a cache
-holds. [The command-line reference](https://novavero.ai/docs/nova-nix/cli)
-lists the builtins and what such a client is served. Upstream's daemon
-builds for every client it admits, whatever its builds run as. Once builds
-run as the build accounts of [the Windows sandbox](windows-sandbox.md), an
-untrusted client's build is served here too.
+A build through the daemon runs each program as a build slot. The service
+`daemon install` registers holds the privileges that start a process as
+another account, as a daemon run as SYSTEM, LocalService or NetworkService
+does, and a service that holds them runs every program as a slot: where its
+own configuration sets `build-users-group` to nothing it runs none, and says
+it builds only as build accounts ([Who builds as a
+slot](windows-sandbox.md#who-builds-as-a-slot)). A service whose token lacks
+one of the privileges, as one an earlier release registered does, runs no
+program for any client, one it trusts included, and says to run `nova-nix
+daemon install`, naming any privilege its token holds besides
+SeChangeNotifyPrivilege, unless its token holds nothing but
+SeChangeNotifyPrivilege and its configuration sets the group to nothing;
+every builtin runs for a client it trusts, `builtin:unpack` and
+`builtin:fetchzip` among them. A service the install registers does not start
+at all where its account lacks a privilege its registration names, with
+error 1297 in the event log: `nova-nix daemon install` run again restores it,
+and `nova-nix daemon uninstall` removes it. A client's
+`build-users-group` is ignored. A client
+`trusted-users` does not name has no program run for it. A builtin runs in
+the daemon's own process as its account, which holds the privileges, where
+upstream runs one in a sandboxed child as a build user, so a builtin that
+decodes data the client supplies is refused to such a client as a program
+is. The daemon refuses
+such a build at the point it would run it, once the outputs are found
+neither valid nor substitutable, as upstream refuses a build it will not
+run, and serves such a client what is valid already or that a cache holds.
+[The command-line reference](https://novavero.ai/docs/nova-nix/cli) lists
+the builtins and what such a client is served. Upstream's daemon builds for
+every client it admits.
 
 ## How Windows is checked
 
