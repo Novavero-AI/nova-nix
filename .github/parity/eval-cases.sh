@@ -1241,6 +1241,14 @@ echo "== what + makes of a path it coerces =="
 check "an outPath left of + is its own text, not a store copy" 'let s = { outPath = ./data.txt; } + "x"; in builtins.toJSON [ s (builtins.getContext s) ]'
 echo
 
+echo "== which strings a path is coerced from =="
+# coerceToPath (eval.cc) takes a string for an absolute path only when it
+# starts with a slash, before it makes the path canonical, at every pinned
+# release: on Linux a drive's spelling roots nothing, wherever it stands.
+refused "a string led by a drive's spelling" 'builtins.toPath "C:/x"'
+refused "a string whose collapse leaves a drive's spelling first" 'builtins.toPath "x/../C:/x"'
+echo
+
 echo "== the order builtins.path calls its filter in =="
 # A copy's dump walks a directory's entries in the byte order of their
 # names, calling the filter on each, and walks a kept directory before the

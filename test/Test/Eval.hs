@@ -350,7 +350,7 @@ import Nix.Eval.CThunk
     cthunkState,
   )
 import Nix.Eval.CallDepth (topLevelCallDepth)
-import Nix.Eval.CanonPath (canonPath, canonPathValue, canonPathValueOn)
+import Nix.Eval.CanonPath (canonDirName, canonPath, canonPathValue, canonPathValueOn, isDriveOn)
 import Nix.Eval.Compile
   ( BcBindings (..),
     BcShares (..),
@@ -393,6 +393,7 @@ import Nix.Eval.Policy
     followExprLinks,
     forbiddenPathMessage,
     hostPathRules,
+    isAbsolutePath,
     isAllowedPath,
     isAllowedUri,
     joinComponents,
@@ -489,7 +490,7 @@ import Nix.Fetch.Url
 import qualified Nix.Fetch.Url as Url
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeTextPath, sha256Digest)
 import qualified Nix.Hash as Hash
-import Nix.Host (Host (..))
+import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (asciiPath, hostPathFromBytes)
 import Nix.Http (FetchRetryPolicy (..), defaultFetchRetryPolicy)
 import Nix.Parser (Parse (..), parseNix, parseNixWithScope, parsedExpr, startupNames)
@@ -5244,6 +5245,25 @@ testBatch1 = do
               `andThen` assertEqual "a POSIX name" "/C:/x" (onPosix "/C:/x")
               `andThen` assertEqual "a POSIX name alone" "/C:" (onPosix "/C:")
               `andThen` assertEqual "a POSIX name and a backslash" "/C:\\x" (onPosix "/C:\\x"),
+      -- POSIX has no drives, so a component spelled like one is a name
+      -- in relative text too, where nothing roots it and a .. leaves it
+      -- as it leaves any name.  On Windows one leading the text is its
+      -- drive, and a .. stops at its root.
+      runTest "on POSIX a component spelled like a drive is a name wherever it stands, and on Windows one leading the text is its drive" $
+        let onWindows = canonPathValueOn WindowsHost
+            onPosix = canonPathValueOn PosixHost
+         in assertEqual "a POSIX name a .. leaves" "x" (onPosix "C:/../x")
+              `andThen` assertEqual "a POSIX name with more after its colon" "y" (onPosix "C:x/../y")
+              `andThen` assertEqual "a POSIX name left first" "C:/y" (onPosix "x/../C:/y")
+              `andThen` assertEqual "a drive's root" "C:/x" (onWindows "C:/../x")
+              `andThen` assertEqual "a drive-relative path" "C:y" (onWindows "C:x/../y")
+              `andThen` assertEqual "a drive left first" "C:/y" (onWindows "x/../C:/y")
+              `andThen` assertEqual "no POSIX drive" [False, False] (map (isDriveOn PosixHost) ["C:", "z:"])
+              `andThen` assertEqual "a Windows drive is an ASCII letter and a colon" [True, True, False, False, False] (map (isDriveOn WindowsHost) ["C:", "z:", "1:", "\233:", "C:x"]),
+      -- Where the host has drives the directory C:/x is in is the
+      -- drive's root; on POSIX C: is a name, and the directory is C:.
+      runTest "the directory C:/x is in is the drive's root on Windows and the name C: on POSIX" $
+        assertEqual "dirOf" (if SI.os == "mingw32" then "C:/" else "C:") (canonDirName "C:/x"),
       -- The same through the evaluator, on the host the suite runs on.
       runTest "/. and a drive path string make that drive's path on Windows, which dirOf keeps to the drive, and a name on POSIX" $
         let windows = SI.os == "mingw32"
@@ -6230,6 +6250,16 @@ testPathArguments = do
       refuses "filterSource coerces its path" "builtins.filterSource (p: t: true) 1",
       refuses "toPath coerces its argument" "builtins.toPath 1",
       fails "a coerced path must be absolute" "builtins.toPath \"a\"" "string 'a' doesn't represent an absolute path",
+      -- Only a host with drives roots a path at one: on POSIX a string
+      -- spells an absolute path only when it starts with a slash, so one
+      -- led by a drive's spelling, or whose collapse leaves one first,
+      -- is relative there.
+      runTest "a string led by a drive's spelling is that drive's path on Windows and relative on POSIX" $
+        if SI.os == "mingw32"
+          then assertEval "a drive's path" "builtins.toPath \"C:/x\"" (mkStr "C:/x")
+          else
+            assertEvalError "led by a drive's spelling" "builtins.toPath \"C:/x\"" "string 'C:/x' doesn't represent an absolute path"
+              `andThen` assertEvalError "a drive's spelling left first" "builtins.toPath \"x/../C:/x\"" "string 'x/../C:/x' doesn't represent an absolute path",
       fails "builtins.path needs a path" "builtins.path { name = \"x\"; }" "missing required 'path' attribute in the first argument to 'builtins.path'",
       fails "baseNameOf refuses null as coerceToString does" "builtins.baseNameOf null" "cannot coerce null to a string: null",
       fails "dirOf refuses a Boolean as coerceToString does" "builtins.dirOf true" "cannot coerce a Boolean to a string: true",
@@ -7634,8 +7664,8 @@ testSourceErrorMessage = do
         runTest label (assertEqual label expected (sourceErrorMessage access path err))
       statFails label traversal err expected =
         runTest label (assertEqual label expected (prefixStatMessage traversal "/d/x" err))
-      ancestorOf :: [Text] -> Text -> Maybe (Text, Text)
-      ancestorOf links = runIdentity . symlinkedAncestor (Identity . (`elem` links))
+      ancestorOf :: Host -> [Text] -> Text -> Maybe (Text, Text)
+      ancestorOf host links = runIdentity . symlinkedAncestor host (Identity . (`elem` links))
       inStore = "/nix/store/" <> T.replicate 32 "a" <> "-kept"
   sequence
     [ says "a stat of an absent path" StatPath "/d/nope" absent "path '/d/nope' does not exist",
@@ -7691,21 +7721,33 @@ testSourceErrorMessage = do
       -- the root, told here over a table of links, a Windows path's
       -- ancestors from its drive's root.
       runTest "the first link above a path is found with the directory above the path" $
-        assertEqual "first" (Just ("/d/a/b", "/d/a")) (ancestorOf ["/d/a", "/d/a/b"] "/d/a/b/f"),
+        assertEqual "first" (Just ("/d/a/b", "/d/a")) (ancestorOf PosixHost ["/d/a", "/d/a/b"] "/d/a/b/f"),
       runTest "a path with no link above it is not refused, a link though it is" $
-        assertEqual "none" Nothing (ancestorOf ["/d/a/b/f"] "/d/a/b/f"),
+        assertEqual "none" Nothing (ancestorOf PosixHost ["/d/a/b/f"] "/d/a/b/f"),
       runTest "a Windows path's ancestors are asked about from its drive's root, and no further once a link is found" $
-        assertEqual "asked" (["C:/", "C:/a"], Just ("C:/a/b", "C:/a")) (symlinkedAncestor (\ancestor -> ([ancestor], ancestor == "C:/a")) "C:/a/b/f"),
+        assertEqual "asked" (["C:/", "C:/a"], Just ("C:/a/b", "C:/a")) (symlinkedAncestor WindowsHost (\ancestor -> ([ancestor], ancestor == "C:/a")) "C:/a/b/f"),
       runTest "an open by component names the first link of a Windows path, and one of the whole directory the directory" $
         assertEqual
           "windows"
           (Just ["path 'C:/a' (or its ancestor) is a symlink", "path 'C:/a/b' (or its ancestor) is a symlink"])
-          ((\(parent, link) -> [symlinkedAncestorMessage open parent link | open <- [ComponentOpen, WholeOpen]]) <$> ancestorOf ["C:/a", "C:/a/b"] "C:/a/b/f"),
+          ((\(parent, link) -> [symlinkedAncestorMessage open parent link | open <- [ComponentOpen, WholeOpen]]) <$> ancestorOf WindowsHost ["C:/a", "C:/a/b"] "C:/a/b/f"),
+      -- POSIX has no drives, so a first component spelled like one is
+      -- a directory below the root, asked about there.
+      runTest "a POSIX path's ancestors are asked about below the root, a first one spelled like a drive among them" $
+        assertEqual "asked" (["/C:", "/C:/x"], Nothing) (symlinkedAncestor PosixHost (\ancestor -> ([ancestor], False)) "/C:/x/y"),
+      -- The same through the host's message: the directory above
+      -- /C:/x is /C: on POSIX, where the path is a name below the root,
+      -- and the drive's root on Windows, where the value is C:/x.
+      runTest "the directory above a path whose first component is spelled like a drive is below the root on POSIX" $
+        assertEqual
+          "above"
+          ("opening directory '" <> (if SI.os == "mingw32" then "C:/" else "/C:") <> "': Permission denied")
+          (unsearchedMessage SearchOpen InPlace "/C:/x" "/C:/x" denied),
       runTest "the store directory and what is above it are not asked about for a path in the store" $
         assertEqual
           "store"
           ([inStore, inStore <> "/ld"], Just (inStore <> "/ld", inStore <> "/ld"))
-          (symlinkedAncestor (\ancestor -> ([ancestor], ancestor `elem` ["/nix", "/nix/store", inStore <> "/ld"])) (inStore <> "/ld/g"))
+          (symlinkedAncestor PosixHost (\ancestor -> ([ancestor], ancestor `elem` ["/nix", "/nix/store", inStore <> "/ld"])) (inStore <> "/ld/g"))
     ]
 
 -- | The same failures through the IO evaluator, against a real tree.
@@ -10671,25 +10713,58 @@ testUpstreamConformance = do
         quickCheckPasses $
           QC.forAll (QC.elements [minBound .. maxBound] >>= \host -> (,) host <$> genRootedPathText host) $ \(host, path) ->
             let canonical = canonPathValueOn host path
-             in canonPathValueOn host canonical QC.=== canonical
+             in canonPathValueOn host canonical QC.=== canonical,
+      -- POSIX has no drives, so a colon is a file-name character there
+      -- like any other: canonicalizing commutes with spelling it as
+      -- another, wherever it stands and whatever leads the text.  A
+      -- drive's spelling could only tell where it leads the text and a
+      -- dot segment meets it, which few texts have, so this and the
+      -- next property are tried on more of them.
+      runTestM "on POSIX a colon is an ordinary character to canonicalization, in a drive's spelling too" $
+        quickCheckPassesOver 2000 $
+          QC.forAll genPathText $ \path ->
+            let renamed c = if c == ':' then '_' else c
+             in canonPathValueOn PosixHost (T.map renamed path) QC.=== T.map renamed (canonPathValueOn PosixHost path),
+      -- Upstream takes a string for an absolute path only when it starts
+      -- with a slash, so on POSIX a drive's spelling roots nothing.
+      runTestM "on POSIX a string's canonical text is absolute exactly when the string starts with a slash" $
+        quickCheckPassesOver 2000 $
+          QC.forAll genPathText $ \path ->
+            isAbsolutePath PosixHost (canonPathValueOn PosixHost path) QC.=== T.isPrefixOf "/" path,
+      runTestM "a path value's components join back to its canonical text on either host" $
+        quickCheckPasses $
+          QC.forAll (QC.elements [minBound .. maxBound] >>= \host -> (,) host <$> genRootedPathText host) $ \(host, path) ->
+            joinComponents host (pathComponents host path) QC.=== canonPathValueOn host path
     ]
   where
     quickCheckPasses :: (QC.Testable prop) => prop -> IO TestResult
-    quickCheckPasses property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
+    quickCheckPasses = quickCheckPassesOver (QC.maxSuccess QC.stdArgs)
+    -- The same over the number of inputs given.
+    quickCheckPassesOver :: (QC.Testable prop) => Int -> prop -> IO TestResult
+    quickCheckPassesOver tries property = do
+      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False, QC.maxSuccess = tries} property
       pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
--- | Rooted path text, as a path value is, on a host: led by a separator
--- or a drive and its root, spelled with a backslash too on Windows, and
--- then what canonicalization reads, in any order: both separators, dot
--- segments, drives, a drive-relative name, a colon after no letter and
--- after a letter outside ASCII, and a plain name.
+-- | Rooted path text, as a path value is, on a host: led by a separator,
+-- or on Windows by a drive and its root and spelled with a backslash
+-- too, and then what canonicalization reads ('pathTextPieces').
 genRootedPathText :: Host -> QC.Gen Text
-genRootedPathText host = (<>) <$> QC.elements roots <*> (T.concat <$> QC.listOf (QC.elements ["/", "\\", ".", "..", "C:", "z:", "C:x", "1:", "\233:", "x"]))
+genRootedPathText host = (<>) <$> QC.elements roots <*> genPathText
   where
     roots = case host of
-      PosixHost -> ["/", "C:/"]
+      PosixHost -> ["/"]
       WindowsHost -> ["/", "C:/", "\\", "C:\\"]
+
+-- | Path text of any kind, rooted, relative or empty: what
+-- canonicalization reads ('pathTextPieces'), in any order.
+genPathText :: QC.Gen Text
+genPathText = T.concat <$> QC.listOf (QC.elements pathTextPieces)
+
+-- | What canonicalization reads in path text: both separators, dot
+-- segments, drives, a drive-relative name, a colon after no letter and
+-- after a letter outside ASCII, and a plain name.
+pathTextPieces :: [Text]
+pathTextPieces = ["/", "\\", ".", "..", "C:", "z:", "C:x", "1:", "\233:", "x"]
 
 -- | Strings for the base64 decoder: mostly alphabet characters, with the
 -- two it treats specially (@=@ and newline) and some it refuses (carriage
@@ -15649,7 +15724,7 @@ testWalkPathRules = do
       -- the walk would leave it for Windows to resolve too.  A volume
       -- mount point is a mount, and nothing is refused below a mount.
       runTest "a symlinked ancestor is refused whatever its target, one the walk leaves in place among them, and a volume mount point is not" $
-        let linkAbove target = runIdentity (symlinkedAncestor (\ancestor -> Identity (ancestor == "C:/a" && Policy.isLinkRead (Policy.readTarget WindowsPaths (Just target)))) "C:/a/b/f")
+        let linkAbove target = runIdentity (symlinkedAncestor WindowsHost (\ancestor -> Identity (ancestor == "C:/a" && Policy.isLinkRead (Policy.readTarget WindowsPaths (Just target)))) "C:/a/b/f")
          in assertEqual
               "refused"
               (replicate 4 (Just ("C:/a/b", "C:/a")))
@@ -15983,8 +16058,22 @@ testEvalPolicyRules = do
           `andThen` assertEqual "sibling" False (isAllowedPath driveRoot "C:/a/bc")
           `andThen` assertEqual "other-drive" False (isAllowedPath driveRoot "D:/a/b/c")
           `andThen` assertEqual "rootless" False (isAllowedPath driveRoot "/a/b/c")
-          `andThen` assertEqual "first" "C:/" (joinComponents (take 1 (pathComponents "C:/a/b")))
-          `andThen` assertEqual "first-posix" "/a" (joinComponents (take 1 (pathComponents "/a/b"))),
+          `andThen` assertEqual "first" "C:/" (joinComponents WindowsHost (take 1 (pathComponents WindowsHost "C:/a/b")))
+          `andThen` assertEqual "first-posix" "/a" (joinComponents PosixHost (take 1 (pathComponents PosixHost "/a/b"))),
+      -- POSIX has no drives, so a first component spelled like one is a
+      -- name below the root, and is joined back there.  On Windows a
+      -- drive is an ASCII letter and a colon, and any other first
+      -- component is a name below the root.
+      runTest "a first component spelled like a drive is a name below the root on POSIX, and a drive only where Windows has one" $
+        assertEqual "components" ["C:", "x"] (pathComponents PosixHost "/C:/x")
+          `andThen` assertEqual "first" "/C:" (joinComponents PosixHost (take 1 (pathComponents PosixHost "/C:/x")))
+          `andThen` assertEqual "whole" "/C:/x" (joinComponents PosixHost ["C:", "x"])
+          `andThen` assertEqual "a Windows drive" "C:/" (joinComponents WindowsHost ["C:"])
+          `andThen` assertEqual "no letter" "/1:/x" (joinComponents WindowsHost ["1:", "x"])
+          `andThen` assertEqual "a letter outside ASCII" "/\233:/x" (joinComponents WindowsHost ["\233:", "x"]),
+      runTest "a drive roots a path only on Windows, and a slash on every host" $
+        assertEqual "posix" [True, False, False, False] (map (isAbsolutePath PosixHost) ["/x", "C:/x", "C:x", "x"])
+          `andThen` assertEqual "windows" [True, True, False, False] (map (isAbsolutePath WindowsHost) ["/x", "C:/x", "C:x", "x"]),
       -- isAllowedURI
       runTest "a URI equal to a prefix is allowed" $
         assertEqual "equal" True (isAllowedUri github "https://github.com/NixOS"),
@@ -16049,6 +16138,11 @@ testEvalPolicyRules = do
           `andThen` assertEqual "rooted-allowed" (Right ()) (uriAccess windowsStoreDir restrictedPolicy driveRoot "file:///C:/a/b/f")
           `andThen` assertEqual "rooted-refused" (Left "access to absolute path 'C:/a/c' is forbidden in restricted mode") (uriAccess windowsStoreDir restrictedPolicy driveRoot "file:///C:/a/c")
           `andThen` assertEqual "rooted-other-drive" (Left "access to absolute path 'D:/a/b/f' is forbidden in restricted mode") (uriAccess windowsStoreDir restrictedPolicy driveRoot "file:///D:/a/b/f"),
+      -- A Windows store's paths are read by Windows' rules on any host,
+      -- so a .. stops at the drive's root before the path is checked.
+      runTest "a file URL's path on a Windows store is made canonical by Windows' rules" $
+        assertEqual "allowed" (Right ()) (uriAccess windowsStoreDir restrictedPolicy driveRoot "file:///C:/../a/b/f")
+          `andThen` assertEqual "refused" (Left "access to absolute path 'C:/a/c' is forbidden in restricted mode") (uriAccess windowsStoreDir restrictedPolicy driveRoot "file:///C:/../a/c"),
       -- The path a file URL names with no drive is checked on the store's
       -- drive, where the fetch reads it, not on the current one.
       runTest "a path or file URL with no drive is checked on the store's drive" $
@@ -16321,7 +16415,7 @@ testEvalPolicyIO = do
         | otherwise = "in restricted mode"
       -- The first prefix the walk pushes: /tmp on Linux, /private on
       -- macOS, the drive root C:/ on Windows.
-      firstComponent = joinComponents (take 1 (pathComponents (pathText allowed)))
+      firstComponent = joinComponents currentHost (take 1 (pathComponents currentHost (pathText allowed)))
       -- A fixture path as a path literal, relative to the base directory
       -- (allowed): the one spelling that lexes as a path on every
       -- platform, since a drive-letter path (C:/...) is a URI token to

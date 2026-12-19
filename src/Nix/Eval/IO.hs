@@ -1084,7 +1084,7 @@ fetchFlakeInput entry input = do
   case (inputScheme input, textAttr "path", textAttr "url") of
     (Just SchemePath, Just declared, _) -> fetching $ do
       path <- canonPathValue <$> either (const (throwEvalError ("cannot fetch input '" <> shown <> "': its path has no UTF-8 reading"))) pure declared
-      unless (isAbsolutePath path) $ throwEvalError ("cannot fetch input '" <> shown <> "' because it uses a relative path")
+      unless (isAbsolutePath currentHost path) $ throwEvalError ("cannot fetch input '" <> shown <> "' because it uses a relative path")
       opened <- wrapIO (try (statSource (T.unpack path)))
       either (throwEvalError . openingFileMessage path) pure opened
       -- The narHash is read, as upstream's checkLocks reads it, but not
@@ -2370,7 +2370,7 @@ accessPathDirect path = do
   when (pathsRestricted (esPolicy st)) $ do
     allowed <- EvalIO (liftIO (readIORef (esAllowedPaths st)))
     let canonical = locatedPath st path
-    unless (isAbsolutePath canonical) $ throwEvalError (relativePathMessage path)
+    unless (isAbsolutePath currentHost canonical) $ throwEvalError (relativePathMessage path)
     unless (isAllowedPath allowed canonical) $
       throwEvalError (forbiddenPathMessage (esPolicy st) canonical)
 
@@ -2434,7 +2434,7 @@ refuseSymlinkedAncestor path = do
   let physical ancestor
         | SP.isCanonicalStoreText ancestor = canonPathValue (T.pack (SP.storeTextToFilePath (esStoreDir st) ancestor))
         | otherwise = ancestor
-  found <- symlinkedAncestor (EvalIO . liftIO . linkIsAt (esStoreDir st) . TE.encodeUtf8) path
+  found <- symlinkedAncestor currentHost (EvalIO . liftIO . linkIsAt (esStoreDir st) . TE.encodeUtf8) path
   for_ found $ \(parent, link) -> do
     open <- EvalIO (liftIO hostAncestorOpen)
     throwEvalError (symlinkedAncestorMessage open (physical parent) (physical link))
@@ -2469,7 +2469,7 @@ relativePathMessage path = "string '" <> path <> "' doesn't represent an absolut
 -- holds.
 walkAllowed :: SymlinkResolution -> EvalState -> AllowedPaths -> Text -> EvalIO (Either Text ())
 walkAllowed mode st allowed path
-  | not (isAbsolutePath canonical) = pure (Left (relativePathMessage path))
+  | not (isAbsolutePath currentHost canonical) = pure (Left (relativePathMessage path))
   | otherwise = void <$> walkLinks mode (refusalOutside st allowed) (TE.encodeUtf8 canonical)
   where
     canonical = locatedPath st path
@@ -2505,7 +2505,7 @@ walkLinksWith readLink mode refusalAt path =
 -- the file its bytes name, if they name one on this host.
 resolvedRegistryPath :: OP.OsPath -> EvalIO (Text, Maybe OP.OsPath)
 resolvedRegistryPath given = case hostPathBytes given of
-  Just bytes | isAbsolutePath canonical -> do
+  Just bytes | isAbsolutePath currentHost canonical -> do
     walked <- either absurd id <$> walkLinksWith hostLinkAt ResolveFull neverRefused (throughText canonPathValue bytes)
     pure (bytesToTextLossy walked, hostPathFromBytes walked)
   _ -> pure (canonical, Just given)

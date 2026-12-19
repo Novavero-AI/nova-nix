@@ -26,12 +26,15 @@ module Nix.Eval.CanonPath
   ( canonPath,
     canonPathValue,
     canonPathValueOn,
+    isDriveOn,
+    splitDriveOn,
+    driveDesignatorLength,
     canonBaseName,
     canonDirName,
   )
 where
 
-import Data.Char (isAlpha)
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Host (Host (..), currentHost)
@@ -56,21 +59,22 @@ canonPathValue = canonPathValueOn currentHost
 -- both hosts' are computed, and tested, on any host.
 --
 -- On 'PosixHost' only @\/@ separates, so a backslash is an ordinary
--- file-name character, and a component spelled like a drive (the @C:@
--- of @\/C:\/x@) is a name, as upstream reads both.  On
--- 'WindowsHost' a backslash separates too and folds to @\/@, and a drive
--- standing where a rooted path's first component stands is that drive's
--- root: @\/. + \"C:\\\\x\"@ is @C:\/x@, the value nova-nix gives the same
--- path made natively, and @\/. + \"C:\"@ is @C:\/@.  A @..@ then stops at
--- that drive's root rather than climbing to the store drive's (@\/@).
--- In rooted text, which a path value always is, a component spelled
--- like a drive anywhere else is a name, as a drive leads a native path
--- only at its start.  Relative text, which no path value is, is
--- collapsed as 'canonPath' collapses it: a component spelled like a
--- drive that its collapse leaves first leads the result (@x\/..\/C:\/y@
--- is @C:\/y@).
+-- file-name character, and nothing is a drive ('isDriveOn'): a
+-- component spelled like one is a name wherever it stands, the @C:@ of
+-- @\/C:\/x@ and of @C:\/x@ alike, as upstream reads both.  On
+-- 'WindowsHost' a backslash separates too and folds to @\/@, a drive
+-- leading the text is its drive, and a drive standing where a rooted
+-- path's first component stands is that drive's root:
+-- @\/. + \"C:\\\\x\"@ is @C:\/x@, the value nova-nix gives the same path
+-- made natively, and @\/. + \"C:\"@ is @C:\/@.  A @..@ then stops at that
+-- drive's root rather than climbing to the store drive's (@\/@).  In
+-- rooted text, which a path value always is, a component spelled like a
+-- drive anywhere else is a name, as a drive leads a native path only at
+-- its start.  Relative text, which no path value is, keeps what its
+-- collapse leaves first, so @x\/..\/C:\/y@ is @C:\/y@: on Windows a
+-- drive then leads the result, and on POSIX a name does.
 canonPathValueOn :: Host -> Text -> Text
-canonPathValueOn host t = collapse (== '/') '/' firstDrive (if T.any folds t then T.map slashed t else t)
+canonPathValueOn host t = collapse host (== '/') '/' FirstDriveIsRoot (if T.any folds t then T.map slashed t else t)
   where
     -- Copy only when a separator other than '/' is present: on POSIX
     -- this is never, and the common already-canonical path shares its
@@ -79,18 +83,43 @@ canonPathValueOn host t = collapse (== '/') '/' firstDrive (if T.any folds t the
       PosixHost -> False
       WindowsHost -> c == '\\'
     slashed c = if folds c then '/' else c
-    firstDrive = case host of
-      PosixHost -> FirstDriveIsName
-      WindowsHost -> FirstDriveIsRoot
 
--- | Canonicalize a path's text form.  See the module comment for the
--- algorithm and the separator-preservation guarantee.  In rooted text a
--- drive leads the result only where it leads the text: the @C:@ of
--- @\/C:\/x@ is a name, so a name collapsed below a root stays below
--- it.  Relative text keeps what its collapse leaves first, a component
--- spelled like a drive among them (@.\/C:\/x@ is @C:\/x@).
+-- | Whether a path component is a drive designator on a host.  On
+-- 'WindowsHost' it is an ASCII letter and a colon (@C:@): the drives
+-- Windows assigns, and the only ones the other path rules read.  On
+-- 'PosixHost' nothing is: @C:@ is a name like any other, as upstream
+-- reads it.
+isDriveOn :: Host -> Text -> Bool
+isDriveOn host component = case host of
+  PosixHost -> False
+  WindowsHost
+    | Just (letter, ":") <- T.uncons component -> isAsciiLetter letter
+    | otherwise -> False
+
+-- | The drive a text leads with on a host ('isDriveOn') and the text
+-- after it, or 'Nothing' where it leads with none, as any POSIX text
+-- does.
+splitDriveOn :: Host -> Text -> Maybe (Text, Text)
+splitDriveOn host t
+  | isDriveOn host drive = Just (drive, afterDrive)
+  | otherwise = Nothing
+  where
+    (drive, afterDrive) = T.splitAt driveDesignatorLength t
+
+-- | The length of a drive designator, @C:@.
+driveDesignatorLength :: Int
+driveDesignatorLength = 2
+
+-- | Canonicalize a path's text form under the rules of the host this
+-- binary runs on.  See the module comment for the algorithm and the
+-- separator-preservation guarantee.  In rooted text a drive
+-- ('isDriveOn') leads the result only where it leads the text: the
+-- @C:@ of @\/C:\/x@ is a name, so a name collapsed below a root stays
+-- below it.  Relative text keeps what its collapse leaves first, so
+-- @.\/C:\/x@ is @C:\/x@: on Windows a drive then leads the result, and
+-- on POSIX a name does.
 canonPath :: Text -> Text
-canonPath t = collapse isPathSeparator sep FirstDriveIsName t
+canonPath t = collapse currentHost isPathSeparator sep FirstDriveIsName t
   where
     -- Preserve style: emit backslashes only when the input already uses the
     -- platform separator (Windows '\\').  On POSIX 'pathSeparator' is '/',
@@ -99,26 +128,29 @@ canonPath t = collapse isPathSeparator sep FirstDriveIsName t
     sep = if T.any (== pathSeparator) t then pathSeparator else '/'
 
 -- | How a drive (@C:@) standing where a rooted path's first component
--- stands reads.
+-- stands reads, on a host that has drives ('isDriveOn').
 data FirstDrive
   = -- | As a name, as any other component.
     FirstDriveIsName
   | -- | As that drive's root, which the path is then rooted at.
     FirstDriveIsRoot
 
--- | The collapse 'canonPath' and 'canonPathValueOn' share, given what
--- separates components, the separator the result is written with, and
--- how a drive where a rooted path's first component stands reads.
-collapse :: (Char -> Bool) -> Char -> FirstDrive -> Text -> Text
-collapse separates sep firstDrive t
+-- | The collapse 'canonPath' and 'canonPathValueOn' share, given the
+-- host whose drives it reads, what separates components, the separator
+-- the result is written with, and how a drive where a rooted path's
+-- first component stands reads.
+collapse :: Host -> (Char -> Bool) -> Char -> FirstDrive -> Text -> Text
+collapse host separates sep firstDrive t
   | T.null t = "."
   | otherwise = assemble
   where
-    (leadingDrive, afterDrive) = splitDriveLetter t
+    -- UNC roots are left to the leading-separator handling, which
+    -- collapses them to a single root.
+    (leadingDrive, afterDrive) = fromMaybe ("", t) (splitDriveOn host t)
     (leadingSeps, body) = T.span separates afterDrive
     rooted = not (T.null leadingSeps)
     segments = filter (not . T.null) (T.split separates body)
-    Collapsed drive kept = foldl' (collapseStep firstDrive rooted) (Collapsed leadingDrive []) segments
+    Collapsed drive kept = foldl' (collapseStep host firstDrive rooted) (Collapsed leadingDrive []) segments
     resolved = reverse kept
     joined = T.intercalate (T.singleton sep) resolved
     rootTok = if rooted then T.singleton sep else ""
@@ -127,17 +159,6 @@ collapse separates sep firstDrive t
       | not (T.null drive) = drive <> joined -- drive-relative (@C:foo@)
       | null resolved = "."
       | otherwise = joined
-
--- | Split a leading @X:@ drive letter (Windows) from the rest.  A bare
--- rooted path (@\/foo@) or a POSIX path has no drive.  UNC roots are left
--- to the leading-separator handling, which collapses them to a single root.
-splitDriveLetter :: Text -> (Text, Text)
-splitDriveLetter t
-  | Just (c0, rest0) <- T.uncons t,
-    isAlpha c0,
-    Just (':', _) <- T.uncons rest0 =
-      T.splitAt 2 t
-  | otherwise = ("", t)
 
 -- | The collapse fold's state: the drive the path is rooted at, empty for
 -- none, and the segments resolved so far, last first.
@@ -149,8 +170,8 @@ data Collapsed = Collapsed !Text ![Text]
 -- no drive would take its first component becomes the path's root, so
 -- @\/.\/C:@ and @\/x\/..\/C:@ are rooted at @C:@ as @\/C:@ is, and the
 -- result reads the same when it is collapsed again.
-collapseStep :: FirstDrive -> Bool -> Collapsed -> Text -> Collapsed
-collapseStep firstDrive rooted (Collapsed drive acc) segment = case segment of
+collapseStep :: Host -> FirstDrive -> Bool -> Collapsed -> Text -> Collapsed
+collapseStep host firstDrive rooted (Collapsed drive acc) segment = case segment of
   "." -> Collapsed drive acc
   ".." -> Collapsed drive $ case acc of
     [] -> [".." | not rooted]
@@ -158,15 +179,8 @@ collapseStep firstDrive rooted (Collapsed drive acc) segment = case segment of
       | top == ".." -> ".." : acc
       | otherwise -> below
   _
-    | FirstDriveIsRoot <- firstDrive, rooted, T.null drive, null acc, isDrive segment -> Collapsed segment []
+    | FirstDriveIsRoot <- firstDrive, rooted, T.null drive, null acc, isDriveOn host segment -> Collapsed segment []
     | otherwise -> Collapsed drive (segment : acc)
-
--- | Whether a component is a drive designator, an ASCII letter and a
--- colon.
-isDrive :: Text -> Bool
-isDrive component
-  | Just (letter, ":") <- T.uncons component = isAsciiLetter letter
-  | otherwise = False
 
 -- | Last segment of a path - upstream @baseNameOf@.  Empty for a root or a
 -- trailing separator, which the caller treats as "no base name".
@@ -178,10 +192,11 @@ canonBaseName = T.takeWhileEnd (not . isPathSeparator)
 -- be native-spelled; the textual '/'-only rule for STRING operands
 -- lives with its builtin.  A sole leading separator is its own parent
 -- (@dirOf \/foo@ is @\/@, and a drive root @C:\\foo@ keeps its rooted
--- @C:\\@); a separatorless path has parent @.@.
+-- @C:\\@ where the host has drives); a separatorless path has parent
+-- @.@.
 canonDirName :: Text -> Text
 canonDirName t = case T.dropWhileEnd (not . isPathSeparator) t of
   "" -> "."
   prefix ->
     let dir = T.dropWhileEnd isPathSeparator prefix
-     in if T.null dir || fst (splitDriveLetter dir) == dir then prefix else dir
+     in if T.null dir || isDriveOn currentHost dir then prefix else dir
