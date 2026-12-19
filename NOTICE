@@ -14,6 +14,14 @@ data/develop/get-env.sh
   Lesser General Public License, version 2.1, whose text is
   data/develop/COPYING, copied from that tag's COPYING.
 
+src/Nix/Builtins.hs (derivationWrapperSource and importedDrvSource)
+  The two Nix expressions held there as lists of lines are the text of
+  src/libexpr/primops/derivation.nix and
+  src/libexpr/imported-drv-to-derivation.nix in Nix
+  (https://github.com/NixOS/nix) at tag 2.36.0, unchanged. Those files are
+  licensed under the GNU Lesser General Public License, version 2.1, whose
+  text is data/develop/COPYING, copied from that tag's COPYING.
+
 test/data/widecharwidth/widechar_width.h
   Copied unchanged from src/libutil/widecharwidth/widechar_width.h in Nix
   (https://github.com/NixOS/nix) at tag 2.36.0: the header of

@@ -4053,12 +4053,12 @@ absolutePathString s
 builtinImport :: (MonadEval m) => NixValue -> m NixValue
 builtinImport val = importFile =<< realisePath "import" val
 
--- | The value @import@ gives a derivation the store holds, as upstream's
--- @derivationToValue@ makes it (primops.cc): @toDerivation@, upstream's
--- @imported-drv-to-derivation.nix@, applied to a set of the derivation's
--- path, with its whole closure as context, its @name@, the names of its
--- @outputs@, and each output's path, with that output as context.  A
--- result that is not a set is refused under upstream's line.
+-- | The value @import@ gives a derivation the store holds, as upstream
+-- makes it: @toDerivation@, the function that gives a derivation's first
+-- output's set, applied to a set of the derivation's path, with its whole
+-- closure as context, its @name@, the names of its @outputs@, and each
+-- output's path, with that output as context.  A result that is not a set
+-- is refused under upstream's line.
 importedDerivationValue :: (MonadEval m) => Thunk -> Text -> StorePath -> Derivation -> m NixValue
 importedDerivationValue toDerivation drvPathText drvStorePath drv = do
   let outputs = sortOn doName (drvOutputs drv)
