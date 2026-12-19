@@ -71,13 +71,19 @@ Progress goes to stderr: `finding garbage collector roots...`, then
 `deleting garbage...`, then a `deleting '/nix/store/NAME'` line for each entry,
 which names the path under `/nix/store` wherever the store keeps its files. The last
 line goes to stdout and has the form `N store paths deleted, SIZE freed`. `N`
-counts every entry removed from the store directory, a path's lock file
-included where it is beside the path. `SIZE` is the bytes freed to one
-decimal place in KiB, MiB, GiB or a larger unit, the first in which they
-are 1024 whole units or fewer, so 1536 bytes is `1.5 KiB` and a mebibyte is
-`1024.0 KiB`. On Windows the lock files are in
-`.nova-nix\locks`, and a collection removes those of paths that are neither
-live nor registered, without counting them.
+counts those entries. `SIZE` is the bytes freed to one decimal place in KiB,
+MiB, GiB or a larger unit, the first in which they are 1024 whole units or
+fewer, so 1536 bytes is `1.5 KiB` and a mebibyte is `1024.0 KiB`.
+
+A path's lock file is beside it, or on Windows in `.nova-nix\locks`. nova-nix
+keeps it once the path is registered, where upstream Nix deletes it then, so
+a collection removes the lock file of each path it deletes with the path,
+without naming or counting it, and so does `store delete`. A build that
+fails leaves the lock file of the output it did not make, as upstream's
+does, and a collection deletes, names and counts that file as an entry of
+its own, as upstream's does. On Windows that lock file is not in the store
+directory, and a collection removes it, without naming or counting it, once
+its path is neither live nor registered.
 
 On Windows a path whose node another process holds open and does not let go
 of is skipped: the collection waits for that process at most 35 seconds for

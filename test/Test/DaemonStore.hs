@@ -107,7 +107,7 @@ import Nix.Push (PushCompression (..), PushSummary (..))
 import Nix.Push.Directory (DirectoryPush (..), pushToDirectory)
 import Nix.Push.Source (PushSource (..), PushedPath (..), localPushSource)
 import Nix.Realise (ClosureOutcome (..))
-import Nix.Store (GcRoot (..), LeaseLost (..), PathRegistration (..), Store (..), addToStore, closeStore, deleteStorePaths, drvReferences, findRoots, gcLockFilePath, gcRootsDir, isValid, openDaemonStore, openStore, queryReferences, registerPath, registrationFor, specificStillAliveMessage, storeEntryName)
+import Nix.Store (GcRoot (..), LeaseLost (..), LockPlacement (..), PathRegistration (..), Store (..), addToStore, closeStore, deleteStorePaths, drvReferences, findRoots, gcLockFilePath, gcRootsDir, isValid, lockPlacement, openDaemonStore, openStore, pathLockFilePath, prepareLockDirectory, queryReferences, registerPath, registrationFor, specificStillAliveMessage, storeEntryName)
 import Nix.Store.DB (RegistrationTime (..), Ultimate (..))
 import Nix.Store.Ops (Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), madeAnotherPath, withLocalStore)
 import Nix.Store.Path (StoreDir (..), StoreWriteMode (..), badStorePathText, defaultStoreDir, parseStorePath, storePathBasename, storePathToFilePath, storePathToText)
@@ -119,7 +119,7 @@ import qualified NovaCache.Hash as CHash
 import qualified NovaCache.NAR as NAR
 import qualified NovaCache.Signing as Signing
 import qualified System.Directory as Dir
-import System.FilePath (takeFileName, (</>))
+import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.IO.Error (ioeGetErrorString, ioeSetErrorString, mkIOError, resourceVanishedErrorType)
 import qualified System.Info as SI
 import qualified System.OsPath as OP
@@ -2138,6 +2138,47 @@ collectionTests =
             assertEqual "collected" (Right (Proto.GCResult (Set.singleton (wireName dead)) (treeBytes dead))) collected
               `andThen` assertEqual "valid" [True, True, False] valid
               `andThen` assertEqual "the dead path's tree is on disk" False treeKept,
+      -- An upload holds its path's lock, whose file stays ("Nix.Store.Lock")
+      -- where upstream's add deletes it, so the collection finds a lock file
+      -- beside each path and must name and count the paths alone, as
+      -- upstream's names and counts them.
+      runTestM "a collection through the daemon of paths uploaded to it names each path once with the bytes it held, and so does a report of the dead paths" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              config = servedConfig served
+              uploads = [(lettered 'm' "uploaded-large", BS.replicate 1024 0), (lettered 'n' "uploaded-small", BS.replicate 512 0)]
+              paths = map fst uploads
+          uploaded <- withDaemonSession (servedConnector served) (dscAddress config) (dscSettings config) (\_ -> pure ()) $ \session ->
+            traverse (uploadTo session) uploads
+          locks <- traverse (Dir.doesPathExist . pathLockFilePath (stDir store)) paths
+          reportedDead <- requesting served (Ops.GCRequest Proto.ReturnDead Proto.WholeStore maxBound)
+          collected <- collecting served colCollectDead
+          pure $
+            assertEqual "the uploads" [Right (), Right ()] uploaded
+              `andThen` assertEqual "each upload left its path's lock file" [True, True] locks
+              `andThen` assertEqual "dead" (Right (Proto.GCResult (Set.fromList (map wireName paths)) 0)) reportedDead
+              `andThen` assertEqual "collected" (Right (Proto.GCResult (Set.fromList (map wireName paths)) 1536)) collected,
+      -- A build that fails before it makes its output leaves the output's
+      -- lock file, as upstream's does, and upstream's collection takes that
+      -- file for a store path, so the daemon's answer names and counts it,
+      -- and so does its report of the dead paths.  Where lock files are
+      -- kept in the state directory it is no entry of the store directory,
+      -- and the collection removes it unnamed.
+      runTestM "a collection through the daemon names the lock file a failed build left beside the output it did not make, and so does a report of the dead paths" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              failed = lettered 'q' "failed-output"
+              lockFile = pathLockFilePath (stDir store) failed
+              listed = [wireName (StorePath (spHash failed) (spName failed <> ".lock")) | takeDirectory lockFile == unStoreDir (stDir store)]
+          prepareLockDirectory (stDir store)
+          BS.writeFile lockFile ""
+          reportedDead <- requesting served (Ops.GCRequest Proto.ReturnDead Proto.WholeStore maxBound)
+          collected <- collecting served colCollectDead
+          lockLeft <- Dir.doesPathExist lockFile
+          pure $
+            assertEqual "dead" (Right (Proto.GCResult (Set.fromList listed) 0)) reportedDead
+              `andThen` assertEqual "collected" (Right (Proto.GCResult (Set.fromList listed) 0)) collected
+              `andThen` assertEqual "the lock file left" False lockLeft,
       runTestM "a delete of named paths through the daemon deletes a dead path, and refuses a live one in upstream's words and leaves it" $
         withServedDaemon $ \served -> do
           let store = servedStore served
@@ -2213,6 +2254,23 @@ collectionTests =
             traverse_ (daemonOperation session (pure ()) . Client.addTempRoot) [unregistered, absent]
             requesting served (Ops.GCRequest Proto.ReturnLive Proto.WholeStore maxBound)
           pure (assertEqual "live" (Right (Proto.GCResult (Set.fromList (map wireName [kept, unregistered, lockOfUnregistered])) 0)) live),
+      -- An upload's path is a temporary root of its connection, and its
+      -- lock file stays once the path is registered ("Nix.Store.Lock"),
+      -- where upstream's add deletes it then, so a listing of the live
+      -- paths names the path alone, as upstream's names it.
+      runTestM "a listing of the live paths while an upload's connection holds its path names the path and not the lock file the upload left" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              config = servedConfig served
+              uploaded = lettered 'p' "listed-uploaded"
+          (uploadOutcome, live) <- withDaemonSession (servedConnector served) (dscAddress config) (dscSettings config) (\_ -> pure ()) $ \session -> do
+            outcome <- uploadTo session (uploaded, "listed")
+            (,) outcome <$> requesting served (Ops.GCRequest Proto.ReturnLive Proto.WholeStore maxBound)
+          lockLeft <- Dir.doesPathExist (pathLockFilePath (stDir store) uploaded)
+          pure $
+            assertEqual "the upload" (Right ()) uploadOutcome
+              `andThen` assertEqual "its lock file stayed" True lockLeft
+              `andThen` assertEqual "live" (Right (Proto.GCResult (Set.singleton (wireName uploaded)) 0)) live,
       -- Upstream's collector takes the lock and finds the roots before it
       -- sees there is no byte to free, then says the lines of its link
       -- cleanup, which nova-nix has no counterpart for.
@@ -2238,20 +2296,26 @@ collectionTests =
           pure $
             assertEqual "limited" (Right (Proto.GCResult (Set.singleton (wireName one)) (treeBytes one))) limited
               `andThen` assertEqual "valid" [False, True] valid,
-      -- A name that is the lock file of a path and has no row of its own
-      -- is refused, in the words a delete by name uses.
-      runTestM "a delete of named paths through the daemon refuses a name that is the lock file of a path and has no row, and leaves it" $
+      -- Where lock files are beside the paths, the lock file of a
+      -- registered path is refused, in the words a delete by name uses.
+      -- Where they are kept in the state directory, an entry of the store
+      -- directory so named is a path like any other.
+      runTestM "a delete of named paths through the daemon refuses the lock file of a registered path where lock files are beside the paths, and leaves it, and deletes an entry so named elsewhere" $
         withServedDaemon $ \served -> do
           let store = servedStore served
               guarded = lettered 'a' "locked"
               lockFile = lettered 'a' "locked.lock"
           plantPath store guarded []
           BS.writeFile (storePathToFilePath (stDir store) lockFile) ""
-          refused <- collecting served (`colDeleteNamed` Set.singleton lockFile)
+          outcome <- collecting served (`colDeleteNamed` Set.singleton lockFile)
           left <- (,) <$> isValid store guarded <*> Dir.doesPathExist (storePathToFilePath (stDir store) lockFile)
-          pure $
-            assertEqual "refused" (Left True) (first (\message -> ("names the lock file of " <> storePathBasename guarded) `T.isInfixOf` message) refused)
-              `andThen` assertEqual "left as it was" (True, True) left,
+          pure $ case lockPlacement of
+            BesidePath ->
+              assertEqual "refused" (Left True) (first (\message -> ("names the lock file of " <> storePathBasename guarded) `T.isInfixOf` message) outcome)
+                `andThen` assertEqual "left as it was" (True, True) left
+            InStateDirectory ->
+              assertEqual "deleted" (Right (Proto.GCResult (Set.singleton (wireName lockFile)) 0)) outcome
+                `andThen` assertEqual "the path standing, the entry gone" (True, False) left,
       -- A client's limit counts from the first line the collection says:
       -- upstream's, then a line for each path, and its own for stopping.
       runTestM "a collection through the daemon says its progress to the client that asked, and that it stopped" $
@@ -2326,6 +2390,17 @@ collectionTests =
     wireName = TE.encodeUtf8 . storePathToText defaultStoreDir
     -- The bytes a planted tree holds.
     treeBytes = fromIntegral . T.length . spName
+    -- Upload a file of the contents given as the path given, its NAR sent
+    -- in one chunk.
+    uploadTo session (path, contents) = do
+      let nar = NAR.serialise (NAR.NarRegular False contents)
+      sent <- newIORef False
+      let source = atomicModifyIORef' sent (\done -> (True, if done then BS.empty else nar))
+      case Proto.narHashFromDigest (sha256Digest nar) of
+        Nothing -> pure (Left "a SHA-256 digest made no NAR hash")
+        Just narHash ->
+          let info = Proto.ValidPathInfo path ((sampleInfo narHash Set.empty) {Proto.upiNarSize = fromIntegral (BS.length nar)})
+           in first opFailureText <$> daemonOperation session (pure ()) (Client.addToStoreNar info Ops.NoRepair Ops.NoCheckSigs source)
     collecting served = withDaemonCollector (servedConfig served) (servedConnector served)
     -- A request as 'requesting' makes it, with the lines the daemon said
     -- while it worked.

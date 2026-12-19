@@ -300,12 +300,16 @@ collection. For a store at `/nix/store`, the roots upstream's clients
 keep under `/nix/var/nix` count too.
 
 The collector walks the references in the database from the roots and
-removes every other path one at a time, referrers first, its row and then
-its tree, and then anything else in the store directory that no row
-names. A collection that stops at the byte limit a daemon client gave
-leaves the paths past it valid and on disk, except the rest of a cycle of
-dead paths it stopped in, whose rows go with the cycle's and whose trees the
-next collection removes.
+removes every other path one at a time, referrers first, its row and with
+it the path's lock file, and then its tree, and then anything else in the
+store directory that no row names but a live path's lock file. A
+registered path keeps its lock file, where upstream deletes it once the
+path is valid, so a collection names and counts none of those, while it
+names and counts the lock file a failed build left beside the output it
+did not make, as upstream's does. A collection that stops at the byte
+limit a daemon client gave leaves the paths past it valid and on disk,
+except the rest of a cycle of dead paths it stopped in, whose rows go with
+the cycle's and whose trees the next collection removes.
 
 Every open store handle holds a store-wide lock shared, and the
 collector takes it exclusively. A collection therefore runs only while
