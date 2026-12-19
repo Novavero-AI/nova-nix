@@ -202,6 +202,7 @@ library
     Nix.Flake.Registry
     Nix.Host
     Nix.HostPath
+    Nix.Process
     Nix.Profile.Generation
     Nix.Profile.Manifest
     Nix.Profile.Tree
@@ -383,12 +384,18 @@ library
     -- where Nix.Daemon.Pipe serves on Windows, and the removal of a tree
     -- through one directory's descriptor at a time, where Nix.Store.NodeTree
     -- removes one on Windows, with the calls on a directory's entries
-    -- cbits/nn_tree.c makes.
+    -- cbits/nn_tree.c makes.  And what a child forked to start a builder or
+    -- another program closes before it executes the program
+    -- (cbits/nn_descriptors.c), and the start of a program that is not a
+    -- builder (Nix.Process, cbits/nn_process.c), where Windows starts one
+    -- through the process library.
     other-modules:
         Nix.Daemon.Socket
         Nix.Store.PosixTree
     c-sources:
         cbits/nn_tree.c
+        cbits/nn_descriptors.c
+        cbits/nn_process.c
 
   c-sources:
     cbits/nn_symbol.c
@@ -611,6 +618,7 @@ test-suite nova-nix-test
     Test.LogonSession
     Test.Optimise
     Test.Parser
+    Test.Process
     Test.Proxy
     Test.Push
     Test.Realise
@@ -637,7 +645,8 @@ test-suite nova-nix-test
   -- The sandbox helper's parsers, which the suite holds to the plans the
   -- library renders and the mount tables it reads, the key the Linux
   -- sandbox tests plant, the wait for a process the build user tests
-  -- expect killed, the number Linux names the connect system call by,
+  -- expect killed, the count of the calls a forked child makes to close
+  -- its descriptors, the number Linux names the connect system call by,
   -- which the daemon's socket tests find a thread asleep in, the run of the
   -- builder's system call filter over one call, and the Windows calls the
   -- Windows sandbox tests make, which build elsewhere as stubs and take the
@@ -647,7 +656,7 @@ test-suite nova-nix-test
   -- the executable's link with these options too, and the RTS headers it
   -- includes are not strict C99; the C99-strict CI job compiles these
   -- sources that way.
-  c-sources:        sandbox/plan.c sandbox/mountinfo.c test/cbits/sandbox_check.c test/cbits/keyring.c test/cbits/process_wait.c test/cbits/connect_syscall.c test/cbits/filter_check.c test/cbits/close_range_refused.c test/cbits/nn_test_sandbox_windows.c test/cbits/nn_test_network_windows.c
+  c-sources:        sandbox/plan.c sandbox/mountinfo.c test/cbits/sandbox_check.c test/cbits/keyring.c test/cbits/process_wait.c test/cbits/close_calls.c test/cbits/connect_syscall.c test/cbits/filter_check.c test/cbits/close_range_refused.c test/cbits/nn_test_sandbox_windows.c test/cbits/nn_test_network_windows.c
   include-dirs:     sandbox cbits
   cc-options:       -Wall -Wextra
 

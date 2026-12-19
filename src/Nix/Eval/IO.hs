@@ -115,7 +115,6 @@ import Data.Word (Word32, Word64, Word8)
 import Foreign.Ptr (Ptr, castPtr)
 import GHC.Exts (oneShot)
 import GHC.IO.Exception (IOErrorType (InappropriateType), ioe_errno, ioe_type)
-import Nix.Builder.Sandbox.Spawn (closesInheritedDescriptors)
 import Nix.Builtins
   ( builtinEnv,
     builtinEnvWithScope,
@@ -343,6 +342,7 @@ import Nix.Parser
     renderParseWarning,
     renderSourceError,
   )
+import qualified Nix.Process as Process
 import Nix.Realise (ordinaryFailureStatus)
 import Nix.Refusal (refusalText)
 import Nix.Store
@@ -1628,23 +1628,11 @@ instance MonadEval EvalIO where
     evalStoreTextPath path >>= \resolved -> sourceIOReached InPlace StatPath (TE.encodeUtf8 path) (classifyPath resolved)
 
   -- The program starts with no descriptor of this process past its
-  -- standard ones, as each program upstream runs (@runProgram2@) starts
-  -- at 2.36.0, whose @spawnProgram@ closes the rest on Linux and spawns
-  -- with @POSIX_SPAWN_CLOEXEC_DEFAULT@ on macOS: a connection the HTTP
-  -- client's pool keeps open stays this process's.  On Windows the
-  -- process library closes nothing when the standard handles are
-  -- redirected, and upstream's spawn there inherits every inheritable
-  -- handle.
+  -- standard ones, as each program upstream runs starts ("Nix.Process"):
+  -- a connection the HTTP client's pool keeps open stays this process's.
   runProcess cmd cmdArgs stdinText = wrapIO $ do
-    let cp =
-          (Proc.proc (T.unpack cmd) (map T.unpack cmdArgs))
-            { Proc.std_in = Proc.CreatePipe,
-              Proc.std_out = Proc.CreatePipe,
-              Proc.std_err = Proc.CreatePipe,
-              Proc.close_fds = closesInheritedDescriptors
-            }
     (exitCode, stdoutStr, stderrStr) <-
-      Proc.readCreateProcessWithExitCode cp (T.unpack stdinText)
+      Process.readCreateProcessWithExitCode (Proc.proc (T.unpack cmd) (map T.unpack cmdArgs)) (T.unpack stdinText)
     let code = case exitCode of
           ExitSuccess -> 0
           ExitFailure n -> n
@@ -1663,10 +1651,9 @@ instance MonadEval EvalIO where
             { Proc.std_in = Proc.CreatePipe,
               Proc.std_out = Proc.CreatePipe,
               Proc.std_err = Proc.CreatePipe,
-              Proc.close_fds = closesInheritedDescriptors,
               Proc.env = Just ([binding | binding@(name, _) <- inherited, name `notElem` without] ++ given)
             }
-    Proc.withCreateProcess cp $ \inputEnd outputEnd errorsEnd process -> do
+    Process.withCreateProcess cp $ \inputEnd outputEnd errorsEnd process -> do
       traverse_ (`hSetBinaryMode` True) (catMaybes [inputEnd, outputEnd, errorsEnd])
       -- The close flushes what the write left, and fails as the write
       -- does once the program has stopped reading.

@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 
 #include "nn_buildusers.h"
+#include "nn_descriptors.h"
 #include "nn_pipe.h"
 #include "nn_protect.h"
 
@@ -10,7 +11,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
-#include <limits.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -24,12 +24,6 @@
 #include <sys/syscall.h>
 #endif
 
-#if defined(__linux__)
-#include <stdint.h>
-#elif defined(__APPLE__)
-#include <libproc.h>
-#endif
-
 /* Every call here forks nova-nix's own process, which the GHC runtime
  * runs threaded, so each child makes only async-signal-safe calls before
  * it executes or exits: whatever another thread held at the fork, a lock of
@@ -40,22 +34,6 @@
  * them.  Every signal is blocked across the fork, so none runs a handler
  * of the runtime's in the child before the child has put each back to
  * its default. */
-
-/* How far up descriptors are closed where the descriptor limit is not
- * finite. */
-#define CLOSE_FALLBACK_TOP 1024
-
-#if defined(__linux__)
-/* The directory whose entries name this process's open descriptors. */
-#define DESCRIPTOR_DIRECTORY "/proc/self/fd"
-
-/* The bytes one read of that directory fills. */
-#define LISTING_BYTES 2048
-#elif defined(__APPLE__)
-/* The most descriptors one listing names: far more than the four a child
- * keeps, so a full listing always names some to close. */
-#define LISTING_COUNT 256
-#endif
 
 /* What a child that failed to start its program tells its parent. */
 struct spawn_failure {
@@ -71,142 +49,6 @@ struct build_ids {
   int group_count;
   const gid_t *groups;
 };
-
-/* The descriptor limit, read before the fork: the top of the range a
- * child closes where it cannot list its descriptors. */
-static int descriptor_top(void) {
-  struct rlimit limit;
-  if (getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY &&
-      limit.rlim_cur < (rlim_t)INT_MAX) {
-    return (int)limit.rlim_cur;
-  }
-  return CLOSE_FALLBACK_TOP;
-}
-
-#if defined(__linux__)
-/* An entry of a directory as getdents64 reads it: the name follows the
- * fixed fields and ends with a NUL, and the next entry starts LENGTH
- * bytes from this one's start, at a multiple of 8 bytes. */
-struct directory_entry {
-  uint64_t inode;
-  int64_t offset;
-  unsigned short length;
-  unsigned char type;
-  char name[];
-};
-
-/* Room for the entries one read of a directory gives, aligned as an entry
- * is. */
-union directory_entries {
-  uint64_t alignment;
-  char bytes[LISTING_BYTES];
-};
-
-/* The descriptor NAME is the decimal number of, or -1 for any other name,
- * such as "." and "..".  Read by hand, since strtol is not
- * async-signal-safe. */
-static int descriptor_named(const char *name) {
-  int fd = 0;
-  if (*name == '\0') {
-    return -1;
-  }
-  for (; *name != '\0'; name++) {
-    if (*name < '0' || *name > '9' || fd > (INT_MAX - (*name - '0')) / 10) {
-      return -1;
-    }
-    fd = fd * 10 + (*name - '0');
-  }
-  return fd;
-}
-
-/* Close every descriptor from 3 up but KEEP that the descriptor directory
- * names, each as it is read.  The directory names the descriptors in
- * order of their numbers, and a read goes on from the number past the
- * last one the read before it gave, so closing those already read hides
- * none of the rest, and one pass over it closes every one.  The entries
- * are read with the system call into the child's stack, as opendir,
- * which allocates, cannot be called here.  Answers 0, or -1 where the
- * directory cannot be read, as where /proc is not mounted. */
-static int close_listed(int keep) {
-  union directory_entries entries;
-  long got;
-  int directory = open(DESCRIPTOR_DIRECTORY, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (directory < 0) {
-    return -1;
-  }
-  while ((got = syscall(SYS_getdents64, directory, entries.bytes, sizeof entries.bytes)) > 0) {
-    long at = 0;
-    while (at < got) {
-      const struct directory_entry *entry = (const struct directory_entry *)(entries.bytes + at);
-      int fd = descriptor_named(entry->name);
-      if (fd >= 3 && fd != keep && fd != directory) {
-        close(fd);
-      }
-      at += entry->length;
-    }
-  }
-  close(directory);
-  return got < 0 ? -1 : 0;
-}
-#elif defined(__APPLE__)
-/* Close every descriptor from 3 up but KEEP that the kernel lists as this
- * process's.  A listing names as many of the open descriptors as it has
- * room for, so one with room to spare names every one, and after a full
- * one, once what it named is closed, the rest are listed again.
- * proc_pidinfo only makes the system call, taking no lock and allocating
- * nothing, and the listing is in the child's stack.  Answers 0, or -1
- * where the kernel gives no listing. */
-static int close_listed(int keep) {
-  struct proc_fdinfo listed[LISTING_COUNT];
-  pid_t self = getpid();
-  int count;
-  do {
-    int got;
-    int i;
-    /* libproc answers 0 for a call that failed, with errno set. */
-    errno = 0;
-    got = proc_pidinfo(self, PROC_PIDLISTFDS, 0, listed, (int)sizeof listed);
-    if (got <= 0) {
-      return errno == 0 ? 0 : -1;
-    }
-    count = got / (int)sizeof listed[0];
-    for (i = 0; i < count; i++) {
-      if (listed[i].proc_fd >= 3 && listed[i].proc_fd != keep) {
-        close(listed[i].proc_fd);
-      }
-    }
-  } while (count == LISTING_COUNT);
-  return 0;
-}
-#endif
-
-/* Close every descriptor from 3 up but KEEP, as upstream's child closes
- * them before it executes the builder: a build user is not to hold a
- * descriptor of the process that started it.  As upstream's child does,
- * it closes them a range at a time on Linux where the kernel can, and
- * otherwise those the system lists as open, so the cost follows how many
- * are open and not the limit, which may be in the millions, and one
- * numbered past the limit, opened before the limit was lowered, is closed
- * too.  Only where no list can be had is every number below TOP closed. */
-static void close_descriptors(int keep, int top) {
-  int fd;
-#if defined(__linux__) && defined(SYS_close_range)
-  if ((keep <= 3 || syscall(SYS_close_range, 3U, (unsigned int)keep - 1U, 0U) == 0) &&
-      syscall(SYS_close_range, (unsigned int)keep + 1U, ~0U, 0U) == 0) {
-    return;
-  }
-#endif
-#if defined(__linux__) || defined(__APPLE__)
-  if (close_listed(keep) == 0) {
-    return;
-  }
-#endif
-  for (fd = 3; fd < top; fd++) {
-    if (fd != keep) {
-      close(fd);
-    }
-  }
-}
 
 /* Put every signal a handler catches back to its default, and SIGPIPE,
  * which the GHC runtime ignores and an exec would leave ignored, so the
@@ -313,7 +155,9 @@ static void child_run(const char *program, char *const argv[], char *const envp[
 #else
   (void)protection;
 #endif
-  close_descriptors(report, top);
+  /* A build user is not to hold a descriptor of the process that started
+   * it. */
+  (void)nn_close_extra_fds(report, top);
 
   setrlimit(RLIMIT_CORE, &core);
 
@@ -349,7 +193,7 @@ static int spawn_builder(const char *program, char *const argv[], char *const en
                          int output_fd, const struct nn_protection *protection, const struct build_ids *ids, int *pid,
                          int *step) {
   int report[2];
-  int top = descriptor_top();
+  int top = nn_descriptor_top();
   pid_t child;
   struct spawn_failure failure;
   ssize_t got;
