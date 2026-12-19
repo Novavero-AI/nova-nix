@@ -2470,7 +2470,7 @@ storeDeleteCommand config opts store rawPaths = do
     reportDaemonDeleted path = BC.putStrLn ("deleted " <> BC.takeWhileEnd (/= '/') path)
 
 -- | Collect garbage, or list the roots.  The summary line is upstream's
--- (@PrintFreed@), on stdout; the progress lines come from the library on
+-- ('gcSummaryLine'), on stdout; the progress lines come from the library on
 -- stderr.  Through a daemon the daemon collects and says how many paths it
 -- deleted and how many bytes it freed, which the summary line states.
 -- @--print-roots@ lists @LINK -> PATH@ sorted, each once, as
