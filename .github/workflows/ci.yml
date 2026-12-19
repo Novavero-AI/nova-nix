@@ -1437,16 +1437,52 @@ jobs:
             }
           }
           # What the registry holds for the COM limits, as one text to compare:
-          # each value's descriptor as SDDL, which names its owner, its group
-          # and its entries in their order, or that it is absent.  The bytes
-          # are not compared: Windows' DCOM service saves a limit that changes
-          # again in a layout of its own, the same entries at other offsets.
+          # each value's owner, group, audit entries and control flags, and its
+          # entries in the order that decides access (Get-AccessOrder), or
+          # that it is absent.
+          # The bytes are not compared: Windows' DCOM service saves a limit
+          # that changes again in a layout of its own, the same entries at
+          # other offsets and allow entries in another order.
           function Get-ComLimits {
             $lines = foreach ($limit in $comLimits) {
               $bytes = Get-ComBytes $limit
-              if ($null -eq $bytes) { "$($limit.Name): absent" } else { "$($limit.Name): $((New-Object System.Security.AccessControl.RawSecurityDescriptor($bytes, 0)).GetSddlForm('All'))" }
+              if ($null -eq $bytes) {
+                "$($limit.Name): absent"
+              } else {
+                $descriptor = New-Object System.Security.AccessControl.RawSecurityDescriptor($bytes, 0)
+                $entries = if ($null -eq $descriptor.DiscretionaryAcl) { @('no DACL') } else { @($descriptor.DiscretionaryAcl | ForEach-Object { Format-ComEntry $_ }) }
+                "$($limit.Name): $($descriptor.GetSddlForm('Owner, Group, Audit')) $($descriptor.ControlFlags) $((Get-AccessOrder $entries) -join '; ')"
+              }
             }
             return $lines -join "`n"
+          }
+          # A list of entries in the order that decides access.  An access
+          # check reads a DACL's entries in turn and stops at a deny entry
+          # for a right asked for and not yet granted, or once the allow
+          # entries read so far grant every right asked for between them
+          # (Microsoft's "How AccessCheck Works"), so a deny entry's place
+          # counts and the order of the allow entries between two deny
+          # entries does not.  Each entry that is not a plain allow entry
+          # stays in its place, and each run of plain allow entries is given
+          # in one sorted order, since Windows' DCOM service, which saves a
+          # limit that changes again in a layout of its own, can give such a
+          # run in another order.
+          function Get-AccessOrder([string[]]$Entries) {
+            $order = New-Object System.Collections.Generic.List[string]
+            $run = New-Object System.Collections.Generic.List[string]
+            foreach ($entry in $Entries) {
+              if ($entry -like 'AccessAllowed *') {
+                $run.Add($entry)
+                continue
+              }
+              if ($run.Count -gt 0) {
+                $order.Add('allowed: ' + (($run | Sort-Object) -join ', '))
+                $run.Clear()
+              }
+              $order.Add($entry)
+            }
+            if ($run.Count -gt 0) { $order.Add('allowed: ' + (($run | Sort-Object) -join ', ')) }
+            return @($order)
           }
           # Write a COM limit's value from a descriptor.
           function Set-ComLimit($Limit, $Descriptor) {
@@ -1460,14 +1496,24 @@ jobs:
             if ($null -eq $bytes) { throw "$($Limit.Name) is absent from HKLM\$oleSubKey" }
             return New-Object System.Security.AccessControl.RawSecurityDescriptor($bytes, 0)
           }
-          # An entry as one text, to compare lists of them.
+          # An entry as one text, to compare lists of them: its type,
+          # account, rights and flags, which say all of a plain allow, deny
+          # or audit entry, and the bytes of any other entry, whose object
+          # types or condition they leave out.
           function Format-ComEntry($Entry) {
-            return '{0} {1} {2} {3}' -f $Entry.AceQualifier, $Entry.SecurityIdentifier.Value, $Entry.AccessMask, $Entry.AceFlags
+            $text = '{0} {1} {2} {3}' -f $Entry.AceType, $Entry.SecurityIdentifier.Value, $Entry.AccessMask, $Entry.AceFlags
+            if (-not ($Entry -is [System.Security.AccessControl.CommonAce]) -or $Entry.IsCallback) {
+              $bytes = New-Object byte[] $Entry.BinaryLength
+              $Entry.GetBinaryForm($bytes, 0)
+              $text += ' ' + [System.BitConverter]::ToString($bytes)
+            }
+            return $text
           }
           # An entry that denies each group each right of a COM limit is at the
           # head of its list, once, the last pool's first as the install puts
           # each ahead of the others, and the entries after them are those the
-          # list held before (the text of each, in order).
+          # list held before, in the order that decides access
+          # (Get-AccessOrder).
           function Assert-ComDenials([string]$Label, $Before) {
             foreach ($limit in $comLimits) {
               $entries = @((Get-ComDescriptor $limit).DiscretionaryAcl | ForEach-Object { Format-ComEntry $_ })
@@ -1479,7 +1525,7 @@ jobs:
               }
               $kept = @($entries | Select-Object -Skip $denies.Count)
               $held = @($Before[$limit.Name])
-              if (($kept -join '; ') -ne ($held -join '; ')) { throw "$Label changed the other entries of $($limit.Name): they were $($held -join '; ') and are $($kept -join '; ')" }
+              if (((Get-AccessOrder $kept) -join '; ') -ne ((Get-AccessOrder $held) -join '; ')) { throw "$Label changed the other entries of $($limit.Name): they were $($held -join '; ') and are $($kept -join '; ')" }
             }
             "ok    $Label put one entry that denies each group first in each COM limit, and kept the entries that were there"
           }
@@ -2864,7 +2910,7 @@ jobs:
               $fixedDenies = '{0} {1} {2} {3}' -f 'AccessDenied', $pools[1].Sid, $limit.Right, 'None'
               $want = @($fixedDenies, $denies) + @($held[0], $held[1]) + @($held | Select-Object -Skip 4)
               $entries = @((Get-ComDescriptor $limit).DiscretionaryAcl | ForEach-Object { Format-ComEntry $_ })
-              if (($entries -join '; ') -ne ($want -join '; ')) { throw "an install over entries for $($pools[0].Group) that are not its own left $($limit.Name) as $($entries -join '; '), not $($want -join '; ')" }
+              if (((Get-AccessOrder $entries) -join '; ') -ne ((Get-AccessOrder $want) -join '; ')) { throw "an install over entries for $($pools[0].Group) that are not its own left $($limit.Name) as $($entries -join '; '), not $($want -join '; ') in the order that decides access" }
             }
             "ok    an install over entries for $($pools[0].Group) that are not its own put the entry of each group first and changed no other"
             foreach ($limit in $comLimits) {
