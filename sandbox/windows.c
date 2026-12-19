@@ -14,8 +14,15 @@
  * the helper keeps it from every process it starts but the builder, which
  * runs as it.  Starting a process under another logon's token takes
  * SeAssignPrimaryTokenPrivilege and SeIncreaseQuotaPrivilege, which the
- * helper enables in its own token first, and which the probe checks it can
- * enable.
+ * helper enables in its own token for that call alone and disables again,
+ * and which the probe checks it can enable and disable.  The service holds
+ * them disabled, and the helper disables them as the run's first step as
+ * well rather than rely on that.  A console host the system starts as this
+ * process's own account takes a copy of its token as it is at that moment.
+ * The helper is started with no console, since its standard streams are
+ * pipes and nothing else of it needs one, so it has no console host.  The
+ * one console host it starts is the pseudoconsole's, which serves the
+ * builder, and it starts with both disabled.
  *
  * The builder starts with an empty window station and desktop name, which
  * puts it on the window station Windows makes for its token's logon
@@ -277,17 +284,18 @@ static WCHAR *environment_block(const struct plan *plan)
  * The tokens
  * ------------------------------------------------------------------------ */
 
-/* Enable each of the start privileges in TOKEN.  Answers 0, or the
+/* Set each of the start privileges in TOKEN to ATTRIBUTES, which is
+ * SE_PRIVILEGE_ENABLED to enable it and 0 to disable it.  Answers 0, or the
  * Win32 error of the step that failed: ERROR_NOT_ALL_ASSIGNED for a
  * privilege the token does not hold. */
-static DWORD enable_privileges(HANDLE token)
+static DWORD set_privileges(HANDLE token, DWORD attributes)
 {
     size_t i;
     for (i = 0; i < sizeof start_privileges / sizeof start_privileges[0]; i++) {
         TOKEN_PRIVILEGES wanted;
         DWORD outcome;
         wanted.PrivilegeCount = 1;
-        wanted.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        wanted.Privileges[0].Attributes = attributes;
         if (!LookupPrivilegeValueW(NULL, start_privileges[i], &wanted.Privileges[0].Luid))
             return GetLastError();
         if (!AdjustTokenPrivileges(token, FALSE, &wanted, 0, NULL, NULL))
@@ -301,15 +309,15 @@ static DWORD enable_privileges(HANDLE token)
     return 0;
 }
 
-/* Enable each of the start privileges in this process's own token, the
- * service's.  Answers as enable_privileges does. */
-static DWORD enable_own_privileges(void)
+/* Set each of the start privileges in this process's own token, the
+ * service's, to ATTRIBUTES.  Answers as set_privileges does. */
+static DWORD set_own_privileges(DWORD attributes)
 {
     HANDLE own = NULL;
     DWORD error;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &own))
         return GetLastError();
-    error = enable_privileges(own);
+    error = set_privileges(own, attributes);
     CloseHandle(own);
     return error;
 }
@@ -485,11 +493,11 @@ static void make_console(struct console *made)
         status_fail("console", (int)GetLastError(), NO_INDEX);
 }
 
-/* Close the pseudoconsole once the build has ended.  Before Windows 11
- * 24H2, ClosePseudoConsole waits until its last output has been read,
- * which the drain goes on reading, until the pseudoconsole closes its end
- * of the pipe.  The read end closes only then: closing a handle another
- * thread is reading would not end that read. */
+/* Close the pseudoconsole once the build has ended.  Before build 26100
+ * (Windows 11 24H2 and Windows Server 2025), ClosePseudoConsole waits until
+ * its last output has been read, which the drain goes on reading, until the
+ * pseudoconsole closes its end of the pipe.  The read end closes only then:
+ * closing a handle another thread is reading would not end that read. */
 static void close_console(struct console *made)
 {
     CloseHandle(made->input);
@@ -618,15 +626,20 @@ static void builder_handles(HANDLE *nul, HANDLE *log)
 
 /* Start the builder suspended, as SLOT's TOKEN, impersonating the slot
  * for the call so that the builder's image is opened with the slot's
- * access, and revert after it, on every path.  A start that fails, or a
- * revert that does, fails this process. */
+ * access, and revert after it, on every path.  The start privileges are
+ * enabled in this process's token before the impersonation and disabled
+ * after the revert.  A start that fails, or a revert or a disabling that
+ * does, fails this process. */
 static PROCESS_INFORMATION start_builder(HANDLE token, WCHAR *command, WCHAR *environment, const WCHAR *build_dir,
                                          STARTUPINFOEXW *startup)
 {
     PROCESS_INFORMATION process;
     BOOL started;
     DWORD error;
+    DWORD disabled;
     memset(&process, 0, sizeof process);
+    if ((error = set_own_privileges(SE_PRIVILEGE_ENABLED)) != 0)
+        status_fail("privileges", (int)error, NO_INDEX);
     if (!ImpersonateLoggedOnUser(token))
         status_fail("impersonate", (int)GetLastError(), NO_INDEX);
     started = CreateProcessAsUserW(token, NULL, command, NULL, NULL, TRUE,
@@ -639,8 +652,15 @@ static PROCESS_INFORMATION start_builder(HANDLE token, WCHAR *command, WCHAR *en
             TerminateProcess(process.hProcess, ENDED_BUILD_EXIT_CODE);
         status_fail("revert", (int)revert_error, NO_INDEX);
     }
+    /* After the revert: while the thread impersonates the slot, this
+     * process's own token cannot be opened for the change. */
+    disabled = set_own_privileges(0);
     if (!started)
         status_fail("exec", (int)error, NO_INDEX);
+    if (disabled != 0) {
+        TerminateProcess(process.hProcess, ENDED_BUILD_EXIT_CODE);
+        status_fail("privileges", (int)disabled, NO_INDEX);
+    }
     return process;
 }
 
@@ -668,7 +688,11 @@ int backend_run(const struct plan *plan, char **argv)
      * that a program was named. */
     (void)argv;
 
-    if ((error = enable_own_privileges()) != 0)
+    /* The pseudoconsole's host starts as this process's account with a copy
+     * of its token, so the privileges are disabled before it starts, whatever
+     * the token's default, and enabled only for the call that starts the
+     * builder. */
+    if ((error = set_own_privileges(0)) != 0)
         status_fail("privileges", (int)error, NO_INDEX);
     token = slot_token(plan, &slot);
     sweep_before_build(slot);
@@ -742,7 +766,11 @@ int backend_run(const struct plan *plan, char **argv)
 
 const char *backend_probe(int *error)
 {
-    DWORD failed = enable_own_privileges();
+    DWORD failed = set_own_privileges(SE_PRIVILEGE_ENABLED);
+    /* Disabled again at once, as a run leaves them, so that the probe shows
+     * the helper can do both and holds neither enabled while it ends. */
+    if (failed == 0)
+        failed = set_own_privileges(0);
     *error = (int)failed;
     return failed != 0 ? "privileges" : NULL;
 }
