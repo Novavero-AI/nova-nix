@@ -21,7 +21,14 @@
 -- ('CanStartAsAccount'): it defaults the group to @nixbld@ too, and builds
 -- as its members.  Where its own configuration sets the group to nothing
 -- it builds as its own account, as upstream's root does with the setting
--- empty.  The group a daemon's client sends is never applied on Windows
+-- empty.  A process that holds only one of the two privileges builds as
+-- its own account.  The service the daemon runs as is the exception to
+-- both: it runs a program as a build account only, where it holds both
+-- privileges, and as its own account only where its token holds no
+-- privilege but @SeChangeNotifyPrivilege@ and its own configuration sets
+-- the group to nothing; any other service runs no program
+-- (@Nix.Daemon.Ops.serviceBuilderAccount@).  The group a daemon's
+-- client sends is never applied on Windows
 -- (@Nix.Daemon.Ops.applyClientSettings@).  A daemon is to refuse a
 -- connection from a peer whose primary group is the one the setting names
 -- ('peerInBuildUsersGroup'); on Windows the daemon's admission of an
@@ -135,6 +142,11 @@ module Nix.Builder.BuildUser
   ( -- * The setting
     ProcessPrivilege (..),
     processPrivilege,
+    heldPrivileges,
+    disableStartPrivileges,
+    classifyPrivileges,
+    changeNotifyPrivilege,
+    privilegesBeyondChangeNotify,
     defaultBuildUsersGroup,
     BuildUsers (NoBuildUsers),
     buildUsersFor,
@@ -199,7 +211,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Foreign.Ptr (Ptr, nullPtr)
 import Nix.Builder.LogonSession (LogonSession (..))
-import Nix.Daemon.BuildAccounts (AccountPool (..), Slot (..), parseSlotName)
+import Nix.Daemon.BuildAccounts (AccountPool (..), Slot (..), allServicePrivileges, parseSlotName, servicePrivilegeName)
 import Nix.Logger (Logger, logMessage)
 import Nix.Store.Access (Sid, SlotIdentity (..), sidText)
 import System.Exit (ExitCode (..))
@@ -294,30 +306,94 @@ data ProcessPrivilege
     -- held by a process that runs as one of them, and by a service that
     -- runs as one unless its required privileges leave them out; a
     -- service whose account is granted them and whose required privileges
-    -- name them holds them too, which CI's test service does.  The
-    -- service that @nova-nix daemon install@ registers is a virtual
-    -- account whose required privileges do not name them, so it does not
-    -- hold them.  It is the capability that matters, not the name of the
-    -- account that holds it.
+    -- name them holds them too, as the service that @nova-nix daemon
+    -- install@ registers does, a virtual account that the install grants
+    -- them, and as CI's test service does.  It is the capability that
+    -- matters, not the name of the account that holds it.
     CanStartAsAccount
-  | -- | Neither: builds run as the user nova-nix runs as.
+  | -- | Its token holds one of the two privileges, not both, so it cannot
+    -- start a build as another account and builds run as the user nova-nix
+    -- runs as, a user whose token has that privilege.  An elevated
+    -- administrator's token holds @SeIncreaseQuotaPrivilege@, and a
+    -- service whose required privileges name one of them holds only that.
+    -- A service that holds one runs no program at all
+    -- (@Nix.Daemon.Ops.serviceBuilderAccount@).
+    HoldsOneStartPrivilege
+  | -- | Neither: builds run as the user nova-nix runs as.  A service that
+    -- holds neither runs a program as its own account only where its
+    -- token holds no privilege besides 'changeNotifyPrivilege' and its own
+    -- configuration sets @build-users-group@ to nothing
+    -- (@Nix.Daemon.Ops.serviceBuilderAccount@).
     RunsUnprivileged
   deriving (Eq, Show)
 
 -- | What this process may do ('ProcessPrivilege'): on POSIX it runs as
 -- root when its real user is uid 0, upstream's test; on Windows it holds
 -- the privileges that start a process as another account when its token
--- has both.  A failure to read the token's privileges throws.
+-- has both, and holds one of them when its token has one of the two
+-- ('classifyPrivileges').  A failure to read the token's privileges
+-- throws.
 processPrivilege :: IO ProcessPrivilege
 #if defined(mingw32_HOST_OS)
-processPrivilege = alloca $ \heldOut -> alloca $ \failedOut -> do
-  code <- c_nn_slot_privileges heldOut failedOut
-  when (code /= 0) (failure failedOut code)
-  held <- peek heldOut
-  pure (if held /= 0 then CanStartAsAccount else RunsUnprivileged)
+processPrivilege = classifyPrivileges <$> heldPrivileges
 #else
 processPrivilege = (\uid -> if uid == 0 then RunsAsRoot else RunsUnprivileged) <$> User.getRealUserID
 #endif
+
+-- | The names of the privileges this process's token holds, enabled or
+-- not, as Windows spells them (@SeChangeNotifyPrivilege@), in the order the
+-- token lists them; none where the system has no such tokens.  A failure
+-- to read the token's privileges throws.
+heldPrivileges :: IO [Text]
+#if defined(mingw32_HOST_OS)
+heldPrivileges = alloca $ \namesOut -> alloca $ \failedOut -> do
+  code <- c_nn_slot_privileges namesOut failedOut
+  when (code /= 0) (failure failedOut code)
+  pointer <- peek namesOut
+  if pointer == nullPtr then pure [] else map T.pack <$> peekMultiString pointer <* localFree pointer
+#else
+heldPrivileges = pure []
+#endif
+
+-- | Disable the privileges that start a process as another account,
+-- @SeAssignPrimaryTokenPrivilege@ and @SeIncreaseQuotaPrivilege@, in this
+-- process's own token, which holds them still: the process and every
+-- process it starts afterwards have them disabled, until one enables them
+-- in its own token for a call that needs them.  A privilege the token lacks
+-- is left as it is.  A failure to change the token throws.  Does nothing
+-- off Windows.
+disableStartPrivileges :: IO ()
+#if defined(mingw32_HOST_OS)
+disableStartPrivileges = alloca $ \failedOut -> do
+  code <- c_nn_slot_disable_start_privileges failedOut
+  when (code /= 0) (failure failedOut code)
+#else
+disableStartPrivileges = pure ()
+#endif
+
+-- | What a Windows token that holds the privileges named may do about the
+-- accounts builds run as: it starts a process as another account when it
+-- holds both privileges that do, and holds one of them when it holds one.
+classifyPrivileges :: [Text] -> ProcessPrivilege
+classifyPrivileges held
+  | all (`elem` held) startPrivileges = CanStartAsAccount
+  | any (`elem` held) startPrivileges = HoldsOneStartPrivilege
+  | otherwise = RunsUnprivileged
+  where
+    startPrivileges = servicePrivilegeName <$> allServicePrivileges
+
+-- | The one privilege the registration an earlier release made for the
+-- service keeps, and which every account's token holds: bypass traverse
+-- checking, @SeChangeNotifyPrivilege@.
+changeNotifyPrivilege :: Text
+changeNotifyPrivilege = "SeChangeNotifyPrivilege"
+
+-- | The privileges among those given other than 'changeNotifyPrivilege', in
+-- the order given.  A builder that ran as the service's own account could
+-- use each one the service's token holds, so a service whose token holds
+-- one runs no program as its own account.
+privilegesBeyondChangeNotify :: [Text] -> [Text]
+privilegesBeyondChangeNotify = filter (/= changeNotifyPrivilege)
 
 -- | @build-users-group@ where no source sets it: upstream's @nixbld@ for
 -- root, the same for a process that can start one as another account, and
@@ -326,6 +402,7 @@ defaultBuildUsersGroup :: ProcessPrivilege -> ByteString
 defaultBuildUsersGroup privilege = case privilege of
   RunsAsRoot -> defaultGroup
   CanStartAsAccount -> defaultGroup
+  HoldsOneStartPrivilege -> ""
   RunsUnprivileged -> ""
   where
     defaultGroup = "nixbld"
@@ -353,8 +430,14 @@ data BuildUsers
 -- another user's.
 buildUsersFor :: ProcessPrivilege -> FilePath -> ByteString -> BuildUsers
 buildUsersFor privilege pool group
-  | buildUsersSupported, privilege /= RunsUnprivileged, not (BS.null group) = BuildUsersOf OrdinaryPool group pool
+  | buildUsersSupported, startsAsAccount, not (BS.null group) = BuildUsersOf OrdinaryPool group pool
   | otherwise = NoBuildUsers
+  where
+    startsAsAccount = case privilege of
+      RunsAsRoot -> True
+      CanStartAsAccount -> True
+      HoldsOneStartPrivilege -> False
+      RunsUnprivileged -> False
 
 -- | Whom a fixed-output build runs as, given whom builds run as.  On
 -- Windows a fixed-output build is the one build that may reach the network,
@@ -888,8 +971,8 @@ takeSlot logger accounts group pool drvPath refusal action = do
     attempt own announced lockedOut = mask $ \restore -> do
       found <- try (acquireBuildUser (skippingSetAside (slotSetAside pool) (slotDatabase accounts pool passwordFile lockedOut)) [own] group)
       case found of
-        Left (problem :: IOException) -> pure (Left (withWaysOut (slotFailure problem)))
-        Right (Left reason) -> pure (Left (withWaysOut reason))
+        Left (problem :: IOException) -> pure (Left (withWayOut (slotFailure problem)))
+        Right (Left reason) -> pure (Left (withWayOut reason))
         Right (Right (Just (member, lock))) -> do
           ran <- inSlot restore member lock `finally` closeLock lock
           case ran of
@@ -935,8 +1018,8 @@ takeSlot logger accounts group pool drvPath refusal action = do
     passOver user outcome reason = do
       marked <- quarantineSlot user reason
       either (\problem -> SlotRan outcome <$ logWarning logger problem) (const (pure SlotPassedOver)) marked
-    withWaysOut reason
-      | reason `elem` [groupMissingMessage group, groupEmptyMessage group, groupNoSlotsMessage group] = namingPool reason <> "; " <> waysOut
+    withWayOut reason
+      | reason `elem` [groupMissingMessage group, groupEmptyMessage group, groupNoSlotsMessage group] = namingPool reason <> "; " <> wayOut
       | otherwise = reason
     -- The group of fixed-output builds is not the one @build-users-group@
     -- names, so the refusal for its absence does not say it is.
@@ -1003,11 +1086,11 @@ fixedOutputGroupMissingMessage group = "the group '" <> shownName group <> "' of
 -- | What a refusal for a group of a pool with no build account to take,
 -- because it is missing, empty or holds none, adds: that this process holds
 -- the privileges that start a build as another account, which is why it
--- takes a build account, and the two ways out: the command that makes the
--- accounts and the groups that hold them, or no group at all, which builds
--- as this process's own account.
-waysOut :: Text
-waysOut = "this process holds SeAssignPrimaryTokenPrivilege and SeIncreaseQuotaPrivilege, so it builds as a build account; 'nova-nix daemon install' makes the build accounts and the groups that hold them, or 'build-users-group =' in nix.conf builds as this account"
+-- takes a build account, and the command that makes the accounts and the
+-- groups that hold them.  No group at all would build as this process's own
+-- account, which owns the store, so the refusal does not offer it.
+wayOut :: Text
+wayOut = "this process holds SeAssignPrimaryTokenPrivilege and SeIncreaseQuotaPrivilege, so it builds as a build account; 'nova-nix daemon install' makes the build accounts and the groups that hold them"
 
 -- | The file of the build accounts' passwords, which the pool's directory
 -- is beside: both are in the store's state directory.
@@ -1601,8 +1684,11 @@ failureReason failedOut code = do
 callName :: Ptr CString -> IO String
 callName failedOut = fromMaybe "nn_build_slots" <$> (maybePeek peekCString =<< peek failedOut)
 
-foreign import ccall unsafe "nn_build_slots.h nn_slot_privileges"
-  c_nn_slot_privileges :: Ptr CInt -> Ptr CString -> IO ErrCode
+foreign import ccall safe "nn_build_slots.h nn_slot_privileges"
+  c_nn_slot_privileges :: Ptr CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_slots.h nn_slot_disable_start_privileges"
+  c_nn_slot_disable_start_privileges :: Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_build_slots.h nn_slot_members"
   c_nn_slot_members :: CWString -> Ptr CWString -> Ptr CString -> IO ErrCode

@@ -31,15 +31,17 @@ unsigned long nn_service_admin_elevated(int *elevated, const char **failed);
 
 #ifdef _WIN32
 
-/* The privileges a service that starts builds as build accounts
- * (Nix.Builder.BuildUser) holds, as a multi-string like SERVICE_PRIVILEGES
- * in nn_service_admin.c: the one every service keeps and the two that start
- * a process as another account.  It names no SeImpersonatePrivilege, which
- * a service holds unless its required privileges leave it out.  The
- * install registers the service with the first alone; the Windows sandbox
- * tests (test/cbits/nn_test_sandbox_windows.c) register theirs with all
- * three, so that what they show of a build slot's start is shown under
- * exactly the privileges a service that starts slots has. */
+/* The privileges the token of a service that starts builds as build
+ * accounts (Nix.Builder.BuildUser) keeps, as a multi-string: each name ends
+ * with a NUL and the list with another, the one the literal's own
+ * terminator makes.  They are the one every service keeps, which lets a
+ * process reach a file below a directory it cannot list, and the two that
+ * start a process as another account.  It names no SeImpersonatePrivilege,
+ * which a service holds unless its required privileges leave it out.  The
+ * install registers the service with all three, and the Windows sandbox
+ * tests (test/cbits/nn_test_sandbox_windows.c) register theirs with the
+ * same, so that what they show of a build slot's start is shown under
+ * exactly the privileges the installed service has. */
 #define NN_SERVICE_SLOT_PRIVILEGES \
   L"SeChangeNotifyPrivilege\0SeAssignPrimaryTokenPrivilege\0SeIncreaseQuotaPrivilege\0"
 
@@ -54,11 +56,10 @@ unsigned long nn_service_admin_elevated(int *elevated, const char **failed);
  * the account ACCOUNT, which has no password because it is a virtual
  * account, and has the display name DISPLAY_NAME and the description
  * DESCRIPTION.  Its security identifier is in its token whatever the
- * account, its token keeps SeChangeNotifyPrivilege and no other privilege
- * (SERVICE_PRIVILEGES in nn_service_admin.c), and a service that fails, or
- * stops with an error, is started
- * again after a delay that grows over its first failures, the last of
- * which the Service Control Manager repeats for each failure after them,
+ * account, its token keeps the privileges NN_SERVICE_SLOT_PRIVILEGES names
+ * and no other, and a service that fails, or stops with an error, is
+ * started again after a delay that grows over its first failures, the last
+ * of which the Service Control Manager repeats for each failure after them,
  * counting from none again after a day with none (the delays and the
  * period are the RESTART_*_DELAY_MS and FAILURE_RESET_SECONDS in
  * nn_service_admin.c).  *created is 1 where the service was made and 0

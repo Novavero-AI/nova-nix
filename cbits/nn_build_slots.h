@@ -134,10 +134,19 @@ uint32_t nn_slot_end_processes(const wchar_t *account, uint32_t wait_seconds,
                                uint64_t *ended, uint32_t *pid,
                                const char **failed);
 
-/* Whether this process's token holds the two privileges that start a
- * process as another account, SeAssignPrimaryTokenPrivilege and
- * SeIncreaseQuotaPrivilege, enabled or not: *held is 1 or 0. */
-uint32_t nn_slot_privileges(int *held, const char **failed);
+/* The names of the privileges this process's token holds, enabled or not, in
+ * the order the token lists them, as a multi-string: each name ends with a
+ * NUL and the list with another.  *names is for the caller to release with
+ * LocalFree, and is NULL where the call failed. */
+uint32_t nn_slot_privileges(wchar_t **names, const char **failed);
+
+/* Disable SeAssignPrimaryTokenPrivilege and SeIncreaseQuotaPrivilege, the
+ * privileges that start a process as another account, in this process's own
+ * token, where the token holds them: they stay held, and a process this one
+ * starts afterwards has them disabled too.  A privilege the token does not
+ * hold is left as it is.  Answers 0, or the Win32 error of the step that
+ * failed, with *failed naming it. */
+uint32_t nn_slot_disable_start_privileges(const char **failed);
 
 /* The names of the accounts that are members of the local group GROUP, in
  * the order Windows lists them, without any domain, as a multi-string:

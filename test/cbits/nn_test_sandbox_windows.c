@@ -826,28 +826,21 @@ unsigned long nova_test_label_children_only(const wchar_t *path)
     return set_label(path, LOW_LABEL_FOR_CHILDREN_SDDL);
 }
 
-/* Start COMMAND as the account whose primary TOKEN this is, with no
- * console, as a process a build left running is, outside the build's
- * job; *PID gets its ID.  The privileges that takes are enabled in this
- * process's token first. */
-unsigned long nova_test_start_as(void *token, const wchar_t *command, unsigned long *pid)
+/* Set each of the start privileges in this process's token to ATTRIBUTES,
+ * SE_PRIVILEGE_ENABLED to enable it and 0 to disable it.  Answers 0, or the
+ * Win32 error of the step that failed. */
+static unsigned long set_start_privileges(DWORD attributes)
 {
-    static WCHAR logon_desktop[] = L"";
     HANDLE self = NULL;
-    STARTUPINFOW startup;
-    PROCESS_INFORMATION started;
-    size_t length = wcslen(command) + 1;
-    WCHAR *line;
     unsigned long error = 0;
     size_t i;
 
-    *pid = 0;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &self))
         return GetLastError();
     for (i = 0; i < START_PRIVILEGE_COUNT && error == 0; i++) {
         TOKEN_PRIVILEGES wanted;
         wanted.PrivilegeCount = 1;
-        wanted.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        wanted.Privileges[0].Attributes = attributes;
         if (!LookupPrivilegeValueW(NULL, start_privileges[i], &wanted.Privileges[0].Luid)
             || !AdjustTokenPrivileges(self, FALSE, &wanted, 0, NULL, NULL))
             error = GetLastError();
@@ -857,8 +850,25 @@ unsigned long nova_test_start_as(void *token, const wchar_t *command, unsigned l
             error = GetLastError();
     }
     CloseHandle(self);
-    if (error != 0)
-        return error;
+    return error;
+}
+
+/* Start COMMAND as the account whose primary TOKEN this is, with no
+ * console, as a process a build left running is, outside the build's
+ * job; *PID gets its ID.  The privileges that takes are enabled in this
+ * process's token for the call alone, as the sandbox helper enables them,
+ * since the process that runs the checks holds them disabled otherwise. */
+unsigned long nova_test_start_as(void *token, const wchar_t *command, unsigned long *pid)
+{
+    static WCHAR logon_desktop[] = L"";
+    STARTUPINFOW startup;
+    PROCESS_INFORMATION started;
+    size_t length = wcslen(command) + 1;
+    WCHAR *line;
+    unsigned long error;
+    unsigned long disabled;
+
+    *pid = 0;
     line = malloc(length * sizeof *line);
     if (line == NULL)
         return ERROR_NOT_ENOUGH_MEMORY;
@@ -866,13 +876,20 @@ unsigned long nova_test_start_as(void *token, const wchar_t *command, unsigned l
     memset(&startup, 0, sizeof startup);
     startup.cb = sizeof startup;
     startup.lpDesktop = logon_desktop;
-    if (CreateProcessAsUserW(token, NULL, line, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &startup, &started)) {
-        CloseHandle(started.hThread);
-        CloseHandle(started.hProcess);
-        *pid = started.dwProcessId;
-    } else {
-        error = GetLastError();
+    error = set_start_privileges(SE_PRIVILEGE_ENABLED);
+    if (error == 0) {
+        if (CreateProcessAsUserW(token, NULL, line, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &startup,
+                                 &started)) {
+            CloseHandle(started.hThread);
+            CloseHandle(started.hProcess);
+            *pid = started.dwProcessId;
+        } else {
+            error = GetLastError();
+        }
     }
+    disabled = set_start_privileges(0);
+    if (error == 0)
+        error = disabled;
     free(line);
     return error;
 }

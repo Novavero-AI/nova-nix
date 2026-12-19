@@ -1430,7 +1430,7 @@ addEntries = 0x2 .|. 0x4
 -- lacks what is given.
 storeSlotsMessage :: FilePath -> [StoreLacks] -> Text
 storeSlotsMessage store lacks =
-  "the store in " <> T.pack store <> " was not handed to a service by 'nova-nix daemon install', so it cannot be built in as build accounts: it " <> T.intercalate " and " (map lacking lacks) <> "; a store another account keeps by itself, as one that SYSTEM, LocalService or NetworkService keeps, has none of that, and builds as this process's own account with 'build-users-group =' in nix.conf"
+  "the store in " <> T.pack store <> " was not handed to a service by 'nova-nix daemon install', so it cannot be built in as build accounts: it " <> T.intercalate " and " (map lacking lacks) <> "; a store another account keeps by itself, as one that SYSTEM, LocalService or NetworkService keeps, has none of that"
   where
     lacking LacksCreateGrant = "gives the build accounts' group no right to create files and directories in it"
     lacking LacksLowLabel = "does not have the Low mandatory label that lets a build of Low integrity create entries in it"

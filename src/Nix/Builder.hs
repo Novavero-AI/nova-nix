@@ -552,6 +552,11 @@ data BuilderAdmission
     -- anything is made for it.  A builtin that decodes nothing a client
     -- supplies still runs.
     BuildersRefused !BuilderRefusal
+  | -- | A builder that spawns a program is refused, for this reason, before
+    -- anything is made for it, as under 'BuildersRefused'; every builtin
+    -- runs, since it runs in this process whatever the program would run
+    -- as.
+    ProgramsRefused !BuilderRefusal
   deriving (Eq, Show)
 
 -- | Why a build is refused, and what to do about it, as the two lines that
@@ -4156,6 +4161,7 @@ realiseEffects config store =
 -- A builtin that decodes nothing a client supplies is run: a fetch makes an
 -- output held to the hash its derivation fixes, and a tree of links to what
 -- the closure of the inputs holds is made of what this process reads there.
+-- Under 'ProgramsRefused' a program is refused and every builtin is run.
 -- A refused check takes no lock and reads nothing, as upstream refuses a
 -- check or a repair, which it only makes locally; a refused build takes the
 -- outputs' locks first ('refusedUnlessFinished'), as upstream's does before
@@ -4165,6 +4171,8 @@ builderRefusalFor config drv = case (bcBuilderAdmission config, builderActionOf 
   (BuildersRefused refusal, SpawnsProgram) -> Just refusal
   (BuildersRefused refusal, DecodesInProcess) -> Just refusal
   (BuildersRefused _, RunsInProcess) -> Nothing
+  (ProgramsRefused refusal, SpawnsProgram) -> Just refusal
+  (ProgramsRefused _, _) -> Nothing
   (BuildersAdmitted, _) -> Nothing
 
 -- | A build refused before any builder was run, as the failure of the

@@ -34,17 +34,6 @@
  * strings it points into, can be, as QueryServiceConfig documents. */
 #define QUERY_CONFIG_BYTES 8192
 
-/* The privileges the service's token keeps, as a multi-string: each name
- * ends with a NUL and the list with another, the one the literal's own
- * terminator makes.  Without a list the Service Control Manager gives the
- * token every privilege a service has by default, SeImpersonatePrivilege
- * and SeCreateGlobalPrivilege among them; with one, the token keeps these
- * alone.  The daemon reads a client's identity from the pipe without
- * acting as the client, which needs none of the default privileges.
- * SeChangeNotifyPrivilege, which lets a process reach a file below a
- * directory it cannot list, is the one it keeps. */
-#define SERVICE_PRIVILEGES L"SeChangeNotifyPrivilege\0"
-
 /* How often, in milliseconds, a service that is to stop is asked how it is
  * doing: the Service Control Manager has no handle to wait on. */
 #define STOP_POLL_MS 250
@@ -162,7 +151,15 @@ struct optional_step {
 
 /* Set what the service has beside its start: its description, that its
  * start is delayed, that its SID is in its token, the privileges its token
- * keeps, and what the Service Control Manager does when it fails. */
+ * keeps, and what the Service Control Manager does when it fails.  Without
+ * a list of privileges the Service Control Manager gives the token every
+ * privilege a service has by default, SeImpersonatePrivilege and
+ * SeCreateGlobalPrivilege among them; with one, the token keeps these
+ * alone.  The daemon reads a client's identity from the pipe without acting
+ * as the client, which needs none of the default privileges.  The list can
+ * only take privileges from a token, so the account must hold the two that
+ * start a process as another account by the policy as well, which the
+ * install grants it. */
 static unsigned long configure_service(SC_HANDLE service,
                                        const wchar_t *description,
                                        const char **failed) {
@@ -172,7 +169,8 @@ static unsigned long configure_service(SC_HANDLE service,
   SERVICE_DESCRIPTIONW described = {(LPWSTR)description};
   SERVICE_DELAYED_AUTO_START_INFO delayed = {TRUE};
   SERVICE_SID_INFO sid_info = {SERVICE_SID_TYPE_UNRESTRICTED};
-  SERVICE_REQUIRED_PRIVILEGES_INFOW privileges = {(LPWSTR)SERVICE_PRIVILEGES};
+  SERVICE_REQUIRED_PRIVILEGES_INFOW privileges = {
+      (LPWSTR)NN_SERVICE_SLOT_PRIVILEGES};
   SERVICE_FAILURE_ACTIONSW failures = {FAILURE_RESET_SECONDS, NULL, NULL,
                                        sizeof restarts / sizeof restarts[0],
                                        restarts};
