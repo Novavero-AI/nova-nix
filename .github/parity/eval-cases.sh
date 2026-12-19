@@ -3139,6 +3139,51 @@ if upstreamAtLeast 2.34.0; then
 fi
 echo
 
+echo "== what fetchGit reads of a work tree =="
+# A repository's work tree, named with neither a ref nor a revision, is
+# read where it is: each file git tracks as it is on disk, and none git
+# does not track.  One whose status differs from its HEAD commit's,
+# untracked files aside, is dirty: it is warned of, has the null
+# revision, a revCount of 0 unless the call gives one, which it may from
+# 2.35.0, and its HEAD commit's lastModified, and names that commit as
+# dirty.  A repository with no commit is read too, its tree empty until a
+# file is added, which makes it dirty with no commit to name.  Each row
+# compares stderr, where the warning is, and the NAR hash of what was
+# read.  In pure mode a NAR hash lets the unlocked work tree be fetched,
+# with the warning 2.34.0 words for an unlocked input first.
+git init --quiet "$fixture/dirty"
+for name in modified deleted kept; do
+  printf 'committed\n' >"$fixture/dirty/$name"
+done
+git -C "$fixture/dirty" add modified deleted kept
+git -C "$fixture/dirty" -c user.name=parity -c user.email=parity@localhost commit --quiet -m dirty
+cp -R "$fixture/dirty" "$fixture/clean"
+printf 'loose\n' >"$fixture/clean/untracked"
+printf 'changed\n' >"$fixture/dirty/modified"
+rm "$fixture/dirty/deleted"
+printf 'staged\n' >"$fixture/dirty/staged"
+git -C "$fixture/dirty" add staged
+printf 'loose\n' >"$fixture/dirty/untracked"
+git init --quiet "$fixture/nocommit"
+# The interpolation is Nix's, not the shell's.
+# shellcheck disable=SC2016
+readTree='r: builtins.toJSON [ r.rev r.shortRev r.revCount r.lastModified (r.dirtyRev or null) (r.dirtyShortRev or null) r.narHash (builtins.mapAttrs (name: type: builtins.readFile (r.outPath + "/${name}")) (builtins.readDir r.outPath)) ]'
+withNovaStore check "fetchGit of a dirty work tree" "($readTree) (builtins.fetchGit \"$fixture/dirty\")"
+withNovaStore check "fetchGit of a clean work tree beside an untracked file" "($readTree) (builtins.fetchGit \"$fixture/clean\")"
+withNovaStore check "fetchGit of a repository with no commit" "builtins.toJSON (builtins.removeAttrs (builtins.fetchGit \"$fixture/nocommit\") [ \"outPath\" ])"
+printf 'foo\n' >"$fixture/nocommit/x"
+withNovaStore check "fetchGit of a repository with no commit beside an untracked file" "builtins.toJSON (builtins.removeAttrs (builtins.fetchGit \"$fixture/nocommit\") [ \"outPath\" ])"
+git -C "$fixture/nocommit" add x
+withNovaStore check "fetchGit of a repository with no commit and a file added" "builtins.toJSON (builtins.removeAttrs (builtins.fetchGit \"$fixture/nocommit\") [ \"outPath\" ])"
+if upstreamAtLeast 2.35.0; then
+  withNovaStore check "fetchGit takes the revCount given for a dirty work tree" "let r = builtins.fetchGit { url = \"$fixture/dirty\"; lastModified = 5; revCount = 7; }; in builtins.toJSON [ r.lastModified r.revCount ]"
+fi
+if upstreamAtLeast 2.34.0; then
+  dirtyHash=$(cd "$fixture" && nix-instantiate --eval -E "(builtins.fetchGit \"$fixture/dirty\").narHash" 2>/dev/null | tr -d '"')
+  withConfig "pure-eval = true" withNovaStore check "fetchGit of a dirty work tree in pure mode, which a NAR hash checks" "(builtins.fetchGit { url = \"$fixture/dirty\"; narHash = \"$dirtyHash\"; }).rev"
+fi
+echo
+
 echo "== what fetchTarball refuses of its URL =="
 # The tarball fetcher parses its URL before it reads anything
 # (downloadTarball_ in tarball.cc), with the parser every input's URL is

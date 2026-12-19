@@ -16,6 +16,7 @@ module Nix.Store.ExecBit
     markExecutable,
     markExecutableOsPath,
     copyExecMark,
+    recordedExecutable,
     serialiseFromPath,
     serialiseIfReadable,
     withNarSource,
@@ -117,6 +118,17 @@ copyExecMark :: FilePath -> FilePath -> IO ()
 copyExecMark from to = do
   exec <- isExecutable from
   when exec (markExecutable to)
+
+-- | A file's entry with the executable bit a record gives it, where the
+-- platform keeps the bit in a stream ('execStreamName'), which only this
+-- project writes, so a file another program made carries none; on any
+-- other platform, and for an entry that is no regular file, the entry as
+-- it was read.  A Git work tree's file takes the mode git's index
+-- records, which is where git keeps the bit on such a platform.
+recordedExecutable :: Bool -> NAR.NarEntry -> NAR.NarEntry
+recordedExecutable recorded entry = case entry of
+  NAR.NarRegular _ contents | usesStream -> NAR.NarRegular recorded contents
+  _ -> entry
 
 -- | nova-cache serialise options under a case-hack mode, wiring
 -- 'isExecutable' in as the exec-bit source of truth: the walk asks the
