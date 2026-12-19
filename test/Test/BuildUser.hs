@@ -62,18 +62,21 @@ import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr)
 import qualified Nix.Builder as Builder
 import Nix.Builder.Protection (NewPrivileges (..))
+import qualified Nix.Builder.Sandbox as Sandbox
 import qualified Nix.Builder.Sandbox.Spawn as Spawn
 import Nix.Logger (plainLogger)
 import Nix.Store (Store (..), closeStore, openStore)
 import Nix.Store.Path (StoreDir (..), defaultStoreDir, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getTemporaryDirectory, removePathForcibly)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, getTemporaryDirectory, removePathForcibly)
+import System.Environment (lookupEnv)
 import System.Exit (exitFailure)
 import System.FileLock (SharedExclusive (Exclusive), tryLockFile, unlockFile)
-import System.IO (hPutStrLn, stderr)
+import System.IO (hFlush, hPutStrLn, stderr, stdout)
 import System.Posix.Files (fileMode, fileOwner, getSymbolicLinkStatus, setFileMode, setOwnerAndGroup)
 import qualified System.Posix.User.ByteString as User
-import Test.Builder (linuxSandboxConfig, nonesuchBuiltinDrv, nonesuchBuiltinLog)
+import qualified System.Process as Proc
+import Test.Builder (linuxSandboxConfig, nonesuchBuiltinDrv, nonesuchBuiltinLog, pastaChecks, pastaFailureChecks, pastaRunsHere, sandboxPastaVar, withHostPython)
 import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, exitedMessage, failedText, giveSlotsBack, mkTestBuildDrv, runTest, runTestM, testDrvPath, testLogger, textLogger)
 import Text.Read (readMaybe)
 
@@ -499,7 +502,9 @@ rootChecks helper busybox root group = do
       rootOwnedReadOnly path = do
         status <- getSymbolicLinkStatus path
         pure (assertEqual "owner" 0 (fileOwner status) `andThen` assertEqual "write bits" 0 (fileMode status .&. 0o222))
-  bracket (openStore testLogger storeDir) closeStore $ \store ->
+  pasta <- lookupEnv sandboxPastaVar
+  tun <- doesPathExist "/dev/net/tun"
+  storeChecks <- bracket (openStore testLogger storeDir) closeStore $ \store ->
     sequence
       [ runTestM "an unsandboxed build runs as a member of the build users' group, with the group alone, leading a session of its own, and its output is root's and read-only" $ do
           let sp = outPath 'a' "unsandboxed-uid"
@@ -629,6 +634,28 @@ rootChecks helper busybox root group = do
               `andThen` succeededWith built
               `andThen` assertEqual "said once" 1 (length (filter (== waitingForBuildUserMessage drvText) messages))
       ]
+  -- pasta runs as the build user too, keeping the capability it joins the
+  -- build's user namespace with, which root owns, so it is checked on its
+  -- own as a build user.  A program that fails in pasta's place needs no
+  -- pasta.
+  let configWith program dir = (Builder.defaultBuildConfig dir) {Builder.bcBuildUsers = buildUsersFor RunsAsRoot pool group, Builder.bcSandbox = (withHostPython (linuxSandboxConfig helper busyboxBytes)) {Sandbox.scPastaPath = Just program}}
+  failingResults <-
+    if sandboxAvailable && tun && not (null members)
+      then pastaFailureChecks (root </> "pasta-failing") configWith
+      else [] <$ putStrLn "  SKIP  a fixed-output build whose pasta fails, as a build user: needs the sandbox helper, a TUN device and a build user on Linux"
+  pastaResults <- case (pasta, members) of
+    (Just named, member : _)
+      | sandboxAvailable && tun -> do
+          let asBuildUser process = process {Proc.child_user = Just (fromIntegral member), Proc.child_group = Just groupId}
+          probed <- pastaRunsHere asBuildUser named
+          putStrLn ("pasta on its own, as a build user: " <> T.unpack (either id id probed)) *> hFlush stdout
+          case probed of
+            Left reason -> (: []) <$> runTest (T.pack named <> " runs on its own as a build user") (Fail reason)
+            Right _ -> do
+              pastaBytes <- Spawn.filePathBytes named
+              pastaChecks (root </> "pasta") (configWith pastaBytes)
+    _ -> [] <$ putStrLn "  SKIP  a fixed-output build that pasta connects, as a build user: needs pasta, the sandbox helper, a TUN device and a build user on Linux"
+  pure (storeChecks ++ failingResults ++ pastaResults)
   where
     succeeded built check = case built of
       Builder.BuildSuccess _ -> check

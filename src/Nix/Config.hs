@@ -302,6 +302,10 @@ data NixConfig = NixConfig
     ncFilterSyscalls :: !Bool,
     -- | Upstream @allow-new-privileges@.
     ncAllowNewPrivileges :: !Bool,
+    -- | @pasta-path@: the @pasta@ program through which a sandboxed
+    -- fixed-output build on Linux reaches the network from a network
+    -- namespace of its own, empty for none.
+    ncPastaPath :: !ByteString,
     -- | Upstream's @ssl-cert-file@, when a source sets it.  Its default
     -- comes from the environment and the files there are, which only IO
     -- can find.
@@ -468,6 +472,7 @@ defaultNixConfigFor host =
       ncRequireDropSupplementaryGroups = Nothing,
       ncFilterSyscalls = True,
       ncAllowNewPrivileges = False,
+      ncPastaPath = "",
       ncSslCertFile = Nothing,
       ncBuildUsersGroup = Nothing,
       ncStore = Nothing,
@@ -1235,6 +1240,7 @@ resolveName name = case baseSetting name of
       | n == filterSyscallsKey = Just (BoolSetting FilterSyscallsField)
       | n == allowNewPrivilegesKey = Just (BoolSetting AllowNewPrivilegesField)
       | n == sslCertFileKey = Just (BytesSetting SslCertFileField)
+      | n == pastaPathKey = Just (BytesSetting PastaPathField)
       | n == buildUsersGroupKey = Just (BytesSetting BuildUsersGroupField)
       | n == storeKey = Just (BytesSetting StoreField)
       | n == useXdgBaseDirectoriesKey = Just (BoolSetting UseXdgBaseDirectoriesField)
@@ -1309,6 +1315,7 @@ data BytesField
   = SandboxBuildDirField
   | SandboxDevShmSizeField
   | SslCertFileField
+  | PastaPathField
   | BuildUsersGroupField
   | StoreField
   | BashPromptField
@@ -1373,6 +1380,7 @@ bytesFieldKey :: BytesField -> ByteString
 bytesFieldKey SandboxBuildDirField = sandboxBuildDirKey
 bytesFieldKey SandboxDevShmSizeField = sandboxDevShmSizeKey
 bytesFieldKey SslCertFileField = sslCertFileKey
+bytesFieldKey PastaPathField = pastaPathKey
 bytesFieldKey BuildUsersGroupField = buildUsersGroupKey
 bytesFieldKey StoreField = storeKey
 bytesFieldKey BashPromptField = bashPromptKey
@@ -1534,6 +1542,7 @@ getBytes :: BytesField -> NixConfig -> Maybe ByteString
 getBytes SandboxBuildDirField = Just . ncSandboxBuildDir
 getBytes SandboxDevShmSizeField = Just . ncSandboxDevShmSize
 getBytes SslCertFileField = ncSslCertFile
+getBytes PastaPathField = Just . ncPastaPath
 getBytes BuildUsersGroupField = ncBuildUsersGroup
 getBytes StoreField = ncStore
 getBytes BashPromptField = Just . ncBashPrompt
@@ -1547,6 +1556,7 @@ setBytes :: BytesField -> ByteString -> NixConfig -> NixConfig
 setBytes SandboxBuildDirField v config = config {ncSandboxBuildDir = v}
 setBytes SandboxDevShmSizeField v config = config {ncSandboxDevShmSize = v}
 setBytes SslCertFileField v config = config {ncSslCertFile = Just v}
+setBytes PastaPathField v config = config {ncPastaPath = v}
 setBytes BuildUsersGroupField v config = config {ncBuildUsersGroup = Just v}
 setBytes StoreField v config = config {ncStore = Just v}
 setBytes BashPromptField v config = config {ncBashPrompt = v}
@@ -1840,13 +1850,16 @@ secondsCarriage BuildTimeoutField = everySystem
 secondsCarriage MaxSilentTimeField = InOptions
 
 -- | Upstream declares @sandbox-build-dir@ on Linux and FreeBSD and
--- @sandbox-dev-shm-size@ on Linux alone.  A Windows daemon builds as the
--- accounts of the group its own configuration names and ignores a client's
--- @build-users-group@, so a Windows client does not send it.
+-- @sandbox-dev-shm-size@ on Linux alone.  @pasta-path@, which only the
+-- Linux sandbox reads, is declared on Linux alone, so only a Linux client
+-- sends it.  A Windows daemon builds as the accounts of the group its own
+-- configuration names and ignores a client's @build-users-group@, so a
+-- Windows client does not send it.
 bytesCarriage :: BytesField -> Carriage
 bytesCarriage SandboxBuildDirField = Sent (OnlySystems [linuxOs, freeBsdOs])
 bytesCarriage SandboxDevShmSizeField = Sent (OnlySystems [linuxOs])
 bytesCarriage SslCertFileField = everySystem
+bytesCarriage PastaPathField = Sent (OnlySystems [linuxOs])
 bytesCarriage BuildUsersGroupField = Sent (EverySystemBut [windowsOs])
 bytesCarriage StoreField = ClientsOwn
 bytesCarriage BashPromptField = ClientsOwn
@@ -1976,6 +1989,11 @@ sslCertFileKey = "ssl-cert-file"
 filterSyscallsKey, allowNewPrivilegesKey :: ByteString
 filterSyscallsKey = "filter-syscalls"
 allowNewPrivilegesKey = "allow-new-privileges"
+
+-- | The setting naming the program through which a fixed-output build in
+-- the Linux sandbox reaches the network ("Nix.Builder.Sandbox").
+pastaPathKey :: ByteString
+pastaPathKey = "pasta-path"
 
 useXdgBaseDirectoriesKey :: ByteString
 useXdgBaseDirectoriesKey = "use-xdg-base-directories"

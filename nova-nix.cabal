@@ -657,7 +657,7 @@ test-suite nova-nix-test
   -- the executable's link with these options too, and the RTS headers it
   -- includes are not strict C99; the C99-strict CI job compiles these
   -- sources that way.
-  c-sources:        sandbox/plan.c sandbox/mountinfo.c test/cbits/sandbox_check.c test/cbits/keyring.c test/cbits/process_wait.c test/cbits/close_calls.c test/cbits/connect_syscall.c test/cbits/filter_check.c test/cbits/close_range_refused.c test/cbits/nn_test_sandbox_windows.c test/cbits/nn_test_network_windows.c
+  c-sources:        sandbox/plan.c sandbox/mountinfo.c test/cbits/sandbox_check.c test/cbits/keyring.c test/cbits/process_wait.c test/cbits/close_calls.c test/cbits/connect_syscall.c test/cbits/filter_check.c test/cbits/close_range_refused.c test/cbits/orphans.c test/cbits/nn_test_sandbox_windows.c test/cbits/nn_test_network_windows.c
   include-dirs:     sandbox cbits
   cc-options:       -Wall -Wextra
 

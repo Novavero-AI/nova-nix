@@ -24,6 +24,8 @@ module Test.Builder
     testWindowsFallbackIO,
     testLinuxSandboxIO,
     testLinuxProtectionsIO,
+    testLinuxPastaIO,
+    testBoundedProcessIO,
     testDarwinSandboxIO,
     sandboxEscapeChildFlag,
     sandboxEscapeChild,
@@ -85,7 +87,12 @@ module Test.Builder
 
     -- * What the sandbox tests share
     sandboxHelperVar,
+    sandboxPastaVar,
     linuxSandboxConfig,
+    withHostPython,
+    pastaRunsHere,
+    pastaChecks,
+    pastaFailureChecks,
     nonesuchBuiltinDrv,
     nonesuchBuiltinLog,
     processWaitMicros,
@@ -120,6 +127,7 @@ import Control.Exception
   ( AsyncException (..),
     Exception,
     IOException,
+    SomeAsyncException,
     SomeException,
     bracket,
     bracket_,
@@ -158,12 +166,14 @@ import qualified Data.Text.IO as TIO
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.Traversable (for)
 import Data.Tuple (swap)
+import Data.Void (absurd)
 import Data.Word (Word32, Word64, Word8)
 import Foreign.C.Error
   ( Errno (..),
     eACCES,
     eAGAIN,
     eBADF,
+    eCONNREFUSED,
     eINVAL,
     eIO,
     eLOOP,
@@ -173,6 +183,7 @@ import Foreign.C.Error
     ePERM,
     errnoToIOError,
     getErrno,
+    throwErrno,
   )
 import Foreign.C.String (CWString, withCString, withCWString)
 import Foreign.C.Types (CChar, CInt (..), CLong (..), CSize (..), CULong (..))
@@ -1261,7 +1272,7 @@ testSandboxPure = do
       runTest "a fixed-output build's plan adds the host's network files and CA bundle, optional and read-only, after what is already there" $
         let inputs =
               sandboxPlanInputs
-                { Sandbox.piNetwork = Sandbox.HostNetwork,
+                { Sandbox.piNamespace = Sandbox.HostNamespace,
                   Sandbox.piCaFile = Just "/host/ca.pem",
                   Sandbox.piSandboxPaths = [Sandbox.SandboxPath "/dev/null" "/host/null" Sandbox.RequiredPath, Sandbox.SandboxPath "/etc/hosts" "/host/hosts" Sandbox.OptionalPath]
                 }
@@ -1300,7 +1311,7 @@ testSandboxPure = do
                           && and (zipWith (<) targets (drop 1 targets))
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       runTest "a plan renders as the helper reads it: the version line, the length of the rest, then the backend, keys and values, each its length, a colon, its bytes and a NUL" $
-        let plan = Sandbox.SandboxPlan "/r" "/build" "50%" Sandbox.PrivateNetwork Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 30001 30000) [Sandbox.Bind "/b" "/s" Sandbox.ReadOnlyBind Sandbox.OptionalPath Sandbox.SourceResolved, Sandbox.Bind "/t" "/u" Sandbox.ReadWriteBind Sandbox.RequiredPath Sandbox.SourceAsGiven] ["LD_PRELOAD=/x.so", "out=/nix/store/o"]
+        let plan = Sandbox.SandboxPlan "/r" "/build" "50%" Sandbox.LoopbackNamespace Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 30001 30000) [Sandbox.Bind "/b" "/s" Sandbox.ReadOnlyBind Sandbox.OptionalPath Sandbox.SourceResolved, Sandbox.Bind "/t" "/u" Sandbox.ReadWriteBind Sandbox.RequiredPath Sandbox.SourceAsGiven] ["LD_PRELOAD=/x.so", "out=/nix/store/o"]
             body =
               BS.concat
                 [ "7:backend\NUL5:linux\NUL",
@@ -1311,7 +1322,7 @@ testSandboxPure = do
                   "4:bind\NUL2:/b\NUL2:/s\NUL3:roc\NUL4:bind\NUL2:/t\NUL2:/u\NUL1:-\NUL",
                   "3:env\NUL16:LD_PRELOAD=/x.so\NUL3:env\NUL16:out=/nix/store/o\NUL"
                 ]
-         in assertEqual "bytes" ("nova-nix-sandbox-plan 7\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body) (Sandbox.renderPlan plan),
+         in assertEqual "bytes" ("nova-nix-sandbox-plan 8\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body) (Sandbox.renderPlan plan),
       runTestM "a rendered plan reads back into exactly its fields, whatever bytes they hold" $ do
         result <-
           QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
@@ -1362,6 +1373,25 @@ testSandboxPure = do
           assertEqual "accepted" (Right (framed whole)) accepted
             `andThen` assertEqual "refused" (replicate 11 (Left invalidPlan)) refused
             `andThen` assertEqual "refused framing" (replicate 6 (Left invalidPlan)) rawRefused,
+      runTestM "the helper's parser takes pasta's command line, as many tokens as its count with a program first, after a network of pasta alone" $ do
+        let framed = BS.concat . map planToken
+            before = ["backend", "linux", "root", "/r", "build-dir", "/build", "dev-shm-size", "50%", "sandbox-uid", "1000", "sandbox-gid", "100", "host-uid", "501", "host-gid", "20", "network"]
+            after = ["drop-groups", "tolerate", "system-calls", "filtered", "new-privileges", "refused", "personality", "own"]
+            plan network line = framed (before ++ [network] ++ line ++ after)
+        accepted <- traverse helperPlanEcho [plan "pasta" ["pasta", "2", "/bin/pasta", "--quiet"], plan "unconnected" []]
+        refused <-
+          traverse
+            helperPlanEcho
+            [ plan "pasta" [],
+              plan "pasta" ["pasta", "0"],
+              plan "pasta" ["pasta", "3", "/bin/pasta", "--quiet"],
+              plan "pasta" ["pasta", "1", ""],
+              plan "host" ["pasta", "1", "/bin/pasta"],
+              plan "mystery" []
+            ]
+        pure $
+          assertEqual "accepted" [Right (plan "pasta" ["pasta", "2", "/bin/pasta", "--quiet"]), Right (plan "unconnected" [])] accepted
+            `andThen` assertEqual "refused" (replicate 6 (Left invalidPlan)) refused,
       runTestM "the helper's walk of a bind's mounts finds the mount points the library reads, whatever the text" $ do
         result <-
           QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
@@ -1373,14 +1403,92 @@ testSandboxPure = do
                         found <- helperMountsWithin mountinfo dir
                         pure (found QC.=== expected)
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTest "a fixed-output build's namespace is the host's without pasta-path, and with it one of its own that pasta connects, or none connects without a TUN device; any other build's has a loopback interface alone" $
+        let found = Just (Sandbox.PastaHost "/usr/bin/pasta" Sandbox.TunDeviceFound)
+            missing = Just (Sandbox.PastaHost "/usr/bin/pasta" Sandbox.TunDeviceMissing)
+         in assertEqual "fixed-output" [Sandbox.HostNamespace, Sandbox.PastaNamespace "/usr/bin/pasta", Sandbox.UnconnectedNamespace] (map (Sandbox.networkNamespace Sandbox.HostNetwork) [Nothing, found, missing])
+              `andThen` assertEqual "input-addressed" (replicate 3 Sandbox.LoopbackNamespace) (map (Sandbox.networkNamespace Sandbox.PrivateNetwork) [Nothing, found, missing]),
+      runTest "a plan's network that pasta connects carries pasta's command line: its program, the build's addresses and its DNS forwarded, to which the helper adds the pipe it reads and the namespaces" $
+        let tokens namespace = renderedPlanTokens (Sandbox.SandboxPlan "/r" "/build" "50%" namespace Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 501 20) [] [])
+            between = fst . BS.breakSubstring (planToken "drop-groups") . snd . BS.breakSubstring (planToken "network")
+            commandLine =
+              [ "/usr/bin/pasta",
+                "--quiet",
+                "--foreground",
+                "--config-net",
+                "--gateway",
+                "169.254.1.1",
+                "--address",
+                "169.254.1.2",
+                "--netmask",
+                "16",
+                "--dns-forward",
+                "169.254.1.1",
+                "--gateway",
+                "64:ff9b:1:4b8e:472e:a5c8:a9fe:0101",
+                "--address",
+                "64:ff9b:1:4b8e:472e:a5c8:a9fe:0102",
+                "--dns-forward",
+                "64:ff9b:1:4b8e:472e:a5c8:a9fe:0101",
+                "--ns-ifname",
+                "eth0"
+              ]
+         in assertEqual "pasta" (foldMap planToken (["network", "pasta", "pasta", "20"] ++ commandLine)) (between (tokens (Sandbox.PastaNamespace "/usr/bin/pasta")))
+              `andThen` assertEqual "unconnected" (foldMap planToken ["network", "unconnected"]) (between (tokens Sandbox.UnconnectedNamespace))
+              `andThen` assertEqual "host" (foldMap planToken ["network", "host"]) (between (tokens Sandbox.HostNamespace)),
+      runTest "a fixed-output build that pasta connects is bound the host's network files and CA bundle but resolv.conf, which its chroot holds with pasta's nameservers, and an unconnected one all of them" $
+        let etcBinds namespace = map Sandbox.bindTarget (filter (("/etc/" `BS.isPrefixOf`) . Sandbox.bindTarget) (either (const []) Sandbox.planBinds (Sandbox.sandboxPlan sandboxPlanInputs {Sandbox.piNamespace = namespace, Sandbox.piCaFile = Just "/host/ca.pem"})))
+            skeletonFiles hostResolvConf = [(path, contents) | Sandbox.SkeletonFile path contents <- Sandbox.chrootSkeleton "/nix/store" "/build" (Sandbox.PastaNamespace "/usr/bin/pasta") hostResolvConf [], "/etc/" `BS.isPrefixOf` path, path `notElem` ["/etc/passwd", "/etc/group"]]
+            nsswitch = ("/etc/nsswitch.conf", "hosts: files dns\nservices: files\n")
+         in assertEqual "pasta's binds" ["/etc/hosts", "/etc/services", "/etc/ssl/certs/ca-certificates.crt"] (etcBinds (Sandbox.PastaNamespace "/usr/bin/pasta"))
+              `andThen` assertEqual "unconnected binds" ["/etc/hosts", "/etc/resolv.conf", "/etc/services", "/etc/ssl/certs/ca-certificates.crt"] (etcBinds Sandbox.UnconnectedNamespace)
+              `andThen` assertEqual "pasta's skeleton" [nsswitch, ("/etc/resolv.conf", "search lan\nnameserver 169.254.1.1\nnameserver 64:ff9b:1:4b8e:472e:a5c8:a9fe:0101\n")] (skeletonFiles (Just "nameserver 127.0.0.53\nsearch lan\n"))
+              `andThen` assertEqual "a host without resolv.conf" [nsswitch] (skeletonFiles Nothing),
+      runTest "a build that pasta connects sees the host's resolv.conf with each nameserver line, as the resolver reads one, replaced by pasta's two" $
+        let pastas = "nameserver 169.254.1.1\nnameserver 64:ff9b:1:4b8e:472e:a5c8:a9fe:0101\n"
+         in assertEqual "stub resolver" ("# managed\nsearch example.com\noptions edns0 trust-ad\n" <> pastas) (Sandbox.pastaResolvConf "# managed\nnameserver 127.0.0.53\nsearch example.com\noptions edns0 trust-ad\n")
+              `andThen` assertEqual "tab, IPv6 and no final newline" ("search lan\n" <> pastas) (Sandbox.pastaResolvConf "nameserver\t10.0.0.1\nsearch lan\nnameserver ::1")
+              `andThen` assertEqual "lines the resolver does not read as nameservers" ("# nameserver 10.0.0.1\n nameserver 10.0.0.2\nnameservers 10.0.0.3\nnameserver\n" <> pastas) (Sandbox.pastaResolvConf "# nameserver 10.0.0.1\n nameserver 10.0.0.2\nnameservers 10.0.0.3\nnameserver\n")
+              `andThen` assertEqual "empty" pastas (Sandbox.pastaResolvConf ""),
+      runTestM "rewriting resolv.conf for pasta keeps every other line in order, names pasta's nameservers alone, and rewrites its own output to itself" $ do
+        let genLine = BS.concat <$> QC.listOf (QC.elements ["nameserver", " ", "\t", "10.0.0.1", "search", "#", "options", "\r", "x"])
+            genConf = QC.oneof [BS8.unlines <$> QC.listOf genLine, BS8.intercalate "\n" <$> QC.listOf genLine]
+            nameserver line = any (`BS.isPrefixOf` line) ["nameserver ", "nameserver\t"]
+        result <-
+          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+            QC.forAll genConf $ \conf ->
+              let rewritten = Sandbox.pastaResolvConf conf
+               in filter (not . nameserver) (BS8.lines rewritten) QC.=== filter (not . nameserver) (BS8.lines conf)
+                    QC..&&. filter nameserver (BS8.lines rewritten) QC.=== ["nameserver 169.254.1.1", "nameserver 64:ff9b:1:4b8e:472e:a5c8:a9fe:0101"]
+                    QC..&&. Sandbox.pastaResolvConf rewritten QC.=== rewritten
+        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTest "a failed step of pasta's, or of the process that holds the build's namespaces for it, names pasta's program, and how either ended before its setup did" $
+        let plan = Sandbox.SandboxPlan "/r" "/build" "50%" (Sandbox.PastaNamespace "/usr/bin/pasta") Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 501 20) [] []
+            message stage number index = Sandbox.setupFailureMessage plan "/bin/sh" (Sandbox.StatusRecord stage number index)
+         in assertEqual "exec" "while setting up the build environment: executing '/usr/bin/pasta': No such file or directory" (message Sandbox.StagePastaExec 2 Nothing)
+              `andThen` assertEqual "exit" "while setting up the build environment: program '/usr/bin/pasta' failed with exit code 1" (message Sandbox.StagePastaExit 0 (Just 1))
+              `andThen` assertEqual "signal" "while setting up the build environment: program '/usr/bin/pasta' failed due to signal 31" (message Sandbox.StagePastaSignal 0 (Just 31))
+              `andThen` assertEqual "timeout" "while setting up the build environment: program '/usr/bin/pasta' did not configure the build's network within 120 seconds" (message Sandbox.StagePastaTimeout 0 (Just 120))
+              `andThen` assertEqual "unended" "while setting up the build environment: program '/usr/bin/pasta' closed its standard error before it configured the build's network, and did not end" (message Sandbox.StagePastaUnended 0 Nothing)
+              `andThen` assertEqual "holder" "while setting up the build environment: joining the build's network namespace, for '/usr/bin/pasta': Operation not permitted" (message Sandbox.StagePastaHolderNetns 1 Nothing)
+              `andThen` assertEqual "holder's capabilities" "while setting up the build environment: giving up its capabilities in the build's namespaces, for '/usr/bin/pasta': Operation not permitted" (message Sandbox.StagePastaHolderCapabilities 1 Nothing)
+              `andThen` assertEqual "holder's dumpability" "while setting up the build environment: making itself dumpable in the build's namespaces, for '/usr/bin/pasta': Operation not permitted" (message Sandbox.StagePastaHolderDumpable 1 Nothing)
+              `andThen` assertEqual "holder's death signal" "while setting up the build environment: setting its death signal in the build's namespaces, for '/usr/bin/pasta': Invalid argument" (message Sandbox.StagePastaHolderDeathSignal 22 Nothing)
+              `andThen` assertEqual "holder's timeout" "while setting up the build environment: the process that holds the build's namespaces for '/usr/bin/pasta' was not in place within 10 seconds" (message Sandbox.StagePastaHolderTimeout 0 (Just 10))
+              `andThen` assertEqual "holder's exit" "while setting up the build environment: the process that holds the build's namespaces for '/usr/bin/pasta' exited with code 1 before it was in place" (message Sandbox.StagePastaHolderExit 0 (Just 1))
+              `andThen` assertEqual "holder's signal" "while setting up the build environment: the process that holds the build's namespaces for '/usr/bin/pasta' was killed by signal 9 before it was in place" (message Sandbox.StagePastaHolderSignal 0 (Just 9))
+              `andThen` assertEqual "holder's report" ("while setting up the build environment: waiting for the process that holds the build's namespaces for '/usr/bin/pasta': " <> Sandbox.errnoDescription 5) (message Sandbox.StagePastaHolderRead 5 Nothing)
+              `andThen` assertEqual "command line" ("while setting up the build environment: making the command line of '/usr/bin/pasta': " <> Sandbox.errnoDescription 12) (message Sandbox.StagePastaArguments 12 Nothing)
+              `andThen` assertEqual "user namespace" "while setting up the build environment: failed to open userns: Permission denied" (message Sandbox.StagePastaUserns 13 (Just 4242)),
       runTest "the build's /etc/passwd and /etc/group are upstream's" $
         assertEqual "passwd" "root:x:0:0:Nix build user:/build:/noshell\nnixbld:x:1000:100:Nix build user:/build:/noshell\nnobody:x:65534:65534:Nobody:/:/noshell\n" (Sandbox.passwdFile "/build")
           `andThen` assertEqual "group" "root:x:0:\nnixbld:!:100:\nnogroup:x:65534:\n" Sandbox.groupFile,
       runTest "the chroot holds /etc/hosts for a build with a network of its own, nsswitch.conf for one with the host's, and no /dev of its own under a bound one" $
-        let files network paths = [path | Sandbox.SkeletonFile path _ <- Sandbox.chrootSkeleton "/nix/store" "/build" network paths]
-            devEntries paths = [entry | entry <- Sandbox.chrootSkeleton "/nix/store" "/build" Sandbox.PrivateNetwork paths, skeletonPath entry == "/dev" || "/dev/" `BS.isPrefixOf` skeletonPath entry]
-         in assertEqual "private" ["/etc/passwd", "/etc/group", "/etc/hosts"] (files Sandbox.PrivateNetwork [])
-              `andThen` assertEqual "host" ["/etc/passwd", "/etc/group", "/etc/nsswitch.conf"] (files Sandbox.HostNetwork [])
+        let files namespace paths = [path | Sandbox.SkeletonFile path _ <- Sandbox.chrootSkeleton "/nix/store" "/build" namespace (Just "nameserver 10.0.0.1\n") paths]
+            devEntries paths = [entry | entry <- Sandbox.chrootSkeleton "/nix/store" "/build" Sandbox.LoopbackNamespace Nothing paths, skeletonPath entry == "/dev" || "/dev/" `BS.isPrefixOf` skeletonPath entry]
+         in assertEqual "private" ["/etc/passwd", "/etc/group", "/etc/hosts"] (files Sandbox.LoopbackNamespace [])
+              `andThen` assertEqual "host" ["/etc/passwd", "/etc/group", "/etc/nsswitch.conf"] (files Sandbox.HostNamespace [])
+              `andThen` assertEqual "unconnected" ["/etc/passwd", "/etc/group", "/etc/nsswitch.conf"] (files Sandbox.UnconnectedNamespace [])
               `andThen` assertEqual "/dev bound" [] (devEntries [Sandbox.SandboxPath "/dev" "/dev" Sandbox.RequiredPath])
               `andThen` assertEqual "/dev entries" 7 (length (devEntries [])),
       runTest "each stage reads back from the record the helper writes for it"
@@ -1405,7 +1513,7 @@ testSandboxPure = do
                 Right (Just record) -> QC.property (Sandbox.recordErrno record >= 0)
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       runTest "a failed step is upstream's words, naming the paths a bind's index points at" $
-        let plan = Sandbox.SandboxPlan "/r" "/build" "50%" Sandbox.PrivateNetwork Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 501 20) [Sandbox.Bind "/b" "/s" Sandbox.ReadOnlyBind Sandbox.RequiredPath Sandbox.SourceAsGiven, Sandbox.Bind "/build" "/state/builds/h" Sandbox.ReadWriteBind Sandbox.RequiredPath Sandbox.SourceAsGiven, Sandbox.Bind "/t" "/u" Sandbox.ReadWriteBind Sandbox.RequiredPath Sandbox.SourceAsGiven] []
+        let plan = Sandbox.SandboxPlan "/r" "/build" "50%" Sandbox.LoopbackNamespace Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 501 20) [Sandbox.Bind "/b" "/s" Sandbox.ReadOnlyBind Sandbox.RequiredPath Sandbox.SourceAsGiven, Sandbox.Bind "/build" "/state/builds/h" Sandbox.ReadWriteBind Sandbox.RequiredPath Sandbox.SourceAsGiven, Sandbox.Bind "/t" "/u" Sandbox.ReadWriteBind Sandbox.RequiredPath Sandbox.SourceAsGiven] []
             message stage number index = Sandbox.setupFailureMessage plan "/bin/sh" (Sandbox.StatusRecord stage number index)
          in assertEqual "bind" "while setting up the build environment: bind mount from '/u' to '/r/t' failed: No such file or directory" (message Sandbox.StageBind 2 (Just 2))
               `andThen` assertEqual "build directory" "while setting up the build environment: changing into '/state/builds/h': No such file or directory" (message Sandbox.StageChdir 2 Nothing)
@@ -1417,7 +1525,7 @@ testSandboxPure = do
               `andThen` assertEqual "no filter" "while setting up the build environment: seccomp is not supported on this platform; you can bypass this error by setting the option 'filter-syscalls' to false, but note that untrusted builds can then create setuid binaries!" (message Sandbox.StageNoFilter 38 Nothing)
               `andThen` assertEqual "exec" "while setting up the build environment: executing '/bin/sh': No such file or directory" (message Sandbox.StageExec 2 Nothing),
       runTest "a run of the helper is a failed step when it reports one, else the builder's exit, unless the plan never reached it" $
-        let plan = Sandbox.SandboxPlan "/r" "/build" "50%" Sandbox.PrivateNetwork Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 501 20) [] []
+        let plan = Sandbox.SandboxPlan "/r" "/build" "50%" Sandbox.LoopbackNamespace Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 501 20) [] []
             outcome = Sandbox.helperOutcome Sandbox.StageExec Sandbox.setupStageName (Sandbox.setupFailureMessage plan "/bin/sh")
          in assertEqual "record" (Sandbox.SetupIncomplete "while setting up the build environment: cannot set host name: Operation not permitted") (outcome (Right ()) (ExitFailure 1) "hostname 1 -1\n")
               `andThen` assertEqual "builder" (Sandbox.BuilderRan (ExitFailure 3)) (outcome (Right ()) (ExitFailure 3) "")
@@ -1587,7 +1695,7 @@ testSandboxPure = do
                   "5:param\NUL14:_NIX_BUILD_TOP\NUL2:/b\NUL",
                   "3:env\NUL16:out=/nix/store/o\NUL"
                 ]
-            rendered body = "nova-nix-sandbox-plan 7\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body
+            rendered body = "nova-nix-sandbox-plan 8\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body
          in assertEqual "as the invoking user" (rendered (framedBody "9:build-uid\NUL1:-\NUL9:build-gid\NUL1:-\NUL")) (Sandbox.renderDarwinPlan plan)
               `andThen` assertEqual "as a build user" (rendered (framedBody "9:build-uid\NUL3:301\NUL9:build-gid\NUL5:30000\NUL")) (Sandbox.renderDarwinPlan plan {Sandbox.darwinPlanBuildUser = Just (Sandbox.BuilderIds 301 30000)}),
       runTestM "the helper's parser reads a rendered macOS plan back into exactly its fields, and refuses one it cannot use" $ do
@@ -1649,7 +1757,7 @@ testSandboxPure = do
           Nothing -> Fail "the slot's SID does not read as one"
           Just slot ->
             let plan cap = Sandbox.WindowsPlan "C:\\b" 404 slot "\"C:\\x.exe\" \"a b\"" cap ["PATH=C:\\Windows"]
-                framed body = "nova-nix-sandbox-plan 7\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body
+                framed body = "nova-nix-sandbox-plan 8\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body
                 prefix =
                   [ "7:backend\NUL7:windows\NUL9:build-dir\NUL4:C:\\b\NUL",
                     "5:token\NUL3:404\NUL8:slot-sid\NUL19:S-1-5-21-1-2-3-1001\NUL",
@@ -2043,7 +2151,7 @@ sandboxPlanInputs =
       Sandbox.piSandboxClosure = [],
       Sandbox.piOutputs = [],
       Sandbox.piEnvironment = [],
-      Sandbox.piNetwork = Sandbox.PrivateNetwork,
+      Sandbox.piNamespace = Sandbox.LoopbackNamespace,
       Sandbox.piCaFile = Nothing,
       Sandbox.piDevShmSize = "50%",
       Sandbox.piDropGroups = Sandbox.TolerateKeptGroups,
@@ -2061,9 +2169,9 @@ genSandboxPlanInputs = do
   outputs <- QC.sublistOf pool
   closure <- QC.sublistOf pool
   paths <- QC.listOf (Sandbox.SandboxPath <$> QC.elements targets <*> QC.elements ("/host" : pool) <*> QC.elements [Sandbox.RequiredPath, Sandbox.OptionalPath])
-  network <- QC.elements [Sandbox.PrivateNetwork, Sandbox.HostNetwork]
+  namespace <- QC.elements [Sandbox.LoopbackNamespace, Sandbox.HostNamespace, Sandbox.PastaNamespace "/usr/bin/pasta", Sandbox.UnconnectedNamespace]
   caFile <- QC.elements [Nothing, Just "/ca.pem", Just ""]
-  pure sandboxPlanInputs {Sandbox.piInputs = inputs, Sandbox.piOutputs = outputs, Sandbox.piSandboxClosure = closure, Sandbox.piSandboxPaths = paths, Sandbox.piNetwork = network, Sandbox.piCaFile = caFile}
+  pure sandboxPlanInputs {Sandbox.piInputs = inputs, Sandbox.piOutputs = outputs, Sandbox.piSandboxClosure = closure, Sandbox.piSandboxPaths = paths, Sandbox.piNamespace = namespace, Sandbox.piCaFile = caFile}
 
 -- | One token of a plan as the helper reads it: its length in decimal, a
 -- colon, its bytes and a NUL.
@@ -2085,10 +2193,13 @@ readRenderedPlan bytes = do
   guard (declared == BS.length body)
   tokens <- splitTokens body
   case tokens of
-    "backend" : "linux" : "root" : root : "build-dir" : buildDir : "dev-shm-size" : shm : "sandbox-uid" : uid : "sandbox-gid" : gid : "host-uid" : hostUid : "host-gid" : hostGid : "network" : network : "drop-groups" : groups : "system-calls" : syscalls : "new-privileges" : privileges : "personality" : personality : sections -> do
+    "backend" : "linux" : "root" : root : "build-dir" : buildDir : "dev-shm-size" : shm : "sandbox-uid" : uid : "sandbox-gid" : gid : "host-uid" : hostUid : "host-gid" : hostGid : "network" : network : afterNetwork -> do
       guard (uid == BS8.pack (show Sandbox.sandboxUid) && gid == BS8.pack (show Sandbox.sandboxGid))
       builderIds <- Sandbox.BuilderIds <$> readMaybe (BS8.unpack hostUid) <*> readMaybe (BS8.unpack hostGid)
-      networkRead <- lookup network [("private", Sandbox.PrivateNetwork), ("host", Sandbox.HostNetwork)]
+      (namespace, afterPasta) <- readNamespace network afterNetwork
+      (groups, syscalls, privileges, personality, sections) <- case afterPasta of
+        "drop-groups" : groups : "system-calls" : syscalls : "new-privileges" : privileges : "personality" : personality : sections -> Just (groups, syscalls, privileges, personality, sections)
+        _ -> Nothing
       groupsRead <- lookup groups [("require", Sandbox.RequireDropGroups), ("tolerate", Sandbox.TolerateKeptGroups)]
       protections <-
         Protections
@@ -2096,9 +2207,21 @@ readRenderedPlan bytes = do
           <*> lookup privileges [("refused", NewPrivilegesRefused), ("allowed", NewPrivilegesAllowed)]
           <*> lookup personality [("own", OwnPersonality), ("linux32", Linux32Personality)]
       (binds, entries) <- readSections sections
-      pure (Sandbox.SandboxPlan root buildDir shm networkRead groupsRead protections builderIds binds entries)
+      pure (Sandbox.SandboxPlan root buildDir shm namespace groupsRead protections builderIds binds entries)
     _ -> Nothing
   where
+    -- A network of pasta is followed by pasta's command line: its count,
+    -- its program, then the arguments every plan gives it.
+    readNamespace network rest = case (network, rest) of
+      ("private", _) -> Just (Sandbox.LoopbackNamespace, rest)
+      ("host", _) -> Just (Sandbox.HostNamespace, rest)
+      ("unconnected", _) -> Just (Sandbox.UnconnectedNamespace, rest)
+      ("pasta", "pasta" : count : afterCount) -> do
+        size <- readMaybe (BS8.unpack count)
+        (program : arguments, afterLine) <- Just (splitAt size afterCount)
+        guard (arguments == Sandbox.pastaArguments)
+        Just (Sandbox.PastaNamespace program, afterLine)
+      _ -> Nothing
     splitTokens remaining
       | BS.null remaining = Just []
       | otherwise = do
@@ -2149,7 +2272,7 @@ genPlanAnyBytes =
     <$> genPath
     <*> genPath
     <*> genText
-    <*> QC.elements [Sandbox.PrivateNetwork, Sandbox.HostNetwork]
+    <*> QC.oneof [QC.elements [Sandbox.LoopbackNamespace, Sandbox.HostNamespace, Sandbox.UnconnectedNamespace], Sandbox.PastaNamespace <$> genPath]
     <*> QC.elements [Sandbox.RequireDropGroups, Sandbox.TolerateKeptGroups]
     <*> genProtections
     <*> (Sandbox.BuilderIds <$> QC.choose (0, idMax) <*> QC.choose (0, idMax))
@@ -2183,6 +2306,9 @@ withoutNuls plan =
     { Sandbox.planRoot = strip (Sandbox.planRoot plan),
       Sandbox.planBuildDir = strip (Sandbox.planBuildDir plan),
       Sandbox.planDevShmSize = strip (Sandbox.planDevShmSize plan),
+      Sandbox.planNamespace = case Sandbox.planNamespace plan of
+        Sandbox.PastaNamespace program -> Sandbox.PastaNamespace (strip program)
+        namespace -> namespace,
       Sandbox.planBinds = [bind {Sandbox.bindTarget = strip (Sandbox.bindTarget bind), Sandbox.bindSource = strip (Sandbox.bindSource bind)} | bind <- Sandbox.planBinds plan],
       Sandbox.planEnvironment = map strip (Sandbox.planEnvironment plan)
     }
@@ -2190,13 +2316,17 @@ withoutNuls plan =
     strip = BS.filter (/= 0)
 
 -- | Whether the helper can use a plan: no field holds a NUL, since it
--- takes each as a C string, and its root, build directory and every
--- bind's paths are absolute.
+-- takes each as a C string, its root, build directory and every bind's
+-- paths are absolute, and a program for @pasta@ is not empty.
 helperCanUse :: Sandbox.SandboxPlan -> Bool
 helperCanUse plan =
-  all (BS.notElem 0) (fields ++ Sandbox.planEnvironment plan ++ [Sandbox.planDevShmSize plan])
+  all (BS.notElem 0) (fields ++ Sandbox.planEnvironment plan ++ [Sandbox.planDevShmSize plan] ++ pasta)
     && all ("/" `BS.isPrefixOf`) fields
+    && notElem "" pasta
   where
+    pasta = case Sandbox.planNamespace plan of
+      Sandbox.PastaNamespace program -> [program]
+      _ -> []
     fields = [Sandbox.planRoot plan, Sandbox.planBuildDir plan] ++ concat [[Sandbox.bindTarget bind, Sandbox.bindSource bind] | bind <- Sandbox.planBinds plan]
 
 -- | The errno the helper's parser refuses a plan with.
@@ -2329,7 +2459,7 @@ testSandboxSpawnIO = do
               [ runTestM "a chroot holds its skeleton while the build runs, and is gone after" $ do
                   createDirectoryIfMissing True buildDir
                   inside <-
-                    Spawn.withChroot testLogger buildDir Nothing (Sandbox.chrootSkeleton storeBytes "/build" Sandbox.PrivateNetwork []) $ \chrootRoot -> do
+                    Spawn.withChroot testLogger buildDir Nothing (Sandbox.chrootSkeleton storeBytes "/build" Sandbox.LoopbackNamespace Nothing []) $ \chrootRoot -> do
                       passwd <- BS.readFile (chrootRoot </> "etc" </> "passwd")
                       tmpMode <- fmap nsPermissions <$> nodeStatus (chrootRoot </> "tmp")
                       storeMode <- fmap nsPermissions <$> nodeStatus (chrootRoot <> storeDirPath)
@@ -2352,7 +2482,7 @@ testSandboxSpawnIO = do
                   Dir.createDirectoryLink outside (Spawn.chrootDirFor buildDir </> "root" </> "linked")
                   BS.writeFile (leftover </> "stale") "x"
                   Dir.getPermissions leftover >>= Dir.setPermissions leftover . Dir.setOwnerWritable False
-                  made <- Spawn.withChroot testLogger buildDir Nothing (Sandbox.chrootSkeleton storeBytes "/build" Sandbox.HostNetwork []) (\chrootRoot -> Dir.doesPathExist (chrootRoot </> "etc" </> "stale"))
+                  made <- Spawn.withChroot testLogger buildDir Nothing (Sandbox.chrootSkeleton storeBytes "/build" Sandbox.HostNamespace Nothing []) (\chrootRoot -> Dir.doesPathExist (chrootRoot </> "etc" </> "stale"))
                   kept <- BS.readFile (outside </> "kept")
                   pure (assertEqual "stale file" (Right False) made `andThen` assertEqual "what the link named" "host" kept),
                 -- A real chroot's /dev/fd names /proc/self/fd; a read-only
@@ -2368,7 +2498,7 @@ testSandboxSpawnIO = do
                   Proc.callProcess "chmod" ["0555", sentinel]
                   Dir.createDirectoryLink sentinel (leftover </> "fd")
                   Dir.getPermissions leftover >>= Dir.setPermissions leftover . Dir.setOwnerWritable False
-                  made <- Spawn.withChroot testLogger buildDir Nothing (Sandbox.chrootSkeleton storeBytes "/build" Sandbox.PrivateNetwork []) (\chrootRoot -> Dir.getSymbolicLinkTarget (chrootRoot </> "dev" </> "fd"))
+                  made <- Spawn.withChroot testLogger buildDir Nothing (Sandbox.chrootSkeleton storeBytes "/build" Sandbox.LoopbackNamespace Nothing []) (\chrootRoot -> Dir.getSymbolicLinkTarget (chrootRoot </> "dev" </> "fd"))
                   sentinelMode <- fmap nsPermissions <$> nodeStatus sentinel
                   kept <- BS.readFile (sentinel </> "kept")
                   pure $
@@ -2389,7 +2519,7 @@ testSandboxSpawnIO = do
                     createDirectoryIfMissing True (leftover </> name </> "inside")
                     BS.writeFile (leftover </> name </> "inside" </> "file") "x"
                     Proc.callProcess "chmod" [mode, leftover </> name]
-                  made <- Spawn.withChroot testLogger buildDir Nothing (Sandbox.chrootSkeleton storeBytes "/build" Sandbox.PrivateNetwork []) $ \chrootRoot ->
+                  made <- Spawn.withChroot testLogger buildDir Nothing (Sandbox.chrootSkeleton storeBytes "/build" Sandbox.LoopbackNamespace Nothing []) $ \chrootRoot ->
                     traverse (\(name, _) -> Dir.doesPathExist (chrootRoot </> "tmp" </> name)) closed
                   movedAside <- Dir.doesPathExist aside
                   pure (assertEqual "the leftover's directories in the chroot made in its place" (Right [False, False]) made `andThen` assertEqual "moved aside" False movedAside),
@@ -2465,7 +2595,7 @@ testSandboxSpawnIO = do
                       -- left can be removed.
                       let release = for_ [Spawn.chrootDirFor buildDir, aside] $ \dir -> Proc.readProcessWithExitCode "chflags" ["-R", "nouchg", dir] ""
                       ( do
-                          made <- Spawn.withChroot testLogger buildDir Nothing (Sandbox.chrootSkeleton storeBytes "/build" Sandbox.PrivateNetwork []) (\chrootRoot -> Dir.doesDirectoryExist (chrootRoot </> "etc"))
+                          made <- Spawn.withChroot testLogger buildDir Nothing (Sandbox.chrootSkeleton storeBytes "/build" Sandbox.LoopbackNamespace Nothing []) (\chrootRoot -> Dir.doesDirectoryExist (chrootRoot </> "etc"))
                           movedAside <- Dir.doesPathExist (aside </> "root" </> "stuck" </> "f")
                           pure (assertEqual "the chroot made" (Right True) made `andThen` assertEqual "moved aside" True movedAside)
                         )
@@ -2713,7 +2843,7 @@ deepTreeChild root = do
   traverse_ (createDirectoryIfMissing True) [root </> "builds", tree, outside]
   BS.writeFile (outside </> "kept") "host"
   storeBytes <- Spawn.filePathBytes (root </> "store")
-  made <- Spawn.withChroot testLogger buildDir Nothing (Sandbox.chrootSkeleton storeBytes "/build" Sandbox.PrivateNetwork []) (`makeDeepChain` outside)
+  made <- Spawn.withChroot testLogger buildDir Nothing (Sandbox.chrootSkeleton storeBytes "/build" Sandbox.LoopbackNamespace Nothing []) (`makeDeepChain` outside)
   chrootLeft <- Dir.doesPathExist (Spawn.chrootDirFor buildDir)
   makeDeepChain tree outside
   removed <- try (removeTreeCounting tree)
@@ -3706,6 +3836,490 @@ testLinuxProtectionsBody helper busybox = do
             line <- BS8.hGetLine ready
             if line == "listening" then action else pure (Fail ("the listener said " <> bytesText line))
     listen = "import socket, sys\ns = socket.socket(socket.AF_UNIX)\ns.bind(\"\\0" <> socketName <> "\")\ns.listen()\nprint(\"listening\", flush=True)\nsys.stdin.read()"
+
+-- | The variable naming the @pasta@ program: CI's Linux jobs install one
+-- for the tests of a fixed-output build that @pasta@ connects, which run
+-- only where the variable is set.
+sandboxPastaVar :: String
+sandboxPastaVar = "NOVA_NIX_TEST_PASTA"
+
+-- | Linux fixed-output builds in the sandbox under @pasta-path@, which
+-- @pasta@ connects to the host's network from a namespace of their own.
+-- They run where 'testLinuxSandboxIO' does and the host has the TUN
+-- device, and skip otherwise: those whose @pasta-path@ names a program
+-- that fails ('pastaFailureChecks') always, and those @pasta@ connects
+-- ('pastaChecks') with 'sandboxPastaVar' naming @pasta@.  The variable is
+-- how a run asserts that @pasta@ works there, so a name that is set but
+-- missing fails, and so does a @pasta@ that does not run on its own
+-- ('pastaRunsHere').
+testLinuxPastaIO :: IO [Bool]
+testLinuxPastaIO = do
+  named <- lookupEnv sandboxPastaVar
+  tun <- Dir.doesPathExist "/dev/net/tun"
+  present <- maybe (pure False) Dir.doesFileExist named
+  -- The check comes before the group's line, and says what it found at
+  -- once, so a run that stops says whether pasta ran on its own.
+  probed <- case named of
+    Just pasta | tun && present -> Just <$> pastaRunsHere id pasta
+    _ -> pure Nothing
+  for_ probed $ \outcome -> putStrLn ("pasta on its own: " ++ T.unpack (either id id outcome)) *> hFlush stdout
+  putStrLn "builder/pasta-linux"
+  withLinuxSandboxTools $ \helper busybox -> do
+    tmpBase <- getTemporaryDirectory
+    busyboxBytes <- Spawn.filePathBytes busybox
+    let configWith program storeDir = (defaultBuildConfig storeDir) {bcSandbox = (withHostPython (linuxSandboxConfig helper busyboxBytes)) {Sandbox.scPastaPath = Just program}}
+    if not tun
+      then [] <$ putStrLn "  SKIP  needs /dev/net/tun"
+      else do
+        failing <- pastaFailureChecks (tmpBase </> "nova-nix-test-pasta-failing") configWith
+        connected <- case (named, probed) of
+          (Nothing, _) -> [] <$ putStrLn ("  SKIP  needs " ++ sandboxPastaVar)
+          (Just pasta, _) | not present -> (: []) <$> runTest (T.pack sandboxPastaVar <> " names a file") (Fail (T.pack pasta))
+          (Just pasta, Just (Left reason)) -> (: []) <$> runTest (T.pack pasta <> " runs on its own on this host") (Fail reason)
+          (Just pasta, _) -> do
+            pastaBytes <- Spawn.filePathBytes pasta
+            pastaChecks (tmpBase </> "nova-nix-test-pasta-linux") (configWith pastaBytes)
+        pure (failing ++ connected)
+
+-- | A fixed-output build under @pasta-path@ whose @pasta@ fails before it
+-- has configured the build's interface fails, saying how: a program that
+-- exits, and one that cannot be executed.  Neither needs @pasta@, only what
+-- the sandbox needs and a TUN device, without which no @pasta@ is started.
+-- Each build is in a store of its own beneath the directory given, built as
+-- the configuration given for the program and its store says.
+pastaFailureChecks :: FilePath -> (BS.ByteString -> StoreDir -> BuildConfig) -> IO [Bool]
+pastaFailureChecks root configWith =
+  sequence
+    [ runTestM "with pasta-path naming a program that exits before it configures the build's interface, a fixed-output build fails, naming the program and its exit code" $
+        failsWith "/bin/false" "while setting up the build environment: program '/bin/false' failed with exit code 1",
+      runTestM "with pasta-path naming no file, a fixed-output build fails, saying the program cannot be executed" $
+        failsWith missing ("while setting up the build environment: executing '" <> T.pack missing <> "': No such file or directory")
+    ]
+  where
+    missing = root </> "no-such-pasta"
+    failsWith program expected =
+      bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
+        bracket (openStore testLogger (StoreDir (root </> "store"))) closeStore $ \store -> do
+          programBytes <- Spawn.filePathBytes program
+          let drv = mkFixedOutputDrv "/bin/sh" (StorePath (T.replicate 32 "p") "pasta") "echo built > $out" "sha256" (maybe "" Hash.bytesToHexText (Hash.rawHashWithAlgo "sha256" "built\n"))
+          result <- buildDerivation (configWith programBytes (stDir store)) store drv testDrvPath
+          pure $ case result of
+            BuildFailure message _
+              | expected `T.isInfixOf` bytesText message -> Pass
+              | otherwise -> Fail ("expected the failure to say " <> expected <> ", but it said " <> bytesText message)
+            BuildSuccess _ -> Fail "the build succeeded"
+
+-- | Whether @pasta@ runs on this host on its own, as the account the
+-- process given makes it, which is the account the builds run it as: the
+-- one running the tests, or a build user's under root, since @pasta@
+-- started as root runs as nobody.  It makes a user and network namespace,
+-- configures its interface and runs @\/bin\/true@ there, which takes a TUN
+-- device and a host, an AppArmor profile that confines @pasta@ among it,
+-- that lets it.  What a build under @pasta-path@ asks of it beyond that,
+-- joining another process's namespaces, is the builds' to show.  It runs
+-- with @--debug@ and has 'pastaProbeMicros' ('boundedProcess'); 'Left' is
+-- why it does not run, with what it wrote, and 'Right' says that it did.
+pastaRunsHere :: (Proc.CreateProcess -> Proc.CreateProcess) -> FilePath -> IO (Either Text Text)
+pastaRunsHere asAccount pasta = do
+  tmpBase <- getTemporaryDirectory
+  let arguments = ["--debug", "--foreground", "--config-net", "--", "/bin/true"]
+      shown = "'" <> T.pack (unwords (pasta : arguments)) <> "'"
+  ran <- boundedProcess pastaProbeMicros asAccount pasta arguments (tmpBase </> "nova-nix-test-pasta-probe.log")
+  pure $ case brExit ran of
+    Just ExitSuccess -> Right (shown <> " exited 0")
+    Just code -> Left (shown <> " ended with " <> T.pack (show code) <> "; it wrote: " <> TE.decodeUtf8Lenient (brOutput ran))
+    Nothing -> Left (shown <> " had not ended after " <> T.pack (show (pastaProbeMicros `div` 1000000)) <> " seconds, and was killed; it wrote: " <> TE.decodeUtf8Lenient (brOutput ran))
+
+-- | How long 'pastaRunsHere' gives @pasta@, which takes milliseconds.
+pastaProbeMicros :: Int
+pastaProbeMicros = 30000000
+
+-- | A program's run under 'boundedProcess': how it exited, or nothing when
+-- it was killed at the bound, and what it wrote.
+data BoundedRun = BoundedRun
+  { brExit :: !(Maybe ExitCode),
+    brOutput :: !BS.ByteString
+  }
+
+-- | Run a program, its standard output and error in the file given, for at
+-- most the microseconds given, its process made as the function given
+-- says.  The wait for it runs in a thread of its
+-- own and this one waits on that thread, since a wait in a foreign call
+-- takes no exception, a timeout's among them, until the call returns.  At
+-- the bound the program's process group, which it leads, is killed, so a
+-- process it started goes with it, and the wait, which its reaping ends, is
+-- waited for.
+boundedProcess :: Int -> (Proc.CreateProcess -> Proc.CreateProcess) -> FilePath -> [String] -> FilePath -> IO BoundedRun
+boundedProcess micros made program arguments outputPath = do
+  exit <- withBinaryFile outputPath WriteMode $ \output -> do
+    (_, _, _, process) <- Proc.createProcess (made (Proc.proc program arguments)) {Proc.std_in = Proc.NoStream, Proc.std_out = Proc.UseHandle output, Proc.std_err = Proc.UseHandle output, Proc.create_group = True}
+    group <- Proc.getPid process
+    exited <- newEmptyMVar
+    _ <- forkIO (try (Proc.waitForProcess process) >>= putMVar exited)
+    finished <- timeout micros (readMVar exited)
+    for_ (maybe group (const Nothing) finished) $ \leader -> Proc.readProcessWithExitCode "/bin/kill" ["-KILL", "--", "-" ++ show leader] ""
+    -- A killed program is reaped at once, so its wait ends.
+    waited <- readMVar exited
+    case waited of
+      Left (failure :: SomeException) -> throwIO failure
+      Right code -> pure (code <$ finished)
+  BoundedRun exit <$> BS.readFile outputPath
+
+-- | This process's descendants, on Linux, as @\/proc@ shows them: each
+-- one's process ID, its parent's, its state, and the arguments it was
+-- given, as given, none for one that has ended.  A process that ends while
+-- it is read is left out.
+descendantsOfThis :: IO [(Int, Int, Char, [FilePath])]
+descendantsOfThis = do
+  self <- fromIntegral <$> Proc.getCurrentPid
+  entries <- Dir.listDirectory "/proc"
+  rows <- catMaybes <$> traverse described (mapMaybe readMaybe entries)
+  let from ancestor = concat [pid : from pid | (pid, parent, _, _) <- rows, parent == ancestor]
+      ours = from self
+  pure [row | row@(pid, _, _, _) <- rows, pid `elem` ours]
+  where
+    described :: Int -> IO (Maybe (Int, Int, Char, [FilePath]))
+    described pid =
+      either (\(_ :: IOException) -> Nothing) id <$> try (readEntry pid)
+    readEntry pid = do
+      stat <- BS.readFile ("/proc/" <> show pid <> "/stat")
+      command <- BS.readFile ("/proc/" <> show pid <> "/cmdline")
+      arguments <- traverse Spawn.bytesFilePath (BS.split 0 (fromMaybe command (BS.stripSuffix "\0" command)))
+      -- The state and the parent follow the name, which ends at the
+      -- stat's last parenthesis.
+      pure $ case BS8.words (snd (BS8.breakEnd (== ')') stat)) of
+        state : parent : _
+          | Just (code, _) <- BS8.uncons state,
+            Just parentId <- readMaybe (BS8.unpack parent) ->
+              Just (pid, parentId, code, arguments)
+        _ -> Nothing
+
+-- | Run an action with this process the reaper of the orphans of its
+-- descendants, on Linux: a process a build leaves behind, a @pasta@ its
+-- helper did not end, or one whose helper was killed and the process the
+-- helper kept for it, stays among this process's descendants, where the
+-- action looks for it, and one that has ended stays unreaped, as where
+-- nothing reaps orphans.  Afterwards every child of this process that it
+-- did not have before the action, which, once the action has waited for
+-- the processes it started, is an orphan it adopted, is killed and
+-- reaped, each given 'processWaitMicros' to end.  Elsewhere the action runs
+-- as it is.
+adoptingOrphans :: IO a -> IO a
+adoptingOrphans action
+  | SI.os /= "linux" = action
+  | otherwise = do
+      before <- children
+      bracket_ (reaper 1) (reaper 0 *> (endAdopted before =<< children)) action
+  where
+    children = do
+      self <- fromIntegral <$> Proc.getCurrentPid
+      ours <- descendantsOfThis
+      pure [pid | (pid, parent, _, _) <- ours, parent == self]
+    reaper on = do
+      made <- c_novaTestSetSubreaper on
+      when (made /= 0) (throwErrno "nova_test_set_subreaper")
+    -- Each is a child of this process until this reaps it, so its process
+    -- ID names no other process meanwhile.
+    endAdopted before now =
+      for_ (filter (`notElem` before) now) $ \pid -> do
+        _ <- Proc.readProcessWithExitCode "/bin/kill" ["-KILL", show pid] ""
+        waitUntilWithin processWaitMicros (isJust <$> reapEnded pid)
+
+-- | Reap a child of this process that has ended: how it ended, its exit
+-- code ('Right') or the signal that killed it ('Left'), or nothing while
+-- it runs.  A process that is not a child of this one is an error.
+reapEnded :: Int -> IO (Maybe (Either Int Int))
+reapEnded pid =
+  alloca $ \code -> alloca $ \signalNumber -> do
+    reaped <- c_novaTestReapEnded (fromIntegral pid) code signalNumber
+    case compare reaped 0 of
+      LT -> throwErrno "nova_test_reap_ended"
+      EQ -> pure Nothing
+      GT -> do
+        killedBy <- peek signalNumber
+        exited <- peek code
+        pure (Just (if killedBy /= 0 then Left (fromIntegral killedBy) else Right (fromIntegral exited)))
+
+foreign import ccall unsafe "nova_test_set_subreaper"
+  c_novaTestSetSubreaper :: CInt -> IO CInt
+
+foreign import ccall unsafe "nova_test_reap_ended"
+  c_novaTestReapEnded :: CInt -> Ptr CInt -> Ptr CInt -> IO CInt
+
+-- | 'boundedProcess', which runs @pasta@ on its own and bounds the
+-- builds @pasta@ connects, kills a program that outlasts its bound, with
+-- the processes it started, rather than wait on it.  POSIX only, since it
+-- kills a process group.
+testBoundedProcessIO :: IO [Bool]
+testBoundedProcessIO = do
+  putStrLn "builder/bounded-process"
+  if SI.os == "mingw32"
+    then [] <$ putStrLn "  SKIP  POSIX only"
+    else do
+      tmpBase <- getTemporaryDirectory
+      let outputPath = tmpBase </> "nova-nix-test-bounded-process.log"
+      sequence
+        [ runTestM "a program that outlasts its bound is killed, with the process it started, and reaped at once" $ do
+            started <- getMonotonicTime
+            ran <- boundedProcess 1000000 id "/bin/sh" ["-c", "/bin/sleep 1000 & echo $!; wait"] outputPath
+            ended <- getMonotonicTime
+            let sleeper = takeWhile isDigit (BS8.unpack (brOutput ran))
+                alive = (\(code, _, _) -> code == ExitSuccess) <$> Proc.readProcessWithExitCode "/bin/kill" ["-0", sleeper] ""
+            gone <- waitUntilWithin processWaitMicros (not <$> alive)
+            pure $
+              assertEqual "killed" Nothing (brExit ran)
+                `andThen` assertEqual "its child's process ID" True (not (null sleeper))
+                `andThen` assertEqual "ended within a few seconds of its bound" True (ended - started < 5)
+                `andThen` assertEqual "its child ended" True gone,
+          runTestM "a program that ends within its bound gives its exit and what it wrote" $ do
+            ran <- boundedProcess 10000000 id "/bin/sh" ["-c", "echo said; exit 3"] outputPath
+            pure (assertEqual "exit" (Just (ExitFailure 3)) (brExit ran) `andThen` assertEqual "output" "said\n" (brOutput ran))
+        ]
+
+-- | How long a build that @pasta@ connects is given before it fails as
+-- hung: more than the helper gives @pasta@ to configure the build's
+-- interface, so that a @pasta@ that never does fails the build in the
+-- helper's words first.
+pastaBuildMicros :: Int
+pastaBuildMicros = 150000000
+
+-- | What a fixed-output build that @pasta@ connects reaches, each build in
+-- a store of its own beneath the directory given, built as the
+-- configuration given for its store says, which sandboxes it under
+-- @pasta-path@ and lets it run the host's @\/usr\/bin\/python3@
+-- ('withHostPython'): not an abstract socket a host process listens on, as
+-- a build that is not fixed-output does not, nor does a host process reach
+-- one the build listens on, but a host process listening on the host's
+-- address, through @pasta@, and the resolver @pasta@ forwards to, which its
+-- @\/etc\/resolv.conf@ names.  Its @pasta@ ends with it, with it stopped
+-- past its timeout, and on its own with its sandbox helper where that is
+-- killed, which the check shows only where @pasta@ exits rather than being
+-- killed, and is skipped, saying so, otherwise.  The checks run as the
+-- reaper of their descendants' orphans ('adoptingOrphans'), so a @pasta@ a
+-- build leaves running stays among this process's descendants, where they
+-- look for one, and the process a killed helper kept for @pasta@ stays
+-- unreaped.
+pastaChecks :: FilePath -> (StoreDir -> BuildConfig) -> IO [Bool]
+pastaChecks root configFor =
+  adoptingOrphans $
+    (++)
+      <$> sequence
+        [ runTestM "with pasta-path a fixed-output builder cannot connect to an abstract socket a host process listens on, as one that is not fixed-output cannot" $
+            listeningOn socketName $ do
+              reachable <- hostPython (connectTo socketName)
+              fixedOutput <- writtenBy "a fixed-output build that connects to the host's abstract socket" (fixedOutputDrv 'a' (python (connectTo socketName) <> " > $out") refused)
+              inputAddressed <- writtenBy "an input-addressed build that connects to the host's abstract socket" (mkTestBuildDrv "/bin/sh" (outAt 'b') (python (connectTo socketName) <> " > $out"))
+              pure $
+                assertEqual "the host's own connection" "0\n" (BS8.pack reachable)
+                  `andThen` assertEqual "fixed-output" (Right refused) fixedOutput
+                  `andThen` assertEqual "not fixed-output" (Right refused) inputAddressed,
+          runTestM "with pasta-path a host process cannot connect to an abstract socket a fixed-output builder listens on" $
+            inStore $ \store logHandle -> do
+              let buildDir = buildDirFor (stDir store) (outAt 'c') </> "build"
+                  drv = fixedOutputDrv 'c' (python listenInBuild) "listened\n"
+                  listening = buildDir </> "listening"
+              withAsync (boundedBuild "a fixed-output build that listens on an abstract socket" (buildDerivation (configFor (stDir store)) (buildLogTo logHandle store) drv testDrvPath)) $ \build -> do
+                -- A build that fails ends without its builder listening, and
+                -- takes its build directory with it, so the wait stops then
+                -- and the build's own failure is what the check reports.
+                _ <- waitUntilWithin pastaBuildMicros ((||) <$> Dir.doesFileExist listening <*> (isJust <$> poll build))
+                listened <- Dir.doesFileExist listening
+                reached <- if listened then hostPython (connectTo builderSocketName) else pure "the builder never listened"
+                when listened (BS.writeFile (buildDir </> "release") "")
+                result <- wait build
+                pure $
+                  assertEqual "build" (Just (BuildSuccess (outAt 'c'))) result
+                    `andThen` assertEqual "the builder listened" True listened
+                    `andThen` assertEqual "the host's connection" (BS8.unpack refused) reached,
+          runTestM "with pasta-path a fixed-output builder reaches a host process listening on the host's address" $ do
+            address <- hostPython "import socket\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\ns.connect((\"192.0.2.1\", 9))\nprint(s.getsockname()[0])"
+            Proc.withCreateProcess (Proc.proc interpreter ["-c", T.unpack serve]) {Proc.std_out = Proc.CreatePipe} $ \_ output _ _ ->
+              case output of
+                Nothing -> pure (Fail "the server has no output")
+                Just announced -> do
+                  port <- BS8.hGetLine announced
+                  let fetch = "import os, socket\nc = socket.create_connection((\"" <> T.strip (T.pack address) <> "\", " <> bytesText port <> "), 30)\nopen(os.environ[\"out\"], \"wb\").write(c.makefile(\"rb\").readline())"
+                  fetched <- writtenBy "a fixed-output build that reaches a server on the host's address" (fixedOutputDrv 'd' (python fetch) served)
+                  pure (assertEqual "fetched" (Right served) fetched),
+          runTestM "with pasta-path a fixed-output build ends within a few seconds of its builder, leaves no pasta running, and notes nothing of pasta's" $ do
+            (written, logged, seconds) <- builtIn "a fixed-output build that writes its output and ends" (fixedOutputDrv 'g' "echo ended > $out" "ended\n")
+            left <- runningPastas
+            pure $
+              assertEqual "built" (Right "ended\n") written
+                `andThen` assertEqual ("ended within a few seconds, in " <> T.pack (show seconds)) True (seconds < 5)
+                `andThen` assertEqual "pastas left running" [] left
+                `andThen` assertEqual "the helper's notes of pasta's" [] (filter ("nova-nix-sandbox: pasta, " `T.isInfixOf`) (T.lines logged)),
+          runTestM "with pasta-path a fixed-output build stopped past its timeout ends its pasta, leaves none running, and notes nothing of pasta's" $ do
+            (written, logged, seconds) <- builtInWith (\config -> config {bcTimeouts = BuildTimeouts 2 0}) "a fixed-output build stopped past its timeout" (fixedOutputDrv 'i' "while :; do /bin/busybox sleep 1; done" "never\n")
+            left <- runningPastas
+            pure $
+              assertEqual ("stopped for its timeout: " <> either id bytesText written) True (either ("timed out after 2 seconds" `T.isInfixOf`) (const False) written)
+                `andThen` assertEqual ("ended within a few seconds of its timeout, in " <> T.pack (show seconds)) True (seconds < 7)
+                `andThen` assertEqual "pastas left running" [] left
+                `andThen` assertEqual "the helper's notes of pasta's" [] (filter ("nova-nix-sandbox: pasta, " `T.isInfixOf`) (T.lines logged)),
+          runTestM "with pasta-path a fixed-output build's resolv.conf names the gateways pasta forwards DNS from, in place of the host's nameservers" $ do
+            hostConf <- either (\(_ :: IOException) -> Nothing) Just <$> try (BS.readFile "/etc/resolv.conf")
+            let expected = maybe "none\n" Sandbox.pastaResolvConf hostConf
+            seen <- writtenBy "a fixed-output build that reads its resolv.conf" (fixedOutputDrv 'f' "if [ -e /etc/resolv.conf ]; then /bin/busybox cat /etc/resolv.conf > $out; else echo none > $out; fi" expected)
+            pure (assertEqual "resolv.conf" (Right expected) seen)
+        ]
+      <*> killedHelperCheck
+  where
+    interpreter = "/usr/bin/python3"
+    python script = T.pack interpreter <> " -c '" <> script <> "'"
+    hostPython script = Proc.readProcess interpreter ["-c", T.unpack script] ""
+    outAt letter = StorePath (T.replicate 32 (T.singleton letter)) "pasta"
+    fixedOutputDrv letter script expected = mkFixedOutputDrv "/bin/sh" (outAt letter) script "sha256" (maybe "" Hash.bytesToHexText (Hash.rawHashWithAlgo "sha256" expected))
+    -- Run a check in a store of its own, given a handle for its build
+    -- logs, which are added to a check that fails, since what the helper
+    -- notes of pasta's steps is there.
+    inStore check = either absurd id <$> inStoreOr (\store logHandle -> Right <$> check store logHandle)
+    -- The same for a check that answers a result, or why it cannot tell
+    -- ('Left').
+    inStoreOr check =
+      bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
+        bracket (openStore testLogger (StoreDir (root </> "store"))) closeStore $ \store -> do
+          let logPath = root </> "build.log"
+          outcome <- withBinaryFile logPath WriteMode (check store)
+          logged <- BS.readFile logPath
+          pure $ case outcome of
+            Right (Fail reason) -> Right (Fail (reason <> "; the build log: " <> TE.decodeUtf8Lenient logged))
+            told -> told
+    -- A build whose sandbox helper is killed.  Its pasta has ended on its
+    -- own only where it exited, once the process the helper kept for it,
+    -- left unreaped, had ended: a pasta a signal killed, as the build
+    -- user's processes are killed after a build under root, or as pasta's
+    -- death signal kills it where no AppArmor profile refuses the helper
+    -- that, leaves that unknown, and the check is skipped, saying so.
+    killedHelperCheck = do
+      outcome <- try (inStoreOr killedHelper)
+      case outcome of
+        Left (failure :: SomeException)
+          | Just (_ :: SomeAsyncException) <- fromException failure -> throwIO failure
+          | otherwise -> (: []) <$> runTest killedHelperName (Fail ("uncaught exception: " <> T.pack (show failure)))
+        Right (Left reason) -> [] <$ putStrLn ("  SKIP  " ++ T.unpack killedHelperName ++ ": inconclusive: " ++ T.unpack reason)
+        Right (Right result) -> (: []) <$> runTest killedHelperName result
+    killedHelperName = "with pasta-path a fixed-output build whose sandbox helper is killed leaves no pasta running: pasta ends on its own once the process the helper kept for it has ended, though nothing reaps that process"
+    killedHelper store logHandle = do
+      let buildDir = buildDirFor (stDir store) (outAt 'h') </> "build"
+          running = buildDir </> "running"
+          drv = fixedOutputDrv 'h' ": > /build/running; while :; do /bin/busybox sleep 1; done" "never\n"
+      self <- fromIntegral <$> Proc.getCurrentPid
+      pastaName <- pastaProgramName
+      withAsync (boundedBuild "a fixed-output build whose sandbox helper is killed" (buildDerivation (configFor (stDir store)) (buildLogTo logHandle store) drv testDrvPath)) $ \build -> do
+        _ <- waitUntilWithin pastaBuildMicros ((||) <$> Dir.doesFileExist running <*> (isJust <$> poll build))
+        started <- Dir.doesFileExist running
+        -- The builder runs once pasta has configured its interface.  The
+        -- helper runs the helper's program from a parent that does not, and
+        -- the process it keeps for pasta, forked from it, runs no other.
+        ours <- descendantsOfThis
+        let runs name (_, _, _, program : _) = Just (takeFileName program) == name
+            runs _ _ = False
+            helpers = [pid | row@(pid, _, _, _) <- ours, runs helper row]
+            killed = [pid | row@(pid, parent, _, _) <- ours, runs helper row, parent `notElem` helpers]
+            holders = [pid | row@(pid, parent, _, _) <- ours, runs helper row, parent `elem` helpers]
+            pastas = [pid | row@(pid, _, state, _) <- ours, state /= 'Z', runs pastaName row]
+        for_ killed $ \pid -> Proc.readProcessWithExitCode "/bin/kill" ["-KILL", show pid] ""
+        result <- wait build
+        gone <- waitUntilWithin pastaQuitMicros (null <$> runningPastas)
+        left <- runningPastas
+        after <- descendantsOfThis
+        -- pasta is this process's child once its helper has died.
+        ends <- traverse reapEnded pastas
+        let unreaped = [pid | (pid, parent, 'Z', _) <- after, parent == self, pid `elem` holders]
+            checked =
+              assertEqual "the builder ran" True started
+                `andThen` assertEqual "pastas running with the builder" 1 (length pastas)
+                `andThen` assertEqual "helpers killed" 1 (length killed)
+                `andThen` assertEqual "processes the helper kept for pasta" 1 (length holders)
+                `andThen` assertEqual "the build failed" True (case result of Just (BuildFailure _ _) -> True; _ -> False)
+                `andThen` assertEqual ("pastas left running " <> T.pack (show (pastaQuitMicros `div` 1000000)) <> " seconds after their helper was killed") ([], True) (left, gone)
+                `andThen` assertEqual "the process the helper kept for pasta, ended and left unreaped as a child of this process" holders unreaped
+        pure $ case (checked, ends) of
+          (Fail reason, _) -> Right (Fail reason)
+          (Pass, [Just (Right 0)]) -> Right Pass
+          (Pass, [Just (Left signalNumber)]) -> Left ("pasta was killed by signal " <> T.pack (show signalNumber) <> ", so whether it ended on its own is not known")
+          (Pass, other) -> Right (Fail ("pasta did not exit 0 on its own: " <> T.pack (show other)))
+    -- A build in a store of its own, given 'pastaBuildMicros' to end
+    -- ('boundedBuild'): what its builder wrote to its output, or why the
+    -- build failed, with its build log; its build log; and the seconds it
+    -- took.
+    builtIn = builtInWith id
+    -- The same, built as the configuration given for its store, adjusted
+    -- by the function given, says.
+    builtInWith adjust label drv =
+      bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
+        bracket (openStore testLogger (StoreDir (root </> "store"))) closeStore $ \store -> do
+          let logPath = root </> "build.log"
+          started <- getMonotonicTime
+          result <- withBinaryFile logPath WriteMode $ \logHandle -> boundedBuild label (buildDerivation (adjust (configFor (stDir store))) (buildLogTo logHandle store) drv testDrvPath)
+          ended <- getMonotonicTime
+          logged <- TE.decodeUtf8Lenient <$> BS.readFile logPath
+          written <- case result of
+            Just (BuildSuccess path) -> Right <$> BS.readFile (storePathToFilePath (stDir store) path)
+            Just (BuildFailure msg _) -> pure (Left (bytesText msg <> "; the build log: " <> logged))
+            Nothing -> pure (Left ("the build did not end within " <> T.pack (show (pastaBuildMicros `div` 1000000)) <> " seconds; the build log: " <> logged))
+          pure (written, logged, ended - started)
+    -- What a builder writes to its output, or why its build failed, with
+    -- its build log ('builtIn').
+    writtenBy label drv = (\(written, _, _) -> written) <$> builtIn label drv
+    -- The pastas among this process's descendants that have not ended,
+    -- each as its command line.
+    runningPastas = do
+      ours <- descendantsOfThis
+      pastaName <- pastaProgramName
+      pure [unwords command | (_, _, state, command@(program : _)) <- ours, state /= 'Z', Just (takeFileName program) == pastaName]
+    -- Run a build for at most 'pastaBuildMicros', saying at once which it
+    -- is, so a run that stops says which build it stopped in.  The build
+    -- runs in a thread of its own and this one waits on that thread, since
+    -- a build that waits in a foreign call takes no timeout until the call
+    -- returns.  At the bound the sandbox helpers and the pastas this process
+    -- started are killed, which ends the build: the builder and the process
+    -- the helper keeps for pasta die with the helper, and pasta ends once
+    -- that process has gone.  The thread is then waited for to its end.
+    boundedBuild label build = do
+      putStrLn ("  building " ++ label) *> hFlush stdout
+      done <- newEmptyMVar
+      _ <- forkIO (try build >>= putMVar done)
+      finished <- timeout pastaBuildMicros (readMVar done)
+      outcome <- maybe (killSandboxProcesses *> readMVar done) pure finished
+      case outcome of
+        Left (failure :: SomeException) -> throwIO failure
+        Right result -> pure (result <$ finished)
+    -- The sandbox helpers and pastas among this process's descendants
+    -- that have not ended.
+    killSandboxProcesses = do
+      ours <- descendantsOfThis
+      pastaName <- pastaProgramName
+      let doomed = [pid | (pid, _, state, program : _) <- ours, state /= 'Z', Just (takeFileName program) `elem` [helper, pastaName]]
+      for_ doomed $ \pid -> Proc.readProcessWithExitCode "/bin/kill" ["-KILL", show pid] ""
+    -- The helper and pasta by their programs' names, which are what a
+    -- build runs whether or not it resolves the paths configured.
+    helper = takeFileName <$> Sandbox.scHelper (bcSandbox (configFor (StoreDir root)))
+    pastaProgramName = fmap takeFileName <$> traverse Spawn.bytesFilePath (Sandbox.scPastaPath (bcSandbox (configFor (StoreDir root))))
+    -- pasta checks every second whether the process it watches has ended.
+    pastaQuitMicros = 10000000
+    socketName = "nova-nix-test-pasta-host"
+    builderSocketName = "nova-nix-test-pasta-builder"
+    connectTo name = "import socket; print(socket.socket(socket.AF_UNIX).connect_ex(\"\\0" <> name <> "\"))"
+    refused = case eCONNREFUSED of Errno number -> BS8.pack (show number <> "\n")
+    -- The builder listens on its abstract socket until the host has tried
+    -- it and released the build.
+    listenInBuild = "import os, socket, time\ns = socket.socket(socket.AF_UNIX)\ns.bind(\"\\0" <> builderSocketName <> "\")\ns.listen()\nopen(\"/build/listening\", \"w\").close()\nwhile not os.path.exists(\"/build/release\"):\n  time.sleep(0.1)\nopen(os.environ[\"out\"], \"w\").write(\"listened\\n\")"
+    served = "reached\n"
+    -- A server on every address of the host's, which names its port and
+    -- answers one connection.
+    serve = "import socket\ns = socket.socket()\ns.bind((\"0.0.0.0\", 0))\ns.listen()\ns.settimeout(120)\nprint(s.getsockname()[1], flush=True)\nc, _ = s.accept()\nc.sendall(b\"reached\\n\")\nc.close()"
+    -- Run an action while a host process listens on the socket, which it
+    -- does until its standard input ends.
+    listeningOn name action =
+      Proc.withCreateProcess (Proc.proc interpreter ["-c", T.unpack (listen name)]) {Proc.std_in = Proc.CreatePipe, Proc.std_out = Proc.CreatePipe} $ \_ output _ _ ->
+        case output of
+          Nothing -> pure (Fail "the listener has no output")
+          Just ready -> do
+            line <- BS8.hGetLine ready
+            if line == "listening" then action else pure (Fail ("the listener said " <> bytesText line))
+    listen name = "import socket, sys\ns = socket.socket(socket.AF_UNIX)\ns.bind(\"\\0" <> name <> "\")\ns.listen()\nprint(\"listening\", flush=True)\nsys.stdin.read()"
 
 testLinuxSandboxBody :: FilePath -> FilePath -> IO [Bool]
 testLinuxSandboxBody helper busybox = do

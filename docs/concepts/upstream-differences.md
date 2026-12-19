@@ -153,6 +153,16 @@ allows that, and the builds of its multi-user installs run as a user of their
 own; a nova-nix build can run as you, whose keyrings hold your keys.
 `filter-syscalls = false` turns the whole filter off.
 
+`pasta-path` gives a sandboxed fixed-output build a network namespace of its
+own, which the `pasta` program it names connects to the host's network. It is
+empty by default, as upstream's releases have no such setting; their
+fixed-output builds share the host's network namespace, as nova-nix's do with
+`pasta-path` empty. Lix has the setting and turns it on, setting it to the
+`pasta` it is packaged with, as upstream's proposal in review does. nova-nix
+ends `pasta` by ending a process `pasta` watches, and kills it only where it
+has not ended five seconds later, where Lix kills it at once, since an
+AppArmor profile that confines `pasta` may refuse the helper the signal.
+
 ### Windows
 
 The parity jobs run on Linux, so on Windows nova-nix's own choices are the

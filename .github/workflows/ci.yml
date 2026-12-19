@@ -319,7 +319,7 @@ jobs:
       # test/cbits/, of which this runner sees the other branches.
       - name: Compile C99 with strict warnings
         run: |
-          for f in cbits/*.c sandbox/*.c test/cbits/sandbox_check.c test/cbits/keyring.c test/cbits/process_wait.c test/cbits/close_calls.c test/cbits/connect_syscall.c test/cbits/filter_check.c test/cbits/close_range_refused.c test/cbits/nn_test_sandbox_windows.c test/cbits/nn_test_network_windows.c; do
+          for f in cbits/*.c sandbox/*.c test/cbits/sandbox_check.c test/cbits/keyring.c test/cbits/process_wait.c test/cbits/close_calls.c test/cbits/connect_syscall.c test/cbits/filter_check.c test/cbits/close_range_refused.c test/cbits/orphans.c test/cbits/nn_test_sandbox_windows.c test/cbits/nn_test_network_windows.c; do
             case "$f" in sandbox/darwin.c | sandbox/windows.c) continue ;; esac
             echo "Checking $f ..."
             gcc -std=c99 -Wall -Wextra -pedantic -Werror -fsyntax-only -Icbits -Isandbox "$f"
@@ -4354,8 +4354,9 @@ jobs:
       # sandbox, and hold whom each build ran as, with which groups and in
       # which session, its output's owner and mode, the refusal of an output
       # holding another user's file and of a build below a directory every
-      # user may write, the end of a process a build left, and a build's
-      # wait for a free member.
+      # user may write, the end of a process a build left, a build's wait
+      # for a free member, and a fixed-output build that the pasta the
+      # sandbox helper's action installed connects.
       - name: Builds as root run as build users (Linux)
         if: runner.os == 'Linux'
         timeout-minutes: 10
@@ -4367,7 +4368,7 @@ jobs:
             sudo useradd --system --no-create-home --home-dir /var/empty --shell /usr/sbin/nologin --gid nixbld --groups nixbld "nixbld$n"
           done
           suite=$(cabal list-bin test:nova-nix-test)
-          sudo "$suite" --build-users-root "$NOVA_NIX_TEST_SANDBOX_HELPER" "$NOVA_NIX_TEST_BUSYBOX" /nova-nix-build-users nixbld
+          sudo env NOVA_NIX_TEST_PASTA="$NOVA_NIX_TEST_PASTA" "$suite" --build-users-root "$NOVA_NIX_TEST_SANDBOX_HELPER" "$NOVA_NIX_TEST_BUSYBOX" /nova-nix-build-users nixbld
 
       # A multi-user install: root's daemon keeps /nix/store at the default
       # address, with the build users the step before made, and the runner's

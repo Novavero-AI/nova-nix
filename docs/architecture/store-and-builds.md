@@ -227,10 +227,54 @@ namespaces, with a root holding only the closure of its inputs, the
 paths `sandbox-paths` binds and its build directory. It gets a network
 namespace with nothing but loopback unless the derivation is
 fixed-output, since a fixed-output build is checked by its hash and a
-download needs the network. On macOS a profile of macOS's sandbox holds
-the build to reading its inputs and `sandbox-paths`, writing its outputs
-and build directory, and reaching the network only when it is
-fixed-output or asks for local networking.
+download needs the network. A fixed-output build shares the host's
+network namespace, as upstream's does, unless `pasta-path` names the
+`pasta` program, from passt. It then gets a namespace of its own too,
+which `pasta` connects to the host's network: the build reaches what a
+process of `pasta`'s user reaches, through the sockets `pasta` opens for
+it, and its `/etc/resolv.conf` names `pasta`'s DNS forwarders in place of
+the host's nameservers. What the host's namespace holds besides is out of
+reach: the abstract Unix sockets of host processes, which a host process
+can no longer reach in the build either, and the host's interfaces and
+routes. `pasta` runs with its defaults, as Lix's does, so three ways
+between the build and the host stay open. The build reaches the host's
+loopback at its gateway. A port a host process listens on is forwarded
+from the build's loopback to the host's (`-T auto` and `-U auto`). A port
+the builder listens on is bound by `pasta` on every address of the host,
+on all its interfaces, and forwarded into the build (`-t auto` and
+`-u auto`), so another machine that reaches the host can connect to it,
+as it can to a builder in the host's namespace that listens on every
+address. `--no-map-gw`, `-t none`, `-u none`, `-T none` and `-U none`
+would close those, which nova-nix does not give it. Where the host has no
+`/dev/net/tun` for `pasta`, such a build reaches no network at all.
+
+The helper starts `pasta` as the build's user once the namespaces are
+made, and runs the builder once `pasta` has configured its interface,
+which `pasta` says by writing its process ID to its standard error, a
+pipe the helper reads. `pasta` is given the build's network namespace by
+its path in the `/proc` directory of a process of the helper's that it
+keeps in the build's namespaces, as `pasta` joins any process's, and it
+ends on its own within a second of that process's end. That process has
+no capabilities, so `pasta` sees it end even where nothing reaps it, as
+when the helper is killed and its orphans go to an init that does not
+reap them. The build's user namespace is `pasta`'s standard output, since
+`pasta` opens that one before it has joined any, and a build user may not
+open another process's in a namespace root made. So the helper ends
+`pasta` by ending that process, once the builder has ended, and signals
+`pasta` only where it has not ended five seconds later: Ubuntu's AppArmor
+profile for `pasta` takes signals only from unconfined processes and from
+`pasta` itself, and a helper under a profile of its own, which making the
+namespaces takes on Ubuntu, is neither. That profile lets `pasta` open
+those namespaces and the pipe, so a host needs no rule beyond the
+helper's own. A `pasta` that has not configured the interface within two
+minutes is ended and the build fails. The build log says nothing of
+`pasta` while it works; where it fails, is slow or does not end, the
+helper notes there how far it got, when, and how it ended.
+
+On macOS a profile of macOS's sandbox holds the build to reading its
+inputs and `sandbox-paths`, writing its outputs and build directory, and
+reaching the network only when it is fixed-output or asks for local
+networking.
 
 Either sandbox has to be set up inside the process that becomes the
 builder, between its creation and the exec of the builder. nova-nix
@@ -277,9 +321,10 @@ protections, in the sandbox or out of it:
   place.
 - Where the kernel's Landlock can refuse it, from Linux 6.12, it cannot
   connect to the abstract Unix sockets of processes outside the build,
-  which a fixed-output or unsandboxed build otherwise shares a network
-  namespace with. An unsandboxed build with `allow-new-privileges` set goes
-  without this, unless nova-nix runs as root.
+  which an unsandboxed build, or a fixed-output one without `pasta-path`,
+  otherwise shares a network namespace with. An unsandboxed build with
+  `allow-new-privileges` set goes without this, unless nova-nix runs as
+  root.
 - It has the personality of the derivation's system, 32-bit for an
   `i686-linux` one on x86_64, and its addresses are not randomised.
 

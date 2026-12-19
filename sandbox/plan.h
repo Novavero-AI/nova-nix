@@ -11,8 +11,10 @@
  *
  *   linux: root, build-dir, dev-shm-size, sandbox-uid, sandbox-gid,
  *   host-uid, host-gid, network, drop-groups, system-calls,
- *   new-privileges and personality, each once and in that order, then any
- *   number of binds;
+ *   new-privileges and personality, each once and in that order, where a
+ *   network of pasta is followed, before drop-groups, by pasta, the count
+ *   of pasta's command line and that many tokens, which are the line; then
+ *   any number of binds;
  *
  *   darwin: build-dir, profile, build-uid and build-gid, each once and in
  *   that order, then any number of params, each a name and its value;
@@ -32,13 +34,25 @@
 /* The first line of every plan; a plan of another version is refused.  The
  * version covers the channels around the plan too, so that a helper and a
  * nova-nix that do not agree on them never run a build. */
-#define PLAN_VERSION_LINE "nova-nix-sandbox-plan 7\n"
+#define PLAN_VERSION_LINE "nova-nix-sandbox-plan 8\n"
 
 /* The backend a plan is for, named as the OS that backend runs on. */
 enum plan_backend {
     PLAN_LINUX,
     PLAN_DARWIN,
     PLAN_WINDOWS
+};
+
+/* The network namespace a Linux build runs in. */
+enum plan_network {
+    /* One of its own, its loopback interface brought up. */
+    PLAN_NETWORK_PRIVATE,
+    /* The host's. */
+    PLAN_NETWORK_HOST,
+    /* One of its own, which pasta connects to the host's network. */
+    PLAN_NETWORK_PASTA,
+    /* One of its own, with no interface brought up. */
+    PLAN_NETWORK_UNCONNECTED
 };
 
 struct bind {
@@ -62,13 +76,19 @@ struct plan {
     unsigned long sandbox_gid;
     unsigned long host_uid;
     unsigned long host_gid;
-    int private_network;
+    enum plan_network network;
     int require_drop_groups;
     int filter_syscalls;
     int allow_new_privileges;
     int personality_32_bit;
     struct bind *binds;
     size_t bind_count;
+
+    /* pasta's command line, for a network of pasta, NULL-terminated: its
+     * program, then its arguments, to which the helper adds the build's
+     * namespaces. */
+    char **pasta_argv;
+    size_t pasta_argc;
 
     /* Darwin's: the profile's text; the build user the builder runs as,
      * when AS_BUILD_USER is set, which a plan gives as "-" for both ids
