@@ -3111,6 +3111,25 @@ if upstreamAtLeast 2.34.0; then
   refused "fetchGit refuses a rev's algorithm before it reads the NAR hash" "builtins.fetchGit { url = \"$fixture/repo\"; narHash = \"x\"; rev = \"md5:d41d8cd98f00b204e9800998ecf8427e\"; }"
   refused "fetchGit refuses a rev's algorithm before it reads lfs" "builtins.fetchGit { url = \"$fixture/repo\"; lfs = true; rev = \"md5:d41d8cd98f00b204e9800998ecf8427e\"; }"
 fi
+# A lastModified and revCount the call gives stand for a commit's, as a
+# lock file states them, unchecked, from 2.35.0; 2.24.9 and 2.34.9 hold
+# them to the commit's and refuse one that differs.  A work tree's are its
+# own whatever is given, but for the revCount of a shallow fetch, which
+# counts none.  A ref names a commit as a rev does, and a bare repository
+# has no work tree, so one named with neither a ref nor a rev is read as a
+# commit.  exportIgnore is the scheme's own, and a fetch refuses it with
+# submodules as it starts, under the line naming the input, at every
+# release.
+if upstreamAtLeast 2.35.0; then
+  git clone --quiet --bare "$fixture/repo" "$fixture/bare.git"
+  withNovaStore checkValue "fetchGit takes a commit's lastModified and revCount as given" "let r = builtins.fetchGit { url = \"$fixture/repo\"; rev = \"$fetchedRev\"; lastModified = 5; revCount = 7; }; in [ r.lastModified r.lastModifiedDate r.revCount ]"
+  withNovaStore checkValue "fetchGit takes the lastModified and revCount given with a ref" "let r = builtins.fetchGit { url = \"$fixture/repo\"; ref = \"HEAD\"; lastModified = 5; revCount = 7; }; in [ r.lastModified r.revCount ]"
+  withNovaStore checkValue "fetchGit reads a work tree's lastModified and revCount over given ones" "let r = builtins.fetchGit { url = \"$fixture/repo\"; lastModified = 5; revCount = 7; }; in [ r.lastModified r.revCount ]"
+  withNovaStore checkValue "fetchGit takes the revCount given for a shallow fetch of a work tree" "(builtins.fetchGit { url = \"$fixture/repo\"; shallow = true; revCount = 7; }).revCount"
+  withNovaStore checkValue "fetchGit takes the lastModified and revCount given for a bare repository" "let r = builtins.fetchGit { url = \"$fixture/bare.git\"; lastModified = 5; revCount = 7; }; in [ r.lastModified r.revCount ]"
+fi
+withNovaStore checkValue "fetchGit takes exportIgnore" "(builtins.fetchGit { url = \"$fixture/repo\"; exportIgnore = false; }).outPath"
+refused "fetchGit refuses exportIgnore with submodules, under the line naming the input" "builtins.fetchGit { url = \"$fixture/repo\"; exportIgnore = true; submodules = true; }" "'git+file://$fixture/repo?exportIgnore=1&submodules=1'"
 # A file URL with a relative path names the repository there under the
 # current directory, with a warning (getRepoInfo in git.cc), as 2.34.9 and
 # 2.24.14 do; 2.24.9, which CI runs, comes before the warning, and what it

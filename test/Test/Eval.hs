@@ -279,6 +279,7 @@ import Nix.Eval
     fetchCacheKey,
     force,
     gitRemote,
+    gitRemoteText,
     gitUrlAttribute,
     listedBuiltins,
     mkStr,
@@ -11359,22 +11360,34 @@ testFetchGitShallow = do
   pure results
 
 -- | fetchGit's attributes: unsupported attributes refuse, a declared
--- narHash pins the tree on hit and fresh paths alike, allRefs widens the
+-- narHash pins the tree on hit and fresh paths alike, a given
+-- lastModified and revCount stand for a commit's, allRefs widens the
 -- fetch, and a failing fetch leaves no scratch clone behind.
 testFetchGitPins :: IO [Bool]
 testFetchGitPins = do
   tmpBase <- getTemporaryDirectory
   let tmpStore = tmpBase </> "nova-nix-test-pins-store"
       repoDir = tmpBase </> "nova-nix-test-pins-repo"
+      bareDir = tmpBase </> "nova-nix-test-pins-bare"
+      linkedDir = tmpBase </> "nova-nix-test-pins-linked"
       cacheHome = tmpBase </> "nova-nix-test-pins-cache"
-      urlText = T.concatMap (\c -> if c == '\\' then "\\\\" else T.singleton c) (T.pack repoDir)
+      nixEscape = T.concatMap (\c -> if c == '\\' then "\\\\" else T.singleton c) . T.pack
+      urlText = nixEscape repoDir
       -- The repository's file URL, its path encoded as fixGitURL encodes
       -- one.
       fileUrl = bytesText (Url.renderUrl (Url.ParsedUrl "file" (Just Url.emptyAuthority) (Url.pathToUrlPath hostPathRules (TE.encodeUtf8 (T.pack repoDir))) Map.empty ""))
       evalHere = evalNixIOStore (StoreDir tmpStore) "."
       fetchWith extra = evalHere ("builtins.fetchGit { url = \"" <> urlText <> "\"; " <> extra <> "}")
+      -- The named attributes of a fetch of the repository at the path
+      -- given, or why it failed.
+      factsAt dir extra names =
+        evalHere ("builtins.fetchGit { url = \"" <> nixEscape dir <> "\"; " <> extra <> "}") >>= \case
+          Left err -> pure (Left err)
+          Right val -> Right <$> fetchGitFields val names
   forceRemoveIfExists tmpStore
   forceRemoveIfExists repoDir
+  forceRemoveIfExists bareDir
+  forceRemoveIfExists linkedDir
   forceRemoveIfExists cacheHome
   savedCacheHome <- lookupEnv "XDG_CACHE_HOME"
   setEnv "XDG_CACHE_HOME" cacheHome
@@ -11557,6 +11570,102 @@ testFetchGitPins = do
               Left err -> assertEqual "narHash-not-sha256" "narHash must use SHA-256" err
               Right _ -> Fail "a sha512 narHash pin was accepted"
           [] -> pure (Fail "fixture returned no commits"),
+        -- A lastModified and revCount the call gives stand for a pinned
+        -- commit's, as a lock file states them, unchecked, and
+        -- lastModifiedDate follows the given lastModified.  The name is
+        -- this test's own, so the first fetch is no cache hit: what it
+        -- remembers is the commit's own, which a second fetch without
+        -- them, a hit, hands back, and a third with them takes over.
+        runTestM "fetchGit takes a given lastModified and revCount as a pinned commit's" $ case shas of
+          (sha : _) -> do
+            committed <- fixtureGit repoDir ["show", "-s", "--format=%ct", T.unpack sha]
+            let pinned = "rev = \"" <> sha <> "\"; name = \"nova-nix-given-facts\"; "
+                stating = "lastModified = 5; revCount = 7; "
+                facts extra = factsAt repoDir (pinned <> extra) ["lastModified", "lastModifiedDate", "revCount"]
+                stated = Right [("lastModified", VInt 5), ("lastModifiedDate", mkStr "19700101000005"), ("revCount", VInt 7)]
+                own = case TR.decimal committed of
+                  Right (time, "") -> Right [("lastModified", VInt time), ("revCount", VInt 1)]
+                  _ -> Left ("git gave no commit time: " <> committed)
+            fresh <- facts stating
+            remembered <- facts ""
+            hit <- facts stating
+            pure $
+              assertEqual "fresh" stated fresh
+                `andThen` assertEqual "remembered" own (filter ((/= "lastModifiedDate") . fst) <$> remembered)
+                `andThen` assertEqual "hit" stated hit
+          [] -> pure (Fail "fixture returned no commits"),
+        -- A shallow fetch counts no revisions, so a pinned commit fetched
+        -- shallow has revCount 0, or the one the call gives.
+        runTestM "a shallow fetch of a pinned commit takes a given revCount" $ case shas of
+          (sha : _) -> do
+            let pinned = "rev = \"" <> sha <> "\"; shallow = true; "
+            own <- factsAt repoDir pinned ["revCount"]
+            given <- factsAt repoDir (pinned <> "revCount = 7; ") ["revCount"]
+            pure $
+              assertEqual "own" (Right [("revCount", VInt 0)]) own
+                `andThen` assertEqual "given" (Right [("revCount", VInt 7)]) given
+          [] -> pure (Fail "fixture returned no commits"),
+        -- A ref names a commit as a revision does, so a fetch of a
+        -- repository with a work tree by a ref reads a commit, whose
+        -- lastModified and revCount the call gives.
+        runTestM "fetchGit takes a given lastModified and revCount with a ref" $ do
+          outcome <- factsAt repoDir "ref = \"HEAD\"; lastModified = 5; revCount = 7; " ["lastModified", "revCount"]
+          pure (assertEqual "given" (Right [("lastModified", VInt 5), ("revCount", VInt 7)]) outcome),
+        -- A work tree's lastModified is its own whatever the call gives,
+        -- and so is its revCount unless the fetch is shallow, where it
+        -- counts none.  A linked work tree, which holds a .git file in
+        -- place of a directory, is no bare repository either.
+        runTestM "fetchGit takes a work tree's lastModified and revCount over given ones" $ do
+          _ <- fixtureGit repoDir ["worktree", "add", "--quiet", "--detach", linkedDir]
+          let facts dir extra = factsAt dir extra ["lastModified", "revCount"]
+              givenOver dir = do
+                own <- facts dir ""
+                given <- facts dir "lastModified = 5; revCount = 7; "
+                shallow <- facts dir "shallow = true; lastModified = 5; revCount = 7; "
+                pure $ case own of
+                  Right [("lastModified", VInt modified), ("revCount", VInt 1)]
+                    | modified /= 5 ->
+                        assertEqual "given" own given
+                          `andThen` assertEqual "shallow" (Right [("lastModified", VInt modified), ("revCount", VInt 7)]) shallow
+                  other -> Fail ("the work tree's own facts: " <> T.pack (show other))
+          inRepo <- givenOver repoDir
+          inLinked <- givenOver linkedDir
+          pure (inRepo `andThen` inLinked),
+        -- A bare repository has no work tree, so a fetch of it with
+        -- neither a ref nor a revision reads a commit, whose lastModified
+        -- and revCount the call gives.
+        runTestM "fetchGit takes a given lastModified and revCount for a bare repository" $ do
+          _ <- fixtureGit tmpBase ["clone", "--quiet", "--bare", repoDir, bareDir]
+          outcome <- factsAt bareDir "lastModified = 5; revCount = 7; " ["lastModified", "revCount"]
+          pure (assertEqual "given" (Right [("lastModified", VInt 5), ("revCount", VInt 7)]) outcome),
+        -- exportIgnore is the git scheme's own.  Nothing in the fixture
+        -- is marked export-ignore, so the tree is the same either way.
+        runTestM "fetchGit takes exportIgnore" $ do
+          let outPathWith extra = evalHere ("(builtins.fetchGit { url = \"" <> urlText <> "\"; " <> extra <> "}).outPath")
+          plain <- outPathWith ""
+          kept <- outPathWith "exportIgnore = false; "
+          pure $
+            either (Fail . ("the plain fetch failed: " <>)) (const Pass) plain
+              `andThen` assertEqual "outPath" plain kept,
+        -- Upstream has no rule for whether a repository's export-ignore
+        -- entries reach into its submodules, so the fetch refuses the two
+        -- together as it starts, under the line naming the input: after a
+        -- revision of an algorithm Git does not have, and before an
+        -- attribute nova-nix does not implement.
+        runTestM "fetchGit refuses exportIgnore with submodules under the line naming the input" $ do
+          let md5 = T.replicate 16 "ab"
+              fetched extra = evalNixIOTraced "." ("builtins.fetchGit { url = \"" <> urlText <> "\"; exportIgnore = true; submodules = true; " <> extra <> "}")
+              refusal = \case
+                Left failure -> Right failure
+                Right val -> Left ("expected a refusal, got " <> T.pack (show val))
+              together query = EvalFailure ["while fetching the input 'git+" <> fileUrl <> "?" <> query <> "'"] "exportIgnore and submodules are not supported together yet" ordinaryFailureStatus
+          alone <- refusal <$> fetched ""
+          withLfs <- refusal <$> fetched "lfs = true; "
+          withRev <- fmap failureMessage . refusal <$> fetched ("rev = \"md5:" <> md5 <> "\"; ")
+          pure $
+            assertEqual "together" (Right (together "exportIgnore=1&submodules=1")) alone
+              `andThen` assertEqual "before lfs" (Right (together "exportIgnore=1&lfs=1&submodules=1")) withLfs
+              `andThen` assertEqual "after the rev" (Right ("Hash 'md5:" <> md5 <> "' is not supported by Git. Supported types are sha1 and sha256.")) withRev,
         runTestM "allRefs finds a rev on an unfetched branch" $ do
           outcome <- fetchWith ("rev = \"" <> sideSha <> "\"; allRefs = true; ")
           case outcome of
@@ -11578,6 +11687,8 @@ testFetchGitPins = do
   maybe (unsetEnv "XDG_CACHE_HOME") (setEnv "XDG_CACHE_HOME") savedCacheHome
   forceRemoveIfExists tmpStore
   forceRemoveIfExists repoDir
+  forceRemoveIfExists bareDir
+  forceRemoveIfExists linkedDir
   forceRemoveIfExists cacheHome
   pure results
 
@@ -14723,6 +14834,7 @@ instance MonadEval StubStoreEval where
   removeScratchDir _ = pure ()
   copyPathToStore _ _ _ _ _ = throwEvalError "builtins.path: not available in the stub evaluator"
   narHashOfPath _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
+  isBareGitRepository _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
   setExecutableFile _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
   lookupFetchCache key = stubAnswer (Map.lookup key . seFetchCache)
   adoptStorePath path = stubAnswer (Set.member path . seAdoptable)
@@ -15995,7 +16107,7 @@ testEvalPolicyRules = do
       -- store text; and any other URL reaches git as it is.
       runTest "a fetchGit url is collected, and reaches git as the path or URL it names" $
         let reaches stub rules url expected =
-              assertEqual (bytesText url) (Right expected) (stub (gitUrlAttribute rules url >>= \attr -> (,) attr <$> gitRemote rules (bytesText attr)))
+              assertEqual (bytesText url) (Right expected) (stub (gitUrlAttribute rules url >>= \attr -> (,) attr . gitRemoteText <$> gitRemote rules (bytesText attr)))
             store = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x" :: Text
          in foldr
               andThen

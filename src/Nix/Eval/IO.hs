@@ -1641,6 +1641,13 @@ instance MonadEval EvalIO where
     resolved <- evalStoreTextPath path
     wrapIO (sha256Digest . NAR.serialise <$> ExecBit.serialiseFromPath caseHack resolved)
 
+  -- An lstat of each, as the fetcher asks whether a path is there.
+  isBareGitRepository path = wrapIO $ do
+    let there = OP.encodeFS >=> fmap isJust . hostLstat
+    repository <- there (T.unpack path)
+    worked <- there (T.unpack path </> ".git")
+    pure (repository && not worked)
+
   isExecutableFile path = do
     accessPath path
     evalStoreTextPath path >>= \resolved -> wrapIO (ExecBit.isExecutable resolved)
