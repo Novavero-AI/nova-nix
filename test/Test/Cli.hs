@@ -22,6 +22,7 @@ module Test.Cli
     testBuildCoresCLI,
     testTargetArgsCLI,
     testOutLinkCLI,
+    testStoreOptimiseCLI,
     testInstantiateCLI,
     testTrustCLI,
     testDerivationShowCLI,
@@ -102,6 +103,7 @@ import Nix.Store (Store (..), addToStore, canonicalStoreDir, canonicalizeMetadat
 import Nix.Store.Access (ConfigPlace (..))
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (executablePermissions, readOnlyPermissions)
+import Nix.Store.Optimise (fileNames)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePathBaseName, storePathBasename, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import qualified NovaCache.NAR as NAR
@@ -1062,7 +1064,12 @@ testClosedStdoutCLI = do
         runTestM "CLI store delete into a closed pipe deletes every path it names and exits 0" $ do
           (code, err) <- runClosed (["store", "delete", "--store", store] ++ doomed)
           left <- filterM (Dir.doesPathExist . (store </>)) doomed
-          pure (assertEqual "status, stderr and what is left" (ExitSuccess, ["finding garbage collector roots..."], []) (code, err, left))
+          pure
+            ( assertEqual
+                "status, stderr and what is left"
+                (ExitSuccess, ["finding garbage collector roots...", "deleting unused links..."], [True], [])
+                (code, take 2 err, ["note: hard linking is currently saving " `BS.isPrefixOf` line | line <- drop 2 err], left)
+            )
       ]
 
 -- | @key generate-secret@ and @key convert-secret-to-public@ through the
@@ -2988,6 +2995,64 @@ testTargetArgsCLI = withTestShell $ \shell -> do
             ]
     )
 
+-- | @store optimise@ and @auto-optimise-store@ through the real CLI: two
+-- paths an evaluation writes with the same bytes are two files until the
+-- store is optimised, which says on stderr what it freed and leaves one
+-- file with a third name in the links directory, and one file as they are
+-- written, or built, where the setting is on.
+testStoreOptimiseCLI :: IO [Bool]
+testStoreOptimiseCLI = withTestShell $ \shell -> do
+  putStrLn "cli/store-optimise"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-cli-optimise"
+  forceRemoveIfExists root
+  createDirectoryIfMissing True root
+  ambient <- isolatedStoreEnvironment root
+  exe <- builtExecutable
+  let environment config = ("NIX_CONFIG", noCachesConfig <> config) : filter ((/= "NIX_CONFIG") . fst) ambient
+      run config args = Proc.readCreateProcessWithExitCode ((Proc.proc exe args) {Proc.env = Just (environment config)}) ""
+      write store config = run config ["eval", "--strict", "--read-write-mode", "--store", root </> store, "--expr", "[ (builtins.toFile \"one\" \"same\\n\") (builtins.toFile \"two\" \"same\\n\") ]"]
+      filesOf store = do
+        there <- Dir.doesDirectoryExist (root </> store)
+        entries <- if there then Dir.listDirectory (root </> store) else pure []
+        traverse (fileNames . ((root </> store) </>)) (sort [entry | entry <- entries, any (`isSuffixOf` entry) ["-one", "-two"]])
+      oneFile names = case names of
+        [(one, _), (two, _)] -> one == two
+        _ -> False
+      outcome (code, out, err) = "exit " <> T.pack (show code) <> "; stdout=" <> T.pack out <> "; stderr=" <> T.pack err
+      succeeded ran check = case ran of
+        (ExitSuccess, _, _) -> check
+        failed -> Fail (outcome failed)
+      -- Two derivations whose builders write the same bytes, which a build
+      -- of the list builds both of.
+      builtTwice =
+        T.unpack
+          ( "let mk = n: derivation { name = n; system = builtins.currentSystem; builder = "
+              <> nixQuotedPath (T.unpack shell)
+              <> "; args = [ \"-c\" \"echo same > $out\" ]; }; in [ (mk \"one\") (mk \"two\") ]"
+          )
+  plain <- write "plain" ""
+  before <- filesOf "plain"
+  optimised@(_, _, said) <- run "" ["store", "optimise", "--store", root </> "plain"]
+  after <- filesOf "plain"
+  auto <- write "auto" "auto-optimise-store = true\n"
+  autoFiles <- filesOf "auto"
+  built <- run "auto-optimise-store = true\n" ["build", "--no-out-link", "--store", root </> "built", "--expr", builtTwice]
+  builtFiles <- filesOf "built"
+  forceRemoveIfExists root
+  sequence
+    [ runTest "paths written with the same bytes are two files until the store is optimised" $
+        succeeded plain (assertEqual "two files" (False, [1, 1]) (oneFile before, map snd before)),
+      runTest "store optimise links them to one file and says what it freed"
+        $ succeeded optimised
+        $ assertEqual "one file" (True, [3, 3]) (oneFile after, map snd after)
+          `andThen` assertEqual "said" ["0.0 KiB freed by hard-linking 1 files"] (lines (filter (/= '\r') said)),
+      runTest "with auto-optimise-store the paths are one file as they are written" $
+        succeeded auto (assertEqual "one file" (True, [3, 3]) (oneFile autoFiles, map snd autoFiles)),
+      runTest "with auto-optimise-store two builds' outputs are one file as they are built" $
+        succeeded built (assertEqual "one file" (True, [3, 3]) (oneFile builtFiles, map snd builtFiles))
+    ]
+
 -- | The link a build makes to its output, through the real CLI run in a
 -- directory of the test's own: @./result@ when no flag names another,
 -- with @-NAME@ appended for an output other than @out@, each a root that
@@ -4186,6 +4251,9 @@ testCliReference = do
               spelling `notElem` commandSpellings name,
               let args = cliLine name flagName spelling (cliValue entry)
             ],
+        runTest "store optimise takes upstream's other spelling, and no operand" $
+          assertEqual "optimize" (Right Cli.CmdStoreOptimise) (Cli.optCommand <$> Cli.parseArgs ["store", "optimize"])
+            `andThen` assertEqual "an operand" (Left "unknown store optimise argument: x") (Cli.optCommand <$> Cli.parseArgs ["store", "optimise", "x"]),
         runTest "a global flag is answered on its own" $
           allPass
             [ case Cli.parseArgs [T.unpack spelling] of
@@ -4403,6 +4471,7 @@ cliOperands name flagName = case name of
   Ref.PushCommand -> ["--cache", "https://cache.example.org", "hash-name"]
   Ref.StoreDeleteCommand -> ["hash-name"]
   Ref.StoreGcCommand -> []
+  Ref.StoreOptimiseCommand -> []
   Ref.ProfileAddCommand -> expression
   Ref.ProfileRemoveCommand -> ["hello" | flagName /= Ref.AllFlag]
   Ref.ProfileListCommand -> []
@@ -4430,6 +4499,7 @@ cliSelects name parsed = case (name, parsed) of
   (Ref.PushCommand, Cli.CmdPush _) -> True
   (Ref.StoreDeleteCommand, Cli.CmdStoreDelete _) -> True
   (Ref.StoreGcCommand, Cli.CmdStoreGc _) -> True
+  (Ref.StoreOptimiseCommand, Cli.CmdStoreOptimise) -> True
   (Ref.ProfileAddCommand, Cli.CmdProfileAdd {}) -> True
   (Ref.ProfileRemoveCommand, Cli.CmdProfileRemove {}) -> True
   (Ref.ProfileListCommand, Cli.CmdProfileList {}) -> True
@@ -4532,6 +4602,7 @@ testNixConfig = do
       fallback = fmap ncFallback . resolveTexts
       substitute = fmap ncSubstitute . resolveTexts
       keepFailed = fmap ncKeepFailed . resolveTexts
+      autoOptimise = fmap ncAutoOptimiseStore . resolveTexts
       alwaysAllowSubstitutes = fmap ncAlwaysAllowSubstitutes . resolveTexts
       uris = fmap ncAllowedUris . resolveTexts
       -- What each host substitutes from and trusts when nothing says
@@ -4643,6 +4714,11 @@ testNixConfig = do
           `andThen` assertEqual "on" (Right True) (keepFailed ["keep-failed = yes"])
           `andThen` assertEqual "replaced" (Right False) (keepFailed ["keep-failed = true", "keep-failed = false"])
           `andThen` assertEqual "typo" (Left "Boolean setting 'keep-failed' has invalid value 'maybe'") (keepFailed ["keep-failed = maybe"]),
+      runTest "auto-optimise-store is a Boolean, off by default" $
+        assertEqual "default" (Right False) (autoOptimise [])
+          `andThen` assertEqual "on" (Right True) (autoOptimise ["auto-optimise-store = true"])
+          `andThen` assertEqual "replaced" (Right False) (autoOptimise ["auto-optimise-store = true", "auto-optimise-store = 0"])
+          `andThen` assertEqual "typo" (Left "Boolean setting 'auto-optimise-store' has invalid value 'maybe'") (autoOptimise ["auto-optimise-store = maybe"]),
       runTest "always-allow-substitutes is a Boolean, off by default" $
         assertEqual "default" (Right False) (alwaysAllowSubstitutes [])
           `andThen` assertEqual "on" (Right True) (alwaysAllowSubstitutes ["always-allow-substitutes = true"])

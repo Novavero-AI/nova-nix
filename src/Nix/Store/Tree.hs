@@ -42,7 +42,6 @@ import Data.ByteString (ByteString)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Logger (Logger, logWarning)
-import Nix.Store.TreeWalk (isHeldOpenError)
 import qualified System.Directory as Dir
 import System.FilePath (takeFileName, (</>))
 
@@ -54,7 +53,7 @@ import Nix.Store.Access (ValidNode (..), daclProtected, withValidPathDescriptors
 import Nix.Store.DB (metaDirName)
 import Nix.Store.Node (accessReadAttributes, accessReadControl, accessWriteDac, accessWriteOwner, nodeSecurity, setNodeSecurity)
 import Nix.Store.NodeTree (Held (..), Refused (..), keepsNodeFile, moveNodeTree, nodeThere, ownedNodeTree, removeNodeTree, removeNodeTreeCounting, replaceNodeFile, walkNodeTreeFrom, writeNodeFile)
-import Nix.Store.TreeWalk (Facts (..), Order (EntriesFirst), TreeKind (..))
+import Nix.Store.TreeWalk (Facts (..), Order (EntriesFirst), TreeKind (..), isHeldOpenError)
 import System.FilePath (takeDirectory)
 
 #else
@@ -62,8 +61,9 @@ import System.FilePath (takeDirectory)
 import qualified Control.Exception as Exception
 import qualified Data.ByteString as BS
 import Data.Foldable (foldlM)
-import qualified Data.Text.Encoding as TE
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
+import Nix.Store.TreeWalk (freesBytes, isHeldOpenError)
+import System.Posix.Files (fileSize, getSymbolicLinkStatus, linkCount)
 
 #endif
 
@@ -75,14 +75,14 @@ import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
 -- link.
 removeTree :: FilePath -> IO ()
 
--- | 'removeTree', answering the bytes the tree held: a regular file's size,
--- a symlink's target length (upstream counts a link's own size, which is
--- that), nothing for a directory itself.  Upstream skips files with three
--- or more hard links as shared with its @.links@ optimisation; this store
--- has no such optimisation, so every file counts.  On Windows the sizes are
--- read through the handles the tree is deleted by, so a link a build account
--- planted is never entered or measured, and a link counts for nothing; a tree
--- that is not there is 0 bytes.
+-- | 'removeTree', answering the bytes the tree held, as upstream's deletion
+-- counts them: a regular file's size, a symlink's own size, which is its
+-- target's length, and nothing for a directory itself, each only where the
+-- node has no more names than 'Nix.Store.TreeWalk.freesBytes' counts, so a
+-- file another path shares through the store's links counts for nothing.
+-- On Windows the sizes are read through the handles the tree is deleted by,
+-- so a link a build account planted is never entered or measured, and a
+-- link counts for nothing; a tree that is not there is 0 bytes.
 removeTreeCounting :: FilePath -> IO Integer
 
 -- | Clear the path of what is there ('removeTree'), or where a node of it
@@ -277,17 +277,20 @@ writeNewFile = BS.writeFile
 
 openKeptTree _ = pure ()
 
--- | The bytes a tree holds, links as leaves: a regular file's size, a
--- symlink's target length, nothing for a directory itself.
+-- | The bytes a tree's removal frees, links as leaves: a regular file's
+-- size and a symlink's own, read without following it, where the node has
+-- no more names than 'freesBytes' counts, and nothing for a directory
+-- itself.
 treeBytes :: FilePath -> IO Integer
 treeBytes path = do
   node <- classifyWalkNode path
   case node of
-    WalkRegular -> Dir.getFileSize path
-    WalkSymlink -> fromIntegral . BS.length . TE.encodeUtf8 . T.pack <$> Dir.getSymbolicLinkTarget path
     WalkDirectory -> do
       entries <- Dir.listDirectory path
       foldlM (\ !acc entry -> (acc +) <$> treeBytes (path </> entry)) 0 entries
     WalkAbsent -> pure 0
+    _ -> do
+      status <- getSymbolicLinkStatus path
+      pure (if freesBytes (linkCount status) then toInteger (fileSize status) else 0)
 
 #endif

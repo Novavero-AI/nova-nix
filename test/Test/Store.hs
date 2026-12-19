@@ -75,7 +75,7 @@ import Nix.Logger (BuildLogDisplay (..), Level (..), Logger (logBuildDisplay), p
 import Nix.Push (computeClosure)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
-import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockedPathOf, locksDirName, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, showFreedBytes, signRegistration, specificStillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
+import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), UnusedLinks (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockedPathOf, locksDirName, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, showFreedBytes, signRegistration, specificStillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
 import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, buildersGrantMessage, configFileDistrust, configNodeRefusals, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, inspectConfigEntry, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
@@ -2274,16 +2274,20 @@ testStoreImports = withTestShell $ \shell -> do
               `andThen` assertEqual "the handle's lease, alone now, still keeps the lock from an exclusive probe" True (isNothing probe)
               `andThen` assertEqual "tried once alone" (Just ()) free,
       -- A collection of the whole store that may free no byte does what
-      -- upstream's does before it goes on to clean up its links, which
-      -- nova-nix has no counterpart for: it holds the lock, says it finds
-      -- the roots, and names no sweep.
-      runTestM "a collection that may free no byte finds the roots, says so, and removes nothing" $
+      -- upstream's does: it holds the lock, says it finds the roots, names
+      -- no sweep, and where it deletes removes the links no path uses.
+      runTestM "a collection that may free no byte finds the roots, says so, and removes no path" $
         inStore $ \store -> do
           let garbage = at "a" "kept-by-a-limit-of-none"
           plant store garbage
-          (found, said) <- withLogged store (`withCollectorLock` rootsOnly)
+          (listing, listed) <- withLogged store (\held -> withCollectorLock held (`rootsOnly` KeepsUnusedLinks))
+          (found, said) <- withLogged store (\held -> withCollectorLock held (`rootsOnly` DeletesUnusedLinks))
           valid <- isValid store garbage
-          pure (assertEqual "found, said, valid" (Right (), ["finding garbage collector roots..."], True) (found, said, valid)),
+          pure $
+            assertEqual "listing, listed" (Right (), ["finding garbage collector roots..."]) (listing, listed)
+              `andThen` assertEqual "found, valid" (Right (), True) (found, valid)
+              `andThen` assertEqual "said" ["finding garbage collector roots...", "deleting unused links..."] (take 2 said)
+              `andThen` assertEqual "what the links save" [True] ["note: hard linking is currently saving " `T.isPrefixOf` line | line <- drop 2 said],
       -- The handle of a collection that cannot take its lease again has no
       -- lease to give back, and says so; it still closes.  The lock file
       -- becomes a link to nowhere, which nothing can open.

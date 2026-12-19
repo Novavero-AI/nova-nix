@@ -93,7 +93,8 @@
 -- A command collects garbage ('withDaemonCollector') by asking the daemon
 -- to delete every path no root keeps, or the paths it names, as upstream's
 -- client asks, and is answered the paths the daemon deleted and the bytes
--- it freed.  The daemon's progress lines reach the command's logger.
+-- it freed.  It optimises the store by asking the daemon to, as upstream's
+-- client asks.  The daemon's progress lines reach the command's logger.
 --
 -- == Out-links
 --
@@ -201,6 +202,7 @@ import Nix.Daemon.Client
     newRelay,
     offeredVersion,
     openSession,
+    optimiseStore,
     queryAllValidPaths,
     queryPathInfo,
     queryValidDerivers,
@@ -554,8 +556,10 @@ withDaemonPushSource config connector action = withStoreSession config connector
         psAllValid = bimap opFailureText Set.toAscList <$> operate session queryAllValidPaths
       }
 
--- | What a command asks of a daemon's collector.  Each call answers what the
--- daemon found or deleted, or why it did not, in the daemon's words.
+-- | What a command asks of a daemon's collector, and of its optimisation of
+-- the store, which a collection undoes the unused links of.  Each call
+-- answers what the daemon found or deleted, or why it did not, in the
+-- daemon's words.
 data Collector = Collector
   { -- | Delete every path no root keeps.
     colCollectDead :: !(IO (Either Text GCResult)),
@@ -563,7 +567,10 @@ data Collector = Collector
     -- that references it, which must be among those given.
     colDeleteNamed :: !(Set StorePath -> IO (Either Text GCResult)),
     -- | Every path a root keeps, with what roots it.
-    colFindRoots :: !(IO (Either Text (Map StorePath (Set ByteString))))
+    colFindRoots :: !(IO (Either Text (Map StorePath (Set ByteString)))),
+    -- | Hard-link the identical files of the store, which the daemon says
+    -- what it freed of.
+    colOptimise :: !(IO (Either Text ()))
   }
 
 -- | Run an action with a daemon's collector, over a session that connects
@@ -577,7 +584,8 @@ withDaemonCollector config connector action = withStoreSession config connector 
     Collector
       { colCollectDead = collected session (GCRequest DeleteDead WholeStore maxBound),
         colDeleteNamed = \paths -> collected session (GCRequest DeleteSpecific (SpecificPaths paths False) maxBound),
-        colFindRoots = first opFailureText <$> operate session findRoots
+        colFindRoots = first opFailureText <$> operate session findRoots,
+        colOptimise = first opFailureText <$> operate session optimiseStore
       }
   where
     collected session request = first opFailureText <$> operate session (collectGarbage request)

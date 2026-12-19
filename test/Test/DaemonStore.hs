@@ -23,7 +23,7 @@ import Control.Concurrent.Async (Async, async, asyncThreadId, cancel, poll, wait
 import Control.Concurrent.Chan (newChan, writeChan)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryTakeMVar)
 import Control.Exception (AsyncException (UserInterrupt), ErrorCall (..), IOException, SomeException, bracket, catch, displayException, finally, onException, throwIO, try)
-import Control.Monad (void, when)
+import Control.Monad (forM_, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, withExceptT)
 import Control.Monad.IO.Class (liftIO)
 import DaemonLink (daemonAddress)
@@ -107,9 +107,10 @@ import Nix.Push (PushCompression (..), PushSummary (..))
 import Nix.Push.Directory (DirectoryPush (..), pushToDirectory)
 import Nix.Push.Source (PushSource (..), PushedPath (..), localPushSource)
 import Nix.Realise (ClosureOutcome (..))
-import Nix.Store (GcRoot (..), LeaseLost (..), PathRegistration (..), Store (..), addToStore, closeStore, deleteStorePaths, drvReferences, findRoots, gcLockFilePath, gcRootsDir, isValid, openDaemonStore, openStore, queryReferences, registerPath, registrationFor, specificStillAliveMessage, storeEntryName)
+import Nix.Store (GcRoot (..), LeaseLost (..), PathRegistration (..), Store (..), UnusedLinks (..), addToStore, canonicalizeMetadata, closeStore, deleteStorePaths, drvReferences, findRoots, gcLockFilePath, gcRootsDir, isValid, openDaemonStore, openStore, queryReferences, registerPath, registrationFor, specificStillAliveMessage, storeEntryName)
 import Nix.Store.DB (RegistrationTime (..), Ultimate (..))
 import Nix.Store.Ops (Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), madeAnotherPath, withLocalStore)
+import Nix.Store.Optimise (fileNames)
 import Nix.Store.Path (StoreDir (..), StoreWriteMode (..), badStorePathText, defaultStoreDir, parseStorePath, storePathBasename, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Refusal (StoreRefusal (..), untracedRefusal)
@@ -2216,8 +2217,8 @@ collectionTests =
           pure (assertEqual "live" (Right (Proto.GCResult (Set.fromList (map wireName [kept, unregistered, lockOfUnregistered])) 0)) live),
       -- Upstream's collector takes the lock and finds the roots before it
       -- sees there is no byte to free, then says the lines of its link
-      -- cleanup, which nova-nix has no counterpart for.
-      runTestM "a collection through the daemon that may free no byte says it finds the roots and nothing more, and deletes nothing" $
+      -- cleanup.
+      runTestM "a collection through the daemon that may free no byte says it finds the roots and cleans up its links, and deletes nothing" $
         withServedDaemon $ \served -> do
           let store = servedStore served
               dead = lettered 'a' "left-alone"
@@ -2226,7 +2227,7 @@ collectionTests =
           valid <- isValid store dead
           pure $
             assertEqual "outcome" (Right (Proto.GCResult Set.empty 0)) outcome
-              `andThen` assertEqual "said" ["finding garbage collector roots..."] said
+              `andThen` assertEqual "said" (Just ["finding garbage collector roots..."]) (beforeLinkLines said)
               `andThen` assertEqual "valid" True valid,
       runTestM "a delete of named paths through the daemon stops after the path that takes the bytes freed above the client's limit" $
         withServedDaemon $ \served -> do
@@ -2263,7 +2264,7 @@ collectionTests =
           let quoted path = "deleting '/nix/store/" <> TE.encodeUtf8 (storePathBasename path) <> "'"
           pure $
             assertEqual "outcome" True (isRight outcome)
-              `andThen` assertEqual "said" ["finding garbage collector roots...", "deleting garbage...", quoted (lettered 'a' "said-one"), "deleted more than 5 bytes; stopping"] said,
+              `andThen` assertEqual "said" (Just ["finding garbage collector roots...", "deleting garbage...", quoted (lettered 'a' "said-one"), "deleted more than 5 bytes; stopping"]) (beforeLinkLines said),
       -- A name is the entry's own bytes: a backslash in it is no
       -- separator on a host whose separator is a slash.
       runTestM "a collection through the daemon names a deleted entry by its own bytes" $
@@ -2292,6 +2293,41 @@ collectionTests =
               `andThen` assertEqual "collected while held" (Right (Proto.GCResult Set.empty 0)) whileHeld
               `andThen` assertEqual "valid while held" True stillValid
               `andThen` assertEqual "collected once it ended" (Right (Proto.GCResult (Set.singleton (wireName held)) (treeBytes held))) afterwards,
+      runTestM "a client has the daemon optimise its store, and is told what that freed" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              paths = [lettered 'n' "optimised-one", lettered 'p' "optimised-two"]
+              fileOf path = storePathToFilePath (stDir store) path </> "f"
+          forM_ paths $ \path -> do
+            let tree = storePathToFilePath (stDir store) path
+            Dir.createDirectoryIfMissing True tree
+            BS.writeFile (fileOf path) "shared\n"
+            canonicalizeMetadata tree
+            registrationFor store path Nothing [] >>= registerPath (stDB store)
+          said <- newIORef []
+          let config = servedConfig served
+              note = \case
+                Proto.StderrNext line -> modifyIORef' said (BS8.strip line :)
+                _ -> pure ()
+          optimised <- withDaemonSession (servedConnector served) (dscAddress config) (dscSettings config) note $ \session ->
+            first opFailureText <$> daemonOperation session (pure ()) Client.optimiseStore
+          relayed <- reverse <$> readIORef said
+          names <- traverse (fileNames . fileOf) paths
+          pure $
+            assertEqual "optimised" (Right ()) optimised
+              `andThen` assertEqual "said" ["0.0 KiB freed by hard-linking 1 files"] relayed
+              `andThen` assertEqual "one file" True (case names of [(one, _), (two, _)] -> one == two; _ -> False),
+      runTestM "a daemon whose settings say auto-optimise-store optimises each tree a client adds" $
+        withServedDaemonConfigured defaultNixConfig {ncAutoOptimiseStore = True} $ \served -> do
+          let store = servedStore served
+              entry = NAR.NarRegular False "shared\n"
+          added <- withDaemonStore (servedConfig served) (servedConnector served) $ \ops ->
+            traverse (\name -> soAddSourceTree ops name Set.empty entry) ["auto-one", "auto-two"]
+          case sequence added of
+            Left refusal -> pure (Fail (T.pack (show refusal)))
+            Right paths -> do
+              names <- traverse (fileNames . storePathToFilePath (stDir store)) paths
+              pure (assertEqual "one file with three names" (True, [3, 3]) (case names of [(one, _), (two, _)] -> one == two; _ -> False, map snd names)),
       runTestM "a delete of no path through the daemon deletes nothing" $
         withServedDaemon $ \served -> do
           let store = servedStore served
@@ -2310,7 +2346,7 @@ collectionTests =
             withinPaths = CollectionRefused "the nova-nix daemon does not collect garbage within specific paths yet"
          in assertEqual
               "collections"
-              ( replicate 4 FindRootsOnly,
+              ( [FindRootsOnly KeepsUnusedLinks, FindRootsOnly KeepsUnusedLinks, FindRootsOnly DeletesUnusedLinks, FindRootsOnly DeletesUnusedLinks],
                 [ListLive, ListDead, SweepDead 7, CollectionRefused "Cannot delete the entire store"],
                 replicate 8 NothingToCollect,
                 [DeleteNamed named 7, CollectionRefused "the nova-nix daemon does not delete the referrers of the paths it is given yet"],
@@ -2328,6 +2364,13 @@ collectionTests =
     -- The bytes a planted tree holds.
     treeBytes = fromIntegral . T.length . spName
     collecting served = withDaemonCollector (servedConfig served) (servedConnector served)
+    -- What a collection that deletes said before the two lines its cleanup
+    -- of the store's links ends it with, which say what the links save in
+    -- the blocks of a directory, which the volume decides.
+    beforeLinkLines said = case reverse said of
+      saving : "deleting unused links..." : before
+        | "note: hard linking is currently saving " `BS.isPrefixOf` saving -> Just (reverse before)
+      _ -> Nothing
     -- A request as 'requesting' makes it, with the lines the daemon said
     -- while it worked.
     requestingSaid served request = do
