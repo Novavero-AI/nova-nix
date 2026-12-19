@@ -8,11 +8,16 @@
 # i686-linux and each x86-64 level libcpuid gives the processor, and what a
 # value makes of that.  The builder is /bin/sh whatever system a row names,
 # so a row fails only where the system is refused.  Two more have the builder
-# write what the kernel holds it to, which must be the same from both.
+# write what the kernel holds it to, which must be the same from both.  Two
+# more, from 2.30.0, build from a cache that nova-nix pushes outputs to: an
+# output whose closure the cache holds whole, which both must take from it,
+# and one whose input the cache lacks, which both must build rather than
+# take the one pushed.
 #
 # nova-nix gets a store of its own, as in drvpath-cases.sh, and upstream
-# builds through its daemon, which takes extra-platforms from a trusted user
-# alone.  No substituter is named, so a row is built and not looked for.
+# builds through its daemon, which takes extra-platforms, substituters and
+# trusted-public-keys from a trusted user alone.  Only the cache's rows name
+# a substituter, so every other row is built and not looked for.
 #
 # NOVA_NIX_BIN names the executable under test; nix-build comes from PATH.
 # Portable to bash 3.2, which is what macOS ships: no mapfile, no associative
@@ -95,6 +100,90 @@ refuses() {
   fi
 }
 
+# Whether the Nix under comparison is at least the named release, for a
+# behaviour upstream changed and nova-nix follows.
+upstreamVersion=$(nix-build --version 2>&1 | head -n1 | sed 's/.* //')
+upstreamAtLeast() {
+  [ "$(printf '%s\n%s\n' "$1" "$upstreamVersion" | sort -V | head -n1)" = "$1" ]
+}
+
+# The cache of the rows of an output a cache holds: a directory nova-nix
+# pushes each row's closure to, signed with a key made for the run, and the
+# settings that substitute from it and trust that key.
+cache=$scratch/cache
+cacheConfig=
+
+# Make the key that signs the cache and the settings that read it, or
+# report the row that cannot run without them.
+makeCacheKey() {
+  local publicKey
+  if "$novaBin" key generate-secret --key-name parity-build-1 >"$scratch/secret-key" 2>"$scratch/setup.log" &&
+    publicKey=$("$novaBin" key convert-secret-to-public <"$scratch/secret-key" 2>"$scratch/setup.log"); then
+    cacheConfig="substituters = file://$cache${newline}trusted-public-keys = $publicKey"
+  else
+    checked=$((checked + 1))
+    failures=$((failures + 1))
+    printf '  DIFF  the key that signs the cache: nova-nix did not make it\n'
+    sed 's/^/            /' "$scratch/setup.log"
+    return 1
+  fi
+}
+
+# Whether a path, given whether the cache held its closure whole or short,
+# holds the bytes pushed exactly when the closure was whole.
+heldAsPushed() {
+  [ -e "$3" ] || return 1
+  if cmp -s "$2" "$3"; then [ "$1" = whole ]; else [ "$1" = short ]; fi
+}
+
+# A label, and whether the cache holds the closure of a derivation's output
+# whole or short of the input the output references: both must take the
+# output pushed from a whole closure, and build the output again from a
+# short one.  nova-nix builds the output and its input into a store of the
+# row's own and pushes the two to the cache, and for a short closure
+# removes the input's narinfo there.  Each row's derivations have names of
+# their own, so what one row substitutes into upstream's store does not
+# make another row's output valid.  The output's builder writes a UUID the
+# kernel gives it, so an output built again differs from the one pushed.
+# Both must make the output at the path pushed.
+fromCache() {
+  label=$1
+  local closure=$2
+  local name="parity-build-$$-$checked"
+  # $out, $uuid and ${input} are the builders' and the evaluator's, not the
+  # shell's.
+  # shellcheck disable=SC2016
+  local expr='let input = derivation { name = "'$name'-input"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo input > $out" ]; }; in derivation { name = "'$name'"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "read -r uuid < /proc/sys/kernel/random/uuid; echo ${input} $uuid > $out" ]; }'
+  local pushed=$scratch/pushed-$checked
+  local pushedPath input
+  checked=$((checked + 1))
+  if ! {
+    pushedPath=$(NIX_CONFIG="substituters =" "$novaBin" build --no-out-link --store "$pushed" --expr "$expr" | tail -n1) &&
+      "$novaBin" push --store "$pushed" --cache "file://$cache" --secret-key-file "$scratch/secret-key" "${pushedPath##*/}" >/dev/null &&
+      set -- "$pushed"/*-"$name"-input && [ "$#" -eq 1 ] &&
+      input=${1##*/} &&
+      { [ "$closure" = whole ] || rm "$cache/${input%%-*}.narinfo"; }
+  } 2>"$scratch/setup.log"; then
+    failures=$((failures + 1))
+    printf '  DIFF  %s: nova-nix did not push the closure to the cache\n' "$label"
+    sed 's/^/            /' "$scratch/setup.log"
+    return 1
+  fi
+  upstreamPath=$(NIX_CONFIG=$cacheConfig nix-build --no-out-link -E "$expr" 2>"$scratch/upstream.log")
+  upstreamStatus=$?
+  novaPath=$(NIX_CONFIG=$cacheConfig "$novaBin" build --no-out-link --store "$scratch/store" --expr "$expr" 2>"$scratch/nova.log")
+  novaStatus=$?
+  novaPath=$(printf '%s\n' "$novaPath" | tail -n1)
+  if [ "$upstreamStatus" -eq 0 ] && [ "$novaStatus" -eq 0 ] &&
+    [ "${upstreamPath##*/}" = "${pushedPath##*/}" ] && [ "${novaPath##*/}" = "${pushedPath##*/}" ] &&
+    heldAsPushed "$closure" "$pushedPath" "$upstreamPath" && heldAsPushed "$closure" "$pushedPath" "$novaPath"; then
+    printf '  ok    %s\n' "$label"
+  else
+    differs
+    return 1
+  fi
+}
+
 echo "upstream: $(nix-build --version 2>&1 | head -n1)"
 echo "nova-nix: $("$novaBin" --version 2>&1 | head -n1)"
 echo
@@ -112,6 +201,27 @@ builds "the default's, which extra-extra-platforms adds to" i686-linux "extra-ex
 builds "an x86-64 level libcpuid gives the processor" x86_64-v2-linux ""
 refuses "an x86-64 level, which a value replaces" x86_64-v2-linux "extra-platforms = parity-none"
 echo
+
+if upstreamAtLeast 2.30.0; then
+  echo "== an output a cache holds, short of what it references =="
+  # A closure the cache holds whole comes first, and both must take it from
+  # the cache, which shows that both read the cache and trust its key; the
+  # closure short of its input is not checked otherwise, since a cache that
+  # is never read would have both build it too.  For that one upstream's
+  # goal for the output ends for want of a substitute for what it
+  # references, and the derivation builds once its input is built, without
+  # asking the cache again.  Releases before 2.30.0 substitute the output
+  # once the input is built, so the rows start there.
+  shortRow="an output the cache holds short of its input is built after the input"
+  if makeCacheKey && fromCache "an output the cache holds whole is taken from it" whole; then
+    fromCache "$shortRow" short
+  else
+    checked=$((checked + 1))
+    failures=$((failures + 1))
+    printf '  DIFF  %s: not run, since the cache was not shown to be read by both\n' "$shortRow"
+  fi
+  echo
+fi
 
 echo "== what a builder is held to =="
 # Whether it can gain privileges, whether its system calls are filtered, and
