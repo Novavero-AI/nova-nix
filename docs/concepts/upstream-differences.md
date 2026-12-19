@@ -197,6 +197,75 @@ chain from its seed to `kaem` on x64 and ARM64 Windows, and GNU Hello on x64,
 which passes without building Hello when the cache lacks a rung a change
 altered.
 
+### Fetching a Git work tree
+
+`builtins.fetchGit` of a local repository named with neither a ref nor a
+revision reads its work tree, and tells whether the tree is dirty as
+upstream's git library does, but from the content of every tracked file.
+Upstream first trusts the stat data git's index keeps: a file whose stat
+matches is unchanged without being read, and a file whose size differs is
+changed without being read. So the two can differ:
+
+- A checkout whose stored blobs differ from its files in a way git's own
+  conversions do not undo, though the index's stat data matches the files,
+  is dirty in nova-nix and clean upstream: a Git LFS or git-crypt checkout,
+  or one whose `.gitattributes` gained `* text eol=lf` without the files
+  being renormalised. nova-nix gives it a `rev` of zeros, the dirty warning
+  and a `revCount` of 0, where upstream gives HEAD's revision and count.
+- A file whose content changed while its stat did not is dirty in nova-nix
+  and clean upstream. A file whose size changed while the content git
+  stores did not, such as one whose line endings alone were rewritten, is
+  clean in nova-nix and dirty upstream.
+- Where `core.eol` is a value upstream's git library cannot read (any but
+  `lf`, `crlf`, `native` or a false one, all of which git takes), the
+  library converts every CRLF of a file it hashes, whatever the attributes
+  say, and where `core.safecrlf` is also true it refuses a file that is not
+  empty and holds an LF no CR comes before, failing the fetch. nova-nix
+  applies both to every tracked file whose content decides, and upstream
+  only to a file whose stat it cannot trust. So under both settings
+  nova-nix fails the fetch over any tracked file that is not empty and
+  holds an LF no CR comes before, where upstream fetches a tree whose every
+  stat matches; the two agree on a tree whose every file's stat has
+  changed. Where
+  several files are refused, nova-nix names the first in the order git
+  lists the index, by bytes, and upstream the first it hashes, in an order
+  that ignores case where `core.ignorecase` is true, as git sets it by
+  default on macOS and Windows. Rarely the reverse holds: a file the index
+  records with a size of 0 that is not empty is hashed upstream even when
+  its executable bit changed, and so refused there, where nova-nix takes
+  the changed bit for a change without reading the file.
+
+Upstream 2.36.0 does not copy a work tree it fetches into its store until
+something needs the copy: it reads the store path through the work tree
+itself, mounted there. Its `builtins.readDir` lists a merged submodule's
+path with the type of the file or link the disk holds there, where
+`builtins.readFileType` of that path, and the NAR hash, give the empty
+directory the tree holds. nova-nix stores the tree and lists that path as
+`directory`, as upstream does once the path is in its store.
+
+nova-nix asks git for HEAD and the index, and git refuses any core setting
+it reads as a Boolean whose value is no Boolean, such as `core.autocrlf`,
+`core.filemode`, `core.symlinks`, `core.safecrlf`, `core.trustctime` or
+`core.ignorecase`, even where a later value of the setting overrides it.
+Such a value fails the fetch with git's refusal, where upstream reads the
+tree with its git library.
+
+A partial clone fetches nothing while nova-nix reads its work tree only
+where git reads `GIT_NO_LAZY_FETCH`: from 2.45.0, and from 2.39.4, 2.40.2,
+2.41.1, 2.42.2, 2.43.4 and 2.44.1 in those older series. An older git
+fetches a blob the clone lacks from its remote when an automatic
+end-of-line conversion asks whether that blob holds a carriage return,
+where upstream fetches nothing.
+
+A work tree fetched with `submodules = true` is read from its HEAD commit,
+each submodule at the commit that commit records, where upstream reads each
+submodule's own work tree. nova-nix does not read the `allow-dirty` and
+`warn-dirty` settings, so it always fetches a dirty tree and warns of it, as
+their defaults have it. Two fetches of one input in an evaluation read the
+tree and warn twice, where upstream answers the second from what it fetched
+first. Files `.gitattributes` marks `export-ignore` are kept, in a work
+tree as in a commit.
+
 ### What nova-nix does not implement
 
 - Flakes, `nix-shell` and `nix-env`, and `builtins.fetchMercurial`.
