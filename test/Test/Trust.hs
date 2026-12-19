@@ -327,7 +327,7 @@ testTrustFetch = do
               ]
               asked
               `andThen` assertEqual "read" (Right (Map.fromList [(output, factsOf output) | output <- map outputOf [substituteA, fetchA, fetchB]])) result,
-      runTest "a failed fetch stops it with the words and status of its build, a failed substitute, a cache that cannot be asked, and a store that cannot be asked with their words and status 1, and nothing after is asked" $
+      runTest "a failed fetch stops it with the words and status of its build, a failed substitute of the input or of a path it references, a cache that cannot be asked, and a store that cannot be asked with their words and status 1, and nothing after is asked" $
         let failingFetch path = if path == drvOf fetchB then Left (BuildStop "the fetch failed" 102) else Right ()
             substituteAs outcome output = Right (if output == outputOf substituteB then outcome else ClosureComplete)
             unaskable output = if output == outputOf substituteB then Left "the store cannot be asked" else Right ClosureComplete
@@ -335,6 +335,7 @@ testTrustFetch = do
             run fetch substitute held = scripted (scriptedStore fetch substitute held) mixed
             (fetchResult, fetchAsked) = run failingFetch substituted holds
             (failedResult, failedAsked) = run (const (Right ())) (substituteAs ClosureFailed) holds
+            (referenceResult, referenceAsked) = run (const (Right ())) (substituteAs ClosureReferenceFailed) holds
             (queryResult, queryAsked) = run (const (Right ())) (substituteAs (ClosureQueryFailed "the cache cannot be asked")) holds
             (storeResult, storeAsked) = run (const (Right ())) unaskable holds
             (heldResult, heldAsked) = run (const (Right ())) substituted heldFails
@@ -342,6 +343,7 @@ testTrustFetch = do
             substitutes = [AskedSubstitute (outputOf substituteA), AskedSubstitute (outputOf substituteB)]
          in assertEqual "a fetch" (Left (BuildStop "the fetch failed" 102), fetches) (fetchResult, fetchAsked)
               `andThen` assertEqual "a substitute" (Left (BuildStop (substitutionFailed (outputOf substituteB)) 1), fetches <> substitutes) (failedResult, failedAsked)
+              `andThen` assertEqual "a reference's substitute" (Left (BuildStop (substitutionFailed (outputOf substituteB)) 1), fetches <> substitutes) (referenceResult, referenceAsked)
               `andThen` assertEqual "a cache" (Left (BuildStop "the cache cannot be asked" 1), fetches <> substitutes) (queryResult, queryAsked)
               `andThen` assertEqual "a store asked to substitute" (Left (BuildStop "the store cannot be asked" 1), fetches <> substitutes) (storeResult, storeAsked)
               `andThen` assertEqual "a store asked what it holds" (Left (BuildStop "the store cannot say" 1), fetches <> substitutes <> [AskedHeld (outputOf substituteA), AskedScan (outputOf substituteA), AskedHeld (outputOf fetchA)]) (heldResult, heldAsked),
