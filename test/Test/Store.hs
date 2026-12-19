@@ -21,6 +21,7 @@ module Test.Store
     testNarKnownAnswer,
     testStoreDelete,
     testGcPure,
+    testStoreSize,
     testStoreGC,
     testStoreGCUpstreamManaged,
     testStoreWritesUpstreamManaged,
@@ -75,7 +76,7 @@ import Nix.Logger (BuildLogDisplay (..), Level (..), Logger (logBuildDisplay), p
 import Nix.Push (computeClosure)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
-import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockedPathOf, locksDirName, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, narParseErrorText, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, showFreedBytes, signRegistration, specificStillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
+import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockedPathOf, locksDirName, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, narParseErrorText, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, signRegistration, specificStillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
 import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, buildersGrantMessage, configFileDistrust, configNodeRefusals, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, inspectConfigEntry, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
@@ -87,6 +88,7 @@ import Nix.Store.Ops (Derivers (..), EvalObjects (..), StoreOps (..), StoreQueri
 import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode (..), badStorePathText, defaultStoreDir, defaultStoreDirText, isCanonicalStoreText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, qualifyPathText, storePathBasename, storePathHashLen, storePathToFilePath, storePathToText, storeTextToFilePath, windowsStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Refusal (StoreRefusal (..), refusalReport, refusedWhile, untracedRefusal)
+import Nix.Store.Size (renderSize)
 import Nix.Store.Upstream (UpstreamHazard (..), upstreamManagedRefusal)
 import qualified Nix.Substituter as Subst
 import NodeStatus (NodeStatus (..), nodeStatus)
@@ -2140,6 +2142,18 @@ testStoreImports = withTestShell $ \shell -> do
           mapM_ (plant store) [one, two]
           collected <- collectingUpTo store (pure Set.empty) (Just 1000)
           pure (assertEqual "deleted" (Right [pathFile one, pathFile two]) (gcrDeleted <$> collected)),
+      runTestM "a collection's summary line gives the bytes it freed in upstream's units" $
+        inStore $ \store -> do
+          let large = at "k" "summary-large"
+              small = at "l" "summary-small"
+              holding sp bytes = do
+                createDirectoryIfMissing True (pathFile sp)
+                BS.writeFile (pathFile sp </> "data") (BS.replicate bytes 0)
+                registerPath (stDB store) (registration sp [])
+          holding large 1024
+          holding small 512
+          collected <- collectGarbage store Set.empty
+          pure (assertEqual "summary" (Right "2 store paths deleted, 1.5 KiB freed") (gcSummaryLine <$> collected)),
       -- Named paths stop at the limit as a collection does, the paths
       -- after the one that passed it left as they were.
       runTestM "a delete of named paths stops after the path that takes the bytes freed above its limit" $
@@ -4783,10 +4797,9 @@ testGcPure = do
             named = map (parseStorePathPrefix sd) [at liveName, at liveName <> "/", at liveName <> "/bin/tool", at liveName <> "\\bin"]
             unnamed = map (parseStorePathPrefix sd) [dirText, dirText <> "/", "/elsewhere/" <> T.pack liveName, dirText <> "/not-a-store-path"]
          in assertEqual "prefixes" (replicate 4 (Just sp), replicate 4 Nothing) (named, unnamed),
-      runTest "showFreedBytes renders upstream's two-place MiB" $
-        assertEqual "MiB" ["0.00 MiB", "1.00 MiB", "1.50 MiB"] (map showFreedBytes [0, 1048576, 1572864]),
-      runTest "gcSummaryLine is upstream's PrintFreed line" $
-        assertEqual "summary" "2 store paths deleted, 1.00 MiB freed" (gcSummaryLine (GcResults [atFile "a", atFile "b"] 1048576)),
+      runTest "gcSummaryLine is upstream's summary line, with the bytes freed in its units" $
+        assertEqual "summary" "2 store paths deleted, 1024.0 KiB freed" (gcSummaryLine (GcResults [atFile "a", atFile "b"] 1048576))
+          `andThen` assertEqual "nothing freed" "0 store paths deleted, 0.0 KiB freed" (gcSummaryLine (GcResults [] 0)),
       runTest "indirectRootRecordName is a nix-base32 digest keyed by the link path" $
         let name = indirectRootRecordName "/home/u/result"
          in if length name == 52 && all (`elem` nix32Alphabet) name && name /= indirectRootRecordName "/home/u/result-2"
@@ -4824,6 +4837,76 @@ openDescriptors :: IO (Maybe [FilePath])
 openDescriptors = do
   listed <- Dir.doesDirectoryExist "/dev/fd"
   if listed then Just . sort <$> Dir.listDirectory "/dev/fd" else pure Nothing
+
+-- | Sizes as upstream writes them ('renderSize').
+testStoreSize :: IO [Bool]
+testStoreSize = do
+  putStrLn "store/size"
+  sequence
+    [ runTest "renderSize writes the sizes of upstream's own tests as they expect" $
+        assertEqual
+          "sizes"
+          ["0.0 KiB", "0.1 KiB", "0.9 KiB", "1.0 KiB", "1.0 KiB", "-1.0 KiB", "1024.0 KiB", "1.1 MiB", "2.0 GiB", "2.1 TiB"]
+          (map renderSize [0, 100, 972, 973, 1024, -1024, 1024 * 1024, 1100 * 1024, 2 * 1024 ^ (3 :: Int), 2100 * 1024 ^ (3 :: Int)]),
+      -- The unit is the first in which the size is 1024 whole units or
+      -- fewer, so a size up to just under 1025 of a unit stays in it.
+      runTest "renderSize takes the next unit once the size is more than 1024 whole units" $
+        assertEqual
+          "sizes"
+          ["1.0 KiB", "1024.0 KiB", "1025.0 KiB", "1.0 MiB", "1024.0 MiB", "1.0 GiB", "1024.0 GiB", "1.0 TiB", "1024.0 PiB", "4.0 EiB"]
+          (map renderSize [1025, 1048577, 1049599, 1049600, 1024 ^ (3 :: Int), 1025 * 1024 ^ (2 :: Int), 1024 ^ (4 :: Int), 1025 * 1024 ^ (3 :: Int), 1024 ^ (6 :: Int), 4 * 1024 ^ (6 :: Int)]),
+      -- 256 and 768 bytes are 0.25 and 0.75 KiB exactly, ties that go to
+      -- the even digit; 51 and 52 bytes fall either side of 0.05 KiB.
+      runTest "renderSize rounds a tie to the even digit, and keeps the sign of a negative size that rounds to nothing" $
+        assertEqual
+          "sizes"
+          ["0.0 KiB", "0.1 KiB", "0.2 KiB", "0.8 KiB", "1.2 KiB", "1.8 KiB", "-0.0 KiB", "-0.0 KiB"]
+          (map renderSize [51, 52, 256, 768, 1280, 1792, -40, -1]),
+      -- One byte under 1.75 EiB is 1.75 EiB once it is a double, a tie
+      -- that goes up to the even digit; the double nearest 1.05 EiB is
+      -- just above it, so it goes up, where rounding the shortest decimal
+      -- that names the double, 1.05, would send it down.
+      runTest "renderSize rounds the exact value of the bytes as a double, as upstream does" $
+        assertEqual
+          "sizes"
+          ["1.8 EiB", "1.1 EiB", "8.0 EiB"]
+          (map renderSize [7 * 2 ^ (58 :: Int) - 1, 4728779608739021 * 256, 2 ^ (63 :: Int) - 1]),
+      runTestM "renderSize writes a size to within a twentieth of its unit, in the first unit that holds it in 1024 whole units or fewer" $
+        property $
+          QC.forAll genSize $ \bytes ->
+            let rendered = renderSize bytes
+             in QC.counterexample (show bytes <> " is " <> T.unpack rendered) $ case readSize rendered of
+                  Nothing -> False
+                  Just (shown, unit) ->
+                    abs (shown * toRational unit - toRational bytes) <= toRational unit / 20
+                      && bytes `div` unit <= 1024
+                      && (unit == 1024 || bytes `div` (unit `div` 1024) > 1024),
+      runTestM "renderSize of a negative size is its magnitude's with a minus sign" $
+        property $
+          QC.forAll (QC.suchThat genSize (> 0)) $ \bytes ->
+            renderSize (negate bytes) QC.=== "-" <> renderSize bytes
+    ]
+  where
+    -- Sizes a double holds exactly: small ones, ones beside a unit's
+    -- boundaries, and any.
+    genSize =
+      QC.oneof
+        [ QC.choose (0, 4096),
+          (\power offset -> max 0 (1024 ^ power * 1025 + offset)) <$> QC.choose (1 :: Int, 4) <*> QC.choose (-2048, 2048),
+          QC.choose (0, 2 ^ (53 :: Int) - 1)
+        ]
+    -- The number and the unit a rendered size names.
+    readSize rendered = case T.words rendered of
+      [number, name]
+        | [whole, tenth] <- T.splitOn "." number,
+          Just unit <- lookup name sizeUnitNames ->
+            (\w t -> (fromInteger w + fromInteger t / 10, unit)) <$> readMaybe (T.unpack whole) <*> readMaybe (T.unpack tenth)
+      _ -> Nothing
+    sizeUnitNames = zip ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB", "ZiB", "YiB"] (iterate (* 1024) (1024 :: Integer))
+    property :: (QC.Testable prop) => prop -> IO TestResult
+    property prop = do
+      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
+      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- | Garbage collection end to end against a temp store: a rooted closure
 -- survives and the orphan goes, the rooted path and what it reaches

@@ -70,9 +70,12 @@ nova-nix store gc
 Progress goes to stderr: `finding garbage collector roots...`, then
 `deleting garbage...`, then a `deleting '/nix/store/NAME'` line for each entry,
 which names the path under `/nix/store` wherever the store keeps its files. The last
-line goes to stdout and has the form `N store paths deleted, X MiB freed`. `N`
+line goes to stdout and has the form `N store paths deleted, SIZE freed`. `N`
 counts every entry removed from the store directory, a path's lock file
-included where it is beside the path. On Windows the lock files are in
+included where it is beside the path. `SIZE` is the bytes freed to one
+decimal place in KiB, MiB, GiB or a larger unit, the first in which they
+are 1024 whole units or fewer, so 1536 bytes is `1.5 KiB` and a mebibyte is
+`1024.0 KiB`. On Windows the lock files are in
 `.nova-nix\locks`, and a collection removes those of paths that are neither
 live nor registered, without counting them.
 

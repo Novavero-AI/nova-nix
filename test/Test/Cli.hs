@@ -6681,7 +6681,7 @@ testStoreChoiceCLI = withTestShell $ \shell -> do
                          assertEqual "a delete beside the daemon is refused, in words that say to delete with --store daemon" (ExitFailure 1, "", True) (directDeleteCode, directDeleteOut, refusedDirectly "delete" directDeleteErr),
                          assertEqual "a path a root keeps" (ExitFailure 1, "", True) (keptCode, keptOut, ("store delete: Cannot delete path '/nix/store/" <> storePathBasename kept <> "' since it is still alive") `T.isInfixOf` T.pack keptErr),
                          assertEqual "a dead path named" (ExitSuccess, "deleted " <> baseName named <> "\n") (namedCode, namedOut),
-                         assertEqual "the dead paths left" (ExitSuccess, "1 store paths deleted, 0.00 MiB freed\n") (collectedCode, collectedOut),
+                         assertEqual "the dead paths left" (ExitSuccess, "1 store paths deleted, 0.0 KiB freed\n") (collectedCode, collectedOut),
                          assertEqual "valid and on disk afterwards" [(False, False), (False, False), (True, True)] afterwards
                        ]
              ]
