@@ -85,7 +85,7 @@ import Nix.ExperimentalFeature (noFeatures)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, fixedOutputReferences, hashAlgoRefusal, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, makeFixedOutputPathWithReferences, makeTextPath, sha256Digest)
 import Nix.Logger (Level (..), logTextAt)
 import Nix.Refusal (refusalText)
-import Nix.Store (AddressedPath (..), ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), RegistrationTime (..), SignatureRequirement (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, closeNarUnpack, endNar, feedNar, fingerprintNarInfo, isValid, moveNarUnpack, moveOutput, newNarUnpackSink, notContentAddressed, registerPath, registrationFor, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
+import Nix.Store (AddressedPath (..), ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), RegistrationTime (..), SignatureRequirement (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, closeNarUnpack, endNar, feedNar, fingerprintNarInfo, isValid, moveNarUnpack, moveOutput, narParseRefusal, newNarUnpackSink, notContentAddressed, registerPath, registrationFor, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
 import Nix.Store.Access (NamePrefix (..), createPrivateDirectory)
 import Nix.Store.Exclusive (openNewBinaryFile)
 import qualified Nix.Store.ExecBit as ExecBit
@@ -261,11 +261,13 @@ importNar store requirement claim source = runExceptT $ do
         Right (NarImportGoesOn next) -> pumped next
         Right NarImported -> pure (Right ())
 
--- | What a refused archive is refused with.
+-- | What a refused archive is refused with: the store's reason, or the
+-- parser's, under no words of its own, as upstream's import and addition
+-- refuse an archive with its parser's error alone.
 streamFailure :: NarStreamFailure -> Text
 streamFailure failure = case failure of
   NarStreamRefused reason -> reason
-  NarStreamMalformed reason -> reason
+  NarStreamMalformed err -> narParseRefusal "" err
 
 -- | A step whose refusal carries no line of context.
 untraced :: (Functor m) => ExceptT Text m a -> ExceptT StoreRefusal m a

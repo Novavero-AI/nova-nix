@@ -37,7 +37,7 @@ import Nix.Host (Host (..))
 import Nix.Http (AttemptFailure (..), FetchRetryPolicy (..), RetryEffects (..), defaultFetchRetryPolicy, exceptionMessage, ioRetryEffects, maxErrorBody, noRetryHint)
 import Nix.Logger (Level (..))
 import qualified Nix.Realise as Realise
-import Nix.Store (ArchiveEnd (..), SignatureRequirement (..), Store (..), caseHackDiskNames, closeStore, isValid, narParseErrorText, newNarUnpackSink, onDiskNameKey, openStore, releasePathLock, sinkNarStream, tryAcquirePathLock, unpackNarEntry, writeDrv)
+import Nix.Store (ArchiveEnd (..), SignatureRequirement (..), Store (..), caseHackDiskNames, closeStore, isValid, narParseRefusal, newNarUnpackSink, onDiskNameKey, openStore, releasePathLock, sinkNarStream, tryAcquirePathLock, unpackNarEntry, writeDrv)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, trySetCaseSensitiveDir, volumeCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), Ultimate (..), queryPathInfo)
 import qualified Nix.Store.ExecBit as ExecBit
@@ -351,13 +351,17 @@ testSubstituter = do
           Right _ -> Fail "digest mismatch was accepted",
       -- The parser refuses what upstream's refuses past the grammar, so a
       -- cache's archive holding a name, a target or a nesting past the
-      -- format's limits does not unpack, and the attempt fails with the
-      -- parser's words, digest and size notwithstanding.
+      -- format's limits does not unpack, digest and size notwithstanding.
+      -- The attempt fails with the parser's words, and for a target that
+      -- is empty or holds NUL with upstream's, as a failure no retry can
+      -- change, since the archive is the same however it arrives.
       runTestM "streaming unpack refuses an archive past upstream's NAR limits" $ do
         tmpBase <- getTemporaryDirectory
         let tmpDir = tmpBase </> "nova-nix-test-stream-limits"
             file = NAR.NarRegular False "x"
             nested depth = foldr (\_ inner -> NAR.NarDirectory [("d", inner)]) file [1 .. depth :: Int]
+            parseFailed = TransientFailure noRetryHint . ("NAR stream parse failed: " <>)
+            invalidTarget = FatalFailure "bad archive: NAR contains invalid symlink target"
             refused (entry, refusal) = do
               forceRemoveIfExists tmpDir
               createDirectoryIfMissing True tmpDir
@@ -365,16 +369,16 @@ testSubstituter = do
               source <- chunkReader (streamChunks 7 nar)
               result <- Subst.consumeNarStream tmpSensitivity (tmpDir </> "out") (streamTestNarInfo nar) (CHash.hashBytes nar) source
               pure $ case result of
-                Left failure -> assertEqual "refusal" ("NAR stream parse failed: " <> refusal) (Subst.attemptFailureMessage failure)
-                Right _ -> Fail ("an archive past the limits was accepted: " <> refusal)
+                Left failure -> assertEqual "refusal" refusal failure
+                Right _ -> Fail ("an archive past the limits was accepted: " <> Subst.attemptFailureMessage refusal)
         results <-
           traverse
             refused
-            [ (NAR.NarDirectory [(BS.replicate 256 0x61, file)], "entry name: declared length 256 exceeds the 255-byte limit"),
-              (NAR.NarSymlink (BS.replicate 4096 0x61), "symlink target: declared length 4096 exceeds the 4095-byte limit"),
-              (NAR.NarSymlink "", "empty NAR symlink target"),
-              (NAR.NarSymlink "a\NULb", "NAR symlink target holds NUL: \"a\\NULb\""),
-              (nested 64, "NAR directory nesting exceeds the maximum depth of 64: \"d\"")
+            [ (NAR.NarDirectory [(BS.replicate 256 0x61, file)], parseFailed "entry name: declared length 256 exceeds the 255-byte limit"),
+              (NAR.NarSymlink (BS.replicate 4096 0x61), parseFailed "symlink target: declared length 4096 exceeds the 4095-byte limit"),
+              (NAR.NarSymlink "", invalidTarget),
+              (NAR.NarSymlink "a\NULb", invalidTarget),
+              (nested 64, parseFailed "NAR directory nesting exceeds the maximum depth of 64: \"d\"")
             ]
         forceRemoveIfExists tmpDir
         pure (foldr andThen Pass results),
@@ -819,7 +823,7 @@ testSubstituter = do
         forceRemoveIfExists tmpDir
         createDirectoryIfMissing True tmpDir
         strictOutcome <- case NAR.deserialise streamTestNar of
-          Left err -> pure (Left (narParseErrorText err))
+          Left err -> pure (Left (narParseRefusal "" err))
           Right entry -> unpackNarEntry tmpSensitivity (tmpDir </> "strict") entry
         source <- chunkReader (streamChunks 11 streamTestNar)
         streamOutcome <- Subst.consumeNarStream tmpSensitivity (tmpDir </> "streamed") (streamTestNarInfo streamTestNar) streamTestDigest source
@@ -2166,7 +2170,22 @@ testSubstituterRetry = do
                     `andThen` assertEqual
                       "stopped"
                       (Left (Subst.SubstError (base <> ": NAR body exceeds its download ceiling (" <> T.pack (show ceilingBytes) <> " bytes)")), [narInfoPath, narPath], [])
-                      (outcome, seen, sleeps)
+                      (outcome, seen, sleeps),
+              -- Upstream refuses a symlink target that is empty or holds NUL
+              -- as a bad archive, and a cache would serve the same bytes
+              -- again, so the NAR is asked for once.  The narinfo describes
+              -- the archive served, as a cache's own would.
+              runTestM "a NAR holding a symlink whose target is empty or holds NUL fails after one request, in upstream's words" $
+                let refusedTarget (label, target) =
+                      let linked = NAR.serialise (NAR.NarDirectory [("data", NAR.NarRegular False payload), ("link", NAR.NarSymlink target)])
+                          described = unsigned {NarInfo.niNarHash = CHash.formatNixHash (CHash.hashBytes linked), NarInfo.niNarSize = fromIntegral (BS.length linked)}
+                       in case signedNarInfoFor described of
+                            Left err -> pure (Fail (T.pack err))
+                            Right (_, linkedText) -> do
+                              (base, outcome, seen, sleeps, _) <-
+                                substitute label (const (Send (httpResponse "200 OK" (TE.encodeUtf8 linkedText)))) (const (Send (httpResponse "200 OK" linked)))
+                              pure (assertEqual "stopped" (Left (Subst.SubstError (base <> ": bad archive: NAR contains invalid symlink target")), [narInfoPath, narPath], []) (outcome, seen, sleeps))
+                 in foldr andThen Pass <$> traverse refusedTarget [("empty-link", ""), ("nul-link", "a\NULb")]
             ]
               -- Upstream's NotFound and Forbidden: a binary cache store
               -- reads both as the file not being in that cache.  It reads
