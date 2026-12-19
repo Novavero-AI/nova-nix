@@ -146,8 +146,11 @@
 --   directory is written: a path registered in it stays readable to a slot,
 --   which holds Users.  An undo puts the owner, the list and the label back.
 --   An uninstall takes the groups' entries and the label off the directory,
---   where it still has exactly what the install gave it, before it deletes
---   the groups, and leaves one that has changed since as it is.
+--   where it still has exactly what the install gave it; one that has
+--   changed since keeps its label, and loses the groups' entries to the
+--   hand back of the store, which takes them off every node under the root,
+--   the directory and the registered paths among them, before the groups
+--   are deleted.
 --
 -- A group or an account of these names that nova-nix did not make is never
 -- touched: the comment is what says who made one, and an install that finds
@@ -199,14 +202,30 @@
 -- again and could not be given back, and an account that was removed.  An
 -- uninstall removes what an install that stopped left at the new password
 -- file's name, a file, a link or a directory, each as itself, then the file,
--- and then the entries, the COM entries, the rights, the accounts, for the
--- ordinary pool the network rule, and the group, in that order for each pool
--- in turn, each already gone being no failure, so that a run again carries on
--- from where one stopped ('uninstallPlan'); only a file or a left entry that
--- cannot be removed is reported and passed over.
+-- then hands the store back where one is named, which takes the entries of
+-- the groups off every node of it, and then removes, for each pool in turn,
+-- the entries, the COM entries, the accounts, for the ordinary pool the
+-- network rule, and the rights, and last the groups, each already gone being
+-- no failure, so that a run again carries on from where one stopped.  A file
+-- that cannot be removed stops the run before the store is handed back, since
+-- the hand back would put the user who runs the uninstall in the file's
+-- access list, and the accounts are removed only after it.  Only a COM limit
+-- with no descriptor to look in, and a link or directory at the new password
+-- file's name, which holds no password, are reported and passed over.
+-- A group is deleted only where a store is named, which the run has handed
+-- back before it removes anything of a pool ('GroupsEnd'), so that no node
+-- names a group that is gone.  Where no store is named the group stays, with
+-- none of its accounts, rights or entries, and the uninstall says what to
+-- run ('groupKeptReason'); a run again that names the store hands it back and
+-- deletes the group.  An uninstall that names a store whose directory is not
+-- there or cannot be read is refused where a group of the build accounts is
+-- nova-nix's ('uninstallPlan'), since a store named by mistake would look as
+-- if it held no entry for the group.  Where the filtering engine cannot be
+-- asked, an uninstall is refused when the ordinary pool's group or one of its
+-- accounts is nova-nix's, since the network rule may be there.
 -- The rights are all of the group's, those that others gave it too, since
--- the group is deleted next; an install that is undone takes back only the
--- rights it granted.
+-- the group is then deleted or is kept with none; an install that is undone
+-- takes back only the rights it granted.
 module Nix.Daemon.BuildAccounts
   ( -- * Names
     AccountPool (..),
@@ -278,6 +297,10 @@ module Nix.Daemon.BuildAccounts
     Plan (..),
     Step (..),
     Action (..),
+    Change (..),
+    Uninstall (..),
+    GroupsEnd (..),
+    StoreHandBack (..),
     Undo (..),
     Effect (..),
     Progress (..),
@@ -285,14 +308,19 @@ module Nix.Daemon.BuildAccounts
     splitPlan,
     stepUndo,
     uninstallPlan,
-    removalRefusal,
+    groupKeptReason,
+    handBackDropped,
+    uninstallStoreDirectory,
+    previewing,
     planPrincipals,
     accountCount,
 
     -- * Carrying a plan out
     Undoing (..),
+    HandBackStage (..),
+    UninstallStop (..),
     runSteps,
-    runActions,
+    runUninstall,
     unwind,
     rolledBack,
 
@@ -321,6 +349,7 @@ module Nix.Daemon.BuildAccounts
 where
 
 import Control.Exception (IOException, displayException)
+import Control.Monad.Except (ExceptT (..), runExceptT, withExceptT)
 import Data.Bifunctor (first)
 import Data.Bits ((.|.))
 import Data.ByteString (ByteString)
@@ -339,10 +368,10 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word32, Word64)
 import Nix.Daemon.ComLimit (ComLimit (..), EntryPlace (..), LimitValue (..), MachineKey (..), allComLimits, limitPlace, limitValueName, oleKeyName, policyKeyName)
 import Nix.Daemon.NetworkRule (RuleAddition (..), RuleParts, RuleSurvey, isNoAddition, isNoParts, presentParts, ruleAddition, ruleRefusals)
-import Nix.Store.Access (ConfigEntry (..), ConfigFound (..), ConfigNode (..), DirSecurity, HandoverLayout (..), SavedSecurity, SavedStore, Sid, administratorsSid, buildersGroupName, configFileName, configNodePath, configNodeRefusals, fileAddFile, fileAddSubdirectory, fixedOutputGroupName, handoverLayout, sidText, storeDirectorySecurity, systemConfigFolderSecurity, unopenedRefusal)
+import Nix.Store.Access (ConfigEntry (..), ConfigFound (..), ConfigNode (..), DirSecurity, DroppedGroup (..), HandoverLayout (..), HandoverPlan, SavedSecurity, SavedStore, Sid, administratorsSid, buildersGroupName, configFileName, configNodePath, configNodeRefusals, fileAddFile, fileAddSubdirectory, fixedOutputGroupName, handoverLayout, sidText, storeDirectorySecurity, systemConfigFolderSecurity, unopenedRefusal)
 import Nix.Store.DB (metaDirName)
 import qualified NovaCache.Base64 as B64
-import System.FilePath (takeDirectory, (</>))
+import System.FilePath (takeDirectory, takeFileName, (</>))
 import qualified System.FilePath.Windows as Windows
 import System.IO.Error (ioeGetErrorString, isUserError)
 #if defined(mingw32_HOST_OS)
@@ -363,10 +392,9 @@ import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
 import Nix.Daemon.ComLimit (Removal (..), denyEffective, limitsRefusal, oleKey, policyKey, undeny)
 import Nix.Daemon.NetworkRule (addRule, afdPrincipals, removeRule, surveyRule)
-import Nix.Store.Access (configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, handBackStoreDirectory, inspectConfigEntry, novaNixServiceSid, passwordFileSddl, protectConfigFolder, readStoreDirectory, resetStoreDirectory, restoreConfigFolder, restoreStoreDirectory, sidFromText)
+import Nix.Store.Access (HandoverDirection (..), configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, handBackStoreDirectory, handStore, inspectConfigEntry, novaNixServiceSid, passwordFileSddl, protectConfigFolder, readStoreDirectory, resetStoreDirectory, restoreConfigFolder, restoreStoreDirectory, sidFromText)
 import Nix.Store.TreeWalk (heldOpenOfStatus)
 import Nix.Store.Win32Path (win32FilePath)
-import System.FilePath (takeFileName)
 import System.Win32.Info (getFullPathName)
 import System.Win32.Types (ErrCode, failWith, localFree)
 #endif
@@ -583,6 +611,15 @@ passwordFileName = "build-account-passwords"
 -- | Where the password file of the store whose directory is given is.
 passwordFilePath :: FilePath -> FilePath
 passwordFilePath store = stateDirectory store </> passwordFileName
+
+-- | The name the new password file has in the state directory until it
+-- replaces the old one, given the old one's name.
+stagedName :: FilePath -> FilePath
+stagedName name = name <> ".new"
+
+-- | Where the file staged beside the password file at the path is.
+stagedPath :: FilePath -> FilePath
+stagedPath file = takeDirectory file </> stagedName (takeFileName file)
 
 -- | How the state directory of the store whose full directory is given is
 -- reached: the root of the store's handover, which is opened by its path,
@@ -1039,17 +1076,21 @@ data Step
     ReplacePasswordFile !FilePath !(Maybe [(Slot, Password)])
   deriving (Eq, Show)
 
--- | One change an uninstall makes, or an install makes to undo a step.
--- Each is no failure for what it removes being gone already.
+-- | One change an uninstall makes, or an install makes to undo a step, that
+-- leaves the groups of the pools where they are.  Each is no failure for what
+-- it removes being gone already.  The deletion of a group is not among them,
+-- but a 'Change' of its own, which a run makes only where it has taken the
+-- group's entries off the store ('GroupsDeleted') or undoes the making of the
+-- group.
 data Action
-  = -- | Delete the group of the pool, which has this SID.
-    DeleteGroup !AccountPool !Sid
-  | -- | Take these rights, and no others, from the group of the pool with
+  = -- | Take these rights, and no others, from the group of the pool with
     -- this SID: what an install granted, where the group stays.
     RevokeRights !AccountPool !Sid ![LogonRight]
   | -- | Take every right the group of the pool with this SID holds, those
-    -- of others too, which an uninstall does as the group is deleted next,
-    -- so that no right is left on the SID of a group that is gone.
+    -- of others too, so that no right is left on the SID of a group that is
+    -- then deleted or kept, and a group that holds none has no network rule
+    -- left.  An uninstall takes it after the pool's other actions, and
+    -- before its group is deleted.
     RevokeAllRights !AccountPool !Sid
   | -- | Take away the entry that denies the group of the pool with this SID
     -- creating in a directory.
@@ -1094,14 +1135,114 @@ data Action
   | -- | Take the entries of the groups with these SIDs, which are nova-nix's,
     -- and the label from the store's directory at this path, where it still
     -- has the owner, access list and label the install gave it for them, so
-    -- that no entry names a group an uninstall deletes next.
+    -- that no entry names a group an uninstall then deletes.
     HandBackStoreDirectory !FilePath ![Sid]
   deriving (Eq, Show)
+
+-- | What a run carries out one at a time: an 'Action', or the deletion of
+-- the group of a pool, which an uninstall makes only after the hand back of
+-- the store ('GroupsDeleted') and an install makes only to undo the making
+-- of the group.
+data Change
+  = -- | Carry out this action.
+    Take !Action
+  | -- | Delete the group of the pool, which has this SID.
+    DeleteGroup !AccountPool !Sid
+  deriving (Eq, Show)
+
+-- | What an uninstall of the build accounts does, given the preview of the
+-- hand back of the store it names: nothing is done to a store without one,
+-- and a store is handed back only with the preview that found it can be.
+-- 'runUninstall' says in what order the parts are done: where a store is
+-- named, its files, then its directory and the store, then the pools, and
+-- the groups last; the order of the fields says nothing of it.  What the
+-- types hold is that the files and the groups' deletion exist only where a
+-- store is named, as parts of a t'StoreHandBack', and that the pools' part,
+-- an 'Action' list, cannot hold the deletion of a group, which is a
+-- 'Change' of its own and is made only from the groups that a t'StoreHandBack'
+-- holds.
+data Uninstall preview = Uninstall
+  { -- | What is taken of the pools, each pool's in the order of 'allPools':
+    -- the entries that deny its group, its entries in the COM limits, its
+    -- accounts, for the ordinary pool the network rule, and every right of
+    -- its group.  Its group is not among them: 'uninstallGroups' says what
+    -- is done to that.
+    uninstallPools :: ![Action],
+    -- | What is done to the groups of the pools that are nova-nix's.
+    uninstallGroups :: !(GroupsEnd preview)
+  }
+  deriving (Eq, Show)
+
+-- | What an uninstall does to the groups of the build accounts that are
+-- nova-nix's, which is a deletion only after the store is handed back.
+data GroupsEnd preview
+  = -- | Keeps these groups, each with its pool, since no store is named, and
+    -- the store's directory and the paths registered in it may carry entries
+    -- for a group, which a deleted group would leave naming nothing.  The
+    -- uninstall says each is kept, and why ('groupKeptReason').
+    GroupsKept ![(AccountPool, Sid)]
+  | -- | Hands the store back, which takes the entries of the groups it
+    -- holds off every node of the store, before anything of a pool is taken,
+    -- and then deletes those groups, after the rest of the uninstall.
+    GroupsDeleted !(StoreHandBack preview)
+  deriving (Eq, Show)
+
+-- | The hand back of the store an uninstall names, and the groups it takes
+-- the entries of, which the uninstall then deletes.
+data StoreHandBack preview = StoreHandBack
+  { -- | The path of the store's directory.
+    handBackStore :: !FilePath,
+    -- | The files removed first: what an install that stopped left at the
+    -- name of the new password file, and the password file.  A password file
+    -- or a staged file that cannot be removed stops the run before the store
+    -- is handed back, since the hand back puts the user who runs the
+    -- uninstall in the access list of every node it walks, a file among
+    -- them, so that the user's ordinary processes could read the passwords
+    -- of accounts that are still there.  A staged link or directory holds no
+    -- password, and one that cannot be removed is passed over.
+    handBackFiles :: ![Action],
+    -- | What is done before the walk of the store, which is the store's
+    -- directory taking the groups' entries and the label off in one call
+    -- where it has exactly what an install gives it: none, or one action.
+    handBackFirst :: ![Action],
+    -- | The groups that are nova-nix's, each with its pool, in the order
+    -- of 'allPools': the walk takes their entries off every node, and the
+    -- uninstall deletes them.
+    handBackGroups :: ![(AccountPool, Sid)],
+    -- | What the hand back holds to, which a preview of it made: the plan
+    -- @checkHandover@ of "Nix.Store.Access" found, for the walk that writes.
+    handBackPreview :: !preview
+  }
+  deriving (Eq, Show)
+
+-- | The groups a hand back of the store takes the entries of, each by the
+-- name of its pool, which a refusal says it by, and its SID.
+handBackDropped :: StoreHandBack preview -> [DroppedGroup]
+handBackDropped store = [DroppedGroup (T.unpack (poolName pool)) sid | (pool, sid) <- handBackGroups store]
+
+-- | The path of the store's directory that an uninstall hands back, where it
+-- names one.
+uninstallStoreDirectory :: Uninstall preview -> Maybe FilePath
+uninstallStoreDirectory uninstall = case uninstallGroups uninstall of
+  GroupsDeleted store -> Just (handBackStore store)
+  GroupsKept _ -> Nothing
+
+-- | Preview the hand back of the store an uninstall names with the function
+-- given, which is a preview that finds the store can be handed back or says
+-- it cannot, so that the uninstall that holds it has a preview for the
+-- hand back it makes.  An uninstall that names no store has none to make.
+previewing :: (Applicative f) => (StoreHandBack () -> f preview) -> Uninstall () -> f (Uninstall preview)
+previewing preview (Uninstall pools ending) =
+  Uninstall pools <$> case ending of
+    GroupsKept groups -> pure (GroupsKept groups)
+    GroupsDeleted store -> (\held -> GroupsDeleted store {handBackPreview = held}) <$> preview store
 
 -- | What undoes a step.
 data Undo
   = -- | An action does.
     Reverse !Action
+  | -- | Deleting the group of this pool, which has this SID, does.
+    ReverseGroup !AccountPool !Sid
   | -- | An action keeps what cannot be put back, and this says what it
     -- kept.
     Retain !Action !Text
@@ -1379,7 +1520,7 @@ stepUndo groups effect step = case step of
   MakeConfigFolder folder -> [Irreversible (keptConfigFolder folder) | ConfigMade <- [effect]]
   ProtectConfigFolder folder -> [Reverse (RestoreConfigFolder folder before) | ConfigProtected before <- [effect]]
   ResetStoreDirectory dir -> [Reverse (RestoreStoreDirectory dir (poolSids groups) before) | StoreReset before <- [effect]]
-  MakeGroup pool -> [Reverse (DeleteGroup pool sid) | Touched sid <- [effect]]
+  MakeGroup pool -> [ReverseGroup pool sid | Touched sid <- [effect]]
   GrantRights pool rights -> [Reverse (RevokeRights pool sid rights) | sid <- groupOf pool]
   AddDeny pool target before -> case (effect, before) of
     (Denied, Nothing) -> [Reverse (RemoveDeny pool sid target) | sid <- groupOf pool]
@@ -1410,50 +1551,68 @@ keptConfigFolder folder = "the folder " <> T.pack folder <> ", which this instal
 keptPassword :: FilePath -> Slot -> Text
 keptPassword file slot = "the password of the account " <> slotName slot <> " was set again, and the new one is in the password file " <> T.pack file
 
--- | The actions of an uninstall, given the path of the password file where
--- the store is known, and what is there: what an install that stopped left
--- at the name of the new password file, the file, and for each pool the
--- entries, the COM entries, every right of the group, the accounts that are
--- nova-nix's, and the group, if it is nova-nix's, each by the SID it has,
--- and a staged file by the identity it was found to have.  Every part of the
--- network rule the engine holds under the rule's keys goes after the
--- ordinary pool's accounts and before its group, so that no account of the
--- group is left without the rule, and the group stays to say, where the
--- engine cannot be asked, that the rule was made.  An entry in a COM limit
--- goes where the limit has one that denies the group exactly as an install
--- writes it, and where the limit holds bytes that are no descriptor to edit,
--- which may hold one, the limit is left and said to be.  The group's rights
--- are all taken, those of others too, since the group is deleted next and a
--- right left on its SID would have no group to name it.  The files go first,
--- so that no handback of the store walks over them.  The store's directory,
--- where it still has exactly the owner, entries and label an install gives
--- it for the groups that are nova-nix's, is handed back before any group is
--- deleted, so that a run again, which finds the groups, finishes it and no
--- entry is left naming a group that is gone.  What is not nova-nix's
--- is not touched, and on a domain controller, where nothing of nova-nix's was
--- made, nothing is.
-uninstallPlan :: Maybe FilePath -> Survey -> [Action]
-uninstallPlan file survey
-  | svDomain survey == DomainController = []
+-- | The uninstall of what is there, or why it is refused:
+-- what an install that stopped left at the name of the new password file,
+-- the file, the hand back of the store, and for each pool the entries, the
+-- COM entries, the accounts that are nova-nix's, every right of the group,
+-- and the group, if it is nova-nix's, deleted or kept, each by the SID it
+-- has, and a staged file by the identity it was found to have.  The store is
+-- known where the survey names its directory, which is also where the
+-- password file is.  Every part of the network rule the engine holds under
+-- the rule's keys goes after the ordinary pool's accounts and before its
+-- rights, so that no account of the group is left without the rule.  An
+-- entry in a COM limit goes where the limit has one that denies the group
+-- exactly as an install writes it, and where the limit holds bytes that are
+-- no descriptor to edit, which may hold one, the limit is left and said to
+-- be.  The group's rights are all taken, those of others too, as the last
+-- of the pool's actions, since the group is then deleted, or is kept with
+-- none, and a right left on a deleted group's SID would have no group to name
+-- it.  The files go first, so that no hand back of the store walks over
+-- them, and only where a store is named.  The store's directory, where
+-- it still has exactly the owner, entries and label an install gives it for
+-- the groups that are nova-nix's, is handed back first ('handBackFirst'),
+-- and then the store, which takes the entries of those groups off every node
+-- under its root, the registered paths among them, before any of a pool
+-- goes.  A group is therefore deleted wherever a store is named, after all of
+-- it, and kept, with none of its accounts, rights or entries, where none is,
+-- since the store's nodes may still name it: the uninstall says so
+-- ('groupKeptReason'), and a run again that names the store hands it back and
+-- deletes the group.  What is not nova-nix's is not touched, and on a domain
+-- controller, where nothing of nova-nix's was made, only the store is handed
+-- back.
+uninstallPlan :: Survey -> Either Text (Uninstall ())
+uninstallPlan survey = maybe (Right (planned survey)) Left (removalRefusal survey)
+
+-- | The uninstall of a machine that is not refused.
+planned :: Survey -> Uninstall ()
+planned survey
+  | svDomain survey == DomainController = Uninstall [] (ending files [])
   | otherwise =
-      [stagedRemoval path staged | path <- maybeToList file, staged <- maybeToList (svStaged survey)]
-        <> [DeletePasswordFile path | removable (svFile survey), path <- maybeToList file]
-        <> storeHandBack
-        <> concatMap poolRemoval allPools
+      Uninstall
+        { uninstallPools = concatMap poolRemoval allPools,
+          uninstallGroups = ending files groups
+        }
   where
-    groups = poolSids (ourGroups survey)
-    storeHandBack = case svStore survey of
-      StoreAt dir (Just found) | not (null groups), found == (storeDirectorySecurity groups, True) -> [HandBackStoreDirectory dir groups]
+    ending removed owned = case svStore survey of
+      StoreAt dir found -> GroupsDeleted (StoreHandBack dir removed (directoryHandBack dir found owned) owned ())
+      StoreUnplaced -> GroupsKept owned
+    files = case svStore survey of
+      StoreAt dir _ ->
+        let path = passwordFilePath dir
+         in [stagedRemoval path staged | staged <- maybeToList (svStaged survey)] <> [DeletePasswordFile path | removable (svFile survey)]
+      StoreUnplaced -> []
+    groups = [(pool, sid) | pool <- allPools, Just sid <- [Map.lookup pool (ourGroups survey)]]
+    directoryHandBack dir found owned = case found of
+      Just security | not (null owned), security == (storeDirectorySecurity (map snd owned), True) -> [HandBackStoreDirectory dir (map snd owned)]
       _ -> []
     stagedRemoval path (StagedFile identity) = DeleteStagedFile path identity
     stagedRemoval path StagedLinkOrDirectory = DeleteStagedEntry path
     poolRemoval pool =
       [RemoveDeny pool sid target | sid <- groupSids, target <- allDenyTargets, target `Map.member` psDenied surveyed]
         <> concat [comActions pool sid limit | sid <- groupSids, limit <- allComLimits]
-        <> [RevokeAllRights pool sid | sid <- groupSids]
         <> [DeleteAccount (Slot pool number) sid | (number, occupant) <- Map.toAscList (psAccounts surveyed), sid <- maybeToList (ourAccount occupant)]
         <> [RemoveNetworkRule (ourGroup (psGroup surveyed)) parts | pool == OrdinaryPool, Right rule <- [svNetwork survey], let parts = presentParts rule, not (isNoParts parts)]
-        <> [DeleteGroup pool sid | sid <- groupSids]
+        <> [RevokeAllRights pool sid | sid <- groupSids]
       where
         surveyed = poolSurvey pool survey
         groupSids = maybeToList (ourGroup (psGroup surveyed))
@@ -1470,19 +1629,39 @@ uninstallPlan file survey
       FileBlocked _ -> True
       _ -> False
 
--- | Why an uninstall is refused where the filtering engine cannot be asked,
--- which is the one way it removes the network rule: the machine holds the
--- ordinary pool's group or an account of it that is nova-nix's, which an
--- install made after the rule was there, so the rule may be.  A machine that
--- holds neither has no rule to remove, and an engine that is stopped does
--- not stop its uninstall.
+-- | Why an uninstall is refused.  Where a group of the build accounts is
+-- nova-nix's and the store it names has a directory that is not there or
+-- cannot be read: nothing shows whether the store still names the group, and
+-- a store named by mistake looks like that.  Where the filtering engine
+-- cannot be asked, which is the one way it removes the network rule: the
+-- ordinary pool's group or an account of it is nova-nix's, which an install
+-- made after the rule was there, so the rule may be.  That the group holds no
+-- right does not show it is not: an install undone that could not remove the
+-- rule still took its rights back, and Group Policy can take them.  A machine
+-- with neither has no rule to remove, and an engine that is stopped does not
+-- stop its uninstall.
 removalRefusal :: Survey -> Maybe Text
-removalRefusal survey = case svNetwork survey of
-  Left reason | svDomain survey /= DomainController && ruleKnown -> Just (reason <> "; start the Base Filtering Engine service and run uninstall again, since the filters of the network rule are removed through it")
-  _ -> Nothing
+removalRefusal survey
+  | svDomain survey == DomainController = Nothing
+  | otherwise = case (svStore survey, svNetwork survey) of
+      (StoreAt dir Nothing, _) | not (null owned) -> Just (storeUnreadable dir owned)
+      (_, Left reason) | ruleKnown -> Just (reason <> "; start the Base Filtering Engine service and run uninstall again, since the filters of the network rule are removed through it")
+      _ -> Nothing
   where
+    owned = [pool | pool <- allPools, Map.member pool (ourGroups survey)]
     ordinary = poolSurvey OrdinaryPool survey
     ruleKnown = isJust (ourGroup (psGroup ordinary)) || any (isJust . ourAccount) (Map.elems (psAccounts ordinary))
+
+-- | Why an uninstall is refused for a store whose directory is not there or
+-- cannot be read, given the directory and the pools whose groups are
+-- nova-nix's, which are the groups it would delete.
+storeUnreadable :: FilePath -> [AccountPool] -> Text
+storeUnreadable dir pools = "the store's directory " <> T.pack dir <> " is not there or cannot be read, so nothing shows whether the store still has entries for the " <> groups <> ", which an uninstall deletes; name the store the service serves, or make an empty directory there if the store is gone, and run uninstall again"
+  where
+    groups = case pools of
+      [_] -> "group " <> names
+      _ -> "groups " <> names
+    names = T.intercalate " and " (map poolName pools)
 
 -- | The principals the plan's filters of the network rule name, which the
 -- install shows, or none where the plan adds no filter.
@@ -1509,9 +1688,13 @@ describeStep (ResetAccount _ slot _ _ _) = "setting the password of the account 
 describeStep (DropAccount slot _) = "removing the account " <> slotName slot
 describeStep (ReplacePasswordFile file _) = "replacing the password file " <> T.pack file
 
+-- | What a change is, in a message.
+describeChange :: Change -> Text
+describeChange (Take action) = describeAction action
+describeChange (DeleteGroup pool _) = "removing the group " <> poolName pool
+
 -- | What an action is, in a message.
 describeAction :: Action -> Text
-describeAction (DeleteGroup pool _) = "removing the group " <> poolName pool
 describeAction (RevokeRights pool _ rights) = "taking the rights " <> T.intercalate ", " (map rightName rights) <> " from the group " <> poolName pool
 describeAction (RevokeAllRights pool _) = "taking every right from the group " <> poolName pool
 describeAction (RemoveDeny pool _ target) = "removing the entry that denies the group " <> poolName pool <> " creating in " <> denyTargetName target
@@ -1523,24 +1706,24 @@ describeAction (RestorePassword slot _ _) = "giving the account " <> slotName sl
 describeAction (KeepPassword file slot _) = "keeping the password of the account " <> slotName slot <> " in the password file " <> T.pack file
 describeAction (WritePasswordFile file _) = "putting back the password file " <> T.pack file
 describeAction (DeleteStagedFile file _) = "removing the new password file staged beside " <> T.pack file
-describeAction (DeleteStagedEntry file) = "removing the entry at the name of the new password file staged beside " <> T.pack file
+describeAction (DeleteStagedEntry file) = "removing the link or directory at " <> T.pack (stagedPath file) <> ", the name of the new password file staged beside " <> T.pack file
 describeAction (DeletePasswordFile file) = "removing the password file " <> T.pack file
 describeAction (RestoreConfigFolder folder _) = "putting back the owner and access list the system configuration folder " <> T.pack folder <> " had"
 describeAction (RestoreStoreDirectory dir _ _) = "putting back the owner, access list and label the store's directory " <> T.pack dir <> " had"
 describeAction (HandBackStoreDirectory dir _) = "taking the entries of the build accounts' groups and the label from the store's directory " <> T.pack dir
 
--- | Whether a failure of an action leaves the uninstall to go on, as the
--- failure to remove the password file or what is staged beside it does:
--- nothing else of the uninstall needs them gone, and every other action
--- removes what the next one needs found.  The look in a COM limit that holds
--- no descriptor is one too: no run again could find the entry there, so the
--- uninstall goes on and the failure says it is left.
-passedOver :: Action -> Bool
-passedOver (DeletePasswordFile _) = True
-passedOver (DeleteStagedFile _ _) = True
-passedOver (DeleteStagedEntry _) = True
-passedOver (LeaveComLimit {}) = True
-passedOver _ = False
+-- | Whether a failure of a change leaves the uninstall to go on, and what is
+-- said of what was left, to follow the failure.  The look in a COM limit that
+-- holds no descriptor does, since no run again could find the entry there,
+-- and so does the removal of a link or a directory at the name of the new
+-- password file, which holds no password and which the hand back walks as
+-- any other node of the store.  Every other change removes what the next one
+-- needs found, and the removal of a password file or a staged file stops the
+-- run before the store is handed back.
+passedOver :: Change -> Maybe Text
+passedOver (Take (LeaveComLimit {})) = Just ""
+passedOver (Take (DeleteStagedEntry _)) = Just leftToRemove
+passedOver _ = Nothing
 
 -- ---------------------------------------------------------------------------
 -- Carrying a plan out
@@ -1555,7 +1738,7 @@ passedOver _ = False
 -- could not be undone ('rolledBack', worded for what the steps change); the
 -- undos of the steps taken, the last first, where none fails.  The function
 -- that performs an action is the one that undoes.
-runSteps :: (Monad m) => Undoing -> Map AccountPool Sid -> (Progress -> Step -> m (Effect, Either Text ())) -> (Action -> m (Either Text ())) -> [Step] -> m (Either Text [Undo])
+runSteps :: (Monad m) => Undoing -> Map AccountPool Sid -> (Progress -> Step -> m (Effect, Either Text ())) -> (Change -> m (Either Text ())) -> [Step] -> m (Either Text [Undo])
 runSteps undoing initial perform act = go (Progress initial Nothing) []
   where
     go _ done [] = pure (Right (concat done))
@@ -1582,7 +1765,7 @@ runSteps undoing initial perform act = go (Progress initial Nothing) []
 -- SID failed: an entry or a right left behind on the SID of a group that is
 -- gone would belong to no one, so the group is left in place, and is said to
 -- be, with its SID and the failure that is the reason.
-unwind :: (Monad m) => (Action -> m (Either Text ())) -> [Undo] -> m [Text]
+unwind :: (Monad m) => (Change -> m (Either Text ())) -> [Undo] -> m [Text]
 unwind act = go []
   where
     go _ [] = pure []
@@ -1597,45 +1780,48 @@ type Stranded = [(Sid, Text)]
 -- | What is left of one undoing: what cannot be put back, what was kept in
 -- its place, and an action that failed, and the groups that are stranded
 -- after it.
-undoOne :: (Monad m) => (Action -> m (Either Text ())) -> Stranded -> Undo -> m ([Text], Stranded)
+undoOne :: (Monad m) => (Change -> m (Either Text ())) -> Stranded -> Undo -> m ([Text], Stranded)
 undoOne _ stranded (Irreversible reason) = pure ([reason], stranded)
 undoOne act stranded (Reverse action) = do
-  (problem, remaining) <- undoAction act stranded action
+  (problem, remaining) <- undoChange act stranded (Take action)
+  pure (maybeToList problem, remaining)
+undoOne act stranded (ReverseGroup pool sid) = do
+  (problem, remaining) <- undoChange act stranded (DeleteGroup pool sid)
   pure (maybeToList problem, remaining)
 undoOne act stranded (Retain action kept) = do
-  (problem, remaining) <- undoAction act stranded action
+  (problem, remaining) <- undoChange act stranded (Take action)
   pure (maybe [kept] pure problem, remaining)
 undoOne act stranded (ReverseOrRetain action fallback kept) = do
-  (problem, remaining) <- undoAction act stranded action
+  (problem, remaining) <- undoChange act stranded (Take action)
   case problem of
     Nothing -> pure ([], remaining)
     Just said -> do
       (fallenBack, afterFallback) <- undoOne act remaining (Retain fallback kept)
       pure (said : fallenBack, afterFallback)
 
--- | Take one action of an undo, and say what went wrong with it, if
+-- | Take one change of an undo, and say what went wrong with it, if
 -- anything, and which groups are stranded after it.  A deletion of a
--- stranded group is not taken.  An action that names a group's SID and
+-- stranded group is not taken.  A change that names a group's SID and
 -- fails strands the group, with the first failure that did.
-undoAction :: (Monad m) => (Action -> m (Either Text ())) -> Stranded -> Action -> m (Maybe Text, Stranded)
-undoAction act stranded action = case action of
+undoChange :: (Monad m) => (Change -> m (Either Text ())) -> Stranded -> Change -> m (Maybe Text, Stranded)
+undoChange act stranded change = case change of
   DeleteGroup pool sid | Just reason <- lookup sid stranded -> pure (Just (leftInPlace pool sid reason), stranded)
   _ -> do
-    outcome <- act action
+    outcome <- act change
     pure $ case outcome of
       Right () -> (Nothing, stranded)
-      Left cause -> (Just (describeAction action <> ": " <> cause), strand cause)
+      Left cause -> (Just (describeChange change <> ": " <> cause), strand cause)
   where
-    strand cause = case namedGroup action of
-      Just sid | isNothing (lookup sid stranded) -> (sid, describeAction action <> " failed: " <> cause) : stranded
+    strand cause = case namedGroup change of
+      Just sid | isNothing (lookup sid stranded) -> (sid, describeChange change <> " failed: " <> cause) : stranded
       _ -> stranded
 
--- | The SID of the group an action names: the group itself, and what is
+-- | The SID of the group a change names: the group itself, and what is
 -- kept in its name, its rights, the entries that deny it and the filters
 -- that block it.
-namedGroup :: Action -> Maybe Sid
-namedGroup action = case action of
-  DeleteGroup _ sid -> Just sid
+namedGroup :: Change -> Maybe Sid
+namedGroup (DeleteGroup _ sid) = Just sid
+namedGroup (Take action) = case action of
   RevokeRights _ sid _ -> Just sid
   RevokeAllRights _ sid -> Just sid
   RemoveDeny _ sid _ -> Just sid
@@ -1653,30 +1839,108 @@ namedGroup action = case action of
   RestoreStoreDirectory {} -> Nothing
   HandBackStoreDirectory {} -> Nothing
 
+-- | What is said of a group an uninstall keeps, as the reason it is kept and
+-- what to do to remove it: no store is named, so the store's directory and the
+-- registered paths below it may still name the group, and a run that names
+-- the store hands it back and removes the group.
+groupKeptReason :: Text
+groupKeptReason = "no store is named, so the store's directory and the paths registered in it may still have entries for the group, which a deleted group would leave naming nothing; nova-nix daemon uninstall --store DIR hands the store back, takes those entries off, and removes the group"
+
+-- | What an uninstall says of the group of a pool it keeps.
+keptGroupNote :: AccountPool -> Text
+keptGroupNote pool = "keeping the group " <> poolName pool <> ": " <> groupKeptReason
+
 -- | What is said of a group that is not deleted, given its pool, its SID
 -- and the failure that stands in the way.
 leftInPlace :: AccountPool -> Sid -> Text -> Text
 leftInPlace pool sid reason = "the group " <> poolName pool <> " (" <> sidText sid <> ") was left in place, because " <> reason
 
--- | Take the actions in order with the function that performs one.  A
--- failure of an action stops the run, which is the failure, with what it
--- was doing and what was passed over before it, and a run again takes the
--- rest, each action being no failure for what it removes being gone.  A
--- failure of an action that an uninstall passes over ('passedOver') does not
--- stop it: the run goes on, and says it at the end, as what was left.
-runActions :: (Monad m) => (Action -> m (Either Text ())) -> [Action] -> m (Either Text [Text])
+-- | Take the changes in order with the function that performs one.  A failure
+-- of a change stops the run, which is the failure, with what it was doing and
+-- what was passed over before it, and a run again takes the rest, each change
+-- being no failure for what it removes being gone already.  A failure of a
+-- change that an uninstall passes over ('passedOver') does not stop it: the
+-- run goes on, and says it at the end, as what was left, after what was
+-- passed over before.
+runActions :: (Monad m) => (Change -> m (Either Text ())) -> [Change] -> m (Either Text [Text])
 runActions act = go []
   where
     go left [] = pure (Right (reverse left))
-    go left (action : rest) = do
-      outcome <- act action
+    go left (change : rest) = do
+      outcome <- act change
       case outcome of
         Right () -> go left rest
-        Left cause
-          | passedOver action -> go (said cause : left) rest
-          | otherwise -> pure (Left (T.intercalate "; " (reverse (said cause : left))))
-      where
-        said cause = describeAction action <> ": " <> cause
+        Left cause -> case passedOver change of
+          Just after -> go (said change cause <> after : left) rest
+          Nothing -> pure (Left (T.intercalate "; " (reverse (said change cause : left))))
+    said change cause = describeChange change <> ": " <> cause
+
+-- | How far an uninstall that stopped had gone with the store it names.
+data HandBackStage
+  = -- | The store it names, if it names one, is as the service had it: it
+    -- stopped before the hand back began, or it names no store, so the
+    -- service can be started again.
+    HandBackNotBegun
+  | -- | The hand back had begun, so the store may be the user's, in whole or
+    -- in part.
+    HandBackBegun
+  deriving (Eq, Show)
+
+-- | Why an uninstall stopped.
+data UninstallStop = UninstallStop
+  { -- | How far it had gone with the store.
+    stopStage :: !HandBackStage,
+    -- | The failure, as a message.
+    stopCause :: !Text
+  }
+  deriving (Eq, Show)
+
+-- | What is said of a file that cannot be removed, to follow the failure.
+closeAndRunAgain :: Text
+closeAndRunAgain = "; the file is left in place, so close whatever holds it, or remove it, and run the uninstall again"
+
+-- | What is said of a link or directory at the name of the new password file
+-- that could not be removed, to follow the failure: it holds no password and
+-- is left for the user to remove.
+leftToRemove :: Text
+leftToRemove = "; it holds no password and is left in place, so remove it yourself"
+
+-- | Carry out an uninstall with the function that performs a change and the
+-- one that hands the store back, and say how many accounts it removed, how
+-- many nodes of the store it handed back and what it passed over, or why it
+-- stopped.  Where a store is named, its files go first, and a password file
+-- or a staged file that cannot be removed stops the run there, before
+-- anything of the store changes ('HandBackNotBegun'), with the file and what
+-- to do; a staged link or directory that cannot be removed is passed over
+-- and said.  Then the store is handed back, before anything of a pool is
+-- taken, and its failure says which store.  Then each pool's part, and last
+-- the groups the hand back took the entries of, deleted, or said to be kept
+-- where no store is named.  A failure stops the run, and a run again carries
+-- on.  This is where the order of the parts is, which the fields of
+-- t'Uninstall' do not say.
+runUninstall ::
+  (Monad m) =>
+  (Change -> m (Either Text ())) ->
+  (StoreHandBack preview -> m (Either Text Int)) ->
+  Uninstall preview ->
+  m (Either UninstallStop AccountsRemoval)
+runUninstall act handBack (Uninstall pools ending) = runExceptT $ case ending of
+  GroupsKept groups -> do
+    done <- stopping HandBackNotBegun (runActions act taken)
+    pure (removal 0 (done <> map (keptGroupNote . fst) groups))
+  GroupsDeleted store -> do
+    kept <- stopping HandBackNotBegun (fmap (first (<> closeAndRunAgain)) (runActions act (map Take (handBackFiles store))))
+    _ <- stopping HandBackBegun (runActions act (map Take (handBackFirst store)))
+    nodes <- ExceptT (handedBack store <$> handBack store)
+    done <- stopping HandBackBegun (runActions act (taken <> [DeleteGroup pool sid | (pool, sid) <- handBackGroups store]))
+    pure (removal nodes (kept <> done))
+  where
+    taken = map Take pools
+    removal = AccountsRemoval (length [() | DeleteAccount {} <- pools])
+    stopping stage = withExceptT (UninstallStop stage) . ExceptT
+    handedBack store outcome = case outcome of
+      Left cause -> Left (UninstallStop HandBackBegun ("handing back the store " <> T.pack (handBackStore store) <> ": " <> cause))
+      Right nodes -> Right nodes
 
 -- | What a run of steps changes, which is what a failure says it undid:
 -- the build accounts, or the system configuration folder.  The store handed
@@ -1723,10 +1987,12 @@ madeAccounts (Made counts _) = counts
 data AccountsRemoval = AccountsRemoval
   { -- | How many accounts it removed.
     removedAccounts :: !Int,
-    -- | What it passed over, each as a message: a password file, or a file
-    -- staged beside it, that could not be removed, and a COM limit whose
-    -- value is no descriptor to edit, which may hold the entry that denies
-    -- the group.
+    -- | How many nodes of the store it rewrote handing it back, none where
+    -- it handed none back.
+    handedBackNodes :: !Int,
+    -- | What it passed over, each as a message: a COM limit whose value is no
+    -- descriptor to edit, which may hold the entry that denies the group, and
+    -- a group it kept, with the reason and what to do to remove it.
     passedOverAccounts :: ![Text]
   }
   deriving (Eq, Show)
@@ -1795,16 +2061,17 @@ makeBuildAccounts :: Plan -> IO (Either Text Made)
 undoMade :: Made -> Text -> [Text] -> IO Text
 
 -- | Look at the machine and plan an uninstall, given the store's directory
--- where it is known ('uninstallPlan'), or say why it is refused
--- ('removalRefusal').  Nothing is changed, and the password file is not
--- read: the plan needs only that it can be removed, and the passwords stay
--- out of the uninstall's memory.  A failure of a call to Windows is thrown
--- as the error it is.
-planRemoval :: Maybe FilePath -> IO (Either Text [Action])
+-- where it is known ('uninstallPlan'), or say why it is refused.  Nothing is
+-- changed, and the password file is not read: the plan needs only that it can
+-- be removed, and the passwords stay out of the uninstall's memory.  A
+-- failure of a call to Windows is thrown as the error it is.
+planRemoval :: Maybe FilePath -> IO (Either Text (Uninstall ()))
 
--- | Take the actions of an uninstall, and say how many accounts it removed
--- and what it passed over, or what failed ('runActions').
-removeBuildAccounts :: [Action] -> IO (Either Text AccountsRemoval)
+-- | Carry out an uninstall that holds the preview of its hand back of the
+-- store ('runUninstall'): the hand back is made by @handStore@ of
+-- "Nix.Store.Access" with that preview, and the rest by the module's own
+-- calls, each failure of a call to Windows being the failure of its step.
+removeBuildAccounts :: Uninstall HandoverPlan -> IO (Either UninstallStop AccountsRemoval)
 
 -- | What the registry holds for a COM limit in a key of the local machine:
 -- a key or a value that is not there is 'LimitAbsent', and a value that is
@@ -1854,29 +2121,28 @@ checkBuildAccounts sizes store configPlaces = do
       pure (first joinRefusals (splitPlan (ourGroups survey) <$> installPlan file passwords survey))
 
 makeSystemConfig plan = do
-  outcome <- runSteps UndoingConfig Map.empty performStep performActionSafely (planConfig plan)
+  outcome <- runSteps UndoingConfig Map.empty performStep performChangeSafely (planConfig plan)
   pure (Made Map.empty <$> outcome)
 
 undoConfigMade (Made _ undos) cause
   | null undos = pure cause
-  | otherwise = rolledBack UndoingConfig cause <$> unwind performActionSafely undos
+  | otherwise = rolledBack UndoingConfig cause <$> unwind performChangeSafely undos
 
 makeBuildAccounts plan = do
-  outcome <- runSteps UndoingAccounts (planGroups plan) performStep performActionSafely (planSteps plan)
+  outcome <- runSteps UndoingAccounts (planGroups plan) performStep performChangeSafely (planSteps plan)
   pure (Made (accountCount (planSteps plan)) <$> outcome)
 
 undoMade (Made _ undos) cause leftovers = do
-  more <- unwind performActionSafely undos
+  more <- unwind performChangeSafely undos
   pure (rolledBack UndoingAccounts cause (leftovers <> more))
 
 planRemoval store = do
-  let file = passwordFilePath <$> store
-  survey <- surveyMachine IdentityOnly Nothing [] file store Nothing
-  pure (maybe (Right (uninstallPlan file survey)) Left (removalRefusal survey))
+  survey <- surveyMachine IdentityOnly Nothing [] (passwordFilePath <$> store) store Nothing
+  pure (uninstallPlan survey)
 
-removeBuildAccounts actions = do
-  outcome <- runActions performActionSafely actions
-  pure (AccountsRemoval (length [() | DeleteAccount _ _ <- actions]) <$> outcome)
+removeBuildAccounts = runUninstall performChangeSafely handingBack
+  where
+    handingBack store = either Left (first T.pack) <$> attempt (handStore (handBackPreview store) (FromService (handBackDropped store)) (stateDirectory (handBackStore store)))
 
 denyDirectory target = alloca $ \pathOut -> alloca $ \failedOut -> do
   code <- c_directory (directoryNumber target) pathOut failedOut
@@ -1890,8 +2156,11 @@ joinRefusals = T.intercalate "; " . NE.toList
 attempt :: IO a -> IO (Either Text a)
 attempt action = either (Left . failureText) Right <$> try action
 
-performActionSafely :: Action -> IO (Either Text ())
-performActionSafely = attempt . performAction
+-- | Carry out a change, a failure of a call to Windows being the failure of
+-- the change.
+performChangeSafely :: Change -> IO (Either Text ())
+performChangeSafely (Take action) = attempt (performAction action)
+performChangeSafely (DeleteGroup pool sid) = attempt (deleteGroup pool sid)
 
 -- | Give each of the accounts of each pool, as many as its size says, a
 -- password of its own.
@@ -2221,11 +2490,6 @@ takeBytes bytesOut lengthOut = do
 -- Changing the machine
 -- ---------------------------------------------------------------------------
 
--- | The name the new password file has in the state directory until it
--- replaces the old one, given the old one's name.
-stagedName :: FilePath -> FilePath
-stagedName name = name <> ".new"
-
 -- | Take one step, given what the steps before it left: what it did, once
 -- it had, and how it ended.
 performStep :: Progress -> Step -> IO (Effect, Either Text ())
@@ -2279,7 +2543,6 @@ performStep progress step = case step of
 
 performAction :: Action -> IO ()
 performAction action = case action of
-  DeleteGroup pool sid -> deleteGroup pool sid
   RevokeRights _ sid rights -> revokeRights sid rights
   RevokeAllRights _ sid -> revokeAllRights sid
   RemoveDeny _ sid target -> editDeny c_deny_remove sid target
@@ -2493,10 +2756,6 @@ removeFileEntry file name expected =
 removeStagedFile :: FilePath -> FileIdentity -> IO ()
 removeStagedFile file identity = removeFileEntry file (stagedName (takeFileName file)) (Just identity)
 
--- | Where the file staged beside the password file at the path is.
-stagedPath :: FilePath -> FilePath
-stagedPath file = takeDirectory file </> stagedName (takeFileName file)
-
 -- | The error of the calls on a staged file that finds a file that is not the
 -- one that was written (@NN_BUILD_NOT_STAGED_FILE@), which is an error of
 -- the library's own, read from @cbits\/nn_status.h@, where no other status
@@ -2638,9 +2897,9 @@ makeBuildAccounts _ = pure (Left notWindows)
 
 undoMade _ cause leftovers = pure (rolledBack UndoingAccounts cause leftovers)
 
-planRemoval _ = pure (Right [])
+planRemoval _ = pure (Right (Uninstall [] (GroupsKept [])))
 
-removeBuildAccounts _ = pure (Left notWindows)
+removeBuildAccounts _ = pure (Left (UninstallStop HandBackNotBegun notWindows))
 
 readLimit _ _ = ioError (userError (T.unpack notWindows))
 

@@ -369,9 +369,16 @@ installed, because nothing records who that was. It makes the install's
 checks of the account that runs it, of the root's entries, of every node
 and of the volume, but not its checks of the directories above the root or
 of the service's own check of a store, since nothing is handed to the
-service; a root that does not exist has nothing to hand back. It hands back the
-store the service's command line names, or the one `--store` names, which
-is how a store is handed back once its service is gone.
+service; a root that does not exist has nothing to hand back. A store
+directory that is not there or cannot be read is refused, though, where a
+group of the build accounts that an install made is still there (a domain
+controller has none), since nothing then shows whether the store still has
+entries for the groups. A store directory that is a link is refused for the
+same groups, since the hand back does not enter a link. It hands back the
+store the service's command line names, or the one `--store` names, which is
+how a store is handed back once its service is gone; nothing then records
+which store it served, so `--store` is taken as given, and another store that
+exists is handed back in its place.
 
 The service's token keeps SeChangeNotifyPrivilege and no other privilege;
 the daemon reads a client's identity from the pipe and acts as no client.
