@@ -61,7 +61,7 @@ import Foreign.C.Types (CInt (..))
 import Nix.Builder (BuildConfig (..), BuilderAdmission (..), BuilderRefusal (..))
 import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), ProcessPrivilege (..), buildUsersFor, defaultBuildUsersGroup)
 import Nix.Builder.Protection (NewPrivileges (..), SyscallFilter (..))
-import Nix.Builder.Sandbox (SandboxMode (..))
+import Nix.Builder.Sandbox (SandboxConfig (..), SandboxMode (..))
 import Nix.Builder.Settings (MachineDefaults (..), UserPool (..), settingsBuildConfig)
 import Nix.Builder.Timeout (BuildTimeouts (..))
 import Nix.CacheDirectory (cacheInfoFileName, cacheInfoText, directoryUrl)
@@ -2426,6 +2426,10 @@ testDaemonBuilds = withTestShell $ \shell -> do
                 `andThen` assertEqual "neither" (SyscallsUnfiltered, NewPrivilegesRefused) (chosen False False)
                 `andThen` assertEqual "allow-new-privileges alone" (SyscallsUnfiltered, NewPrivilegesAllowed) (chosen False True)
                 `andThen` assertEqual "both" (SyscallsFiltered, NewPrivilegesAllowed) (chosen True True),
+        runTest "pasta-path gives a build's sandbox the program it names, and empty, its default, none" $
+          let named path = scPastaPath (bcSandbox (settingsBuildConfig testDefaults OpeningsPerRun defaultNixConfig {ncPastaPath = path} defaultStoreDir))
+           in assertEqual "default" Nothing (named (ncPastaPath defaultNixConfig))
+                `andThen` assertEqual "named" (Just "/usr/bin/pasta") (named "/usr/bin/pasta"),
         runTest "a trusted client's extra-platforms replaces the machine's, its extra-extra-platforms adds to them, and an untrusted client's is refused with upstream's warning" $
           let current = Ops.ConnectionSettings (Proto.Verbosity 3) defaultNixConfig Nothing
               client overrides = Ops.ClientSettings False False False (Proto.Verbosity 3) 1 0 True Ops.unsetCores True (Map.fromList overrides)

@@ -6,7 +6,8 @@ description: >-
   capabilities there, unless a profile with a userns rule covers the
   program; upstream's own CI turns the restriction off instead.  The
   profile here covers the helper alone.  The step also installs a static
-  busybox for the builders' shell, mounts a tmpfs beneath a directory for
+  busybox for the builders' shell and passt, whose pasta connects a
+  fixed-output build under pasta-path, mounts a tmpfs beneath a directory for
   the test of a bind's submounts, makes a file root owns, in a directory
   the runner's user owns on the temporary directory's filesystem, for the
   test of an output holding another user's node, and a directory root
@@ -22,7 +23,7 @@ runs:
       run: |
         set -euo pipefail
         sudo apt-get update -qq
-        sudo apt-get install -y -qq --no-install-recommends busybox-static
+        sudo apt-get install -y -qq --no-install-recommends busybox-static passt
         helper=$(cabal list-bin exe:nova-nix-sandbox)
         profile="$RUNNER_TEMP/nova-nix-sandbox.apparmor"
         printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
@@ -40,6 +41,7 @@ runs:
         {
           echo "NOVA_NIX_TEST_SANDBOX_HELPER=$helper"
           echo "NOVA_NIX_TEST_BUSYBOX=$(command -v busybox)"
+          echo "NOVA_NIX_TEST_PASTA=$(command -v pasta)"
           echo "NOVA_NIX_TEST_SANDBOX_SUBMOUNT=$submount"
           echo "NOVA_NIX_TEST_FOREIGN_FILE=$foreign/owned-by-root"
           echo "NOVA_NIX_TEST_SEARCH_ONLY_DIR=$searchable"

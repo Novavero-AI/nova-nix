@@ -80,6 +80,33 @@ static int append_bind(struct buffer *buffer, const struct bind *bind)
         && append_token(buffer, flags);
 }
 
+/* The token a plan names a network namespace with. */
+static const char *network_token(enum plan_network network)
+{
+    switch (network) {
+    case PLAN_NETWORK_PRIVATE: return "private";
+    case PLAN_NETWORK_HOST: return "host";
+    case PLAN_NETWORK_PASTA: return "pasta";
+    case PLAN_NETWORK_UNCONNECTED: return "unconnected";
+    }
+    return "";
+}
+
+/* pasta's command line after a network of pasta: its count, then each
+ * token of it. */
+static int append_pasta_line(struct buffer *buffer, const struct plan *plan)
+{
+    size_t i;
+    if (plan->network != PLAN_NETWORK_PASTA)
+        return 1;
+    if (!append_token(buffer, "pasta") || !append_number(buffer, (unsigned long)plan->pasta_argc))
+        return 0;
+    for (i = 0; i < plan->pasta_argc; i++)
+        if (!append_token(buffer, plan->pasta_argv[i]))
+            return 0;
+    return plan->pasta_argv[plan->pasta_argc] == NULL;
+}
+
 static int render_linux(struct buffer *buffer, const struct plan *plan)
 {
     size_t i;
@@ -91,7 +118,8 @@ static int render_linux(struct buffer *buffer, const struct plan *plan)
           && append_number(buffer, plan->sandbox_gid) && append_token(buffer, "host-uid")
           && append_number(buffer, plan->host_uid) && append_token(buffer, "host-gid")
           && append_number(buffer, plan->host_gid) && append_token(buffer, "network")
-          && append_token(buffer, plan->private_network ? "private" : "host") && append_token(buffer, "drop-groups")
+          && append_token(buffer, network_token(plan->network)) && append_pasta_line(buffer, plan)
+          && append_token(buffer, "drop-groups")
           && append_token(buffer, plan->require_drop_groups ? "require" : "tolerate")
           && append_token(buffer, "system-calls") && append_token(buffer, plan->filter_syscalls ? "filtered" : "any")
           && append_token(buffer, "new-privileges")
