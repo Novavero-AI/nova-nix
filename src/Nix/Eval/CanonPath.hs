@@ -25,6 +25,7 @@
 module Nix.Eval.CanonPath
   ( canonPath,
     canonPathValue,
+    canonPathValueOn,
     canonBaseName,
     canonDirName,
   )
@@ -33,6 +34,8 @@ where
 import Data.Char (isAlpha)
 import Data.Text (Text)
 import qualified Data.Text as T
+import Nix.Host (Host (..), currentHost)
+import Nix.Store.Path (isAsciiLetter)
 import System.FilePath (isPathSeparator, pathSeparator)
 
 -- | The producer gate for path VALUES: a path value's text is its
@@ -41,39 +44,82 @@ import System.FilePath (isPathSeparator, pathSeparator)
 -- filesystem boundary.  (The same split git's object model makes: tree
 -- identity is slash-canonical, the working-tree boundary converts.)
 --
--- Folding is by 'isPathSeparator', so it is platform-correct with no
--- conditional: on POSIX a backslash is an ordinary file-name character
--- and passes through untouched - upstream's semantics - while on
--- Windows it is a separator and folds to @/@.  Every site that
--- produces a 'Nix.Eval.Types.VPath' from platform-tainted text (literal resolution,
--- base-dir joins, search-path entries) goes
--- through this gate; store-path text is canonical by construction.
+-- The rules are those of the host this binary runs on
+-- ('canonPathValueOn' 'currentHost').  Every site that produces a
+-- 'Nix.Eval.Types.VPath' from platform-tainted text (literal resolution,
+-- base-dir joins, search-path entries) goes through this gate; store-path
+-- text is canonical by construction.
 canonPathValue :: Text -> Text
-canonPathValue t = canonPath (if T.any needsFold t then T.map foldSeparator t else t)
+canonPathValue = canonPathValueOn currentHost
+
+-- | 'canonPathValue' under a host's rules, taken as an argument so that
+-- both hosts' are computed, and tested, on any host.
+--
+-- On 'PosixHost' only @\/@ separates, so a backslash is an ordinary
+-- file-name character, and a component spelled like a drive (the @C:@
+-- of @\/C:\/x@) is a name, as upstream reads both.  On
+-- 'WindowsHost' a backslash separates too and folds to @\/@, and a drive
+-- standing where a rooted path's first component stands is that drive's
+-- root: @\/. + \"C:\\\\x\"@ is @C:\/x@, the value nova-nix gives the same
+-- path made natively, and @\/. + \"C:\"@ is @C:\/@.  A @..@ then stops at
+-- that drive's root rather than climbing to the store drive's (@\/@).
+-- In rooted text, which a path value always is, a component spelled
+-- like a drive anywhere else is a name, as a drive leads a native path
+-- only at its start.  Relative text, which no path value is, is
+-- collapsed as 'canonPath' collapses it: a component spelled like a
+-- drive that its collapse leaves first leads the result (@x\/..\/C:\/y@
+-- is @C:\/y@).
+canonPathValueOn :: Host -> Text -> Text
+canonPathValueOn host t = collapse (== '/') '/' firstDrive (if T.any folds t then T.map slashed t else t)
   where
-    -- Copy only when a non-'/' separator is present: on POSIX
-    -- 'isPathSeparator' is '/' alone, so this is never, and the
-    -- common already-canonical path shares its text on Windows too.
-    needsFold c = isPathSeparator c && c /= '/'
-    foldSeparator c = if needsFold c then '/' else c
+    -- Copy only when a separator other than '/' is present: on POSIX
+    -- this is never, and the common already-canonical path shares its
+    -- text on Windows too.
+    folds c = case host of
+      PosixHost -> False
+      WindowsHost -> c == '\\'
+    slashed c = if folds c then '/' else c
+    firstDrive = case host of
+      PosixHost -> FirstDriveIsName
+      WindowsHost -> FirstDriveIsRoot
 
 -- | Canonicalize a path's text form.  See the module comment for the
--- algorithm and the separator-preservation guarantee.
+-- algorithm and the separator-preservation guarantee.  In rooted text a
+-- drive leads the result only where it leads the text: the @C:@ of
+-- @\/C:\/x@ is a name, so a name collapsed below a root stays below
+-- it.  Relative text keeps what its collapse leaves first, a component
+-- spelled like a drive among them (@.\/C:\/x@ is @C:\/x@).
 canonPath :: Text -> Text
-canonPath t
-  | T.null t = "."
-  | otherwise = assemble
+canonPath t = collapse isPathSeparator sep FirstDriveIsName t
   where
-    (drive, afterDrive) = splitDriveLetter t
-    (leadingSeps, body) = T.span isPathSeparator afterDrive
-    rooted = not (T.null leadingSeps)
     -- Preserve style: emit backslashes only when the input already uses the
     -- platform separator (Windows '\\').  On POSIX 'pathSeparator' is '/',
     -- so a literal backslash - an ordinary file-name character there - never
     -- flips the choice.
     sep = if T.any (== pathSeparator) t then pathSeparator else '/'
-    segments = filter (not . T.null) (splitOnSeparators body)
-    resolved = reverse (foldl' (collapseStep rooted) [] segments)
+
+-- | How a drive (@C:@) standing where a rooted path's first component
+-- stands reads.
+data FirstDrive
+  = -- | As a name, as any other component.
+    FirstDriveIsName
+  | -- | As that drive's root, which the path is then rooted at.
+    FirstDriveIsRoot
+
+-- | The collapse 'canonPath' and 'canonPathValueOn' share, given what
+-- separates components, the separator the result is written with, and
+-- how a drive where a rooted path's first component stands reads.
+collapse :: (Char -> Bool) -> Char -> FirstDrive -> Text -> Text
+collapse separates sep firstDrive t
+  | T.null t = "."
+  | otherwise = assemble
+  where
+    (leadingDrive, afterDrive) = splitDriveLetter t
+    (leadingSeps, body) = T.span separates afterDrive
+    rooted = not (T.null leadingSeps)
+    segments = filter (not . T.null) (T.split separates body)
+    Collapsed drive kept = foldl' (collapseStep firstDrive rooted) (Collapsed leadingDrive []) segments
+    resolved = reverse kept
     joined = T.intercalate (T.singleton sep) resolved
     rootTok = if rooted then T.singleton sep else ""
     assemble
@@ -93,23 +139,34 @@ splitDriveLetter t
       T.splitAt 2 t
   | otherwise = ("", t)
 
--- | One segment of the collapse fold; the accumulator holds resolved
--- segments in reverse.  A @..@ pops a real predecessor, drops at a root,
--- and is otherwise kept (a relative path may lead with @..@).
-collapseStep :: Bool -> [Text] -> Text -> [Text]
-collapseStep rooted acc segment = case segment of
-  "." -> acc
-  ".." -> case acc of
+-- | The collapse fold's state: the drive the path is rooted at, empty for
+-- none, and the segments resolved so far, last first.
+data Collapsed = Collapsed !Text ![Text]
+
+-- | One segment of the collapse fold.  A @..@ pops a real predecessor,
+-- drops at a root, and is otherwise kept (a relative path may lead with
+-- @..@).  Under 'FirstDriveIsRoot' a drive met where a rooted path with
+-- no drive would take its first component becomes the path's root, so
+-- @\/.\/C:@ and @\/x\/..\/C:@ are rooted at @C:@ as @\/C:@ is, and the
+-- result reads the same when it is collapsed again.
+collapseStep :: FirstDrive -> Bool -> Collapsed -> Text -> Collapsed
+collapseStep firstDrive rooted (Collapsed drive acc) segment = case segment of
+  "." -> Collapsed drive acc
+  ".." -> Collapsed drive $ case acc of
     [] -> [".." | not rooted]
     (top : below)
       | top == ".." -> ".." : acc
       | otherwise -> below
-  _ -> segment : acc
+  _
+    | FirstDriveIsRoot <- firstDrive, rooted, T.null drive, null acc, isDrive segment -> Collapsed segment []
+    | otherwise -> Collapsed drive (segment : acc)
 
--- | Split on platform path separators: both @\/@ and @\\@ on Windows, only
--- @\/@ on POSIX, where a backslash is an ordinary file-name character.
-splitOnSeparators :: Text -> [Text]
-splitOnSeparators = T.split isPathSeparator
+-- | Whether a component is a drive designator, an ASCII letter and a
+-- colon.
+isDrive :: Text -> Bool
+isDrive component
+  | Just (letter, ":") <- T.uncons component = isAsciiLetter letter
+  | otherwise = False
 
 -- | Last segment of a path - upstream @baseNameOf@.  Empty for a root or a
 -- trailing separator, which the caller treats as "no base name".

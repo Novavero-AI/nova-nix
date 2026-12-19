@@ -95,8 +95,17 @@ A path value is `/`-separated text, led by a drive such as `C:` when it
 names one. A rooted path with no drive, such as `/src/default.nix`,
 names that path on the store's drive, so it reads the same file whatever
 drive is current, and text under `/nix/store` resolves into the store
-directory. The evaluation policy checks the spelling the read then
-opens, so the path checked is the path read.
+directory. A drive where such a path's first component stands is that
+drive's root, so `/. + "C:\\x"` is `C:/x`, the value the path has when
+nova-nix makes it from a native spelling, and `/. + "C:"` is `C:/`. A
+component spelled like a drive anywhere else in a path value is a name,
+so `C:/D:/x` is read where Windows reads `C:\D:\x`, and a search path
+entry rooted with no drive, such as `-I /C:/x`, is read as a path value
+is. A link whose target is rooted and led by such a name (`\D:\x`) is
+left for Windows to resolve, as a link to a UNC path or a device is,
+and a volume mount point is a mount, entered as a directory. The
+evaluation policy checks the spelling the read then opens, so the path
+checked is the path read.
 
 A builder gets its derivation's strings with `/nix/store/` rewritten to
 the store's directory, so it sees an input as `C:\nix\store/<hash>-<name>`,

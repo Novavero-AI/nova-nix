@@ -29,6 +29,7 @@ module Nix.Eval.IO
     withEvalSession,
     nixPathSearchPath,
     resolveSearchPathRoots,
+    searchPathEntryText,
 
     -- * Source files
     ImportTarget (..),
@@ -184,7 +185,7 @@ import Nix.Eval.CThunk
     cthunkState,
   )
 import Nix.Eval.CallDepth (CallDepth, defaultMaxCallDepth, enterCallFrame, topLevelCallDepth)
-import Nix.Eval.CanonPath (canonBaseName, canonPathValue)
+import Nix.Eval.CanonPath (canonBaseName, canonPathValue, canonPathValueOn)
 import Nix.Eval.Context (contextRequest)
 import Nix.Eval.DirEntry (classifyPath, entryIsLink, listedEntries, statedEntries)
 import Nix.Eval.Policy
@@ -203,6 +204,7 @@ import Nix.Eval.Policy
     isAbsolutePath,
     isAllowedPath,
     isAllowedPrefix,
+    isLinkRead,
     isWithinAllowedPath,
     joinUnder,
     noAllowedPaths,
@@ -314,7 +316,7 @@ import Nix.Hash
     parseNarHash,
     sha256Digest,
   )
-import Nix.Host (currentHost)
+import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes, hostPathText)
 import Nix.Http
   ( Delivery (..),
@@ -816,7 +818,7 @@ locatedPath st = SP.qualifyPathText (esStoreDir st) . canonPathValue
 -- | A search path entry's path as a lookup reads it: made absolute against
 -- the working directory when it is relative, and collapsed, as upstream's
 -- @rootPath@ makes it (@absPath@), and on the store's drive when it is
--- rooted with none ('SP.qualifyPathText').  The bytes are kept, a byte
+-- rooted with none ('searchPathEntryText').  The bytes are kept, a byte
 -- with no UTF-8 reading included; bytes no host path holds are given back
 -- as they are.
 searchPathRootBytes :: SP.StoreDir -> BS.ByteString -> IO BS.ByteString
@@ -824,7 +826,27 @@ searchPathRootBytes storeDir path = do
   cwd <- OsDir.getCurrentDirectory
   pure (fromMaybe qualified (hostPathFromBytes qualified >>= hostPathBytes . absolutePath cwd))
   where
-    qualified = either (const path) (TE.encodeUtf8 . SP.qualifyPathText storeDir) (TE.decodeUtf8' path)
+    qualified = either (const path) (TE.encodeUtf8 . searchPathEntryText currentHost storeDir) (TE.decodeUtf8' path)
+
+-- | A search path entry's text before a relative one is made absolute,
+-- on the host given.  Upstream makes every entry a canonical absolute
+-- path, the form a path value has, so a rooted entry with no drive is
+-- read as a path value is ('locatedPath'): canonical ('canonPathValueOn'),
+-- so a drive where its first component stands is that drive's root, and
+-- then on the store's drive ('SP.qualifyPathText').  Any other entry is
+-- left to the host's own collapse: one led by a drive, a UNC or device
+-- path, which a path value cannot spell, and a relative one, which is
+-- made absolute first.
+searchPathEntryText :: Host -> SP.StoreDir -> Text -> Text
+searchPathEntryText host storeDir entry = case T.unpack (T.take 2 entry) of
+  [lead] | separates lead -> located
+  [lead, next] | separates lead, not (separates next) -> located
+  _ -> entry
+  where
+    separates c = case host of
+      PosixHost -> c == '/'
+      WindowsHost -> c == '/' || c == '\\'
+    located = SP.qualifyPathText storeDir (canonPathValueOn host entry)
 
 -- | Allow and resolve every search path root as the session starts under
 -- a restricting policy, as upstream's constructor does with each
@@ -2494,7 +2516,8 @@ linkAt :: BS.ByteString -> EvalIO (Maybe BS.ByteString)
 linkAt walked = statWalked hostLink walked >>= maybe (pure Nothing) (followedLink walked)
 
 -- | What a walk does with the link read at a path it has come to: a
--- target is followed, and what is no link is passed over.  A link whose
+-- target is followed, and what is no link is passed over, as is a link
+-- the walk leaves in place for the read to follow.  A link whose
 -- target the host holds in a form no bytes spell ('LinkUnspelled') is
 -- refused, naming the link: the walk cannot follow it and the host
 -- would, so passing over it would let the read that follows go where
@@ -2503,6 +2526,7 @@ followedLink :: BS.ByteString -> LinkRead -> EvalIO (Maybe BS.ByteString)
 followedLink walked = \case
   NoLink -> pure Nothing
   LinkTo target -> pure (Just target)
+  LinkInPlace -> pure Nothing
   LinkUnspelled -> throwEvalError ("the target of the symlink '" <> bytesToTextLossy walked <> "' has no UTF-8 form")
 
 -- | An lstat of the host path a walked path names through the store
@@ -2523,12 +2547,11 @@ statAt hostPath stat walked =
   EvalIO (liftIO (hostPath walked >>= maybe (pure (Right Nothing)) (try . stat)))
     >>= either (throwEvalError . prefixStatMessage hostTraversal (bytesToTextLossy walked)) pure
 
--- | Whether a link is at a walked path, as far as the host tells: one
--- whose lstat fails is not known to be a link.
+-- | Whether a link is at a walked path, as far as the host tells,
+-- whatever a walk does with its target ('isLinkRead'): one whose lstat
+-- fails is not known to be a link.
 linkIsAt :: SP.StoreDir -> BS.ByteString -> IO Bool
-linkIsAt storeDir walked = isLink <$> readableLink storeDir walked
-  where
-    isLink found = found `notElem` [Nothing, Just NoLink]
+linkIsAt storeDir walked = maybe False isLinkRead <$> readableLink storeDir walked
 
 -- | 'hostLink' of a walked path through the store mapping, as far as
 -- the host can be asked: a failed lstat tells of nothing there.
