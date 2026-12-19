@@ -547,6 +547,7 @@ import UserResources
     newSession,
     processSession,
     withCoreDumpsAllowed,
+    withDescriptorsPastFileLimit,
     withHangupIgnored,
     withPseudoTerminal,
     withUnixListener,
@@ -4110,6 +4111,14 @@ builderJobChild = do
 foreign import ccall unsafe "nova_test_job_limits"
   c_job_limits :: Ptr CULong -> IO CULong
 
+-- | Start ls on @\/dev\/fd@ as a builder whose kernel refuses close_range,
+-- writing its listing to the file named, from a child of this process
+-- that holds descriptors past its soft limit on open files: 1 once ls has
+-- listed, 0 where there is nothing to test, -1 where it failed
+-- ("close_range_refused.c").
+foreign import ccall safe "nova_test_list_without_close_range"
+  c_nova_test_list_without_close_range :: Ptr CChar -> IO CInt
+
 -- | An unsandboxed Windows builder runs in a job that ends a process at an
 -- unhandled exception, so Windows Error Reporting starts no WerFault.exe
 -- in the build, and that still ends its processes when it closes.  The
@@ -4173,10 +4182,11 @@ descendantDelaySeconds = 2
 
 -- | How an unsandboxed POSIX builder starts and ends, as upstream's child
 -- does: with no core dumps where its hard limit allows none to be kept,
--- its base name as its first argument, in a session of its own, with a
--- program that cannot be executed reported in the build log, a step of
--- its setup that failed said in upstream's words, and with what it
--- started ended once its log ends or an interrupt comes.
+-- its base name as its first argument, in a session of its own, with no
+-- descriptor of nova-nix's past its standard ones, a program that cannot
+-- be executed reported in the build log, a step of its setup that failed
+-- said in upstream's words, and with what it started ended once its log
+-- ends or an interrupt comes.
 testBuilderStartIO :: IO [Bool]
 testBuilderStartIO = do
   putStrLn "builder/start"
@@ -4220,6 +4230,10 @@ testBuilderStartIO = do
             if recorded then Just . BS8.unpack . BS8.strip <$> BS.readFile pidFile else pure Nothing
           inMarkerDir = bracket_ (forceRemoveIfExists markerDir *> createDirectoryIfMissing True markerDir) (forceRemoveIfExists markerDir)
           logFile = markerDir </> "build.log"
+          descriptorListing = Proc.proc "/bin/ls" ["/dev/fd/"]
+          -- What ls lists started with no descriptor past its standard
+          -- ones but its own.
+          listedAlone = (\(_, out, _) -> out) <$> Proc.readCreateProcessWithExitCode descriptorListing {Proc.close_fds = True} ""
       sequence
         [ runTestM "where the hard core limit is unlimited, a builder's soft limit is 0, whatever nova-nix's is" $ do
             raised <- withCoreDumpsAllowed (build (mkTestBuildDrv shell (outAt '1') "ulimit -c > $out"))
@@ -4245,6 +4259,41 @@ testBuilderStartIO = do
                 written <- BS.readFile (storePathToFilePath (stDir store) sp)
                 pure (assertEqual "its first argument" (Just (BS8.pack (takeFileName (T.unpack shell)))) (listToMaybe (BS8.words written)))
               BuildFailure msg code -> pure (failed (bytesText msg) code),
+          -- The builder executes ls in its place, so what ls lists past its
+          -- standard descriptors is its own, as it is for ls started with
+          -- every other descriptor closed.
+          runTestM "a builder holds no descriptor of nova-nix's past its standard ones, among them more than one listing names, numbered past the soft limit on open files" $ do
+            alone <- listedAlone
+            held <- withDescriptorsPastFileLimit $ \descriptors -> do
+              (_, inherited, _) <- Proc.readCreateProcessWithExitCode descriptorListing ""
+              result <- build (mkTestBuildDrv shell (outAt '8') "exec /bin/ls /dev/fd/ > $out")
+              listed <- case result of
+                BuildSuccess sp -> Right <$> BS.readFile (storePathToFilePath (stDir store) sp)
+                BuildFailure msg code -> pure (Left (failed (bytesText msg) code))
+              pure (descriptors, inherited, listed)
+            case held of
+              Nothing -> Pass <$ putStrLn "  SKIP  no descriptor can be held past the soft limit on open files here"
+              Just (_, _, Left failure) -> pure failure
+              Just (descriptors, inherited, Right listed) ->
+                pure $
+                  assertEqual "those a program started without closing them does not hold" [] (filter (`Set.notMember` Set.fromList (lines inherited)) (map show descriptors))
+                    `andThen` assertEqual "the builder's descriptors" (BS8.pack alone) listed,
+          -- Where the kernel refuses close_range, as before Linux 5.9 or
+          -- under a container's filter, the child that starts a builder
+          -- reads /proc/self/fd for the descriptors to close.  The test's
+          -- child refuses itself the call and starts ls as a builder
+          -- (close_range_refused.c).
+          runTestM "on Linux, a builder whose kernel refuses close_range holds no descriptor past its standard ones, among them more than one read of /proc/self/fd names, numbered past the soft limit on open files" $
+            if SI.os /= "linux"
+              then Pass <$ putStrLn "  SKIP  Linux only"
+              else inMarkerDir $ do
+                alone <- listedAlone
+                let listingFile = markerDir </> "listing"
+                started <- withCString listingFile c_nova_test_list_without_close_range
+                case started of
+                  1 -> assertEqual "the builder's descriptors" (BS8.pack alone) <$> BS.readFile listingFile
+                  0 -> Pass <$ putStrLn "  SKIP  this kernel takes no filter, or the hard limit on open files leaves no room for the descriptors"
+                  _ -> pure (Fail "the test's child could not start ls as a builder with close_range refused"),
           -- Upstream's child writes the error as its logger lays an error
           -- out: a red @error:@ lead, and the program and the system's
           -- text in magenta.

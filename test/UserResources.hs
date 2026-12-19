@@ -7,9 +7,10 @@
 -- @SIGHUP@ ignored, as a program started under @nohup@ has it;
 -- @SIGCONT@, which continues a stopped process; and the signals upstream
 -- takes as an interrupt, which the daemon's tests send it.  And what the tests of a
--- builder's start read: a process's session, and a soft limit on core
--- dumps a builder would inherit.  And the limit on open descriptors a
--- removal of a deep tree runs under.  Windows has no sessions,
+-- builder's start read: a process's session, a soft limit on core
+-- dumps a builder would inherit, and descriptors numbered past the soft
+-- limit on open files, which a builder must not.  And the limit on open
+-- descriptors a removal of a deep tree runs under.  Windows has no sessions,
 -- pseudo-terminals, signals or such limits, so those answer that there is
 -- none there, or run the action as it is.
 module UserResources
@@ -17,6 +18,7 @@ module UserResources
     processSession,
     withCoreDumpsAllowed,
     limitOpenDescriptors,
+    withDescriptorsPastFileLimit,
     withPseudoTerminal,
     withUnixListener,
     withHangupIgnored,
@@ -35,15 +37,18 @@ import qualified System.Process as Proc
 
 #if !defined(mingw32_HOST_OS)
 import qualified Control.Exception as Exception
+import Data.Either (isRight)
 import Data.Foldable (traverse_)
+import Data.Functor (void)
 import Data.Maybe (mapMaybe)
 import qualified System.Directory as Dir
-import System.Posix.IO (closeFd)
+import System.IO.Error (tryIOError)
+import System.Posix.IO (FdOption (CloseOnExec), OpenMode (ReadOnly), closeFd, defaultFileFlags, dupTo, openFd, queryFdOption)
 import System.Posix.Process (createSession, getProcessID)
 import System.Posix.Resource (Resource (ResourceCoreFileSize, ResourceOpenFiles), ResourceLimit (..), ResourceLimits (..), getResourceLimit, setResourceLimit)
 import System.Posix.Signals (Handler (Ignore), installHandler, sigCONT, sigHUP, sigINT, sigTERM, signalProcess)
 import System.Posix.Terminal (getSlaveTerminalName, openPseudoTerminal)
-import System.Posix.Types (CPid (..))
+import System.Posix.Types (CPid (..), Fd (..))
 import Text.Read (readMaybe)
 #endif
 
@@ -100,6 +105,52 @@ limitOpenDescriptors spare = do
   limits <- getResourceLimit ResourceOpenFiles
   setResourceLimit ResourceOpenFiles limits {softLimit = ResourceLimit limit}
   pure (Just limit)
+#endif
+
+-- | Run an action while this process holds descriptors on the null
+-- device, kept across an exec and numbered past its soft limit on open
+-- files, as ones opened before the limit was lowered are, given their
+-- numbers.  They are more than a builder's start lists at once on macOS,
+-- so a start that lists them once leaves some open.  While the action runs
+-- the soft limit is what it was, or the first of the numbers where it was
+-- higher; afterwards the descriptors are closed and the limit put back.
+-- Answers 'Nothing', running nothing, where the hard limit leaves no room
+-- for them or one of the numbers is already open, and on Windows, which
+-- has no such limit.
+withDescriptorsPastFileLimit :: ([Int] -> IO a) -> IO (Maybe a)
+#if defined(mingw32_HOST_OS)
+withDescriptorsPastFileLimit _ = pure Nothing
+#else
+withDescriptorsPastFileLimit action = do
+  limits <- getResourceLimit ResourceOpenFiles
+  taken <- or <$> mapM (fmap isRight . tryIOError . (`queryFdOption` CloseOnExec)) held
+  if taken || not (roomFor (hardLimit limits))
+    then pure Nothing
+    else
+      fmap Just . (`Exception.finally` setResourceLimit ResourceOpenFiles limits) . (`Exception.finally` mapM_ closeHeld held) $ do
+        softTo limits past
+        Exception.bracket (openFd "/dev/null" ReadOnly defaultFileFlags) closeFd (\opened -> mapM_ (dupTo opened) held)
+        softTo limits (lowered (softLimit limits))
+        action (map fromInteger numbers)
+  where
+    numbers = [first .. past - 1]
+    held = map (Fd . fromInteger) numbers
+    past = first + count
+    softTo limits soft = setResourceLimit ResourceOpenFiles limits {softLimit = ResourceLimit soft}
+    -- One the action closed, or a dup that never came, is no failure.
+    closeHeld = void . tryIOError . closeFd
+    roomFor (ResourceLimit hard) = hard >= past
+    roomFor ResourceLimitInfinity = True
+    roomFor ResourceLimitUnknown = False
+    lowered (ResourceLimit soft) = min soft first
+    lowered _ = first
+    -- Past the soft limit of 256 a macOS process usually starts with, and
+    -- far above the descriptors the suite holds.
+    first :: Integer
+    first = 1024
+    -- More than the 256 one listing of a builder's start names.
+    count :: Integer
+    count = 300
 #endif
 
 -- | Run an action given the name of a pseudo-terminal's device, which is
