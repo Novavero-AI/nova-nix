@@ -640,6 +640,80 @@
       ]
     },
     {
+      "description": "Adds the file, directory or symlink at `PATH` to the store, as the path its content address makes, and prints the store path, as `nix store add` does. The address hashes the NAR of what is at `PATH`, or with `--mode flat` the bytes of the file at `PATH`, as a flat fixed output's are hashed, or with `--mode text` a file's bytes as `builtins.toFile` hashes its text, with SHA-256 unless `--hash-algo` names another. A text's address is its SHA-256 hash, so `--mode text` with another algorithm is refused once `PATH` is read, where upstream stops on an assertion. The store path's name is `PATH`'s last component, which a `PATH` that ends in a separator does not have, unless `--name` gives one. A symlink at `PATH` is added as the symlink. A path the store already holds is left as it is, and nothing keeps the path from the garbage collector. With `--dry-run` it prints the store path and adds nothing. The algorithm is one of `md5`, `sha1`, `sha256` and `sha512`, and `blake3`, which upstream hashes with only under an experimental feature, is refused, since nova-nix does not hash with it. The store path is printed under the store's directory, as `build` prints an output. A `PATH` that cannot be opened is refused as upstream refuses it, as `opening file \"PATH\": REASON`, with `PATH` made absolute against the working directory, and a name a store path cannot have is refused in upstream's words once `PATH` is read. What is at `PATH` is refused, as upstream refuses it, when the archive made of it is one upstream's parser refuses, such as a directory holding a symlink with an empty target, which macOS makes, refused as `bad archive: NAR contains invalid symlink target`, though `store add --dry-run` prints its store path, as upstream's does. A store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, is refused before anything is read, when the store is opened directly to be added to. A store opened directly is opened before anything is read, as upstream's commands open theirs, so one that cannot be opened is refused first, with `store add --dry-run` too and before `store add-fixed` reads `ALGO`. Through a daemon (see `--store`) the daemon is asked whether it holds the store path and, when it does not, is sent the NAR with the store path's NAR hash and content address, as upstream's client sends them; a daemon that does not trust the client takes it, since the content address makes the store path. A directory or a symlink is refused under `--mode flat` and `--mode text`, as `'PATH' is not a regular file` and `file 'PATH' is a symlink`, where upstream hashes the files below a directory before its store refuses the add. `--mode git` is refused once `PATH` is read, where upstream makes the store path: with an algorithm other than `sha1` and `sha256` in upstream's words, and otherwise for the experimental feature it needs, which nova-nix does not implement. Each flag's value is read as the flag is, as upstream reads it, so the first value that is not valid is refused before anything after it is read.",
+      "examples": [
+        {
+          "arguments": [
+            "store",
+            "add",
+            "./dir"
+          ],
+          "command": "nova-nix store add ./dir",
+          "description": "Add a directory in the working directory to the store and print its store path.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "store",
+            "add",
+            "--dry-run",
+            "--mode",
+            "flat",
+            "--hash-algo",
+            "sha1",
+            "--name",
+            "renamed",
+            "./file"
+          ],
+          "command": "nova-nix store add --dry-run --mode flat --hash-algo sha1 --name renamed ./file",
+          "description": "Print the store path a file would be added at, its bytes hashed with SHA-1, under another name, and add nothing.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix store add",
+      "synopsis": [
+        {
+          "summary": "Add a file or directory to the store, and print its store path",
+          "usage": "nova-nix store add PATH"
+        }
+      ]
+    },
+    {
+      "description": "Adds each `PATH`, in the order given, to the store as the path the output of a fixed-output derivation of its name has when its hash is the hash of what is at `PATH` under `ALGO`, and prints each store path once it is added, as `nix-store --add-fixed` does. That is how a derivation whose output is a file nothing can download, such as the ones nixpkgs' `requireFile` makes, builds: once its file is added, the output is valid, and the derivation's builder, which only says where to get the file, does not run. The hash is of the bytes of the file at `PATH`, as `outputHashMode = \"flat\"` hashes an output, or with `--recursive` of its NAR, as `outputHashMode = \"recursive\"` does. The store path's name is `PATH`'s last component, the separators at its end left out. A path the store already holds is left as it is, and nothing keeps the path from the garbage collector; the first `PATH` refused stops the command, the ones before it added. The algorithm is one of `md5`, `sha1`, `sha256` and `sha512`, and `blake3`, which upstream hashes with only under an experimental feature, is refused, since nova-nix does not hash with it. The store path is printed under the store's directory, as `build` prints an output. A `PATH` that cannot be opened is refused as upstream refuses it, as `opening file \"PATH\": REASON`, with `PATH` made absolute against the working directory, and a name a store path cannot have is refused in upstream's words once `PATH` is read. What is at `PATH` is refused, as upstream refuses it, when the archive made of it is one upstream's parser refuses, such as a directory holding a symlink with an empty target, which macOS makes, refused as `bad archive: NAR contains invalid symlink target`, though `store add --dry-run` prints its store path, as upstream's does. A store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, is refused before anything is read, when the store is opened directly to be added to. A store opened directly is opened before anything is read, as upstream's commands open theirs, so one that cannot be opened is refused first, with `store add --dry-run` too and before `store add-fixed` reads `ALGO`. Through a daemon (see `--store`) the daemon is asked whether it holds the store path and, when it does not, is sent the NAR with the store path's NAR hash and content address, as upstream's client sends them; a daemon that does not trust the client takes it, since the content address makes the store path. Without `--recursive` a directory or a symlink is refused, as `'PATH' is not a regular file` and `file 'PATH' is a symlink`, where upstream hashes the files below a directory before its store refuses the add.",
+      "examples": [
+        {
+          "arguments": [
+            "store",
+            "add-fixed",
+            "sha256",
+            "./installer.exe"
+          ],
+          "command": "nova-nix store add-fixed sha256 ./installer.exe",
+          "description": "Add an installer that a `requireFile` derivation names by its SHA-256 hash, so that the derivation builds.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "store",
+            "add-fixed",
+            "--recursive",
+            "sha256",
+            "./src"
+          ],
+          "command": "nova-nix store add-fixed --recursive sha256 ./src",
+          "description": "Add a directory as the output of a fixed-output derivation that hashes its NAR with SHA-256.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix store add-fixed",
+      "synopsis": [
+        {
+          "summary": "Add files to the store as the outputs of fixed-output derivations, and print their store paths",
+          "usage": "nova-nix store add-fixed ALGO PATH..."
+        }
+      ]
+    },
+    {
       "description": "Deletes each `PATH`'s registration and its tree on disk, in the order given, and prints each one it deleted. Once it has deleted them all it removes each file of the store's `.links` directory that no path uses any more, as `nix-store --delete` does, and says so on stderr with `deleting unused links...` and `note: hard linking is currently saving SIZE`. A `PATH` is a store path, in full or as its base name, and an entry with only a registration or only a tree is deleted too. A path a root keeps, or that another valid path references, is refused, and the first refusal stops the command, so a path is named before the paths it references. A store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, is refused, and so is a delete opened directly where a daemon serves the store, which says to delete with `--store daemon`. Through a daemon (see `--store`) the paths go to the daemon in one request, as upstream's `nix store delete` sends them, and the daemon deletes each with the paths that reference it, which must be among those named; it prints each path the daemon deleted, in path order, and refuses, before asking, a `PATH` that is not a store path, which the daemon cannot name, and refuses, in upstream's words, a path that a root keeps or that a path not named references.",
       "examples": [
         {
@@ -2157,6 +2231,51 @@
       ]
     },
     {
+      "argument": "NAME",
+      "commands": [
+        "nova-nix store add"
+      ],
+      "description": "Name the store path `NAME`, in place of the last component of `PATH`",
+      "name": "--name",
+      "spellings": [
+        "-n",
+        "--name"
+      ]
+    },
+    {
+      "argument": "MODE",
+      "commands": [
+        "nova-nix store add"
+      ],
+      "description": "Hash what is added as `MODE` says: `nar`, its NAR (the default); `flat`, the bytes of a file; or `text`, a file's bytes as `builtins.toFile` hashes its text (`git`, which upstream takes under an experimental feature, is refused)",
+      "name": "--mode",
+      "spellings": [
+        "--mode"
+      ]
+    },
+    {
+      "argument": "ALGO",
+      "commands": [
+        "nova-nix store add"
+      ],
+      "description": "Hash with `ALGO`, one of `md5`, `sha1`, `sha256` (the default) and `sha512`",
+      "name": "--hash-algo",
+      "spellings": [
+        "--hash-algo"
+      ]
+    },
+    {
+      "argument": null,
+      "commands": [
+        "nova-nix store add-fixed"
+      ],
+      "description": "Hash the NAR of what is at each `PATH`, as a recursive fixed-output derivation's output is hashed, in place of a file's bytes",
+      "name": "--recursive",
+      "spellings": [
+        "--recursive"
+      ]
+    },
+    {
       "argument": null,
       "commands": [
         "nova-nix store gc"
@@ -2241,12 +2360,13 @@
     {
       "argument": null,
       "commands": [
+        "nova-nix store add",
         "nova-nix profile rollback",
         "nova-nix profile wipe-history",
         "nova-nix daemon install",
         "nova-nix daemon uninstall"
       ],
-      "description": "Say what the command would change, and change nothing",
+      "description": "Say what the command would change, and change nothing: for `store add`, print the store path it would add",
       "name": "--dry-run",
       "spellings": [
         "--dry-run"
@@ -2382,6 +2502,8 @@
         "nova-nix trust",
         "nova-nix derivation show",
         "nova-nix push",
+        "nova-nix store add",
+        "nova-nix store add-fixed",
         "nova-nix store delete",
         "nova-nix store gc",
         "nova-nix store optimise",

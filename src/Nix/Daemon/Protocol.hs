@@ -64,6 +64,7 @@ module Nix.Daemon.Protocol
     -- * Path info
     NarHash,
     narHashFromDigest,
+    narHashFinalize,
     narHashDigest,
     getNarHash,
     putNarHash,
@@ -203,6 +204,7 @@ import Nix.Key (Signature, parseSignature, renderSignature, sigBytes, sigKeyName
 import Nix.Refusal (refusalText)
 import Nix.Store.Path (StoreDir (..), StorePath, checkStorePathName, spName, storePathBasename, storePathFromBaseName, storePathNameUpstreamText, storePathToText)
 import qualified NovaCache.Base32 as Nix32
+import qualified NovaCache.Hash as Hash
 import Numeric (showHex)
 
 -- ---------------------------------------------------------------------------
@@ -526,6 +528,12 @@ narHashFromDigest :: ByteString -> Maybe NarHash
 narHashFromDigest digest
   | Just (BS.length digest) == hashAlgoBytes narHashAlgo = Just (NarHash digest)
   | otherwise = Nothing
+
+-- | The NAR hash a SHA-256 hash of a NAR, taken a chunk at a time, ends
+-- in, which is a SHA-256 digest's length.
+narHashFinalize :: Hash.HashContext -> NarHash
+narHashFinalize context = case Hash.hashFinalize context of
+  Hash.NixHash digest -> NarHash digest
 
 -- | A NAR hash's digest.
 narHashDigest :: NarHash -> ByteString

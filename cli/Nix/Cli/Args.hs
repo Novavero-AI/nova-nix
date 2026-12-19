@@ -27,6 +27,7 @@ module Nix.Cli.Args
     TrustFormat (..),
     ShownDerivations (..),
     PushArgs (..),
+    StoreAddArgs (..),
     ProfileSelection (..),
     RemoveSelection (..),
     RemoveMatcher (..),
@@ -51,12 +52,16 @@ import qualified Data.Text.Encoding as TE
 import Nix.Builder.Sandbox (SandboxMode (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.Listen (TrustOverride (..))
+import Nix.Daemon.Protocol (ContentAddressMethod (..))
 import Nix.Daemon.StoreChoice (StoreFlag (..))
 import Nix.Develop.Shell (EnvironmentBase (..), NameMatching, nameMatchingFor, sameVariable)
 import Nix.Eval.Print (XmlLocations (..))
+import Nix.Hash (FileIngestionMethod (..), parseHashAlgo, sha256Algo)
 import Nix.Host (currentHost)
 import Nix.Profile.Generation (Changes (..))
+import Nix.Refusal (Refusal)
 import Nix.SearchPath (NixPathFlag (..))
+import Nix.Store.Import (SourceMethod (..), parseSourceMethod)
 
 -- | Parsed CLI options.
 data CliOpts = CliOpts
@@ -187,6 +192,17 @@ data Command
     -- JSON laid out as the layout says.
     CmdDerivationShow !Target !(Maybe String) !ShownDerivations !JsonLayout
   | CmdPush !PushArgs
+  | -- | @store add@: add the file system object at a path to the store, as
+    -- the arguments say, or the refusal of the first flag value that is
+    -- not valid, which ends the command line there, as upstream refuses a
+    -- value as it reads the flag.  Some of its words depend on the
+    -- experimental features a configuration enables ('Refusal').
+    CmdStoreAdd !(Either Refusal StoreAddArgs)
+  | -- | @store add-fixed@: add the file system object at each path given,
+    -- as the command line spells it, under its base name, as the path the
+    -- algorithm given, as the command line spells it, makes of its bytes,
+    -- or under @--recursive@ of its NAR.
+    CmdStoreAddFixed !FileIngestionMethod !String ![String]
   | CmdStoreDelete ![String]
   | -- | @store gc@: collect, or with the flag only list the roots.
     CmdStoreGc !Bool
@@ -244,16 +260,18 @@ data Command
 
 -- | How a command's @--store@ flag sets the @store@ setting, which only a
 -- command that reaches a daemon makes use of.  @develop@, @print-dev-env@,
--- @derivation show@ and the profile commands that change a profile model
--- upstream's @nix@ command, whose flag is the one every setting has
--- ('SettingFlag').  The rest take it as a value alone ('ValueFlag'):
--- @eval@, @instantiate@ and @build@ model @nix-instantiate@ and
--- @nix-build@, whose flag does not mark the setting, and the others reach
--- no daemon or have no upstream command.
+-- @derivation show@, @store add@ and the profile commands that change a
+-- profile model upstream's @nix@ command, whose flag is the one every
+-- setting has ('SettingFlag').  The rest take it as a value alone
+-- ('ValueFlag'): @eval@, @instantiate@ and @build@ model @nix-instantiate@
+-- and @nix-build@, and @store add-fixed@ models @nix-store --add-fixed@,
+-- whose flag does not mark the setting, and the others reach no daemon or
+-- have no upstream command.
 storeFlagOf :: Command -> StoreFlag
 storeFlagOf (CmdDevelop {}) = SettingFlag
 storeFlagOf (CmdPrintDevEnv {}) = SettingFlag
 storeFlagOf (CmdDerivationShow {}) = SettingFlag
+storeFlagOf (CmdStoreAdd {}) = SettingFlag
 storeFlagOf (CmdProfileAdd {}) = SettingFlag
 storeFlagOf (CmdProfileRemove {}) = SettingFlag
 storeFlagOf (CmdEval {}) = ValueFlag
@@ -261,6 +279,7 @@ storeFlagOf (CmdInstantiate {}) = ValueFlag
 storeFlagOf (CmdBuild {}) = ValueFlag
 storeFlagOf (CmdTrust {}) = ValueFlag
 storeFlagOf (CmdPush {}) = ValueFlag
+storeFlagOf (CmdStoreAddFixed {}) = ValueFlag
 storeFlagOf (CmdStoreDelete {}) = ValueFlag
 storeFlagOf (CmdStoreGc {}) = ValueFlag
 storeFlagOf CmdStoreOptimise = ValueFlag
@@ -676,6 +695,46 @@ data PushArgs = PushArgs
 emptyPushArgs :: PushArgs
 emptyPushArgs = PushArgs Nothing Nothing Nothing Nothing False []
 
+-- | Arguments to @store add@: the path and the name as the command line
+-- spells them, and the method and the algorithm as the parser read them.
+data StoreAddArgs = StoreAddArgs
+  { -- | The path of what is added.
+    addArgPath :: !FilePath,
+    -- | @--name@ or @-n@: the name of the store path, in place of the
+    -- path's last component.
+    addArgName :: !(Maybe String),
+    -- | @--mode@: the method what is added is addressed by, @nar@ when
+    -- the flag is not given.
+    addArgMethod :: !SourceMethod,
+    -- | @--hash-algo@: the algorithm the content address hashes with, one
+    -- upstream knows and nova-nix hashes with, @sha256@ when the flag is
+    -- not given.
+    addArgHashAlgo :: !T.Text,
+    -- | @--dry-run@: whether the object at the path is added, or only the
+    -- store path an add would make printed.
+    addArgChanges :: !Changes
+  }
+  deriving (Eq, Show)
+
+-- | What @store add@'s command line has given so far: the path once it
+-- is given, and each flag's value, read as the flag is read, the value
+-- given later of a flag given twice taking the place of the earlier one,
+-- and the default of a flag not given.  Upstream's handlers parse and
+-- assign each value as they read it in the same way.
+data AddFlags = AddFlags
+  { afPath :: !(Maybe FilePath),
+    afName :: !(Maybe String),
+    afMethod :: !SourceMethod,
+    afHashAlgo :: !T.Text,
+    afChanges :: !Changes
+  }
+
+-- | What @store add@ starts from before its command line is read: no path,
+-- and the defaults of its flags, upstream's command's, a NAR hashed with
+-- SHA-256 and added to the store.
+noAddFlags :: AddFlags
+noAddFlags = AddFlags Nothing Nothing (AddressedBy (FixedMethod NarIngestion)) sha256Algo MakeChanges
+
 -- | Parse the command line.  A malformed invocation is an error, never a
 -- silent drop: an unknown or misspelled flag fails the parse, so nothing
 -- after it (a requested @--substituter@, say) is quietly discarded.  The
@@ -990,14 +1049,56 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goPush opts pushArgs (path : rest) =
       goPush opts (pushArgs {paPaths = paPaths pushArgs ++ [path]}) rest
     -- Sub-parser for store maintenance verbs.
-    goStore _ [] = Left "store: expected a subcommand (delete, gc, optimise)"
+    goStore _ [] = Left ("store: expected a subcommand (" ++ storeVerbs ++ ")")
     goStore opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goStore opts ("add" : rest) = goStoreAdd opts noAddFlags rest
+    goStore opts ("add-fixed" : rest) = goStoreAddFixed opts FlatIngestion [] rest
     goStore opts ("delete" : rest) = goStoreDelete opts [] rest
     goStore opts ("gc" : rest) = goStoreGc opts False rest
     -- Upstream's command takes the American spelling as well.
     goStore opts (word : rest)
       | word `elem` ["optimise", "optimize"] = goStoreOptimise opts rest
-    goStore _ (sub : _) = Left ("unknown store subcommand: " ++ sub ++ " (expected: delete, gc, optimise)")
+    goStore _ (sub : _) = Left ("unknown store subcommand: " ++ sub ++ " (expected: " ++ storeVerbs ++ ")")
+    storeVerbs = "add, add-fixed, delete, gc, optimise"
+    -- store add reads the command line in order, as upstream's command
+    -- does: a flag's value is parsed as the flag is read, and the first
+    -- that is refused ends the line there; and it takes one path,
+    -- refusing a second as it reads it, in upstream's words.
+    goStoreAdd opts flags []
+      | Just path <- afPath flags = Right opts {optCommand = CmdStoreAdd (Right (StoreAddArgs path (afName flags) (afMethod flags) (afHashAlgo flags) (afChanges flags)))}
+      | otherwise = Left "store add: name the path to add"
+    goStoreAdd opts _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goStoreAdd opts flags ("--store" : dir : rest) =
+      goStoreAdd (opts {optStore = Just dir}) flags rest
+    goStoreAdd opts flags (flag : name : rest)
+      | flag `elem` nameFlags = goStoreAdd opts flags {afName = Just name} rest
+    goStoreAdd opts flags ("--mode" : mode : rest) =
+      either (addRefused opts) (\method -> goStoreAdd opts flags {afMethod = method} rest) (parseSourceMethod (T.pack mode))
+    goStoreAdd opts flags ("--hash-algo" : algo : rest) =
+      either (addRefused opts) (const (goStoreAdd opts flags {afHashAlgo = T.pack algo} rest)) (parseHashAlgo (T.pack algo))
+    goStoreAdd opts flags ("--dry-run" : rest) =
+      goStoreAdd opts flags {afChanges = DryRun} rest
+    goStoreAdd _ _ [flag]
+      | flag `elem` valueFlags = Left (flag ++ " requires a value")
+    goStoreAdd _ _ (arg@('-' : _) : _) = Left ("unknown store add flag: " ++ arg)
+    goStoreAdd opts flags (path : rest)
+      | Nothing <- afPath flags = goStoreAdd opts flags {afPath = Just path} rest
+      | otherwise = Left ("store add: unexpected argument '" ++ path ++ "'")
+    addRefused opts refusal = Right opts {optCommand = CmdStoreAdd (Left refusal)}
+    -- store add-fixed takes its flags among its arguments, as nix-store
+    -- reads an operation's flags, and its first argument is the algorithm.
+    -- The arguments are gathered last first, and put in order at the end.
+    goStoreAddFixed opts method gathered [] = case reverse gathered of
+      [] -> Left "store add-fixed: first argument must be hash algorithm"
+      algo : paths -> Right opts {optCommand = CmdStoreAddFixed method algo paths}
+    goStoreAddFixed opts _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goStoreAddFixed opts method gathered ("--store" : dir : rest) =
+      goStoreAddFixed (opts {optStore = Just dir}) method gathered rest
+    goStoreAddFixed opts _ gathered ("--recursive" : rest) = goStoreAddFixed opts NarIngestion gathered rest
+    goStoreAddFixed _ _ _ [flag]
+      | flag `elem` valueFlags = Left (flag ++ " requires a value")
+    goStoreAddFixed _ _ _ (arg@('-' : _) : _) = Left ("unknown store add-fixed flag: " ++ arg)
+    goStoreAddFixed opts method gathered (arg : rest) = goStoreAddFixed opts method (arg : gathered) rest
     goStoreDelete opts paths []
       | null paths = Left "store delete: name at least one store path"
       | otherwise = Right opts {optCommand = CmdStoreDelete paths}
@@ -1222,11 +1323,15 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     secondsIn setting value = either (Left . ("error: " ++) . T.unpack) Right (Config.parseSecondsFlag setting (TE.encodeUtf8 (T.pack value)))
     -- Flags that consume the following argument as their value.
     valueFlags =
-      [extraFeaturesFlag, "-I", "--include", "--nix-path", "--extra-nix-path", "--store", "--substituter", "--trusted-key", "--exec-wrapper", "--expr", "--add-root", "--cache", "--key-file", "--secret-key-file", "--compression", "--profile", "--priority", "--regex", "--to", "--older-than", "--key-name", "--socket-path", "--build-accounts", "--fixed-output-accounts", "--timeout", "--max-silent-time"]
+      [extraFeaturesFlag, "-I", "--include", "--nix-path", "--extra-nix-path", "--store", "--substituter", "--trusted-key", "--exec-wrapper", "--expr", "--add-root", "--cache", "--key-file", "--secret-key-file", "--compression", "--profile", "--priority", "--regex", "--to", "--older-than", "--key-name", "--socket-path", "--build-accounts", "--fixed-output-accounts", "--timeout", "--max-silent-time", "--mode", "--hash-algo"]
         ++ attrFlags
         ++ outLinkFlags
+        ++ nameFlags
     -- Attribute selection, under both of upstream's spellings.
     attrFlags = ["-A", "--attr"]
+    -- The name store add gives a path, under both of upstream's
+    -- spellings.
+    nameFlags = ["-n", "--name"]
     -- The flags that give the lookup path entries: @-I@ and @--include@,
     -- and the two the @nix-path@ setting has.  Upstream takes a short
     -- flag's value attached to it (@-I./dir@ is @-I ./dir@) by expanding

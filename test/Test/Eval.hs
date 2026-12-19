@@ -13137,7 +13137,8 @@ fakeStore writes holds stop = do
           Right path -> Right path <$ modifyIORef' added (Set.insert path)
       ops =
         StoreOps
-          { soQueries =
+          { soOpen = pure (),
+            soQueries =
               StoreQueries
                 { sqValidPaths = \paths -> record (FakeQueried paths) >> Set.fromList <$> filterM held (Set.toList paths),
                   sqReferences = \_ -> pure (Right Set.empty),
@@ -13145,6 +13146,7 @@ fakeStore writes holds stop = do
                 },
             soAddEvalObjects = \objects -> Right () <$ (record FakeAdded >> modifyIORef' added (<> objectPaths objects)),
             soAddSourceTree = \_ _ _ -> pure (Left (untracedRefusal "a tree no test asked for")),
+            soAddSource = \_ -> pure (Left (untracedRefusal "an object no test asked for")),
             soBuild = \requests -> maybe (Right ()) Left stop <$ record (FakeBuilt requests),
             soEnsurePath = \path -> record (FakeEnsured path) >> held path <&> bool (Left (fakeEnsureRefusal path)) (Right ()),
             soCheck = \_ _ -> pure (Right ()),

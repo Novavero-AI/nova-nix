@@ -2,8 +2,9 @@
 {-# LANGUAGE RankNTypes #-}
 
 -- | The store a command works against, as a record of its operations:
--- what it holds, adding what an evaluation wrote, adding a tree by its
--- content, building, making a path valid, checking, and rooting an
+-- opening it, what it holds, adding what an evaluation wrote, adding a
+-- tree by its content, adding a file system object read for its content
+-- address, building, making a path valid, checking, and rooting an
 -- out-link, and whether evaluation writes its trees in the store's
 -- directory or hands each to the store ('EvalWrites').  A command runs
 -- over the record rather than an open t'Nix.Store.Handle.Store', so it
@@ -13,10 +14,11 @@
 -- 'Nix.Realise.RealiseEffects'.
 --
 -- 'withLocalStore' gives the operations of the store in a directory,
--- which it opens when an operation first needs it and closes once, when
--- the command is done with it.  'localQueries' answers what that store
--- holds for a session that only reads: it makes no store and writes no
--- row, though SQLite can make its wal-index files beside the database
+-- which it opens when an operation first needs it, or when the command
+-- opens it first ('soOpen'), and closes once, when the command is done
+-- with it.  'localQueries' answers what that store holds for a session
+-- that only reads: it makes no store and writes no row, though SQLite can
+-- make its wal-index files beside the database
 -- ('Nix.Store.DB.openStoreDBReadOnly').
 --
 -- In a store upstream Nix's database also manages, nova-nix holds no
@@ -52,7 +54,7 @@ where
 
 import Control.Concurrent.MVar (modifyMVarMasked, newMVar, swapMVar)
 import Control.Exception (bracket, catch, displayException)
-import Control.Monad (filterM)
+import Control.Monad (filterM, void)
 import Data.Bifunctor (bimap, first)
 import Data.ByteString (ByteString)
 import Data.Functor ((<&>))
@@ -72,6 +74,7 @@ import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addOutLinkRoot, addS
 import Nix.Store.Access (checkStateDirectory)
 import Nix.Store.CaseSensitive (probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
+import Nix.Store.Import (SourceAdd, importSourceAdd)
 import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Refusal (StoreRefusal, untracedRefusal)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
@@ -110,7 +113,17 @@ data Derivers
 
 -- | What a command reads from, writes to and builds in a store.
 data StoreOps m = StoreOps
-  { -- | What the store holds, asked through the same handle as the
+  { -- | Open the store, as upstream's command opens its store before it
+    -- reads anything of its own: the local store ('withLocalStore') opens
+    -- its handle here rather than when an operation first needs it, and
+    -- a store that cannot be opened fails this as it fails any
+    -- operation, with what the opening raised.  A local store upstream
+    -- Nix's database may also manage opens nothing here, since opening it
+    -- would make this store's database there.  A store reached through a
+    -- daemon asks the daemon nothing here, as upstream's client connects
+    -- only when an operation first needs the daemon.
+    soOpen :: !(m ()),
+    -- | What the store holds, asked through the same handle as the
     -- operations below, so a store that is not there yet is made by the
     -- first question.
     soQueries :: !(StoreQueries m),
@@ -144,6 +157,20 @@ data StoreOps m = StoreOps
     -- or why it was refused ('Nix.Store.addSourceTree'), under the lines
     -- of context a daemon's error carries.  A valid path is passed over.
     soAddSourceTree :: !(Text -> Set StorePath -> NAR.NarEntry -> m (Either StoreRefusal StorePath)),
+    -- | Add a file system object as the path its content address makes,
+    -- as 'Nix.Store.Import.readSourceAdd' read it, or say why the store
+    -- refused, under the lines of context a daemon's error carries.  A
+    -- path the store holds is passed over without the object being read
+    -- again, and another is made valid from the object's NAR, held to the
+    -- hash and size the read found and its tree to the content address.
+    -- The local store imports the NAR as it imports one it is handed
+    -- ('Nix.Store.Import.importSourceAdd'), and a store reached through a
+    -- daemon asks the daemon whether it holds the path and, when it does
+    -- not, sends it the NAR with what the read made of it.  An object that
+    -- can no longer be read is refused with the words of the access that
+    -- failed, and one that has come to hold an entry the walk refuses, such
+    -- as a FIFO, in the walk's words.
+    soAddSource :: !(SourceAdd -> m (Either StoreRefusal ())),
     -- | Realise each derivation for the outputs a request names, with the
     -- message and status of a build that stops.
     soBuild :: !([(StorePath, Set Text)] -> m (Either BuildStop ())),
@@ -239,13 +266,13 @@ madeAnotherPath made computed = "the store added '" <> storePathToText defaultSt
 -- ---------------------------------------------------------------------------
 
 -- | Run an action with the operations of the store in 'bcStoreDir'.  The
--- store is opened when an operation first needs it and closed once, when
--- the action ends, by returning or by an exception, so an action that
--- asks nothing of the store never opens it, and one handle serves every
--- operation ("Nix.Store.Handle" says why a process keeps one).  A build
--- and a check run under the configuration ('buildRequests',
--- 'checkStored'), whatever its 'bcMode' says.  The operations report
--- through the logger given.
+-- store is opened when an operation first needs it, or when the action
+-- opens it first ('soOpen'), and closed once, when the action ends, by
+-- returning or by an exception, so an action that asks nothing of the
+-- store never opens it, and one handle serves every operation
+-- ("Nix.Store.Handle" says why a process keeps one).  A build and a check
+-- run under the configuration ('buildRequests', 'checkStored'), whatever
+-- its 'bcMode' says.  The operations report through the logger given.
 --
 -- The store optimises each path it adds as the configuration says
 -- ('bcAutoOptimise').
@@ -253,9 +280,11 @@ madeAnotherPath made computed = "the store added '" <> storePathToText defaultSt
 -- An add, a build, a check or the rooting of an out-link in a store
 -- upstream Nix's database may also manage is refused before the store is
 -- opened, since opening it would make this store's database there
--- ("Nix.Store.Upstream").  Under 'RefuseSubstitution' a build there opens
--- nothing and refuses only what it would build ('realiseWithoutWriting'),
--- so a substitution is refused in upstream's read-only words first.  An
+-- ("Nix.Store.Upstream"); an add of a file system object there is refused
+-- whatever the store holds, and opening the store first opens nothing
+-- there.  Under 'RefuseSubstitution' a build there opens nothing and
+-- refuses only what it would build ('realiseWithoutWriting'), so a
+-- substitution is refused in upstream's read-only words first.  An
 -- ensure there opens nothing: a path whose tree is there is valid, and any
 -- other is refused for the store, since substituting it would register it
 -- there.  An add there answers the path of a tree present on disk only
@@ -276,7 +305,11 @@ withLocalStore logger config action = withOpenedOnFirstUse opening closeStore (a
     refusing = upstreamManagedRefusal ReplacesUpstreamPaths dir
     localOps useStore =
       StoreOps
-        { soQueries = queriesOf dir (\_ _ query -> useStore >>= query . stDB),
+        { soOpen =
+            refusing >>= \case
+              Nothing -> void useStore
+              Just _ -> pure (),
+          soQueries = queriesOf dir (\_ _ query -> useStore >>= query . stDB),
           soAddEvalObjects = \objects ->
             if nothingToAdd objects
               then pure (Right ())
@@ -286,6 +319,7 @@ withLocalStore logger config action = withOpenedOnFirstUse opening closeStore (a
               refusing >>= \case
                 Nothing -> useStore >>= \store -> addSourceTree store name refs entry
                 Just reason -> heldSourceTree dir reason name refs entry,
+          soAddSource = \add -> refusing >>= maybe (useStore >>= (`importSourceAdd` add)) (pure . Left . untracedRefusal),
           soBuild = \requests ->
             refusing >>= \case
               Nothing -> useStore >>= \store -> buildRequests config store requests

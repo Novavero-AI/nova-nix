@@ -116,9 +116,11 @@ inSession action = withEvalSession settings (const action)
     queries = StoreQueries {sqValidPaths = const (pure mempty), sqReferences = const (pure (Right mempty)), sqValidDerivers = const (pure (Right (Derivers mempty)))}
     ops =
       StoreOps
-        { soQueries = queries,
+        { soOpen = pure (),
+          soQueries = queries,
           soAddEvalObjects = const (pure (Left (untracedRefusal refusal))),
           soAddSourceTree = \_ _ _ -> pure (Left (untracedRefusal refusal)),
+          soAddSource = const (pure (Left (untracedRefusal refusal))),
           soBuild = const (pure (Left (BuildStop refusal 1))),
           soEnsurePath = const (pure (Left (BuildStop refusal 1))),
           soCheck = \_ _ -> pure (Left (BuildStop refusal 1)),

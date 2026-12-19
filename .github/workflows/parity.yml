@@ -15,13 +15,14 @@ name: Parity
 # through the generations upstream's does, that an optimisation and a
 # collection leave the store's hard links as upstream's do, that upstream's
 # client reaches nova-nix's daemon at a socket path too long for a socket
-# address, that `derivation show` prints the JSON upstream's does, that
-# `print-dev-env` and `develop` capture, print and enter the build
-# environment of a derivation as upstream's do, and, on the row of the Nix
-# the package set holds itself to, that both evaluators print the same
-# derivation graph for the package set that .github/nova-pkgs.json locks
-# and find its fetchurl to have the identity of upstream's
-# <nix/fetchurl.nix>.
+# address, that `store add` and `store add-fixed` add at the paths
+# upstream's adds do, directly and through upstream's daemon, that
+# `derivation show` prints the JSON upstream's does, that `print-dev-env`
+# and `develop` capture, print and enter the build environment of a
+# derivation as upstream's do, and, on the row of the Nix the package set
+# holds itself to, that both evaluators print the same derivation graph for
+# the package set that .github/nova-pkgs.json locks and find its fetchurl
+# to have the identity of upstream's <nix/fetchurl.nix>.
 #
 # Linux-only on purpose: it is the one place a real Nix exists to diff
 # against.  The "runs natively on Windows" claim is proven separately by the
@@ -350,6 +351,18 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/daemon-cases.sh
+
+      # Files and directories each side adds to a store of its own with
+      # store add and store add-fixed, and upstream's nix store add and
+      # nix-store --add-fixed, compared by the paths printed, the statuses
+      # and the last line of a refusal, and nova-nix's adds through
+      # upstream's nix-daemon, which must then hold each path as upstream's
+      # store does.  It reads nothing of the nixpkgs tree, so it runs
+      # whatever the evaluator cases found.
+      - name: store add and store add-fixed vs upstream Nix
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/store-cases.sh
 
   # The one context branch protection requires of this workflow, so that
   # bumping a matrix row leaves the required name unchanged.  A required

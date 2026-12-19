@@ -58,6 +58,7 @@ module Nix.Hash
     base64HashLen,
 
     -- * Hash spellings
+    sha256Algo,
     hashAlgoRefusal,
     parseHashAlgoOpt,
     parseHashAlgo,
@@ -354,6 +355,13 @@ base64HashLen n = 4 * ((n + 2) `div` 3)
 -- A hash read from text, in each spelling upstream accepts.
 -- ---------------------------------------------------------------------------
 
+-- | The name of SHA-256 among the algorithms 'parseHashAlgo' reads: the
+-- algorithm a NAR hash, a text's content address and a @source@ path hash
+-- with, and the one a content address is taken under when a command names
+-- none.
+sha256Algo :: Text
+sha256Algo = "sha256"
+
 -- | The name of the algorithm upstream hashes with once its
 -- @blake3-hashes@ experimental feature is on, which nova-nix does not
 -- implement.
@@ -636,7 +644,7 @@ fixedOutputReferences name algo method refs
 -- | Whether a fixed output hashed under the algorithm and method given
 -- has a @source@ path, which may name references: a NAR's SHA-256.
 sourceAddressed :: Text -> FileIngestionMethod -> Bool
-sourceAddressed algo method = method == NarIngestion && algo == "sha256"
+sourceAddressed algo method = method == NarIngestion && algo == sha256Algo
 
 -- | The path of a tree added by the SHA-256 of its NAR, @narDigest@, with
 -- the store paths it references: the path

@@ -102,6 +102,8 @@ data CommandName
   | TrustCommand
   | DerivationShowCommand
   | PushCommand
+  | StoreAddCommand
+  | StoreAddFixedCommand
   | StoreDeleteCommand
   | StoreGcCommand
   | StoreOptimiseCommand
@@ -191,6 +193,8 @@ commandWords name = case name of
   TrustCommand -> ["trust"]
   DerivationShowCommand -> ["derivation", "show"]
   PushCommand -> ["push"]
+  StoreAddCommand -> ["store", "add"]
+  StoreAddFixedCommand -> ["store", "add-fixed"]
   StoreDeleteCommand -> ["store", "delete"]
   StoreGcCommand -> ["store", "gc"]
   StoreOptimiseCommand -> ["store", "optimise"]
@@ -497,6 +501,32 @@ command name = case name of
                    []
                ]
       }
+  StoreAddCommand ->
+    CommandEntry
+      { commandForms = Form "PATH" "Add a file or directory to the store, and print its store path" :| [],
+        commandDescription =
+          "Adds the file, directory or symlink at `PATH` to the store, as the path its content address makes, and prints the store path, as `nix store add` does. The address hashes the NAR of what is at `PATH`, or with `--mode flat` the bytes of the file at `PATH`, as a flat fixed output's are hashed, or with `--mode text` a file's bytes as `builtins.toFile` hashes its text, with SHA-256 unless `--hash-algo` names another. A text's address is its SHA-256 hash, so `--mode text` with another algorithm is refused once `PATH` is read, where upstream stops on an assertion. The store path's name is `PATH`'s last component, which a `PATH` that ends in a separator does not have, unless `--name` gives one. A symlink at `PATH` is added as the symlink. A path the store already holds is left as it is, and nothing keeps the path from the garbage collector. With `--dry-run` it prints the store path and adds nothing. "
+            <> addedPathRules
+            <> " A directory or a symlink is refused under `--mode flat` and `--mode text`, as `'PATH' is not a regular file` and `file 'PATH' is a symlink`, where upstream hashes the files below a directory before its store refuses the add. `--mode git` is refused once `PATH` is read, where upstream makes the store path: with an algorithm other than `sha1` and `sha256` in upstream's words, and otherwise for the experimental feature it needs, which nova-nix does not implement. Each flag's value is read as the flag is, as upstream reads it, so the first value that is not valid is refused before anything after it is read.",
+        commandExamples =
+          Example "Add a directory in the working directory to the store and print its store path." ("store" :| ["add", "./dir"]) []
+            :| [ Example
+                   "Print the store path a file would be added at, its bytes hashed with SHA-1, under another name, and add nothing."
+                   ("store" :| ["add", "--dry-run", "--mode", "flat", "--hash-algo", "sha1", "--name", "renamed", "./file"])
+                   []
+               ]
+      }
+  StoreAddFixedCommand ->
+    CommandEntry
+      { commandForms = Form "ALGO PATH..." "Add files to the store as the outputs of fixed-output derivations, and print their store paths" :| [],
+        commandDescription =
+          "Adds each `PATH`, in the order given, to the store as the path the output of a fixed-output derivation of its name has when its hash is the hash of what is at `PATH` under `ALGO`, and prints each store path once it is added, as `nix-store --add-fixed` does. That is how a derivation whose output is a file nothing can download, such as the ones nixpkgs' `requireFile` makes, builds: once its file is added, the output is valid, and the derivation's builder, which only says where to get the file, does not run. The hash is of the bytes of the file at `PATH`, as `outputHashMode = \"flat\"` hashes an output, or with `--recursive` of its NAR, as `outputHashMode = \"recursive\"` does. The store path's name is `PATH`'s last component, the separators at its end left out. A path the store already holds is left as it is, and nothing keeps the path from the garbage collector; the first `PATH` refused stops the command, the ones before it added. "
+            <> addedPathRules
+            <> " Without `--recursive` a directory or a symlink is refused, as `'PATH' is not a regular file` and `file 'PATH' is a symlink`, where upstream hashes the files below a directory before its store refuses the add.",
+        commandExamples =
+          Example "Add an installer that a `requireFile` derivation names by its SHA-256 hash, so that the derivation builds." ("store" :| ["add-fixed", "sha256", "./installer.exe"]) []
+            :| [Example "Add a directory as the output of a fixed-output derivation that hashes its NAR with SHA-256." ("store" :| ["add-fixed", "--recursive", "sha256", "./src"]) []]
+      }
   StoreDeleteCommand ->
     CommandEntry
       { commandForms = Form "PATH..." "Remove store paths, refused while a root or another valid path keeps them" :| [],
@@ -727,6 +757,12 @@ foundRefusal = "A value that is not a derivation, a set or a list, such as a str
 pathTargets :: Text
 pathTargets = "A value that is a path names the store path its copy to the store has, under the name `source`. A value that is a string names what its context holds, which must be exactly one element, a store path or an output of a derivation, and the string must be that path as upstream spells it: a context of another size fails with `string 'S' has N entries in its context. It should only have exactly one entry`, one that stands for a derivation's whole closure with a message saying that is not supported, and a string that is not the path with a message that names the one it should be. The derivation an output of a derivation names is that derivation."
 
+-- | What the reference says of the paths @store add@ and @store add-fixed@
+-- add: how they read them, what they print, what they refuse, and how
+-- they add through a daemon.
+addedPathRules :: Text
+addedPathRules = "The algorithm is one of `md5`, `sha1`, `sha256` and `sha512`, and `blake3`, which upstream hashes with only under an experimental feature, is refused, since nova-nix does not hash with it. The store path is printed under the store's directory, as `build` prints an output. A `PATH` that cannot be opened is refused as upstream refuses it, as `opening file \"PATH\": REASON`, with `PATH` made absolute against the working directory, and a name a store path cannot have is refused in upstream's words once `PATH` is read. What is at `PATH` is refused, as upstream refuses it, when the archive made of it is one upstream's parser refuses, such as a directory holding a symlink with an empty target, which macOS makes, refused as `bad archive: NAR contains invalid symlink target`, though `store add --dry-run` prints its store path, as upstream's does. A store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, is refused before anything is read, when the store is opened directly to be added to. A store opened directly is opened before anything is read, as upstream's commands open theirs, so one that cannot be opened is refused first, with `store add --dry-run` too and before `store add-fixed` reads `ALGO`. Through a daemon (see `--store`) the daemon is asked whether it holds the store path and, when it does not, is sent the NAR with the store path's NAR hash and content address, as upstream's client sends them; a daemon that does not trust the client takes it, since the content address makes the store path."
+
 -- ---------------------------------------------------------------------------
 -- Flags
 -- ---------------------------------------------------------------------------
@@ -787,6 +823,10 @@ data FlagName
   | KeyFileFlag
   | SecretKeyFileFlag
   | CompressionFlag
+  | AddNameFlag
+  | AddModeFlag
+  | HashAlgoFlag
+  | AddRecursiveFlag
   | PrintRootsFlag
   | KeyNameFlag
   | ProfileFlag
@@ -967,6 +1007,14 @@ flag name = case name of
     long "secret-key-file" (Just "PATH") "File holding the secret key that signs a `file://` cache's narinfos (required there)" pushOnly
   CompressionFlag ->
     long "compression" (Just "KIND") ("Artifact packaging (" <> pushCompressionValues <> "; default none)") pushOnly
+  AddNameFlag ->
+    short 'n' "name" (Just "NAME") "Name the store path `NAME`, in place of the last component of `PATH`" storeAddOnly
+  AddModeFlag ->
+    long "mode" (Just "MODE") "Hash what is added as `MODE` says: `nar`, its NAR (the default); `flat`, the bytes of a file; or `text`, a file's bytes as `builtins.toFile` hashes its text (`git`, which upstream takes under an experimental feature, is refused)" storeAddOnly
+  HashAlgoFlag ->
+    long "hash-algo" (Just "ALGO") "Hash with `ALGO`, one of `md5`, `sha1`, `sha256` (the default) and `sha512`" storeAddOnly
+  AddRecursiveFlag ->
+    long "recursive" Nothing "Hash the NAR of what is at each `PATH`, as a recursive fixed-output derivation's output is hashed, in place of a file's bytes" (CommandFlag (StoreAddFixedCommand :| []))
   PrintRootsFlag ->
     long "print-roots" Nothing "List the roots as `LINK -> PATH` and delete nothing" (CommandFlag (StoreGcCommand :| []))
   KeyNameFlag ->
@@ -982,7 +1030,7 @@ flag name = case name of
   OlderThanFlag ->
     long "older-than" (Just "AGE") "Delete only the generations older than `AGE`, `N` days written `Nd`, keeping the newest of them" (CommandFlag (ProfileWipeHistoryCommand :| []))
   DryRunFlag ->
-    long "dry-run" Nothing "Say what the command would change, and change nothing" (CommandFlag (ProfileRollbackCommand :| [ProfileWipeHistoryCommand, DaemonInstallCommand, DaemonUninstallCommand]))
+    long "dry-run" Nothing "Say what the command would change, and change nothing: for `store add`, print the store path it would add" (CommandFlag (StoreAddCommand :| [ProfileRollbackCommand, ProfileWipeHistoryCommand, DaemonInstallCommand, DaemonUninstallCommand]))
   RecursiveFlag ->
     short 'r' "recursive" Nothing "Print every derivation in the derivation's closure too: through its input derivations and through the references of its input sources" derivationShowOnly
   JsonFlag ->
@@ -1004,7 +1052,7 @@ flag name = case name of
   FixedOutputAccountsFlag ->
     long "fixed-output-accounts" (Just "M") ("Make `M` build accounts for fixed-output builds, `nixfod1` to `nixfodM`, a whole number from 1 to " <> T.pack (show maxSlotCount) <> " (default " <> T.pack (show (unSlotCount defaultFixedOutputSlotCount)) <> ")") (CommandFlag (DaemonInstallCommand :| []))
   StoreFlag ->
-    long "store" (Just "STORE") "Use `STORE`: `auto`, the default, which opens the store directly when its `.nova-nix` directory can be read and written and otherwise goes through the daemon when its socket, or on Windows its pipe, is there; `daemon`, the daemon at its default address; `unix://PATH`, the daemon at that socket, or on Windows `unix://\\\\.\\pipe\\NAME`, that pipe; `local`, the platform store, opened directly; or a store directory, a path with a path separator in it (`./store` for one in the working directory, since a word on its own is refused, as upstream refuses it), which is the store itself, opened directly. Overrides the `store` setting and `NIX_REMOTE`. `daemon` serves a store it opens itself, so it reads this flag alone, and `daemon install` and `daemon uninstall` take the store the service is for, so all three take `auto` or `local` for the platform store or a store directory. A store that holds paths, none of them under the directory it is opened at, is refused" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, PushCommand, StoreDeleteCommand, StoreGcCommand, StoreOptimiseCommand, ProfileAddCommand, ProfileRemoveCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, KeyGenerateSecretCommand, KeyConvertSecretToPublicCommand, DaemonCommand, DaemonInstallCommand, DaemonUninstallCommand]))
+    long "store" (Just "STORE") "Use `STORE`: `auto`, the default, which opens the store directly when its `.nova-nix` directory can be read and written and otherwise goes through the daemon when its socket, or on Windows its pipe, is there; `daemon`, the daemon at its default address; `unix://PATH`, the daemon at that socket, or on Windows `unix://\\\\.\\pipe\\NAME`, that pipe; `local`, the platform store, opened directly; or a store directory, a path with a path separator in it (`./store` for one in the working directory, since a word on its own is refused, as upstream refuses it), which is the store itself, opened directly. Overrides the `store` setting and `NIX_REMOTE`. `daemon` serves a store it opens itself, so it reads this flag alone, and `daemon install` and `daemon uninstall` take the store the service is for, so all three take `auto` or `local` for the platform store or a store directory. A store that holds paths, none of them under the directory it is opened at, is refused" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, PushCommand, StoreAddCommand, StoreAddFixedCommand, StoreDeleteCommand, StoreGcCommand, StoreOptimiseCommand, ProfileAddCommand, ProfileRemoveCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, KeyGenerateSecretCommand, KeyConvertSecretToPublicCommand, DaemonCommand, DaemonInstallCommand, DaemonUninstallCommand]))
   HelpFlag ->
     long "help" Nothing "Print the commands, flags and settings, and exit" GlobalFlag
   VersionFlag ->
@@ -1018,6 +1066,7 @@ flag name = case name of
     buildOnly = CommandFlag (BuildCommand :| [])
     instantiateOnly = CommandFlag (InstantiateCommand :| [])
     pushOnly = CommandFlag (PushCommand :| [])
+    storeAddOnly = CommandFlag (StoreAddCommand :| [])
     developOnly = CommandFlag (DevelopCommand :| [])
     derivationShowOnly = CommandFlag (DerivationShowCommand :| [])
     daemonOnly = CommandFlag (DaemonCommand :| [])
