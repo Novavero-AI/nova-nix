@@ -76,7 +76,7 @@ import Nix.Logger (BuildLogDisplay (..), Level (..), Logger (logBuildDisplay), p
 import Nix.Push (computeClosure)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
-import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockedPathOf, locksDirName, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, narParseErrorText, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, signRegistration, specificStillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
+import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockedPathOf, locksDirName, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, narParseRefusal, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, signRegistration, specificStillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
 import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, buildersGrantMessage, configFileDistrust, configNodeRefusals, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, inspectConfigEntry, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
@@ -1791,6 +1791,18 @@ testStoreImports = withTestShell $ \shell -> do
           contents <- traverse (const (BS.readFile (storePathToFilePath dir sp))) outcome
           valid <- isValid store sp
           pure (assertEqual "the imported file, the next chunk, valid" (Right "contents", "the next message", True) (contents, next, valid)),
+      -- Upstream's parser refuses an empty target and one holding NUL with
+      -- one error, which its import gives under no line of context.
+      runTestM "a NAR holding a symlink whose target is empty or holds NUL is refused in upstream's words, and nothing is written" $
+        inStore $ \store -> do
+          let refusedTarget (hash, target) = do
+                let sp = at hash "linked"
+                    nar = NAR.serialise (NAR.NarDirectory [("l", NAR.NarSymlink target)])
+                outcome <- importWith store SignaturesNotRequired (claimFor sp nar) nar
+                written <- onDisk sp
+                valid <- isValid store sp
+                pure (assertEqual "outcome" (Left (untracedRefusal "bad archive: NAR contains invalid symlink target")) outcome `andThen` assertEqual "written, valid" (False, False) (written, valid))
+          foldr andThen Pass <$> traverse refusedTarget [("d", ""), ("e", "a\NULb")],
       runTestM "an unsigned NAR of an input-addressed path is refused, and nothing is written" $
         inStore $ \store -> do
           let sp = at "a" "unsigned"
@@ -4322,20 +4334,21 @@ testNarKnownAnswer = do
           Right entry
             | NAR.serialise entry == narSpecVector -> Pass
             | otherwise -> Fail "spec vector round-trips to different bytes"
-          Left err -> Fail ("spec vector rejected: " <> narParseErrorText err),
-      -- A symlink target the parser refuses is reported by what is wrong
-      -- with it, in the words the streaming unpack shows too.
-      runTest "deserialise's refusal of an invalid symlink target is reported by what is wrong with it" $
-        let refusal entry = either narParseErrorText (const "accepted") (NAR.deserialise (NAR.serialise entry))
+          Left err -> Fail (narParseRefusal "spec vector rejected: " err),
+      -- Upstream refuses an empty symlink target and one holding NUL with
+      -- one error, which no place that reads an archive adds words to.
+      runTest "a refused symlink target is reported in upstream's words, whatever the target and the place" $
+        let refusal entry = either (narParseRefusal "the place: ") (const "accepted") (NAR.deserialise (NAR.serialise entry))
          in assertEqual
               "reported refusals"
-              ["empty NAR symlink target", "NAR symlink target holds NUL: \"a\\NULb\""]
+              (replicate 2 "bad archive: NAR contains invalid symlink target")
               (refusal <$> [NAR.NarSymlink "", NAR.NarSymlink "a\NULb"]),
-      runTestM "a malformed archive is reported in the parser's description, whatever it says" $ do
+      runTestM "a malformed archive is reported in the parser's description after the place's words, whatever they say" $ do
         result <-
           QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll (QC.listOf QC.arbitraryASCIIChar) $ \description ->
-              narParseErrorText (NAR.NarMalformed description) QC.=== T.pack description
+            QC.forAll (QC.listOf QC.arbitraryASCIIChar) $ \place ->
+              QC.forAll (QC.listOf QC.arbitraryASCIIChar) $ \description ->
+                narParseRefusal (T.pack place) (NAR.NarMalformed description) QC.=== T.pack place <> T.pack description
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       -- The empty-input SHA-256 in nix-base32: pins digest, alphabet, and
       -- bit order against the value real Nix computes.

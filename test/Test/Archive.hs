@@ -668,6 +668,7 @@ testFetchTarballIO = do
   write "git" (BL.fromStrict gitArchive)
   write "two.tar.gz" (GZip.compress (archiveOf [directory "a", file "a/f" "f\n", directory "b", file "b/g" "g\n"]))
   write "dotgit.tar" (archiveOf [directory "pkg", directory "pkg/.git", file "pkg/.git/config" "x\n"])
+  write "emptylink.tar" (archiveOf [directory "pkg", file "pkg/f" "x\n", symlink "pkg/l" ""])
   write "three.tar.gz" (GZip.compress (archiveOf [file "small" "abc", file "big" "0123456789", file "last" "z"]))
   write "linked.tar.gz" (GZip.compress (archiveOf [file "f" "abcdef", hardLink "l1" "f", hardLink "l2" "f"]))
   write "folded.tar" (archiveOf [directory "pkg", file "pkg/Makefile" "upper\n", file "pkg/makefile" "lower\n", executable "pkg/run" "#!/bin/sh\n"])
@@ -757,6 +758,10 @@ testFetchTarballIO = do
           refusedAs ("tarball \"" <> pathText (root </> "plain-directory") <> "\" is a directory, not a file.") (fetchOf (root </> "plain-directory")),
         runTestM "a tarball holding a name upstream's tree builder refuses is refused in its words" $
           refusedAs (fetchMessage (treeBuilderRefusal ".git")) (fetchOf (root </> "dotgit.tar")),
+        -- Upstream's restore of the tree refuses a link with an empty target
+        -- as its parser refuses one in any archive.
+        runTestM "a tarball holding a symlink with an empty target is refused in upstream's words" $
+          refusedAs "bad archive: NAR contains invalid symlink target" (fetchOf (root </> "emptylink.tar")),
         runTestM "an unpacked archive's files are numbered blobs under the scratch directory" $ do
           let scratch = root </> "scratch"
           createDirectoryIfMissing True scratch

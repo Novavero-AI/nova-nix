@@ -273,7 +273,7 @@ library
     -- (ExecBitFromMode or ExecBitFromPath), which Nix.Store.ExecBit
     -- builds its serialise options from, and whose NAR parser refuses
     -- with a NarParseError (NarMalformed or NarInvalidSymlinkTarget),
-    -- which Nix.Store.narParseErrorText renders.
+    -- which Nix.Store.narParseRefusal words.
     , nova-cache:{nova-cache, xz, zstandard, bzip2} >= 0.15 && < 0.16
     -- 1.6.8 is the first whose OpenExtHandle holds the process and its
     -- job alone, the job a Windows builder's limit is set on
