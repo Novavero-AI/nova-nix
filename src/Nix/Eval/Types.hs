@@ -192,6 +192,7 @@ import Nix.Eval.Symbol (Symbol (..), invalidSymbolId, symbolIntern, symbolText)
 import Nix.Expr.Types (CaptureInfo (..), Expr (..), NixAtom (..))
 import Nix.Fetch.Archive (FetchFailure)
 import Nix.Fetch.Input (TarballUrl)
+import Nix.Fetch.WorkTree (WorkTreeFiles)
 import Nix.Logger (Level (..))
 import Nix.Parser (ParsedSource)
 import Nix.Store.Path (BadStorePath, StorePath, badStorePathText, defaultStoreDir, storePathToText)
@@ -1707,6 +1708,15 @@ class (MonadCData m) => MonadEval m where
   -- since the fetch reads the repository whatever that policy allows.
   isBareGitRepository :: Text -> m Bool
 
+  -- | Add the tree of a Git work tree to the store under the name, as
+  -- upstream's git fetcher reads one: the directory at the path as the
+  -- host's file system holds it, past the evaluation's path policy as
+  -- 'isBareGitRepository' reads it, with the paths below it the listing
+  -- takes ('Nix.Fetch.WorkTree.admission'), each as it is on disk.  The
+  -- store path is allowed, as every fetcher's result is, and returned
+  -- with the SHA-256 digest of the tree's NAR.
+  copyWorkTreeToStore :: Text -> WorkTreeFiles -> Text -> m (Text, ByteString)
+
   -- | Whether a regular file carries the executable bit (NAR encodes it).
   isExecutableFile :: Text -> m Bool
 
@@ -2090,6 +2100,7 @@ instance MonadEval PureEval where
   copyPathToStore _ _ _ _ _ = throwEvalError "builtins.path: not available in pure evaluation"
   narHashOfPath _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
   isBareGitRepository _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
+  copyWorkTreeToStore _ _ _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
   isExecutableFile _ = throwEvalError "builtins.path: not available in pure evaluation"
   setExecutableFile _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
   lookupFetchCache _ = pure Nothing

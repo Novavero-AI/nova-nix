@@ -189,6 +189,7 @@ library
     Nix.Fetch.Tar
     Nix.Fetch.Tree
     Nix.Fetch.Url
+    Nix.Fetch.WorkTree
     Nix.Fetch.Zip
     Nix.Flake.Ref
     Nix.Flake.Registry

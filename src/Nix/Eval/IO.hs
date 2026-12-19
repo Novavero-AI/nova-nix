@@ -299,6 +299,7 @@ import Nix.Fetch.FileUrl (fileUrlRead, fileUrlRefusalDetail)
 import Nix.Fetch.Input (Input (..), InputContext (..), Scheme (..), TarballUrl, tarballParsedUrl, tarballUrl, tarballUrlText)
 import Nix.Fetch.Tree (Blob, Tree, treeNarBytes, treeNarHash, withTreeNarSource)
 import Nix.Fetch.Url (isZipUrl, resolvePseudoUrl, runChecked)
+import Nix.Fetch.WorkTree (Admission (..), WorkTreeFiles (..), admission)
 import Nix.Flake.Ref (FlakeRef (..))
 import Nix.Flake.Registry
   ( RegistryEntry,
@@ -1669,6 +1670,14 @@ instance MonadEval EvalIO where
     repository <- there (T.unpack path)
     worked <- there (T.unpack path </> ".git")
     pure (repository && not worked)
+
+  -- Read once, so the address and the hash are of one tree.
+  copyWorkTreeToStore root files name = do
+    caseHack <- readCaseHack root
+    entry <- workTreeEntry caseHack root files
+    let nar = NAR.serialise entry
+    storePath <- storeNar Fetched name Set.empty Nothing entry nar
+    pure (storePath, sha256Digest nar)
 
   isExecutableFile path = do
     accessPath path
@@ -3084,56 +3093,100 @@ serialiseSource reach path caseHack resolved = do
         HostSource -> False
   if checked && not (isWithinAllowedPath allowed located)
     then wrapIO (OP.encodeFS resolved) >>= ancestorTree allowed (0 :: Int) located path
-    else nothingLeftOut <$> wholeTree path resolved
+    else nothingLeftOut <$> wholeSourceTree caseHack path resolved
   where
     nothingLeftOut entry = (entry, False)
-    wholeTree shown file = do
-      isLink <- sourceIO StatPath shown (Dir.pathIsSymbolicLink file)
-      isFile <- wrapIO (Dir.doesFileExist file)
-      let walk = ExecBit.serialiseFromPath caseHack file
-      if not isLink && isFile then sourceIO ReadFile shown walk else wrapIO walk
     -- A directory only an ancestor of an allowed path, its entries listed
     -- by the bytes they are named with, in their order, and checked
     -- against the allow list (@checked@, the path as the list holds it)
     -- by the names on disk, as upstream's filtering @readDirectory@ checks
     -- them, then named in the archive as @dumpPath@ names them
-    -- (archive.cc): the case-hack suffix removed when the case hack is on,
-    -- the first name it makes one with an earlier refused, and each
-    -- refused 'narMaxDepth' levels below the root.  A name with no
-    -- UTF-8 form (an unpaired surrogate on Windows), which no allowed path
-    -- can hold, is left out.
+    -- ('archivedNames'), and each refused 'narMaxDepth' levels below the
+    -- root.  A name with no UTF-8 form (an unpaired surrogate on Windows),
+    -- which no allowed path can hold, is left out.
     ancestorTree allowed depth checked shown dir = do
       when (depth >= narMaxDepth) $
         throwEvalError ("path '" <> shown <> "' exceeds maximum NAR directory depth of " <> T.pack (show narMaxDepth))
       isLink <- sourceIO StatPath shown (OsDir.pathIsSymbolicLink dir)
       isDirectory <- wrapIO (OsDir.doesDirectoryExist dir)
       if isLink || not isDirectory
-        then nothingLeftOut <$> (wrapIO (OP.decodeFS dir) >>= wholeTree shown)
+        then nothingLeftOut <$> (wrapIO (OP.decodeFS dir) >>= wholeSourceTree caseHack shown)
         else do
           names <- sourceIO ReadDirectory shown (OsDir.listDirectory dir)
           let below parent bytes = parent <> "/" <> TE.decodeUtf8Lenient bytes
               kept = sortOn fst [(bytes, name) | name <- names, Just bytes <- [hostPathBytes name], isAllowedPath allowed (below checked bytes)]
-          archived <- either throwEvalError pure (archiveNames shown kept)
+          archived <- either throwEvalError pure (archivedNames caseHack shown kept)
           children <- forM archived $ \(entryName, (bytes, name)) -> do
             let child = dir OP.</> name
                 childChecked = below checked bytes
                 childShown = below shown bytes
             (entry, leftOut) <-
               if isWithinAllowedPath allowed childChecked
-                then nothingLeftOut <$> (wrapIO (OP.decodeFS child) >>= wholeTree childShown)
+                then nothingLeftOut <$> (wrapIO (OP.decodeFS child) >>= wholeSourceTree caseHack childShown)
                 else ancestorTree allowed (depth + 1) childChecked childShown child
             pure ((entryName, entry), leftOut)
           pure (NAR.NarDirectory (map fst children), length kept /= length names || any snd children)
-    archiveNames shown kept = case caseHack of
-      NAR.CaseHackDisabled -> Right [(bytes, entry) | entry@(bytes, _) <- kept]
-      NAR.CaseHackEnabled -> Map.toAscList <$> foldM unhacked Map.empty kept
-      where
-        unhacked seen entry@(bytes, _) =
-          let name = fst (BS.breakSubstring NAR.caseHackSuffix bytes)
-           in case Map.lookup name seen of
-                Just (earlier, _) -> Left ("file name collision between '" <> onDisk earlier <> "' and '" <> onDisk bytes <> "'")
-                Nothing -> Right (Map.insert name entry seen)
-        onDisk bytes = shown <> "/" <> TE.decodeUtf8Lenient bytes
+
+-- | The whole tree at a source path, its root lstat'ed first as upstream's
+-- dump of a tree begins: a regular file's only access is its read, so a
+-- failure there is the read's, and a failure below a directory keeps
+-- GHC's text until nova-cache's walk names the access that failed.
+wholeSourceTree :: NAR.CaseHack -> Text -> FilePath -> EvalIO NAR.NarEntry
+wholeSourceTree caseHack shown file = do
+  isLink <- sourceIO StatPath shown (Dir.pathIsSymbolicLink file)
+  isFile <- wrapIO (Dir.doesFileExist file)
+  let walk = ExecBit.serialiseFromPath caseHack file
+  if not isLink && isFile then sourceIO ReadFile shown walk else wrapIO walk
+
+-- | The entries a walk keeps of the directory shown, by the bytes they
+-- are named with on disk and in their order, each under the name its
+-- archive gives it as upstream's dump names an entry: the case-hack
+-- suffix removed when the case hack is on, and the first name that makes
+-- the same as an earlier one refused.
+archivedNames :: NAR.CaseHack -> Text -> [(BS.ByteString, a)] -> Either Text [(BS.ByteString, (BS.ByteString, a))]
+archivedNames caseHack shown kept = case caseHack of
+  NAR.CaseHackDisabled -> Right [(bytes, entry) | entry@(bytes, _) <- kept]
+  NAR.CaseHackEnabled -> Map.toAscList <$> foldM unhacked Map.empty kept
+  where
+    unhacked seen entry@(bytes, _) =
+      let name = fst (BS.breakSubstring NAR.caseHackSuffix bytes)
+       in case Map.lookup name seen of
+            Just (earlier, _) -> Left ("file name collision between '" <> onDisk earlier <> "' and '" <> onDisk bytes <> "'")
+            Nothing -> Right (Map.insert name entry seen)
+    onDisk bytes = shown <> "/" <> TE.decodeUtf8Lenient bytes
+
+-- | The tree of a Git work tree as upstream's git fetcher reads one, from
+-- the host's file system past the access checks: below its root, each
+-- entry the listing takes ('admission'), by the bytes it is named with on
+-- disk and in their order, named in the archive as 'archivedNames' names
+-- it.  A submodule is an empty directory whatever is on disk there.  A
+-- tracked file is read whole as it is on disk, with the executable bit
+-- git's index records where the platform keeps none of its own
+-- ('ExecBit.recordedExecutable').  A directory on the way to one is
+-- walked for the entries it leads to, unless it is a symlink or no
+-- directory on disk, which is then read whole as it is, and is refused
+-- 'narMaxDepth' levels below the root.  The root itself is read as the
+-- directory it is or a symlink to it names.
+workTreeEntry :: NAR.CaseHack -> Text -> WorkTreeFiles -> EvalIO NAR.NarEntry
+workTreeEntry caseHack root files = wrapIO (OP.encodeFS (T.unpack root)) >>= directory (0 :: Int) [] root
+  where
+    directory depth below shown dir = do
+      when (depth >= narMaxDepth) $
+        throwEvalError ("path '" <> shown <> "' exceeds maximum NAR directory depth of " <> T.pack (show narMaxDepth))
+      names <- sourceIO ReadDirectory shown (OsDir.listDirectory dir)
+      let kept = sortOn fst [(bytes, (name, taken)) | name <- names, Just bytes <- [hostPathBytes name], Just taken <- [admission files (below ++ [bytes])]]
+      archived <- either throwEvalError pure (archivedNames caseHack shown kept)
+      fmap NAR.NarDirectory $
+        forM archived $ \(entryName, (bytes, (name, taken))) ->
+          (,) entryName <$> entry (depth + 1) (below ++ [bytes]) (shown <> "/" <> TE.decodeUtf8Lenient bytes) (dir OP.</> name) taken
+    entry depth path shown file taken = case taken of
+      MountPoint -> pure (NAR.NarDirectory [])
+      TrackedPath -> ExecBit.recordedExecutable (Set.member path (wtfExecutable files)) <$> whole shown file
+      LeadingPath -> do
+        isLink <- sourceIO StatPath shown (OsDir.pathIsSymbolicLink file)
+        isDirectory <- wrapIO (OsDir.doesDirectoryExist file)
+        if isLink || not isDirectory then whole shown file else directory depth path shown file
+    whole shown file = wrapIO (OP.decodeFS file) >>= wholeSourceTree caseHack shown
 
 -- | Whether a directory lists an entry, by its name, as upstream's
 -- filtering accessor lists them (@FilteringSourceAccessor::readDirectory@
