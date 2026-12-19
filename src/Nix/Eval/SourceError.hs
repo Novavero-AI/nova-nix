@@ -43,6 +43,7 @@ import Foreign.C.Error (Errno (..), eACCES, eLOOP, eNOTDIR, ePERM)
 import Foreign.C.Types (CInt (..))
 import GHC.IO.Exception (IOException (..))
 import Nix.Eval.Policy (joinComponents, pathComponents)
+import Nix.Host (currentHost)
 import System.IO.Error (isDoesNotExistError, isEOFError)
 import qualified System.Info
 
@@ -160,7 +161,7 @@ refusedSearch err = errnoOf err `elem` [Just eACCES, Just ePERM]
 unsearchedMessage :: Traversal -> Reach -> Text -> Text -> IOException -> Text
 unsearchedMessage traversal reach path refused err
   | traversal == PathOpen && stated == refused = statingMessage stated err
-  | otherwise = openingDirectory (joinComponents (dropLast (pathComponents stated))) err
+  | otherwise = openingDirectory (joinComponents currentHost (dropLast (pathComponents currentHost stated))) err
   where
     stated = case reach of
       Walked -> refused
