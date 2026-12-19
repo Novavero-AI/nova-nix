@@ -94,6 +94,7 @@ module Nix.Store
     moveNarUnpack,
     abortNarUnpack,
     NarStreamFailure (..),
+    narParseErrorText,
     ArchiveEnd (..),
     NarFeed,
     NarFed (..),
@@ -1274,6 +1275,19 @@ data NarStreamFailure
     NarStreamMalformed !Text
   deriving (Eq, Show)
 
+-- | The words an archive's refusal is reported in, as the strict and the
+-- streaming unpack alike report it.  A malformed archive is in the
+-- parser's description.  A symlink target the parser refuses is named
+-- by what is wrong with it: nova-cache refuses one only when it is empty
+-- or holds NUL, so one that is not empty holds NUL, and is shown as
+-- Haskell shows a 'BS.ByteString'.
+narParseErrorText :: Stream.NarParseError -> Text
+narParseErrorText = \case
+  Stream.NarMalformed reason -> T.pack reason
+  Stream.NarInvalidSymlinkTarget target
+    | BS.null target -> "empty NAR symlink target"
+    | otherwise -> "NAR symlink target holds NUL: " <> T.pack (show target)
+
 -- | Where a NAR fed to 'sinkNarStream' ends.
 data ArchiveEnd
   = -- | At the end of its input: a byte after the root node's close fails
@@ -1327,7 +1341,7 @@ feedNar sink (NarFeed unconsumed context count held step) chunk =
       Stream.NarYield event next -> do
         sunk <- sinkNarEvent sink event
         either (stopWith . NarStreamRefused) (const (advance pending hashing consumed kept next)) sunk
-      Stream.NarFail msg -> stopWith (NarStreamMalformed (T.pack msg))
+      Stream.NarFail refusal -> stopWith (NarStreamMalformed (narParseErrorText refusal))
       Stream.NarDone result ->
         let after = unconsumed result
             archived = BS.take (BS.length kept - BS.length after) kept

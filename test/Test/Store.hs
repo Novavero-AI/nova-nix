@@ -75,7 +75,7 @@ import Nix.Logger (BuildLogDisplay (..), Level (..), Logger (logBuildDisplay), p
 import Nix.Push (computeClosure)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
-import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockedPathOf, locksDirName, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, showFreedBytes, signRegistration, specificStillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
+import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockedPathOf, locksDirName, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, narParseErrorText, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, showFreedBytes, signRegistration, specificStillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
 import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, buildersGrantMessage, configFileDistrust, configNodeRefusals, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, inspectConfigEntry, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
@@ -393,6 +393,15 @@ testExecBit = do
           (True, False) -> Pass
           (False, _) -> Fail "a marked file did not read back executable"
           (_, True) -> Fail "an unmarked file read back executable",
+      -- On POSIX a read by the path and the mode the walk read give the same
+      -- bit unless a directory on the way is swapped for a symlink during
+      -- the walk, which a test cannot time, so the choice is checked directly.
+      runTest "the walk takes the executable flag from the mode on POSIX and from the stream on Windows" $
+        case (SI.os == "mingw32", NAR.soExecBit (ExecBit.serialiseOptions NAR.defaultCaseHack)) of
+          (False, NAR.ExecBitFromMode) -> Pass
+          (True, NAR.ExecBitFromPath _) -> Pass
+          (False, NAR.ExecBitFromPath _) -> Fail "expected ExecBitFromMode on POSIX, got ExecBitFromPath"
+          (True, NAR.ExecBitFromMode) -> Fail "expected ExecBitFromPath on Windows, got ExecBitFromMode",
       -- On Unix the flag is the owner-execute bit of the file's own mode,
       -- as upstream's dump reads it, whatever the group's and others' bits.
       runTestM "on Unix the flag is the owner-execute bit of the file's mode" $
@@ -4294,7 +4303,21 @@ testNarKnownAnswer = do
           Right entry
             | NAR.serialise entry == narSpecVector -> Pass
             | otherwise -> Fail "spec vector round-trips to different bytes"
-          Left err -> Fail ("spec vector rejected: " <> T.pack err),
+          Left err -> Fail ("spec vector rejected: " <> narParseErrorText err),
+      -- A symlink target the parser refuses is reported by what is wrong
+      -- with it, in the words the streaming unpack shows too.
+      runTest "deserialise's refusal of an invalid symlink target is reported by what is wrong with it" $
+        let refusal entry = either narParseErrorText (const "accepted") (NAR.deserialise (NAR.serialise entry))
+         in assertEqual
+              "reported refusals"
+              ["empty NAR symlink target", "NAR symlink target holds NUL: \"a\\NULb\""]
+              (refusal <$> [NAR.NarSymlink "", NAR.NarSymlink "a\NULb"]),
+      runTestM "a malformed archive is reported in the parser's description, whatever it says" $ do
+        result <-
+          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+            QC.forAll (QC.listOf QC.arbitraryASCIIChar) $ \description ->
+              narParseErrorText (NAR.NarMalformed description) QC.=== T.pack description
+        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       -- The empty-input SHA-256 in nix-base32: pins digest, alphabet, and
       -- bit order against the value real Nix computes.
       runTest "sha256 empty formats to the known nix-base32 vector" $

@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
 -- | The executable bit, on a platform that does not have one.
@@ -16,6 +17,7 @@ module Nix.Store.ExecBit
     markExecutable,
     markExecutableOsPath,
     copyExecMark,
+    serialiseOptions,
     serialiseFromPath,
     serialiseIfReadable,
     withNarSource,
@@ -27,6 +29,9 @@ where
 
 import Control.Exception (Handler (..), IOException, bracket_, catches)
 import Control.Monad (unless, when)
+#if !defined(mingw32_HOST_OS)
+import Data.Bits (testBit)
+#endif
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified NovaCache.Hash as Hash
@@ -35,6 +40,9 @@ import qualified System.Directory as Dir
 import qualified System.Directory.OsPath as OsDir
 import qualified System.Info
 import System.OsPath (OsPath, decodeFS, encodeFS)
+#if !defined(mingw32_HOST_OS)
+import System.Posix.Files (fileMode, getSymbolicLinkStatus)
+#endif
 
 -- | The bit of a POSIX mode that lets the owner execute the node
 -- (@S_IXUSR@), counted from the least significant.  A store node's
@@ -58,7 +66,8 @@ execStreamContent = BS8.pack "1"
 -- | Whether the exec bit needs the stream representation.  A plain
 -- comparison rather than CPP: the same binary is not built for both, but
 -- keeping one code path means the Unix branch is type-checked on Windows
--- and vice versa.
+-- and vice versa.  'isExecutable' is the exception: reading a mode needs
+-- the @unix@ package, which only a POSIX build has, so it is split by CPP.
 usesStream :: Bool
 usesStream = System.Info.os == "mingw32"
 
@@ -72,9 +81,11 @@ execStreamPath path = path ++ ":" ++ execStreamName
 -- do, which root or an access control entry would answer otherwise;
 -- the flag lands in NAR bytes, so a divergence moves a hash.
 isExecutable :: FilePath -> IO Bool
-isExecutable path
-  | usesStream = Dir.doesFileExist (execStreamPath path)
-  | otherwise = NAR.defaultExecBitResolver path
+#if defined(mingw32_HOST_OS)
+isExecutable path = Dir.doesFileExist (execStreamPath path)
+#else
+isExecutable path = (`testBit` ownerExecuteBit) . fileMode <$> getSymbolicLinkStatus path
+#endif
 
 -- | Mark a regular file executable.
 --
@@ -118,22 +129,28 @@ copyExecMark from to = do
   exec <- isExecutable from
   when exec (markExecutable to)
 
--- | nova-cache serialise options under a case-hack mode, wiring
--- 'isExecutable' in as the exec-bit source of truth: the walk asks the
--- resolver per regular file, with the on-disk (case-hack-suffixed)
--- name, which is exactly the file 'isExecutable' stats.  On Unix
--- 'isExecutable' reads the owner-execute permission, the same answer
--- the default resolver gives, so one options value serves both
--- platforms.
+-- | nova-cache serialise options under a case-hack mode, with each
+-- regular file's executable flag taken from where its host keeps it.  On
+-- POSIX the walk takes the flag from the mode it read when it classified
+-- the entry, as upstream's dump does, so the flag is the listed file's
+-- own even when a directory on its way is replaced by a symlink during
+-- the walk, which a read by the file's path would follow.  Windows has no
+-- mode bit, so nova-nix's own rule decides: the walk asks 'isExecutable'
+-- per regular file, with the on-disk (case-hack-suffixed) name, which is
+-- exactly the file 'isExecutable' stats.
 serialiseOptions :: NAR.CaseHack -> NAR.SerialiseOptions
-serialiseOptions mode = NAR.defaultSerialiseOptions {NAR.soCaseHack = mode, NAR.soExecBit = isExecutable}
+serialiseOptions mode =
+  NAR.defaultSerialiseOptions {NAR.soCaseHack = mode, NAR.soExecBit = execBit}
+  where
+    execBit
+      | usesStream = NAR.ExecBitFromPath isExecutable
+      | otherwise = NAR.ExecBitFromMode
 
 -- | 'NovaCache.NAR.serialiseFromPath', with every regular file's
--- executable flag taken from 'isExecutable' rather than from the
--- file's permissions.  The walk is nova-cache's own -- name safety,
--- case-hack folding and entry ordering are subtle and belong there --
--- and the resolver hook (nova-cache 0.11.1) answers the flag during
--- the walk, so the archive needs no rewrite after it.
+-- executable flag taken as 'serialiseOptions' says.  The walk is
+-- nova-cache's own -- name safety, case-hack folding and entry ordering
+-- are subtle and belong there -- and it answers the flag during the
+-- walk, so the archive needs no rewrite after it.
 -- The case-hack mode is the reader's: a store path's volume decides
 -- it ('Nix.Store.CaseSensitive.volumeCaseHack'), and the process does
 -- for a source ('Nix.Store.CaseSensitive.processCaseHack').
@@ -161,8 +178,8 @@ withNarSource = NAR.withNarSourceOpts . serialiseOptions
 
 -- | The NAR hash of a path, read through the same exec-bit source of
 -- truth 'serialiseFromPath' writes.  Streams on every platform: the
--- archive is pulled in chunks with the ADS resolver answering the
--- flags, and the digest folds over them.
+-- archive is pulled in chunks with the flags answered as
+-- 'serialiseOptions' says, and the digest folds over them.
 narHashOfPath :: NAR.CaseHack -> FilePath -> IO Hash.NixHash
 narHashOfPath mode path =
   withNarSource mode path $ \pull ->

@@ -265,7 +265,12 @@ library
     , filelock            >= 0.1.1 && < 0.2
     , mtl                 >= 2.2 && < 2.4
     , network             >= 3.2 && < 3.3
-    , nova-cache:{nova-cache, xz, zstandard, bzip2} >= 0.14 && < 0.15
+    -- 0.15 is the first whose ExecBitResolver is a data type
+    -- (ExecBitFromMode or ExecBitFromPath), which Nix.Store.ExecBit
+    -- builds its serialise options from, and whose NAR parser refuses
+    -- with a NarParseError (NarMalformed or NarInvalidSymlinkTarget),
+    -- which Nix.Store.narParseErrorText renders.
+    , nova-cache:{nova-cache, xz, zstandard, bzip2} >= 0.15 && < 0.16
     -- 1.6.8 is the first whose OpenExtHandle holds the process and its
     -- job alone, the job a Windows builder's limit is set on
     -- (Nix.Builder.Job).
@@ -490,7 +495,8 @@ executable nova-nix
     , file-io             >= 0.1.1 && < 0.2
     , filepath            >= 1.4.100 && < 1.6
     , mtl                 >= 2.2 && < 2.4
-    , nova-cache          >= 0.14 && < 0.15
+    -- The library's floor, which it links.
+    , nova-cache          >= 0.15 && < 0.16
     , nova-nix
     , nova-nix:cli
     , text                >= 2.0 && < 2.2
@@ -628,7 +634,9 @@ test-suite nova-nix-test
     , http-client         >= 0.7 && < 0.8
     , http-types          >= 0.12 && < 0.13
     , network             >= 3.2 && < 3.3
-    , nova-cache:{nova-cache, zstandard} >= 0.14 && < 0.15
+    -- The library's floor: the suite builds a NarParseError and renders
+    -- the ones deserialise returns.
+    , nova-cache:{nova-cache, zstandard} >= 0.15 && < 0.16
     , nova-nix
     , nova-nix:cli
     , process             >= 1.6.12 && < 1.7

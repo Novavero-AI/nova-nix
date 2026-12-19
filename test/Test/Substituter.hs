@@ -37,7 +37,7 @@ import Nix.Host (Host (..))
 import Nix.Http (AttemptFailure (..), FetchRetryPolicy (..), RetryEffects (..), defaultFetchRetryPolicy, exceptionMessage, ioRetryEffects, maxErrorBody, noRetryHint)
 import Nix.Logger (Level (..))
 import qualified Nix.Realise as Realise
-import Nix.Store (ArchiveEnd (..), SignatureRequirement (..), Store (..), caseHackDiskNames, closeStore, isValid, newNarUnpackSink, onDiskNameKey, openStore, releasePathLock, sinkNarStream, tryAcquirePathLock, unpackNarEntry, writeDrv)
+import Nix.Store (ArchiveEnd (..), SignatureRequirement (..), Store (..), caseHackDiskNames, closeStore, isValid, narParseErrorText, newNarUnpackSink, onDiskNameKey, openStore, releasePathLock, sinkNarStream, tryAcquirePathLock, unpackNarEntry, writeDrv)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, trySetCaseSensitiveDir, volumeCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), Ultimate (..), queryPathInfo)
 import qualified Nix.Store.ExecBit as ExecBit
@@ -819,7 +819,7 @@ testSubstituter = do
         forceRemoveIfExists tmpDir
         createDirectoryIfMissing True tmpDir
         strictOutcome <- case NAR.deserialise streamTestNar of
-          Left err -> pure (Left (T.pack err))
+          Left err -> pure (Left (narParseErrorText err))
           Right entry -> unpackNarEntry tmpSensitivity (tmpDir </> "strict") entry
         source <- chunkReader (streamChunks 11 streamTestNar)
         streamOutcome <- Subst.consumeNarStream tmpSensitivity (tmpDir </> "streamed") (streamTestNarInfo streamTestNar) streamTestDigest source
