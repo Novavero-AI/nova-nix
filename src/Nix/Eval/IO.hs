@@ -347,6 +347,7 @@ import Nix.Store
     abortNarUnpack,
     canonicalizeMetadata,
     finishNarUnpack,
+    narParseErrorText,
     newNarUnpackSink,
     sinkNarStream,
     unpackNarEntry,
@@ -1740,7 +1741,7 @@ instance MonadEval EvalIO where
       -- pass 255 bytes of UTF-8.  Upstream's restore of its own dump
       -- refuses such an archive in its parser's words, and the refusal
       -- here is the parser's too.
-      Left err -> throwEvalError (T.pack err)
+      Left refusal -> throwEvalError (narParseErrorText refusal)
       Right entry -> storeNar Computed name refs pin entry narBytes
 
   addFixedOutputFile origin name bytes = do

@@ -243,7 +243,7 @@ import Nix.Http.Manager (transferManager)
 import Nix.Key (refusedKeyReport, trustedKeys)
 import Nix.Logger (Level (..), Logger (..), logMessage, logTextAt, logWarning)
 import Nix.Realise (Fallback (..), Offer (..))
-import Nix.Store (AddressedPath (..), ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), SignatureRequirement (..), Store (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, finishNarUnpack, isValid, narHashMismatch, narSizeMismatch, newNarUnpackSink, notContentAddressed, sinkNarStream, unpackNarEntry, upstreamManagedRefusal, volumeCaseHack, withPathLock)
+import Nix.Store (AddressedPath (..), ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), SignatureRequirement (..), Store (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, finishNarUnpack, isValid, narHashMismatch, narParseErrorText, narSizeMismatch, newNarUnpackSink, notContentAddressed, sinkNarStream, unpackNarEntry, upstreamManagedRefusal, volumeCaseHack, withPathLock)
 import Nix.Store.DB (PathRegistration (..), RegistrationTime (..), Ultimate (..))
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Path (StoreDir, StorePath (spHash, spName), defaultStoreDir, parseStorePathBaseName, storePathHashLen, storePathToFilePath, storePathToText)
@@ -1004,7 +1004,7 @@ unpackAndVerify store sp narInfo rawNar arrived =
 unpackVerifiedNar :: Store -> StorePath -> VerifiedNar -> [StorePath] -> Maybe Text -> Set Signature -> (PathRegistration -> IO a) -> IO (SubstResult a)
 unpackVerifiedNar store sp verified refs deriver sigs arrived =
   case NAR.deserialise (verifiedNarBytes verified) of
-    Left err -> pure (SubstError ("NAR deserialisation failed: " <> T.pack err))
+    Left err -> pure (SubstError ("NAR deserialisation failed: " <> narParseErrorText err))
     Right narEntry -> underPathLock store sp (unpackLocked narEntry) arrived
   where
     digest = verifiedNarDigest verified
