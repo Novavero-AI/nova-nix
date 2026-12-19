@@ -96,7 +96,7 @@ lookupPathEntries host policy sources
   | usesDefaultEntries policy = given ++ lpDefaults sources ++ hostDefaultEntries host
   | otherwise = given
   where
-    given = lpIncludes sources ++ nixPathSetting (lpConfigured sources) (lpVariable sources) (lpFlags sources)
+    given = lpIncludes sources ++ nixPathSetting host (lpConfigured sources) (lpVariable sources) (lpFlags sources)
 
 -- | Whether an evaluation under the policy has the default entries:
 -- neither a pure one, whose lookup path is empty, nor a restricted one,
@@ -118,11 +118,12 @@ data NixPathFlag value
     ExtendNixPath !value
   deriving (Eq, Show)
 
--- | The entries of @nix-path@: what the configuration gave it, replaced by
--- those of @NIX_PATH@ when that is set, and then changed by each flag in
+-- | The entries of @nix-path@ on a host: what the configuration gave it,
+-- replaced by those of @NIX_PATH@, cut as the host cuts it
+-- ('splitNixPath'), when that is set, and then changed by each flag in
 -- turn.
-nixPathSetting :: [ByteString] -> Maybe ByteString -> [NixPathFlag ByteString] -> [ByteString]
-nixPathSetting configured variable = foldl' applyFlag (maybe configured splitNixPath variable)
+nixPathSetting :: Host -> [ByteString] -> Maybe ByteString -> [NixPathFlag ByteString] -> [ByteString]
+nixPathSetting host configured variable = foldl' applyFlag (maybe configured (splitNixPath host) variable)
   where
     applyFlag entries flag = case flag of
       SetNixPath value -> configTokens value

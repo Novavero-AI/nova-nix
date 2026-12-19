@@ -154,6 +154,9 @@ exceptions noted below.
   nova-pkgs publishes, with its key. cache.nixos.org is not listed.
 - `<nova-pkgs>` names the Windows package set with no flag, because the default
   lookup path ends with an entry for it.
+- `NIX_PATH` keeps a drive's colon in its entry, so `nixpkgs=C:\src\nixpkgs`
+  is one entry, where upstream cuts every colon that does not follow a URL's
+  scheme or `flake:`.
 - `nix.conf` is `%ProgramData%\nix\nix.conf` and `%APPDATA%\nix\nix.conf`, and
   the daemon listens on the named pipe `\\.\pipe\nova-nix-daemon`.
 - A builder runs as you, in a Win32 job object, with no sandbox, unless the

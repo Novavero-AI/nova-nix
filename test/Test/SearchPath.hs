@@ -25,7 +25,7 @@ import Data.Foldable (traverse_)
 import Data.Functor.Identity (Identity (..))
 import Data.Maybe (mapMaybe)
 import qualified Data.Text as T
-import Nix.Builtins (isNixPathDownload)
+import Nix.Builtins (isNixPathDownload, splitNixPath)
 import qualified Nix.Cli.Args as Cli
 import Nix.Config (ConfigAssignment (..), NixConfig (..), configTokens, defaultNixConfig, resolveConfig)
 import Nix.Eval.Policy (EvalPolicy (..), unrestrictedPolicy)
@@ -125,34 +125,42 @@ testSearchPath = do
             sources = noSources {lpIncludes = [local], lpConfigured = ["c"], lpVariable = Just "n=1", lpFlags = [ExtendNixPath "x=2"]}
          in assertEqual "shadowed" [local, "n=1", "x=2", novaPkgsEntry] (lookupPathEntries WindowsHost unrestrictedPolicy sources)
               `andThen` assertEqual "emptied" [novaPkgsEntry] (lookupPathEntries WindowsHost unrestrictedPolicy noSources {lpVariable = Just "", lpFlags = [SetNixPath ""]}),
-      runTestM "a Windows lookup path is a Posix one with the nova-pkgs entry last, where the policy has defaults" . checked $
+      runTestM "a Windows lookup path is the Posix one of NIX_PATH's entries as Windows cuts them, with the nova-pkgs entry last where the policy has defaults" . checked $
         QC.forAll ((,) <$> genSources <*> genPolicy) $ \(sources, policy) ->
-          lookupPathEntries WindowsHost policy sources QC.=== lookupPathEntries PosixHost policy sources ++ [novaPkgsEntry | usesDefaultEntries policy],
+          -- The hosts cut NIX_PATH differently, Windows keeping a drive's
+          -- colon, so the Posix side is given the entries Windows cuts it
+          -- into, as configured ones a NIX_PATH would replace.
+          let windowsCut variable = sources {lpConfigured = splitNixPath WindowsHost variable, lpVariable = Nothing}
+              posixSources = maybe sources windowsCut (lpVariable sources)
+           in lookupPathEntries WindowsHost policy sources QC.=== lookupPathEntries PosixHost policy posixSources ++ [novaPkgsEntry | usesDefaultEntries policy],
       runTest "the setting is what the configuration gave it where NIX_PATH is unset" $
-        assertEqual "configured" ["a=1", "b"] (nixPathSetting ["a=1", "b"] Nothing []),
+        assertEqual "configured" ["a=1", "b"] (nixPathSetting PosixHost ["a=1", "b"] Nothing []),
       runTest "a NIX_PATH that is set replaces what the configuration gave, an empty one included" $
-        assertEqual "set" ["x=1", "y"] (nixPathSetting ["a=1", "b"] (Just "x=1:y") [])
-          `andThen` assertEqual "empty" [] (nixPathSetting ["a=1", "b"] (Just "") [])
-          `andThen` assertEqual "blank" [] (nixPathSetting ["a=1", "b"] (Just " ") [])
-          `andThen` assertEqual "padded" ["x=1", "y"] (nixPathSetting [] (Just " x=1 : \ty\t") []),
+        assertEqual "set" ["x=1", "y"] (nixPathSetting PosixHost ["a=1", "b"] (Just "x=1:y") [])
+          `andThen` assertEqual "empty" [] (nixPathSetting PosixHost ["a=1", "b"] (Just "") [])
+          `andThen` assertEqual "blank" [] (nixPathSetting PosixHost ["a=1", "b"] (Just " ") [])
+          `andThen` assertEqual "padded" ["x=1", "y"] (nixPathSetting PosixHost [] (Just " x=1 : \ty\t") []),
       runTest "NIX_PATH is cut at its colons, and a URL's colon is not one" $
-        assertEqual "cut" ["a=https://x/y.tar.gz", "b"] (nixPathSetting [] (Just "a=https://x/y.tar.gz:b") []),
+        assertEqual "cut" ["a=https://x/y.tar.gz", "b"] (nixPathSetting PosixHost [] (Just "a=https://x/y.tar.gz:b") []),
+      runTest "NIX_PATH is cut at a drive's colon on POSIX, which has no drives, and not on Windows" $
+        assertEqual "posix" ["n=C", "/x", "b"] (nixPathSetting PosixHost [] (Just "n=C:/x:b") [])
+          `andThen` assertEqual "windows" ["n=C:/x", "b"] (nixPathSetting WindowsHost [] (Just "n=C:/x:b") []),
       runTest "--nix-path replaces the setting, cut at whitespace, and the last of them stands" $
-        assertEqual "one" ["p", "q=1"] (nixPathSetting ["a"] (Just "x") [SetNixPath " p \tq=1 "])
-          `andThen` assertEqual "two" ["z"] (nixPathSetting ["a"] Nothing [SetNixPath "p q", SetNixPath "z"])
-          `andThen` assertEqual "none" [] (nixPathSetting ["a"] Nothing [SetNixPath ""]),
+        assertEqual "one" ["p", "q=1"] (nixPathSetting PosixHost ["a"] (Just "x") [SetNixPath " p \tq=1 "])
+          `andThen` assertEqual "two" ["z"] (nixPathSetting PosixHost ["a"] Nothing [SetNixPath "p q", SetNixPath "z"])
+          `andThen` assertEqual "none" [] (nixPathSetting PosixHost ["a"] Nothing [SetNixPath ""]),
       runTest "--extra-nix-path adds its entries after the setting's, from NIX_PATH or the configuration" $
-        assertEqual "variable" ["x", "y", "p"] (nixPathSetting ["a"] (Just "x:y") [ExtendNixPath "p"])
-          `andThen` assertEqual "configured" ["a", "p", "q"] (nixPathSetting ["a"] Nothing [ExtendNixPath "p", ExtendNixPath "q"]),
+        assertEqual "variable" ["x", "y", "p"] (nixPathSetting PosixHost ["a"] (Just "x:y") [ExtendNixPath "p"])
+          `andThen` assertEqual "configured" ["a", "p", "q"] (nixPathSetting PosixHost ["a"] Nothing [ExtendNixPath "p", ExtendNixPath "q"]),
       runTest "the flags apply in the order given" $
-        assertEqual "set then extend" ["p", "q"] (nixPathSetting ["a"] (Just "x") [SetNixPath "p", ExtendNixPath "q"])
-          `andThen` assertEqual "extend then set" ["q"] (nixPathSetting ["a"] (Just "x") [ExtendNixPath "p", SetNixPath "q"]),
+        assertEqual "set then extend" ["p", "q"] (nixPathSetting PosixHost ["a"] (Just "x") [SetNixPath "p", ExtendNixPath "q"])
+          `andThen` assertEqual "extend then set" ["q"] (nixPathSetting PosixHost ["a"] (Just "x") [ExtendNixPath "p", SetNixPath "q"]),
       runTestM "a --nix-path leaves nothing of what came before it" . checked $
-        QC.forAll ((,,,) <$> QC.listOf genWord <*> genVariable <*> QC.listOf genFlag <*> genValue) $ \(configured, variable, flags, value) ->
-          nixPathSetting configured variable (flags ++ [SetNixPath value]) QC.=== configTokens value,
+        QC.forAll ((,,,,) <$> QC.elements [minBound .. maxBound] <*> QC.listOf genWord <*> genVariable <*> QC.listOf genFlag <*> genValue) $ \(host, configured, variable, flags, value) ->
+          nixPathSetting host configured variable (flags ++ [SetNixPath value]) QC.=== configTokens value,
       runTestM "a set NIX_PATH makes the configuration's entries no difference" . checked $
-        QC.forAll ((,,,) <$> QC.listOf genWord <*> QC.listOf genWord <*> (BS8.intercalate ":" <$> QC.listOf genWord) <*> QC.listOf genFlag) $ \(configured, other, variable, flags) ->
-          nixPathSetting configured (Just variable) flags QC.=== nixPathSetting other (Just variable) flags,
+        QC.forAll ((,,,,) <$> QC.elements [minBound .. maxBound] <*> QC.listOf genWord <*> QC.listOf genWord <*> (BS8.intercalate ":" <$> QC.listOf genWord) <*> QC.listOf genFlag) $ \(host, configured, other, variable, flags) ->
+          nixPathSetting host configured (Just variable) flags QC.=== nixPathSetting host other (Just variable) flags,
       runTest "the default entries are the user's channels, then root's nixpkgs channel and root's channels" $
         let channels = joined ["root-channels"]
          in assertEqual

@@ -3915,6 +3915,10 @@ NIX_PATH="n=$fixture/sub" withConfig "nix-path = c=$fixture${newline}extra-nix-p
 NIX_PATH="" withConfig "nix-path = c=$fixture" withHome "$emptyHome" checkPath "an empty NIX_PATH replaces nix.conf's nix-path with no entry" "$paths"
 NIX_PATH=" " withHome "$emptyHome" checkPath "a NIX_PATH of whitespace gives no entry" "$paths"
 NIX_PATH="n=$fixture/sub" withHome "$emptyHome" checkPath "--nix-path replaces NIX_PATH's entries, and is cut at whitespace" "$paths" --nix-path "a=$fixture/sub b=$fixture"
+# Upstream keeps a colon in a NIX_PATH entry only after a pseudo-URL's
+# scheme or flake:, so on Linux an entry spelled like a drive's path is cut
+# at its colon.
+NIX_PATH="C:/x:n=$fixture/sub" withHome "$emptyHome" checkPath "a NIX_PATH entry spelled like a drive's path is cut at its colon" "$paths"
 NIX_PATH="n=$fixture/sub" withHome "$emptyHome" checkPath "--extra-nix-path adds to NIX_PATH's entries" "$paths" --extra-nix-path "e=$fixture"
 NIX_PATH="n=$fixture/sub" withHome "$emptyHome" checkPath "--nix-path and --extra-nix-path apply in the order given" "$paths" --extra-nix-path "x=$fixture" --nix-path "y=$fixture/sub" --extra-nix-path "z=$fixture"
 withConfig "nix-path = c=$fixture/sub" withHome "$emptyHome" checkPath "--extra-nix-path adds to nix.conf's nix-path" "$paths" --extra-nix-path "e=$fixture"
