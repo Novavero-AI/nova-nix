@@ -6139,6 +6139,9 @@ testFixedOutputHash = do
       gives "a null outputHash coerces to the empty one" (zeroPath "outputHash = null; outputHashAlgo = \"sha256\";"),
       gives "under __ignoreNulls a null outputHash is left out" (samePath "drvPath" "__ignoreNulls = true; outputHash = null;" "__ignoreNulls = true;"),
       gives "a structured empty outputHash is the all-zero hash" (zeroPath "__structuredAttrs = true; outputHash = \"\"; outputHashAlgo = \"sha256\";"),
+      -- Upstream reads a fixed-output derivation's options only once a
+      -- store registers it or a build starts.
+      gives "a fixed output's structured allowSubstitutes that is no Boolean is not read" (zeroPath ("__structuredAttrs = true; allowSubstitutes = \"no\"; " <> pinned)),
       fails "an empty outputHash needs an algorithm" "outputHash = \"\";" "empty hash requires explicit hash algorithm",
       fails "an algorithm upstream does not know is none" "outputHash = \"\"; outputHashAlgo = \"sha3\";" "empty hash requires explicit hash algorithm",
       fails "an integer outputHash is its decimal" "outputHash = 5; outputHashAlgo = \"sha256\";" "hash '5' has wrong length for hash algorithm 'sha256'",
@@ -6460,6 +6463,7 @@ testDerivationTraceIO = do
       -- strict.drvPath, which fails at the value it selects from, inside
       -- the select of drvPath the source makes.
       drvPathLines = ["while evaluating the attribute 'drvPath'", "while selecting an attribute"]
+      mistypedOption = evalFailed ["while parsing attribute \"allowSubstitutes\""] "Expected JSON value to be of type 'boolean' but it is of type 'string': \"no\""
   sequence
     [ -- A failure processing one attribute carries upstream's line naming
       -- it and its derivation (derivationStrictInternal, primops.cc at
@@ -6515,6 +6519,25 @@ testDerivationTraceIO = do
       runTestM
         "a missing attribute is refused without a line naming it"
         (derivationFailure "name = \"x\";" (evalFailed [] "required attribute 'system' missing")),
+      -- Upstream reads an input-addressed derivation's options as it fills
+      -- in the output paths, before it names any of them.
+      runTestM
+        "a structured allowSubstitutes that is no Boolean is refused under the line naming it"
+        (derivationFailure "system = \"s\"; name = \"x\"; __structuredAttrs = true; allowSubstitutes = \"no\";" mistypedOption),
+      runTestM
+        "an input-addressed derivation's options are read before its output names are"
+        (derivationFailure "system = \"s\"; name = \"x\"; __structuredAttrs = true; allowSubstitutes = \"no\"; outputs = [ \"a b\" ];" mistypedOption),
+      -- An attribute named __json sets structured attributes without
+      -- __structuredAttrs, and upstream reads the options from them.
+      runTestM
+        "a structured allowSubstitutes that a __json attribute sets is refused under the line naming it"
+        (derivationFailure "system = \"s\"; name = \"x\"; __json = builtins.toJSON { allowSubstitutes = \"no\"; };" mistypedOption),
+      runTestM
+        "a __json attribute that is not JSON is refused under the line naming the attribute"
+        ( derivationFailure
+            "system = \"s\"; name = \"x\"; __json = \"{\";"
+            (evalFailed ["while evaluating attribute '__json' of derivation 'x'"] "cannot process __json attribute: [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing object key - unexpected end of input; expected string literal")
+        ),
       runTestM "a failure in a dependency is traced through each derivation, outermost first, and between them the outPath the outer one was evaluating" $ do
         tmpBase <- getTemporaryDirectory
         result <-

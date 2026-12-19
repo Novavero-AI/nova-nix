@@ -158,6 +158,7 @@ import Data.Void (Void)
 import Data.Word (Word32, Word8)
 import Foreign.Ptr (Ptr)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), drvExtension, drvFile, drvFileATerm, drvFileDerivation, drvFilePath, fixedOutputModulo, inputAddressed, inputAddressedModulo, textToPlatform, toATermForHash)
+import Nix.Derivation.Options (AttributeRefusal (..), DerivationAttrs (..), attributeContext, derivationOptions, environmentAttrs)
 import Nix.Derivation.StructuredAttrs (StructuredAttrs (..), encodeStructuredAttrs, structuredAttrsKey)
 import Nix.DrvName (drvNameDash)
 import Nix.Eval.AllocSite (EnvSite (..), SetSite (..))
@@ -5535,15 +5536,21 @@ builtinDerivationStrict (VAttrs attrs) = do
   let fieldContext = "derivation \"" <> drvName <> "\""
   attrsInOrder <- Map.toAscList . Map.delete ignoreNullsFlag <$> attrSetToMap attrs
   -- Each attribute is one environment entry, or one member of a single
-  -- JSON object under __json for a structured derivation.  The per-output
-  -- env vars ($out, ...) are added below in both modes.
-  (drvEnvPairs, fields) <- case passing of
+  -- JSON object under __json for a structured derivation.  The
+  -- derivation's attributes, which its options are read from, are those
+  -- members, and otherwise what the environment holds, which is structured
+  -- attributes too when an attribute named __json set them: upstream reads
+  -- that attribute's JSON as it passes it, refusing JSON it cannot read
+  -- under the attribute's line.  The per-output env vars ($out, ...) are
+  -- added below in both modes.
+  (drvEnvPairs, optionAttrs, fields) <- case passing of
     PassAsEnvironment -> do
       (entries, passed) <- derivationPass drvName nulls (readEnvEntry drvName) attrsInOrder
-      pure (Map.toList entries, passed)
+      held <- either (unreadableJson drvName) pure (environmentAttrs entries)
+      pure (Map.toList entries, held, passed)
     PassAsStructuredAttrs -> do
       (members, passed) <- derivationPass drvName nulls (readStructuredEntry drvName fieldContext) attrsInOrder
-      pure ([(structuredAttrsKey, encodeStructuredAttrs (StructuredAttrs members))], passed)
+      pure ([(structuredAttrsKey, encodeStructuredAttrs (StructuredAttrs members))], AttrsInJson (JsonObject members), passed)
 
   let fullContext = dfContext fields
       builtInputDrvs = extractInputDrvs fullContext
@@ -5596,6 +5603,15 @@ builtinDerivationStrict (VAttrs attrs) = do
   -- via the @fixed:out:@ scheme; input-addressed derivations recurse through
   -- the modulo hashes of their inputs.
   mFixed <- traverse (fixedOutputOf fields) (dfOutputHash fields)
+
+  -- Upstream reads an input-addressed derivation's options as it fills in
+  -- the output paths, before it names any of them, and refuses one of the
+  -- wrong type under a line naming the attribute.  A fixed-output
+  -- derivation's are read only once a store registers it or a build
+  -- starts.
+  case (mFixed, derivationOptions optionAttrs) of
+    (Nothing, Left refusal) -> addErrorTrace (attributeContext refusal) (throwEvalError (valueRefusal refusal))
+    _ -> pure ()
 
   -- Each output name composes into a store-path name (drvName-<output>)
   -- and names the on-disk location the builder later clears and moves
@@ -5662,6 +5678,15 @@ builtinDerivationStrict (VAttrs attrs) = do
     ("drvPath", VStr (TE.encodeUtf8 drvPathText) drvPathCtx) : map outputEntry (drvOutputs (drvFileDerivation file))
 builtinDerivationStrict other =
   expectedFailure "a set" other
+
+-- | Upstream's refusal of a @__json@ attribute that is not JSON, in a
+-- derivation that passes its attributes through its environment, under
+-- the line naming that attribute and its derivation, given the JSON
+-- library's words.
+unreadableJson :: (MonadEval m) => Text -> Text -> m a
+unreadableJson drvName reason =
+  addErrorTrace (derivationAttrTrace drvName structuredAttrsKey) $
+    throwEvalError ("cannot process " <> structuredAttrsKey <> " attribute: " <> reason)
 
 -- | The output of a derivation whose pass read an @outputHash@, as
 -- upstream's derivationStrict makes a fixed-output one
