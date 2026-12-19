@@ -121,7 +121,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Nix
-        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           install_url: https://releases.nixos.org/nix/nix-${{ env.NIX_VERSION }}/install
           # The installer writes show-trace and the nix-command and flakes
@@ -142,7 +142,7 @@ jobs:
           # fetchTree is registered only under an experimental feature.
           [ "$(nix-instantiate --eval -E 'builtins ? fetchTree')" = false ] || { echo "the oracle runs with an experimental feature on" >&2; exit 1; }
 
-      - uses: haskell-actions/setup@0f8e8c99d88aeb3fbfd523f1ef2c6f762d10d64d # v2.12.1
+      - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
         id: setup
         with:
           ghc-version: "9.14.1"
