@@ -469,6 +469,7 @@ jobs:
       # process-lifetime allocations, not cbits defects - the arena's
       # bulk-free discipline is exercised by the suite itself.
       - name: Test under sanitizers
+        timeout-minutes: 15
         env:
           ASAN_OPTIONS: detect_leaks=0
           UBSAN_OPTIONS: print_stacktrace=1
