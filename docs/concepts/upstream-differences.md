@@ -60,9 +60,10 @@ smaller expressions through both programs, and a difference fails the
 pairing on its own and names the expression. Other steps compare the
 lines `instantiate` prints, the JSON `derivation show` prints, the derivation
 graph of the nova-pkgs package set, a profile's generations, the build
-environment `print-dev-env` captures and `develop` enters, and a cache that
-`push` writes, which upstream Nix must download from under the key that signed
-it and refuse under another.
+environment `print-dev-env` captures and `develop` enters, the store paths
+`store add` and `store add-fixed` add files at, and a cache that `push` writes,
+which upstream Nix must download from under the key that signed it and refuse
+under another.
 
 The [scoreboard](../../.github/workflows/scoreboard.yml) measures the same
 agreement over all of nixpkgs. It walks each pinned tree with both programs and
@@ -92,6 +93,8 @@ take the place of upstream's:
 | `develop`, `print-dev-env` | `nix develop`, `nix print-dev-env` |
 | `derivation show` | `nix derivation show` |
 | `profile` | `nix profile` |
+| `store add` | `nix store add` |
+| `store add-fixed` | `nix-store --add-fixed` |
 | `store gc` | `nix-store --gc` |
 | `key generate-secret`, `key convert-secret-to-public` | `nix key generate-secret`, `nix key convert-secret-to-public` |
 | `daemon` | `nix daemon` |
