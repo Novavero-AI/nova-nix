@@ -45,7 +45,7 @@ module Nix.Eval.IO
         esBaseDir,
         esStoreDir,
         esCallDepth,
-        esFetchRetry,
+        esTransferPolicy,
         esDownloadCache,
         esAllowedPaths,
         esAdded
@@ -321,10 +321,10 @@ import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes, hostPathTex
 import Nix.Http
   ( Delivery (..),
     ETag,
-    FetchRetryPolicy,
     Provenance (..),
+    TransferPolicy,
     attemptFailureMessage,
-    defaultFetchRetryPolicy,
+    defaultTransferPolicy,
     fileUrlFailure,
   )
 import Nix.Logger (Logger (logAt))
@@ -569,9 +569,9 @@ data EvalState = EvalState
     -- with nothing to restore.
     esCallDepth :: !CallDepth,
     -- | How a fetcher's download is tried ('fetchUrlBytes' and
-    -- 'fetchArchiveToStore'): upstream's default unless the caller
-    -- replaces it with what @download-attempts@ says.
-    esFetchRetry :: !FetchRetryPolicy,
+    -- 'fetchArchiveToStore'): upstream's defaults unless the caller
+    -- replaces them with what the file transfer settings say.
+    esTransferPolicy :: !TransferPolicy,
     -- | Where the downloads of fetchers are kept, and for how long they
     -- stand for the download ("Nix.Fetch.Cache"), asked when a fetch first
     -- needs it: none unless the caller gives one, so a session of a
@@ -725,9 +725,9 @@ nixPathValue =
 
 -- | The state of a session, made in the session already open: what
 -- 'withEvalSession' makes for a new one, and a caller already inside one
--- can make another with.  The call-depth ceiling and the download retry
+-- can make another with.  The call-depth ceiling and the download transfer
 -- policy start at upstream's defaults; a caller with configured ones
--- replaces 'esCallDepth' and 'esFetchRetry'.  It has no bundled
+-- replaces 'esCallDepth' and 'esTransferPolicy'.  It has no bundled
 -- @\<nix/*\>@ expressions ('corepkgsDir') and no flake registry: a session
 -- gets those its settings name ('sessionCorepkgs',
 -- 'sessionFlakeRegistries').
@@ -782,7 +782,7 @@ newSessionState logger policy searchPaths corepkgs registries store storeDir bas
         esSearchPaths = searchPaths,
         esCorepkgs = corepkgs,
         esCallDepth = topLevelCallDepth defaultMaxCallDepth,
-        esFetchRetry = defaultFetchRetryPolicy,
+        esTransferPolicy = defaultTransferPolicy,
         esDownloadCache = pure Nothing,
         esPolicy = policy,
         esRegions = regions,
@@ -1767,7 +1767,7 @@ instance MonadEval EvalIO where
     st <- EvalIO ask
     case downloadSourceOf (esStoreDir st) url of
       Left refusal -> pure (Left refusal)
-      Right source -> wrapIO (downloadBytes (esLogger st) (esFetchRetry st) url source)
+      Right source -> wrapIO (downloadBytes (esLogger st) (esTransferPolicy st) url source)
 
   -- A fetch result: upstream allows the store path every fetcher returns.
   fetchArchiveToStore url name pin =
@@ -3470,8 +3470,8 @@ fetchArchive parsed name pin = do
 -- directory, as upstream reads it.
 downloadArchive :: EvalState -> FilePath -> TarballUrl -> DownloadSource -> Maybe (ETag, Entry) -> IO (Either Text (Delivery Entry ([Text], Either FetchFailure (Tree Blob))))
 downloadArchive st scratch parsed source held
-  | isZipUrl (tarballParsedUrl parsed) = downloadFileConditional (esLogger st) (esFetchRetry st) held url source archive >>= traverse (traverse (const (unpackArchiveFile scratch archive)))
-  | otherwise = withUrlBodyConditional (esLogger st) (esFetchRetry st) held url source (unpackArchive scratch)
+  | isZipUrl (tarballParsedUrl parsed) = downloadFileConditional (esLogger st) (esTransferPolicy st) held url source archive >>= traverse (traverse (const (unpackArchiveFile scratch archive)))
+  | otherwise = withUrlBodyConditional (esLogger st) (esTransferPolicy st) held url source (unpackArchive scratch)
   where
     url = tarballUrlText parsed
     archive = scratch </> zipDownloadName
@@ -3494,7 +3494,7 @@ fetchFile url name pin = do
           url
           name
           pin
-          (\held -> downloadBytesConditional (esLogger st) (esFetchRetry st) held url source)
+          (\held -> downloadBytesConditional (esLogger st) (esTransferPolicy st) held url source)
           storeFile
   where
     refusedWith (FetchFailure _ message) = message

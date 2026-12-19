@@ -23,7 +23,7 @@ module Nix.Builder.Settings
     configToCaches,
     settingsFallback,
     settingsSubstitutes,
-    settingsFetchRetry,
+    settingsTransferPolicy,
   )
 where
 
@@ -49,7 +49,8 @@ import Nix.Builder.Sandbox.Spawn (bytesFilePath, filePathBytes)
 import Nix.Config (DefaultUse (..), NixConfig (..), StringSetValue (..))
 import Nix.Derivation (Platform, currentPlatform, extraPlatforms, platformToText, textToPlatform)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
-import Nix.Http (FetchRetryPolicy (..), Jitter (..))
+import Nix.Http (Jitter (..), TransferPolicy (..))
+import Nix.Http.Timeout (TransferTimeouts (..))
 import Nix.Realise (Fallback (..), SubstitutesSetting (..))
 import Nix.StateDir (readSystemStateDirectoryBytes)
 import Nix.Store.DB (metaDirName)
@@ -151,7 +152,7 @@ settingsBuildConfig defaults scope config storeDir =
     { bcCaches = configToCaches config,
       bcFallback = settingsFallback config,
       bcSubstitutes = settingsSubstitutes config,
-      bcFetchRetry = settingsFetchRetry config,
+      bcTransferPolicy = settingsTransferPolicy config,
       bcCores = settingsCores defaults config,
       bcExtraPlatforms = settingsExtraPlatforms defaults config,
       bcSandbox = sandboxConfig defaults config,
@@ -220,17 +221,18 @@ settingsSubstitutes config
   | ncAlwaysAllowSubstitutes config = AlwaysAllowSubstitutes
   | otherwise = HeedAllowSubstitutes
 
--- | How each download and upload is tried: the attempts and the waits
--- before each retry the file transfer settings give, as upstream's one set
--- of them governs every transfer.
-settingsFetchRetry :: NixConfig -> FetchRetryPolicy
-settingsFetchRetry config =
-  FetchRetryPolicy
-    { frpAttempts = ncDownloadAttempts config,
-      frpDelayMs = ncRetryDelayMs config,
-      frpRateLimitedDelayMs = ncRateLimitedDelayMs config,
-      frpMaxDelayMs = ncMaxRetryDelayMs config,
-      frpJitter = if ncRetryJitter config then Jittered else Unjittered
+-- | How each download and upload is tried: the attempts, the waits
+-- before each retry and the timeouts the file transfer settings give, as
+-- upstream's one set of them governs every transfer.
+settingsTransferPolicy :: NixConfig -> TransferPolicy
+settingsTransferPolicy config =
+  TransferPolicy
+    { tpAttempts = ncDownloadAttempts config,
+      tpDelayMs = ncRetryDelayMs config,
+      tpRateLimitedDelayMs = ncRateLimitedDelayMs config,
+      tpMaxDelayMs = ncMaxRetryDelayMs config,
+      tpJitter = if ncRetryJitter config then Jittered else Unjittered,
+      tpTimeouts = TransferTimeouts (ncConnectTimeout config) (ncStalledDownloadTimeout config)
     }
 
 -- ---------------------------------------------------------------------------

@@ -39,7 +39,7 @@ import qualified Nix.Cli.Args as Cli
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.Derivation (Derivation (..), DerivationOutput (..), currentPlatform)
 import qualified Nix.Hash as Hash
-import Nix.Http (FetchRetryPolicy (..), RetryEffects (..), defaultFetchRetryPolicy)
+import Nix.Http (RetryEffects (..), TransferPolicy (..), defaultTransferPolicy)
 import Nix.Key (ed25519SeedBytes, parseSecretKey, signDetached)
 import Nix.Logger (Level (..), Logger)
 import Nix.Push (PushArtifact (..), PushCompression (..), PushConfig (..), PushSummary (..), checkRecordedNarHash, computeClosure, defaultPartSize, isDerivationPath, loadKeyFile, logLeftOut, mkNarInfo, mkPartSize, mkPushArtifact, narFileName, narHashMatches, outputPathsOnly, parsePushCompression, partSizeBytes, planMissing, preparePath, pushPaths, signatureLines, splitParts, storePathBasename, stripHashPrefix)
@@ -520,7 +520,7 @@ testPushMultipart = do
           runTestM "a part whose response is always lost fails the push after the retry policy's attempts" $ do
             outcome@(result, _) <- pushTo (always (Part 1) DropResponse) partSize
             pure $
-              assertEqual "sends of part 1" (fromIntegral (frpAttempts retry)) (countOf (Part 1) outcome)
+              assertEqual "sends of part 1" (fromIntegral (tpAttempts retry)) (countOf (Part 1) outcome)
                 `andThen` failsWith ["/1 failed: "] result,
           runTestM "a narinfo refused after every completion fails the push after three uploads, naming both answers" $ do
             outcome@(result, _) <- pushTo (always Complete (Refuse "502 Bad Gateway")) partSize
@@ -587,7 +587,7 @@ testPushMultipart = do
               pcApiKey = Just apiKey,
               pcCompression = PushNone,
               pcPartSize = size,
-              pcRetry = retry
+              pcTransferPolicy = retry
             }
         pushTo setup size = withModelCache setup (\base -> pushPaths (config base size) (localPushSource store) [sp])
         behindProxy = cacheSetup testPartBytes key
@@ -605,7 +605,7 @@ testPushMultipart = do
           Left err | all (`T.isInfixOf` err) fragments -> Pass
           other -> Fail ("expected a failure naming " <> T.pack (show fragments) <> ", got " <> T.pack (show other))
     apiKey = "test-write-key"
-    retry = defaultFetchRetryPolicy {frpDelayMs = 1, frpRateLimitedDelayMs = 1}
+    retry = defaultTransferPolicy {tpDelayMs = 1, tpRateLimitedDelayMs = 1}
     -- Cloudflare's 100 MB, read as the smaller 10^8 bytes.
     cloudflareBodyLimit = 100 * 1000 * 1000
 
@@ -682,7 +682,7 @@ testPushServer = do
           pcApiKey = Just apiKey,
           pcCompression = PushNone,
           pcPartSize = defaultPartSize,
-          pcRetry = defaultFetchRetryPolicy
+          pcTransferPolicy = defaultTransferPolicy
         }
 
 -- | push to a directory: the binary cache it writes, read back file by
@@ -1002,7 +1002,7 @@ testPushDirectory = withTestShell $ \shell -> do
     queriedBy query fallback caches paths = do
       messages <- newIORef []
       let logger = textLogger (\_ message -> modifyIORef' messages (++ [message])) (const (pure ()))
-      offers <- Subst.runQueries Subst.OpeningsPerRun (traverse (query logger defaultFetchRetryPolicy quietEffects fallback caches) paths)
+      offers <- Subst.runQueries Subst.OpeningsPerRun (traverse (query logger defaultTransferPolicy quietEffects fallback caches) paths)
       (,) (map offeredBy offers) . mapMaybe (T.stripPrefix "warning: ") <$> readIORef messages
     offeredBy offer = case offer of
       Realise.Offered substitute _ -> Right (Just (Subst.ccUrl (Subst.substituteCache substitute), Subst.substitutePriority substitute))
@@ -1015,7 +1015,7 @@ testPushDirectory = withTestShell $ \shell -> do
     -- into a fresh store.
     fetchedInto root label caches =
       bracket (openStore testLogger (StoreDir (root </> label </> "dest"))) closeStore $ \store -> do
-        offeredThenFetched defaultFetchRetryPolicy quietEffects store caches top
+        offeredThenFetched defaultTransferPolicy quietEffects store caches top
     substitutionCases root secretKey publicKey = do
       let pushTo cache = pushToDirectory (DirectoryPush cache [secretKey] PushNone) . localPushSource
           missing = StorePath (T.replicate 32 "m") "missing"

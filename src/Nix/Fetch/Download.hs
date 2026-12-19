@@ -29,7 +29,7 @@ import qualified Data.Text as T
 import qualified Network.HTTP.Client as HTTP
 import Nix.Fetch.FileUrl (FileRead (..), fileOpenDetail)
 import Nix.HostPath (hostPathFromBytes)
-import Nix.Http (AttemptFailure, Delivery (..), ETag, FetchRetryPolicy, Provenance (..), attemptFailureMessage, downloadUrlConditional, downloadUrlWith, fetchWriteFailure, fileUrlFailure, ioRetryEffects, retryTransient)
+import Nix.Http (AttemptFailure, Delivery (..), ETag, Provenance (..), TransferPolicy (..), attemptFailureMessage, downloadUrlConditional, downloadUrlWith, fetchWriteFailure, fileUrlFailure, ioRetryEffects, retryTransient)
 import Nix.Logger (Logger)
 import System.IO (Handle, IOMode (ReadMode, WriteMode), hClose, openBinaryFile, withBinaryFile)
 import System.OsPath (OsPath)
@@ -55,13 +55,13 @@ localChunkBytes = 65536
 -- failure no retry changes, a local file that cannot be opened among
 -- them, is the message "Nix.Http" words it in.  The URL names the source
 -- in messages.
-withUrlBody :: Logger -> FetchRetryPolicy -> Text -> DownloadSource -> (IO ByteString -> IO a) -> IO (Either Text a)
+withUrlBody :: Logger -> TransferPolicy -> Text -> DownloadSource -> (IO ByteString -> IO a) -> IO (Either Text a)
 withUrlBody logger policy url source consume =
   first attemptFailureMessage <$> retryTransient policy (ioRetryEffects logger) attempt
   where
     attempt = case source of
       LocalFile file -> localBody url file consume
-      RemoteUrl remote -> downloadUrlWith remote (fmap Right . consume . HTTP.brRead)
+      RemoteUrl remote -> downloadUrlWith (tpTimeouts policy) remote (fmap Right . consume . HTTP.brRead)
 
 -- | A local file's body handed to the consumer.  The open is the file
 -- reader's, as curl's opens the path it has decoded: a file it cannot
@@ -94,21 +94,21 @@ localHostPath = hostPathFromBytes . frPath
 -- says where it came from.  A local file has no validator, so it is read
 -- whatever the request carries, and its only URL is the one it was asked
 -- by.
-withUrlBodyConditional :: Logger -> FetchRetryPolicy -> Maybe (ETag, held) -> Text -> DownloadSource -> (IO ByteString -> IO a) -> IO (Either Text (Delivery held a))
+withUrlBodyConditional :: Logger -> TransferPolicy -> Maybe (ETag, held) -> Text -> DownloadSource -> (IO ByteString -> IO a) -> IO (Either Text (Delivery held a))
 withUrlBodyConditional logger policy held url source consume =
   first attemptFailureMessage <$> retryTransient policy (ioRetryEffects logger) attempt
   where
     attempt = case source of
       LocalFile file -> fmap (Delivered (Provenance (url :| []) Nothing)) <$> localBody url file consume
-      RemoteUrl remote -> downloadUrlConditional held remote (fmap Right . consume . HTTP.brRead)
+      RemoteUrl remote -> downloadUrlConditional (tpTimeouts policy) held remote (fmap Right . consume . HTTP.brRead)
 
 -- | A URL's body, whole, as upstream reads a downloaded file.
-downloadBytes :: Logger -> FetchRetryPolicy -> Text -> DownloadSource -> IO (Either Text ByteString)
+downloadBytes :: Logger -> TransferPolicy -> Text -> DownloadSource -> IO (Either Text ByteString)
 downloadBytes logger policy url source = withUrlBody logger policy url source drainBody
 
 -- | 'downloadBytes' for a download that may carry the validator of a copy
 -- held ('withUrlBodyConditional').
-downloadBytesConditional :: Logger -> FetchRetryPolicy -> Maybe (ETag, held) -> Text -> DownloadSource -> IO (Either Text (Delivery held ByteString))
+downloadBytesConditional :: Logger -> TransferPolicy -> Maybe (ETag, held) -> Text -> DownloadSource -> IO (Either Text (Delivery held ByteString))
 downloadBytesConditional logger policy held url source = withUrlBodyConditional logger policy held url source drainBody
 
 -- | The rest of a pull source, whole.
@@ -124,7 +124,7 @@ drainBody = drain []
 -- writes the file from the start.  The download may carry the validator of
 -- a copy held ('withUrlBodyConditional'), and leaves the file unwritten
 -- when the copy is current.
-downloadFileConditional :: Logger -> FetchRetryPolicy -> Maybe (ETag, held) -> Text -> DownloadSource -> FilePath -> IO (Either Text (Delivery held ()))
+downloadFileConditional :: Logger -> TransferPolicy -> Maybe (ETag, held) -> Text -> DownloadSource -> FilePath -> IO (Either Text (Delivery held ()))
 downloadFileConditional logger policy held url source path = withUrlBodyConditional logger policy held url source (withBinaryFile path WriteMode . copyBody)
 
 -- | The rest of a pull source, written to a handle.

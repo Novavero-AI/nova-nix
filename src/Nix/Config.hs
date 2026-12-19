@@ -24,8 +24,10 @@
 -- what it lets them do (@trusted-users@, @allowed-users@,
 -- @build-users-group@, @trusted-substituters@), how many times a
 -- download or upload is tried (@filetransfer-retry-attempts@, also
--- named @download-attempts@) and how long it waits before each retry
--- (@filetransfer-retry-delay@ and the settings beside it), how long a
+-- named @download-attempts@), how long it waits before each retry
+-- (@filetransfer-retry-delay@ and the settings beside it), how long it
+-- waits for its connection and how long it may stall
+-- (@connect-timeout@, @stalled-download-timeout@), how long a
 -- fetch's download is kept for the fetch before the server is asked about
 -- it (@tarball-ttl@), how many lines of a failed build's log its report
 -- shows (@log-lines@), and which store a command uses (@store@).
@@ -100,7 +102,7 @@
 -- A client of a daemon sends the daemon the store settings a source set
 -- and none it left at their defaults.  Only the settings this module
 -- reads can be sent: a store setting it does not read (@builders@ and
--- @connect-timeout@, for example) is not sent whatever a source says.
+-- @http-connections@, for example) is not sent whatever a source says.
 -- The fold records which settings an assignment named
 -- ('assignedSettings', through 'loadConfigAssigned'), each by its own
 -- name whatever alias or @extra-@ spelling set it; 'storeSettingOverrides'
@@ -203,6 +205,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32, Word64)
+import Foreign.C.Types (CULong)
 import Nix.Builder.Log (defaultLogLines)
 import Nix.Builder.Sandbox (SandboxMode, parseSandboxMode, renderSandboxMode)
 import Nix.Eval.CallDepth (defaultMaxCallDepth)
@@ -211,6 +214,7 @@ import Nix.Fetch.Cache (defaultTarballTtl)
 import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (asciiPath, hostPathFromBytes, hostPathText)
 import Nix.Http (defaultDownloadAttempts, defaultMaxRetryDelayMs, defaultRateLimitedDelayMs, defaultRetryDelayMs)
+import Nix.Http.Timeout (defaultConnectTimeout, defaultStalledDownloadTimeout)
 import qualified System.Info
 import System.OsPath (OsChar, OsPath, OsString, (</>))
 import qualified System.OsPath as OP
@@ -357,6 +361,12 @@ data NixConfig = NixConfig
     -- | Upstream's @filetransfer-retry-jitter@: whether a retry waits a
     -- random time up to the delay.
     ncRetryJitter :: !Bool,
+    -- | Upstream's @connect-timeout@: the seconds a transfer's connection
+    -- may take to be made, in the C @unsigned long@ upstream holds it in.
+    ncConnectTimeout :: !CULong,
+    -- | Upstream's @stalled-download-timeout@: the seconds a transfer may
+    -- move less than a byte a second, in the same type.
+    ncStalledDownloadTimeout :: !CULong,
     -- | Upstream's @tarball-ttl@: how many seconds a fetch's download is
     -- kept for the fetch, with no request.  A fetch with no hash asks the
     -- cache every time, and @builtins.fetchurl@ or @builtins.fetchTarball@
@@ -457,6 +467,8 @@ defaultNixConfigFor host =
       ncRateLimitedDelayMs = defaultRateLimitedDelayMs,
       ncMaxRetryDelayMs = defaultMaxRetryDelayMs,
       ncRetryJitter = True,
+      ncConnectTimeout = defaultConnectTimeout,
+      ncStalledDownloadTimeout = defaultStalledDownloadTimeout,
       ncTarballTtl = defaultTarballTtl,
       ncLogLines = defaultLogLines
     }
@@ -965,7 +977,7 @@ trimConfigSpace = BS8.dropWhileEnd isSeparator . BS8.dropWhile isSeparator
     isSeparator = (`BS8.elem` tokenSeparators)
 
 -- | Parse an unsigned integer setting the way upstream parses one of an
--- @unsigned int@ or a @size_t@: decimal digits with an optional leading
+-- @unsigned int@, an @unsigned long@ or a @size_t@: decimal digits with an optional leading
 -- @+@, then an optional binary unit letter, @K@, @M@, @G@ or @T@ in either
 -- case, multiplying by 1024 to that power.  Anything else (a minus sign, a
 -- fraction, hex, a number past the type) is upstream's @UsageError@,
@@ -1048,6 +1060,8 @@ applyAssignment config (ConfigAssignment name value) =
       (\number -> setScalar field number config) <$> parseUnsignedSetting (scalarFieldKey field) value
     Just (SizeSetting field, _) ->
       (\size -> setSize field size config) <$> parseUnsignedSetting (sizeFieldKey field) value
+    Just (LongSetting field, _) ->
+      (\number -> setLong field number config) <$> parseUnsignedSetting (longFieldKey field) value
     Just (ModeSetting, _) ->
       (\mode -> config {ncSandbox = Just mode}) <$> parseSandboxMode value
     Just (BytesSetting field, _) -> Right (setBytes field value config)
@@ -1124,6 +1138,8 @@ resolveName name = case baseSetting name of
       | n == maxRetryDelayKey = Just (ScalarSetting MaxRetryDelayField)
       | n == retryJitterKey = Just (BoolSetting RetryJitterField)
       | n == logLinesKey = Just (SizeSetting LogLinesField)
+      | n == connectTimeoutKey = Just (LongSetting ConnectTimeoutField)
+      | n == stalledDownloadTimeoutKey = Just (LongSetting StalledDownloadTimeoutField)
       | n == sandboxKey || n `elem` sandboxAliases = Just ModeSetting
       | n == sandboxFallbackKey = Just (BoolSetting SandboxFallbackField)
       | n == sandboxPathsKey || n `elem` sandboxPathsAliases = Just (StringSetSetting SandboxPathsField)
@@ -1149,7 +1165,8 @@ resolveName name = case baseSetting name of
 
 -- | A setting this layer resolves, by the shape of its value: a list of
 -- text, a list of tokens kept as bytes, a Boolean, an unsigned integer
--- of 32 bits or a size of 64,
+-- of 32 bits, a size of 64, a C @unsigned long@, as wide as the system
+-- makes one,
 -- @sandbox@'s mode, a string kept as bytes, a set of strings, or
 -- @experimental-features@' set of features.
 data Setting
@@ -1158,6 +1175,7 @@ data Setting
   | BoolSetting !BoolField
   | ScalarSetting !ScalarField
   | SizeSetting !SizeField
+  | LongSetting !LongField
   | ModeSetting
   | BytesSetting !BytesField
   | StringSetSetting !StringSetField
@@ -1222,6 +1240,11 @@ data ScalarField = MaxCallDepthField | CoresField | DownloadAttemptsField | Tarb
 
 -- | The size settings, upstream's @size_t@ ones, which only ever replace.
 data SizeField = LogLinesField
+  deriving (Eq, Show)
+
+-- | The settings upstream holds in an @unsigned long@, which only ever
+-- replace.
+data LongField = ConnectTimeoutField | StalledDownloadTimeoutField
   deriving (Eq, Show)
 
 -- | Whether an assignment replaces the accumulated value or appends to it.
@@ -1307,6 +1330,15 @@ getSize LogLinesField = ncLogLines
 setSize :: SizeField -> Word64 -> NixConfig -> NixConfig
 setSize LogLinesField v config = config {ncLogLines = v}
 
+-- | What an @unsigned long@ setting holds.
+getLong :: LongField -> NixConfig -> CULong
+getLong ConnectTimeoutField = ncConnectTimeout
+getLong StalledDownloadTimeoutField = ncStalledDownloadTimeout
+
+setLong :: LongField -> CULong -> NixConfig -> NixConfig
+setLong ConnectTimeoutField v config = config {ncConnectTimeout = v}
+setLong StalledDownloadTimeoutField v config = config {ncStalledDownloadTimeout = v}
+
 scalarFieldKey :: ScalarField -> ByteString
 scalarFieldKey MaxCallDepthField = maxCallDepthKey
 scalarFieldKey CoresField = coresKey
@@ -1318,6 +1350,10 @@ scalarFieldKey MaxRetryDelayField = maxRetryDelayKey
 
 sizeFieldKey :: SizeField -> ByteString
 sizeFieldKey LogLinesField = logLinesKey
+
+longFieldKey :: LongField -> ByteString
+longFieldKey ConnectTimeoutField = connectTimeoutKey
+longFieldKey StalledDownloadTimeoutField = stalledDownloadTimeoutKey
 
 boolFieldKey :: BoolField -> ByteString
 boolFieldKey FallbackField = fallbackKey
@@ -1489,7 +1525,7 @@ assignedSettings assignments =
 -- under its own name and written as @nix.conf@ spells its value, so that
 -- a daemon reads it back as the assignment it came from.  Only the
 -- settings this module reads are sent: a store setting it does not read
--- (@builders@ and @connect-timeout@, for example) is not, whatever a
+-- (@builders@ and @http-connections@, for example) is not, whatever a
 -- source says.  Left out too are the settings the @SetOptions@ message
 -- carries as fields of its own, the ones upstream's client does not send
 -- from its other configuration objects (the evaluator's, a command's, the
@@ -1535,6 +1571,7 @@ overrideOf config setting = case setting of
   BoolSetting field -> named (spellBool <$> getBool field config)
   ScalarSetting field -> named (spellNumber <$> getScalar field config)
   SizeSetting field -> named (Just (spellNumber (getSize field config)))
+  LongSetting field -> named (Just (spellNumber (getLong field config)))
   ModeSetting -> named (renderSandboxMode <$> ncSandbox config)
   BytesSetting field -> named (getBytes field config)
   StringSetSetting field -> stringSetOverride key (getStringSet field config)
@@ -1624,6 +1661,7 @@ carriage setting = case setting of
   BoolSetting field -> boolCarriage field
   ScalarSetting field -> scalarCarriage field
   SizeSetting field -> sizeCarriage field
+  LongSetting field -> longCarriage field
   ModeSetting -> everySystem
   BytesSetting field -> bytesCarriage field
   StringSetSetting field -> stringSetCarriage field
@@ -1681,6 +1719,12 @@ scalarCarriage MaxRetryDelayField = everySystem
 sizeCarriage :: SizeField -> Carriage
 sizeCarriage LogLinesField = everySystem
 
+-- | How an @unsigned long@ setting is carried: both are the file
+-- transfer's.
+longCarriage :: LongField -> Carriage
+longCarriage ConnectTimeoutField = everySystem
+longCarriage StalledDownloadTimeoutField = everySystem
+
 -- | Upstream declares @sandbox-build-dir@ on Linux and FreeBSD and
 -- @sandbox-dev-shm-size@ on Linux alone.  A Windows daemon builds as the
 -- accounts of the group its own configuration names and ignores a client's
@@ -1710,6 +1754,7 @@ settingKey setting = case setting of
   BoolSetting field -> boolFieldKey field
   ScalarSetting field -> scalarFieldKey field
   SizeSetting field -> sizeFieldKey field
+  LongSetting field -> longFieldKey field
   ModeSetting -> sandboxKey
   BytesSetting field -> bytesFieldKey field
   StringSetSetting field -> stringSetFieldKey field
@@ -1778,6 +1823,11 @@ retryDelayKey = "filetransfer-retry-delay"
 rateLimitedDelayKey = "filetransfer-retry-delay-rate-limited"
 maxRetryDelayKey = "filetransfer-retry-max-delay"
 retryJitterKey = "filetransfer-retry-jitter"
+
+-- | The settings of how long a transfer waits.
+connectTimeoutKey, stalledDownloadTimeoutKey :: ByteString
+connectTimeoutKey = "connect-timeout"
+stalledDownloadTimeoutKey = "stalled-download-timeout"
 
 allowImportFromDerivationKey, allowedUrisKey, alwaysAllowSubstitutesKey, maxCallDepthKey, nixPathKey, pureEvalKey, restrictEvalKey, traceImportFromDerivationKey, traceVerboseKey :: ByteString
 allowImportFromDerivationKey = "allow-import-from-derivation"

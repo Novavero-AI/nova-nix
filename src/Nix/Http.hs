@@ -40,14 +40,14 @@ module Nix.Http
     Delivery (..),
     downloadUrlConditional,
 
-    -- * Retry policy
-    FetchRetryPolicy (..),
+    -- * Transfer policy
+    TransferPolicy (..),
     Jitter (..),
     defaultDownloadAttempts,
     defaultRetryDelayMs,
     defaultRateLimitedDelayMs,
     defaultMaxRetryDelayMs,
-    defaultFetchRetryPolicy,
+    defaultTransferPolicy,
     RetryEffects (..),
     ioRetryEffects,
     retryTransient,
@@ -55,6 +55,7 @@ module Nix.Http
 
     -- * Classification
     TransferError (..),
+    TimedOutResponse (..),
     responseError,
     s3ErrorCode,
     withTransfer,
@@ -75,7 +76,7 @@ module Nix.Http
 where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (Handler (..), IOException, SomeAsyncException (..), SomeException, bracket, catch, catches, displayException, fromException, throwIO)
+import Control.Exception (Exception, Handler (..), IOException, SomeAsyncException (..), SomeException, bracket, catch, catches, displayException, fromException, throwIO, toException, try)
 import Control.Monad (guard)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -98,6 +99,7 @@ import Network.HTTP.Types.Header (Header, hETag, hIfNoneMatch, hRetryAfter, hUse
 import qualified Network.HTTP.Types.Status as HTTP
 import Nix.Http.Manager (UnmarkedSocket, transferManager)
 import Nix.Http.Proxy (ProxyRefusal (..), proxyRefusalMessage)
+import Nix.Http.Timeout (TransferTimeout, TransferTimeouts, defaultTransferTimeouts)
 import Nix.Logger (Logger, logWarning)
 import Paths_nova_nix (version)
 import System.IO.Error (ioeGetErrorString, isUserError)
@@ -241,9 +243,9 @@ exceptionMessage err = case fromException err of
 -- ---------------------------------------------------------------------------
 
 -- | Request a URL with nova-nix's own linked HTTP client, on the manager
--- for the proxy variables the environment holds ('transferManager'),
--- which pools its connections, and hand the body of a success to the
--- consumer.  A status other than 200, or a failure of
+-- for the proxy variables the environment holds and the timeouts given
+-- ('transferManager'), which pools its connections, and hand the body of
+-- a success to the consumer.  A status other than 200, or a failure of
 -- the transfer or of the consumer's writes, becomes a 'Left' carrying its
 -- retry class ('transferFailureHandlers'); an asynchronous exception
 -- propagates.  One call is one attempt: 'retryTransient' makes the
@@ -251,8 +253,8 @@ exceptionMessage err = case fromException err of
 -- request, in the words upstream's file transfer refuses it in as the
 -- transfer is queued (@VerbatimURL::scheme@ in url.hh at 2.36.0, which
 -- @enqueueFileTransfer@ in filetransfer.cc asks): no retry changes it.
-downloadUrlWith :: Text -> (HTTP.BodyReader -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure a)
-downloadUrlWith url consume = fmap deliveredBody <$> downloadUrlConditional (Nothing :: Maybe (ETag, Void)) url consume
+downloadUrlWith :: TransferTimeouts -> Text -> (HTTP.BodyReader -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure a)
+downloadUrlWith timeouts url consume = fmap deliveredBody <$> downloadUrlConditional timeouts (Nothing :: Maybe (ETag, Void)) url consume
 
 -- | What a request that held no copy was delivered.  No 304 could answer
 -- it, so the copy a 304 would hand back is a 'Void', and a delivery is a
@@ -314,13 +316,13 @@ data Delivery held a
 -- are part of the transfer, and the URLs they went through are the
 -- t'Provenance' of the delivery, with the @ETag@ of the response that
 -- ended them.
-downloadUrlConditional :: Maybe (ETag, held) -> Text -> (HTTP.BodyReader -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure (Delivery held a))
-downloadUrlConditional held url consume
+downloadUrlConditional :: TransferTimeouts -> Maybe (ETag, held) -> Text -> (HTTP.BodyReader -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure (Delivery held a))
+downloadUrlConditional timeouts held url consume
   | T.any (== ':') url = fetch `catches` transferFailureHandlers url
   | otherwise = pure (Left (FatalFailure ("URL '" <> url <> "' doesn't have a scheme")))
   where
     fetch = do
-      manager <- transferManager
+      manager <- transferManager timeouts
       request <- withUserAgent . withValidator (fst <$> held) <$> HTTP.parseRequest (T.unpack url)
       withTransferHistory request manager $ \history -> do
         let response = HTTP.hrFinalResponse history
@@ -370,7 +372,7 @@ requestUrl request = scheme <> "://" <> TE.decodeUtf8Lenient (HTTP.host request)
     defaultPort = if HTTP.secure request then 443 else 80
 
 -- ---------------------------------------------------------------------------
--- Retry policy
+-- Transfer policy
 -- ---------------------------------------------------------------------------
 
 -- | How many times one download is tried before it fails, unless
@@ -390,19 +392,22 @@ defaultMaxRetryDelayMs = 60000
 microsPerMilli :: Int
 microsPerMilli = 1000
 
--- | How often one download is tried and how long to wait between tries,
--- upstream's file transfer settings: @filetransfer-retry-attempts@, the
--- delay before the first retry, @filetransfer-retry-delay@, and before
--- the first after a 429 or 503, @filetransfer-retry-delay-rate-limited@,
--- each doubled for every later retry up to @filetransfer-retry-max-delay@,
--- and @filetransfer-retry-jitter@, whether the wait is drawn at random up
--- to the delay.
-data FetchRetryPolicy = FetchRetryPolicy
-  { frpAttempts :: !Word32,
-    frpDelayMs :: !Word32,
-    frpRateLimitedDelayMs :: !Word32,
-    frpMaxDelayMs :: !Word32,
-    frpJitter :: !Jitter
+-- | How each download and upload is tried, upstream's file transfer
+-- settings: how often, @filetransfer-retry-attempts@; how long it waits
+-- before each retry, @filetransfer-retry-delay@ before the first,
+-- @filetransfer-retry-delay-rate-limited@ before the first after a 429 or
+-- 503, each doubled for every later retry up to
+-- @filetransfer-retry-max-delay@, and drawn at random up to the delay
+-- under @filetransfer-retry-jitter@; and when one attempt gives up
+-- waiting, @connect-timeout@ and @stalled-download-timeout@ ('tpTimeouts'),
+-- which the attempt's manager applies ('transferManager').
+data TransferPolicy = TransferPolicy
+  { tpAttempts :: !Word32,
+    tpDelayMs :: !Word32,
+    tpRateLimitedDelayMs :: !Word32,
+    tpMaxDelayMs :: !Word32,
+    tpJitter :: !Jitter,
+    tpTimeouts :: !TransferTimeouts
   }
   deriving (Eq, Show)
 
@@ -412,14 +417,15 @@ data Jitter = Jittered | Unjittered
   deriving (Eq, Show)
 
 -- | The default policy: upstream's defaults for each setting.
-defaultFetchRetryPolicy :: FetchRetryPolicy
-defaultFetchRetryPolicy =
-  FetchRetryPolicy
-    { frpAttempts = defaultDownloadAttempts,
-      frpDelayMs = defaultRetryDelayMs,
-      frpRateLimitedDelayMs = defaultRateLimitedDelayMs,
-      frpMaxDelayMs = defaultMaxRetryDelayMs,
-      frpJitter = Jittered
+defaultTransferPolicy :: TransferPolicy
+defaultTransferPolicy =
+  TransferPolicy
+    { tpAttempts = defaultDownloadAttempts,
+      tpDelayMs = defaultRetryDelayMs,
+      tpRateLimitedDelayMs = defaultRateLimitedDelayMs,
+      tpMaxDelayMs = defaultMaxRetryDelayMs,
+      tpJitter = Jittered,
+      tpTimeouts = defaultTransferTimeouts
     }
 
 -- | The least and the most the wait before retry number @retry@ (counting
@@ -431,17 +437,17 @@ defaultFetchRetryPolicy =
 -- cap.  With jitter the wait is drawn from the floor to the floor and the
 -- backoff together, as many as fit in 32 bits, and without it is the
 -- larger of the two.
-retryDelayBounds :: FetchRetryPolicy -> Word32 -> RateLimit -> Maybe Word32 -> (Word32, Word32)
-retryDelayBounds policy retry rateLimit retryAfter = case frpJitter policy of
+retryDelayBounds :: TransferPolicy -> Word32 -> RateLimit -> Maybe Word32 -> (Word32, Word32)
+retryDelayBounds policy retry rateLimit retryAfter = case tpJitter policy of
   Unjittered -> (max least backoff, max least backoff)
   Jittered -> (least, fromInteger (min (toInteger least + toInteger backoff) (toInteger (maxBound :: Word32))))
   where
     least = fromMaybe 0 retryAfter
     base = case rateLimit of
-      RateLimited -> frpRateLimitedDelayMs policy
-      NotRateLimited -> frpDelayMs policy
+      RateLimited -> tpRateLimitedDelayMs policy
+      NotRateLimited -> tpDelayMs policy
     -- clampedExponential in filetransfer-impl.hh.
-    backoff = fromInteger (min (toInteger base * 2 ^ min (max 1 retry - 1) 31) (toInteger (frpMaxDelayMs policy)))
+    backoff = fromInteger (min (toInteger base * 2 ^ min (max 1 retry - 1) 31) (toInteger (tpMaxDelayMs policy)))
 
 -- | What the retry loop needs from the outside world, injected so the
 -- policy is testable with no clock, no entropy and no network: a sleep, a
@@ -470,17 +476,17 @@ ioRetryEffects logger =
 -- (@maybeRetry@ in filetransfer.cc at 2.36.0), while a 'FatalFailure' or
 -- a success ends the loop at once.  Exceptions propagate, so a
 -- cancellation is never spent as retry budget.
-retryTransient :: (Monad m) => FetchRetryPolicy -> RetryEffects m -> m (Either AttemptFailure a) -> m (Either AttemptFailure a)
+retryTransient :: (Monad m) => TransferPolicy -> RetryEffects m -> m (Either AttemptFailure a) -> m (Either AttemptFailure a)
 retryTransient policy effects action = go 1
   where
     go !attempt = do
       result <- action
       case result of
         Left (TransientFailure hint err)
-          | attempt < frpAttempts policy -> do
+          | attempt < tpAttempts policy -> do
               now <- reNow effects
               delay <- reDraw effects (retryDelayBounds policy attempt (rhRateLimit hint) (retryAfterMs now <$> rhRetryAfter hint))
-              reWarn effects (err <> "; retrying in " <> T.pack (show delay) <> " ms (attempt " <> T.pack (show attempt) <> "/" <> T.pack (show (frpAttempts policy)) <> ")")
+              reWarn effects (err <> "; retrying in " <> T.pack (show delay) <> " ms (attempt " <> T.pack (show attempt) <> "/" <> T.pack (show (tpAttempts policy)) <> ")")
               reSleepMs effects (fromIntegral delay)
               go (attempt + 1)
         _ -> pure result
@@ -491,10 +497,11 @@ retryTransient policy effects action = go 1
 
 -- | 'HTTP.withResponse', with the body read through
 -- 'transferBodyReader', so every failure of the connection is an
--- 'HTTP.HttpException', the body's included.
+-- 'HTTP.HttpException', the body's included, and one that ran out of time
+-- is the response's, a t'TimedOutResponse'.
 withTransfer :: HTTP.Request -> HTTP.Manager -> (HTTP.Response HTTP.BodyReader -> IO a) -> IO a
 withTransfer request manager consume =
-  HTTP.withResponse request manager (consume . fmap (transferBodyReader request))
+  HTTP.withResponse request manager (consume . transferResponse request)
 
 -- | 'withTransfer', handing the consumer the redirects the client
 -- followed as well as the response that ended them.  The client opens
@@ -508,7 +515,20 @@ withTransferHistory request manager consume =
   bracket
     (transportFailures request (HTTP.responseOpenHistory request manager))
     (HTTP.responseClose . HTTP.hrFinalResponse)
-    (consume . fmap (transferBodyReader request))
+    (\history -> consume history {HTTP.hrFinalResponse = transferResponse request (HTTP.hrFinalResponse history)})
+
+-- | A response read as a transfer reads it: its body through
+-- 'transferBodyReader', and a body whose time runs out failing as the
+-- response's, by its status, as a t'TimedOutResponse'.
+transferResponse :: HTTP.Request -> HTTP.Response HTTP.BodyReader -> HTTP.Response HTTP.BodyReader
+transferResponse request response =
+  response {HTTP.responseBody = transferBodyReader request (HTTP.responseBody response) `catch` afterStatus}
+  where
+    afterStatus err = case err of
+      HTTP.HttpExceptionRequest failed (HTTP.InternalException inner)
+        | Just timedOut <- fromException inner ->
+            throwIO (HTTP.HttpExceptionRequest failed (HTTP.InternalException (toException (TimedOutResponse (HTTP.responseStatus response) BS.empty timedOut))))
+      _ -> throwIO err
 
 -- | A response body reader whose failures are all
 -- 'HTTP.HttpException's.  The client's manager wraps what opening a
@@ -643,7 +663,7 @@ data ErrorResponse = ErrorResponse
 -- | Read a response that is not a success: its status, its headers
 -- ('errorResponse'), and what of its body arrives, which upstream keeps
 -- for its classification (@errorSink@ in filetransfer.cc at 2.36.0), as
--- far as 'maxErrorBody' ('readBodyCapped').  A longer body is not read on
+-- far as 'maxErrorBody', as 'readBodyCapped' reads.  A longer body is not read on
 -- and classifies as none, its status alone deciding.  A read that fails
 -- to receive, as for a body cut short of its @Content-Length@ or a
 -- connection reset, ends the body where it failed: upstream's sink holds
@@ -651,18 +671,31 @@ data ErrorResponse = ErrorResponse
 -- partial file or a receive error being no curl code it decides by.  A
 -- failure 'exceptionFailure' makes fatal, as a body that cannot be decoded
 -- is (upstream's @CURLE_BAD_CONTENT_ENCODING@, which it decides by before
--- the status), fails the transfer.  Every failure of a transfer's
--- body reader is an 'HTTP.HttpException' ('transferBodyReader').
+-- the status), fails the transfer.  So does a body whose time runs out
+-- as a t'TimedOutResponse', which then holds what of the body arrived, as
+-- upstream's message shows it, its timeout deciding before the status.
+-- Every failure of a transfer's body reader is an 'HTTP.HttpException'
+-- ('transferBodyReader').
 readErrorResponse :: HTTP.Response HTTP.BodyReader -> IO ErrorResponse
-readErrorResponse response =
-  errorResponse (HTTP.responseStatus response) (HTTP.responseHeaders response) . fromMaybe BS.empty
-    <$> readBodyCapped maxErrorBody arrived
+readErrorResponse response = go [] 0
   where
-    arrived = HTTP.brRead (HTTP.responseBody response) `catch` endOfBody
-    endOfBody :: HTTP.HttpException -> IO ByteString
-    endOfBody err = case exceptionFailure (const T.empty) err of
-      FatalFailure _ -> throwIO err
-      TransientFailure _ _ -> pure BS.empty
+    go chunks !total = do
+      next <- try (HTTP.brRead (HTTP.responseBody response))
+      case next of
+        Right chunk
+          | BS.null chunk -> pure (answered (arrived chunks))
+          | total + BS.length chunk > maxErrorBody -> pure (answered BS.empty)
+          | otherwise -> go (chunk : chunks) (total + BS.length chunk)
+        Left err -> endOfBody chunks err
+    answered = errorResponse (HTTP.responseStatus response) (HTTP.responseHeaders response)
+    arrived = BS.concat . reverse
+    endOfBody chunks err = case err of
+      HTTP.HttpExceptionRequest failed (HTTP.InternalException inner)
+        | Just (TimedOutResponse status _ timedOut) <- fromException inner ->
+            throwIO (HTTP.HttpExceptionRequest failed (HTTP.InternalException (toException (TimedOutResponse status (arrived chunks) timedOut))))
+      _ -> case exceptionFailure (const T.empty) err of
+        FatalFailure _ -> throwIO err
+        TransientFailure _ _ -> pure (answered (arrived chunks))
 
 -- | The most of a failed response's body 'readErrorResponse' reads, so a
 -- cache or a proxy that answers with a vast body cannot make a transfer
@@ -762,12 +795,14 @@ htmlMarker = "<html>"
 -- be decoded (@CURLE_BAD_CONTENT_ENCODING@) complete the set, beside a
 -- refused proxy upstream does not retry ('proxyRefusalFailure') and a
 -- socket that could not be marked close-on-exec (t'UnmarkedSocket').
--- Every other transport failure is transient, name resolution and TLS
--- included.  A timeout is too, where 2.36.0 retries none
--- (@CURLE_OPERATION_TIMEDOUT@), until nova-nix models upstream's
--- @connect-timeout@ and @stalled-download-timeout@: until then the
--- client's one timeout is its own 30 seconds for a response to begin,
--- and one that fails is not yet the transfer upstream gives up on.  The
+-- So is a timeout (@CURLE_OPERATION_TIMEDOUT@): a connection not made
+-- within @connect-timeout@ or a transfer that moved less than a byte a
+-- second for @stalled-download-timeout@ (t'TransferTimeout'), worded as
+-- upstream words curl's failure, its text, its number and what ran out,
+-- or, once the response's status has arrived, as an HTTP error of that
+-- status with curl's text after it, a t'TimedOutResponse'; and
+-- http-client's own timeouts, which no manager here sets.  Every other
+-- transport failure is transient, name resolution and TLS included.  The
 -- message names the URL and the failure only: the client's own rendering
 -- prints the whole request record over a dozen lines, and a retry would
 -- repeat it.
@@ -785,11 +820,42 @@ exceptionFailure describe err = case err of
     HTTP.TlsNotSupported -> FatalFailure (describe "TLS is not supported")
     HTTP.TooManyRedirects _ -> FatalFailure (describe "too many redirects")
     HTTP.HttpZlibException _ -> FatalFailure (describe (show content))
+    HTTP.ConnectionTimeout -> FatalFailure (describe (show content))
+    HTTP.ResponseTimeout -> FatalFailure (describe (show content))
     HTTP.InternalException inner
       | Just refusal <- fromException inner -> proxyRefusalFailure describe refusal
+      | Just timedOut <- fromException inner -> FatalFailure (describe (timedOutDetail timedOut))
+      | Just (TimedOutResponse status body _) <- fromException inner ->
+          FatalFailure (describe ("HTTP error " <> show (HTTP.statusCode status) <> " (curl error: " <> curlTimedOut <> ")") <> shownResponseBody body)
     HTTP.ConnectionFailure inner
       | Just unmarked <- fromException inner -> FatalFailure (describe (displayException (unmarked :: UnmarkedSocket)))
+      | Just timedOut <- fromException inner -> FatalFailure (describe (timedOutDetail timedOut))
     _ -> TransientFailure noRetryHint (describe (show content))
+
+-- | A transfer that ran out of time once its response's status had
+-- arrived: the status, what of the body of a response that is not a
+-- success arrived, and what ran out.  Upstream words it by the status,
+-- with curl's text for the failure after it, and shows that body as it
+-- shows a failed response's ('shownResponseBody'); its timeout decides
+-- its class before the status does.  It reaches a transfer inside an
+-- 'HTTP.InternalException' ('transferResponse', 'readErrorResponse').
+data TimedOutResponse = TimedOutResponse !HTTP.Status !ByteString !TransferTimeout
+  deriving (Show)
+
+instance Exception TimedOutResponse
+
+-- | A timeout as upstream words a failure with no HTTP status: curl's
+-- text and number for the failure, then what ran out.
+timedOutDetail :: TransferTimeout -> String
+timedOutDetail timedOut = curlTimedOut <> " (" <> show curlTimedOutCode <> ") " <> displayException timedOut
+
+-- | curl's text and number for a transfer that ran out of time
+-- (@CURLE_OPERATION_TIMEDOUT@).
+curlTimedOut :: String
+curlTimedOut = "Timeout was reached"
+
+curlTimedOutCode :: Int
+curlTimedOutCode = 28
 
 -- | A refused proxy as an attempt's failure, as upstream classifies the
 -- curl code behind it ('ProxyRefusal'): a value curl's parser refuses

@@ -477,7 +477,7 @@ data DaemonStoreConfig = DaemonStoreConfig
 -- verbosity the daemon's messages are reported at, and as overrides the
 -- store settings a source set that the configuration reads
 -- ('storeSettingOverrides'): a store setting it does not read, such as
--- @builders@ or @connect-timeout@, is not sent whatever a source says.
+-- @builders@ or @http-connections@, is not sent whatever a source says.
 -- Each setting the configuration does not model takes the default
 -- upstream's client sends.
 clientSettings :: AssignedSettings -> NixConfig -> ClientSettings
