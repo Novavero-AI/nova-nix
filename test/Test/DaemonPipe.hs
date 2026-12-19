@@ -15,10 +15,12 @@
 -- client's check of who made the pipe, which accepts a daemon of its own
 -- account and refuses a pipe another user owns or a process at Low
 -- integrity made, with the owners Windows lets a token give a pipe; and a
--- quiet client's connection ended as the daemon stops.  Elsewhere the
--- groups are skipped: there the daemon listens on a Unix socket, which
--- "Test.Daemon" tests, and which accounts a client trusts to own a pipe
--- is tested there too, as it needs no pipe.
+-- quiet client's connection ended as the daemon stops.  The pipe's rules
+-- that need no pipe, which paths name one, what its descriptor grants and
+-- whom it names as owner, are tested on every OS.  Elsewhere the groups
+-- that need a pipe are skipped: there the daemon listens on a Unix
+-- socket, which "Test.Daemon" tests, and which accounts a client trusts
+-- to own a pipe is tested there too, as it needs no pipe.
 --
 -- The daemon's pipe is also used by accounts other than the daemon's
 -- ('daemonPipeAccounts'), which CI's Windows build runs as an
@@ -31,19 +33,22 @@ module Test.DaemonPipe
   )
 where
 
-#if defined(mingw32_HOST_OS)
-import Control.Exception (bracket, finally)
-import Control.Monad (void, when)
 import Data.Bits ((.&.), (.|.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
+import Data.Text (Text)
+import qualified Data.Text.Encoding as TE
+import Data.Word (Word32)
+import qualified Nix.Daemon.Pipe as Pipe
+import Nix.Store.Access (sidFromText)
+import Test.Harness (TestResult (..), andThen, assertEqual, runTest)
+#if defined(mingw32_HOST_OS)
+import Control.Exception (bracket, finally)
+import Control.Monad (void, when)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
-import Data.Text (Text)
 import qualified Data.Text as T
-import qualified Data.Text.Encoding as TE
-import Data.Word (Word32)
 import DaemonLink (DaemonLink (..), connectDaemon, daemonAddress)
 import DirDacl (entryOwner, processUserSid)
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, withCWString)
@@ -57,10 +62,9 @@ import Nix.Daemon.Auth (AccountDatabase (..), AccountKind (..))
 import qualified Nix.Daemon.Client as Client
 import qualified Nix.Daemon.Listen as Listen
 import Nix.Daemon.Ops (AddToStoreRequest (..), Repair (..), daemonError)
-import qualified Nix.Daemon.Pipe as Pipe
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.Hash (makeTextPath, sha256Digest)
-import Nix.Store.Access (sidFromText, sidText)
+import Nix.Store.Access (sidText)
 import Nix.Store.DB (closeStoreDB, openStoreDB)
 import Nix.Store.Path (defaultStoreDir)
 import GHC.Clock (getMonotonicTime)
@@ -69,14 +73,15 @@ import System.IO (BufferMode (..), hSetBuffering, stdout)
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Daemon (buildableConfig, builtDrvPath, builtPath, fooPath, helloOver, holdDerivation, holdValid, refusedBuildReport, socketTestMicros, withSocketDaemon)
-import Test.Harness (TestResult (..), andThen, assertEqual, mkTestBuildDrv, runTest, runTestM, testWithShell)
+import Test.Harness (mkTestBuildDrv, runTestM, testWithShell)
 import Test.WindowsSandbox (SlotAccount (..), accountPrefix, makeAccount, removeAccount, withAccount, withBuildersGroup, withPlainLogon)
 #else
 import System.Exit (die)
 #endif
 
--- | The pipe's rules that need no pipe: which paths name one, and what
--- the pipe grants Users.
+-- | The pipe's rules that need no pipe: which paths name one, what the
+-- pipe grants Users and the daemon's account, the descriptor it is made
+-- with ('pipeSddl') and whose pipe a process owner reads ('pipeOwnerOf').
 testDaemonPipe :: IO [Bool]
 
 -- | The daemon on its pipe, with nova-nix's client.
@@ -95,8 +100,6 @@ daemonPipeAccountsFlag = "--daemon-pipe-accounts"
 -- read from it.  The accounts and the group are removed however the
 -- checks end, and the exit status is 0 only when every check passed.
 daemonPipeAccounts :: [String] -> IO ()
-
-#if defined(mingw32_HOST_OS)
 
 testDaemonPipe = do
   putStrLn "daemon/pipe"
@@ -138,6 +141,24 @@ testDaemonPipe = do
     fileReadData = 0x1
     fileWriteData = 0x2
     fileCreatePipeInstance = 0x4
+
+-- | A user's SID no account has.
+otherUser :: Text
+otherUser = "S-1-5-21-1-2-3-1001"
+
+-- | Administrators' SID, which the daemon owns its pipe as where its token
+-- holds the group enabled.
+administratorsSid :: Text
+administratorsSid = "S-1-5-32-544"
+
+-- | winnt.h's DELETE, WRITE_DAC and WRITE_OWNER, the rights to remove a
+-- pipe, rewrite its DACL and take its owner.
+delete, writeDac, writeOwner :: Word32
+delete = 0x10000
+writeDac = 0x40000
+writeOwner = 0x80000
+
+#if defined(mingw32_HOST_OS)
 
 daemonPipeAccounts _ = do
   hSetBuffering stdout LineBuffering
@@ -470,11 +491,10 @@ pipeTests user name =
         outcome <- withClient address ((>>= Proto.hiTrust) <$> Client.daemonInfo)
         judge outcome <$> logged
 
--- | A user's SID no account has, and the SIDs of the well-known groups
--- Authenticated Users, which every signed-in account's token holds,
--- Users, which holds them, and Guests, which the tests' account is not in.
-otherUser, authenticatedUsersSid, usersSid, guestsSid :: Text
-otherUser = "S-1-5-21-1-2-3-1001"
+-- | The SIDs of the well-known groups Authenticated Users, which every
+-- signed-in account's token holds, Users, which holds them, and Guests,
+-- which the tests' account is not in.
+authenticatedUsersSid, usersSid, guestsSid :: Text
 authenticatedUsersSid = "S-1-5-11"
 usersSid = "S-1-5-32-545"
 guestsSid = "S-1-5-32-546"
@@ -482,13 +502,6 @@ guestsSid = "S-1-5-32-546"
 -- | The SID of Everyone, which every account is in.
 everyoneSid :: Text
 everyoneSid = "S-1-1-0"
-
--- | winnt.h's DELETE, WRITE_DAC and WRITE_OWNER, the rights to remove a
--- pipe, rewrite its DACL and take its owner.
-delete, writeDac, writeOwner :: Word32
-delete = 0x10000
-writeDac = 0x40000
-writeOwner = 0x80000
 
 -- | The mandatory label RIDs of Low and Medium integrity (winnt.h's
 -- @SECURITY_MANDATORY_LOW_RID@ and @SECURITY_MANDATORY_MEDIUM_RID@).
@@ -528,11 +541,6 @@ data Visibility
 -- reason.
 notTrusted :: Pipe.PipePath -> Text
 notTrusted path = "the pipe '" <> Pipe.pipePathText path <> "' is not served by a trusted account: "
-
--- | Administrators' SID, which the daemon owns its pipe as where its token
--- holds the group enabled.
-administratorsSid :: Text
-administratorsSid = "S-1-5-32-544"
 
 -- | The SDDL of a security descriptor that gives the owner and lets every
 -- account do anything, for the pipes the tests stand in a daemon's place
@@ -732,8 +740,6 @@ connectedAndClosed :: BS.ByteString -> Visibility -> IO (Either CULong Bool)
 connectedAndClosed = connectedAndClosedAs nullPtr
 
 #else
-
-testDaemonPipe = [] <$ putStrLn "daemon/pipe\n  SKIP  Windows only"
 
 testDaemonPipeIO = [] <$ putStrLn "daemon/pipe-io\n  SKIP  Windows only"
 

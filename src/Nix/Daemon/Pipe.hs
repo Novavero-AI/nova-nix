@@ -1,11 +1,14 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
 -- | The daemon's named pipe on Windows, and the accounts its clients are
 -- named by.  Windows has no Unix socket that names its peer, so the daemon
 -- listens on a named pipe, @\\\\.\\pipe\\nova-nix-daemon@ unless it is told
--- another, and names each client by the token it connected with.  Built
--- on Windows alone, through @cbits\/nn_winfs.c@.
+-- another, and names each client by the token it connected with, through
+-- @cbits\/nn_winfs.c@.  On POSIX a pipe's path, owner and security
+-- descriptor are worked out as on Windows, and no pipe is made, opened or
+-- found and no account looked up: each such call says how it refuses.
 --
 -- == The pipe
 --
@@ -111,35 +114,42 @@ module Nix.Daemon.Pipe
   )
 where
 
+import Data.Bits ((.|.))
+import Data.ByteString (ByteString)
+import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import Data.Word (Word32)
+import Nix.Daemon.Auth (AccountDatabase (..), AccountPeer (..))
+import Nix.Daemon.Connection (Transport (..))
+import Nix.Store.Access (Sid, administratorsSid, sidText)
+import Nix.Utf16 (utf16Length)
+import Numeric (showHex)
+#if defined(mingw32_HOST_OS)
 import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
 import Control.Exception (SomeException, bracket, finally, mask, onException, throwIO, try, uninterruptibleMask_)
 import Control.Monad (unless, void)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
-import Data.Bits ((.|.))
-import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Lazy as BL
 import Data.Maybe (fromMaybe)
-import Data.Text (Text)
-import qualified Data.Text as T
-import qualified Data.Text.Encoding as TE
-import Data.Word (Word32)
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, peekCWStringLen, withCWString)
 import Foreign.C.Types (CInt (..), CULong (..))
 import Foreign.Marshal.Alloc (alloca, allocaBytes)
 import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
-import Nix.Daemon.Auth (AccountDatabase (..), AccountKind (..), AccountPeer (..), trustsPipeOwner)
-import Nix.Daemon.Connection (Transport (..), receiveChunkSize)
-import Nix.Store.Access (Sid, administratorsSid, sidFromText, sidText)
-import Nix.Utf16 (utf16Length)
-import Numeric (showHex)
+import Nix.Daemon.Auth (AccountKind (..), trustsPipeOwner)
+import Nix.Daemon.Connection (receiveChunkSize)
+import Nix.Store.Access (sidFromText)
 import System.Win32.Event (setEvent)
 import System.Win32.File (closeHandle)
 import System.Win32.Types (BOOL, ErrCode, HANDLE, failIfFalse_, failIfNull, failWith, getErrorMessage, localFree, peekTString)
+#else
+import Data.Void (Void, absurd)
+#endif
 
 -- ---------------------------------------------------------------------------
 -- The pipe's path
@@ -190,15 +200,9 @@ defaultPipePath = "\\\\.\\pipe\\nova-nix-daemon"
 -- | Whether a pipe exists at the path, as the pipe a daemon listens on
 -- does, read from the listing of the machine's pipes: nothing connects to
 -- it, so a daemon sees no client and loses no instance, and nothing
--- waits.  A failure to list the pipes throws.
+-- waits.  A failure to list the pipes throws.  Windows only: POSIX
+-- throws.
 pipePresent :: PipePath -> IO Bool
-pipePresent (PipePath path) =
-  withCWString (T.unpack path) $ \cPath ->
-    withCWString (T.unpack (T.drop (T.length pipePrefix) path)) $ \cName ->
-      alloca $ \presentOut -> alloca $ \failedOut -> do
-        code <- c_nn_pipe_present cPath cName presentOut failedOut
-        unless (code == 0) (throwFailure failedOut "nn_pipe_present" code)
-        (/= 0) <$> peek presentOut
 
 -- ---------------------------------------------------------------------------
 -- Who may use the pipe
@@ -278,21 +282,103 @@ fileWriteData = 0x2
 -- the right to own objects as it, as an elevated administrator's token
 -- does, and the token's user otherwise.  Windows lets a process give what
 -- it makes no other owner without the restore privilege, so a client that
--- reads the owner ('connectPipe') learns who made the pipe.
+-- reads the owner ('connectPipe') learns who made the pipe.  Windows only:
+-- POSIX throws.
 processPipeOwner :: IO PipeOwner
-processPipeOwner = pipeOwnerOf <$> readSid "nn_token_pipe_owner" (c_nn_token_pipe_owner nullPtr)
 
 -- ---------------------------------------------------------------------------
 -- The daemon's end
 -- ---------------------------------------------------------------------------
 
 -- | An instance of the daemon's pipe: waiting for a client, or connected
--- to one, with what the next instance is created with.
+-- to one, with what the next instance is created with.  POSIX has none,
+-- since 'listenPipe' makes none there.
+#if defined(mingw32_HOST_OS)
 data PipeInstance = PipeInstance
   { instancePath :: !PipePath,
     instanceSddl :: !Text,
     instanceHandle :: !HANDLE
   }
+#else
+newtype PipeInstance = PipeInstance Void
+#endif
+
+-- | Create the pipe at the path, its first instance, owned by
+-- 'processPipeOwner' and open to whom 'pipeSddl' says, or say why it
+-- cannot be: among the reasons, that a process already has the pipe.
+-- POSIX has no such pipe, and says so.
+listenPipe :: PipePath -> IO (Either Text PipeInstance)
+
+-- | Another instance of the pipe an instance is of, for the next client,
+-- or why it cannot be made.
+nextInstance :: PipeInstance -> IO (Either Text PipeInstance)
+
+-- | Wait for a client to connect to the instance.  A failure throws, as a
+-- socket's accept does.
+awaitClient :: PipeInstance -> IO ()
+
+-- | Disconnect the client of an instance, which then waits for another.
+dropClient :: PipeInstance -> IO ()
+
+-- | Who the client connected to the instance is, read from its token, or
+-- why that cannot be read or is not taken.  The client need not have sent
+-- anything.  A restricted token is not taken as its user's: it may hold
+-- the user's SID and still be kept from what the user may do.
+clientAccount :: PipeInstance -> IO (Either Text AccountPeer)
+
+-- | The connection to the client of an instance.
+instanceTransport :: PipeInstance -> Transport IO
+
+-- | Close an instance, and with it any connection to its client.  What
+-- it wrote and the client has not read stays for the client to read.
+closeInstance :: PipeInstance -> IO ()
+
+-- ---------------------------------------------------------------------------
+-- A client's end
+-- ---------------------------------------------------------------------------
+
+-- | A client's connection to a daemon's pipe.  POSIX has none, since
+-- 'connectPipe' makes none there.
+#if defined(mingw32_HOST_OS)
+newtype PipeConnection = PipeConnection HANDLE
+#else
+newtype PipeConnection = PipeConnection Void
+#endif
+
+-- | Connect to the daemon at a pipe, letting it identify this process's
+-- account but not act as it, or say why not: among the reasons, that no
+-- process has the pipe, as when no daemon runs, that no trusted account
+-- made it ('Nix.Daemon.Auth.trustsPipeOwner'), and that a process below
+-- Medium integrity did.  The pipe's owner and integrity are read before
+-- anything is sent, and a pipe whose owner is not trusted, or whose owner
+-- or integrity cannot be read, is closed unused.  While every instance is
+-- busy it waits a bounded while for one.  POSIX has no such pipe, and
+-- says so.
+connectPipe :: PipePath -> IO (Either Text PipeConnection)
+
+-- | The connection to the daemon.
+connectionTransport :: PipeConnection -> Transport IO
+
+-- | Close the connection.
+closeConnection :: PipeConnection -> IO ()
+
+-- ---------------------------------------------------------------------------
+-- Accounts
+-- ---------------------------------------------------------------------------
+
+-- | This machine's accounts as Windows resolves them: a name or a SID it
+-- finds no account for is not found, and one it fails to look up is a
+-- failure, which is not an answer.  POSIX has no Windows accounts: each
+-- lookup there is a failure that says so, and no SID has a name.
+systemAccounts :: AccountDatabase IO
+
+#if defined(mingw32_HOST_OS)
+
+-- ---------------------------------------------------------------------------
+-- Serving the pipe
+-- ---------------------------------------------------------------------------
+
+processPipeOwner = pipeOwnerOf <$> readSid "nn_token_pipe_owner" (c_nn_token_pipe_owner nullPtr)
 
 -- | Which instance of a pipe is being created.
 data InstanceOrder
@@ -301,17 +387,10 @@ data InstanceOrder
   | -- | Another of a pipe this daemon made.
     LaterInstance
 
--- | Create the pipe at the path, its first instance, owned by
--- 'processPipeOwner' and open to whom 'pipeSddl' says, or say why it
--- cannot be: among the reasons, that a process already has the pipe.
-listenPipe :: PipePath -> IO (Either Text PipeInstance)
 listenPipe path = do
   owner <- processPipeOwner
   createInstance FirstInstance path (pipeSddl owner)
 
--- | Another instance of the pipe an instance is of, for the next client,
--- or why it cannot be made.
-nextInstance :: PipeInstance -> IO (Either Text PipeInstance)
 nextInstance previous = createInstance LaterInstance (instancePath previous) (instanceSddl previous)
 
 -- | Create an instance of a pipe with a security descriptor.
@@ -330,23 +409,13 @@ createInstance order path sddl =
       FirstInstance -> 1
       LaterInstance -> 0
 
--- | Wait for a client to connect to the instance.  A failure throws, as a
--- socket's accept does.
-awaitClient :: PipeInstance -> IO ()
 awaitClient inst =
   alloca $ \failedOut -> do
     code <- interruptibly (\stop -> c_nn_pipe_accept (instanceHandle inst) stop failedOut)
     unless (code == 0) (throwFailure failedOut "nn_pipe_accept" code)
 
--- | Disconnect the client of an instance, which then waits for another.
-dropClient :: PipeInstance -> IO ()
 dropClient inst = failIfFalse_ "DisconnectNamedPipe" (c_DisconnectNamedPipe (instanceHandle inst))
 
--- | Who the client connected to the instance is, read from its token, or
--- why that cannot be read or is not taken.  The client need not have sent
--- anything.  A restricted token is not taken as its user's: it may hold
--- the user's SID and still be kept from what the user may do.
-clientAccount :: PipeInstance -> IO (Either Text AccountPeer)
 clientAccount inst =
   alloca $ \processOut -> alloca $ \restrictedOut -> alloca $ \sidsOut -> alloca $ \charsOut -> alloca $ \failedOut -> do
     code <- c_nn_pipe_client (instanceHandle inst) processOut restrictedOut sidsOut charsOut failedOut
@@ -375,31 +444,22 @@ accountFrom process spelled = case T.splitOn "\0" spelled of
     Just (AccountPeer process user groups)
   [] -> Nothing
 
--- | The connection to the client of an instance.
-instanceTransport :: PipeInstance -> Transport IO
 instanceTransport = handleTransport . instanceHandle
 
--- | Close an instance, and with it any connection to its client.  What
--- it wrote and the client has not read stays for the client to read.
-closeInstance :: PipeInstance -> IO ()
 closeInstance = closeHandle . instanceHandle
 
 -- ---------------------------------------------------------------------------
--- A client's end
+-- Connecting to the pipe
 -- ---------------------------------------------------------------------------
 
--- | A client's connection to a daemon's pipe.
-newtype PipeConnection = PipeConnection HANDLE
+pipePresent (PipePath path) =
+  withCWString (T.unpack path) $ \cPath ->
+    withCWString (T.unpack (T.drop (T.length pipePrefix) path)) $ \cName ->
+      alloca $ \presentOut -> alloca $ \failedOut -> do
+        code <- c_nn_pipe_present cPath cName presentOut failedOut
+        unless (code == 0) (throwFailure failedOut "nn_pipe_present" code)
+        (/= 0) <$> peek presentOut
 
--- | Connect to the daemon at a pipe, letting it identify this process's
--- account but not act as it, or say why not: among the reasons, that no
--- process has the pipe, as when no daemon runs, that no trusted account
--- made it ('Nix.Daemon.Auth.trustsPipeOwner'), and that a process below
--- Medium integrity did.  The pipe's owner and integrity are read before
--- anything is sent, and a pipe whose owner is not trusted, or whose owner
--- or integrity cannot be read, is closed unused.  While every instance is
--- busy it waits a bounded while for one.
-connectPipe :: PipePath -> IO (Either Text PipeConnection)
 connectPipe path =
   withCWString (T.unpack (pipePathText path)) $ \cPath ->
     alloca $ \pipeOut -> alloca $ \failedOut -> do
@@ -453,12 +513,8 @@ handleIntegrity handle =
       then Left . ("its integrity level cannot be read: " <>) <$> failureMessage failedOut "nn_pipe_integrity" code
       else Right . fromIntegral <$> peek levelOut
 
--- | The connection to the daemon.
-connectionTransport :: PipeConnection -> Transport IO
 connectionTransport (PipeConnection handle) = handleTransport handle
 
--- | Close the connection.
-closeConnection :: PipeConnection -> IO ()
 closeConnection (PipeConnection handle) = closeHandle handle
 
 -- ---------------------------------------------------------------------------
@@ -538,13 +594,9 @@ newStopEvent :: IO HANDLE
 newStopEvent = failIfNull "CreateEventW" (c_CreateEventW nullPtr True False nullPtr)
 
 -- ---------------------------------------------------------------------------
--- Accounts
+-- Looking up accounts
 -- ---------------------------------------------------------------------------
 
--- | This machine's accounts as Windows resolves them: a name or a SID it
--- finds no account for is not found, and one it fails to look up is a
--- failure, which is not an answer.
-systemAccounts :: AccountDatabase IO
 systemAccounts = AccountDatabase {adAccountSid = accountSid, adAccountName = accountName, adAccountGroups = groupsOf}
 
 -- | The SID an account's name, UTF-8, names, as LookupAccountNameW finds
@@ -702,3 +754,42 @@ foreign import ccall unsafe "windows.h CreateEventW"
 
 foreign import ccall unsafe "windows.h DisconnectNamedPipe"
   c_DisconnectNamedPipe :: HANDLE -> IO BOOL
+
+#else
+
+pipePresent _ = ioError (userError (T.unpack notWindows))
+
+processPipeOwner = ioError (userError (T.unpack notWindows))
+
+listenPipe _ = pure (Left notWindows)
+
+nextInstance (PipeInstance never) = absurd never
+
+awaitClient (PipeInstance never) = absurd never
+
+dropClient (PipeInstance never) = absurd never
+
+clientAccount (PipeInstance never) = absurd never
+
+instanceTransport (PipeInstance never) = absurd never
+
+closeInstance (PipeInstance never) = absurd never
+
+connectPipe _ = pure (Left notWindows)
+
+connectionTransport (PipeConnection never) = absurd never
+
+closeConnection (PipeConnection never) = absurd never
+
+systemAccounts =
+  AccountDatabase
+    { adAccountSid = \_ _ -> pure (Left notWindows),
+      adAccountName = \_ -> pure Nothing,
+      adAccountGroups = \_ -> pure (Left notWindows)
+    }
+
+-- | Why a system with no Windows pipes or accounts refuses.
+notWindows :: Text
+notWindows = "the daemon's named pipe and the accounts its clients are named by are Windows only"
+
+#endif
