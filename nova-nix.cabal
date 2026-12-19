@@ -134,6 +134,7 @@ library
     Nix.DependencyGraph
     Nix.Derivation
     Nix.Derivation.Json
+    Nix.Derivation.Options
     Nix.Derivation.StructuredAttrs
     Nix.DrvName
     Nix.Develop.Capture

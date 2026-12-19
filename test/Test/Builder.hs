@@ -1227,7 +1227,7 @@ testSandboxPure = do
         let structured json = (mkTestBuildDrv "/bin/sh" sandboxOutPath "") {drvEnv = Map.fromList [("__json", json)]}
          in assertEqual "true" (Right Sandbox.Unsandboxed) (Sandbox.sandboxUse (Just Sandbox.LinuxBackend) Sandbox.SandboxRelaxed sandboxDrvPath (structured "{\"__noChroot\":true}"))
               `andThen` assertEqual "false" (Right (Sandbox.Sandboxed Sandbox.PrivateNetwork)) (Sandbox.sandboxUse (Just Sandbox.LinuxBackend) Sandbox.SandboxRelaxed sandboxDrvPath (structured "{\"__noChroot\":false}"))
-              `andThen` assertEqual "not a Boolean" (Left "attribute '__noChroot' of derivation 'dddddddddddddddddddddddddddddddd-x.drv' must be a Boolean") (Sandbox.sandboxUse (Just Sandbox.LinuxBackend) Sandbox.SandboxEnabled sandboxDrvPath (structured "{\"__noChroot\":1}")),
+              `andThen` assertEqual "not a Boolean" (Left "while parsing derivation '/nix/store/dddddddddddddddddddddddddddddddd-x.drv': while parsing attribute \"__noChroot\": Expected JSON value to be of type 'boolean' but it is of type 'number': 1") (Sandbox.sandboxUse (Just Sandbox.LinuxBackend) Sandbox.SandboxEnabled sandboxDrvPath (structured "{\"__noChroot\":1}")),
       runTest "a plan binds each input and device node read-only, the build directory writable where the builder sees it, and no output" $
         let inputs = sandboxPlanInputs {Sandbox.piInputs = [storeIn "aaaa", storeIn "bbbb"], Sandbox.piOutputs = [storeIn "oooo"], Sandbox.piSandboxPaths = [Sandbox.SandboxPath (storeIn "oooo") "/host/out" Sandbox.RequiredPath]}
          in assertRight "plan" (Sandbox.sandboxPlan inputs) $ \plan ->

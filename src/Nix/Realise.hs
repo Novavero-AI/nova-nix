@@ -30,8 +30,10 @@
 -- when a cache holds its outputs, unless @always-allow-substitutes@ is set,
 -- and under @substitute = false@ every derivation does, with no cache asked
 -- ('substitutesAllowed').  Its attributes are read first, as upstream Nix
--- reads them ('derivationAttrs'), and then its outputs have to make a kind
--- of derivation ('Nix.Derivation.derivationType').
+-- reads them ('derivationAttrs'), then its options, whatever the settings
+-- say and whether or not its outputs are valid ('derivationOptions'), and
+-- then its outputs have to make a kind of derivation
+-- ('Nix.Derivation.derivationType').
 --
 -- Under 'BuildCheck' the derivation asked for is not realised but checked:
 -- built again beside its valid outputs, each compared with the one the
@@ -60,11 +62,6 @@ module Nix.Realise
     ensureFailureMessage,
 
     -- * Whether a derivation may be substituted
-    DerivationAttrs (..),
-    derivationAttrs,
-    derivationBoolAttr,
-    derivationStringAttr,
-    derivationStringsAttr,
     SubstitutesSetting (..),
     Substitutes (..),
     substitutesAllowed,
@@ -121,7 +118,6 @@ import Control.Monad.Except (ExceptT (..), runExceptT)
 import Data.Bifunctor (bimap, first)
 import Data.Bool (bool)
 import Data.ByteString (ByteString)
-import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Functor ((<&>))
 import Data.List (find, sortOn)
@@ -138,9 +134,8 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
 import Nix.DependencyGraph (DepGraph (..), DepNode (..), transitiveDeps)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), derivationType)
-import Nix.Derivation.StructuredAttrs (structuredAttrsKey)
-import Nix.Json (Json (..), expectJson, parseJsonBytes, refusalText)
-import Nix.Store.Path (StoreDir, StorePath (spName), defaultStoreDir, storePathBasename, storePathToFilePath, storePathToText)
+import Nix.Derivation.Options (DerivationOptions (..), attributeRefusal, derivationAttrs, derivationOptions)
+import Nix.Store.Path (StoreDir, StorePath (spName), defaultStoreDir, storePathToFilePath, storePathToText)
 import System.Exit (ExitCode (..))
 
 -- ---------------------------------------------------------------------------
@@ -450,30 +445,6 @@ ensureFailureMessage = \case
 -- Whether a derivation may be substituted
 -- ---------------------------------------------------------------------------
 
--- | Where a derivation's attributes are read from, as upstream's
--- @ParsedDerivation@ holds them.
-data DerivationAttrs
-  = -- | The structured attributes of a derivation that has them, parsed.
-    AttrsInJson !Json
-  | -- | The environment of a derivation without structured attributes.
-    AttrsInEnvironment !(Map Text ByteString)
-  deriving (Eq, Show)
-
--- | Upstream's @ParsedDerivation@ constructor at 2.24.9, for the derivation
--- at a @.drv@ path: structured attributes are parsed as JSON, their bytes
--- as nlohmann reads them, and ones that are not JSON are an error naming
--- the derivation.  Upstream constructs one
--- for every derivation it has a goal for, before it looks at the outputs
--- (@DerivationGoal::haveDerivation@).
-derivationAttrs :: StorePath -> Derivation -> Either Text DerivationAttrs
-derivationAttrs drvPath drv = case Map.lookup structuredAttrsKey env of
-  Nothing -> Right (AttrsInEnvironment env)
-  Just encoded -> AttrsInJson <$> first (unreadable . refusalText) (parseJsonBytes encoded)
-  where
-    env = drvEnv drv
-    unreadable reason =
-      "cannot process " <> structuredAttrsKey <> " attribute of '" <> storePathBasename drvPath <> "': " <> reason
-
 -- | Upstream's @substitute@ and @always-allow-substitutes@ settings, which
 -- together decide whether a derivation's outputs may be substituted
 -- (@DerivationGoal::haveDerivation@ in derivation-goal.cc).
@@ -494,102 +465,23 @@ data Substitutes
   | MustBuild
   deriving (Eq, Show)
 
--- | The attribute a derivation forbids substitutes with.
-allowSubstitutesAttr :: Text
-allowSubstitutesAttr = "allowSubstitutes"
-
--- | The one environment value upstream's @getBoolAttr@ reads as true, which
--- is how evaluation writes @true@; @false@ is written as the empty string.
-environmentTrue :: ByteString
-environmentTrue = "1"
-
--- | Upstream's @ParsedDerivation::getBoolAttr@ in parsed-derivations.cc at
--- 2.24.9 (@getBoolAttr@ in derivation-options.cc at 2.36.0), for the
--- derivation at a @.drv@ path: the default when the derivation lacks the
--- attribute.  In structured attributes it is a JSON Boolean, and any other
--- value there is an error; in the environment only @1@ is true.  Structured
--- attributes that are not a JSON object hold no attribute, as nlohmann's
--- @find@ finds nothing in such a value.
-derivationBoolAttr :: StorePath -> Text -> Bool -> DerivationAttrs -> Either Text Bool
-derivationBoolAttr _ name def (AttrsInEnvironment env) =
-  Right (maybe def (== environmentTrue) (Map.lookup name env))
-derivationBoolAttr drvPath name def (AttrsInJson (JsonObject members)) =
-  maybe (Right def) fromJson (Map.lookup name members)
-  where
-    fromJson (JsonBool flag) = Right flag
-    fromJson _ =
-      Left ("attribute '" <> name <> "' of derivation '" <> storePathBasename drvPath <> "' must be a Boolean")
-derivationBoolAttr _ _ def (AttrsInJson _) = Right def
-
--- | Upstream's @getStringAttr@ (derivation-options.cc at 2.36.0), for
--- the derivation at a @.drv@ path: 'Nothing' when the derivation lacks
--- the attribute.  In the environment it is the variable's bytes; in
--- structured attributes it is a JSON string, its UTF-8 bytes, and any
--- other value there is upstream's refusal ('attributeRefusal').
-derivationStringAttr :: StorePath -> Text -> DerivationAttrs -> Either Text (Maybe ByteString)
-derivationStringAttr _ name (AttrsInEnvironment env) = Right (Map.lookup name env)
-derivationStringAttr drvPath name (AttrsInJson (JsonObject members)) =
-  traverse (first (attributeRefusal drvPath name) . fmap TE.encodeUtf8 . expectJson "string" jsonString) (Map.lookup name members)
-derivationStringAttr _ _ (AttrsInJson _) = Right Nothing
-
--- | Upstream's @getStringSetAttr@ (derivation-options.cc at 2.36.0), for
--- the derivation at a @.drv@ path: 'Nothing' when the derivation lacks
--- the attribute.  In the environment it is the variable's bytes split at
--- spaces, tabs, carriage returns and newlines, upstream's
--- @tokenizeString@ separators, with no empty token; in structured
--- attributes it is a JSON array of strings, and anything else there is
--- upstream's refusal of the first value of the wrong type
--- ('attributeRefusal').
-derivationStringsAttr :: StorePath -> Text -> DerivationAttrs -> Either Text (Maybe [ByteString])
-derivationStringsAttr _ name (AttrsInEnvironment env) =
-  Right (filter (not . BS.null) . BS.splitWith (`BS.elem` tokenSeparators) <$> Map.lookup name env)
-  where
-    tokenSeparators = " \t\n\r"
-derivationStringsAttr drvPath name (AttrsInJson (JsonObject members)) =
-  traverse (first (attributeRefusal drvPath name) . strings) (Map.lookup name members)
-  where
-    strings value = expectJson "array" jsonArray value >>= traverse (fmap TE.encodeUtf8 . expectJson "string" jsonString)
-    jsonArray value = case value of
-      JsonArray items -> Just items
-      _ -> Nothing
-derivationStringsAttr _ _ (AttrsInJson _) = Right Nothing
-
--- | A JSON value's text, when it is a string.
-jsonString :: Json -> Maybe Text
-jsonString value = case value of
-  JsonString text -> Just text
-  _ -> Nothing
-
--- | Upstream's refusal of an attribute of the wrong type in structured
--- attributes, with the two lines of context upstream puts before it, the
--- derivation's and the attribute's (@derivationOptionsFromStructuredAttrs@
--- and its caller in derivation-building-goal.cc at 2.36.0), on one line
--- as nova-nix reports such context.
-attributeRefusal :: StorePath -> Text -> Text -> Text
-attributeRefusal drvPath name refusal =
-  "while parsing derivation '" <> storePathToText defaultStoreDir drvPath <> "': while parsing attribute \"" <> name <> "\": " <> refusal
-
--- | Upstream's @ParsedDerivation::substitutesAllowed@ at 2.24.9, behind
--- its @substitute@ setting, for the derivation at a @.drv@ path.  Under
--- 'NoSubstitutes' no derivation may be substituted, as upstream starts
--- no substitution for one while @substitute@ is false, and under
--- 'AlwaysAllowSubstitutes' every derivation may be; neither reads the
--- attribute.  Otherwise @allowSubstitutes@ decides ('derivationBoolAttr'),
--- and a derivation without it may be substituted.  Leaving it unread
--- follows 2.24.9, which asks the settings first; 2.34.9 and 2.36.0 parse
--- it whatever they say (@derivationOptionsFromStructuredAttrs@ in
--- derivation-options.cc), so a structured one that is no Boolean is
--- refused under either setting too.
+-- | Whether a derivation's own outputs may come from a cache, given its
+-- options ('derivationOptions') and upstream's @substitute@ and
+-- @always-allow-substitutes@ settings.  Under 'NoSubstitutes' none may,
+-- as upstream starts no substitution for a derivation's outputs while
+-- @substitute@ is false, and under 'AlwaysAllowSubstitutes' every one
+-- may; otherwise @allowSubstitutes@ decides.  The options are read before
+-- the settings are asked, so one that cannot be read is refused under
+-- either of those settings too.
 --
 -- The rule covers a derivation's own outputs alone.  A path that another
 -- substituted output references is substituted as a path, whichever
--- derivation built it: upstream's @PathSubstitutionGoal@ never reads the
+-- derivation built it: upstream's goal for a path never reads the
 -- attribute.
-substitutesAllowed :: SubstitutesSetting -> StorePath -> DerivationAttrs -> Either Text Substitutes
-substitutesAllowed NoSubstitutes _ _ = Right MustBuild
-substitutesAllowed AlwaysAllowSubstitutes _ _ = Right MaySubstitute
-substitutesAllowed HeedAllowSubstitutes drvPath attrs =
-  (\allowed -> if allowed then MaySubstitute else MustBuild) <$> derivationBoolAttr drvPath allowSubstitutesAttr True attrs
+substitutesAllowed :: SubstitutesSetting -> DerivationOptions -> Substitutes
+substitutesAllowed NoSubstitutes _ = MustBuild
+substitutesAllowed AlwaysAllowSubstitutes _ = MaySubstitute
+substitutesAllowed HeedAllowSubstitutes options = bool MustBuild MaySubstitute (optionsAllowSubstitutes options)
 
 -- ---------------------------------------------------------------------------
 -- Realising a graph
@@ -637,9 +529,9 @@ data RealiseFailure
   | -- | A substitute for this derivation's outputs, or for something they
     -- reference, failed under 'NoFallback'.
     SubstitutesFailed !StorePath
-  | -- | A derivation's attributes could not be read ('derivationAttrs',
-    -- 'substitutesAllowed'), or its outputs make no kind of derivation
-    -- ('Nix.Derivation.derivationType').
+  | -- | A derivation's attributes or options could not be read
+    -- ('derivationAttrs', 'derivationOptions'), or its outputs make no kind
+    -- of derivation ('Nix.Derivation.derivationType').
     InvalidDerivation !Text
   | -- | Under 'BuildCheck', an output asked of this derivation is not
     -- valid and no cache supplied it, so a rebuild has nothing to be
@@ -1065,13 +957,8 @@ allValid effects = fmap and . traverse (seValid (reSubst effects))
 -- never fetched them.  Then the derivation is built again and compared
 -- ('reCheck').
 --
--- @allowSubstitutes@ is read whether or not the outputs are valid, where
--- 'realiseNode' leaves it unread for a valid derivation: upstream reads it
--- before it starts a substitution goal for each output asked, a valid one
--- included, and such a goal ends at once.  It is read with the other
--- attributes before the outputs are looked at, as 2.36.0's goal parses
--- the derivation's options first (2.24.9 reads it after
--- @checkPathValidity@, so an output it lacks is refused first there).
+-- The derivation's options and kind are read before its outputs are
+-- looked at, as 'realiseNode' reads them ('goalOptions').
 --
 -- A root the graph does not hold fails the check, where 'realiseNode' has
 -- nothing to realise for such a node: a check that compared nothing has
@@ -1082,8 +969,8 @@ checkRoot settings effects graph (root, wanted) = case Map.lookup root (unDepGra
   Just depNode ->
     let drv = dnDerivation depNode
      in either (pure . rootFailed) (uncurry (checkAllowed depNode)) $ do
-          allowed <- first InvalidDerivation (goalAttrs root drv >>= substitutesAllowed (rsSubstitutes settings) root)
-          (,) allowed <$> askedOutputs root drv wanted
+          options <- first InvalidDerivation (goalOptions root drv)
+          (,) (substitutesAllowed (rsSubstitutes settings) options) <$> askedOutputs root drv wanted
   where
     rootFailed failure = Left (Stopped root failure nothingRealised [])
     checkAllowed depNode allowed asked = do
@@ -1117,7 +1004,7 @@ checkRoot settings effects graph (root, wanted) = case Map.lookup root (unDepGra
 -- asked of it as given (@DerivationTrampolineGoal::haveDerivation@ in
 -- derivation-trampoline-goal.cc at 2.36.0).  Only a caller of
 -- 'realiseEach' can ask for none: a client names at least one output, and
--- a derivation with no outputs is refused before this ('goalAttrs').
+-- a derivation with no outputs is refused before this ('goalOptions').
 askedOutputs :: StorePath -> Derivation -> Set Text -> Either RealiseFailure (NonEmpty DerivationOutput)
 askedOutputs root drv wanted = case NE.nonEmpty (Set.toAscList (wanted `Set.difference` outputNames drv)) of
   Just absent -> Left (MissingOutputs root absent)
@@ -1145,9 +1032,8 @@ data Assessment
     OutputsWanted !DepNode ![StorePath] !Substitutes
 
 -- | Assess a request against what has been realised so far, reading what
--- upstream's goal for it reads before it asks any cache
--- (@DerivationGoal::haveDerivation@ at 2.24.9): the derivation's
--- attributes and kind ('goalAttrs'), whether it has every output asked,
+-- upstream's goal for it reads before it asks any cache: the derivation's
+-- options and kind ('goalOptions'), whether it has every output asked,
 -- whether those are valid, and, when one is not, whether the derivation
 -- may be substituted.  A node outside the graph has nothing to realise.
 assess ::
@@ -1162,27 +1048,33 @@ assess settings effects graph realised (node, wanted) = case Map.lookup node (un
   Nothing -> pure (Right NothingToRealise)
   Just depNode
     | wanted `Set.isSubsetOf` Map.findWithDefault Set.empty node (roOutputs realised) -> pure (Right NothingToRealise)
-    | otherwise -> either (pure . Left . InvalidDerivation) (parsed depNode) (goalAttrs node (dnDerivation depNode))
+    | otherwise -> either (pure . Left . InvalidDerivation) (parsed depNode) (goalOptions node (dnDerivation depNode))
   where
-    parsed depNode attrs = case NE.nonEmpty (Set.toAscList (wanted `Set.difference` outputNames drv)) of
+    parsed depNode options = case NE.nonEmpty (Set.toAscList (wanted `Set.difference` outputNames drv)) of
       Just absent -> pure (Left (MissingOutputs node absent))
       Nothing -> do
         valid <- allValid effects outputs
-        pure $
+        pure . Right $
           if valid
-            then Right (OutputsValid depNode)
-            else first InvalidDerivation (OutputsWanted depNode outputs <$> substitutesAllowed (rsSubstitutes settings) node attrs)
+            then OutputsValid depNode
+            else OutputsWanted depNode outputs (substitutesAllowed (rsSubstitutes settings) options)
       where
         drv = dnDerivation depNode
         outputs = namedOutputPaths wanted drv
 
--- | What upstream's goal for a derivation reads of it before it looks at
--- the outputs (@DerivationGoal::haveDerivation@ in derivation-goal.cc at
--- 2.36.0): its attributes ('derivationAttrs'), and then the kind of
--- derivation its outputs make, which refuses outputs that make none
--- ('derivationType').
-goalAttrs :: StorePath -> Derivation -> Either Text DerivationAttrs
-goalAttrs drvPath drv = derivationAttrs drvPath drv <* derivationType drv
+-- | What upstream's goal for a derivation reads of it as it starts, before
+-- it looks at the outputs, whatever the settings say: its options
+-- ('readOptions'), and then the kind of derivation its outputs make, which
+-- refuses outputs that make none ('derivationType').
+goalOptions :: StorePath -> Derivation -> Either Text DerivationOptions
+goalOptions drvPath drv = readOptions drvPath drv <* derivationType drv
+
+-- | The options of the derivation at a @.drv@ path ('derivationOptions'),
+-- read from its attributes ('derivationAttrs'), with a refusal reported
+-- under the derivation's name as upstream's goal for it and its query of
+-- what realising it would take report one ('attributeRefusal').
+readOptions :: StorePath -> Derivation -> Either Text DerivationOptions
+readOptions drvPath drv = derivationAttrs drvPath drv >>= first (attributeRefusal drvPath) . derivationOptions
 
 -- | Realise one node for the outputs asked of it, threading what has been
 -- realised so far.  A request for outputs already realised does nothing,
@@ -1419,12 +1311,11 @@ failureReach failure = case failure of
 -- Every request is assessed before any is realised, as the worker's first
 -- pass works every goal until it waits for a substitute, an input or a
 -- build (@Worker::run@ in worker.cc): one whose outputs are valid is realised
--- there, and one whose derivation's attributes cannot be read or whose
--- outputs make no kind of derivation, that asks for an output the
--- derivation does not have, or that has an output that is not
--- valid and an @allowSubstitutes@ that cannot be read stops the call before
--- any substitute or build has finished (@DerivationGoal::haveDerivation@ in
--- derivation-goal.cc at 2.24.9).  Both passes take the requests in the order
+-- there, and one whose derivation's attributes or options cannot be read
+-- or whose outputs make no kind of derivation, or that asks for an output
+-- the derivation does not have, stops the call before any substitute or
+-- build has finished, as upstream's goal reads all of that as it starts,
+-- before it waits for anything.  Both passes take the requests in the order
 -- upstream's worker takes their goals, by the derivation's name and then its
 -- path (@DerivationGoal::key@ in derivation-goal.cc), so a failure two
 -- requests could report is the one upstream's reports.
@@ -1692,7 +1583,9 @@ data MissingPaths = MissingPaths
 -- derivation is built, and the outputs of the derivations it takes as
 -- inputs are needed.  A derivation the store does not hold is unknown.
 -- A cache that could not be asked, or a derivation or its attributes
--- that cannot be read, stops the work with why.
+-- that cannot be read, stops the work with why, and so does a derivation
+-- with a wanted output that is not valid whose options cannot be read,
+-- whatever the settings say ('derivationOptions').
 planMissing :: (Monad m) => SubstitutesSetting -> MissingEffects s m -> [Wanted] -> m (Either Text MissingPaths)
 planMissing setting effects = runExceptT . walk Set.empty (MissingPaths Set.empty Set.empty Set.empty 0 0)
   where
@@ -1728,7 +1621,7 @@ planMissing setting effects = runExceptT . walk Set.empty (MissingPaths Set.empt
             case invalid of
               [] -> pure (plan, [])
               _ ->
-                ExceptT (pure (derivationAttrs drvPath drv >>= substitutesAllowed setting drvPath)) >>= \case
+                ExceptT (pure (substitutesAllowed setting <$> readOptions drvPath drv)) >>= \case
                   MustBuild -> build
                   MaySubstitute -> allOffered invalid >>= bool build (pure (plan, map WantedPath invalid))
     selected EveryOutput _ = True
