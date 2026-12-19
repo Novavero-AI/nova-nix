@@ -12,6 +12,8 @@
 
 #ifdef __APPLE__
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/sysctl.h>
 #endif
 
 #ifndef _WIN32
@@ -91,6 +93,20 @@ int nn_rosetta_installed(void) {
   return 0;
 #endif
 }
+
+#ifdef __APPLE__
+
+int nn_files_per_process(void) {
+  int count;
+  size_t length = sizeof count;
+
+  if (sysctlbyname("kern.maxfilesperproc", &count, &length, NULL, 0) != 0) {
+    return -1;
+  }
+  return count;
+}
+
+#endif
 
 /* Bit b of a register. */
 static int bit_set(unsigned int reg, int b) { return (reg >> b) & 1u; }

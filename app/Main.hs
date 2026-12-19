@@ -303,6 +303,7 @@ import Nix.Eval.Symbol (symbolIntern)
 import Nix.Eval.Types (clistThunks, mkStrBytes, mkThunkBc)
 import Nix.ExperimentalFeature (addFeatures, featureSetWarnings, parseFeatures)
 import Nix.Fetch.CacheHome (lazyDownloadCache)
+import Nix.FileLimit (raiseFileLimit)
 import Nix.Flake.Registry (RegistrySource (..), globalRegistrySource)
 import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
@@ -616,6 +617,7 @@ corepkgsDirBytes dataDir =
 main :: IO ()
 main = withUtf8Console $ \console -> do
   useStoreFileMask
+  raiseFileLimit
   interruptOnTermination
   hSetBuffering stdout LineBuffering
   -- UTF-8 on both output handles regardless of the console code page:

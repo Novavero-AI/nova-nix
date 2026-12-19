@@ -28,6 +28,14 @@ int nn_wsl1(void);
  * instead).  1 or 0, and 0 on every other system. */
 int nn_rosetta_installed(void);
 
+#ifdef __APPLE__
+/* The kernel's limit on the files one process may have open, sysctl's
+ * kern.maxfilesperproc, which caps a process's descriptors whatever its
+ * soft and hard limits say.  Returns the count, or -1 when sysctl has no
+ * answer.  Only macOS has it, and only macOS's Haskell side reads it. */
+int nn_files_per_process(void);
+#endif
+
 /* The x86-64 microarchitecture level libcpuid 0.8.1 gives a processor
  * whose CPUID registers are given, as its feature_level, which upstream
  * Nix's computeLevels reads at 2.34.9 and 2.36.0 (2.24.9 checks every

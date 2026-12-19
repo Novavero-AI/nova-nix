@@ -7,12 +7,12 @@
 # its default, which on x86_64 Linux, where the parity workflow runs, has
 # i686-linux and each x86-64 level libcpuid gives the processor, and what a
 # value makes of that.  The builder is /bin/sh whatever system a row names,
-# so a row fails only where the system is refused.  Two more have the builder
-# write what the kernel holds it to, which must be the same from both.  Two
-# more, from 2.30.0, build from a cache that nova-nix pushes outputs to: an
-# output whose closure the cache holds whole, which both must take from it,
-# and one whose input the cache lacks, which both must build rather than
-# take the one pushed.
+# so a row fails only where the system is refused.  Three more have the
+# builder write what the kernel holds it to, which must be the same from
+# both.  Two more, from 2.30.0, build from a cache that nova-nix pushes
+# outputs to: an output whose closure the cache holds whole, which both
+# must take from it, and one whose input the cache lacks, which both must
+# build rather than take the one pushed.
 #
 # nova-nix gets a store of its own, as in drvpath-cases.sh, and upstream
 # builds through its daemon, which takes extra-platforms, substituters and
@@ -231,6 +231,17 @@ echo "== what a builder is held to =="
 writesProtections='while read -r name value; do case $name in NoNewPrivs:|Seccomp:) echo $name $value ;; esac; done < /proc/self/status > $out; read -r personality < /proc/self/personality; echo $personality >> $out'
 builds "a builder for the machine's own system" x86_64-linux "" "$writesProtections"
 builds "a builder for a 32-bit system" i686-linux "" "$writesProtections"
+# Whether its soft limit on open files is its hard limit, with both
+# commands started under a soft limit of 256.  Upstream's builder inherits
+# the limits of its daemon, whose service sets the soft limit to the hard
+# one, and nova-nix raises its own soft limit to its hard limit as it
+# starts, so the soft limit a command starts under reaches neither builder.
+# shellcheck disable=SC2016
+writesFileLimit='soft=$(ulimit -S -n); hard=$(ulimit -H -n); if [ $soft = $hard ]; then echo at the hard limit; else echo $soft under $hard; fi > $out'
+startingFileLimit=$(ulimit -S -n)
+ulimit -S -n 256
+builds "a builder's soft limit on open files, under a command started with a lower one" x86_64-linux "" "$writesFileLimit"
+ulimit -S -n "$startingFileLimit"
 echo
 
 printf '%d checked, %d differing\n' "$checked" "$failures"
