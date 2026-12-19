@@ -1437,7 +1437,7 @@ windowsSetupFailureMessage :: ByteString -> ByteString -> StatusRecord WindowsSt
 windowsSetupFailureMessage buildDir program record =
   context <> case recordStage record of
     WindowsStagePlan -> sys "the sandbox helper cannot read its plan"
-    WindowsStagePrivileges -> win "the sandbox helper cannot enable the privileges that start a build as a build account"
+    WindowsStagePrivileges -> win "the sandbox helper cannot enable or disable the privileges that start a build as a build account"
     WindowsStageToken -> win "the sandbox helper was not given the build account's token"
     WindowsStageSlotSid -> win "the sandbox helper cannot read the build account's SID"
     WindowsStageTokenUser -> win "the token the sandbox helper was given is not the build account's"
@@ -1603,7 +1603,8 @@ setupStageName stage = case stage of
 -- the plan's, which carries an errno value as on every OS.
 data WindowsStage
   = WindowsStagePlan
-  | -- | Enabling the privileges that start a process as another account.
+  | -- | Enabling or disabling the privileges that start a process as another
+    -- account.
     WindowsStagePrivileges
   | -- | The plan's token: a handle this process holds, to a primary
     -- token.
@@ -1697,7 +1698,7 @@ data ProbeStage
   | -- | macOS's sandbox refused the probe's profile.
     ProbeSandbox
   | -- | The privileges that start a process as another account could
-    -- not be enabled, on Windows.
+    -- not be enabled and disabled again, on Windows.
     ProbePrivileges
   deriving (Eq, Show, Enum, Bounded)
 
@@ -1799,7 +1800,7 @@ unavailabilityCause cause = case cause of
     ProbeMountns -> "mount namespaces do not work on this system" <> errnoSuffix (recordErrno record)
     ProbeProcRemount -> "PID namespaces do not work on this system: cannot remount /proc"
     ProbeSandbox -> "macOS's sandbox refuses a profile from nova-nix's process, as it refuses one from a process already in a sandbox"
-    ProbePrivileges -> "the sandbox helper cannot enable SeAssignPrimaryTokenPrivilege and SeIncreaseQuotaPrivilege, which start a build as a build account"
+    ProbePrivileges -> "the sandbox helper cannot enable and disable SeAssignPrimaryTokenPrivilege and SeIncreaseQuotaPrivilege, which start a build as a build account"
 
 -- | Upstream's refusal of a sandboxed build on a system without the
 -- namespaces, with @sandbox-fallback@ off (@tryLocalBuild@ in LDG,

@@ -167,10 +167,11 @@ sandboxAvailability helper = case (hostSandboxBackend, helper) of
           pure (either (const state) (\passed -> state {psPassed = Set.insert passed (psPassed state)}) answer, answer)
 
 -- | Run the helper's probe, with no descriptor of this process past its
--- standard ones, as a run of it starts ('closesInheritedDescriptors').
+-- standard ones, as a run of it starts ('closesInheritedDescriptors'), and
+-- with no console, as a run of it has none ('runHelperWith').
 probe :: FilePath -> IO (Either Unavailability FilePath)
 probe helper = do
-  ran <- try (Proc.readCreateProcessWithExitCode ((Proc.proc helper [helperProbeVerb]) {Proc.env = Just [], Proc.close_fds = closesInheritedDescriptors}) "")
+  ran <- try (Proc.readCreateProcessWithExitCode ((Proc.proc helper [helperProbeVerb]) {Proc.env = Just [], Proc.close_fds = closesInheritedDescriptors, Proc.detach_console = True}) "")
   pure $ case ran of
     Left (failure :: IOException) -> Left (HelperUnrunnable (T.pack (show failure)))
     Right (ExitSuccess, "", _) -> Right helper
@@ -235,6 +236,11 @@ data HelperRun = HelperRun
 -- ending the build, sweeping the slot's account of every process, and
 -- exiting; it is given thirty seconds to do so and terminated past them.
 --
+-- On Windows the helper starts with no console: its standard streams are
+-- pipes, and the console its builder is on is a pseudoconsole the helper
+-- makes, so a console of its own would only start a console host as the
+-- service beside it.
+--
 -- On Linux this returns only once the builder has ended, however the run
 -- did: it is ended through a pidfd once the helper has gone, so a helper
 -- killed by a signal no process can handle leaves none running, but where
@@ -289,7 +295,8 @@ runHelperWith logger helper planFor workDir command =
           Proc.env = Just [],
           Proc.std_out = Proc.CreatePipe,
           Proc.std_err = Proc.UseHandle toLog,
-          Proc.close_fds = closesInheritedDescriptors
+          Proc.close_fds = closesInheritedDescriptors,
+          Proc.detach_console = True
         }
     closePipe (fromBuilder, toLog) = hClose fromBuilder *> hClose toLog
     -- A helper that ends before it reads the plan closes its end under the

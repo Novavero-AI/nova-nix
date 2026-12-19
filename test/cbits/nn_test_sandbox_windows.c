@@ -956,6 +956,240 @@ unsigned long nova_test_account_processes(const wchar_t *sid_text, wchar_t *text
     return 0;
 }
 
+typedef NTSTATUS(NTAPI *nova_nt_query_process)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
+
+/* NtQueryInformationProcess, which ntdll exports and no import library
+ * names, or NULL where it cannot be found. */
+static nova_nt_query_process nt_query_process(void)
+{
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    return ntdll == NULL ? NULL : (nova_nt_query_process)GetProcAddress(ntdll, "NtQueryInformationProcess");
+}
+
+/* The class of NtQueryInformationProcess that answers the ID of the console
+ * host serving a process (ProcessConsoleHostProcess), which winternl.h
+ * leaves out.  The answer carries flags in its low two bits, which a process
+ * ID, a multiple of four, does not have. */
+#define PROCESS_CONSOLE_HOST_CLASS 49
+#define CONSOLE_HOST_FLAG_MASK 3
+
+/* The ID of the console host that serves this process's console, in *PID. */
+unsigned long nova_test_console_host(unsigned long *pid)
+{
+    nova_nt_query_process query = nt_query_process();
+    ULONG_PTR answer = 0;
+    ULONG returned = 0;
+    *pid = 0;
+    if (query == NULL)
+        return ERROR_PROC_NOT_FOUND;
+    if (query(GetCurrentProcess(), (PROCESSINFOCLASS)PROCESS_CONSOLE_HOST_CLASS, &answer, sizeof answer, &returned)
+        != 0)
+        return ERROR_GEN_FAILURE;
+    *pid = (unsigned long)(answer & ~(ULONG_PTR)CONSOLE_HOST_FLAG_MASK);
+    return 0;
+}
+
+/* Leave this process's console and attach to the console of the process
+ * PID: 0 where it attached, and the Win32 error where it did not. */
+unsigned long nova_test_attach_console(unsigned long pid)
+{
+    FreeConsole();
+    return AttachConsole(pid) ? 0 : GetLastError();
+}
+
+/* The most processes descended from this one that are looked at. */
+#define DESCENDANT_LIMIT 64
+
+/* Whether PID is one of the COUNT IDs in PIDS. */
+static int pid_listed(const DWORD *pids, size_t count, DWORD pid)
+{
+    size_t i;
+    for (i = 0; i < count; i++)
+        if (pids[i] == pid)
+            return 1;
+    return 0;
+}
+
+/* Put this process's ID, then the IDs of the processes descended from it as
+ * the snapshot's parent IDs say, up to DESCENDANT_LIMIT, in PIDS, and
+ * answer how many there are. */
+static size_t collect_descendants(HANDLE snapshot, DWORD *pids)
+{
+    size_t count = 0;
+    int grew = 1;
+    pids[count++] = GetCurrentProcessId();
+    while (grew) {
+        PROCESSENTRY32W entry;
+        BOOL listed;
+        grew = 0;
+        entry.dwSize = sizeof entry;
+        for (listed = Process32FirstW(snapshot, &entry); listed; listed = Process32NextW(snapshot, &entry)) {
+            if (count < DESCENDANT_LIMIT && !pid_listed(pids, count, entry.th32ProcessID)
+                && pid_listed(pids, count, entry.th32ParentProcessID)) {
+                pids[count++] = entry.th32ProcessID;
+                grew = 1;
+            }
+        }
+    }
+    return count;
+}
+
+/* The state of the privilege named NAME in the token TOKEN: 0 when the
+ * token lacks it, 1 when it holds it disabled, 2 when it holds it enabled,
+ * and -1 when that cannot be told. */
+static int privilege_state(HANDLE token, const WCHAR *name)
+{
+    union {
+        TOKEN_PRIVILEGES privileges;
+        BYTE bytes[4096];
+    } held;
+    DWORD size = 0;
+    LUID wanted;
+    DWORD i;
+    if (!LookupPrivilegeValueW(NULL, name, &wanted)
+        || !GetTokenInformation(token, TokenPrivileges, &held, sizeof held, &size))
+        return -1;
+    for (i = 0; i < held.privileges.PrivilegeCount; i++) {
+        const LUID_AND_ATTRIBUTES *entry = &held.privileges.Privileges[i];
+        if (entry->Luid.LowPart == wanted.LowPart && entry->Luid.HighPart == wanted.HighPart)
+            return (entry->Attributes & SE_PRIVILEGE_ENABLED) != 0 ? 2 : 1;
+    }
+    return 0;
+}
+
+/* When the process PROCESS began, as the 64-bit count of 100-nanosecond
+ * intervals Windows gives, which no running process has as 0.  Answers 0, or
+ * the Win32 error that kept it from being read. */
+static unsigned long process_created(HANDLE process, unsigned long long *created)
+{
+    FILETIME began;
+    FILETIME ended;
+    FILETIME kernel;
+    FILETIME user;
+    if (!GetProcessTimes(process, &began, &ended, &kernel, &user))
+        return GetLastError();
+    *created = ((unsigned long long)began.dwHighDateTime << 32) | began.dwLowDateTime;
+    return 0;
+}
+
+/* What the token of the running process with the ID PID holds of the two
+ * privileges that start a process as another account: *ASSIGN and *QUOTA
+ * get 0 for a privilege the token lacks, 1 for one it holds disabled, 2 for
+ * one it holds enabled and -1 where that cannot be told.  A process ID is
+ * reused once its process has ended, so where *CREATED is not 0 the process
+ * must have begun then, as a listing gave it, and any other process with the
+ * ID is no process found; one that cannot be opened is such a process, since
+ * every process of this process's account can be.  *CREATED gets when the
+ * process began.  Answers 0, or ERROR_NOT_FOUND where no process with that
+ * ID and creation time runs, or the Win32 error that kept it from being
+ * read. */
+unsigned long nova_test_process_privileges(unsigned long pid, unsigned long long *created, int *assign, int *quota)
+{
+    HANDLE process;
+    HANDLE token = NULL;
+    unsigned long long began = 0;
+    unsigned long error = 0;
+    *assign = -1;
+    *quota = -1;
+    process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+    if (process == NULL) {
+        error = GetLastError();
+        return error == ERROR_INVALID_PARAMETER || error == ERROR_ACCESS_DENIED ? ERROR_NOT_FOUND : error;
+    }
+    error = process_created(process, &began);
+    if (error == 0 && *created != 0 && *created != began)
+        error = ERROR_NOT_FOUND;
+    /* A process that has ended stays open while anything holds a handle to it. */
+    if (error == 0 && WaitForSingleObject(process, 0) == WAIT_OBJECT_0)
+        error = ERROR_NOT_FOUND;
+    if (error == 0 && !OpenProcessToken(process, TOKEN_QUERY, &token))
+        error = GetLastError();
+    if (error == 0) {
+        *created = began;
+        *assign = privilege_state(token, start_privileges[0]);
+        *quota = privilege_state(token, start_privileges[1]);
+        CloseHandle(token);
+    }
+    CloseHandle(process);
+    return error;
+}
+
+/* What the processes descended from this one that run as this process's
+ * account hold of the two privileges that start a process as another
+ * account: entries of the program's name, its ID, its parent's ID, the state
+ * of each privilege and when the process began (as process_created gives
+ * it, which with the ID names the process while it runs), NAME:ID:PARENT:
+ * ASSIGN:QUOTA:CREATED, each ended by a semicolon, in TEXT, CAPACITY
+ * characters; a state is 0 for a privilege the token lacks, 1 for one it
+ * holds disabled, 2 for one it holds enabled and -1 for one that cannot be
+ * told, and an entry that does not fit is left out. */
+unsigned long nova_test_descendant_privileges(wchar_t *text, unsigned long capacity)
+{
+    DWORD pids[DESCENDANT_LIMIT];
+    union token_user own;
+    HANDLE snapshot;
+    HANDLE own_token = NULL;
+    DWORD size = 0;
+    PROCESSENTRY32W entry;
+    BOOL listed;
+    size_t count;
+    size_t used = 0;
+    unsigned long error = 0;
+    if (capacity == 0)
+        return ERROR_INSUFFICIENT_BUFFER;
+    text[0] = L'\0';
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &own_token))
+        return GetLastError();
+    if (!GetTokenInformation(own_token, TokenUser, &own, sizeof own, &size)) {
+        error = GetLastError();
+        CloseHandle(own_token);
+        return error;
+    }
+    snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        CloseHandle(own_token);
+        return error;
+    }
+    count = collect_descendants(snapshot, pids);
+    entry.dwSize = sizeof entry;
+    for (listed = Process32FirstW(snapshot, &entry); listed; listed = Process32NextW(snapshot, &entry)) {
+        HANDLE process;
+        HANDLE token = NULL;
+        union token_user user;
+        if (entry.th32ProcessID == pids[0] || !pid_listed(pids, count, entry.th32ProcessID))
+            continue;
+        process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+        if (process == NULL)
+            continue;
+        if (OpenProcessToken(process, TOKEN_QUERY, &token)
+            && GetTokenInformation(token, TokenUser, &user, sizeof user, &size)
+            && EqualSid(user.user.User.Sid, own.user.User.Sid)) {
+            WCHAR line[MAX_PATH + 64];
+            unsigned long long began = 0;
+            int length = 0;
+            unsigned long timed = process_created(process, &began);
+            if (timed != 0)
+                error = timed;
+            else
+                length = swprintf(line, sizeof line / sizeof line[0], L"%ls:%lu:%lu:%d:%d:%llu;", entry.szExeFile,
+                                  (unsigned long)entry.th32ProcessID, (unsigned long)entry.th32ParentProcessID,
+                                  privilege_state(token, start_privileges[0]),
+                                  privilege_state(token, start_privileges[1]), began);
+            if (length > 0 && used + (size_t)length < capacity) {
+                memcpy(text + used, line, ((size_t)length + 1) * sizeof *text);
+                used += (size_t)length;
+            }
+        }
+        if (token != NULL)
+            CloseHandle(token);
+        CloseHandle(process);
+    }
+    CloseHandle(snapshot);
+    CloseHandle(own_token);
+    return error;
+}
+
 unsigned long nova_test_close_handle(void *handle)
 {
     return CloseHandle(handle) ? 0 : GetLastError();
@@ -2492,6 +2726,13 @@ unsigned long nova_test_parent_pid(unsigned long *parent)
     return NOT_ON_WINDOWS;
 }
 
+unsigned long nova_test_descendant_privileges(wchar_t *text, unsigned long capacity)
+{
+    (void)capacity;
+    text[0] = L'\0';
+    return NOT_ON_WINDOWS;
+}
+
 unsigned long nova_test_token_report(wchar_t *text, unsigned long capacity)
 {
     (void)capacity;
@@ -2769,6 +3010,27 @@ unsigned long nova_test_station_dacl(const wchar_t *name, wchar_t **sddl)
 {
     (void)name;
     *sddl = NULL;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_console_host(unsigned long *pid)
+{
+    *pid = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_attach_console(unsigned long pid)
+{
+    (void)pid;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_process_privileges(unsigned long pid, unsigned long long *created, int *assign, int *quota)
+{
+    (void)pid;
+    (void)created;
+    *assign = -1;
+    *quota = -1;
     return NOT_ON_WINDOWS;
 }
 

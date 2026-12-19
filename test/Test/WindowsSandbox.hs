@@ -317,8 +317,20 @@ foreign import ccall unsafe "nova_test_open_station"
 foreign import ccall unsafe "nova_test_station_dacl"
   c_station_dacl :: CWString -> Ptr CWString -> IO CULong
 
+foreign import ccall unsafe "nova_test_process_privileges"
+  c_process_privileges :: CULong -> Ptr CULLong -> Ptr CInt -> Ptr CInt -> IO CULong
+
 foreign import ccall unsafe "nova_test_account_processes"
   c_account_processes :: CWString -> CWString -> CULong -> Ptr CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_console_host"
+  c_console_host :: Ptr CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_attach_console"
+  c_attach_console :: CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_descendant_privileges"
+  c_descendant_privileges :: CWString -> CULong -> IO CULong
 
 foreign import ccall unsafe "nova_test_stdout_value"
   c_stdout_value :: IO CULong
@@ -467,6 +479,11 @@ breakawayFromJob = 0x01000000
 -- | @ERROR_ACCESS_DENIED@ (winerror.h).
 accessDenied :: CULong
 accessDenied = 5
+
+-- | @ERROR_INVALID_HANDLE@ (winerror.h), which attaching to the console of a
+-- process that has none answers.
+invalidHandle :: CULong
+invalidHandle = 6
 
 -- | @ERROR_FILE_NOT_FOUND@ (winerror.h).
 fileNotFound :: Int
@@ -1880,17 +1897,30 @@ accountCheckList fixture checks one two =
             `andThen` assertEqual "integrity" (Just ("integrity=" <> T.pack (show lowIntegrityRid))) (listToMaybe =<< report)
             `andThen` assertEqual "who the default access list names" wanted (Map.keysSet grants)
             `andThen` assertEqual "what OWNER RIGHTS is given" (Just (T.pack (show readControlMask))) (Map.lookup ownerRightsSid grants),
-      runTestM "a slot's build cannot open its helper or the service to make a process in it or to copy a handle into it" $ do
+      -- The helper has no console, so a build attaching to it is told so;
+      -- the service's console is a process of the service's, which a build is
+      -- refused.
+      runTestM "a slot's build cannot open its helper or the service to make a process in it or to copy a handle into it, or attach to the console of the service, and the helper has no console to attach to" $ do
         service <- Proc.getCurrentPid
+        let runAll :: [(Text, [String])] -> IO [(Text, Run)]
+            runAll = traverse (\(label, operation) -> (,) label <$> runBuilder fixture one id operation)
         outcomes <-
-          traverse
-            (\(label, operation) -> (,) label <$> runBuilder fixture one id operation)
+          runAll
             [ ("create a process in the helper", ["open-parent-for", show processCreateProcess]),
               ("copy a handle into the helper", ["open-parent-for", show processDupHandle]),
               ("create a process in the service", ["open-process-for", show processCreateProcess, show service]),
               ("copy a handle into the service", ["open-process-for", show processDupHandle, show service])
             ]
-        pure (foldr (andThen . refusedAttempt) Pass outcomes),
+        consoles <-
+          runAll
+            [ ("attach to the console of the helper", ["attach-parent-console"]),
+              ("attach to the console of the service", ["attach-console", show service])
+            ]
+        pure
+          ( foldr (andThen . refusedAttempt) Pass outcomes
+              `andThen` foldr (andThen . ranAs ExitSuccess . snd) Pass consoles
+              `andThen` assertEqual "what attaching to the console of the helper, which has none, and to the service's answers" [Just invalidHandle, Just accessDenied] (map (attempt . snd) consoles)
+          ),
       runTestM "a pipe whose access list lets everyone write is open for writing to the service and not to a slot's build, which runs at the Low integrity level" $ do
         tag <- Proc.getCurrentPid
         let name = "\\\\.\\pipe\\nova-nix-low-" <> show tag
@@ -2303,6 +2333,10 @@ data NamedOutput
   | -- | The derivation a daemon that builds only as build accounts runs where
     -- the group of build accounts is named.
     ServiceBuildsInSlots
+  | -- | The derivation whose builder writes the ID of the console host that
+    -- serves it and what its own token holds of the two privileges that
+    -- start a process as another account.
+    ConsoleHostOutput
   deriving (Eq, Show, Enum, Bounded)
 
 -- | The length of the hash part of a store path.
@@ -3622,6 +3656,55 @@ buildChecks fixture checks one two fixedOutputSlots = do
               `andThen` assertEqual "that they fit the pairs" True (length parts <= digitCount * (digitCount - 1)),
         slotCheck "a build as the service runs as a slot of the build accounts' group under every sandbox setting, and gives its slot back" $
           allOf <$> traverse (\((label, mode), letter) -> asSlot label (withHelper (sandboxSetting mode)) (output letter) (derivation (output letter))) (zip everySetting "abc"),
+        -- The helper and the console host that serves the builder run as the
+        -- service outside the build's job, and the privileges that start a
+        -- process as another account are held by the service and the helper
+        -- and nothing else.  The service has them disabled after it
+        -- starts.  The helper has them disabled until the call that starts
+        -- the builder, which it makes with them enabled and then disables
+        -- them again.  The helper is started with no console, so its only
+        -- console host is the one the pseudoconsole it makes starts, which
+        -- serves the builder alone and is made after the helper has
+        -- disabled the privileges.  The builder runs as a slot's account,
+        -- whose token holds neither.  No process the service started holds
+        -- either enabled while the build runs or after it, and the service
+        -- itself holds neither enabled throughout.
+        slotCheck "while a build runs and after it, no process the service started holds a privilege that starts a process as another account enabled, the helper has no console host of its own and the builder's is the pseudoconsole's" $ do
+          let path = namedOutput ConsoleHostOutput
+              helperName = takeFileName (fxHelper fixture)
+          before <- ownPrivileges
+          (during, ownDuring, ownAfter, seenAfter, listedAfter, result) <- gatedBuild (withHelper (sandboxSetting Sandbox.SandboxRelaxed)) path ["console-host-output"] $ \build go -> do
+            listed <- descendantPrivileges
+            ownDuring <- ownPrivileges
+            go
+            result <- wait build
+            ownAfter <- ownPrivileges
+            -- A process the build's helper started can outlive it as an
+            -- orphan, which a listing of the service's descendants no longer
+            -- reaches, so each one seen is read by its ID.
+            seenAfter <- traverse (maybe (pure Nothing) (uncurry processPrivileges) . entryProcess) (privilegeEntries listed)
+            listedAfter <- descendantPrivileges
+            pure (listed, ownDuring, ownAfter, seenAfter, listedAfter, result)
+          report <- case result of
+            Builder.BuildSuccess _ -> T.words . TE.decodeUtf8Lenient <$> BS.readFile (onDisk path)
+            Builder.BuildFailure _ _ -> pure []
+          let duringEntries = privilegeEntries during
+              helpers = filter (programNamed helperName) duringEntries
+              hosts = helperConsoleHosts (fxHelper fixture) during
+              enabledAfter = [fields | (fields, Just states) <- zip duringEntries seenAfter, holdsEnabled states] <> filter holdsAnyEnabled (privilegeEntries listedAfter)
+          pure $ case (result, report) of
+            (Builder.BuildFailure message _, _) -> Fail ("the build failed: " <> bytesText message)
+            (Builder.BuildSuccess _, [builderHost, builderAssign, builderQuota]) ->
+              assertEqual "the service's own privileges before the build" (Just (1, 1)) before
+                `andThen` assertEqual "the service's own privileges while the build runs" (Just (1, 1)) ownDuring
+                `andThen` assertEqual ("one helper runs, which holds both disabled, and the listing read " <> during) True (length helpers == 1 && all holdsBothDisabled helpers)
+                `andThen` assertEqual ("the helper's only console host is the builder's, and the listing read " <> during) [builderHost] (map entryId hosts)
+                `andThen` assertEqual ("that console host holds both disabled, and the listing read " <> during) True (all holdsBothDisabled hosts)
+                `andThen` assertEqual ("no process of the service holds either enabled while the build runs, and the listing read " <> during) [] (filter holdsAnyEnabled duringEntries)
+                `andThen` assertEqual "what the builder's own token holds of the two, a slot's account holding neither" ["0", "0"] [builderAssign, builderQuota]
+                `andThen` assertEqual "the service's own privileges after the build" (Just (1, 1)) ownAfter
+                `andThen` assertEqual ("no process of the service holds either enabled after the build, and the listing read " <> listedAfter) [] enabledAfter
+            (Builder.BuildSuccess _, other) -> Fail ("the builder reported " <> T.unwords other <> ", not its console host and what its token holds of the two privileges"),
         -- A node a slot's build makes takes the Low label its integrity
         -- level gives it, and registering the output writes the node an
         -- empty system access list, which takes the label off.  The store's
@@ -4475,6 +4558,42 @@ readFields path = do
       [name, value] -> Just (name, value)
       _ -> Nothing
 
+-- | What the token of the running process with this ID holds of the two
+-- privileges that start a process as another account, as
+-- @nova_test_process_privileges@ reads it: for each, 0 where the token lacks
+-- it, 1 where it holds it disabled and 2 where it holds it enabled.  A
+-- process ID is reused once its process has ended, so the time the process
+-- began, as a listing gave it, must match: another process with the ID is
+-- no process found, and so is a process that has ended.  'unchecked' takes
+-- whatever process has the ID.
+processPrivileges :: CULong -> CULLong -> IO (Maybe (CInt, CInt))
+processPrivileges pid created = alloca $ \createdOut -> alloca $ \assignOut -> alloca $ \quotaOut -> do
+  poke createdOut created
+  code <- c_process_privileges pid createdOut assignOut quotaOut
+  if code == errorNotFound
+    then pure Nothing
+    else do
+      succeeded "reading a process's privileges" code
+      Just <$> ((,) <$> peek assignOut <*> peek quotaOut)
+
+-- | The creation time that 'processPrivileges' does not check, which no
+-- process has.
+unchecked :: CULLong
+unchecked = 0
+
+-- | What this process's own token holds of the two privileges, as
+-- 'processPrivileges' gives it: no other process can have this one's ID
+-- while it runs.
+ownPrivileges :: IO (Maybe (CInt, CInt))
+ownPrivileges = do
+  own <- Proc.getCurrentPid
+  processPrivileges (fromIntegral own) unchecked
+
+-- | @ERROR_NOT_FOUND@ (winerror.h), which @nova_test_process_privileges@
+-- answers for a process that does not run.
+errorNotFound :: CULong
+errorNotFound = 1168
+
 -- | What the test service may do to each process running as an account,
 -- as @nova_test_account_processes@ lists it.
 accountProcesses :: Sid -> IO Text
@@ -4482,6 +4601,70 @@ accountProcesses sid =
   withCWString (T.unpack (sidText sid)) $ \wide -> allocaArray processListChars $ \text -> alloca $ \countOut -> do
     succeeded "listing an account's processes" =<< c_account_processes wide text (fromIntegral processListChars) countOut
     T.pack <$> peekCWString text
+
+-- | The entries of a listing of 'descendantPrivileges', each as its fields:
+-- the program's name, its ID, its parent's ID, the state of each privilege,
+-- @0@ where the token lacks it, @1@ where it holds it disabled and @2@
+-- where it holds it enabled, and when the process began.
+privilegeEntries :: Text -> [[Text]]
+privilegeEntries listing = [fields | entry <- T.splitOn ";" listing, let fields = T.splitOn ":" entry, length fields == 6]
+
+-- | Whether an entry of 'privilegeEntries' is of the program with this file
+-- name, whatever its case.
+programNamed :: FilePath -> [Text] -> Bool
+programNamed wanted fields = case fields of
+  name : _ -> T.toLower name == T.toLower (T.pack wanted)
+  [] -> False
+
+-- | Whether an entry of 'privilegeEntries' holds both privileges disabled,
+-- and whether it holds either enabled.
+holdsBothDisabled, holdsAnyEnabled :: [Text] -> Bool
+holdsBothDisabled fields = privilegeStates fields == ["1", "1"]
+holdsAnyEnabled fields = "2" `elem` privilegeStates fields
+
+-- | The states of the two privileges an entry of 'privilegeEntries' gives.
+privilegeStates :: [Text] -> [Text]
+privilegeStates = take 2 . drop 3
+
+-- | The ID an entry of 'privilegeEntries' gives its process.
+entryId :: [Text] -> Text
+entryId fields = case fields of
+  _ : identifier : _ -> identifier
+  _ -> ""
+
+-- | The ID of the process an entry of 'privilegeEntries' is of and when it
+-- began, which together name it while it runs ('processPrivileges').
+entryProcess :: [Text] -> Maybe (CULong, CULLong)
+entryProcess fields = case fields of
+  [_, identifier, _, _, _, created] -> (,) <$> readMaybe (T.unpack identifier) <*> readMaybe (T.unpack created)
+  _ -> Nothing
+
+-- | Whether either privilege of a pair as 'processPrivileges' gives it is
+-- enabled.
+holdsEnabled :: (CInt, CInt) -> Bool
+holdsEnabled (assign, quota) = 2 `elem` [assign, quota]
+
+-- | The entries of a listing of 'descendantPrivileges' that are console
+-- hosts, @conhost.exe@, started by the sandbox helper with the file path
+-- given.
+helperConsoleHosts :: FilePath -> Text -> [[Text]]
+helperConsoleHosts helper listing =
+  [ fields
+  | fields@(_ : _ : parent : _) <- processes,
+    programNamed "conhost.exe" fields,
+    parent `elem` helperIds
+  ]
+  where
+    processes = privilegeEntries listing
+    helperIds = [identifier | fields@(_ : identifier : _) <- processes, programNamed (takeFileName helper) fields]
+
+-- | What the processes descended from the test service that run as it hold
+-- of the two privileges that start a process as another account, as
+-- @nova_test_descendant_privileges@ lists it.
+descendantPrivileges :: IO Text
+descendantPrivileges = allocaArray processListChars $ \text -> do
+  succeeded "listing the privileges of the service's processes" =<< c_descendant_privileges text (fromIntegral processListChars)
+  T.pack <$> peekCWString text
 
 -- | The room a listing of an account's processes is given.
 processListChars :: Int
@@ -4608,6 +4791,14 @@ windowsSandboxBuilder operation = case operation of
     console <- c_console
     logonStation <- logonStationName
     traverse_ logLine [("user", user), ("station", station), ("desktop", desktop), ("console", T.pack (show console)), ("logon-station", logonStation)]
+  ["console-host-output"] -> outputPath $ \path -> do
+    host <- alloca $ \hostOut -> do
+      code <- c_console_host hostOut
+      checked code
+      peek hostOut
+    privileges <- ownPrivileges
+    let (assign, quota) = fromMaybe (-1, -1) privileges
+    BS.writeFile path (BS8.pack (unwords [show host, show assign, show quota]))
   ["station-hold", held, release] -> do
     station <- userObjectName 0
     own <- withCWString (T.unpack station) c_open_station
@@ -4719,6 +4910,15 @@ windowsSandboxBuilder operation = case operation of
       parent <- peek parentOut
       code <- if found == 0 then c_open_process_for parent access else pure found
       logLine ("result", T.pack (show code))
+  ["attach-parent-console"] ->
+    alloca $ \parentOut -> do
+      found <- c_parent_pid parentOut
+      parent <- peek parentOut
+      code <- if found == 0 then c_attach_console parent else pure found
+      logLine ("result", T.pack (show code))
+  ["attach-console", pidText] | Just pid <- readMaybe pidText -> do
+    code <- c_attach_console pid
+    logLine ("result", T.pack (show code))
   ["launch", name, account] -> do
     launched <- launch name account
     logLine ("launch", launchedAnswer launched)
