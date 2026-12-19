@@ -34,7 +34,7 @@ import Nix.Derivation (Derivation (..), DerivationOutput (..), currentPlatform)
 import Nix.Environment (argumentBytes)
 import Nix.Hash (FileIngestionMethod (..), makeSourcePath, moduloHashFinalize, moduloHashInit, moduloHashUpdate, rawHashWithAlgo)
 import Nix.Host (Host (..))
-import Nix.Http (AttemptFailure (..), FetchRetryPolicy (..), RetryEffects (..), defaultFetchRetryPolicy, exceptionMessage, ioRetryEffects, maxErrorBody, noRetryHint)
+import Nix.Http (AttemptFailure (..), RetryEffects (..), TransferPolicy (..), defaultTransferPolicy, exceptionMessage, ioRetryEffects, maxErrorBody, noRetryHint)
 import Nix.Logger (Level (..))
 import qualified Nix.Realise as Realise
 import Nix.Store (ArchiveEnd (..), SignatureRequirement (..), Store (..), caseHackDiskNames, closeStore, isValid, narParseRefusal, newNarUnpackSink, onDiskNameKey, openStore, releasePathLock, sinkNarStream, tryAcquirePathLock, unpackNarEntry, writeDrv)
@@ -420,7 +420,7 @@ testSubstituter = do
             withBinaryCache route $ \base _ ->
               bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
                 bracket (openStore testLogger (StoreDir root)) closeStore $ \store -> do
-                  result <- offeredThenFetched defaultFetchRetryPolicy (ioRetryEffects testLogger) store [Subst.CacheConfig base [publicKey] [] Subst.RequireSigs] sp
+                  result <- offeredThenFetched defaultTransferPolicy (ioRetryEffects testLogger) store [Subst.CacheConfig base [publicKey] [] Subst.RequireSigs] sp
                   case result of
                     Subst.SubstArrived reg -> do
                       onDisk <- BS.readFile (storePathToFilePath (stDir store) sp)
@@ -841,7 +841,7 @@ testSubstituter = do
         let tmpStore = tmpBase </> "nova-nix-test-subst"
         createDirectoryIfMissing True tmpStore
         store <- openStore testLogger (StoreDir tmpStore)
-        result <- offeredThenFetched defaultFetchRetryPolicy (ioRetryEffects testLogger) store [] (StorePath "test" "hello")
+        result <- offeredThenFetched defaultTransferPolicy (ioRetryEffects testLogger) store [] (StorePath "test" "hello")
         closeStore store
         removeDirectoryRecursive tmpStore
         pure (assertEqual "no-caches" Subst.SubstNotFound result),
@@ -1743,13 +1743,13 @@ testSubstituterRetry = do
             (,,) (map offerCache offers) <$> readIORef logged <*> readIORef slept
           -- A run's queries for the fixture's paths, in one run of their own.
           queriedLogging fallback caches paths = recordingQueries $ \recording effects ->
-            Subst.runQueries Subst.OpeningsPerRun (traverse (Subst.queryReferencesWith recording defaultFetchRetryPolicy effects fallback caches) paths)
+            Subst.runQueries Subst.OpeningsPerRun (traverse (Subst.queryReferencesWith recording defaultTransferPolicy effects fallback caches) paths)
           -- One run for each path, all in the opening scope given.
           queriedInRuns scope fallback caches paths = recordingQueries $ \recording effects ->
-            traverse (Subst.runQueries scope . Subst.queryReferencesWith recording defaultFetchRetryPolicy effects fallback caches) paths
+            traverse (Subst.runQueries scope . Subst.queryReferencesWith recording defaultTransferPolicy effects fallback caches) paths
           -- 'queriedLogging' as a mass query asks.
           massQueried fallback caches paths = recordingQueries $ \recording effects ->
-            Subst.runQueries Subst.OpeningsPerRun (traverse (Subst.queryMassQueryWith recording defaultFetchRetryPolicy effects fallback caches) paths)
+            Subst.runQueries Subst.OpeningsPerRun (traverse (Subst.queryMassQueryWith recording defaultTransferPolicy effects fallback caches) paths)
           forbidding = Map.singleton "allowSubstitutes" ""
           -- Realise a derivation whose one output is the fixture's path,
           -- from the caches given, under the adjusted config, in a store
@@ -1780,7 +1780,7 @@ testSubstituterRetry = do
                   adjust
                     (defaultBuildConfig storeDir)
                       { bcCaches = caches,
-                        bcFetchRetry = defaultFetchRetryPolicy {frpDelayMs = 1, frpRateLimitedDelayMs = 1}
+                        bcTransferPolicy = defaultTransferPolicy {tpDelayMs = 1, tpRateLimitedDelayMs = 1}
                       }
                 outPath = storePathToFilePath storeDir sp
             bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
@@ -1806,7 +1806,7 @@ testSubstituterRetry = do
                       }
               bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
                 bracket (openStore testLogger (StoreDir root)) closeStore $ \store -> do
-                  result <- offeredThenFetched defaultFetchRetryPolicy effects store [cache] sp
+                  result <- offeredThenFetched defaultTransferPolicy effects store [cache] sp
                   outcome <- case result of
                     Subst.SubstArrived _ -> Right <$> BS.readFile (storePathToFilePath (stDir store) sp </> "data")
                     other -> pure (Left other)
@@ -1825,7 +1825,7 @@ testSubstituterRetry = do
                 withBinaryCache (route (const unsignedNarInfo) (const narOk)) $ \base _ -> do
                   logged <- newIORef []
                   let recording = textLogger (\level message -> atomicModifyIORef' logged (\seen -> (seen ++ [(level, message)], ()))) (const (pure ()))
-                  offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith recording defaultFetchRetryPolicy quietRetry Realise.NoFallback [trustingCache base] sp)
+                  offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith recording defaultTransferPolicy quietRetry Realise.NoFallback [trustingCache base] sp)
                   said <- readIORef logged
                   pure $
                     assertEqual "references" Realise.NotOffered (offerCache offer)
@@ -1929,7 +1929,7 @@ testSubstituterRetry = do
                   withBinaryCache (route (const narInfoOk) (const narOk)) $ \working _ -> do
                     logged <- newIORef []
                     let recording = textLogger (\level message -> atomicModifyIORef' logged (\seen -> (seen ++ [(level, message)], ()))) (const (pure ()))
-                    offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith recording defaultFetchRetryPolicy quietRetry Realise.NoFallback [trustingCache failing, trustingCache working] sp)
+                    offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith recording defaultTransferPolicy quietRetry Realise.NoFallback [trustingCache failing, trustingCache working] sp)
                     said <- readIORef logged
                     pure $
                       assertEqual "offered by the next" (Realise.Offered working []) (offerCache offer)
@@ -2462,7 +2462,7 @@ testSubstituterRetry = do
     statusCode = T.unpack . T.take 3
     quietRetry = RetryEffects {reSleepMs = const (pure ()), reDraw = pure . fst, reNow = getCurrentTime, reWarn = const (pure ())}
     queryOffer fallback caches path =
-      offerCache <$> Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger defaultFetchRetryPolicy quietRetry fallback caches path)
+      offerCache <$> Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger defaultTransferPolicy quietRetry fallback caches path)
     -- What a narinfo query to a cache that keeps answering 503 fails with.
     unavailableFailure base = "unable to download '" <> base <> "/" <> hash <> ".narinfo': HTTP error 503"
     hash = T.replicate 32 "b"
@@ -2527,7 +2527,7 @@ testSubstituterRetry = do
             config = (defaultBuildConfig storeDir) {bcCaches = caches}
         bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
           bracket (openStore recording storeDir) closeStore $ \store -> do
-            offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith recording defaultFetchRetryPolicy quietRetry Realise.NoFallback caches target)
+            offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith recording defaultTransferPolicy quietRetry Realise.NoFallback caches target)
             case offeredSubstitute offer of
               Nothing -> pure (Fail ("not offered: " <> T.pack (show (offerCache offer))))
               Just substitute -> do

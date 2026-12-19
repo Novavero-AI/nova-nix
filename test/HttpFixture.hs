@@ -4,8 +4,9 @@
 -- @builtin:fetchurl@ tries, and the binary cache the substituter reads;
 -- and for the push tests, a server that reads each request's body, and
 -- one that serves a directory's files, closing each connection or keeping
--- it open for the next request; and the loop a stub server of another
--- protocol serves its listener with.
+-- it open for the next request; a server that takes connections and never
+-- answers; and the loop a stub server of another protocol serves its
+-- listener with.
 module HttpFixture
   ( Reply (..),
     FixtureRequest (..),
@@ -21,6 +22,7 @@ module HttpFixture
     withRequestServer,
     withDirectoryServer,
     withKeepAliveDirectoryServer,
+    withSilentServer,
     Clients (..),
     serveListener,
     readHeaders,
@@ -55,6 +57,13 @@ data Reply
     -- (the close sends a reset, not a finish), as when a peer fails while
     -- the client is reading them.
     Reset
+  | -- | These bytes, then nothing more: the connection is held open until
+    -- the client ends it, as by a server that stalls.
+    Hold !BS.ByteString
+  | -- | These bytes, then each of the next a byte at a time, the
+    -- microseconds given apart, then a close: a body that arrives slowly
+    -- and steadily.
+    Paced !BS.ByteString !BS.ByteString !Int
 
 -- | A request as 'withRequestServer' read it.
 data FixtureRequest = FixtureRequest
@@ -245,6 +254,25 @@ serveListener clients listener serve action = do
       Left () -> fail "fixture server stopped unexpectedly"
       Right result -> pure result
 
+-- | A loopback server that takes each connection and never answers, its
+-- thread reading what the client sends until the client ends it.  The
+-- callback gets the base URL and how many connections the server has
+-- taken.
+withSilentServer :: (Text -> IO Int -> IO a) -> IO a
+withSilentServer action = do
+  taken <- newIORef 0
+  let serve client = atomicModifyIORef' taken (\count -> (count + 1, ())) >> drainClient client
+  withLoopbackServer EachOnItsOwnThread serve (\base -> action base (readIORef taken))
+
+-- | Read what a client sends until it ends the connection, which may end
+-- in a reset.
+drainClient :: Socket.Socket -> IO ()
+drainClient client = do
+  chunk <- try (Socket.recv client headerChunkBytes) :: IO (Either IOException BS.ByteString)
+  case chunk of
+    Right bytes | not (BS.null bytes) -> drainClient client
+    _ -> pure ()
+
 -- | A loopback port nothing listens on, as the base URL a client is
 -- refused at: a port the system handed out and the fixture gave back, so a
 -- connection to it is refused until another process takes the port.  A port
@@ -277,8 +305,9 @@ readHeaders client bytes
       chunk <- Socket.recv client headerChunkBytes
       if BS.null chunk then fail "incomplete fixture request" else readHeaders client (bytes <> chunk)
 
--- | Answer a client: send a whole response, trickle one, send nothing, or
--- reset the connection part way through the headers.
+-- | Answer a client: send a whole response, trickle one, send nothing,
+-- reset the connection part way through the headers, send the start of
+-- one and hold the connection, or send one whose body is paced.
 -- The signal runs once the client can see the answer begin: before a
 -- whole response, after a trickled one's headers.
 answer :: IO () -> Socket.Socket -> Reply -> IO ()
@@ -293,6 +322,14 @@ answer signal client reply = case reply of
     signal
     Socket.sendAll client "HTTP/1.1 200 OK\r\nContent-Le"
     Socket.setSockOpt client Socket.Linger (Socket.StructLinger {Socket.sl_onoff = 1, Socket.sl_linger = 0})
+  Hold bytes -> do
+    signal
+    Socket.sendAll client bytes
+    drainClient client
+  Paced bytes paced interval -> do
+    signal
+    Socket.sendAll client bytes
+    mapM_ (\byte -> threadDelay interval >> Socket.sendAll client (BS.singleton byte)) (BS.unpack paced)
   where
     -- Keep WinSock's safe recv calls returning while the response remains in
     -- flight: cancellation is delivered between chunks. A peer disconnect is

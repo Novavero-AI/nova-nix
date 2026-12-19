@@ -73,7 +73,7 @@ import Nix.Eval.IO (EvalState (..), sourceCopies)
 import Nix.Hash (FileIngestionMethod (..), compressHash, makeFixedOutputPath, makeTextPath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.HostPath (asciiPath, hostPathBytes, hostPathFromBytes)
-import Nix.Http (defaultFetchRetryPolicy, ioRetryEffects)
+import Nix.Http (defaultTransferPolicy, ioRetryEffects)
 import Nix.Key (parseSecretKey, renderSignature)
 import Nix.Logger (BuildLogDisplay (..), Level (..), Logger (logBuildDisplay), plainLogger)
 import Nix.Push (computeClosure)
@@ -681,7 +681,7 @@ testPathLocks = do
               BS.writeFile (destPath </> "payload") "registered bytes"
               reg <- registrationFor store sp Nothing []
               registerPath (stDB store) reg
-              result <- offeredThenFetched defaultFetchRetryPolicy (ioRetryEffects testLogger) store [Subst.CacheConfig base [key] [] Subst.RequireSigs] sp
+              result <- offeredThenFetched defaultTransferPolicy (ioRetryEffects testLogger) store [Subst.CacheConfig base [key] [] Subst.RequireSigs] sp
               survivor <- BS.readFile (destPath </> "payload")
               -- The short-circuit released the lock, so the path must be
               -- lockable again at once.
@@ -5762,7 +5762,7 @@ testStoreWritesUpstreamManaged = do
             runTestM "fetching a substitute refuses a store upstream's database manages before it asks for the NAR, and leaves its tree" $
               withBinaryCache route $ \base requests ->
                 withPlantedStore "store" $ \store _ -> do
-                  streamed <- offeredThenFetched defaultFetchRetryPolicy (ioRetryEffects testLogger) store [cache base] substPath
+                  streamed <- offeredThenFetched defaultTransferPolicy (ioRetryEffects testLogger) store [cache base] substPath
                   unpacked <- Subst.unpackAndVerify store substPath narInfo nar pure
                   seen <- requests
                   treeKept <- kept store substPath
@@ -5791,7 +5791,7 @@ testStoreWritesUpstreamManaged = do
               withBinaryCache route $ \base requests ->
                 withPlantedStore "nova-store" $ \store config -> do
                   restored <- try (materializeEvalSources store Map.empty) :: IO (Either IOException ())
-                  substituted <- offeredThenFetched defaultFetchRetryPolicy (ioRetryEffects testLogger) store [cache base] substPath
+                  substituted <- offeredThenFetched defaultTransferPolicy (ioRetryEffects testLogger) store [cache base] substPath
                   fetched <- case substituted of
                     Subst.SubstArrived _ -> Right <$> BS.readFile (storePathToFilePath (stDir store) substPath </> "data")
                     other -> pure (Left other)

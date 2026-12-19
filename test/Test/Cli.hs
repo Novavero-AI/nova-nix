@@ -70,6 +70,7 @@ import Data.Time.Clock (getCurrentTime)
 import Data.Time.Format (defaultTimeLocale, formatTime)
 import Data.Traversable (for)
 import Data.Word (Word32)
+import Foreign.C.Types (CULong)
 import GHC.IO.Exception (IOException (ioe_description))
 import HttpFixture (FixtureRequest (..), Reply (..), cacheInfoRequest, httpResponse, httpResponseWith, withBinaryCache, withHttpServer, withKeepAliveDirectoryServer, withOpenedBinaryCache, withRequestServer)
 import Nix.Builder (BuildResult (..))
@@ -4496,7 +4497,7 @@ genStoreAssignment =
       assign (pure "sandbox") (QC.elements ["true", "relaxed", "false"]),
       assign (spellings ["sandbox-paths", "build-chroot-dirs", "allowed-impure-host-deps"]) genTokens,
       assign (QC.elements ["sandbox-build-dir", "sandbox-dev-shm-size", "ssl-cert-file", "build-users-group"]) genToken,
-      assign (QC.elements ["filetransfer-retry-attempts", "download-attempts", "log-lines"]) (BS8.pack . show <$> QC.choose (0 :: Int, 99))
+      assign (QC.elements ["filetransfer-retry-attempts", "download-attempts", "log-lines", "connect-timeout", "stalled-download-timeout"]) (BS8.pack . show <$> QC.choose (0 :: Int, 99))
     ]
   where
     assign name value = Config.ConfigAssignment <$> name <*> value
@@ -4583,6 +4584,7 @@ testNixConfig = do
       attempts = fmap ncDownloadAttempts . resolveTexts
       tarballTtl = fmap ncTarballTtl . resolveTexts
       logLines = fmap ncLogLines . resolveTexts
+      waits = fmap (\config -> (ncConnectTimeout config, ncStalledDownloadTimeout config)) . resolveTexts
       -- The global flake registry and the warnings successive texts as
       -- successive files give.
       loadedRegistry texts =
@@ -4802,6 +4804,18 @@ testNixConfig = do
           `andThen` assertEqual "lines-past-size-with-unit" (Left "setting 'log-lines' has invalid value '17179869184G'") (logLines ["log-lines = 17179869184G"]),
       runTest "an invalid log-lines is refused in upstream's words" $
         assertEqual "lines-invalid" (Left "setting 'log-lines' has invalid value 'many'") (logLines ["log-lines = many"]),
+      -- Upstream holds both in an unsigned long, as wide as the system's:
+      -- 64 bits on Linux and macOS, 32 on Windows.
+      runTest "connect-timeout and stalled-download-timeout are upstream's 15 and 300 until a source sets them, 0 and the largest unsigned long included" $
+        let largest = show (maxBound :: CULong)
+            past = show (toInteger (maxBound :: CULong) + 1)
+         in assertEqual
+              "waits-set"
+              (Right [(15, 300), (2, 300), (15, 0), (0, 4096), (maxBound, maxBound)])
+              (traverse waits [[], ["connect-timeout = 2"], ["stalled-download-timeout = 0"], ["connect-timeout = 0", "stalled-download-timeout = 4K"], ["connect-timeout = " <> BS8.pack largest, "stalled-download-timeout = " <> BS8.pack largest]])
+              `andThen` assertEqual "connect-past" (Left ("setting 'connect-timeout' has invalid value '" <> T.pack past <> "'")) (waits ["connect-timeout = " <> BS8.pack past])
+              `andThen` assertEqual "stalled-invalid" (Left "setting 'stalled-download-timeout' has invalid value '-1'") (waits ["stalled-download-timeout = -1"])
+              `andThen` assertEqual "extra-unknown" (Right (15, 300)) (waits ["extra-connect-timeout = 4"]),
       runTest "an invalid download-attempts is refused in upstream's words, which name the setting and not the alias" $
         assertEqual "attempts-invalid" (Left "setting 'filetransfer-retry-attempts' has invalid value 'many'") (attempts ["download-attempts = many"]),
       -- tarball-ttl: an unsigned scalar of the same grammar, upstream's
@@ -5111,6 +5125,8 @@ testNixConfig = do
                   ("download-attempts", "4"),
                   ("filetransfer-retry-delay", "50"),
                   ("filetransfer-retry-jitter", "no"),
+                  ("connect-timeout", "+2"),
+                  ("stalled-download-timeout", "1K"),
                   ("cores", "3"),
                   ("fallback", "true"),
                   ("substitute", "false"),
@@ -5143,7 +5159,9 @@ testNixConfig = do
                           ("ssl-cert-file", "/ca.pem"),
                           ("filetransfer-retry-attempts", "4"),
                           ("filetransfer-retry-delay", "50"),
-                          ("filetransfer-retry-jitter", "false")
+                          ("filetransfer-retry-jitter", "false"),
+                          ("connect-timeout", "2"),
+                          ("stalled-download-timeout", "1024")
                         ]
                           -- A Windows client leaves the build users' group to its daemon.
                           ++ [("build-users-group", "nixbld") | SI.os /= "mingw32"]
