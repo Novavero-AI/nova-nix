@@ -220,7 +220,9 @@ library
     Nix.Hash
     Nix.Http
     Nix.Http.Manager
+    Nix.Http.Manager.Internal
     Nix.Http.Proxy
+    Nix.Http.Timeout
     Nix.Json
     Nix.Key
     Nix.Logger
@@ -245,22 +247,28 @@ library
     , bzip2-clib          >= 1.0.8 && < 1.1
     , containers          >= 0.6.0.1 && < 0.9
     , crypton             >= 1.1 && < 2
-    -- The connection package TLS goes through (Nix.Http.Manager), which a
-    -- transfer through a SOCKS proxy shares its TLS context with, so it
-    -- is the one http-client-tls uses.
+    -- The connection package's failures to resolve and to connect, which
+    -- a TLS connection fails with as one of http-client-tls's does, and
+    -- its TLS settings, which http-client-tls's manager settings take
+    -- (Nix.Http.Manager.Internal).
     , crypton-connection  >= 0.4 && < 0.5
-    -- The TLS settings' defaults (Nix.Http.Manager), as http-client-tls
-    -- takes them.  From 0.2 its class is data-default's, which the
-    -- instance crypton-connection declares is of.
+    -- The system's certificates, which a server's are checked against
+    -- (Nix.Http.Manager.Internal), read as the connection package reads
+    -- them.
+    , crypton-x509-system >= 1.6 && < 1.10
+    -- The TLS settings' defaults (Nix.Http.Manager.Internal), as
+    -- http-client-tls takes them, and the tls package's.  From 0.2 its
+    -- class is data-default's, which the instances of the connection and
+    -- tls packages are of.
     , data-default-class  >= 0.2 && < 0.3
     , directory           >= 1.3.8 && < 1.4
     , filepath            >= 1.4.100 && < 1.6
     -- 0.7.14 is the first that exports redactHeaders, which hides a
-    -- proxy's credentials when a request is shown.  Nix.Http.Manager uses
-    -- three names only Network.HTTP.Client.Internal exports, which keeps
-    -- no promise for them (managerTlsProxyConnection, throwHttp and
-    -- Connection's connectionClose), so a new bound checks that each is
-    -- still there with its type.
+    -- proxy's credentials when a request is shown.  Nix.Http.Manager.Internal
+    -- uses three names only Network.HTTP.Client.Internal exports, which
+    -- keeps no promise for them (Connection, managerTlsProxyConnection and
+    -- throwHttp), so a new bound checks that each is still there with its
+    -- type.
     , http-client         >= 0.7.14 && < 0.8
     -- 0.3.6.2 is the first whose TLS goes through crypton-connection.
     , http-client-tls     >= 0.3.6.2 && < 0.5
@@ -268,7 +276,11 @@ library
     , ram                 >= 0.20 && < 1
     , filelock            >= 0.1.1 && < 0.2
     , mtl                 >= 2.2 && < 2.4
-    , network             >= 3.2 && < 3.3
+    -- 3.2.12 is the first with connectWith and sendBufWith, the connect
+    -- and send a caller can give up on, which an interrupt ends on Windows
+    -- too, where its socket calls block in foreign calls
+    -- (Nix.Http.Manager.Internal).
+    , network             >= 3.2.12 && < 3.3
     -- 0.15 is the first whose ExecBitResolver is a data type
     -- (ExecBitFromMode or ExecBitFromPath), which Nix.Store.ExecBit
     -- builds its serialise options from, and whose NAR parser refuses
@@ -294,6 +306,11 @@ library
     , tar                 >= 0.7.1 && < 0.8
     , text                >= 2.0 && < 2.2
     , time                >= 1.9 && < 1.17
+    -- The TLS of an https transfer (Nix.Http.Manager.Internal), made over
+    -- each connection's own socket so that every call of the system it
+    -- makes is one an interrupt ends, as http-client-tls makes it through
+    -- the connection package.
+    , tls                 >= 2.0 && < 2.5
     -- liblzma's binding, whose decoder gives back the bytes after an xz
     -- stream, as a zip entry that xz compresses needs (Nix.Fetch.Zip).
     , xz                  >= 5.6.3 && < 5.7
@@ -600,6 +617,7 @@ test-suite nova-nix-test
     Test.StoreChoice
     Test.Substituter
     Test.SyscallFilter
+    Test.Timeout
     Test.TreeRemoval
     Test.TreeWalk
     Test.Trust
@@ -657,6 +675,10 @@ test-suite nova-nix-test
     , tar                 >= 0.7.1 && < 0.8
     , text                >= 2.0 && < 2.2
     , time                >= 1.9 && < 1.17
+    -- A TLS server that a transfer's upload stalls against
+    -- (Test.Timeout), and the defaults of its parameters.
+    , tls                 >= 2.0 && < 2.5
+    , data-default-class  >= 0.2 && < 0.3
     , xz                  >= 5.6.3 && < 5.7
     , zlib                >= 0.7 && < 0.8
     , zstd                >= 0.1 && < 0.2

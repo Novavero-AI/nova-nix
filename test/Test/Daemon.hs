@@ -78,7 +78,8 @@ import Nix.ExperimentalFeature (noFeatures, parseFeatures)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.Host (Host (..), currentHost)
-import Nix.Http (FetchRetryPolicy (..), Jitter (..), defaultDownloadAttempts, defaultFetchRetryPolicy)
+import Nix.Http (Jitter (..), TransferPolicy (..), defaultDownloadAttempts, defaultTransferPolicy)
+import Nix.Http.Timeout (TransferTimeouts (..))
 import Nix.Key (generateSecretKey, renderSecretKey, signDetached)
 import Nix.Logger (ActivityStart (..), Logger)
 import Nix.Push (storePathBasename)
@@ -2373,22 +2374,24 @@ testDaemonBuilds = withTestShell $ \shell -> do
             (Proto.Activity (Proto.ActivityId 9) (Proto.Verbosity 0) Proto.actSubstitute "" [Proto.FieldString (spelled builtPath), Proto.FieldString "https://cache.example"] (Proto.ActivityId 0))
             (Ops.storeActivity defaultStoreDir (Proto.ActivityId 9) (Substituting builtPath "https://cache.example")),
         runTest "a connection's download-attempts sets how many times each of its downloads is tried, upstream's number when it sets none" $
-          let attempts config = frpAttempts (bcFetchRetry (settingsBuildConfig testDefaults OpeningsPerRun config defaultStoreDir))
+          let attempts config = tpAttempts (bcTransferPolicy (settingsBuildConfig testDefaults OpeningsPerRun config defaultStoreDir))
            in assertEqual "default" defaultDownloadAttempts (attempts defaultNixConfig)
                 `andThen` assertEqual "set" 2 (attempts defaultNixConfig {ncDownloadAttempts = 2}),
-        runTest "the file transfer settings give each transfer's waits before a retry, upstream's when they set none" $
-          let policy = either (const Nothing) (\config -> Just (bcFetchRetry (settingsBuildConfig testDefaults OpeningsPerRun config defaultStoreDir))) . resolveConfig . map (uncurry ConfigAssignment)
-           in assertEqual "default" (Just defaultFetchRetryPolicy) (policy [])
-                `andThen` assertEqual "upstream's" (Just (FetchRetryPolicy 5 100 5000 60000 Jittered)) (policy [])
+        runTest "the file transfer settings give each transfer's waits before a retry and its timeouts, upstream's when they set none" $
+          let policy = either (const Nothing) (\config -> Just (bcTransferPolicy (settingsBuildConfig testDefaults OpeningsPerRun config defaultStoreDir))) . resolveConfig . map (uncurry ConfigAssignment)
+           in assertEqual "default" (Just defaultTransferPolicy) (policy [])
+                `andThen` assertEqual "upstream's" (Just (TransferPolicy 5 100 5000 60000 Jittered (TransferTimeouts 15 300))) (policy [])
                 `andThen` assertEqual
                   "set"
-                  (Just (FetchRetryPolicy 3 50 2000 8000 Unjittered))
+                  (Just (TransferPolicy 3 50 2000 8000 Unjittered (TransferTimeouts 2 0)))
                   ( policy
                       [ ("filetransfer-retry-attempts", "3"),
                         ("filetransfer-retry-delay", "50"),
                         ("filetransfer-retry-delay-rate-limited", "2000"),
                         ("filetransfer-retry-max-delay", "8000"),
-                        ("filetransfer-retry-jitter", "false")
+                        ("filetransfer-retry-jitter", "false"),
+                        ("connect-timeout", "2"),
+                        ("stalled-download-timeout", "0")
                       ]
                   ),
         runTestM "settings give a build the opening scope its caller names: one run's, or the cell the runs of a command or a connection share" $ do
@@ -2455,6 +2458,17 @@ testDaemonBuilds = withTestShell $ \shell -> do
                   "untrusted"
                   (["/daemon-key"], ["warning: ignoring the client-specified setting 'secret-key-files', because it is a restricted setting and you are not a trusted user\n"])
                   (filesFor Proto.NotTrusted),
+        runTest "any client's connect-timeout gives its connection's transfers their connect timeout, and a trusted client's stalled-download-timeout their stall timeout, an untrusted one's refused with upstream's warning" $
+          let current = Ops.ConnectionSettings (Proto.Verbosity 3) defaultNixConfig Nothing
+              client = Ops.ClientSettings False False False (Proto.Verbosity 3) 1 0 True Ops.unsetCores True (Map.fromList [("connect-timeout", "3"), ("stalled-download-timeout", "7")])
+              timeoutsFor trust =
+                let (applied, warned) = Ops.applyClientSettings currentHost trust client current
+                 in (tpTimeouts (bcTransferPolicy (settingsBuildConfig testDefaults OpeningsPerRun (Ops.connConfig applied) defaultStoreDir)), warned)
+           in assertEqual "trusted" (TransferTimeouts 3 7, []) (timeoutsFor Proto.Trusted)
+                `andThen` assertEqual
+                  "untrusted"
+                  (TransferTimeouts 3 300, ["warning: ignoring the client-specified setting 'stalled-download-timeout', because it is a restricted setting and you are not a trusted user\n"])
+                  (timeoutsFor Proto.NotTrusted),
         runTestM "for any machine count, 0 and nothing give it and a positive count is the build's" $
           codecProperty $ \machine (QC.Positive count) ->
             let buildCores cores = bcCores (settingsBuildConfig testDefaults {mdCores = machine} OpeningsPerRun defaultNixConfig {ncCores = cores} defaultStoreDir)

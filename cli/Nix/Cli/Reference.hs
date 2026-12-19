@@ -80,6 +80,7 @@ import Nix.Fetch.Cache (defaultTarballTtl)
 import Nix.Host (Host (..))
 import Nix.HostPath (hostPathText)
 import Nix.Http (defaultDownloadAttempts, defaultMaxRetryDelayMs, defaultRateLimitedDelayMs, defaultRetryDelayMs)
+import Nix.Http.Timeout (defaultConnectTimeout, defaultStalledDownloadTimeout)
 import Nix.Json (Json (..), renderJson)
 import Nix.Push (pushCompressionValues)
 import Nix.StateDir (posixStateDirectory)
@@ -1081,6 +1082,8 @@ configuration =
                Setting "filetransfer-retry-delay-rate-limited" ("The same after a server answers 429 or 503, asking for a slower pace (default " <> T.pack (show defaultRateLimitedDelayMs) <> ")") Nothing,
                Setting "filetransfer-retry-max-delay" ("The most milliseconds the doubling of a retry's wait reaches, which a `Retry-After` may exceed (default " <> T.pack (show defaultMaxRetryDelayMs) <> ")") Nothing,
                Setting "filetransfer-retry-jitter" "Whether a retry waits a random time from the server's `Retry-After` (or zero) up to that plus the doubled delay, so that clients that failed together do not retry together; with `false` it waits the longer of the two (default `true`)" Nothing,
+               Setting "connect-timeout" ("The seconds a download's or upload's connection may take to be made, the name's resolution, a proxy's exchange and TLS included, before the transfer fails without a retry; `0` waits curl's own 300 seconds (default " <> T.pack (show defaultConnectTimeout) <> ")") Nothing,
+               Setting "stalled-download-timeout" ("The seconds a download or upload may move less than a byte a second, taken over the last five seconds it spent waiting, before it fails without a retry; `0` lets one wait for ever (default " <> T.pack (show defaultStalledDownloadTimeout) <> ")") Nothing,
                Setting "tarball-ttl" ("How many seconds the download of `builtins.fetchurl`, `builtins.fetchTarball`, a lookup path URL or a flake's tarball input is reused before the server is asked whether it is current, `0` asking every time; `builtins.fetchurl` and `builtins.fetchTarball` with a `sha256` are answered by the store when it holds the path, and by this cache when it does not (default " <> T.pack (show defaultTarballTtl) <> ")") Nothing,
                Setting "log-lines" ("How many of the last lines of a failed build's log its failure report adds, where the log is not printed as the builder writes it, as a daemon's is not (default " <> T.pack (show defaultLogLines) <> ")") Nothing,
                Setting "restrict-eval" "Turn on restricted evaluation" (Just RestrictEvalFlag),

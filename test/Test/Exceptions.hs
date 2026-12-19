@@ -20,7 +20,7 @@ import Nix.Eval (MonadEval (..))
 import Nix.Eval.IO (runEvalIO)
 import Nix.Hash (sha256Digest)
 import qualified Nix.Hash as Hash
-import Nix.Http (defaultFetchRetryPolicy)
+import Nix.Http (defaultTransferPolicy)
 import Nix.Push (PushCompression (..), PushConfig (..), defaultPartSize, loadKeyFile, pushPaths)
 import Nix.Push.Source (localPushSource)
 import Nix.Store (closeStore, openStore)
@@ -86,7 +86,7 @@ testInterruptsPropagate = do
             pcApiKey = Nothing,
             pcCompression = PushNone,
             pcPartSize = defaultPartSize,
-            pcRetry = defaultFetchRetryPolicy
+            pcTransferPolicy = defaultTransferPolicy
           }
       plainDrv =
         Derivation

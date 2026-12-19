@@ -203,7 +203,7 @@ import Nix.ExperimentalFeature (FeatureSet, featureEnabled, nixCommandFeature, n
 import Nix.Fetch.Archive (Allowance (..), FetchFailure (..), unpackDirectory)
 import Nix.Fetch.Tree (Blob, Tree, withTreeNarSource)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, hashFinalizeBytes, hashInitWithAlgo, hashPlaceholder, hashUpdateChunk, hexToBytes, makeStorePath, sha256Digest)
-import Nix.Http (AttemptFailure (..), FetchRetryPolicy, RetryEffects, attemptFailureMessage, catchSync, defaultFetchRetryPolicy, downloadUrlWith, exceptionMessage, ioRetryEffects, retryTransient)
+import Nix.Http (AttemptFailure (..), RetryEffects, TransferPolicy (..), attemptFailureMessage, catchSync, defaultTransferPolicy, downloadUrlWith, exceptionMessage, ioRetryEffects, retryTransient)
 import Nix.Key (signingKeys)
 import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Logger (logBuildDisplay), logError, logMessage, logWarning, withActivity)
 import Nix.Push (narHashMatches)
@@ -470,11 +470,11 @@ data BuildConfig = BuildConfig
     bcCores :: !Word32,
     -- | Extraction budget for @builtin:unpack@ builds.
     bcUnpackLimits :: !UnpackLimits,
-    -- | How a download is retried: each URL of a @builtin:fetchurl@
-    -- before the next is tried, and each narinfo and NAR the substituter
-    -- requests, as upstream's @filetransfer-retry-@ settings govern every
-    -- transfer.
-    bcFetchRetry :: !FetchRetryPolicy,
+    -- | How a download is tried and when it gives up waiting: each URL
+    -- of a @builtin:fetchurl@ before the next is tried, and each narinfo
+    -- and NAR the substituter requests, as upstream's file transfer
+    -- settings govern every transfer.
+    bcTransferPolicy :: !TransferPolicy,
     -- | Upstream's @extra-platforms@: the systems besides its own whose
     -- builders this machine executes directly.
     bcExtraPlatforms :: !(Set Platform),
@@ -615,7 +615,7 @@ defaultBuildConfig dir =
       bcExtraPlatforms = Set.fromList (extraPlatforms currentPlatform (plainMachine currentPlatform)),
       bcExecWrappers = Map.empty,
       bcUnpackLimits = defaultUnpackLimits,
-      bcFetchRetry = defaultFetchRetryPolicy,
+      bcTransferPolicy = defaultTransferPolicy,
       bcSandbox = defaultSandboxConfig,
       bcSyscallFilter = SyscallsFiltered,
       bcNewPrivileges = NewPrivilegesRefused,
@@ -1262,8 +1262,8 @@ inProcessBuiltin config context drv =
   builtinRun (buildLogger context) . runnerFor <$> builtinOf drv
   where
     runnerFor = \case
-      FetchurlBuiltin unpacking -> const (runBuiltinFetchurl (buildLogger context) (bcFetchRetry config) (stCaseSensitivity (bxStore context)) (bxDrvPath context) unpacking drv)
-      FetchzipBuiltin -> runBuiltinFetchzip (buildLogger context) (bcFetchRetry config) (bcUnpackLimits config) (stCaseSensitivity (bxStore context)) (bxDrvPath context) drv
+      FetchurlBuiltin unpacking -> const (runBuiltinFetchurl (buildLogger context) (bcTransferPolicy config) (stCaseSensitivity (bxStore context)) (bxDrvPath context) unpacking drv)
+      FetchzipBuiltin -> runBuiltinFetchzip (buildLogger context) (bcTransferPolicy config) (bcUnpackLimits config) (stCaseSensitivity (bxStore context)) (bxDrvPath context) drv
       UnpackBuiltin -> withInputs unpackLabel (\inputs -> runBuiltinUnpack inputs (bcUnpackLimits config) drv)
       BuildenvBuiltin -> withInputs buildenvLabel (\inputs -> runBuiltinBuildenv (buildLogger context) inputs drv)
       UnsupportedBuiltin name -> \_ _ -> pure (Left (unsupportedBuiltin name))
@@ -2960,7 +2960,7 @@ isWindows = System.Info.os == "mingw32"
 -- is of the output's NAR.  @\<nix\/fetchurl.nix\>@ declares a recursive
 -- hash for either attribute.  The store's volume decides how a NAR's names
 -- are written and read back.
-runBuiltinFetchurl :: Logger -> FetchRetryPolicy -> CaseSensitivity -> StorePath -> Unpacking -> Derivation -> [(Text, FilePath)] -> IO (Either BuiltinFailure ())
+runBuiltinFetchurl :: Logger -> TransferPolicy -> CaseSensitivity -> StorePath -> Unpacking -> Derivation -> [(Text, FilePath)] -> IO (Either BuiltinFailure ())
 runBuiltinFetchurl logger policy sensitivity drvPath unpacking drv outputDirs =
   case fetcherPlan fetchurlLabel drv outputDirs of
     Left refusal -> pure (threw refusal)
@@ -2995,7 +2995,7 @@ runBuiltinFetchurl logger policy sensitivity drvPath unpacking drv outputDirs =
     -- not a hiccup, and is not retried either.
     fetchAndMark outPath ctx url = runExceptT $ do
       liftIO (removeTree outPath)
-      writtenDigest <- withExceptT prefixFailure (ExceptT (downloadUrlWith url (makeOutput outPath ctx url)))
+      writtenDigest <- withExceptT prefixFailure (ExceptT (downloadUrlWith (tpTimeouts policy) url (makeOutput outPath ctx url)))
       writtenDigest <$ ExceptT (markOutput outPath)
     -- Making the output yields the digest of the bytes written when
     -- they are the output file as it was served.
@@ -3077,7 +3077,7 @@ verifyOnDisk drvPath label sensitivity out outPath url = do
 -- volume's case sensitivity.  Upstream has no such builtin; nixpkgs'
 -- @fetchzip@ unpacks in a build script ("Nix.Builder.Fetchzip" says why that
 -- is not run here).
-runBuiltinFetchzip :: Logger -> FetchRetryPolicy -> UnpackLimits -> CaseSensitivity -> StorePath -> Derivation -> FilePath -> [(Text, FilePath)] -> IO (Either BuiltinFailure ())
+runBuiltinFetchzip :: Logger -> TransferPolicy -> UnpackLimits -> CaseSensitivity -> StorePath -> Derivation -> FilePath -> [(Text, FilePath)] -> IO (Either BuiltinFailure ())
 runBuiltinFetchzip logger policy limits sensitivity drvPath drv buildDir outputDirs =
   case fetcherPlan fetchzipLabel drv outputDirs of
     Left refusal -> pure (threw refusal)
@@ -3106,7 +3106,7 @@ runBuiltinFetchzip logger policy limits sensitivity drvPath drv buildDir outputD
     fetchAndUnpack outPath url = runExceptT $ do
       liftIO (removeTree outPath)
       withExceptT (prefixAttemptFailure fetchzipLabel) $ ExceptT $ withScratch $ runExceptT $ do
-        ExceptT (downloadUrlWith url (writeArchive archive))
+        ExceptT (downloadUrlWith (tpTimeouts policy) url (writeArchive archive))
         withExceptT (FatalFailure . unpackFailure url) (ExceptT (unpackOutput outPath))
     withScratch = bracket_ (createDirectoryIfMissing True scratch) (removeBuildDir scratch)
     unpackOutput outPath = do
@@ -4195,7 +4195,7 @@ refusedUnlessFinished config store drv drvPath refusal =
   either (Left . failedBuild) id <$> stoppingOnException (withOutputLocks config store drv (pure . Right . maybe (Left (refusedBuild drvPath refusal)) (const (Right ()))))
 
 -- | The store and caches a substitution uses: 'bcCaches' asked under
--- 'bcFallback' and 'bcFetchRetry', and each path that arrives registered
+-- 'bcFallback' and 'bcTransferPolicy', and each path that arrives registered
 -- in the store ('substituteOffered').  Under 'RefuseSubstitution' the
 -- first path asked about is refused instead, a failed query, which ends
 -- the call whatever 'bcFallback' says, as upstream's refusal is thrown
@@ -4206,15 +4206,15 @@ substEffects config store =
   SubstEffects
     { seValid = liftIO . isValid store,
       seReferences = queryCaches queryReferencesWith config store,
-      seNextOffer = const (queryNextOfferWith (stLogger store) (bcFetchRetry config) (ioRetryEffects (stLogger store)) (bcFallback config)),
+      seNextOffer = const (queryNextOfferWith (stLogger store) (bcTransferPolicy config) (ioRetryEffects (stLogger store)) (bcFallback config)),
       seFetch = const (liftIO . substituteOffered config store)
     }
 
 -- | A query of the caches in 'bcCaches', made by the function given under
--- 'bcFallback' and 'bcFetchRetry', which is refused where substitution is.
-queryCaches :: (Logger -> FetchRetryPolicy -> RetryEffects IO -> Fallback -> [CacheConfig] -> StorePath -> Realising (Offer Substitute)) -> BuildConfig -> Store -> StorePath -> Realising (Offer Substitute)
+-- 'bcFallback' and 'bcTransferPolicy', which is refused where substitution is.
+queryCaches :: (Logger -> TransferPolicy -> RetryEffects IO -> Fallback -> [CacheConfig] -> StorePath -> Realising (Offer Substitute)) -> BuildConfig -> Store -> StorePath -> Realising (Offer Substitute)
 queryCaches query config store = case bcSubstitution config of
-  SubstituteFromCaches -> query (stLogger store) (bcFetchRetry config) (ioRetryEffects (stLogger store)) (bcFallback config) (bcCaches config)
+  SubstituteFromCaches -> query (stLogger store) (bcTransferPolicy config) (ioRetryEffects (stLogger store)) (bcFallback config) (bcCaches config)
   RefuseSubstitution -> pure . QueryFailed . noWriteAccessMessage
 
 -- | Work out what realising some paths would take ("Nix.Realise"'s
@@ -4346,7 +4346,7 @@ substituteOffered :: BuildConfig -> Store -> Substitute -> IO FetchOutcome
 substituteOffered config store substitute = do
   result <-
     withActivity (stLogger store) (Substituting path (ccUrl (substituteCache substitute))) $ \logger ->
-      fetchSubstituteWith (bcFetchRetry config) (ioRetryEffects logger) store {stLogger = logger} substitute register
+      fetchSubstituteWith (bcTransferPolicy config) (ioRetryEffects logger) store {stLogger = logger} substitute register
   case result of
     SubstArrived outcome -> pure outcome
     SubstAlreadyValid -> pure Fetched

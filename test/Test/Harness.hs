@@ -15,6 +15,7 @@ module Test.Harness
     withDerivationFixtures,
     runTest,
     runTestM,
+    settled,
     assertEqual,
     andThen,
     allFailures,
@@ -194,7 +195,7 @@ import Nix.Expr.Types
 import Nix.Fetch.Url (encodeUrlPath, pathToUrlPath)
 import Nix.Hash (FileIngestionMethod (..), hashAlgoBytes)
 import Nix.Host (Host (..))
-import Nix.Http (FetchRetryPolicy (..), RetryEffects (..))
+import Nix.Http (RetryEffects (..), TransferPolicy (..))
 import Nix.Json (Json (..))
 import qualified Nix.Key as Key
 import Nix.Logger (EscapeFilter (..), Level, Logger (..), handleLogger, plainLogger)
@@ -321,13 +322,18 @@ runTest name result = case result of
 -- and its cleanup).  An asynchronous one, an interrupt or a killed
 -- thread, stops the suite, as it stops any program.
 runTestM :: Text -> IO TestResult -> IO Bool
-runTestM name action = do
+runTestM name action = settled action >>= runTest name
+
+-- | A test's result, a synchronous exception escaping it its failure, as
+-- 'runTestM' takes it, for tests run together and told in order.
+settled :: IO TestResult -> IO TestResult
+settled action = do
   outcome <- try action
   case outcome of
     Left (e :: SomeException)
       | Just (_ :: SomeAsyncException) <- fromException e -> throwIO e
-      | otherwise -> runTest name (Fail ("uncaught exception: " <> T.pack (show e)))
-    Right result -> runTest name result
+      | otherwise -> pure (Fail ("uncaught exception: " <> T.pack (show e)))
+    Right result -> pure result
 
 assertEqual :: (Eq a, Show a) => Text -> a -> a -> TestResult
 assertEqual label expected actual
@@ -1143,7 +1149,7 @@ narSpecFileVector =
 -- registration of a path that arrived, which nothing records.  A path no
 -- cache offers is 'Subst.SubstNotFound', and a query that fails is
 -- 'Subst.SubstError' with its message.
-offeredThenFetched :: FetchRetryPolicy -> RetryEffects IO -> Store -> [Subst.CacheConfig] -> StorePath -> IO (Subst.SubstResult PathRegistration)
+offeredThenFetched :: TransferPolicy -> RetryEffects IO -> Store -> [Subst.CacheConfig] -> StorePath -> IO (Subst.SubstResult PathRegistration)
 offeredThenFetched policy effects store caches sp = do
   offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger policy effects Realise.NoFallback caches sp)
   case offer of

@@ -74,8 +74,8 @@ import Nix.Builder.Settings
     settingsBuildConfig,
     settingsBuildUsers,
     settingsFallback,
-    settingsFetchRetry,
     settingsSubstitutes,
+    settingsTransferPolicy,
   )
 import Nix.Builtins (parseSearchPathEntry, rootScopeNames)
 import Nix.Cli.Args
@@ -855,7 +855,7 @@ withCliSession opts config storeDir store dataDir baseDir regions action = do
   let searchPath = mapM parseSearchPathEntry (lookupPathEntries currentHost policy sources)
   downloadCache <- lazyDownloadCache logger (ncTarballTtl config) home
   withEvalSession (SessionSettings policy searchPath (Just corepkgs) registries storeDir baseDir regions store logger) $ \st0 -> do
-    let st = st0 {esCallDepth = topLevelCallDepth (ncMaxCallDepth config), esFetchRetry = settingsFetchRetry config, esDownloadCache = downloadCache}
+    let st = st0 {esCallDepth = topLevelCallDepth (ncMaxCallDepth config), esTransferPolicy = settingsTransferPolicy config, esDownloadCache = downloadCache}
     evalOrExit st resolveSearchPathRoots
     action st
 
@@ -1669,7 +1669,7 @@ localFixedOutputs config opts openings store =
         { bcCaches = configToCaches settings,
           bcFallback = settingsFallback settings,
           bcSubstitutes = settingsSubstitutes settings,
-          bcFetchRetry = settingsFetchRetry settings,
+          bcTransferPolicy = settingsTransferPolicy settings,
           bcSecretKeyFiles = ncSecretKeyFiles settings,
           bcExperimentalFeatures = ncExperimentalFeatures config,
           bcCacheOpenings = openings
@@ -2411,7 +2411,7 @@ pushCommand config opts store pushArgs = do
               pcApiKey = apiKey,
               pcCompression = compression,
               pcPartSize = defaultPartSize,
-              pcRetry = settingsFetchRetry config
+              pcTransferPolicy = settingsTransferPolicy config
             }
     DirectoryTarget dir secretKeyFile -> do
       -- Read as upstream's binary cache store reads its secret-key file

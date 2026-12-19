@@ -25,7 +25,7 @@ import Nix.Builder.Unpack (UnpackLimits (..), defaultUnpackLimits)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), currentPlatform)
 import Nix.Fetch.Tree (Tree (..))
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, sha256Digest)
-import Nix.Http (FetchRetryPolicy (..), defaultFetchRetryPolicy)
+import Nix.Http (TransferPolicy (..), defaultTransferPolicy)
 import Nix.Store (Store (..), closeStore, openStore)
 import Nix.Store.CaseSensitive (probeCaseSensitivity, volumeCaseHack)
 import Nix.Store.DB (PathInfo (..), queryPathInfo)
@@ -203,7 +203,7 @@ buildFetchzipFrom urlsOf limits label flaky attrs (ingestion, algo) declared =
     tmpBase <- Dir.getTemporaryDirectory
     let root = tmpBase </> ("nova-nix-test-fetchzip-" ++ label)
         storeDir = StoreDir (root </> "store")
-        config = (defaultBuildConfig storeDir) {bcFetchRetry = defaultFetchRetryPolicy {frpDelayMs = 1, frpRateLimitedDelayMs = 1}, bcUnpackLimits = limits}
+        config = (defaultBuildConfig storeDir) {bcTransferPolicy = defaultTransferPolicy {tpDelayMs = 1, tpRateLimitedDelayMs = 1}, bcUnpackLimits = limits}
         digest = sha256Digest (NAR.serialise (narEntryOf declared))
         env = Map.fromList (("urls", BS.intercalate " " (urlsOf base)) : attrs)
     case makeFixedOutputPath "source" "sha256" ingestion digest of

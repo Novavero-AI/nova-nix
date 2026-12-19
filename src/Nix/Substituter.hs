@@ -238,8 +238,9 @@ import Nix.Compression (NarCompression (..), parseNarCompression)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), Signature, caAlgo, caDigest, caMethod, parseContentAddress, parseSignature, renderContentAddress)
 import Nix.Fetch.FileUrl (fragmentStart, queryStart)
 import Nix.Hash (FileIngestionMethod (..), ModuloHash, moduloHashFinalize, moduloHashInit, moduloHashUpdate)
-import Nix.Http (AttemptFailure (..), ErrorResponse (..), FetchRetryPolicy, RetryEffects, TransferError (..), attemptFailureMessage, catchSync, exceptionMessage, noRetryHint, readBodyCapped, readErrorResponse, responseError, responseFailure, retryTransient, transferFailureHandlers, withTransfer, withUserAgent)
+import Nix.Http (AttemptFailure (..), ErrorResponse (..), RetryEffects, TransferError (..), TransferPolicy (..), attemptFailureMessage, catchSync, exceptionMessage, noRetryHint, readBodyCapped, readErrorResponse, responseError, responseFailure, retryTransient, transferFailureHandlers, withTransfer, withUserAgent)
 import Nix.Http.Manager (transferManager)
+import Nix.Http.Timeout (TransferTimeouts)
 import Nix.Key (refusedKeyReport, trustedKeys)
 import Nix.Logger (Level (..), Logger (..), logMessage, logTextAt, logWarning)
 import Nix.Realise (Fallback (..), Offer (..))
@@ -480,7 +481,7 @@ runQueries scope queries = do
 -- ('catchSync'), while an asynchronous one propagates: an interrupt
 -- mid-download must abort the substitution, never send the path to the
 -- next cache and from there to a local build.
-fetchSubstituteWith :: FetchRetryPolicy -> RetryEffects IO -> Store -> Substitute -> (PathRegistration -> IO a) -> IO (SubstResult a)
+fetchSubstituteWith :: TransferPolicy -> RetryEffects IO -> Store -> Substitute -> (PathRegistration -> IO a) -> IO (SubstResult a)
 fetchSubstituteWith policy effects store (Substitute sp cache narInfo _) =
   underPathLock store sp $ do
     result <-
@@ -533,7 +534,7 @@ underPathLock store sp substituteLocked arrived = do
 -- the run's t'CacheMemo' instead, so a closure requests each narinfo
 -- once and a path no cache holds is looked for once; a query that failed
 -- is made again.
-queryReferencesWith :: Logger -> FetchRetryPolicy -> RetryEffects IO -> Fallback -> [CacheConfig] -> StorePath -> StateT CacheMemo IO (Offer Substitute)
+queryReferencesWith :: Logger -> TransferPolicy -> RetryEffects IO -> Fallback -> [CacheConfig] -> StorePath -> StateT CacheMemo IO (Offer Substitute)
 queryReferencesWith = queryWith EveryCache
 
 -- | 'queryReferencesWith' as a mass query asks, which of many paths the
@@ -543,7 +544,7 @@ queryReferencesWith = queryWith EveryCache
 -- cache is opened all the same, and warned of if it is passed over, as
 -- upstream opens its substituters before it asks any.  A build's own
 -- queries ask every cache whatever it states.
-queryMassQueryWith :: Logger -> FetchRetryPolicy -> RetryEffects IO -> Fallback -> [CacheConfig] -> StorePath -> StateT CacheMemo IO (Offer Substitute)
+queryMassQueryWith :: Logger -> TransferPolicy -> RetryEffects IO -> Fallback -> [CacheConfig] -> StorePath -> StateT CacheMemo IO (Offer Substitute)
 queryMassQueryWith = queryWith MassQueryCaches
 
 -- | Which of the opened caches a query asks.
@@ -560,7 +561,7 @@ asks selection cache = case selection of
   MassQueryCaches -> openedMassQuery cache == WantsMassQuery
 
 -- | A query over the caches the selection asks, in priority order.
-queryWith :: CacheSelection -> Logger -> FetchRetryPolicy -> RetryEffects IO -> Fallback -> [CacheConfig] -> StorePath -> StateT CacheMemo IO (Offer Substitute)
+queryWith :: CacheSelection -> Logger -> TransferPolicy -> RetryEffects IO -> Fallback -> [CacheConfig] -> StorePath -> StateT CacheMemo IO (Offer Substitute)
 queryWith selection logger policy effects fallback caches sp = do
   opened <- openCaches logger retry caches
   case opened of
@@ -572,7 +573,7 @@ queryWith selection logger policy effects fallback caches sp = do
 -- | 'queryReferencesWith' over the caches after the one a t'Substitute'
 -- came from, for a path that substitute did not deliver: upstream's goal
 -- moving on to its next substituter.
-queryNextOfferWith :: Logger -> FetchRetryPolicy -> RetryEffects IO -> Fallback -> Substitute -> StateT CacheMemo IO (Offer Substitute)
+queryNextOfferWith :: Logger -> TransferPolicy -> RetryEffects IO -> Fallback -> Substitute -> StateT CacheMemo IO (Offer Substitute)
 queryNextOfferWith logger policy effects fallback (Substitute sp _ _ later) = offerFrom logger (Retrying policy effects) fallback later sp
 
 -- | The first offer for a path among caches in the order given, as
@@ -722,7 +723,7 @@ openingFrom transport info = case info of
 -- why the request failed.
 fetchCacheInfo :: Retrying -> Text -> IO (Either AttemptFailure (Maybe BS.ByteString))
 fetchCacheInfo (Retrying policy effects) base =
-  retryTransient policy effects (readHttpFile OnlyNotFoundIsAbsence base (T.pack cacheInfoFileName) cappedBody)
+  retryTransient policy effects (readHttpFile (tpTimeouts policy) OnlyNotFoundIsAbsence base (T.pack cacheInfoFileName) cappedBody)
   where
     cappedBody body = do
       capped <- readBodyCapped maxNarInfoBody body
@@ -753,7 +754,11 @@ sortCaches = sortBy (comparing openedPriority)
 
 -- | The retry policy and its effects, carried to every request one
 -- substitution makes.
-data Retrying = Retrying !FetchRetryPolicy !(RetryEffects IO)
+data Retrying = Retrying !TransferPolicy !(RetryEffects IO)
+
+-- | The timeouts every request under the policy carried waits by.
+retryTimeouts :: Retrying -> TransferTimeouts
+retryTimeouts (Retrying policy _) = tpTimeouts policy
 
 -- | Run one request's attempt under the carried policy when its cache is
 -- served over HTTP.  A directory's file is read once, as upstream retries
@@ -831,7 +836,7 @@ askCache retry opened sp = do
 -- holds, or why the query failed.
 fetchNarInfo :: Retrying -> OpenedCache -> Text -> IO (Either Text (Maybe NarInfo.NarInfo))
 fetchNarInfo retry cache file =
-  (first attemptFailureMessage <$> attemptOn retry cache (fetchNarInfoOnce cache file))
+  (first attemptFailureMessage <$> attemptOn retry cache (fetchNarInfoOnce (retryTimeouts retry) cache file))
     `catchSync` \err -> pure (Left ("query exception: " <> exceptionMessage err))
 
 -- | Whether a served narinfo may be used, decided from the narinfo and
@@ -1218,9 +1223,9 @@ data AbsenceRule
 -- upstream's local binary cache store reads one.  A name the cache cannot
 -- hold ('cacheFilePath'), and any other failure to read the file or to
 -- write what it carries, fails, and is never retried ('attemptOn').
-readCacheFile :: OpenedCache -> Text -> (IO BS.ByteString -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure (Maybe a))
-readCacheFile cache file consume = case openedTransport cache of
-  HttpTransport -> readHttpFile ForbiddenIsAbsence (ccUrl (openedConfig cache)) file consume
+readCacheFile :: TransferTimeouts -> OpenedCache -> Text -> (IO BS.ByteString -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure (Maybe a))
+readCacheFile timeouts cache file consume = case openedTransport cache of
+  HttpTransport -> readHttpFile timeouts ForbiddenIsAbsence (ccUrl (openedConfig cache)) file consume
   DirectoryTransport dir -> either (pure . Left . FatalFailure) fromFile (cacheFilePath dir file)
   where
     -- Only the open's does-not-exist is the cache lacking the file: one
@@ -1242,14 +1247,15 @@ readCacheFile cache file consume = case openedTransport cache of
 -- Any other status is a failure, retried when upstream retries it, and the
 -- transfer layer classifies what the request throws
 -- ('transferFailureHandlers').  The manager for the proxy variables the
--- environment holds serves every request ('transferManager'), for its
--- routing and its connection pooling and keep-alive.
-readHttpFile :: AbsenceRule -> Text -> Text -> (IO BS.ByteString -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure (Maybe a))
-readHttpFile rule base file consume = overHttp `catches` transferFailureHandlers url
+-- environment holds and the timeouts given serves every request
+-- ('transferManager'), for its routing, its connection pooling and
+-- keep-alive, and its timeouts.
+readHttpFile :: TransferTimeouts -> AbsenceRule -> Text -> Text -> (IO BS.ByteString -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure (Maybe a))
+readHttpFile timeouts rule base file consume = overHttp `catches` transferFailureHandlers url
   where
     url = base <> "/" <> file
     overHttp = do
-      manager <- transferManager
+      manager <- transferManager timeouts
       request <- withUserAgent <$> HTTP.parseRequest (T.unpack url)
       withTransfer request manager $ \response ->
         if HTTP.responseStatus response == HTTP.status200
@@ -1266,8 +1272,8 @@ readHttpFile rule base file consume = overHttp `catches` transferFailureHandlers
 -- | One narinfo request: @Right Nothing@ when the cache does not hold it
 -- ('readCacheFile').  A narinfo that arrived whole and does not parse, or
 -- overruns 'maxNarInfoBody', is the cache's bytes and fails at once.
-fetchNarInfoOnce :: OpenedCache -> Text -> IO (Either AttemptFailure (Maybe NarInfo.NarInfo))
-fetchNarInfoOnce cache file = readCacheFile cache file $ \body -> do
+fetchNarInfoOnce :: TransferTimeouts -> OpenedCache -> Text -> IO (Either AttemptFailure (Maybe NarInfo.NarInfo))
+fetchNarInfoOnce timeouts cache file = readCacheFile timeouts cache file $ \body -> do
   capped <- readBodyCapped maxNarInfoBody body
   pure $ case capped of
     Nothing ->
@@ -1304,7 +1310,7 @@ fetchNarInfoOnce cache file = readCacheFile cache file $ \body -> do
 -- and never reaches here.
 streamWithRetry :: Retrying -> Store -> OpenedCache -> StorePath -> NarInfo.NarInfo -> IO (SubstResult PathRegistration)
 streamWithRetry retry store cache sp narInfo = do
-  outcome <- attemptOn retry cache (streamNarIntoStore cache store sp narInfo)
+  outcome <- attemptOn retry cache (streamNarIntoStore (retryTimeouts retry) cache store sp narInfo)
   case outcome of
     Right (Just registration) -> pure (SubstArrived registration)
     Right Nothing -> do
@@ -1343,13 +1349,13 @@ tryAttempt action = action `catch` \(StreamAbort msg) -> pure (Left (FatalFailur
 -- still parses BEFORE the first byte downloads: a malformed narinfo must
 -- not leave an unpacked-but-unregistered path behind.  'Nothing' when the
 -- cache no longer holds the NAR ('streamWithRetry').
-streamNarIntoStore :: OpenedCache -> Store -> StorePath -> NarInfo.NarInfo -> IO (Either AttemptFailure (Maybe PathRegistration))
-streamNarIntoStore cache store sp narInfo = case preflight of
+streamNarIntoStore :: TransferTimeouts -> OpenedCache -> Store -> StorePath -> NarInfo.NarInfo -> IO (Either AttemptFailure (Maybe PathRegistration))
+streamNarIntoStore timeouts cache store sp narInfo = case preflight of
   Left err -> pure (Left (FatalFailure err))
   Right (declaredDigest, refs, deriver, signatures, downloadCap) -> do
     clearStaleDestination (stLogger store) (storePathToFilePath (stDir store) sp)
     tryAttempt $
-      readCacheFile cache (NarInfo.niUrl narInfo) $ \body -> do
+      readCacheFile timeouts cache (NarInfo.niUrl narInfo) $ \body -> do
         source <- cappedBodySource downloadCap body
         materializeNarFromSource store sp narInfo declaredDigest refs deriver signatures source
   where
