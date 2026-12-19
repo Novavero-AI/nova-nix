@@ -47,6 +47,7 @@ module Nix.Daemon.Ops
     -- * Trust
     BuilderAccount (..),
     builderAccountFor,
+    serviceBuilderAccount,
     Authorization (..),
     authorize,
     rootCensoring,
@@ -91,6 +92,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32, Word64)
+import Nix.Builder.BuildUser (ProcessPrivilege (CanStartAsAccount), classifyPrivileges, privilegesBeyondChangeNotify)
 import Nix.Config (ConfigAssignment (..), NixConfig (..), applyAssignment)
 import Nix.Daemon.Protocol
   ( Activity (..),
@@ -604,21 +606,75 @@ data BuilderAccount
     -- where it is not.
     AdmittedRunBuilders
   | -- | Only a client the daemon trusts may have its builders run.  A build
-    -- runs as the account the daemon runs as, so a client that could ask
-    -- for one could run any builder as that account and write the store
-    -- paths other clients run.
+    -- that runs as the account the daemon runs as lets a client that could
+    -- ask for one run any builder as that account and write the store
+    -- paths other clients run, and the rule is the same where the daemon
+    -- builds as a build slot.
     OnlyTrustedRunBuilders
+  | -- | A service whose token holds both privileges that start a process as
+    -- another account: only a client the daemon trusts may have its builders
+    -- run, as under 'OnlyTrustedRunBuilders', and a builder runs as a build
+    -- account, never as the service's own account.  A process of that
+    -- account holds the service's user, groups and integrity level, so it
+    -- could take a privilege that starts a process as any account from the
+    -- service's token.  A connection whose settings name no build users has
+    -- no program run for it, one that is trusted included, while a builtin
+    -- runs for a client the daemon trusts, since a builtin runs in the
+    -- daemon's own process whatever a program would run as.
+    OnlyTrustedRunInSlots
+  | -- | A service that cannot build as a build account and must not build
+    -- as its own: its token does not hold both privileges that start a
+    -- process as another account, and it either holds a privilege besides
+    -- @SeChangeNotifyPrivilege@, one of the two or another, which are the
+    -- ones given, or its own configuration does not set
+    -- @build-users-group@ to nothing, so nothing said it is to build as its
+    -- own account.  No client has a program run, one the daemon trusts
+    -- included.  Every builtin runs for a client the daemon trusts, those
+    -- that unpack an archive or a NAR a client supplies (unpack and
+    -- fetchzip, and a fetch that unpacks) included, since a builtin runs in
+    -- the daemon's own process whatever a program would run as.  A client
+    -- the daemon does not trust is refused as under
+    -- 'OnlyTrustedRunBuilders': a builtin that decodes nothing a client
+    -- supplies runs, and one that decodes what a client supplies does not.
+    NoProgramsRun ![Text]
   deriving (Eq, Show)
 
--- | The rule of a daemon on a host.  A Windows daemon is taken to build as
--- the account it runs as, though one that holds the privileges that start a
--- process as another account builds as a build slot
--- ("Nix.Builder.BuildUser"), so only a client the daemon trusts may have
--- its builders run there.  Windows takes 'AdmittedRunBuilders' once the
--- rule goes by whether the daemon builds as a slot.
+-- | The rule of a daemon on a host.  A Windows daemon lets only a client it
+-- trusts have its builders run, whether it builds as the account it runs
+-- as or, holding the privileges that start a process as another account, as
+-- a build slot ("Nix.Builder.BuildUser").
 builderAccountFor :: Host -> BuilderAccount
 builderAccountFor PosixHost = AdmittedRunBuilders
 builderAccountFor WindowsHost = OnlyTrustedRunBuilders
+
+-- | The rule of a daemon that runs as a Windows service, given the names of
+-- the privileges its token holds (@Nix.Builder.BuildUser.heldPrivileges@)
+-- and the @build-users-group@ its own configuration sets, if it sets one.
+-- A service that holds both privileges that start a process as another
+-- account builds only as a build slot ('OnlyTrustedRunInSlots'), where
+-- upstream's root daemon builds as root if its group is empty: a builder
+-- that ran as the service's own account could take a privilege that starts
+-- a process as any account from the service's token.  A service whose
+-- token holds nothing but @SeChangeNotifyPrivilege@, as the registration an
+-- earlier release made leaves it, has nothing to take, and builds as its
+-- own account where its configuration sets the group to nothing.  Any
+-- other service has no program run ('NoProgramsRun'): one that holds one
+-- of the two privileges, one that holds another privilege (a registration
+-- edited by hand could add @SeImpersonatePrivilege@ or
+-- @SeDebugPrivilege@), whose builder could use it, and one that holds
+-- nothing else where its configuration does not set the group to nothing.
+-- A service the install registers names the privileges in its
+-- required-privileges list, and Windows does not start a service whose
+-- account lacks one the list names, so a service that does not hold both is
+-- one registered by an earlier release, whose list does not name them, or
+-- one whose list was edited by hand.
+serviceBuilderAccount :: [Text] -> Maybe ByteString -> BuilderAccount
+serviceBuilderAccount held group
+  | classifyPrivileges held == CanStartAsAccount = OnlyTrustedRunInSlots
+  | null beyond, Just named <- group, BS.null named = builderAccountFor WindowsHost
+  | otherwise = NoProgramsRun beyond
+  where
+    beyond = privilegesBeyondChangeNotify held
 
 -- | What becomes of a request.
 data Authorization

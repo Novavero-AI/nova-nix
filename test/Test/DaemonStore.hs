@@ -1804,10 +1804,9 @@ servedTests =
                   `andThen` assertEqual "contents" (Right "built\n") (first (\(err :: IOException) -> displayException err) contents)
                   `andThen` assertEqual "the build an activity of the logger, its builder's line the activity's" [LoggedStart building, LoggedActivityLine building "hi", LoggedStop building] activity
                   `andThen` rooted,
-      -- A build runs as the daemon's own account where the daemon has no
-      -- build users, and only a client it trusts may then have its builders
-      -- run.  A client it does not trust is refused where a build would run
-      -- one, and not where the output is already valid.
+      -- Where the daemon lets only a client it trusts have its builders run,
+      -- a client it does not trust is refused where a build would run one,
+      -- and not where the output is already valid.
       runTestM "a build through a daemon that lets only a client it trusts have its builders run is served to a client it does not trust where the output is valid, stops with the daemon's refusal where a program would run, and is made for one it trusts" $ testWithShell $ \shell -> do
         case builtRecipe shell of
           Left failure -> pure (Fail failure)

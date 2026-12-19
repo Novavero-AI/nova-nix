@@ -98,8 +98,11 @@ import Nix.Config (NixConfig (..), defaultNixConfig)
 import Nix.Daemon.BuildAccounts (AccountPool (..), addLimitEntry, parseSlotName, passwordFilePath, passwordFromText, removeLimitEntry, renderPasswordFile, slotName, stateDirectory)
 import qualified Nix.Daemon.BuildAccounts as Accounts (Slot (..))
 import Nix.Daemon.ComLimit (ComLimit (..), allComLimits, limitValueName)
+import qualified Nix.Daemon.LocalStore as LocalStore
 import Nix.Daemon.NetworkRule (addRule, afdPrincipals, emptyRule, networkRuleRefusal, presentParts, removeRule, ruleAddition, surveyRule)
-import Nix.Derivation (Derivation (..), DerivationOutput (..))
+import qualified Nix.Daemon.Ops as Ops
+import qualified Nix.Daemon.Protocol as Proto
+import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (OtherPlatform))
 import qualified Nix.Hash as Hash
 import Nix.Logger (Level (..), Logger, plainLogger)
 import Nix.Store (Store (..), canonicalizeMetadata, closeStore, openStore, rewriteStoreHashes)
@@ -1053,6 +1056,9 @@ windowsSandboxAccounts args = case args of
       Just checks ->
         withBinaryFile (checksLog (scRoot checks)) WriteMode $ \logHandle -> do
           redirectOutput logHandle
+          -- The daemon's first act as a service, which the checks are run
+          -- under.
+          BuildUser.disableStartPrivileges
           results <- accountChecks checks
           let passed = length (filter id results)
           putStrLn (windowsSandboxAccountsFlag <> ": " <> show passed <> "/" <> show (length results) <> " passed")
@@ -2294,6 +2300,9 @@ data NamedOutput
   | -- | The fixed-output derivation built with the network rule out of the
     -- filtering engine.
     RuleOutFixedOutput
+  | -- | The derivation a daemon that builds only as build accounts runs where
+    -- the group of build accounts is named.
+    ServiceBuildsInSlots
   deriving (Eq, Show, Enum, Bounded)
 
 -- | The length of the hash part of a store path.
@@ -3563,6 +3572,7 @@ buildChecks fixture checks one two fixedOutputSlots = do
           pure $ case result of
             Builder.BuildFailure message _ ->
               assertEqual (label <> ": the reason, " <> bytesText message) True (all (`T.isInfixOf` bytesText message) wanted)
+                `andThen` assertEqual (label <> ": no build as the service's own account is offered") False ("build-users-group =" `T.isInfixOf` bytesText message)
                 `andThen` assertEqual (label <> ": its output made") False made
             Builder.BuildSuccess _ -> Fail (label <> ": the build ran")
         everySetting = [("sandbox = false", Sandbox.SandboxDisabled), ("sandbox = relaxed", Sandbox.SandboxRelaxed), ("sandbox = true", Sandbox.SandboxEnabled)]
@@ -3639,11 +3649,11 @@ buildChecks fixture checks one two fixedOutputSlots = do
           refused <- refusedWith "sandbox = true" (withHelper (sandboxSetting Sandbox.SandboxEnabled)) enabled (noChroot enabled) ["__noChroot"]
           allowed <- asSlot "sandbox = relaxed" (withHelper (sandboxSetting Sandbox.SandboxRelaxed)) relaxed (noChroot relaxed)
           pure (refused `andThen` allowed),
-        slotCheck "a group of build accounts that is missing, has no members or has none that is a build account refuses the build, naming the privileges that make this process build as one and the two ways out" $ do
+        slotCheck "a group of build accounts that is missing, has no members or has none that is a build account refuses the build, naming the privileges that make this process build as one and the way out, which is not a build as the service's own account" $ do
           let missing = output 'h'
               empty = output 'i'
               noSlots = output 'p'
-              wanted reason = [reason, "SeAssignPrimaryTokenPrivilege", "nova-nix daemon install", "'build-users-group =' in nix.conf"]
+              wanted reason = [reason, "SeAssignPrimaryTokenPrivilege", "nova-nix daemon install"]
           refusedMissing <- refusedWith "a missing group" (withHelper (groupSetting (BS8.pack missingGroup))) missing (derivation missing) (wanted "does not exist")
           refusedEmpty <- refusedWith "a group with no members" (withHelper (groupSetting (BS8.pack (scEmptyGroup checks)))) empty (derivation empty) (wanted "has no members")
           refusedNoSlots <- refusedWith "a group of members that are no build account" (withHelper (groupSetting (BS8.pack (scNoSlotsGroup checks)))) noSlots (derivation noSlots) (wanted "none is a build account")
@@ -3662,6 +3672,31 @@ buildChecks fixture checks one two fixedOutputSlots = do
           ranAsItself <- traverse (\((label, mode), letter) -> asService label (withHelper (sandboxSetting mode . noGroup)) letter) (zip everySetting "jkl")
           refused <- refusedWith "sandbox = true and no fallback" (withHelper (refusing . sandboxSetting Sandbox.SandboxEnabled . noGroup)) (output 'q') (derivation (output 'q')) ["'build-users-group' names no group", "--no-sandbox"]
           pure (allOf ranAsItself `andThen` refused),
+        -- A builder of the service's own account could take the privileges
+        -- from the service's token, so a daemon that is the service, which
+        -- holds both, runs no program where the connection's settings name
+        -- no build account.  The daemon refuses a build by what
+        -- 'Builder.builderRefusalFor' answers under the admission it decides
+        -- for the connection, which is asked here, so that nothing is built
+        -- where it refuses.
+        slotCheck "a daemon that is a service holding the privileges that start a build as a build account has no program run where the group of build accounts is set to nothing, in words that name the setting, runs a builtin, and runs a program as a slot where the group is named" $ do
+          account <- (`Ops.serviceBuilderAccount` Nothing) <$> BuildUser.heldPrivileges
+          let admitted config = config {Builder.bcBuilderAdmission = LocalStore.builderAdmission account Proto.Trusted (Builder.bcBuildUsers config)}
+              nothing = admitted (withHelper (sandboxSetting Sandbox.SandboxDisabled . groupSetting ""))
+              named = admitted (withHelper (sandboxSetting Sandbox.SandboxRelaxed))
+              program = derivation (output 'q')
+              slotPath = namedOutput ServiceBuildsInSlots
+              builtin = (mkTestBuildDrv "" (output 'q') "") {drvBuilder = "builtin:fetchurl", drvArgs = [], drvPlatform = OtherPlatform "builtin", drvEnv = Map.empty}
+              refusalOf config drv = (\said -> Builder.brReason said <> " " <> Builder.brHint said) <$> Builder.builderRefusalFor config drv
+              refusal = refusalOf nothing program
+              namesTheSetting text = all (`T.isInfixOf` text) ["builds only as build accounts", "'build-users-group'", "the daemon's administrator"] && not ("build-users-group =" `T.isInfixOf` text)
+          allowed <- asSlot "the group named" named slotPath (derivation slotPath)
+          pure $
+            assertEqual "the service's token holds both privileges, so it builds only in slots" Ops.OnlyTrustedRunInSlots account
+              `andThen` assertEqual ("a program is refused where the group is set to nothing, naming the setting, which read " <> T.pack (show refusal)) True (maybe False namesTheSetting refusal)
+              `andThen` assertEqual "a builtin is not refused where the group is set to nothing" Nothing (refusalOf nothing builtin)
+              `andThen` assertEqual "a program is not refused where the group is named" Nothing (refusalOf named program)
+              `andThen` allowed,
         slotCheck "an account in the group that is no build slot's, holding no password, is never taken for one: with both slots taken the build waits, and runs as a slot once one is free" $ do
           said <- newIORef []
           let path = output 'm'

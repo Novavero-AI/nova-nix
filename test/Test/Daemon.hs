@@ -58,8 +58,8 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word32, Word64, Word8)
 import qualified Database.SQLite.Simple as SQL
 import Foreign.C.Types (CInt (..))
-import Nix.Builder (BuildConfig (..))
-import Nix.Builder.BuildUser (ProcessPrivilege (..), defaultBuildUsersGroup)
+import Nix.Builder (BuildConfig (..), BuilderAdmission (..), BuilderRefusal (..))
+import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), ProcessPrivilege (..), buildUsersFor, defaultBuildUsersGroup)
 import Nix.Builder.Protection (NewPrivileges (..), SyscallFilter (..))
 import Nix.Builder.Sandbox (SandboxMode (..))
 import Nix.Builder.Settings (MachineDefaults (..), UserPool (..), settingsBuildConfig)
@@ -68,7 +68,7 @@ import Nix.Config (ConfigAssignment (..), DefaultUse (..), NixConfig (..), Strin
 import qualified Nix.Daemon.Auth as Auth
 import qualified Nix.Daemon.Connection as Conn
 import qualified Nix.Daemon.Listen as Listen
-import Nix.Daemon.LocalStore (ServedStore, newServedStore, serveLocal)
+import Nix.Daemon.LocalStore (ServedStore, builderAdmission, newServedStore, serveLocal)
 import qualified Nix.Daemon.Ops as Ops
 import qualified Nix.Daemon.Protocol as Proto
 import qualified Nix.Daemon.Wire as Wire
@@ -1158,7 +1158,7 @@ refusedBuildReport :: StorePath -> Text
 refusedBuildReport drv =
   "Cannot build '"
     <> storePathToText defaultStoreDir drv
-    <> "'.\nReason: this daemon runs builders as its own account, so only a user in 'trusted-users' may have it run one\nHint: ask the daemon's administrator to add you to 'trusted-users'"
+    <> "'.\nReason: this daemon runs a builder only for a user in 'trusted-users'\nHint: ask the daemon's administrator to add you to 'trusted-users'"
 
 serverConfigAt :: Proto.Version -> Conn.ServerConfig
 serverConfigAt version =
@@ -1690,8 +1690,8 @@ testDaemonServer = do
           | trust <- [Proto.Trusted, Proto.NotTrusted],
             account <- [Ops.AdmittedRunBuilders, Ops.OnlyTrustedRunBuilders]
           ],
-      -- Windows has no build users, so a build there runs as the daemon's
-      -- own account.
+      -- A Windows daemon, which builds as a build slot or as its own
+      -- account, lets only a client it trusts have its builders run.
       runTest "a daemon lets every client it admits have its builders run on a POSIX host, as upstream's does, and only a client it trusts on Windows" $
         assertEqual "accounts" [(PosixHost, Ops.AdmittedRunBuilders), (WindowsHost, Ops.OnlyTrustedRunBuilders)] [(host, Ops.builderAccountFor host) | host <- [minBound .. maxBound]],
       scriptTest "no client may have a collection ignore liveness, and the refusal leaves the connection open" $ \fx ->
@@ -2709,22 +2709,18 @@ testDaemonBuilds = withTestShell $ \shell -> do
         -- want of attributes.
         runTestM "where only a client the daemon trusts may have its builders run, one it does not trust is refused a builder that spawns a program or decodes data it supplies, and is served a builtin that decodes none, which a client the daemon trusts has run as well" $ do
           let refusal = TE.encodeUtf8 (refusedBuildReport builtDrvPath)
-              builtinDrv builder attrs = (mkTestBuildDrv shell builtPath "exit 0") {drvBuilder = builder, drvArgs = [], drvPlatform = OtherPlatform "builtin", drvEnv = Map.fromList attrs}
-              failureOf reply = case snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply of
-                Right [Proto.KeyedBuildResult _ (Proto.BuildResult (Proto.Failed failure) _ _ _ _ _)] -> Right failure
-                other -> Left ("expected a failed result, got " <> T.pack (show other))
               -- A builtin that ran failed in its own words and as a builder
               -- does, and the daemon's refusal is not what it said.
-              ranOwnWords words_ reply = case failureOf reply of
+              ranOwnWords words_ reply = case buildFailureOf reply of
                 Right (Proto.Failure status message _) ->
                   assertEqual "failed as a builder does" Proto.PermanentFailure status
                     `andThen` assertEqual "not refused" False ("trusted-users" `BS.isInfixOf` message)
                     `andThen` assertEqual "the builtin's own error is logged" True (words_ `BS.isInfixOf` reply)
                 Left failure -> Fail failure
-              refused reply = case failureOf reply of
+              refused reply = case buildFailureOf reply of
                 Right failure -> assertEqual "refused" (Proto.Failure Proto.InputRejected refusal False) failure
                 Left failure -> Fail failure
-              serving trust builder attrs check = withBuildableFor trust Ops.OnlyTrustedRunBuilders buildableConfig (builtinDrv builder attrs) $ \store serve -> do
+              serving trust builder attrs check = withBuildableFor trust Ops.OnlyTrustedRunBuilders buildableConfig (builtinDerivation shell builder attrs) $ \store serve -> do
                 (_, reply) <- serve [buildRequest 46 normalMode]
                 valid <- isValid store builtPath
                 pure (check reply `andThen` assertEqual "nothing made" False valid)
@@ -2755,6 +2751,89 @@ testDaemonBuilds = withTestShell $ \shell -> do
               (\(builder, attrs, ownWords, _) -> maybe (pure Pass) (serving Proto.Trusted builder attrs . ranOwnWords) ownWords)
               cases
           pure (allFailures (untrusted <> trusted)),
+        -- A service that holds both privileges that start a build as a build
+        -- account builds only as one, since a builder of its own account
+        -- could take them from its token.  One that holds one of them, or
+        -- any privilege besides SeChangeNotifyPrivilege, or nothing else
+        -- unless its configuration says it is to build as its own account,
+        -- would run a program as its own account if it ran one at all, so it
+        -- runs none, for a client it trusts too.
+        runTest "a daemon that is a service builds only in build slots where its token holds both privileges that start a build as a build account, has no program run where it holds one of them or any privilege besides SeChangeNotifyPrivilege, or nothing besides it and its own configuration does not set build-users-group to nothing, and builds as its own account only where it holds nothing besides it and sets the group to nothing" $
+          let accountOf = Ops.serviceBuilderAccount
+              groups = [Nothing, Just "nixbld", Just ""]
+              notify = "SeChangeNotifyPrivilege"
+              assign = "SeAssignPrimaryTokenPrivilege"
+              quota = "SeIncreaseQuotaPrivilege"
+              others = ["SeImpersonatePrivilege", "SeDebugPrivilege", "SeBackupPrivilege", "SeRestorePrivilege", "SeTakeOwnershipPrivilege", "SeLoadDriverPrivilege", "SeTcbPrivilege", "SeCreateTokenPrivilege"]
+           in allFailures
+                ( [ assertEqual ("holding both, the group " <> T.pack (show group)) Ops.OnlyTrustedRunInSlots (accountOf [notify, assign, quota] group)
+                      `andThen` assertEqual ("holding both and another, the group " <> T.pack (show group)) Ops.OnlyTrustedRunInSlots (accountOf [quota, "SeImpersonatePrivilege", assign, notify] group)
+                      `andThen` assertEqual ("holding the first alone, the group " <> T.pack (show group)) (Ops.NoProgramsRun [assign]) (accountOf [notify, assign] group)
+                      `andThen` assertEqual ("holding the second alone and another, the group " <> T.pack (show group)) (Ops.NoProgramsRun [quota, "SeDebugPrivilege"]) (accountOf [notify, quota, "SeDebugPrivilege"] group)
+                  | group <- groups
+                  ]
+                    <> [ assertEqual ("holding " <> other <> " and nothing else, the group " <> T.pack (show group)) (Ops.NoProgramsRun [other]) (accountOf [notify, other] group)
+                       | other <- others,
+                         group <- groups
+                       ]
+                )
+                `andThen` assertEqual "holding SeChangeNotifyPrivilege alone, the group set to nothing" Ops.OnlyTrustedRunBuilders (accountOf [notify] (Just ""))
+                `andThen` assertEqual "holding no privilege, the group set to nothing" Ops.OnlyTrustedRunBuilders (accountOf [] (Just ""))
+                `andThen` assertEqual "holding SeChangeNotifyPrivilege alone, no group set" (Ops.NoProgramsRun []) (accountOf [notify] Nothing)
+                `andThen` assertEqual "holding SeChangeNotifyPrivilege alone, the group named" (Ops.NoProgramsRun []) (accountOf [notify] (Just "nixbld")),
+        -- Whom the connection's settings have builds run as decides whether a
+        -- service that builds only as build accounts has a program run: the
+        -- daemon's configuration names the group, since a client's setting of
+        -- it is never applied on Windows.
+        runTest "a service that builds only in build slots has a program run for a client it trusts where the connection's settings name build users, and none where they name none, and refuses a client it does not trust either way" $
+          let slots = buildUsersFor CanStartAsAccount "pool" "nixbld"
+              admitted users trust = builderAdmission Ops.OnlyTrustedRunInSlots trust users
+              reasonOf admission = case admission of
+                ProgramsRefused refusal -> Just (brReason refusal)
+                _ -> Nothing
+           in assertEqual "build users named, a client it trusts" BuildersAdmitted (admitted slots Proto.Trusted)
+                `andThen` assertEqual "no build users, a client it trusts, the setting is named" (Just True) (("'build-users-group'" `T.isInfixOf`) <$> reasonOf (admitted NoBuildUsers Proto.Trusted))
+                `andThen` assertEqual "build users named, a client it does not trust" (builderAdmission Ops.OnlyTrustedRunBuilders Proto.NotTrusted slots) (admitted slots Proto.NotTrusted)
+                `andThen` assertEqual "no build users, a client it does not trust" (builderAdmission Ops.OnlyTrustedRunBuilders Proto.NotTrusted NoBuildUsers) (admitted NoBuildUsers Proto.NotTrusted),
+        runTestM "a service that must not run a program as its own account refuses a client it trusts a build that would run a program, in words that name how to put that right, and runs a builtin that decodes nothing a client supplies, and refuses a client it does not trust as a daemon does that lets only a trusted client have builders run" $ do
+          let serving account trust drv check = withBuildableFor trust account buildableConfig drv $ \store serve -> do
+                (_, reply) <- serve [buildRequest 46 normalMode]
+                valid <- isValid store builtPath
+                pure (check reply `andThen` assertEqual "nothing made" False valid)
+              -- The words each refusal holds and the ones it does not: a
+              -- service that lacks the privileges is told to run the install,
+              -- and one that builds only as build accounts is told the setting.
+              refusedWith wanted unwanted reply = case buildFailureOf reply of
+                Right (Proto.Failure status message _) ->
+                  assertEqual "refused" Proto.InputRejected status
+                    `andThen` allFailures [assertEqual ("names " <> T.pack (show word)) True (word `BS.isInfixOf` message) | word <- wanted]
+                    `andThen` allFailures [assertEqual ("does not name " <> T.pack (show word)) False (word `BS.isInfixOf` message) | word <- unwanted]
+                Left failure -> Fail failure
+              refusedAsUntrusted reply = case buildFailureOf reply of
+                Right failure -> assertEqual "refused" (Proto.Failure Proto.InputRejected (TE.encodeUtf8 (refusedBuildReport builtDrvPath)) False) failure
+                Left failure -> Fail failure
+              ranOwnWords reply = case buildFailureOf reply of
+                Right (Proto.Failure status message _) ->
+                  assertEqual "failed as a builder does" Proto.PermanentFailure status
+                    `andThen` assertEqual "not refused" False ("nova-nix daemon install" `BS.isInfixOf` message)
+                    `andThen` assertEqual "the builtin's own error is logged" True ("builtin:fetchurl: derivation has no 'url' or 'urls'" `BS.isInfixOf` reply)
+                Left failure -> Fail failure
+              program = mkTestBuildDrv shell builtPath "echo built > $out"
+              accounts =
+                [ (Ops.NoProgramsRun [], ["nova-nix daemon install", "the daemon's administrator"], ["build-users-group", "SeChangeNotifyPrivilege"]),
+                  (Ops.NoProgramsRun ["SeImpersonatePrivilege", "SeDebugPrivilege"], ["nova-nix daemon install", "the daemon's administrator", "holds SeImpersonatePrivilege, SeDebugPrivilege besides SeChangeNotifyPrivilege"], ["build-users-group"]),
+                  (Ops.OnlyTrustedRunInSlots, ["builds only as build accounts", "'build-users-group'", "the daemon's administrator"], [])
+                ]
+          results <-
+            traverse
+              ( \(account, wanted, unwanted) -> do
+                  trustedProgram <- serving account Proto.Trusted program (refusedWith wanted unwanted)
+                  untrustedProgram <- serving account Proto.NotTrusted program refusedAsUntrusted
+                  trustedBuiltin <- serving account Proto.Trusted (builtinDerivation shell "builtin:fetchurl" []) ranOwnWords
+                  pure (trustedProgram `andThen` untrustedProgram `andThen` trustedBuiltin)
+              )
+              accounts
+          pure (allFailures results),
         -- What a client the daemon does not let have a program run is
         -- refused must not be made through a builtin it is served: a
         -- derivation of a builtin that is served, which takes the output of
@@ -3000,6 +3079,12 @@ testDaemonBuilds = withTestShell $ \shell -> do
     -- a path is valid: the results, and the path's validity.
     resultsAnswer :: BS.ByteString -> Either Text ([Proto.KeyedBuildResult], Bool)
     resultsAnswer reply = (\((_, results), (_, valid)) -> (results, valid)) <$> decodeWhole ((,) <$> workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion) <*> workThenReply Wire.getBool) reply
+    -- The failure a reply to a request to build with results says the build
+    -- ended in, or why the reply is not that.
+    buildFailureOf :: BS.ByteString -> Either Text Proto.Failure
+    buildFailureOf reply = case snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply of
+      Right [Proto.KeyedBuildResult _ (Proto.BuildResult (Proto.Failed failure) _ _ _ _ _)] -> Right failure
+      other -> Left ("expected a failed result, got " <> T.pack (show other))
 
 -- | Read a daemon's messages from a socket until a build's line that
 -- starts with the bytes arrives: that line, or 'Nothing' when the input
@@ -3061,6 +3146,11 @@ buildableConfig = defaultNixConfig {ncSandbox = Just SandboxDisabled, ncSubstitu
 -- run unsandboxed and nothing is substituted, so the test asks no cache.
 withBuildable :: Text -> (Store -> ([BS.ByteString] -> IO (Conn.ConnectionEnd, BS.ByteString)) -> IO TestResult) -> IO TestResult
 withBuildable shell = withBuildableDrv (mkTestBuildDrv shell builtPath "echo hi; echo built > $out")
+
+-- | A derivation of the builtin named, given these attributes, whose
+-- output is 'builtPath'.
+builtinDerivation :: Text -> BS.ByteString -> [(Text, BS.ByteString)] -> Derivation
+builtinDerivation shell builder attrs = (mkTestBuildDrv shell builtPath "exit 0") {drvBuilder = builder, drvArgs = [], drvPlatform = OtherPlatform "builtin", drvEnv = Map.fromList attrs}
 
 -- | 'withBuildable' for a derivation given, held as the one 'builtDrvPath'
 -- names.

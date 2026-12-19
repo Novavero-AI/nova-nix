@@ -958,7 +958,12 @@ jobs:
       # result the service owns, has the service substitute a path from its
       # cache, which a build for that user cannot supply, and is refused a
       # build of a path the cache lacks.  The runner's administrator, a
-      # trusted user, builds through the pipe.
+      # trusted user, builds through the pipe, each program as a build slot of
+      # nixbld, with the sandbox or without, and a fixed-output build as one of
+      # nixfod, and each slot is given back and none is set aside.  The
+      # service's token keeps SeChangeNotifyPrivilege and the two privileges
+      # that start a process as another account, which the install grants the
+      # account.
       # The service's event log entries show their messages, not a note
       # that the source has no description.  The install also makes the
       # build accounts, which the step checks as Windows reports them: the
@@ -1923,6 +1928,27 @@ jobs:
             if ($Held) { "ok    $Label granted the service's account $($servicePrivileges -join ' and ')" } else { "ok    $Label took every right of the service's account back" }
           }
 
+          # A build takes the lock of a slot, a file in the pool named for the
+          # account's SID that is opened to share with no one while the build
+          # runs, and a slot that a build left a process of is set aside by a
+          # file beside it.  Once builds have run, the pool holds locks, none
+          # of them taken and none set aside.
+          function Assert-SlotsGivenBack([string]$Label) {
+            $files = @(Get-ChildItem -LiteralPath (Join-Path $state 'userpool') -Recurse -Force -File)
+            $locks = @($files | Where-Object { $_.Name -match '^S-1-5-21-[0-9-]+$' })
+            if ($locks.Count -eq 0) { throw "$Label found no slot lock in the pool of $state, so the check looks nowhere" }
+            $aside = @($files | Where-Object { $_.Name -like '*.quarantine' })
+            if ($aside.Count -ne 0) { throw "$Label set slots aside: $(($aside | ForEach-Object { $_.Name }) -join ', ')" }
+            foreach ($lock in $locks) {
+              try {
+                [IO.File]::Open($lock.FullName, 'Open', 'ReadWrite', 'None').Dispose()
+              } catch {
+                throw "$Label left the slot $($lock.Name) taken: $($_.Exception.Message)"
+              }
+            }
+            "ok    $Label gave back each of the $($locks.Count) slots it took and set none aside"
+          }
+
           # An entry that denies each group creating a file and a directory, in
           # each of the four directories: the only one for the group there, among
           # the entries at the head of the list that deny, which come before any
@@ -2552,9 +2578,9 @@ jobs:
             Assert-Match 'a service that stops with an error is restarted too' ((sc.exe qfailureflag $serviceName) -join "`n") 'NONCRASH_FAILURES\s*:\s*TRUE'
             Assert-Match 'the service has its own SID in its token' ((sc.exe qsidtype $serviceName) -join "`n") 'UNRESTRICTED'
             $privileges = (sc.exe qprivs $serviceName) -join "`n"
-            $kept = @([regex]::Matches($privileges, 'Se\w+Privilege') | ForEach-Object { $_.Value })
-            if ($kept.Count -ne 1 -or $kept[0] -ne 'SeChangeNotifyPrivilege') { throw "the service keeps $($kept -join ', '), not SeChangeNotifyPrivilege alone; sc said: $privileges" }
-            'ok    the service keeps SeChangeNotifyPrivilege alone'
+            $kept = @([regex]::Matches($privileges, 'Se\w+Privilege') | ForEach-Object { $_.Value } | Sort-Object)
+            if (($kept -join ',') -ne (($servicePrivileges + @('SeChangeNotifyPrivilege') | Sort-Object) -join ',')) { throw "the service keeps $($kept -join ', '), not SeChangeNotifyPrivilege and $($servicePrivileges -join ' and ') alone; sc said: $privileges" }
+            "ok    the service keeps SeChangeNotifyPrivilege and $($servicePrivileges -join ' and '), and no other privilege"
             Assert-Match 'the service has a description' ((sc.exe qdescription $serviceName) -join "`n") 'nova-nix'
             $translated = ([System.Security.Principal.NTAccount]$account).Translate([System.Security.Principal.SecurityIdentifier]).Value
             if ($translated -ne $serviceSid) { throw "Windows maps $account to $translated, not $serviceSid" }
@@ -2820,7 +2846,7 @@ jobs:
             # service runs for a trusted user alone.
             $built = Invoke-Native $Exe @('build', '--store', 'daemon', '--no-out-link', (Join-Path $Work 'build.nix'))
             if ($built.ExitCode -eq 0) { throw "a build through the service by an untrusted user succeeded: $($built.Output)" }
-            if ($built.Error -notmatch 'may have it run one') { throw "a build through the service by an untrusted user was refused, but not as one the service runs for a trusted user alone: $($built.Error)" }
+            if ($built.Error -notmatch "only for a user in .trusted-users.") { throw "a build through the service by an untrusted user was refused, but not as one the service runs for a trusted user alone: $($built.Error)" }
             Say "ok    a build through the service by an untrusted user of a path its cache lacks is refused: $($built.Error)"
 
             Set-Content -LiteralPath (Join-Path $out 'paths.txt') -Value @($addedPath, $substitutedPath)
@@ -2907,6 +2933,212 @@ jobs:
             $directoryPath = Get-StorePath (($directoryBuilt.Output -split "`n")[-1]) 'admin-directory'
             if ((Get-Content -Raw -LiteralPath (Join-Path $directoryPath 'nested\file.txt')).Trim() -ne 'built') { throw "$directoryPath does not hold what was built" }
             'ok    a build of a directory through the service by a trusted user is in the store'
+
+            # The service holds the privileges that start a process as
+            # another account, so it runs each program as a build slot,
+            # whatever the build says of the sandbox, and a fixed-output
+            # build as a slot of the fixed-output group, which cannot be told
+            # by the output it makes, so the build makes its output only where
+            # the account is one.
+            $computer = [regex]::Escape($env:COMPUTERNAME)
+            $slotBuilds = @(
+              [pscustomobject]@{ Name = 'admin-whoami'; Flags = @(); Label = 'a build through the service by a trusted user' },
+              [pscustomobject]@{ Name = 'admin-whoami-unsandboxed'; Flags = @('--no-sandbox'); Label = 'a build through the service with --no-sandbox' }
+            )
+            foreach ($slotBuild in $slotBuilds) {
+              $slotExpr = Join-Path $env:RUNNER_TEMP "$($slotBuild.Name).nix"
+              [IO.File]::WriteAllText($slotExpr, "derivation { name = `"$($slotBuild.Name)`"; system = builtins.currentSystem; builder = `"cmd.exe`"; args = [ `"/c`" `"whoami>%out%`" ]; }")
+              $ran = Invoke-Native $exe (@('build', '--store', 'daemon') + $slotBuild.Flags + @('--no-out-link', $slotExpr))
+              if ($ran.ExitCode -ne 0) { throw "$($slotBuild.Label) exited $($ran.ExitCode): $($ran.Error)" }
+              $ranAs = (Get-Content -Raw -LiteralPath (Get-StorePath (($ran.Output -split "`n")[-1]) $slotBuild.Name)).Trim()
+              if ($ranAs -notmatch "^$computer\\nixbld[0-9]+$") { throw "$($slotBuild.Label) ran as $ranAs, not as an account of nixbld" }
+              "ok    $($slotBuild.Label) ran as the build slot $ranAs"
+            }
+            $fixedBytes = [Text.Encoding]::ASCII.GetBytes("ok`r`n")
+            $fixedHash = 'sha256-' + [Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash($fixedBytes))
+            $fixedExpr = Join-Path $env:RUNNER_TEMP 'admin-fixed-output.nix'
+            [IO.File]::WriteAllText($fixedExpr, "derivation { name = `"admin-fixed-output`"; system = builtins.currentSystem; builder = `"cmd.exe`"; args = [ `"/c`" `"whoami | findstr /C:nixfod >nul && echo ok>%out%`" ]; outputHashMode = `"flat`"; outputHashAlgo = `"sha256`"; outputHash = `"$fixedHash`"; }")
+            $fixed = Invoke-Native $exe @('build', '--store', 'daemon', '--no-out-link', $fixedExpr)
+            if ($fixed.ExitCode -ne 0) { throw "a fixed-output build through the service by a trusted user exited $($fixed.ExitCode), so it did not run as an account of nixfod: $($fixed.Error)" }
+            'ok    a fixed-output build through the service ran as a build slot of nixfod'
+            Assert-SlotsGivenBack 'the builds through the service'
+
+            # The install again over what a case below changed, which gives
+            # the account the privileges back and registers the service as
+            # this release does, then the start of the service and a build
+            # that runs as a build slot.
+            $restoredBuilds = 0
+            function Install-Again([string]$Label) {
+              $again = Invoke-Native $installed @('daemon', 'install', '--store', $store, '--build-accounts', "$fewerAccounts", '--fixed-output-accounts', "$fewerFixedOutputAccounts")
+              if ($again.ExitCode -ne 0) { throw "the install after $Label exited $($again.ExitCode): $($again.Error)" }
+              Assert-Match "the install after $Label updates the service" $again.Output '^Updated the service nova-nix'
+              Assert-ServicePrivileges "the install after $Label" $true
+              sc.exe start $serviceName | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "sc start after the install after $Label exited $LASTEXITCODE" }
+              Wait-ServiceStatus 'Running'
+              $script:restoredBuilds++
+              $restoredName = "admin-whoami-restored$($script:restoredBuilds)"
+              $restoredExpr = Join-Path $env:RUNNER_TEMP "$restoredName.nix"
+              [IO.File]::WriteAllText($restoredExpr, "derivation { name = `"$restoredName`"; system = builtins.currentSystem; builder = `"cmd.exe`"; args = [ `"/c`" `"whoami>%out%`" ]; }")
+              $restored = Invoke-Native $exe @('build', '--store', 'daemon', '--no-out-link', $restoredExpr)
+              if ($restored.ExitCode -ne 0) { throw "a build through the service after $Label exited $($restored.ExitCode): $($restored.Error)" }
+              $restoredAs = (Get-Content -Raw -LiteralPath (Get-StorePath (($restored.Output -split "`n")[-1]) $restoredName)).Trim()
+              if ($restoredAs -notmatch "^$computer\\nixbld[0-9]+$") { throw "a build through the service after $Label ran as $restoredAs, not as an account of nixbld" }
+              "ok    the install after $Label restored the service, which builds as the slot $restoredAs"
+            }
+
+            # What a build by a trusted user does through a service that holds
+            # fewer than both privileges, or whose own configuration names no
+            # build account: a program is refused, naming how to put that
+            # right, and leaves no output, and a builtin, which runs in the
+            # service's own process whatever it holds, is a fetch of a file
+            # this script serves on the loopback address.  Each build has a
+            # name of its own, so that none finds an output an earlier one
+            # made.
+            $refusedBuilds = 0
+            function Assert-ProgramRefused([string]$Label, [string]$Wanted) {
+              $script:refusedBuilds++
+              $refusedName = "admin-refused$($script:refusedBuilds)"
+              $refusedExpr = Join-Path $env:RUNNER_TEMP "$refusedName.nix"
+              [IO.File]::WriteAllText($refusedExpr, "derivation { name = `"$refusedName`"; system = builtins.currentSystem; builder = `"cmd.exe`"; args = [ `"/c`" `"whoami>%out%`" ]; }")
+              $refused = Invoke-Native $exe @('build', '--store', 'daemon', '--no-out-link', $refusedExpr)
+              if ($refused.ExitCode -eq 0) { throw "a build of a program through $Label by a trusted user succeeded: $($refused.Output)" }
+              Assert-Match "$Label refuses a program to a trusted user" $refused.Error $Wanted
+              if ($refused.Error -match 'build-users-group\s*=') { throw "the refusal offers a build as the service's own account: $($refused.Error)" }
+              if (@(Get-ChildItem -LiteralPath $store -Filter "*-$refusedName").Count -ne 0) { throw 'the refused build left its output in the store' }
+            }
+            function Assert-BuiltinRuns([string]$Label) {
+              $script:refusedBuilds++
+              $builtinName = "admin-builtin$($script:refusedBuilds)"
+              $payload = [Text.Encoding]::ASCII.GetBytes("fetched by a builtin`r`n")
+              $payloadHash = 'sha256-' + [Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash($payload))
+              $portProbe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+              $portProbe.Start()
+              $payloadPort = $portProbe.LocalEndpoint.Port
+              $portProbe.Stop()
+              $payloadServer = [Net.HttpListener]::new()
+              $payloadServer.Prefixes.Add("http://127.0.0.1:$payloadPort/")
+              $payloadServer.Start()
+              $serving = [powershell]::Create()
+              [void]$serving.AddScript({
+                param($Listener, $Bytes)
+                while ($Listener.IsListening) {
+                  try { $context = $Listener.GetContext() } catch { break }
+                  $context.Response.ContentLength64 = $Bytes.Length
+                  $context.Response.OutputStream.Write($Bytes, 0, $Bytes.Length)
+                  $context.Response.Close()
+                }
+              }).AddArgument($payloadServer).AddArgument($payload)
+              $served = $serving.BeginInvoke()
+              try {
+                $builtinExpr = Join-Path $env:RUNNER_TEMP "$builtinName.nix"
+                [IO.File]::WriteAllText($builtinExpr, "derivation { name = `"$builtinName`"; system = `"builtin`"; builder = `"builtin:fetchurl`"; url = `"http://127.0.0.1:$payloadPort/payload.txt`"; outputHashMode = `"flat`"; outputHashAlgo = `"sha256`"; outputHash = `"$payloadHash`"; }")
+                $builtin = Invoke-Native $exe @('build', '--store', 'daemon', '--no-out-link', $builtinExpr)
+              } finally {
+                $payloadServer.Stop()
+                [void]$serving.EndInvoke($served)
+                $serving.Dispose()
+                $payloadServer.Close()
+              }
+              if ($builtin.ExitCode -ne 0) { throw "a builtin through $Label exited $($builtin.ExitCode): $($builtin.Error)" }
+              $builtinPath = Get-StorePath (($builtin.Output -split "`n")[-1]) $builtinName
+              if ((Get-Content -Raw -LiteralPath $builtinPath).Trim() -ne 'fetched by a builtin') { throw "$builtinPath does not hold what the builtin fetched" }
+              "ok    $Label ran a builtin"
+            }
+
+            # The service's own configuration sets the group of build
+            # accounts to nothing, which would build as its own account, whose
+            # token a builder could take the privileges from, so the service
+            # that holds both runs no program, and says which setting does it.
+            # The setting goes in the daemon's environment, where the cache
+            # goes above, and comes out again.
+            function Set-ServiceConfig([string]$Config) {
+              sc.exe stop $serviceName | Out-Null
+              Wait-ServiceStatus 'Stopped'
+              Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName" -Name Environment -Type MultiString -Value @("NIX_CONFIG=$Config")
+              sc.exe start $serviceName | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "sc start with the configuration $Config failed with $LASTEXITCODE" }
+              Wait-ServiceStatus 'Running'
+            }
+            Set-ServiceConfig "$serviceConfig`nbuild-users-group ="
+            Assert-ProgramRefused 'a service whose configuration sets build-users-group to nothing' "builds only as build accounts(?s:.*)ask the daemon's administrator(?s:.*)'build-users-group'"
+            Assert-BuiltinRuns 'a service whose configuration sets build-users-group to nothing'
+            Set-ServiceConfig $serviceConfig
+
+            # A registration an earlier release made names SeChangeNotifyPrivilege
+            # alone, so a service that starts from it holds neither privilege
+            # that starts a build as a build account, though its account
+            # still holds them in the policy.  It runs no program for a user
+            # it trusts, says to run the install, and runs a builtin.
+            sc.exe stop $serviceName | Out-Null
+            Wait-ServiceStatus 'Stopped'
+            sc.exe privs $serviceName SeChangeNotifyPrivilege | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc privs failed with $LASTEXITCODE" }
+            sc.exe start $serviceName | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc start with the privileges of an earlier release failed with $LASTEXITCODE" }
+            Wait-ServiceStatus 'Running'
+            Assert-ProgramRefused 'a service of an earlier release' 'lacks a privilege that starts a build as a build account(?s:.*)nova-nix daemon install'
+            Assert-BuiltinRuns 'a service of an earlier release'
+            Install-Again 'a registration of an earlier release'
+
+            # A list edited by hand to name one of the two privileges leaves
+            # the service holding that one, which a builder of the service's
+            # own account would hold too, so it runs no program either.
+            sc.exe stop $serviceName | Out-Null
+            Wait-ServiceStatus 'Stopped'
+            sc.exe privs $serviceName "SeChangeNotifyPrivilege/$($servicePrivileges[0])" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc privs failed with $LASTEXITCODE" }
+            sc.exe start $serviceName | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc start with one privilege failed with $LASTEXITCODE" }
+            Wait-ServiceStatus 'Running'
+            Assert-ProgramRefused 'a service that holds one of the privileges' "lacks a privilege that starts a build as a build account(?s:.*)holds $($servicePrivileges[0]) besides SeChangeNotifyPrivilege(?s:.*)nova-nix daemon install"
+            Assert-BuiltinRuns 'a service that holds one of the privileges'
+            Install-Again 'a list that names one privilege'
+
+            # A list edited by hand to leave out both privileges and name
+            # another leaves the service holding a privilege a builder of its
+            # own account would hold too, so it runs no program, though its
+            # own configuration sets the group of build accounts to nothing,
+            # which would have it build as its own account, and the refusal
+            # names the privilege.
+            $extraPrivilege = 'SeImpersonatePrivilege'
+            sc.exe stop $serviceName | Out-Null
+            Wait-ServiceStatus 'Stopped'
+            sc.exe privs $serviceName "SeChangeNotifyPrivilege/$extraPrivilege" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc privs failed with $LASTEXITCODE" }
+            Set-ServiceConfig "$serviceConfig`nbuild-users-group ="
+            Assert-ProgramRefused 'a service that holds another privilege' "lacks a privilege that starts a build as a build account(?s:.*)holds $extraPrivilege besides SeChangeNotifyPrivilege(?s:.*)nova-nix daemon install"
+            Assert-BuiltinRuns 'a service that holds another privilege'
+            Set-ServiceConfig $serviceConfig
+            Install-Again 'a list that names another privilege'
+
+            # A privilege taken from the account by hand, under the registration
+            # this release makes, which names both: Windows refuses to start a
+            # service whose account lacks a privilege its list names, with
+            # error 1297, and the install gives it back.
+            $incompatibleError = 1297
+            sc.exe stop $serviceName | Out-Null
+            Wait-ServiceStatus 'Stopped'
+            $policy = Join-Path $env:RUNNER_TEMP 'service-rights.inf'
+            $database = Join-Path $env:RUNNER_TEMP 'service-rights.sdb'
+            secedit /export /cfg $policy /areas USER_RIGHTS | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'could not read the user rights' }
+            $lines = @(Get-Content -LiteralPath $policy)
+            $taken = $servicePrivileges[0]
+            $holdersLine = @($lines | Where-Object { $_ -match "^$taken\s*=" })
+            if ($holdersLine.Count -eq 0) { throw "no account holds $taken, so the service's account does not" }
+            $others = @(($holdersLine[0] -replace '^[^=]*=\s*', '') -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and @($serviceSid, $account) -notcontains $_.TrimStart('*') })
+            $lines = $lines -replace "^$taken\s*=.*$", "$taken = $($others -join ',')"
+            Set-Content -LiteralPath $policy -Value $lines -Encoding Unicode
+            secedit /configure /db $database /cfg $policy /areas USER_RIGHTS | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "could not take $taken from the service's account" }
+            $holdersNow = Get-RightHolders
+            if ($holdersNow[$taken] -contains $serviceSid -or $holdersNow[$taken] -contains $account) { throw "the service's account still holds $taken" }
+            sc.exe start $serviceName | Out-Null
+            if ($LASTEXITCODE -ne $incompatibleError) { throw "sc start of a service whose account lacks $taken exited $LASTEXITCODE, not $incompatibleError" }
+            if ((Get-Service -Name $serviceName).Status -ne 'Stopped') { throw "the service is $((Get-Service -Name $serviceName).Status) though its account lacks $taken" }
+            "ok    a service whose account lacks $taken does not start, error $incompatibleError"
+            Install-Again 'a privilege taken by hand'
 
             # The service owns what it made for them.
             $paths = @(Get-Content -LiteralPath (Join-Path $work 'out\paths.txt')) + @($builtPath, $directoryPath)

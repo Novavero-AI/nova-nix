@@ -96,6 +96,7 @@ module Nix.Daemon.LocalStore
     PollInterval (..),
     pollingEvery,
     serveLocal,
+    builderAdmission,
     gatedStore,
     UploadHold,
     newUploadHold,
@@ -127,7 +128,7 @@ import Data.Word (Word64)
 import Database.SQLite.Simple (SQLError)
 import Nix.Builder (BuildConfig (..), BuildStop, BuilderAdmission (..), BuilderRefusal (..), buildRequests, buildRequestsEach, checkRequests, planMissingPaths, readDrvFromStore, stopReported, substitutablePaths, substituteFromCaches)
 import qualified Nix.Builder as Builder
-import Nix.Builder.BuildUser (pollIntervalMicros)
+import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), changeNotifyPrivilege, pollIntervalMicros)
 import Nix.Builder.Settings (MachineDefaults, settingsBuildConfig)
 import Nix.Config (NixConfig (..))
 import Nix.Daemon.Connection (ConnectionEnd (..), ServerConfig (..), Transport (..), serveConnection)
@@ -555,23 +556,35 @@ data Working = Working !BuildConfig !Store
 operationStore :: ServedStore -> NixConfig -> Store -> CacheOpenings -> Work IO -> Working
 operationStore served daemonConfig store openings w = Working config store {stLogger = tunnelLogger served (workReport w)}
   where
-    config = (settingsBuildConfig (ssDefaults served) (OpeningsShared openings) (storeSettings daemonConfig (workSettings w)) (stDir store)) {bcBuilderAdmission = builderAdmission (workBuilderAccount w) (workTrust w)}
+    settingsConfig = settingsBuildConfig (ssDefaults served) (OpeningsShared openings) (storeSettings daemonConfig (workSettings w)) (stDir store)
+    config = settingsConfig {bcBuilderAdmission = builderAdmission (workBuilderAccount w) (workTrust w) (bcBuildUsers settingsConfig)}
 
--- | Whether a build for a client may run its builders: it may unless the
--- daemon lets only a client it trusts have them run and does not trust this
--- client.  Builtins run in the daemon's own process as its account, where
--- upstream runs one in a sandboxed child as a build user, so an untrusted
--- client is refused a builtin that decodes data it supplies as it is a
--- program, until builds run as build accounts ('Nix.Builder.builderActionOf').
+-- | Whether a build for a client may run its builders, given whom the
+-- connection's settings have builds run as: it may unless the daemon lets
+-- only a client it trusts have them run and does not trust this client, or
+-- the daemon is a service that must not run a program as its own account
+-- and would, because it cannot start a build as a build account or the
+-- connection names no build users ('NoProgramsRun',
+-- 'OnlyTrustedRunInSlots'), which has no program run for a client it
+-- trusts either.  Builtins run in the daemon's own process as its account,
+-- where upstream runs one in a sandboxed child as a build user, so an
+-- untrusted client is refused a builtin that decodes data it supplies as
+-- it is a program ('Nix.Builder.builderActionOf').
 -- The refusal is made where a builder would run, once the outputs are found
 -- neither valid nor substitutable, not by what a request names, which would
 -- refuse an output that is already there or that a cache holds, and not by a
 -- plan made first, which a substitute that fails and falls back to a build
 -- would outrun.
-builderAdmission :: BuilderAccount -> Trust -> BuilderAdmission
-builderAdmission account trust = case (account, trust) of
+builderAdmission :: BuilderAccount -> Trust -> BuildUsers -> BuilderAdmission
+builderAdmission account trust users = case (account, trust) of
   (OnlyTrustedRunBuilders, NotTrusted) -> BuildersRefused untrustedBuilderRefusal
   (OnlyTrustedRunBuilders, Trusted) -> BuildersAdmitted
+  (OnlyTrustedRunInSlots, NotTrusted) -> BuildersRefused untrustedBuilderRefusal
+  (OnlyTrustedRunInSlots, Trusted)
+    | users == NoBuildUsers -> ProgramsRefused withoutBuildAccountsRefusal
+    | otherwise -> BuildersAdmitted
+  (NoProgramsRun _, NotTrusted) -> BuildersRefused untrustedBuilderRefusal
+  (NoProgramsRun held, Trusted) -> ProgramsRefused (withoutSlotPrivilegesRefusal held)
   (AdmittedRunBuilders, _) -> BuildersAdmitted
 
 -- | What a client the daemon does not trust is told where only a client it
@@ -581,8 +594,38 @@ builderAdmission account trust = case (account, trust) of
 untrustedBuilderRefusal :: BuilderRefusal
 untrustedBuilderRefusal =
   BuilderRefusal
-    { brReason = "this daemon runs builders as its own account, so only a user in 'trusted-users' may have it run one",
+    { brReason = "this daemon runs a builder only for a user in 'trusted-users'",
       brHint = "ask the daemon's administrator to add you to 'trusted-users'"
+    }
+
+-- | What a client the daemon trusts is told where the daemon is a service
+-- that cannot build as a build account and must not run a program as its
+-- own ('NoProgramsRun'): it lacks a privilege that starts one, and the
+-- reason names the privileges its token holds besides
+-- 'changeNotifyPrivilege', which are the ones given.  The words are
+-- nova-nix's, laid out as 'untrustedBuilderRefusal' is.
+withoutSlotPrivilegesRefusal :: [Text] -> BuilderRefusal
+withoutSlotPrivilegesRefusal held =
+  BuilderRefusal
+    { brReason = "this daemon is a service that lacks a privilege that starts a build as a build account" <> besides <> ", so it does not run a builder as its own account",
+      brHint = "ask the daemon's administrator to run 'nova-nix daemon install' and start the service again"
+    }
+  where
+    besides
+      | null held = ""
+      | otherwise = " and whose token holds " <> T.intercalate ", " held <> " besides " <> changeNotifyPrivilege
+
+-- | What a client the daemon trusts is told where the daemon is a service
+-- that builds only as build accounts and the connection's settings name
+-- none ('OnlyTrustedRunInSlots'), which they do where the daemon's own
+-- configuration sets @build-users-group@ to nothing: a client's setting of
+-- it is never applied on Windows.  The words are nova-nix's, laid out as
+-- 'untrustedBuilderRefusal' is.
+withoutBuildAccountsRefusal :: BuilderRefusal
+withoutBuildAccountsRefusal =
+  BuilderRefusal
+    { brReason = "this daemon is a service that builds only as build accounts, and 'build-users-group' names none, so it does not run a builder as its own account",
+      brHint = "ask the daemon's administrator to name the group of the build accounts in 'build-users-group', or to leave it unset, which names 'nixbld', the group 'nova-nix daemon install' makes"
     }
 
 -- | The settings a connection's store works under, given the daemon's:

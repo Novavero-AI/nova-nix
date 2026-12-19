@@ -63,7 +63,7 @@ import Nix.Builder
     stopReported,
     substituteFromCaches,
   )
-import Nix.Builder.BuildUser (buildUsersRefusal, fixedOutputUsers)
+import Nix.Builder.BuildUser (buildUsersRefusal, disableStartPrivileges, fixedOutputUsers, heldPrivileges)
 import Nix.Builder.Buildenv (Activity (..))
 import Nix.Builder.Protection (adoptPersonality, hostPersonalityFor)
 import Nix.Builder.Sandbox (renderSandboxMode)
@@ -151,7 +151,7 @@ import Nix.Daemon.Listen
     serveListener,
   )
 import Nix.Daemon.LocalStore (newServedStore, serveLocal)
-import Nix.Daemon.Ops (ClientSettings (..), builderAccountFor)
+import Nix.Daemon.Ops (ClientSettings (..), builderAccountFor, serviceBuilderAccount)
 import Nix.Daemon.Protocol
   ( GCResult (..),
     Verbosity (..),
@@ -2530,18 +2530,29 @@ storeGcCommand config opts store printRoots = case store of
 -- 'untrustedExecutableStatus' if it is not ('verifyOwnExecutable'); it is
 -- reported as running once it listens, stops when it is asked to, and
 -- says what it says, its refusals included, in the Application event log.
+-- Once that is checked it disables, in its own token, the two privileges that
+-- start a process as another account, and stops if it cannot: the service,
+-- its builtins and every process it starts hold them disabled, and the
+-- sandbox helper enables them for the call that starts a builder alone
+-- ('disableOwnStartPrivileges').
 -- It also stops with 'untrustedConfigStatus', before it parses what the system
 -- @nix.conf@ holds, if that file, a file it includes, or a folder on the way to
 -- one is one an account other than administrators can change, or cannot be
 -- checked ('loadNixConfig', 'configStop'): the settings, @trusted-users@
 -- among them, say who may use the daemon.  A daemon run in a console refuses
--- it the same way, on stderr, since the settings it obeys are the same.  Started any other way, here and on every
--- other system, it says what it says on stderr.  A @nix.conf@ the settings of
--- which cannot be read is said in the event log too ('configFailure'), and
--- the command line, which is read before the host is known, fails on stderr,
--- which a service has none of, so a service whose command line is refused
--- exits before it connects, the Service Control Manager reports a start that
--- failed, and the event log holds nothing.
+-- it the same way, on stderr, since the settings it obeys are the same.  A
+-- service that does not hold both privileges that start a process as
+-- another account has no program run for any client, unless its token
+-- holds no privilege besides @SeChangeNotifyPrivilege@ and its own
+-- configuration sets @build-users-group@ to nothing, and so has a service
+-- that holds both where its configuration does set it to nothing
+-- ('serviceBuilderAccount').  Started any other way, here and on
+-- every other system, it says what it says on stderr.  A @nix.conf@ the
+-- settings of which cannot be read is said in the event log too
+-- ('configFailure'), and the command line, which is read before the host is
+-- known, fails on stderr, which a service has none of, so a service whose
+-- command line is refused exits before it connects, the Service Control
+-- Manager reports a start that failed, and the event log holds nothing.
 daemonCommand :: NixConfig -> CliOpts -> TrustOverride -> Maybe String -> IO ()
 daemonCommand config opts trust socketPathArg = void . withServiceHost serviceName $ \host -> do
   logger <- hostLogger host <$> cliLogger
@@ -2549,7 +2560,7 @@ daemonCommand config opts trust socketPathArg = void . withServiceHost serviceNa
       refuse = refuseDaemon host logger
   case host of
     InConsole -> pure ()
-    AsService -> verifyOwnExecutable logger
+    AsService -> verifyOwnExecutable logger *> disableOwnStartPrivileges refuse
   storeDir <- daemonStoreDir "daemon" refuse opts
   upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (refuse . ("daemon: " <>))
   socketPath <- maybe (daemonSocketPath >>= either (refuse . ("daemon: " <>)) pure) (socketPathBytes refuse) socketPathArg
@@ -2558,6 +2569,9 @@ daemonCommand config opts trust socketPathArg = void . withServiceHost serviceNa
     defaults <- machineDefaults readKernelFile >>= either (refuse . ("daemon: " <>)) pure
     let users = settingsBuildUsers defaults config storeDir
     forM_ [users, fixedOutputUsers users] (buildUsersRefusal >=> mapM_ (logWarning logger . ("daemon: " <>)))
+    builderAccount <- case host of
+      InConsole -> pure (builderAccountFor currentHost)
+      AsService -> (`serviceBuilderAccount` ncBuildUsersGroup config) <$> heldPrivileges
     serving <- myThreadId
     served <- newServedStore serving defaults store
     let server =
@@ -2567,7 +2581,7 @@ daemonCommand config opts trust socketPathArg = void . withServiceHost serviceNa
               scNixVersion = BC.pack versionLine,
               scVerbosity = daemonVerbosity,
               scConfig = config,
-              scBuilderAccount = builderAccountFor currentHost
+              scBuilderAccount = builderAccount
             }
     listener <- openListener socketPath >>= either (refuse . listenRefusal) pure
     (reportRunning host >> servingUntilInterrupted (serveListener logger (DaemonOptions trust auth (serveLocal served server)) listener) `catch` \lost -> refuse ("daemon: " <> T.pack (displayException (lost :: LeaseLost)))) `finally` closeListener listener
@@ -2576,6 +2590,19 @@ daemonCommand config opts trust socketPathArg = void . withServiceHost serviceNa
     listenRefusal = \case
       SocketFailure message -> "error: " <> message
       PipeFailure message -> "daemon: " <> message
+
+-- | Disable the privileges that start a process as another account in this
+-- process's token, which the service holds: they stay held, so what the
+-- service may do about the accounts builds run as is as it was, and none of
+-- its code runs with either enabled.  Where the token cannot be changed the
+-- service stops with the reason, since one that holds them enabled would
+-- start every process it starts, a console host among them, with them
+-- enabled.
+disableOwnStartPrivileges :: (T.Text -> IO ()) -> IO ()
+disableOwnStartPrivileges refuse =
+  try disableStartPrivileges >>= \case
+    Right () -> pure ()
+    Left failure -> refuse ("daemon: the privileges that start a process as another account could not be disabled: " <> T.pack (ioFailureMessage failure))
 
 -- | Serve until an interrupt, which SIGINT, SIGTERM and SIGHUP each are
 -- ('interruptOnTermination'), and then return, as upstream's daemon

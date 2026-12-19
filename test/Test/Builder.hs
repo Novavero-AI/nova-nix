@@ -1663,8 +1663,9 @@ testSandboxPure = do
         let candidates privilege = helperCandidates privilege "/x/bin" "/y/bin"
          in assertEqual "the service" ["/x/bin"] (map takeDirectory (candidates CanStartAsAccount))
               `andThen` assertEqual "root" ["/x/bin", "/y/bin"] (map takeDirectory (candidates RunsAsRoot))
+              `andThen` assertEqual "a process holding one privilege" ["/x/bin", "/y/bin"] (map takeDirectory (candidates HoldsOneStartPrivilege))
               `andThen` assertEqual "any other process" ["/x/bin", "/y/bin"] (map takeDirectory (candidates RunsUnprivileged))
-              `andThen` assertEqual "each is the helper" True (all (all (("nova-nix-sandbox" `isPrefixOf`) . takeFileName) . candidates) [CanStartAsAccount, RunsAsRoot, RunsUnprivileged]),
+              `andThen` assertEqual "each is the helper" True (all (all (("nova-nix-sandbox" `isPrefixOf`) . takeFileName) . candidates) [CanStartAsAccount, RunsAsRoot, HoldsOneStartPrivilege, RunsUnprivileged]),
       runTest "a builder's command line on Windows is the process library's: each word quoted as the C runtime reads it, a batch file's as cmd.exe does, and what follows cmd.exe's /c as it is" $
         let line = builderCommandLine
             cmdWords = ["if \"%TMPDIR%\"==\"x\" echo ok"]
@@ -7597,6 +7598,10 @@ testBuilderAdmissionIO = do
               [(builder, attrs, Nothing) | (builder, attrs, _, _) <- cases]
               [(builder, attrs, builderRefusalFor (under BuildersAdmitted) (derivationWith builder attrs)) | (builder, attrs, _, _) <- cases]
             `andThen` assertEqual "by default" Nothing (builderRefusalFor (defaultBuildConfig (StoreDir "/nix/store")) (derivationWith "/bin/sh" []))
+            `andThen` assertEqual
+              "a configuration that refuses programs refuses those that spawn one, and runs every builtin"
+              [(builder, attrs, if action == SpawnsProgram then Just refusal else Nothing) | (builder, attrs, action, _) <- cases]
+              [(builder, attrs, builderRefusalFor (under (ProgramsRefused refusal)) (derivationWith builder attrs)) | (builder, attrs, _, _) <- cases]
       ]
   refusedBuilds <-
     traverse

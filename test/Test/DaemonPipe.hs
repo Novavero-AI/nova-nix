@@ -5,10 +5,10 @@
 -- handshake, a query and an add over the pipe; named by its account, and
 -- admitted and trusted as @allowed-users@ and @trusted-users@ name its
 -- SID, its name and its groups; a build that would run a program refused
--- to a client the daemon does not trust and made for one it does, as the
--- daemon's builds run as its own account, and an output already valid
--- served to either; a client refused for the build users' group by its
--- account whatever groups its token shows, and one the daemon refuses
+-- to a client the daemon does not trust and made for one it does, and an
+-- output already valid served to either; a client refused for the build
+-- users' group by its account whatever groups its token shows, and one the
+-- daemon refuses
 -- closed without a byte read from it; a second daemon on the pipe
 -- refused; who may open, write and add to the pipe, as a process
 -- of the daemon's own account that is not elevated is held to it; the
@@ -265,10 +265,9 @@ pipeTests user name =
         notHeld <- trustedAs ["@" <> guestsSid] ["*"] $ \outcome _ ->
           assertEqual "not held" (Right (Just Proto.NotTrusted)) outcome
         pure (bySid `andThen` byName `andThen` notHeld),
-      -- Windows has no build users, so a build runs as the daemon's own
-      -- account, and only a client trusted-users names may have its builders
-      -- run.  A build whose output is already valid runs none.
-      runTestM "a build asked over the pipe is refused to a client trusted-users does not name where it would run a builder, in words that say the daemon runs builders as its own account, is served where its output is valid, and is made for one it names" $ testWithShell $ \shell -> do
+      -- Only a client trusted-users names may have its builders run.  A
+      -- build whose output is already valid runs none.
+      runTestM "a build asked over the pipe is refused to a client trusted-users does not name where it would run a builder, in words that say the daemon runs a builder only for a user in trusted-users, is served where its output is valid, and is made for one it names" $ testWithShell $ \shell -> do
         let recipe = mkTestBuildDrv shell builtPath "echo built > $out"
             building trustedUsers validBefore expectedBuild expectedValid =
               withSocketDaemon Listen.DefaultTrust (const buildableConfig {ncTrustedUsers = trustedUsers, ncAllowedUsers = ["*"]}) $ \dir address _ -> do

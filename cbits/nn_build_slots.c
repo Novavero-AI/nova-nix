@@ -28,8 +28,8 @@
  * 1, as the sandbox helper ends the processes of a build. */
 #define SWEEP_EXIT_CODE 1
 
-/* The privileges a process that starts a process as another account
- * holds, which winnt.h spells narrow without UNICODE. */
+/* The privileges that start a process as another account, which winnt.h
+ * spells narrow without UNICODE. */
 static const wchar_t *const START_PRIVILEGES[] = {
     L"SeAssignPrimaryTokenPrivilege", L"SeIncreaseQuotaPrivilege"};
 #define START_PRIVILEGE_COUNT                                                  \
@@ -721,13 +721,16 @@ uint32_t nn_slot_duplicate_into(void *process, void *source, void **copy,
   return ERROR_SUCCESS;
 }
 
-uint32_t nn_slot_privileges(int *held, const char **failed) {
+uint32_t nn_slot_privileges(wchar_t **names, const char **failed) {
   HANDLE self = NULL;
   TOKEN_PRIVILEGES *privileges;
   DWORD error = ERROR_SUCCESS;
-  size_t wanted;
+  size_t count;
+  size_t units;
+  size_t at = 0;
+  DWORD i;
 
-  *held = 0;
+  *names = NULL;
   *failed = NULL;
   if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &self)) {
     *failed = "OpenProcessToken";
@@ -738,30 +741,79 @@ uint32_t nn_slot_privileges(int *held, const char **failed) {
   if (privileges == NULL) {
     return error;
   }
-  *held = 1;
-  for (wanted = 0; wanted < START_PRIVILEGE_COUNT; wanted++) {
-    LUID luid;
-    DWORD i;
-    int found = 0;
+  /* Each name takes at most PRIVILEGE_NAME_CHARS units with its NUL, and the
+   * list ends with one more NUL. */
+  count = privileges->PrivilegeCount;
+  if (count > (SIZE_MAX / sizeof(wchar_t) - 1) / PRIVILEGE_NAME_CHARS) {
+    free(privileges);
+    *failed = "the privileges' names";
+    return ERROR_ARITHMETIC_OVERFLOW;
+  }
+  units = count * PRIVILEGE_NAME_CHARS + 1;
+  *names = LocalAlloc(LMEM_FIXED, units * sizeof(wchar_t));
+  if (*names == NULL) {
+    /* free may change the thread's last error. */
+    error = GetLastError();
+    free(privileges);
+    *failed = "LocalAlloc";
+    return error;
+  }
+  for (i = 0; i < privileges->PrivilegeCount; i++) {
+    DWORD chars = PRIVILEGE_NAME_CHARS;
 
-    if (!LookupPrivilegeValueW(NULL, START_PRIVILEGES[wanted], &luid)) {
+    if (!LookupPrivilegeNameW(NULL, &privileges->Privileges[i].Luid,
+                              *names + at, &chars)) {
+      error = GetLastError();
+      LocalFree(*names);
+      *names = NULL;
+      free(privileges);
+      *failed = "LookupPrivilegeNameW";
+      return error;
+    }
+    /* On success CHARS is the name's length without its NUL. */
+    at += (size_t)chars + 1;
+  }
+  (*names)[at] = L'\0';
+  free(privileges);
+  return ERROR_SUCCESS;
+}
+
+uint32_t nn_slot_disable_start_privileges(const char **failed) {
+  HANDLE self = NULL;
+  DWORD error = ERROR_SUCCESS;
+  size_t wanted;
+
+  *failed = NULL;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &self)) {
+    *failed = "OpenProcessToken";
+    return GetLastError();
+  }
+  for (wanted = 0; wanted < START_PRIVILEGE_COUNT && error == ERROR_SUCCESS;
+       wanted++) {
+    TOKEN_PRIVILEGES change;
+
+    change.PrivilegeCount = 1;
+    change.Privileges[0].Attributes = 0;
+    if (!LookupPrivilegeValueW(NULL, START_PRIVILEGES[wanted],
+                               &change.Privileges[0].Luid)) {
       *failed = "LookupPrivilegeValueW";
       error = GetLastError();
-      *held = 0;
-      break;
-    }
-    for (i = 0; i < privileges->PrivilegeCount; i++) {
-      LUID have = privileges->Privileges[i].Luid;
-
-      if (have.LowPart == luid.LowPart && have.HighPart == luid.HighPart) {
-        found = 1;
+    } else if (!AdjustTokenPrivileges(self, FALSE, &change, 0, NULL, NULL)) {
+      *failed = "AdjustTokenPrivileges";
+      error = GetLastError();
+    } else {
+      /* The call succeeds for a privilege the token does not hold, and says
+       * so in the thread's last error alone: that one has nothing to
+       * disable. */
+      error = GetLastError();
+      if (error == ERROR_NOT_ALL_ASSIGNED) {
+        error = ERROR_SUCCESS;
+      } else if (error != ERROR_SUCCESS) {
+        *failed = "AdjustTokenPrivileges";
       }
     }
-    if (!found) {
-      *held = 0;
-    }
   }
-  free(privileges);
+  CloseHandle(self);
   return error;
 }
 

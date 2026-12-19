@@ -338,6 +338,7 @@ helperCandidates :: ProcessPrivilege -> FilePath -> FilePath -> [FilePath]
 helperCandidates privilege exeDir binDir = case privilege of
   CanStartAsAccount -> [beside]
   RunsAsRoot -> [beside, installed]
+  HoldsOneStartPrivilege -> [beside, installed]
   RunsUnprivileged -> [beside, installed]
   where
     beside = helperBeside exeDir

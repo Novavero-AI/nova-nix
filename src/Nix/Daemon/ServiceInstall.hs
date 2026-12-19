@@ -70,13 +70,14 @@
 -- process of its own that starts at boot, runs
 -- @nova-nix daemon --store DIR@ as the virtual account, has its SID in its
 -- token, and is started again when it fails.  Its token keeps
--- SeChangeNotifyPrivilege and no other privilege.  Registering last
--- means a failure before it leaves no service, and a run again carries on
--- from the nodes already handed over.  An install over a service already
--- there updates it, so that moving or upgrading nova-nix is one install
--- and not an uninstall first, which would hand the whole store back and
--- forth, and it sets the build accounts' passwords again; it refuses a
--- service installed for another store, which an uninstall hands back.
+-- SeChangeNotifyPrivilege and the two privileges its account was granted,
+-- and no other privilege.  Registering last means a failure before it leaves
+-- no service, and a run again carries on from the nodes already handed over.
+-- An install over a service already there updates it, so that moving or
+-- upgrading nova-nix is one install and not an uninstall first, which would
+-- hand the whole store back and forth, and it sets the build accounts'
+-- passwords again; it refuses a service installed for another store, which
+-- an uninstall hands back.
 -- The Event Log source the service writes under is registered with a
 -- message file that gives each message as it is written, so that the
 -- event viewer shows it with no note that the source has no description.
@@ -124,15 +125,18 @@
 -- left as it is, and said.  Any other failure stops the uninstall.  Where the
 -- hand back had begun, it says the store may have been handed back, in whole
 -- or in part, so that the service is not started again, and to run the
--- uninstall again, which finishes it from any point; before that, and where no
--- store is named, it says the service is left stopped, and that
--- @Start-Service@ starts it.  The system configuration folder and its
--- @nix.conf@ are left as they are: they hold the machine's settings, and a
--- later install finds them protected.  Last, the service is deleted and the
--- Event Log source is removed.  A run of either command after one that stopped
--- carries on from where it stopped: a service already gone, a store already
--- handed back, build accounts already removed and a source already removed
--- are not failures.
+-- uninstall again, which finishes it from any point.  Before that, where a
+-- store is named, the service's account still holds its rights, and the
+-- failure says the service is left stopped and starts with @Start-Service@.
+-- Where no store is named the run takes those rights first, and the failure
+-- says the service is left stopped and may not start until the command is run
+-- again.  The system configuration folder and its @nix.conf@ are left as
+-- they are: they hold the machine's settings, and a later install finds them
+-- protected.  Last, the service is deleted and the Event Log source is
+-- removed.  A run of either command after one that stopped carries on from
+-- where it stopped: a service already gone, a store already handed back,
+-- build accounts already removed and a source already removed are not
+-- failures.
 module Nix.Daemon.ServiceInstall
   ( -- * The service's registration
     serviceAccount,
@@ -541,13 +545,15 @@ leavingStopped NoServiceToStop rest = rest
 -- | The rest of an uninstall, which follows the stop of the service where it
 -- stopped one, given the store it hands back where it names one, and its
 -- result.  A failure of it, a refusal or an error thrown, says the service is
--- left stopped where no store is named, or where the run stopped before the
--- hand back began ('HandBackNotBegun'), so that the store is as the service
--- had it.  Where a store is named and the hand back had begun, or an error was
--- thrown and nothing shows how far the run went, the store may be the user's
--- by now, in whole or in part, and the failure says so and to run the uninstall
--- again, and does not say to start the service, which the store is no longer
--- the service's to serve.
+-- left stopped where the run stopped before the hand back began
+-- ('HandBackNotBegun'), so that the store is as the service had it and the
+-- service's rights are still held, and so the service starts; where no store
+-- is named it says the service is left stopped and may not start, since the
+-- rights are the first thing the run takes.  Where a store is named and the
+-- hand back had begun, or an error was thrown and nothing shows how far the
+-- run went, the store may be the user's by now, in whole or in part, and the
+-- failure says so and to run the uninstall again, and does not say to start
+-- the service, which the store is no longer the service's to serve.
 leavingUninstalled :: Maybe FilePath -> ServiceStop -> IO (Either UninstallStop a) -> ExceptT Text IO a
 leavingUninstalled store stop run = ExceptT (advised <$> tryIO run)
   where
@@ -562,7 +568,8 @@ leavingUninstalled store stop run = ExceptT (advised <$> tryIO run)
 uninstallAdvice :: Maybe FilePath -> ServiceStop -> Maybe HandBackStage -> Text
 uninstallAdvice (Just store) stop Nothing = storeMayBeHandedBack store stop
 uninstallAdvice (Just store) stop (Just HandBackBegun) = storeMayBeHandedBack store stop
-uninstallAdvice _ ServiceStopped _ = serviceLeftStopped
+uninstallAdvice (Just _) ServiceStopped (Just HandBackNotBegun) = serviceLeftToStart
+uninstallAdvice Nothing ServiceStopped _ = serviceLeftStopped
 uninstallAdvice _ NoServiceToStop _ = ""
 
 -- | What a failure of an uninstall after it began to hand back the store at
@@ -579,10 +586,21 @@ storeMayBeHandedBack store stop = "; the store may have been handed back, in who
 tryIO :: IO a -> IO (Either IOException a)
 tryIO = try
 
--- | What a failure of an install after it stopped the service adds: the
--- service is not running, and is not started again.
+-- | What a failure of an uninstall that stopped the service before it took
+-- anything from the service's account adds: the service is not running, and
+-- starts by being started.
+serviceLeftToStart :: Text
+serviceLeftToStart = "; the service " <> serviceName <> " is left stopped, and starts with: Start-Service " <> serviceName
+
+-- | What a failure of an install or an uninstall after it stopped the
+-- service adds: the service is not running, and does not start by being
+-- started.  A registration that names the privileges the service starts
+-- builds with, kept where the failure took the grant of them back, is one
+-- Windows refuses to start the service for (error 1297), so the way back is
+-- another run of the command: an install restores the service and an
+-- uninstall removes it.
 serviceLeftStopped :: Text
-serviceLeftStopped = "; the service " <> serviceName <> " is left stopped, and starts with: Start-Service " <> serviceName
+serviceLeftStopped = "; the service " <> serviceName <> " is left stopped, and may not start until the command is run again: nova-nix daemon install restores it, and nova-nix daemon uninstall removes it"
 
 -- | What an uninstall says where no store was named and none could be read
 -- from a service: the file of the build accounts' passwords is in the

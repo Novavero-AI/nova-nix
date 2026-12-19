@@ -29,7 +29,7 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
-import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), Member (..), ProcessPrivilege (..), UserDatabase (..), acquireBuildUser, buildUsersFor, checkLogonSid, defaultBuildUsersGroup, fixedOutputUsers, peerInBuildUsersGroup, poolMembers, skippingSetAside, userPoolDir, waitingForBuildUserMessage, withBuildUser, worldWritableMessage)
+import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), Member (..), ProcessPrivilege (..), UserDatabase (..), acquireBuildUser, buildUsersFor, changeNotifyPrivilege, checkLogonSid, classifyPrivileges, defaultBuildUsersGroup, fixedOutputUsers, peerInBuildUsersGroup, poolMembers, privilegesBeyondChangeNotify, skippingSetAside, userPoolDir, waitingForBuildUserMessage, withBuildUser, worldWritableMessage)
 import Nix.Builder.Quarantine (giveSlotsBack, quarantineFileName, slotSetAside)
 import Nix.Daemon.BuildAccounts (AccountPool (..), Slot (..), parseSlotName)
 import Nix.Store.Access (Sid, sidFromText, sidText)
@@ -88,15 +88,40 @@ testBuildUsersPure :: IO [Bool]
 testBuildUsersPure = do
   putStrLn "builder/build-users"
   sequence
-    [ runTest "build-users-group defaults to nixbld for root and for a process that can start one as another account, and to nothing for anyone else, and builds run as its members only for the first two with it set" $
+    [ runTest "build-users-group defaults to nixbld for root and for a process that can start one as another account, and to nothing for anyone else, one that holds one of the two privileges included, and builds run as its members only for the first two with it set" $
         assertEqual "root's default" "nixbld" (defaultBuildUsersGroup RunsAsRoot)
           `andThen` assertEqual "a service's default" "nixbld" (defaultBuildUsersGroup CanStartAsAccount)
+          `andThen` assertEqual "a process holding one privilege's default" "" (defaultBuildUsersGroup HoldsOneStartPrivilege)
           `andThen` assertEqual "another's default" "" (defaultBuildUsersGroup RunsUnprivileged)
           `andThen` assertEqual "root with a group" supported (buildUsersFor RunsAsRoot pool "nixbld" /= NoBuildUsers)
           `andThen` assertEqual "a service with a group" supported (buildUsersFor CanStartAsAccount pool "nixbld" /= NoBuildUsers)
           `andThen` assertEqual "root with none" NoBuildUsers (buildUsersFor RunsAsRoot pool "")
           `andThen` assertEqual "a service with none" NoBuildUsers (buildUsersFor CanStartAsAccount pool "")
+          `andThen` assertEqual "a process holding one privilege with a group" NoBuildUsers (buildUsersFor HoldsOneStartPrivilege pool "nixbld")
           `andThen` assertEqual "another with a group" NoBuildUsers (buildUsersFor RunsUnprivileged pool "nixbld"),
+      runTest "a Windows token that holds both privileges that start a process as another account can start one, one that holds either alone holds one, and any other holds none, whatever else it holds" $
+        assertEqual "both" CanStartAsAccount (classifyPrivileges [changeNotifyPrivilege, assignPrimaryToken, increaseQuota])
+          `andThen` assertEqual "both, in the other order, among others" CanStartAsAccount (classifyPrivileges [increaseQuota, "SeImpersonatePrivilege", assignPrimaryToken])
+          `andThen` assertEqual "the first alone" HoldsOneStartPrivilege (classifyPrivileges [changeNotifyPrivilege, assignPrimaryToken])
+          `andThen` assertEqual "the second alone, among others" HoldsOneStartPrivilege (classifyPrivileges ["SeDebugPrivilege", increaseQuota])
+          `andThen` assertEqual "neither, one privilege" RunsUnprivileged (classifyPrivileges [changeNotifyPrivilege])
+          `andThen` assertEqual "neither, others" RunsUnprivileged (classifyPrivileges [changeNotifyPrivilege, "SeImpersonatePrivilege", "SeTcbPrivilege"])
+          `andThen` assertEqual "no privilege" RunsUnprivileged (classifyPrivileges []),
+      runTestM "a token's class is set by how many of the two privileges that start a process as another account it holds, in any order and with any others, and the privileges beyond SeChangeNotifyPrivilege are the ones held but it" $ do
+        result <-
+          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+            QC.forAll (QC.listOf (QC.elements (changeNotifyPrivilege : assignPrimaryToken : increaseQuota : otherPrivileges))) $ \privileges ->
+              let startsHeld = length (filter (`elem` privileges) [assignPrimaryToken, increaseQuota])
+                  expected = case startsHeld of
+                    2 -> CanStartAsAccount
+                    0 -> RunsUnprivileged
+                    _ -> HoldsOneStartPrivilege
+                  beyond = privilegesBeyondChangeNotify privileges
+               in classifyPrivileges privileges QC.=== expected
+                    QC..&&. classifyPrivileges (reverse privileges) QC.=== expected
+                    QC..&&. QC.counterexample "SeChangeNotifyPrivilege is left out" (changeNotifyPrivilege `notElem` beyond)
+                    QC..&&. QC.counterexample "nothing else is" (length beyond + length (filter (== changeNotifyPrivilege) privileges) == length privileges)
+        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       runTest "the user pool is the userpool directory of the state directory it is given" $
         assertEqual "named" ("/s" </> "userpool") (userPoolDir "/s"),
       runTest "the file that sets a slot aside is its SID and a suffix, which the file of its lock never has, so the lock file is never taken for one" $
@@ -240,6 +265,16 @@ testBuildUsersPure = do
 -- macOS, and Windows, where they are build slots.
 supported :: Bool
 supported = System.Info.os `elem` ["linux", "darwin", "mingw32"]
+
+-- | The two privileges that start a process as another account.
+assignPrimaryToken, increaseQuota :: T.Text
+assignPrimaryToken = "SeAssignPrimaryTokenPrivilege"
+increaseQuota = "SeIncreaseQuotaPrivilege"
+
+-- | Privileges a hand-edited registration of the service could add, that
+-- do not start a process as another account.
+otherPrivileges :: [T.Text]
+otherPrivileges = ["SeImpersonatePrivilege", "SeDebugPrivilege", "SeBackupPrivilege", "SeRestorePrivilege", "SeTakeOwnershipPrivilege", "SeLoadDriverPrivilege", "SeTcbPrivilege", "SeCreateTokenPrivilege"]
 
 -- | What the model of the user database holds of the pool: the uids whose
 -- locks are held, and the users looked up, the latest first.

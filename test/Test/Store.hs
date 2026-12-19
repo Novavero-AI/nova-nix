@@ -3390,7 +3390,8 @@ testStoreAccessIO = do
         $ let message = storeSlotsMessage "C:\\nix\\store" [LacksCreateGrant, LacksLowLabel]
               only = storeSlotsMessage "C:\\nix\\store" [LacksLowLabel]
            in assertEqual "both" True (all (`T.isInfixOf` message) ["C:\\nix\\store", "was not handed to a service", "no right to create files and directories", "Low mandatory label"])
-                `andThen` assertEqual "the label alone" True ("Low mandatory label" `T.isInfixOf` only && not ("no right to create" `T.isInfixOf` only)),
+                `andThen` assertEqual "the label alone" True ("Low mandatory label" `T.isInfixOf` only && not ("no right to create" `T.isInfixOf` only))
+                `andThen` assertEqual "no build as the process's own account is offered" False ("build-users-group" `T.isInfixOf` message),
       -- The first open checks every directory above the store's parents
       -- in the temporary directory, which nova-nix did not make; the
       -- second checks those it made.
