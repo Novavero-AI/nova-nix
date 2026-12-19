@@ -4481,7 +4481,7 @@ genStoreAssignment =
       assign (QC.elements ["require-sigs", "always-allow-substitutes", "sandbox-fallback", "darwin-log-sandbox-violations", "require-drop-supplementary-groups", "filter-syscalls", "allow-new-privileges"]) (QC.elements ["true", "false", "yes", "no", "1", "0"]),
       assign (pure "sandbox") (QC.elements ["true", "relaxed", "false"]),
       assign (spellings ["sandbox-paths", "build-chroot-dirs", "allowed-impure-host-deps"]) genTokens,
-      assign (QC.elements ["sandbox-build-dir", "sandbox-dev-shm-size", "ssl-cert-file", "build-users-group"]) genToken,
+      assign (QC.elements ["sandbox-build-dir", "sandbox-dev-shm-size", "ssl-cert-file", "build-users-group", "pasta-path"]) genToken,
       assign (QC.elements ["filetransfer-retry-attempts", "download-attempts", "log-lines"]) (BS8.pack . show <$> QC.choose (0 :: Int, 99))
     ]
   where
@@ -5178,15 +5178,16 @@ testNixConfig = do
           (overridesOf [("extra-trusted-substituters", "https://t"), ("extra-secret-key-files", "/k1"), ("extra-secret-key-files", "/k2")])
           `andThen` assertEqual "extra- and empty" (Right (Map.fromList [("trusted-substituters", ""), ("secret-key-files", "")])) (overridesOf [("extra-trusted-substituters", ""), ("extra-secret-key-files", "")]),
       runTest "a setting upstream declares on some systems only is sent from those alone, and a Windows client does not send the build users' group, which a Windows daemon takes from its own configuration" $
-        let platformOnly = [("sandbox-dev-shm-size", "25%"), ("sandbox-build-dir", "/build2"), ("darwin-log-sandbox-violations", "1"), ("require-drop-supplementary-groups", "no"), ("filter-syscalls", "0"), ("allow-new-privileges", "1"), ("build-users-group", "elsewhere")]
-            -- Upstream declares sandbox-dev-shm-size, filter-syscalls and
-            -- allow-new-privileges on Linux, sandbox-build-dir on Linux and
-            -- FreeBSD, darwin-log-sandbox-violations on macOS and
+        let platformOnly = [("sandbox-dev-shm-size", "25%"), ("sandbox-build-dir", "/build2"), ("darwin-log-sandbox-violations", "1"), ("require-drop-supplementary-groups", "no"), ("filter-syscalls", "0"), ("allow-new-privileges", "1"), ("build-users-group", "elsewhere"), ("pasta-path", "/usr/bin/pasta")]
+            -- Upstream declares sandbox-dev-shm-size, filter-syscalls,
+            -- allow-new-privileges and pasta-path on Linux,
+            -- sandbox-build-dir on Linux and FreeBSD,
+            -- darwin-log-sandbox-violations on macOS and
             -- require-drop-supplementary-groups everywhere but Windows.  A
             -- Windows daemon ignores a client's build-users-group, so only a
             -- client elsewhere sends it.
             declaredHere = case SI.os of
-              "linux" -> [("sandbox-dev-shm-size", "25%"), ("sandbox-build-dir", "/build2"), ("require-drop-supplementary-groups", "false"), ("filter-syscalls", "false"), ("allow-new-privileges", "true"), ("build-users-group", "elsewhere")]
+              "linux" -> [("sandbox-dev-shm-size", "25%"), ("sandbox-build-dir", "/build2"), ("require-drop-supplementary-groups", "false"), ("filter-syscalls", "false"), ("allow-new-privileges", "true"), ("build-users-group", "elsewhere"), ("pasta-path", "/usr/bin/pasta")]
               "freebsd" -> [("sandbox-build-dir", "/build2"), ("require-drop-supplementary-groups", "false"), ("build-users-group", "elsewhere")]
               "darwin" -> [("darwin-log-sandbox-violations", "true"), ("require-drop-supplementary-groups", "false"), ("build-users-group", "elsewhere")]
               "mingw32" -> []

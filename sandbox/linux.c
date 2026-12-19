@@ -1,8 +1,10 @@
 /*
  * nova-nix-sandbox's Linux backend (backend.h): runs the builder in fresh
  * user, mount, PID, IPC and UTS namespaces, and a network namespace unless
- * the build may reach the host's network, with a chroot that holds the
- * build's inputs.
+ * the plan gives the build the host's, with a chroot that holds the
+ * build's inputs.  A network namespace pasta connects to the host's
+ * network has pasta started on it, as the plan's command line for it says,
+ * before the builder runs, and ended once the builder has.
  *
  * The setup runs here, in C between the namespaces' creation and the
  * builder's exec, because nova-nix itself can run nothing there: the
@@ -38,6 +40,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <limits.h>
+#include <linux/capability.h>
 #include <linux/keyctl.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -95,6 +98,13 @@ struct mount_setattr_attributes {
 #define PIDFD_OPEN_SYSCALL SYS_pidfd_open
 #elif defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv)
 #define PIDFD_OPEN_SYSCALL 434
+#endif
+
+/* prctl's ambient capability calls, from Linux 4.3, which a C library's
+ * headers may lack. */
+#if !defined(PR_CAP_AMBIENT)
+#define PR_CAP_AMBIENT 47
+#define PR_CAP_AMBIENT_RAISE 2
 #endif
 
 /* The byte the helper sends the child once its ids are mapped. */
@@ -757,7 +767,7 @@ static int child_main(const struct child_context *context)
     if (setsid() < 0)
         status_fail("setsid", errno, NO_INDEX);
 
-    if (plan->private_network)
+    if (plan->network == PLAN_NETWORK_PRIVATE)
         loopback_up();
 
     if (sethostname(sandbox_hostname, sizeof sandbox_hostname) < 0)
@@ -994,6 +1004,295 @@ static int wait_for_builder(pid_t child, int signals_fd, int lifeline_fd, int *w
     }
 }
 
+/* ------------------------------------------------------------------------
+ * pasta: the network of a build it connects to the host's
+ * ------------------------------------------------------------------------ */
+
+/* The steps the process forked for pasta takes before its exec, each
+ * reported as the stage pasta_step_stages names. */
+enum pasta_step {
+    PASTA_STEP_FDS,
+    PASTA_STEP_KEEPCAPS,
+    PASTA_STEP_SETGID,
+    PASTA_STEP_SETUID,
+    PASTA_STEP_CAPSET,
+    PASTA_STEP_AMBIENT,
+    PASTA_STEP_PDEATHSIG,
+    PASTA_STEP_EXEC
+};
+
+static const char *const pasta_step_stages[] = {
+    "pasta-fds", "pasta-keepcaps", "pasta-setgid", "pasta-setuid",
+    "pasta-capset", "pasta-ambient", "pasta-pdeathsig", "pasta-exec"
+};
+
+/* What the process forked for pasta writes when a step fails, for the
+ * helper to report, since the status channel takes one writer. */
+struct pasta_failure {
+    int step;
+    int error;
+};
+
+/* The most of a line of what pasta writes the helper holds; a longer one
+ * reaches the build log in pieces. */
+#define PASTA_LINE_BYTES 1024
+
+/* What a line pasta writes on its standard error is copied to the build
+ * log behind, as pasta's own lines name no program. */
+static const char pasta_log_prefix[] = "pasta: ";
+
+/* The capabilities pasta keeps when the helper is root and it runs as the
+ * build's ids: CAP_SYS_ADMIN, which it joins the build's user namespace
+ * with, since root and not the build user owns that namespace, and
+ * CAP_NET_BIND_SERVICE. */
+static const int pasta_capabilities[] = {CAP_SYS_ADMIN, CAP_NET_BIND_SERVICE};
+
+static void pasta_step_failed(int failures, enum pasta_step step, int error) NO_RETURN;
+
+/* Write the step that failed, and its errno, on FAILURES, and end. */
+static void pasta_step_failed(int failures, enum pasta_step step, int error)
+{
+    struct pasta_failure failure;
+    failure.step = (int)step;
+    failure.error = error;
+    while (write(failures, &failure, sizeof failure) < 0 && errno == EINTR)
+        ;
+    _exit(EXIT_FAILURE);
+}
+
+/* Take the build's ids, keeping pasta_capabilities and raising them as
+ * ambient, so that pasta has them once it is executed.  The supplementary
+ * groups are the helper's, which it has dropped. */
+static void become_build_ids(const struct plan *plan, int failures)
+{
+    struct __user_cap_header_struct header;
+    struct __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3];
+    size_t i;
+    size_t count = sizeof pasta_capabilities / sizeof pasta_capabilities[0];
+
+    if (prctl(PR_SET_KEEPCAPS, 1L, 0L, 0L, 0L) < 0)
+        pasta_step_failed(failures, PASTA_STEP_KEEPCAPS, errno);
+    if (setgid((gid_t)plan->host_gid) < 0)
+        pasta_step_failed(failures, PASTA_STEP_SETGID, errno);
+    if (setuid((uid_t)plan->host_uid) < 0)
+        pasta_step_failed(failures, PASTA_STEP_SETUID, errno);
+    memset(&header, 0, sizeof header);
+    memset(data, 0, sizeof data);
+    header.version = _LINUX_CAPABILITY_VERSION_3;
+    for (i = 0; i < count; i++) {
+        data[CAP_TO_INDEX(pasta_capabilities[i])].permitted |= CAP_TO_MASK(pasta_capabilities[i]);
+        data[CAP_TO_INDEX(pasta_capabilities[i])].inheritable |= CAP_TO_MASK(pasta_capabilities[i]);
+    }
+    if (syscall(SYS_capset, &header, data) < 0)
+        pasta_step_failed(failures, PASTA_STEP_CAPSET, errno);
+    for (i = 0; i < count; i++)
+        if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, (unsigned long)pasta_capabilities[i], 0L, 0L) < 0)
+            pasta_step_failed(failures, PASTA_STEP_AMBIENT, errno);
+}
+
+static void become_pasta(const struct plan *plan, int netns, int userns, int ready, int failures,
+                         const sigset_t *mask) NO_RETURN;
+
+/* Become pasta, in the process forked for it: the build's network
+ * namespace as standard input, its user namespace as standard output and
+ * READY as standard error, as the plan's command line names them; the
+ * build's ids when the helper is root; death with the helper, which holds
+ * until pasta joins a user namespace another user owns, as it does when the
+ * helper is root; the signal mask the helper started with; then the
+ * program, with no environment.  A step that fails is written on FAILURES,
+ * which the exec closes, and ends the process. */
+static void become_pasta(const struct plan *plan, int netns, int userns, int ready, int failures,
+                         const sigset_t *mask)
+{
+    static char *const no_environment[] = {NULL};
+
+    if (dup2(netns, STDIN_FILENO) < 0 || dup2(userns, STDOUT_FILENO) < 0 || dup2(ready, STDERR_FILENO) < 0)
+        pasta_step_failed(failures, PASTA_STEP_FDS, errno);
+    if (geteuid() == 0) {
+        /* pasta opens its standard error again by its path, to write its
+         * process ID, which only the pipe's owner may. */
+        if (fchown(STDERR_FILENO, (uid_t)plan->host_uid, (gid_t)plan->host_gid) < 0)
+            pasta_step_failed(failures, PASTA_STEP_FDS, errno);
+        become_build_ids(plan, failures);
+    }
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0)
+        pasta_step_failed(failures, PASTA_STEP_PDEATHSIG, errno);
+    sigprocmask(SIG_SETMASK, mask, NULL);
+    /* nova-nix looks a program with no slash up on its own PATH, as upstream
+     * does, and passes on one it did not find, which a path relative to this
+     * process's directory must not stand in for. */
+    if (strchr(plan->pasta_argv[0], '/') == NULL)
+        pasta_step_failed(failures, PASTA_STEP_EXEC, ENOENT);
+    posix_exec(plan->pasta_argv, no_environment);
+    pasta_step_failed(failures, PASTA_STEP_EXEC, errno);
+}
+
+/* Kill pasta, which runs until it is killed, and reap it; nothing for no
+ * pasta. */
+static void end_pasta(pid_t pasta)
+{
+    int wait_status;
+    if (pasta <= 0)
+        return;
+    kill(pasta, SIGKILL);
+    posix_reap(pasta, &wait_status);
+}
+
+static void fail_with_pasta(pid_t child, pid_t pasta, const char *stage, int error, long index) NO_RETURN;
+
+/* Report a failure that ends pasta and the child, which are ended and
+ * reaped first, as fail_after_clone reports one. */
+static void fail_with_pasta(pid_t child, pid_t pasta, const char *stage, int error, long index)
+{
+    int wait_status;
+    end_pasta(pasta);
+    kill(child, SIGKILL);
+    while (waitpid(child, &wait_status, 0) < 0 && errno == EINTR)
+        ;
+    status_fail(stage, error, index);
+}
+
+/* Start pasta on the build's namespaces, once the child's ids are mapped,
+ * so pasta can join its user namespace.  Answers pasta's process ID, and
+ * in *READY the read end of pasta's standard error.  A step that fails
+ * reports and ends the helper. */
+static pid_t start_pasta(const struct plan *plan, pid_t child, const sigset_t *mask, int *ready)
+{
+    char path[64];
+    int netns;
+    int userns;
+    int ready_pipe[2];
+    int failure_pipe[2];
+    struct pasta_failure failure;
+    ssize_t got;
+    pid_t pasta;
+
+    snprintf(path, sizeof path, "/proc/%ld/ns/net", (long)child);
+    netns = open(path, O_RDONLY | O_CLOEXEC);
+    if (netns < 0)
+        fail_after_clone(child, "pasta-netns", errno);
+    snprintf(path, sizeof path, "/proc/%ld/ns/user", (long)child);
+    userns = open(path, O_RDONLY | O_CLOEXEC);
+    if (userns < 0)
+        fail_after_clone(child, "pasta-userns", errno);
+    if (pipe2(ready_pipe, O_CLOEXEC) < 0 || pipe2(failure_pipe, O_CLOEXEC) < 0)
+        fail_after_clone(child, "pasta-pipe", errno);
+    pasta = fork();
+    if (pasta < 0)
+        fail_after_clone(child, "pasta-fork", errno);
+    if (pasta == 0) {
+        close(ready_pipe[0]);
+        close(failure_pipe[0]);
+        become_pasta(plan, netns, userns, ready_pipe[1], failure_pipe[1], mask);
+    }
+    close(netns);
+    close(userns);
+    close(ready_pipe[1]);
+    close(failure_pipe[1]);
+
+    /* Nothing comes before the end of the pipe, which the exec closes,
+     * unless a step before it failed. */
+    do {
+        got = read(failure_pipe[0], &failure, sizeof failure);
+    } while (got < 0 && errno == EINTR);
+    close(failure_pipe[0]);
+    if (got < 0)
+        fail_with_pasta(child, pasta, "pasta-read", errno, NO_INDEX);
+    if (got > 0) {
+        size_t steps = sizeof pasta_step_stages / sizeof pasta_step_stages[0];
+        if (got != (ssize_t)sizeof failure || failure.step < 0 || (size_t)failure.step >= steps)
+            fail_with_pasta(child, pasta, "pasta-read", EIO, NO_INDEX);
+        fail_with_pasta(child, pasta, pasta_step_stages[failure.step], failure.error, NO_INDEX);
+    }
+    *ready = ready_pipe[0];
+    return pasta;
+}
+
+/* Copy a line pasta wrote, LENGTH bytes at LINE, to the build log. */
+static void log_pasta_line(const char *line, size_t length)
+{
+    fprintf(stderr, "%s%.*s\n", pasta_log_prefix, (int)length, line);
+}
+
+/* Read what pasta writes on READY, copying each line to the build log,
+ * until the line that is its process ID, which pasta writes once it has
+ * configured the build's interface.  Answers 1 then.  Answers 0 when a
+ * terminating signal arrives or the lifeline closes first: the builder is
+ * not to run, and pasta and the child are killed, the child reaped into
+ * *CHILD_STATUS.  pasta ending first reports how it ended and ends the
+ * helper. */
+static int await_pasta(pid_t child, pid_t pasta, int ready, int signals_fd, int lifeline_fd, int *child_status)
+{
+    char line[PASTA_LINE_BYTES];
+    char own[24];
+    size_t used = 0;
+    snprintf(own, sizeof own, "%ld", (long)pasta);
+    for (;;) {
+        struct pollfd watched[3];
+        int stop = 0;
+        watched[0].fd = ready;
+        watched[1].fd = signals_fd;
+        watched[2].fd = lifeline_fd;
+        watched[0].events = watched[1].events = watched[2].events = POLLIN;
+        watched[0].revents = watched[1].revents = watched[2].revents = 0;
+        if (poll(watched, 3, -1) < 0) {
+            if (errno == EINTR)
+                continue;
+            fail_with_pasta(child, pasta, "pasta-read", errno, NO_INDEX);
+        }
+        if (watched[2].revents != 0) {
+            char discard[64];
+            ssize_t got = read(lifeline_fd, discard, sizeof discard);
+            stop = got == 0 || (got < 0 && errno != EINTR);
+        }
+        if (watched[1].revents & POLLIN) {
+            struct signalfd_siginfo info;
+            ssize_t got = read(signals_fd, &info, sizeof info);
+            stop = stop || (got == (ssize_t)sizeof info && info.ssi_signo != SIGCHLD);
+        }
+        if (stop) {
+            end_pasta(pasta);
+            kill(child, SIGKILL);
+            posix_reap(child, child_status);
+            return 0;
+        }
+        if (watched[0].revents != 0) {
+            char *end;
+            ssize_t got = read(ready, line + used, sizeof line - used);
+            if (got < 0) {
+                if (errno == EINTR)
+                    continue;
+                fail_with_pasta(child, pasta, "pasta-read", errno, NO_INDEX);
+            }
+            if (got == 0) {
+                int wait_status = 0;
+                if (used > 0)
+                    log_pasta_line(line, used);
+                /* The end of what pasta writes is its exit, unless it closed
+                 * its standard error and runs on, when it is killed. */
+                kill(pasta, SIGKILL);
+                posix_reap(pasta, &wait_status);
+                if (WIFSIGNALED(wait_status))
+                    fail_with_pasta(child, 0, "pasta-signal", 0, (long)WTERMSIG(wait_status));
+                fail_with_pasta(child, 0, "pasta-exit", 0, WIFEXITED(wait_status) ? (long)WEXITSTATUS(wait_status) : NO_INDEX);
+            }
+            used += (size_t)got;
+            while ((end = memchr(line, '\n', used)) != NULL) {
+                size_t length = (size_t)(end - line);
+                if (length == strlen(own) && memcmp(line, own, length) == 0)
+                    return 1;
+                log_pasta_line(line, length);
+                used -= length + 1;
+                memmove(line, end + 1, used);
+            }
+            if (used == sizeof line) {
+                log_pasta_line(line, used);
+                used = 0;
+            }
+        }
+    }
+}
+
 int backend_run(const struct plan *plan, char **argv)
 {
     struct child_context context;
@@ -1004,6 +1303,7 @@ int backend_run(const struct plan *plan, char **argv)
     int error;
     int flags;
     pid_t child;
+    pid_t pasta = 0;
     char map[64];
     sigset_t handled;
     int wait_status = 0;
@@ -1049,7 +1349,7 @@ int backend_run(const struct plan *plan, char **argv)
      * 2.24.9, ChrootLinuxDerivationBuilder::startChild in
      * linux-derivation-builder.cc at 2.36.0). */
     flags = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS | SIGCHLD;
-    if (plan->private_network)
+    if (plan->network != PLAN_NETWORK_HOST)
         flags |= CLONE_NEWNET;
     child = raw_clone(flags);
     if (child < 0)
@@ -1076,6 +1376,16 @@ int backend_run(const struct plan *plan, char **argv)
 
     hand_over_builder(lifeline_fd, child);
 
+    /* The builder runs once pasta has configured its interface, so the
+     * network is there from its first instruction. */
+    if (plan->network == PLAN_NETWORK_PASTA) {
+        int ready;
+        pasta = start_pasta(plan, child, &context.original_mask, &ready);
+        if (!await_pasta(child, pasta, ready, signals_fd, lifeline_fd, &wait_status))
+            return posix_relay(wait_status);
+        close(ready);
+    }
+
     {
         char release = RELEASE_BYTE;
         ssize_t written;
@@ -1083,13 +1393,14 @@ int backend_run(const struct plan *plan, char **argv)
             written = write(sync_pipe[1], &release, 1);
         } while (written < 0 && errno == EINTR);
         if (written != 1)
-            fail_after_clone(child, "release", written < 0 ? errno : EIO);
+            fail_with_pasta(child, pasta, "release", written < 0 ? errno : EIO, (long)child);
     }
     close(sync_pipe[1]);
     posix_close_status();
 
     error = wait_for_builder(child, signals_fd, lifeline_fd, &wait_status);
     close(signals_fd);
+    end_pasta(pasta);
     if (error != 0) {
         /* The status pipe is closed, so the reason goes to the build log,
          * in upstream's words for a wait that fails (Pid::wait in

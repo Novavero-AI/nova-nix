@@ -139,6 +139,12 @@ allows that, and the builds of its multi-user installs run as a user of their
 own; a nova-nix build can run as you, whose keyrings hold your keys.
 `filter-syscalls = false` turns the whole filter off.
 
+`pasta-path` gives a sandboxed fixed-output build a network namespace of its
+own, which the `pasta` program it names connects to the host's network, as
+Lix does. Upstream has no such setting, and its fixed-output builds share the
+host's network namespace, as nova-nix's do with `pasta-path` empty, its
+default.
+
 ### Windows
 
 The parity jobs run on Linux, so on Windows nova-nix's own choices are the

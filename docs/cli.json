@@ -1286,6 +1286,11 @@
         "name": "allow-new-privileges"
       },
       {
+        "description": "The `pasta` program, from passt, through which a sandboxed fixed-output build on Linux reaches the network from a network namespace of its own, out of reach of the host's abstract Unix sockets; empty, the default, leaves such a build the host's network namespace",
+        "flag": null,
+        "name": "pasta-path"
+      },
+      {
         "description": "The group whose members builds run as, one build to a member at a time, when nova-nix runs as root on Linux or macOS, or in a Windows process whose token holds `SeAssignPrimaryTokenPrivilege` and `SeIncreaseQuotaPrivilege`, and whose members may not connect to the daemon; with it empty a build runs as the user nova-nix runs as; a Windows daemon ignores the value a client sends (default: `nixbld` for root and for a Windows process with both privileges, empty otherwise)",
         "flag": null,
         "name": "build-users-group"

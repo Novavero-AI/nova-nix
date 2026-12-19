@@ -164,6 +164,7 @@ import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, w
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.State.Strict (StateT)
 import Data.Bifunctor (bimap, first)
+import Data.Bool (bool)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Char (isAscii, isSpace, toLower, toUpper)
@@ -191,7 +192,7 @@ import Nix.Builder.Fetchzip (attrIsTrue, builtinFetchzipBuilder, rootFor, rooted
 import Nix.Builder.Job (dieOnUnhandledException)
 import Nix.Builder.Log (childErrorStatus, defaultLogLines, errorOutput, execFailureOutput, logOutput, messageArgument, openLogPipe, streamBuildLog, withLogTail)
 import Nix.Builder.Protection (NewPrivileges (..), Protections (..), SyscallFilter (..), hostPersonalityFor)
-import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network (..), PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), SetupStage (..), Unavailability (..), WindowsPlan (..), backendFallback, buildNetwork, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, renderDarwinPlan, renderPlan, renderWindowsPlan, rootRefusal, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, slotBuildRefusal, stopsBuilder, unavailableMessage, windowsHelperOutcome)
+import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network (..), NetworkNamespace (..), PastaHost (..), PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), SetupStage (..), TunDevice (..), Unavailability (..), WindowsPlan (..), backendFallback, buildNetwork, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, networkNamespace, renderDarwinPlan, renderPlan, renderWindowsPlan, rootRefusal, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, slotBuildRefusal, stopsBuilder, unavailableMessage, windowsHelperOutcome)
 import Nix.Builder.Sandbox.Spawn (HelperRun (..), bytesFilePath, filePathBytes, processIsRoot, profileFilters, resolvedPath, runHelperWith, sandboxAvailability, sealChroot, warnFallback, withChroot)
 import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, runBuiltinUnpack, unpackLabel)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts)
@@ -223,7 +224,7 @@ import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
 import qualified NovaCache.Xz as Xz
-import System.Directory (createDirectoryIfMissing)
+import System.Directory (createDirectoryIfMissing, findExecutable, makeAbsolute)
 import qualified System.Environment
 import System.Exit (ExitCode (..))
 import System.FilePath (isAbsolute, isPathSeparator, takeDirectory, takeFileName, (</>))
@@ -1798,9 +1799,11 @@ runSandboxedBuild :: BuildConfig -> BuildContext -> Derivation -> BuilderIdentit
 runSandboxedBuild config context drv identity outerBuildDir plans helper network continue = do
   paths <- buildSandboxPaths config drv
   closure <- sandboxPathsClosure config context paths
-  case closure of
+  namespace <- linuxNamespaceFor sandbox network
+  resolvConf <- pastaResolvConfFor namespace
+  case (,) <$> closure <*> resolvConf of
     Left reason -> pure (Left (BuilderSandboxFailed reason))
-    Right closurePaths -> do
+    Right (closurePaths, hostResolvConf) -> do
       let buildDir = sandboxedBuildDir outerBuildDir
       storeBytes <- filePathBytes (unStoreDir (bcStoreDir config))
       buildDirBytes <- filePathBytes buildDir
@@ -1813,7 +1816,7 @@ runSandboxedBuild config context drv identity outerBuildDir plans helper network
       outputBytes <- traverse filePathBytes (Set.toAscList (Set.fromList (concat [[storeFile (opFinal p), scratchPathOf config p] | p <- plans])))
       builderIds <- builderIdsOf identity
       protections <- protectionsFor config drv
-      chrooted <- withChroot (buildLogger context) outerBuildDir (buGid <$> buildUserOf identity) (chrootSkeleton storeBytes (scBuildDir sandbox) network paths) $ \root -> do
+      chrooted <- withChroot (buildLogger context) outerBuildDir (buGid <$> buildUserOf identity) (chrootSkeleton storeBytes (scBuildDir sandbox) namespace hostResolvConf paths) $ \root -> do
         rootBytes <- filePathBytes root
         let seenLayout = BuildLayout (BuildPlace seenBuildDir buildDir) [(opName p, BuildPlace (scratchPathOf config p) (root <> scratchPathOf config p)) | p <- plans]
             planInputs environment =
@@ -1827,7 +1830,7 @@ runSandboxedBuild config context drv identity outerBuildDir plans helper network
                   piSandboxClosure = closureBytes,
                   piOutputs = outputBytes,
                   piEnvironment = environment,
-                  piNetwork = network,
+                  piNamespace = namespace,
                   piCaFile = scCaFile sandbox,
                   piDevShmSize = scDevShmSize sandbox,
                   piDropGroups = scDropGroups sandbox,
@@ -1859,6 +1862,41 @@ runSandboxedBuild config context drv identity outerBuildDir plans helper network
   where
     sandbox = bcSandbox config
     storeFile = storePathToFilePath (bcStoreDir config)
+
+-- | The network namespace of a build in the Linux sandbox on a network
+-- ('networkNamespace'), which looks at the host only for a fixed-output
+-- build under @pasta-path@: for the program, found as upstream spawns a
+-- program, a name without a slash looked up on @PATH@ and a relative path
+-- taken from the working directory, and for the TUN device, which upstream
+-- looks for as a path that exists, read without following a link.  A name
+-- not on @PATH@ is passed on as it is, and the helper fails to execute it.
+linuxNamespaceFor :: SandboxConfig -> Network -> IO NetworkNamespace
+linuxNamespaceFor sandbox network = case (network, scPastaPath sandbox) of
+  (HostNetwork, Just named) -> do
+    path <- bytesFilePath named
+    program <- filePathBytes =<< if any isPathSeparator path then makeAbsolute path else fromMaybe path <$> findExecutable path
+    missing <- nothingAt tunDevicePath
+    pure (networkNamespace network (Just (PastaHost program (bool TunDeviceFound TunDeviceMissing missing))))
+  _ -> pure (networkNamespace network Nothing)
+
+-- | The device @pasta@ gives a namespace its interface with.
+tunDevicePath :: FilePath
+tunDevicePath = "/dev/net/tun"
+
+-- | The host's @\/etc\/resolv.conf@ for a namespace @pasta@ connects, which
+-- the build sees with @pasta@'s nameservers ('chrootSkeleton'): none where
+-- the host has none, and a failure to read one that is there, as upstream
+-- reads it.  No other namespace needs it.
+pastaResolvConfFor :: NetworkNamespace -> IO (Either Text (Maybe ByteString))
+pastaResolvConfFor namespace = case namespace of
+  PastaNamespace _ -> do
+    missing <- nothingAt resolvConf
+    if missing
+      then pure (Right Nothing)
+      else bimap (\(e :: IOException) -> "reading file '" <> T.pack resolvConf <> "': " <> T.pack (displayException e)) Just <$> try (BS.readFile resolvConf)
+  _ -> pure (Right Nothing)
+  where
+    resolvConf = "/etc/resolv.conf"
 
 -- | A sandboxed build's @sandbox-paths@ entries: the setting's, and an
 -- @--exec-wrapper@ launcher the build runs through, as an entry naming

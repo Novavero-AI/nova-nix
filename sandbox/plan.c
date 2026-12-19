@@ -151,7 +151,49 @@ static int parse_choice(const char *value, const char *yes, const char *no, int 
     return 1;
 }
 
-static int parse_linux_singletons(struct tokens *cursor, struct plan *plan)
+/* The network namespace a Linux plan names. */
+static int parse_network(const char *value, enum plan_network *network)
+{
+    if (strcmp(value, "private") == 0)
+        *network = PLAN_NETWORK_PRIVATE;
+    else if (strcmp(value, "host") == 0)
+        *network = PLAN_NETWORK_HOST;
+    else if (strcmp(value, "pasta") == 0)
+        *network = PLAN_NETWORK_PASTA;
+    else if (strcmp(value, "unconnected") == 0)
+        *network = PLAN_NETWORK_UNCONNECTED;
+    else
+        return 0;
+    return 1;
+}
+
+/* Read the count of pasta's command line and pass over that many tokens,
+ * leaving *LINE at the first of them for parse_pasta_line, once the line
+ * has room. */
+static int count_pasta_line(struct tokens *cursor, struct plan *plan, struct tokens *line)
+{
+    char *value;
+    unsigned long count;
+    if (!read_value(cursor, "pasta", &value) || !parse_id(value, &count) || count == 0)
+        return 0;
+    *line = *cursor;
+    if (!skip_tokens(cursor, (size_t)count))
+        return 0;
+    plan->pasta_argc = (size_t)count;
+    return 1;
+}
+
+/* Read pasta's command line, whose program is not empty. */
+static int parse_pasta_line(struct tokens *line, struct plan *plan)
+{
+    size_t i;
+    for (i = 0; i < plan->pasta_argc; i++)
+        if (read_token(line, &plan->pasta_argv[i]) != TOKEN_FOUND)
+            return 0;
+    return plan->pasta_argc == 0 || plan->pasta_argv[0][0] != '\0';
+}
+
+static int parse_linux_singletons(struct tokens *cursor, struct plan *plan, struct tokens *pasta_line)
 {
     char *value;
     if (!read_value(cursor, "root", &value) || value[0] != '/')
@@ -171,7 +213,9 @@ static int parse_linux_singletons(struct tokens *cursor, struct plan *plan)
         return 0;
     if (!read_value(cursor, "host-gid", &value) || !parse_id(value, &plan->host_gid))
         return 0;
-    if (!read_value(cursor, "network", &value) || !parse_choice(value, "private", "host", &plan->private_network))
+    if (!read_value(cursor, "network", &value) || !parse_network(value, &plan->network))
+        return 0;
+    if (plan->network == PLAN_NETWORK_PASTA && !count_pasta_line(cursor, plan, pasta_line))
         return 0;
     if (!read_value(cursor, "drop-groups", &value)
         || !parse_choice(value, "require", "tolerate", &plan->require_drop_groups))
@@ -245,14 +289,14 @@ static int parse_windows_singletons(struct tokens *cursor, struct plan *plan)
     return parse_memory_cap(cursor, plan);
 }
 
-static int parse_singletons(struct tokens *cursor, struct plan *plan)
+static int parse_singletons(struct tokens *cursor, struct plan *plan, struct tokens *pasta_line)
 {
     char *value;
     if (!read_value(cursor, "backend", &value))
         return 0;
     if (strcmp(value, "linux") == 0) {
         plan->backend = PLAN_LINUX;
-        return parse_linux_singletons(cursor, plan);
+        return parse_linux_singletons(cursor, plan, pasta_line);
     }
     if (strcmp(value, "darwin") == 0) {
         plan->backend = PLAN_DARWIN;
@@ -344,9 +388,15 @@ static int parse_parameter(struct tokens *cursor, const char **name, const char 
     return 1;
 }
 
-/* Allocate what the counted entries are parsed into. */
+/* Allocate what pasta's command line and the counted entries are parsed
+ * into. */
 static int allocate_sections(struct plan *plan, size_t repeated, size_t entries)
 {
+    if (plan->pasta_argc > 0) {
+        plan->pasta_argv = calloc(plan->pasta_argc + 1, sizeof *plan->pasta_argv);
+        if (plan->pasta_argv == NULL)
+            return 0;
+    }
     if (plan->backend == PLAN_LINUX && repeated > 0) {
         plan->binds = calloc(repeated, sizeof *plan->binds);
         if (plan->binds == NULL)
@@ -383,6 +433,7 @@ static int parse_repeated(struct tokens *cursor, struct plan *plan, size_t repea
 int plan_parse(char *bytes, size_t length, struct plan *plan)
 {
     struct tokens cursor;
+    struct tokens pasta_line;
     size_t repeated;
     size_t entries;
     size_t i;
@@ -390,14 +441,18 @@ int plan_parse(char *bytes, size_t length, struct plan *plan)
     memset(plan, 0, sizeof *plan);
     cursor.next = bytes;
     cursor.end = bytes + length;
-    if (!parse_singletons(&cursor, plan) || !count_sections(cursor, backend_section(plan->backend), &repeated, &entries))
+    pasta_line = cursor;
+    if (!parse_singletons(&cursor, plan, &pasta_line)
+        || !count_sections(cursor, backend_section(plan->backend), &repeated, &entries)) {
+        plan->pasta_argc = 0;
         return EINVAL;
+    }
 
     if (!allocate_sections(plan, repeated, entries)) {
         plan_release(plan);
         return ENOMEM;
     }
-    if (!parse_repeated(&cursor, plan, repeated)) {
+    if (!parse_pasta_line(&pasta_line, plan) || !parse_repeated(&cursor, plan, repeated)) {
         plan_release(plan);
         return EINVAL;
     }
@@ -414,6 +469,9 @@ int plan_parse(char *bytes, size_t length, struct plan *plan)
 
 void plan_release(struct plan *plan)
 {
+    free(plan->pasta_argv);
+    plan->pasta_argv = NULL;
+    plan->pasta_argc = 0;
     free(plan->binds);
     free(plan->parameters);
     free(plan->environment);
