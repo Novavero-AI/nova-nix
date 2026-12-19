@@ -10,9 +10,12 @@
 -- namespaces, and a network namespace of its own unless it is
 -- fixed-output, with a chroot that holds its inputs, as upstream's
 -- @LocalDerivationGoal@ builds one (local-derivation-goal.cc at 2.24.9,
--- called LDG here).  On macOS it runs under a profile of macOS's sandbox
--- that lets it read its inputs and write its outputs and build directory,
--- as upstream's @DarwinDerivationBuilder@ applies one
+-- called LDG here).  Where @pasta-path@ names a program, a fixed-output
+-- build gets a network namespace of its own too, which that program,
+-- @pasta@, connects to the host's network ('NetworkNamespace').  On macOS
+-- it runs under a profile of macOS's sandbox that lets it read its inputs
+-- and write its outputs and build directory, as upstream's
+-- @DarwinDerivationBuilder@ applies one
 -- (darwin-derivation-builder.cc at 2.36.0, over
 -- @UnixDerivationBuilderImpl@ in unix-derivation-builder.cc there).  The
 -- work is split three ways: this module decides and plans;
@@ -84,6 +87,12 @@ module Nix.Builder.Sandbox
     sandboxUse,
     Network (..),
     buildNetwork,
+    NetworkNamespace (..),
+    PastaHost (..),
+    TunDevice (..),
+    networkNamespace,
+    pastaArguments,
+    pastaResolvConf,
     LocalNetworking (..),
     DarwinOptions (..),
     darwinOptions,
@@ -307,6 +316,10 @@ data SandboxConfig = SandboxConfig
     -- the Linux sandbox sees at @\/etc\/ssl\/certs\/ca-certificates.crt@,
     -- when there is one.
     scCaFile :: !(Maybe ByteString),
+    -- | The @pasta-path@ setting: the @pasta@ program through which a
+    -- fixed-output build in the Linux sandbox reaches the network from a
+    -- namespace of its own, when it names one ('networkNamespace').
+    scPastaPath :: !(Maybe ByteString),
     -- | Where the @nova-nix-sandbox@ helper is, when it was found.
     scHelper :: !(Maybe FilePath)
   }
@@ -314,10 +327,10 @@ data SandboxConfig = SandboxConfig
 
 -- | No build sandboxed, upstream's defaults where they are the same on
 -- every OS (fallback on, @\/build@, half of memory for @\/dev\/shm@,
--- refusals unlogged), and the plainest value of each default that depends
--- on the OS, on whether the process is root, or on what only IO can find:
--- no paths, kept groups tolerated, no impure host paths allowed, and no CA
--- bundle or helper.
+-- refusals unlogged, no @pasta@), and the plainest value of each default
+-- that depends on the OS, on whether the process is root, or on what only
+-- IO can find: no paths, kept groups tolerated, no impure host paths
+-- allowed, and no CA bundle or helper.
 defaultSandboxConfig :: SandboxConfig
 defaultSandboxConfig =
   SandboxConfig
@@ -330,6 +343,7 @@ defaultSandboxConfig =
       scAllowedImpureHostDeps = Set.empty,
       scViolationLog = ViolationsUnlogged,
       scCaFile = Nothing,
+      scPastaPath = Nothing,
       scHelper = Nothing
     }
 
@@ -403,7 +417,8 @@ data Network
     -- interface; on macOS no network, but the loopback one a derivation
     -- asks for ('LocalNetworking').
     PrivateNetwork
-  | -- | The host's.
+  | -- | The host's: on Linux through its namespace, or from one of the
+    -- build's own through @pasta@ ('NetworkNamespace').
     HostNetwork
   deriving (Eq, Show)
 
@@ -415,6 +430,126 @@ buildNetwork :: Derivation -> Network
 buildNetwork drv = case fixedOutput drv of
   Just _ -> HostNetwork
   Nothing -> PrivateNetwork
+
+-- | The network namespace a build in the Linux sandbox runs in.
+data NetworkNamespace
+  = -- | One of its own, holding only a loopback interface, which the
+    -- helper brings up: a build that does not reach the network.
+    LoopbackNamespace
+  | -- | The host's: a fixed-output build where @pasta-path@ names no
+    -- program, as upstream's, which reaches whatever the host's
+    -- namespace holds, the host's abstract Unix sockets among them.
+    HostNamespace
+  | -- | One of its own, which @pasta@, the program given, connects to the
+    -- host's network ('pastaArguments'): a fixed-output build where
+    -- @pasta-path@ names that program and the host has the TUN device.
+    -- The build reaches the host's network as a process of the user
+    -- @pasta@ runs as does, through the sockets @pasta@ opens for it, and
+    -- nothing else of the host's namespace.
+    PastaNamespace !ByteString
+  | -- | One of its own with no interface up: a fixed-output build where
+    -- @pasta-path@ names a program but the host has no TUN device for
+    -- it, so the build reaches no network at all.
+    UnconnectedNamespace
+  deriving (Eq, Show)
+
+-- | Whether the host has the TUN device, @\/dev\/net\/tun@, with which
+-- @pasta@ gives a namespace its interface.
+data TunDevice = TunDeviceFound | TunDeviceMissing
+  deriving (Eq, Show)
+
+-- | What the host has for @pasta@ when @pasta-path@ names a program: the
+-- program, as the helper runs it, and whether the host has the TUN device.
+data PastaHost = PastaHost
+  { phProgram :: !ByteString,
+    phTunDevice :: !TunDevice
+  }
+  deriving (Eq, Show)
+
+-- | The namespace a sandboxed Linux build on a network runs in, given what
+-- the host has for @pasta@ when @pasta-path@ names a program.  A build
+-- that does not reach the network gets a namespace of its own whatever
+-- the setting says, and a fixed-output one the host's when the setting
+-- names no program.  Otherwise it gets one of its own: connected through
+-- @pasta@ where the host has the TUN device, else unconnected, since a
+-- fixed-output build under @pasta-path@ never shares the host's
+-- namespace, where it would reach what @pasta-path@ is set to keep from
+-- it.
+networkNamespace :: Network -> Maybe PastaHost -> NetworkNamespace
+networkNamespace network pasta = case (network, pasta) of
+  (PrivateNetwork, _) -> LoopbackNamespace
+  (HostNetwork, Nothing) -> HostNamespace
+  (HostNetwork, Just host) -> case phTunDevice host of
+    TunDeviceFound -> PastaNamespace (phProgram host)
+    TunDeviceMissing -> UnconnectedNamespace
+
+-- | The address of the gateway of a build that @pasta@ connects, to which
+-- it sends its DNS queries, and the build's own address, for IPv4 and for
+-- IPv6: link-local for IPv4, which no router forwards, and for IPv6 the
+-- same addresses mapped into a prefix chosen at random, which no host's
+-- network is likely to use.
+pastaGatewayV4, pastaAddressV4, pastaGatewayV6, pastaAddressV6 :: ByteString
+pastaGatewayV4 = "169.254.1.1"
+pastaAddressV4 = "169.254.1.2"
+pastaGatewayV6 = "64:ff9b:1:4b8e:472e:a5c8:a9fe:0101"
+pastaAddressV6 = "64:ff9b:1:4b8e:472e:a5c8:a9fe:0102"
+
+-- | The arguments the helper runs @pasta@ with after its program: quietly,
+-- in the foreground, configuring the namespace's interface, @eth0@, with
+-- the build's addresses and gateways, the DNS queries sent to a gateway
+-- forwarded to the host's resolver, and not watching
+-- for the namespace's end, since the helper ends @pasta@ once the builder
+-- has ended.  @pasta@ closes every descriptor it starts with but its
+-- standard input, output and error, and joins a namespace only by a path,
+-- so the helper gives it the build's network namespace as its standard
+-- input and the build's user namespace as its standard output, each named
+-- by its path in @\/proc\/self\/fd@.  Its standard error is a pipe the
+-- helper reads, on which @pasta@ writes its warnings and errors and, once
+-- it has configured the interface, its process ID, which ends its setup.
+pastaArguments :: [ByteString]
+pastaArguments =
+  [ "--quiet",
+    "--foreground",
+    "--config-net",
+    "--gateway",
+    pastaGatewayV4,
+    "--address",
+    pastaAddressV4,
+    "--netmask",
+    "16",
+    "--dns-forward",
+    pastaGatewayV4,
+    "--gateway",
+    pastaGatewayV6,
+    "--address",
+    pastaAddressV6,
+    "--dns-forward",
+    pastaGatewayV6,
+    "--ns-ifname",
+    "eth0",
+    "--no-netns-quit",
+    "--netns",
+    "/proc/self/fd/0",
+    "--userns",
+    "/proc/self/fd/1",
+    "--pid",
+    "/proc/self/fd/2"
+  ]
+
+-- | The @\/etc\/resolv.conf@ a build that @pasta@ connects sees, given the
+-- host's: the host's with its nameserver lines, each a line that starts
+-- with @nameserver@ and a space or a tab, as the resolver reads one,
+-- replaced by the two gateways @pasta@ forwards DNS queries from, since
+-- the host's nameservers may be addresses only the host reaches, such as
+-- its own loopback.
+pastaResolvConf :: ByteString -> ByteString
+pastaResolvConf host =
+  BS8.unlines (filter (not . nameserverLine) (BS8.lines host))
+    <> BS.concat ["nameserver " <> gateway <> "\n" | gateway <- [pastaGatewayV4, pastaGatewayV6]]
+  where
+    nameserverLine line = case BS8.uncons <$> BS.stripPrefix "nameserver" line of
+      Just (Just (separator, _)) -> separator == ' ' || separator == '\t'
+      _ -> False
 
 -- | Upstream's choice of a sandboxed build (@tryLocalBuild@ in LDG,
 -- @makeDerivationBuilder@ in unix-derivation-builder.cc at 2.36.0), for
@@ -544,7 +679,7 @@ data PlanInputs = PlanInputs
     piOutputs :: ![ByteString],
     -- | The builder's environment, as @NAME=VALUE@ entries.
     piEnvironment :: ![ByteString],
-    piNetwork :: !Network,
+    piNamespace :: !NetworkNamespace,
     piCaFile :: !(Maybe ByteString),
     piDevShmSize :: !ByteString,
     piDropGroups :: !DropGroups,
@@ -579,7 +714,7 @@ data SandboxPlan = SandboxPlan
   { planRoot :: !ByteString,
     planBuildDir :: !ByteString,
     planDevShmSize :: !ByteString,
-    planNetwork :: !Network,
+    planNamespace :: !NetworkNamespace,
     planDropGroups :: !DropGroups,
     planProtections :: !Protections,
     planBuilderIds :: !BuilderIds,
@@ -600,9 +735,14 @@ deviceNodes :: [ByteString]
 deviceNodes = ["/dev/full", "/dev/null", "/dev/random", "/dev/tty", "/dev/urandom", "/dev/zero"]
 
 -- | The host files a fixed-output build sees, where they exist
--- (@runChild@ in LDG).
+-- (@runChild@ in LDG), but for @\/etc\/resolv.conf@ in a namespace @pasta@
+-- connects, which the chroot holds a copy of ('pastaResolvConf').
 hostNetworkFiles :: [ByteString]
-hostNetworkFiles = ["/etc/resolv.conf", "/etc/services", "/etc/hosts"]
+hostNetworkFiles = [resolvConfPath, "/etc/services", "/etc/hosts"]
+
+-- | Where a build, and the host, find the resolver's configuration.
+resolvConfPath :: ByteString
+resolvConfPath = "/etc/resolv.conf"
 
 -- | Where a fixed-output build sees the CA bundle (@runChild@ in LDG).
 caBundleTarget :: ByteString
@@ -618,7 +758,9 @@ devDir = "/dev"
 -- directory; the closure of the entries in the store; the input closure;
 -- then no output.  Then, without replacing an entry already there, the
 -- device nodes unless @\/dev@ is bound whole, and for a fixed-output
--- build the host's network files and the CA bundle, each optional.
+-- build the host's network files and the CA bundle, each optional, but for
+-- @\/etc\/resolv.conf@ in a namespace @pasta@ connects, which the chroot's
+-- skeleton holds ('chrootSkeleton').
 --
 -- Every host path is bound read-only, the build directory alone writable,
 -- where upstream binds them plainly: the builder runs as the
@@ -645,7 +787,7 @@ sandboxPlan inputs
           { planRoot = piRoot inputs,
             planBuildDir = piBuildDirSeen inputs,
             planDevShmSize = piDevShmSize inputs,
-            planNetwork = piNetwork inputs,
+            planNamespace = piNamespace inputs,
             planDropGroups = piDropGroups inputs,
             planProtections = piProtections inputs,
             planBuilderIds = piBuilderIds inputs,
@@ -660,11 +802,14 @@ sandboxPlan inputs
     devices
       | Map.member devDir withoutOutputs = []
       | otherwise = [(node, Entry node ReadOnlyBind RequiredPath SourceResolved) | node <- deviceNodes]
-    networkFiles = case piNetwork inputs of
-      PrivateNetwork -> []
-      HostNetwork ->
-        [(file, Entry file ReadOnlyBind OptionalPath SourceResolved) | file <- hostNetworkFiles]
-          ++ [(caBundleTarget, Entry caFile ReadOnlyBind OptionalPath SourceResolved) | Just caFile <- [piCaFile inputs], not (BS.null caFile)]
+    networkFiles = case piNamespace inputs of
+      LoopbackNamespace -> []
+      PastaNamespace _ -> hostFiles (filter (/= resolvConfPath) hostNetworkFiles)
+      HostNamespace -> hostFiles hostNetworkFiles
+      UnconnectedNamespace -> hostFiles hostNetworkFiles
+    hostFiles files =
+      [(file, Entry file ReadOnlyBind OptionalPath SourceResolved) | file <- files]
+        ++ [(caBundleTarget, Entry caFile ReadOnlyBind OptionalPath SourceResolved) | Just caFile <- [piCaFile inputs], not (BS.null caFile)]
     withHostPaths = foldl' (\m (target, entry) -> Map.insertWith keepExisting target entry m) withoutOutputs (devices ++ networkFiles)
     keepExisting _ existing = existing
 
@@ -684,7 +829,7 @@ outsideSandboxMessage target = "the sandbox path '" <> TE.decodeUtf8Lenient targ
 -- | The first line of a plan, which names the version of its format and of
 -- the channels around it.  The helper refuses any other.
 planVersionLine :: ByteString
-planVersionLine = "nova-nix-sandbox-plan 7\n"
+planVersionLine = "nova-nix-sandbox-plan 8\n"
 
 -- | A plan as the helper reads it, given its tokens: the version line, a
 -- line holding the length in bytes of the rest, then each token, its
@@ -700,10 +845,12 @@ framePlan tokens = planVersionLine <> BS8.pack (show (BS.length body)) <> "\n" <
     token bytes = BS8.pack (show (BS.length bytes)) <> ":" <> bytes <> "\0"
 
 -- | A Linux plan as the helper reads it ('framePlan'): the backend, then
--- each key and its values in one fixed order.  A bind is its target, its
--- source and its flags: @-@ for none, else @r@ (read-only), @o@
--- (optional) and @c@ (resolve the source's symlinks).  An @env@ token is
--- one entry of the builder's environment.
+-- each key and its values in one fixed order.  A network that @pasta@
+-- connects is followed by @pasta@, the count of @pasta@'s command line
+-- and that line, its program then 'pastaArguments'.  A bind is its
+-- target, its source and its flags: @-@ for none, else @r@ (read-only),
+-- @o@ (optional) and @c@ (resolve the source's symlinks).  An @env@ token
+-- is one entry of the builder's environment.
 renderPlan :: SandboxPlan -> ByteString
 renderPlan plan =
   framePlan
@@ -716,7 +863,7 @@ renderPlan plan =
           ["sandbox-gid", BS8.pack (show sandboxGid)],
           ["host-uid", BS8.pack (show (builderUid (planBuilderIds plan)))],
           ["host-gid", BS8.pack (show (builderGid (planBuilderIds plan)))],
-          ["network", networkToken (planNetwork plan)],
+          namespaceTokens (planNamespace plan),
           ["drop-groups", dropGroupsToken (planDropGroups plan)],
           ["system-calls", syscallFilterToken (prSyscallFilter (planProtections plan))],
           ["new-privileges", newPrivilegesToken (prNewPrivileges (planProtections plan))],
@@ -726,9 +873,13 @@ renderPlan plan =
         ++ concatMap (\entry -> ["env", entry]) (planEnvironment plan)
     )
   where
-    networkToken network = case network of
-      PrivateNetwork -> "private"
-      HostNetwork -> "host"
+    namespaceTokens namespace = case namespace of
+      LoopbackNamespace -> ["network", "private"]
+      HostNamespace -> ["network", "host"]
+      UnconnectedNamespace -> ["network", "unconnected"]
+      PastaNamespace program ->
+        let commandLine = program : pastaArguments
+         in ["network", "pasta", "pasta", BS8.pack (show (length commandLine))] ++ commandLine
     dropGroupsToken groups = case groups of
       RequireDropGroups -> "require"
       TolerateKeptGroups -> "tolerate"
@@ -774,22 +925,27 @@ data SkeletonEntry
 -- | Upstream's chroot before the binds (@startBuilder@ in LDG): a
 -- writable @\/tmp@, @\/etc@ with the build user's @passwd@ and @group@ and,
 -- for a build with a network of its own, @hosts@, or for a fixed-output
--- one @nsswitch.conf@; the store directory ('SkeletonStoreDir');
+-- one @nsswitch.conf@, and in a namespace @pasta@ connects the host's
+-- @resolv.conf@, given where the host has one, with @pasta@'s nameservers
+-- ('pastaResolvConf'); the store directory ('SkeletonStoreDir');
 -- @\/proc@; and unless @\/dev@ is bound whole, @\/dev\/shm@, @\/dev\/pts@
 -- and the links into @\/proc\/self\/fd@ (@runChild@ in LDG).  A
 -- directory above the store directory is created with the default mode.
 -- The helper gives @\/etc@ upstream's mode, 0555, once its binds are in
 -- place.
-chrootSkeleton :: ByteString -> ByteString -> Network -> [SandboxPath] -> [SkeletonEntry]
-chrootSkeleton storeDir buildDirSeen network paths =
+chrootSkeleton :: ByteString -> ByteString -> NetworkNamespace -> Maybe ByteString -> [SandboxPath] -> [SkeletonEntry]
+chrootSkeleton storeDir buildDirSeen namespace hostResolvConf paths =
   [SkeletonDir "/tmp" stickyWritable, SkeletonDir "/etc" plainDir, SkeletonFile "/etc/passwd" (passwdFile buildDirSeen), SkeletonFile "/etc/group" groupFile]
     ++ networkFile
     ++ [SkeletonStoreDir storeDir, SkeletonDir "/proc" plainDir]
     ++ devEntries
   where
-    networkFile = case network of
-      PrivateNetwork -> [SkeletonFile "/etc/hosts" "127.0.0.1 localhost\n::1 localhost\n"]
-      HostNetwork -> [SkeletonFile "/etc/nsswitch.conf" "hosts: files dns\nservices: files\n"]
+    networkFile = case namespace of
+      LoopbackNamespace -> [SkeletonFile "/etc/hosts" "127.0.0.1 localhost\n::1 localhost\n"]
+      PastaNamespace _ -> nsswitch : [SkeletonFile resolvConfPath (pastaResolvConf conf) | Just conf <- [hostResolvConf]]
+      HostNamespace -> [nsswitch]
+      UnconnectedNamespace -> [nsswitch]
+    nsswitch = SkeletonFile "/etc/nsswitch.conf" "hosts: files dns\nservices: files\n"
     devEntries
       | any ((== devDir) . spTarget) paths = []
       | otherwise =
@@ -1511,6 +1667,32 @@ data SetupStage
   | StageGidMap
   | StagePidfd
   | StageHandover
+  | -- | Opening the build's network namespace, for @pasta@.
+    StagePastaNetns
+  | -- | Opening the build's user namespace, for @pasta@.
+    StagePastaUserns
+  | StagePastaPipe
+  | StagePastaFork
+  | -- | Giving @pasta@ the namespaces and the pipe it starts with.
+    StagePastaDescriptors
+  | -- | The steps of a helper that is root: @pasta@ runs as the build's
+    -- ids, keeping the two capabilities it joins the build's user
+    -- namespace with, which root owns.
+    StagePastaKeepCaps
+  | StagePastaSetgid
+  | StagePastaSetuid
+  | StagePastaCapabilities
+  | StagePastaAmbient
+  | StagePastaDeathSignal
+  | StagePastaExec
+  | -- | Reading what @pasta@ writes before its setup ends.
+    StagePastaRead
+  | -- | @pasta@ exited before it configured the build's interface, the
+    -- record's index its exit status.
+    StagePastaExit
+  | -- | @pasta@ was killed before it configured the build's interface,
+    -- the record's index the signal.
+    StagePastaSignal
   | StageRelease
   | StagePdeathsig
   | StageSetsid
@@ -1563,6 +1745,21 @@ setupStageName stage = case stage of
   StageGidMap -> "gid-map"
   StagePidfd -> "pidfd"
   StageHandover -> "handover"
+  StagePastaNetns -> "pasta-netns"
+  StagePastaUserns -> "pasta-userns"
+  StagePastaPipe -> "pasta-pipe"
+  StagePastaFork -> "pasta-fork"
+  StagePastaDescriptors -> "pasta-fds"
+  StagePastaKeepCaps -> "pasta-keepcaps"
+  StagePastaSetgid -> "pasta-setgid"
+  StagePastaSetuid -> "pasta-setuid"
+  StagePastaCapabilities -> "pasta-capset"
+  StagePastaAmbient -> "pasta-ambient"
+  StagePastaDeathSignal -> "pasta-pdeathsig"
+  StagePastaExec -> "pasta-exec"
+  StagePastaRead -> "pasta-read"
+  StagePastaExit -> "pasta-exit"
+  StagePastaSignal -> "pasta-signal"
   StageRelease -> "release"
   StagePdeathsig -> "pdeathsig"
   StageSetsid -> "setsid"
@@ -1873,9 +2070,10 @@ fallbackWarning backend cause = case (backend, cause) of
 -- text after them, behind the line of context upstream adds to a failure
 -- from the child (@startBuilder@ in LDG).  Upstream prints that context as a
 -- trace line and then the error after an @error:@ of its own; here the two
--- are one line.  The plan names the bind an index points at and the host
--- directory bound as the build directory, and the program is the one the
--- helper executes.
+-- are one line.  The plan names the bind an index points at, the host
+-- directory bound as the build directory and the @pasta@ program, and the
+-- program is the one the helper executes.  A step of starting @pasta@ is
+-- in the words upstream's spawning of a program uses.
 setupFailureMessage :: SandboxPlan -> ByteString -> StatusRecord SetupStage -> Text
 setupFailureMessage plan program record =
   setupContext <> case recordStage record of
@@ -1894,6 +2092,21 @@ setupFailureMessage plan program record =
     StageGidMap -> sys ("opening file '" <> procFile "gid_map" <> "'")
     StagePidfd -> sys "opening a pidfd for the build process"
     StageHandover -> sys "handing over the build process"
+    StagePastaNetns -> sys "failed to open netns"
+    StagePastaUserns -> sys "failed to open userns"
+    StagePastaPipe -> sys "creating pipe"
+    StagePastaFork -> sys "unable to fork"
+    StagePastaDescriptors -> sys ("giving " <> pastaProgram <> " its descriptors")
+    StagePastaKeepCaps -> sys "setting keep-caps failed"
+    StagePastaSetgid -> sys "setgid failed"
+    StagePastaSetuid -> sys "setuid failed"
+    StagePastaCapabilities -> sys "couldn't set capabilities"
+    StagePastaAmbient -> sys "couldn't set ambient caps"
+    StagePastaDeathSignal -> sys "setting death signal"
+    StagePastaExec -> sys ("executing " <> pastaProgram)
+    StagePastaRead -> sys ("reading from " <> pastaProgram)
+    StagePastaExit -> "program " <> pastaProgram <> " failed with exit code " <> indexText
+    StagePastaSignal -> "program " <> pastaProgram <> " failed due to signal " <> indexText
     StageRelease -> sys "writing to the build process"
     StagePdeathsig -> sys "setting death signal"
     StageSetsid -> sys "creating a new session"
@@ -1936,6 +2149,11 @@ setupFailureMessage plan program record =
     hostBuildDir = maybe (planBuildDir plan) bindSource (find ((== planBuildDir plan) . bindTarget) (planBinds plan))
     protection step = protectionFailureMessage step (recordErrno record)
     procFile name = "/proc/" <> maybe "" (T.pack . show) (recordIndex record) <> "/" <> name
+    indexText = maybe "" (T.pack . show) (recordIndex record)
+    -- The program as upstream's error for a program names one, quoted.
+    pastaProgram = case planNamespace plan of
+      PastaNamespace pasta -> "'" <> shown pasta <> "'"
+      _ -> "pasta"
     inRoot path = shown (planRoot plan <> path)
     shown = TE.decodeUtf8Lenient
 

@@ -62,18 +62,20 @@ import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr)
 import qualified Nix.Builder as Builder
 import Nix.Builder.Protection (NewPrivileges (..))
+import qualified Nix.Builder.Sandbox as Sandbox
 import qualified Nix.Builder.Sandbox.Spawn as Spawn
 import Nix.Logger (plainLogger)
 import Nix.Store (Store (..), closeStore, openStore)
 import Nix.Store.Path (StoreDir (..), defaultStoreDir, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getTemporaryDirectory, removePathForcibly)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, getTemporaryDirectory, removePathForcibly)
+import System.Environment (lookupEnv)
 import System.Exit (exitFailure)
 import System.FileLock (SharedExclusive (Exclusive), tryLockFile, unlockFile)
 import System.IO (hPutStrLn, stderr)
 import System.Posix.Files (fileMode, fileOwner, getSymbolicLinkStatus, setFileMode, setOwnerAndGroup)
 import qualified System.Posix.User.ByteString as User
-import Test.Builder (linuxSandboxConfig, nonesuchBuiltinDrv, nonesuchBuiltinLog)
+import Test.Builder (linuxSandboxConfig, nonesuchBuiltinDrv, nonesuchBuiltinLog, pastaChecks, sandboxPastaVar, withHostPython)
 import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, exitedMessage, failedText, mkTestBuildDrv, runTest, runTestM, testDrvPath, testLogger, textLogger)
 import Text.Read (readMaybe)
 
@@ -464,7 +466,9 @@ rootChecks helper busybox root group = do
       rootOwnedReadOnly path = do
         status <- getSymbolicLinkStatus path
         pure (assertEqual "owner" 0 (fileOwner status) `andThen` assertEqual "write bits" 0 (fileMode status .&. 0o222))
-  bracket (openStore testLogger storeDir) closeStore $ \store ->
+  pasta <- lookupEnv sandboxPastaVar
+  tun <- doesPathExist "/dev/net/tun"
+  storeChecks <- bracket (openStore testLogger storeDir) closeStore $ \store ->
     sequence
       [ runTestM "an unsandboxed build runs as a member of the build users' group, with the group alone, leading a session of its own, and its output is root's and read-only" $ do
           let sp = outPath 'a' "unsandboxed-uid"
@@ -594,6 +598,16 @@ rootChecks helper busybox root group = do
               `andThen` succeededWith built
               `andThen` assertEqual "said once" 1 (length (filter (== waitingForBuildUserMessage drvText) messages))
       ]
+  -- pasta runs as the build user too, keeping the capability it joins the
+  -- build's user namespace with, which root owns.
+  pastaResults <- case pasta of
+    Just named
+      | sandboxAvailable && tun -> do
+          pastaBytes <- Spawn.filePathBytes named
+          let sandbox = (withHostPython (linuxSandboxConfig helper busyboxBytes)) {Sandbox.scPastaPath = Just pastaBytes}
+          pastaChecks (root </> "pasta") (\dir -> (Builder.defaultBuildConfig dir) {Builder.bcBuildUsers = buildUsersFor RunsAsRoot pool group, Builder.bcSandbox = sandbox})
+    _ -> (: []) <$> runTest "a fixed-output build that pasta connects, as a build user (skipped: no pasta, sandbox helper or TUN device on Linux here)" Pass
+  pure (storeChecks ++ pastaResults)
   where
     succeeded built check = case built of
       Builder.BuildSuccess _ -> check

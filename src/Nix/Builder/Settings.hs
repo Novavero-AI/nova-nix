@@ -281,7 +281,8 @@ configToCaches config
 -- system paths ('darwinSandboxPaths'), unless a plain assignment replaces
 -- it, as upstream's default names the shell a package was built with and
 -- those paths; @allowed-impure-host-deps@ keeps upstream's macOS prefixes
--- the same way.  @require-drop-supplementary-groups@ is on for root.
+-- the same way.  @require-drop-supplementary-groups@ is on for root.  An
+-- empty @pasta-path@ names no program.
 sandboxConfig :: MachineDefaults -> NixConfig -> SandboxConfig
 sandboxConfig defaults config =
   SandboxConfig
@@ -294,6 +295,7 @@ sandboxConfig defaults config =
       scAllowedImpureHostDeps = withDefault platformImpureHostPrefixes (ncAllowedImpureHostDeps config),
       scViolationLog = if ncDarwinLogSandboxViolations config then ViolationsLogged else ViolationsUnlogged,
       scCaFile = ncSslCertFile config <|> mdCaFile defaults,
+      scPastaPath = if BS.null (ncPastaPath config) then Nothing else Just (ncPastaPath config),
       scHelper = mdSandboxHelper defaults
     }
 

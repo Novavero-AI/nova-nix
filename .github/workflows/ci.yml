@@ -3376,8 +3376,9 @@ jobs:
       # sandbox, and hold whom each build ran as, with which groups and in
       # which session, its output's owner and mode, the refusal of an output
       # holding another user's file and of a build below a directory every
-      # user may write, the end of a process a build left, and a build's
-      # wait for a free member.
+      # user may write, the end of a process a build left, a build's wait
+      # for a free member, and a fixed-output build that the pasta the
+      # sandbox helper's action installed connects.
       - name: Builds as root run as build users (Linux)
         if: runner.os == 'Linux'
         timeout-minutes: 10
@@ -3389,7 +3390,7 @@ jobs:
             sudo useradd --system --no-create-home --home-dir /var/empty --shell /usr/sbin/nologin --gid nixbld --groups nixbld "nixbld$n"
           done
           suite=$(cabal list-bin test:nova-nix-test)
-          sudo "$suite" --build-users-root "$NOVA_NIX_TEST_SANDBOX_HELPER" "$NOVA_NIX_TEST_BUSYBOX" /nova-nix-build-users nixbld
+          sudo env NOVA_NIX_TEST_PASTA="$NOVA_NIX_TEST_PASTA" "$suite" --build-users-root "$NOVA_NIX_TEST_SANDBOX_HELPER" "$NOVA_NIX_TEST_BUSYBOX" /nova-nix-build-users nixbld
 
       # A multi-user install: root's daemon keeps /nix/store at the default
       # address, with the build users the step before made, and the runner's

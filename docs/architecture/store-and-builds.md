@@ -209,7 +209,19 @@ namespaces, with a root holding only the closure of its inputs, the
 paths `sandbox-paths` binds and its build directory. It gets a network
 namespace with nothing but loopback unless the derivation is
 fixed-output, since a fixed-output build is checked by its hash and a
-download needs the network. On macOS a profile of macOS's sandbox holds
+download needs the network. A fixed-output build shares the host's
+network namespace, as upstream's does, unless `pasta-path` names the
+`pasta` program, from passt. It then gets a namespace of its own too,
+which `pasta` connects to the host's network: the build reaches what a
+process of `pasta`'s user reaches, through the sockets `pasta` opens for
+it, its `/etc/resolv.conf` names `pasta`'s DNS forwarders in place of
+the host's nameservers, and nothing else of the host's namespace is in
+reach, the abstract Unix sockets of host processes among it, nor can a
+host process reach the build's. The helper starts `pasta` as the build's
+user once the namespaces are made, runs the builder once `pasta` has
+configured its interface, and ends `pasta` with the build. Where the host
+has no `/dev/net/tun` for `pasta`, such a build reaches no network at
+all. On macOS a profile of macOS's sandbox holds
 the build to reading its inputs and `sandbox-paths`, writing its outputs
 and build directory, and reaching the network only when it is
 fixed-output or asks for local networking.
@@ -259,8 +271,8 @@ protections, in the sandbox or out of it:
   place.
 - Where the kernel's Landlock can refuse it, from Linux 6.12, it cannot
   connect to the abstract Unix sockets of processes outside the build,
-  which a fixed-output or unsandboxed build otherwise shares a network
-  namespace with. An unsandboxed build with `allow-new-privileges` set goes
+  which an unsandboxed build, or a fixed-output one without `pasta-path`,
+  otherwise shares a network namespace with. An unsandboxed build with `allow-new-privileges` set goes
   without this, unless nova-nix runs as root.
 - It has the personality of the derivation's system, 32-bit for an
   `i686-linux` one on x86_64, and its addresses are not randomised.
