@@ -82,9 +82,10 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Nix.Eval.CanonPath (canonPathValue)
+import Nix.Eval.CanonPath (canonPathValue, canonPathValueOn, isDriveOn)
 import Nix.ExperimentalFeature (FeatureSet, noFeatures)
 import Nix.Fetch.FileUrl (FileRead (..), fileUrlRead, fragmentStart, isNetworkPath, percentDecodedBytes, queryStart)
+import Nix.Host (Host (..), currentHost)
 import Nix.Store.Path (StoreDir, defaultStoreDirText, isAsciiLetter, qualifyPathText, storeDirDrive)
 import Numeric (readHex)
 import qualified System.Info
@@ -236,26 +237,26 @@ windowsLinkTargetJoins target = not (windowsVolumeTarget target || any (`BS.isPr
 windowsVolumeTarget :: ByteString -> Bool
 windowsVolumeTarget = BS.isPrefixOf "Volume{"
 
--- | A canonical path's components: the root has none, and a Windows
--- drive designator is the first one.
-pathComponents :: Text -> [Text]
-pathComponents = filter (not . T.null) . T.splitOn "/" . canonPathValue
+-- | A canonical path's components on a host ('canonPathValueOn'): the
+-- root has none, and on Windows a drive designator is the first one.
+pathComponents :: Host -> Text -> [Text]
+pathComponents host = filter (not . T.null) . T.splitOn "/" . canonPathValueOn host
 
--- | The canonical text of a component list, inverse of 'pathComponents'.
-joinComponents :: [Text] -> Text
-joinComponents components = case components of
+-- | The canonical text of a component list on a host, inverse of
+-- 'pathComponents': a first component that is a drive on the host
+-- ('isDriveOn') leads the path, and any other is a name below the root,
+-- as @C:@ always is on POSIX.
+joinComponents :: Host -> [Text] -> Text
+joinComponents host components = case components of
   (drive : rest)
-    | isDriveDesignator drive -> drive <> "/" <> T.intercalate "/" rest
+    | isDriveOn host drive -> drive <> "/" <> T.intercalate "/" rest
   _ -> "/" <> T.intercalate "/" components
 
--- | Whether a component is a Windows drive designator, @X:@.
-isDriveDesignator :: Text -> Bool
-isDriveDesignator d = T.length d == driveDesignatorLength && T.isSuffixOf ":" d
-
 -- | A canonical path's components as the bytes a walk carries: the
--- UTF-8 of 'pathComponents'.
+-- UTF-8 of 'pathComponents' on the host this binary runs on, whose
+-- paths the allowed prefixes hold.
 textComponents :: Text -> [ByteString]
-textComponents = map TE.encodeUtf8 . pathComponents
+textComponents = map TE.encodeUtf8 . pathComponents currentHost
 
 -- | The components of a path a walk carries, 'pathComponents' over its
 -- bytes.  Nothing is collapsed: a walk meets @.@ and @..@ itself.
@@ -281,21 +282,31 @@ isDriveBytes component = case BS8.unpack component of
 driveDesignatorLength :: Int
 driveDesignatorLength = 2
 
--- | Whether a path's text is rooted: a leading @/@, or a drive designator
--- (a canonical Windows path value spells @C:/...@).  The gates refuse
--- anything else, since a relative path would be checked against one
--- location and opened at another.  A leading @/@ with no drive is fixed
--- in place too: on Windows it names the store directory's drive
+-- | Whether a path's text is rooted on a host: a leading @/@, or on
+-- Windows a drive designator and a @/@ (a canonical Windows path value
+-- spells @C:/...@).  On POSIX only a leading @/@ roots a path, as
+-- upstream takes a string for an absolute path only when it starts with
+-- one, so @C:/x@ is relative there.  The gates refuse anything else,
+-- since a relative path would be checked against one location and
+-- opened at another.  A leading @/@ with no drive is fixed in place too:
+-- on Windows it names the store directory's drive
 -- ('Nix.Store.Path.qualifyPathText'), which the gates check and the
 -- reads open.
-isAbsolutePath :: Text -> Bool
-isAbsolutePath path = T.isPrefixOf "/" path || leadsWithDrive path
+isAbsolutePath :: Host -> Text -> Bool
+isAbsolutePath host path = T.isPrefixOf "/" path || leadsWithDrive host path
 
--- | Whether a path's text begins with a drive designator and a @/@.
-leadsWithDrive :: Text -> Bool
-leadsWithDrive path = case T.unpack (T.take (driveDesignatorLength + 1) path) of
-  [letter, ':', '/'] -> isAsciiLetter letter
-  _ -> False
+-- | Whether a path's text begins with a drive designator on a host
+-- ('isDriveOn') and a @/@.
+leadsWithDrive :: Host -> Text -> Bool
+leadsWithDrive host path = isDriveOn host drive && T.isPrefixOf "/" afterDrive
+  where
+    (drive, afterDrive) = T.splitAt driveDesignatorLength path
+
+-- | The host whose drives a store directory's paths are read with: a
+-- store on a drive is a Windows one, and any other a POSIX one
+-- ('storeDirDrive').
+storeDirHost :: StoreDir -> Host
+storeDirHost storeDir = maybe PosixHost (const WindowsHost) (storeDirDrive storeDir)
 
 -- ---------------------------------------------------------------------------
 -- Walking a path's symlinks
@@ -484,24 +495,25 @@ restartedAt rules link target = case (rules, link) of
 -- | The symlink upstream's accessor refuses above a path it lstats or
 -- reads the link of in place: it opens the directory above the path
 -- with no symlink on the way (@PosixDirectorySourceAccessor::openParent@
--- in posix-source-accessor.cc at 2.36.0).  Given whether an ancestor is
--- a link, the answer is the directory above the path and the first of
--- its ancestors, from the root, that is one, or 'Nothing' when none is.
--- The ancestors are those below the root, a Windows path's from its
--- drive's root.  For a path in the store the canonical store directory
--- and its ancestors are not asked about ('storeRootPrefix'): upstream's
--- store accessor has the store directory for its root and looks only
--- beneath it.
-symlinkedAncestor :: (Monad m) => (Text -> m Bool) -> Text -> m (Maybe (Text, Text))
-symlinkedAncestor isLink path = case unsnoc ancestors of
+-- in posix-source-accessor.cc at 2.36.0).  Given the host whose path it
+-- is and whether an ancestor is a link, the answer is the directory
+-- above the path and the first of its ancestors, from the root, that is
+-- one, or 'Nothing' when none is.  The ancestors are those below the
+-- root, a Windows path's from its drive's root ('joinComponents').  For
+-- a path in the store the canonical store directory and its ancestors
+-- are not asked about ('storeRootPrefix'): upstream's store accessor has
+-- the store directory for its root and looks only beneath it.
+symlinkedAncestor :: (Monad m) => Host -> (Text -> m Bool) -> Text -> m (Maybe (Text, Text))
+symlinkedAncestor host isLink path = case unsnoc ancestors of
   Nothing -> pure Nothing
   Just (_, parent) -> do
     link <- firstLink ancestors
     pure ((,) parent <$> link)
   where
-    components = pathComponents path
-    ancestors = filter beneathRoot [joinComponents (take n components) | n <- [1 .. length components - 1]]
-    beneathRoot ancestor = not (storeRootPrefix (textComponents path) (textComponents ancestor))
+    components = pathComponents host path
+    ancestors = [joinComponents host prefix | n <- [1 .. length components - 1], let prefix = take n components, beneathRoot prefix]
+    beneathRoot prefix = not (storeRootPrefix (utf8 components) (utf8 prefix))
+    utf8 = map TE.encodeUtf8
     firstLink [] = pure Nothing
     firstLink (ancestor : deeper) = do
       found <- isLink ancestor
@@ -674,7 +686,7 @@ uriAccess storeDir policy allowed uri
       Just (Right file) -> case TE.decodeUtf8' (frPath file) of
         Right path
           | onDrives && isNetworkPath (frPath file) -> Left (forbiddenPathMessage policy path)
-          | isAbsolutePath path -> pathAccess path
+          | isAbsolutePath (storeDirHost storeDir) path -> pathAccess path
         _ -> Left (forbiddenUriMessage uri)
       _ -> Right ()
     onDrives = isJust (storeDirDrive storeDir)
@@ -707,12 +719,12 @@ fileUrlPath storeDir url = T.stripPrefix fileUrlPrefix url >>= located . T.takeW
       if T.null decoded
         then Nothing
         else Just (qualifyPathText storeDir (fromDrive decoded))
-    onDrives = isJust (storeDirDrive storeDir)
+    storeHost = storeDirHost storeDir
     fromDrive path = case T.stripPrefix "/" path of
-      Just afterRoot | onDrives && leadsWithDrive afterRoot -> afterRoot
+      Just afterRoot | leadsWithDrive storeHost afterRoot -> afterRoot
       _ -> path
     localPart spelled
-      | onDrives && leadsWithDrive spelled = Just spelled
+      | leadsWithDrive storeHost spelled = Just spelled
       | otherwise = case T.break (== '/') spelled of
           (authority, path) | T.null authority -> Just path
           _ -> Nothing
@@ -736,7 +748,7 @@ fileUrlParses storeDir url = maybe False parses (T.stripPrefix fileUrlPrefix url
             && spelledIn queryChar [] (T.drop 1 query)
             && spelledIn queryChar [] (T.drop 1 fragment)
     pathOf spelled
-      | isJust (storeDirDrive storeDir) && leadsWithDrive spelled = Just spelled
+      | leadsWithDrive (storeDirHost storeDir) spelled = Just spelled
       | otherwise = case T.break (== '/') spelled of
           (authority, path) | T.null authority -> Just path
           _ -> Nothing
