@@ -256,16 +256,14 @@ baseEnvNames =
         "__appendContext"
       ]
 
--- | The names upstream's @derivation@ wrapper (primops/derivation.nix at
--- 2.24.9) brings that nothing above interns, in the order its parser
--- interns them (the grammar actions of parser.y): @strict@ and @drvAttrs@
+-- | The names upstream's @derivation@ wrapper brings that nothing above
+-- interns, in the order its parser interns them: @strict@ and @drvAttrs@
 -- from its first binding, @commonAttrs@ and @outputsList@ from its second,
 -- @x@ from that binding's @x: x.value@, then @outputToAttrListElement@.
 -- Every other name the wrapper reads is a static symbol or one the base
--- environment installs.  @createBaseEnv@ evaluates the file once it has
--- installed everything (primops.cc).  This evaluator's own wrapper
--- ("Nix.Builtins") names its values with these names, so compiling it
--- interns none.
+-- environment installs.  Upstream evaluates the wrapper once it has
+-- installed everything.  This evaluator's own wrapper ("Nix.Builtins")
+-- names its values with these names, so compiling it interns none.
 derivationWrapperNames :: [Text]
 derivationWrapperNames =
   [ "strict",

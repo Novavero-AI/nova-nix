@@ -189,20 +189,20 @@ targetNixVersion = "2.24.9"
 -- forcing a derivation to WHNF forces the argument set and @outputs@ with
 -- each name in it, and none of the other attributes.
 --
--- The text is upstream's wrapper byte for byte, comments and blank
--- lines included, because what a program can observe of the wrapper is
--- what that text does: the formals, which @functionArgs@ shows, and the
--- name the @\@@ binds, which @toXML@ shows too; @outputs@ forced by @map@,
--- then @head@, then @listToAttrs@ over every name, which decides the error
--- a malformed list raises; the arguments' own values in the result, which
--- @==@ shows for a function: it forces both sides, then takes one value as
--- equal to itself; and the position of the function and of each attribute
--- it defines, which @unsafeGetAttrPos@ and @--xml@ show.  An output's set is one value in
--- @all@, under its name and as the result, and each output has a
--- @drvPath@ of its own.  Its identifiers are upstream's (@strict@,
--- @commonAttrs@, @outputsList@, @outputToAttrListElement@ and @x@), which the evaluator interns as it
--- starts ("Nix.Eval.StartupSymbols"), so compiling it interns no name,
--- wherever in an evaluation it compiles.
+-- The text is upstream Nix's wrapper byte for byte, comments and blank
+-- lines included, as NOTICE credits, because what a program can observe of
+-- the wrapper is what that text does: the formals, which @functionArgs@
+-- shows, and the name the @\@@ binds, which @toXML@ shows too; @outputs@
+-- forced by @map@, then @head@, then @listToAttrs@ over every name, which
+-- decides the error a malformed list raises; the arguments' own values in
+-- the result, which @==@ shows for a function: it forces both sides, then
+-- takes one value as equal to itself; and the position of the function and
+-- of each attribute it defines, which @unsafeGetAttrPos@ and @--xml@ show.
+-- An output's set is one value in @all@, under its name and as the result,
+-- and each output has a @drvPath@ of its own.  Its identifiers (@strict@,
+-- @commonAttrs@, @outputsList@, @outputToAttrListElement@ and @x@) are
+-- interned as the evaluator starts ("Nix.Eval.StartupSymbols"), so
+-- compiling it interns no name, wherever in an evaluation it compiles.
 derivationWrapperSource :: ByteString
 derivationWrapperSource =
   BC.unlines
@@ -286,10 +286,9 @@ derivationWrapperScope = do
 
 -- | The @derivation@ constant: the wrapper lambda closed over
 -- 'derivationWrapperScope'.  One value bound in both the root scope and
--- @builtins@ of the base environment it is made for, as upstream's
--- @addConstant@ binds it.  The source is a constant, so it warns of
--- nothing and a parse failure is a defect in this module, raised as one
--- while the environment is assembled.
+-- @builtins@ of the base environment it is made for, as upstream binds it.
+-- The source is a constant, so it warns of nothing and a parse failure is a
+-- defect in this module, raised as one while the environment is assembled.
 derivationWrapper :: (MonadCData m) => m Thunk
 derivationWrapper = do
   scope <- derivationWrapperScope
@@ -299,10 +298,9 @@ derivationWrapper = do
     Right parsed -> cheapThunk env (parsedExpr parsed)
     Left err -> cdataIO (cInvariantViolated "derivationWrapper" ("the derivation wrapper does not parse: " ++ show err))
 
--- | Upstream's @imported-drv-to-derivation.nix@ at 2.36.0, which
--- @import@ applies to the set it makes of a store derivation
--- (@derivationToValue@ in primops.cc) to give the derivation's first
--- output's set, as @derivation@ gives it.
+-- | The function @import@ applies to the set it makes of a store
+-- derivation, to give the derivation's first output's set, as @derivation@
+-- gives it.  The text is upstream Nix's, byte for byte, as NOTICE credits.
 importedDrvSource :: ByteString
 importedDrvSource =
   BC.unlines
@@ -335,10 +333,10 @@ importedDrvSource =
       "(builtins.head outputsList).value"
     ]
 
--- | Where that source is: upstream evaluates it as the file
--- @imported-drv-to-derivation.nix@ of its internal accessor
--- (@importedDrvToDerivation@, eval.cc at 2.36.0), and a position in it
--- reports that file, as its path there.
+-- | Where that source is: upstream Nix evaluates the expression as a file
+-- of this name, and a position in it reports that name as its path, so a
+-- position in it here does too, as one in a file of that name at the root
+-- of the file system.
 importedDrvOrigin :: SourceOrigin
 importedDrvOrigin = SourceFile "/imported-drv-to-derivation.nix"
 
