@@ -189,11 +189,13 @@ testStoreChoice = do
                 (["print-dev-env", "--expr", "1"], SettingFlag),
                 (["profile", "add", "--expr", "1"], SettingFlag),
                 (["profile", "remove", "hello"], SettingFlag),
+                (["store", "add", "file"], SettingFlag),
                 (["eval", "--expr", "1"], ValueFlag),
                 (["instantiate", "--expr", "1"], ValueFlag),
                 (["build", "--expr", "1"], ValueFlag),
                 (["profile", "list"], ValueFlag),
-                (["store", "gc"], ValueFlag)
+                (["store", "gc"], ValueFlag),
+                (["store", "add-fixed", "sha256", "file"], ValueFlag)
               ]
           ],
       runTest "auto opens the store when it can be written, goes through the daemon when it cannot and the socket is there, and asks nothing for a store named" $

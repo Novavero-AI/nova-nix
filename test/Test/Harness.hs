@@ -702,7 +702,8 @@ testSessionStore storeDir = ReadWriteSession (eachOpening (defaultBuildConfig st
 eachOpening :: BuildConfig -> StoreOps IO
 eachOpening config =
   StoreOps
-    { soQueries =
+    { soOpen = withLocalStore testLogger config soOpen,
+      soQueries =
         StoreQueries
           { sqValidPaths = \paths -> withLocalStore testLogger config (\ops -> sqValidPaths (soQueries ops) paths),
             sqReferences = \path -> withLocalStore testLogger config (\ops -> sqReferences (soQueries ops) path),
@@ -710,6 +711,7 @@ eachOpening config =
           },
       soAddEvalObjects = \objects -> withLocalStore testLogger config (`soAddEvalObjects` objects),
       soAddSourceTree = \name refs entry -> withLocalStore testLogger config (\ops -> soAddSourceTree ops name refs entry),
+      soAddSource = \add -> withLocalStore testLogger config (`soAddSource` add),
       soBuild = \requests -> withLocalStore testLogger config (`soBuild` requests),
       soEnsurePath = \path -> withLocalStore testLogger config (`soEnsurePath` path),
       soCheck = \drvPath outputs -> withLocalStore testLogger config (\ops -> soCheck ops drvPath outputs),
@@ -1474,9 +1476,11 @@ evalAndBuild storeDir source = do
 unexpectedOps :: StoreOps IO
 unexpectedOps =
   StoreOps
-    { soQueries = StoreQueries {sqValidPaths = \_ -> pure Set.empty, sqReferences = \_ -> pure (Right Set.empty), sqValidDerivers = \_ -> pure (Right (Derivers Set.empty))},
+    { soOpen = pure (),
+      soQueries = StoreQueries {sqValidPaths = \_ -> pure Set.empty, sqReferences = \_ -> pure (Right Set.empty), sqValidDerivers = \_ -> pure (Right (Derivers Set.empty))},
       soAddEvalObjects = \_ -> pure (Left (untracedRefusal "an add no test asked for")),
       soAddSourceTree = \_ _ _ -> pure (Left (untracedRefusal "a tree no test asked for")),
+      soAddSource = \_ -> pure (Left (untracedRefusal "an object no test asked for")),
       soBuild = \requests -> pure (Left (BuildStop ("a build no test asked for: " <> T.pack (show requests)) 1)),
       soEnsurePath = \path -> pure (Left (BuildStop ("an ensure no test asked for: " <> T.pack (show path)) 1)),
       soCheck = \_ _ -> pure (Left (BuildStop "a check no test asked for" 1)),

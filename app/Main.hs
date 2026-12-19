@@ -32,7 +32,7 @@ import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BC
 import Data.Char (isDigit)
 import Data.Either (fromRight)
-import Data.Foldable (traverse_)
+import Data.Foldable (for_, traverse_)
 import Data.IORef (readIORef)
 import Data.Int (Int32)
 import Data.List (find, intercalate, mapAccumL, sort)
@@ -95,6 +95,7 @@ import Nix.Cli.Args
     RemoveMatcher (..),
     RemoveSelection (..),
     ShownDerivations (..),
+    StoreAddArgs (..),
     Target (..),
     TrustFormat (..),
     ValueOutput (..),
@@ -155,7 +156,8 @@ import Nix.Daemon.Listen
 import Nix.Daemon.LocalStore (newServedStore, serveLocal)
 import Nix.Daemon.Ops (ClientSettings (..), builderAccountFor, serviceBuilderAccount)
 import Nix.Daemon.Protocol
-  ( GCResult (..),
+  ( ContentAddressMethod (..),
+    GCResult (..),
     Verbosity (..),
     Version (..),
     featureRealisationWithPath,
@@ -311,6 +313,7 @@ import Nix.Eval.Types (clistThunks, mkStrBytes, mkThunkBc)
 import Nix.ExperimentalFeature (addFeatures, featureSetWarnings, parseFeatures)
 import Nix.Fetch.CacheHome (lazyDownloadCache)
 import Nix.Flake.Registry (RegistrySource (..), globalRegistrySource)
+import Nix.Hash (FileIngestionMethod, parseHashAlgo)
 import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
 import Nix.Json (Json, renderJson)
@@ -410,6 +413,7 @@ import Nix.Push
 import Nix.Push.Directory (DirectoryPush (..), PushTarget (..), pushTarget, pushToDirectory)
 import Nix.Push.Source (PushSource (..), localPushSource)
 import Nix.Realise (BuildMode (..), ordinaryFailureStatus, statusExitCode)
+import Nix.Refusal (refusalText)
 import Nix.SearchPath
   ( LookupPathSources (..),
     NixPathFlag (..),
@@ -439,7 +443,9 @@ import Nix.Store
     useStoreFileMask,
   )
 import Nix.Store.Access (CheckedFor (..), ConfigFileRead (..), ConfigPlace (..), checkServiceBinary, configFileName, probeStoreWriting, readConfigFileChecked, sameDirectory, sidText)
+import Nix.Store.CaseSensitive (processCaseHack)
 import Nix.Store.DB (metaDirName)
+import Nix.Store.Import (SourceAdd, SourceMethod (..), SourceRead (..), readSourceAdd, sourceAddPath)
 import Nix.Store.Ops
   ( Derivers (..),
     EvalObjects (..),
@@ -666,6 +672,9 @@ main = withUtf8Console $ \console -> do
     CmdTrust target attrPath format layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> trustCommand config opts store openings dataDir target path format layout
     CmdDerivationShow target attrPath shown layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> derivationShowCommand config opts store openings dataDir target path shown layout
     CmdPush pushArgs -> chosenStore >>= \store -> pushCommand config opts store pushArgs
+    CmdStoreAdd (Left refusal) -> failError (refusalText (ncExperimentalFeatures config) refusal)
+    CmdStoreAdd (Right addArgs) -> chosenStore >>= \store -> storeAddCommand config opts store addArgs
+    CmdStoreAddFixed ingestion algo paths -> chosenStore >>= \store -> storeAddFixedCommand config opts store ingestion algo paths
     CmdStoreDelete paths -> chosenStore >>= \store -> storeDeleteCommand config opts store paths
     CmdStoreGc printRoots -> chosenStore >>= \store -> storeGcCommand config opts store printRoots
     CmdStoreOptimise -> chosenStore >>= storeOptimiseCommand config opts
@@ -2543,6 +2552,89 @@ storeOptimiseCommand config opts store = do
     DaemonCommandStore address dir assigned storeSetting ->
       withDaemonCollector (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) colOptimise
         >>= either (failWith . ("store optimise: " <>)) pure
+
+-- | Add the file system object at a path to the store, as @nix store add@
+-- does, and print its store path once it is added: under the method and
+-- the algorithm the parser read, and the name @--name@ gives or the path's
+-- last component ('readSourceAdd'), which refuses what it cannot add in
+-- the order upstream does.  The store is opened before the object is
+-- read, as upstream's command opens its store before it runs, so a store
+-- that cannot be opened is refused first ('soOpen'), with @--dry-run@
+-- too, though the path needs only the store's directory.  With
+-- @--dry-run@ the path is printed and nothing added, and the archive is
+-- read only for the path, as upstream's dry run reads it.  A path added
+-- is optimised under @auto-optimise-store@ ('addConfigFor').  A store
+-- directory upstream Nix's database also manages is refused before
+-- anything is read, when an add opens it directly.
+storeAddCommand :: NixConfig -> CliOpts -> CommandStore -> StoreAddArgs -> IO ()
+storeAddCommand config opts store args = do
+  when (changes == MakeChanges) (refuseUpstreamManaged "store add" store)
+  added <- withCommandStore store config opts (pure . addConfigFor config opts) $ \ops -> do
+    soOpen ops
+    source <- absoluteSource (addArgPath args)
+    object <- readSourceAdd processCaseHack readFor (T.pack (fromMaybe (takeFileName (addArgPath args)) (addArgName args))) (addArgMethod args) (addArgHashAlgo args) source >>= either (failError . refusalText (ncExperimentalFeatures config)) pure
+    case changes of
+      DryRun -> pure ()
+      MakeChanges -> soAddSource ops object >>= either (failWith . refusalReport) pure
+    pure object
+  printAddedPath store added
+  where
+    changes = addArgChanges args
+    -- What the object is read for: to be added, or with --dry-run only for
+    -- the store path an add would make.
+    readFor = case changes of
+      MakeChanges -> ReadToAdd
+      DryRun -> ReadForPath
+
+-- | Add the file system object at each path to the store, as
+-- @nix-store --add-fixed@ does, in order, and print each store path once
+-- it is added: under the algorithm the command line names, hashing the
+-- bytes of a file, or with @--recursive@ the NAR, and named for the
+-- path's last component, the separators after it dropped
+-- ('readSourceAdd').  The store is opened first, as @nix-store@ opens its
+-- store before it runs an operation, so a store that cannot be opened is
+-- refused before the algorithm is read ('soOpen'), and the algorithm is
+-- read before any path, as upstream reads it.  The first that is refused
+-- stops the command.  A path added is optimised under
+-- @auto-optimise-store@ ('addConfigFor').  A store directory upstream
+-- Nix's database also manages is refused before anything is read, when
+-- the store is opened directly.
+storeAddFixedCommand :: NixConfig -> CliOpts -> CommandStore -> FileIngestionMethod -> String -> [String] -> IO ()
+storeAddFixedCommand config opts store ingestion rawAlgo rawPaths = do
+  refuseUpstreamManaged "store add-fixed" store
+  withCommandStore store config opts (pure . addConfigFor config opts) $ \ops -> do
+    soOpen ops
+    algo <- either (failError . refusalText features) (const (pure (T.pack rawAlgo))) (parseHashAlgo (T.pack rawAlgo))
+    for_ rawPaths $ \raw -> do
+      source <- absoluteSource raw
+      added <- readSourceAdd processCaseHack ReadToAdd (T.pack (takeFileName (dropTrailingPathSeparator raw))) (AddressedBy (FixedMethod ingestion)) algo source >>= either (failError . refusalText features) pure
+      soAddSource ops added >>= either (failWith . refusalReport) pure
+      printAddedPath store added
+  where
+    features = ncExperimentalFeatures config
+
+-- | The build configuration an add of a file system object runs under,
+-- for the store's directory: the defaults, but for whether the store
+-- optimises each path it adds, which @auto-optimise-store@ says
+-- ('settingsAutoOptimise'), as upstream's local store optimises a path it
+-- adds.  Through a daemon, the daemon's store optimises what it adds as
+-- its settings say.
+addConfigFor :: NixConfig -> CliOpts -> StoreDir -> BuildConfig
+addConfigFor config opts dir = (defaultBuildConfig dir) {bcAutoOptimise = settingsAutoOptimise (cliSettings opts config)}
+
+-- | A path argument made absolute against the working directory and
+-- collapsed without reading a link, as upstream makes absolute a path it
+-- adds ('absolutePath').
+absoluteSource :: FilePath -> IO FilePath
+absoluteSource raw = do
+  path <- OP.encodeFS raw
+  cwd <- OsDir.getCurrentDirectory
+  OP.decodeFS (absolutePath cwd path)
+
+-- | Print the store path an add made, under the store's directory, as a
+-- build's output is printed.
+printAddedPath :: CommandStore -> SourceAdd -> IO ()
+printAddedPath store added = toStdout (TIO.putStrLn (T.pack (storePathToFilePath (commandStoreDir store) (sourceAddPath added))))
 
 -- ---------------------------------------------------------------------------
 -- The daemon

@@ -158,7 +158,7 @@ import qualified Data.Text.Encoding as TE
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), caAlgo, caDigest, caMethod, contentAddressFromParts)
 import Nix.Derivation (Derivation (..), readStoredDerivation, toATerm)
 import Nix.ExperimentalFeature (noFeatures)
-import Nix.Hash (FileIngestionMethod (..), fixedOutputReferences, makeFixedOutputPath, makeFixedOutputPathWithReferences, makeStorePath, makeTextPath, sha256Digest)
+import Nix.Hash (FileIngestionMethod (..), fixedOutputReferences, makeFixedOutputPath, makeFixedOutputPathWithReferences, makeStorePath, makeTextPath, sha256Algo, sha256Digest)
 import Nix.HostPath (asciiPath)
 import Nix.Key (SecretKey, addSignatures)
 import Nix.Logger (Level (..), Logger, logTextAt)
@@ -673,11 +673,6 @@ writeDrv store drv sp = do
 -- is: the SHA-256 of its bytes under the text method.
 textAddress :: BS.ByteString -> Maybe ContentAddress
 textAddress = contentAddressFromParts TextMethod sha256Algo . sha256Digest
-
--- | The algorithm every content address nova-nix makes a path from hashes
--- with.
-sha256Algo :: Text
-sha256Algo = "sha256"
 
 -- | A @.drv@'s references: its input sources and input @.drv@ paths -
 -- the same set upstream records when writing a derivation to the store.

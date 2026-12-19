@@ -97,7 +97,7 @@ import Nix.DependencyGraph (DepNode (..))
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), currentPlatform, drvFile, drvFileATerm, drvFileDerivation, drvFilePath, inputAddressed, toATerm)
 import Nix.Eval (NixValue (..), unrestrictedPolicy)
 import Nix.Eval.IO (EvalState (..), SessionStore (..), newEvalStateWith, sourceCopies)
-import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest)
+import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Algo, sha256Digest)
 import Nix.Host (currentHost)
 import Nix.Key (SecretKey, ed25519SeedBytes)
 import Nix.Logger (ActivityStart (..), Logger, plainLogger)
@@ -107,8 +107,11 @@ import Nix.Push (PushCompression (..), PushSummary (..))
 import Nix.Push.Directory (DirectoryPush (..), pushToDirectory)
 import Nix.Push.Source (PushSource (..), PushedPath (..), localPushSource)
 import Nix.Realise (ClosureOutcome (..))
+import Nix.Refusal (Refusal (..))
 import Nix.Store (GcRoot (..), LeaseLost (..), LockPlacement (..), PathRegistration (..), Store (..), UnusedLinks (..), addToStore, canonicalizeMetadata, closeStore, deleteStorePaths, drvReferences, findRoots, gcLockFilePath, gcRootsDir, isValid, lockPlacement, openDaemonStore, openStore, pathLockFilePath, prepareLockDirectory, queryReferences, registerPath, registrationFor, specificStillAliveMessage, storeEntryName)
+import Nix.Store.CaseSensitive (processCaseHack)
 import Nix.Store.DB (RegistrationTime (..), Ultimate (..))
+import Nix.Store.Import (SourceMethod (..), SourceRead (..), readSourceAdd, sourceAddPath)
 import Nix.Store.Ops (Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), madeAnotherPath, withLocalStore)
 import Nix.Store.Optimise (fileNames)
 import Nix.Store.Path (StoreDir (..), StoreWriteMode (..), badStorePathText, defaultStoreDir, parseStorePath, storePathBasename, storePathToFilePath, storePathToText)
@@ -394,6 +397,7 @@ fakeDaemonStore narHash pathFor state =
       Ops.dsQueryPathInfo = \_ path -> do
         modifyIORef' state (\held -> held {heldCalls = heldCalls held ++ [InfoQueried path]})
         Right . Map.lookup path . heldValid <$> readIORef state,
+      Ops.dsIsValidPath = \_ path -> Right . Map.member path . heldValid <$> readIORef state,
       Ops.dsQueryAllValidPaths = \_ -> Right . Map.keysSet . heldValid <$> readIORef state,
       Ops.dsQueryValidDerivers = \_ path -> Right . Map.findWithDefault Set.empty path . heldDerivers <$> readIORef state,
       Ops.dsQuerySubstitutablePaths = \_ paths -> do
@@ -621,7 +625,7 @@ testDaemonStoreIO :: IO [Bool]
 testDaemonStoreIO = do
   putStrLn "daemon/client-store-sessions"
   sockets <- socketTests
-  memory <- withNarHash "daemon/client-store-sessions" (\narHash -> concat <$> sequence [memoryTests narHash, unreadableTests narHash, pushTrustTests narHash])
+  memory <- withNarHash "daemon/client-store-sessions" (\narHash -> concat <$> sequence [memoryTests narHash, unreadableTests narHash, walkRefusalTests narHash, pushTrustTests narHash])
   served <- servedTests
   collection <- collectionTests
   gating <- gatingTests
@@ -1607,6 +1611,48 @@ unreadableTests narHash
                         `andThen` assertEqual "left behind" False left
                 ]
         (copy, other) -> sequence [runTest "an unreadable source can be set up" (Fail ("expected two source trees, got: " <> T.pack (show (copy, other))))]
+
+-- | An object read for an add that holds an entry the walk of its archive
+-- refuses in its own words, a FIFO, which upstream's dump refuses as of
+-- an unsupported type: the read refuses it with the walk's words, read to
+-- be added or for its path alone, and an object that comes to hold one
+-- after it is read is refused with them by the local store, which holds
+-- nothing of it, and by a store reached through a daemon, before anything
+-- is sent.
+walkRefusalTests :: Proto.NarHash -> IO [Bool]
+walkRefusalTests narHash
+  | onWindows = [] <$ putStrLn "  SKIP  Windows has no FIFO for an object read for an add to hold"
+  | otherwise = withScratch "nn-store-walk-refusal" $ \root -> do
+      let piped = root </> "piped"
+          later = root </> "later"
+          storeRoot = StoreDir (root </> "store")
+          readFor purpose source = readSourceAdd processCaseHack purpose (T.pack (takeFileName source)) (AddressedBy (Proto.FixedMethod NarIngestion)) sha256Algo source
+          unsupported path = "file '" <> T.pack path <> "' has an unsupported type"
+      Dir.createDirectoryIfMissing True piped
+      Proc.callProcess "mkfifo" [piped </> "pipe"]
+      Dir.createDirectoryIfMissing True later
+      BS.writeFile (later </> "file") "contents"
+      readLater <- readFor ReadToAdd later
+      case readLater of
+        Left refusal -> sequence [runTest "an object with no entry the walk refuses is read for an add" (Fail (T.pack (show refusal)))]
+        Right added -> do
+          Proc.callProcess "mkfifo" [later </> "pipe"]
+          sequence
+            [ runTestM "an object holding a FIFO is refused with the walk's words, read to be added or for its path alone" $ do
+                toAdd <- readFor ReadToAdd piped
+                forPath <- readFor ReadForPath piped
+                let refused = Left (Stated (unsupported (piped </> "pipe")))
+                pure (assertEqual "read to be added" refused (sourceAddPath <$> toAdd) `andThen` assertEqual "read for its path" refused (sourceAddPath <$> forPath)),
+              runTestM "the local store refuses an object that has come to hold a FIFO with the walk's words, and holds nothing of it" $ do
+                (refused, valid) <-
+                  withLocalStore quietLogger (defaultBuildConfig storeRoot) $ \ops ->
+                    (,) <$> soAddSource ops added <*> sqValidPaths (soQueries ops) (Set.singleton (sourceAddPath added))
+                pure (assertEqual "added" (Left (untracedRefusal (unsupported (later </> "pipe")))) refused `andThen` assertEqual "valid" Set.empty valid),
+              runTestM "a store through a daemon refuses an object that has come to hold a FIFO with the walk's words, and sends nothing" $ do
+                daemon <- newFakeDaemon narHash contentPath []
+                refused <- withDaemonStore (storeConfig storeRoot) (fakeConnector daemon) (`soAddSource` added)
+                pure (assertEqual "added" (Left (untracedRefusal (unsupported (later </> "pipe")))) refused)
+            ]
 
 -- | The name of the file in each source 'unreadableSource' makes.
 unreadableName :: FilePath
