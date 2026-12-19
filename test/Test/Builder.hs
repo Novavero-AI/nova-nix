@@ -1739,6 +1739,7 @@ testSandboxPure = do
          in foldr andThen Pass [assertEqual (TE.decodeLatin1 (Sandbox.windowsStageName stage)) (Right (Just (Sandbox.StatusRecord stage 1300 Nothing))) (Sandbox.parseStatus Sandbox.windowsStageName (Sandbox.windowsStageName stage <> " 1300 -1\n")) | stage <- [minBound .. maxBound]]
               `andThen` assertEqual "distinct names" (length names) (Set.size (Set.fromList names))
               `andThen` assertEqual "the probe's" (Right (Just (Sandbox.StatusRecord Sandbox.ProbePrivileges 1300 Nothing))) (Sandbox.parseStatus Sandbox.probeStageName "privileges 1300 -1\n")
+              `andThen` assertEqual "the probe's, of the helper's preparation" (Right (Just (Sandbox.StatusRecord Sandbox.ProbeInit 87 Nothing))) (Sandbox.parseStatus Sandbox.probeStageName "init 87 -1\n")
               `andThen` assertEqual "a Linux stage" (Left "the sandbox helper wrote a status that cannot be read: 'pivot 1 -1\n'") (Sandbox.parseStatus Sandbox.windowsStageName "pivot 1 -1\n"),
       -- A build directory another process holds open is left where it is, and
       -- the build's slot is set aside for it where it has one; the warning

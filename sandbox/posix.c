@@ -50,6 +50,11 @@ void posix_report_to(int fd)
     status_fd = fd;
 }
 
+int backend_init(void)
+{
+    return 0;
+}
+
 void backend_write_status(const char *bytes, size_t length)
 {
     while (length > 0) {

@@ -52,6 +52,17 @@ void status_fail(const char *stage, int error, long index) NO_RETURN;
 /* The backend a plan must be for; the core refuses a plan for another. */
 extern const enum plan_backend backend_plan;
 
+/* Prepare this process for either command, as the first thing main does,
+ * before it reads its command line.  Answers 0, or the error code of a
+ * preparation that failed, an errno value or on Windows a Win32 error,
+ * which main reports as a record of the stage "init", on standard output as
+ * every record is before backend_prepare_run, and ends the process.  On
+ * Windows it limits the directories this process loads a library from at
+ * run time to System32 and its executable's folder: it holds privileges
+ * that start a process as any account, so a library found in a directory
+ * another account can write would run with them. */
+int backend_init(void);
+
 /* Ready this process to run a builder, before the core reads the plan.
  * Once it answers 0 the status channel takes records, and nothing the
  * builder writes reaches it.  Answers -1 when there is no status channel,

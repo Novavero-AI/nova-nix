@@ -91,12 +91,14 @@ import System.IO.Unsafe (unsafePerformIO)
 import qualified System.Process as Proc
 #if defined(mingw32_HOST_OS)
 import Control.Monad (unless)
+import Data.Maybe (fromMaybe)
 import Nix.Builder.Sandbox (DarwinPath, ProfileFilter, SandboxBackend, SkeletonEntry (..), Unavailability (..), fallbackWarning, hostSandboxBackend, parseStatus, probeStageName, unavailabilityCause)
 import System.Directory (canonicalizePath)
+import System.FilePath (takeDirectory)
 import System.Process.Internals (ProcessHandle__ (..), withProcessHandle)
 import System.Win32.Event (wAIT_OBJECT_0, waitForSingleObject)
 #else
-import Data.Maybe (catMaybes)
+import Data.Maybe (catMaybes, fromMaybe)
 import GHC.IO.Exception (IOException (ioe_errno))
 import Nix.Builder.Sandbox (DarwinPath, PathFound (..), ProfileFilter, SandboxBackend, SkeletonEntry (..), Unavailability (..), darwinPathTarget, fallbackWarning, hostSandboxBackend, parseStatus, probeStageName, profileFilter)
 import qualified GHC.Foreign as GHC
@@ -168,10 +170,11 @@ sandboxAvailability helper = case (hostSandboxBackend, helper) of
 
 -- | Run the helper's probe, with no descriptor of this process past its
 -- standard ones, as a run of it starts ('closesInheritedDescriptors'), and
--- with no console, as a run of it has none ('runHelperWith').
+-- with no console and in the helper's own folder, as a run of it has
+-- ('runHelperWith', 'helperDirectory').
 probe :: FilePath -> IO (Either Unavailability FilePath)
 probe helper = do
-  ran <- try (Proc.readCreateProcessWithExitCode ((Proc.proc helper [helperProbeVerb]) {Proc.env = Just [], Proc.close_fds = closesInheritedDescriptors, Proc.detach_console = True}) "")
+  ran <- try (Proc.readCreateProcessWithExitCode ((Proc.proc helper [helperProbeVerb]) {Proc.cwd = helperFolder helper, Proc.env = Just [], Proc.close_fds = closesInheritedDescriptors, Proc.detach_console = True}) "")
   pure $ case ran of
     Left (failure :: IOException) -> Left (HelperUnrunnable (T.pack (show failure)))
     Right (ExitSuccess, "", _) -> Right helper
@@ -212,8 +215,10 @@ data HelperRun = HelperRun
   deriving (Eq, Show)
 
 -- | Run the helper over a builder, given the logger, the helper, the
--- plan, the directory it starts in, and the program and arguments it
--- runs.  It is spawned as a builder is ("Nix.Builder"), with its
+-- plan, the build directory, and the program and arguments it runs.  The
+-- helper starts in the build directory, except on Windows, where it starts
+-- in its own folder ('helperDirectory') and the plan alone says where the
+-- builder starts.  It is spawned as a builder is ("Nix.Builder"), with its
 -- protocol around it ("Nix.Builder.Sandbox"): an empty environment, so the
 -- loader reads no variable a derivation set; the plan on its standard
 -- input, which stays open after it as the lifeline the helper kills the
@@ -291,7 +296,7 @@ runHelperWith logger helper planFor workDir command =
   where
     spawnWith toLog =
       (Proc.proc helper (helperRunVerb : command))
-        { Proc.cwd = Just workDir,
+        { Proc.cwd = Just (helperDirectory helper workDir),
           Proc.env = Just [],
           Proc.std_out = Proc.CreatePipe,
           Proc.std_err = Proc.UseHandle toLog,
@@ -311,6 +316,28 @@ runHelperWith logger helper planFor workDir command =
           pure $ case written of
             Left (failure :: IOException) -> Left (T.pack (displayException failure))
             Right () -> Right ()
+
+-- | The directory a helper starts in, given the helper and the build
+-- directory.  On Windows it is the helper's own folder ('helperFolder').
+-- The builder starts in the build directory the plan names.  Elsewhere it
+-- is the build directory, which the builder inherits.
+helperDirectory :: FilePath -> FilePath -> FilePath
+helperDirectory helper workDir = fromMaybe workDir (helperFolder helper)
+
+-- | The folder a helper starts in where that is not the build directory: on
+-- Windows its own, which only administrators can change, and elsewhere none.
+-- The helper holds the privileges that start a process as any account.  A
+-- library that the system finds in none of the folders it looks in first is
+-- looked for last in the current directory, since the helper's empty
+-- environment leaves no @PATH@ to look in after it.  The build directory,
+-- which the slot owns, as the current directory would therefore let the slot
+-- plant a library the helper loads.
+helperFolder :: FilePath -> Maybe FilePath
+#if defined(mingw32_HOST_OS)
+helperFolder = Just . takeDirectory
+#else
+helperFolder _ = Nothing
+#endif
 
 -- | Close a handle whose reader may be gone, which can fail on the flush;
 -- the run is over either way.

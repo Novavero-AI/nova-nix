@@ -64,7 +64,7 @@ import Control.Monad (filterM, join, unless, void, when, (<=<))
 import Data.Bits (complement, (.&.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
-import Data.Char (chr, isDigit, ord)
+import Data.Char (chr, isDigit, ord, toLower)
 import Data.Either (isLeft)
 import Data.Foldable (traverse_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
@@ -120,7 +120,7 @@ import Numeric (showFFloat, showHex)
 import qualified System.Directory as Dir
 import System.Environment (getExecutablePath, lookupEnv, setEnv)
 import System.Exit (ExitCode (..), exitFailure, exitWith)
-import System.FilePath (takeDirectory, takeDrive, takeFileName, (</>))
+import System.FilePath (dropTrailingPathSeparator, takeDirectory, takeDrive, takeFileName, (</>))
 import System.IO (BufferMode (..), Handle, IOMode (..), hClose, hFlush, hSetBuffering, stderr, stdout, withBinaryFile)
 import System.IO.Error (ioeGetFileName)
 import qualified System.Info as SI
@@ -331,6 +331,9 @@ foreign import ccall unsafe "nova_test_attach_console"
 
 foreign import ccall unsafe "nova_test_descendant_privileges"
   c_descendant_privileges :: CWString -> CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_process_directory"
+  c_process_directory :: CULong -> CWString -> CULong -> IO CULong
 
 foreign import ccall unsafe "nova_test_stdout_value"
   c_stdout_value :: IO CULong
@@ -1747,6 +1750,26 @@ accountCheckList fixture checks one two =
         pure $
           assertEqual "the lifeline: started, helper ended, processes gone, exit" (True, True, True, Just (ExitFailure endedBuildExitCode)) lifeline
             `andThen` assertEqual "the helper terminated: started, helper ended, processes gone" (True, True, True) (dropExit terminated),
+      runTestM "while a build runs the helper's current directory is its own folder, which only administrators can change, and not the build directory, which the slot owns, and the builder's is the build directory" $ do
+        shared <- accountDirectory fixture one "directories"
+        let started = shared </> "started"
+            go = started <> ".go"
+            -- The same place, whatever the case or a trailing separator.
+            sameDirectory expected found = map toLower (dropTrailingPathSeparator expected) == map toLower (dropTrailingPathSeparator found)
+        withAsync (runBuilder fixture one id ["gated", started, go, "directory"]) $ \build -> do
+          running <- waitUntilWithin startWaitMicros (Dir.doesFileExist started)
+          listed <- descendantPrivileges
+          let helperIds = [pid | fields <- privilegeEntries listed, programNamed (takeFileName (fxHelper fixture)) fields, Just pid <- [readMaybe (T.unpack (entryId fields))]]
+          helperDirectories <- traverse processDirectory helperIds
+          BS.writeFile go ""
+          run <- wait build
+          let builderDirectory = BS8.unpack <$> logged "directory" run
+          pure $
+            assertEqual "the builder ran" True running
+              `andThen` assertEqual ("one helper ran, which the listing read " <> listed) 1 (length helperIds)
+              `andThen` assertEqual ("the helper's own folder is its current directory, which read " <> T.pack (show helperDirectories)) [True] (map (sameDirectory (takeDirectory (fxHelper fixture))) helperDirectories)
+              `andThen` assertEqual "the build directory is not the helper's" [False] (map (sameDirectory (slotBuildDir one)) helperDirectories)
+              `andThen` assertEqual "the builder's current directory is the build directory" (Just True) (sameDirectory (slotBuildDir one) <$> builderDirectory),
       runTestM "interrupting a run ends its build and sweeps the slot's account, a process of the account outside the build's job included" $ do
         shared <- accountDirectory fixture one "interrupted"
         let started = shared </> "started"
@@ -4666,6 +4689,19 @@ descendantPrivileges = allocaArray processListChars $ \text -> do
   succeeded "listing the privileges of the service's processes" =<< c_descendant_privileges text (fromIntegral processListChars)
   T.pack <$> peekCWString text
 
+-- | The current directory a process of the test service's account has when
+-- this reads it, as @nova_test_process_directory@ reads it from the process
+-- (the PEB's current directory): where it started, unless it has changed
+-- directory since.
+processDirectory :: CULong -> IO FilePath
+processDirectory pid = allocaArray directoryChars $ \text -> do
+  succeeded ("reading the current directory of process " <> show pid) =<< c_process_directory pid text (fromIntegral directoryChars)
+  peekCWString text
+
+-- | The room a directory's path is given: Windows' longest path.
+directoryChars :: Int
+directoryChars = 32768
+
 -- | The room a listing of an account's processes is given.
 processListChars :: Int
 processListChars = 4096
@@ -4780,6 +4816,7 @@ windowsSandboxBuilder operation = case operation of
   ["logon", name, password] -> do
     code <- logonCode (SlotAccount (T.pack name) (T.pack password))
     logLine ("result", T.pack (show code))
+  ["directory"] -> Dir.getCurrentDirectory >>= \directory -> logLine ("directory", T.pack directory)
   ["make-output"] -> do
     user <- wideResult c_token_user
     target <- lookupEnv "out"

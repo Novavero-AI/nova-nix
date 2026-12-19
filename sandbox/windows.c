@@ -24,6 +24,16 @@
  * one console host it starts is the pseudoconsole's, which serves the
  * builder, and it starts with both disabled.
  *
+ * The helper holds those privileges, so once it runs it loads libraries
+ * only from System32 and its own folder (backend_init), and it starts in its
+ * own folder, not in the build directory the slot owns.  The libraries it
+ * imports are loaded before backend_init runs, and one the system finds in
+ * none of the folders it looks in first is looked for last in the current
+ * directory, since the helper's empty environment leaves no PATH to look in
+ * after it: the build directory as the current directory would put that in
+ * the slot's hands.  The builder starts in the build directory the plan
+ * names.
+ *
  * The builder starts with an empty window station and desktop name, which
  * puts it on the window station Windows makes for its token's logon
  * session and that station's default desktop: a station of that logon
@@ -214,6 +224,17 @@ int backend_read_input(char *bytes, size_t length)
         got += read_now;
     }
     return 0;
+}
+
+/* The folders a library loaded without a full path is looked for in once
+ * this process has started: System32 and the folder this executable is in,
+ * which is where only administrators can write, and no folder the process
+ * is in or its PATH names. */
+int backend_init(void)
+{
+    return SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR)
+               ? 0
+               : (int)GetLastError();
 }
 
 /* The status channel is standard output as the helper was given it: the
