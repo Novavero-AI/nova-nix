@@ -7,14 +7,16 @@
 -- @SIGHUP@ ignored, as a program started under @nohup@ has it;
 -- @SIGCONT@, which continues a stopped process; and the signals upstream
 -- takes as an interrupt, which the daemon's tests send it.  And what the tests of a
--- builder's start read: a process's session, and a soft limit on core
--- dumps a builder would inherit.  Windows has no sessions,
+-- builder's start read: a process's session, a soft limit on core
+-- dumps a builder would inherit, and a descriptor numbered past the soft
+-- limit on open files, which a builder must not.  Windows has no sessions,
 -- pseudo-terminals, signals or such limits, so those answer that there is
 -- none there, or run the action as it is.
 module UserResources
   ( newSession,
     processSession,
     withCoreDumpsAllowed,
+    withDescriptorPastFileLimit,
     withPseudoTerminal,
     withUnixListener,
     withHangupIgnored,
@@ -33,13 +35,15 @@ import qualified System.Process as Proc
 
 #if !defined(mingw32_HOST_OS)
 import qualified Control.Exception as Exception
+import Data.Either (isRight)
 import Data.Foldable (traverse_)
-import System.Posix.IO (closeFd)
+import System.IO.Error (tryIOError)
+import System.Posix.IO (FdOption (CloseOnExec), OpenMode (ReadOnly), closeFd, defaultFileFlags, dupTo, openFd, queryFdOption)
 import System.Posix.Process (createSession, getProcessID)
-import System.Posix.Resource (Resource (ResourceCoreFileSize), ResourceLimit (..), ResourceLimits (..), getResourceLimit, setResourceLimit)
+import System.Posix.Resource (Resource (ResourceCoreFileSize, ResourceOpenFiles), ResourceLimit (..), ResourceLimits (..), getResourceLimit, setResourceLimit)
 import System.Posix.Signals (Handler (Ignore), installHandler, sigCONT, sigHUP, sigINT, sigTERM, signalProcess)
 import System.Posix.Terminal (getSlaveTerminalName, openPseudoTerminal)
-import System.Posix.Types (CPid (..))
+import System.Posix.Types (CPid (..), Fd (..))
 #endif
 
 -- | Start a session of the calling process's own, which takes it out of
@@ -78,6 +82,42 @@ withCoreDumpsAllowed action = do
   case hardLimit limits of
     ResourceLimitInfinity -> Just <$> Exception.bracket_ (setResourceLimit ResourceCoreFileSize limits {softLimit = ResourceLimitInfinity}) (setResourceLimit ResourceCoreFileSize limits) action
     _ -> pure Nothing
+#endif
+
+-- | Run an action while this process holds a descriptor on the null
+-- device, kept across an exec, numbered past its soft limit on open files,
+-- as one opened before the limit was lowered is, given the descriptor's
+-- number.  While the action runs the soft limit is what it was, or that
+-- number where it was higher; afterwards the descriptor is closed and the
+-- limit put back.  Answers 'Nothing', running nothing, where the hard
+-- limit leaves no room for the descriptor or the number is already open,
+-- and on Windows, which has no such limit.
+withDescriptorPastFileLimit :: (Int -> IO a) -> IO (Maybe a)
+#if defined(mingw32_HOST_OS)
+withDescriptorPastFileLimit _ = pure Nothing
+#else
+withDescriptorPastFileLimit action = do
+  limits <- getResourceLimit ResourceOpenFiles
+  taken <- isRight <$> tryIOError (queryFdOption held CloseOnExec)
+  if taken || not (roomFor (hardLimit limits))
+    then pure Nothing
+    else
+      fmap Just . (`Exception.finally` setResourceLimit ResourceOpenFiles limits) $
+        Exception.bracket (softTo limits (number + 1) *> openHeld) closeFd $ \_ ->
+          softTo limits (lowered (softLimit limits)) *> action (fromInteger number)
+  where
+    held = Fd (fromInteger number)
+    softTo limits soft = setResourceLimit ResourceOpenFiles limits {softLimit = ResourceLimit soft}
+    openHeld = Exception.bracket (openFd "/dev/null" ReadOnly defaultFileFlags) closeFd (`dupTo` held)
+    roomFor (ResourceLimit hard) = hard > number
+    roomFor ResourceLimitInfinity = True
+    roomFor ResourceLimitUnknown = False
+    lowered (ResourceLimit soft) = min soft number
+    lowered _ = number
+    -- Past the soft limit of 256 a macOS process usually starts with, and
+    -- far above the descriptors the suite holds.
+    number :: Integer
+    number = 1024
 #endif
 
 -- | Run an action given the name of a pseudo-terminal's device, which is

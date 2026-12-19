@@ -24,6 +24,12 @@
 #include <sys/syscall.h>
 #endif
 
+#if defined(__linux__)
+#include <stdint.h>
+#elif defined(__APPLE__)
+#include <libproc.h>
+#endif
+
 /* Every call here forks nova-nix's own process, which the GHC runtime
  * runs threaded, so each child makes only async-signal-safe calls before
  * it executes or exits: whatever another thread held at the fork, a lock of
@@ -38,6 +44,18 @@
 /* How far up descriptors are closed where the descriptor limit is not
  * finite. */
 #define CLOSE_FALLBACK_TOP 1024
+
+#if defined(__linux__)
+/* The directory whose entries name this process's open descriptors. */
+#define DESCRIPTOR_DIRECTORY "/proc/self/fd"
+
+/* The bytes one read of that directory fills. */
+#define LISTING_BYTES 2048
+#elif defined(__APPLE__)
+/* The most descriptors one listing names: far more than the four a child
+ * keeps, so a listing that names only those has named every one. */
+#define LISTING_COUNT 256
+#endif
 
 /* What a child that failed to start its program tells its parent. */
 struct spawn_failure {
@@ -55,7 +73,7 @@ struct build_ids {
 };
 
 /* The descriptor limit, read before the fork: the top of the range a
- * child closes. */
+ * child closes where it cannot list its descriptors. */
 static int descriptor_top(void) {
   struct rlimit limit;
   if (getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY &&
@@ -65,15 +83,128 @@ static int descriptor_top(void) {
   return CLOSE_FALLBACK_TOP;
 }
 
-/* Close every descriptor from 3 up to TOP but KEEP, as upstream's child
- * closes them before it executes the builder: a build user is not to
- * hold a descriptor of the process that started it.  On Linux a range is
- * closed in one call where the kernel has it, whatever the limit. */
+#if defined(__linux__)
+/* An entry of a directory as getdents64 reads it: the name follows the
+ * fixed fields and ends with a NUL, and the next entry starts LENGTH
+ * bytes from this one's start, at a multiple of 8 bytes. */
+struct directory_entry {
+  uint64_t inode;
+  int64_t offset;
+  unsigned short length;
+  unsigned char type;
+  char name[];
+};
+
+/* Room for the entries one read of a directory gives, aligned as an entry
+ * is. */
+union directory_entries {
+  uint64_t alignment;
+  char bytes[LISTING_BYTES];
+};
+
+/* The descriptor NAME is the decimal number of, or -1 for any other name,
+ * such as "." and "..".  Read by hand, since strtol is not
+ * async-signal-safe. */
+static int descriptor_named(const char *name) {
+  int fd = 0;
+  if (*name == '\0') {
+    return -1;
+  }
+  for (; *name != '\0'; name++) {
+    if (*name < '0' || *name > '9' || fd > (INT_MAX - (*name - '0')) / 10) {
+      return -1;
+    }
+    fd = fd * 10 + (*name - '0');
+  }
+  return fd;
+}
+
+/* Close every descriptor from 3 up but KEEP that the descriptor directory
+ * names, reading it from the start again after a pass that closed any,
+ * since closing changes what it names, until a pass closes none.  The
+ * entries are read with the system call into the child's stack, as
+ * opendir, which allocates, cannot be called here.  Answers 0, or -1
+ * where the directory cannot be read, as where /proc is not mounted. */
+static int close_listed(int keep) {
+  union directory_entries entries;
+  long got = 0;
+  int closed = 1;
+  int directory = open(DESCRIPTOR_DIRECTORY, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (directory < 0) {
+    return -1;
+  }
+  while (closed && got == 0) {
+    closed = 0;
+    if (lseek(directory, 0, SEEK_SET) < 0) {
+      got = -1;
+      break;
+    }
+    while ((got = syscall(SYS_getdents64, directory, entries.bytes, sizeof entries.bytes)) > 0) {
+      long at = 0;
+      while (at < got) {
+        const struct directory_entry *entry = (const struct directory_entry *)(entries.bytes + at);
+        int fd = descriptor_named(entry->name);
+        if (fd >= 3 && fd != keep && fd != directory) {
+          close(fd);
+          closed = 1;
+        }
+        at += entry->length;
+      }
+    }
+  }
+  close(directory);
+  return got < 0 ? -1 : 0;
+}
+#elif defined(__APPLE__)
+/* Close every descriptor from 3 up but KEEP that the kernel lists as this
+ * process's, listing them again after a pass that closed any, until a
+ * pass closes none: a listing names as many of the open descriptors as
+ * it has room for.  proc_pidinfo only makes the system call, taking no
+ * lock and allocating nothing, and the listing is in the child's stack.
+ * Answers 0, or -1 where the kernel gives no listing. */
+static int close_listed(int keep) {
+  struct proc_fdinfo listed[LISTING_COUNT];
+  pid_t self = getpid();
+  int closed = 1;
+  while (closed) {
+    int got;
+    int i;
+    closed = 0;
+    /* libproc answers 0 for a call that failed, with errno set. */
+    errno = 0;
+    got = proc_pidinfo(self, PROC_PIDLISTFDS, 0, listed, (int)sizeof listed);
+    if (got <= 0) {
+      return errno == 0 ? 0 : -1;
+    }
+    for (i = 0; i < got / (int)sizeof listed[0]; i++) {
+      if (listed[i].proc_fd >= 3 && listed[i].proc_fd != keep) {
+        close(listed[i].proc_fd);
+        closed = 1;
+      }
+    }
+  }
+  return 0;
+}
+#endif
+
+/* Close every descriptor from 3 up but KEEP, as upstream's child closes
+ * them before it executes the builder: a build user is not to hold a
+ * descriptor of the process that started it.  As upstream's child does,
+ * it closes them a range at a time on Linux where the kernel can, and
+ * otherwise those the system lists as open, so the cost follows how many
+ * are open and not the limit, which may be in the millions, and one
+ * numbered past the limit, opened before the limit was lowered, is closed
+ * too.  Only where no list can be had is every number below TOP closed. */
 static void close_descriptors(int keep, int top) {
   int fd;
 #if defined(__linux__) && defined(SYS_close_range)
   if ((keep <= 3 || syscall(SYS_close_range, 3U, (unsigned int)keep - 1U, 0U) == 0) &&
       syscall(SYS_close_range, (unsigned int)keep + 1U, ~0U, 0U) == 0) {
+    return;
+  }
+#endif
+#if defined(__linux__) || defined(__APPLE__)
+  if (close_listed(keep) == 0) {
     return;
   }
 #endif
