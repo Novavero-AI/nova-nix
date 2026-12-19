@@ -16,6 +16,8 @@ module Test.Builder
     sandboxBuildChild,
     sandboxFallbackChildFlag,
     sandboxFallbackChild,
+    deepTreeChildFlag,
+    deepTreeChild,
     testSandboxFallbackIO,
     testLinuxSandboxIO,
     testLinuxProtectionsIO,
@@ -110,6 +112,7 @@ import Control.Exception
     bracket,
     bracket_,
     catches,
+    displayException,
     finally,
     fromException,
     throwIO,
@@ -434,6 +437,7 @@ import Nix.Store.Path
   )
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Refusal (StoreRefusal (..), untracedRefusal)
+import Nix.Store.Tree (removeTreeCounting)
 import qualified Nix.Substituter as Subst
 import NodeStatus (NodeStatus (..), nodeStatus)
 import qualified NovaCache.Base64 as B64
@@ -538,6 +542,7 @@ import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 import UserResources
   ( continueProcess,
+    limitOpenDescriptors,
     newSession,
     processSession,
     withCoreDumpsAllowed,
@@ -2347,6 +2352,44 @@ testSandboxSpawnIO = do
                     assertEqual "the chroot made in its place" (Right "/proc/self/fd") made
                       `andThen` assertEqual "the sentinel's mode" (Just 0o555) sentinelMode
                       `andThen` assertEqual "the sentinel's file" "sentinel" kept,
+                -- Each directory can be opened only once it is given its
+                -- owner's access by its name, which root does not need.  The
+                -- new chroot's /tmp is not empty where the store directory
+                -- is under /tmp, as the suite's is on Linux: it holds the
+                -- way to the store directory the chroot is given.  So the
+                -- leftover's own directories are what is looked for.
+                runTestM "a chroot an earlier build left, with directories its owner may not read, is removed before the next one is made" $ do
+                  let leftover = Spawn.chrootDirFor buildDir </> "root" </> "tmp"
+                      closed = [("shut", "0000"), ("search-only", "0100")]
+                      aside = Spawn.chrootDirFor buildDir <> ".leftover.1"
+                  for_ closed $ \(name, mode) -> do
+                    createDirectoryIfMissing True (leftover </> name </> "inside")
+                    BS.writeFile (leftover </> name </> "inside" </> "file") "x"
+                    Proc.callProcess "chmod" [mode, leftover </> name]
+                  made <- Spawn.withChroot testLogger buildDir Nothing (Sandbox.chrootSkeleton storeBytes "/build" Sandbox.PrivateNetwork []) $ \chrootRoot ->
+                    traverse (\(name, _) -> Dir.doesPathExist (chrootRoot </> "tmp" </> name)) closed
+                  movedAside <- Dir.doesPathExist aside
+                  pure (assertEqual "the leftover's directories in the chroot made in its place" (Right [False, False]) made `andThen` assertEqual "moved aside" False movedAside),
+                -- The child's descriptors are its own, none inherited, so
+                -- the limit it sets is a few beyond what it opened itself.
+                -- What a removal that failed leaves is removed after, by a
+                -- removal that is not the one tested, so the group's own
+                -- clean-up, which goes by path, does not meet it.
+                runTestM "a chroot whose build made a chain of directories deeper than the limit on open descriptors and longer than any path the system takes, read-only and linking outside, is removed when the build ends, a tree holding such a chain is removed with its bytes counted, and what the chain links to stays" $ do
+                  self <- getExecutablePath
+                  let deep = root </> "deep"
+                  linkTarget <- Spawn.filePathBytes (deep </> "outside")
+                  (code, out, err) <- Proc.readCreateProcessWithExitCode ((Proc.proc self [deepTreeChildFlag, deep]) {Proc.close_fds = True}) "" `finally` Dir.removePathForcibly deep
+                  let expected =
+                        unlines
+                          [ "limit below the chain: True",
+                            "chroot made: True",
+                            "chroot left: False",
+                            "tree removed: " <> show (BS.length deepChainFoot + BS.length linkTarget),
+                            "tree left: False",
+                            "outside kept: True"
+                          ]
+                  pure (assertEqual "what the child did" (ExitSuccess, expected, "") (code, out, err)),
                 runTest "the mount points in a chroot are read from mountinfo, its escapes undone, its fields split at spaces alone, and no mount beside it is one" $
                   let mountinfo =
                         BS.intercalate
@@ -2604,6 +2647,80 @@ fallbackBuilds storeRoot shell = do
   case [() | BuildSuccess _ <- spawned] of
     [_, _] -> pure ()
     _ -> exitFailure
+
+-- | The flag that makes the test binary a process that removes trees
+-- deeper than its limit on open descriptors.
+deepTreeChildFlag :: String
+deepTreeChildFlag = "--deep-tree-child"
+
+-- | In the directory given, lower this process's limit on open
+-- descriptors to a few beyond those it has open ('limitOpenDescriptors'),
+-- then run a chroot whose build makes a chain of directories deeper than
+-- that ('makeDeepChain'), and remove a tree holding such a chain, counting
+-- its bytes ('removeTreeCounting').  What came of each is a line on
+-- standard output, for the parent to compare.
+deepTreeChild :: FilePath -> IO ()
+deepTreeChild root = do
+  limit <- limitOpenDescriptors deepTreeSpareDescriptors
+  let buildDir = root </> "builds" </> "h"
+      tree = root </> "tree"
+      outside = root </> "outside"
+  traverse_ (createDirectoryIfMissing True) [root </> "builds", tree, outside]
+  BS.writeFile (outside </> "kept") "host"
+  storeBytes <- Spawn.filePathBytes (root </> "store")
+  made <- Spawn.withChroot testLogger buildDir Nothing (Sandbox.chrootSkeleton storeBytes "/build" Sandbox.PrivateNetwork []) (`makeDeepChain` outside)
+  chrootLeft <- Dir.doesPathExist (Spawn.chrootDirFor buildDir)
+  makeDeepChain tree outside
+  removed <- try (removeTreeCounting tree)
+  treeLeft <- Dir.doesPathExist tree
+  kept <- BS.readFile (outside </> "kept")
+  putStr . unlines $
+    [ "limit below the chain: " <> show (maybe False (< toInteger deepChainLength) limit),
+      "chroot made: " <> show (isRight made),
+      "chroot left: " <> show chrootLeft,
+      "tree removed: " <> either (\(failure :: IOException) -> displayException failure) show removed,
+      "tree left: " <> show treeLeft,
+      "outside kept: " <> show (kept == "host")
+    ]
+
+-- | Make in the directory given a chain of 'deepChainLength' directories,
+-- each named 'deepChainName', with a file holding 'deepChainFoot' and a
+-- link to the second directory given at its foot, and make every
+-- directory of the chain read-only.  Each directory is made from the one
+-- above it, as a builder that goes down into each as it makes it does, so
+-- no path given to the system is longer than a name, though the chain's
+-- own is longer than any the system takes.
+makeDeepChain :: FilePath -> FilePath -> IO ()
+makeDeepChain top outside =
+  Dir.withCurrentDirectory top $ do
+    replicateM_ deepChainLength (Dir.createDirectory deepChainName *> Dir.setCurrentDirectory deepChainName)
+    BS.writeFile "foot" deepChainFoot
+    Dir.createDirectoryLink outside "outside"
+    replicateM_ deepChainLength (readOnly *> Dir.setCurrentDirectory "..")
+  where
+    readOnly = Dir.getPermissions "." >>= Dir.setPermissions "." . Dir.setOwnerWritable False
+
+-- | How many directories deep 'makeDeepChain' goes: more than the limit
+-- 'deepTreeChild' sets, which a removal that kept a directory open for
+-- each level of the chain would reach.
+deepChainLength :: Int
+deepChainLength = 128
+
+-- | The name of each directory of 'makeDeepChain', forty bytes, so the
+-- chain's path is over five thousand bytes, longer than the longest
+-- Linux or macOS takes (@PATH_MAX@, 4096 and 1024 bytes).
+deepChainName :: FilePath
+deepChainName = "a-directory-of-a-chain-longer-than-paths"
+
+-- | What the file at the foot of 'makeDeepChain' holds.
+deepChainFoot :: BS.ByteString
+deepChainFoot = "the foot of the chain\n"
+
+-- | How many descriptors 'deepTreeChild' may open beyond those it has
+-- open: enough for a removal that holds a few, too few for one that
+-- holds one for each level of 'makeDeepChain'.
+deepTreeSpareDescriptors :: Int
+deepTreeSpareDescriptors = 16
 
 -- | The line upstream's builder process writes to the build log when its
 -- program, given by its path, cannot be executed because there is none:

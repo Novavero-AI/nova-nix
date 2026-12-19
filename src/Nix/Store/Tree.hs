@@ -14,7 +14,9 @@
 -- service can take every node of it as its own.  On POSIX the build user
 -- cannot make the service follow a link in these places, and the changes
 -- are the ordinary ones of the @directory@ package and the bytestring
--- package.
+-- package, but for the removal of a tree, which goes through one
+-- directory's descriptor at a time (@Nix.Store.PosixTree@) so that no
+-- tree is too deep to remove.
 --
 -- A path is resolved as any path is up to its last name, which is the
 -- node a change acts on: the directories above it, links among them, are
@@ -37,7 +39,7 @@ module Nix.Store.Tree
 where
 
 import Control.Exception (IOException, catch, displayException, throwIO)
-import Control.Monad (unless)
+import Control.Monad (unless, void)
 import Data.ByteString (ByteString)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -48,7 +50,6 @@ import System.FilePath (takeFileName, (</>))
 
 #if defined(mingw32_HOST_OS)
 
-import Control.Monad (void)
 import Data.Bits ((.|.))
 import Nix.Store.Access (ValidNode (..), daclProtected, withValidPathDescriptors)
 import Nix.Store.DB (metaDirName)
@@ -61,18 +62,21 @@ import System.FilePath (takeDirectory)
 
 import qualified Control.Exception as Exception
 import qualified Data.ByteString as BS
-import Data.Foldable (foldlM)
-import qualified Data.Text.Encoding as TE
-import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
+import Nix.Store.PosixTree (removePosixTree)
 
 #endif
 
 -- | Remove the tree at the path, nothing if it is not there.  On Windows
 -- every node is deleted through its own handle, a link as itself, and a
 -- node that cannot be deleted fails the removal naming it
--- (@removeNodeTree@); elsewhere it is @removePathForcibly@, which makes a
--- read-only directory writable before it empties it and never follows a
--- link.
+-- (@removeNodeTree@).  Elsewhere the removal has one directory of the tree
+-- open at a time, whatever its depth, makes a directory its owner may not
+-- read, change or enter accessible to its owner before it empties it,
+-- unless the process may enter any directory anyway, as root on macOS
+-- and a process with @CAP_DAC_OVERRIDE@ on Linux may, and never follows a
+-- link; a node that cannot be removed leaves the rest to be removed, and
+-- the removal then fails naming the first (@removePosixTree@).  A path
+-- holding a NUL is refused.
 removeTree :: FilePath -> IO ()
 
 -- | 'removeTree', answering the bytes the tree held: a regular file's size,
@@ -248,12 +252,9 @@ openKeptTree root = withValidPathDescriptors $ \descriptorFor ->
 
 #else
 
-removeTree = Dir.removePathForcibly
+removeTree = void . removePosixTree
 
-removeTreeCounting path = do
-  bytes <- treeBytes path
-  Dir.removePathForcibly path
-  pure bytes
+removeTreeCounting = removePosixTree
 
 clearTree _ = removeTree
 
@@ -276,18 +277,5 @@ placeFile logger path bytes = do
 writeNewFile = BS.writeFile
 
 openKeptTree _ = pure ()
-
--- | The bytes a tree holds, links as leaves: a regular file's size, a
--- symlink's target length, nothing for a directory itself.
-treeBytes :: FilePath -> IO Integer
-treeBytes path = do
-  node <- classifyWalkNode path
-  case node of
-    WalkRegular -> Dir.getFileSize path
-    WalkSymlink -> fromIntegral . BS.length . TE.encodeUtf8 . T.pack <$> Dir.getSymbolicLinkTarget path
-    WalkDirectory -> do
-      entries <- Dir.listDirectory path
-      foldlM (\ !acc entry -> (acc +) <$> treeBytes (path </> entry)) 0 entries
-    WalkAbsent -> pure 0
 
 #endif
