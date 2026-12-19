@@ -56,6 +56,7 @@ module Nix.Eval.Policy
     linkTarget,
     LinkRead (..),
     readTarget,
+    isLinkRead,
     WalkStop (..),
     walkPath,
     symlinkedAncestor,
@@ -228,7 +229,12 @@ storeDirComponents = textComponents defaultStoreDirText
 -- neither of which a path value names, so a walk leaves such a link in
 -- place for the read to follow.
 windowsLinkTargetJoins :: ByteString -> Bool
-windowsLinkTargetJoins target = not (any (`BS.isPrefixOf` target) ["Volume{", "UNC\\", "\\\\"])
+windowsLinkTargetJoins target = not (windowsVolumeTarget target || any (`BS.isPrefixOf` target) ["UNC\\", "\\\\"])
+
+-- | Whether a link target as Windows reports it is a volume's GUID name,
+-- the target of a volume mount point.
+windowsVolumeTarget :: ByteString -> Bool
+windowsVolumeTarget = BS.isPrefixOf "Volume{"
 
 -- | A canonical path's components: the root has none, and a Windows
 -- drive designator is the first one.
@@ -302,12 +308,9 @@ data PathRules
   = -- | @/@ separates, and a target leading with it is absolute.
     PosixPaths
   | -- | @/@ and @\\@ separate, a target leading with either or with a
-    -- drive designator is absolute, and a drive designator right after
-    -- a path's root starts it again at that drive (@C:\/D:\/...@, as a
-    -- rooted @\/D:\/...@ is spelled once the store's drive is put before
-    -- it): deeper in the path it is a name, as upstream keeps a drive
-    -- only at the start of a path (@canonPathInner@ in
-    -- file-path-impl.hh).
+    -- drive designator is absolute, and a drive designator is a root
+    -- only where it leads a path: anywhere else (@D:@ in @C:\/D:\/x@) it
+    -- is a name, as Windows reads it.
     WindowsPaths
   deriving (Eq, Show)
 
@@ -330,8 +333,13 @@ data LinkTarget = AbsoluteTarget [ByteString] | RelativeTarget [ByteString]
   deriving (Eq, Show)
 
 -- | A link's target, the bytes the link holds, under the host's rules,
--- or 'Nothing' for one no path names ('windowsLinkTargetJoins'), which
--- a walk leaves in place.  A target leading with a separator is absolute
+-- or 'Nothing' for one a walk leaves in place for the read, which
+-- Windows then resolves: a volume, UNC or device target, which no path
+-- value names ('windowsLinkTargetJoins'), and a rooted Windows target
+-- whose first component is spelled like a drive (@\\D:\\x@).  That
+-- target's components are those of @D:\\x@, so where a walk starts it
+-- ('restartedAt') cannot tell the two apart, and Windows reads it on the
+-- link's own drive.  A target leading with a separator is absolute
 -- on every host, store text among them, where Windows' own @isAbsolute@
 -- wants a drive.  The separators and a drive designator are ASCII, so
 -- the rules read them off the bytes whatever the rest spells.
@@ -339,6 +347,7 @@ linkTarget :: PathRules -> ByteString -> Maybe LinkTarget
 linkTarget rules target = case rules of
   WindowsPaths
     | not (windowsLinkTargetJoins target) -> Nothing
+    | rooted, any isDriveBytes (take 1 components) -> Nothing
     | rooted || startsWithDrive -> Just (AbsoluteTarget components)
   PosixPaths
     | rooted -> Just (AbsoluteTarget components)
@@ -353,13 +362,20 @@ linkTarget rules target = case rules of
       [letter, ':', next] -> isAsciiLetter letter && separates next
       _ -> False
 
--- | What a walk finds where it reads the link at a path.
+-- | What a walk finds where it reads the link at a path.  Whether a link
+-- is there is the lstat's answer; whether a walk follows it is the
+-- target's ('linkTarget').
 data LinkRead
-  = -- | Nothing a walk follows: no link, or one whose target no path
-    -- names ('linkTarget'), which is left in place for the read.
+  = -- | No link: what is there is none, or on Windows a reparse point of
+    -- another kind than a link, or a volume mount point, which is a
+    -- mount ('readTarget').
     NoLink
-  | -- | A link, with its target as the bytes the link holds.
+  | -- | A link a walk follows, with its target as the bytes the link
+    -- holds.
     LinkTo !ByteString
+  | -- | A link a walk leaves in place, for the read to follow as Windows
+    -- resolves it ('linkTarget').
+    LinkInPlace
   | -- | A link whose target the host holds in a form no bytes spell: on
     -- Windows, one with an unpaired surrogate.  The walk cannot follow
     -- it and the host would, so it is never passed over as no link.
@@ -368,12 +384,30 @@ data LinkRead
 
 -- | What a walk makes of a link's target, given the bytes the host
 -- holds for it, or 'Nothing' when it holds none.
+--
+-- On Windows a volume mount point reads as a link whose target is a
+-- volume ('windowsVolumeTarget'), and it is a mount, as one is on POSIX:
+-- no link, so a walk enters it as a directory, as Windows does, and a
+-- path below it is not refused, as upstream refuses no path below a
+-- mount.  The directory package reads a link's target without its
+-- reparse tag, and a symbolic link to a volume's GUID path reports the
+-- same target, so it is taken for a mount too.
 readTarget :: PathRules -> Maybe ByteString -> LinkRead
 readTarget rules = maybe LinkUnspelled spelled
   where
     spelled target
+      | WindowsPaths <- rules, windowsVolumeTarget target = NoLink
       | isJust (linkTarget rules target) = LinkTo target
-      | otherwise = NoLink
+      | otherwise = LinkInPlace
+
+-- | Whether what was read at a path is a link, whether or not a walk
+-- follows it: a link above a path is refused whatever its target
+-- ('symlinkedAncestor').
+isLinkRead :: LinkRead -> Bool
+isLinkRead NoLink = False
+isLinkRead (LinkTo _) = True
+isLinkRead LinkInPlace = True
+isLinkRead LinkUnspelled = True
 
 -- | Why a walk stopped short of a path: the check's refusal of a prefix,
 -- or a chain of links past upstream's bound.
@@ -390,8 +424,8 @@ data WalkStop e = WalkRefused e | WalkLoops
 -- so far where upstream's @maybeLstat@ would be, and a link at that
 -- prefix, read with the reader given, has its target ('linkTarget')
 -- spliced in front of what remains.  The host's rules decide how a
--- target reads and where a rooted one starts ('restartedAt'), and
--- whether a component spelled like a drive is one ('PathRules').  Under
+-- target reads and where a rooted one starts ('restartedAt'), and that
+-- a drive is a root only where it leads the path ('PathRules').  Under
 -- 'ResolveAncestors' the last component's own link is left alone, as
 -- upstream consults @maybeLstat@ only while something remains to
 -- resolve.  For a path in the store the canonical store directory and
@@ -411,12 +445,6 @@ walkPath rules mode refusalAt readLink path = go symlinkFollowLimit [] (bytesCom
     go linksLeft done (component : rest)
       | component == "." = go linksLeft done rest
       | component == ".." = go linksLeft (parentReversed rules done) rest
-      -- A drive right after the root, where what is walked so far is the
-      -- root alone, names that drive, so the path starts again there: a
-      -- rooted value whose first component is a drive (/. + "C:\\..."),
-      -- once the store's drive is put before it.  Deeper in the path a
-      -- drive is a name.
-      | WindowsPaths <- rules, isDriveBytes component, [root] <- done, isDriveBytes root = go linksLeft [] (component : rest)
       | Left refusal <- refusalAt prefix (joined prefix) = pure (Left (WalkRefused refusal))
       | otherwise = do
           target <- if followsLinkAt prefix rest then readLink (joined prefix) else pure Nothing
@@ -516,9 +544,8 @@ data ExprPath = ExprPath
 -- followed, and the store directory is not read as a link, as in a walk
 -- ('storeRootPrefix').  A rooted target starts where a walk starts one
 -- ('restartedAt'), from the place the link was found at.  On Windows a
--- drive is a root, with nothing above it and no link to read, and a
--- drive right after the root starts the path again there, as in a walk
--- ('PathRules').
+-- drive is a root, with nothing above it and no link to read, where it
+-- leads the path, and a name anywhere else, as in a walk ('PathRules').
 followExprLinks ::
   (Monad m) =>
   PathRules ->
@@ -551,7 +578,6 @@ followExprLinks rules resolveDirectory readLink = go (1 :: Int) . lexically [] .
     step done component
       | component == "." = done
       | component == ".." = parentReversed rules done
-      | WindowsPaths <- rules, isDriveBytes component, [root] <- done, isDriveBytes root = [component]
       | otherwise = component : done
 
 -- | Upstream's bound on the rounds of 'followExprLinks', its

@@ -350,7 +350,7 @@ import Nix.Eval.CThunk
     cthunkState,
   )
 import Nix.Eval.CallDepth (topLevelCallDepth)
-import Nix.Eval.CanonPath (canonPath, canonPathValue)
+import Nix.Eval.CanonPath (canonPath, canonPathValue, canonPathValueOn)
 import Nix.Eval.Compile
   ( BcBindings (..),
     BcShares (..),
@@ -375,6 +375,7 @@ import Nix.Eval.IO
     resolveSearchPathRoots,
     runEvalIO,
     runEvalIOTraced,
+    searchPathEntryText,
     sourceCopies,
   )
 import Nix.Eval.Operator (ValueOp (..), evalBinary, evalUpdate)
@@ -5223,6 +5224,38 @@ testBatch1 = do
                 then "C:/a/b" -- '\\' is a separator here and folds
                 else "C:\\a\\.\\b" -- '\\' is a file-name character, preserved
          in assertEqual "platform fold" expectedByPlatform folded,
+      -- /. + "C:\\x" roots a path at the store's drive and gives it a
+      -- first component spelled like a drive.  On Windows that is the
+      -- drive's path, as nova-nix spells it when it makes the path
+      -- natively; on POSIX it is a name.
+      runTest "on Windows a rooted path value whose first component is a drive is that drive's path, and on POSIX it is a name" $
+        let onWindows = canonPathValueOn WindowsHost
+            onPosix = canonPathValueOn PosixHost
+         in assertEqual "a drive's path" "C:/x" (onWindows "/C:/x")
+              `andThen` assertEqual "spelled with backslashes" "C:/x" (onWindows "/C:\\x")
+              `andThen` assertEqual "a drive alone is its root" "C:/" (onWindows "/C:")
+              `andThen` assertEqual "with a trailing separator" "C:/" (onWindows "/C:/")
+              `andThen` assertEqual "first once the path is collapsed" "c:/x" (onWindows "/y/.././c:/x")
+              `andThen` assertEqual "a .. stops at the drive's root" "C:/" (onWindows "/C:/x/../..")
+              `andThen` assertEqual "a drive after the first component is a name" "C:/D:/x" (onWindows "/C:/../D:/x")
+              `andThen` assertEqual "as it is in a native path" "C:/D:/x" (onWindows "C:\\D:\\x")
+              `andThen` assertEqual "a drive-relative spelling is a name" "/C:x" (onWindows "/C:x")
+              `andThen` assertEqual "no letter is no drive" "/1:/x" (onWindows "/1:/x")
+              `andThen` assertEqual "a POSIX name" "/C:/x" (onPosix "/C:/x")
+              `andThen` assertEqual "a POSIX name alone" "/C:" (onPosix "/C:")
+              `andThen` assertEqual "a POSIX name and a backslash" "/C:\\x" (onPosix "/C:\\x"),
+      -- The same through the evaluator, on the host the suite runs on.
+      runTest "/. and a drive path string make that drive's path on Windows, which dirOf keeps to the drive, and a name on POSIX" $
+        let windows = SI.os == "mingw32"
+         in assertEval "a drive's path" "/. + \"C:\\\\x\"" (VPath (if windows then "C:/x" else "/C:\\x"))
+              `andThen` assertEval "its string" "toString (/. + \"C:/x\")" (mkStr (if windows then "C:/x" else "/C:/x"))
+              `andThen` assertEval "a drive alone" "/. + \"C:\"" (VPath (if windows then "C:/" else "/C:"))
+              `andThen` assertEval "dirOf" "dirOf (/. + \"C:/x\")" (VPath (if windows then "C:/" else "/C:"))
+              `andThen` assertEval "dirOf at the root" "dirOf (dirOf (/. + \"F:\\\\x\"))" (VPath (if windows then "F:/" else "/")),
+      runTestM "/. and the working directory's native spelling make the path ./. makes" $ do
+        cwd <- Dir.getCurrentDirectory
+        result <- evalNixIO cwd ("./. == /. + " <> nixQuotedPath cwd)
+        pure (assertRight "same path" result (assertEqual "same path" (VBool True))),
       runTestM "dirOf on a native-based path value" $ do
         cwd <- Dir.getCurrentDirectory
         dirResult <- evalNixIO cwd "builtins.dirOf ./sub/regression-name.nix"
@@ -8690,6 +8723,30 @@ testSearchPathEntriesIO = do
           dir
           ("builtins.findFile " <> entries ("\"" <> missing <> "\"") <> " \"foo\"")
           (VPath (canonPathValue (T.pack found))),
+        -- Upstream makes an entry a canonical absolute path, as a path
+        -- value is, so a rooted entry with no drive is read as one: on
+        -- Windows a drive where its first component stands is that
+        -- drive's root, and otherwise the entry is on the store's drive.
+        runTest "a rooted search path entry with no drive is read as a path value is, on the store's drive" $
+          let onWindows = searchPathEntryText WindowsHost windowsStoreDir
+              onPosix = searchPathEntryText PosixHost (StoreDir "/nix/store")
+           in assertEqual "a drive's path" "D:/x" (onWindows "/D:/x")
+                `andThen` assertEqual "spelled with backslashes" "D:/x" (onWindows "\\D:\\x")
+                `andThen` assertEqual "a drive alone" "D:/" (onWindows "/D:")
+                `andThen` assertEqual "on the store's drive" "C:/y" (onWindows "/x/../y")
+                `andThen` assertEqual "store text" "/nix/store/x" (onWindows "/nix/store/x")
+                `andThen` assertEqual "led by a drive" "D:\\x\\..\\y" (onWindows "D:\\x\\..\\y")
+                `andThen` assertEqual "a UNC path" "\\\\server\\share\\x" (onWindows "\\\\server\\share\\x")
+                `andThen` assertEqual "relative" "x/../D:/y" (onWindows "x/../D:/y")
+                `andThen` assertEqual "a POSIX name" "/C:/x" (onPosix "/C:/x")
+                `andThen` assertEqual "collapsed on POSIX" "/y" (onPosix "/x/../y"),
+        -- The entry as /. + its native spelling would spell it: on
+        -- Windows the drive, then the rest, after the root.
+        runTestIO
+          "an entry spelled as the root before a drive's path names that drive's path"
+          dir
+          ("builtins.findFile [ { prefix = \"foo\"; path = " <> nixQuotedPath ('/' : dropWhile (== '/') found) <> "; } ] \"foo\"")
+          (VPath (canonPathValue (T.pack found))),
         runTestIO
           "an entry that is not there and has no UTF-8 reading is passed over"
           dir
@@ -10604,13 +10661,35 @@ testUpstreamConformance = do
       runTest "toPath collapses inner dot" $
         assertEval "path-canon-topath-dot" "builtins.toString (builtins.toPath \"/a/./b\")" (mkStr "/a/b"),
       runTest "toPath preserves forward-slash root" $
-        assertEval "path-canon-topath-root" "builtins.toString (builtins.toPath \"//nix//store\")" (mkStr "/nix/store")
+        assertEval "path-canon-topath-root" "builtins.toString (builtins.toPath \"//nix//store\")" (mkStr "/nix/store"),
+      -- Upstream's path values are canonical by construction; a value
+      -- made canonical here is too, so a later concatenation or read
+      -- that canonicalizes it again gets the same text.  A path value
+      -- is rooted, so the text is: a relative one's collapse may leave
+      -- a drive-relative spelling first, which no value holds.
+      runTestM "a path value's canonical text canonicalizes to itself on either host" $
+        quickCheckPasses $
+          QC.forAll (QC.elements [minBound .. maxBound] >>= \host -> (,) host <$> genRootedPathText host) $ \(host, path) ->
+            let canonical = canonPathValueOn host path
+             in canonPathValueOn host canonical QC.=== canonical
     ]
   where
     quickCheckPasses :: (QC.Testable prop) => prop -> IO TestResult
     quickCheckPasses property = do
       result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
       pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+
+-- | Rooted path text, as a path value is, on a host: led by a separator
+-- or a drive and its root, spelled with a backslash too on Windows, and
+-- then what canonicalization reads, in any order: both separators, dot
+-- segments, drives, a drive-relative name, a colon after no letter and
+-- after a letter outside ASCII, and a plain name.
+genRootedPathText :: Host -> QC.Gen Text
+genRootedPathText host = (<>) <$> QC.elements roots <*> (T.concat <$> QC.listOf (QC.elements ["/", "\\", ".", "..", "C:", "z:", "C:x", "1:", "\233:", "x"]))
+  where
+    roots = case host of
+      PosixHost -> ["/", "C:/"]
+      WindowsHost -> ["/", "C:/", "\\", "C:\\"]
 
 -- | Strings for the base64 decoder: mostly alphabet characters, with the
 -- two it treats specially (@=@ and newline) and some it refuses (carriage
@@ -15441,13 +15520,20 @@ testWalkPathRules = do
           ("/fx/" <> nameTwo <> "/g", "/second")
         ]
   sequence
-    [ -- A rooted value whose first component is a drive, as
-      -- /. + "C:\\..." spells one, qualified with the store's drive.
-      walks "a drive right after a Windows path's root starts it again at that drive" WindowsPaths [] "C:/C:/Users/RUNNER~1/b.sh" "C:/Users/RUNNER~1/b.sh",
-      walks "a rooted Windows path whose first component is a drive names that drive" WindowsPaths [] "/C:/Users/RUNNER~1/b.sh" "C:/Users/RUNNER~1/b.sh",
-      -- Deeper in the path a drive is a name, as upstream keeps a drive
-      -- only at a path's start.
+    [ -- A drive is a root only where it leads a path: after it, a
+      -- component spelled like one is a name, as Windows reads it, in a
+      -- path and in a link's target alike, and a .. leaves that name.
+      walks "a drive right after a Windows path's drive is a name" WindowsPaths [] "C:/D:/x" "C:/D:/x",
+      walks "a .. after such a name stays on the path's drive" WindowsPaths [] "C:/D:/.." "C:/",
+      walks "a .. stops at a Windows drive root" WindowsPaths [] "C:/x/../../y" "C:/y",
       walks "a drive deeper in a Windows path is a name" WindowsPaths [] "D:/cwd/file:/localhost/C:/t.tar.gz" "D:/cwd/file:/localhost/C:/t.tar.gz",
+      walks "a target led by a drive names a component spelled like one after it" WindowsPaths [("C:/a/l", "D:\\E:\\x")] "C:/a/l" "D:/E:/x",
+      walks "a relative target that climbs to the drive root names a component spelled like a drive" WindowsPaths [("C:/a/l", "..\\D:\\x")] "C:/a/l" "C:/D:/x",
+      -- A rooted target led by a component spelled like a drive has the
+      -- components of a target led by that drive, so the walk cannot
+      -- tell where it starts; Windows reads it on the link's own drive,
+      -- and the walk leaves the link for the read.
+      walks "a rooted Windows target led by a name spelled like a drive is left in place" WindowsPaths [("C:/a/l", "\\D:\\x")] "C:/a/l/f" "C:/a/l/f",
       walks "a drive-lettered Windows path with no link walks to itself" WindowsPaths [] "C:/Users/RUNNER~1/b.sh" "C:/Users/RUNNER~1/b.sh",
       walks "on POSIX a component spelled like a drive is a name" PosixPaths [] "/C:/Users/b.sh" "/C:/Users/b.sh",
       -- Store text leads with a separator, and is absolute on every host,
@@ -15546,13 +15632,30 @@ testWalkPathRules = do
       runTest "a link's target the host holds no bytes for is a link the walk cannot follow, not no link" $
         assertEqual
           "read"
-          [LinkUnspelled, LinkUnspelled, LinkTo "..\\b", NoLink, LinkTo "b"]
+          [LinkUnspelled, LinkUnspelled, LinkTo "..\\b", NoLink, LinkTo "Volume{0a1b2c3d-0000-0000-0000-000000000000}", LinkInPlace, LinkInPlace, LinkTo "b"]
           [ Policy.readTarget WindowsPaths Nothing,
             Policy.readTarget PosixPaths Nothing,
             Policy.readTarget WindowsPaths (Just "..\\b"),
+            -- A volume mount point is a mount, and on POSIX the name is
+            -- a relative target like any other.
             Policy.readTarget WindowsPaths (Just "Volume{0a1b2c3d-0000-0000-0000-000000000000}\\"),
+            Policy.readTarget PosixPaths (Just "Volume{0a1b2c3d-0000-0000-0000-000000000000}"),
+            Policy.readTarget WindowsPaths (Just "\\\\server\\share"),
+            Policy.readTarget WindowsPaths (Just "\\D:\\x"),
             Policy.readTarget PosixPaths (Just "b")
           ],
+      -- Whether a path is a link is the lstat's answer, whatever a walk
+      -- does with the target, so a link above a path is refused when
+      -- the walk would leave it for Windows to resolve too.  A volume
+      -- mount point is a mount, and nothing is refused below a mount.
+      runTest "a symlinked ancestor is refused whatever its target, one the walk leaves in place among them, and a volume mount point is not" $
+        let linkAbove target = runIdentity (symlinkedAncestor (\ancestor -> Identity (ancestor == "C:/a" && Policy.isLinkRead (Policy.readTarget WindowsPaths (Just target)))) "C:/a/b/f")
+         in assertEqual
+              "refused"
+              (replicate 4 (Just ("C:/a/b", "C:/a")))
+              (map linkAbove ["D:\\real", "\\D:\\x", "\\\\server\\share\\x", "UNC\\server\\share\\x"])
+              `andThen` assertEqual "a volume mount point" Nothing (linkAbove "Volume{0a1b2c3d-0000-0000-0000-000000000000}\\")
+              `andThen` assertEqual "a link whatever the walk does" [False, True, True] (map Policy.isLinkRead [NoLink, LinkInPlace, LinkUnspelled]),
       runTest "linkTarget reads a target by the host's rules" $
         assertEqual
           "targets"
@@ -15561,14 +15664,18 @@ testWalkPathRules = do
             Just (RelativeTarget ["\\nix\\store\\x"]),
             Just (AbsoluteTarget ["C:", "x"]),
             Just (RelativeTarget ["C:x"]),
-            Nothing
+            Nothing,
+            Nothing,
+            Just (AbsoluteTarget ["D:", "x"])
           ]
           [ Policy.linkTarget WindowsPaths "/nix/store/x",
             Policy.linkTarget WindowsPaths "\\nix\\store\\x",
             Policy.linkTarget PosixPaths "\\nix\\store\\x",
             Policy.linkTarget WindowsPaths "C:\\x",
             Policy.linkTarget WindowsPaths "C:x",
-            Policy.linkTarget WindowsPaths "Volume{0a1b2c3d-0000-0000-0000-000000000000}\\"
+            Policy.linkTarget WindowsPaths "Volume{0a1b2c3d-0000-0000-0000-000000000000}\\",
+            Policy.linkTarget WindowsPaths "/D:/x",
+            Policy.linkTarget PosixPaths "/D:/x"
           ]
     ]
 
@@ -15618,10 +15725,10 @@ testImportLinkRules = do
       -- A drive is a root: nothing is above it, and it is no link.
       follows "a Windows drive root is named as it is" WindowsPaths [] "C:/" "C:/" "C:/",
       follows "a link to a Windows drive root is that root from then on" WindowsPaths [("C:/a/l", "D:\\")] "C:/a/l" "D:/" "D:/",
-      -- /. + "C:\\dir\\f.nix" spells a rooted value with a drive, which
-      -- the store's drive is then put before.
-      follows "a rooted Windows value spelled with a drive names that drive" WindowsPaths [] "C:/C:/dir/f.nix" "C:/dir/f.nix" "C:/dir/f.nix",
-      -- Deeper in the path a drive is a name, as in a walk.
+      -- After the drive that leads a path, a component spelled like one
+      -- is a name, as in a walk, and a .. leaves it.
+      follows "a drive right after a Windows path's drive is a name" WindowsPaths [] "C:/D:/dir/f.nix" "C:/D:/dir/f.nix" "C:/D:/dir/f.nix",
+      follows "a .. after such a name stays on the path's drive" WindowsPaths [] "C:/D:/../f.nix" "C:/f.nix" "C:/f.nix",
       follows "a drive deeper in a Windows path is a name" WindowsPaths [] "C:/a/C:/dir/f.nix" "C:/a/C:/dir/f.nix" "C:/a/C:/dir/f.nix",
       -- Windows resolves a rooted target that names no drive on the drive
       -- the link is on, which is where it was found.
