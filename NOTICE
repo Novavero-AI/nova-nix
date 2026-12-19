@@ -22,6 +22,15 @@ src/Nix/Builtins.hs (derivationWrapperSource and importedDrvSource)
   licensed under the GNU Lesser General Public License, version 2.1, whose
   text is data/develop/COPYING, copied from that tag's COPYING.
 
+src/Nix/Builder/Sandbox.hs (profileBase and profileNetwork), test/data/sandbox-darwin.sb
+  The rules of the macOS sandbox profile follow those of
+  src/libstore/darwin/build/sandbox-defaults.sb and sandbox-network.sb in
+  Nix (https://github.com/NixOS/nix) at tag 2.36.0: the operations they
+  allow, for the paths and services they name, less the rules the Haddock
+  of profileBase lists as left out. Those files are licensed under the GNU
+  Lesser General Public License, version 2.1, whose text is
+  data/develop/COPYING.
+
 test/data/widecharwidth/widechar_width.h
   Copied unchanged from src/libutil/widecharwidth/widechar_width.h in Nix
   (https://github.com/NixOS/nix) at tag 2.36.0: the header of
