@@ -10,6 +10,7 @@ where
 
 import Control.Exception (evaluate)
 import Control.Monad.State.Strict (State, evalState, get, gets, modify', runState)
+import qualified Data.Bifunctor as Bifunctor
 import qualified Data.ByteString as BS
 import Data.Either (isLeft, isRight)
 import Data.Functor.Identity (Identity (..))
@@ -23,6 +24,8 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Nix.DependencyGraph as DepGraph
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..))
+import qualified Nix.Derivation.Options as Options
+import Nix.Json (Json (..), jsonText, jsonTypeName)
 import qualified Nix.Realise as Realise
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, storePathToFilePath)
 import Nix.Store.Path.Internal (StorePath (..))
@@ -1132,12 +1135,12 @@ testRealise = do
         let (result, events, _) =
               runRealiseUnder noSubstituting Realise.BuildCheck (fakeWorld [("hello-out", [])] []) Set.empty [fakeNode "hello" ["hello-out"] []] "hello"
          in assertEqual "check" (Left notValid, []) (messageOf result, [path | EvQueried path <- events]),
-      runTest "a structured allowSubstitutes that is no Boolean stops the build, naming the derivation as upstream does" $
+      runTest "a structured allowSubstitutes that is no Boolean stops the build, naming the derivation and the attribute as upstream does" $
         let (result, events, _) =
               runRealise Set.empty [fakeNodeWith mistyped "hello" ["hello-out"] []] [("hello-out", [])] [] "hello"
          in assertEqual
               "realise"
-              (Left ("attribute 'allowSubstitutes' of derivation '" <> helloDrvName <> "' must be a Boolean"), [])
+              (Left mistypedRefusal, [])
               (either (Left . failureText defaultStoreDir) Right result, realiseWork events),
       runTest "with several outputs it builds them all and asks no cache about any" $
         let (result, events, valid) =
@@ -1151,14 +1154,36 @@ testRealise = do
               "realise"
               (Right (), [EvBuilt "pkg-bin"], [], True)
               (result, realiseWork events, [path | EvQueried path <- events], Set.member (fakePath "pkg-lib") valid),
-      runTest "it is not read for a derivation whose outputs are valid, nor under always-allow-substitutes or substitute = false" $
+      -- Upstream's goal reads every option of its derivation as it starts,
+      -- before it looks at the outputs or asks the settings, and nothing
+      -- catches the refusal, so the call ends with no cache asked.
+      runTest "it stops the build as the goal starts under every setting, whether or not the outputs are valid" $
         let nodes = [fakeNodeWith mistyped "hello" ["hello-out"] []]
-            (valid, _, _) = runRealise Set.empty nodes [] ["hello-out"] "hello"
-            (always, _, _) = runRealiseUnder alwaysAllowing Realise.BuildNormal (fakeWorld [("hello-out", [])] []) Set.empty nodes "hello"
-            (none, _, _) = runRealiseUnder noSubstituting Realise.BuildNormal (fakeWorld [("hello-out", [])] []) Set.empty nodes "hello"
-         in assertEqual "valid" (Right ()) valid
-              `andThen` assertEqual "always" (Right ()) always
-              `andThen` assertEqual "none" (Right ()) none,
+            under setting valid = endedWith (runRealiseUnder (Realise.RealiseSettings Realise.NoFallback setting) Realise.BuildNormal (fakeWorld [("hello-out", [])] valid) Set.empty nodes "hello")
+         in foldr
+              ( \(label, setting) rest ->
+                  assertEqual (label <> ", not valid") (Left mistypedRefusal, []) (under setting [])
+                    `andThen` assertEqual (label <> ", valid") (Left mistypedRefusal, []) (under setting ["hello-out"])
+                    `andThen` rest
+              )
+              Pass
+              [("default", Realise.HeedAllowSubstitutes), ("always-allow-substitutes", Realise.AlwaysAllowSubstitutes), ("substitute = false", Realise.NoSubstitutes)],
+      -- An input's goal starts, and reads the input's options, only once
+      -- its dependent has to be built.
+      runTest "an input's allowSubstitutes is read once its dependent has to be built, though the input's outputs are valid" $
+        let nodes = [fakeNode "app" ["app-out"] [("hello", ["hello-out"])], fakeNodeWith mistyped "hello" ["hello-out"] []]
+         in assertEqual "of a valid derivation" (Right (), [EvReported Realise.AlreadyValid "app-out"]) (endedWith (runRealise Set.empty nodes [] ["app-out", "hello-out"] "app"))
+              `andThen` assertEqual "of one to build" (Left mistypedRefusal, [EvQueried (fakePath "app-out")]) (endedWith (runRealise Set.empty nodes [] ["hello-out"] "app")),
+      runTest "a structured allowSubstitutes that is no Boolean is refused under a line naming it, as upstream refuses it" $
+        let options env = Options.derivationAttrs helloDrv (drvWith env) >>= Bifunctor.first refusalLines . Options.derivationOptions
+            refusalLines refusal = Options.attributeContext refusal <> ": " <> Options.valueRefusal refusal
+            refused typeName shown = Left ("while parsing attribute \"allowSubstitutes\": Expected JSON value to be of type 'boolean' but it is of type '" <> typeName <> "': " <> shown)
+         in assertEqual "string" (refused "string" "\"no\"") (options mistyped)
+              `andThen` assertEqual "number" (refused "number" "0") (options (structured "{\"allowSubstitutes\":0}"))
+              `andThen` assertEqual "null" (refused "null" "null") (options (structured "{\"allowSubstitutes\":null}"))
+              `andThen` assertEqual "list" (refused "array" "[true]") (options (structured "{\"allowSubstitutes\":[true]}"))
+              `andThen` assertEqual "set" (refused "object" "{}") (options (structured "{\"allowSubstitutes\":{}}"))
+              `andThen` assertEqual "the environment's" (Right (Options.DerivationOptions False)) (options (Map.singleton "allowSubstitutes" "no")),
       runTest "allowSubstitutes is read as upstream's getBoolAttr reads it" $
         let cases =
               [ ("absent", Map.empty, Realise.MaySubstitute),
@@ -1244,14 +1269,21 @@ testRealise = do
           QC.forAll (QC.oneof [pure "1", BS.pack <$> QC.listOf QC.arbitrary]) $ \value ->
             heeding (Map.singleton "allowSubstitutes" value)
               QC.=== Right (if value == "1" then Realise.MaySubstitute else Realise.MustBuild),
-      runTestM "always-allow-substitutes allows a derivation whatever its attributes hold" $
+      runTestM "always-allow-substitutes allows a derivation whatever the options its attributes give" $
         property $
           QC.forAll genAttributes $ \attrs ->
-            Realise.substitutesAllowed Realise.AlwaysAllowSubstitutes helloDrv attrs QC.=== Right Realise.MaySubstitute,
-      runTestM "substitute = false forbids a derivation whatever its attributes hold" $
+            all ((== Realise.MaySubstitute) . Realise.substitutesAllowed Realise.AlwaysAllowSubstitutes) (Options.derivationOptions attrs),
+      runTestM "substitute = false forbids a derivation whatever the options its attributes give" $
         property $
           QC.forAll genAttributes $ \attrs ->
-            Realise.substitutesAllowed Realise.NoSubstitutes helloDrv attrs QC.=== Right Realise.MustBuild,
+            all ((== Realise.MustBuild) . Realise.substitutesAllowed Realise.NoSubstitutes) (Options.derivationOptions attrs),
+      runTestM "a structured allowSubstitutes is read when it is a Boolean and refused naming its type otherwise" $
+        property $
+          QC.forAll (genJson 2) $ \value ->
+            Options.derivationOptions (Options.AttrsInJson (JsonObject (Map.singleton "allowSubstitutes" value)))
+              QC.=== case value of
+                JsonBool allowed -> Right (Options.DerivationOptions allowed)
+                _ -> Left (Options.AttributeRefusal "allowSubstitutes" ("Expected JSON value to be of type 'boolean' but it is of type '" <> jsonTypeName value <> "': " <> jsonText value)),
       -- Upstream's bmCheck.  A valid output's substitution goal ends at
       -- once (PathSubstitutionGoal::init), so the cache that holds hello
       -- is never asked about it, and gaveUpOnSubstitution gives the input
@@ -1460,17 +1492,12 @@ testRealise = do
             failed = Realise.BuildFailed Realise.PermanentFault "building hello-out failed"
          in assertEqual "check" (Left failed, [EvChecked "hello-out"]) (result, realiseWork events)
               `andThen` assertEqual "status" 100 (Realise.realiseFailureStatus failed),
-      -- haveDerivation reads substitutesAllowed for a valid derivation
-      -- too once the mode keeps it from returning early.
-      runTest "a check reads allowSubstitutes though the outputs are valid, where a build leaves it unread" $
+      runTest "a check reads allowSubstitutes though the outputs are valid, as a build does" $
         let nodes = [fakeNodeWith mistyped "hello" ["hello-out"] []]
             (checked, events, _) = runCheck Set.empty nodes [] ["hello-out"] "hello"
             (built, _, _) = runRealise Set.empty nodes [] ["hello-out"] "hello"
-         in assertEqual
-              "check"
-              (Left ("attribute 'allowSubstitutes' of derivation '" <> helloDrvName <> "' must be a Boolean"), [])
-              (messageOf checked, events)
-              `andThen` assertEqual "build" (Right ()) built,
+         in assertEqual "check" (Left mistypedRefusal, []) (messageOf checked, events)
+              `andThen` assertEqual "build" (Left mistypedRefusal) (messageOf built),
       runTest "a rebuilt output that differs and a builder that fails have statuses of their own, and every other failure 1" $
         assertEqual
           "statuses"
@@ -1787,6 +1814,25 @@ testRealise = do
               "plan"
               (Right (Realise.MissingPaths (Set.fromList [topDrv, fakePath "lib.drv"]) Set.empty Set.empty 0 0), [])
               (planned, [path | EvQueried path <- fwEvents final]),
+      -- Upstream's query reads the options of a derivation it has to look
+      -- further at, whatever the settings say.
+      runTest "what realising would take reads the options of a derivation with an output that is not valid, under every setting" $
+        let effects =
+              Realise.MissingEffects
+                { Realise.meValid = Realise.seValid fakeSubst,
+                  Realise.meDerivation = \_ -> pure (Right (drvWith mistyped)),
+                  Realise.meOffer = Realise.seReferences fakeSubst,
+                  Realise.meSizes = const (0, 0)
+                }
+            plan setting valid = evalState (Realise.planMissing setting effects [Realise.WantedOutputs helloDrv Realise.EveryOutput]) (fakeWorld [("hello-out", [])] ("hello.drv" : valid))
+         in foldr
+              ( \(label, setting) rest ->
+                  assertEqual label (Left mistypedRefusal) (plan setting [])
+                    `andThen` assertEqual (label <> ", valid") (Right (Realise.MissingPaths Set.empty Set.empty Set.empty 0 0)) (plan setting ["hello-out"])
+                    `andThen` rest
+              )
+              Pass
+              [("default", Realise.HeedAllowSubstitutes), ("always-allow-substitutes", Realise.AlwaysAllowSubstitutes), ("substitute = false", Realise.NoSubstitutes)],
       runTest "what realising would take stops at a cache that cannot be asked" $
         let effects =
               Realise.MissingEffects
@@ -1890,14 +1936,18 @@ testRealise = do
     notUtf8 = unreadable <> "[json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: '\65533'"
     drvWith env = DepGraph.dnDerivation (snd (fakeNodeWith env "hello" ["hello-out"] []))
     heeding env =
-      Realise.derivationAttrs helloDrv (drvWith env) >>= Realise.substitutesAllowed Realise.HeedAllowSubstitutes helloDrv
+      Realise.substitutesAllowed Realise.HeedAllowSubstitutes
+        <$> (Options.derivationAttrs helloDrv (drvWith env) >>= Bifunctor.first Options.valueRefusal . Options.derivationOptions)
+    -- The goal's refusal of 'mistyped'.
+    mistypedRefusal = "while parsing derivation '" <> helloDrvText <> "': while parsing attribute \"allowSubstitutes\": Expected JSON value to be of type 'boolean' but it is of type 'string': \"no\""
     -- Attributes as either kind of derivation holds them: any JSON value,
-    -- or an environment whose allowSubstitutes, when it has one, is any
-    -- bytes.
+    -- an object whose allowSubstitutes is any JSON value, or an environment
+    -- whose allowSubstitutes, when it has one, is any bytes.
     genAttributes =
       QC.oneof
-        [ Realise.AttrsInJson <$> genJson 3,
-          Realise.AttrsInEnvironment . maybe Map.empty (Map.singleton "allowSubstitutes" . BS.pack) <$> QC.arbitrary
+        [ Options.AttrsInJson <$> genJson 3,
+          Options.AttrsInJson . JsonObject . Map.singleton "allowSubstitutes" <$> genJson 2,
+          Options.AttrsInEnvironment . maybe Map.empty (Map.singleton "allowSubstitutes" . BS.pack) <$> QC.arbitrary
         ]
     property :: (QC.Testable prop) => prop -> IO TestResult
     property prop = do

@@ -19,7 +19,8 @@
 # Where the pinned releases differ there is no row: a fixed output that
 # references a store path is 102 from 2.32.0 and 1 before it, and a system
 # the machine does not build for is 100 at 2.34.9 and 2.36.0 and 1 at
-# 2.24.9.
+# 2.24.9.  The rows of a derivation's options, which nova-nix refuses as
+# 2.36.0 does, run from the release that refuses them in its words.
 #
 # NOVA_NIX_BIN names the executable under test; nix-build, nix-instantiate
 # and nix-store come from PATH.  Linux only, where the parity workflow
@@ -171,6 +172,13 @@ exits() {
   fi
 }
 
+# Whether the Nix under comparison is at least the named release, for a
+# behaviour upstream changed and nova-nix follows.
+upstreamVersion=$(nix-build --version 2>&1 | head -n1 | sed 's/.* //')
+upstreamAtLeast() {
+  [ "$(printf '%s\n%s\n' "$1" "$upstreamVersion" | sort -V | head -n1)" = "$1" ]
+}
+
 echo "upstream: $(nix-build --version 2>&1 | head -n1)"
 echo "nova-nix: $("$novaBin" --version 2>&1 | head -n1)"
 echo
@@ -245,6 +253,30 @@ withoutSubstitutes evalBoth "import ($readOnly)"
 exits "a build under substitute = false" 100
 withoutSubstitutes evalBoth "import ($readOnly)" --substitute
 exits "a substitution refused under --substitute over substitute = false" 1 "no write access to the Nix store"
+echo
+
+echo "== a derivation's options of the wrong type =="
+# From 2.27.0 upstream reads every option of a derivation as the goal for
+# it starts, whatever substitute and always-allow-substitutes say and
+# whether or not its outputs are valid, and from 2.34.0 it refuses a
+# structured one of the wrong type in the words these rows look for, an
+# error that exits 1; 2.24.9 reads allowSubstitutes only where a substitute
+# could be used, so it finds this output valid.  The derivation is
+# fixed-output, whose options evaluation does not read.  2.36.0 refuses it
+# in the same words as its store registers it, and nova-nix's goal refuses
+# it, as its store registers it unread.  A twin that sets no such option
+# makes the output valid first, as a fixed output's path is the one its
+# name and hash make.
+if upstreamAtLeast 2.34.0; then
+  optionsHash='outputHashMode = "flat"; outputHashAlgo = "sha256"; outputHash = "sha256-LXEWQrcmsEQBYnyp+6wy9chTD7GQPMTbAiWHF5IaSIE=";'
+  buildBoth "$(derivationOf mistyped-option 'printf x > $out' "$optionsHash")"
+  exits "the output, built by a twin that sets no option" 0
+  mistypedOption=$(derivationOf mistyped-option 'printf x > $out' "$optionsHash __structuredAttrs = true; allowSubstitutes = \"no\";")
+  buildBoth "$mistypedOption"
+  exits "a structured allowSubstitutes that is no Boolean, its output valid" 1 "Expected JSON value to be of type 'boolean' but it is of type 'string'"
+  withoutSubstitutes buildBoth "$mistypedOption"
+  exits "the same under substitute = false" 1 "Expected JSON value to be of type 'boolean' but it is of type 'string'"
+fi
 echo
 
 printf '%d checked, %d differing\n' "$checked" "$failures"

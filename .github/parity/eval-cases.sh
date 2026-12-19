@@ -2778,6 +2778,29 @@ refusedAtPosition "args that are not a list" '(derivation { name = "a"; system =
 refusedAtPosition "a context key that is not a store path" 'builtins.appendContext "x" { "not-a-store-path" = { path = true; }; }'
 echo
 
+echo "== a derivation's options of the wrong type =="
+# From 2.36.0 upstream reads every option of an input-addressed derivation
+# as it fills in the output paths, before it names any of them, and refuses
+# a structured one of the wrong type under a line naming it; a release
+# before it reads them only as a build starts.  It reads a fixed-output
+# derivation's only once a store registers it, which a read-only
+# evaluation never does.  An attribute named __json sets structured
+# attributes as __structuredAttrs does, and from 2.31.0 upstream reads its
+# JSON as evaluation passes it.  Upstream also warns that __json is
+# deprecated, which nova-nix does not, so those rows compare the final line
+# and, for an option, the line naming it, alone.  Upstream cuts its lines
+# short without show-trace, so the refusals of an option set it.
+if upstreamAtLeast 2.36.0; then
+  withConfig "show-trace = true" refused "a structured allowSubstitutes that is no Boolean" '(derivation { name = "x"; system = "s"; builder = "b"; __structuredAttrs = true; allowSubstitutes = "no"; }).drvPath' 'attribute "allowSubstitutes"'
+  withConfig "show-trace = true" refused "the options before an output's name" '(derivation { name = "x"; system = "s"; builder = "b"; __structuredAttrs = true; allowSubstitutes = "no"; outputs = [ "a b" ]; }).drvPath' 'attribute "allowSubstitutes"'
+  withConfig "show-trace = true" refused "a structured allowSubstitutes that a __json attribute sets" '(derivation { name = "x"; system = "s"; builder = "b"; __json = builtins.toJSON { allowSubstitutes = "no"; }; }).drvPath' 'attribute "allowSubstitutes"'
+fi
+if upstreamAtLeast 2.31.0; then
+  refused "a __json attribute that is not JSON" '(derivation { name = "x"; system = "s"; builder = "b"; __json = "{"; }).drvPath'
+fi
+check "a fixed-output derivation's structured allowSubstitutes that is no Boolean" '(derivation { name = "x"; system = "s"; builder = "b"; __structuredAttrs = true; allowSubstitutes = "no"; outputHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; }).drvPath'
+echo
+
 echo "== an input whose outputs make no kind of derivation =="
 # Upstream works out the kind of derivation an input is before it hashes the
 # input for the derivation that takes it (hashInput in
