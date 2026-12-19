@@ -53,30 +53,37 @@
 -- the same name in the directory 'locksDirName' of the store's state
 -- directory, which the service alone can write: no entry in it is one a
 -- slot made, so opening a lock file by its path follows no link a slot
--- planted.  An entry named like a lock file in the store directory is a
--- lock file's name wherever the lock files are, and is swept as one.
+-- planted.  There no entry of the store directory is a lock file, and one
+-- named like a lock file is an entry like any other.
 --
 -- == Lock files persist
 --
--- Upstream deletes a lock file once its holder finishes, which opens the
--- deleted-lock-file hazard: a waiter blocked on the old file can acquire
--- it just after deletion and then hold a lock no later process can see;
--- upstream closes the hazard by writing a marker byte before deleting
--- and having every acquirer re-check the file it locked.  Here a holder
--- never deletes its lock file: the file a waiter blocked on is always
--- the file the next holder locks, the marker dance disappears, and
--- Windows - where deleting a file another process holds open fails
+-- Upstream deletes a lock file once its holder has made the path valid,
+-- and leaves the one a failed or interrupted operation held.  Deleting
+-- opens the deleted-lock-file hazard: a waiter blocked on the old file
+-- can acquire it just after deletion and then hold a lock no later
+-- process can see; upstream closes the hazard by writing a marker byte
+-- before deleting and having every acquirer re-check the file it locked.
+-- Here a holder never deletes its lock file: the file a waiter blocked on
+-- is always the file the next holder locks, the marker dance disappears,
+-- and Windows - where deleting a file another process holds open fails
 -- anyway - needs no separate path.  The cost is one empty
 -- @\<store-path\>.lock@ per substituted or built path left where the
--- lock files are; the files are inert debris, invisible to path
--- queries (no registration row names one).  The one deleter
--- is the collector ("Nix.Store.GC"), which removes a lock file once the
--- path it guards is no longer live, and may: it runs under the
--- exclusive store-wide lock, when no other process has the store open,
--- and in the daemon also when none of the daemon's connections has an
--- operation in flight ("Nix.Daemon.Gate"), and every per-path lock in
--- this tool is taken by an operation of a process holding a store
--- handle, so no holder or waiter exists for the deleted file to strand.
+-- lock files are; the files are inert debris, invisible to path queries
+-- (no registration row names one).  The lock file of a registered path is
+-- one upstream's store does not have, so a collection neither names nor
+-- counts it, and it goes when its path's row does.  The deleters are the
+-- collector and the deletes of named paths ("Nix.Store.GC"): each removes
+-- the lock file of every path whose row it removes; a delete that takes a
+-- path's lock also removes the lock file it made by taking it; and where
+-- lock files are kept in the state directory a collection also removes
+-- the lock file of every path that is neither live nor registered.  They
+-- may: they run under the exclusive store-wide lock, when no other process
+-- has the store open, and in the daemon also when none of the daemon's
+-- connections has an operation in flight ("Nix.Daemon.Gate"), and every
+-- per-path lock in this tool is taken by an operation of a process holding
+-- a store handle, so no holder or waiter exists for the deleted file to
+-- strand.
 module Nix.Store.Lock
   ( -- * Held locks
     PathLock,
@@ -100,8 +107,11 @@ module Nix.Store.Lock
     lockedPathOf,
 
     -- * Where the files are
+    LockPlacement (..),
+    lockPlacement,
     locksDirName,
     prepareLockDirectory,
+    removeLockFileOf,
     removeUnguardedLocks,
   )
 where
@@ -149,6 +159,7 @@ data LockPlacement
     BesidePath
   | -- | In the directory 'locksDirName' of the store's state directory.
     InStateDirectory
+  deriving (Eq, Show)
 
 -- | Where this system keeps the lock files of store paths: in the state
 -- directory on Windows, whose build accounts can create entries in the
@@ -192,36 +203,50 @@ prepareLockDirectory dir = case lockPlacement of
     createStateDirectory (unStoreDir dir </> metaDirName)
     createStateSubdirectory (locksDirectory dir)
 
+-- | Remove the lock file of the entry of a store's directory with the name
+-- given, wherever this system keeps it ('lockFilePathOf'), and nothing
+-- where there is none.  The file is removed through its handle
+-- ('removeTree'), and one that cannot be removed is reported to the logger
+-- and left.  Only a collection or a delete that holds the store-wide lock
+-- exclusively may call it, when no process holds or waits on a path's
+-- lock.
+removeLockFileOf :: Logger -> StoreDir -> FilePath -> IO ()
+removeLockFileOf logger dir = removeLockFile logger . lockFilePathOf dir
+
 -- | Remove the lock files kept in the state directory whose store path the
 -- predicate says is no longer guarded, given the path's full name: the
 -- predicate is asked once for each lock file, and answers whether the path
 -- is still live or registered, so a collection that stopped at its limit
 -- leaves the lock files of the dead paths it did not reach.  The files are
--- removed through their handles ('removeTree'), and one that cannot be
--- removed is reported to the logger and left.  Only a collection that
+-- removed as 'removeLockFileOf' removes one.  Only a collection that
 -- holds the store-wide lock exclusively may call it, when no process holds
--- or waits on a path's lock.  Beside-the-path lock files are the store
--- directory's own entries and the sweep removes them, so there the
--- predicate is never asked.
+-- or waits on a path's lock.  Beside the paths, the lock file of a
+-- registered path goes with its row, and any other entry named like a
+-- lock file is one the sweep removes, so there the predicate is never
+-- asked.
 removeUnguardedLocks :: Logger -> StoreDir -> (FilePath -> IO Bool) -> IO ()
 removeUnguardedLocks logger dir guarded = case lockPlacement of
   BesidePath -> pure ()
   InStateDirectory -> do
     listed <- try (Dir.listDirectory (locksDirectory dir)) :: IO (Either IOException [FilePath])
     names <- filterM unguarded (fromRight [] listed)
-    for_ names $ \name -> do
-      let lockPath = locksDirectory dir </> name
-      removed <- try (removeTree lockPath)
-      for_ (either Just (const Nothing) removed) $ \failure ->
-        logWarning logger ("cannot remove the lock file '" <> T.pack lockPath <> "' (" <> T.pack (displayException (failure :: IOException)) <> ")")
+    for_ names (removeLockFile logger . (locksDirectory dir </>))
   where
     unguarded name = maybe (pure False) (fmap not . guarded . (unStoreDir dir </>) . T.unpack) (lockedPathOf (T.pack name))
 
+-- | Remove the lock file at the path given, as 'removeLockFileOf' says.
+removeLockFile :: Logger -> FilePath -> IO ()
+removeLockFile logger lockPath = do
+  removed <- try (removeTree lockPath)
+  for_ (either Just (const Nothing) removed) $ \failure ->
+    logWarning logger ("cannot remove the lock file '" <> T.pack lockPath <> "' (" <> T.pack (displayException (failure :: IOException)) <> ")")
+
 -- | The store path basename a lock-shaped name would guard: the name
 -- with 'lockFileSuffix' stripped, provided the remainder is a
--- well-formed store basename.  Whether the file actually IS a lock file
--- still depends on the registration rows, since @flake.lock@ is a legal
--- store-path name; the delete and the collector make that call.
+-- well-formed store basename.  Whether an entry of the store directory so
+-- named IS a lock file depends on where this system keeps lock files and
+-- on the registration rows, since @flake.lock@ is a legal store-path
+-- name; the delete and the collector make that call.
 lockedPathOf :: Text -> Maybe Text
 lockedPathOf basename = do
   stripped <- T.stripSuffix (T.pack lockFileSuffix) basename

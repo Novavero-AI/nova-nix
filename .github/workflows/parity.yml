@@ -10,16 +10,16 @@ name: Parity
 # upstream substitutes from a binary cache that `nova-nix push` writes to a
 # directory, that it builds what upstream builds and refuses what upstream
 # refuses, that a build that fails exits with the status upstream's does,
-# that a collection reports the space it freed as upstream's does, in
-# upstream's units, that a profile nova-nix keeps goes through the generations
-# upstream's does, that upstream's client reaches nova-nix's daemon at a
-# socket path too long for a socket address, that `derivation show` prints
-# the JSON upstream's does, that `print-dev-env` and `develop` capture,
-# print and enter the build environment of a derivation as upstream's do,
-# and, on the row of the Nix the package set holds itself to, that both
-# evaluators print the same derivation graph for the package set that
-# .github/nova-pkgs.json locks and find its fetchurl to have the identity of
-# upstream's <nix/fetchurl.nix>.
+# that a collection reports the paths it deleted and the space it freed as
+# upstream's does, in upstream's units, that a profile nova-nix keeps goes
+# through the generations upstream's does, that upstream's client reaches
+# nova-nix's daemon at a socket path too long for a socket address, that
+# `derivation show` prints the JSON upstream's does, that `print-dev-env`
+# and `develop` capture, print and enter the build environment of a
+# derivation as upstream's do, and, on the row of the Nix the package set
+# holds itself to, that both evaluators print the same derivation graph for
+# the package set that .github/nova-pkgs.json locks and find its fetchurl
+# to have the identity of upstream's <nix/fetchurl.nix>.
 #
 # Linux-only on purpose: it is the one place a real Nix exists to diff
 # against.  The "runs natively on Windows" claim is proven separately by the
@@ -274,12 +274,12 @@ jobs:
         run: |
           NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/status-cases.sh
 
-      # The same source paths in a store of each, collected by both, which
-      # from 2.33.0 must report the same space freed, in upstream's units.
-      # The number of paths each says it deleted is not compared yet, since
-      # nova-nix counts the lock files it keeps beside its paths.  It reads
-      # nothing of the nixpkgs tree, so it runs whatever the evaluator cases
-      # found.
+      # The same source paths, and then a derivation whose builder fails, in
+      # a store of each, collected by both, which from 2.33.0 must report
+      # the same paths deleted and the same space freed, in upstream's
+      # units.  Upstream runs as root, through sudo, in a store rooted in
+      # the scratch directory.  It reads nothing of the nixpkgs tree, so it
+      # runs whatever the evaluator cases found.
       - name: Garbage collection vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |

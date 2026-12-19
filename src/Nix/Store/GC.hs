@@ -49,15 +49,38 @@
 -- live, and so is everything a live path references.  'sweepPlan', also
 -- pure, turns the valid set, the live set and the store directory's
 -- entries into what to remove: every dead row, and every directory entry
--- that is neither live nor the metadata directory, as upstream's sweep
--- removes them (a dead path's tree, a tree with no row from a build
--- interrupted before registration, junk, and a dead path's lock file).
--- A live path's lock file stays, as holders never delete one
--- ("Nix.Store.Lock"), so it is a live path's normal state; a dead path's
--- is deleted, since under the exclusive lock no holder or waiter exists
--- for the deletion to strand.  'collectGarbage' removes one dead path at a
--- time, a path after every dead path that references it, and for each its
--- row and then its tree, for the reason 'deleteStorePathRaw' gives.
+-- that is neither live, nor the metadata directory, nor the lock file of
+-- a registered path, as upstream's sweep removes them (a dead path's
+-- tree, a tree with no row from a build interrupted before registration,
+-- the lock file a failed or interrupted operation left, and junk).
+-- 'collectGarbage' removes one dead path at a time, a path after every
+-- dead path that references it, and for each its row, with its lock file,
+-- and then its tree, for the reason 'deleteStorePathRaw' gives.
+--
+-- == Lock files
+--
+-- Upstream deletes a path's lock file once the path is valid, and leaves
+-- the one a failed or interrupted operation held, which its collection
+-- takes for a store path, as its name parses as one: it announces and
+-- counts it as a path it deleted, lists it among the dead, and keeps it
+-- while its hash part is a temporary root's.  Here a path keeps its lock
+-- file once it is registered ("Nix.Store.Lock"), so an entry that is the
+-- lock file of a registered path ('registeredPathLock') is one upstream's
+-- store does not have: a collection neither announces, counts nor lists
+-- it, a live path's stays, as it is a live path's normal state, and a dead
+-- path's goes with its row, since under the exclusive lock no holder or
+-- waiter exists for the deletion to strand.  The deletes of named paths
+-- remove it with its row too.  Any other entry named like a lock file is
+-- a path, as upstream's collection takes it: the lock file a failed or
+-- interrupted operation left beside a path it did not make, which
+-- upstream also leaves, and which stays while the path it is named for is
+-- live, as upstream keeps one while its hash part is a temporary root's; a
+-- tree an interrupted build left under such a name, such as
+-- @HASH-Cargo.lock@; and, where lock files are kept in the state
+-- directory, any entry of the store directory so named, as none there is
+-- a lock file.  There a collection removes the lock file of each path
+-- that is neither live nor registered, which is no entry of the store
+-- directory, without naming or counting it.
 --
 -- 'collectGarbageUpTo' stops once the bytes freed pass a limit, as
 -- upstream's @max-freed@ does.  A path past the one that passed the limit
@@ -183,7 +206,7 @@ module Nix.Store.GC
 where
 
 import Control.Exception (IOException, catch, catchJust, displayException, throwIO, try, tryJust)
-import Control.Monad (guard, join, unless, void, when)
+import Control.Monad (filterM, guard, join, unless, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
 import Data.Bifunctor (first)
@@ -193,7 +216,7 @@ import Data.Foldable (traverse_)
 import Data.List (isPrefixOf, sort)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -204,7 +227,7 @@ import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes)
 import Nix.Logger (Logger, logMessage, logWarning)
 import Nix.Store.DB (UnregisterResult (..), isValidPath, metaDirName, queryAllReferences, queryAllValidPaths, queryReferences, queryReferrers, unregisterPathRow, unregisterPathRows)
 import Nix.Store.Handle (CollectorLock, Store (..), heldStore, withCollectionDomain, withCollectorLock)
-import Nix.Store.Lock (lockFilePathOf, lockedPathOf, prepareLockDirectory, removeUnguardedLocks, withLockFile)
+import Nix.Store.Lock (LockPlacement (..), lockFilePathOf, lockPlacement, lockedPathOf, prepareLockDirectory, removeLockFileOf, removeUnguardedLocks, withLockFile)
 import Nix.Store.Path (StoreDir (..), StorePath (spHash), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, storePathBasename, storePathHashLen, storePathToFilePath, storePathToText)
 import Nix.Store.Size (renderSize)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode, createSymlinkOfKind, unlinkIfExists)
@@ -732,9 +755,10 @@ validPathsUnder store = do
 -- | What a collection removed: every store directory entry deleted, in
 -- the order deleted, which is what upstream announces and counts, and the
 -- bytes those trees held.  A dead row with no tree is unregistered
--- without either.  An entry is the path as the store directory spells it,
--- kept as the file system names it, so a name that is no text is not
--- altered.
+-- without either, and so is the lock file of a registered path, which goes
+-- with its row ('registeredPathLock').  An entry is the path as the store
+-- directory spells it, kept as the file system names it, so a name that is
+-- no text is not altered.
 data GcResults = GcResults
   { gcrDeleted :: ![FilePath],
     gcrBytesFreed :: !Integer
@@ -748,22 +772,24 @@ data SweepPlan = SweepPlan
     spDeadRows :: ![Text],
     -- | Every store directory entry to delete, in full as the file system
     -- names it: a dead path's tree, a store-shaped tree with no row (a
-    -- build interrupted before registration), junk, and the lock file of
-    -- a path that is not live.  The metadata directory, every live path
-    -- and a live path's lock file stay.
+    -- build interrupted before registration), the lock file a failed or
+    -- interrupted operation left beside a path that is not live, and junk.
+    -- The metadata directory, every live path and the lock file of every
+    -- registered path stay, a dead path's to go with its row.
     spTrees :: ![FilePath]
   }
   deriving (Eq, Show)
 
--- | The sweep plan over the valid set, the live set and the store
--- directory's entries.  The lock-file test is the one
--- 'deleteStorePathRaw' makes: a lock-shaped name with no row
--- is a lock file, since only the rows can tell one from a store object
--- that happens to be called @flake.lock@, so a dead row's tree goes
--- whatever its name, and an unregistered lock-shaped entry stays only
--- while the path it guards is live.
-sweepPlan :: StoreDir -> Set Text -> Set Text -> [FilePath] -> SweepPlan
-sweepPlan storeDir valid live entries =
+-- | The sweep plan over where lock files are kept, the valid set, the live
+-- set and the store directory's entries.  The lock-file test is the one
+-- 'deleteStorePathRaw' makes ('registeredPathLock'), so a dead row's tree
+-- goes whatever its name, the lock file of a registered path stays for
+-- its row, and any other entry named like a lock file goes as a path,
+-- unless the path it is named for is live: that is the lock file of an
+-- operation that may still run, which upstream keeps while its hash part
+-- is a temporary root's.
+sweepPlan :: LockPlacement -> StoreDir -> Set Text -> Set Text -> [FilePath] -> SweepPlan
+sweepPlan placement storeDir valid live entries =
   SweepPlan
     { spDeadRows = Set.toAscList (Set.difference valid live),
       spTrees = Set.toAscList (Set.fromList [fullPath entry | entry <- entries, swept entry])
@@ -776,8 +802,29 @@ sweepPlan storeDir valid live entries =
     swept entry =
       entry /= metaDirName
         && not (Set.member (spelled entry) live)
+        && isNothing (registeredPathLock placement registered (T.pack entry))
         && (Set.member (spelled entry) valid || not (guardsLivePath entry))
+    registered name = Set.member (spelled (T.unpack name)) valid
     guardsLivePath entry = maybe False (\guarded -> Set.member (spelled (T.unpack guarded)) live) (lockedPathOf (T.pack entry))
+
+-- | The registered path an entry of the store directory is the lock file
+-- of, given where this system keeps lock files and whether a row bears a
+-- store path's basename: the path whose name with the lock suffix is the
+-- entry's ('lockedPathOf'), where lock files are kept beside the paths, a
+-- row bears the path, and none bears the entry.  Upstream deletes a path's
+-- lock file once the path is valid, so its store has no such file, and
+-- here it goes with its path's row.  Any other entry is a path to a
+-- collection and to a delete, as it is to upstream's: an entry named like
+-- the lock file of a path no row bears, which a failed or interrupted
+-- operation left as upstream's does, and, where lock files are kept in the
+-- state directory, every entry, as none of them is a lock file there.
+registeredPathLock :: LockPlacement -> (Text -> Bool) -> Text -> Maybe Text
+registeredPathLock placement registered entry = case placement of
+  InStateDirectory -> Nothing
+  BesidePath -> do
+    guarded <- lockedPathOf entry
+    guard (registered guarded && not (registered entry))
+    pure guarded
 
 -- | Collect garbage as a command does: find the roots, the extra roots
 -- given among them, walk the references, then remove every dead or
@@ -800,7 +847,10 @@ collectGarbage store extraRoots = underLock Collecting store (\held -> collectGa
 -- disk, except where the sweep stops inside a cycle of dead paths: those
 -- are unregistered together, so the ones of the cycle past the limit are
 -- no longer valid, and their trees stay for the next collection.  Only
--- the entries removed are reported.
+-- the entries removed are reported: the lock file of each path whose row
+-- it removes goes with the row unreported ('unregisterRow'), and so,
+-- where lock files are kept in the state directory, does the lock file of
+-- each path that is neither live nor registered.
 collectGarbageUpTo :: CollectorLock s -> IO (Set StorePath) -> Maybe Integer -> IO (Either Text GcResults)
 collectGarbageUpTo held extraRoots limit = planned held extraRoots $ \_ holds plan referrers -> do
   logMessage (stLogger store) deletingGarbageMessage
@@ -855,14 +905,16 @@ unregisterDead store dead path = when (Set.member row dead) (unregisterRow store
   where
     row = T.pack path
 
--- | Unregister one dead row, given the dead rows.  The rows that reference
--- it are gone already, as 'deletionOrder' and 'referrersFirst' arrange,
--- except where dead rows reference one another in a cycle, as the outputs
--- of one derivation may, which has no order: the row is then unregistered
--- with the dead rows that reference it, and those that reference them,
--- in one transaction, and their own turns find nothing left to
--- unregister.  Loud when a row that is not dead references it, which no
--- live path does.
+-- | Unregister one dead row, given the dead rows, and remove the lock file
+-- of each row it unregisters, which goes with its row: upstream's store
+-- has none for a valid path, and one left beside a path no row bears is a
+-- path to a collection.  The rows that reference it are gone already, as
+-- 'deletionOrder' and 'referrersFirst' arrange, except where dead rows
+-- reference one another in a cycle, as the outputs of one derivation may,
+-- which has no order: the row is then unregistered with the dead rows that
+-- reference it, and those that reference them, in one transaction, and
+-- their own turns find nothing left to unregister.  Loud when a row that
+-- is not dead references it, which no live path does.
 unregisterRow :: Store -> Set Text -> Text -> IO ()
 unregisterRow store dead row = go (Set.singleton row)
   where
@@ -871,7 +923,7 @@ unregisterRow store dead row = go (Set.singleton row)
         RowReferenced referrers
           | all (`Set.member` dead) referrers && not (all (`Set.member` batch) referrers) -> go (Set.union batch (Set.fromList referrers))
           | otherwise -> throwIO (userError ("cannot remove " <> T.unpack row <> ", which is referenced by " <> T.unpack (T.intercalate ", " referrers)))
-        _ -> pure ()
+        _ -> traverse_ (removeLockFileOf (stLogger store) (stDir store) . takeFileName . T.unpack) batch
 
 -- | The order dead paths are removed in, given who references each path
 -- and which paths are dead: the paths given, in the order given, each
@@ -896,15 +948,17 @@ deletionOrder referrers dead paths = reverse (snd (foldl' visit (Set.empty, []) 
 -- | What a survey of the store finds.
 data Survey = Survey
   { -- | Every store path the roots and the extra roots keep that is in
-    -- the store directory, valid or not, and the lock file of a path whose
-    -- hash part an extra root has, sorted, each spelled in full under the
-    -- store directory.  A valid path whose tree is gone is not among them.
+    -- the store directory, valid or not, and an entry named like the lock
+    -- file of a path whose hash part an extra root has, but the lock file
+    -- of a registered path ('registeredPathLock'), sorted, each spelled in
+    -- full under the store directory.  A valid path whose tree is gone is
+    -- not among them.
     surveyLive :: ![Text],
     -- | Every store path a collection would remove, sorted and spelled
-    -- the same way, as the file system names them: a dead path's tree,
-    -- and a tree with no row.  An entry that is no store path, which a
-    -- collection also removes, is left out, since a report names store
-    -- paths.
+    -- the same way, as the file system names them: a dead path's tree, a
+    -- tree with no row, and the lock file a failed or interrupted
+    -- operation left.  An entry that is no store path, which a collection
+    -- also removes, is left out, since a report names store paths.
     surveyDead :: ![FilePath]
   }
   deriving (Eq, Show)
@@ -925,10 +979,12 @@ surveyGarbage held extraRoots = planned held extraRoots $ \kept _ plan _ -> do
 -- store directory, whether a path's lock file is kept, the sweep plan and
 -- who references each path.  What is alive is every entry of the store
 -- directory that the roots and the extra roots keep, whether or not a row
--- bears it, as upstream's listing of live paths has it, and the lock file
--- of a path whose hash part an extra root has, as upstream keeps such a
--- lock file.  The lock file of a path is kept, wherever lock files are
--- kept, when the path is live or has the hash part of an extra root.
+-- bears it, as upstream's listing of live paths has it, and an entry named
+-- like the lock file of a path whose hash part an extra root has, as
+-- upstream keeps such an entry, but the lock file of a registered path,
+-- which upstream's store does not have ('registeredPathLock').  The lock
+-- file of a path is kept, wherever lock files are kept, when the path is
+-- live or has the hash part of an extra root.
 planned :: CollectorLock s -> IO (Set StorePath) -> (Set Text -> (FilePath -> Bool) -> SweepPlan -> Referrers -> IO a) -> IO (Either Text a)
 planned held extraRoots act = do
   temporary <- extraRoots
@@ -936,9 +992,11 @@ planned held extraRoots act = do
   inspecting held (pure temporary) $ \valid (LiveSet live) referrers -> do
     entries <- listDirectory (unStoreDir (stDir store))
     let spelled entry = T.pack (unStoreDir (stDir store) </> entry)
-        kept = Set.fromList [spelled entry | entry <- entries, Set.member (spelled entry) live || locksTemporaryRoot temporaryHashes entry]
+        registered name = Set.member (spelled (T.unpack name)) valid
+        lockOfTemporaryRoot entry = locksTemporaryRoot temporaryHashes entry && isNothing (registeredPathLock lockPlacement registered (T.pack entry))
+        kept = Set.fromList [spelled entry | entry <- entries, Set.member (spelled entry) live || lockOfTemporaryRoot entry]
         holds path = Set.member (T.pack path) live || hasHashPart temporaryHashes (T.pack (takeFileName path))
-    act kept holds (sweepPlan (stDir store) valid live entries) referrers
+    act kept holds (sweepPlan lockPlacement (stDir store) valid live entries) referrers
   where
     store = heldStore held
 
@@ -1105,8 +1163,11 @@ deleteStorePaths store names report =
 -- still-registered row whose tree is gone would be adopted as valid by
 -- existence checks.  A row without a tree and a tree without a row both
 -- delete (the repair cases); only a target with neither is an error.
--- An unregistered lock file of a store path is refused, since lock
--- files coordinate concurrent store access.
+-- The lock file of a registered path is refused ('registeredPathLock'),
+-- since lock files coordinate concurrent store access.  The target's own
+-- lock file goes with its row, and so does one the delete made by taking
+-- the target's lock; the one a failed or interrupted operation left beside
+-- a tree with no row stays, as upstream's delete leaves it.
 --
 -- Liveness is upstream's rule for a specific delete: a path reachable
 -- from a root is refused with its words.  The referrer refusal that
@@ -1139,37 +1200,39 @@ deleteStorePathRaw store name =
 -- refusal ('specificStillAliveMessage'), the paths before it deleted.
 -- So a path and the paths that reference it delete together in whatever
 -- order they are named.  A path the database does not hold has no
--- referrers, and its tree is deleted.  A path named like the lock file of
--- another, with no row, is refused as a checked delete refuses it.  No
--- per-path lock is taken: the daemon runs this with no other write in
--- flight and the store locked against every other process, so nothing
--- holds the lock file of a path.  The caller names at least one path,
--- since upstream returns at once, before any lock, when it is named none.
+-- referrers, and its tree is deleted.  The lock file of a registered path
+-- is refused as a checked delete refuses it ('registeredPathLock'), and
+-- the lock file of each path whose row the delete removes goes with the
+-- row ('unregisterRow').  No per-path lock is taken: the daemon runs this
+-- with no other write in flight and the store locked against every other
+-- process, so nothing holds the lock file of a path.  The caller names at
+-- least one path, since upstream returns at once, before any lock, when it
+-- is named none.
 deleteSpecificPaths :: CollectorLock s -> IO (Set StorePath) -> Set StorePath -> Maybe Integer -> IO (Either Text GcResults)
-deleteSpecificPaths held extraRoots targets limit = join <$> inspecting held extraRoots (\_ live _ -> deleteNamed live)
+deleteSpecificPaths held extraRoots targets limit = join <$> inspecting held extraRoots (\valid live _ -> deleteNamed valid live)
   where
     store = heldStore held
     pathText = T.pack . storePathToFilePath (stDir store)
     named = Set.map pathText targets
-    deleteNamed live = do
+    deleteNamed valid live = do
       logMessage (stLogger store) deletingSpecifiedMessage
-      runExceptT (deleteEach live emptyTally Set.empty (Set.toAscList targets))
-    deleteEach :: LiveSet -> Tally -> Set Text -> [StorePath] -> ExceptT Text IO GcResults
-    deleteEach live tally dead = \case
+      runExceptT (deleteEach valid live emptyTally Set.empty (Set.toAscList targets))
+    deleteEach :: Set Text -> LiveSet -> Tally -> Set Text -> [StorePath] -> ExceptT Text IO GcResults
+    deleteEach valid live tally dead = \case
       [] -> pure (tallyResults tally)
       sp : rest -> do
-        registration <- liftIO (registrationOf <$> isValidPath (stDB store) sp)
-        traverse_ throwError (lockFileRefusal (storePathBasename sp) registration)
+        guarded <- liftIO (lockFileOfRegistered store (storePathBasename sp))
+        traverse_ (throwError . lockFileRefusal (storePathBasename sp)) guarded
         closure <- liftIO (referrerClosure live dead (pathText sp))
         case closure of
           Nothing
-            | Set.member (pathText sp) dead -> deleteEach live tally dead rest
+            | Set.member (pathText sp) dead -> deleteEach valid live tally dead rest
             | otherwise -> throwError (specificStillAliveMessage (storePathToText defaultStoreDir sp))
           Just visited -> do
             references <- liftIO (Map.fromList <$> traverse (\path -> (,) path <$> referencesOf path) (Set.toList visited))
-            swept <- ExceptT (failingOnHeldNodes (removeClosure store limit tally (referrersFirst references visited)))
+            swept <- ExceptT (failingOnHeldNodes (removeClosure store valid limit tally (referrersFirst references visited)))
             case swept of
-              Swept next -> deleteEach live next (Set.union dead visited) rest
+              Swept next -> deleteEach valid live next (Set.union dead visited) rest
               Stopped halted -> pure (tallyResults halted)
     -- The path with every path that references it, transitively, when
     -- none is live and all are named; paths already deleted are passed.
@@ -1189,49 +1252,45 @@ deleteSpecificPaths held extraRoots targets limit = join <$> inspecting held ext
     referencesOf path = maybe (pure []) (queryReferences (stDB store)) (parseStorePath (stDir store) path)
 
 -- | Remove the paths of a closure in the order given, each as the sweep
--- removes an entry, its row and then its tree, and stop after the one
--- that takes the bytes freed above the limit.  A node another process
--- holds open and does not let go of fails the removal with its error
--- ('FailOnHeldNodes'): the paths named are the caller's to have removed.
-removeClosure :: Store -> Maybe Integer -> Tally -> [Text] -> IO Sweep
-removeClosure store limit start rows = go start rows
+-- removes an entry, its row, where the valid paths given hold one, and
+-- then its tree, and stop after the one that takes the bytes freed above
+-- the limit.  A node another process holds open and does not let go of
+-- fails the removal with its error ('FailOnHeldNodes'): the paths named
+-- are the caller's to have removed.
+removeClosure :: Store -> Set Text -> Maybe Integer -> Tally -> [Text] -> IO Sweep
+removeClosure store valid limit start rows = go start rows
   where
+    registered = Set.intersection valid (Set.fromList rows)
     go tally = \case
       [] -> pure (Swept tally)
       row : rest -> do
-        unregisterRow store (Set.fromList rows) row
+        when (Set.member row registered) (unregisterRow store registered row)
         removeOne FailOnHeldNodes store limit tally (T.unpack row) >>= \case
           Swept next -> go next rest
           stopped@(Stopped _) -> pure stopped
 
--- | Whether a row of the database bears an entry's name.
-data Registration = Registered | Unregistered
+-- | The registered path an entry a delete names is the lock file of
+-- ('registeredPathLock'), the database asked whether a row bears the entry
+-- and whether one bears the path.
+lockFileOfRegistered :: Store -> Text -> IO (Maybe Text)
+lockFileOfRegistered store name = do
+  bearing <- Set.fromList <$> filterM bearsRow (name : maybeToList (lockedPathOf name))
+  pure (registeredPathLock lockPlacement (`Set.member` bearing) name)
+  where
+    bearsRow = maybe (pure False) (isValidPath (stDB store)) . parseStorePathBaseName
 
--- | The registration an answer of the database makes.
-registrationOf :: Bool -> Registration
-registrationOf valid
-  | valid = Registered
-  | otherwise = Unregistered
-
--- | The refusal of a name that is the lock file of a path and the name of
--- no registered object, since a lock file coordinates concurrent access
--- to the path it guards and is not this delete's to remove.  It is given
--- the entry's name and whether a row bears it.
-lockFileRefusal :: Text -> Registration -> Maybe Text
-lockFileRefusal basename registration = case (registration, lockedPathOf basename) of
-  (Unregistered, Just guardedPath) ->
-    Just
-      ( basename
-          <> ": names the lock file of "
-          <> guardedPath
-          <> "; lock files coordinate concurrent store access"
-          <> " and are never deleted here (store gc removes it,"
-          <> " and any unregistered store object of this exact"
-          <> " name, once "
-          <> guardedPath
-          <> " is not live)"
-      )
-  _ -> Nothing
+-- | The refusal of a name that is the lock file of a registered path
+-- ('registeredPathLock'), given the name and the path's: a lock file
+-- coordinates concurrent access to the path it guards, and goes with the
+-- path's row, so it is no delete's to remove by name.
+lockFileRefusal :: Text -> Text -> Text
+lockFileRefusal basename guardedPath =
+  basename
+    <> ": names the lock file of "
+    <> guardedPath
+    <> ", which is registered; lock files coordinate concurrent store"
+    <> " access, and this one is removed with "
+    <> guardedPath
 
 -- | The delete of one entry given the live set, which stands for the
 -- collector lock being held.  Inside the collector lock the sequence
@@ -1239,30 +1298,37 @@ lockFileRefusal basename registration = case (registration, lockedPathOf basenam
 -- of the path locks, as upstream's deletePath does - so a holder that
 -- is not a store handle (nothing in this tool, but nothing forbids one)
 -- still cannot have its delete-materialize-register torn apart by this
--- delete.
+-- delete.  Once the lock is released, the lock file goes when the delete
+-- removed the target's row, as upstream's store has none for a valid
+-- path, or made the file by taking the lock, as upstream's delete takes
+-- none; otherwise it is the lock file a failed or interrupted operation
+-- left beside a tree with no row, which stays, as upstream's does.  The
+-- file is removed only after the release, as Windows does not delete a
+-- file a process holds open.
 deleteStorePathChecked :: Store -> LiveSet -> StoreEntryName -> IO (Either Text DeleteOutcome)
 deleteStorePathChecked store live (StoreEntryName basename)
   | isLive live (T.pack target) = pure (Left (stillAliveMessage (T.pack target)))
-  | otherwise = deleteUnderPathLock
+  | otherwise = do
+      prepareLockDirectory (stDir store)
+      made <- (== WalkAbsent) <$> classifyWalkNode lockPath
+      (rowRemoved, outcome) <- withLockFile (stLogger store) lockPath (const deleteChecked)
+      when (made || rowRemoved) (removeLockFileOf (stLogger store) (stDir store) (T.unpack basename))
+      pure outcome
   where
     target = unStoreDir (stDir store) </> T.unpack basename
-    deleteUnderPathLock = prepareLockDirectory (stDir store) *> withLockFile (stLogger store) (lockFilePathOf (stDir store) (T.unpack basename)) (const deleteChecked)
-    deleteChecked = do
-      -- A holder never deletes a lock file (the 'Nix.Store.Lock'
-      -- header), and neither does this delete.  A target is one when
-      -- stripping the suffix leaves a well-formed store basename AND no
-      -- registration row bears the full name: names like @flake.lock@
-      -- are legal store-path names, so a registered object of this
-      -- exact name deletes normally, and only the rows can tell the two
-      -- apart.  The check precedes the row removal below, which is
-      -- destructive.
-      registration <- case parseStorePathBaseName basename of
-        Just sp -> registrationOf <$> isValidPath (stDB store) sp
-        Nothing -> pure Unregistered
-      maybe deleteRowAndTree (pure . Left) (lockFileRefusal basename registration)
+    lockPath = lockFilePathOf (stDir store) (T.unpack basename)
+    -- Names like @flake.lock@ are legal store-path names, so only the
+    -- rows can tell a lock file from a store object of the same name
+    -- ('registeredPathLock').  The check precedes the row removal below,
+    -- which is destructive.
+    deleteChecked =
+      lockFileOfRegistered store basename >>= \case
+        Just guardedPath -> pure (False, Left (lockFileRefusal basename guardedPath))
+        Nothing -> deleteRowAndTree
     deleteRowAndTree = do
       rowResult <- unregisterPathRow (stDB store) (T.pack target)
-      case rowResult of
+      let rowRemoved = rowResult == RowUnregistered
+      (,) rowRemoved <$> case rowResult of
         RowReferenced referrers ->
           pure
             ( Left
@@ -1281,7 +1347,6 @@ deleteStorePathChecked store live (StoreEntryName basename)
               then pure True
               else pathIsSymbolicLink target `catch` \(_ :: IOException) -> pure False
           cleared <- failingOnHeldNodes (when treeExisted (clearTree (stLogger store) target))
-          let rowRemoved = rowResult == RowUnregistered
           pure $ case cleared of
             Left reason -> Left reason
             Right ()
