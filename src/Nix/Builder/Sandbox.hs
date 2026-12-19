@@ -1436,6 +1436,7 @@ renderWindowsPlan plan =
 windowsSetupFailureMessage :: ByteString -> ByteString -> StatusRecord WindowsStage -> Text
 windowsSetupFailureMessage buildDir program record =
   context <> case recordStage record of
+    WindowsStageInit -> win "the sandbox helper cannot limit the directories it loads libraries from"
     WindowsStagePlan -> sys "the sandbox helper cannot read its plan"
     WindowsStagePrivileges -> win "the sandbox helper cannot enable or disable the privileges that start a build as a build account"
     WindowsStageToken -> win "the sandbox helper was not given the build account's token"
@@ -1602,7 +1603,10 @@ setupStageName stage = case stage of
 -- record carries the Win32 error code of the call that failed, but for
 -- the plan's, which carries an errno value as on every OS.
 data WindowsStage
-  = WindowsStagePlan
+  = -- | Limiting the directories the helper loads libraries from, before it
+    -- reads anything.
+    WindowsStageInit
+  | WindowsStagePlan
   | -- | Enabling or disabling the privileges that start a process as another
     -- account.
     WindowsStagePrivileges
@@ -1661,6 +1665,7 @@ data WindowsStage
 -- | The token the helper writes for a Windows stage.
 windowsStageName :: WindowsStage -> ByteString
 windowsStageName stage = case stage of
+  WindowsStageInit -> "init"
   WindowsStagePlan -> "plan"
   WindowsStagePrivileges -> "privileges"
   WindowsStageToken -> "token"
@@ -1700,6 +1705,9 @@ data ProbeStage
   | -- | The privileges that start a process as another account could
     -- not be enabled and disabled again, on Windows.
     ProbePrivileges
+  | -- | The directories the helper loads libraries from could not be
+    -- limited, on Windows.
+    ProbeInit
   deriving (Eq, Show, Enum, Bounded)
 
 -- | The token the helper writes for a probe check.
@@ -1715,6 +1723,7 @@ probeStageName stage = case stage of
   ProbeProcRemount -> "proc-remount"
   ProbeSandbox -> "sandbox"
   ProbePrivileges -> "privileges"
+  ProbeInit -> "init"
 
 -- | The helper's report of a step that failed: the step, the @errno@ it
 -- failed with (0 for none), and the plan entry or process it concerns.
@@ -1801,6 +1810,7 @@ unavailabilityCause cause = case cause of
     ProbeProcRemount -> "PID namespaces do not work on this system: cannot remount /proc"
     ProbeSandbox -> "macOS's sandbox refuses a profile from nova-nix's process, as it refuses one from a process already in a sandbox"
     ProbePrivileges -> "the sandbox helper cannot enable and disable SeAssignPrimaryTokenPrivilege and SeIncreaseQuotaPrivilege, which start a build as a build account"
+    ProbeInit -> "the sandbox helper cannot limit the directories it loads libraries from"
 
 -- | Upstream's refusal of a sandboxed build on a system without the
 -- namespaces, with @sandbox-fallback@ off (@tryLocalBuild@ in LDG,

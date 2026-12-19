@@ -173,6 +173,9 @@ static int probe(void)
 
 int main(int argc, char **argv)
 {
+    int error = backend_init();
+    if (error != 0)
+        status_fail("init", error, NO_INDEX);
     if (argc >= 3 && strcmp(argv[1], "run") == 0)
         return run(argv + 2);
     if (argc == 2 && strcmp(argv[1], "probe") == 0)

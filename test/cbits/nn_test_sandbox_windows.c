@@ -1190,6 +1190,52 @@ unsigned long nova_test_descendant_privileges(wchar_t *text, unsigned long capac
     return error;
 }
 
+/* Where the parameters a process was started with keep its current
+ * directory, the DosPath of a UNICODE_STRING: winternl.h leaves their
+ * layout out, and this is the 64-bit one, which Windows does not change. */
+#define PARAMETERS_CURRENT_DIRECTORY_OFFSET 0x38
+typedef char process_is_64_bit[sizeof(void *) == 8 ? 1 : -1];
+
+/* The current directory of the process PID as it is when this reads it, as
+ * the text its parameters hold (the PEB's current directory), in TEXT,
+ * CAPACITY characters: a process of this process's account is read from its
+ * memory.  It is where the process started unless the process has changed
+ * directory since. */
+unsigned long nova_test_process_directory(unsigned long pid, wchar_t *text, unsigned long capacity)
+{
+    nova_nt_query_process query = nt_query_process();
+    HANDLE process;
+    PROCESS_BASIC_INFORMATION basic;
+    PEB peb;
+    UNICODE_STRING directory;
+    ULONG returned = 0;
+    SIZE_T got = 0;
+    unsigned long error = 0;
+    if (capacity == 0)
+        return ERROR_INSUFFICIENT_BUFFER;
+    text[0] = L'\0';
+    if (query == NULL)
+        return ERROR_PROC_NOT_FOUND;
+    process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (process == NULL)
+        return GetLastError();
+    if (query(process, ProcessBasicInformation, &basic, sizeof basic, &returned) != 0)
+        error = ERROR_GEN_FAILURE;
+    else if (!ReadProcessMemory(process, basic.PebBaseAddress, &peb, sizeof peb, &got))
+        error = GetLastError();
+    else if (!ReadProcessMemory(process, (const BYTE *)peb.ProcessParameters + PARAMETERS_CURRENT_DIRECTORY_OFFSET,
+                                &directory, sizeof directory, &got))
+        error = GetLastError();
+    else if (directory.Length / sizeof(WCHAR) >= capacity)
+        error = ERROR_INSUFFICIENT_BUFFER;
+    else if (!ReadProcessMemory(process, directory.Buffer, text, directory.Length, &got))
+        error = GetLastError();
+    else
+        text[directory.Length / sizeof(WCHAR)] = L'\0';
+    CloseHandle(process);
+    return error;
+}
+
 unsigned long nova_test_close_handle(void *handle)
 {
     return CloseHandle(handle) ? 0 : GetLastError();
@@ -2728,6 +2774,14 @@ unsigned long nova_test_parent_pid(unsigned long *parent)
 
 unsigned long nova_test_descendant_privileges(wchar_t *text, unsigned long capacity)
 {
+    (void)capacity;
+    text[0] = L'\0';
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_process_directory(unsigned long pid, wchar_t *text, unsigned long capacity)
+{
+    (void)pid;
     (void)capacity;
     text[0] = L'\0';
     return NOT_ON_WINDOWS;
