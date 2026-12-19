@@ -13241,49 +13241,56 @@ testPhase4 = do
         assertEqual
           "split"
           ["nixpkgs=C:\\nixpkgs", "custom=/opt/custom", "C:/x"]
-          (splitNixPath "nixpkgs=C:\\nixpkgs:custom=/opt/custom:C:/x"),
+          (splitNixPath WindowsHost "nixpkgs=C:\\nixpkgs:custom=/opt/custom:C:/x"),
       runTest "splitNixPath splits a Unix-style absolute path list" $
-        assertEqual "split-unix" ["/foo", "/bar"] (splitNixPath "/foo:/bar"),
+        assertEqual "split-unix" ["/foo", "/bar"] (splitNixPath PosixHost "/foo:/bar"),
       runTest "splitNixPath splits a Unix entry after a drive entry" $
-        assertEqual "split-mixed" ["C:\\a", "/foo"] (splitNixPath "C:\\a:/foo"),
+        assertEqual "split-mixed" ["C:\\a", "/foo"] (splitNixPath WindowsHost "C:\\a:/foo"),
+      runTest "on Windows splitNixPath keeps a one-letter scheme whole, as it keeps a drive's path" $
+        assertEqual "split-windows-letter-scheme" ["C://x", "/y"] (splitNixPath WindowsHost "C://x:/y"),
+      -- POSIX has no drives, so a colon after a drive's spelling
+      -- separates there as every other colon does, as upstream cuts it.
+      runTest "on POSIX splitNixPath cuts a drive's spelling at its colon" $
+        assertEqual "split-posix-drive" ["nixpkgs=C", "\\nixpkgs", "custom=/opt/custom", "C", "/x"] (splitNixPath PosixHost "nixpkgs=C:\\nixpkgs:custom=/opt/custom:C:/x")
+          `andThen` assertEqual "split-posix-letter-scheme" ["C", "//x", "/y"] (splitNixPath PosixHost "C://x:/y"),
       runTest "splitNixPath keeps a URL entry whole" $
         assertEqual
           "split-url"
           ["nixpkgs=https://example.com/nixpkgs.tar.gz", "custom=/opt"]
-          (splitNixPath "nixpkgs=https://example.com/nixpkgs.tar.gz:custom=/opt"),
+          (splitNixPath PosixHost "nixpkgs=https://example.com/nixpkgs.tar.gz:custom=/opt"),
       runTest "splitNixPath keeps a channel entry whole" $
         assertEqual
           "split-channel"
           ["channel:nixos-24.11", "/foo"]
-          (splitNixPath "channel:nixos-24.11:/foo"),
+          (splitNixPath PosixHost "channel:nixos-24.11:/foo"),
       runTest "splitNixPath keeps a prefixed channel entry whole" $
         assertEqual
           "split-channel-prefixed"
           ["nixpkgs=channel:nixos-24.11", "/foo"]
-          (splitNixPath "nixpkgs=channel:nixos-24.11:/foo"),
+          (splitNixPath PosixHost "nixpkgs=channel:nixos-24.11:/foo"),
       runTest "splitNixPath keeps a flake entry whole" $
-        assertEqual "split-flake" ["flake:nixpkgs", "/foo"] (splitNixPath "flake:nixpkgs:/foo"),
+        assertEqual "split-flake" ["flake:nixpkgs", "/foo"] (splitNixPath PosixHost "flake:nixpkgs:/foo"),
       runTest "splitNixPath keeps every listed scheme whole" $
         assertEqual
           "split-schemes"
           ["http://h/a", "https://h/b", "file:///c", "channel://d", "git://h/e", "s3://b/f", "ssh://h/g"]
-          (splitNixPath "http://h/a:https://h/b:file:///c:channel://d:git://h/e:s3://b/f:ssh://h/g"),
+          (splitNixPath PosixHost "http://h/a:https://h/b:file:///c:channel://d:git://h/e:s3://b/f:ssh://h/g"),
       runTest "splitNixPath splits an unlisted scheme at its colon" $
-        assertEqual "split-unlisted" ["foo", "//x", "/bar"] (splitNixPath "foo://x:/bar"),
+        assertEqual "split-unlisted" ["foo", "//x", "/bar"] (splitNixPath PosixHost "foo://x:/bar"),
       runTest "splitNixPath drops empty entries" $
-        assertEqual "split-empties" ["a", "b"] (splitNixPath "a::b:"),
+        assertEqual "split-empties" ["a", "b"] (splitNixPath PosixHost "a::b:"),
       runTest "splitNixPath drops leading empty entries" $
-        assertEqual "split-leading-empties" ["x"] (splitNixPath "::x"),
+        assertEqual "split-leading-empties" ["x"] (splitNixPath PosixHost "::x"),
       runTest "splitNixPath matches a scheme case-sensitively" $
-        assertEqual "split-scheme-case" ["HTTP", "//x", "/y"] (splitNixPath "HTTP://x:/y"),
+        assertEqual "split-scheme-case" ["HTTP", "//x", "/y"] (splitNixPath PosixHost "HTTP://x:/y"),
       runTest "splitNixPath judges the scheme after the last = of the entry" $
-        assertEqual "split-last-equals" ["a=b=https://x", "/y"] (splitNixPath "a=b=https://x:/y"),
+        assertEqual "split-last-equals" ["a=b=https://x", "/y"] (splitNixPath PosixHost "a=b=https://x:/y"),
       runTest "splitNixPath splits a URL port after the host" $
-        assertEqual "split-port" ["https://example.com", "8080/x"] (splitNixPath "https://example.com:8080/x"),
+        assertEqual "split-port" ["https://example.com", "8080/x"] (splitNixPath PosixHost "https://example.com:8080/x"),
       runTest "splitNixPath absorbs one run after a channel entry" $
-        assertEqual "split-one-run" ["channel:channel", "x"] (splitNixPath "channel:channel:x"),
+        assertEqual "split-one-run" ["channel:channel", "x"] (splitNixPath PosixHost "channel:channel:x"),
       runTest "splitNixPath keeps a bare channel colon" $
-        assertEqual "split-channel-bare" ["channel:", "foo"] (splitNixPath "channel::foo"),
+        assertEqual "split-channel-bare" ["channel:", "foo"] (splitNixPath PosixHost "channel::foo"),
       runTest "isNixPathDownload: channel and the listed schemes are downloaded" $
         assertEqual
           "download"
@@ -13299,15 +13306,15 @@ testPhase4 = do
       runTest "nixPathFlakeRef: the reference after flake:, and none for any other entry" $
         assertEqual "flake" [Just "nixpkgs", Just "", Nothing, Nothing] (map nixPathFlakeRef ["flake:nixpkgs", "flake:", "channel:x", "/flake:x"]),
       runTest "splitNixPath drops a trailing empty entry" $
-        assertEqual "split-trail" ["a"] (splitNixPath "a:"),
+        assertEqual "split-trail" ["a"] (splitNixPath PosixHost "a:"),
       runTest "splitNixPath drops an entry of nothing but whitespace, trims the whitespace around the rest, and keeps a space inside one" $
-        assertEqual "split-blank" [] (splitNixPath " ")
-          `andThen` assertEqual "split-blanks" ["a", "b c"] (splitNixPath "a: \t\n:b c")
-          `andThen` assertEqual "split-padded" ["a=/x", "y"] (splitNixPath "a=/x : \ty ")
-          `andThen` assertEqual "split-padded-one" ["a=/x"] (splitNixPath "a=/x "),
+        assertEqual "split-blank" [] (splitNixPath PosixHost " ")
+          `andThen` assertEqual "split-blanks" ["a", "b c"] (splitNixPath PosixHost "a: \t\n:b c")
+          `andThen` assertEqual "split-padded" ["a=/x", "y"] (splitNixPath PosixHost "a=/x : \ty ")
+          `andThen` assertEqual "split-padded-one" ["a=/x"] (splitNixPath PosixHost "a=/x "),
       runTestM "splitNixPath long entry splits in linear time" $ do
         let entry = TE.encodeUtf8 (T.replicate 2000000 "p")
-            split = splitNixPath ("first:" <> entry) == ["first", entry]
+            split = splitNixPath PosixHost ("first:" <> entry) == ["first", entry]
         outcome <- timeout walkWatchdogMicros (evaluate split)
         pure $ case outcome of
           Just True -> Pass

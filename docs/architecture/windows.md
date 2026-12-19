@@ -107,6 +107,11 @@ and a volume mount point is a mount, entered as a directory. The
 evaluation policy checks the spelling the read then opens, so the path
 checked is the path read.
 
+`NIX_PATH` is cut at its colons, as upstream cuts it, but for a colon
+after a drive's letter that `/` or `\` follows, which stays in its entry,
+so `nixpkgs=C:\src\nixpkgs` is one entry. Upstream, and nova-nix on
+Linux and macOS, cut it there.
+
 A builder gets its derivation's strings with `/nix/store/` rewritten to
 the store's directory, so it sees an input as `C:\nix\store/<hash>-<name>`,
 a backslash and then a slash. The paths of its own outputs, in `$out` and

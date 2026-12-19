@@ -38,7 +38,6 @@ import Control.Monad (unless)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
-import Data.Char (isAsciiLower, isAsciiUpper)
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -57,10 +56,11 @@ import qualified Nix.Eval.Builtin as Builtin
 import Nix.Eval.CData (MonadCData, cdataIO)
 import Nix.Eval.CStatus (cInvariantViolated)
 import Nix.Eval.CThunk (cthunkNewBlackhole, cthunkPrimop, cthunkSetComputedAttrs)
+import Nix.Eval.CanonPath (isDriveOn)
 import Nix.Eval.SourcePos (derivationWrapperOrigin)
 import Nix.Eval.Types (AttrSet (..), EvalPolicy (..), cheapThunk, clistFromThunks, mkStr, mkStrBytes, newScopeEnv)
 import Nix.Expr.Resolve (impureOnlyGlobalNames, staticGlobalNames)
-import Nix.Host (currentHost)
+import Nix.Host (Host, currentHost)
 import Nix.Parser (Parse (..), SourceOrigin (..), parseNixWithScope, parsedExpr)
 import Nix.Store.Path (defaultStoreDirText)
 
@@ -362,7 +362,8 @@ importedDrvToDerivation = do
 -- | Parse a @NIX_PATH@-formatted string into a list of search path entry
 -- thunks.  Each entry becomes a @{ prefix, path }@ attrset.
 --
--- Format: colon-separated entries, each either @name=path@ or plain @path@,
+-- Format: colon-separated entries, cut as the host this binary runs on
+-- cuts them ('splitNixPath'), each either @name=path@ or plain @path@,
 -- split at the first @=@.  A plain path gets an empty prefix (matching
 -- real Nix behaviour).  The prefix and path keep the entry's bytes, as
 -- upstream Nix keeps them.
@@ -374,7 +375,7 @@ importedDrvToDerivation = do
 parseNixPath :: (MonadCData m) => ByteString -> m [Thunk]
 parseNixPath raw
   | BS.null raw = pure []
-  | otherwise = mapM parseSearchPathEntry (splitNixPath raw)
+  | otherwise = mapM parseSearchPathEntry (splitNixPath currentHost raw)
 
 -- | One search path entry, @{ prefix, path }@, from its spelling, as
 -- upstream's @LookupPath::Elem::parse@ reads one (search-path.cc): the
@@ -442,22 +443,23 @@ isNixPathDownload path =
   where
     (scheme, afterScheme) = BS.breakSubstring "://" path
 
--- | Split a @NIX_PATH@ string into entries as upstream does.  An entry
--- runs to the first colon.  That colon stays in the entry, which then
--- extends through exactly one more colon-free run, when the text between
--- the last @=@ before the colon (or the entry's start) and the colon is:
+-- | Split a @NIX_PATH@ string into entries as upstream does, on a host.
+-- An entry runs to the first colon.  That colon stays in the entry,
+-- which then extends through exactly one more colon-free run, when the
+-- text between the last @=@ before the colon (or the entry's start) and
+-- the colon is:
 --
 -- * one of 'nixPathBareSchemes', whatever follows the colon, so
 --   @channel:nixos-24.11@ and @nixpkgs=channel:nixos-24.11@ stay whole;
 -- * one of 'nixPathUrlSchemes' with @//@ after the colon, so
 --   @nixpkgs=https://example.com/nixpkgs.tar.gz@ stays whole while an
 --   unlisted @foo://x@ splits into @foo@ and @//x@, as it does upstream;
--- * a single ASCII letter with @/@ or @\\@ after the colon: a Windows
---   drive colon, so @C:\\x@, @C:/x@ and @nixpkgs=C:\\x@ stay whole.
---   Upstream has no such rule and splits every drive path at its letter,
---   so @C:\\a@ is the entries @C@ and @\\a@ there.  The rule also keeps a
---   one-letter scheme such as @C://x@ whole, which upstream splits into
---   @C@ and @//x@.
+-- * on Windows, a drive ('isDriveOn') with @/@ or @\\@ after the colon,
+--   so @C:\\x@, @C:/x@ and @nixpkgs=C:\\x@ stay whole.  Upstream has no
+--   such rule and splits every drive path at its letter, as POSIX, where
+--   nothing is a drive, does here: @C:\\a@ is the entries @C@ and @\\a@.
+--   On Windows the rule also keeps a one-letter scheme such as @C://x@
+--   whole, which upstream splits into @C@ and @//x@.
 --
 -- Only one further run is absorbed, so @https://example.com:8080/x@
 -- splits after the host exactly as it does upstream.  Every other colon
@@ -476,8 +478,8 @@ isNixPathDownload path =
 -- ASCII, and no byte of a multibyte UTF-8 sequence is, so a UTF-8 entry
 -- splits exactly where its text would and any other byte passes through
 -- unchanged.
-splitNixPath :: ByteString -> [ByteString]
-splitNixPath = filter (not . BS.null) . map trimConfigSpace . go
+splitNixPath :: Host -> ByteString -> [ByteString]
+splitNixPath host = filter (not . BS.null) . map trimConfigSpace . go
   where
     go remaining
       | BS.null remaining = []
@@ -490,13 +492,13 @@ splitNixPath = filter (not . BS.null) . map trimConfigSpace . go
                       let (absorbed, afterEntry) = BC.break (== ':') afterColon
                        in BS.concat [segment, ":", absorbed] : go (BS.drop 1 afterEntry)
                   | otherwise -> segment : go afterColon
+    -- A drive is ASCII, so the host's rule is asked of the scheme's bytes
+    -- read one character each: a byte past ASCII reads as a character no
+    -- drive holds.
     keepsColon scheme afterColon
       | scheme `elem` nixPathBareSchemes = True
       | scheme `elem` nixPathUrlSchemes = BS.isPrefixOf "//" afterColon
-      | otherwise = isDriveLetter scheme && startsWithPathSep afterColon
-    isDriveLetter scheme = case BC.uncons scheme of
-      Just (letter, afterLetter) -> BS.null afterLetter && (isAsciiUpper letter || isAsciiLower letter)
-      Nothing -> False
+      | otherwise = startsWithPathSep afterColon && isDriveOn host (TE.decodeLatin1 scheme <> ":")
     startsWithPathSep t = case BC.uncons t of
       Just (c, _) -> c == '/' || c == '\\'
       Nothing -> False

@@ -1,0 +1,2 @@
+- **On POSIX `NIX_PATH` is cut at the colon after a drive's spelling, as upstream cuts it: `NIX_PATH=C:/x` is the entries `C` and `/x`.** A colon between a single letter and a separator was kept in its entry on every host, as a Windows drive's path needs, but POSIX has no drives, and upstream keeps a colon only after a URL's scheme or `flake:`. Windows keeps a drive's path whole as before.
+- **Library API:** `Nix.Builtins.splitNixPath` and `Nix.SearchPath.nixPathSetting` take the `Host` whose rules cut `NIX_PATH`.
