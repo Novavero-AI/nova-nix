@@ -34,6 +34,8 @@ import Test.BuildUser
 import Test.Builder
   ( builderJobChild,
     builderJobChildFlag,
+    deepTreeChild,
+    deepTreeChildFlag,
     environmentChild,
     environmentChildFlag,
     sandboxBuildChild,
@@ -453,6 +455,7 @@ import Test.Substituter
     testVerifySigs,
   )
 import Test.SyscallFilter (testSyscallFilter)
+import Test.TreeRemoval (testTreeRemovalIO, treeRaceChild, treeRaceChildFlag)
 import Test.TreeWalk (testTreeWalkPure)
 import Test.Trust (testTrust, testTrustFetch, testTrustScanIO)
 import Test.WindowsSandbox
@@ -482,6 +485,8 @@ main = do
     [flag, source] | flag == failureChildFlag -> inTestSession (failureChild source)
     [flag, helper, busybox, storeRoot, marker] | flag == sandboxBuildChildFlag -> sandboxBuildChild helper busybox storeRoot marker
     [flag, storeRoot] | flag == sandboxFallbackChildFlag -> sandboxFallbackChild storeRoot
+    [flag, root] | flag == deepTreeChildFlag -> deepTreeChild root
+    [flag, base] | flag == treeRaceChildFlag -> treeRaceChild base
     [flag, out, ready] | flag == sandboxEscapeChildFlag -> sandboxEscapeChild out ready
     [flag, marker, ready] | flag == sandboxForkerChildFlag -> sandboxForkerChild marker ready
     [flag, marker, ready] | flag == sandboxThawChildFlag -> sandboxThawChild marker ready
@@ -838,6 +843,7 @@ runSuite = do
           testStoreGCUpstreamManaged,
           testStoreWritesUpstreamManaged,
           testSymlinkWalksIO,
+          testTreeRemovalIO,
           testLinkOrdering,
           testFromATerm,
           testInputAddressed,

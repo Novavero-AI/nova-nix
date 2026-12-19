@@ -101,12 +101,13 @@ import GHC.IO.Exception (IOException (ioe_errno))
 import Nix.Builder.Sandbox (DarwinPath, PathFound (..), ProfileFilter, SandboxBackend, SkeletonEntry (..), Unavailability (..), darwinPathTarget, fallbackWarning, hostSandboxBackend, parseStatus, probeStageName, profileFilter)
 import qualified GHC.Foreign as GHC
 import GHC.IO.Encoding (getFileSystemEncoding)
-import System.Directory (canonicalizePath, createDirectoryIfMissing, listDirectory, removePathForcibly)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, listDirectory)
 import System.FilePath (splitDirectories, (</>))
 import System.Posix.Directory (createDirectory)
 import System.Posix.Files (createSymbolicLink, fileOwner, getSymbolicLinkStatus, isDirectory, setFileMode, setOwnerAndGroup)
 import Nix.Builder.BuildDir (clearLeftover)
 import Nix.Store.Metadata (OutputOwner (OwnedByInvoker), writableByOthers)
+import Nix.Store.Tree (removeTree)
 import System.Posix.Types (FileMode)
 import System.Posix.User (getEffectiveUserID, getRealUserID)
 #endif
@@ -614,9 +615,10 @@ sealChroot root storeDir = do
 -- The action is given the chroot's root.  'Left' is why the chroot could
 -- not be made.
 --
--- Removal goes through @removePathForcibly@, which since directory 1.3.9
--- works relative to each directory's descriptor and never follows a link,
--- so a directory the build swapped for a link is unlinked, not entered.
+-- Removal goes through 'removeTree', which works relative to the
+-- descriptor of the one directory it is in and never follows a link, so a
+-- directory the build swapped for a link is unlinked, not entered, and a
+-- tree the build made deeper than the limit on open descriptors goes too.
 -- It is refused while anything is mounted in the chroot
 -- ('mountPointsWithin').
 withChroot :: Logger -> FilePath -> Maybe Word32 -> [SkeletonEntry] -> (FilePath -> IO a) -> IO (Either Text a)
@@ -631,7 +633,7 @@ withChroot logger buildDir buildGroup skeleton action = do
       made <- try makeChroot
       case made of
         Left (failure :: IOException) -> do
-          _ <- removeChroot removePathForcibly parent
+          _ <- removeChroot removeTree parent
           pure (Left ("cannot create the sandbox's root '" <> T.pack root <> "': " <> T.pack (show failure)))
         Right () -> Right <$> (action root `E.finally` removeQuietly)
   where
@@ -647,7 +649,7 @@ withChroot logger buildDir buildGroup skeleton action = do
     -- go must not replace the build's own outcome; what it leaves is
     -- removed, or refused, by the next build of the derivation.
     removeQuietly = do
-      outcome <- try (removeChroot removePathForcibly parent)
+      outcome <- try (removeChroot removeTree parent)
       case outcome of
         Left (_ :: IOException) -> pure ()
         Right _ -> pure ()

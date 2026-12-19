@@ -8,13 +8,15 @@
 -- @SIGCONT@, which continues a stopped process; and the signals upstream
 -- takes as an interrupt, which the daemon's tests send it.  And what the tests of a
 -- builder's start read: a process's session, and a soft limit on core
--- dumps a builder would inherit.  Windows has no sessions,
+-- dumps a builder would inherit.  And the limit on open descriptors a
+-- removal of a deep tree runs under.  Windows has no sessions,
 -- pseudo-terminals, signals or such limits, so those answer that there is
 -- none there, or run the action as it is.
 module UserResources
   ( newSession,
     processSession,
     withCoreDumpsAllowed,
+    limitOpenDescriptors,
     withPseudoTerminal,
     withUnixListener,
     withHangupIgnored,
@@ -34,12 +36,15 @@ import qualified System.Process as Proc
 #if !defined(mingw32_HOST_OS)
 import qualified Control.Exception as Exception
 import Data.Foldable (traverse_)
+import Data.Maybe (mapMaybe)
+import qualified System.Directory as Dir
 import System.Posix.IO (closeFd)
 import System.Posix.Process (createSession, getProcessID)
-import System.Posix.Resource (Resource (ResourceCoreFileSize), ResourceLimit (..), ResourceLimits (..), getResourceLimit, setResourceLimit)
+import System.Posix.Resource (Resource (ResourceCoreFileSize, ResourceOpenFiles), ResourceLimit (..), ResourceLimits (..), getResourceLimit, setResourceLimit)
 import System.Posix.Signals (Handler (Ignore), installHandler, sigCONT, sigHUP, sigINT, sigTERM, signalProcess)
 import System.Posix.Terminal (getSlaveTerminalName, openPseudoTerminal)
 import System.Posix.Types (CPid (..))
+import Text.Read (readMaybe)
 #endif
 
 -- | Start a session of the calling process's own, which takes it out of
@@ -78,6 +83,23 @@ withCoreDumpsAllowed action = do
   case hardLimit limits of
     ResourceLimitInfinity -> Just <$> Exception.bracket_ (setResourceLimit ResourceCoreFileSize limits {softLimit = ResourceLimitInfinity}) (setResourceLimit ResourceCoreFileSize limits) action
     _ -> pure Nothing
+#endif
+
+-- | Lower this process's soft limit on open descriptors so that the number
+-- given may be opened beyond the highest it has open, answering the
+-- limit; or change nothing and answer 'Nothing' where there is no such
+-- limit.  The descriptors open are those @\/dev\/fd@ lists, which Linux
+-- and macOS both have.
+limitOpenDescriptors :: Int -> IO (Maybe Integer)
+#if defined(mingw32_HOST_OS)
+limitOpenDescriptors _ = pure Nothing
+#else
+limitOpenDescriptors spare = do
+  open <- mapMaybe readMaybe <$> Dir.listDirectory "/dev/fd"
+  let limit = toInteger (foldl' max (0 :: Int) open + 1 + spare)
+  limits <- getResourceLimit ResourceOpenFiles
+  setResourceLimit ResourceOpenFiles limits {softLimit = ResourceLimit limit}
+  pure (Just limit)
 #endif
 
 -- | Run an action given the name of a pseudo-terminal's device, which is
