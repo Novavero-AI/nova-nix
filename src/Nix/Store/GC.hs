@@ -163,7 +163,6 @@ module Nix.Store.GC
     surveyGarbage,
     SweepPlan (..),
     sweepPlan,
-    showFreedBytes,
     gcSummaryLine,
     freedSummaryLine,
 
@@ -207,6 +206,7 @@ import Nix.Store.DB (UnregisterResult (..), isValidPath, metaDirName, queryAllRe
 import Nix.Store.Handle (CollectorLock, Store (..), heldStore, withCollectionDomain, withCollectorLock)
 import Nix.Store.Lock (lockFilePathOf, lockedPathOf, prepareLockDirectory, removeUnguardedLocks, withLockFile)
 import Nix.Store.Path (StoreDir (..), StorePath (spHash), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, storePathBasename, storePathHashLen, storePathToFilePath, storePathToText)
+import Nix.Store.Size (renderSize)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode, createSymlinkOfKind)
 import Nix.Store.Tree (clearTree, clearTreeCounting)
 import Nix.Store.TreeWalk (isHeldOpenError)
@@ -218,7 +218,6 @@ import System.FilePath (normalise, splitDirectories, takeDirectory, takeFileName
 import qualified System.FilePath.Windows as Windows
 import System.IO.Error (ioeGetErrorType, isDoesNotExistError, isPermissionError)
 import System.OsPath (decodeFS, encodeFS)
-import Text.Printf (printf)
 
 -- ---------------------------------------------------------------------------
 -- Layout
@@ -1017,12 +1016,8 @@ failingOnHeldNodes = fmap (first reason) . tryJust (\failure -> failure <$ guard
   where
     reason failure = T.pack (displayException failure) <> "; the path is unregistered, and a later collection removes what is left of its tree"
 
--- | Upstream's @showBytes@ at 2.24.9: mebibytes to two places.
-showFreedBytes :: Integer -> Text
-showFreedBytes bytes = T.pack (printf "%.2f MiB" (fromIntegral bytes / (1024 * 1024) :: Double))
-
--- | Upstream's summary line (@PrintFreed@), plural as it prints it
--- whatever the count.
+-- | Upstream's summary line of a collection, plural as it prints it
+-- whatever the count, with the bytes freed in its units ('renderSize').
 gcSummaryLine :: GcResults -> Text
 gcSummaryLine results = freedSummaryLine (length (gcrDeleted results)) (gcrBytesFreed results)
 
@@ -1032,7 +1027,7 @@ freedSummaryLine :: Int -> Integer -> Text
 freedSummaryLine count bytes =
   T.pack (show count)
     <> " store paths deleted, "
-    <> showFreedBytes bytes
+    <> renderSize bytes
     <> " freed"
 
 -- ---------------------------------------------------------------------------

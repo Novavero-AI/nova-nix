@@ -441,6 +441,7 @@ import Test.Store
     testStoreOps,
     testStoreOpsIO,
     testStorePaths,
+    testStoreSize,
     testStoreWritesUpstreamManaged,
     testSymlinkWalksIO,
   )
@@ -834,6 +835,7 @@ runSuite = do
           testStoreOps,
           testStoreDelete,
           testGcPure,
+          testStoreSize,
           testStoreGC,
           testStoreGCUpstreamManaged,
           testStoreWritesUpstreamManaged,
