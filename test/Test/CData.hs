@@ -804,9 +804,10 @@ testCThunk = do
             stored <- evaluated value >>= readThunkValue
             pure (stored QC.=== Just value),
       -- Each binding's thunk memoizes a partial application in its cell:
-      -- f holds a function taken forced, g also an argument held as a
-      -- thunk, m a pattern, and t is a builtin with nothing taken.  Each
-      -- is read back from its cell at every call.
+      -- f holds a function, g also an accumulator, m a pattern, each as
+      -- the thunk it was applied as, and t is a builtin with nothing
+      -- taken.  Each is read back from its cell at every call, and the
+      -- arguments held are forced by each call that gives the last.
       runTestM "a partial application a binding memoizes is applied as it was taken" $ do
         tmpBase <- getTemporaryDirectory
         result <-

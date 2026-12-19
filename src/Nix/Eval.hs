@@ -470,9 +470,16 @@ evalBytecodeUnder context env bcIdx =
       | otherwise -> context (evalBytecode env bcIdx)
 
 -- | Whether the evaluation of an instruction with this opcode evaluates
--- nothing else, and so cannot fail: a literal other than a path, which
--- the policy can refuse, a list, which leaves its elements unevaluated,
--- and a function.
+-- nothing else: a literal other than a path, which is resolved against
+-- the base directory or the home directory and which the policy can
+-- refuse, a list, which makes its elements' cells and leaves them
+-- unevaluated ('cheapThunkBc'), and a function, which reads the cells it
+-- captures without forcing them.  Such an evaluation can neither fail,
+-- nor trace, nor force anything, nor do IO, so nothing can tell its value
+-- from a thunk of it: a context need not be set up around it
+-- ('evalBytecodeUnder'), and a builtin's partial application holds the
+-- value ('heldArgBc').  An interpolated string forces what it
+-- interpolates, and is not one.
 evaluatesNothing :: Word8 -> Bool
 evaluatesNothing opcode =
   opcode == OpLitInt
@@ -830,29 +837,45 @@ evalBcApp env bcIdx0 = do
 -- | Apply an evaluated function to the argument at a bytecode index,
 -- inside the caller's frame ('callWith').
 callBc :: (MonadEval m) => Env -> Word32 -> NixValue -> m NixValue
-callBc env argIdx = callWith (cheapThunkBc env argIdx) (evalBytecode env argIdx) (callBc env argIdx)
+callBc env argIdx = callWith (cheapThunkBc env argIdx) (evalBytecode env argIdx) (heldArgBc env argIdx) (callBc env argIdx)
+
+-- | The argument at a bytecode index as a builtin's partial application
+-- holds it: the value of an instruction that evaluates nothing else
+-- ('evaluatesNothing'), which no one can tell from a thunk of it, and the
+-- cell ('cheapThunkBc') of any other, which the call that gives the
+-- builtin its last argument forces if the builtin forces it.  Upstream
+-- holds a literal's own value where this holds one, and a thunk of a
+-- function or a list, which nothing can tell from its value either.
+heldArgBc :: (MonadEval m) => Env -> Word32 -> m BuiltinArg
+heldArgBc env argIdx =
+  cbcOpcode argIdx >>= \case
+    opcode
+      | evaluatesNothing opcode -> ArgForced <$> evalBytecode env argIdx
+      | otherwise -> ArgDeferred <$> cheapThunkBc env argIdx
 
 -- | Apply an evaluated function to the argument in a cell, inside the
 -- caller's frame ('callWith'): a deferred application's.
 callCell :: (MonadEval m) => Thunk -> NixValue -> m NixValue
-callCell cell = callWith (pure cell) (force cell) (callCell cell)
+callCell cell = callWith (pure cell) (force cell) (pure (ArgDeferred cell)) (callCell cell)
 
 -- | Apply an evaluated function to an argument inside the caller's frame,
--- the argument given as its cell, as its value, and as the application of
--- another function to it, a functor's second call; each is taken only
--- where the function takes it so.  The argument stays a cell for a lambda
--- (the normal laziness).  A builtin takes it evaluated, without a cell,
--- or as a cell, by its mode for the position.  Not recursive, and given
--- its three arguments by 'callBc' and 'callCell', so that it inlines into
--- both and their actions are never built as closures.
+-- the argument given as its cell, as its value, as a builtin's partial
+-- application holds it, and as the application of another function to
+-- it, a functor's second call; each is taken only where the function
+-- takes it so.  The argument stays a cell for a lambda (the normal
+-- laziness).  A builtin takes it as 'applyBuiltin' asks: evaluated,
+-- without a cell, or as a cell, or as its partial application holds it.
+-- Not recursive, and given its four arguments by 'callBc' and
+-- 'callCell', so that it inlines into both and their actions are never
+-- built as closures.
 {-# INLINE callWith #-}
-callWith :: (MonadEval m) => m Thunk -> m NixValue -> (NixValue -> m NixValue) -> NixValue -> m NixValue
-callWith takeCell takeValue callAgain = \case
+callWith :: (MonadEval m) => m Thunk -> m NixValue -> m BuiltinArg -> (NixValue -> m NixValue) -> NixValue -> m NixValue
+callWith takeCell takeValue takeHeld callAgain = \case
   VLambda closureEnv formals code -> do
     argThunk <- takeCell
     extEnv <- matchFormals closureEnv formals code argThunk
     evalLambdaBody extEnv code
-  VBuiltin builtin taken -> applyBuiltin builtin taken $ \case
+  VBuiltin builtin taken -> applyBuiltin builtin taken takeHeld $ \case
     ForceOnApply -> ArgForced <$> takeValue
     ForceOnUse -> ArgDeferred <$> takeCell
   funcVal@(VAttrs attrs) -> callFunctor funcVal attrs callAgain
@@ -1712,10 +1735,10 @@ formalSlots code attrs formals = do
 
 -- | How a builtin takes the argument at one position.
 data ArgMode
-  = -- | Forced as it is applied, for a primop that forces it before
-    -- anything it does can be observed.  That matches upstream once the
-    -- primop has every argument; a partial application forces it sooner
-    -- than upstream, which forces nothing before the last argument.
+  = -- | Forced as the builtin is applied to its last argument, before
+    -- it runs, for a primop that forces it before anything it does can
+    -- be observed.  A partial application holds it unforced until then,
+    -- as upstream forces nothing before a primop has every argument.
     ForceOnApply
   | -- | Held as a thunk, for a primop that forces it later than that:
     -- after it checks an earlier argument, after a later argument, around
@@ -1766,8 +1789,7 @@ listThunks cl = map Thunk <$> clistThunks cl
 
 -- | The failure of a builtin run with arguments that do not fit its
 -- shape, which 'applyBuiltin' never builds: it runs a builtin at its last
--- position, and every caller supplies a 'ForceOnApply' position as
--- 'ArgForced'.
+-- position, with the argument at every 'ForceOnApply' position forced.
 arityError :: (MonadEval m) => Builtin -> m a
 arityError builtin = throwEvalError ("builtins." <> builtinName builtin <> ": internal arity error")
 
@@ -1777,7 +1799,7 @@ forced1 f builtin = BuiltinDef (ForceOnApply :| []) $ \case
   [ArgForced a] -> f a
   _ -> arityError builtin
 
--- | Two arguments, each forced as it is applied.
+-- | Two arguments, both forced, first to last, before the builtin runs.
 forced2 :: (MonadEval m) => (NixValue -> NixValue -> m NixValue) -> Builtin -> BuiltinDef m
 forced2 f builtin = BuiltinDef (ForceOnApply :| [ForceOnApply]) $ \case
   [ArgForced a, ArgForced b] -> f a b
@@ -1802,15 +1824,15 @@ onUseFirst f builtin = BuiltinDef (ForceOnUse :| [ForceOnApply]) $ \case
   [a, ArgForced b] -> f a b
   _ -> arityError builtin
 
--- | Two arguments, the first forced as it is applied and the second held
--- unforced.
+-- | Two arguments, the first forced before the builtin runs and the
+-- second held unforced.
 onUseSecond :: (MonadEval m) => (NixValue -> BuiltinArg -> m NixValue) -> Builtin -> BuiltinDef m
 onUseSecond f builtin = BuiltinDef (ForceOnApply :| [ForceOnUse]) $ \case
   [ArgForced a, b] -> f a b
   _ -> arityError builtin
 
--- | Three arguments, the first forced as it is applied and the others held
--- unforced.
+-- | Three arguments, the first forced before the builtin runs and the
+-- others held unforced.
 onUseLastTwo :: (MonadEval m) => (NixValue -> BuiltinArg -> BuiltinArg -> m NixValue) -> Builtin -> BuiltinDef m
 onUseLastTwo f builtin = BuiltinDef (ForceOnApply :| [ForceOnUse, ForceOnUse]) $ \case
   [ArgForced a, b, c] -> f a b c
@@ -1977,29 +1999,50 @@ listedBuiltins = filter (`notElem` [Builtin.FetchMercurial, Builtin.GetFlake, Bu
 -- ---------------------------------------------------------------------------
 
 -- | Apply a builtin, holding the arguments it has taken, to one more.
--- The caller supplies the argument as the builtin's mode for its
--- position asks: forced, or as a thunk.  The last position runs the
--- builtin; an earlier one makes the partial application.  Inlined into
--- each application site, which measurably cuts allocation on this path.
+-- An earlier position makes the partial application, which forces
+-- nothing, as upstream calls a primop only once it has every argument:
+-- the caller supplies the argument as the first action gives it, a
+-- thunk, or a value that no one can tell from one ('heldArgBc').  The
+-- last position runs the builtin: it forces the arguments held at
+-- 'ForceOnApply' positions, first to last, then takes the last as the
+-- second action gives it for the builtin's mode, forced or as a thunk,
+-- so a builtin forces its arguments in one order however it was applied.
+-- Inlined into each application site, which measurably cuts allocation
+-- on this path.
 --
 -- The argument is held evaluated: a value, or the cell of a thunk the
 -- caller's action made as the builtin takes it, as upstream makes a call's
 -- argument thunk when it makes the call.  The cell exists before this
 -- runs, and the bang holds the argument as a constructor rather than as a
 -- thunk that would build one.
-applyBuiltin :: (MonadEval m) => Builtin -> [BuiltinArg] -> (ArgMode -> m BuiltinArg) -> m NixValue
-applyBuiltin builtin taken takeArg = case bdArgs definition of
-  first :| later -> nextPosition taken first later
+applyBuiltin :: (MonadEval m) => Builtin -> [BuiltinArg] -> m BuiltinArg -> (ArgMode -> m BuiltinArg) -> m NixValue
+applyBuiltin builtin taken takeHeld takeArg = case bdArgs definition of
+  first :| later -> applyNext taken later
+    where
+      -- Compares how many arguments are held with how many positions
+      -- follow the first: as many means the argument applied is the
+      -- last and runs the builtin, fewer that it joins the partial
+      -- application.
+      applyNext [] [] = arguments first later taken >>= bdApply definition
+      applyNext [] (_ : _) = do
+        !arg <- takeHeld
+        pure (VBuiltin builtin (taken ++ [arg]))
+      applyNext (_ : before) (_ : remaining) = applyNext before remaining
+      applyNext (_ : _) [] = arityError builtin
   where
     definition = builtinDef builtin
-    nextPosition [] mode later = do
+    -- The arguments the builtin runs with, from a position on: each one
+    -- held at a 'ForceOnApply' position forced, then the last, taken by
+    -- its mode.
+    arguments mode _ [] = do
       !arg <- takeArg mode
-      let held = taken ++ [arg]
-      if null later
-        then bdApply definition held
-        else pure (VBuiltin builtin held)
-    nextPosition (_ : before) _ (mode : later) = nextPosition before mode later
-    nextPosition (_ : _) _ [] = arityError builtin
+      pure [arg]
+    arguments mode (next : remaining) (held : rest) = do
+      !arg <- forceHeld mode held
+      (arg :) <$> arguments next remaining rest
+    arguments _ [] (_ : _) = arityError builtin
+    forceHeld ForceOnApply (ArgDeferred thunk) = ArgForced <$> force thunk
+    forceHeld _ held = pure held
 {-# INLINE applyBuiltin #-}
 
 -- | Apply a function value (lambda or builtin) to one argument, in a call
@@ -2021,7 +2064,7 @@ applyForced (VLambda closureEnv formals code) arg = do
   extEnv <- evaluated arg >>= matchFormals closureEnv formals code
   evalLambdaBody extEnv code
 applyForced (VBuiltin builtin taken) arg =
-  applyBuiltin builtin taken (const (pure (ArgForced arg)))
+  applyBuiltin builtin taken (pure (ArgForced arg)) (const (pure (ArgForced arg)))
 applyForced funcVal@(VAttrs attrs) arg = callFunctor funcVal attrs (`applyForced` arg)
 applyForced other _ = notAFunction other
 
@@ -2029,7 +2072,7 @@ applyForced other _ = notAFunction other
 -- higher-order list builtins (filter, any, all, groupBy, foldl') pass
 -- elements as unforced values, so an element the function never inspects
 -- may contain a throw without failing the call.  A
--- builtin callee takes it by its mode for the position, and set-pattern
+-- builtin callee takes it as 'applyBuiltin' asks, and set-pattern
 -- formals force on destructuring exactly as upstream does.
 applyValueLazy :: (MonadEval m) => NixValue -> Thunk -> m NixValue
 applyValueLazy fun argThunk = withCallFrame (applyUnforced fun argThunk)
@@ -2039,7 +2082,7 @@ applyUnforced :: (MonadEval m) => NixValue -> Thunk -> m NixValue
 applyUnforced (VLambda closureEnv formals code) argThunk = do
   extEnv <- matchFormals closureEnv formals code argThunk
   evalLambdaBody extEnv code
-applyUnforced (VBuiltin builtin taken) argThunk = applyBuiltin builtin taken $ \case
+applyUnforced (VBuiltin builtin taken) argThunk = applyBuiltin builtin taken (pure (ArgDeferred argThunk)) $ \case
   ForceOnApply -> ArgForced <$> force argThunk
   ForceOnUse -> pure (ArgDeferred argThunk)
 applyUnforced funcVal@(VAttrs attrs) argThunk = callFunctor funcVal attrs (`applyUnforced` argThunk)
