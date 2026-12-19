@@ -45,6 +45,25 @@ Windows allows them only in Developer Mode or an elevated shell. Without
 either, building or downloading a path that holds a symlink fails, and so does
 a build's `result` link, unless `--no-out-link` is given.
 
+The store can be on another disk and keep its path, so that what it builds
+and downloads matches the binary cache: mount an NTFS volume of that disk at
+`C:\nix`, with no drive letter of its own, since Windows names a volume's
+files by its drive letter where it has one.
+[install-nova-nix](https://github.com/Novavero-AI/install-nova-nix#the-store-on-another-disk)
+says how to make the volume and sets the store up on it, and nova-nix uses the
+store through the mount as any other. A new volume's root belongs to the
+account that formatted it and lets other accounts create in it and own what
+they create, so the installer and nova-nix, which checks the root of a
+volume mounted on the way to a store as it checks the folder it is mounted
+in, refuse it until it is given to Administrators and those grants are taken
+off, which that page also shows. A
+junction at `C:\nix` leads to a directory rather than a volume's root, and
+the installer and `nova-nix daemon install` refuse it. The volume's permissions protect the
+store only while the disk is attached to this machine: anyone who attaches it
+to another machine can change what it holds, so carry builds between machines
+on a removable disk as a [binary cache](../guides/binary-caches.md) rather
+than as the store.
+
 To let users who cannot write the store use it, install the daemon as a
 service from a terminal started as an administrator, running the copy of
 nova-nix that only administrators can change, such as one under Program
@@ -58,7 +77,10 @@ The service `nova-nix` starts at boot and runs as `NT SERVICE\nova-nix`; start
 it now with `Start-Service nova-nix`. The install gives that account the store, so
 other users read it and add to it through the daemon's pipe and cannot write it
 themselves. It hands over the directory that holds the store directory, `C:\nix`
-for the default store, which must hold nothing else, and everything in it. The
+for the default store, which must hold nothing else, and everything in it.
+Where a volume is mounted at `C:\nix`, that is the folder it is mounted in
+and the volume's root, and System Volume Information, which Windows keeps in
+every volume's root, is left as it is. The
 store must exist already, so use it once before installing, and be on NTFS (a
 ReFS Dev Drive is not). `nova-nix daemon install --store DIR` installs it for
 the store `DIR`. `nova-nix daemon uninstall`, from an elevated terminal,

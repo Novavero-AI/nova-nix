@@ -47,6 +47,10 @@ toolchain in such a store, set `substituters =` in `nix.conf`
 [nova-pkgs' bootstrap guide](https://github.com/Novavero-AI/nova-pkgs/blob/main/docs/bootstrap.md)
 explains.
 
+The directory is fixed and the disk is not: an NTFS volume mounted at
+`C:\nix`, with no drive letter, keeps the store on another disk at its path
+([the store reference](../reference/store.md#windows)).
+
 A directory created with no security descriptor takes the access list
 its parent passes down, and a drive root passes down modify for every
 signed-in user. A store made that way would let any user replace store
@@ -313,7 +317,15 @@ Nothing above the root is changed. Each directory above it, the drive's
 root apart, must already be changeable by no account but the service,
 SYSTEM and Administrators, since an account that could change one could
 replace the root. The root holds the store directory alone, so that
-handing over everything in it hands over nothing else. The store must
+handing over everything in it hands over nothing else. Where the root is the
+folder a volume is mounted in, the folder is handed over as itself, since an
+account that could change it could mount something else there, and the walk
+goes on from the volume's root, opened by the volume's own name, passing over
+System Volume Information, which Windows keeps in every volume's root and
+closes to every account but SYSTEM. A junction carries a mount point's
+reparse tag and leads to a directory's path, which another account may be
+able to replace, so it is refused: a mount point is told from it by where it
+leads, a volume's root named by the volume's GUID. The store must
 exist, which the install does not make: use the store once with nova-nix
 first. The root and the state directory must pass the service's own check of
 a store as the install leaves them, so that an install cannot leave a store

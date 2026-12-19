@@ -64,6 +64,7 @@ module Nix.Store.Node
     nodeBytes,
     nodeContents,
     isLinkNode,
+    nodeReparseTarget,
 
     -- * Changing a node
     setNodeSecurity,
@@ -109,7 +110,7 @@ import qualified Data.ByteString.Internal as BSI
 import qualified Data.ByteString.Unsafe as BSU
 import Data.Maybe (fromMaybe)
 import Data.Word (Word32, Word64)
-import Foreign.C.String (CString, CWString, peekCString, peekCWStringLen, withCWString)
+import Foreign.C.String (CString, CWString, peekCString, peekCWString, peekCWStringLen, withCWString)
 import Foreign.C.Types (CInt (..), CULLong (..), CULong (..), CWchar (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Marshal.Array (peekArray)
@@ -220,6 +221,9 @@ foreign import ccall safe "nn_winfs.h nn_node_set_security"
 
 foreign import ccall safe "nn_winfs.h nn_node_is_link"
   c_nn_node_is_link :: HANDLE -> Ptr CInt -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_winfs.h nn_node_reparse_target"
+  c_nn_node_reparse_target :: HANDLE -> Ptr CULong -> Ptr CWString -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_winfs.h nn_walk_root"
   c_nn_walk_root :: CWchar -> Ptr HANDLE -> Ptr CString -> IO ErrCode
@@ -608,6 +612,17 @@ isLinkNode :: FilePath -> Node -> IO Bool
 isLinkNode path (Node handle) = alloca $ \linkOut -> do
   nodeCall path "nn_node_is_link" (c_nn_node_is_link handle linkOut)
   (/= 0) <$> peek linkOut
+
+-- | The tag of the reparse point a node is, and where it is a mount point,
+-- the name the system puts in its place when it is followed: a volume's
+-- root (@\\??\\Volume{GUID}\\@) for a volume mounted there, and a
+-- directory's path for a junction.  A node that is no reparse point fails.
+nodeReparseTarget :: FilePath -> Node -> IO (Word32, Maybe FilePath)
+nodeReparseTarget path (Node handle) = alloca $ \tagOut -> alloca $ \targetOut -> do
+  nodeCall path "nn_node_reparse_target" (c_nn_node_reparse_target handle tagOut targetOut)
+  tag <- fromIntegral <$> peek tagOut
+  target <- bracket (peek targetOut) (\name -> unless (name == nullPtr) (void (localFree name))) (maybePeek peekCWString)
+  pure (tag, target)
 
 -- ---------------------------------------------------------------------------
 -- Changing a node

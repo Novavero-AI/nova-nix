@@ -15,7 +15,7 @@ import Data.Char (toUpper)
 import Data.Either (isLeft)
 import Data.Functor.Identity (Identity (..))
 import Data.List (intercalate, isInfixOf, nub)
-import Data.Maybe (fromMaybe, isJust, listToMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import Data.Word (Word32, Word64)
@@ -23,7 +23,7 @@ import Nix.Cli.Args (CliOpts (..), Command (..), parseArgs)
 import Nix.Daemon.BuildAccounts (defaultPoolSizes)
 import Nix.Daemon.Listen (TrustOverride (..))
 import Nix.Daemon.ServiceInstall (commandLineRefusal, installService, installedStore, quoteArgument, sameDirectory, serviceAccount, serviceCommandLine, splitCommandLine, uninstallService)
-import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), ConfigWayNode (..), DirAccess (..), DirSecurity (..), Distrust (..), FolderOrigin (..), HandoverDirection (..), HandoverLayout (..), NodeLink (..), NodeShown (..), Sid, Standing (..), StoreAccounts (..), TrustedAccounts (..), Unopened (..), WayProblem (..), administratorAccounts, administratorsSid, ancestorDistrust, binaryDistrust, configFileDistrust, configFolderDistrust, configNodeRefusals, configWay, distrustMessage, handoverEntries, handoverFor, handoverLayout, handoverResult, handoverSddl, handoverUserRefusal, linkedInside, localSystemSid, noTrustedAccounts, nodeProblem, novaNixServiceSid, plainFinalPath, reparseAsLink, rootForeignEntry, securityDistrust, sidFromText, sidText, startingTrust, systemConfigFolderSecurity, trustFound, trustedInstallerSid, unopenedRefusal, walkableConfigPath, wayMessage, wayPath)
+import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), ConfigWayNode (..), DirAccess (..), DirSecurity (..), Distrust (..), FolderOrigin (..), HandoverDirection (..), HandoverLayout (..), NodeLink (..), NodeShown (..), RootPlace (..), Sid, Standing (..), StoreAccounts (..), StoreRoot (..), TrustedAccounts (..), Unopened (..), WayProblem (..), administratorAccounts, administratorsSid, ancestorDistrust, binaryDistrust, configFileDistrust, configFolderDistrust, configNodeRefusals, configWay, distrustMessage, handoverEntries, handoverFor, handoverLayout, handoverResult, handoverSddl, handoverUserRefusal, linkedInside, localSystemSid, mountedVolume, noTrustedAccounts, nodeProblem, novaNixServiceSid, plainFinalPath, reparseAsLink, rootForeignEntry, securityDistrust, sidFromText, sidText, startingTrust, storeRootOf, systemConfigFolderSecurity, trustFound, trustedInstallerSid, unopenedRefusal, volumeRootDistrustMessage, volumeSystemEntry, walkableConfigPath, wayMessage, wayPath)
 import qualified System.FilePath.Windows as Windows
 import qualified System.Info as Info
 import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
@@ -149,6 +149,53 @@ pureTests =
             `andThen` assertEqual "the first other entry is named" (Just "var") (rootForeignEntry layout ["store", "var", "other"])
             `andThen` assertEqual "a name that only starts like the store's" (Just "store2") (rootForeignEntry layout ["store2"])
             `andThen` assertEqual "a root that is the store holds the store" Nothing (rootForeignEntry (HandoverLayout [] "D:\\store" "D:\\store") ["ab12-name", ".nova-nix"]),
+    runTest "a mount point leads to a volume's root only where it names the volume by its GUID, with the separator that makes it the root" $
+      let volume = "Volume{0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}\\"
+       in assertEqual "a volume's root" (Just ("\\\\?\\" <> volume)) (mountedVolume mountPointTag ("\\??\\" <> volume))
+            `andThen` assertEqual "a GUID in capitals" (Just "\\\\?\\Volume{0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0}\\") (mountedVolume mountPointTag "\\??\\Volume{0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0}\\")
+            `andThen` assertEqual "a junction to a directory" Nothing (mountedVolume mountPointTag "\\??\\D:\\nix")
+            `andThen` assertEqual "a junction to a drive's root" Nothing (mountedVolume mountPointTag "\\??\\D:\\")
+            `andThen` assertEqual "a directory on the volume" Nothing (mountedVolume mountPointTag ("\\??\\" <> volume <> "nix"))
+            `andThen` assertEqual "the volume itself, without the root's separator" Nothing (mountedVolume mountPointTag "\\??\\Volume{0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}")
+            `andThen` assertEqual "the name without the namespace the system substitutes" Nothing (mountedVolume mountPointTag volume)
+            `andThen` assertEqual "a GUID with a digit too few" Nothing (mountedVolume mountPointTag "\\??\\Volume{0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f}\\")
+            `andThen` assertEqual "a GUID with a letter that is no digit" Nothing (mountedVolume mountPointTag "\\??\\Volume{0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1fg}\\")
+            `andThen` assertEqual "a GUID whose dashes are out of place" Nothing (mountedVolume mountPointTag "\\??\\Volume{0f1e2d3c4-b5a-6978-8796-a5b4c3d2e1f0}\\")
+            `andThen` assertEqual "a symbolic link" Nothing (mountedVolume symbolicLinkTag ("\\??\\" <> volume)),
+    runTestM "a reparse point of any tag but a mount point's leads to no volume's root" $
+      property $
+        QC.forAll (QC.arbitrary `QC.suchThat` (/= mountPointTag)) $ \tag ->
+          isNothing (mountedVolume tag "\\??\\Volume{0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}\\"),
+    runTest "a directory at or above a store is a directory of its own, the folder a volume is mounted in, or nothing a walk goes through" $
+      let volume = "Volume{0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}\\"
+          mountPoint = directoryAttribute + reparsePointAttribute
+       in assertEqual "a directory" PlainRoot (storeRootOf directoryAttribute Nothing)
+            `andThen` assertEqual "a hidden directory of the system's" PlainRoot (storeRootOf hiddenSystemDirectory Nothing)
+            `andThen` assertEqual "a volume's mount point" (MountedRoot ("\\\\?\\" <> volume)) (storeRootOf mountPoint (Just (mountPointTag, "\\??\\" <> volume)))
+            `andThen` assertEqual "a junction" NoRootDirectory (storeRootOf mountPoint (Just (mountPointTag, "\\??\\D:\\nix")))
+            `andThen` assertEqual "a symbolic link to a directory" NoRootDirectory (storeRootOf mountPoint (Just (symbolicLinkTag, "\\??\\" <> volume)))
+            `andThen` assertEqual "a reparse point whose data names nothing" NoRootDirectory (storeRootOf mountPoint Nothing)
+            `andThen` assertEqual "a file" NoRootDirectory (storeRootOf archiveAttribute Nothing)
+            `andThen` assertEqual "a file that is a reparse point" NoRootDirectory (storeRootOf (archiveAttribute + reparsePointAttribute) (Just (mountPointTag, "\\??\\" <> volume)))
+            `andThen` assertEqual "reparse data of a node that is no reparse point is not looked at" PlainRoot (storeRootOf directoryAttribute (Just (mountPointTag, "\\??\\D:\\nix"))),
+    runTest "a volume's root on the way to a store is refused by the folder it is mounted in, to be put right on the volume" $
+      withAccounts $ \_ _ other ->
+        assertEqual
+          "another owner"
+          ("the root of the volume mounted at C:\\nix belongs to " <> T.unpack (sidText other) <> ", not to you, SYSTEM or Administrators, so the store in C:\\nix\\store cannot be trusted; correct that on the volume, or mount another volume at C:\\nix")
+          (volumeRootDistrustMessage "C:\\nix" "C:\\nix\\store" (OwnedBy (Just other)))
+          `andThen` assertEqual
+            "a grant"
+            ("the root of the volume mounted at C:\\nix lets " <> T.unpack (sidText other) <> " change it, so the store in C:\\nix\\store cannot be trusted; correct that on the volume, or mount another volume at C:\\nix")
+            (volumeRootDistrustMessage "C:\\nix" "C:\\nix\\store" (WritableBy other)),
+    runTest "System Volume Information is passed over in a volume's root alone, and only as a directory that is no link" $
+      assertEqual "in a volume's root" True (volumeSystemEntry VolumeRoot "System Volume Information" hiddenSystemDirectory)
+        `andThen` assertEqual "in another case" True (volumeSystemEntry VolumeRoot "system volume information" directoryAttribute)
+        `andThen` assertEqual "in a directory of its own" False (volumeSystemEntry OwnDirectory "System Volume Information" hiddenSystemDirectory)
+        `andThen` assertEqual "a file of that name" False (volumeSystemEntry VolumeRoot "System Volume Information" archiveAttribute)
+        `andThen` assertEqual "a link of that name" False (volumeSystemEntry VolumeRoot "System Volume Information" (directoryAttribute + reparsePointAttribute))
+        `andThen` assertEqual "the store" False (volumeSystemEntry VolumeRoot "store" directoryAttribute)
+        `andThen` assertEqual "the recycle bin" False (volumeSystemEntry VolumeRoot "$RECYCLE.BIN" hiddenSystemDirectory),
     runTest "a file's other names are inside the root when each is in a directory the walk entered, by its whole file reference number" $
       let directories = Set.fromList [0x0001000000000005, 0x000100000000002A]
        in assertEqual "a name in each directory" True (linkedInside directories [0x0001000000000005, 0x000100000000002A])
@@ -641,6 +688,21 @@ programDataEntries creatorOwner users =
 -- a subdirectory, extended attributes and attributes, and deleting it.
 modifyChanges :: Word32
 modifyChanges = 0x10116
+
+-- | The tags of a mount point, which a junction shares, and of a symbolic
+-- link (winnt.h's @IO_REPARSE_TAG_MOUNT_POINT@ and @IO_REPARSE_TAG_SYMLINK@).
+mountPointTag, symbolicLinkTag :: Word32
+mountPointTag = 0xA0000003
+symbolicLinkTag = 0xA000000C
+
+-- | Attributes a directory's listing gives an entry: a directory, a
+-- directory that is hidden and the system's, as System Volume Information
+-- is, a file marked for archiving, and the bit a reparse point adds.
+directoryAttribute, hiddenSystemDirectory, archiveAttribute, reparsePointAttribute :: Word32
+directoryAttribute = 0x10
+hiddenSystemDirectory = 0x16
+archiveAttribute = 0x20
+reparsePointAttribute = 0x400
 
 -- | A user's SID, Users', and another account's.
 withAccounts :: (Sid -> Sid -> Sid -> TestResult) -> TestResult

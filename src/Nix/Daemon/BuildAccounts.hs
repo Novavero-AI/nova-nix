@@ -36,6 +36,8 @@
 --   file's from the call that creates it, so no access list other than it
 --   has been the file's.  Where the file is is reached through handles
 --   ('stateWalk'): the root of the store's handover is opened by its path,
+--   or where it is the folder a volume is mounted in, the volume's root by
+--   the volume's name, as the handover opens it,
 --   and each directory below it down to the state directory is opened as an
 --   entry of the one before, as itself, and refused where it is a link or
 --   no directory or is not on an NTFS volume.  A directory above the root
@@ -363,7 +365,7 @@ import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
 import Nix.Daemon.ComLimit (Removal (..), denyEffective, limitsRefusal, oleKey, policyKey, undeny)
 import Nix.Daemon.NetworkRule (addRule, afdPrincipals, removeRule, surveyRule)
-import Nix.Store.Access (configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, handBackStoreDirectory, inspectConfigEntry, novaNixServiceSid, passwordFileSddl, protectConfigFolder, readStoreDirectory, resetStoreDirectory, restoreConfigFolder, restoreStoreDirectory, sidFromText)
+import Nix.Store.Access (StoreRoot (..), configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, handBackStoreDirectory, inspectConfigEntry, novaNixServiceSid, passwordFileSddl, protectConfigFolder, readStoreDirectory, resetStoreDirectory, restoreConfigFolder, restoreStoreDirectory, sidFromText, storeRootAt)
 import Nix.Store.TreeWalk (heldOpenOfStatus)
 import Nix.Store.Win32Path (win32FilePath)
 import System.FilePath (takeFileName)
@@ -2120,12 +2122,19 @@ errorDirectory = 267
 
 -- | Run a call that takes the state directory of the password file at the
 -- path as the walk to it ('stateWalk'): the root of the handover as a path
--- Windows opens, and the names below it joined by backslashes.
+-- Windows opens, and the names below it joined by backslashes.  Where the
+-- root is the folder a volume is mounted in, the walk starts at the volume's
+-- root, opened by the volume's name ('storeRootAt'), as the handover's does;
+-- a root that is anything else but a directory of its own is given as it
+-- is, for the walk to refuse.
 withState :: FilePath -> (CWString -> CWString -> IO a) -> IO a
 withState file call = do
   store <- getFullPathName (takeDirectory (takeDirectory file))
   (root, below) <- maybe (ioError (userError (store <> " is a drive's root, which is no store directory"))) pure (stateWalk store)
-  rootPath <- win32FilePath root
+  kind <- storeRootAt root
+  rootPath <- case kind of
+    Just (MountedRoot volume) -> pure volume
+    _ -> win32FilePath root
   withCWString rootPath $ \cRoot -> withCWString (intercalate "\\" below) (call cRoot)
 
 passwordFileState = fileStateBy IdentityAndContents
