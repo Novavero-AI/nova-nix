@@ -25,10 +25,27 @@
 -- redacts them when it is shown.
 --
 -- A transfer reads the variables as it starts, as curl does, and goes
--- through the manager made for them, which is made once and kept for the
--- process, so the connections of transfers that share their variables
--- are pooled, as those of http-client-tls's global manager are.  A
--- manager holds one TLS context, which its TLS connections share.
+-- through the manager made for them and for its timeouts, which is made
+-- once and kept for the process, so the connections of transfers that
+-- share both are pooled, as those of http-client-tls's global manager
+-- are.  A manager holds one TLS context, which its TLS connections share.
+--
+-- Each connection is made within the connect timeout and then watched
+-- for the stall timeout ("Nix.Http.Timeout"), in place of http-client's
+-- own wait for a response to begin, which a manager here does not set.
+-- A wait that runs out of time is ended where it waits, by the thread
+-- waiting, and no other thread acts on its socket: nothing but the
+-- connection closes a socket, so none is closed twice, or under a wait,
+-- or by its handle once the system has given the handle to another
+-- socket ('waitWithin').  On Linux and macOS a timeout interrupts the
+-- wait; on Windows, whose socket calls block where no exception reaches,
+-- the waiting thread gives the socket the time it has.  A name's
+-- resolution, a foreign call, cannot be ended, so a connection still
+-- resolving when its time runs out fails once the resolver answers.  An
+-- exchange on a pooled connection starts its speed check afresh, as each
+-- of curl's requests does: an exchange is the writing of a request and
+-- the reading of its response, so a write that follows a read starts the
+-- next one.
 --
 -- Each socket a connection is made on is marked so that no program this
 -- process starts inherits it ('closeOnExec'), as upstream marks each of
@@ -50,9 +67,9 @@ module Nix.Http.Manager
   )
 where
 
-import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
-import Control.Exception (Exception (..), IOException, bracketOnError, catch, throwIO, toException, try)
-import Control.Monad (unless, when)
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
+import Control.Exception (Exception (..), IOException, SomeAsyncException (..), SomeException, bracketOnError, catch, throwIO, toException, try, tryJust)
+import Control.Monad (filterM, unless, when)
 import Data.Bits (shiftR, (.&.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -65,12 +82,13 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Data.Word (Word8)
+import Data.Word (Word16, Word64, Word8)
 import Foreign.C.Types (CSize (..))
-import GHC.IO.Exception (IOException (ioe_description))
+import GHC.Clock (getMonotonicTimeNSec)
+import GHC.IO.Exception (IOErrorType (TimeExpired), IOException (ioe_description))
 import qualified Network.Connection as NC
 import qualified Network.HTTP.Client as HTTP
-import qualified Network.HTTP.Client.Internal as HTTP (Connection (connectionClose), managerTlsProxyConnection, throwHttp)
+import qualified Network.HTTP.Client.Internal as HTTP (Connection (connectionClose, connectionRead, connectionWrite), managerTlsProxyConnection, throwHttp)
 import qualified Network.HTTP.Client.TLS as HTTPS
 import Network.HTTP.Types.Header (hProxyAuthorization)
 import qualified Network.Socket as Socket
@@ -89,75 +107,95 @@ import Nix.Http.Proxy
     proxyRoute,
     readProxyEnvironment,
   )
+import Nix.Http.Timeout
+  ( ConnectPhase (..),
+    SpeedCheck,
+    TransferTimeout (..),
+    TransferTimeouts,
+    connectLimitMicros,
+    newSpeedCheck,
+    speedCheckAllowance,
+    speedCheckWaited,
+    stallLimitSeconds,
+  )
+import System.IO.Error (mkIOError)
 import System.IO.Unsafe (unsafePerformIO)
+import System.Timeout (timeout)
 #if defined(mingw32_HOST_OS)
+import Data.Word (Word32)
+import Foreign.C.Types (CInt)
 import Foreign.Ptr (intPtrToPtr)
 import System.Win32.Types (BOOL, DWORD, HANDLE, failIfFalse_)
 #endif
 
--- | The manager for the proxy variables the environment holds now: the
--- one made for them before, or a new one.
-transferManager :: IO HTTP.Manager
-transferManager = do
+-- | The manager for the proxy variables the environment holds now and the
+-- timeouts given: the one made for them before, or a new one.
+transferManager :: TransferTimeouts -> IO HTTP.Manager
+transferManager timeouts = do
   env <- readProxyEnvironment
-  modifyMVar transferManagers $ \managers -> case Map.lookup env managers of
+  let key = (env, timeouts)
+  modifyMVar transferManagers $ \managers -> case Map.lookup key managers of
     Just manager -> pure (managers, manager)
     Nothing -> do
-      manager <- newTransferManager env
-      pure (Map.insert env manager managers, manager)
+      manager <- newTransferManager env timeouts
+      pure (Map.insert key manager managers, manager)
 
--- | The manager made for each set of proxy variables a transfer read.
--- One map serves the whole process: making the 'MVar' is the only effect
--- of the 'unsafePerformIO', and does not depend on when it runs, and
--- @NOINLINE@ keeps GHC from inlining the application and so making the
--- 'MVar' more than once.
-transferManagers :: MVar (Map ProxyEnvironment HTTP.Manager)
+-- | The manager made for each set of proxy variables and timeouts a
+-- transfer had.  One map serves the whole process: making the 'MVar' is
+-- the only effect of the 'unsafePerformIO', and does not depend on when
+-- it runs, and @NOINLINE@ keeps GHC from inlining the application and so
+-- making the 'MVar' more than once.
+transferManagers :: MVar (Map (ProxyEnvironment, TransferTimeouts) HTTP.Manager)
 transferManagers = unsafePerformIO (newMVar Map.empty)
 {-# NOINLINE transferManagers #-}
 
 -- | A manager whose requests and connections go where curl's would for
--- the proxy variables given: http-client-tls's settings over one TLS
--- context, each request given the proxy its URL's route names
--- ('routeRequest'), and each connection made through the SOCKS proxy the
--- route to its host names, or straight to the host.  A connection to an
--- HTTP proxy is one to a host whose route is that proxy, so it goes
--- straight there.
-newTransferManager :: ProxyEnvironment -> IO HTTP.Manager
-newTransferManager env = do
+-- the proxy variables given, and give up waiting when curl's would for
+-- the timeouts given: http-client-tls's settings over one TLS context,
+-- with no wait of http-client's own for a response to begin, each request
+-- given the proxy its URL's route names ('routeRequest'), and each
+-- connection made through the SOCKS proxy the route to its host names, or
+-- straight to the host, within the connect timeout and watched for the
+-- stall timeout ('timedConnection').  A connection to an HTTP proxy is
+-- one to a host whose route is that proxy, so it goes straight there.
+newTransferManager :: ProxyEnvironment -> TransferTimeouts -> IO HTTP.Manager
+newTransferManager env timeouts = do
   context <- NC.initConnectionContext
   let settings = HTTPS.mkManagerSettingsContext (Just context) tlsSettings Nothing
+      timed = timedConnection timeouts
   HTTP.newManager
     (HTTP.managerSetProxy HTTP.proxyFromRequest settings)
       { HTTP.managerModifyRequest = routeRequest env,
-        HTTP.managerRawConnection = pure rawConnection,
-        HTTP.managerTlsConnection = pure (tlsConnection context),
-        HTTP.managerTlsProxyConnection = pure (tunnelConnection context)
+        HTTP.managerResponseTimeout = HTTP.responseTimeoutNone,
+        HTTP.managerRawConnection = pure (\address host port -> timed (\sockets -> rawConnection sockets address host port)),
+        HTTP.managerTlsConnection = pure (\address host port -> timed (\sockets -> tlsConnection context sockets address host port)),
+        HTTP.managerTlsProxyConnection = pure (\connect checkAnswer origin address proxyHost proxyPort -> timed (\sockets -> tunnelConnection context sockets connect checkAnswer origin address proxyHost proxyPort))
       }
   where
     -- The plain connection of an @http@ URL's route.  http-client hands
     -- the host over as the request's bytes, one character a byte.
-    rawConnection address host port = case proxyRoute env PlainScheme (BS8.pack host) of
+    rawConnection sockets address host port = case proxyRoute env PlainScheme (BS8.pack host) of
       Right (SocksRoute socks) ->
-        bracketOnError (socksSocket socks host port) Socket.close (`HTTP.socketConnection` chunkSize)
-      _ -> plainConnection address host port
+        bracketOnError (socksSocket sockets socks host port) Socket.close (`HTTP.socketConnection` chunkSize)
+      _ -> plainConnection sockets address host port
     -- The TLS connection of an @https@ URL's route: TLS on a socket the
     -- route's SOCKS proxy has connected to the host, or on one connected
     -- to it.
-    tlsConnection context _ host port =
+    tlsConnection context sockets _ host port =
       bracketOnError reached Socket.close $ \sock ->
         bracketOnError (NC.connectFromSocket context sock (connectionParams host port (Just tlsSettings))) NC.connectionClose clientConnection
       where
         reached = case proxyRoute env SecureScheme (BS8.pack host) of
-          Right (SocksRoute socks) -> socksSocket socks host port
-          _ -> hostSocket (HTTP.strippedHostName host) port
+          Right (SocksRoute socks) -> socksSocket sockets socks host port
+          _ -> hostSocket sockets (HTTP.strippedHostName host) port
     -- The TLS connection of an @https@ URL through an HTTP proxy: the
     -- @CONNECT@ http-client wrote, sent on a socket connected to the
     -- proxy, the proxy's answer, which http-client checks, and then TLS
     -- with the origin.  http-client gives the proxy's port and not the
     -- origin's, so the connection is named by the origin's host and the
     -- proxy's port, as http-client-tls names it.
-    tunnelConnection context connect checkAnswer origin _ proxyHost proxyPort =
-      bracketOnError (hostSocket (HTTP.strippedHostName proxyHost) proxyPort) Socket.close $ \sock ->
+    tunnelConnection context sockets connect checkAnswer origin _ proxyHost proxyPort =
+      bracketOnError (hostSocket sockets (HTTP.strippedHostName proxyHost) proxyPort) Socket.close $ \sock ->
         bracketOnError (NC.connectFromSocket context sock (connectionParams origin proxyPort Nothing)) NC.connectionClose $ \connection -> do
           NC.connectionPut connection connect
           tunnel <- clientConnection connection
@@ -185,18 +223,21 @@ tlsSettings :: NC.TLSSettings
 tlsSettings = def
 
 -- | http-client's plain connection to a host, each socket it opens
--- marked ('closeOnExec') as it hands the socket over, between its
--- opening and its connect ('HTTP.rawConnectionModifySocket').  http-client
--- takes a failure there as that address's and goes on to the next, as
--- curl goes on past a socket its callback refused, but only an
--- 'IOException': on any other its connect waits for an answer no
--- attempt gives.  So a socket that cannot be marked fails its address
--- with the system's failure, and the connection then fails as
--- 'unmarkedSocket' fails it, whatever the other addresses did.
-plainConnection :: Maybe Socket.HostAddress -> String -> Int -> IO HTTP.Connection
-plainConnection address host port = do
+-- told to the connection's sockets and marked ('closeOnExec') as it hands
+-- the socket over, between its opening and its connect
+-- ('HTTP.rawConnectionModifySocket').  http-client takes a failure there
+-- as that address's and goes on to the next, as curl goes on past a
+-- socket its callback refused, but only an 'IOException': on any other
+-- its connect waits for an answer no attempt gives.  So a socket that
+-- cannot be marked fails its address with the system's failure, and the
+-- connection then fails as 'unmarkedSocket' fails it, whatever the other
+-- addresses did; and one opened once the time to connect has run out
+-- fails its address as 'socketOpened' fails it.
+plainConnection :: ConnectionSockets -> Maybe Socket.HostAddress -> String -> Int -> IO HTTP.Connection
+plainConnection sockets address host port = do
   unmarked <- newIORef Nothing
-  open <- HTTP.rawConnectionModifySocket $ \sock ->
+  open <- HTTP.rawConnectionModifySocket $ \sock -> do
+    socketOpened sockets sock
     closeOnExec sock `catch` \failure -> writeIORef unmarked (Just failure) *> throwIO failure
   connection <- open address host port `catch` \(failure :: IOException) -> readIORef unmarked >>= maybe (throwIO failure) unmarkedSocket
   readIORef unmarked >>= traverse_ (\failure -> HTTP.connectionClose connection *> unmarkedSocket failure)
@@ -227,6 +268,217 @@ routeRequest env request = case proxyRoute env scheme (HTTP.host request) of
     authorized (ProxyCredentials user password) = HTTP.applyBasicProxyAuth user password
 
 -- ---------------------------------------------------------------------------
+-- Timeouts
+-- ---------------------------------------------------------------------------
+
+-- | The sockets one connection has opened, each told to it as it opens
+-- ('socketOpened') with what restores the waits the system was given for
+-- it, when the connection was begun, and the microseconds it may take to
+-- be made, if it has a limit.
+data ConnectionSockets = ConnectionSockets !(MVar [(Socket.Socket, IO ())]) !Word64 !(Maybe Int)
+
+-- | A connection made by the action given within the connect timeout,
+-- each socket the action opens told to the connection's sockets, and,
+-- when the stall timeout is on, each of its waits watched for it
+-- ('stallWatched').
+timedConnection :: TransferTimeouts -> (ConnectionSockets -> IO HTTP.Connection) -> IO HTTP.Connection
+timedConnection timeouts connect = do
+  started <- getMonotonicTimeNSec
+  cell <- newMVar []
+  let sockets = ConnectionSockets cell started (connectLimitMicros timeouts)
+  connection <- withinConnectTime sockets (connect sockets)
+  case stallLimitSeconds timeouts of
+    Nothing -> pure connection
+    Just limit -> openSockets sockets >>= \opened -> stallWatched limit opened connection
+
+-- | Tell a connection's sockets of one that has opened, before it
+-- connects, giving the system the time the connection has left for it
+-- ('connectingWithin').  Once that time has run out the socket is not
+-- taken, and the address it was opened for fails as one whose connect
+-- timed out does, with an 'IOException', which every route takes as that
+-- address's failure and closes the socket for, as its opener.
+socketOpened :: ConnectionSockets -> Socket.Socket -> IO ()
+socketOpened (ConnectionSockets cell started limit) sock = do
+  now <- getMonotonicTimeNSec
+  let left = (\micros -> toInteger micros - toInteger (now - started) `div` nanosPerMicro) <$> limit
+  case left of
+    Just remaining | remaining <= 0 -> ioError (mkIOError TimeExpired "connect" Nothing Nothing)
+    _ -> do
+      restore <- maybe (pure (pure ())) (connectingWithin sock) left
+      modifyMVar_ cell (pure . ((sock, restore) :))
+
+-- | The sockets a connection made has open: the one it is made on, the
+-- sockets of the addresses it gave up on being closed by whoever opened
+-- them before the connection was made.
+openSockets :: ConnectionSockets -> IO [Socket.Socket]
+openSockets (ConnectionSockets cell _ _) = filterM isOpen . map fst =<< readMVar cell
+  where
+    isOpen sock = Socket.withFdSocket sock (pure . (/= -1))
+
+-- | Make a connection within the connection's time, as curl measures it
+-- from when the connection was begun.  When it runs out the connection
+-- fails with how far it had come, its name resolved once a socket has
+-- opened ('ConnectTimedOut'), inside an 'HTTP.ConnectionFailure', as
+-- http-client raises a failure to connect; one made as the time ran out
+-- is closed, by this, its owner.  Once a connection is made, the waits
+-- the system was given for its socket are restored to the system's own.
+-- A name's resolution, a foreign call, cannot be ended, so a connection
+-- still resolving when its time runs out fails once the resolver answers.
+withinConnectTime :: ConnectionSockets -> IO HTTP.Connection -> IO HTTP.Connection
+withinConnectTime (ConnectionSockets _ _ Nothing) connect = connect
+withinConnectTime (ConnectionSockets cell started (Just micros)) connect = do
+  made <- trySync (timeout micros connect)
+  ended <- getMonotonicTimeNSec
+  opened <- readMVar cell
+  let elapsed = toInteger (ended - started) `div` nanosPerMicro
+      outOfTime = HTTP.throwHttp (HTTP.ConnectionFailure (toException (ConnectTimedOut (if null opened then Resolving else Connecting) (elapsed `div` microsPerMilli))))
+      inTime = elapsed < toInteger micros
+  case made of
+    Right (Just connection)
+      | inTime -> connection <$ traverse_ restoreWaits opened
+      | otherwise -> trySync (HTTP.connectionClose connection) *> outOfTime
+    Right Nothing -> outOfTime
+    Left failure
+      | inTime -> throwIO failure
+      | otherwise -> outOfTime
+  where
+    restoreWaits (sock, restore) = Socket.withFdSocket sock $ \fd -> when (fd /= -1) restore
+
+-- | Which way a watched connection last moved bytes, and the speed check
+-- of the exchange under way.
+data Exchange = Exchange !Direction !SpeedCheck
+
+-- | Which way a wait moves bytes.
+data Direction = Reading | Writing
+  deriving (Eq)
+
+-- | A connection each of whose waits is watched for the stall timeout's
+-- seconds: each read and each write is a wait, ended once it outlasts what
+-- the exchange's speed check, a t'SpeedCheck', allows ('waitWithin'), when
+-- it fails with 'TransferTooSlow' inside an 'HTTP.InternalException'.
+-- The check counts every byte a wait moves, a request's and a response's
+-- head among them, since the connection reads no HTTP, where curl counts
+-- only bodies; and its seconds are those spent waiting, the time the
+-- connection's reader spends between reads not counting, where upstream
+-- pauses a transfer whose reader is slow, which it then does not check.
+-- A write that follows a read begins the next exchange, whose check
+-- starts afresh.  A long write is made a slice at a time ('slices'), so
+-- its bytes count as they move.  The waits are those of the connection
+-- http-client was given, read and written through the fields of
+-- http-client's internal module, the one that names them.  One thread uses
+-- a connection at a time, and the next takes it from http-client's pool,
+-- so the exchange is handed over in an 'MVar'.
+stallWatched :: Word16 -> [Socket.Socket] -> HTTP.Connection -> IO HTTP.Connection
+stallWatched limit sockets connection = do
+  watch <- newMVar (Exchange Writing (newSpeedCheck limit))
+  HTTP.makeConnection
+    (waiting watch Reading (HTTP.connectionRead connection) BS.length)
+    (traverse_ (\slice -> waiting watch Writing (HTTP.connectionWrite connection slice) (const (BS.length slice))) . slices)
+    (HTTP.connectionClose connection)
+  where
+    waiting :: MVar Exchange -> Direction -> IO a -> (a -> Int) -> IO a
+    waiting watch direction wait moved = do
+      outcome <- modifyMVar watch $ \(Exchange previous current) -> do
+        let check = if direction == Writing && previous == Reading then newSpeedCheck limit else current
+        started <- getMonotonicTimeNSec
+        result <- waitWithin direction (speedCheckAllowance check) sockets wait
+        ended <- getMonotonicTimeNSec
+        let elapsed = toInteger (ended - started) `div` nanosPerMicro
+        pure $ case result of
+          Just value | Just after <- speedCheckWaited elapsed (moved value) check -> (Exchange direction after, Just value)
+          _ -> (Exchange direction check, Nothing)
+      maybe (HTTP.throwHttp (HTTP.InternalException (toException (TransferTooSlow limit)))) pure outcome
+
+-- | The bytes of a write as the slices it is made in, each one wait.
+slices :: ByteString -> [ByteString]
+slices bytes
+  | BS.length bytes <= writeSliceBytes = [bytes]
+  | otherwise = let (slice, rest) = BS.splitAt writeSliceBytes bytes in slice : slices rest
+
+-- | The most bytes one wait of a watched write sends.
+writeSliceBytes :: Int
+writeSliceBytes = 65536
+
+-- | Run an action, giving its synchronous exception as the 'Left'; an
+-- asynchronous one, an interrupt among them, passes as it came.
+trySync :: IO a -> IO (Either SomeException a)
+trySync = tryJust $ \failure -> case fromException failure of
+  Just (SomeAsyncException _) -> Nothing
+  Nothing -> Just failure
+
+nanosPerMicro, microsPerMilli :: Integer
+nanosPerMicro = 1000
+microsPerMilli = 1000
+
+-- | Run one wait of a connection on its sockets for at most the
+-- microseconds given: 'Nothing' when they ran out, or the wait's own
+-- outcome.  No thread acts on a socket but the one waiting on it, so the
+-- wait's socket is never closed under it, nor its handle reused while it
+-- still names it, and nothing but the connection closes it.
+waitWithin :: Direction -> Integer -> [Socket.Socket] -> IO a -> IO (Maybe a)
+
+-- | Give the system the microseconds a connection has left for a socket
+-- that is about to connect, and what restores the system's own waits.
+connectingWithin :: Socket.Socket -> Integer -> IO (IO ())
+#if defined(mingw32_HOST_OS)
+-- On Windows network's socket calls block in foreign calls, which no
+-- exception reaches, so the system ends a wait itself: the waiting thread
+-- gives the socket its receive or send timeout, the time the wait has, and
+-- a wait that fails once that has passed ran out of it.
+waitWithin direction micros sockets wait
+  | micros <= 0 = pure Nothing
+  | otherwise = do
+      traverse_ (\sock -> Socket.setSockOpt sock option (systemMillis micros)) sockets
+      started <- getMonotonicTimeNSec
+      outcome <- trySync wait
+      ended <- getMonotonicTimeNSec
+      case outcome of
+        Right value -> pure (Just value)
+        Left failure
+          | toInteger (ended - started) `div` nanosPerMicro > micros -> pure Nothing
+          | otherwise -> throwIO failure
+  where
+    option = case direction of
+      Reading -> Socket.RecvTimeOut
+      Writing -> Socket.SendTimeOut
+
+-- TCP gives up connecting once TCP_MAXRT's seconds have passed, and the
+-- exchanges of a proxy and of TLS that make the rest of the connection
+-- end at the receive and send timeouts.  A socket that is not TCP's, a
+-- SOCKS proxy's Unix socket, has no TCP_MAXRT, and connects at once.
+connectingWithin sock micros = do
+  given <- try (Socket.getSockOpt sock tcpMaxRetransmission) :: IO (Either IOException CInt)
+  traverse_ (const (Socket.setSockOpt sock tcpMaxRetransmission (fromInteger (min (toInteger (maxBound :: CInt)) ((micros + microsPerSecond - 1) `div` microsPerSecond)) :: CInt))) given
+  setWaits (systemMillis micros)
+  pure (traverse_ (Socket.setSockOpt sock tcpMaxRetransmission) given *> setWaits 0)
+  where
+    setWaits :: Word32 -> IO ()
+    setWaits millis = Socket.setSockOpt sock Socket.RecvTimeOut millis *> Socket.setSockOpt sock Socket.SendTimeOut millis
+    microsPerSecond = 1000000
+
+-- | A wait of so many microseconds as Windows takes one for a socket:
+-- milliseconds in a DWORD, one past the microseconds' last whole one, so
+-- that a wait ended by it has outlasted them.  0 is no limit there, and
+-- never results.
+systemMillis :: Integer -> Word32
+systemMillis micros = fromInteger (min (toInteger (maxBound :: Word32)) (micros `div` microsPerMilli + 1))
+
+-- | Windows' TCP_MAXRT, at IPPROTO_TCP: the seconds TCP retransmits for,
+-- a connection's first segment among them, before it gives up.
+tcpMaxRetransmission :: Socket.SocketOption
+tcpMaxRetransmission = Socket.SockOpt 6 5
+#else
+-- On Linux and macOS a wait is on the runtime's I/O manager, which a
+-- timeout interrupts where it waits, in the thread waiting.
+waitWithin _ micros _ wait
+  | micros <= 0 = pure Nothing
+  | otherwise = timeout (fromInteger (min micros (toInteger (maxBound :: Int)))) wait
+
+-- The connection's own timeout ends its waits ('withinConnectTime').
+connectingWithin _ _ = pure (pure ())
+#endif
+
+-- ---------------------------------------------------------------------------
 -- SOCKS
 -- ---------------------------------------------------------------------------
 
@@ -236,9 +488,9 @@ data SocksExchange = SocksExchange !Socket.Socket !(forall a. String -> IO a)
 
 -- | A socket the SOCKS proxy given has connected to the host and port,
 -- by curl's exchange for its version (lib\/socks.c).
-socksSocket :: SocksProxy -> String -> Int -> IO Socket.Socket
-socksSocket (SocksProxy version place credentials) host port =
-  bracketOnError (proxySocket place) Socket.close $ \sock -> do
+socksSocket :: ConnectionSockets -> SocksProxy -> String -> Int -> IO Socket.Socket
+socksSocket sockets (SocksProxy version place credentials) host port =
+  bracketOnError (proxySocket sockets place) Socket.close $ \sock -> do
     let exchange = SocksExchange sock (socksFailure place)
     case version of
       Socks4 -> socks4 exchange credentials target port
@@ -412,13 +664,13 @@ closedEarly = "Failed to receive SOCKS response, proxy closed connection"
 -- before it connects; network's 'Socket.SockAddrUnix' takes each
 -- character of the path as one byte, so the path's bytes are the ones the
 -- proxy's URL named.
-proxySocket :: SocksPlace -> IO Socket.Socket
-proxySocket place = case place of
+proxySocket :: ConnectionSockets -> SocksPlace -> IO Socket.Socket
+proxySocket sockets place = case place of
   SocksUnixSocket path -> do
     when (BS.length path + 1 > fromIntegral c_nn_unix_path_size) (socksFailure place "Unix socket path too long")
-    streamSocket Socket.AF_UNIX Socket.defaultProtocol (Socket.SockAddrUnix (BS8.unpack path))
+    streamSocket sockets Socket.AF_UNIX Socket.defaultProtocol (Socket.SockAddrUnix (BS8.unpack path))
   SocksAt (ProxyEndpoint host port) ->
-    bracketOnError (connectedSocket (BS8.unpack host) port) Socket.close $ \sock -> do
+    bracketOnError (connectedSocket sockets (BS8.unpack host) port) Socket.close $ \sock -> do
       Socket.setSocketOption sock Socket.NoDelay 1
       pure sock
 
@@ -446,13 +698,13 @@ shownName = shownBytes . BS8.pack
 
 -- | A stream socket connected to the host and port, trying each address
 -- the name resolves to in turn until one connects.
-connectedSocket :: String -> Int -> IO Socket.Socket
-connectedSocket host port = Socket.getAddrInfo (Just streamHints) (Just host) (Just (show port)) >>= tryEach
+connectedSocket :: ConnectionSockets -> String -> Int -> IO Socket.Socket
+connectedSocket sockets host port = Socket.getAddrInfo (Just streamHints) (Just host) (Just (show port)) >>= tryEach
   where
     tryEach infos = case infos of
       [] -> ioError (userError ("the proxy " <> shownName host <> " resolves to no address"))
-      [info] -> addressSocket info
-      info : rest -> try (addressSocket info) >>= either (\(_ :: IOException) -> tryEach rest) pure
+      [info] -> addressSocket sockets info
+      info : rest -> try (addressSocket sockets info) >>= either (\(_ :: IOException) -> tryEach rest) pure
 
 -- | A stream socket connected to the host and port as the connection
 -- package's @connectTo@ connects one, so a TLS connection is made, and
@@ -462,27 +714,29 @@ connectedSocket host port = Socket.getAddrInfo (Just streamHints) (Just host) (J
 -- package's 'NC.HostNotResolved', and one none of whose addresses
 -- connects with its 'NC.HostCannotConnect', which holds each address's
 -- failure, the last first.
-hostSocket :: String -> Int -> IO Socket.Socket
-hostSocket host port = Socket.getAddrInfo (Just hints) (Just host) (Just (show port)) >>= tryEach []
+hostSocket :: ConnectionSockets -> String -> Int -> IO Socket.Socket
+hostSocket sockets host port = Socket.getAddrInfo (Just hints) (Just host) (Just (show port)) >>= tryEach []
   where
     hints = streamHints {Socket.addrFlags = [Socket.AI_ADDRCONFIG]}
     tryEach failures infos = case infos of
-      info : rest -> try (addressSocket info) >>= either (\failure -> tryEach (failure : failures) rest) pure
+      info : rest -> try (addressSocket sockets info) >>= either (\failure -> tryEach (failure : failures) rest) pure
       []
         | null failures -> throwIO (NC.HostNotResolved host)
         | otherwise -> throwIO (NC.HostCannotConnect host failures)
 
 -- | A stream socket connected to an address a name resolved to.
-addressSocket :: Socket.AddrInfo -> IO Socket.Socket
-addressSocket info = streamSocket (Socket.addrFamily info) (Socket.addrProtocol info) (Socket.addrAddress info)
+addressSocket :: ConnectionSockets -> Socket.AddrInfo -> IO Socket.Socket
+addressSocket sockets info = streamSocket sockets (Socket.addrFamily info) (Socket.addrProtocol info) (Socket.addrAddress info)
 
 -- | A stream socket of a family and protocol connected to an address,
--- which no program this process starts inherits ('closeOnExec').  One
--- that cannot be marked fails the connection at once ('unmarkedSocket'),
--- whatever addresses are left to try.
-streamSocket :: Socket.Family -> Socket.ProtocolNumber -> Socket.SockAddr -> IO Socket.Socket
-streamSocket family protocol address =
+-- told to the connection's sockets as it opens ('socketOpened'), which no
+-- program this process starts inherits ('closeOnExec').  One that cannot
+-- be marked fails the connection at once ('unmarkedSocket'), whatever
+-- addresses are left to try.
+streamSocket :: ConnectionSockets -> Socket.Family -> Socket.ProtocolNumber -> Socket.SockAddr -> IO Socket.Socket
+streamSocket sockets family protocol address =
   bracketOnError (Socket.socket family Socket.Stream protocol) Socket.close $ \sock -> do
+    socketOpened sockets sock
     closeOnExec sock `catch` unmarkedSocket
     Socket.connect sock address
     pure sock

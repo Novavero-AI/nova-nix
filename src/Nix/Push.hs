@@ -82,9 +82,9 @@
 -- one @PUT@.
 --
 -- The retries follow nova-cache's rule for a client.  A part, or the
--- request that begins an upload, is sent again under 'pcRetry' when it
--- fails as upstream's transfer layer retries a transfer, its response
--- lost or an error status such as 503 ('Nix.Http.exceptionFailure',
+-- request that begins an upload, is sent again under 'pcTransferPolicy'
+-- when it fails as upstream's transfer layer retries a transfer, its
+-- response lost or an error status such as 503 ('Nix.Http.exceptionFailure',
 -- 'Nix.Http.responseError'): the server replaces a part it holds, and a
 -- repeated beginning only leaves an empty upload it reclaims.  A part
 -- answered 404 or 409 means the server no longer holds the parts before
@@ -165,7 +165,7 @@ import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Types as HTTP
 import Nix.Compression (compressionNameNone, compressionNameZstd)
 import Nix.Daemon.Protocol (Signature, renderContentAddress, renderSignature)
-import Nix.Http (AttemptFailure (..), FetchRetryPolicy, TransferError (..), attemptFailureMessage, catchSync, errorResponse, exceptionFailure, exceptionMessage, ioRetryEffects, responseError, responseRetryHint, retryTransient, withTransfer, withUserAgent)
+import Nix.Http (AttemptFailure (..), TransferError (..), TransferPolicy (..), attemptFailureMessage, catchSync, errorResponse, exceptionFailure, exceptionMessage, ioRetryEffects, responseError, responseRetryHint, retryTransient, withTransfer, withUserAgent)
 import Nix.Http.Manager (transferManager)
 import Nix.Logger (Logger, logMessage, logWarning)
 import Nix.Push.Source (PushSource (..), PushedPath (..))
@@ -278,8 +278,9 @@ data PushConfig = PushConfig
     -- property of the destination, whose proxy sets the limit.
     pcPartSize :: !PartSize,
     -- | How often a request of a multipart upload that is safe to send
-    -- again is tried, and the wait between tries.
-    pcRetry :: !FetchRetryPolicy
+    -- again is tried, the wait between tries, and when every request
+    -- gives up waiting.
+    pcTransferPolicy :: !TransferPolicy
   }
   deriving (Eq, Show)
 
@@ -538,7 +539,7 @@ pushPaths cfg source roots =
     logger = psLogger source
     run :: ExceptT Text IO PushSummary
     run = do
-      manager <- liftIO transferManager
+      manager <- liftIO (transferManager (tpTimeouts (pcTransferPolicy cfg)))
       closure <- ExceptT (computeClosure source roots)
       remote <- fetchRemoteHashes manager cfg
       let missing = planMissing remote closure
@@ -887,11 +888,7 @@ tryRequest manager method url headers body = try $ do
           request0
             { HTTP.method = method,
               HTTP.requestHeaders = headers,
-              HTTP.requestBody = maybe (HTTP.requestBody request0) HTTP.RequestBodyBS body,
-              -- Large NAR uploads over residential uplinks can take many
-              -- minutes, so the response timeout is disabled rather than
-              -- guessed at.
-              HTTP.responseTimeout = HTTP.responseTimeoutNone
+              HTTP.requestBody = maybe (HTTP.requestBody request0) HTTP.RequestBodyBS body
             }
   withTransfer request manager $ \response -> do
     chunks <- HTTP.brConsume (HTTP.responseBody response)
@@ -918,7 +915,7 @@ httpRequest manager method url headers body =
 -- retry is announced to the logger.
 retrying :: Logger -> PushConfig -> IO (Either AttemptFailure a) -> ExceptT Text IO a
 retrying logger cfg attempt =
-  ExceptT (first attemptFailureMessage <$> retryTransient (pcRetry cfg) (ioRetryEffects logger) attempt)
+  ExceptT (first attemptFailureMessage <$> retryTransient (pcTransferPolicy cfg) (ioRetryEffects logger) attempt)
 
 -- | A response the protocol gives no meaning, as an attempt's failure:
 -- transient when it is an error upstream's transfer layer retries

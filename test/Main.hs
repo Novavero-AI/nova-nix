@@ -451,6 +451,7 @@ import Test.Substituter
     testVerifySigs,
   )
 import Test.SyscallFilter (testSyscallFilter)
+import Test.Timeout (testTransferTimeouts, testTransferTimeoutsIO)
 import Test.TreeWalk (testTreeWalkPure)
 import Test.Trust (testTrust, testTrustFetch, testTrustScanIO)
 import Test.WindowsSandbox
@@ -767,6 +768,8 @@ runSuite = do
           testProxyRules,
           testProxyRoutingIO,
           testInheritedSocketsIO,
+          testTransferTimeouts,
+          testTransferTimeoutsIO,
           testPushPure,
           testPushClosureIO,
           testPushSource,

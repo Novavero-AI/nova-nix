@@ -489,7 +489,7 @@ import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeTextPath, sh
 import qualified Nix.Hash as Hash
 import Nix.Host (Host (..))
 import Nix.HostPath (asciiPath, hostPathFromBytes)
-import Nix.Http (FetchRetryPolicy (..), defaultFetchRetryPolicy)
+import Nix.Http (TransferPolicy (..), defaultTransferPolicy)
 import Nix.Parser (Parse (..), parseNix, parseNixWithScope, parsedExpr, startupNames)
 import qualified Nix.Profile.Manifest as Manifest
 import Nix.Realise (BuildFault (..), ordinaryFailureStatus)
@@ -16479,11 +16479,11 @@ testFetchRetryIO = do
       storeDir = StoreDir (root </> "store")
       served = "served\n" :: BS.ByteString
       otherPin = sha256Digest "other\n"
-      quickRetry attempts = defaultFetchRetryPolicy {frpAttempts = attempts, frpDelayMs = 1, frpRateLimitedDelayMs = 1}
+      quickRetry attempts = defaultTransferPolicy {tpAttempts = attempts, tpDelayMs = 1, tpRateLimitedDelayMs = 1}
       fetchWith policy source = do
         (ops, _) <- fakeRealiseStore (const False) Nothing
         st <- newEvalStateWith testLogger unrestrictedPolicy [] (readOnlyOver ops) storeDir root
-        either (Left . failureMessage) Right <$> evalTracedIn st {esFetchRetry = policy} root source
+        either (Left . failureMessage) Right <$> evalTracedIn st {esTransferPolicy = policy} root source
       fetchurlOf url = "builtins.fetchurl " <> nixString url
       pinnedTo pin url = "{ url = " <> nixString url <> "; sha256 = \"" <> Hash.bytesToHexText pin <> "\"; }"
       nixString text = "\"" <> T.replace "\"" "\\\"" text <> "\""
@@ -16599,7 +16599,7 @@ testDownloadCacheIO = do
         told <- newIORef []
         let logger = textLogger (\_ message -> modifyIORef' told (message :)) (const (pure ()))
         st <- newEvalStateWith logger unrestrictedPolicy [] (readOnlyOver ops) storeDir root
-        answer <- either (Left . failureMessage) Right <$> evalTracedIn st {esFetchRetry = defaultFetchRetryPolicy {frpAttempts = attempts, frpDelayMs = 1, frpRateLimitedDelayMs = 1}, esDownloadCache = pure cache} root source
+        answer <- either (Left . failureMessage) Right <$> evalTracedIn st {esTransferPolicy = defaultTransferPolicy {tpAttempts = attempts, tpDelayMs = 1, tpRateLimitedDelayMs = 1}, esDownloadCache = pure cache} root source
         warnings <- reverse . filter ("warning: " `T.isPrefixOf`) <$> readIORef told
         pure (answer, warnings)
       pathOf = either (const Nothing) fetchedStorePath

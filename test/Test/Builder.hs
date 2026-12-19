@@ -304,15 +304,16 @@ import Nix.HostPath
     narLinkTarget,
   )
 import Nix.Http
-  ( FetchRetryPolicy (..),
-    Jitter (..),
+  ( Jitter (..),
     RateLimit (..),
     RetryAfter (..),
     RetryEffects (..),
     RetryHint (..),
+    TimedOutResponse (..),
     TransferError (..),
+    TransferPolicy (..),
     attemptFailureMessage,
-    defaultFetchRetryPolicy,
+    defaultTransferPolicy,
     errorResponse,
     fetchExceptionFailure,
     ioRetryEffects,
@@ -330,6 +331,7 @@ import Nix.Http
     withUserAgent,
   )
 import Nix.Http.Manager (UnmarkedSocket (..))
+import Nix.Http.Timeout (ConnectPhase (..), TransferTimeout (..), defaultTransferTimeouts)
 import Nix.Key (generateSecretKey, renderPublicKey, renderSecretKey, renderSignature, sigKeyName)
 import Nix.Logger
   ( ActivityStart (..),
@@ -9416,7 +9418,7 @@ testFetchMirrors = do
       -- attempts and its waits (computeRetryDelayMs in filetransfer.cc at
       -- 2.36.0), spent on transient failures only.
       runTest "the wait before a retry is the delay doubled up to the ceiling, with a Retry-After as its floor, drawn from the floor to both together" $
-        let fixed = defaultFetchRetryPolicy {frpJitter = Unjittered}
+        let fixed = defaultTransferPolicy {tpJitter = Unjittered}
          in assertEqual
               "fixed"
               ([(100, 100), (200, 200), (400, 400), (800, 800)], (5000, 5000), (10000, 10000), (60000, 60000), (30000, 30000))
@@ -9429,10 +9431,10 @@ testFetchMirrors = do
               `andThen` assertEqual
                 "jittered"
                 ((0, 100), (0, 400), (30000, 30100), (maxBound, maxBound))
-                ( retryDelayBounds defaultFetchRetryPolicy 1 NotRateLimited Nothing,
-                  retryDelayBounds defaultFetchRetryPolicy 3 NotRateLimited Nothing,
-                  retryDelayBounds defaultFetchRetryPolicy 1 NotRateLimited (Just 30000),
-                  retryDelayBounds defaultFetchRetryPolicy 1 NotRateLimited (Just maxBound)
+                ( retryDelayBounds defaultTransferPolicy 1 NotRateLimited Nothing,
+                  retryDelayBounds defaultTransferPolicy 3 NotRateLimited Nothing,
+                  retryDelayBounds defaultTransferPolicy 1 NotRateLimited (Just 30000),
+                  retryDelayBounds defaultTransferPolicy 1 NotRateLimited (Just maxBound)
                 ),
       -- The bounds over every policy, retry and floor: the floor is the
       -- least a wait is, which the ceiling never lowers; with jitter the
@@ -9441,15 +9443,15 @@ testFetchMirrors = do
       -- the two.  The doubling stops at 2^31, so a delay of 1 with no
       -- ceiling reaches that on any later retry.
       runTestM "the bounds of a wait hold for every policy" $ do
-        let genPolicy = FetchRetryPolicy <$> QC.arbitrary <*> QC.arbitrary <*> QC.arbitrary <*> QC.arbitrary <*> QC.elements [Jittered, Unjittered]
+        let genPolicy = TransferPolicy <$> QC.arbitrary <*> QC.arbitrary <*> QC.arbitrary <*> QC.arbitrary <*> QC.elements [Jittered, Unjittered] <*> pure defaultTransferTimeouts
             holds (policy, retry, rateLimit, floorMs) =
               let (lo, hi) = retryDelayBounds policy retry rateLimit floorMs
                   least = fromMaybe 0 floorMs
                   base = case rateLimit of
-                    RateLimited -> frpRateLimitedDelayMs policy
-                    NotRateLimited -> frpDelayMs policy
-                  backoff = min (frpMaxDelayMs policy) (fromInteger (min (toInteger (maxBound :: Word32)) (toInteger base * 2 ^ (min (max 1 retry - 1) 31 :: Word32))))
-               in case frpJitter policy of
+                    RateLimited -> tpRateLimitedDelayMs policy
+                    NotRateLimited -> tpDelayMs policy
+                  backoff = min (tpMaxDelayMs policy) (fromInteger (min (toInteger (maxBound :: Word32)) (toInteger base * 2 ^ (min (max 1 retry - 1) 31 :: Word32))))
+               in case tpJitter policy of
                     Jittered -> lo == least && toInteger hi == min (toInteger (maxBound :: Word32)) (toInteger least + toInteger backoff)
                     Unjittered -> lo == hi && lo == max least backoff
         result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll ((,,,) <$> genPolicy <*> QC.arbitrary <*> QC.elements [RateLimited, NotRateLimited] <*> QC.arbitrary) holds)
@@ -9458,9 +9460,9 @@ testFetchMirrors = do
               `andThen` assertEqual
                 "the doubling's end"
                 [(2 ^ (31 :: Int), 2 ^ (31 :: Int)), (2 ^ (31 :: Int), 2 ^ (31 :: Int)), (1, 1)]
-                [ retryDelayBounds (FetchRetryPolicy 5 1 1 maxBound Unjittered) 40 NotRateLimited Nothing,
-                  retryDelayBounds (FetchRetryPolicy 5 1 1 maxBound Unjittered) 32 NotRateLimited Nothing,
-                  retryDelayBounds (FetchRetryPolicy 5 1 1 maxBound Unjittered) 0 NotRateLimited Nothing
+                [ retryDelayBounds (TransferPolicy 5 1 1 maxBound Unjittered defaultTransferTimeouts) 40 NotRateLimited Nothing,
+                  retryDelayBounds (TransferPolicy 5 1 1 maxBound Unjittered defaultTransferTimeouts) 32 NotRateLimited Nothing,
+                  retryDelayBounds (TransferPolicy 5 1 1 maxBound Unjittered defaultTransferTimeouts) 0 NotRateLimited Nothing
                 ]
           ),
       runTest "a Retry-After reads as seconds or an HTTP date, and asks for the seconds until the date, none once it has passed" $
@@ -9499,7 +9501,7 @@ testFetchMirrors = do
                 1 -> Left (Subst.TransientFailure throttled "unable to download 'u': HTTP error 503")
                 2 -> Left (Subst.TransientFailure noRetryHint "unable to download 'u': HTTP error 500")
                 _ -> Right ("verified" :: Text)
-        result <- retryTransient defaultFetchRetryPolicy effects attempt
+        result <- retryTransient defaultTransferPolicy effects attempt
         seenSleeps <- readIORef sleeps
         seenWarnings <- readIORef warnings
         pure
@@ -9513,7 +9515,7 @@ testFetchMirrors = do
         sleeps <- newIORef []
         let effects = RetryEffects {reSleepMs = \ms -> atomicModifyIORef' sleeps (\seen -> (seen ++ [ms], ())), reDraw = pure . snd, reNow = pure (posixSecondsToUTCTime 0), reWarn = \_ -> pure ()}
             attempt = atomicModifyIORef' calls (\c -> (c + 1, ())) >> pure (Left (Subst.TransientFailure noRetryHint "timeout") :: Either Subst.AttemptFailure ())
-        result <- retryTransient defaultFetchRetryPolicy effects attempt
+        result <- retryTransient defaultTransferPolicy effects attempt
         seenCalls <- readIORef calls
         seenSleeps <- readIORef sleeps
         pure (assertEqual "spent" (Left (Subst.TransientFailure noRetryHint "timeout"), 5, [100, 200, 400, 800]) (result, seenCalls, seenSleeps)),
@@ -9521,7 +9523,7 @@ testFetchMirrors = do
         calls <- newIORef (0 :: Int)
         let effects = RetryEffects {reSleepMs = \_ -> fail "slept on a fatal failure", reDraw = \_ -> fail "drew on a fatal failure", reNow = fail "read the clock on a fatal failure", reWarn = \_ -> fail "warned on a fatal failure"}
             attempt = atomicModifyIORef' calls (\c -> (c + 1, ())) >> pure (Left (Subst.FatalFailure "HTTP 404") :: Either Subst.AttemptFailure ())
-        result <- retryTransient defaultFetchRetryPolicy effects attempt
+        result <- retryTransient defaultTransferPolicy effects attempt
         seenCalls <- readIORef calls
         pure (assertEqual "once" (Left (Subst.FatalFailure "HTTP 404"), 1) (result, seenCalls)),
       -- The classification tables, against upstream's (filetransfer.cc at
@@ -9628,19 +9630,18 @@ testFetchMirrors = do
                 told HTTP.status404 "  \n\t",
                 told HTTP.status404 "\n lead \n"
               ],
-      runTest "exception classification retries transport failures only" $
+      -- Upstream retries no timeout.
+      runTest "exception classification retries transport failures only, and no timeout" $
         let transient err = case fetchExceptionFailure "u" err of
               Subst.TransientFailure _ _ -> True
               Subst.FatalFailure _ -> False
             request = HTTP.defaultRequest
          in assertEqual
               "classes"
-              (replicate 5 True, replicate 4 False)
+              (replicate 3 True, replicate 9 False)
               ( map
                   transient
-                  [ HTTP.HttpExceptionRequest request HTTP.ConnectionTimeout,
-                    HTTP.HttpExceptionRequest request (HTTP.ResponseBodyTooShort 100 5),
-                    HTTP.HttpExceptionRequest request HTTP.ResponseTimeout,
+                  [ HTTP.HttpExceptionRequest request (HTTP.ResponseBodyTooShort 100 5),
                     HTTP.HttpExceptionRequest request (HTTP.InternalException (toException connectionReset)),
                     HTTP.HttpExceptionRequest request (HTTP.ConnectionFailure (toException connectionReset))
                   ],
@@ -9649,9 +9650,37 @@ testFetchMirrors = do
                   [ HTTP.InvalidUrlException "ftp://x" "Invalid scheme",
                     HTTP.HttpExceptionRequest request (HTTP.InvalidDestinationHost ""),
                     HTTP.HttpExceptionRequest request HTTP.TlsNotSupported,
-                    HTTP.HttpExceptionRequest request (HTTP.TooManyRedirects [])
+                    HTTP.HttpExceptionRequest request (HTTP.TooManyRedirects []),
+                    HTTP.HttpExceptionRequest request HTTP.ConnectionTimeout,
+                    HTTP.HttpExceptionRequest request HTTP.ResponseTimeout,
+                    HTTP.HttpExceptionRequest request (HTTP.ConnectionFailure (toException (ConnectTimedOut Connecting 15001))),
+                    HTTP.HttpExceptionRequest request (HTTP.InternalException (toException (TransferTooSlow 300))),
+                    HTTP.HttpExceptionRequest request (HTTP.InternalException (toException (TimedOutResponse HTTP.status200 "" (TransferTooSlow 300))))
                   ]
               ),
+      -- curl's text and number for the failure, then what ran out, as
+      -- upstream words a failure with no HTTP status; once a status has
+      -- arrived, the status with curl's text, and a failed response's body
+      -- as upstream shows one.
+      runTest "a timeout fails the transfer in upstream's words" $
+        let told content = case fetchExceptionFailure "u" (HTTP.HttpExceptionRequest HTTP.defaultRequest content) of
+              Subst.FatalFailure message -> Just message
+              Subst.TransientFailure _ _ -> Nothing
+            internal failure = HTTP.InternalException (toException failure)
+         in assertEqual
+              "messages"
+              [ Just "unable to download 'u': Timeout was reached (28) Connection timed out after 15001 milliseconds",
+                Just "unable to download 'u': Timeout was reached (28) Resolving timed out after 1002 milliseconds",
+                Just "unable to download 'u': Timeout was reached (28) Operation too slow. Less than 1 bytes/sec transferred the last 300 seconds",
+                Just "unable to download 'u': HTTP error 200 (curl error: Timeout was reached)",
+                Just "unable to download 'u': HTTP error 503 (curl error: Timeout was reached)\n\nresponse body:\n\nbusy"
+              ]
+              [ told (HTTP.ConnectionFailure (toException (ConnectTimedOut Connecting 15001))),
+                told (HTTP.ConnectionFailure (toException (ConnectTimedOut Resolving 1002))),
+                told (internal (TransferTooSlow 300)),
+                told (internal (TimedOutResponse HTTP.status200 "" (TransferTooSlow 1))),
+                told (internal (TimedOutResponse HTTP.status503 "busy\r\n" (TransferTooSlow 1)))
+              ],
       -- Upstream fails a transfer whose socket its callback could not
       -- mark with the callback's failure, and never retries it.
       runTest "a socket that cannot be marked close-on-exec fails the transfer in upstream's words" $
@@ -9783,7 +9812,7 @@ testFetchMirrors = do
       tmpBase <- getTemporaryDirectory
       let root = tmpBase </> ("nova-nix-test-mirrors-" ++ label)
           dir = StoreDir (root </> "store")
-          config = (defaultBuildConfig dir) {bcFetchRetry = defaultFetchRetryPolicy {frpDelayMs = 1, frpRateLimitedDelayMs = 1}}
+          config = (defaultBuildConfig dir) {bcTransferPolicy = defaultTransferPolicy {tpDelayMs = 1, tpRateLimitedDelayMs = 1}}
       sp <- either (fail . show) pure (makeFixedOutputPath "mirrors" "sha256" FlatIngestion (sha256Digest "hello"))
       bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
         bracket (openStore testLogger dir) closeStore $
@@ -9914,7 +9943,7 @@ testFetchurlUnpack = do
               tmpBase <- getTemporaryDirectory
               let root = tmpBase </> ("nova-nix-test-fetchurl-" ++ label)
                   dir = StoreDir (root </> "store")
-                  config = (defaultBuildConfig dir) {bcFetchRetry = defaultFetchRetryPolicy {frpDelayMs = 1, frpRateLimitedDelayMs = 1}}
+                  config = (defaultBuildConfig dir) {bcTransferPolicy = defaultTransferPolicy {tpDelayMs = 1, tpRateLimitedDelayMs = 1}}
                   digest = sha256Digest declared
                   env =
                     Map.fromList
@@ -10111,7 +10140,7 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
         withCaches routes $ \served -> do
           let root = tmpBase </> ("nova-nix-test-substitute-from-caches-" ++ label)
               caches = map (\(base, _) -> Subst.CacheConfig base [key] [] Subst.RequireSigs) served
-              config = (defaultBuildConfig (StoreDir root)) {bcCaches = caches, bcFetchRetry = defaultFetchRetryPolicy {frpDelayMs = 1, frpRateLimitedDelayMs = 1}}
+              config = (defaultBuildConfig (StoreDir root)) {bcCaches = caches, bcTransferPolicy = defaultTransferPolicy {tpDelayMs = 1, tpRateLimitedDelayMs = 1}}
           outcome <-
             bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
               bracket (openStore testLogger (StoreDir root)) closeStore (substitute config)
@@ -10131,7 +10160,7 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
       -- path it names, what fetching it gives, whether dep and top are
       -- valid after, and whether the path's lock is free again.
       fetchedOffered path config store = do
-        offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger defaultFetchRetryPolicy (ioRetryEffects testLogger) Realise.NoFallback (bcCaches config) path)
+        offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger defaultTransferPolicy (ioRetryEffects testLogger) Realise.NoFallback (bcCaches config) path)
         let substitute = offeredSubstitute offer
         outcome <- traverse (substituteOffered config store) substitute
         (,,,) (map Subst.substitutePath (maybeToList substitute)) outcome <$> mapM (isValid store) [dep, top] <*> lockFree store path
@@ -10245,7 +10274,7 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
               openings <- Subst.newCacheOpenings
               let root = tmpBase </> "nova-nix-test-substitute-from-caches-scope"
                   substitutedThrice scope = do
-                    let config = (defaultBuildConfig (StoreDir root)) {bcCaches = [Subst.CacheConfig base [key] [] Subst.RequireSigs], bcFetchRetry = defaultFetchRetryPolicy {frpDelayMs = 1, frpRateLimitedDelayMs = 1}, bcCacheOpenings = scope}
+                    let config = (defaultBuildConfig (StoreDir root)) {bcCaches = [Subst.CacheConfig base [key] [] Subst.RequireSigs], bcTransferPolicy = defaultTransferPolicy {tpDelayMs = 1, tpRateLimitedDelayMs = 1}, bcCacheOpenings = scope}
                     bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
                       bracket (openStore testLogger (StoreDir root)) closeStore $ \store ->
                         replicateM 3 (substituteFromCaches config store [top])
@@ -10256,7 +10285,7 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
               pure $
                 assertEqual
                   "outcomes, and the nix-cache-info requests of a shared scope and of runs that each open"
-                  (replicate 3 Realise.ClosureUnavailable, replicate 3 Realise.ClosureUnavailable, fromIntegral (frpAttempts defaultFetchRetryPolicy), 3 * fromIntegral (frpAttempts defaultFetchRetryPolicy))
+                  (replicate 3 Realise.ClosureUnavailable, replicate 3 Realise.ClosureUnavailable, fromIntegral (tpAttempts defaultTransferPolicy), 3 * fromIntegral (tpAttempts defaultTransferPolicy))
                   (shared, separate, afterShared, afterSeparate - afterShared),
           -- The daemon's QuerySubstitutablePaths asks only the caches that
           -- state WantMassQuery: 1, as upstream's querySubstitutablePaths
@@ -10268,7 +10297,7 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
                 massQueried info =
                   withHttpServer (holding info) $ \base _ _ -> do
                     let root = tmpBase </> "nova-nix-test-substitute-from-caches-mass-query"
-                        config = (defaultBuildConfig (StoreDir root)) {bcCaches = [Subst.CacheConfig base [key] [] Subst.RequireSigs], bcFetchRetry = defaultFetchRetryPolicy {frpDelayMs = 1, frpRateLimitedDelayMs = 1}}
+                        config = (defaultBuildConfig (StoreDir root)) {bcCaches = [Subst.CacheConfig base [key] [] Subst.RequireSigs], bcTransferPolicy = defaultTransferPolicy {tpDelayMs = 1, tpRateLimitedDelayMs = 1}}
                     bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
                       bracket (openStore testLogger (StoreDir root)) closeStore $ \store ->
                         substitutablePaths config store [top]

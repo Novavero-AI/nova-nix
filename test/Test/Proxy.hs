@@ -34,7 +34,7 @@ import qualified Network.HTTP.Client as HTTP
 import Network.HTTP.Types.Header (hProxyAuthorization)
 import qualified Network.Socket as Socket
 import qualified Network.Socket.ByteString as SocketBS
-import Nix.Http (AttemptFailure (..), FetchRetryPolicy (..), RetryEffects (..), attemptFailureMessage, defaultFetchRetryPolicy, downloadUrlWith, exceptionFailure, noRetryHint)
+import Nix.Http (AttemptFailure (..), RetryEffects (..), TransferPolicy (..), attemptFailureMessage, defaultTransferPolicy, downloadUrlWith, exceptionFailure, noRetryHint)
 import Nix.Http.Manager (routeRequest)
 import Nix.Http.Proxy
   ( ProxyCredentials (..),
@@ -58,6 +58,7 @@ import Nix.Http.Proxy
     readProxyEnvironment,
     removeDotSegments,
   )
+import Nix.Http.Timeout (defaultTransferTimeouts)
 import Nix.Push (PushCompression (..), PushConfig (..), mkPartSize, pushPaths)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
@@ -341,7 +342,7 @@ testProxyRoutingIO = do
                   (result, throughProxy, straight)
               ),
       runTestM "an HTTPS proxy fails the transfer by its name, its credentials left out, and is not retried" $ do
-        result <- withProxyVariables [("http_proxy", "https://u:p@127.0.0.1:9")] (downloadUrlWith "http://origin.invalid/x" (fmap (Right . BS.concat) . HTTP.brConsume))
+        result <- withProxyVariables [("http_proxy", "https://u:p@127.0.0.1:9")] (downloadUrlWith defaultTransferTimeouts "http://origin.invalid/x" (fmap (Right . BS.concat) . HTTP.brConsume))
         pure $ case result of
           Left (FatalFailure message) | "cannot reach the proxy 'https://127.0.0.1:9' over HTTPS" `T.isInfixOf` message, not ("u:p" `T.isInfixOf` message) -> Pass
           Left failure -> Fail ("expected the HTTPS proxy refused by name for good, got " <> attemptFailureMessage failure)
@@ -375,7 +376,7 @@ testProxyRoutingIO = do
         -- Its name ends in a letter outside ASCII, escaped as its UTF-8,
         -- which the message shows as the letter.
         let name = replicate 200 'a'
-        result <- withProxyVariables [("http_proxy", "socks5h://localhost/" <> name <> "%C3%B8")] (downloadUrlWith "http://origin.invalid/x" (fmap (Right . BS.concat) . HTTP.brConsume))
+        result <- withProxyVariables [("http_proxy", "socks5h://localhost/" <> name <> "%C3%B8")] (downloadUrlWith defaultTransferTimeouts "http://origin.invalid/x" (fmap (Right . BS.concat) . HTTP.brConsume))
         pure $ case result of
           Left (TransientFailure hint message) | hint == noRetryHint, T.pack ("the SOCKS proxy /" <> name <> "\248: Unix socket path too long") `T.isInfixOf` message -> Pass
           Left failure -> Fail ("expected the path refused for now, got " <> attemptFailureMessage failure)
@@ -433,7 +434,7 @@ testProxyRoutingIO = do
             pure (assertEqual "bodies" [Right "socks", Right "socks"] [named, six]),
       runTestM "a SOCKS refusal fails a download's attempt as one a retry can outlive" $
         withSocksServer (SocksStub TcpSocks 5 BoundIPv4) $ \port _ -> do
-          result <- withProxyVariables [("http_proxy", "socks5h://127.0.0.1:" <> show port)] (downloadUrlWith "http://origin.invalid/x" (fmap (Right . BS.concat) . HTTP.brConsume))
+          result <- withProxyVariables [("http_proxy", "socks5h://127.0.0.1:" <> show port)] (downloadUrlWith defaultTransferTimeouts "http://origin.invalid/x" (fmap (Right . BS.concat) . HTTP.brConsume))
           pure $ case result of
             Left (TransientFailure hint message) | hint == noRetryHint, "cannot complete SOCKS5 connection to origin.invalid. (5)" `T.isInfixOf` message -> Pass
             Left failure -> Fail ("expected a transient SOCKS refusal, got " <> attemptFailureMessage failure)
@@ -470,7 +471,7 @@ testProxyRoutingIO = do
               path = StorePath (T.replicate 32 "a") "proxied"
           _ <-
             withProxyVariables [("http_proxy", "socks5h://127.0.0.1:" <> show port)] $
-              Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger defaultFetchRetryPolicy {frpAttempts = 2} quiet Realise.NoFallback [cache] path)
+              Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger defaultTransferPolicy {tpAttempts = 2} quiet Realise.NoFallback [cache] path)
           destinations <- map ssDestination <$> seen
           pure (assertEqual "attempts" (replicate 2 (NamedDestination "cache.invalid" 80)) destinations),
       runTestM "the substituter's requests go through the proxy" $
@@ -495,7 +496,7 @@ testProxyRoutingIO = do
             case mkPartSize (64 * 1024 * 1024) of
               Nothing -> pure [False]
               Just partSize -> do
-                let config = PushConfig {pcCacheUrl = "http://cache.invalid", pcApiKey = Just "key", pcCompression = PushNone, pcPartSize = partSize, pcRetry = once}
+                let config = PushConfig {pcCacheUrl = "http://cache.invalid", pcApiKey = Just "key", pcCompression = PushNone, pcPartSize = partSize, pcTransferPolicy = once}
                 result <- withProxyVariables [("http_proxy", T.unpack proxy)] (pushPaths config (localPushSource store) [path])
                 atomicModifyIORef' outcome (const ([succeeded result], ()))
                 pure [True]
@@ -505,7 +506,7 @@ testProxyRoutingIO = do
           pure (assertEqual "first request through the proxy" ([False], True) (pushed, any (\(method, target, _) -> method == "GET" && "http://cache.invalid/" `BS.isPrefixOf` target) seen))
     ]
   where
-    once = defaultFetchRetryPolicy {frpAttempts = 1}
+    once = defaultTransferPolicy {tpAttempts = 1}
     quiet = RetryEffects {reSleepMs = const (pure ()), reDraw = pure . fst, reNow = getCurrentTime, reWarn = const (pure ())}
 
 -- | Run an action with a proxy variable set to raw bytes and every other
@@ -537,7 +538,7 @@ succeeded = either (const False) (const True)
 
 -- | One attempt of a download, its body or its failure's message.
 download :: Text -> IO (Either Text BS.ByteString)
-download url = either (Left . attemptFailureMessage) Right <$> downloadUrlWith url (fmap (Right . BS.concat) . HTTP.brConsume)
+download url = either (Left . attemptFailureMessage) Right <$> downloadUrlWith defaultTransferTimeouts url (fmap (Right . BS.concat) . HTTP.brConsume)
 
 -- | The proxy URL given, with the user @u@ and the password @p\@w@.
 withCredentials :: Text -> String

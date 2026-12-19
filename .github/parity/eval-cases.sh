@@ -30,11 +30,13 @@ fi
 # writable before removing it, and a directory a section left unsearchable
 # searchable first.  What checkValue's evaluators print on stderr is kept
 # apart, outside the tree.  A section that runs a nova-nix daemon names its
-# process in daemonPid while it runs, so the daemon stops with the script.
+# process in daemonPid while it runs, and one that runs a server in
+# serverPid, so each stops with the script.
 fixture=$(mktemp -d)
 streams=$(mktemp -d)
 daemonPid=""
-trap '[ -z "$daemonPid" ] || kill "$daemonPid" 2>/dev/null; chmod u+x "$fixture/locked" 2>/dev/null; chmod -R u+w "$fixture" 2>/dev/null; rm -rf "$fixture" "$streams"' EXIT
+serverPid=""
+trap '[ -z "$daemonPid" ] || kill "$daemonPid" 2>/dev/null; [ -z "$serverPid" ] || kill "$serverPid" 2>/dev/null; chmod u+x "$fixture/locked" 2>/dev/null; chmod -R u+w "$fixture" 2>/dev/null; rm -rf "$fixture" "$streams"' EXIT
 mkdir -p "$fixture/sub"
 printf 'outer\n' >"$fixture/data.txt"
 printf 'inner\n' >"$fixture/sub/data.txt"
@@ -3021,6 +3023,49 @@ if upstreamAtLeast 2.25.0; then
   refused "fetchurl of a file that is not there" 'builtins.fetchurl "file:///nonexistent-parity/x"'
   refused "fetchurl of a file URL naming another host" 'builtins.fetchurl "file://parity.invalid/x"'
 fi
+# A transfer that moves less than a byte a second for
+# stalled-download-timeout fails as curl's low-speed check fails it: once
+# a response's status has arrived, as an HTTP error of that status with
+# curl's text, and before it, in curl's text, number and words, which
+# 2.24.14 does not give.  2.24.9 and 2.34.9 try such a transfer again and
+# fail with the last attempt's words, which are the same.  The server, on
+# a loopback port it picks and prints as it starts, reads each request
+# and then holds the connection, sending nothing for /silent and for
+# /stalled the start of a body.
+python3 -I -u -c '
+import socketserver
+class Holding(socketserver.BaseRequestHandler):
+    def handle(self):
+        request = b""
+        while b"\r\n\r\n" not in request:
+            chunk = self.request.recv(4096)
+            if not chunk:
+                return
+            request += chunk
+        if request.split(b" ")[1] == b"/stalled":
+            self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\npart")
+        while self.request.recv(4096):
+            pass
+socketserver.ThreadingTCPServer.daemon_threads = True
+server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Holding)
+print(server.server_address[1], flush=True)
+server.serve_forever()
+' >"$streams/holding-port" 2>/dev/null &
+serverPid=$!
+holdingPort=""
+waited=0
+while [ -z "$holdingPort" ] && [ "$waited" -lt 100 ] && kill -0 "$serverPid" 2>/dev/null; do
+  sleep 0.1
+  waited=$((waited + 1))
+  holdingPort=$(head -n1 "$streams/holding-port")
+done
+NIX_CONFIG="stalled-download-timeout = 1" refused "fetchurl of a body that stops part way" "builtins.fetchurl \"http://127.0.0.1:$holdingPort/stalled\""
+if upstreamAtLeast 2.25.0; then
+  NIX_CONFIG="stalled-download-timeout = 1" refused "fetchurl of a server that never answers" "builtins.fetchurl \"http://127.0.0.1:$holdingPort/silent\""
+fi
+kill "$serverPid" 2>/dev/null
+wait "$serverPid" 2>/dev/null
+serverPid=""
 echo
 
 echo "== what a fetcher returns =="

@@ -214,6 +214,7 @@ library
     Nix.Http
     Nix.Http.Manager
     Nix.Http.Proxy
+    Nix.Http.Timeout
     Nix.Json
     Nix.Key
     Nix.Logger
@@ -253,10 +254,10 @@ library
     , filepath            >= 1.4.100 && < 1.6
     -- 0.7.14 is the first that exports redactHeaders, which hides a
     -- proxy's credentials when a request is shown.  Nix.Http.Manager uses
-    -- three names only Network.HTTP.Client.Internal exports, which keeps
-    -- no promise for them (managerTlsProxyConnection, throwHttp and
-    -- Connection's connectionClose), so a new bound checks that each is
-    -- still there with its type.
+    -- names only Network.HTTP.Client.Internal exports, which keeps no
+    -- promise for them (managerTlsProxyConnection, throwHttp, and
+    -- Connection's connectionRead, connectionWrite and connectionClose),
+    -- so a new bound checks that each is still there with its type.
     , http-client         >= 0.7.14 && < 0.8
     -- 0.3.6.2 is the first whose TLS goes through crypton-connection.
     , http-client-tls     >= 0.3.6.2 && < 0.5
@@ -583,6 +584,7 @@ test-suite nova-nix-test
     Test.StoreChoice
     Test.Substituter
     Test.SyscallFilter
+    Test.Timeout
     Test.TreeWalk
     Test.Trust
     Test.WindowsSandbox

@@ -185,7 +185,7 @@ import Nix.Expr.Types
 import Nix.Fetch.Url (encodeUrlPath, pathToUrlPath)
 import Nix.Hash (FileIngestionMethod (..), hashAlgoBytes)
 import Nix.Host (Host (..))
-import Nix.Http (FetchRetryPolicy (..), RetryEffects (..))
+import Nix.Http (RetryEffects (..), TransferPolicy (..))
 import Nix.Json (Json (..))
 import qualified Nix.Key as Key
 import Nix.Logger (EscapeFilter (..), Level, Logger (..), handleLogger, plainLogger)
@@ -1047,7 +1047,7 @@ narSpecFileVector =
 -- registration of a path that arrived, which nothing records.  A path no
 -- cache offers is 'Subst.SubstNotFound', and a query that fails is
 -- 'Subst.SubstError' with its message.
-offeredThenFetched :: FetchRetryPolicy -> RetryEffects IO -> Store -> [Subst.CacheConfig] -> StorePath -> IO (Subst.SubstResult PathRegistration)
+offeredThenFetched :: TransferPolicy -> RetryEffects IO -> Store -> [Subst.CacheConfig] -> StorePath -> IO (Subst.SubstResult PathRegistration)
 offeredThenFetched policy effects store caches sp = do
   offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger policy effects Realise.NoFallback caches sp)
   case offer of
