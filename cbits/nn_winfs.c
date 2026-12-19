@@ -20,7 +20,9 @@
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
+#include <winioctl.h>
 #include <winternl.h>
 
 /* The file information classes that winternl.h does not list:
@@ -2518,6 +2520,90 @@ unsigned long nn_node_is_link(void *node, int *link, const char **failed) {
   }
   *link = (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
           IsReparseTagNameSurrogate(tag.ReparseTag);
+  return ERROR_SUCCESS;
+}
+
+/* The data a mount point's reparse point holds, laid out as the head of
+ * REPARSE_DATA_BUFFER and its MountPointReparseBuffer, which only the
+ * driver kit's ntifs.h gives: the tag, the length of what follows the
+ * first eight bytes, then where in the path buffer the substitute name and
+ * the print name are and how long each is, in bytes. */
+typedef struct nn_mount_point_data {
+  ULONG tag;
+  USHORT data_length;
+  USHORT reserved;
+  USHORT substitute_offset;
+  USHORT substitute_length;
+  USHORT print_offset;
+  USHORT print_length;
+  WCHAR path[];
+} nn_mount_point_data;
+
+unsigned long nn_node_reparse_target(void *node, unsigned long *tag,
+                                     wchar_t **target, const char **failed) {
+  const nn_mount_point_data *data;
+  BYTE *buffer;
+  DWORD returned = 0;
+  size_t start;
+  size_t end;
+  size_t chars;
+  wchar_t *name;
+
+  *tag = 0;
+  *target = NULL;
+  *failed = NULL;
+  buffer = LocalAlloc(LMEM_FIXED, MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
+  if (buffer == NULL) {
+    *failed = "LocalAlloc";
+    return GetLastError();
+  }
+  if (!DeviceIoControl(node, FSCTL_GET_REPARSE_POINT, NULL, 0, buffer,
+                       MAXIMUM_REPARSE_DATA_BUFFER_SIZE, &returned, NULL)) {
+    DWORD error = GetLastError();
+
+    LocalFree(buffer);
+    *failed = "DeviceIoControl(FSCTL_GET_REPARSE_POINT)";
+    return error;
+  }
+  if (returned < sizeof(ULONG)) {
+    LocalFree(buffer);
+    *failed = "the reparse point's data";
+    return ERROR_INVALID_DATA;
+  }
+  data = (const nn_mount_point_data *)buffer;
+  *tag = data->tag;
+  if (data->tag != IO_REPARSE_TAG_MOUNT_POINT) {
+    LocalFree(buffer);
+    return ERROR_SUCCESS;
+  }
+  start = offsetof(nn_mount_point_data, path);
+  if (returned < start) {
+    LocalFree(buffer);
+    *failed = "the mount point's data";
+    return ERROR_INVALID_DATA;
+  }
+  start += data->substitute_offset;
+  end = start + data->substitute_length;
+  if (end > returned || data->substitute_length % sizeof(WCHAR) != 0) {
+    LocalFree(buffer);
+    *failed = "the mount point's data";
+    return ERROR_INVALID_DATA;
+  }
+  chars = data->substitute_length / sizeof(WCHAR);
+  name = LocalAlloc(LMEM_FIXED, (chars + 1) * sizeof(wchar_t));
+  if (name == NULL) {
+    DWORD error = GetLastError();
+
+    LocalFree(buffer);
+    *failed = "LocalAlloc";
+    return error;
+  }
+  if (chars > 0) {
+    memcpy(name, buffer + start, chars * sizeof(wchar_t));
+  }
+  name[chars] = L'\0';
+  LocalFree(buffer);
+  *target = name;
   return ERROR_SUCCESS;
 }
 

@@ -494,6 +494,16 @@ unsigned long nn_node_info(void *node, unsigned long *attributes,
  * itself. */
 unsigned long nn_node_is_link(void *node, int *link, const char **failed);
 
+/* The tag of the reparse point the node is, written to *tag, and where it
+ * is a mount point, the name the system substitutes for it when it is
+ * followed (a volume's root, such as \??\Volume{GUID}\, for a volume mounted
+ * there, or a directory's path for a junction), written to *target as a
+ * string for the caller to release with LocalFree; *target is NULL for a
+ * reparse point of another kind.  The node was opened as itself, and one
+ * that is no reparse point answers ERROR_NOT_A_REPARSE_POINT. */
+unsigned long nn_node_reparse_target(void *node, unsigned long *tag,
+                                     wchar_t **target, const char **failed);
+
 /* The file IDs of the directories that hold a name of the file the node
  * is, one for each name, as an array of *count 64-bit IDs written to
  * *parents for the caller to release with LocalFree. */

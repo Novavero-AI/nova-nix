@@ -1092,6 +1092,14 @@ jobs:
           $crowded = Join-Path $env:SystemDrive "$id-crowded"
           $crowdedStore = Join-Path $crowded 'store'
           $stray = Join-Path $crowded 'stray'
+          # A virtual disk whose NTFS volume is mounted in a store's root, as
+          # a store kept on another disk is at C:\nix, and a directory a
+          # junction in the place of that root leads to.
+          $mounted = Join-Path $env:SystemDrive "$id-mounted"
+          $mountedStore = Join-Path $mounted 'store'
+          $vhd = Join-Path $env:RUNNER_TEMP "$id.vhdx"
+          $elsewhere = Join-Path $env:SystemDrive "$id-elsewhere"
+          $elsewhereStore = Join-Path $elsewhere 'store'
           $missingStore = Join-Path $parent 'missing'
           $nowhereStore = Join-Path $env:SystemDrive "$id-nowhere\store"
           $programFiles = Join-Path $env:ProgramFiles $id
@@ -1683,6 +1691,99 @@ jobs:
                   if (code != 0)
                   {
                       throw new Win32Exception((int)code, what + " failed with 0x" + code.ToString("X8"));
+                  }
+              }
+          }
+          '@
+          # A directory's owner and access list read as itself, and an owner or a
+          # protected access list written to it as itself by the call that
+          # changes it alone: Get-Acl and icacls given the folder a volume is
+          # mounted in read the folder, so the volume's root is named by the
+          # volume's own path, and Set-Acl and icacls pass a list's inheritable
+          # entries on to what a directory holds, which in a volume's root is
+          # System Volume Information, which only SYSTEM may open.
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.ComponentModel;
+          using System.Runtime.InteropServices;
+          using System.Security.AccessControl;
+          using Microsoft.Win32.SafeHandles;
+
+          public static class NovaAlone
+          {
+              private const uint ReadAttributes = 0x00000080;
+              private const uint ReadControl = 0x00020000;
+              private const uint WriteDac = 0x00040000;
+              private const uint ShareAll = 7;
+              private const uint OpenExisting = 3;
+              private const uint BackupSemantics = 0x02000000;
+              private const uint OpenReparsePoint = 0x00200000;
+              private const uint WriteOwner = 0x00080000;
+              private const uint OwnerInformation = 0x00000001;
+              private const uint DaclInformation = 0x00000004;
+              private const uint ProtectedDaclInformation = 0x80000000;
+
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              private static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+              [DllImport("advapi32.dll", SetLastError = true)]
+              private static extern bool GetKernelObjectSecurity(SafeFileHandle handle, uint information, byte[] descriptor, uint length, out uint needed);
+
+              [DllImport("advapi32.dll", SetLastError = true)]
+              private static extern bool SetKernelObjectSecurity(SafeFileHandle handle, uint information, byte[] descriptor);
+
+              private static SafeFileHandle Open(string path, uint access)
+              {
+                  SafeFileHandle handle = CreateFileW(path, access, ShareAll, IntPtr.Zero, OpenExisting, BackupSemantics | OpenReparsePoint, IntPtr.Zero);
+                  if (handle.IsInvalid)
+                  {
+                      int error = Marshal.GetLastWin32Error();
+                      handle.Dispose();
+                      throw new Win32Exception(error, path + " cannot be opened");
+                  }
+                  return handle;
+              }
+
+              public static RawSecurityDescriptor Read(string path)
+              {
+                  using (SafeFileHandle handle = Open(path, ReadAttributes | ReadControl))
+                  {
+                      uint needed;
+                      GetKernelObjectSecurity(handle, OwnerInformation | DaclInformation, null, 0, out needed);
+                      byte[] binary = new byte[needed];
+                      if (!GetKernelObjectSecurity(handle, OwnerInformation | DaclInformation, binary, needed, out needed))
+                      {
+                          throw new Win32Exception(Marshal.GetLastWin32Error(), "the access list of " + path + " cannot be read");
+                      }
+                      return new RawSecurityDescriptor(binary, 0);
+                  }
+              }
+
+              public static void SetOwner(string path, string owner)
+              {
+                  RawSecurityDescriptor descriptor = new RawSecurityDescriptor("O:" + owner);
+                  byte[] binary = new byte[descriptor.BinaryLength];
+                  descriptor.GetBinaryForm(binary, 0);
+                  using (SafeFileHandle handle = Open(path, ReadAttributes | ReadControl | WriteOwner))
+                  {
+                      if (!SetKernelObjectSecurity(handle, OwnerInformation, binary))
+                      {
+                          throw new Win32Exception(Marshal.GetLastWin32Error(), "the owner of " + path + " cannot be written");
+                      }
+                  }
+              }
+
+              public static void SetDacl(string path, string sddl)
+              {
+                  RawSecurityDescriptor descriptor = new RawSecurityDescriptor(sddl);
+                  byte[] binary = new byte[descriptor.BinaryLength];
+                  descriptor.GetBinaryForm(binary, 0);
+                  using (SafeFileHandle handle = Open(path, ReadAttributes | ReadControl | WriteDac))
+                  {
+                      if (!SetKernelObjectSecurity(handle, DaclInformation | ProtectedDaclInformation, binary))
+                      {
+                          throw new Win32Exception(Marshal.GetLastWin32Error(), "the access list of " + path + " cannot be written");
+                      }
                   }
               }
           }
@@ -2978,6 +3079,166 @@ jobs:
             if ($nowhere.Output -match 'handed back') { throw "daemon uninstall of a store that does not exist handed something back: $($nowhere.Output)" }
             if ($nowhere.Output -match 'build accounts') { throw "daemon uninstall with no build accounts removed some: $($nowhere.Output)" }
             Assert-Match 'an uninstall of a store that does not exist has nothing to hand back' $nowhere.Output 'is not installed'
+
+            # A store on another disk, kept at its path by an NTFS volume with
+            # no drive letter mounted in the store's root, which with the
+            # volume's root has the list install-nova-nix gives C:\nix.  The
+            # service that formats a volume owns its root, so a command that
+            # opens the store refuses it, naming the volume's root, until it
+            # is given to Administrators, as install-nova-nix's README says.
+            # Then the store is built in and substituted into through the
+            # mount; an install is refused while the volume's root lets
+            # Users change it, changing nothing; and with that taken away the
+            # install hands over the folder itself and the volume's root, the
+            # service builds for an administrator through its pipe, and the
+            # uninstall hands both back.
+            $runnerSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $rootSddl = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$runnerSid)(A;OICI;0x1200a9;;;BU)"
+            New-Item -ItemType Directory -Path $mounted | Out-Null
+            [NovaAlone]::SetDacl($mounted, $rootSddl)
+            $diskScript = Join-Path $env:RUNNER_TEMP "$id-vhdx.txt"
+            Set-Content -LiteralPath $diskScript -Encoding Ascii -Value "create vdisk file=`"$vhd`" maximum=1024 type=expandable"
+            diskpart /s $diskScript | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "diskpart failed with $LASTEXITCODE" }
+            # Windows attaches a virtual disk with its image file's security
+            # descriptor and checks every open of a file on its volume
+            # against it, where a disk's own volume leaves that to the file
+            # system: the image the runner's temporary folder gives would keep
+            # every account but the runner, SYSTEM and Administrators, the
+            # service and the build accounts among them, from writing a file
+            # anywhere on the volume, whatever its access lists grant.  The
+            # image lets signed-in accounts, the service and the build
+            # accounts among them, change it, at the Low integrity level a
+            # build's token runs at, so that the access lists on the volume
+            # decide who writes a file there, as they do on a disk; it also
+            # lets them open the volume itself, which this runner, discarded
+            # after the job, can bear.
+            icacls $vhd /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' '*S-1-5-11:M' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            icacls $vhd /setintegritylevel low | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            $disk = Mount-DiskImage -ImagePath $vhd -PassThru | Get-Disk
+            Initialize-Disk -Number $disk.Number -PartitionStyle GPT
+            $partition = New-Partition -DiskNumber $disk.Number -UseMaximumSize
+            $partition | Format-Volume -FileSystem NTFS -Confirm:$false | Out-Null
+            $partition | Add-PartitionAccessPath -AccessPath "$mounted\"
+            $partition = Get-Partition -DiskNumber $disk.Number -PartitionNumber $partition.PartitionNumber
+            foreach ($letter in @($partition.AccessPaths | Where-Object { $_ -match '\A[A-Za-z]:\\\z' })) {
+              $partition | Remove-PartitionAccessPath -AccessPath $letter
+            }
+            $volumeRoot = @($partition.AccessPaths | Where-Object { $_ -match '\A\\\\\?\\Volume\{[0-9A-Fa-f-]{36}\}\\\z' })
+            if ($volumeRoot.Count -ne 1) { throw "the volume is not named by one GUID path: $($partition.AccessPaths -join ', ')" }
+            [NovaAlone]::SetDacl($volumeRoot[0], $rootSddl)
+            Get-ChildItem -LiteralPath $mounted -Force | ForEach-Object { "the volume's root holds $($_.Name)" }
+            $volumeOwner = [NovaAlone]::Read($volumeRoot[0]).Owner.Value
+            "the new volume's root belongs to $volumeOwner"
+            $volumeExpr = Join-Path $env:RUNNER_TEMP 'volume-build.nix'
+            [IO.File]::WriteAllText($volumeExpr, 'derivation { name = "volume-built"; system = builtins.currentSystem; builder = "cmd.exe"; args = [ "/c" "echo built on the volume>%out%" ]; }')
+            $refused = Invoke-Native $exe @('build', '--store', $mountedStore, '--no-out-link', $volumeExpr)
+            Assert-Refused "a build in a store whose volume's root another account owns" $refused ([regex]::Escape("the root of the volume mounted at $mounted belongs to $volumeOwner, not to you, SYSTEM or Administrators"))
+            if (Test-Path -LiteralPath $mountedStore) { throw "the refused build made $mountedStore" }
+            [NovaAlone]::SetOwner($volumeRoot[0], 'BA')
+            $volumeBuilt = Invoke-Native $exe @('build', '--store', $mountedStore, '--no-out-link', $volumeExpr)
+            if ($volumeBuilt.ExitCode -ne 0) { throw "the build in the store on the volume exited $($volumeBuilt.ExitCode)" }
+            $volumeBuiltBase = [regex]::Match($volumeBuilt.Output, '[0-9a-df-np-sv-z]{32}-volume-built').Value
+            if (-not $volumeBuiltBase) { throw "the build in the store on the volume printed no path of it: $($volumeBuilt.Output)" }
+            $volumeBuiltPath = Join-Path $mountedStore $volumeBuiltBase
+            if ((Get-Content -Raw -LiteralPath $volumeBuiltPath).Trim() -ne 'built on the volume') { throw "$volumeBuiltPath does not hold what was built" }
+            $volumeSubstituted = Invoke-Native $exe @('build', '--store', $mountedStore, '--no-out-link', '--substituter', $cacheUrl, '--trusted-key', $publicKey, $cachedExpr)
+            if ($volumeSubstituted.ExitCode -ne 0) { throw "the substitution into the store on the volume exited $($volumeSubstituted.ExitCode)" }
+            if ($volumeSubstituted.Error -match 'the builder ran') { throw 'the path the cache holds was built in the store on the volume, not substituted' }
+            $volumeCachedPath = Join-Path $mountedStore $cachedBase
+            if (-not (Test-Path -LiteralPath $volumeCachedPath)) { throw "the substitution left no $volumeCachedPath" }
+            'ok    a path is built in, and one substituted into, the store on the volume mounted in its root'
+            # The grants of an entry read as itself, by SID, and whether its
+            # list is protected.
+            function Get-EntryGrants([string]$Path) {
+              $descriptor = [NovaAlone]::Read($Path)
+              if ($descriptor.GetSddlForm('Access') -notmatch '\AD:P') { throw "$Path takes entries from its parent" }
+              return @($descriptor.DiscretionaryAcl | Where-Object { $_.AceQualifier -eq 'AccessAllowed' } |
+                ForEach-Object { '{0}={1}' -f $_.SecurityIdentifier.Value, $_.AccessMask } | Sort-Object -Unique)
+            }
+            function Assert-EntryGrants([string]$Label, [string]$Path, [string[]]$Sids) {
+              $found = (Get-EntryGrants $Path) -join ', '
+              $full = @(@('S-1-5-18', 'S-1-5-32-544') + $Sids | ForEach-Object { "$_=$fullControl" })
+              $want = ($full + @("S-1-5-32-545=$readAndExecute") | Sort-Object -Unique) -join ', '
+              if ($found -ne $want) { throw "$Label grants $found, not $want" }
+              "ok    $Label grants exactly $want, in a protected list"
+            }
+            # The volume's root letting Users add files to it, as a new
+            # volume's root lets them create in it: the handover's own check
+            # of the root, as it leaves it, refuses that, changing nothing.
+            [NovaAlone]::SetDacl($volumeRoot[0], $rootSddl + '(A;;0x2;;;BU)')
+            $volumeBefore = [NovaAlone]::Read($mounted).GetSddlForm('Owner, Access') + "`n" + [NovaAlone]::Read($volumeRoot[0]).GetSddlForm('Owner, Access')
+            $refused = Invoke-Native $installed @('daemon', 'install', '--store', $mountedStore)
+            Assert-Refused "an install whose volume's root Users can add to" $refused ([regex]::Escape("$mounted lets S-1-5-32-545 change it as the handover leaves it"))
+            $volumeAfter = [NovaAlone]::Read($mounted).GetSddlForm('Owner, Access') + "`n" + [NovaAlone]::Read($volumeRoot[0]).GetSddlForm('Owner, Access')
+            if ($volumeAfter -cne $volumeBefore) { throw "the refused install changed the folder or the volume's root:`n$volumeBefore`n$volumeAfter" }
+            if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) { throw 'the refused install registered the service' }
+            [NovaAlone]::SetDacl($volumeRoot[0], $rootSddl)
+            $volumeInstall = Invoke-Native $installed @('daemon', 'install', '--store', $mountedStore)
+            if ($volumeInstall.ExitCode -ne 0) { throw "daemon install of the store on the volume failed with $($volumeInstall.ExitCode)" }
+            Assert-EntryGrants "the volume's root, handed over" $volumeRoot[0] @($serviceSid)
+            Assert-EntryGrants 'the folder the volume is mounted in, handed over as itself' $mounted @($serviceSid)
+            foreach ($path in $volumeBuiltPath, $volumeCachedPath) {
+              if ((Get-Allowed $path) -notcontains $account -or (Get-Allowed $path) -contains $runner) { throw "$path was not handed over" }
+            }
+            if (-not (Test-Path -LiteralPath (Join-Path $mountedStore '.nova-nix\build-account-passwords'))) { throw 'the install wrote no password file in the store on the volume' }
+            # The store's directory and its state directory, each read as
+            # itself by the path through the folder and by the volume's own,
+            # which name one node each, and the volume's device, whose
+            # descriptor the attached disk took from its image.
+            foreach ($shown in @($mountedStore, (Join-Path $mountedStore '.nova-nix'), ($volumeRoot[0] + 'store'), ($volumeRoot[0] + 'store\.nova-nix'), $volumeRoot[0].TrimEnd('\'))) {
+              "$shown is $([NovaAlone]::Read($shown).GetSddlForm('Owner, Access'))"
+            }
+            Assert-EntryGrants "the store's state directory on the volume, handed over" (Join-Path $mountedStore '.nova-nix') @($serviceSid)
+            'ok    the install hands over the folder the volume is mounted in, as itself, and the volume from its root, and keeps the passwords there'
+            # The service, started with no substituter, opens the store on the
+            # volume and builds for an administrator, a trusted user, through
+            # its pipe.
+            Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName" -Name Environment -Type MultiString -Value @('NIX_CONFIG=substituters =')
+            sc.exe start $serviceName | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc start failed with $LASTEXITCODE" }
+            Wait-ServiceStatus 'Running'
+            $serviceExpr = Join-Path $env:RUNNER_TEMP 'volume-service-build.nix'
+            [IO.File]::WriteAllText($serviceExpr, 'derivation { name = "volume-service-built"; system = builtins.currentSystem; builder = "cmd.exe"; args = [ "/c" "echo built by the service on the volume>%out%" ]; }')
+            $serviceBuilt = Invoke-Native $exe @('build', '--store', 'daemon', '--no-out-link', $serviceExpr)
+            if ($serviceBuilt.ExitCode -ne 0) { throw "the build through the service of the store on the volume exited $($serviceBuilt.ExitCode)" }
+            $serviceBuiltBase = [regex]::Match($serviceBuilt.Output, '[0-9a-df-np-sv-z]{32}-volume-service-built').Value
+            if (-not $serviceBuiltBase) { throw "the build through the service printed no path of it: $($serviceBuilt.Output)" }
+            $serviceBuiltPath = Join-Path $mountedStore $serviceBuiltBase
+            if ((Get-Content -Raw -LiteralPath $serviceBuiltPath).Trim() -ne 'built by the service on the volume') { throw "$serviceBuiltPath does not hold what was built" }
+            Assert-Owner $serviceBuiltPath $serviceBuiltPath $account
+            'ok    the service builds in the store on the volume for an administrator through its pipe'
+            $volumeRemoved = Invoke-Native $installed @('daemon', 'uninstall')
+            if ($volumeRemoved.ExitCode -ne 0) { throw "daemon uninstall of the service of the store on the volume failed with $($volumeRemoved.ExitCode)" }
+            Wait-ServiceGone 'the uninstall of the service of the store on the volume'
+            Assert-EntryGrants "the volume's root, handed back" $volumeRoot[0] @($runnerSid)
+            Assert-EntryGrants 'the folder the volume is mounted in, handed back' $mounted @($runnerSid)
+            Assert-Owner $serviceBuiltPath $serviceBuiltPath $runner
+            if (Test-Path -LiteralPath (Join-Path $mountedStore '.nova-nix\build-account-passwords')) { throw 'the uninstall left the password file in the store on the volume' }
+            $volumeAgain = Invoke-Native $exe @('eval', '--read-write-mode', '--store', $mountedStore, $seedExpr)
+            if ($volumeAgain.ExitCode -ne 0) { throw "this user cannot use the store on the volume directly again: $($volumeAgain.ExitCode)" }
+            'ok    the uninstall hands the folder and the volume back'
+
+            # A junction in the place of the root leads to a directory, not a
+            # volume's root, and is refused, with what it leads to left as it
+            # was.  The junction itself has the root's list, so that what is
+            # refused is that it is a junction.
+            $partition | Remove-PartitionAccessPath -AccessPath "$mounted\"
+            [IO.Directory]::Delete($mounted)
+            New-Item -ItemType Directory -Path $elsewhere | Out-Null
+            [NovaAlone]::SetDacl($elsewhere, $rootSddl)
+            $seededElsewhere = Invoke-Native $exe @('eval', '--read-write-mode', '--store', $elsewhereStore, $seedExpr)
+            if ($seededElsewhere.ExitCode -ne 0) { throw "making the store the junction leads to failed with $($seededElsewhere.ExitCode)" }
+            New-Item -ItemType Junction -Path $mounted -Value $elsewhere | Out-Null
+            [NovaAlone]::SetDacl($mounted, $rootSddl)
+            $elsewhereBefore = Get-Sddls @($elsewhere, $elsewhereStore)
+            $refused = Invoke-Native $installed @('daemon', 'install', '--store', $mountedStore)
+            Assert-Refused 'an install whose root is a junction' $refused 'is a link, which a handover does not follow'
+            Assert-Match 'the refusal names the junction' $refused.Error ([regex]::Escape($mounted))
+            if ((Get-Sddls @($elsewhere, $elsewhereStore)) -ne $elsewhereBefore) { throw 'the refused install changed what the junction leads to' }
+            if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) { throw 'the refused install registered the service' }
           } catch {
             # The service's state and what it logged, for a failure that
             # leaves no other trace of the service.
@@ -3026,7 +3287,24 @@ jobs:
             # A junction is removed itself, so that removing the store does
             # not follow it.
             if ([IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
-            Remove-Item -LiteralPath $parent, $outside, $stateAside, $walkScratch, $work, $weak, $loose, $open, $crowded, $programFiles, $percent, $configFolder, $secretKeyFile, $scratch -Recurse -Force -ErrorAction SilentlyContinue
+            # The volume is unmounted from its folder and the disk detached,
+            # and then the folder, or the junction in its place, is removed
+            # itself, so that nothing on the volume or where the junction
+            # leads is removed through it.
+            try {
+              $image = Get-DiskImage -ImagePath $vhd -ErrorAction SilentlyContinue
+              if ($image -and $image.Attached) {
+                @(Get-Partition -DiskNumber ($image | Get-Disk).Number -ErrorAction SilentlyContinue) |
+                  Where-Object { $_.AccessPaths -contains "$mounted\" } |
+                  ForEach-Object { $_ | Remove-PartitionAccessPath -AccessPath "$mounted\" }
+                Dismount-DiskImage -ImagePath $vhd | Out-Null
+              }
+              if ([IO.Directory]::Exists($mounted)) { [IO.Directory]::Delete($mounted) }
+            } catch {
+              "removing the volume and $mounted failed: $($_.Exception.Message)"
+            }
+            Remove-Item -LiteralPath $vhd -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $parent, $outside, $stateAside, $walkScratch, $work, $weak, $loose, $open, $crowded, $programFiles, $percent, $configFolder, $secretKeyFile, $scratch, $elsewhere -Recurse -Force -ErrorAction SilentlyContinue
           }
 
       # The account checks remove the accounts, the group and the test
