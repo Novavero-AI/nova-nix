@@ -196,6 +196,8 @@ import Nix.Eval.Types
     NixValue (..),
     PathExistence (..),
     Pending (..),
+    ProgramResult (..),
+    ProgramRun (..),
     PureEval,
     StringContext (..),
     StringContextElement (..),
@@ -255,6 +257,7 @@ import Nix.Eval.Types
     readThunkValue,
     readThunkValueOrKind,
     resolveWithScopeAt,
+    runProgram,
     runPureEval,
     shareSlot,
     storePathOrThrow,
@@ -277,9 +280,11 @@ import Nix.Expr.Types
   )
 import Nix.Fetch.Archive (FetchFailure (..))
 import Nix.Fetch.Attrs (AttrValue (..), Attrs, maybeBoolAttr, maybeIntAttr, maybeStrAttr, strAttr)
+import Nix.Fetch.GitConvert (PathAttributes, asksIndexCarriageReturn, blobObjectId, cleaning, convertLineEndings, objectFormat, refusesContent, unspecifiedAttributes, withoutIdent)
 import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputNarHash, inputRev, inputToUrlString, isNullRev, matchesRefRegex, tarballInputUrl, tarballUrl)
 import Nix.Fetch.Url (Checked, refuse, renderUrl, resolvePseudoUrl, runChecked)
 import qualified Nix.Fetch.Url as Url
+import Nix.Fetch.WorkTree (Comparison (..), EntryOutcome (..), EntryState (..), IndexEntry (..), WorkTreeFiles, WorkTreeSettings (..), blobAnswers, blobsHoldingCr, entryComparison, indexDiffersFromHead, indexEntries, isRegularFile, pathAttributes, pathBytes, readBlobAnswers, settledState, treeEntries, workTreeListing, workTreeSettings)
 import Nix.Flake.Ref (FlakeRef, flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, fileIngestionPrefix, fixedOutputReferences, hashAlgoRefusal, hashPlaceholder, makeFixedOutputPath, makeFixedOutputPathWithReferences, parseAnyHash, parseHashAlgo, parseHashAlgoOpt, sha256Digest)
 import Nix.Host (currentHost)
@@ -4916,10 +4921,11 @@ fetchGitArgs rev narHash input = do
     attr reader = inputAttr reader input
     text = decodedText "builtins.fetchGit"
 
--- | Fetch one revision of the input named first into the store; returns
--- upstream's @fetchGit@ attrset (@outPath@, @rev@, @shortRev@,
--- @revCount@, @submodules@, @lastModified@, @lastModifiedDate@,
--- @narHash@).  The URL's transport and @ref@ are validated before they
+-- | Fetch one revision of the input named first into the store, or its
+-- work tree; returns upstream's @fetchGit@ attrset (@outPath@, @rev@,
+-- @shortRev@, @revCount@, @submodules@, @lastModified@,
+-- @lastModifiedDate@, @narHash@, and @dirtyRev@ and @dirtyShortRev@ for a
+-- dirty work tree).  The URL's transport and @ref@ are validated before they
 -- reach git ('checkGitUrl', 'checkGitRef'), and @rev@ reaches it as the
 -- hex of its digest ('checkGitRev'); neither of the last two may lead
 -- with @-@.  What fails as the tree is fetched does so under upstream's
@@ -4961,29 +4967,45 @@ fetchGitRevision shown args = do
     let produced = "sha256-" <> fcNarHash fields
      in unless (produced == declared) $
           throwEvalError ("NAR hash mismatch in input '" <> shown <> "', expected '" <> produced <> "' but got '" <> declared <> "'")
-  fetchGitResult (fgaSubmodules args) (givenFacts args tree fields)
+  fetchGitResult (fgaSubmodules args) tree (givenFacts args tree fields)
 
--- | Where upstream's git scheme reads a fetched tree from: a commit, or
--- the work tree of a repository on this machine ('fetchedTree').
-data FetchedTree = CommitTree | WorkTree
+-- | Where a fetch reads its tree from ('treeSource').
+data TreeSource
+  = -- | A commit of the repository git is handed.
+    CommitSource
+  | -- | The work tree of the repository on this machine at the path.
+    WorkTreeSource !Text
 
 -- | The tree a fetch reads from a repository git is handed, as upstream's
 -- git scheme decides it: the work tree of one on this machine that is not
 -- bare, named with neither a ref nor a revision, and a commit otherwise.
-fetchedTree :: (MonadEval m) => FetchGitArgs -> GitRemote -> m FetchedTree
-fetchedTree args remote = case remote of
+treeSource :: (MonadEval m) => FetchGitArgs -> GitRemote -> m TreeSource
+treeSource args remote = case remote of
   LocalRepository path
     | isNothing (fgaRef args) && isNothing (fgaRev args) -> do
         bare <- isBareGitRepository path
-        pure (if bare then CommitTree else WorkTree)
-  _ -> pure CommitTree
+        pure (if bare then CommitSource else WorkTreeSource path)
+  _ -> pure CommitSource
+
+-- | What a fetch read its tree from: a commit, or a work tree, clean or
+-- dirty.
+data FetchedTree = CommitTree | WorkTree !WorkTreeState
+
+-- | Whether a work tree holds what its HEAD commit holds, as git's status
+-- of it says, the files git does not track aside.
+data WorkTreeState
+  = CleanWorkTree
+  | -- | One that does not, with the commit its HEAD names, when it names
+    -- one.
+    DirtyWorkTree !(Maybe Text)
 
 -- | The facts a fetch hands back, with the @lastModified@ and @revCount@
 -- the input gives in place of the commit's, as upstream's git scheme
 -- takes them: a lock file states them, and they are not checked, since
 -- unlike the NAR hash they pin nothing.  A work tree's @lastModified@ is
--- its own whatever is given, and so is its @revCount@ unless the fetch is
--- shallow, where it counts none.  What the fetch remembers is the
+-- its own whatever is given, and so is a clean one's @revCount@ unless
+-- the fetch is shallow; a shallow fetch and a dirty tree count none, so a
+-- given @revCount@ stands for them.  What the fetch remembers is the
 -- commit's own, so a given value never reaches another fetch.
 givenFacts :: FetchGitArgs -> FetchedTree -> FetchCache -> FetchCache
 givenFacts args tree fields =
@@ -4993,7 +5015,7 @@ givenFacts args tree fields =
       (CommitTree, Just given) -> given
       _ -> fcLastModified fields
     revCount = case (tree, fgaRevCount args) of
-      (WorkTree, _) | not (fgaShallow args) -> fcRevCount fields
+      (WorkTree CleanWorkTree, _) | not (fgaShallow args) -> fcRevCount fields
       (_, Just given) -> given
       _ -> fcRevCount fields
 
@@ -5005,20 +5027,37 @@ allRefsFetchSpec :: Text
 allRefsFetchSpec = "refs/*:refs/*"
 
 -- | The fetch itself, when nothing is remembered about it, with the tree
--- it read ('fetchedTree').  @checkedRef@ has already passed
--- 'checkGitRef', and the revision 'checkGitRev'.  The scratch clone is
--- removed on success once the tree is copied out, and by 'onEvalError'
--- when any step throws: a failing fetch must not leave the clone behind.
+-- it read: a work tree from where it is ('fetchWorkTree'), and a commit
+-- from a clone of it ('fetchGitCommit').  @checkedRef@ has already passed
+-- 'checkGitRef', and the revision 'checkGitRev'.
 fetchGitUncached :: (MonadEval m) => FetchGitArgs -> Maybe Text -> m (FetchCache, FetchedTree)
 fetchGitUncached args checkedRef = do
+  remote <- gitRemote hostPathRules (fgaUrl args)
+  source <- treeSource args remote
+  case source of
+    CommitSource -> (,CommitTree) <$> fetchGitCommit args checkedRef remote
+    WorkTreeSource path
+      -- Upstream reads each submodule of a work tree from that
+      -- submodule's own work tree, which nova-nix does not read, so a work
+      -- tree whose submodules are asked for is read from its HEAD commit,
+      -- each submodule at the commit that one records.
+      | fgaSubmodules args -> (,WorkTree CleanWorkTree) <$> fetchGitCommit args checkedRef remote
+      | otherwise -> fetchWorkTree args path
+
+-- | A commit fetched into a scratch clone and copied out to the store.
+-- The clone is removed on success once the tree is copied out, and by
+-- 'onEvalError' when any step throws: a failing fetch must not leave the
+-- clone behind.
+fetchGitCommit :: (MonadEval m) => FetchGitArgs -> Maybe Text -> GitRemote -> m FetchCache
+fetchGitCommit args checkedRef remote = do
   cloneDir <- createScratchDir "nova-nix-fetchgit-"
-  fetchGitInClone args checkedRef cloneDir
+  fetchGitInClone args checkedRef remote cloneDir
     `onEvalError` removeScratchDir cloneDir
 
--- | Every step of an uncached fetch that can throw, run under
--- 'fetchGitUncached'\'s scratch-dir cleanup.
-fetchGitInClone :: (MonadEval m) => FetchGitArgs -> Maybe Text -> Text -> m (FetchCache, FetchedTree)
-fetchGitInClone args checkedRef cloneDir = do
+-- | Every step of a commit's fetch that can throw, run under
+-- 'fetchGitCommit'\'s scratch-dir cleanup.
+fetchGitInClone :: (MonadEval m) => FetchGitArgs -> Maybe Text -> GitRemote -> Text -> m FetchCache
+fetchGitInClone args checkedRef remote cloneDir = do
   let ctx = "builtins.fetchGit"
       git = gitRun ctx cloneDir
       url = fgaUrl args
@@ -5053,8 +5092,6 @@ fetchGitInClone args checkedRef cloneDir = do
         (Just pinned, _, _) -> pinned
         (Nothing, True, Just ref) -> ref
         _ -> fetchHeadRef
-  remote <- gitRemote hostPathRules url
-  tree <- fetchedTree args remote
   _ <- git ["init", "--quiet", "."]
   _ <- git ["remote", "add", "origin", "--", gitRemoteText remote]
   -- @--@ before the remote: git keeps parsing options after it, so
@@ -5097,7 +5134,214 @@ fetchGitInClone args checkedRef cloneDir = do
   case fgaRev args of
     Nothing -> pure ()
     Just pinned -> writeFetchCache (fetchCacheKey url name pinned submodules shallow) (encodeFetchCache fields)
-  pure (fields, tree)
+  pure fields
+
+-- | A work tree fetched as upstream's git scheme fetches one, from where
+-- it is: the files git tracks there as they are on disk, whatever its
+-- HEAD commit holds ('copyWorkTreeToStore').  A tree whose index differs
+-- from that commit's tree, or whose files differ from the index, is
+-- dirty, as upstream's git library decides it for a status
+-- ('workTreeStatus'), and warned of: it has no revision, and names the
+-- commit, when there is one, only as it is dirty ('dirtyRevisions').  Its
+-- @lastModified@ is the commit's, or 0 while HEAD names none, and so is a
+-- clean one's @revCount@ unless the fetch is shallow; a dirty one counts
+-- none.  Nothing is remembered of it, since what it holds is no
+-- commit's.
+fetchWorkTree :: (MonadEval m) => FetchGitArgs -> Text -> m (FetchCache, FetchedTree)
+fetchWorkTree args path = do
+  headRev <- workTreeHead path
+  (dirty, files) <- workTreeStatus path headRev
+  let state = if dirty then DirtyWorkTree headRev else CleanWorkTree
+  case state of
+    DirtyWorkTree _ -> warnMessage ("Git tree '" <> path <> "' is dirty")
+    CleanWorkTree -> pure ()
+  -- A signature git would check and report first is no part of the time.
+  lastModified <- maybe (pure 0) (\commit -> workTreeDecimal path ["show", "-s", "--no-show-signature", "--format=%ct", commit]) headRev
+  revCount <- case (state, headRev) of
+    (CleanWorkTree, Just commit) | not (fgaShallow args) -> workTreeDecimal path ["rev-list", "--count", commit]
+    _ -> pure 0
+  (storePath, narHash) <- copyWorkTreeToStore path files (fgaName args)
+  let fields =
+        FetchCache
+          { fcStorePath = storePath,
+            fcRev = case (state, headRev) of
+              (CleanWorkTree, Just commit) -> commit
+              _ -> nullRevision,
+            fcRevCount = revCount,
+            fcLastModified = lastModified,
+            fcNarHash = bytesToBase64 narHash
+          }
+  pure (fields, WorkTree state)
+
+-- | Whether a work tree is dirty, and what of it a fetch reads, as
+-- upstream's git library decides both for a status: the index held
+-- against the HEAD commit's tree, given the commit, and each entry of the
+-- index that is no submodule held against what the work tree holds at
+-- its path ('compareIndexEntry').  git lists the index, the tree, the
+-- settings and the attributes; it runs over none of the work tree's
+-- files, so no filter program the configuration names runs.
+workTreeStatus :: (MonadEval m) => Text -> Maybe Text -> m (Bool, WorkTreeFiles)
+workTreeStatus path headRev = do
+  -- git answers 1 where no key matches, and the defaults stand.
+  listedSettings <- workTreeOutputUnless [1] path ["config", "-z", "--get-regexp", "^core\\.(autocrlf|filemode|symlinks|eol|safecrlf)$"] ""
+  settings <- either (throwEvalError . ("builtins.fetchGit: " <>)) pure (workTreeSettings listedSettings)
+  entries <- indexEntries <$> workTreeOutput path ["ls-files", "-z", "-v", "--stage"] ""
+  headTree <- traverse (\commit -> treeEntries <$> workTreeOutput path ["ls-tree", "-r", "-z", "--full-tree", commit] "") headRev
+  let files = [entry | entry <- entries, isRegularFile (ieMode entry), ieStage entry == 0]
+  attributes <-
+    if null files
+      then pure Map.empty
+      else pathAttributes <$> workTreeOutput path ["check-attr", "-z", "--stdin", "text", "crlf", "eol", "ident"] (BS.concat [pathBytes (iePath entry) <> "\0" | entry <- files])
+  compared <- traverse (\entry -> (,) entry <$> compareIndexEntry path settings attributes entry) entries
+  carriageReturns <- indexBlobsHoldingCr path (Set.toList (Set.fromList [object | (_, HangsOnIndexCr object _ _) <- compared]))
+  let states = [(entry, settledState carriageReturns outcome) | (entry, outcome) <- compared]
+      changed = any ((/= Unchanged) . snd) states
+  pure (indexDiffersFromHead headTree entries || changed, workTreeListing entries states)
+
+-- | How an index entry stands against what the work tree holds at its
+-- path ('entryComparison'), or, where an automatic end-of-line conversion
+-- asks whether the index's blob holds a carriage return, the blob and how
+-- the entry stands either way.  Where the content decides, the file is
+-- read and the blob it would be stored as named and held to the index's,
+-- the conversions its attributes name applied first; a conversion that
+-- refuses the content fails with the refusal upstream's status reports
+-- for a file it hashes, which is only one whose stat upstream's git
+-- library cannot trust, where every file whose content decides is read
+-- here.  The outcome is forced before it is given, so no file's content
+-- outlives its comparison.
+compareIndexEntry :: (MonadEval m) => Text -> WorkTreeSettings -> Map [BS.ByteString] PathAttributes -> IndexEntry -> m EntryOutcome
+compareIndexEntry path settings attributes entry = do
+  node <- workTreeNode path (iePath entry)
+  outcome <- case entryComparison settings entry node of
+    Decided state -> pure (Settled state)
+    StoredTarget target -> pure (Settled (storedAs target))
+    StoredFile -> Settled . storedAs <$> workTreeFile path (iePath entry)
+    StoredCleaned -> do
+      let rules = cleaning (wsLines settings) (Map.findWithDefault unspecifiedAttributes (iePath entry) attributes)
+      identless <- withoutIdent rules <$> workTreeFile path (iePath entry)
+      when (refusesContent rules identless) $
+        throwEvalError ("getting working directory status: LF would be replaced by CRLF in '" <> bytesToTextLossy (pathBytes (iePath entry)) <> "' (libgit2 error code = 24)")
+      pure $
+        if asksIndexCarriageReturn rules identless
+          then HangsOnIndexCr (ieObject entry) (storedAs (convertLineEndings rules True identless)) (storedAs (convertLineEndings rules False identless))
+          else Settled (storedAs (convertLineEndings rules False identless))
+  pure $! outcome
+  where
+    storedAs content = if blobObjectId (objectFormat (ieObject entry)) content == ieObject entry then Unchanged else Changed
+
+-- | Of the index's blobs named, those that hold a carriage return, read
+-- by one @git cat-file --batch@ for all of them, each answer taken in as
+-- it comes, so no blob's content is held.  A blob the repository does
+-- not hold holds none, as upstream's git library answers when it cannot
+-- look one up.
+indexBlobsHoldingCr :: (MonadEval m) => Text -> [BS.ByteString] -> m (Set.Set BS.ByteString)
+indexBlobsHoldingCr _ [] = pure Set.empty
+indexBlobsHoldingCr path objects = do
+  result <- foldProgramOutput (workTreeRun path args (BS.concat [object <> "\n" | object <- objects])) (blobAnswers objects) readBlobAnswers
+  case (resultStatus result, blobsHoldingCr (resultOutput result)) of
+    (0, Right holding) -> pure holding
+    (0, Left unread) -> throwEvalError ("builtins.fetchGit: git " <> T.unwords args <> " gave " <> unread)
+    _ -> throwEvalError (workTreeGitFailure args result)
+  where
+    args = ["cat-file", "--batch"]
+
+-- | The revision of no commit, which upstream gives a work tree that has
+-- none of its own: forty zeros.
+nullRevision :: Text
+nullRevision = T.replicate 40 "0"
+
+-- | The commit a work tree's HEAD names, or 'Nothing' while it names none
+-- in a repository with no commit yet, which git's @rev-parse@ answers
+-- with the status it gives a name that names nothing.
+workTreeHead :: (MonadEval m) => Text -> m (Maybe Text)
+workTreeHead path = do
+  result <- workTreeGit path args ""
+  case resultStatus result of
+    0 -> pure (Just (T.strip (TE.decodeUtf8Lenient (resultOutput result))))
+    1 -> pure Nothing
+    _ -> throwEvalError (workTreeGitFailure args result)
+  where
+    args = ["rev-parse", "--verify", "--quiet", "HEAD"]
+
+-- | What git writes running in a work tree's repository with the input
+-- given; a nonzero exit throws with git's stderr.
+workTreeOutput :: (MonadEval m) => Text -> [Text] -> BS.ByteString -> m BS.ByteString
+workTreeOutput = workTreeOutputUnless []
+
+-- | 'workTreeOutput' where git's exit with one of the statuses given
+-- writes nothing that counts.
+workTreeOutputUnless :: (MonadEval m) => [Int] -> Text -> [Text] -> BS.ByteString -> m BS.ByteString
+workTreeOutputUnless silent path args input = do
+  result <- workTreeGit path args input
+  case resultStatus result of
+    0 -> pure (resultOutput result)
+    status | status `elem` silent -> pure BS.empty
+    _ -> throwEvalError (workTreeGitFailure args result)
+
+-- | A decimal git writes of a work tree's repository.
+workTreeDecimal :: (MonadEval m) => Text -> [Text] -> m Integer
+workTreeDecimal path args = decodeDecimal "builtins.fetchGit" . T.strip . TE.decodeUtf8Lenient =<< workTreeOutput path args ""
+
+-- | Run git in a work tree's repository, under the repository's own
+-- configuration, as upstream's git library reads one: none of the
+-- settings a clone is made under ('gitTransportConfig'), which would
+-- change what git sees there, and none of the variables that would point
+-- git at another repository ('repositoryVariables').
+workTreeGit :: (MonadEval m) => Text -> [Text] -> BS.ByteString -> m (ProgramResult BS.ByteString)
+workTreeGit path args input = runProgram (workTreeRun path args input)
+
+-- | How git runs in a work tree's repository ('workTreeGit'), as
+-- upstream's git library reads one: with no file system monitor, a
+-- program the configuration may name that git starts as it reads the
+-- index, which an empty @core.fsmonitor@ turns off in every release of
+-- git, where an older one takes @false@ for a program to run; with the
+-- replacements @refs\/replace@ names ignored; with attributes read from
+-- the work tree whatever @attr.tree@ names; and with no object a partial
+-- clone lacks fetched from its remote, where git is new enough to read
+-- the variable that says so.
+workTreeRun :: Text -> [Text] -> BS.ByteString -> ProgramRun
+workTreeRun path args input =
+  ProgramRun
+    { runName = "git",
+      runArguments = ["-c", "core.fsmonitor=", "-c", "attr.tree=", "--no-replace-objects", "-C", path] ++ args,
+      runWithout = repositoryVariables,
+      runWith = [("GIT_NO_LAZY_FETCH", "1")],
+      runInput = input
+    }
+
+-- | The variables of this process's environment git runs without in a
+-- work tree's repository, so it reads the repository at the path it is
+-- handed, as upstream's git library, which reads none of them, does: an
+-- index file, an object directory or a git directory one names, as git
+-- names them to a hook it runs, would be read in place of the
+-- repository's.  They are those git itself drops to reach another
+-- repository than the one its environment names (@git rev-parse
+-- --local-env-vars@), the namespace its refs are read under, and the tree
+-- it would read attributes from in place of the work tree.
+repositoryVariables :: [Text]
+repositoryVariables =
+  [ "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_ATTR_SOURCE"
+  ]
+
+-- | The refusal of a git subcommand run in a work tree that failed.
+workTreeGitFailure :: [Text] -> ProgramResult output -> Text
+workTreeGitFailure args result = "builtins.fetchGit: git " <> T.unwords args <> " failed: " <> bytesToTextLossy (resultErrors result)
 
 -- | Mark every file git records as executable (mode 100755) in the
 -- checked-out tree.  A no-op on Unix; on Windows the mode has nowhere to
@@ -5127,8 +5371,10 @@ data FetchCache = FetchCache
   }
   deriving (Eq, Show)
 
-fetchGitResult :: (MonadCData m) => Bool -> FetchCache -> m NixValue
-fetchGitResult submodules fields =
+-- | What @builtins.fetchGit@ gives for a tree fetched, from the facts
+-- about it, with the attributes that name a dirty work tree's commit.
+fetchGitResult :: (MonadCData m) => Bool -> FetchedTree -> FetchCache -> m NixValue
+fetchGitResult submodules tree fields =
   let lastModifiedDate =
         T.pack
           ( formatTime
@@ -5138,15 +5384,35 @@ fetchGitResult submodules fields =
           )
    in valuesSet SetFetchGit $
         Map.fromList
-          [ ("outPath", storePathString (canonPathValue (fcStorePath fields))),
-            ("rev", mkStr (fcRev fields)),
-            ("shortRev", mkStr (T.take 7 (fcRev fields))),
-            ("revCount", VInt (fromIntegral (fcRevCount fields))),
-            ("submodules", VBool submodules),
-            ("lastModified", VInt (fromIntegral (fcLastModified fields))),
-            ("lastModifiedDate", mkStr lastModifiedDate),
-            ("narHash", mkStr ("sha256-" <> fcNarHash fields))
-          ]
+          ( [ ("outPath", storePathString (canonPathValue (fcStorePath fields))),
+              ("rev", mkStr (fcRev fields)),
+              ("shortRev", mkStr (shortRevision (fcRev fields))),
+              ("revCount", VInt (fromIntegral (fcRevCount fields))),
+              ("submodules", VBool submodules),
+              ("lastModified", VInt (fromIntegral (fcLastModified fields))),
+              ("lastModifiedDate", mkStr lastModifiedDate),
+              ("narHash", mkStr ("sha256-" <> fcNarHash fields))
+            ]
+              ++ dirtyRevisions tree
+          )
+
+-- | The attributes that name the commit a dirty work tree's HEAD names,
+-- as upstream adds them: the revision and its short form, each marked
+-- dirty.  A clean tree has none, and nor does a dirty one whose HEAD
+-- names no commit yet.
+dirtyRevisions :: FetchedTree -> [(Text, NixValue)]
+dirtyRevisions tree = case tree of
+  WorkTree (DirtyWorkTree (Just commit)) ->
+    [ ("dirtyRev", mkStr (commit <> dirtySuffix)),
+      ("dirtyShortRev", mkStr (shortRevision commit <> dirtySuffix))
+    ]
+  _ -> []
+  where
+    dirtySuffix = "-dirty"
+
+-- | A revision's short form, its first seven hex digits.
+shortRevision :: Text -> Text
+shortRevision = T.take 7
 
 -- | What a remembered fetch is filed under.  Everything that decides what
 -- comes back is in the key, so a hit cannot describe a different fetch: the

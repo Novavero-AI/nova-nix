@@ -109,6 +109,8 @@ module Test.Eval
     testFetchGitTransport,
     testFetchGitShallow,
     testFetchGitPins,
+    testFetchGitWorkTrees,
+    testGitWorkTreeRules,
     testPathInterp,
     testOutPathCoercion,
     testScratchDirs,
@@ -204,13 +206,13 @@ import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, ord)
-import Data.Either (fromRight)
+import Data.Either (fromRight, isRight)
 import Data.Foldable (toList, traverse_)
 import Data.Functor ((<&>))
 import Data.Functor.Identity (Identity (..))
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
-import Data.List (genericLength, inits, isPrefixOf, nub, sortOn, transpose, unfoldr)
+import Data.List (genericLength, inits, isPrefixOf, nub, sort, sortOn, transpose, unfoldr)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
@@ -228,6 +230,7 @@ import qualified Database.SQLite.Simple as SQL
 import Foreign.C.Error (Errno (..), eACCES, eLOOP, eNAMETOOLONG, eNOENT, eNOTDIR)
 import Foreign.Ptr (Ptr, WordPtr, castPtr, nullPtr, ptrToWordPtr)
 import Foreign.Storable (peekElemOff)
+import GHC.IO.Encoding (char8, getLocaleEncoding, setLocaleEncoding)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
 import HttpFixture
   ( FixtureRequest (..),
@@ -444,6 +447,8 @@ import Nix.Eval.Types
   ( AttrSet (..),
     Env (..),
     Pending (..),
+    ProgramResult (..),
+    ProgramRun (..),
     attrSetFromEntries,
     attrSetFromSymbolEntriesSizedFor,
     attrSetKeys,
@@ -466,6 +471,7 @@ import Nix.Eval.Types
     readComputed,
     readPending,
     readThunkValueOrKind,
+    runProgram,
     tieFrame,
     pattern ThunkBlackhole,
     pattern ThunkComputed,
@@ -484,12 +490,14 @@ import Nix.Fetch.FileUrl
     fileUrlRead,
     fileUrlRefusalDetail,
   )
+import Nix.Fetch.GitConvert (AttributeValue (..), AutoCrlf (..), LineSettings (..), ObjectFormat (..), PathAttributes (..), asksIndexCarriageReturn, blobObjectId, cleaning, convertLineEndings, objectFormat, refusesContent, unspecifiedAttributes, withoutIdent)
 import qualified Nix.Fetch.Input as Input
 import Nix.Fetch.Url
   ( percentEncode,
     resolvePseudoUrl,
   )
 import qualified Nix.Fetch.Url as Url
+import Nix.Fetch.WorkTree (Admission (..), Comparison (..), EntryState (..), IndexEntry (..), TreeEntry (..), WorkTreeFiles (..), WorkTreeNode (..), WorkTreeSettings (..), admission, blobAnswers, blobsHoldingCr, entryComparison, indexDiffersFromHead, indexEntries, pathAttributes, readBlobAnswers, treeEntries, workTreeListing, workTreeSettings)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeTextPath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.Host (Host (..), currentHost)
@@ -11855,13 +11863,16 @@ testFetchGitPins = do
               fetchGitFields val ["rev"] >>= \case
                 [("rev", revVal)] | revVal == mkStr sideSha -> pure Pass
                 other -> pure (Fail (T.pack (show other))),
+        -- A ref makes the fetch clone, as a work tree's would not, so the
+        -- clone's own fetch is what fails.
         runTestM "a failing fetch leaves no scratch clone behind" $ do
           before <- filter ("nova-nix-fetchgit-" `T.isPrefixOf`) . map T.pack <$> Dir.listDirectory tmpBase
-          outcome <- evalHere ("builtins.fetchGit { url = \"" <> urlText <> "-no-such-repo\"; }")
+          outcome <- evalHere ("builtins.fetchGit { url = \"" <> urlText <> "-no-such-repo\"; ref = \"main\"; }")
           after <- filter ("nova-nix-fetchgit-" `T.isPrefixOf`) . map T.pack <$> Dir.listDirectory tmpBase
           pure $ case outcome of
             Right _ -> Fail "a fetch of a missing repo succeeded"
-            Left _
+            Left err
+              | not ("git fetch" `T.isInfixOf` err) -> Fail ("the fetch failed before it cloned: " <> err)
               | length after == length before -> Pass
               | otherwise -> Fail ("scratch clones leaked: " <> T.pack (show (length after - length before)))
       ]
@@ -11870,6 +11881,875 @@ testFetchGitPins = do
   forceRemoveIfExists repoDir
   forceRemoveIfExists bareDir
   forceRemoveIfExists linkedDir
+  forceRemoveIfExists cacheHome
+  pure results
+
+-- | The rules a work tree's status and read follow, from what git lists
+-- of its index, its HEAD, its settings and its attributes: each held
+-- against the other as upstream's git library holds them for a status,
+-- the listing a read takes, and the content git's built-in conversions
+-- store, as the library's own code has each.
+testGitWorkTreeRules :: IO [Bool]
+testGitWorkTreeRules = do
+  putStrLn "eval/git-work-tree-rules"
+  let object = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+      other = "ce013625030ba8dba906f756967f9e9ca394464a"
+      third = "d670460b4b4aece5915caf5c68d12f560a9fe3e4"
+      fourth = "3b18e512dba79e4c8300dd08aeb37f8e728b8dad"
+      entry mode stage = IndexEntry mode object stage False False
+      -- The settings the conversion reads, core.eol read and core.safecrlf
+      -- false.
+      readable autoCrlf = LineSettings autoCrlf True False
+      settings = WorkTreeSettings (readable AutoCrlfFalse) True True
+      none = unspecifiedAttributes
+      cleanedUnder lineSettings attrs indexHasCr content =
+        let rules = cleaning lineSettings attrs
+         in convertLineEndings rules indexHasCr (withoutIdent rules content)
+      cleaned = cleanedUnder . readable
+      ident = cleaned AutoCrlfFalse none {paIdent = AttributeSet} False
+  sequence
+    [ runTest "the index's entries are read as their bytes, with their marks" $
+        let listed =
+              BS.concat
+                [ "H 100644 " <> object <> " 0\ta.txt\0",
+                  "S 100644 " <> object <> " 0\tsparse\0",
+                  "h 100755 " <> object <> " 0\tbin/run\0",
+                  "M 100644 " <> object <> " 1\tboth\0",
+                  "H 160000 " <> object <> " 0\tsub\0",
+                  "H 100644 " <> object <> " 0\t\xff\xfe.txt\0"
+                ]
+         in assertEqual
+              "entries"
+              [ entry 0o100644 0 ["a.txt"],
+                (entry 0o100644 0 ["sparse"]) {ieSkipWorktree = True},
+                (entry 0o100755 0 ["bin", "run"]) {ieAssumedUnchanged = True},
+                entry 0o100644 1 ["both"],
+                entry 0o160000 0 ["sub"],
+                entry 0o100644 0 ["\xff\xfe.txt"]
+              ]
+              (indexEntries listed),
+      runTest "a commit's tree is read as its bytes" $
+        assertEqual "tree" [TreeEntry 0o100644 object ["d", "\xff"], TreeEntry 0o160000 other ["sub"]] (treeEntries ("100644 blob " <> object <> "\td/\xff\0\&160000 commit " <> other <> "\tsub\0")),
+      runTest "a work tree's settings are read as git and git's library read them" $
+        let refused key value = Left ("bad boolean config value '" <> value <> "' for '" <> key <> "'")
+            eolRead value = lsEolReadable . wsLines <$> workTreeSettings ("core.eol" <> value <> "\0")
+            safeCrlf value = lsSafeCrlf . wsLines <$> workTreeSettings ("core.safecrlf\n" <> value <> "\0")
+         in assertEqual "defaults" (Right settings) (workTreeSettings "")
+              `andThen` assertEqual "values" (Right (WorkTreeSettings (readable AutoCrlfInput) False True)) (workTreeSettings "core.autocrlf\nInput\0core.filemode\nno\0core.symlinks\0")
+              `andThen` assertEqual "the last value counts" (Right (WorkTreeSettings (readable AutoCrlfTrue) True False)) (workTreeSettings "core.autocrlf\nfalse\0core.autocrlf\n1\0core.symlinks\noff\0")
+              `andThen` assertEqual
+                "numbers"
+                [Right True, Right False, Right True, Right True, Right True, refused "core.filemode" "5000000000", refused "core.filemode" "2q", refused "core.filemode" "08"]
+                [wsFileMode <$> workTreeSettings ("core.filemode\n" <> number <> "\0") | number <- ["1k", "0x0", "010", " +2", "-1", "5000000000", "2q", "08"]]
+              `andThen` assertEqual
+                "a value git refuses"
+                [refused "core.autocrlf" "sometimes", refused "core.symlinks" "bogus", refused "core.safecrlf" "maybe"]
+                (map workTreeSettings ["core.autocrlf\nsometimes\0", "core.symlinks\nbogus\0", "core.safecrlf\nmaybe\0"])
+              `andThen` assertEqual
+                "core.eol as git's library reads it, whatever git takes"
+                (map Right [True, True, True, True, True, True, False, False, False, False])
+                (map eolRead ["\nlf", "\nCRLF", "\nnative", "\nfalse", "\n0", "\n", "\nbogus", "\ntrue", "\ninput", ""])
+              `andThen` assertEqual "core.safecrlf" (map Right [True, False, False, True]) (map safeCrlf ["true", "warn", "false", "1"]),
+      runTest "a path's attributes are read by its components" $
+        assertEqual
+          "attributes"
+          ( Map.fromList
+              [ (["a.txt"], PathAttributes (AttributeString "auto") AttributeUnspecified (AttributeString "lf") AttributeSet),
+                (["b", "c"], none {paText = AttributeUnset})
+              ]
+          )
+          (pathAttributes "a.txt\0text\0auto\0a.txt\0crlf\0unspecified\0a.txt\0eol\0lf\0a.txt\0ident\0set\0b/c\0text\0unset\0")
+          `andThen` assertEqual
+            "an empty value"
+            (Map.fromList [(["a"], none {paEol = AttributeString "", paText = AttributeSet})])
+            (pathAttributes "a\0eol\0\0a\0text\0set\0"),
+      runTest "git's batch of blobs is read as it comes, a blob holding a CR or not" $
+        let asked = [object, other, third, fourth]
+            written = object <> " blob 5\na\r\nb\n\n" <> other <> " missing\n" <> third <> " tree 3\n\r\r\r\n" <> fourth <> " blob 0\n\n"
+            readIn = blobsHoldingCr . foldl' readBlobAnswers (blobAnswers asked)
+            refused = either (const True) (const False)
+         in assertEqual "at once" (Right (Set.fromList [object])) (readIn [written])
+              `andThen` assertEqual "a byte at a time" (Right (Set.fromList [object])) (readIn (map BS.singleton (BS.unpack written)))
+              `andThen` assertEqual
+                "an answer git does not give, another blob's, no newline after a blob, an end too soon, and more after every answer"
+                [True, True, True, True, True]
+                ( map
+                    (refused . readIn . pure)
+                    [object <> " unknown\n", other <> " missing\n", object <> " blob 1\nab", object <> " blob 5\na\r", written <> "x"]
+                ),
+      runTest "the index is held against the HEAD commit's tree" $
+        let committed = [TreeEntry 0o100644 object ["f"], TreeEntry 0o160000 object ["sub"]]
+            submodule at = entry 0o160000 0 ["sub"] `withObject` at
+            withObject indexed at = indexed {ieObject = at}
+            differs = indexDiffersFromHead (Just committed)
+         in assertEqual "the same" False (differs [entry 0o100644 0 ["f"], submodule object])
+              `andThen` assertEqual "a submodule moved" False (differs [entry 0o100644 0 ["f"], submodule other])
+              `andThen` assertEqual "a file changed" True (differs [entry 0o100644 0 ["f"] `withObject` other, submodule object])
+              `andThen` assertEqual "a file made executable" True (differs [entry 0o100755 0 ["f"], submodule object])
+              `andThen` assertEqual "a file removed" True (differs [submodule object])
+              `andThen` assertEqual "a file added" True (differs [entry 0o100644 0 ["f"], entry 0o100644 0 ["g"], submodule object])
+              `andThen` assertEqual "a merge not resolved" True (differs [entry 0o100644 1 ["f"], entry 0o100644 2 ["f"] `withObject` other, submodule object])
+              `andThen` assertEqual "a submodule's merge not resolved" True (differs [entry 0o100644 0 ["f"], entry 0o160000 1 ["sub"], entry 0o160000 2 ["sub"] `withObject` other])
+              `andThen` assertEqual "no commit and a submodule alone" False (indexDiffersFromHead Nothing [submodule object])
+              `andThen` assertEqual "no commit and a file" True (indexDiffersFromHead Nothing [entry 0o100644 0 ["f"]])
+              `andThen` assertEqual "a file assumed unchanged that HEAD lacks" False (differs [entry 0o100644 0 ["f"], (entry 0o100644 0 ["g"]) {ieAssumedUnchanged = True}, submodule object]),
+      runTest "an index entry is held against what the work tree holds" $
+        let file = entry 0o100644 0 ["f"]
+            link = entry 0o120000 0 ["f"]
+            noModes = settings {wsFileMode = False}
+            noLinks = settings {wsSymlinks = False}
+         in assertEqual "gone" (Decided Gone) (entryComparison settings file NodeNone)
+              `andThen` assertEqual "a merge not resolved, there or not" [Decided Changed, Decided Changed] (map (entryComparison settings file {ieStage = 2}) [NodeNone, NodeFile False])
+              `andThen` assertEqual "skipped in the work tree" (Decided Unchanged) (entryComparison settings file {ieSkipWorktree = True} (NodeFile True))
+              `andThen` assertEqual "assumed unchanged, there or not" [Decided Unchanged, Decided Unchanged] (map (entryComparison settings file {ieAssumedUnchanged = True}) [NodeLink "x", NodeNone])
+              `andThen` assertEqual "skipped and gone" (Decided Gone) (entryComparison settings file {ieSkipWorktree = True} NodeNone)
+              `andThen` assertEqual "a file" StoredCleaned (entryComparison settings file (NodeFile False))
+              `andThen` assertEqual "made executable" (Decided Changed) (entryComparison settings file (NodeFile True))
+              `andThen` assertEqual "made executable where the bit does not count" StoredCleaned (entryComparison noModes file (NodeFile True))
+              `andThen` assertEqual "no longer executable where the bit does not count" StoredCleaned (entryComparison noModes file {ieMode = 0o100755} (NodeFile False))
+              `andThen` assertEqual "a link" (StoredTarget "t") (entryComparison settings link (NodeLink "t"))
+              `andThen` assertEqual "a link made a file" (Decided Changed) (entryComparison settings link (NodeFile False))
+              `andThen` assertEqual "a file made a link" (Decided Changed) (entryComparison settings file (NodeLink "t"))
+              `andThen` assertEqual "a file that stands for a link" StoredFile (entryComparison noLinks link (NodeFile False))
+              `andThen` assertEqual
+                "a submodule gone, a file or a link in its place, and a file in its place assumed unchanged"
+                [Decided Unchanged, Decided Changed, Decided Changed, Decided Unchanged]
+                ( map (entryComparison settings (entry 0o160000 0 ["sub"])) [NodeNone, NodeFile False, NodeLink "t"]
+                    ++ [entryComparison settings (entry 0o160000 0 ["sub"]) {ieAssumedUnchanged = True} (NodeFile False)]
+                )
+              `andThen` assertEqual
+                "a submodule's merge not resolved, there or not, assumed unchanged or not"
+                [Decided Changed, Decided Changed, Decided Changed]
+                ( map (entryComparison settings (entry 0o160000 2 ["sub"])) [NodeNone, NodeFile False]
+                    ++ [entryComparison settings (entry 0o160000 3 ["sub"]) {ieAssumedUnchanged = True} NodeNone]
+                ),
+      runTest "a read of a work tree takes what is not gone" $
+        let a = entry 0o100644 0 ["a.txt"]
+            run = entry 0o100755 0 ["bin", "run"]
+            sub = entry 0o160000 0 ["sub"]
+            sides = [entry 0o100644 1 ["both"], entry 0o100644 2 ["both"]]
+            submoduleSides = [entry 0o160000 1 ["torn"], entry 0o160000 3 ["torn"]]
+            gone = entry 0o100644 0 ["gone"]
+            link = entry 0o120000 0 ["link"]
+            listing =
+              workTreeListing
+                ([a, run, sub, gone, link] ++ sides ++ submoduleSides)
+                ([(a, Unchanged), (run, Changed), (sub, Unchanged), (gone, Gone), (link, Unchanged)] ++ [(side, Changed) | side <- sides ++ submoduleSides])
+            taken = map (admission listing) [["a.txt"], ["a.txt", "below"], ["bin"], ["bin", "run"], ["sub"], ["sub", "below"], ["torn", "below"], ["link"], ["gone"], ["loose.txt"]]
+         in assertEqual
+              "listing"
+              ( WorkTreeFiles
+                  { wtfTracked = Set.fromList [["a.txt"], ["bin", "run"], ["both"], ["link"], ["torn"]],
+                    wtfExecutable = Set.fromList [["bin", "run"]],
+                    wtfSubmodules = Set.fromList [["sub"]]
+                  }
+              )
+              listing
+              `andThen` assertEqual
+                "taken"
+                [Just TrackedPath, Just TrackedPath, Just LeadingPath, Just TrackedPath, Just MountPoint, Nothing, Just TrackedPath, Just TrackedPath, Nothing, Nothing]
+                taken,
+      runTest "content is cleaned as git's library cleans it before it stores it" $
+        let auto = none {paText = AttributeString "auto"}
+            text = none {paText = AttributeSet}
+         in assertEqual "nothing named and no autocrlf" "a\r\nb" (cleaned AutoCrlfFalse none False "a\r\nb")
+              `andThen` assertEqual "autocrlf" "a\nb" (cleaned AutoCrlfTrue none False "a\r\nb")
+              `andThen` assertEqual "autocrlf input" "a\nb" (cleaned AutoCrlfInput none False "a\r\nb")
+              `andThen` assertEqual "text, a lone CR kept" "a\rb\n" (cleaned AutoCrlfFalse text False "a\rb\r\n")
+              `andThen` assertEqual "-text over autocrlf" "a\r\nb" (cleaned AutoCrlfTrue none {paText = AttributeUnset} False "a\r\nb")
+              `andThen` assertEqual "eol names text" "a\nb" (cleaned AutoCrlfFalse none {paEol = AttributeString "crlf"} False "a\r\nb")
+              `andThen` assertEqual "crlf where text is unspecified" "a\nb" (cleaned AutoCrlfFalse none {paCrlf = AttributeString "input"} False "a\r\nb")
+              `andThen` assertEqual "text over crlf" "a\r\nb" (cleaned AutoCrlfFalse none {paText = AttributeUnset, paCrlf = AttributeSet} False "a\r\nb")
+              `andThen` assertEqual "auto" "a\nb" (cleaned AutoCrlfFalse auto False "a\r\nb")
+              `andThen` assertEqual "auto, a NUL" "a\r\n\0" (cleaned AutoCrlfFalse auto False "a\r\n\0")
+              `andThen` assertEqual "auto, a lone CR" "a\rb\r\n" (cleaned AutoCrlfFalse auto False "a\rb\r\n")
+              `andThen` assertEqual "auto where the index's blob holds a CR" "a\r\nb" (cleaned AutoCrlfFalse auto True "a\r\nb")
+              `andThen` assertEqual "auto, an end-of-file character after" "a\nb\x1a" (cleaned AutoCrlfFalse auto False "a\r\nb\x1a")
+              `andThen` assertEqual "auto asks the index's blob only of text with a CRLF" [True, False, False, False] (map (asksIndexCarriageReturn (cleaning (readable AutoCrlfFalse) auto)) ["a\r\nb", "a\nb", "a\r\n\0", ""])
+              `andThen` assertEqual "text asks nothing" False (asksIndexCarriageReturn (cleaning (readable AutoCrlfFalse) text) "a\r\nb")
+              `andThen` assertEqual "ident" "a $Id$ b\n" (ident "a $Id: 0123 $ b\n")
+              `andThen` assertEqual "ident not set" "$Id: 0123 $" (cleaned AutoCrlfFalse none False "$Id: 0123 $")
+              `andThen` assertEqual "ident of binary content" "$Id: 1 $\0" (ident "$Id: 1 $\0")
+              `andThen` assertEqual "ident with a UTF-16 byte order mark" "\xff\xfe$Id: 1 $" (ident "\xff\xfe$Id: 1 $")
+              `andThen` assertEqual "ident not closed" "$Id: 1" (ident "$Id: 1")
+              `andThen` assertEqual "ident from a $ three bytes before the end" "$Id$" (ident "$ab$")
+              `andThen` assertEqual "ident, then the end of line" "$Id$\n" (cleaned AutoCrlfFalse text {paIdent = AttributeSet} False "$Id: 1 $\r\n")
+              `andThen` assertEqual
+                "a core.eol git's library cannot read, over -text, binary content and the index's CR"
+                ["a\nb\0", "a\nb\0"]
+                [cleanedUnder (LineSettings AutoCrlfFalse False False) attrs True "a\r\nb\0" | attrs <- [none {paText = AttributeUnset}, auto]]
+              `andThen` assertEqual
+                "content refused where core.eol cannot be read and core.safecrlf is true"
+                [True, False, False, True, False, False]
+                ( map (refusesContent (cleaning (LineSettings AutoCrlfFalse False True) none)) ["a\nb", "a\r\nb\r\n", "", "a\r\nb\n"]
+                    ++ [refusesContent (cleaning (LineSettings AutoCrlfFalse True True) text) "a\nb", refusesContent (cleaning (LineSettings AutoCrlfFalse False False) none) "a\nb"]
+                ),
+      runTest "a blob is named as the repository names its objects" $
+        assertEqual "SHA-1" [object, other] (map (blobObjectId Sha1Objects) ["", "hello\n"])
+          `andThen` assertEqual "SHA-256" ["473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813", "2cf8d83d9ee29543b34a87727421fdecb7e3f3a183d337639025de576db9ebb4"] (map (blobObjectId Sha256Objects) ["", "hello\n"])
+          `andThen` assertEqual "told by length" [Sha1Objects, Sha256Objects] (map objectFormat [object, "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"])
+    ]
+
+-- | A repository's work tree, fetched as upstream's git scheme fetches
+-- one when it is named with neither a ref nor a revision: the files git
+-- tracks there as they are on disk, and, when they differ from its HEAD
+-- commit, no revision, the commit named as dirty and a warning, with the
+-- facts and NAR hashes upstream's own tests of a dirty tree and of a
+-- repository with no commit give.  A file git does not track is left out
+-- and makes no tree dirty.
+testFetchGitWorkTrees :: IO [Bool]
+testFetchGitWorkTrees = do
+  tmpBase <- getTemporaryDirectory
+  let tmpStore = tmpBase </> "nova-nix-test-worktree-store"
+      repoDir = tmpBase </> "nova-nix-test-worktree-repo"
+      emptyDir = tmpBase </> "nova-nix-test-worktree-empty"
+      gitlinkDir = tmpBase </> "nova-nix-test-worktree-gitlink"
+      cacheHome = tmpBase </> "nova-nix-test-worktree-cache"
+      storeDir = StoreDir tmpStore
+      nixEscape = T.concatMap (\c -> if c == '\\' then "\\\\" else T.singleton c) . T.pack
+      -- The repository as the warning names it, by the path the fetch
+      -- reads, which a file URL spells with forward slashes.
+      named dir = T.replace "\\" "/" (T.pack dir)
+      dirtyWarning dir = ["warning: Git tree '" <> named dir <> "' is dirty"]
+      factNames = ["rev", "shortRev", "revCount", "lastModified", "dirtyRev", "dirtyShortRev"]
+      nullRev = T.replicate 40 "0"
+      scenarios = tmpBase </> "nova-nix-test-worktree-scenarios"
+      -- A repository of a test's own, one commit for each file given.
+      scenario name files = do
+        let dir = scenarios </> name
+        _ <- makeGitFixture dir files
+        pure dir
+      commitAll dir message = do
+        _ <- fixtureGit dir ["add", "-A"]
+        void (fixtureGit dir ["commit", "--quiet", "-m", message])
+      -- A fetch's revision, where the tree it stored is, and its
+      -- warnings.
+      storedAt dir extra = do
+        (answer, warnings) <- fetchTold dir extra
+        case answer of
+          Left err -> pure (Left err)
+          Right val ->
+            fetchGitFields val ["rev", "outPath"] >>= \case
+              [("rev", VStr rev _), ("outPath", out)] | Just sp <- fetchedStorePath out -> pure (Right (bytesText rev, storePathToFilePath storeDir sp, warnings))
+              other -> pure (Left ("no store path: " <> T.pack (show other)))
+      -- What a stored tree holds: each name below its top, and what each
+      -- is, a file's content or a link's target.
+      storedTree tree = do
+        names <- sort <$> Dir.listDirectory tree
+        traverse (\name -> (,) name <$> storedNode (tree </> name)) names
+      storedNode node = do
+        isLink <- Dir.pathIsSymbolicLink node
+        isDirectory <- Dir.doesDirectoryExist node
+        case (isLink, isDirectory) of
+          (True, _) -> ("link " <>) . T.pack <$> Dir.getSymbolicLinkTarget node
+          (False, True) -> pure "directory"
+          (False, False) -> bytesText <$> BS.readFile node
+      -- A fetch of the repository at the path with the attributes given:
+      -- its result, or why it failed, and the warnings it told.
+      fetchTold dir extra = do
+        told <- newIORef []
+        let logger = textLogger (\_ message -> modifyIORef' told (message :)) (const (pure ()))
+        st <- newEvalStateWith logger unrestrictedPolicy [] (testSessionStore storeDir) storeDir tmpBase
+        answer <- evalNixIOIn st tmpBase ("builtins.fetchGit { url = \"" <> nixEscape dir <> "\"; " <> extra <> "}")
+        warnings <- reverse . filter ("warning: " `T.isPrefixOf`) <$> readIORef told
+        pure (answer, warnings)
+      -- The facts a fetch gives, the files of its tree named, each with
+      -- its contents or 'Nothing' where the tree has none, and its
+      -- warnings.
+      fetchedAt dir extra names files = do
+        (answer, warnings) <- fetchTold dir extra
+        case answer of
+          Left err -> pure (Left err)
+          Right val -> do
+            facts <- fetchGitFields val factNames
+            outPath <- fetchGitFields val ["outPath"]
+            case outPath of
+              [("outPath", out)] | Just sp <- fetchedStorePath out -> do
+                let readTracked name = do
+                      let file = storePathToFilePath storeDir sp </> name
+                      there <- Dir.doesFileExist file
+                      if there then Just . bytesText <$> BS.readFile file else pure Nothing
+                contents <- traverse (\name -> (,) name <$> readTracked name) files
+                pure (Right (filter ((`elem` names) . fst) facts, contents, warnings))
+              other -> pure (Left ("no store path: " <> T.pack (show other)))
+      -- The facts of a dirty tree whose HEAD is the commit given.
+      dirtyFacts commit time =
+        [ ("rev", mkStr nullRev),
+          ("shortRev", mkStr (T.take 7 nullRev)),
+          ("revCount", VInt 0),
+          ("lastModified", VInt time),
+          ("dirtyRev", mkStr (commit <> "-dirty")),
+          ("dirtyShortRev", mkStr (T.take 7 commit <> "-dirty"))
+        ]
+      restore = do
+        _ <- fixtureGit repoDir ["reset", "--quiet", "--hard"]
+        void (fixtureGit repoDir ["clean", "--quiet", "-d", "--force"])
+  forceRemoveIfExists tmpStore
+  forceRemoveIfExists repoDir
+  forceRemoveIfExists emptyDir
+  forceRemoveIfExists gitlinkDir
+  forceRemoveIfExists scenarios
+  forceRemoveIfExists cacheHome
+  savedCacheHome <- lookupEnv "XDG_CACHE_HOME"
+  setEnv "XDG_CACHE_HOME" cacheHome
+  shas <- makeGitFixture repoDir [("a.txt", "one\n"), ("b.txt", "two\n")]
+  committed <- fixtureGit repoDir ["show", "-s", "--format=%ct", "HEAD"]
+  results <- case (reverse shas, TR.decimal committed) of
+    (headRev : _, Right (time, "")) ->
+      sequence
+        [ -- A clean tree is its HEAD commit, with its revision and count,
+          -- and a file git does not track is no part of it.
+          runTestM "fetchGit reads a clean work tree as its HEAD commit, untracked files aside" $ do
+            BS.writeFile (repoDir </> "loose.txt") (TE.encodeUtf8 "loose\n")
+            outcome <- fetchedAt repoDir "" factNames ["a.txt", "loose.txt"]
+            pinned <- fetchedAt repoDir ("rev = \"" <> headRev <> "\"; ") factNames ["a.txt", "loose.txt"]
+            restore
+            let clean = [("rev", mkStr headRev), ("shortRev", mkStr (T.take 7 headRev)), ("revCount", VInt 2), ("lastModified", VInt time)]
+                tree = [("a.txt", Just "one\n"), ("loose.txt", Nothing)]
+            pure $
+              assertEqual "clean" (Right (clean, tree, [])) outcome
+                `andThen` assertEqual "pinned" outcome pinned,
+          -- A tracked file changed on disk is read as it is there, and
+          -- the tree, which no commit holds, has no revision: the commit
+          -- is named as dirty, and the tree is warned of.
+          runTestM "fetchGit reads a modified tracked file of a dirty work tree" $ do
+            BS.writeFile (repoDir </> "a.txt") (TE.encodeUtf8 "changed\n")
+            outcome <- fetchedAt repoDir "" factNames ["a.txt", "b.txt"]
+            restore
+            pure (assertEqual "modified" (Right (dirtyFacts headRev time, [("a.txt", Just "changed\n"), ("b.txt", Just "two\n")], dirtyWarning repoDir)) outcome),
+          -- A file added to the index is tracked, while one beside it
+          -- that is not stays out of the tree.
+          runTestM "fetchGit reads a staged file of a dirty work tree, and no untracked one" $ do
+            BS.writeFile (repoDir </> "new.txt") (TE.encodeUtf8 "new\n")
+            BS.writeFile (repoDir </> "loose.txt") (TE.encodeUtf8 "loose\n")
+            _ <- fixtureGit repoDir ["add", "new.txt"]
+            outcome <- fetchedAt repoDir "" factNames ["a.txt", "new.txt", "loose.txt"]
+            restore
+            pure (assertEqual "staged" (Right (dirtyFacts headRev time, [("a.txt", Just "one\n"), ("new.txt", Just "new\n"), ("loose.txt", Nothing)], dirtyWarning repoDir)) outcome),
+          -- A tracked file gone from disk is gone from the tree, whether
+          -- or not its removal is staged.
+          runTestM "fetchGit leaves a deleted tracked file out of a dirty work tree" $ do
+            Dir.removeFile (repoDir </> "b.txt")
+            unstaged <- fetchedAt repoDir "" factNames ["a.txt", "b.txt"]
+            _ <- fixtureGit repoDir ["rm", "--quiet", "a.txt"]
+            staged <- fetchedAt repoDir "" factNames ["a.txt", "b.txt"]
+            restore
+            pure $
+              assertEqual "unstaged" (Right (dirtyFacts headRev time, [("a.txt", Just "one\n"), ("b.txt", Nothing)], dirtyWarning repoDir)) unstaged
+                `andThen` assertEqual "staged" (Right (dirtyFacts headRev time, [("a.txt", Nothing), ("b.txt", Nothing)], dirtyWarning repoDir)) staged,
+          -- A dirty tree counts no revisions, so a revCount the call
+          -- gives stands, while its lastModified is its HEAD commit's
+          -- whatever is given.
+          runTestM "fetchGit takes a given revCount for a dirty work tree" $ do
+            BS.writeFile (repoDir </> "a.txt") (TE.encodeUtf8 "changed\n")
+            outcome <- fetchedAt repoDir "lastModified = 5; revCount = 7; " ["revCount", "lastModified"] []
+            restore
+            pure (assertEqual "given" (Right ([("revCount", VInt 7), ("lastModified", VInt time)], [], dirtyWarning repoDir)) outcome),
+          -- What a dirty tree holds is no commit's, so nothing is
+          -- remembered of it: a later fetch of its HEAD commit under the
+          -- same name reads the commit.
+          runTestM "fetchGit remembers nothing of a dirty work tree under its HEAD commit" $ do
+            BS.writeFile (repoDir </> "a.txt") (TE.encodeUtf8 "changed\n")
+            let sameName = "name = \"nova-nix-dirty-tree\"; "
+            dirty <- fetchedAt repoDir sameName ["rev"] ["a.txt"]
+            pinned <- fetchedAt repoDir (sameName <> "rev = \"" <> headRev <> "\"; ") ["rev"] ["a.txt"]
+            restore
+            pure $
+              assertEqual "dirty" (Right ([("rev", mkStr nullRev)], [("a.txt", Just "changed\n")], dirtyWarning repoDir)) dirty
+                `andThen` assertEqual "pinned" (Right ([("rev", mkStr headRev)], [("a.txt", Just "one\n")], [])) pinned,
+          -- A repository with no commit has a work tree too: an empty one
+          -- until a file is added, which makes it dirty, with no commit to
+          -- name.  The NAR hashes are upstream's for the two trees.
+          runTestM "fetchGit reads the work tree of a repository with no commit" $ do
+            _ <- fixtureGit tmpBase ["init", "--quiet", emptyDir]
+            let none = [("rev", mkStr nullRev), ("shortRev", mkStr (T.take 7 nullRev)), ("revCount", VInt 0), ("lastModified", VInt 0)]
+                hashed = do
+                  (answer, warnings) <- fetchTold emptyDir ""
+                  case answer of
+                    Left err -> pure (Left err)
+                    Right val -> Right . (,warnings) <$> fetchGitFields val (factNames ++ ["narHash"])
+            nothing <- hashed
+            BS.writeFile (emptyDir </> "x") (TE.encodeUtf8 "foo\n")
+            untracked <- hashed
+            _ <- fixtureGit emptyDir ["add", "x"]
+            added <- hashed
+            let withHash hash = none ++ [("narHash", mkStr hash)]
+                emptyTree = withHash "sha256-pQpattmS9VmO3ZIQUFn66az8GSmB4IvYhTTCFn6SUmo="
+            pure $
+              assertEqual "no commit" (Right (emptyTree, [])) nothing
+                `andThen` assertEqual "an untracked file" (Right (emptyTree, [])) untracked
+                `andThen` assertEqual "an added file" (Right (withHash "sha256-wzlAGjxKxpaWdqVhlq55q5Gxo4Bf860+kLeEa/v02As=", dirtyWarning emptyDir)) added,
+          -- A submodule is an empty directory in the tree, whatever is on
+          -- disk where it is, and its commit makes no tree dirty; a file
+          -- git records as executable is executable, as the disk says
+          -- where it keeps the bit and as the index says where it does
+          -- not.  The clean tree is the one its HEAD commit's fetch gives.
+          runTestM "fetchGit reads a work tree's submodule as an empty directory and its executable as executable" $ do
+            _ <- makeGitFixture gitlinkDir [("a.txt", "one\n")]
+            BS.writeFile (gitlinkDir </> "run") (TE.encodeUtf8 "#!/bin/sh\n")
+            Dir.getPermissions (gitlinkDir </> "run") >>= Dir.setPermissions (gitlinkDir </> "run") . Dir.setOwnerExecutable True
+            _ <- fixtureGit gitlinkDir ["add", "run"]
+            _ <- fixtureGit gitlinkDir ["update-index", "--chmod=+x", "run"]
+            _ <- fixtureGit gitlinkDir ["update-index", "--add", "--cacheinfo", "160000," <> T.unpack headRev <> ",sub"]
+            _ <- fixtureGit gitlinkDir ["commit", "--quiet", "-m", "sub"]
+            subRev <- fixtureGit gitlinkDir ["rev-parse", "HEAD"]
+            createDirectoryIfMissing True (gitlinkDir </> "sub")
+            BS.writeFile (gitlinkDir </> "sub" </> "inner") (TE.encodeUtf8 "inner\n")
+            let fetchedWith extra = do
+                  (answer, warnings) <- fetchTold gitlinkDir extra
+                  case answer of
+                    Left err -> pure (Left err)
+                    Right val -> Right . (,warnings) <$> fetchGitFields val ["rev", "outPath"]
+            workTree <- fetchedWith ""
+            pinned <- fetchedWith ("rev = \"" <> subRev <> "\"; ")
+            case workTree of
+              Right ([("rev", rev), ("outPath", out)], warnings) | Just sp <- fetchedStorePath out -> do
+                let tree = storePathToFilePath storeDir sp
+                top <- sort <$> Dir.listDirectory tree
+                inSub <- Dir.listDirectory (tree </> "sub")
+                pure $
+                  assertEqual "rev" (mkStr subRev) rev
+                    `andThen` assertEqual "top" ["a.txt", "run", "sub"] top
+                    `andThen` assertEqual "sub" [] inSub
+                    `andThen` assertEqual "warnings" [] warnings
+                    `andThen` assertEqual "pinned" workTree pinned
+              other -> pure (Fail (T.pack (show other))),
+          -- A tracked file's name is the bytes git lists, which no locale
+          -- decodes: one past ASCII is read under a locale that would take
+          -- its bytes for other characters, as Windows reads a program's
+          -- output in its code page, and one whose bytes are no UTF-8 is
+          -- read where the file system holds such a name.  Windows names
+          -- files in UTF-16, where no such name exists: the stand-in for a
+          -- byte that is no UTF-8 is a lone surrogate there, which NTFS
+          -- takes and git, naming files in UTF-8, cannot open.
+          runTestM "fetchGit reads a tracked file's name as its bytes" $ do
+            dir <- scenario "names" [("a.txt", "one\n")]
+            BS.writeFile (dir </> "\233.txt") "accented\n"
+            unspelled <-
+              if SI.os == "mingw32"
+                then pure False
+                else isRight <$> (try (BS.writeFile (dir </> "\56575.txt") "unspelled\n") :: IO (Either IOException ()))
+            let spelled = "\233.txt" : ["\56575.txt" | unspelled]
+            commitAll dir "names"
+            tip <- fixtureGit dir ["rev-parse", "HEAD"]
+            saved <- getLocaleEncoding
+            outcome <- (setLocaleEncoding char8 *> storedAt dir "") `finally` setLocaleEncoding saved
+            case outcome of
+              Left err -> pure (Fail err)
+              Right (rev, tree, warnings) -> do
+                names <- sort <$> Dir.listDirectory tree
+                pure $
+                  assertEqual "rev" tip rev
+                    `andThen` assertEqual "names" (sort ("a.txt" : spelled)) names
+                    `andThen` assertEqual "warnings" [] warnings,
+          -- A tracked file a directory has replaced, and one a link to a
+          -- directory now leads to, are gone, as git's library finds them
+          -- walking the tree: neither the directory's untracked file nor
+          -- the link is read.
+          runTestM "fetchGit leaves out a tracked file a directory or a linked directory has replaced" $ do
+            canLink <- symlinksAvailable
+            dir <- scenario "replaced" [("x", "file\n"), ("keep", "kept\n")]
+            createDirectoryIfMissing True (dir </> "a")
+            BS.writeFile (dir </> "a" </> "b") "b\n"
+            commitAll dir "a/b"
+            Dir.removeFile (dir </> "x")
+            createDirectoryIfMissing True (dir </> "x")
+            BS.writeFile (dir </> "x" </> "secret") "secret\n"
+            when canLink $ do
+              Dir.removeDirectoryRecursive (dir </> "a")
+              createDirectoryIfMissing True (dir </> "elsewhere")
+              BS.writeFile (dir </> "elsewhere" </> "b") "b\n"
+              Dir.createDirectoryLink "elsewhere" (dir </> "a")
+            outcome <- storedAt dir ""
+            case outcome of
+              Left err -> pure (Fail err)
+              Right (rev, tree, warnings) -> do
+                held <- storedTree tree
+                pure $
+                  assertEqual "rev" nullRev rev
+                    `andThen` assertEqual "tree" ([("a", "directory") | not canLink] ++ [("keep", "kept\n")]) held
+                    `andThen` assertEqual "warnings" (dirtyWarning dir) warnings,
+          -- A filter git's configuration names runs on no file, as git's
+          -- library runs none: neither one that would fail, nor one
+          -- required where no program is there, as git runs both for the
+          -- status of a file whose stat has changed.
+          runTestM "fetchGit runs no filter the repository's configuration names" $ do
+            dir <- scenario "filters" [(".gitattributes", "*.probe filter=probe\n*.big filter=required\n"), ("a.probe", "probe\n"), ("a.big", "big\n")]
+            tip <- fixtureGit dir ["rev-parse", "HEAD"]
+            let marker = scenarios </> "filter-ran"
+            _ <- fixtureGit dir ["config", "filter.probe.clean", "touch '" <> T.unpack (T.replace "\\" "/" (T.pack marker)) <> "'; false"]
+            _ <- fixtureGit dir ["config", "filter.required.clean", "nova-nix-test-no-such-filter clean -- %f"]
+            _ <- fixtureGit dir ["config", "filter.required.required", "true"]
+            later <- Clock.addUTCTime 120 <$> Clock.getCurrentTime
+            traverse_ (\name -> Dir.setModificationTime (dir </> name) later) ["a.probe", "a.big"]
+            outcome <- storedAt dir ""
+            ran <- Dir.doesFileExist marker
+            case outcome of
+              Left err -> pure (Fail err)
+              Right (rev, tree, warnings) -> do
+                held <- storedTree tree
+                pure $
+                  assertEqual "rev" tip rev
+                    `andThen` assertEqual "tree" [(".gitattributes", "*.probe filter=probe\n*.big filter=required\n"), ("a.big", "big\n"), ("a.probe", "probe\n")] held
+                    `andThen` assertEqual "warnings" [] warnings
+                    `andThen` assertEqual "a filter ran" False ran,
+          -- A file is held against the index as git's library cleans it
+          -- before it stores it: the CRLFs git wrote where the attributes
+          -- name them and the ident it expanded make no change once the
+          -- stat git kept no longer matches, and the tree holds each file
+          -- as it is.
+          runTestM "fetchGit holds a file against the index as git's library cleans it" $ do
+            dir <- scenario "conversions" [(".gitattributes", "*.txt text eol=crlf\n*.id ident\n"), ("t.txt", "a\nb\n"), ("v.id", "$Id$\n")]
+            tip <- fixtureGit dir ["rev-parse", "HEAD"]
+            stored <- fixtureGit dir ["rev-parse", "HEAD:v.id"]
+            traverse_ (\name -> Dir.removeFile (dir </> name)) ["t.txt", "v.id"]
+            _ <- fixtureGit dir ["checkout", "--", "t.txt", "v.id"]
+            later <- Clock.addUTCTime 120 <$> Clock.getCurrentTime
+            traverse_ (\name -> Dir.setModificationTime (dir </> name) later) ["t.txt", "v.id"]
+            outcome <- storedAt dir ""
+            case outcome of
+              Left err -> pure (Fail err)
+              Right (rev, tree, warnings) -> do
+                held <- storedTree tree
+                pure $
+                  assertEqual "rev" tip rev
+                    `andThen` assertEqual "tree" [(".gitattributes", "*.txt text eol=crlf\n*.id ident\n"), ("t.txt", "a\r\nb\r\n"), ("v.id", "$Id: " <> stored <> " $\n")] held
+                    `andThen` assertEqual "warnings" [] warnings,
+          -- A file whose executable bit alone has changed is a change
+          -- where the disk keeps the bit, and the tree has it executable.
+          if SI.os == "mingw32"
+            then runTest "fetchGit takes a file made executable for a change (skipped: no executable bit here)" Pass
+            else runTestM "fetchGit takes a file made executable for a change" $ do
+              dir <- scenario "modes" [("run", "#!/bin/sh\n")]
+              Dir.getPermissions (dir </> "run") >>= Dir.setPermissions (dir </> "run") . Dir.setOwnerExecutable True
+              outcome <- storedAt dir ""
+              case outcome of
+                Left err -> pure (Fail err)
+                Right (rev, tree, warnings) -> do
+                  executable <- Dir.executable <$> Dir.getPermissions (tree </> "run")
+                  pure $
+                    assertEqual "rev" nullRev rev
+                      `andThen` assertEqual "executable" True executable
+                      `andThen` assertEqual "warnings" (dirtyWarning dir) warnings,
+          -- A file skipped in the work tree, or assumed unchanged, is
+          -- unchanged while it is there, as git's library takes it, and
+          -- the tree holds it as it is; one skipped and gone is gone.
+          runTestM "fetchGit takes a file skipped in the work tree or assumed unchanged as unchanged while it is there" $ do
+            dir <- scenario "marks" [("skipped", "one\n"), ("assumed", "one\n"), ("sparse", "one\n")]
+            tip <- fixtureGit dir ["rev-parse", "HEAD"]
+            _ <- fixtureGit dir ["update-index", "--skip-worktree", "skipped", "sparse"]
+            _ <- fixtureGit dir ["update-index", "--assume-unchanged", "assumed"]
+            BS.writeFile (dir </> "skipped") "changed\n"
+            BS.writeFile (dir </> "assumed") "changed\n"
+            there <- storedAt dir ""
+            Dir.removeFile (dir </> "sparse")
+            gone <- storedAt dir ""
+            case (there, gone) of
+              (Right (rev, tree, warnings), Right (goneRev, goneTree, goneWarnings)) -> do
+                held <- storedTree tree
+                goneHeld <- storedTree goneTree
+                pure $
+                  assertEqual "rev" tip rev
+                    `andThen` assertEqual "tree" [("assumed", "changed\n"), ("skipped", "changed\n"), ("sparse", "one\n")] held
+                    `andThen` assertEqual "warnings" [] warnings
+                    `andThen` assertEqual "gone rev" nullRev goneRev
+                    `andThen` assertEqual "gone tree" [("assumed", "changed\n"), ("skipped", "changed\n")] goneHeld
+                    `andThen` assertEqual "gone warnings" (dirtyWarning dir) goneWarnings
+              other -> pure (Fail (T.pack (show other))),
+          -- A merge not resolved is a change, and the tree holds the file
+          -- as the merge left it.
+          runTestM "fetchGit reads a merge not resolved as a dirty tree" $ do
+            dir <- scenario "conflict" [("c.txt", "base\n")]
+            baseBranch <- fixtureGit dir ["rev-parse", "--abbrev-ref", "HEAD"]
+            _ <- fixtureGit dir ["checkout", "--quiet", "-b", "side"]
+            BS.writeFile (dir </> "c.txt") "side\n"
+            commitAll dir "side"
+            _ <- fixtureGit dir ["checkout", "--quiet", T.unpack baseBranch]
+            BS.writeFile (dir </> "c.txt") "main\n"
+            commitAll dir "main"
+            merged <- try (fixtureGit dir ["merge", "--quiet", "side"])
+            outcome <- storedAt dir ""
+            case (merged :: Either IOException Text, outcome) of
+              (Right _, _) -> pure (Fail "the merge was resolved")
+              (_, Left err) -> pure (Fail err)
+              (_, Right (rev, tree, warnings)) -> do
+                held <- storedTree tree
+                pure $
+                  assertEqual "rev" nullRev rev
+                    `andThen` assertEqual "conflicted" [True] (map (T.isInfixOf "<<<<<<<" . snd) held)
+                    `andThen` assertEqual "warnings" (dirtyWarning dir) warnings,
+          -- An index file or a git directory this process's environment
+          -- names, as git names them to a hook it runs, is not read in
+          -- place of the repository's.
+          runTestM "fetchGit reads the repository it is handed whatever git's variables name" $ do
+            dir <- scenario "environment" [("a.txt", "one\n")]
+            other <- scenario "environment-other" [("b.txt", "two\n")]
+            plain <- storedAt dir ""
+            withIndex <- withEnvVar "GIT_INDEX_FILE" (dir </> ".git" </> "index.lock") (storedAt dir "")
+            withDir <- withEnvVar "GIT_DIR" (other </> ".git") (storedAt dir "")
+            pure $
+              either (Fail . ("the plain fetch failed: " <>)) (const Pass) plain
+                `andThen` assertEqual "an index file" plain withIndex
+                `andThen` assertEqual "a git directory" plain withDir,
+          -- A signature git would check, and report before the time a
+          -- commit is shown with where log.showSignature is set, is no
+          -- part of the time.
+          do
+            keygen <- Dir.findExecutable "ssh-keygen"
+            case keygen of
+              Nothing -> runTest "fetchGit reads a signed HEAD commit's time (skipped: no ssh-keygen here)" Pass
+              Just program -> runTestM "fetchGit reads a signed HEAD commit's time" $ do
+                dir <- scenario "signed" [("a.txt", "one\n")]
+                let key = scenarios </> "signing-key"
+                _ <- Proc.readProcess program ["-q", "-t", "ed25519", "-N", "", "-C", "nova-nix-test", "-f", key] ""
+                _ <- fixtureGit dir ["-c", "gpg.format=ssh", "-c", "user.signingkey=" <> key <> ".pub", "commit", "--quiet", "--allow-empty", "-S", "-m", "signed"]
+                _ <- fixtureGit dir ["config", "log.showSignature", "true"]
+                signedAt <- fixtureGit dir ["show", "-s", "--no-show-signature", "--format=%ct", "HEAD"]
+                outcome <- fetchedAt dir "" ["lastModified"] []
+                pure $ case TR.decimal signedAt of
+                  Right (signedTime, "") -> assertEqual "lastModified" (Right ([("lastModified", VInt signedTime)], [], [])) outcome
+                  _ -> Fail ("git gave no commit time: " <> signedAt),
+          -- A link git tracks is stored as a link.  Where git wrote it as
+          -- a file holding its target, as it does where core.symlinks is
+          -- false, the file is held against the link, and unchanged while
+          -- it holds the target, and the tree holds it as the file it is,
+          -- as upstream's read of the disk finds it: the NAR hash is that
+          -- of the files and the link as they are on disk.
+          runTestM "fetchGit reads a tracked link as a link, and a file git wrote for one as that file" $ do
+            canLink <- symlinksAvailable
+            dir <- scenario "links" [("a.txt", "one\n")]
+            when canLink $ do
+              Dir.createFileLink "a.txt" (dir </> "real")
+              commitAll dir "real"
+            BS.writeFile (dir </> "target") "a.txt"
+            blob <- fixtureGit dir ["hash-object", "-w", "target"]
+            Dir.removeFile (dir </> "target")
+            _ <- fixtureGit dir ["update-index", "--add", "--cacheinfo", "120000," <> T.unpack blob <> ",written"]
+            _ <- fixtureGit dir ["commit", "--quiet", "-m", "written"]
+            _ <- fixtureGit dir ["config", "core.symlinks", "false"]
+            BS.writeFile (dir </> "written") "a.txt"
+            tip <- fixtureGit dir ["rev-parse", "HEAD"]
+            let narHashOf = \case
+                  (Right val, _) -> fetchGitFields val ["narHash"]
+                  (Left err, _) -> pure [("error", mkStr err)]
+                onDisk =
+                  NAR.NarDirectory
+                    ( [("a.txt", NAR.NarRegular False "one\n")]
+                        ++ [("real", NAR.NarSymlink "a.txt") | canLink]
+                        ++ [("written", NAR.NarRegular False "a.txt")]
+                    )
+                expectedHash = "sha256-" <> B64.encode (sha256Digest (NAR.serialise onDisk))
+            standing <- storedAt dir ""
+            hashed <- narHashOf =<< fetchTold dir ""
+            BS.writeFile (dir </> "written") "b.txt"
+            changed <- storedAt dir ""
+            case (standing, changed) of
+              (Right (rev, tree, warnings), Right (changedRev, _, changedWarnings)) -> do
+                held <- storedTree tree
+                pure $
+                  assertEqual "rev" tip rev
+                    `andThen` assertEqual "tree" ([("a.txt", "one\n")] ++ [("real", "link a.txt") | canLink] ++ [("written", "a.txt")]) held
+                    `andThen` assertEqual "warnings" [] warnings
+                    `andThen` assertEqual "narHash" [("narHash", mkStr expectedHash)] hashed
+                    `andThen` assertEqual "another target" (nullRev, dirtyWarning dir) (changedRev, changedWarnings)
+              other -> pure (Fail (T.pack (show other))),
+          -- No program the configuration names runs as git reads the
+          -- index: a file system monitor, which git starts for every read
+          -- of the index, is none.
+          runTestM
+            "fetchGit runs no file system monitor the repository's configuration names"
+            $ do
+              dir <- scenario "fsmonitor" [("a.txt", "one\n")]
+              tip <- fixtureGit dir ["rev-parse", "HEAD"]
+              let marker = scenarios </> "fsmonitor-ran"
+                  hook = scenarios </> "fsmonitor-hook"
+              BS.writeFile hook (TE.encodeUtf8 ("#!/bin/sh\ntouch '" <> T.replace "\\" "/" (T.pack marker) <> "'\nexit 1\n"))
+              Dir.getPermissions hook >>= Dir.setPermissions hook . Dir.setOwnerExecutable True
+              _ <- fixtureGit dir ["config", "core.fsmonitor", T.unpack (T.replace "\\" "/" (T.pack hook))]
+              outcome <- storedAt dir ""
+              ran <- Dir.doesFileExist marker
+              pure $ case outcome of
+                Left err -> Fail err
+                Right (rev, _, warnings) ->
+                  assertEqual "rev" tip rev
+                    `andThen` assertEqual "warnings" [] warnings
+                    `andThen` assertEqual "the monitor ran" False ran,
+          -- A file assumed unchanged is unchanged whatever has become of
+          -- it, as git's library drops a difference of one side whose
+          -- entry it marks: gone, it is no part of the tree and the tree is
+          -- clean; added to the index alone, it makes no change either.
+          runTestM "fetchGit takes a file assumed unchanged as unchanged, there or not" $ do
+            dir <- scenario "assumed" [("kept", "one\n"), ("gone", "one\n")]
+            tip <- fixtureGit dir ["rev-parse", "HEAD"]
+            _ <- fixtureGit dir ["update-index", "--assume-unchanged", "gone"]
+            Dir.removeFile (dir </> "gone")
+            BS.writeFile (dir </> "added") "added\n"
+            _ <- fixtureGit dir ["add", "added"]
+            _ <- fixtureGit dir ["update-index", "--assume-unchanged", "added"]
+            outcome <- storedAt dir ""
+            case outcome of
+              Left err -> pure (Fail err)
+              Right (rev, tree, warnings) -> do
+                held <- storedTree tree
+                pure $
+                  assertEqual "rev" tip rev
+                    `andThen` assertEqual "tree" [("added", "added\n"), ("kept", "one\n")] held
+                    `andThen` assertEqual "warnings" [] warnings,
+          -- Whether the index's blob holds a carriage return is asked of
+          -- git once for every file an automatic conversion asks it of; a
+          -- blob the repository does not hold holds none, and a partial
+          -- clone does not fetch the blobs it lacks from its remote.
+          runTestM "fetchGit asks the index's blobs for a carriage return without fetching one" $ do
+            dir <- scenario "crlf-source" [(".gitattributes", "*.txt text=auto eol=crlf\n"), ("t.txt", "a\nb\n")]
+            tip <- fixtureGit dir ["rev-parse", "HEAD"]
+            _ <- fixtureGit dir ["config", "uploadpack.allowFilter", "true"]
+            let partial = scenarios </> "crlf-partial"
+                fileUrl = "file://" <> (if "/" `isPrefixOf` dir then "" else "/") <> T.unpack (T.replace "\\" "/" (T.pack dir))
+            _ <- fixtureGit scenarios ["-c", "protocol.file.allow=always", "clone", "--quiet", "--filter=blob:none", "--no-checkout", fileUrl, partial]
+            _ <- withEnvVar "GIT_NO_LAZY_FETCH" "1" (fixtureGit partial ["read-tree", "HEAD"])
+            BS.writeFile (partial </> ".gitattributes") "*.txt text=auto eol=crlf\n"
+            BS.writeFile (partial </> "t.txt") "a\r\nb\r\n"
+            stored <- fixtureGit dir ["rev-parse", "HEAD:t.txt"]
+            _ <- fixtureGit dir ["update-index", "--add", "--cacheinfo", "100644,0123456789012345678901234567890123456789,ghost.txt"]
+            BS.writeFile (dir </> "ghost.txt") "a\r\nb\r\n"
+            fromPartial <- storedAt partial ""
+            fetched <- withEnvVar "GIT_NO_LAZY_FETCH" "1" (try (fixtureGit partial ["cat-file", "-e", T.unpack stored]))
+            ghost <- storedAt dir ""
+            let revAndWarnings = fmap (\(rev, _, warnings) -> (rev, warnings))
+            pure $
+              assertEqual
+                "the partial clone, whether a blob was fetched, and a blob the repository lacks"
+                (Right (tip, []), False, Right (nullRev, dirtyWarning dir))
+                (revAndWarnings fromPartial, isRight (fetched :: Either IOException Text), revAndWarnings ghost),
+          -- What git reads that git's library does not changes nothing: a
+          -- commit refs/replace puts in HEAD's place, and attributes read
+          -- from a tree that GIT_ATTR_SOURCE or attr.tree names.
+          runTestM "fetchGit reads HEAD and the attributes as git's library reads them" $ do
+            dir <- scenario "replaced-refs" [(".gitattributes", "*.txt -text\n")]
+            old <- fixtureGit dir ["rev-parse", "HEAD"]
+            BS.writeFile (dir </> ".gitattributes") "*.txt text\n"
+            BS.writeFile (dir </> "t.txt") "a\nb\n"
+            commitAll dir "text"
+            tip <- fixtureGit dir ["rev-parse", "HEAD"]
+            tipTime <- fixtureGit dir ["show", "-s", "--format=%ct", "HEAD"]
+            _ <- fixtureGit dir ["replace", T.unpack tip, T.unpack old]
+            BS.writeFile (dir </> "t.txt") "a\r\nb\r\n"
+            let facts extra = fetchedAt dir extra ["rev", "lastModified"] []
+                clean = case TR.decimal tipTime of
+                  Right (seconds, "") -> Right ([("rev", mkStr tip), ("lastModified", VInt seconds)], [], [])
+                  _ -> Left ("git gave no commit time: " <> tipTime)
+            replaced <- facts ""
+            fromSource <- withEnvVar "GIT_ATTR_SOURCE" (T.unpack old) (facts "")
+            _ <- fixtureGit dir ["config", "attr.tree", T.unpack old]
+            fromTree <- facts ""
+            pure $ assertEqual "HEAD replaced, GIT_ATTR_SOURCE, attr.tree" (clean, clean, clean) (replaced, fromSource, fromTree),
+          -- A submodule a file or a link has taken the place of is a
+          -- change, and the tree still holds an empty directory there:
+          -- the NAR hash is that of the tree stored, which is upstream's
+          -- too, though its listing of the tree's root gives the type of
+          -- the file on disk there.
+          runTestM "fetchGit takes a file in a submodule's place for a change" $ do
+            dir <- scenario "gitlink-replaced" [("a.txt", "one\n")]
+            _ <- fixtureGit dir ["update-index", "--add", "--cacheinfo", "160000," <> T.unpack headRev <> ",sub"]
+            _ <- fixtureGit dir ["commit", "--quiet", "-m", "sub"]
+            tip <- fixtureGit dir ["rev-parse", "HEAD"]
+            clean <- storedAt dir ""
+            BS.writeFile (dir </> "sub") "a file\n"
+            outcome <- storedAt dir ""
+            hashed <-
+              fetchTold dir "" >>= \case
+                (Right val, _) -> fetchGitFields val ["narHash"]
+                (Left err, _) -> pure [("error", mkStr err)]
+            let mounted = NAR.NarDirectory [("a.txt", NAR.NarRegular False "one\n"), ("sub", NAR.NarDirectory [])]
+                expectedHash = "sha256-" <> B64.encode (sha256Digest (NAR.serialise mounted))
+            case (clean, outcome) of
+              (Right (cleanRev, _, cleanWarnings), Right (rev, tree, warnings)) -> do
+                held <- storedTree tree
+                pure $
+                  assertEqual "clean" (tip, []) (cleanRev, cleanWarnings)
+                    `andThen` assertEqual "rev" nullRev rev
+                    `andThen` assertEqual "tree" [("a.txt", "one\n"), ("sub", "directory")] held
+                    `andThen` assertEqual "narHash" [("narHash", mkStr expectedHash)] hashed
+                    `andThen` assertEqual "warnings" (dirtyWarning dir) warnings
+              other -> pure (Fail (T.pack (show other))),
+          -- A submodule a merge left unresolved is a change, there or not,
+          -- and the tree holds what the disk holds at its path, as
+          -- upstream mounts an empty directory only for a merged one.
+          runTestM "fetchGit takes a submodule a merge left unresolved for a change, and reads what the disk holds there" $ do
+            dir <- scenario "gitlink-conflicted" [("a.txt", "one\n")]
+            let pointSubmoduleAt commit message = do
+                  _ <- fixtureGit dir ["update-index", "--add", "--cacheinfo", "160000," <> T.unpack commit <> ",sub"]
+                  _ <- fixtureGit dir ["commit", "--quiet", "-m", message]
+                  fixtureGit dir ["rev-parse", "HEAD"]
+            commitOne <- pointSubmoduleAt headRev "one"
+            commitTwo <- pointSubmoduleAt commitOne "two"
+            commitThree <- pointSubmoduleAt commitTwo "three"
+            _ <- fixtureGit dir ["read-tree", "-m", T.unpack commitOne, T.unpack commitThree, T.unpack commitTwo]
+            Dir.createDirectoryIfMissing True (dir </> "sub")
+            BS.writeFile (dir </> "sub" </> "inside") "inside\n"
+            outcome <- storedAt dir ""
+            case outcome of
+              Right (rev, tree, warnings) -> do
+                held <- storedTree tree
+                inside <- storedTree (tree </> "sub")
+                pure $
+                  assertEqual "rev" nullRev rev
+                    `andThen` assertEqual "tree" [("a.txt", "one\n"), ("sub", "directory")] held
+                    `andThen` assertEqual "what the disk holds at the submodule" [("inside", "inside\n")] inside
+                    `andThen` assertEqual "warnings" (dirtyWarning dir) warnings
+              other -> pure (Fail (T.pack (show other))),
+          -- Where git's library cannot read core.eol, which git takes
+          -- whatever it is, every CRLF is converted, whatever the
+          -- attributes say, so a file stored with its CRLFs is changed.
+          -- The file's stat no longer matches the one git kept, so the
+          -- library hashes it too, as it hashes only a file whose stat it
+          -- cannot trust, where every file is read here.
+          runTestM "fetchGit converts every CRLF where git's library cannot read core.eol" $ do
+            dir <- scenario "eol-unreadable" [(".gitattributes", "*.txt -text\n"), ("t.txt", "a\r\nb\r\n")]
+            tip <- fixtureGit dir ["rev-parse", "HEAD"]
+            later <- Clock.addUTCTime 120 <$> Clock.getCurrentTime
+            Dir.setModificationTime (dir </> "t.txt") later
+            _ <- fixtureGit dir ["config", "core.eol", "lf"]
+            readable <- storedAt dir ""
+            _ <- fixtureGit dir ["config", "core.eol", "sometimes"]
+            unreadable <- storedAt dir ""
+            let revAndWarnings = fmap (\(rev, _, warnings) -> (rev, warnings))
+            pure $ assertEqual "core.eol read, and not" (Right (tip, []), Right (nullRev, dirtyWarning dir)) (revAndWarnings readable, revAndWarnings unreadable),
+          -- Where git's library cannot read core.eol and core.safecrlf is
+          -- true, it fails a status over content with an LF no CR comes
+          -- before, a conversion a checkout would not undo, in a file it
+          -- hashes.  The file's stat no longer matches the one git kept,
+          -- so the library hashes it, as it hashes only a file whose stat
+          -- it cannot trust, where every file is read here.
+          runTestM "fetchGit fails as git's library does where core.eol cannot be read and core.safecrlf is true" $ do
+            dir <- scenario "eol-unreadable-safecrlf" [("a.txt", "a\nb\n")]
+            later <- Clock.addUTCTime 120 <$> Clock.getCurrentTime
+            Dir.setModificationTime (dir </> "a.txt") later
+            _ <- fixtureGit dir ["config", "core.eol", "sometimes"]
+            _ <- fixtureGit dir ["config", "core.safecrlf", "true"]
+            (answer, _) <- fetchTold dir ""
+            pure $ case answer of
+              Left err
+                | "getting working directory status: LF would be replaced by CRLF in 'a.txt' (libgit2 error code = 24)" `T.isInfixOf` err -> Pass
+                | otherwise -> Fail err
+              Right _ -> Fail "fetched",
+          -- A program that ends before it has read all its input is
+          -- answered with its status and what it wrote, as the input it
+          -- did not read cannot be written.
+          runTestM "a program that ends before it reads its input is answered with its status" $ do
+            st <- testEvalState storeDir tmpBase
+            ran <- runEvalIO st (runProgram (ProgramRun "git" ["--version"] [] [] (BS.replicate (4 * 1024 * 1024) 0x61)))
+            pure $ case ran of
+              Right result | resultStatus result == 0, "git version" `BS.isPrefixOf` resultOutput result -> Pass
+              other -> Fail (T.pack (show other))
+        ]
+    _ -> sequence [runTestM "fetchGit work trees" (pure (Fail ("the fixture gave no commit time: " <> committed)))]
+  maybe (unsetEnv "XDG_CACHE_HOME") (setEnv "XDG_CACHE_HOME") savedCacheHome
+  forceRemoveIfExists tmpStore
+  forceRemoveIfExists repoDir
+  forceRemoveIfExists emptyDir
+  forceRemoveIfExists gitlinkDir
+  forceRemoveIfExists scenarios
   forceRemoveIfExists cacheHome
   pure results
 
@@ -15070,11 +15950,15 @@ instance MonadEval StubStoreEval where
   readFileBytes _ = throwEvalError "readFile: not available in the stub evaluator"
   getFileType path = stubAnswer (Map.lookup path . seFileTypes) >>= maybe (throwEvalError ("readFileType: no type of " <> path <> " in the stub evaluator")) pure
   runProcess _ _ _ = throwEvalError "runProcess: not available in the stub evaluator"
+  foldProgramOutput _ _ _ = throwEvalError "foldProgramOutput: not available in the stub evaluator"
   createScratchDir _ = throwEvalError "createScratchDir: not available in the stub evaluator"
   removeScratchDir _ = pure ()
   copyPathToStore _ _ _ _ _ = throwEvalError "builtins.path: not available in the stub evaluator"
   narHashOfPath _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
   isBareGitRepository _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
+  copyWorkTreeToStore _ _ _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
+  workTreeNode _ _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
+  workTreeFile _ _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
   setExecutableFile _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
   lookupFetchCache key = stubAnswer (Map.lookup key . seFetchCache)
   adoptStorePath path = stubAnswer (Set.member path . seAdoptable)

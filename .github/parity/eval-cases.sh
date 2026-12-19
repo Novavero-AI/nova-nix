@@ -3170,6 +3170,208 @@ if upstreamAtLeast 2.34.0; then
 fi
 echo
 
+echo "== what fetchGit reads of a work tree =="
+# A repository's work tree, named with neither a ref nor a revision, is
+# read where it is: each file git tracks as it is on disk, and none git
+# does not track.  One whose status differs from its HEAD commit's,
+# untracked files aside, is dirty: it is warned of, has the null
+# revision, a revCount of 0 unless the call gives one, which it may from
+# 2.35.0, and its HEAD commit's lastModified, and names that commit as
+# dirty.  A repository with no commit is read too, its tree empty until a
+# file is added, which makes it dirty with no commit to name.  Each row
+# compares stderr, where the warning is, and the NAR hash of what was
+# read.  In pure mode a NAR hash lets the unlocked work tree be fetched,
+# with the warning 2.34.0 words for an unlocked input first.
+git init --quiet "$fixture/dirty"
+for name in modified deleted kept; do
+  printf 'committed\n' >"$fixture/dirty/$name"
+done
+git -C "$fixture/dirty" add modified deleted kept
+git -C "$fixture/dirty" -c user.name=parity -c user.email=parity@localhost commit --quiet -m dirty
+cp -R "$fixture/dirty" "$fixture/clean"
+printf 'loose\n' >"$fixture/clean/untracked"
+printf 'changed\n' >"$fixture/dirty/modified"
+rm "$fixture/dirty/deleted"
+printf 'staged\n' >"$fixture/dirty/staged"
+git -C "$fixture/dirty" add staged
+printf 'loose\n' >"$fixture/dirty/untracked"
+git init --quiet "$fixture/nocommit"
+# The interpolation is Nix's, not the shell's.
+# shellcheck disable=SC2016
+readTree='r: builtins.toJSON [ r.rev r.shortRev r.revCount r.lastModified (r.dirtyRev or null) (r.dirtyShortRev or null) r.narHash (builtins.mapAttrs (name: type: builtins.readFile (r.outPath + "/${name}")) (builtins.readDir r.outPath)) ]'
+withNovaStore check "fetchGit of a dirty work tree" "($readTree) (builtins.fetchGit \"$fixture/dirty\")"
+withNovaStore check "fetchGit of a clean work tree beside an untracked file" "($readTree) (builtins.fetchGit \"$fixture/clean\")"
+withNovaStore check "fetchGit of a repository with no commit" "builtins.toJSON (builtins.removeAttrs (builtins.fetchGit \"$fixture/nocommit\") [ \"outPath\" ])"
+printf 'foo\n' >"$fixture/nocommit/x"
+withNovaStore check "fetchGit of a repository with no commit beside an untracked file" "builtins.toJSON (builtins.removeAttrs (builtins.fetchGit \"$fixture/nocommit\") [ \"outPath\" ])"
+git -C "$fixture/nocommit" add x
+withNovaStore check "fetchGit of a repository with no commit and a file added" "builtins.toJSON (builtins.removeAttrs (builtins.fetchGit \"$fixture/nocommit\") [ \"outPath\" ])"
+if upstreamAtLeast 2.35.0; then
+  withNovaStore check "fetchGit takes the revCount given for a dirty work tree" "let r = builtins.fetchGit { url = \"$fixture/dirty\"; lastModified = 5; revCount = 7; }; in builtins.toJSON [ r.lastModified r.revCount ]"
+fi
+if upstreamAtLeast 2.34.0; then
+  dirtyHash=$(cd "$fixture" && nix-instantiate --eval -E "(builtins.fetchGit \"$fixture/dirty\").narHash" 2>/dev/null | tr -d '"')
+  withConfig "pure-eval = true" withNovaStore check "fetchGit of a dirty work tree in pure mode, which a NAR hash checks" "(builtins.fetchGit { url = \"$fixture/dirty\"; narHash = \"$dirtyHash\"; }).rev"
+fi
+# The status is git's library's, which walks the work tree and runs no
+# program over its files: a tracked file a directory has replaced, one a
+# link to a directory now leads to, and one skipped in the work tree that
+# is gone are deleted, while one assumed unchanged is unchanged, there or
+# not; a name is read as its bytes, one that is no UTF-8 among them where
+# the file system holds one; a file is held against the index as the
+# library's own conversions clean it, and a filter the configuration names
+# never runs, so one it requires where no program is there fails nothing,
+# though git runs it for a file whose stat it no longer matches; a file
+# git wrote in place of a link where core.symlinks is false is held
+# against the link and read as the file it is; a file in a submodule's
+# place is a change; and neither a commit refs/replace puts in HEAD's
+# place, nor the variables git names to a hook it runs, nor a signature
+# git would check before it shows a commit's time changes what is read.
+commitAll() {
+  git -C "$1" add -A
+  git -C "$1" -c user.name=parity -c user.email=parity@localhost commit --quiet -m "$1"
+}
+listTree='r: builtins.toJSON [ r.rev r.lastModified r.narHash (builtins.readDir r.outPath) ]'
+git init --quiet "$fixture/replaced"
+mkdir "$fixture/replaced/a" "$fixture/replaced/elsewhere"
+printf 'file\n' >"$fixture/replaced/x"
+printf 'b\n' >"$fixture/replaced/a/b"
+printf 'kept\n' >"$fixture/replaced/keep"
+commitAll "$fixture/replaced"
+rm "$fixture/replaced/x"
+mkdir "$fixture/replaced/x"
+printf 'secret\n' >"$fixture/replaced/x/secret"
+mv "$fixture/replaced/a/b" "$fixture/replaced/elsewhere/b"
+rmdir "$fixture/replaced/a"
+ln -s elsewhere "$fixture/replaced/a"
+withNovaStore check "fetchGit leaves out a tracked file a directory or a linked directory has replaced" "($listTree) (builtins.fetchGit \"$fixture/replaced\")"
+git init --quiet "$fixture/sparse"
+printf 'one\n' >"$fixture/sparse/kept"
+printf 'one\n' >"$fixture/sparse/skipped"
+commitAll "$fixture/sparse"
+git -C "$fixture/sparse" update-index --skip-worktree skipped
+rm "$fixture/sparse/skipped"
+withNovaStore check "fetchGit takes a file skipped in the work tree and gone as deleted" "($listTree) (builtins.fetchGit \"$fixture/sparse\")"
+git init --quiet "$fixture/names"
+printf 'accented\n' >"$fixture/names/$(printf '\303\251').txt"
+printf 'unspelled\n' 2>/dev/null >"$fixture/names/$(printf '\377').txt" || true
+commitAll "$fixture/names"
+withNovaStore check "fetchGit reads a tracked file's name as its bytes" "let r = builtins.fetchGit \"$fixture/names\"; in builtins.toJSON [ r.rev r.narHash (builtins.length (builtins.attrNames (builtins.readDir r.outPath))) ]"
+git init --quiet "$fixture/standin"
+printf 'one\n' >"$fixture/standin/a"
+ln -s a "$fixture/standin/link"
+commitAll "$fixture/standin"
+git -C "$fixture/standin" config core.symlinks false
+rm "$fixture/standin/link"
+printf 'a' >"$fixture/standin/link"
+withNovaStore check "fetchGit reads a file git wrote for a link as that file" "($listTree) (builtins.fetchGit \"$fixture/standin\")"
+git init --quiet "$fixture/filters"
+printf '*.big filter=required\n' >"$fixture/filters/.gitattributes"
+printf 'big\n' >"$fixture/filters/a.big"
+commitAll "$fixture/filters"
+git -C "$fixture/filters" config filter.required.clean 'nova-nix-parity-no-such-filter clean -- %f'
+git -C "$fixture/filters" config filter.required.required true
+# A second on, so the stat git keeps of the file no longer matches.
+sleep 1
+touch "$fixture/filters/a.big"
+withNovaStore check "fetchGit runs no filter the repository's configuration names" "($listTree) (builtins.fetchGit \"$fixture/filters\")"
+GIT_INDEX_FILE="$fixture/clean/.git/index.lock" GIT_DIR="$fixture/dirty/.git" withNovaStore check "fetchGit reads the repository it is handed whatever git's variables name" "($listTree) (builtins.fetchGit \"$fixture/clean\")"
+if command -v ssh-keygen >/dev/null 2>&1; then
+  git init --quiet "$fixture/signed"
+  printf 'one\n' >"$fixture/signed/a"
+  git -C "$fixture/signed" add a
+  ssh-keygen -q -t ed25519 -N '' -C parity -f "$fixture/signing-key"
+  git -C "$fixture/signed" -c user.name=parity -c user.email=parity@localhost -c gpg.format=ssh -c user.signingkey="$fixture/signing-key.pub" commit --quiet -S -m signed
+  git -C "$fixture/signed" config log.showSignature true
+  withNovaStore check "fetchGit reads a signed HEAD commit's time" "($listTree) (builtins.fetchGit \"$fixture/signed\")"
+fi
+git init --quiet "$fixture/assumed"
+printf 'one\n' >"$fixture/assumed/kept"
+printf 'one\n' >"$fixture/assumed/gone"
+commitAll "$fixture/assumed"
+git -C "$fixture/assumed" update-index --assume-unchanged gone
+rm "$fixture/assumed/gone"
+printf 'added\n' >"$fixture/assumed/added"
+git -C "$fixture/assumed" add added
+git -C "$fixture/assumed" update-index --assume-unchanged added
+withNovaStore check "fetchGit takes a file assumed unchanged as unchanged, there or not" "($listTree) (builtins.fetchGit \"$fixture/assumed\")"
+git init --quiet "$fixture/converted"
+printf '*.txt text eol=crlf\n*.auto text=auto eol=crlf\n*.id ident\n' >"$fixture/converted/.gitattributes"
+printf 'a\nb\n' >"$fixture/converted/t.txt"
+printf 'a\nb\n' >"$fixture/converted/t.auto"
+# The ident keyword is git's, not the shell's.
+# shellcheck disable=SC2016
+printf '$Id$\n' >"$fixture/converted/v.id"
+commitAll "$fixture/converted" 2>/dev/null
+rm "$fixture/converted/t.txt" "$fixture/converted/t.auto" "$fixture/converted/v.id"
+git -C "$fixture/converted" checkout -- t.txt t.auto v.id
+# A core.eol git's library cannot read, which git takes whatever it is,
+# leaves every path's conversion undecided: every CRLF is converted,
+# whatever the attributes say.
+git init --quiet "$fixture/eolunread"
+printf '*.txt -text\n' >"$fixture/eolunread/.gitattributes"
+printf 'a\r\nb\r\n' >"$fixture/eolunread/t.txt"
+commitAll "$fixture/eolunread"
+git -C "$fixture/eolunread" config core.eol sometimes
+git init --quiet "$fixture/safecrlf"
+printf 'a\nb\n' >"$fixture/safecrlf/a.txt"
+commitAll "$fixture/safecrlf"
+git -C "$fixture/safecrlf" config core.eol sometimes
+git -C "$fixture/safecrlf" config core.safecrlf true
+# A second on, so the content decides rather than the stat git keeps.
+sleep 1
+touch "$fixture/converted/t.txt" "$fixture/converted/t.auto" "$fixture/converted/v.id" "$fixture/eolunread/t.txt" "$fixture/safecrlf/a.txt"
+withNovaStore check "fetchGit holds a file against the index as git's conversions clean it" "($listTree) (builtins.fetchGit \"$fixture/converted\")"
+withNovaStore check "fetchGit converts every CRLF where git's library cannot read core.eol" "($listTree) (builtins.fetchGit \"$fixture/eolunread\")"
+# 2.24.9 words the failure without the library's error code.
+if upstreamAtLeast 2.34.0; then
+  withNovaStore refused "fetchGit fails as git's library does where core.eol cannot be read and core.safecrlf is true" "builtins.fetchGit \"$fixture/safecrlf\""
+fi
+git init --quiet "$fixture/replacement"
+printf 'one\n' >"$fixture/replacement/a"
+commitAll "$fixture/replacement"
+replacedRev=$(git -C "$fixture/replacement" rev-parse HEAD)
+printf 'two\n' >"$fixture/replacement/a"
+commitAll "$fixture/replacement"
+git -C "$fixture/replacement" replace HEAD "$replacedRev"
+withNovaStore check "fetchGit reads HEAD as git's library reads it, whatever refs/replace names" "($listTree) (builtins.fetchGit \"$fixture/replacement\")"
+# 2.24.9 and 2.34.9 read the file now at the submodule's path into the
+# tree, as a type change is no deletion and no .gitmodules names a
+# submodule there, where 2.36.0 mounts an empty directory for every
+# submodule the index holds as merged.  2.36.0 reads the tree it fetched
+# through the work tree it mounts at the store path, and its listing of a
+# directory gives the type of what the disk holds at a mount, where the
+# path itself is the empty directory its NAR holds, so the tree is read
+# here by each entry's own type.
+if upstreamAtLeast 2.36.0; then
+  git init --quiet "$fixture/displaced"
+  printf 'one\n' >"$fixture/displaced/a"
+  commitAll "$fixture/displaced"
+  git -C "$fixture/displaced" update-index --add --cacheinfo "160000,$(git -C "$fixture/displaced" rev-parse HEAD),sub"
+  git -C "$fixture/displaced" -c user.name=parity -c user.email=parity@localhost commit --quiet -m sub
+  printf 'a file\n' >"$fixture/displaced/sub"
+  # The ${ is Nix's interpolation, not the shell's.
+  # shellcheck disable=SC2016
+  typedTree='r: builtins.toJSON [ r.rev r.lastModified r.narHash (builtins.mapAttrs (name: _: builtins.readFileType "${r.outPath}/${name}") (builtins.readDir r.outPath)) ]'
+  withNovaStore check "fetchGit takes a file in a submodule's place for a change" "($typedTree) (builtins.fetchGit \"$fixture/displaced\")"
+fi
+# A submodule a merge left unresolved: a three-way read of trees whose
+# submodule commits all differ leaves its three sides in the index.  It
+# is a change, and its path is read as the disk holds it, as no release
+# mounts a submodule the index does not hold as merged.
+git init --quiet "$fixture/torn"
+printf 'one\n' >"$fixture/torn/a"
+commitAll "$fixture/torn"
+for step in one two three; do
+  git -C "$fixture/torn" update-index --add --cacheinfo "160000,$(git -C "$fixture/torn" rev-parse HEAD),sub"
+  git -C "$fixture/torn" -c user.name=parity -c user.email=parity@localhost commit --quiet -m "$step"
+done
+git -C "$fixture/torn" read-tree -m HEAD~2 HEAD HEAD~1
+mkdir "$fixture/torn/sub"
+printf 'inside\n' >"$fixture/torn/sub/inside"
+withNovaStore check "fetchGit takes a submodule a merge left unresolved for a change, and reads what the disk holds there" "($listTree) (builtins.fetchGit \"$fixture/torn\")"
+echo
+
 echo "== what fetchTarball refuses of its URL =="
 # The tarball fetcher parses its URL before it reads anything
 # (downloadTarball_ in tarball.cc), with the parser every input's URL is

@@ -89,9 +89,7 @@ module Nix.Daemon.Client
   )
 where
 
-import Control.Concurrent (forkIOWithUnmask, killThread)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
-import Control.Exception (SomeException, mask, mask_, onException, throwIO, try)
+import Control.Exception (mask_)
 import Control.Monad (void, when)
 import Control.Monad.Except (ExceptT, MonadError, catchError, runExceptT, throwError)
 import Control.Monad.Reader (MonadReader, ReaderT, asks, runReaderT)
@@ -112,6 +110,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Tuple (swap)
 import Data.Word (Word64)
+import Nix.Concurrent (overlapped)
 import Nix.Daemon.Connection (Transport (..))
 import Nix.Daemon.Ops (AddToStoreRequest, CheckSigs, ClientSettings, GCRequest, Liveness (..), Repair, Request (..), Substitute, activityStart, buildResultsSince, outputMapSince, putRequest, queryMissingSince)
 import Nix.Daemon.Protocol
@@ -399,20 +398,6 @@ sendFrames transport source = do
   if BS.null chunk
     then transportSend transport putFrameEnd
     else transportSend transport (putFrame chunk) *> sendFrames transport source
-
--- | Run an action on a thread of its own while another runs on this one,
--- and answer what both answered.  An exception of this thread's action,
--- or an interrupt of this thread, stops the other thread and waits for it
--- to end before it goes up.  An exception of the other thread's action is
--- handed to this thread, which raises it once its own action has ended.
-overlapped :: IO a -> IO b -> IO (a, b)
-overlapped background foreground = mask $ \restore -> do
-  outcome <- newEmptyMVar
-  thread <- forkIOWithUnmask (\unmask -> try (unmask background) >>= putMVar outcome)
-  let stop = killThread thread *> void (readMVar outcome)
-  written <- restore foreground `onException` stop
-  heard <- restore (readMVar outcome) `onException` stop
-  either (\(err :: SomeException) -> throwIO err) (\value -> pure (value, written)) heard
 
 -- | Ask, then read the reply.
 ask :: (Monad m) => Request -> Decoder a -> ClientT m a

@@ -19,6 +19,8 @@ module Nix.Eval.DirEntry
   ( listedEntries,
     statedEntries,
     classifyPath,
+    NodeKind (..),
+    classifyNode,
     entryIsLink,
   )
 where
@@ -117,30 +119,55 @@ statedEntries keep dir = Dir.listDirectory dir >>= mapM typed . filter keep
 -- On Windows the directory package tells only a symlink and a directory
 -- from a file, so any other node is @"regular"@.
 classifyPath :: FilePath -> IO Text
+classifyPath fp = label <$> classifyNode fp
+  where
+    label kind = case kind of
+      RegularNode -> "regular"
+      DirectoryNode -> "directory"
+      SymlinkNode -> "symlink"
+      OtherNode -> "unknown"
+
+-- | The kind of node at a path ('classifyNode').
+data NodeKind
+  = RegularNode
+  | DirectoryNode
+  | SymlinkNode
+  | -- | A device, a pipe or a socket.
+    OtherNode
+  deriving (Eq, Show)
+
+-- | The kind of node at a path, as 'classifyPath' names it.  On POSIX an
+-- lstat of the path tells it, and a node that is not there fails with
+-- the 'Control.Exception.IOException' the lstat raised.  On Windows the
+-- directory package is asked in turn whether the path is a symbolic
+-- link, a directory and a file, the first that holds telling the kind and
+-- none a node of another kind; a node that is not there fails with the
+-- exception the first of those checks raised.
+classifyNode :: FilePath -> IO NodeKind
 #if defined(mingw32_HOST_OS)
-classifyPath fp =
+classifyNode fp =
   firstMatch
-    "unknown"
-    [ (Dir.pathIsSymbolicLink fp, "symlink"),
-      (Dir.doesDirectoryExist fp, "directory"),
-      (Dir.doesFileExist fp, "regular")
+    OtherNode
+    [ (Dir.pathIsSymbolicLink fp, SymlinkNode),
+      (Dir.doesDirectoryExist fp, DirectoryNode),
+      (Dir.doesFileExist fp, RegularNode)
     ]
 
--- | Return the label of the first predicate that holds, or the default.
-firstMatch :: Text -> [(IO Bool, Text)] -> IO Text
+-- | Return the kind of the first predicate that holds, or the default.
+firstMatch :: NodeKind -> [(IO Bool, NodeKind)] -> IO NodeKind
 firstMatch def [] = pure def
-firstMatch def ((test, label) : rest) =
+firstMatch def ((test, kind) : rest) =
   test >>= \case
-    True -> pure label
+    True -> pure kind
     False -> firstMatch def rest
 #else
-classifyPath fp = nodeType <$> getSymbolicLinkStatus fp
+classifyNode fp = nodeKind <$> getSymbolicLinkStatus fp
   where
-    nodeType status
-      | isRegularFile status = "regular"
-      | isDirectory status = "directory"
-      | isSymbolicLink status = "symlink"
-      | otherwise = "unknown"
+    nodeKind status
+      | isRegularFile status = RegularNode
+      | isDirectory status = DirectoryNode
+      | isSymbolicLink status = SymlinkNode
+      | otherwise = OtherNode
 #endif
 
 -- | Whether an entry is at a host path and whether it is a link, by an

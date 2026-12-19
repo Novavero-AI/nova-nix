@@ -141,6 +141,9 @@ module Nix.Eval.Types
     warnMessage,
     warnMessageBytes,
     PathExistence (..),
+    ProgramRun (..),
+    ProgramResult (..),
+    runProgram,
     EvalPolicy (..),
     unrestrictedPolicy,
     PureEval,
@@ -152,6 +155,7 @@ where
 import Control.Monad (forM_, void, zipWithM_)
 import Data.Bits (bit, complement, shiftL, testBit, (.&.), (.|.))
 import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -192,6 +196,7 @@ import Nix.Eval.Symbol (Symbol (..), invalidSymbolId, symbolIntern, symbolText)
 import Nix.Expr.Types (CaptureInfo (..), Expr (..), NixAtom (..))
 import Nix.Fetch.Archive (FetchFailure)
 import Nix.Fetch.Input (TarballUrl)
+import Nix.Fetch.WorkTree (WorkTreeFiles, WorkTreeNode)
 import Nix.Logger (Level (..))
 import Nix.Parser (ParsedSource)
 import Nix.Store.Path (BadStorePath, StorePath, badStorePathText, defaultStoreDir, storePathToText)
@@ -1445,6 +1450,12 @@ typeOfValue val = case val of
 warnMessage :: (MonadEval m) => Text -> m ()
 warnMessage = warnMessageBytes . TE.encodeUtf8
 
+-- | Run a program as 'foldProgramOutput' does, its output held whole.
+runProgram :: (MonadEval m) => ProgramRun -> m (ProgramResult ByteString)
+runProgram run = do
+  result <- foldProgramOutput run [] (flip (:))
+  pure result {resultOutput = BS.concat (reverse (resultOutput result))}
+
 -- | 'warnMessage' of a message that is bytes, as one quoting source is.
 warnMessageBytes :: (MonadEval m) => ByteString -> m ()
 warnMessageBytes = logMessageAt LevelWarn . ("warning: " <>)
@@ -1461,6 +1472,34 @@ data PathExistence
     -- @/.@: every symlink is followed, the final one included
     -- (@SymlinkResolution::Full@), and a file answers false.
     ExistsAsDirectory
+  deriving (Eq, Show)
+
+-- | A program a builtin runs ('foldProgramOutput').
+data ProgramRun = ProgramRun
+  { -- | The program, found on the search path as a shell finds one.
+    runName :: !Text,
+    runArguments :: ![Text],
+    -- | The variables of this process's environment the program does not
+    -- inherit.
+    runWithout :: ![Text],
+    -- | The variables the program is given, each with its value, in place
+    -- of any this process's environment holds.
+    runWith :: ![(Text, Text)],
+    -- | What the program reads on its standard input.
+    runInput :: !ByteString
+  }
+  deriving (Eq, Show)
+
+-- | How a program a builtin ran ended ('foldProgramOutput'), with what
+-- its standard output was taken in as.
+data ProgramResult output = ProgramResult
+  { -- | Its exit status, 0 for success.
+    resultStatus :: !Int,
+    -- | What it wrote on its standard output, as it was taken in.
+    resultOutput :: !output,
+    -- | What it wrote on its standard error.
+    resultErrors :: !ByteString
+  }
   deriving (Eq, Show)
 
 -- | Effect class for Nix evaluation.  Core logic is polymorphic in @m@
@@ -1657,6 +1696,16 @@ class (MonadCData m) => MonadEval m where
   -- | Run an external process: @(command, args, stdin) -> (exitCode, stdout, stderr)@.
   runProcess :: Text -> [Text] -> Text -> m (Int, Text, Text)
 
+  -- | Run a program with its standard streams as bytes, which no locale
+  -- decodes, so a file name a program writes keeps its bytes.  It
+  -- inherits this process's environment but for the variables the run
+  -- names and with those it sets, and its streams are read and written
+  -- at once, so a program that writes before it has read all its input
+  -- does not wait on this process.  Its output is taken in piece by piece
+  -- as it comes, each piece folded into the state given, which is forced
+  -- at each, so output need not be held whole ('runProgram' holds it).
+  foldProgramOutput :: ProgramRun -> state -> (state -> ByteString -> state) -> m (ProgramResult state)
+
   -- | Create a fetcher scratch directory under the system temp dir: the
   -- given name prefix plus an unpredictable suffix, exclusively created.
   -- A fixed scratch name in the shared temp dir gives any other local
@@ -1706,6 +1755,27 @@ class (MonadCData m) => MonadEval m where
   -- asked as the fetcher asks it, outside the evaluation's path policy,
   -- since the fetch reads the repository whatever that policy allows.
   isBareGitRepository :: Text -> m Bool
+
+  -- | Add the tree of a Git work tree to the store under the name, as
+  -- upstream's git fetcher reads one: the directory at the path as the
+  -- host's file system holds it, past the evaluation's path policy as
+  -- 'isBareGitRepository' reads it, with the paths below it the listing
+  -- takes ('Nix.Fetch.WorkTree.admission'), each as it is on disk.  The
+  -- store path is allowed, as every fetcher's result is, and returned
+  -- with the SHA-256 digest of the tree's NAR.
+  copyWorkTreeToStore :: Text -> WorkTreeFiles -> Text -> m (Text, ByteString)
+
+  -- | What a Git work tree at the path holds at the path below its root
+  -- given by its components, as upstream's git library finds it when it
+  -- holds the tree against the index ('Nix.Fetch.WorkTree.WorkTreeNode'),
+  -- read past the evaluation's path policy as 'copyWorkTreeToStore' reads
+  -- the tree.
+  workTreeNode :: Text -> [ByteString] -> m WorkTreeNode
+
+  -- | The content of the regular file a Git work tree at the path holds
+  -- at the path below its root given by its components, read as
+  -- 'workTreeNode' reads the tree.
+  workTreeFile :: Text -> [ByteString] -> m ByteString
 
   -- | Whether a regular file carries the executable bit (NAR encodes it).
   isExecutableFile :: Text -> m Bool
@@ -2085,11 +2155,15 @@ instance MonadEval PureEval where
   -- No filesystem, so no symlinks: a path resolves to itself.
   resolveSymlinks = pure
   runProcess _ _ _ = throwEvalError "runProcess: not available in pure evaluation"
+  foldProgramOutput _ _ _ = throwEvalError "foldProgramOutput: not available in pure evaluation"
   createScratchDir _ = throwEvalError "createScratchDir: not available in pure evaluation"
   removeScratchDir _ = pure ()
   copyPathToStore _ _ _ _ _ = throwEvalError "builtins.path: not available in pure evaluation"
   narHashOfPath _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
   isBareGitRepository _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
+  copyWorkTreeToStore _ _ _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
+  workTreeNode _ _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
+  workTreeFile _ _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
   isExecutableFile _ = throwEvalError "builtins.path: not available in pure evaluation"
   setExecutableFile _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
   lookupFetchCache _ = pure Nothing

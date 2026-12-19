@@ -159,6 +159,7 @@ library
     Nix.Compression
     Nix.Compression.Decoder
     Nix.Compression.Stream
+    Nix.Concurrent
     Nix.Config
     Nix.Daemon.Auth
     Nix.Daemon.BuildAccounts
@@ -188,10 +189,12 @@ library
     Nix.Fetch.Cover
     Nix.Fetch.Download
     Nix.Fetch.FileUrl
+    Nix.Fetch.GitConvert
     Nix.Fetch.Input
     Nix.Fetch.Tar
     Nix.Fetch.Tree
     Nix.Fetch.Url
+    Nix.Fetch.WorkTree
     Nix.Fetch.Zip
     Nix.Flake.Ref
     Nix.Flake.Registry
