@@ -683,9 +683,10 @@ testRealise = do
               "realise"
               (Right (), [EvBuilt "hello-out"], False)
               (result, realiseWork events, Set.member (fakePath "gone-out") valid),
-      -- Upstream's retrySubstitution: the closure's hole is an input built
-      -- here, and then the substitute is good, so hello is not built.
-      runTest "an input that fills the closure's hole lets the substitute through" $
+      -- Upstream's goal for hello's output ends for want of a substitute
+      -- for lib, and hello builds once lib is built, though the cache
+      -- could now deliver it: no cache is asked about hello again.
+      runTest "an output short of a reference an input makes is built after the input, and not substituted" $
         let (result, events, _) =
               runRealise
                 Set.empty
@@ -693,8 +694,11 @@ testRealise = do
                 [("hello-out", ["lib-out"])]
                 []
                 "hello"
-         in assertEqual "realise" (Right (), [EvBuilt "lib-out", EvFetched (fakePath "hello-out")]) (result, realiseWork events),
-      runTest "a root with a missing output is not retried when no reference was at fault" $
+         in assertEqual
+              "realise"
+              (Right (), [EvBuilt "lib-out", EvBuilt "hello-out"], 1 :: Int)
+              (result, realiseWork events, length [() | EvQueried path <- events, path == fakePath "hello-out"]),
+      runTest "a root no cache holds is asked about once" $
         let (_, events, _) =
               runRealise Set.empty [fakeNode "hello" ["hello-out"] []] [] [] "hello"
          in assertEqual "narinfo queries" (1 :: Int) (length [() | EvQueried _ <- events]),
@@ -739,20 +743,21 @@ testRealise = do
               `andThen` assertEqual "the build and the outputs it was asked" [("pkg-bin", Set.fromList ["pkg-bin", "pkg-lib"])] (fwBuiltFor world)
               `andThen` assertEqual "valid" (Set.fromList [fakePath "pkg-bin", fakePath "pkg-lib"]) (fwValid world)
               `andThen` assertEqual "the request's outcome, which a daemon reports" (Right (Map.singleton pkgDrv (Realise.RequestRealised Realise.Built))) requested,
-      -- Upstream retries after the inputs only when every goal that did
-      -- not land lacked something its path references
-      -- (DerivationGoal::outputsSubstitutionTried in derivation-goal.cc at
-      -- 2.24.9).
-      runTest "an output with a hole an input fills is retried after the inputs, though its sibling arrived, and not when another output has no substitute" $
-        let nodes = [fakeNode "pkg" ["pkg-bin", "pkg-lib"] [("dep", ["dep-out"])], fakeNode "dep" ["dep-out"] []]
-            (holed, holedEvents, _) = runRealise Set.empty nodes [("pkg-bin", ["dep-out"]), ("pkg-lib", [])] [] "pkg"
-            (short, shortEvents, _) = runRealise Set.empty nodes [("pkg-bin", ["dep-out"])] [] "pkg"
-            binQueries events = length [() | EvQueried path <- events, path == fakePath "pkg-bin"]
+      -- Lib's goal lands, and bin's ends for want of a substitute for
+      -- dep, so the derivation builds once dep is built, beside lib, and
+      -- bin is not asked about again.
+      runTest "an output short of a reference an input makes is built after the input, though its sibling arrived" $
+        let (result, events, _) =
+              runRealise
+                Set.empty
+                [fakeNode "pkg" ["pkg-bin", "pkg-lib"] [("dep", ["dep-out"])], fakeNode "dep" ["dep-out"] []]
+                [("pkg-bin", ["dep-out"]), ("pkg-lib", [])]
+                []
+                "pkg"
          in assertEqual
-              "retried"
-              (Right (), [EvFetched (fakePath "pkg-lib"), EvBuilt "dep-out", EvFetched (fakePath "pkg-bin")], 2)
-              (holed, realiseWork holedEvents, binQueries holedEvents)
-              `andThen` assertEqual "not retried" (Right (), [EvBuilt "dep-out", EvBuilt "pkg-bin"], 1) (short, realiseWork shortEvents, binQueries shortEvents),
+              "realise"
+              (Right (), [EvFetched (fakePath "pkg-lib"), EvBuilt "dep-out", EvBuilt "pkg-bin"], 1 :: Int)
+              (result, realiseWork events, length [() | EvQueried path <- events, path == fakePath "pkg-bin"]),
       -- One goal for a path, which both outputs' goals wait on.
       runTest "a reference two outputs share whose substitute fails is tried once, and fails both" $
         let shared fallback =
@@ -804,7 +809,7 @@ testRealise = do
               "realise"
               (Left (Realise.SubstitutesFailed (fakePath "hello.drv")), [], False, False)
               (result, realiseWork events, EvQueried (fakePath "gcc-out") `elem` events, Set.member (fakePath "hello-out") valid),
-      runTest "under fallback a substitute that fails builds instead, and is not retried" $
+      runTest "under fallback a substitute that fails builds instead, and is asked about once" $
         let (result, events, _) =
               runRealiseIn
                 Realise.BuildFromSource
@@ -909,10 +914,10 @@ testRealise = do
               "realise"
               (Left (Realise.CacheQueryFailed (fakeQueryFailure (fakePath "pkg-bin"))), [EvQueried (fakePath "pkg-bin")])
               (result, events),
-      runTest "a substitution is retried once after the inputs, and not again" $
+      runTest "a root a cache holds short of a reference is asked about once" $
         let (_, events, _) =
               runRealise Set.empty [fakeNode "hello" ["hello-out"] []] [("hello-out", ["gone-out"])] [] "hello"
-         in assertEqual "narinfo queries" (2 :: Int) (length [() | EvQueried sp <- events, sp == fakePath "hello-out"]),
+         in assertEqual "narinfo queries" (1 :: Int) (length [() | EvQueried sp <- events, sp == fakePath "hello-out"]),
       runTest "a reference that landed before another failed stays valid" $
         let (result, events, valid) =
               runRealise
@@ -1438,10 +1443,9 @@ testRealise = do
         let unreachable = (fakeWorld [] []) {fwUnreachable = Set.singleton helloOut}
             (result, events, _) = runCheckIn Realise.NoFallback unreachable Set.empty helloAndGcc "hello"
          in assertEqual "check" (Left (Realise.CacheQueryFailed (fakeQueryFailure helloOut)), []) (result, realiseWork events),
-      -- The error for outputs that are not valid comes before the inputs,
-      -- so the retry 'realise' makes after them never happens: lib is
-      -- not built to fill the hole, and hello is asked about once.
-      runTest "a substitute with a hole in its closure is not retried after the inputs" $
+      -- The error for outputs that are not valid comes before the inputs:
+      -- lib is not built to fill the hole, and hello is asked about once.
+      runTest "a substitute with a hole in its closure stops a check before the inputs" $
         let (result, events, _) =
               runCheck Set.empty [fakeNode "hello" ["hello-out"] [("lib", ["lib-out"])], fakeNode "lib" ["lib-out"] []] [("hello-out", ["lib-out"])] [] "hello"
          in assertEqual

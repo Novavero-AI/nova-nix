@@ -10205,8 +10205,8 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
                   ]
                 )
                 (outcome, paths, seen),
-          -- The hole sends each derivation to its inputs and back to its
-          -- outputs, which reference the hole again.
+          -- The hole sends top to its input, whose output references the
+          -- hole too.
           runTestM "a path no cache holds is asked about once in a run" $ do
             let hole = StorePath (T.replicate 32 "z") "hole"
                 midOut = StorePath (T.replicate 32 "m") "mid"
@@ -10236,6 +10236,37 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
                   writeDrv store topDrv topDrvSP
                   buildWithDeps config store topDrv topDrvSP
                 pure (assertEqual "result and narinfo requests" (BuildSuccess topOut, [map narInfoRequest [topOut, hole, midOut]]) result),
+          -- The cache holds top's output, which references mid's, and not
+          -- mid's.  Upstream's goal for top's output ends for want of a
+          -- substitute for mid's, and top builds once mid is built, though
+          -- the cache could then deliver top's output: no cache is asked
+          -- for it again, and it holds what the build wrote.
+          runTestM "an output a cache holds short of its input's output is built after the input, and not fetched" $ do
+            let midOut = StorePath (T.replicate 32 "n") "mid"
+                topOut = StorePath (T.replicate 32 "w") "top-out"
+                midDrvSP = StorePath (T.replicate 31 "n" <> "1") "mid.drv"
+                topDrvSP = StorePath (T.replicate 31 "w" <> "1") "top.drv"
+                writingBuilt name out inputs =
+                  Derivation
+                    { drvOutputs = [DerivationOutput "out" out "" ""],
+                      drvInputDrvs = inputs,
+                      drvInputSrcs = [],
+                      drvPlatform = currentPlatform,
+                      drvBuilder = TE.encodeUtf8 shell,
+                      drvArgs = ["-c", "echo built > $out"],
+                      drvEnv = Map.singleton "name" name
+                    }
+                midDrv = writingBuilt "mid" midOut Map.empty
+                topDrv = writingBuilt "top" topOut (Map.singleton midDrvSP ["out"])
+            case servedPaths [(topOut, [midOut])] of
+              Left err -> pure (Fail (T.pack err))
+              Right (_, holed) -> do
+                result <- substitutedFrom "input-fills-hole" key [const . holed] $ \config store -> do
+                  writeDrv store midDrv midDrvSP
+                  writeDrv store topDrv topDrvSP
+                  built <- buildWithDeps config store topDrv topDrvSP
+                  (,) built <$> heldAt store topOut
+                pure (assertEqual "result, what top's output holds, and requests" ((BuildSuccess topOut, Just "built\n"), [map narInfoRequest [topOut, midOut]]) result),
           -- The runs a command makes share one opening scope when its
           -- configuration holds a cell: the first run to ask a cache
           -- opens it, and a cache that cannot be opened costs its attempts

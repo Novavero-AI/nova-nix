@@ -208,18 +208,18 @@ data Undelivered
 -- | How an attempt to substitute a set of paths ended ('substituteClosure'),
 -- ordered by how far it fell short, the worst of the paths' outcomes being
 -- the set's.  Upstream's derivation goal weighs the goals for its outputs
--- so (@DerivationGoal::outputsSubstitutionTried@ in derivation-goal.cc at
--- 2.24.9): a failed substitute stops the build unless @fallback@ is set,
--- whatever the others came to; a path no cache supplied builds the
--- derivation; and the substitution is retried after the inputs only when
--- each path that did not arrive lacked something it references.
+-- so: a failed substitute stops the build unless @fallback@ is set,
+-- whatever the others came to, and any other path that did not arrive
+-- builds the derivation.
 data ClosureOutcome
   = -- | The paths and everything they reference are valid.
     ClosureComplete
   | -- | Each path that is not valid is one a cache has, short of something
     -- it references that no cache supplied, whether or not the substitute
-    -- for another thing it references failed.  Building the inputs can
-    -- fill such a hole, so substitution is worth retrying afterwards.
+    -- for another thing it references failed.  A derivation builds as it
+    -- does for a path no cache has ('ClosureUnavailable'), and only the
+    -- failure of a path made valid on its own tells the two apart
+    -- ('ReferencesUnsubstituted').
     ClosureIncomplete
   | -- | No cache supplied one of the paths, and none of them failed, though
     -- a substitute may have failed for something that an incomplete one
@@ -373,11 +373,11 @@ ranOut NoneFailed = ClosureUnavailable
 -- goals it waited on (@PathSubstitutionGoal::tryToRun@ at 2.24.9,
 -- @PathSubstitutionGoal::substitute@ at 2.36.0): complete when each
 -- landed; otherwise incomplete when one had no substitute, or lacked
--- something of its own, a hole the inputs may fill; and otherwise failed,
--- as a reference's substitute failed.  Upstream's goal stops waiting at
--- the first reference that fails, and by then, in the reading 'goalsFor'
--- takes, each reference no cache holds has been asked about and counted.
--- A failed query is passed on.  A path's reference to itself is none.
+-- something of its own; and otherwise failed, as a reference's substitute
+-- failed.  Upstream's goal stops waiting at the first reference that
+-- fails, and by then, in the reading 'goalsFor' takes, each reference no
+-- cache holds has been asked about and counted.  A failed query is passed
+-- on.  A path's reference to itself is none.
 referencesOf :: (Monad m) => SubstEffects s m -> Reached s -> StorePath -> [StorePath] -> m (ClosureOutcome, Reached s)
 referencesOf effects reached path references =
   first (either ClosureQueryFailed heldBy) <$> goalsFor effects reached (filter (/= path) references)
@@ -1047,10 +1047,8 @@ allValid effects = fmap and . traverse (seValid (reSubst effects))
 -- (@haveDerivation@ starts the substitution goals before it looks at the
 -- mode again), and a derivation still short of one cannot be checked
 -- (@outputsSubstitutionTried@ at 2.24.9), though the outputs that arrived
--- stay valid.  That error comes before any
--- input is looked at, so a substitute with a hole in its closure is not
--- retried here as 'realiseNode' retries it.  An output nothing asks for
--- need not be valid, and no cache is asked for it.
+-- stay valid.  That error comes before any input is looked at.  An output
+-- nothing asks for need not be valid, and no cache is asked for it.
 --
 -- With the outputs asked for valid the inputs are realised as under
 -- 'BuildNormal' (@gaveUpOnSubstitution@ gives each input's goal
@@ -1186,6 +1184,12 @@ goalAttrs drvPath drv = derivationAttrs drvPath drv <* derivationType drv
 -- a goal of its own (@Worker::makeDerivationGoalCommon@).  A request is
 -- recorded before the inputs are realised, so a cycle, which
 -- 'Nix.DependencyGraph.topoSort' refuses, still ends.
+--
+-- An output asked of it that does not arrive builds the derivation once
+-- its inputs are realised, unless its substitution stops the build
+-- ('substitutionStop'), and no cache is asked about the outputs again, as
+-- upstream's goal for the derivation asks none again, though an input may
+-- have made valid what a substitute lacked.
 realiseNode ::
   (Monad m) =>
   RealiseSettings ->
@@ -1205,37 +1209,25 @@ realiseNode settings effects graph realised request@(node, wanted) =
     realiseAssessed (OutputsValid depNode) = reported AlreadyValid (dnDerivation depNode) seen
     realiseAssessed (OutputsWanted depNode outputs allowed) = substituteOrBuild depNode outputs allowed
     substituteOrBuild depNode outputs allowed = do
-      let substituteOutputs = outputsFromCaches effects allowed outputs
-      firstTry <- substituteOutputs
-      case (firstTry, stopFor firstTry) of
+      substituted <- outputsFromCaches effects allowed outputs
+      case (substituted, stopFor substituted) of
         (ClosureComplete, _) -> reported Substituted (dnDerivation depNode) seen
         (_, Just failure) -> pure (failedWith realised failure)
-        (_, Nothing) -> buildFromInputs substituteOutputs firstTry depNode
-    buildFromInputs substituteOutputs firstTry depNode = do
+        (_, Nothing) -> buildFromInputs depNode
+    buildFromInputs depNode = do
       let drv = dnDerivation depNode
       inputs <- realiseAll settings effects graph seen (Map.toList (dnDeps depNode))
       case inputs of
         Left stopped -> pure (Left (waitingOn depNode stopped))
         Right done -> do
-          -- The inputs may have supplied what the closure lacked, and then
-          -- the substitute is still good (upstream's retrySubstitution).
-          retried <- case firstTry of
-            ClosureIncomplete -> substituteOutputs
-            other -> pure other
-          case (retried, stopFor retried) of
-            (ClosureComplete, _) -> reported Substituted drv done
-            (_, Just failure) -> pure (failedWith done failure)
-            (_, Nothing) -> do
-              built <- reBuild effects drv node wanted
-              case built of
-                Left failed -> pure (failedWith done (buildFailure failed))
-                Right () -> reported Built drv done {roOutputs = Map.insert node (outputNames drv) (roOutputs done)}
+          built <- reBuild effects drv node wanted
+          case built of
+            Left failed -> pure (failedWith done (buildFailure failed))
+            Right () -> reported Built drv done {roOutputs = Map.insert node (outputNames drv) (roOutputs done)}
 
 -- | The failure a substitution attempt for a derivation stops the build
 -- with, if it stops it: a failed query always, and a failed substitute
--- unless the derivation may build from source.  Upstream retries a
--- substitution after the inputs only when every failure was a hole in the
--- closure, so a failed substitute that falls back is not retried.
+-- unless the derivation may build from source.
 substitutionStop :: Fallback -> StorePath -> ClosureOutcome -> Maybe RealiseFailure
 substitutionStop fallback drvPath outcome = case outcome of
   ClosureQueryFailed failure -> Just (CacheQueryFailed failure)
