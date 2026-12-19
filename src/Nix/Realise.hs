@@ -221,13 +221,20 @@ data ClosureOutcome
     -- failure of a path made valid on its own tells the two apart
     -- ('ReferencesUnsubstituted').
     ClosureIncomplete
-  | -- | No cache supplied one of the paths, and none of them failed, though
-    -- a substitute may have failed for something that an incomplete one
-    -- references.
+  | -- | No cache supplied one of the paths, no path's own substitute
+    -- failed, and none lost something it references to a failed one
+    -- ('ClosureReferenceFailed'), though a substitute may have failed for
+    -- something that an incomplete one references ('ClosureIncomplete').
     ClosureUnavailable
+  | -- | The substitute for something one of the paths references failed,
+    -- where nothing else that path references is a hole, and no path's
+    -- own substitute failed.  A derivation stops as it does for a path
+    -- whose own substitute failed ('ClosureFailed'), and only the failure
+    -- of a path made valid on its own tells the two apart
+    -- ('ReferencesUnsubstituted').
+    ClosureReferenceFailed
   | -- | A substitute for one of the paths failed ('DeliveryFailed') and no
-    -- later cache delivered it, or one for something a path references
-    -- did where nothing else that path references is a hole.
+    -- later cache delivered it.
     ClosureFailed
   | -- | A cache could not be asked about one of the paths, or about
     -- something they reference ('QueryFailed').
@@ -373,11 +380,12 @@ ranOut NoneFailed = ClosureUnavailable
 -- goals it waited on (@PathSubstitutionGoal::tryToRun@ at 2.24.9,
 -- @PathSubstitutionGoal::substitute@ at 2.36.0): complete when each
 -- landed; otherwise incomplete when one had no substitute, or lacked
--- something of its own; and otherwise failed, as a reference's substitute
--- failed.  Upstream's goal stops waiting at the first reference that
--- fails, and by then, in the reading 'goalsFor' takes, each reference no
--- cache holds has been asked about and counted.  A failed query is passed
--- on.  A path's reference to itself is none.
+-- something of its own; and otherwise a reference failed, as its own
+-- substitute or one for something it references failed.  Upstream's goal
+-- stops waiting at the first reference that fails, and by then, in the
+-- reading 'goalsFor' takes, each reference no cache holds has been asked
+-- about and counted.  A failed query is passed on.  A path's reference to
+-- itself is none.
 referencesOf :: (Monad m) => SubstEffects s m -> Reached s -> StorePath -> [StorePath] -> m (ClosureOutcome, Reached s)
 referencesOf effects reached path references =
   first (either ClosureQueryFailed heldBy) <$> goalsFor effects reached (filter (/= path) references)
@@ -385,7 +393,7 @@ referencesOf effects reached path references =
     heldBy outcomes
       | all (== ClosureComplete) outcomes = ClosureComplete
       | any lacking outcomes = ClosureIncomplete
-      | otherwise = ClosureFailed
+      | otherwise = ClosureReferenceFailed
     lacking outcome = outcome == ClosureUnavailable || outcome == ClosureIncomplete
 
 -- | The order upstream's worker runs the substitution goals of several
@@ -422,7 +430,8 @@ data EnsureFailure
     -- upstream's @NoSubstituters@.
     NoSubstituter !StorePath
   | -- | A cache offers the path, and something it references could not
-    -- be substituted: upstream's @DependencyFailed@.
+    -- be substituted, as no cache supplied it or its substitute failed:
+    -- upstream's @DependencyFailed@.
     ReferencesUnsubstituted !StorePath
   | -- | A cache could not be asked, with why, which upstream's goal
     -- throws.
@@ -1226,17 +1235,21 @@ realiseNode settings effects graph realised request@(node, wanted) =
             Right () -> reported Built drv done {roOutputs = Map.insert node (outputNames drv) (roOutputs done)}
 
 -- | The failure a substitution attempt for a derivation stops the build
--- with, if it stops it: a failed query always, and a failed substitute
--- unless the derivation may build from source.
+-- with, if it stops it: a failed query always, and a failed substitute,
+-- of an output or of something it references, unless the derivation may
+-- build from source.
 substitutionStop :: Fallback -> StorePath -> ClosureOutcome -> Maybe RealiseFailure
 substitutionStop fallback drvPath outcome = case outcome of
   ClosureQueryFailed failure -> Just (CacheQueryFailed failure)
-  ClosureFailed -> case fallback of
-    NoFallback -> Just (SubstitutesFailed drvPath)
-    BuildFromSource -> Nothing
+  ClosureFailed -> substitutesFailed
+  ClosureReferenceFailed -> substitutesFailed
   ClosureComplete -> Nothing
   ClosureUnavailable -> Nothing
   ClosureIncomplete -> Nothing
+  where
+    substitutesFailed = case fallback of
+      NoFallback -> Just (SubstitutesFailed drvPath)
+      BuildFromSource -> Nothing
 
 -- | Realise nodes in order, each for the outputs asked of it, stopping at
 -- the first failure.

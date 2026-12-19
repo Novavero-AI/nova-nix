@@ -4248,8 +4248,9 @@ substituteFromCaches config store paths =
 -- (@Worker::ensurePath@ in build\/entry-points.cc at 2.36.0): one the
 -- store holds is valid already, and another is substituted from
 -- 'bcCaches' with what it references ('substituteFromCaches'), or fails
--- as the substitution ended: no cache supplying the path, a cache
--- lacking something it references, or a cache that could not be asked.
+-- as the substitution ended: no cache supplying the path, something it
+-- references that no cache supplied or whose substitute failed, or a
+-- cache that could not be asked.
 -- Under 'RefuseSubstitution' the substitution is refused in upstream's
 -- read-only words.
 ensurePath :: BuildConfig -> Store -> StorePath -> IO (Either EnsureFailure PathEnsured)
@@ -4262,6 +4263,7 @@ ensurePath config store path =
         ClosureUnavailable -> Left (NoSubstituter path)
         ClosureFailed -> Left (NoSubstituter path)
         ClosureIncomplete -> Left (ReferencesUnsubstituted path)
+        ClosureReferenceFailed -> Left (ReferencesUnsubstituted path)
         ClosureQueryFailed why -> Left (CacheUnasked why)
 
 -- | Build one derivation, a failure as the realisation takes it
