@@ -182,10 +182,24 @@ exceptions noted below.
   and warns of it. Upstream's daemon applies a trusted client's, which would
   let a client change who builds.
 - The daemon runs no program, and no builtin that decodes data the client
-  supplies, for a client `trusted-users` does not name, because a build through
-  it runs as the daemon's own account. Upstream's daemon builds for every
-  client it admits. The [command-line reference](https://novavero.ai/docs/nova-nix/cli)
+  supplies, for a client `trusted-users` does not name. Upstream's daemon
+  builds for every client it admits. The [command-line reference](https://novavero.ai/docs/nova-nix/cli)
   says what such a client is served.
+- A Windows service that holds the privileges that start a process as another
+  account runs no program for any client, one it trusts included, where its
+  own configuration sets `build-users-group` to nothing, and says it builds
+  only as build accounts. Upstream's daemon, run as root with the setting
+  empty, builds as root. A builder of the service's own account could take
+  from its token a privilege that starts a process as any account. A service
+  whose token lacks one of the two privileges, as one an earlier release
+  registered does, runs no program for any client either, and its refusal
+  names `nova-nix daemon install` and the privileges the token holds besides
+  `SeChangeNotifyPrivilege`, unless its token holds nothing but
+  `SeChangeNotifyPrivilege` and its configuration sets the group to nothing,
+  where it builds as its own account. One whose token holds a privilege
+  besides `SeChangeNotifyPrivilege` runs none whatever its configuration
+  says, since a builder of its own account could use it. Every builtin runs
+  for a client it trusts.
 
 The evaluator and the hashing of store paths are the same code on every
 platform, so the Linux checks cover what they compute. There are two
@@ -206,10 +220,6 @@ altered.
 - A sandbox on Windows, and on macOS unless `sandbox = true`.
 - The system call filter on Linux for processors other than x86, ARM and
   64-bit RISC-V. A build there is refused unless `filter-syscalls` is off.
-- A multi-user install on Windows that builds as separate accounts: `nova-nix
-  daemon install` registers the daemon as a service that starts at boot, keeps
-  the store and makes the build accounts, but its builds do not yet run as
-  them.
 - A URL as a target. A target is a file, a directory, a `<NAME>` the search
   path finds, `-` for standard input, or an expression given with `--expr`.
 - Automatic garbage collection, and roots for the files a running program has

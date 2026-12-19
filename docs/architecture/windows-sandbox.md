@@ -11,10 +11,11 @@ which of it is built.
 The sandbox helper's Windows backend ([`sandbox/windows.c`]) is built, and
 a `nova-nix` process that holds the two privileges that start a process as
 another account runs every spawned builder through it, as a build slot
-([Who builds as a slot](#who-builds-as-a-slot)); Windows CI runs it as a
-test service that holds them. A process without them runs a build as
-[Windows](windows.md#how-a-build-runs) describes, in a job object as the
-user, after a warning under `sandbox = true` alone, or fails with
+([Who builds as a slot](#who-builds-as-a-slot)); the service `nova-nix
+daemon install` registers holds them, and Windows CI runs the installed
+service and a test service that holds them. A process without them runs a
+build as [Windows](windows.md#how-a-build-runs) describes, in a job object
+as the user, after a warning under `sandbox = true` alone, or fails with
 `sandbox-fallback = false` ([`placementFor`][builder]). The store's access lists
 ([`src/Nix/Store/Access.hs`]) are built and in use: every path nova-nix
 registers on Windows gets a valid path's owner and list, and a store
@@ -26,11 +27,11 @@ as a Windows service when the Service Control Manager starts it, and
 `NT SERVICE\nova-nix`, keeps the store
 ([Windows](windows.md#the-daemon-and-the-service)), and makes the groups
 `nixbld` and `nixfod`, the build accounts in them and the filters that stop
-the sockets of `nixbld` ([The build accounts the install
+the sockets of `nixbld`, and grants the service's account the two
+privileges ([The build accounts the install
 makes](#the-build-accounts-the-install-makes), [The network
-rule](#the-network-rule)); the service it registers does not yet hold the
-two privileges, so it does not yet build as one of them ([What is
-open](#what-is-open)).
+rule](#the-network-rule)), so the installed service builds as a build slot
+([What is open](#what-is-open) lists what the sandbox does not close).
 
 ## What a build may reach
 
@@ -64,8 +65,8 @@ runs](#how-a-build-runs) says how CI runs them), and each check's name in
 [`test/Test/WindowsSandbox.hs`][checks] says what it pins; the user's
 processes are kept out only at High integrity ([What is
 open](#what-is-open)). The network's row holds for a build that runs as a
-slot, which the service `nova-nix daemon install` registers does not yet do,
-and where the install has added the filters; the last row holds where it has
+slot, which the service `nova-nix daemon install` registers does, and where
+the install has added the filters; the last row holds where it has
 added the entries, and in the four directories they name alone: a build
 account may create in any other directory whose list lets Users create there
 ([What is open](#what-is-open)).
@@ -176,24 +177,54 @@ filters and the groups however the checks end. The checks,
 [`test/Test/WindowsSandbox.hs`][checks], pin each behaviour of the helper,
 the service's part and the store below.
 
+The service starts the helper in the helper's own folder, which only
+administrators can change, and not in the build directory, which the slot
+owns. The helper holds the privileges that start a process as any account,
+so a library it loaded from the slot's directory would run with them. A
+library the system finds in none of the folders it looks in first is looked
+for last in the current directory, and the helper's empty environment leaves
+no `PATH` to look in after it, so the build directory as the current
+directory would let the slot plant one. Before it reads its plan the helper
+limits the directories it loads libraries from at run time to System32 and
+its own folder (`SetDefaultDllDirectories`), and it ends with a record that
+names the step where that fails. The builder starts in the build directory
+the plan names.
+
+The service holds `SeAssignPrimaryTokenPrivilege` and
+`SeIncreaseQuotaPrivilege` disabled: once it has checked its own executable
+it disables both in its own token, and it stops if it cannot. They stay held,
+so what the service may do about the accounts builds run as is as it was, and
+the service, its builtins and every process it starts have them disabled,
+the helper's probe included, which enables them to show it can and disables
+them again. The helper starts with them disabled and disables them again
+before the steps below, enables them for the call that starts the builder
+alone and disables them after it. The service starts the helper with no
+console, since its standard streams are pipes, so no console host starts with
+it.
+
 The helper reads its plan from its standard input: the build directory,
 the value of the token's handle, the slot's SID, the builder's command
 line, a memory cap where the plan names one and the builder's environment
 ([`sandbox/plan.h`]). Then `backend_run` in
 [`sandbox/windows.c`] takes these steps:
 
-1. It enables the two privileges in its own token, the service's. The
-   helper's probe, `nova-nix-sandbox probe`, checks only that it can.
-2. It checks that the token is a primary token at the Low integrity level
+1. It checks that the token is a primary token at the Low integrity level
    whose user is the plan's slot, and makes its handle uninheritable, so
    that no process of the build holds it.
-3. It ends every process running as the slot ([The sweep](#the-sweep)).
-4. It makes the pseudoconsole and the thread that drains it, then the
-   build's job.
+2. It ends every process running as the slot ([The sweep](#the-sweep)).
+3. It makes the pseudoconsole and the thread that drains it, then the
+   build's job. The pseudoconsole's host process starts as the service,
+   with a copy of the helper's token in which the two privileges are
+   disabled, and the builder runs on it ([What is open](#what-is-open)).
+4. It enables the two privileges in its own token, the service's, for the
+   call that starts the builder alone. The helper's probe,
+   `nova-nix-sandbox probe`, checks only that it can enable them and
+   disable them again.
 5. It starts the builder suspended, impersonating the slot, on the window
    station of the slot's logon, attached to the pseudoconsole, with `NUL`
    as its standard input and the build log as its standard output and
-   error, the only two handles it inherits.
+   error, the only two handles it inherits, and disables the two
+   privileges again.
 6. It puts the builder in the job, starts the thread that watches the
    lifeline, and resumes the builder.
 7. It waits until the job holds no process, ends every process running as
@@ -285,9 +316,10 @@ sequences, not the build log, so a thread of the helper reads it and drops
 it, which also keeps the console from waiting on a full pipe. The
 builder's standard output and error are the helper's own standard error,
 the build log, as on Linux, so the log holds the bytes the build wrote.
-Before Windows 11 24H2 `ClosePseudoConsole` waits until its last output
-has been read, so the helper closes the console while the drain still
-reads, and closes the drain's end only after.
+Before build 26100 (Windows 11 24H2 and Windows Server 2025)
+`ClosePseudoConsole` waits until its last output has been read, so the
+helper closes the console while the drain still reads, and closes the
+drain's end only after.
 
 ### The sweep
 
@@ -426,27 +458,78 @@ are for ([Build users](store-and-builds.md#build-users)): its
 builder as a slot of that group, through the helper's Windows backend,
 whatever `sandbox` says, since what a build runs as is the account. SYSTEM,
 LocalService, NetworkService and a service running as one of them are such
-processes, as is CI's test service, which is granted both. A derivation
-that sets `__noChroot` is refused under `sandbox = true`, as upstream
-refuses it, and under `relaxed` runs as a slot like every other, for a
-build that asks to be outside the sandbox is still not to run as the
-service.
+processes, as is the service `nova-nix daemon install` registers, whose
+account the install grants both and whose token keeps them, and CI's test
+service, which is granted both. A derivation that sets `__noChroot` is
+refused under `sandbox = true`, as upstream refuses it, and under `relaxed`
+runs as a slot like every other, for a build that asks to be outside the
+sandbox is still not to run as the service.
 
-Such a process builds a program as itself only where its own configuration
-sets `build-users-group` to nothing (`nix.conf`, `NIX_CONFIG` or its own
-command line), as upstream's root builds with the setting empty. There is
-then no account to sandbox a build in, so `sandbox = true` finds the
-sandbox unavailable, and `sandbox-fallback` says whether the build runs
-without one after a warning or fails. A daemon's client never sets the
-group: a Windows client does not send `build-users-group`, and a daemon on
-Windows ignores one a client sends, trusted or not, with a warning, where
-upstream applies a trusted client's, so that no client changes who builds
-or points the pool at other accounts
-([Windows](../concepts/upstream-differences.md#windows) in the departures from upstream). A group that
-does not exist, has no members or has none that is a build account fails
-the build, naming the privileges and the two ways out: `nova-nix daemon
-install` makes the accounts, and `build-users-group =` in `nix.conf` builds
-as this account.
+Such a process that is not a service builds a program as itself only where
+its own configuration sets `build-users-group` to nothing (`nix.conf`,
+`NIX_CONFIG` or its own command line), as upstream's root builds with the
+setting empty. There is then no account to sandbox a build in, so
+`sandbox = true` finds the sandbox unavailable, and `sandbox-fallback` says
+whether the build runs without one after a warning or fails. A daemon's
+client never sets the group: a Windows client does not send
+`build-users-group`, and a daemon on Windows ignores one a client sends,
+trusted or not, with a warning, where upstream applies a trusted client's,
+so that no client changes who builds or points the pool at other accounts
+([Windows](../concepts/upstream-differences.md#windows) in the departures
+from upstream). A group that does not exist, has no members or has none that
+is a build account fails the build, naming the privileges and `nova-nix
+daemon install`, which makes the accounts.
+
+A daemon that runs as a service and holds both privileges builds a program
+only as a slot, where upstream's daemon, as root with the setting empty,
+builds as root. The service's own account holds the store and both
+privileges, and its token is at the integrity level of the service, so a
+builder that ran as that account could open the service's process or
+duplicate its token and reach `SeAssignPrimaryTokenPrivilege`, which starts
+a process as any account. So where the service's own configuration sets
+`build-users-group` to nothing, the service runs no program for any client,
+one it trusts included, and the refusal says the service builds only as
+build accounts and names the setting. A client it trusts has every builtin
+run, `builtin:unpack` and `builtin:fetchzip` included, and a client it does
+not trust has the builtins that decode nothing a client supplies run, and no
+other. The refusal offers no build as the service's own account.
+
+A service that holds `SeAssignPrimaryTokenPrivilege` can start a process
+under any token it can obtain, so a compromised service can reach SYSTEM by
+known local techniques. Upstream's daemon runs as root and has the same
+reach. A builtin runs inside the service process, which holds both
+privileges, for every client it serves, one it does not trust included, so
+a flaw in the code of a builtin that decodes what a client supplies would
+run with them. Running a builtin as a slot, as upstream runs one as a build
+user, is the planned remedy.
+
+Windows starts a service only while its account holds each privilege the
+service's registration names as required. The registration the install
+makes names both beside `SeChangeNotifyPrivilege`, so a service whose
+account has had one taken back does not start at all: the Service Control
+Manager reports error 1297 and the event log shows it. That is the state
+`nova-nix daemon uninstall` leaves a service in where it fails after it took
+the privileges back, and the one an install's undo leaves where it fails
+after it registered the service. Running `nova-nix daemon uninstall` again
+removes the service, and `nova-nix daemon install` restores it.
+
+A registration an earlier release made names `SeChangeNotifyPrivilege`
+alone, and a list edited by hand can leave out both privileges, name one, or
+name others, such as `SeImpersonatePrivilege` or `SeDebugPrivilege`. Each
+starts, and the rule follows what the service's token holds, whatever its
+account holds in the policy. A token that holds both privileges builds a
+program only as a slot, whatever else it holds. A token that holds nothing
+besides `SeChangeNotifyPrivilege`, which is what an earlier release's
+registration leaves, has nothing a builder of the service's own account could
+take, so such a service builds as that account only where its own
+configuration sets `build-users-group` to nothing, and otherwise runs no
+program for any client, one it trusts included. A token that holds any other
+privilege, one of the two included, runs no program for any client, whatever
+its configuration says, since a builder of the service's own account could use
+the privilege. The refusal names `nova-nix daemon install`, and, where the
+token holds any, the privileges it holds besides `SeChangeNotifyPrivilege`. A
+client it trusts has every builtin run, and a client it does not trust has the
+builtins that decode nothing a client supplies run, and no other.
 
 A helper that is missing, cannot run or fails its probe fails the build
 with the reason, where a fallback would run the build with the service's
@@ -459,11 +542,13 @@ TrustedInstaller and has an access list, no other account is granted a
 right that changes it, and the service or a group its token holds may read
 and run it. A helper that fails the check is not probed or run, and the
 build fails with the reason. A builtin runs in the process itself and takes
-no slot. A process
-without the privileges builds as the user, after the warning `sandbox =
-true` gives or the refusal `sandbox-fallback = false` makes; there the
-helper is probed too, and the warning and the refusal name the missing
-privileges, not an unsupported platform.
+no slot. A process that does not hold both privileges builds as the user,
+after the warning `sandbox = true` gives or the refusal
+`sandbox-fallback = false` makes; there the helper is probed too, and the
+warning and the refusal name the missing privileges, not an unsupported
+platform. An elevated administrator's token holds
+`SeIncreaseQuotaPrivilege` and not the other, so a console of an
+administrator builds as the user.
 
 ### The pool
 
@@ -1041,6 +1126,20 @@ slot](#who-builds-as-a-slot)). An install makes:
   before its accounts, in one transaction, with the principals the socket
   driver allows, which the install reads and prints, and each object's
   access list lets the service read it.
+- **Two privileges for the service's account**, `SeAssignPrimaryTokenPrivilege`
+  and `SeIncreaseQuotaPrivilege`, set in the local security policy for the
+  account's SID, which Windows computes from the service's name, so the
+  grant needs no service to be registered. The service is registered with
+  both and `SeChangeNotifyPrivilege` as its required privileges, a list that
+  can only take privileges from a token, so the grant is what puts them
+  there. Only the privileges the account lacks are granted. They are the last
+  change an install makes to the build accounts, after every part that
+  confines a slot, so that the account never holds them while one is missing,
+  and the service's registration and its Event Log source follow. An undo takes
+  back only what the install granted. Where it takes the grant back and the
+  service stays registered with both privileges required, the service does not
+  start (error 1297) until `nova-nix daemon install` gives them back or
+  `nova-nix daemon uninstall` removes it.
 
 An install also gives back the slots a build set aside ([A slot set
 aside](#a-slot-set-aside)), which is no change to the machine to undo. The
@@ -1052,50 +1151,58 @@ It reads the network rule's filters the same way before it logs a slot of
 `nixbld` on ([The network rule](#the-network-rule)).
 
 Everything that refuses is found before the first change, and a step that
-fails undoes itself and each step before it, the last first, and the
-failure says what could not be undone. An install is refused on a Windows
-build older than 17763, that of Windows 10 version 1809 and Windows Server
-2019, the first whose rename and deletion can replace and remove a
-read-only file with its attribute left as it is; on a domain controller,
-whose accounts are the domain's; where Group Policy sets
+fails undoes itself and each step before it, the last first, and the failure
+says what could not be undone. An install is refused where the sandbox
+helper beside the executable is missing or an account other than
+administrators could change it, as the service runs every builder through it;
+on a Windows build older than 17763, that of Windows 10 version 1809 and
+Windows Server 2019, the first whose rename and deletion can replace and
+remove a read-only file with its attribute left as it is; on a domain
+controller, whose accounts are the domain's; where Group Policy sets
 `MachineLaunchRestriction` or `MachineAccessRestriction` under
-`HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DCOM`, which COM reads in
-place of the value under `Ole`, so that an entry there would deny the group
+`HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DCOM`, which COM reads in place
+of the value under `Ole`, so that an entry there would deny the group
 nothing; where a value under `Ole` is absent, or is not a security
-descriptor COM can use (a value of another type, a null or missing access list, an entry that does
-not hold `COM_RIGHTS_EXECUTE`, or the old format of entries, which holds that
-right alone and cannot be mixed with the new); where the Base Filtering
-Engine, through which the filters are added, cannot be asked, who may open
-the socket driver cannot be read where the filters are to be added, or an
-object under the rule's keys is not what an install makes; and where a group
-or an account of these names exists that nova-nix did not make: the comment is what says who made
-one, and the SID of each group and account is checked just before each
-change, so one that appears after the install looked is not taken for
-nova-nix's. An uninstall removes what an install that stopped left at the
-password file's temporary name, a file, a link or a directory, then the
-password file, before anything of the store changes: a file that cannot be
-removed stops the uninstall there, and the failure says which, and to close
-whatever holds it or remove it and run the uninstall again. A link or a
-directory holds no password, so one that cannot be removed is said and left,
-and the uninstall goes on. It then hands the store back,
-and then removes, for each pool, the entries, the COM entries, the accounts,
-the filters of the network rule and the rights, and last the groups, and
-leaves a group or an account of these names that nova-nix did not make. It is
-refused where the Base Filtering Engine cannot be asked and the group `nixbld`
-or an account of it is nova-nix's, since the filters are removed through it.
-It is refused too where the store it names has a directory that is not there
-or cannot be read and a group that an install made is still there (a domain
-controller has none), since nothing then shows whether the store still has
-entries for the group. It takes every right the group holds, those
-other parties gave it too, so that none stays on a group that is then deleted
-or kept, and carries on from where an earlier run stopped when it is run
-again; a failure once the hand back has begun says the store may have been
-handed back, in whole or in part, and to run the uninstall again. With no
-service and no `--store` the store is not known, so the password file is left
-in the store's state directory and the groups stay, with nothing of their
-own, since the store's directory and the paths registered in it may carry an
-entry for each, and the uninstall says so; a run that names the store hands
-it back, takes those entries off and deletes the groups.
+descriptor COM can use (a value of another type, a null or missing access
+list, an entry that does not hold `COM_RIGHTS_EXECUTE`, or the old format of
+entries, which holds that right alone and cannot be mixed with the new); where
+the Base Filtering Engine, through which the filters are added, cannot be
+asked, who may open the socket driver cannot be read where the filters are to
+be added, or an object under the rule's keys is not what an install makes; and
+where a group or an account of these names exists that nova-nix did not make:
+the comment is what says who made one, and the SID of each group and account
+is checked just before each change, so one that appears after the install
+looked is not taken for nova-nix's. An uninstall removes what an install that
+stopped left at the password file's temporary name, a file, a link or a
+directory, then the password file, before anything of the store changes: a
+file that cannot be removed stops the uninstall there, and the failure says
+which, and to close whatever holds it or remove it and run the uninstall
+again. A link or a directory holds no password, so one that cannot be removed
+is said and left, and the uninstall goes on. It then takes every right the
+policy holds for the service's account, those of other kinds too, which it
+finds by the SID the service's name gives, so that it does so where the
+service is already gone, and before the store is handed back and before any
+part that confines a slot is removed. The account is the one that SID names,
+which no uninstall deletes. It then hands the store back, and then removes,
+for each pool, the entries, the COM entries, the accounts, the filters of the
+network rule and the rights, and last the groups, and leaves a group or an
+account of these names that nova-nix did not make. It is refused where the
+Base Filtering Engine cannot be asked and the group `nixbld` or an account of
+it is nova-nix's, since the filters are removed through it. It is refused too
+where the store it names has a directory that is not there or cannot be read
+and a group that an install made is still there (a domain controller has
+none), since nothing then shows whether the store still has entries for the
+group. It takes every right the group holds, those other parties gave it too,
+so that none stays on a group that is then deleted or kept, and carries on
+from where an earlier run stopped when it is run again; a failure once the
+hand back has begun says the store may have been handed back, in whole or in
+part, and to run the uninstall again, and the service does not start
+meanwhile, since its account no longer holds the privileges it starts with.
+With no service and no `--store` the store is not known, so the password file
+is left in the store's state directory and the groups stay, with nothing of
+their own, since the store's directory and the paths registered in it may
+carry an entry for each, and the uninstall says so; a run that names the store
+hands it back, takes those entries off and deletes the groups.
 
 ## The network rule
 
@@ -1242,11 +1349,30 @@ Rejected:
 
 ## What is open
 
-The service `daemon install` registers keeps `SeChangeNotifyPrivilege`
-alone, so a shipped install still builds as the user and not as a slot: the
-path above runs only in a process that holds both privileges, which CI's
-test service does, and SYSTEM, LocalService and NetworkService do. The
-install is not to grant them until the gaps below are closed:
+The install grants the service's account both privileges, so a shipped
+install builds as a slot, and the gaps below are open in it:
+
+- **A builtin runs inside the service process, which holds both
+  privileges.** A fetch that is not unpacked and `builtin:buildenv` run there
+  for every client the service serves, one it does not trust included, and so
+  do `builtin:unpack`, `builtin:fetchzip` and a fetch that unpacks, which
+  decode what a client supplies, for a client it trusts. A flaw in one of them
+  would run with `SeAssignPrimaryTokenPrivilege` and `SeIncreaseQuotaPrivilege`.
+  Running a builtin as a slot is the planned remedy.
+
+- **The console host of a build runs as the service.** `conhost.exe`
+  starts as the account that owns the console, the helper's, which is the
+  service's, outside the build's job and the slot's logon, with a copy of
+  the token of the process that starts it and so the service's integrity
+  level. The helper has no console, so the one console host a build has is
+  the one the pseudoconsole's creation starts. It serves the builder, and
+  every process of the build shares its console, so what a build writes to
+  it and the console calls it makes reach it, and a flaw in its handling of
+  them would run as the service. The helper disables the two privileges
+  before it makes the pseudoconsole, so that host holds both disabled, as the
+  helper does while the builder runs. A privilege that is held and disabled
+  can be enabled by any code that runs in the process, so a flaw in that host
+  would still let its code enable them.
 
 - **A holder of an oplock can hold the service up for the bound, as often
   as it has nodes to hold.** Any local account can request a read-handle
@@ -1326,8 +1452,7 @@ install is not to grant them until the gaps below are closed:
 Not built: the daemon's serving a client it does not trust a program or a
 builtin that decodes data the client supplies, which it refuses on Windows
 whatever its builds run as; the probe that the service and its slots are
-there; a Windows test that pins the refusal under `sandbox-fallback =
-false`; and a build of nova-pkgs in the sandbox.
+there; and a build of nova-pkgs in the sandbox.
 
 Not designed:
 
