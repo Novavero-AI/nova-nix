@@ -7,7 +7,9 @@
 # copy writes with it, while a key file upstream's copy refuses is refused
 # in its words, and that nova-nix refuses in upstream's words to substitute
 # from the cache under a trusted key that does not read, or from a copy
-# whose narinfo has a Sig line that does not read.
+# whose narinfo has a Sig line that does not read, and that a path made
+# valid on its own from a copy where the NAR of a path it references does
+# not read is refused by both in upstream's words and status, from 2.34.0.
 #
 # nova-nix builds a derivation whose output references another's and pushes
 # the two-path closure to a directory, once uncompressed and once with zstd,
@@ -29,15 +31,16 @@
 # it, a secret key that does not read must be refused by upstream's
 # `nix key convert-secret-to-public` and by nova-nix's alike.
 #
-# NOVA_NIX_BIN names the executable under test; nix-store and nix come from
-# PATH.  The secret keys stay in their files and are never printed.
+# NOVA_NIX_BIN names the executable under test; nix-store, nix-instantiate
+# and nix come from PATH.  The secret keys stay in their files and are never
+# printed.
 #
 # No set -e: each step's failure is reported with what it printed.
 set -uo pipefail
 
 novaBin=${NOVA_NIX_BIN:?set NOVA_NIX_BIN to the nova-nix executable}
 repoRoot=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-for tool in nix-store nix; do
+for tool in nix-store nix-instantiate nix; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "$tool is not on PATH; this script needs a real Nix to compare with, substitute with and copy with" >&2
     exit 1
@@ -345,6 +348,42 @@ if upstreamAtLeast 2.34.0; then
     fail "nova-nix built the closure rather than substitute it from the cache after the one whose narinfo has a Sig line that does not read" "$scratch/nova-unread-sig-then.log"
   fi
   printf "  ok    a Sig line that does not read, with a cache after it: both substitute from that cache\n"
+fi
+
+# A path made valid on its own, as builtins.storePath makes it in an
+# evaluation that may write, from a copy of the uncompressed cache where
+# the NAR of the path it references does not read: the substitute for the
+# reference fails, which ends the path's substitution in words that name
+# its references, and the evaluation exits 1.  Upstream says first why the
+# reference's substitute failed, in words of its own, so the last line
+# alone is compared, without the indent a trace puts before it.
+# Releases before 2.34.0 say instead that the path does not exist and
+# cannot be created: the substitution records its failure without raising
+# it, and they raise only an error a goal raised.  So the row starts there.
+if upstreamAtLeast 2.34.0; then
+  cache=$scratch/cache-unread-dep
+  cp -R "$scratch/cache-none" "$cache"
+  chmod -R u+w "$cache"
+  depNar=$(sed -n 's/^URL: //p' "$cache/${dep%%-*}.narinfo")
+  [ -f "$cache/$depNar" ] || fail "the narinfo of $dep names no NAR in the cache" "$cache/${dep%%-*}.narinfo"
+  printf 'not a NAR' >"$cache/$depNar"
+  chmod -R a-w "$cache"
+  storePathExpr="builtins.storePath \"/nix/store/$top\""
+  unrealised="error: some references of path '/nix/store/$top' could not be realised"
+  nix-instantiate --store "$scratch/upstream-unread-dep" \
+    --option substituters "file://$cache" \
+    --option trusted-public-keys "$(cat "$scratch/keys/signing-public")" \
+    --option require-sigs true \
+    --eval --read-write-mode -E "$storePathExpr" >/dev/null 2>"$scratch/upstream-unread-dep.log"
+  upstreamStatus=$?
+  [ "$upstreamStatus" -eq 1 ] && [ "$(tail -n1 "$scratch/upstream-unread-dep.log" | sed 's/^ *//')" = "$unrealised" ] ||
+    fail "upstream refused $top, whose reference's NAR does not read, for another reason (exit $upstreamStatus)" "$scratch/upstream-unread-dep.log"
+  NIX_CONFIG=$(printf 'substituters = file://%s\ntrusted-public-keys = %s\n' "$cache" "$(cat "$scratch/keys/signing-public")") \
+    "$novaBin" eval --store "$scratch/nova-unread-dep" --read-write-mode --expr "$storePathExpr" >/dev/null 2>"$scratch/nova-unread-dep.log"
+  novaStatus=$?
+  [ "$novaStatus" -eq 1 ] && [ "$(tail -n1 "$scratch/nova-unread-dep.log" | sed 's/^ *//')" = "$unrealised" ] ||
+    fail "nova-nix refused $top, whose reference's NAR does not read, otherwise than upstream (exit $novaStatus)" "$scratch/nova-unread-dep.log"
+  printf "  ok    a path whose reference's NAR does not read: refused by both for its references, in upstream's words, exiting 1\n"
 fi
 
 # A secret key whose base64 holds a character outside it is refused by

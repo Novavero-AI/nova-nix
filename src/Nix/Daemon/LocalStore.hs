@@ -656,9 +656,10 @@ ensurePath working path = (>>= either (Left . daemonError . snd) (const (Right (
 -- | How making a path valid ends ('Nix.Builder.ensurePath'), as
 -- upstream's goal for substituting it ends: valid already, or
 -- substituted; or failed, with the kind of failure and upstream's
--- message, no cache holding the path or something it references.  A
--- cache that cannot be asked ends the whole call, as upstream's goal
--- throws then.
+-- message: no cache supplying the path, or something it references that
+-- could not be substituted, whether no cache supplied it or its
+-- substitute failed.  A cache that cannot be asked ends the whole call,
+-- as upstream's goal throws then.
 pathOutcome :: Working -> StorePath -> IO (Either DaemonError (Either (Proto.FailureStatus, Text) Proto.SuccessStatus))
 pathOutcome (Working config store) path =
   reading (Builder.ensurePath config store path) <&> \case

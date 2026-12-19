@@ -212,6 +212,7 @@ import Nix.Builder
     defaultBuildConfig,
     endingOfStatus,
     endingText,
+    ensurePath,
     execWrapperConfig,
     execWrapperFor,
     fetchUrlsFromEnv,
@@ -10288,6 +10289,25 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
                 "outcome, registration and requests"
                 ((Realise.ClosureComplete, [(True, [])]), [[narInfoRequest dep, narRequest dep], [narInfoRequest dep, narRequest dep]])
                 result,
+          -- The goal for a path ends once the substitute for a path it
+          -- references fails, in words that name its references, as where
+          -- no cache holds a path it references; a path whose own
+          -- substitute fails has no substituter.
+          runTestM "a path whose reference's NAR fails cannot be ensured for its references, as one whose reference no cache holds, and the reference has no substituter" $ do
+            let narFailing target _
+                  | target == narRequest dep = Send (httpResponse "501 Not Implemented" "")
+                  | otherwise = withDep target
+                holed target _
+                  | target == narInfoRequest dep = notFound
+                  | otherwise = withDep target
+                ensured config store path = either (Left . Realise.ensureFailureMessage) Right <$> ensurePath config store path
+                unrealised path = Left ("some references of path '" <> storePathToText defaultStoreDir path <> "' could not be realised")
+                unsubstitutable path = Left ("path '" <> storePathToText defaultStoreDir path <> "' is required, but there is no substituter that can build it")
+            (failed, _) <- substitutedFrom "reference-failed" key [narFailing] (\config store -> traverse (ensured config store) [top, dep])
+            (lacking, _) <- substitutedFrom "reference-lacking" key [holed] (\config store -> ensured config store top)
+            pure $
+              assertEqual "a path whose reference's NAR fails, then the reference" [unrealised top, unsubstitutable dep] failed
+                `andThen` assertEqual "a path whose reference no cache holds" (unrealised top) lacking,
           runTestM "a closure of four paths requests each narinfo once" $ do
             ((outcome, paths), seen) <- substitutedFrom "narinfo-once" key [const . links] (substitutedClosure (take 1 chain) chain)
             pure $

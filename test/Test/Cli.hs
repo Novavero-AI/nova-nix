@@ -1818,12 +1818,21 @@ testEnsurePathCLI = do
   absent <- either (fail . show) pure (makeFixedOutputPath "ensure-absent" "sha256" FlatIngestion (sha256Digest "no cache holds this\n"))
   cached <- either (fail . show) pure (makeFixedOutputPath "ensure-cached" "sha256" FlatIngestion (sha256Digest cachedBytes))
   (trustedKey, cachedNarInfo) <- either fail pure (signedTestNarInfo cached [] "nar/cached.nar" cachedNar)
+  let referrer = StorePath (T.replicate 32 "r") "ensure-referrer"
+  (_, referrerNarInfo) <- either fail pure (signedTestNarInfo referrer [cached] "nar/referrer.nar" (NAR.serialise (NAR.NarRegular False "references a path\n")))
   let route target _
         | target == "/" <> TE.encodeUtf8 (spHash cached) <> ".narinfo" = Send (httpResponse "200 OK" (TE.encodeUtf8 cachedNarInfo))
         | target == "/nar/cached.nar" = Send (httpResponse "200 OK" cachedNar)
         | otherwise = Send (httpResponse "404 Not Found" "missing")
+      -- The cache holds the referrer too, and fails to deliver the NAR of
+      -- the path it references.
+      referenceFailing target requests
+        | target == "/" <> TE.encodeUtf8 (spHash referrer) <> ".narinfo" = Send (httpResponse "200 OK" (TE.encodeUtf8 referrerNarInfo))
+        | target == "/nar/cached.nar" = Send (httpResponse "501 Not Implemented" "")
+        | otherwise = route target requests
       cacheFlags base = ["--substituter", T.unpack base, "--trusted-key", T.unpack trustedKey]
       unobtainable = "error: path '" <> storePathToText defaultStoreDir absent <> "' is required, but there is no substituter that can build it"
+      unrealised = "error: some references of path '" <> storePathToText defaultStoreDir referrer <> "' could not be realised"
       refusedAbsent run@(code, _, err) = case lastLineOf err of
         Just line | code == ExitFailure 1, line == unobtainable -> Pass
         _ -> Fail (outcome run)
@@ -1843,6 +1852,7 @@ testEnsurePathCLI = do
             traverse
               (\(store, source) -> evalIn store ("--read-write-mode" : cacheFlags base) (readThrough source))
               [("substituted-by-storepath", storePathOf cached), ("substituted-by-appendcontext", appending cached)]
+        referenceFailedRun <- withBinaryCache referenceFailing $ \base _ -> evalIn "reference-failed" ("--read-write-mode" : cacheFlags base) (storePathOf referrer)
         sequence
           [ runTest "eval --read-write-mode fails storePath of a path no cache holds during evaluation, in upstream's words" (refusedAbsent storedRun),
             runTest "eval --read-write-mode fails appendContext naming a path no cache holds during evaluation, in upstream's words" (refusedAbsent appendedRun),
@@ -1860,7 +1870,11 @@ testEnsurePathCLI = do
             runTest "eval --read-write-mode substitutes the path storePath and appendContext name from a cache before they return" $
               if map (\(_, out, _) -> printed out) substitutedRuns == replicate 2 (Just "\"held by a cache\\n\"")
                 then Pass
-                else Fail (T.intercalate "; " (map outcome substitutedRuns))
+                else Fail (T.intercalate "; " (map outcome substitutedRuns)),
+            runTest "eval --read-write-mode fails storePath of a path whose reference's NAR the cache fails to deliver, in upstream's words for references that could not be realised" $
+              case referenceFailedRun of
+                (ExitFailure 1, _, err) | lastLineOf err == Just unrealised -> Pass
+                run -> Fail (outcome run)
           ]
     )
 

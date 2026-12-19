@@ -2858,7 +2858,7 @@ testDaemonBuilds = withTestShell $ \shell -> do
           withServedStore $ \root _ served _ _ -> do
             let cache = root </> "cache"
                 url = directoryUrl cache
-            holdInFileCache cache cachedPath >>= \case
+            holdInFileCache cache cachedPath [] >>= \case
               Left err -> pure (Fail ("the cache could not be written: " <> T.pack err))
               Right publicKey -> do
                 let config = buildableConfig {ncSubstituters = [url], ncTrustedPublicKeys = [publicKey]}
@@ -2872,6 +2872,30 @@ testDaemonBuilds = withTestShell $ \shell -> do
                     "substituted, then its info"
                     (Right (([Proto.StderrStartActivity substituted, Proto.StderrStopActivity (Proto.ActivityId 1)], True), ([], Just (sha256Digest (servedNar cachedPath)))))
                     (decodeWhole ((,) <$> workThenReply Wire.getBool <*> workThenReply infoReply) reply),
+        -- The substitution of a path ends once the substitute for a path
+        -- it references fails, in words that name its references, and
+        -- neither path is made valid.
+        runTestM "a path whose reference's NAR in a file:// cache does not read is refused through the daemon, ensured or realised, for references that could not be realised" $
+          withServedStore $ \root store served _ _ -> do
+            let cache = root </> "cache"
+                message = "some references of path '" <> pathOnWire referrerPath <> "' could not be realised"
+                refusal = msgError message
+            held <- (*>) <$> holdInFileCache cache cachedPath [] <*> holdInFileCache cache referrerPath [cachedPath]
+            case held of
+              Left err -> pure (Fail ("the cache could not be written: " <> T.pack err))
+              Right publicKey -> do
+                BS.writeFile (cache </> cachedNarFile cachedPath) "not a NAR"
+                let config = buildableConfig {ncSubstituters = [directoryUrl cache], ncTrustedPublicKeys = [publicKey]}
+                (_, ensured) <- serveAdding served config Proto.Trusted [reqPath 10 referrerPath]
+                (_, realised) <- serveAdding served config Proto.Trusted [le64 46 <> wstrs [pathOnWire referrerPath] <> le64 0]
+                valid <- traverse (isValid store) [cachedPath, referrerPath]
+                pure $
+                  assertEqual "ensured" refusal (BS.takeEnd (BS.length refusal) ensured)
+                    `andThen` assertEqual
+                      "realised"
+                      (Right [Proto.KeyedBuildResult (Proto.DerivedOpaque referrerPath) (Proto.BuildResult (Proto.Failed (Proto.Failure Proto.DependencyFailed message False)) 0 0 0 Nothing Nothing)])
+                      (snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) realised)
+                    `andThen` assertEqual "valid" [False, False] valid,
         -- Upstream's store reads require-sigs as it opens, before a
         -- client's settings arrive, so the daemon's setting holds a
         -- substitution to a signature whatever a trusted client sets.
@@ -2880,7 +2904,7 @@ testDaemonBuilds = withTestShell $ \shell -> do
             let cache = root </> "cache"
                 config = buildableConfig {ncSubstituters = [directoryUrl cache]}
                 refusal = msgError ("path '" <> pathOnWire cachedPath <> "' is required, but there is no substituter that can build it")
-            holdInFileCache cache cachedPath >>= \case
+            holdInFileCache cache cachedPath [] >>= \case
               Left err -> pure (Fail ("the cache could not be written: " <> T.pack err))
               Right _ -> do
                 (_, reply) <- serveAdding served config Proto.Trusted [setOptionsAt 3 [("require-sigs", "false")], reqPath 10 cachedPath]
@@ -2890,7 +2914,7 @@ testDaemonBuilds = withTestShell $ \shell -> do
           withServedStore $ \root store served _ _ -> do
             let cache = root </> "cache"
                 config = buildableConfig {ncSubstituters = [directoryUrl cache], ncRequireSigs = False}
-            holdInFileCache cache cachedPath >>= \case
+            holdInFileCache cache cachedPath [] >>= \case
               Left err -> pure (Fail ("the cache could not be written: " <> T.pack err))
               Right _ -> do
                 (_, reply) <- serveAdding served config Proto.Trusted [setOptionsAt 3 [("require-sigs", "true")], reqPath 10 cachedPath]
@@ -3069,7 +3093,7 @@ withCachedDerivation shell adjust body =
   withServedStore $ \root store served _ _ -> do
     let cache = root </> "cache"
     holdDerivation (stDB store) (stDir store) builtDrvPath (mkTestBuildDrv shell cachedPath "exit 1")
-    holdInFileCache cache cachedPath >>= \case
+    holdInFileCache cache cachedPath [] >>= \case
       Left err -> pure (Fail ("the cache could not be written: " <> T.pack err))
       Right publicKey -> do
         let config = adjust buildableConfig {ncSubstituters = [directoryUrl cache], ncTrustedPublicKeys = [publicKey]}
@@ -3123,20 +3147,29 @@ fixedBuilt drv =
 cachedPath :: StorePath
 cachedPath = StorePath "0000000000000000000000000000000d" "cached"
 
+-- | A path a daemon test substitutes from a file:// cache that holds it
+-- referencing 'cachedPath'.
+referrerPath :: StorePath
+referrerPath = StorePath "0000000000000000000000000000000k" "referrer"
+
 -- | Write a file:// cache holding a path, uncompressed, as the NAR
--- 'servedNar' gives it, with its narinfo signed by 'sigTestKeyText': the
--- public key that verifies it, or why it could not be signed.
-holdInFileCache :: FilePath -> StorePath -> IO (Either String Text)
-holdInFileCache cache path = case signedTestNarInfo path [] (T.pack narFile) (servedNar path) of
+-- 'servedNar' gives it, with its narinfo, naming the references given,
+-- signed by 'sigTestKeyText': the public key that verifies it, or why it
+-- could not be signed.
+holdInFileCache :: FilePath -> StorePath -> [StorePath] -> IO (Either String Text)
+holdInFileCache cache path references = case signedTestNarInfo path references (T.pack (cachedNarFile path)) (servedNar path) of
   Left err -> pure (Left err)
   Right (publicKey, narInfo) -> do
     Dir.createDirectoryIfMissing True (cache </> "nar")
     BS.writeFile (cache </> cacheInfoFileName) cacheInfoText
     BS.writeFile (cache </> T.unpack (spHash path) <> ".narinfo") (TE.encodeUtf8 narInfo)
-    BS.writeFile (cache </> narFile) (servedNar path)
+    BS.writeFile (cache </> cachedNarFile path) (servedNar path)
     pure (Right publicKey)
-  where
-    narFile = "nar/" <> T.unpack (spName path) <> ".nar"
+
+-- | Where a cache 'holdInFileCache' writes keeps a path's NAR, relative to
+-- the cache's directory, as the path's narinfo names it.
+cachedNarFile :: StorePath -> FilePath
+cachedNarFile path = "nar/" <> T.unpack (spName path) <> ".nar"
 
 -- | Machine defaults a served store's builds fall back on, the same on
 -- every machine: one core, no extra platforms, no sandbox helper or

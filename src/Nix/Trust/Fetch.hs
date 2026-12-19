@@ -92,5 +92,11 @@ substitutionStop :: StorePath -> ClosureOutcome -> Either Text ()
 substitutionStop _ ClosureComplete = Right ()
 substitutionStop _ ClosureUnavailable = Right ()
 substitutionStop _ ClosureIncomplete = Right ()
-substitutionStop output ClosureFailed = Left ("a substitute for '" <> storePathToText defaultStoreDir output <> "' or a path it references failed")
+substitutionStop output ClosureFailed = Left (substituteFailed output)
+substitutionStop output ClosureReferenceFailed = Left (substituteFailed output)
 substitutionStop _ (ClosureQueryFailed failure) = Left failure
+
+-- | The words a run stops with when the substitute for an input, or for a
+-- path it references, failed.
+substituteFailed :: StorePath -> Text
+substituteFailed output = "a substitute for '" <> storePathToText defaultStoreDir output <> "' or a path it references failed"
