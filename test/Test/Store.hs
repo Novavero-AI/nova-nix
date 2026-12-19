@@ -5014,38 +5014,59 @@ testStoreGC = do
               assertEqual "stopped after the first of the cycle" (Right [pathFile dev]) (gcrDeleted <$> limited)
                 `andThen` assertEqual "no row stands, and only the other's tree" ([], [False, True]) standing
                 `andThen` assertEqual "the next collection removes that tree" [pathFile out] (gcrDeleted rest),
-          -- A sweep meets a failure to read the disk where it removes a
-          -- tree, and goes no further: what it had removed stays removed,
-          -- the path it was in has lost its row and keeps its tree, which
-          -- the next collection removes, and the paths after it are as
-          -- they were.  Skipped where a directory without read permission
-          -- can still be listed (as root, or on Windows).
-          runTestM "a sweep that cannot list a dead tree stops there, leaving the rows and trees of the dead paths after it" $ do
-            let before = StorePath (T.replicate 32 "g") "gc-io-before"
-                blocked = StorePath (T.replicate 32 "h") "gc-io-blocked"
-                after = StorePath (T.replicate 32 "i") "gc-io-after"
-                locked = pathFile blocked </> "locked"
-                listable = Dir.setOwnerReadable True (Dir.setOwnerSearchable True (Dir.setOwnerWritable True Dir.emptyPermissions))
-                standing sp = (,) <$> isValid store sp <*> Dir.doesPathExist (pathFile sp)
-            mapM_ (uncurry plant) [(before, "b"), (blocked, "x"), (after, "a")]
-            createDirectoryIfMissing True locked
-            BS.writeFile (locked </> "file") "f"
-            registerPaths (stDB store) [PathRegistration sp "sha256:x" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow | sp <- [before, blocked, after]]
-            -- The directory is listable again however the checks end, and
-            -- what they left is collected, so no later test sees it.
-            ( do
-                Dir.setPermissions locked Dir.emptyPermissions
-                probe <- try (Dir.listDirectory locked) :: IO (Either IOException [FilePath])
-                case probe of
-                  Right _ -> Pass <$ putStrLn "  SKIP  a directory without read permission can be listed here"
-                  Left _ -> do
+          -- A sweep meets a failure where it removes a tree, and goes no
+          -- further: what it had removed stays removed, the path it was in
+          -- has lost its row and keeps its tree, which the next collection
+          -- removes, and the paths after it are as they were.  A removal
+          -- makes any directory of the store's user's its own to empty, so
+          -- a file its owner may not remove stands in for a node the
+          -- service may not, which no test can make otherwise; macOS lets
+          -- an owner set one.
+          runTestM "a sweep that cannot remove a dead tree stops there, leaving the rows and trees of the dead paths after it" $
+            if SI.os /= "darwin"
+              then pure Pass
+              else do
+                let before = StorePath (T.replicate 32 "g") "gc-io-before"
+                    blocked = StorePath (T.replicate 32 "h") "gc-io-blocked"
+                    after = StorePath (T.replicate 32 "i") "gc-io-after"
+                    stuck = pathFile blocked </> "stuck" </> "file"
+                    standing sp = (,) <$> isValid store sp <*> Dir.doesPathExist (pathFile sp)
+                mapM_ (uncurry plant) [(before, "b"), (blocked, "x"), (after, "a")]
+                createDirectoryIfMissing True (takeDirectory stuck)
+                BS.writeFile stuck "f"
+                registerPaths (stDB store) [PathRegistration sp "sha256:x" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow | sp <- [before, blocked, after]]
+                -- The file may be removed again however the checks end, and
+                -- what they left is collected, so no later test sees it.
+                ( do
+                    Proc.callProcess "chflags" ["uchg", stuck]
                     outcome <- try (collectGarbage store Set.empty) :: IO (Either IOException (Either Text GcResults))
                     afterwards <- traverse standing [before, blocked, after]
                     pure $
                       assertEqual "the sweep failed on the disk" True (either (const True) (const False) outcome)
                         `andThen` assertEqual "the path before: gone with its tree; the path it stopped in: row gone, tree there; the path after: as it was" [(False, False), (False, True), (True, True)] afterwards
+                  )
+                  `finally` (Proc.readProcessWithExitCode "chflags" ["nouchg", stuck] "" *> void collect),
+          -- A collection gives a directory its owner may not read its
+          -- owner's access to empty it, as upstream's does, so a dead path
+          -- holding one goes with its bytes counted.  Root may read it
+          -- anyway, which changes nothing here.
+          runTestM "a dead path holding a directory its owner may not read is collected, its bytes counted" $ do
+            let shut = StorePath (T.replicate 32 "j") "gc-shut"
+                closed = pathFile shut </> "closed"
+                listable = Dir.setOwnerReadable True (Dir.setOwnerSearchable True (Dir.setOwnerWritable True Dir.emptyPermissions))
+            plant shut "data"
+            createDirectoryIfMissing True closed
+            BS.writeFile (closed </> "file") "inside"
+            registerPaths (stDB store) [PathRegistration shut "sha256:x" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow]
+            -- The directory is open again however the checks end, and what
+            -- they left is collected, so no later test sees it.
+            ( do
+                Dir.setPermissions closed Dir.emptyPermissions
+                results <- collect
+                gone <- not <$> Dir.doesPathExist (pathFile shut)
+                pure (assertEqual "what was deleted, the bytes freed, and the tree gone" ([pathFile shut], 10, True) (gcrDeleted results, gcrBytesFreed results, gone))
               )
-              `finally` (Dir.setPermissions locked listable *> void collect),
+              `finally` (Dir.doesPathExist closed >>= \there -> when there (Dir.setPermissions closed listable) *> void collect),
           -- Every entry that is not live goes, a dead path's lock file
           -- with it; a live path's lock file is the one lock file the
           -- protocol keeps, and it goes once the path does.

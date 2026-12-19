@@ -249,7 +249,9 @@ library
     , data-default-class  >= 0.2 && < 0.3
     -- 1.3.9 is the first whose removePathForcibly works relative to each
     -- directory's descriptor and never follows a link, which removing a
-    -- sandbox's chroot relies on.
+    -- NAR's staging directory and the evaluator's scratch directories,
+    -- trees that hold the links a NAR or an unpacked archive wrote,
+    -- relies on.
     , directory           >= 1.3.9 && < 1.4
     , filepath            >= 1.4.100 && < 1.6
     -- 0.7.14 is the first that exports redactHeaders, which hides a
@@ -306,9 +308,11 @@ library
   -- close-on-exec on POSIX (Nix.Builder.Log), creating a store or build
   -- directory with its mode on POSIX, and on Windows raising a failure to
   -- create one as the IOError base raises (Nix.Store.Access), a
-  -- registered path's modes, times and owner (Nix.Store.Metadata), a
-  -- develop shell's temporary files, environment and exec on POSIX, and on
-  -- Windows its start as a child with Ctrl+C and Ctrl+Break held meanwhile
+  -- registered path's modes, times and owner (Nix.Store.Metadata), the
+  -- removal of a tree through directory descriptors on POSIX
+  -- (Nix.Store.PosixTree), a develop shell's temporary files,
+  -- environment and exec on POSIX, and on Windows its start as a child
+  -- with Ctrl+C and Ctrl+Break held meanwhile
   -- (Nix.Develop.Shell; cbits/nn_console.c), a build user's lookup, lock
   -- file and files (Nix.Builder.BuildUser), and on Windows the daemon's
   -- named pipe and the accounts its clients are named by
@@ -356,9 +360,16 @@ library
   else
     build-depends:
         unix              >= 2.8.8 && < 2.9
-    -- The daemon's Unix socket on POSIX, made, bound, connected and read, where Nix.Daemon.Pipe serves on Windows.
+    -- The daemon's Unix socket on POSIX, made, bound, connected and read,
+    -- where Nix.Daemon.Pipe serves on Windows, and the removal of a tree
+    -- through one directory's descriptor at a time, where Nix.Store.NodeTree
+    -- removes one on Windows, with the calls on a directory's entries
+    -- cbits/nn_tree.c makes.
     other-modules:
         Nix.Daemon.Socket
+        Nix.Store.PosixTree
+    c-sources:
+        cbits/nn_tree.c
 
   c-sources:
     cbits/nn_symbol.c
@@ -588,6 +599,7 @@ test-suite nova-nix-test
     Test.StoreChoice
     Test.Substituter
     Test.SyscallFilter
+    Test.TreeRemoval
     Test.TreeWalk
     Test.Trust
     Test.WindowsSandbox
