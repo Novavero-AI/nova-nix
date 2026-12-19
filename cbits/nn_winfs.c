@@ -26,12 +26,14 @@
 /* The file information classes that winternl.h does not list:
  * FileCaseSensitiveInformation, which older SDK and MinGW headers lack with
  * its flag, FileRenameInformation, which renames, FileRenameInformationEx,
- * which renames with flags, and FileIdInfo of GetFileInformationByHandleEx,
- * whose enumeration the headers give only for newer Windows versions.  The
- * values are fixed ABI, defined locally. */
+ * which renames with flags, FileLinkInformation, which gives a file another
+ * name, and FileIdInfo of GetFileInformationByHandleEx, whose enumeration
+ * the headers give only for newer Windows versions.  The values are fixed
+ * ABI, defined locally. */
 enum {
   NN_FILE_CASE_SENSITIVE_INFORMATION = 71,
   NN_FILE_RENAME_INFORMATION = 10,
+  NN_FILE_LINK_INFORMATION = 11,
   NN_FILE_RENAME_INFORMATION_EX = 65,
   NN_FILE_ID_INFO = 18
 };
@@ -2100,12 +2102,13 @@ set_information_held(void *node, FILE_INFO_BY_HANDLE_CLASS information_class,
 #define NN_FILE_RENAME_POSIX_SEMANTICS 0x00000002UL
 #define NN_FILE_RENAME_IGNORE_READONLY_ATTRIBUTE 0x00000040UL
 
-/* The argument NtSetInformationFile takes to rename: the layout of both
- * FILE_RENAME_INFORMATION_EX, whose flags are the first field, and
- * FILE_RENAME_INFORMATION, whose first field is the one byte that says
- * whether an entry of the name is replaced, so that the same flags value
- * of 1 asks for that.  MinGW's headers have neither.  The name is taken
- * relative to root_directory. */
+/* The argument NtSetInformationFile takes to rename or to link: the layout
+ * of FILE_RENAME_INFORMATION_EX, whose flags are the first field, and of
+ * FILE_RENAME_INFORMATION and FILE_LINK_INFORMATION, whose first field is
+ * the one byte that says whether an entry of the name is replaced, so that
+ * the same flags value of 1 asks for that and 0 refuses a name that is
+ * taken.  MinGW's headers have none of them.  The name is taken relative to
+ * root_directory. */
 typedef struct nn_file_rename_information {
   ULONG flags;
   HANDLE root_directory;
@@ -2113,9 +2116,10 @@ typedef struct nn_file_rename_information {
   WCHAR file_name[1];
 } nn_file_rename_information;
 
-/* Rename the file the node is to the entry NAME of DIRECTORY with the
- * information class and flags given, which CALL names in a failure. */
-static unsigned long rename_with(void *node, void *directory,
+/* Give the file the node is the entry NAME of DIRECTORY, by a rename or by
+ * a new link as the information class says, with the flags given, which
+ * CALL names in a failure. */
+static unsigned long name_with(void *node, void *directory,
                                  const wchar_t *name, ULONG flags,
                                  ULONG information_class, const char *call,
                                  const char **failed) {
@@ -2170,19 +2174,25 @@ static unsigned long rename_with(void *node, void *directory,
 
 unsigned long nn_node_rename(void *node, void *directory, const wchar_t *name,
                              const char **failed) {
-  return rename_with(node, directory, name,
-                     NN_FILE_RENAME_REPLACE_IF_EXISTS |
-                         NN_FILE_RENAME_POSIX_SEMANTICS |
-                         NN_FILE_RENAME_IGNORE_READONLY_ATTRIBUTE,
-                     NN_FILE_RENAME_INFORMATION_EX,
-                     "NtSetInformationFile(FileRenameInformationEx)", failed);
+  return name_with(node, directory, name,
+                   NN_FILE_RENAME_REPLACE_IF_EXISTS |
+                       NN_FILE_RENAME_POSIX_SEMANTICS |
+                       NN_FILE_RENAME_IGNORE_READONLY_ATTRIBUTE,
+                   NN_FILE_RENAME_INFORMATION_EX,
+                   "NtSetInformationFile(FileRenameInformationEx)", failed);
 }
 
 unsigned long nn_node_rename_plain(void *node, void *directory,
                                    const wchar_t *name, const char **failed) {
-  return rename_with(node, directory, name, NN_FILE_RENAME_REPLACE_IF_EXISTS,
-                     NN_FILE_RENAME_INFORMATION,
-                     "NtSetInformationFile(FileRenameInformation)", failed);
+  return name_with(node, directory, name, NN_FILE_RENAME_REPLACE_IF_EXISTS,
+                   NN_FILE_RENAME_INFORMATION,
+                   "NtSetInformationFile(FileRenameInformation)", failed);
+}
+
+unsigned long nn_node_link(void *node, void *directory, const wchar_t *name,
+                           const char **failed) {
+  return name_with(node, directory, name, 0, NN_FILE_LINK_INFORMATION,
+                   "NtSetInformationFile(FileLinkInformation)", failed);
 }
 
 /* The class of SetFileInformationByHandle that takes a

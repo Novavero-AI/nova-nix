@@ -103,7 +103,7 @@ import Nix.Store.Node
     withReopenedNode,
     writeNodeBytes,
   )
-import Nix.Store.TreeWalk (Entry (..), Facts (..), Order (..), TreeKind (..), TreeOps (..), kindOfAttributes, walkTree)
+import Nix.Store.TreeWalk (Entry (..), Facts (..), Order (..), TreeKind (..), TreeOps (..), freesBytes, kindOfAttributes, walkTree)
 import Numeric (showHex)
 import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.IO.Error (isDoesNotExistError, isPermissionError)
@@ -318,9 +318,11 @@ removalAccess :: Word32
 removalAccess = accessDelete .|. accessReadAttributes
 
 -- | 'removeNodeTree', answering the bytes of the files it removed: each
--- file's size, read through its handle before it is deleted, counted once
--- for each name it is removed by.  A link counts for nothing, since its
--- size is not read from its handle.  A tree that is not there is 0 bytes.
+-- file's size, read through its handle before it is deleted, counted for a
+-- name it is removed by where the file has no more names than
+-- 'Nix.Store.TreeWalk.freesBytes' counts, so a file another path shares
+-- counts for nothing.  A link counts for nothing, since its size is not
+-- read from its handle.  A tree that is not there is 0 bytes.
 removeNodeTreeCounting :: FilePath -> IO Integer
 removeNodeTreeCounting root = do
   -- The sum is kept in a cell the walk's action adds to, which only this
@@ -328,7 +330,7 @@ removeNodeTreeCounting root = do
   -- stop, and no result stops this one.
   total <- newIORef 0
   let remove facts (Held path node _) = do
-        size <- if factKind facts == TreeFile then nodeSize path node else pure 0
+        size <- if factKind facts == TreeFile && freesBytes (factNames facts) then nodeSize path node else pure 0
         deleteNode path node
         modifyIORef' total (+ toInteger size)
         pure (Nothing :: Maybe ())

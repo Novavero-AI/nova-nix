@@ -89,6 +89,7 @@ import Nix.Store (AddressedPath (..), ArchiveEnd (..), NarFed (..), NarFeed, Nar
 import Nix.Store.Access (NamePrefix (..), createPrivateDirectory)
 import Nix.Store.Exclusive (openNewBinaryFile)
 import qualified Nix.Store.ExecBit as ExecBit
+import Nix.Store.Optimise (notYetValid, optimiseAdded, registerAdded)
 import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, storePathToFilePath, storePathToText)
 import Nix.Store.Refusal (StoreRefusal, refusedWhile, untracedRefusal)
 import Nix.Store.Tree (clearTree, removeTree, writeNewFile)
@@ -529,9 +530,14 @@ replacePath store sp write = do
 
 -- | Register a path, refused in upstream's words where the database
 -- refuses it: a reference that is not valid, or a derivation that does
--- not parse, which it raises as a user error.
+-- not parse, which it raises as a user error.  A path the registration
+-- adds is optimised once it is registered, where the store optimises what
+-- it adds ('optimiseAdded').
 registered :: Store -> PathRegistration -> IO (Either Text ())
-registered store registration = tryJust refusal (registerPath (stDB store) registration)
+registered store registration = do
+  added <- notYetValid store [registration]
+  outcome <- tryJust refusal (registerPath (stDB store) registration)
+  outcome <$ traverse_ (const (optimiseAdded store added)) outcome
   where
     refusal err
       | isUserError err = Just (T.pack (ioeGetErrorString err))
@@ -590,7 +596,7 @@ addTextToStore store name contents refs = runExceptT $ do
         liftIO (canonicalizeMetadata dest)
         when (isDerivation sp) (ExceptT (checkDerivationOutputs (stDir store) sp contents))
         reg <- liftIO (registrationFor store sp Nothing refs)
-        liftIO (registerPath (stDB store) reg {prContentAddress = contentAddressFromParts TextMethod sha256Algo digest})
+        liftIO (registerAdded store [reg {prContentAddress = contentAddressFromParts TextMethod sha256Algo digest}])
   pure sp
   where
     digest = sha256Digest contents

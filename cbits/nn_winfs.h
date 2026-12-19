@@ -280,9 +280,10 @@ unsigned long nn_account_is_administrator(const wchar_t *sid, int *member,
  * waiting for the holder to acknowledge it.  That is all it does, and only
  * for the open: a call on the handle that conflicts with the oplock, such
  * as a deletion (nn_node_delete, nn_node_delete_plain), a rename
- * (nn_node_rename, nn_node_rename_plain), a read (nn_node_read_into), a write
- * (nn_node_write), the deletion of a stream (nn_node_strip) or the setting
- * of a security descriptor (nn_node_set_security), may wait for the holder
+ * (nn_node_rename, nn_node_rename_plain), a link (nn_node_link), a read
+ * (nn_node_read_into), a write (nn_node_write), the deletion of a stream
+ * (nn_node_strip) or the setting of a security descriptor
+ * (nn_node_set_security), may wait for the holder
  * to acknowledge the break, and the system sets no limit to that wait.
  * Which of them do depends on the level of the oplock and on the call, so
  * each of these calls is bounded here whether or not it is known to wait:
@@ -409,6 +410,18 @@ unsigned long nn_node_rename(void *node, void *directory, const wchar_t *name,
  * refuses it. */
 unsigned long nn_node_rename_plain(void *node, void *directory,
                                    const wchar_t *name, const char **failed);
+
+/* Give the file whose handle is node, which was opened with
+ * FILE_WRITE_ATTRIBUTES, another name: the entry called name of the
+ * directory whose handle is directory, through the two handles and by no
+ * path, the hard link CreateHardLinkW makes.  An entry of that name is not
+ * replaced: the link is refused with ERROR_ALREADY_EXISTS.  A file with as
+ * many names as its volume allows refuses it with ERROR_TOO_MANY_LINKS, and
+ * a volume that has no hard links with ERROR_NOT_SUPPORTED or
+ * ERROR_INVALID_FUNCTION.  name is one name of the directory, under the rule
+ * of nn_node_entry: a path or a stream is ERROR_INVALID_NAME. */
+unsigned long nn_node_link(void *node, void *directory, const wchar_t *name,
+                           const char **failed);
 
 /* Delete the node, which was opened with DELETE, as a POSIX unlink does: the
  * name leaves its directory at once where every other process that holds

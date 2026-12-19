@@ -86,6 +86,7 @@ module Nix.Store.DB
 
     -- * Constants
     metaDirName,
+    linksDirName,
     dbFileName,
   )
 where
@@ -133,6 +134,12 @@ import System.FilePath (isAbsolute, takeDirectory, takeFileName, (</>))
 -- | Subdirectory under the store for metadata.
 metaDirName :: FilePath
 metaDirName = ".nova-nix"
+
+-- | Upstream's directory in the store that holds one name for each file
+-- content an optimisation linked, named for its NAR hash
+-- ("Nix.Store.Optimise").
+linksDirName :: FilePath
+linksDirName = ".links"
 
 -- | SQLite database filename.
 dbFileName :: FilePath
@@ -288,16 +295,19 @@ openStoreDB dir = do
   where
     dbPath = unStoreDir dir </> metaDirName </> dbFileName
 
--- | Create the store directory and its metadata subdirectory where
--- they are missing, with any missing parent of the store directory, as
--- 'createStateDirectory' creates them: on Windows the store directory
--- is open to whom 'Nix.Store.Access.StoreAccess' says, the metadata
--- directory to whom 'Nix.Store.Access.StateAccess' says, and a parent
--- this creates to whom 'Nix.Store.Access.ParentAccess' says.  A directory already
--- there keeps the access it has, and on Windows one another account
--- could change is refused before anything is created in it.
+-- | Create the store directory, its metadata subdirectory and its links
+-- directory ('linksDirName') where they are missing, with any missing
+-- parent of the store directory, as 'createStateDirectory' creates them:
+-- on Windows the store directory is open to whom
+-- 'Nix.Store.Access.StoreAccess' says, the metadata and links directories
+-- to whom 'Nix.Store.Access.StateAccess' says, so no build account can
+-- add a name to the links, and a parent this creates to whom
+-- 'Nix.Store.Access.ParentAccess' says.  A directory already there keeps
+-- the access it has, and on Windows one another account could change is
+-- refused before anything is created in it.  Upstream's local store makes
+-- its links directory as it opens, whether or not anything is linked.
 createStoreDirectories :: StoreDir -> IO ()
-createStoreDirectories dir = createStateDirectory (unStoreDir dir </> metaDirName)
+createStoreDirectories dir = traverse_ (createStateDirectory . (unStoreDir dir </>)) [metaDirName, linksDirName]
 
 -- | Set a connection to a store's database up: its pragmas and its
 -- tables, bringing a database an earlier nova-nix made up to the schema

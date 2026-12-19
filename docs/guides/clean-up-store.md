@@ -2,8 +2,8 @@
 
 The store keeps every path a build or a download made. `nova-nix store gc`
 deletes the paths nothing keeps. This page lists what keeps a path, frees the
-space of old builds and old profile generations, keeps a path you want, and
-deletes one path by name.
+space of old builds and old profile generations, shares the space of identical
+files, keeps a path you want, and deletes one path by name.
 
 ## What keeps a path
 
@@ -69,8 +69,10 @@ nova-nix store gc
 
 Progress goes to stderr: `finding garbage collector roots...`, then
 `deleting garbage...`, then a `deleting '/nix/store/NAME'` line for each entry,
-which names the path under `/nix/store` wherever the store keeps its files. The last
-line goes to stdout and has the form `N store paths deleted, X MiB freed`. `N`
+which names the path under `/nix/store` wherever the store keeps its files,
+then `deleting unused links...` and `note: hard linking is currently saving X`
+for the store's hard links (see the next section). The last line goes to stdout
+and has the form `N store paths deleted, X MiB freed`. `N`
 counts every entry removed from the store directory, a path's lock file
 included where it is beside the path. On Windows the lock files are in
 `.nova-nix\locks`, and a collection removes those of paths that are neither
@@ -90,6 +92,25 @@ node.
 A collection waits while another process has the store open. A daemon is the
 exception: where `nova-nix daemon` serves the store, a collection opened
 directly is refused, and the daemon collects, as the last section describes.
+
+## Share identical files
+
+Different store paths often hold files with the same bytes. `store optimise`
+replaces each such file by a hard link to one copy, as upstream's
+`nix-store --optimise` does, and says how much space that freed:
+
+```sh
+nova-nix store optimise
+```
+
+The copies have a name in the store's `.links` directory. A collection removes
+each one no store path uses any more, and a file another path still shares
+does not count toward the space a collection frees. To link the files of each
+path as it is added, turn on `auto-optimise-store` in `nix.conf`:
+
+```text
+auto-optimise-store = true
+```
 
 ## Keep a path
 

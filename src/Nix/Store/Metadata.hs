@@ -64,6 +64,7 @@ module Nix.Store.Metadata
   ( -- * Canonicalizing a tree
     canonicalizeMetadata,
     canonicalizeOutput,
+    whileEntriesChange,
 
     -- * Reading a node
     isPlainFile,
@@ -92,7 +93,7 @@ import qualified Nix.Store.ExecBit as ExecBit
 
 #if defined(mingw32_HOST_OS)
 
-import Control.Exception (bracket, throwIO, try)
+import Control.Exception (bracket, finally, throwIO, try)
 import Control.Monad (void)
 import Data.Bits (testBit, (.|.))
 import Data.Word (Word64)
@@ -133,6 +134,7 @@ import System.Win32.Time (FILETIME (..), getFileTime)
 
 #else
 
+import Control.Exception (finally)
 import Control.Monad (when)
 import Data.Bits (complement, testBit, (.&.), (.|.))
 import Data.Foldable (traverse_)
@@ -167,6 +169,7 @@ import System.Posix.Files
     modificationTime,
     ownerExecuteMode,
     ownerReadMode,
+    ownerWriteMode,
     setFileMode,
     setSymbolicLinkOwnerAndGroup,
     setSymbolicLinkTimesHiRes,
@@ -292,6 +295,16 @@ canonicalizeMetadata :: FilePath -> IO ()
 -- Windows, is not checked: its account is the service's own.
 canonicalizeOutput :: OutputOwner -> FilePath -> IO (Maybe FilePath)
 
+-- | Run an action that adds, removes or replaces an entry of a canonical
+-- directory of a store path, and make the directory canonical again once
+-- the action ends, however it ends: its mode and its modification time, as
+-- upstream gives a directory back after it has linked a file in it.  Its
+-- owner is left as it is, as upstream leaves it.  On POSIX the directory is
+-- given its owner's write for the action, which its canonical mode lacks;
+-- on Windows its access list lets the service change its entries already,
+-- and its time, which a change of its entries moves, is set back.
+whileEntriesChange :: FilePath -> IO a -> IO a
+
 -- | Whether a node is a regular file its owner may not execute, read
 -- without following a symlink: what upstream requires of an output with
 -- a flat hash, a node whose @lstat@ has @S_ISREG@ and no @S_IXUSR@.  On
@@ -412,6 +425,9 @@ isPlainFile path = do
 
 canonicalizeMetadata path = withValidPathDescriptors $ \descriptorFor ->
   void (walkNodeTree NodeFirst canonicalAccess (\facts held -> Nothing <$ canonicalizeHeld descriptorFor facts held) path)
+
+whileEntriesChange directory action =
+  action `finally` withNodeAtAs accessWriteAttributes directory (\node -> setNodeWriteTime directory node storeTicks)
 
 -- | What the walk that makes a path canonical opens each node for: to set
 -- its time and attributes, and its owner and DACL, and to remove its
@@ -560,6 +576,24 @@ canonicalizeMetadata root = do
   user <- getEffectiveUserID
   group <- getEffectiveGroupID
   canonicalizeNode user group root
+
+whileEntriesChange directory action = do
+  status <- getSymbolicLinkStatus directory
+  setFileMode directory (fileMode status .|. ownerWriteMode)
+  action `finally` canonicalizeModeAndTime directory
+
+-- | Give a node the canonical mode and modification time, and leave its
+-- owner as it is, as upstream gives back a directory it linked a file in.
+canonicalizeModeAndTime :: FilePath -> IO ()
+canonicalizeModeAndTime path = do
+  user <- getEffectiveUserID
+  status <- getSymbolicLinkStatus path
+  kind <- maybe (ioError (userError ("file '" <> path <> "' has an unsupported type"))) pure (statusKind status)
+  traverse_ (modeOrTime status) (metadataChanges (statusMetadata user kind status))
+  where
+    modeOrTime _ (SetPermissions perms) = setFileMode path (fromIntegral perms)
+    modeOrTime status SetModificationTime = setSymbolicLinkTimesHiRes path (realToFrac (accessTime status)) (fromIntegral storeModificationTime)
+    modeOrTime _ TakeOwnership = pure ()
 
 -- | Make one node canonical, then each entry of a directory.
 canonicalizeNode :: UserID -> GroupID -> FilePath -> IO ()

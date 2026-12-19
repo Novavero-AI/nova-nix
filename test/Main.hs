@@ -150,6 +150,7 @@ import Test.Cli
     testSearchPathFetchCLI,
     testSourceLineEndingsCLI,
     testStoreChoiceCLI,
+    testStoreOptimiseCLI,
     testSubstituterListingsCLI,
     testTargetArgsCLI,
     testTerminationCLI,
@@ -379,6 +380,7 @@ import Test.GetDrvs (testDerivedTargets, testDerivedTargetsIO, testGetDrvs, test
 import Test.Harness (evalChild, evalChildFlag, inTestSession, inTestSessionUnder, purePolicy)
 import Test.Key (testKeys)
 import Test.LogonSession (testLogonSession)
+import Test.Optimise (testOptimiseIO, testOptimisePure)
 import Test.Parser
   ( testCurPos,
     testExprTypes,
@@ -835,6 +837,8 @@ runSuite = do
           testStoreDelete,
           testGcPure,
           testStoreGC,
+          testOptimisePure,
+          testOptimiseIO,
           testStoreGCUpstreamManaged,
           testStoreWritesUpstreamManaged,
           testSymlinkWalksIO,
@@ -859,6 +863,7 @@ runSuite = do
           testTerminationCLI,
           testSandboxSessionsCLI,
           testOutLinkCLI,
+          testStoreOptimiseCLI,
           testInstantiateCLI,
           testProfileCLI,
           testTargetArgs,
