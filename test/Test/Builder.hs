@@ -541,6 +541,7 @@ import UserResources
     newSession,
     processSession,
     withCoreDumpsAllowed,
+    withDescriptorPastFileLimit,
     withHangupIgnored,
     withPseudoTerminal,
     withUnixListener,
@@ -4055,10 +4056,11 @@ descendantDelaySeconds = 2
 
 -- | How an unsandboxed POSIX builder starts and ends, as upstream's child
 -- does: with no core dumps where its hard limit allows none to be kept,
--- its base name as its first argument, in a session of its own, with a
--- program that cannot be executed reported in the build log, a step of
--- its setup that failed said in upstream's words, and with what it
--- started ended once its log ends or an interrupt comes.
+-- its base name as its first argument, in a session of its own, with no
+-- descriptor of nova-nix's past its standard ones, a program that cannot
+-- be executed reported in the build log, a step of its setup that failed
+-- said in upstream's words, and with what it started ended once its log
+-- ends or an interrupt comes.
 testBuilderStartIO :: IO [Bool]
 testBuilderStartIO = do
   putStrLn "builder/start"
@@ -4127,6 +4129,26 @@ testBuilderStartIO = do
                 written <- BS.readFile (storePathToFilePath (stDir store) sp)
                 pure (assertEqual "its first argument" (Just (BS8.pack (takeFileName (T.unpack shell)))) (listToMaybe (BS8.words written)))
               BuildFailure msg code -> pure (failed (bytesText msg) code),
+          -- The builder executes ls in its place, so what ls lists past its
+          -- standard descriptors is its own, as it is for ls started with
+          -- every other descriptor closed.
+          runTestM "a builder holds no descriptor of nova-nix's past its standard ones, one numbered past the soft limit on open files among them" $ do
+            let listing = Proc.proc "/bin/ls" ["/dev/fd/"]
+            (_, alone, _) <- Proc.readCreateProcessWithExitCode listing {Proc.close_fds = True} ""
+            held <- withDescriptorPastFileLimit $ \descriptor -> do
+              (_, inherited, _) <- Proc.readCreateProcessWithExitCode listing ""
+              result <- build (mkTestBuildDrv shell (outAt '8') "exec /bin/ls /dev/fd/ > $out")
+              listed <- case result of
+                BuildSuccess sp -> Right <$> BS.readFile (storePathToFilePath (stDir store) sp)
+                BuildFailure msg code -> pure (Left (failed (bytesText msg) code))
+              pure (descriptor, inherited, listed)
+            case held of
+              Nothing -> Pass <$ putStrLn "  SKIP  no descriptor can be held past the soft limit on open files here"
+              Just (_, _, Left failure) -> pure failure
+              Just (descriptor, inherited, Right listed) ->
+                pure $
+                  assertEqual "a program started without closing it holds it" True (show descriptor `elem` lines inherited)
+                    `andThen` assertEqual "the builder's descriptors" (BS8.pack alone) listed,
           -- Upstream's child writes the error as its logger lays an error
           -- out: a red @error:@ lead, and the program and the system's
           -- text in magenta.
