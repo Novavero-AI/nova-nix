@@ -1699,6 +1699,13 @@ class (MonadCData m) => MonadEval m where
   -- Used by @builtins.fetchGit@ to report @narHash@.
   narHashOfPath :: Text -> m ByteString
 
+  -- | Whether a path on this machine names a bare Git repository, as
+  -- upstream's git fetcher tells one from a repository with a work tree:
+  -- something is there and holds no @.git@ entry.  The file system is
+  -- asked as the fetcher asks it, outside the evaluation's path policy,
+  -- since the fetch reads the repository whatever that policy allows.
+  isBareGitRepository :: Text -> m Bool
+
   -- | Whether a regular file carries the executable bit (NAR encodes it).
   isExecutableFile :: Text -> m Bool
 
@@ -2081,6 +2088,7 @@ instance MonadEval PureEval where
   removeScratchDir _ = pure ()
   copyPathToStore _ _ _ _ _ = throwEvalError "builtins.path: not available in pure evaluation"
   narHashOfPath _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
+  isBareGitRepository _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
   isExecutableFile _ = throwEvalError "builtins.path: not available in pure evaluation"
   setExecutableFile _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
   lookupFetchCache _ = pure Nothing
