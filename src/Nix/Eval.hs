@@ -281,6 +281,7 @@ import Nix.Fetch.Url (Checked, refuse, renderUrl, resolvePseudoUrl, runChecked)
 import qualified Nix.Fetch.Url as Url
 import Nix.Flake.Ref (FlakeRef, flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, fileIngestionPrefix, fixedOutputReferences, hashAlgoRefusal, hashPlaceholder, makeFixedOutputPath, makeFixedOutputPathWithReferences, parseAnyHash, parseHashAlgo, parseHashAlgoOpt, sha256Digest)
+import Nix.Host (currentHost)
 import Nix.HostPath (hostNarTargets, narLinkTarget)
 import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), JsonRefusal (..), parseJsonBytesInto, renderJson)
 import Nix.Logger (Level (..))
@@ -4090,7 +4091,7 @@ throwRefusal word refusal = foldr addErrorTrace thrown (contextRefusalTraces ref
 -- the path opened.
 absolutePathString :: (MonadEval m) => Text -> m Text
 absolutePathString s
-  | isAbsolutePath canonical = pure canonical
+  | isAbsolutePath currentHost canonical = pure canonical
   | otherwise = throwEvalError ("string '" <> s <> "' doesn't represent an absolute path")
   where
     canonical = canonPathValue s
