@@ -484,12 +484,13 @@ instance Show HeldBytes where
 heldString :: (MonadCData m) => CStrPtr -> m NixValue
 heldString str = (\bytes -> VStrHeld bytes emptyContext (HeldStr str)) <$> cstrBytes str
 
--- | An argument a builtin has taken.  A primop that forces an argument
--- before anything it does can be observed has it forced as it is
--- applied.  One that forces it later, after another argument or only on
--- some paths, has it held as the thunk it arrived as, and forces it where
--- upstream does.  An argument that arrives already forced is held forced
--- either way.
+-- | An argument a builtin has taken: forced, or held as the thunk it
+-- arrived as.  A partial application forces none of the arguments it
+-- holds.  A primop that forces an argument before anything it does can
+-- be observed has it forced once it has every argument, before it runs.
+-- One that forces it later, after another argument or only on some
+-- paths, has it held, and forces it where upstream does.  An argument
+-- that arrives already forced is held forced either way.
 data BuiltinArg
   = ArgForced !NixValue
   | ArgDeferred !Thunk

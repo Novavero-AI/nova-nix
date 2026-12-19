@@ -5019,7 +5019,44 @@ testBuiltinArgumentOrder = do
            yields "builtins.typeOf (map (throw \"a\"))" (mkStr "lambda"),
            yields "builtins.elemAt (map (map (throw \"a\")) [ [ ] ]) 0 == [ ]" (VBool True),
            yields "builtins.all (builtins.elem (throw \"a\")) [ [ ] ]" (VBool False),
-           yields "builtins.foldl' builtins.elem 1 [ [ 1 ] [ true ] ]" (VBool True)
+           yields "builtins.foldl' builtins.elem 1 [ [ 1 ] [ true ] ]" (VBool True),
+           -- So does an argument the builtin forces before it runs, from
+           -- source, as a deferred application's, or as a higher-order
+           -- builtin's unforced accumulator and element: a primop runs
+           -- only once it has every argument.
+           yields "builtins.isFunction (builtins.zipAttrsWith (throw \"a\"))" (VBool True),
+           yields "builtins.isFunction (builtins.add (throw \"a\"))" (VBool True),
+           yields "builtins.isFunction (builtins.foldl' (throw \"a\") (throw \"b\"))" (VBool True),
+           yields "builtins.isFunction (builtins.elemAt (map builtins.getAttr [ (throw \"a\") ]) 0)" (VBool True),
+           yields "builtins.isFunction (builtins.foldl' builtins.foldl' (throw \"a\") [ (throw \"b\") ])" (VBool True),
+           -- The argument held fails only once the builtin has every
+           -- argument, and is forced before the last one is taken, so the
+           -- builtin forces and checks its arguments in the order it would
+           -- given them in one call.
+           yields "let f = builtins.zipAttrsWith (throw \"a\"); in [ (builtins.isFunction f) (builtins.tryEval (f [ ])).success ] == [ true false ]" (VBool True),
+           fails "let f = builtins.add (throw \"a\"); in f (throw \"b\")" "a",
+           fails "let f = builtins.substring (throw \"a\") (throw \"b\"); in f (throw \"c\")" "a",
+           fails "let f = builtins.getAttr 1; in f (throw \"later\")" notAString,
+           yields "let f = builtins.add 1; in [ (f 2) (f 3) ] == [ 3 4 ]" (VBool True),
+           -- The argument held is one thunk, so it is evaluated once
+           -- however many calls give the builtin its last argument.
+           emits "a held argument is evaluated once across two calls that give the last" "let f = builtins.add (builtins.trace \"x\" 1); in f 2 + f 3" ["trace: x"],
+           emits "a held argument is evaluated by no force of the partial application" "let f = builtins.add (builtins.trace \"x\" 1); in builtins.seq f 0" [],
+           -- A literal, a function or a list is held as its value, which
+           -- nothing can tell from a thunk of it: the calls give what they
+           -- gave, and a list's elements stay unevaluated.  A string with
+           -- an interpolation is held as a thunk, since it forces what it
+           -- interpolates.
+           yields "let f = builtins.getAttr \"a\"; in [ (f { a = 1; }) (f { a = 2; }) ] == [ 1 2 ]" (VBool True),
+           yields "let f = builtins.substring 1; in f 2 \"abcd\"" (mkStr "bc"),
+           yields "let f = builtins.add 1.5; in f 1" (VFloat 2.5),
+           yields "let f = builtins.seq null; in f true" (VBool True),
+           yields "let f = builtins.foldl' (a: b: a + b); in [ (f 0 [ 1 2 ]) (f 10 [ ]) ] == [ 3 10 ]" (VBool True),
+           yields "let f = builtins.replaceStrings [ \"a\" ] [ \"b\" ]; in f \"aa\"" (mkStr "bb"),
+           yields "builtins.isFunction (builtins.replaceStrings [ (throw \"a\") ])" (VBool True),
+           yields "builtins.seq (builtins.replaceStrings [ (throw \"a\") ]) true" (VBool True),
+           fails "builtins.replaceStrings [ (throw \"a\") ] [ \"b\" ] \"s\"" "a",
+           yields "builtins.isFunction (builtins.getAttr \"${throw \"a\"}\")" (VBool True)
          ]
       -- An argument is checked before a later one is forced, so with the
       -- earlier one of the wrong type and the later one throwing, the

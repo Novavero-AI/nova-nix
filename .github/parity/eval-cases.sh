@@ -2040,6 +2040,22 @@ refused "foldl' checks its function for an empty list" "builtins.foldl' 1 0 [ ]"
 refused "findFile reads an entry with no prefix" 'builtins.findFile [ { path = throw "path"; } ] "x"'
 echo
 
+echo "== what a partial application of a builtin forces =="
+# A primop runs only once it has every argument, and until then its
+# application holds the arguments it has been given unevaluated, so a
+# partial application forces none of them, and the call that gives the
+# last forces them as the primop does.
+check "a partial application forces none of its arguments" 'builtins.isFunction (builtins.zipAttrsWith (throw "a"))'
+check "a partial application of two arguments forces neither" "builtins.isFunction (builtins.foldl' (throw \"a\") (throw \"b\"))"
+check "a partial application foldl' makes of its accumulator and an element forces neither" "builtins.isFunction (builtins.foldl' builtins.foldl' (throw \"a\") [ (throw \"b\") ])"
+refused "the call that gives the last argument forces the one held first" 'let f = builtins.add (throw "a"); in f (throw "b")'
+check "a held argument is evaluated once across two calls that give the last" 'let f = builtins.add (builtins.trace "x" 1); in f 2 + f 3'
+check "a held argument is evaluated by no force of the partial application" 'let f = builtins.add (builtins.trace "x" 1); in builtins.seq f 0'
+check "a partial application holds a list without forcing its elements" 'builtins.seq (builtins.replaceStrings [ (throw "a") ]) true'
+# shellcheck disable=SC2016
+check "a partial application holds an interpolated string without forcing it" 'builtins.isFunction (builtins.getAttr "${throw "a"}")'
+echo
+
 echo "== how a builtin refuses a list or set of the wrong type =="
 refused "a list argument that is not a list" 'builtins.map (x: x) 1'
 refused "a set argument that is not a set" 'builtins.attrNames [ ]'
