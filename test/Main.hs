@@ -133,6 +133,7 @@ import Test.Ci (testCiGate, testWorkflowSpellings)
 import Test.Cli
   ( cliJsonPath,
     testBuildCoresCLI,
+    testBuildFileLimitCLI,
     testBuildTimeoutsCLI,
     testBuildUmaskCLI,
     testCheckCLI,
@@ -909,6 +910,7 @@ runSuite = do
           testEnsurePathCLI,
           testBuildCoresCLI,
           testBuildUmaskCLI,
+          testBuildFileLimitCLI,
           testTerminationCLI,
           testSandboxSessionsCLI,
           testOutLinkCLI,

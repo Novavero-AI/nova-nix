@@ -18,6 +18,7 @@ module Test.Cli
     testCheckCLI,
     testDevelopCLI,
     testBuildUmaskCLI,
+    testBuildFileLimitCLI,
     testTerminationCLI,
     testSandboxSessionsCLI,
     testBuildCoresCLI,
@@ -2745,6 +2746,92 @@ testBuildUmaskCLI = do
               _ -> pure (Left ("exit " <> T.pack (show code) <> "; stdout=" <> T.pack out <> "; stderr=" <> T.pack err))
             sequence [runTest "a builder the CLI runs gets upstream's file-creation mask, whatever the CLI was started with" (assertEqual "umask" (Right "0022") seen)]
         )
+
+-- | The CLI raises its soft limit on open files as far as the process may,
+-- whatever it was started with, and a builder it runs inherits the raised
+-- limit: the hard limit, or on macOS the kernel's limit on the files one
+-- process may have open, where the hard limit allows it.  A soft limit the
+-- CLI is started with above what it raises to is not lowered.  The test
+-- starts one there where the hard limit allows it, as on macOS; on Linux
+-- the CLI raises to the hard limit, which no soft limit may pass, so the
+-- test starts one at the hard limit and checks that it is left there.
+-- The CLI is run by its path under a shell that sets its soft limit
+-- first.  POSIX only: Windows has no such limit.
+testBuildFileLimitCLI :: IO [Bool]
+testBuildFileLimitCLI = do
+  putStrLn "cli/build-file-limit"
+  if SI.os == "mingw32"
+    then do
+      putStrLn "  SKIP  POSIX only"
+      pure []
+    else do
+      tmpBase <- getTemporaryDirectory
+      let root = tmpBase </> "nova-nix-test-cli-build-file-limit"
+      ambient <- isolatedStoreEnvironment root
+      exe <- builtExecutable
+      hardRead <- printedLimit "/bin/sh" ["-c", "ulimit -H -n"]
+      perProcessRead <-
+        if SI.os == "darwin"
+          then Just <$> printedLimit "/usr/sbin/sysctl" ["-n", "kern.maxfilesperproc"]
+          else pure Nothing
+      let configVars = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES"]
+          isolated = ("NIX_CONFIG", noCachesConfig <> "sandbox = false\n") : ("NIX_CONF_DIR", root </> "system") : ("NIX_USER_CONF_FILES", "") : filter ((`notElem` configVars) . fst) ambient
+          expression = "derivation { name = \"file-limit-cli\"; system = builtins.currentSystem; builder = \"/bin/sh\"; args = [ \"-c\" \"ulimit -n > $out\" ]; }"
+          buildStartedUnder store start = do
+            (code, out, err) <-
+              Proc.readCreateProcessWithExitCode
+                ((Proc.proc "/bin/sh" ["-c", "ulimit -S -n \"$1\" && exec \"$2\" build --expr \"$3\" --store \"$4\" --no-out-link", "sh", renderShellLimit start, exe, expression, root </> store]) {Proc.env = Just isolated})
+                ""
+            case (code, listToMaybe (reverse (filter (not . null) (lines out)))) of
+              (ExitSuccess, Just path) -> Right . T.strip <$> TIO.readFile path
+              _ -> pure (Left ("exit " <> T.pack (show code) <> "; stdout=" <> T.pack out <> "; stderr=" <> T.pack err))
+      bracket_
+        (forceRemoveIfExists root >> createDirectoryIfMissing True root)
+        (forceRemoveIfExists root)
+        ( case (,) <$> hardRead <*> sequence perProcessRead of
+            Left unread -> sequence [runTest "the limits the CLI raises to can be read" (Fail unread)]
+            Right (hard, perProcess) -> do
+              let target = fromMaybe hard perProcess
+                  -- The kernel refuses a soft limit above the hard one,
+                  -- and the CLI then runs under the one it was given.
+                  raisedFrom start
+                    | start < target && target <= hard = target
+                    | otherwise = start
+                  lowered = LimitOf 256
+                  (kept, keptLabel) = case target of
+                    LimitOf count
+                      | LimitOf (count + 1) <= hard ->
+                          (LimitOf (count + 1), "a soft limit on open files the CLI is started with above what it raises to is not lowered")
+                    _ -> (hard, "a soft limit on open files the CLI is started with at the hard limit is left there")
+                  expectedFrom start = Right (T.pack (renderShellLimit (raisedFrom start)))
+              fromLowered <- buildStartedUnder "lowered" lowered
+              fromKept <- buildStartedUnder "kept" kept
+              sequence
+                [ runTest "a builder the CLI runs gets the soft limit on open files raised as far as the process may, whatever the CLI was started with" $
+                    assertEqual "ulimit -n" (expectedFrom lowered) fromLowered,
+                  runTest keptLabel $
+                    assertEqual "ulimit -n" (expectedFrom kept) fromKept
+                ]
+        )
+
+-- | A limit as @ulimit@ and @sysctl@ print one: a count, or @unlimited@,
+-- which is above every count.
+data ShellLimit = LimitOf !Integer | Unlimited
+  deriving (Eq, Ord, Show)
+
+-- | The limit a program prints, or why there is none.
+printedLimit :: FilePath -> [String] -> IO (Either Text ShellLimit)
+printedLimit program args = do
+  (code, out, err) <- Proc.readProcessWithExitCode program args ""
+  pure $ case (code, words out) of
+    (ExitSuccess, ["unlimited"]) -> Right Unlimited
+    (ExitSuccess, [count]) | Just limit <- readMaybe count -> Right (LimitOf limit)
+    _ -> Left (T.pack (unwords (program : args)) <> ": exit " <> T.pack (show code) <> "; stdout=" <> T.pack out <> "; stderr=" <> T.pack err)
+
+-- | A limit as @ulimit@ takes and prints it.
+renderShellLimit :: ShellLimit -> String
+renderShellLimit (LimitOf count) = show count
+renderShellLimit Unlimited = "unlimited"
 
 -- | SIGTERM to the CLI mid-build is an interrupt, as upstream takes
 -- SIGINT, SIGTERM and SIGHUP alike: the build ends every process of its
