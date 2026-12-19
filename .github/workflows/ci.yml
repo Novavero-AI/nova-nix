@@ -319,7 +319,7 @@ jobs:
       # test/cbits/, of which this runner sees the other branches.
       - name: Compile C99 with strict warnings
         run: |
-          for f in cbits/*.c sandbox/*.c test/cbits/sandbox_check.c test/cbits/keyring.c test/cbits/process_wait.c test/cbits/connect_syscall.c test/cbits/filter_check.c test/cbits/nn_test_sandbox_windows.c test/cbits/nn_test_network_windows.c; do
+          for f in cbits/*.c sandbox/*.c test/cbits/sandbox_check.c test/cbits/keyring.c test/cbits/process_wait.c test/cbits/connect_syscall.c test/cbits/filter_check.c test/cbits/close_range_refused.c test/cbits/nn_test_sandbox_windows.c test/cbits/nn_test_network_windows.c; do
             case "$f" in sandbox/darwin.c | sandbox/windows.c) continue ;; esac
             echo "Checking $f ..."
             gcc -std=c99 -Wall -Wextra -pedantic -Werror -fsyntax-only -Icbits -Isandbox "$f"
