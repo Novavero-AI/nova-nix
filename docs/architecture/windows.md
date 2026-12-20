@@ -158,7 +158,11 @@ one only in Developer Mode or elevated. Without either, downloading a
 path that holds a link fails with an error naming the link, and a build
 whose own tool makes a link fails with that tool's error. Storing a copy
 of the target in its place would store content that does not match the
-path's own address.
+path's own address. The installed service's account holds no privilege to
+make a link, so without Developer Mode a substitution through the service of
+a path whose archive holds one fails with that error, and such a path is
+taken into the store by a user who can make links before the install hands
+the store over.
 
 A Windows link is either a file link or a directory link, and a NAR's
 link is made as whichever its target is. So a NAR's links are made after
@@ -308,6 +312,10 @@ and runs as the virtual account `NT SERVICE\nova-nix`, and
 groups `nixbld` and `nixfod`, the build accounts in them and the filters that
 stop the sockets of `nixbld`, which the uninstall removes
 ([The build accounts the install makes](windows-sandbox.md#the-build-accounts-the-install-makes)),
+registers the service `nova-nix-devices`, which the service starts to give a
+build's container the access to `NUL` and the mount point manager that
+Windows Server's lists do not grant it, and which the uninstall deletes
+([The devices a container opens](windows-sandbox.md#the-devices-a-container-opens)),
 and makes `%ProgramData%\nix`, the folder of the system `nix.conf`, which the
 service requires of the file it reads, of its folder and of the folders above
 it, and opens by a walk from the drive's root that follows no link
@@ -326,16 +334,22 @@ assign Administrators as an owner where the service's SID is one only a
 process with the restore privilege may. A node another account owns keeps
 its owner. The service is then the one account that writes the store: a
 user who cannot write it reads it and has paths added to it through the
-service, and builds through it if `trusted-users` names them. A root that is
-not the store directory also gets read and execute for Users on itself, where
-none of its entries gives it, which a build's programs need: the C runtime they
-link finds a directory for `stat` by listing its parent, which fails where the
-caller cannot list the parent, so a tool that resolves a path below the root
-fails on the store directory without it. The service checks that Users can list
-the root each time it starts, and says in the event log, naming
-`nova-nix daemon install`, where they cannot, as they cannot on a root whose
-install gave Users no entry; it runs on, and the install gives the root the
-entry.
+service, and builds through it, as a build slot, whether or not
+`trusted-users` names them. A root that is not the store directory also gets
+read and execute for Users on itself, where none of its entries gives it,
+which a build's programs need: the C runtime they link finds a directory for
+`stat` by listing its parent, which fails where the caller cannot list the
+parent, so a tool that resolves a path below the root fails on the store
+directory without it. The service checks that Users can list the root each
+time it starts, and says in the event log, naming `nova-nix daemon install`,
+where they cannot, as they cannot on a root whose install gave Users no
+entry; it runs on, and the install gives the root the entry. The containers
+builds run in need the same of each directory on the way to the build, so
+they are given the right to list the drive's root, each directory above the
+root, the root, the state directory and the directory that holds the build
+directories, an entry of their own on each, which the uninstall takes off
+again ([The directories on the way to the
+store](windows-sandbox.md#the-directories-on-the-way-to-the-store)).
 
 The store's path must be the volume's own, as upstream Nix requires of a store
 and its parent directories, which it refuses as symlinks. It begins with a
@@ -515,12 +529,13 @@ every builtin runs for a client it trusts, `builtin:unpack` and
 at all where its account lacks a privilege its registration names, with
 error 1297 in the event log: `nova-nix daemon install` run again restores it,
 and `nova-nix daemon uninstall` removes it. A client's
-`build-users-group` is ignored. A client
-`trusted-users` does not name has no program run for it. A builtin runs in
-the daemon's own process as its account, which holds the privileges, where
+`build-users-group` is ignored. A client `trusted-users` does not name has
+its programs built as a slot too, in a container of the build's own under
+`sandbox = true`, the default here, which it cannot change
+([The container](windows-sandbox.md#the-container)). A builtin runs in the
+daemon's own process as its account, which holds the privileges, where
 upstream runs one in a sandboxed child as a build user, so a builtin that
-decodes data the client supplies is refused to such a client as a program
-is. The daemon refuses
+decodes data the client supplies is refused to such a client. The daemon refuses
 such a build at the point it would run it, once the outputs are found
 neither valid nor substitutable, as upstream refuses a build it will not
 run, and serves such a client what is valid already or that a cache holds.
