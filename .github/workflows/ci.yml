@@ -522,6 +522,7 @@ jobs:
         include:
           - os: ubuntu-latest
             name: Linux
+            store: cabal-docs-Linux
           - os: macos-latest
             name: macOS
           - os: windows-latest
@@ -558,7 +559,9 @@ jobs:
           ghc-version: "9.14.1"
           cabal-version: "latest"
 
-      # The store's key names this plan (.github/actions/cabal-store).
+      # The store's key names this plan (.github/actions/cabal-store).  The
+      # Linux store also holds the documented units the Haddock step needs
+      # (caches.yml).
       - name: Plan the build
         run: cabal build --enable-tests --dry-run
 
@@ -566,7 +569,7 @@ jobs:
         uses: ./.github/actions/cabal-store
         with:
           path: ${{ steps.setup.outputs.cabal-store }}
-          prefix: cabal-${{ runner.os }}
+          prefix: ${{ matrix.store || format('cabal-{0}', runner.os) }}
           plan-hash: ${{ hashFiles('dist-newstyle/cache/plan.json', 'cabal.project') }}
           ghc-version: ${{ steps.setup.outputs.ghc-version }}
           cabal-version: ${{ steps.setup.outputs.cabal-version }}
@@ -592,7 +595,10 @@ jobs:
       # documentation, or a reference that names no identifier or more than
       # one, fails here rather than shipping.  A missing link destination in
       # another package only means its documentation is not installed, and
-      # is not checked.
+      # is not checked.  cabal haddock documents every package it builds, the
+      # dependencies included, and a dependency built with documentation is
+      # another unit than the one Build made; the store holds those too, so
+      # only nova-nix is built here.
       - name: Haddock documents every export and resolves every reference
         if: runner.os == 'Linux'
         shell: bash
