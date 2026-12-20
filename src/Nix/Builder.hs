@@ -2206,12 +2206,14 @@ storeRewrite config
 -- store, and return them: the input sources, then the input derivations'
 -- requested outputs.
 --
--- Input sources must be valid.  For input derivations, the artifacts a build
--- actually reads are their realized OUTPUT paths, not the @.drv@ recipe files,
--- so we resolve each requested output (by reading the input @.drv@ the build
--- driver materialized) and validate those outputs.  "Nix.Realise" realizes a
--- derivation's inputs before it builds, so their outputs are present by the
--- time it is validated.
+-- Input sources must be valid, as "Nix.Realise" makes them before it
+-- builds, substituting each the store does not hold.  For input
+-- derivations, the artifacts a build actually reads are their realized
+-- OUTPUT paths, not the @.drv@ recipe files, so we resolve each requested
+-- output (by reading the input @.drv@ the build driver materialized) and
+-- validate those outputs.  "Nix.Realise" realizes a derivation's inputs
+-- before it builds, so their outputs are present by the time it is
+-- validated.
 validateInputs :: BuildConfig -> Store -> Derivation -> IO (Either Text [StorePath])
 validateInputs config store drv = do
   -- Check input sources
@@ -3932,10 +3934,11 @@ dedupStorePaths = Map.elems . Map.fromList . map (\sp -> (spHash sp, sp))
 -- if the builder of a derivation that is not fixed-output failed, 102 if a
 -- fixed output was not the one its derivation fixes, and 1 for any other
 -- failure: another build failure, a substitute that fails under
--- 'NoFallback', a cache that cannot be asked, a derivation's attributes
--- that cannot be read, a check with no valid output to compare with, a
--- dependent asking for an output a derivation does not have, or a graph
--- that cannot be read or holds a cycle.
+-- 'NoFallback', an input source no cache supplies or that is not valid
+-- under @substitute = false@, a cache that cannot be asked, a
+-- derivation's attributes that cannot be read, a check with no valid
+-- output to compare with, a dependent asking for an output a derivation
+-- does not have, or a graph that cannot be read or holds a cycle.
 --
 -- A store upstream Nix's database may also manage is refused, with
 -- status 1, before anything is read or any cache asked
