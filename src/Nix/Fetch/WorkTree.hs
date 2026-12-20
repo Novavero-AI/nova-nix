@@ -38,6 +38,7 @@ module Nix.Fetch.WorkTree
     EntryOutcome (..),
     settledState,
     indexDiffersFromHead,
+    executablePaths,
     isGitlink,
     isRegularFile,
 
@@ -506,6 +507,11 @@ indexDiffersFromHead headTree entries = any unresolved entries || any differs (S
         (mode, object) /= (ieMode entry, ieObject entry) && not (isGitlink mode && isGitlink (ieMode entry))
       (Nothing, Nothing) -> False
 
+-- | The paths of the entries git records as executable files, where the
+-- executable bit lives on a platform whose files carry none.
+executablePaths :: [IndexEntry] -> [[ByteString]]
+executablePaths entries = [iePath entry | entry <- entries, ieMode entry == executableFileMode]
+
 -- | Whether a mode is a submodule's.
 isGitlink :: Word32 -> Bool
 isGitlink mode = modeType mode == gitlinkMode
@@ -553,7 +559,7 @@ workTreeListing :: [IndexEntry] -> [(IndexEntry, EntryState)] -> WorkTreeFiles
 workTreeListing entries compared =
   WorkTreeFiles
     { wtfTracked = Set.fromList [iePath entry | (entry, state) <- compared, not (mergedSubmodule entry), state /= Gone],
-      wtfExecutable = Set.fromList [iePath entry | entry <- entries, ieMode entry == executableFileMode],
+      wtfExecutable = Set.fromList (executablePaths entries),
       wtfSubmodules = Set.fromList [iePath entry | entry <- entries, mergedSubmodule entry]
     }
   where

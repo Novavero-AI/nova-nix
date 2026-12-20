@@ -109,6 +109,7 @@ module Test.Eval
     testFetchGitTransport,
     testFetchGitShallow,
     testFetchGitPins,
+    testFetchGitIndexNames,
     testFetchGitWorkTrees,
     testGitWorkTreeRules,
     testPathInterp,
@@ -501,7 +502,7 @@ import Nix.Fetch.WorkTree (Admission (..), Comparison (..), EntryState (..), Ind
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeTextPath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.Host (Host (..), currentHost)
-import Nix.HostPath (asciiPath, hostPathFromBytes)
+import Nix.HostPath (asciiPath, hostPathBytes, hostPathFromBytes)
 import Nix.Http (TransferPolicy (..), defaultTransferPolicy)
 import Nix.Parser (Parse (..), parseNix, parseNixWithScope, parsedExpr, startupNames)
 import qualified Nix.Profile.Manifest as Manifest
@@ -11552,6 +11553,84 @@ testFetchGitShallow = do
 -- narHash pins the tree on hit and fresh paths alike, a given
 -- lastModified and revCount stand for a commit's, allRefs widens the
 -- fetch, and a failing fetch leaves no scratch clone behind.
+-- | The files git records as executable in a commit fetched through a
+-- clone, marked by the bytes git lists their names with, which no locale
+-- decodes: each keeps the bit under a locale that would take its name's
+-- bytes for other characters, as Windows reads a program's output in its
+-- code page, whether its name is past ASCII or, where the file system
+-- holds one, no UTF-8.  A Windows name is UTF-16, so one with no UTF-8
+-- form is a POSIX file system's.
+testFetchGitIndexNames :: IO [Bool]
+testFetchGitIndexNames = do
+  putStrLn "eval/fetchgit-index-names"
+  tmpBase <- getTemporaryDirectory
+  let tmpStore = tmpBase </> "nova-nix-test-index-names-store"
+      scenarios = tmpBase </> "nova-nix-test-index-names"
+      cacheHome = tmpBase </> "nova-nix-test-index-names-cache"
+      storeDir = StoreDir tmpStore
+      nixEscape = T.concatMap (\c -> if c == '\\' then "\\\\" else T.singleton c) . T.pack
+      -- A repository of a test's own, one commit for each file given.
+      scenario name files = do
+        let dir = scenarios </> name
+        _ <- makeGitFixture dir files
+        pure dir
+      -- A fetch's revision and where the tree it stored is.
+      fetchedAt url extra = do
+        outcome <- evalNixIOStore storeDir tmpBase ("builtins.fetchGit { url = \"" <> url <> "\"; " <> extra <> "}")
+        case outcome of
+          Left err -> pure (Left err)
+          Right val ->
+            fetchGitFields val ["rev", "outPath"] <&> \case
+              [("rev", VStr rev _), ("outPath", out)] | Just sp <- fetchedStorePath out -> Right (bytesText rev, storePathToFilePath storeDir sp)
+              other -> Left ("no store path: " <> T.pack (show other))
+  forceRemoveIfExists tmpStore
+  forceRemoveIfExists scenarios
+  forceRemoveIfExists cacheHome
+  savedCacheHome <- lookupEnv "XDG_CACHE_HOME"
+  setEnv "XDG_CACHE_HOME" cacheHome
+  results <-
+    sequence
+      [ runTestM "fetchGit keeps the executable bit of a file named past ASCII through a clone" $ do
+          dir <- scenario "names" [("a.txt", "one\n")]
+          parent <- OP.encodeFS dir
+          let accented = "\195\169-run"
+              unspelled = "\255-run"
+              pathspecs = scenarios </> "names.pathspecs"
+              -- A file named by the bytes given, made under an ASCII name
+              -- and moved to its own, so no locale encodes the name; or
+              -- 'False' where the host spells no such name, or its file
+              -- system takes none.
+              place name = case hostPathFromBytes name of
+                Nothing -> pure False
+                Just named -> do
+                  BS.writeFile (dir </> "placed") "#!/bin/sh\n"
+                  moved <- try (OsDir.renameFile (parent OP.</> asciiPath "placed") (parent OP.</> named)) :: IO (Either IOException ())
+                  either (const (False <$ Dir.removeFile (dir </> "placed"))) (const (pure True)) moved
+              -- The names in a stored tree, as the bytes that name them,
+              -- each with whether it is executable.
+              marked tree = do
+                root <- OP.encodeFS tree
+                entries <- OsDir.listDirectory root
+                sort <$> traverse (\entry -> (,) (hostPathBytes entry) <$> (OP.decodeFS (root OP.</> entry) >>= ExecBit.isExecutable)) entries
+          executables <- filterM place [accented, unspelled]
+          -- git reads the names from a file as their bytes, where an
+          -- argument would pass through the locale.
+          BS.writeFile pathspecs (BS.concat [name <> "\0" | name <- executables])
+          _ <- fixtureGit dir ["add", "--chmod=+x", "--pathspec-from-file=" <> pathspecs, "--pathspec-file-nul"]
+          _ <- fixtureGit dir ["commit", "--quiet", "-m", "names"]
+          tip <- fixtureGit dir ["rev-parse", "HEAD"]
+          branch <- fixtureGit dir ["rev-parse", "--abbrev-ref", "HEAD"]
+          saved <- getLocaleEncoding
+          fetched <- (setLocaleEncoding char8 *> fetchedAt (nixEscape dir) ("ref = \"" <> branch <> "\"; ")) `finally` setLocaleEncoding saved
+          outcome <- traverse (\(rev, tree) -> (rev,) <$> marked tree) fetched
+          pure (assertEqual "executable" (Right (tip, sort ((Just "a.txt", False) : [(Just name, True) | name <- executables]))) outcome)
+      ]
+  maybe (unsetEnv "XDG_CACHE_HOME") (setEnv "XDG_CACHE_HOME") savedCacheHome
+  forceRemoveIfExists tmpStore
+  forceRemoveIfExists scenarios
+  forceRemoveIfExists cacheHome
+  pure results
+
 testFetchGitPins :: IO [Bool]
 testFetchGitPins = do
   tmpBase <- getTemporaryDirectory
@@ -15986,7 +16065,7 @@ instance MonadEval StubStoreEval where
   copyWorkTreeToStore _ _ _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
   workTreeNode _ _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
   workTreeFile _ _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
-  setExecutableFile _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
+  setExecutableFile _ _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
   lookupFetchCache key = stubAnswer (Map.lookup key . seFetchCache)
   adoptStorePath path = stubAnswer (Set.member path . seAdoptable)
   writeFetchCache _ _ = pure ()
