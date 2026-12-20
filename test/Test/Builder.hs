@@ -9485,7 +9485,7 @@ testBuildCheckIO = withTestShell $ \shell -> do
               script = "stem=${dev%-check-own-dev}; front=${stem%????????????????}; printf '%s\\n%s\\n' \"$front\" \"${stem#\"$front\"}\" > $out; echo dev > $dev"
               drv = twoOutputs "check-own" ("out", outSP) ("dev", devSP) script
           built <- buildDerivation config store drv drvSP
-          deleted <- either (pure . Left) (\name -> deleteStorePaths store [name] (\_ _ -> pure ())) (storeEntryName (spHash devSP <> "-" <> spName devSP))
+          deleted <- either (pure . Left) (\name -> deleteStorePaths store [name] (\_ _ -> pure ()) (const (pure ()))) (storeEntryName (spHash devSP <> "-" <> spName devSP))
           Dir.createDirectoryIfMissing True devPath
           BS.writeFile (devPath </> "left") "by an earlier run"
           checked <- checkNamed config store drv drvSP ("out" :| [])

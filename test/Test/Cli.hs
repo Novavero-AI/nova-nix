@@ -48,7 +48,7 @@ where
 
 import qualified Codec.Archive.Tar as Tar
 import qualified Codec.Compression.GZip as GZip
-import Control.Exception (IOException, bracket, bracket_, displayException, try)
+import Control.Exception (IOException, bracket, bracket_, displayException, finally, try)
 import Control.Monad (filterM, foldM, forM_, unless, void, when)
 import Control.Monad.State.Strict (State, modify', runState)
 import DaemonLink (builtExecutable, daemonAddress, isolatedStoreEnvironment, noCachesConfig, withEmptyHome)
@@ -102,7 +102,7 @@ import Nix.Json (Json (..), parseJson)
 import Nix.Key (ed25519SeedBytes)
 import Nix.Parser (ParseWarning (..), renderParseWarning)
 import qualified Nix.Profile.Generation as Gen
-import Nix.Store (Store (..), addToStore, canonicalStoreDir, canonicalizeMetadata, closeStore, gcRootsDir, isValid, openStore, pathLockFilePath)
+import Nix.Store (Store (..), addToStore, canonicalStoreDir, canonicalizeMetadata, closeStore, gcRootsDir, isValid, openStore, pathLockFilePath, prepareLockDirectory)
 import Nix.Store.Access (ConfigPlace (..))
 import Nix.Store.DB (queryAllValidPaths)
 import qualified Nix.Store.ExecBit as ExecBit
@@ -118,7 +118,7 @@ import qualified System.Directory as Dir
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath (searchPathSeparator, takeDirectory, takeFileName, (</>))
-import System.IO (IOMode (WriteMode), hClose, hSetBinaryMode, withBinaryFile)
+import System.IO (IOMode (ReadMode, WriteMode), hClose, hSetBinaryMode, withBinaryFile)
 import System.IO.Error (ioeGetErrorString)
 import qualified System.Info as SI
 import qualified System.OsPath as OP
@@ -1023,13 +1023,13 @@ testUncaughtIOFailureCLI = do
     )
 
 -- | Runs whose stdout is a pipe nothing reads, as after @| head -1@ has
--- read its line.  Upstream's writes through @std::cout@ then fail with
--- the stream's error state alone, SIGPIPE being blocked
--- (@unix::startSignalHandlerThread@ in libutil\/unix\/signals.cc), so
--- nothing is reported and the command ends with its own status
--- (@processExpr@ in nix-instantiate.cc): an eval or @--help@ exits 0, and
--- @store delete@, which prints each path as it deletes it, deletes every
--- path it names.  The read end is closed before the process starts, so
+-- read its line, and runs whose stdout takes no write at all.  Upstream's
+-- writes to stdout then fail with the stream's error state alone, its main
+-- thread blocking SIGPIPE, so nothing is reported and the command ends
+-- with its own status: an eval or @--help@ exits 0, @store delete@, which
+-- prints its summary once it has deleted every path it names, deletes them
+-- all, and a delete whose summary cannot be written is refused, or done,
+-- as its delete is.  The read end is closed before the process starts, so
 -- its first write meets it.
 testClosedStdoutCLI :: IO [Bool]
 testClosedStdoutCLI = do
@@ -1039,6 +1039,8 @@ testClosedStdoutCLI = do
   ambient <- isolatedStoreEnvironment root
   let store = root </> "store"
       doomed = [T.unpack (T.replicate 32 letter) <> "-doomed" | letter <- ["a", "b"]]
+      spare = T.unpack (T.replicate 32 "c") <> "-spare"
+      absent = T.unpack (T.replicate 32 "d") <> "-absent"
       isolatedEnv =
         ("NIX_CONFIG", noCachesConfig)
           : ("XDG_CONFIG_HOME", root </> "config")
@@ -1057,11 +1059,29 @@ testClosedStdoutCLI = do
               err <- maybe (pure BS.empty) BS.hGetContents errPipe
               code <- Proc.waitForProcess process
               pure (code, filter (not . BS.null) (BS8.lines (BS8.filter (/= '\r') err)))
+      -- A run whose stdout is open for reading alone, so that every write
+      -- to it fails, as it does where stdout is closed.
+      runUnwritable args = do
+        let blank = root </> "read-only-stdout"
+        BS.writeFile blank ""
+        withBinaryFile blank ReadMode $ \readOnly ->
+          Proc.withCreateProcess
+            ( (Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--"] ++ args))
+                { Proc.env = Just isolatedEnv,
+                  Proc.std_out = Proc.UseHandle readOnly,
+                  Proc.std_err = Proc.CreatePipe
+                }
+            )
+            $ \_ _ errPipe process -> do
+              err <- maybe (pure BS.empty) BS.hGetContents errPipe
+              code <- Proc.waitForProcess process
+              pure (code, filter (not . BS.null) (BS8.lines (BS8.filter (/= '\r') err)))
       quiet label args =
         runTestM ("CLI " <> label <> " into a closed pipe exits 0 and reports nothing") $
           assertEqual "status and stderr" (ExitSuccess, []) <$> runClosed args
+      planted = mapM_ (\name -> BS.writeFile (store </> name) "doomed\n") (spare : doomed)
   bracket_
-    (forceRemoveIfExists root >> createDirectoryIfMissing True store >> mapM_ (\name -> BS.writeFile (store </> name) "doomed\n") doomed)
+    (forceRemoveIfExists root >> createDirectoryIfMissing True store >> planted)
     (forceRemoveIfExists root)
     $ sequence
       [ quiet "--help" ["--help"],
@@ -1069,12 +1089,25 @@ testClosedStdoutCLI = do
         runTestM "CLI store delete into a closed pipe deletes every path it names and exits 0" $ do
           (code, err) <- runClosed (["store", "delete", "--store", store] ++ doomed)
           left <- filterM (Dir.doesPathExist . (store </>)) doomed
+          let said = ["finding garbage collector roots...", "deleting specified paths..."] ++ ["deleting '/nix/store/" <> BS8.pack name <> "'" | name <- doomed] ++ ["deleting unused links..."]
+              (opening, closing) = splitAt (length said) err
           pure
             ( assertEqual
                 "status, stderr and what is left"
-                (ExitSuccess, ["finding garbage collector roots...", "deleting unused links..."], [True], [])
-                (code, take 2 err, ["note: hard linking is currently saving " `BS.isPrefixOf` line | line <- drop 2 err], left)
-            )
+                (ExitSuccess, said, [True], [])
+                (code, opening, ["note: hard linking is currently saving " `BS.isPrefixOf` line | line <- closing], left)
+            ),
+        -- Upstream's summary goes to a stream whose failure only marks the
+        -- stream failed, so a summary that cannot be written leaves the
+        -- delete's own outcome: its refusal, reported, and its status.
+        runTestM "CLI store delete whose summary cannot be written ends as its delete does: refused with the refusal reported, or done with status 0" $ do
+          (refusedCode, refusedErr) <- runUnwritable ["store", "delete", "--store", store, absent]
+          (deletedCode, _) <- runUnwritable ["store", "delete", "--store", store, spare]
+          spareLeft <- Dir.doesPathExist (store </> spare)
+          let refusal = "store delete: " <> BS8.pack absent <> ": not in this store"
+          pure $
+            assertEqual "the refusal" (ExitFailure 1, True) (refusedCode, any (refusal `BS.isPrefixOf`) refusedErr)
+              `andThen` assertEqual "the delete" (ExitSuccess, False) (deletedCode, spareLeft)
       ]
 
 -- | @store add@ and @store add-fixed@ through the binary, in a store opened
@@ -7102,7 +7135,7 @@ testStoreChoiceCLI = withTestShell $ \shell -> do
                 pure $
                   allFailures
                     [ assertEqual "store gc" (ExitFailure 1, "", "store gc: " <> connectReason) collected,
-                      assertEqual "store delete" (ExitFailure 1, "", "store delete: " <> connectReason) deleted
+                      assertEqual "store delete, which ends with its summary once it has asked" (ExitFailure 1, "0 store paths deleted, 0.0 KiB freed\n", "store delete: " <> connectReason) deleted
                     ],
               runTestM "the store setting overrides NIX_REMOTE, and --store overrides both" $ do
                 let additions = [("NIX_REMOTE", "daemon"), ("NIX_DAEMON_SOCKET_PATH", noSuchSocket)]
@@ -7229,8 +7262,8 @@ testStoreChoiceCLI = withTestShell $ \shell -> do
                        ],
                -- A client the daemon does not trust has it collect, as
                -- upstream's daemon does for any client it serves, and
-               -- the paths it deleted come back for the command to name.
-               runTestM "store gc and store delete through a running daemon delete in the daemon's store and name what it deleted, and a delete of a path a root keeps is refused in upstream's words" $ do
+               -- what it deleted comes back for the command to count.
+               runTestM "store gc and store delete through a running daemon delete in the daemon's store and end with upstream's summary of what it deleted, and a delete of a path a root keeps is refused in upstream's words" $ do
                  let dir = root </> "g"
                      daemonStore = StoreDir (dir </> "store")
                      garbage = StorePath (T.replicate 32 "a") "garbage"
@@ -7260,11 +7293,94 @@ testStoreChoiceCLI = withTestShell $ \shell -> do
                      allFailures
                        [ assertEqual "the roots the daemon keeps, listed as a store opened directly lists them" (ExitSuccess, T.pack rootLink <> " -> /nix/store/" <> storePathBasename kept <> "\n") (rootsCode, T.pack rootsOut),
                          assertEqual "a collection beside the daemon is refused, in words that say to collect with --store daemon" (ExitFailure 1, "", True) (directGcCode, directGcOut, refusedDirectly "collect" directGcErr),
-                         assertEqual "a delete beside the daemon is refused, in words that say to delete with --store daemon" (ExitFailure 1, "", True) (directDeleteCode, directDeleteOut, refusedDirectly "delete" directDeleteErr),
-                         assertEqual "a path a root keeps" (ExitFailure 1, "", True) (keptCode, keptOut, ("store delete: Cannot delete path '/nix/store/" <> storePathBasename kept <> "' since it is still alive") `T.isInfixOf` T.pack keptErr),
-                         assertEqual "a dead path named" (ExitSuccess, "deleted " <> baseName named <> "\n") (namedCode, namedOut),
+                         assertEqual "a delete beside the daemon is refused, in words that say to delete with --store daemon, and with no summary, as it has not started" (ExitFailure 1, "", True) (directDeleteCode, directDeleteOut, refusedDirectly "delete" directDeleteErr),
+                         assertEqual "a path a root keeps, after a summary of nothing deleted" (ExitFailure 1, "0 store paths deleted, 0.0 KiB freed\n", True) (keptCode, keptOut, ("store delete: Cannot delete path '/nix/store/" <> storePathBasename kept <> "' since it is still alive") `T.isInfixOf` T.pack keptErr),
+                         assertEqual "a dead path named" (ExitSuccess, "1 store paths deleted, 0.0 KiB freed\n") (namedCode, namedOut),
                          assertEqual "the dead paths left" (ExitSuccess, "1 store paths deleted, 0.0 KiB freed\n") (collectedCode, collectedOut),
                          assertEqual "valid and on disk afterwards" [(False, False), (False, False), (True, True)] afterwards
-                       ]
+                       ],
+               -- Upstream prints its summary from a guard around its
+               -- collector's call, so a delete a refusal stops ends with it
+               -- too, counting the paths deleted before the refusal.  It
+               -- counts what its collector counts: a registered path's lock
+               -- file, which upstream's store does not have, goes with the
+               -- path uncounted, and the lock file a failed build left
+               -- beside the output it did not make, named, is a path, which
+               -- no row bears.
+               runTestM "store delete ends with upstream's summary of the paths it deleted and the space they held, and so does a delete a refusal stops" $ do
+                 let dir = StoreDir (root </> "summary" </> "store")
+                     large = StorePath (T.replicate 32 "a") "summary-large"
+                     small = StorePath (T.replicate 32 "b") "summary-small"
+                     before = StorePath (T.replicate 32 "c") "summary-before"
+                     kept = StorePath (T.replicate 32 "d") "summary-kept"
+                     failedLock = StorePath (T.replicate 32 "f") "summary-failed.lock"
+                     baseName = T.unpack . storePathBasename
+                     holding store path bytes = do
+                       plantPath store path []
+                       BS.writeFile (storePathToFilePath (stDir store) path </> "data") (BS.replicate bytes 0)
+                     deleting = run quiet [] . (["store", "delete", "--store", unStoreDir dir] ++) . map baseName
+                     said = ("deleting '/nix/store/" <>) . (<> "'") . baseName
+                 bracket (openStore testLogger dir) closeStore $ \store -> do
+                   holding store large 1024
+                   holding store small 512
+                   traverse_ (\path -> holding store path 1) [before, kept]
+                   rootPath store kept
+                   prepareLockDirectory dir
+                   traverse_ (\path -> BS.writeFile (pathLockFilePath dir path) "") [large, small]
+                   BS.writeFile (storePathToFilePath dir failedLock) ""
+                 (deletedCode, deletedOut, deletedErr) <- deleting [large, small]
+                 locksLeft <- traverse (Dir.doesPathExist . pathLockFilePath dir) [large, small]
+                 (failedCode, failedOut, failedErr) <- deleting [failedLock]
+                 (refusedCode, refusedOut, refusedErr) <- deleting [before, kept]
+                 pure $
+                   allFailures
+                     [ assertEqual "two paths deleted" (ExitSuccess, "2 store paths deleted, 1.5 KiB freed\n") (deletedCode, deletedOut),
+                       assertEqual
+                         "upstream's lines, the last what the links save"
+                         (["finding garbage collector roots...", "deleting specified paths...", said large, said small, "deleting unused links..."], [True])
+                         (map ("note: hard linking is currently saving " `isPrefixOf`) <$> splitAt 5 (lines deletedErr)),
+                       assertEqual "their lock files, gone uncounted" [False, False] locksLeft,
+                       assertEqual "the lock file a failed build left, deleted as a path" (ExitSuccess, "1 store paths deleted, 0.0 KiB freed\n", True) (failedCode, failedOut, said failedLock `isInfixOf` failedErr),
+                       assertEqual "a delete stopped by a path a root keeps" (ExitFailure 1, "1 store paths deleted, 0.0 KiB freed\n") (refusedCode, refusedOut),
+                       assertEqual
+                         "the path deleted before the refusal is said, and the refusal after it, with no links cleanup, as upstream's refusal ends its collection"
+                         (True, True, True, False)
+                         (said before `isInfixOf` refusedErr, "store delete: Cannot delete path '" `isInfixOf` refusedErr, (baseName kept <> "' since it is still alive") `isInfixOf` refusedErr, "deleting unused links..." `isInfixOf` refusedErr)
+                     ],
+               -- A node the delete cannot remove ends it with the removal's
+               -- failure, and upstream's guard prints the summary first,
+               -- counting the path whose tree held the node, from its line
+               -- on, with none of its bytes, and the path's lock file goes
+               -- with its row as the failure goes on.  An owner can make a
+               -- file one it cannot remove on macOS, with the user immutable
+               -- flag; elsewhere no such file can be made without
+               -- privileges, and the count of a failed removal is held there
+               -- by the delete's library tests.
+               runTestM "store delete ended by a node it cannot remove prints its summary, counting that path, before the failure, and leaves no lock file of the path" $
+                 if SI.os /= "darwin"
+                   then Pass <$ putStrLn "  SKIP  the user immutable flag is macOS's"
+                   else do
+                     let dir = StoreDir (root </> "unremovable" </> "store")
+                         freed = StorePath (T.replicate 32 "a") "unremovable-before"
+                         stuck = StorePath (T.replicate 32 "b") "unremovable-stuck"
+                         stuckFile = storePathToFilePath dir stuck </> "data"
+                         baseName = T.unpack . storePathBasename
+                     bracket (openStore testLogger dir) closeStore $ \store ->
+                       for_ [(freed, 1024), (stuck, 512)] $ \(path, bytes) -> do
+                         plantPath store path []
+                         BS.writeFile (storePathToFilePath (stDir store) path </> "data") (BS.replicate bytes 0)
+                     BS.writeFile (pathLockFilePath dir stuck) ""
+                     Proc.callProcess "chflags" ["uchg", stuckFile]
+                     (code, out, err) <-
+                       run quiet [] ["store", "delete", "--store", unStoreDir dir, baseName freed, baseName stuck]
+                         `finally` Proc.callProcess "chflags" ["nouchg", stuckFile]
+                     lockLeft <- Dir.doesPathExist (pathLockFilePath dir stuck)
+                     let afterStuck = drop 1 (dropWhile (/= ("deleting '/nix/store/" <> baseName stuck <> "'")) (lines err))
+                     pure $
+                       allFailures
+                         [ assertEqual "a failure, after the summary of both paths and the bytes of the first" (True, "2 store paths deleted, 1.0 KiB freed\n") (code /= ExitSuccess, out),
+                           assertEqual "the stuck path's line, and then the failure naming its node" True (any ((baseName stuck <> "/data") `isInfixOf`) afterStuck),
+                           assertEqual "the stuck path's lock file left" False lockLeft
+                         ]
              ]
     )

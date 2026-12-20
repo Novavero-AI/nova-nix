@@ -30,8 +30,8 @@
 # KiB of its own, so the space shows which names each collection counted:
 # of a file whose names are in several paths, and of one whose names are
 # in one path, the last name but the link.  The space a delete freed is
-# not compared, since nova-nix's `store delete` names each path it deleted
-# where `nix-store --delete` prints the summary.
+# compared the same way, from the comma of the summary line upstream's
+# delete ends with as a collection's does.
 #
 # Upstream's store is rooted in the scratch directory, its files under
 # ROOT/nix/store (StoreReference::parse in store-reference.cc and
@@ -159,14 +159,14 @@ storesAgree() {
   fi
 }
 
-# The space a collection's stdout says it freed, from the comma of its
-# one line on, or nothing where it printed anything else.
+# The space a delete's or a collection's stdout says it freed, from the
+# comma of its one line on, or nothing where it printed anything else.
 freedIn() {
   [ "$(wc -l <"$1")" -eq 1 ] && sed -n 's/^[0-9][0-9]* store paths deleted\(, .* freed\)$/\1/p' "$1"
 }
 
-# Compare the space two collections say they freed, for a row with the
-# label given, both having succeeded.
+# Compare the space two deletes or two collections say they freed, for a
+# row with the label given, both having succeeded.
 freedAlike() {
   checked=$((checked + 1))
   local label=$1 upstreamOut=$2 novaOut=$3
@@ -235,13 +235,14 @@ echo
 echo "== deleting and collecting =="
 set -- "$upstreamStore"/*-one
 one=${1##*/}
-nix-store --store "$upstreamRoot" --delete "/nix/store/$one" >/dev/null 2>"$scratch/upstream-delete.log"
+nix-store --store "$upstreamRoot" --delete "/nix/store/$one" >"$scratch/upstream-delete.out" 2>"$scratch/upstream-delete.log"
 upstreamStatus=$?
-"$novaBin" store delete --store "$novaStore" "$one" >/dev/null 2>"$scratch/nova-delete.log"
+"$novaBin" store delete --store "$novaStore" "$one" >"$scratch/nova-delete.out" 2>"$scratch/nova-delete.log"
 novaStatus=$?
 storesAgree "a delete keeps the links the other paths use"
 if upstreamAtLeast 2.33.0; then
   saidAlike "a delete ends with what the links save" '^(deleting unused links|note: hard linking)' "$scratch/upstream-delete.log" "$scratch/nova-delete.log"
+  freedAlike "a delete counts a file's bytes at its last name but the link" "$scratch/upstream-delete.out" "$scratch/nova-delete.out"
 fi
 nix-store --store "$upstreamRoot" --gc >"$scratch/upstream-gc.out" 2>"$scratch/upstream-gc.log"
 upstreamStatus=$?

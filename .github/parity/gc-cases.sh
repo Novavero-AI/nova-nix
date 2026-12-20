@@ -3,7 +3,8 @@
 # `nix-store --gc`, each in a store of its own that holds the same paths,
 # and compare the line each ends with on stdout,
 # `N store paths deleted, SIZE freed`: the paths each deleted and the space
-# it freed.
+# it freed.  Then delete named paths with nova-nix's `store delete` and
+# upstream's `nix-store --delete`, and compare that line too.
 #
 # Most rows add their files to both stores as source paths: `nix-store
 # --add` upstream, a strict evaluation of builtins.path with
@@ -27,6 +28,21 @@
 # the derivation it registered, so its collection must count both, as
 # upstream's does.
 #
+# A delete names the same paths to both, in the order upstream deletes
+# them, which is the order of their names: upstream's in full and
+# nova-nix's by base name.  Both must end with the same line and the same
+# outcome, and say the same `deleting '...'` line for each path they
+# delete, and from 2.35.0, the first release that says it,
+# `deleting specified paths...` before them.  Upstream prints the summary
+# however its delete ends, so a delete refused for a path a root keeps ends
+# with it too, counting what was deleted before the refusal; a root is a
+# regular file named for the path in the roots directory of each, which
+# both read as a root.  nova-nix's delete removes the lock file of a path
+# it deletes without counting it, as upstream's store has none for a valid
+# path, and deletes and counts the lock file a failed build left when it is
+# named, as upstream's does, whose name is a store path's that no row
+# bears.
+#
 # The rows run from 2.33.0, the first release whose summary writes the size
 # with renderSize: to one decimal place in KiB, MiB, GiB or a larger unit,
 # the first in which it is 1024 whole units or fewer (PrintFreed in
@@ -44,16 +60,16 @@
 # make, so upstream runs as root, through passwordless sudo, on that store
 # throughout, and nova-nix as this user.
 #
-# NOVA_NIX_BIN names the executable under test; nix-store and nix-build
-# come from PATH.  Linux only, where the parity workflow runs: upstream
-# builds in such a store on Linux and FreeBSD alone.
+# NOVA_NIX_BIN names the executable under test; nix-store, nix-build and
+# nix-instantiate come from PATH.  Linux only, where the parity workflow
+# runs: upstream builds in such a store on Linux and FreeBSD alone.
 #
 # No set -e: a mismatch is a row of the table, not a reason to stop before
 # the rest of the set has run.
 set -uo pipefail
 
 novaBin=${NOVA_NIX_BIN:?set NOVA_NIX_BIN to the nova-nix executable}
-for tool in nix-store nix-build sudo; do
+for tool in nix-store nix-build nix-instantiate sudo; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "$tool is not on PATH; this script needs it" >&2
     exit 1
@@ -117,28 +133,43 @@ upstream() {
 }
 
 # Make a file of the fixture, of the name and the number of bytes given,
-# and add it to both stores.
+# and add it to both stores, keeping the path upstream printed for it.
 addBoth() {
   local name=$1 bytes=$2
   head -c "$bytes" /dev/zero >"$fixture/$name"
-  upstream "$nixStore" --add "$fixture/$name" >/dev/null 2>"$logs/add.log" ||
+  upstream "$nixStore" --add "$fixture/$name" >"$logs/path-$name" 2>"$logs/add.log" ||
     fail "upstream adding $name" "$logs/add.log"
   "$novaBin" eval --strict --read-write-mode --store "$novaStore" \
     --expr "builtins.path { path = /. + \"$fixture/$name\"; }" >/dev/null 2>"$logs/add.log" ||
     fail "nova-nix adding $name" "$logs/add.log"
 }
 
-# Build a derivation whose builder runs the script given with both, which
+# A derivation whose builder runs the script given.  Its name is the run's,
+# so no run finds its output in a store.
+failingDerivation() {
+  printf 'derivation { name = "parity-gc-failed-%s"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "%s" ]; }' "$$" "$1"
+}
+
+# Build the derivation whose builder runs the script given with both, which
 # must fail it as a builder that fails, with the status 100 each gives
-# such a build (status-cases.sh compares those).  Its name is the run's, so
-# no run finds its output in a store.
+# such a build (status-cases.sh compares those).
 failBoth() {
   local expr
-  expr='derivation { name = "parity-gc-failed-'$$'"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "'$1'" ]; }'
+  expr=$(failingDerivation "$1")
   upstream "$nixBuild" --no-out-link -E "$expr" >/dev/null 2>"$logs/build.log"
   [ $? -eq 100 ] || fail "upstream failing a build in its builder" "$logs/build.log"
   NIX_CONFIG=$config "$novaBin" build --no-out-link --store "$novaStore" --expr "$expr" >/dev/null 2>"$logs/build.log"
   [ $? -eq 100 ] || fail "nova-nix failing a build in its builder" "$logs/build.log"
+}
+
+# Keep, under the name given, the path of the lock file a failed build of
+# the derivation whose builder runs the script given leaves beside its
+# output, which upstream's evaluator names without writing to a store.
+keepLockOfFailed() {
+  local output
+  output=$(nix-instantiate --eval -E "($(failingDerivation "$2")).outPath" 2>"$logs/eval.log" | tr -d '"')
+  [ -n "$output" ] || fail "upstream naming the output of a failing derivation" "$logs/eval.log"
+  printf '%s.lock\n' "$output" >"$logs/path-$1"
 }
 
 # The one line of a collection's stdout, or nothing where it printed
@@ -172,6 +203,76 @@ collectBoth() {
   fi
 }
 
+# The one line of a command's stdout, or nothing where it printed anything
+# else.
+onlyLine() {
+  [ "$(wc -l <"$1")" -eq 1 ] && cat "$1"
+}
+
+# Whether an exit status is the outcome named: deleted or refused.
+endedAs() {
+  case $1 in
+  deleted) [ "$2" -eq 0 ] ;;
+  refused) [ "$2" -ne 0 ] ;;
+  esac
+}
+
+# Root the path kept under a name in both stores, as a regular file named
+# for the path in each one's roots directory.
+rootBoth() {
+  local path
+  path=$(cat "$logs/path-$1")
+  sudo -n install -d -m 0755 "$upstreamRoot/nix/var/nix/gcroots" || exit 1
+  sudo -n install -m 0644 /dev/null "$upstreamRoot/nix/var/nix/gcroots/${path##*/}" || exit 1
+  mkdir -p "$novaStore/.nova-nix/gcroots"
+  : >"$novaStore/.nova-nix/gcroots/${path##*/}"
+}
+
+# The lines a delete's stderr says for the paths it deletes: the line for
+# a delete of named paths, where the release under comparison says it, and
+# the line for each path.
+deletingLines() {
+  if upstreamAtLeast 2.35.0; then
+    grep -E "^(deleting specified paths\.\.\.|deleting ')" "$1"
+  else
+    grep "^deleting '" "$1"
+  fi
+}
+
+# Delete the paths kept under the names given from both stores, and compare
+# the line each ends with and the lines each says for the paths it deletes,
+# for a row with the label and the outcome given.
+deleteBoth() {
+  checked=$((checked + 1))
+  local label=$1 outcome=$2
+  shift 2
+  local upstreamPaths=() novaNames=() name path
+  while read -r path; do
+    upstreamPaths+=("$path")
+    novaNames+=("${path##*/}")
+  done < <(for name in "$@"; do cat "$logs/path-$name"; done | LC_ALL=C sort)
+  upstream "$nixStore" --delete "${upstreamPaths[@]}" >"$logs/upstream.out" 2>"$logs/upstream.err"
+  local upstreamStatus=$?
+  "$novaBin" store delete --store "$novaStore" "${novaNames[@]}" >"$logs/nova.out" 2>"$logs/nova.err"
+  local novaStatus=$?
+  local upstreamLine novaLine
+  upstreamLine=$(onlyLine "$logs/upstream.out")
+  novaLine=$(onlyLine "$logs/nova.out")
+  deletingLines "$logs/upstream.err" >"$logs/upstream.said"
+  deletingLines "$logs/nova.err" >"$logs/nova.said"
+  if endedAs "$outcome" "$upstreamStatus" && endedAs "$outcome" "$novaStatus" && [ -n "$upstreamLine" ] &&
+    [ "$upstreamLine" = "$novaLine" ] && cmp -s "$logs/upstream.said" "$logs/nova.said"; then
+    printf '  ok    %s\n' "$label"
+  else
+    failures=$((failures + 1))
+    printf '  DIFF  %s\n' "$label"
+    printf '          upstream    (exit %s)\n' "$upstreamStatus"
+    sed 's/^/            /' "$logs/upstream.out" "$logs/upstream.err"
+    printf '          nova-nix    (exit %s)\n' "$novaStatus"
+    sed 's/^/            /' "$logs/nova.out" "$logs/nova.err"
+  fi
+}
+
 echo "upstream: $(nix-store --version 2>&1 | head -n1)"
 echo "nova-nix: $("$novaBin" --version 2>&1 | head -n1)"
 echo
@@ -189,6 +290,17 @@ if upstreamAtLeast 2.33.0; then
   collectBoth "nothing to delete"
   failBoth "exit 1"
   collectBoth "a derivation whose build failed, and the lock file of its output"
+  echo
+  echo "== the line a delete of named paths ends with =="
+  addBoth parity-delete-kib-one 1024
+  addBoth parity-delete-kib-two 512
+  deleteBoth "two paths that hold 1.5 KiB" deleted parity-delete-kib-one parity-delete-kib-two
+  addBoth parity-delete-rooted 2048
+  rootBoth parity-delete-rooted
+  deleteBoth "a path a root keeps" refused parity-delete-rooted
+  failBoth "exit 1"
+  keepLockOfFailed parity-delete-failed-lock "exit 1"
+  deleteBoth "the lock file a failed build left" deleted parity-delete-failed-lock
   echo
 fi
 

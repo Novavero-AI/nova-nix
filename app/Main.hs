@@ -21,6 +21,8 @@ import Control.Exception
     finally,
     handle,
     handleJust,
+    mask,
+    onException,
     try,
   )
 import Control.Monad (filterM, foldM_, forM_, mfilter, unless, void, when, (>=>))
@@ -422,8 +424,7 @@ import Nix.SearchPath
   )
 import Nix.Signals (interruptOnTermination)
 import Nix.Store
-  ( DeleteOutcome (..),
-    GcRoot (..),
+  ( GcRoot (..),
     LeaseLost,
     Store (..),
     UpstreamHazard (..),
@@ -2465,40 +2466,58 @@ pushFromSource push pushArgs source =
 -- | Delete store paths: registration rows and on-disk trees.  Every
 -- argument is resolved before anything is touched; one
 -- 'deleteStorePaths' call then deletes the paths in argument order
--- under one collector lock and one live set, printing a line for each
--- as it goes, with upstream's roots line printed once per invocation as
--- its @--delete@ prints it, and the first failure stops the run, so a
--- reference chain deletes leaf-first in one invocation.
+-- under one collector lock and one live set, with upstream's progress
+-- lines on stderr, and the first failure stops the run, so a reference
+-- chain deletes leaf-first in one invocation.
 --
 -- Through a daemon the paths are named to its collector in one request,
 -- as upstream's @store delete@ names them, and the daemon deletes each
--- with the paths that reference it, which must be among those named; a
--- line is printed for each path it deleted, in path order, once it has.
+-- with the paths that reference it, which must be among those named.
 -- The daemon deletes store paths only, so an argument that names an
 -- entry that is none is refused.
+--
+-- Once the delete has started, the command ends with upstream's summary
+-- line on stdout, how many paths it deleted and the space it freed, however
+-- the delete ends, a refusal, an exception or an interrupt included, as
+-- upstream prints it from a guard around its collector's call: the
+-- refusal or the failure is reported after it, and the line counts the
+-- paths deleted before them.  Opened directly, the delete has started
+-- unless the store was refused, as one upstream Nix's database may also
+-- manage, one a daemon serves or a database keyed under another spelling
+-- of the directory, which prints no summary, as upstream refuses a store
+-- it cannot open before its guard; the wait for the collector lock is part
+-- of it, and the summary is printed once the lock is released
+-- ('deleteStorePaths').  Through a daemon it has started once the paths
+-- are resolved, and the line counts what the daemon answers, which is
+-- nothing where it refuses or the request fails, the paths it deleted
+-- before a refusal included, as upstream's client counts only its
+-- daemon's answer.
 storeDeleteCommand :: NixConfig -> CliOpts -> CommandStore -> [String] -> IO ()
 storeDeleteCommand config opts store rawPaths = do
   targets <- either (failWith . prefixed) pure (traverse (resolveDeleteTarget (commandStoreDir store) . T.pack) rawPaths)
   logger <- cliLogger
   case store of
-    LocalCommandStore dir -> do
-      opened <- openStore logger dir
-      result <- deleteStorePaths opened targets reportDeleted
-      closeStore opened
-      either (failWith . prefixed) pure result
+    LocalCommandStore dir ->
+      bracket (openStore logger dir) closeStore (\opened -> deleteStorePaths opened targets (\_ _ -> pure ()) (summarise . gcSummaryLine))
+        >>= either (failWith . prefixed) pure
     DaemonCommandStore address dir assigned storeSetting -> do
       paths <- either (failWith . prefixed) pure (traverse daemonPath targets)
-      outcome <- withDaemonCollector (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) (`colDeleteNamed` Set.fromList paths)
-      either (failWith . prefixed) (toStdout . traverse_ reportDaemonDeleted . Set.toAscList . gcResultPaths) outcome
+      -- Interrupts are masked but while the daemon is asked, so one
+      -- cannot come between its answer and the summary.
+      outcome <- mask $ \restore -> do
+        answered <-
+          restore (withDaemonCollector (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) (`colDeleteNamed` Set.fromList paths))
+            `onException` summarise noneDeleted
+        answered <$ summarise (either (const noneDeleted) daemonFreedLine answered)
+      either (failWith . prefixed) (const (pure ())) outcome
   where
     prefixed err = "store delete: " <> err
-    reportDeleted name removed = toStdout (TIO.putStrLn ("deleted " <> storeEntryNameText name <> describeOutcome removed))
-    describeOutcome removed
-      | doRowRemoved removed && doTreeRemoved removed = ""
-      | doRowRemoved removed = " (no tree on disk)"
-      | otherwise = " (unregistered tree)"
+    -- Upstream writes the summary to a stream whose failure only marks
+    -- the stream failed, so a failure to write it, whatever it is, leaves
+    -- the delete's outcome and status as they are.
+    summarise line = TIO.putStrLn line `catch` \(_ :: IOException) -> pure ()
+    noneDeleted = freedSummaryLine 0 0
     daemonPath name = maybe (Left (storeEntryNameText name <> ": not a store path name, and the daemon deletes store paths only")) Right (parseStorePathBaseName (storeEntryNameText name))
-    reportDaemonDeleted path = BC.putStrLn ("deleted " <> BC.takeWhileEnd (/= '/') path)
 
 -- | Collect garbage, or list the roots.  The summary line is upstream's
 -- ('gcSummaryLine'), on stdout; the progress lines come from the library on
@@ -2520,7 +2539,7 @@ storeGcCommand config opts store printRoots = case store of
     withDaemonCollector (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) $ \collector ->
       if printRoots
         then colFindRoots collector >>= either failed (toStdout . traverse_ BC.putStrLn . daemonRootLines)
-        else colCollectDead collector >>= either failed (toStdout . TIO.putStrLn . daemonSummary)
+        else colCollectDead collector >>= either failed (toStdout . TIO.putStrLn . daemonFreedLine)
   where
     failed = failWith . ("store gc: " <>)
     printRootsOf storeDir = do
@@ -2536,7 +2555,11 @@ storeGcCommand config opts store printRoots = case store of
       results <- collectGarbage opened Set.empty
       closeStore opened
       either failed (toStdout . TIO.putStrLn . gcSummaryLine) results
-    daemonSummary results = freedSummaryLine (Set.size (gcResultPaths results)) (toInteger (gcResultBytesFreed results))
+
+-- | Upstream's summary line for what a daemon's collector deleted: how many
+-- paths, and the bytes they held.
+daemonFreedLine :: GCResult -> T.Text
+daemonFreedLine results = freedSummaryLine (Set.size (gcResultPaths results)) (toInteger (gcResultBytesFreed results))
 
 -- | Hard-link the identical files of the store, as @nix-store --optimise@
 -- and @nix store optimise@ do: every valid path's files are linked to the

@@ -145,15 +145,23 @@ make the path collectable again.
 ## Delete one path
 
 `store delete` takes store paths, in full or as base names, and deletes each in
-the order given. It prints `deleted NAME` for each:
+the order given:
 
 ```sh
 nova-nix store delete HASH-hello
 ```
 
-Once it has deleted them all, it removes the copies in `.links` that no path
-uses any more, as a collection does, and says so on stderr with
+Progress goes to stderr: `finding garbage collector roots...`, then
+`deleting specified paths...`, then a `deleting '/nix/store/NAME'` line for
+each path. Once it has deleted them all, it removes the copies in `.links` that
+no path uses any more, as a collection does, and says so with
 `deleting unused links...` and `note: hard linking is currently saving SIZE`.
+The last line goes to stdout, `N store paths deleted, SIZE freed`, as for
+`store gc`. It is printed when a refusal, a failure or an interrupt stops the
+command partway too, and counts the paths deleted before it; a delete stopped
+so does not clean up `.links`. A store refused before anything is deleted, one
+that upstream Nix's database also manages or one a daemon serves, prints no
+such line.
 
 A path a root keeps is refused with `Cannot delete path`, which names
 `nova-nix store gc --print-roots` as the way to find the root. A path another
@@ -179,10 +187,12 @@ nova-nix store delete HASH-hello
 ```
 
 `store gc` prints how many paths the daemon deleted and the space it freed.
-`store delete` sends every path in one request and prints `deleted NAME` for
-each path the daemon deleted, in path order, the line it prints without a
-daemon. The daemon refuses a path a root
-keeps, or that a path you did not name references, in upstream's words,
+`store delete` sends every path in one request and prints how many paths the
+daemon deleted and the space it freed, the line it prints without a daemon. It
+counts what the daemon answers, which is nothing when the daemon refuses a
+path, even where it deleted the paths before that one, as upstream's client
+counts. The daemon refuses a path a root keeps, or that a path you did not
+name references, in upstream's words,
 `Cannot delete path 'PATH' since it is still alive`. A path and the paths that
 reference it, named together, delete together in any order. The daemon deletes
 store paths, so a name that is none is refused.
