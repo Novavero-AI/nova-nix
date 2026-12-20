@@ -105,6 +105,7 @@ module Nix.Daemon.LocalStore
     pollingEvery,
     serveLocal,
     builderAdmission,
+    clientTrust,
     gatedStore,
     UploadHold,
     newUploadHold,
@@ -137,6 +138,7 @@ import Database.SQLite.Simple (SQLError)
 import Nix.Builder (BuildConfig (..), BuildStop, BuilderAdmission (..), BuilderRefusal (..), buildRequests, buildRequestsEach, checkRequests, planMissingPaths, readDrvFromStore, stopReported, substitutablePaths, substituteFromCaches)
 import qualified Nix.Builder as Builder
 import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), changeNotifyPrivilege, pollIntervalMicros)
+import Nix.Builder.Sandbox (ClientTrust (..))
 import Nix.Builder.Settings (MachineDefaults, settingsBuildConfig)
 import Nix.Config (NixConfig (..))
 import Nix.Daemon.Connection (ConnectionEnd (..), ServerConfig (..), Transport (..), serveConnection)
@@ -567,19 +569,22 @@ operationStore :: ServedStore -> NixConfig -> Store -> CacheOpenings -> Work IO 
 operationStore served daemonConfig store openings w = Working config store {stLogger = tunnelLogger served (workReport w), stAutoOptimise = bcAutoOptimise config}
   where
     settingsConfig = settingsBuildConfig (ssDefaults served) (OpeningsShared openings) (storeSettings daemonConfig (workSettings w)) (stDir store)
-    config = settingsConfig {bcBuilderAdmission = builderAdmission (workBuilderAccount w) (workTrust w) (bcBuildUsers settingsConfig)}
+    config = settingsConfig {bcBuilderAdmission = builderAdmission (workBuilderAccount w) (workTrust w) (bcBuildUsers settingsConfig), bcClientTrust = clientTrust (workTrust w)}
 
 -- | Whether a build for a client may run its builders, given whom the
 -- connection's settings have builds run as: it may unless the daemon lets
 -- only a client it trusts have them run and does not trust this client, or
 -- the daemon is a service that must not run a program as its own account
 -- and would, because it cannot start a build as a build account or the
--- connection names no build users ('NoProgramsRun',
--- 'OnlyTrustedRunInSlots'), which has no program run for a client it
--- trusts either.  Builtins run in the daemon's own process as its account,
--- where upstream runs one in a sandboxed child as a build user, so an
--- untrusted client is refused a builtin that decodes data it supplies as
--- it is a program ('Nix.Builder.builderActionOf').
+-- connection names no build users ('NoProgramsRun', 'RunsInSlots'), which
+-- has no program run for a client it trusts either.  A service that builds
+-- as build slots runs a program for a client it does not trust too, as a
+-- slot, as upstream's daemon runs every client's builds as build users.
+-- Builtins run in the daemon's own process as its account, where upstream
+-- runs one in a sandboxed child as a build user, so an untrusted client is
+-- refused a builtin that decodes data it supplies
+-- ('Nix.Builder.builderActionOf'), and, where the daemon builds as its own
+-- account, a program as well.
 -- The refusal is made where a builder would run, once the outputs are found
 -- neither valid nor substitutable, not by what a request names, which would
 -- refuse an output that is already there or that a cache holds, and not by a
@@ -589,13 +594,23 @@ builderAdmission :: BuilderAccount -> Trust -> BuildUsers -> BuilderAdmission
 builderAdmission account trust users = case (account, trust) of
   (OnlyTrustedRunBuilders, NotTrusted) -> BuildersRefused untrustedBuilderRefusal
   (OnlyTrustedRunBuilders, Trusted) -> BuildersAdmitted
-  (OnlyTrustedRunInSlots, NotTrusted) -> BuildersRefused untrustedBuilderRefusal
-  (OnlyTrustedRunInSlots, Trusted)
+  (RunsInSlots, NotTrusted)
+    | users == NoBuildUsers -> BuildersRefused untrustedBuilderRefusal
+    | otherwise -> DecodingRefused untrustedDecodingRefusal
+  (RunsInSlots, Trusted)
     | users == NoBuildUsers -> ProgramsRefused withoutBuildAccountsRefusal
     | otherwise -> BuildersAdmitted
   (NoProgramsRun _, NotTrusted) -> BuildersRefused untrustedBuilderRefusal
   (NoProgramsRun held, Trusted) -> ProgramsRefused (withoutSlotPrivilegesRefusal held)
   (AdmittedRunBuilders, _) -> BuildersAdmitted
+
+-- | Whom a build is for, as the sandbox reads it: a client the daemon does
+-- not trust has @sandbox = relaxed@ read as @true@ where its builds run as
+-- Windows build slots ('Nix.Builder.Sandbox.slotSandboxUse').
+clientTrust :: Trust -> ClientTrust
+clientTrust trust = case trust of
+  Trusted -> TrustedClient
+  NotTrusted -> UntrustedClient
 
 -- | What a client the daemon does not trust is told where only a client it
 -- trusts may have its builders run.  Upstream's daemon has no such rule, so
@@ -606,6 +621,17 @@ untrustedBuilderRefusal =
   BuilderRefusal
     { brReason = "this daemon runs a builder only for a user in 'trusted-users'",
       brHint = "ask the daemon's administrator to add you to 'trusted-users'"
+    }
+
+-- | What a client the daemon does not trust is told of a builtin that would
+-- decode data it supplies in the service's own process, where the daemon
+-- builds its programs as build slots ('RunsInSlots').  The words are
+-- nova-nix's, laid out as 'untrustedBuilderRefusal' is.
+untrustedDecodingRefusal :: BuilderRefusal
+untrustedDecodingRefusal =
+  BuilderRefusal
+    { brReason = "this daemon runs a builtin that unpacks what a client supplies only for a user in 'trusted-users', since a builtin runs in the daemon's own process",
+      brHint = "ask the daemon's administrator to add you to 'trusted-users', or fetch the archive with a builder that is a program"
     }
 
 -- | What a client the daemon trusts is told where the daemon is a service
@@ -627,7 +653,7 @@ withoutSlotPrivilegesRefusal held =
 
 -- | What a client the daemon trusts is told where the daemon is a service
 -- that builds only as build accounts and the connection's settings name
--- none ('OnlyTrustedRunInSlots'), which they do where the daemon's own
+-- none ('RunsInSlots'), which they do where the daemon's own
 -- configuration sets @build-users-group@ to nothing: a client's setting of
 -- it is never applied on Windows.  The words are nova-nix's, laid out as
 -- 'untrustedBuilderRefusal' is.

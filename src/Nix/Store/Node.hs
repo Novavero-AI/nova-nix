@@ -41,6 +41,7 @@ module Nix.Store.Node
     LastOpen (..),
     withNodeAt,
     withNodeAtAs,
+    withNodeToMove,
     withNodeAtOpening,
     openNodeAs,
     closeNode,
@@ -204,6 +205,9 @@ foreign import ccall safe "nn_winfs.h nn_node_open"
 foreign import ccall safe "nn_winfs.h nn_node_open_access"
   c_nn_node_open_access :: CWString -> CULong -> Ptr HANDLE -> Ptr CString -> IO ErrCode
 
+foreign import ccall safe "nn_winfs.h nn_node_open_to_move"
+  c_nn_node_open_to_move :: CWString -> Ptr HANDLE -> Ptr CString -> IO ErrCode
+
 foreign import ccall safe "nn_winfs.h nn_node_open_child"
   c_nn_node_open_child :: HANDLE -> CULLong -> CInt -> Ptr HANDLE -> Ptr CString -> IO ErrCode
 
@@ -357,6 +361,33 @@ withNodeAt path = bracket open (\(Node handle) -> closeHandle handle)
 -- given (winnt.h's rights, ORed), a link not followed, closed after it.
 withNodeAtAs :: Word32 -> FilePath -> (Node -> IO a) -> IO a
 withNodeAtAs access path = bracket (openNodeAs access path) closeNode
+
+-- | Run an action on the node at the path, a link not followed, opened to
+-- be renamed ('renameNode') and for nothing else, closed after it.  It is
+-- opened for the right to delete it, with the handle of synchronous I/O;
+-- where the node's own access list refuses that, it is opened for the right
+-- to delete it alone, which the node's directory grants where it lets the
+-- caller delete what it holds, whatever that list says, and which is not
+-- made for synchronous I/O.  So a tree whose top node a build account made
+-- with a list that grants the service nothing is moved aside all the same.
+-- A rename on either handle waits for the holder of an oplock on the node
+-- for no longer than the bound of 'Nix.Store.TreeWalk.heldNodeWaitSeconds':
+-- the watchdog cancels the call on a handle that is not made for
+-- synchronous I/O as it does on one that is.
+withNodeToMove :: FilePath -> (Node -> IO a) -> IO a
+withNodeToMove path = bracket open closeNode
+  where
+    open = do
+      target <- win32FilePath path
+      withCWString target $ \cTarget -> alloca $ \nodeOut -> do
+        synchronous <- nodeAttempt "nn_node_open_access" (c_nn_node_open_access cTarget (fromIntegral accessDelete) nodeOut)
+        case synchronous of
+          Right () -> Node <$> peek nodeOut
+          Left (_, code)
+            | code == errorAccessDenied -> do
+                nodeCall path "nn_node_open_to_move" (c_nn_node_open_to_move cTarget nodeOut)
+                Node <$> peek nodeOut
+          Left failure -> failNode path failure
 
 -- | Open the node at the path for exactly the access given, a link not
 -- followed, for the caller to close ('closeNode').  The last name of the

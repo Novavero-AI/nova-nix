@@ -256,7 +256,14 @@ static int parse_darwin_singletons(struct tokens *cursor, struct plan *plan)
  * one of the two-letter aliases a security descriptor's text may use. */
 #define SID_PREFIX "S-1-"
 
-/* The memory cap a Windows plan may carry after its command line: read
+/* An AppContainer's SID, which starts S-1-15-2-, as the helper takes it. */
+#define CONTAINER_SID_PREFIX "S-1-15-2-"
+
+/* What a Windows plan gives for its container when the builder runs in
+ * none. */
+#define NO_CONTAINER "-"
+
+/* The memory cap a Windows plan may carry after its container: read
  * when the next token is its key, and otherwise left for the entries
  * after it, which a plan with no limit goes straight to. */
 static int parse_memory_cap(struct tokens *cursor, struct plan *plan)
@@ -286,6 +293,13 @@ static int parse_windows_singletons(struct tokens *cursor, struct plan *plan)
     if (!read_value(cursor, "command-line", &value) || value[0] == '\0')
         return 0;
     plan->command_line = value;
+    if (!read_value(cursor, "container", &value))
+        return 0;
+    if (strcmp(value, NO_CONTAINER) != 0) {
+        if (strncmp(value, CONTAINER_SID_PREFIX, sizeof CONTAINER_SID_PREFIX - 1) != 0)
+            return 0;
+        plan->container_sid = value;
+    }
     return parse_memory_cap(cursor, plan);
 }
 

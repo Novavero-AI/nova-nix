@@ -763,9 +763,13 @@ jobs:
       # the run grants it the right to set values in their key for the checks
       # and puts the key's access list back entry for entry after them, and
       # gives a limit the machine holds no value for one, which it deletes
-      # after them.  The check that compiles and runs a C program under a
-      # slot's token runs MSYS2's bash with the runner's MinGW gcc, the
-      # paths of which the step names.
+      # after them.  The checks run builds in a less privileged AppContainer
+      # of their own as well, as builds under sandbox = true run, and through
+      # the library for a client the daemon trusts and for one it does not.
+      # The check that compiles and runs a C program under a slot's token
+      # runs MSYS2's bash with the runner's MinGW gcc, the paths of which the
+      # step names; MSYS2's runtime does not start in a container, so that
+      # build runs in none.
       - name: The sandbox helper runs builds as build accounts, checked as a service (Windows)
         if: runner.os == 'Windows'
         timeout-minutes: 30
@@ -1086,6 +1090,13 @@ jobs:
           $hardLink = Join-Path $store 'second-name'
           $junction = Join-Path $store 'link-out'
           $outside = Join-Path $env:SystemDrive "$id-outside"
+          # A tree a build closed to every account, at a name a store path
+          # has, and a SID no account of this machine has, the one its
+          # access lists grant.
+          $closed = Join-Path $store ('a' * 32 + '-closed-by-a-build')
+          $closedFile = Join-Path $closed 'file'
+          $closedOutside = Join-Path $outside 'closed.txt'
+          $unrelated = 'S-1-5-21-4242-4242-4242-4242'
           $stateAside = Join-Path $env:SystemDrive "$id-state-aside"
           $walkScratch = Join-Path $env:SystemDrive "$id-walk"
           # Names that are no one name of a directory, which the walk offers to
@@ -1172,6 +1183,10 @@ jobs:
           $bare = Join-Path $env:ProgramFiles "$id-bare"
           $loosened = Join-Path $env:ProgramFiles "$id-loosened"
           $installed = Join-Path $programFiles 'nova-nix.exe'
+          # The suite, installed beside the executable as the builder of the
+          # standard user's build, which writes the account and the container
+          # it runs in to its output.
+          $reporter = Join-Path $programFiles 'nova-nix-test.exe'
           $userName = "nnuser$PID"
           $runner = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
           $administrators = 'BUILTIN\Administrators'
@@ -1355,7 +1370,19 @@ jobs:
           # read the attributes of it, and nothing else (FILE_ADD_FILE,
           # FILE_ADD_SUBDIRECTORY, FILE_TRAVERSE, FILE_READ_ATTRIBUTES and
           # SYNCHRONIZE).
-          $builderGrants = @($pools | ForEach-Object { New-Grant "$env:COMPUTERNAME\$($_.Group)" $createOnly })
+          # The capability the container of every build holds (storeCapability
+          # in src/Nix/Store/Access.hs), which has no account name and is
+          # shown by its SID, gets the same.
+          $storeCapability = 'S-1-15-3-1024-3078285395-60709427-1723996929-106848047-3045348684-3465852029-1662368167-1827777910'
+          # The capability registryRead, which every build's container holds
+          # too (registryReadCapability in src/Nix/Store/Access.hs), and the
+          # groups an AppContainer may be granted access by: ALL APPLICATION
+          # PACKAGES, which a less privileged container does not hold, and ALL
+          # RESTRICTED APPLICATION PACKAGES, which every container holds.
+          $registryReadCapability = 'S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681'
+          $allPackagesSid = 'S-1-15-2-1'
+          $restrictedPackagesSid = 'S-1-15-2-2'
+          $builderGrants = @($pools | ForEach-Object { New-Grant "$env:COMPUTERNAME\$($_.Group)" $createOnly }) + @((New-Grant $storeCapability $createOnly))
           $configGrants = @((New-Grant $administrators $fullControl), (New-Grant $system $fullControl), (New-Grant $users $readAndExecute), (New-Grant $ownerRights $readAndExecute))
           function Assert-Grants([string]$Label, [string]$Path, [string[]]$Expected) {
             $found = (Get-Grants $Path) -join ', '
@@ -1479,6 +1506,30 @@ jobs:
             if (-not (Test-Path -LiteralPath $Path)) { return }
             cmd.exe /c "rmdir /s /q `"$Path`"" | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "rmdir /s /q $Path exited $LASTEXITCODE" }
+          }
+          # A node closed the way a build closes its output to the service: a
+          # protected list that grants one SID and nobody else, this
+          # administrator included, who is left only the owner's right to
+          # read and rewrite the list.
+          function Close-Node([string]$Path, [string]$Sid) {
+            $acl = Get-Acl -LiteralPath $Path
+            $acl.SetAccessRuleProtection($true, $false)
+            foreach ($rule in @($acl.Access)) { [void]$acl.RemoveAccessRule($rule) }
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($Sid), 'FullControl', 'Allow'))
+            Set-Acl -LiteralPath $Path -AclObject $acl
+          }
+          # The closed tree grants what it was closed with and, once an
+          # install has handed it over, the capability every build's
+          # container holds, on its directory and on its file.
+          function Assert-ClosedTree([string]$Label, [string[]]$Expected) {
+            Use-BackupPrivileges {
+              foreach ($node in $closed, $closedFile) {
+                $granted = @(Get-Allowed $node)
+                if ((($granted | Sort-Object) -join ',') -cne (($Expected | Sort-Object) -join ',')) { throw "$Label left $node granting $($granted -join ', '), not $($Expected -join ', ')" }
+                if (-not (Get-Acl -LiteralPath $node).AreAccessRulesProtected) { throw "$Label left the access list of $node open to what it inherits" }
+              }
+            }
+            "ok    $Label left the tree a build closed to every account granting $($Expected -join ' and ')"
           }
           function Get-Snapshot {
             return (Get-Sddls @($parent, $store, $state, $seededPath)) + "`n" + (Get-Outside) + "`n" + (Get-BuildState) + "`n" + (Get-ConfigState)
@@ -1777,6 +1828,98 @@ jobs:
           function Get-AllowedSids([string]$FilterXml) {
             $found = [regex]::Matches($FilterXml, '\(A;[^;)]*;[^;)]*;[^;)]*;[^;)]*;([^;)]+)\)')
             return @($found | ForEach-Object { ([System.Security.Principal.SecurityIdentifier]::new($_.Groups[1].Value)).Value } | Sort-Object -Unique)
+          }
+          # The process token's own privileges, through a type made here: a
+          # check turns the backup and restore privileges off before it relies
+          # on a tree being closed to this administrator, and on for the
+          # reads that look inside such a tree.
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.ComponentModel;
+          using System.Runtime.InteropServices;
+
+          public static class NovaPrivileges
+          {
+              private const uint TokenAdjustPrivileges = 0x20;
+              private const uint TokenQuery = 0x8;
+              private const uint PrivilegeEnabled = 0x2;
+              private const uint PrivilegeDisabled = 0x0;
+
+              [StructLayout(LayoutKind.Sequential, Pack = 1)]
+              private struct TokenPrivileges
+              {
+                  public uint Count;
+                  public long Luid;
+                  public uint Attributes;
+              }
+
+              [DllImport("advapi32.dll", SetLastError = true)]
+              private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+
+              [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              private static extern bool LookupPrivilegeValueW(string system, string name, out long luid);
+
+              [DllImport("advapi32.dll", SetLastError = true)]
+              private static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref TokenPrivileges state, uint length, IntPtr previous, IntPtr returned);
+
+              [DllImport("kernel32.dll")]
+              private static extern IntPtr GetCurrentProcess();
+
+              [DllImport("kernel32.dll")]
+              private static extern bool CloseHandle(IntPtr handle);
+
+              public static void Enable(string name)
+              {
+                  Adjust(name, PrivilegeEnabled);
+              }
+
+              public static void Disable(string name)
+              {
+                  Adjust(name, PrivilegeDisabled);
+              }
+
+              private static void Adjust(string name, uint attributes)
+              {
+                  IntPtr token;
+                  if (!OpenProcessToken(GetCurrentProcess(), TokenAdjustPrivileges | TokenQuery, out token))
+                  {
+                      throw new Win32Exception(Marshal.GetLastWin32Error(), "opening the process token");
+                  }
+                  try
+                  {
+                      TokenPrivileges state = new TokenPrivileges();
+                      state.Count = 1;
+                      state.Attributes = attributes;
+                      if (!LookupPrivilegeValueW(null, name, out state.Luid))
+                      {
+                          throw new Win32Exception(Marshal.GetLastWin32Error(), "looking up " + name);
+                      }
+                      // AdjustTokenPrivileges answers true when a privilege the
+                      // token does not hold is named, and says so only through
+                      // ERROR_NOT_ALL_ASSIGNED.
+                      if (!AdjustTokenPrivileges(token, false, ref state, 0, IntPtr.Zero, IntPtr.Zero) || Marshal.GetLastWin32Error() != 0)
+                      {
+                          throw new Win32Exception(Marshal.GetLastWin32Error(), "adjusting " + name);
+                      }
+                  }
+                  finally
+                  {
+                      CloseHandle(token);
+                  }
+              }
+          }
+          '@
+          # Run the script block with the backup and restore privileges on, and
+          # off after, for the reads of a tree that no list lets this
+          # administrator open.
+          function Use-BackupPrivileges([scriptblock]$Action) {
+            [NovaPrivileges]::Enable('SeBackupPrivilege')
+            [NovaPrivileges]::Enable('SeRestorePrivilege')
+            try { & $Action }
+            finally {
+              [NovaPrivileges]::Disable('SeBackupPrivilege')
+              [NovaPrivileges]::Disable('SeRestorePrivilege')
+            }
           }
           # The Windows API's own reads, through a type made here: the access list
           # of a device, and the access list of a provider, a sub-layer or a
@@ -2164,6 +2307,9 @@ jobs:
           # of what it leads to.
           function Get-Nodes([string]$Root) {
             $Root
+            # The tree a build closed to every account is a node this
+            # administrator cannot list.
+            if ($Root -ceq $closed) { return }
             foreach ($child in Get-ChildItem -LiteralPath $Root -Force) {
               if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { $child.FullName }
               elseif ($child.PSIsContainer) { Get-Nodes $child.FullName }
@@ -2299,6 +2445,7 @@ jobs:
             Assert-Owner 'the directory made under Program Files' $programFiles $administrators
             Copy-Item -LiteralPath $exe -Destination $installed
             Copy-Item -LiteralPath $helperBuilt -Destination (Join-Path $programFiles $helperName)
+            Copy-Item -LiteralPath $suite -Destination $reporter
             New-Item -ItemType Directory -Path $percent | Out-Null
             New-ListedDirectory $weak @('*S-1-5-32-545:(M)')
             foreach ($directory in $percent, $weak) {
@@ -2389,6 +2536,37 @@ jobs:
             }
             $comExpected = Get-ComLimits
             $comEntriesBefore = Get-ComEntries
+            # A tree a build closed to every account: a directory and a file in
+            # it, whose protected lists grant a SID that is no account of this
+            # machine, so that no open of either, to read or to list, is
+            # granted by its list, and the file has a second name outside the
+            # store.  An administrator's token holds the privileges that read
+            # and change what a list refuses it, and a session may hold them
+            # enabled, which opens the tree.  They are disabled in this
+            # process, which the install inherits them from, so that the
+            # install enables them for its walk itself.
+            [NovaPrivileges]::Disable('SeBackupPrivilege')
+            [NovaPrivileges]::Disable('SeRestorePrivilege')
+            New-Item -ItemType Directory -Path $closed | Out-Null
+            [IO.File]::WriteAllText($closedOutside, 'closed by a build')
+            New-Item -ItemType HardLink -Path $closedFile -Value $closedOutside | Out-Null
+            Close-Node $closedFile $unrelated
+            Close-Node $closed $unrelated
+            try {
+              [void][IO.Directory]::GetFileSystemEntries($closed)
+              throw "$closed lists for this administrator, so it is not closed"
+            } catch [UnauthorizedAccessException] {
+              'ok    the tree a build closed to every account is closed to this administrator'
+            }
+            $closedBefore = Use-BackupPrivileges { Get-Sddls @($closedFile, $closed) }
+            $snapshot = Get-Snapshot
+            $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+            Assert-Refused 'an install over a file in a tree closed to every account that has a name outside the store' $refused 'has another name outside the root'
+            Assert-Match 'the refusal names the file in the closed tree' $refused.Error ([regex]::Escape($closedFile))
+            Assert-Unchanged 'the install over a file in a tree closed to every account that has a name outside the store' $snapshot
+            if ((Use-BackupPrivileges { Get-Sddls @($closedFile, $closed) }) -cne $closedBefore) { throw 'the refused install changed the access list of the tree a build closed to every account' }
+            Remove-Item -LiteralPath $closedOutside
+
             $snapshot = Get-Snapshot
             $refused = Invoke-Native $installed @('daemon', 'install', '--store', $looseStore)
             Assert-Refused 'an install under a directory any user can change' $refused 'it is above'
@@ -2934,9 +3112,11 @@ jobs:
             Assert-Grants 'the parent made for the store' $parent ($trusted + @((New-Grant $users $readAndExecute)))
             if ((Get-Allowed $seededPath) -contains $runner) { throw "$seededPath still names $runner" }
             if ((Get-Allowed $seededPath) -notcontains $account) { throw "$seededPath does not name $account" }
-            "ok    a path registered before the install names $account and not $runner"
+            if ((Get-Allowed $seededPath) -notcontains $storeCapability) { throw "$seededPath does not grant the capability every build's container holds, so a build in a container cannot read it" }
+            "ok    a path registered before the install names $account and not $runner, and grants the capability every build's container holds"
             if ((Get-Allowed $hardLink) -notcontains $account -or (Get-Allowed $hardLink) -contains $runner) { throw "$hardLink, a second name of that file under the store, was not handed over with it" }
             "ok    a file with two names under the store is handed over for both"
+            Assert-ClosedTree 'the install' @($unrelated, $storeCapability)
             if ((Get-Outside) -ne $outsideBefore) { throw 'the install changed what a link in the store leads to' }
             'ok    the junction in the store is handed over as itself and what it leads to is as it was'
 
@@ -3007,6 +3187,7 @@ jobs:
             if ($again.ExitCode -ne 0) { throw "the second daemon install failed with $($again.ExitCode)" }
             Assert-Match 'a second install updates the service' $again.Output '^Updated the service nova-nix'
             Assert-Match 'a second install has nothing to hand over' $again.Output '(?m)^0 entries of the store'
+            Assert-ClosedTree 'the second install' @($unrelated, $storeCapability)
             Assert-Match 'a second install says how many build accounts it set up' $again.Output ('(?m)^' + [regex]::Escape((Get-AccountsText $fewerCounts)))
             Assert-Grants 'the system configuration folder after the second install' $configFolder $configGrants
             Assert-Owner 'the system configuration folder after the second install' $configFolder $administrators
@@ -3084,21 +3265,52 @@ jobs:
             "ok    the cache holds $cachedBase, signed by $cacheKeyName, in a list that names $account"
 
             # The daemon's environment, which the service reads when it starts:
-            # the cache as its one substituter, and the key that signed it.  A
-            # variable's value holds the line feed that separates the two
+            # the cache as its one substituter, the key that signed it, and
+            # sandbox = true, which a build in a container takes.  A
+            # variable's value holds the line feed that separates the
             # settings.
-            $serviceConfig = "substituters = $cacheUrl`ntrusted-public-keys = $publicKey"
+            $serviceConfig = "substituters = $cacheUrl`ntrusted-public-keys = $publicKey`nsandbox = true"
             Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName" -Name Environment -Type MultiString -Value @("NIX_CONFIG=$serviceConfig")
+            # What a build's removal moves aside is in the store's leftover
+            # directory, which the daemon empties once it runs: a tree the
+            # service may delete is put there before it starts, and has to be
+            # gone within a bound after.
+            $leftoverDirectory = Join-Path $state 'leftover'
+            $leftoverEntry = Join-Path $leftoverDirectory 'ci-removable'
+            New-Item -ItemType Directory -Path (Join-Path $leftoverEntry 'inner') -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $leftoverEntry 'inner\file') -Value 'removable'
+            icacls $leftoverDirectory /grant ('*{0}:(OI)(CI)F' -f $serviceSid) /T | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
             sc.exe start $serviceName | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "sc start failed with $LASTEXITCODE" }
             Wait-ServiceStatus 'Running'
+            $leftoverDeadline = (Get-Date) + $statusTimeout
+            while ((Test-Path -LiteralPath $leftoverEntry) -and (Get-Date) -lt $leftoverDeadline) {
+              Start-Sleep -Seconds $pollSeconds
+            }
+            if (Test-Path -LiteralPath $leftoverEntry) { throw "the service did not remove $leftoverEntry from the store's leftover directory within $($statusTimeout.TotalSeconds) seconds" }
+            'ok    the service removed a tree in the store''s leftover directory once it ran'
 
             # The standard user and what it does through the pipe.
             New-Item -ItemType Directory -Path (Join-Path $work 'out') -Force | Out-Null
             $addExpr = Join-Path $work 'add.nix'
             $buildExpr = Join-Path $work 'build.nix'
             [IO.File]::WriteAllText($addExpr, 'builtins.toFile "user-added" "added through the service"')
-            [IO.File]::WriteAllText($buildExpr, 'derivation { name = "user-built"; system = builtins.currentSystem; builder = "cmd.exe"; args = [ "/c" "echo built for a standard user>%out%" ]; }')
+            # Two files every account reads, the first also every container
+            # that is not less privileged (ALL APPLICATION PACKAGES), the
+            # second every container (ALL RESTRICTED APPLICATION PACKAGES):
+            # the build reads each, so its output says whether its container
+            # is a less privileged one.  A Nix string takes each backslash
+            # of a path doubled.
+            $allPackagesFile = Join-Path $work 'all-packages'
+            $restrictedFile = Join-Path $work 'all-restricted-packages'
+            foreach ($granted in @(@($allPackagesFile, $allPackagesSid), @($restrictedFile, $restrictedPackagesSid))) {
+              Set-Content -LiteralPath $granted[0] -Value 'granted'
+              icacls $granted[0] /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(RX)" "*$($granted[1]):(RX)" | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            }
+            $nixString = { param([string]$Text) '"' + $Text.Replace('\', '\\') + '"' }
+            [IO.File]::WriteAllText($buildExpr, ('derivation {{ name = "user-built"; system = builtins.currentSystem; builder = {0}; args = [ "--windows-sandbox-builder" "make-output-contained" {1} {2} ]; }}' -f (& $nixString $reporter), (& $nixString $allPackagesFile), (& $nixString $restrictedFile)))
             Set-Content -LiteralPath (Join-Path $work 'client.ps1') -Value @'
           param([string]$Exe, [string]$Store, [string]$Seeded, [string]$Work, [string]$Cached)
           $ErrorActionPreference = 'Stop'
@@ -3183,13 +3395,15 @@ jobs:
             Say "ok    a path the service's cache holds is substituted for a standard user, is valid in the store and holds what the cache holds, and no builder ran"
 
             # The cache does not hold this one, so it is a build, which the
-            # service runs for a trusted user alone.
+            # service runs as a build slot, in a container of the build's own,
+            # for an untrusted user as for a trusted one.
             $built = Invoke-Native $Exe @('build', '--store', 'daemon', '--no-out-link', (Join-Path $Work 'build.nix'))
-            if ($built.ExitCode -eq 0) { throw "a build through the service by an untrusted user succeeded: $($built.Output)" }
-            if ($built.Error -notmatch "only for a user in .trusted-users.") { throw "a build through the service by an untrusted user was refused, but not as one the service runs for a trusted user alone: $($built.Error)" }
-            Say "ok    a build through the service by an untrusted user of a path its cache lacks is refused: $($built.Error)"
+            if ($built.ExitCode -ne 0) { throw "a build through the service by an untrusted user exited $($built.ExitCode): $($built.Error)" }
+            $builtPath = Get-StorePath $built.Output 'user-built'
+            if (-not (Test-Path -LiteralPath $builtPath -PathType Leaf)) { throw "$builtPath, the build's output, is not in the store" }
+            Say "ok    a build through the service by an untrusted user of a path its cache lacks is built and in the store"
 
-            Set-Content -LiteralPath (Join-Path $out 'paths.txt') -Value @($addedPath, $substitutedPath)
+            Set-Content -LiteralPath (Join-Path $out 'paths.txt') -Value @($addedPath, $substitutedPath, $builtPath)
             $code = 0
           } catch {
             Say "failed: $($_ | Out-String)"
@@ -3250,7 +3464,24 @@ jobs:
               throw "the task did not finish (last result $($info.LastTaskResult))"
             }
             if ((Get-Content -LiteralPath $exitFile).Trim() -ne '0') { throw 'the standard user failed a check, above' }
-            if (@(Get-ChildItem -LiteralPath $store -Filter '*-user-built').Count -ne 0) { throw 'the refused build left its output in the store' }
+
+            # What the standard user's build wrote: the account it ran as,
+            # one of nixbld's, the container it ran in and that container's
+            # capabilities, and what opening each of the two files answered,
+            # which is access denied (5) for the first and success for the
+            # second in a less privileged container alone.
+            $userBuilt = @(Get-Content -LiteralPath (Join-Path $work 'out\paths.txt'))[2]
+            $report = @(Get-Content -LiteralPath $userBuilt)
+            if ($report.Count -ne 3) { throw "$userBuilt holds $($report.Count) lines, not the account, the container and the two opens: $($report -join ' | ')" }
+            $builders = @(Get-LocalGroupMember -Name 'nixbld' | ForEach-Object { $_.SID.Value })
+            if ($builders -notcontains $report[0]) { throw "the standard user's build ran as $($report[0]), which is no account of nixbld" }
+            $contained = @($report[1] -split ' ')
+            if ($contained[0] -notlike 'S-1-15-2-*') { throw "the standard user's build ran in no container: $($report[1])" }
+            $capabilities = @($contained | Select-Object -Skip 1 | Sort-Object)
+            $expectedCapabilities = @($registryReadCapability, $storeCapability | Sort-Object)
+            if (($capabilities -join ' ') -ne ($expectedCapabilities -join ' ')) { throw "the standard user's build's container holds $($capabilities -join ', '), not $($expectedCapabilities -join ', ')" }
+            if ($report[2] -ne '5 0') { throw "the standard user's build opened the two files with $($report[2]), not 5 0, so its container is not a less privileged one" }
+            "ok    the standard user's build ran as $($report[0]), an account of nixbld, in the less privileged container $($contained[0]), holding registryRead and nova-nix's store capability"
 
             # A build by a trusted user, which the daemon runs.  The
             # runner's administrator is one, as the default of
@@ -3279,10 +3510,12 @@ jobs:
             # whatever the build says of the sandbox, and a fixed-output
             # build as a slot of the fixed-output group, which cannot be told
             # by the output it makes, so the build makes its output only where
-            # the account is one.
+            # the account is one.  A sandboxed build runs in a container,
+            # which is refused the lookup of an account's name that whoami
+            # makes, so these builds are not sandboxed; the in-service step
+            # checks the account and the container of a sandboxed one.
             $computer = [regex]::Escape($env:COMPUTERNAME)
             $slotBuilds = @(
-              [pscustomobject]@{ Name = 'admin-whoami'; Flags = @(); Label = 'a build through the service by a trusted user' },
               [pscustomobject]@{ Name = 'admin-whoami-unsandboxed'; Flags = @('--no-sandbox'); Label = 'a build through the service with --no-sandbox' }
             )
             foreach ($slotBuild in $slotBuilds) {
@@ -3298,7 +3531,7 @@ jobs:
             $fixedHash = 'sha256-' + [Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash($fixedBytes))
             $fixedExpr = Join-Path $env:RUNNER_TEMP 'admin-fixed-output.nix'
             [IO.File]::WriteAllText($fixedExpr, "derivation { name = `"admin-fixed-output`"; system = builtins.currentSystem; builder = `"cmd.exe`"; args = [ `"/c`" `"whoami | findstr /C:nixfod >nul && echo ok>%out%`" ]; outputHashMode = `"flat`"; outputHashAlgo = `"sha256`"; outputHash = `"$fixedHash`"; }")
-            $fixed = Invoke-Native $exe @('build', '--store', 'daemon', '--no-out-link', $fixedExpr)
+            $fixed = Invoke-Native $exe @('build', '--store', 'daemon', '--no-sandbox', '--no-out-link', $fixedExpr)
             if ($fixed.ExitCode -ne 0) { throw "a fixed-output build through the service by a trusted user exited $($fixed.ExitCode), so it did not run as an account of nixfod: $($fixed.Error)" }
             'ok    a fixed-output build through the service ran as a build slot of nixfod'
             Assert-SlotsGivenBack 'the builds through the service'
@@ -3320,7 +3553,7 @@ jobs:
               $restoredName = "admin-whoami-restored$($script:restoredBuilds)"
               $restoredExpr = Join-Path $env:RUNNER_TEMP "$restoredName.nix"
               [IO.File]::WriteAllText($restoredExpr, "derivation { name = `"$restoredName`"; system = builtins.currentSystem; builder = `"cmd.exe`"; args = [ `"/c`" `"whoami>%out%`" ]; }")
-              $restored = Invoke-Native $exe @('build', '--store', 'daemon', '--no-out-link', $restoredExpr)
+              $restored = Invoke-Native $exe @('build', '--store', 'daemon', '--no-sandbox', '--no-out-link', $restoredExpr)
               if ($restored.ExitCode -ne 0) { throw "a build through the service after $Label exited $($restored.ExitCode): $($restored.Error)" }
               $restoredAs = (Get-Content -Raw -LiteralPath (Get-StorePath (($restored.Output -split "`n")[-1]) $restoredName)).Trim()
               if ($restoredAs -notmatch "^$computer\\nixbld[0-9]+$") { throw "a build through the service after $Label ran as $restoredAs, not as an account of nixbld" }
@@ -3585,9 +3818,11 @@ jobs:
             foreach ($path in $paths + @($seededPath)) {
               if ((Get-Allowed $path) -contains $account) { throw "$path still names the service" }
               if ((Get-Allowed $path) -notcontains $runner) { throw "$path does not name $runner again" }
+              if ((Get-Allowed $path) -contains $storeCapability) { throw "$path still grants the capability every build's container holds" }
             }
             foreach ($path in $paths) { Assert-Owner $path $path $runner }
-            'ok    the store names the runner again'
+            "ok    the store names the runner again, and no path grants the capability every build's container holds"
+            Assert-ClosedTree 'the uninstall' @($unrelated)
             Assert-NamesNoBuildGroup 'the uninstall' @(Get-Nodes $parent)
             if (@(Get-Nodes $parent) -notcontains $junction) { throw "the nodes under $parent do not include the link $junction as itself" }
             if ((Get-Outside) -ne $outsideBefore) { throw 'the uninstall changed what a link in the store leads to' }
@@ -4299,6 +4534,12 @@ jobs:
                   Write-ComBytes $limit $comOriginal[$limit.Name]
                 }
               }
+            }
+            # No list lets this process open the tree a build closed to every
+            # account, so it is removed with the backup and restore
+            # privileges on, and is not asked first whether it exists.
+            if ($null -ne ('NovaPrivileges' -as [type])) {
+              Use-BackupPrivileges { Remove-Item -LiteralPath $closed -Recurse -Force -ErrorAction SilentlyContinue }
             }
             # A junction is removed itself, so that removing the store does
             # not follow it.

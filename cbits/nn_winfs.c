@@ -2007,8 +2007,11 @@ static unsigned long open_object(HANDLE root, PUNICODE_STRING name,
   return ERROR_SUCCESS;
 }
 
-unsigned long nn_node_open_access(const wchar_t *path, unsigned long access,
-                                  void **node, const char **failed) {
+/* Open the node at PATH, a link not followed, for ACCESS with OPTIONS, the
+ * path converted to the NT form as nn_node_open_access says. */
+static unsigned long open_path(const wchar_t *path, ACCESS_MASK access,
+                               ULONG options, void **node,
+                               const char **failed) {
   nn_rtl_dos_path_to_nt_path to_nt_path =
       (nn_rtl_dos_path_to_nt_path)ntdll_export(
           "RtlDosPathNameToNtPathName_U_WithStatus");
@@ -2033,14 +2036,24 @@ unsigned long nn_node_open_access(const wchar_t *path, unsigned long access,
     *failed = "RtlDosPathNameToNtPathName_U_WithStatus";
     return dos_error(status);
   }
-  error = open_object(NULL, &name, OBJ_CASE_INSENSITIVE,
-                      (ACCESS_MASK)access | SYNCHRONIZE, NULL, FILE_OPEN,
-                      NODE_OPEN_OPTIONS, &opened, failed);
+  error = open_object(NULL, &name, OBJ_CASE_INSENSITIVE, access, NULL,
+                      FILE_OPEN, options, &opened, failed);
   release(&name);
   if (error == ERROR_SUCCESS) {
     *node = opened;
   }
   return error;
+}
+
+unsigned long nn_node_open_access(const wchar_t *path, unsigned long access,
+                                  void **node, const char **failed) {
+  return open_path(path, (ACCESS_MASK)access | SYNCHRONIZE, NODE_OPEN_OPTIONS,
+                   node, failed);
+}
+
+unsigned long nn_node_open_to_move(const wchar_t *path, void **node,
+                                   const char **failed) {
+  return open_path(path, DELETE, NODE_OPEN_BASE_OPTIONS, node, failed);
 }
 
 unsigned long nn_node_open(const wchar_t *path, void **node,
@@ -3489,18 +3502,24 @@ static int is_whole_descriptor(void *descriptor, unsigned long length) {
          GetSecurityDescriptorLength(descriptor) == length;
 }
 
-/* The privilege that lets a process give a node any owner. */
+/* The privilege that lets a process give a node any owner, and the one that
+ * lets it read a node whatever its access list says. */
 #define NN_RESTORE_PRIVILEGE L"SeRestorePrivilege"
+#define NN_BACKUP_PRIVILEGE L"SeBackupPrivilege"
 
-/* Enable SeRestorePrivilege on the process token, which a process needs to
- * give a node an owner the caller could not assign itself, and say in
- * *PREVIOUS what to put back: the privileges whose state this changed, none
- * where the privilege was held enabled or is not held.  Returns the token,
- * or NULL where there is none to adjust, in which case the owner is set as
- * the caller's own rights allow.  The token is for restore_privilege.  It is
- * the process token and not a thread's because the install that calls this
- * runs on one thread, and the privilege is on only for one call. */
-static HANDLE enable_restore_privilege(TOKEN_PRIVILEGES *previous) {
+/* The call a privilege that cannot be put back is reported as failing at. */
+#define NN_PUT_BACK_FAILED \
+  "AdjustTokenPrivileges, putting back the token's privileges"
+
+/* Enable the privilege NAME on the process token, and say in *PREVIOUS what
+ * to put back: the privileges whose state this changed, none where the
+ * privilege was held enabled or is not held.  Returns the token, or NULL
+ * where there is none to adjust, in which case the work goes on as the
+ * caller's own rights allow.  The token is for restore_privilege.  It is the
+ * process token and not a thread's because what calls this runs on one
+ * thread, and the privilege is on only for the work it names. */
+static HANDLE enable_privilege(const wchar_t *name,
+                               TOKEN_PRIVILEGES *previous) {
   TOKEN_PRIVILEGES wanted;
   DWORD previous_bytes = sizeof *previous;
   HANDLE token = NULL;
@@ -3512,8 +3531,7 @@ static HANDLE enable_restore_privilege(TOKEN_PRIVILEGES *previous) {
   }
   wanted.PrivilegeCount = 1;
   wanted.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-  if (!LookupPrivilegeValueW(NULL, NN_RESTORE_PRIVILEGE,
-                             &wanted.Privileges[0].Luid)) {
+  if (!LookupPrivilegeValueW(NULL, name, &wanted.Privileges[0].Luid)) {
     CloseHandle(token);
     return NULL;
   }
@@ -3532,10 +3550,10 @@ static HANDLE enable_restore_privilege(TOKEN_PRIVILEGES *previous) {
   return token;
 }
 
-/* Put the token's privileges back as enable_restore_privilege found them,
- * and release the token.  Returns the error where they could not be put
- * back, which leaves the privilege enabled for the rest of the process, so
- * that the caller says so. */
+/* Put the token's privileges back as enable_privilege found them, and
+ * release the token.  Returns the error where they could not be put back,
+ * which leaves the privilege enabled for the rest of the process, so that
+ * the caller says so. */
 static unsigned long restore_privilege(HANDLE token,
                                        TOKEN_PRIVILEGES *previous) {
   unsigned long error = ERROR_SUCCESS;
@@ -3548,6 +3566,51 @@ static unsigned long restore_privilege(HANDLE token,
     error = GetLastError();
   }
   CloseHandle(token);
+  return error;
+}
+
+/* What nn_walk_privileges_enable changed, for nn_walk_privileges_restore:
+ * for each of the two privileges, the token it was enabled on and the state
+ * to put back. */
+struct walk_privileges {
+  HANDLE tokens[2];
+  TOKEN_PRIVILEGES previous[2];
+};
+
+unsigned long nn_walk_privileges_enable(void **held) {
+  struct walk_privileges *privileges =
+      LocalAlloc(LMEM_FIXED, sizeof *privileges);
+
+  *held = NULL;
+  if (privileges == NULL) {
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  privileges->tokens[0] =
+      enable_privilege(NN_BACKUP_PRIVILEGE, &privileges->previous[0]);
+  privileges->tokens[1] =
+      enable_privilege(NN_RESTORE_PRIVILEGE, &privileges->previous[1]);
+  *held = privileges;
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_walk_privileges_restore(void *held, const char **failed) {
+  struct walk_privileges *privileges = held;
+  unsigned long error = ERROR_SUCCESS;
+  unsigned long put_back;
+  size_t i;
+
+  *failed = NULL;
+  for (i = 0; i < 2; i++) {
+    put_back =
+        restore_privilege(privileges->tokens[i], &privileges->previous[i]);
+    if (error == ERROR_SUCCESS) {
+      error = put_back;
+    }
+  }
+  LocalFree(privileges);
+  if (error != ERROR_SUCCESS) {
+    *failed = NN_PUT_BACK_FAILED;
+  }
   return error;
 }
 
@@ -3588,7 +3651,7 @@ unsigned long nn_node_restore_security(void *node, void *descriptor,
   } else {
     information |= UNPROTECTED_DACL_SECURITY_INFORMATION;
   }
-  token = enable_restore_privilege(&previous);
+  token = enable_privilege(NN_RESTORE_PRIVILEGE, &previous);
   if (!SetKernelObjectSecurity(node, information, descriptor)) {
     error = GetLastError();
     (void)restore_privilege(token, &previous);
@@ -3597,7 +3660,7 @@ unsigned long nn_node_restore_security(void *node, void *descriptor,
   }
   error = restore_privilege(token, &previous);
   if (error != ERROR_SUCCESS) {
-    *failed = "AdjustTokenPrivileges, putting back the token's privileges";
+    *failed = NN_PUT_BACK_FAILED;
   }
   return error;
 }

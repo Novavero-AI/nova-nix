@@ -36,7 +36,12 @@
 -- 0700, as upstream's @createTempDir@ makes its build directories
 -- (file-system.cc).  On Windows it is created with a protected access control
 -- list granting that user alone full control, which what the build makes in
--- it inherits ("Nix.Store.Access").
+-- it inherits ("Nix.Store.Access").  The directory that holds the build
+-- directories is made with its own list too ('BuildsAccess'), which on a
+-- store the service keeps lets the containers builds run in list it, as
+-- the programs of a build in a container list each directory on the way to the
+-- one they run in, and not with the list the state directory would pass
+-- down to it.
 --
 -- == When a build fails
 --
@@ -66,6 +71,8 @@
 module Nix.Builder.BuildDir
   ( -- * The directory
     buildDirFor,
+    buildsDirName,
+    createBuildsDirectory,
     sandboxedBuildDir,
     WorkDir (..),
     workDirIn,
@@ -78,24 +85,35 @@ module Nix.Builder.BuildDir
   )
 where
 
-import Control.Exception (IOException, catch, displayException, mask, onException)
+import Control.Exception (IOException, catch, displayException, mask, onException, tryJust)
+import Control.Monad (guard, void)
 import Data.Foldable (for_)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Logger (Logger, logMessage, logWarning)
-import Nix.Store.Access (DirAccess (OwnerAccess), createDirectoryWith)
+import Nix.Store.Access (DirAccess (BuildsAccess, OwnerAccess), createDirectoryWith)
 import Nix.Store.DB (metaDirName)
 import Nix.Store.Path (StoreDir (..), StorePath (spHash))
 import Nix.Store.Tree (clearTreeTo, removeTree)
 import Nix.Store.TreeWalk (isHeldOpenError)
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath (takeDirectory, (</>))
+import System.IO.Error (isAlreadyExistsError)
 
 -- | The directory under the store's state directory that holds every
 -- build directory: upstream's name for its own under its state
 -- directory.
 buildsDirName :: FilePath
 buildsDirName = "builds"
+
+-- | Make the directory that holds the build directories where it is not
+-- there, with its own access ('BuildsAccess'), and the state directory
+-- above it where that is missing.  A directory already there is left as it
+-- is.
+createBuildsDirectory :: FilePath -> IO ()
+createBuildsDirectory builds = do
+  createDirectoryIfMissing True (takeDirectory builds)
+  void (tryJust (guard . isAlreadyExistsError) (createDirectoryWith BuildsAccess builds))
 
 -- | Where a build of the derivation whose first output is this path runs.
 buildDirFor :: StoreDir -> StorePath -> FilePath
@@ -181,7 +199,7 @@ clearLeftover logger path = clearTreeTo logger ", which an earlier build left" (
 -- says goes to the logger.
 withBuildDir :: Logger -> StoreDir -> StorePath -> WorkDir -> FailedBuilds -> (FilePath -> IO ()) -> (Text -> IO ()) -> (a -> BuildEnding) -> (FilePath -> IO a) -> IO a
 withBuildDir logger storeDir firstOutput workDir failedBuilds openKept heldOpen ending build = do
-  createDirectoryIfMissing True (takeDirectory dir)
+  createBuildsDirectory (takeDirectory dir)
   clearLeftover logger dir
   mask $ \restore -> do
     createBuildDir dir

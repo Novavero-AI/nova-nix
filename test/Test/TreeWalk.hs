@@ -20,7 +20,7 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
-import Nix.Store.Access (AclEntry (..), DirSecurity (..), Distrust (..), SlotIdentity (..), StoreAccounts (..), ValidNode (..), administratorsSid, canonicalDistrust, localSystemSid, novaNixServiceSid, sidFromText, slotOutputDistrust)
+import Nix.Store.Access (AclEntry (..), DirSecurity (..), Distrust (..), SlotIdentity (..), StoreAccounts (..), ValidNode (..), administratorsSid, canonicalDistrust, localSystemSid, novaNixServiceSid, sidFromText, slotOutputDistrust, storeCapability)
 import Nix.Store.TreeWalk (Entry (..), Facts (..), Order (..), TreeKind (..), TreeOps (..), attributeDirectory, attributeReparsePoint, heldNodeWaitSeconds, heldOpenError, heldOpenOfStatus, heldOpenStatus, isHeldOpenError, kindOfAttributes, posixSemanticsUnsupported, walkTree)
 import Numeric (readHex)
 import System.Directory (listDirectory)
@@ -255,16 +255,20 @@ testTreeWalkPure = do
             `andThen` assertEqual "no two share a value" (length values) (Set.size (Set.fromList values))
             `andThen` assertEqual "no other header defines one" [] (concat elsewhere)
             `andThen` assertEqual "the held status" (Just (toInteger heldOpenStatus)) (lookup "NN_NODE_HELD" listed),
-      runTest "an output is the slot's to register only when its account owns every node and no other account but the build's logon, the service, SYSTEM and Administrators may change one" $
-        case traverse sidFromText [slotText, logonText, otherText, usersText, everyoneText, ownerRightsText] of
-          Just [slot, logon, other, users, everyone, ownerRights] ->
+      runTest "an output is the slot's to register only when its account owns every node and no other account but the build's logon, its container, the service, SYSTEM and Administrators may change one" $
+        case traverse sidFromText [slotText, logonText, otherText, usersText, everyoneText, ownerRightsText, containerText, otherContainerText] of
+          Just [slot, logon, other, users, everyone, ownerRights, container, otherContainer] ->
             let accounts = StoreAccounts novaNixServiceSid []
-                judged owner entries = slotOutputDistrust accounts (SlotIdentity slot logon) (DirSecurity owner entries)
+                judged owner entries = slotOutputDistrust accounts (SlotIdentity slot logon Nothing) (DirSecurity owner entries)
+                judgedContained owner entries = slotOutputDistrust accounts (SlotIdentity slot logon (Just container)) (DirSecurity owner entries)
                 owned = Just slot
                 grant = AllowEntry 0x3
                 trustedEntries = [grant fullControl logon, grant fullControl novaNixServiceSid, grant fullControl localSystemSid, grant fullControl administratorsSid]
                 limited = trustedEntries ++ [grant readControl ownerRights]
              in assertEqual "the build's own" Nothing (judged owned (Just limited))
+                  `andThen` assertEqual "a contained build's own, its container granted beside its logon" Nothing (judgedContained owned (Just (grant fullControl container : limited)))
+                  `andThen` assertEqual "another build's container may not change it" (Just (WritableBy otherContainer)) (judgedContained owned (Just (grant fullControl otherContainer : limited)))
+                  `andThen` assertEqual "a build in no container trusts no container" (Just (WritableBy container)) (judged owned (Just (grant fullControl container : limited)))
                   `andThen` assertEqual "the entries a build's token gives what it makes, the slot's account named only to read the list" Nothing (judged owned (Just (trustedEntries ++ [grant readControl ownerRights])))
                   `andThen` assertEqual "no entry for OWNER RIGHTS, so its owner may rewrite the list" (Just OwnerNotLimited) (judged owned (Just trustedEntries))
                   `andThen` assertEqual "an entry for OWNER RIGHTS that is inherit-only limits nothing on the node" (Just OwnerNotLimited) (judged owned (Just (trustedEntries ++ [AllowEntry 0xB readControl ownerRights])))
@@ -300,7 +304,7 @@ testTreeWalkPure = do
                 judged accounts kind protected owner entries = canonicalDistrust accounts kind protected (DirSecurity owner entries)
                 service = Just novaNixServiceSid
                 trusted flags = [AllowEntry flags fullControl account | account <- [novaNixServiceSid, localSystemSid, administratorsSid]]
-                listing flags = [AllowEntry flags readAndExecute users, AllowEntry flags readAndExecute group, AllowEntry flags readControl ownerRights]
+                listing flags = [AllowEntry flags readAndExecute users, AllowEntry flags readAndExecute group, AllowEntry flags readAndExecute storeCapability, AllowEntry flags readControl ownerRights]
                 directory = trusted 0x3 ++ listing 0x3
                 leaf = trusted 0 ++ listing 0
                 judgedDirectory = judged builders ValidDirectory True service
@@ -314,6 +318,7 @@ testTreeWalkPure = do
              in assertEqual "a directory as it is left" Nothing (judgedDirectory (Just directory))
                   `andThen` assertEqual "a file or a link as it is left" Nothing (judgedLeaf (Just leaf))
                   `andThen` assertEqual "a machine with no build group has none in the list" Nothing (judged alone ValidLeaf True service (Just (trusted 0 ++ [AllowEntry 0 readAndExecute users, AllowEntry 0 readControl ownerRights])))
+                  `andThen` assertEqual "a list without the entry for the capability every container holds, where there is a build group" (Just NotValidPathList) (judgedLeaf (Just (filter (/= AllowEntry 0 readAndExecute storeCapability) leaf)))
                   `andThen` assertEqual "the list of a file is no directory's" (Just NotValidPathList) (judgedDirectory (Just leaf))
                   `andThen` assertEqual "nor a directory's a file's" (Just NotValidPathList) (judgedLeaf (Just directory))
                   `andThen` assertEqual "an entry added for an account" (Just NotValidPathList) (judgedDirectory (Just (directory ++ [AllowEntry 0x3 fullControl slot])))
@@ -355,12 +360,14 @@ testTreeWalkPure = do
                   | otherwise = "owner not limited"
              in passes $
                   QC.forAll (QC.listOf entryFor) $ \entries ->
-                    kind (slotOutputDistrust accounts (SlotIdentity slot logon) (DirSecurity (Just slot) (Just entries))) QC.=== expected entries
+                    kind (slotOutputDistrust accounts (SlotIdentity slot logon Nothing) (DirSecurity (Just slot) (Just entries))) QC.=== expected entries
           _ -> pure (Fail "the tests' SIDs do not read as SIDs")
     ]
   where
     slotText = "S-1-5-21-1-2-3-1001"
     logonText = "S-1-5-5-0-123456"
+    containerText = "S-1-15-2-1-2-3-4-5-6-7"
+    otherContainerText = "S-1-15-2-7-6-5-4-3-2-1"
     ownerRightsText = "S-1-3-4"
     otherText = "S-1-5-21-1-2-3-1002"
     usersText = "S-1-5-32-545"

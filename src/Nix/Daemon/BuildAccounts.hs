@@ -410,7 +410,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word32, Word64)
 import Nix.Daemon.ComLimit (ComLimit (..), EntryPlace (..), LimitValue (..), MachineKey (..), allComLimits, limitPlace, limitValueName, oleKeyName, policyKeyName)
 import Nix.Daemon.NetworkRule (RuleAddition (..), RuleParts, RuleSurvey, isNoAddition, isNoParts, presentParts, ruleAddition, ruleRefusals)
-import Nix.Store.Access (ConfigEntry (..), ConfigFound (..), ConfigNode (..), DirSecurity, DroppedGroup (..), HandoverLayout (..), HandoverPlan, SavedSecurity, SavedStore, Sid, StoreMaking (..), administratorsSid, buildersGroupName, configFileName, configNodePath, configNodeRefusals, fileAddFile, fileAddSubdirectory, fixedOutputGroupName, handoverLayout, sidText, storeDirectorySecurity, systemConfigFolderSecurity, unopenedRefusal)
+import Nix.Store.Access (ConfigEntry (..), ConfigFound (..), ConfigNode (..), DirSecurity, DroppedGroup (..), HandoverLayout (..), HandoverPlan, SavedSecurity, SavedStore, Sid, StoreMaking (..), administratorsSid, buildersGroupName, configFileName, configNodePath, configNodeRefusals, fileAddFile, fileAddSubdirectory, fixedOutputGroupName, handoverLayout, installedStoreDirectory, sidText, storeDirectorySecurity, systemConfigFolderSecurity, unopenedRefusal)
 import Nix.Store.DB (metaDirName)
 import qualified NovaCache.Base64 as B64
 import System.FilePath (takeDirectory, takeFileName, (</>))
@@ -1741,8 +1741,11 @@ keptPassword file slot = "the password of the account " <> slotName slot <> " wa
 -- confines one is removed, and so that a run that stops at a file, which
 -- leaves the store and the accounts as they were, leaves a service that
 -- starts; the account is found by its SID, so this is done where the service
--- is already gone.  The store's directory, where it still has exactly the owner, entries and label an install gives it for
--- the groups that are nova-nix's, is handed back first ('handBackFirst'),
+-- is already gone.  The store's directory, where it still has exactly the
+-- owner, entries and label an install gives it for the groups that are
+-- nova-nix's, with or without the entry of the builds' containers'
+-- capability ('installedStoreDirectory'), is handed back first
+-- ('handBackFirst'),
 -- and then the store, which takes the entries of those groups off every node
 -- under its root, the registered paths among them, before any of a pool
 -- goes.  A group is therefore deleted wherever a store is named, after all of
@@ -1776,7 +1779,7 @@ planned survey
       StoreUnplaced -> []
     groups = [(pool, sid) | pool <- allPools, Just sid <- [Map.lookup pool (ourGroups survey)]]
     directoryHandBack dir found owned = case found of
-      Just security | not (null owned), security == (storeDirectorySecurity (map snd owned), True) -> [HandBackStoreDirectory dir (map snd owned)]
+      Just (security, True) | not (null owned), installedStoreDirectory (map snd owned) security -> [HandBackStoreDirectory dir (map snd owned)]
       _ -> []
     stagedRemoval path (StagedFile identity) = DeleteStagedFile path identity
     stagedRemoval path StagedLinkOrDirectory = DeleteStagedEntry path

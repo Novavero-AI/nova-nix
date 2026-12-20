@@ -412,6 +412,18 @@ unsigned long nn_node_open(const wchar_t *path, void **node,
 unsigned long nn_node_open_access(const wchar_t *path, unsigned long access,
                                   void **node, const char **failed);
 
+/* Open the node at path, a link not followed, for DELETE alone, and not for
+ * synchronous I/O, so that no SYNCHRONIZE is asked for.  DELETE is granted
+ * by the node's directory where it lets the caller delete what it holds
+ * (FILE_DELETE_CHILD), whatever the node's own access list grants, and
+ * SYNCHRONIZE only by that list: the store's directory gives the service
+ * the first over an entry a build account made with a list that grants the
+ * service nothing.  The handle is for nn_node_rename and
+ * nn_node_rename_plain: the system finishes a rename before the call
+ * returns on such a handle as on any other. */
+unsigned long nn_node_open_to_move(const wchar_t *path, void **node,
+                                   const char **failed);
+
 /* Open the entry of the directory whose handle is parent that has the file
  * ID given, as listed by nn_node_children, a link not followed, with the
  * rights nn_node_open asks for; the right to list is asked for only where
@@ -729,6 +741,28 @@ unsigned long nn_node_set_security(void *node, void *descriptor,
 unsigned long nn_node_restore_security(void *node, void *descriptor,
                                        unsigned long length,
                                        const char **failed);
+
+/* Enable SeBackupPrivilege and SeRestorePrivilege on the process token, for
+ * a walk of a tree a build closed to every account, the installing
+ * administrator's among them.  Every open of a node is made for backup
+ * intent, which a token that holds either privilege, enabled, uses to pass
+ * the node's access list: the first lets the walk list and read it, the
+ * second change its owner and access list and delete it.  A privilege the
+ * token does not hold, or cannot be adjusted for, is left as it is, and the
+ * walk goes on as the caller's own rights allow.  *held is what
+ * nn_walk_privileges_restore is given, and the call returns 0, or the Win32
+ * error where there was no room for it, with *held NULL.  The privileges are
+ * the process's, so exactly one thread of it opens nodes until they are put
+ * back. */
+unsigned long nn_walk_privileges_enable(void **held);
+
+/* Put the privileges nn_walk_privileges_enable changed back as it found
+ * them, and release what it made, held being what it gave.  Returns 0, or
+ * the Win32 error of the call that could not put one back, which leaves it
+ * enabled for the rest of the process, with *failed naming that call (a
+ * static string), as nn_node_restore_security names it; each is tried
+ * whatever the others answered. */
+unsigned long nn_walk_privileges_restore(void *held, const char **failed);
 
 /* Take the mandatory label of the node, through its handle, away, so that it
  * has none and counts as Medium, and change nothing else of its security.

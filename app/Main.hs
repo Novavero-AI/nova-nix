@@ -12,9 +12,11 @@
 module Main (main) where
 
 import Control.Applicative ((<|>))
-import Control.Concurrent (myThreadId)
+import Control.Concurrent (forkIOWithUnmask, killThread, myThreadId)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
 import Control.Exception
   ( AsyncException (UserInterrupt),
+    SomeException,
     bracket,
     catch,
     displayException,
@@ -23,6 +25,7 @@ import Control.Exception
     handleJust,
     mask,
     onException,
+    throwIO,
     try,
   )
 import Control.Monad (filterM, foldM_, forM_, mfilter, unless, void, when, (>=>))
@@ -472,7 +475,7 @@ import Nix.Store.Path
     storePathToText,
   )
 import Nix.Store.Refusal (StoreRefusal (..), refusalReport)
-import Nix.Store.Tree (removeTree)
+import Nix.Store.Tree (emptyLeftover, removeTree)
 import Nix.Substituter (OpeningScope (..), newCacheOpenings)
 import Nix.Trust (fixedOutputInputs, renderTrustReport, trustReport, trustReportJson)
 import Nix.Trust.Fetch (FixedOutputStore (..), fetchAndScan)
@@ -2720,6 +2723,16 @@ printAddedPath store added = toStdout (TIO.putStrLn (T.pack (storePathToFilePath
 -- known, fails on stderr, which a service has none of, so a service whose
 -- command line is refused exits before it connects, the Service Control
 -- Manager reports a start that failed, and the event log holds nothing.
+--
+-- Once the daemon is reported running, a thread of its own removes what the
+-- service moved aside from the store's leftover directory
+-- ('emptyLeftover'), so that a removal that waits on a held node holds up
+-- neither the start nor a request.  The serving runs on a thread of its own
+-- too, and the thread that runs the command waits for it, so that a stop, or
+-- an interrupt, which reaches the command's thread, ends the removal at once
+-- and not after the connections have ended ('serveBesideCleanup'); the
+-- removal reports its own failures, as 'emptyLeftover' says, and none of
+-- them ends the daemon.
 daemonCommand :: NixConfig -> CliOpts -> TrustOverride -> Maybe String -> IO ()
 daemonCommand config opts trust socketPathArg = void . withServiceHost serviceName $ \host -> do
   logger <- hostLogger host <$> cliLogger
@@ -2754,12 +2767,41 @@ daemonCommand config opts trust socketPathArg = void . withServiceHost serviceNa
               scBuilderAccount = builderAccount
             }
     listener <- openListener socketPath >>= either (refuse . listenRefusal) pure
-    (reportRunning host >> servingUntilInterrupted (serveListener logger (DaemonOptions trust auth (serveLocal served server)) listener) `catch` \lost -> refuse ("daemon: " <> T.pack (displayException (lost :: LeaseLost)))) `finally` closeListener listener
+    (reportRunning host >> servingUntilInterrupted (serveBesideCleanup (emptyLeftover logger (unStoreDir (stDir store))) (serveListener logger (DaemonOptions trust auth (serveLocal served server)) listener)) `catch` \lost -> refuse ("daemon: " <> T.pack (displayException (lost :: LeaseLost)))) `finally` closeListener listener
   where
     socketPathBytes refuse arg = argumentBytes arg >>= maybe (refuse ("daemon: the socket path '" <> T.pack arg <> "' has no spelling as bytes")) pure
     listenRefusal = \case
       SocketFailure message -> "error: " <> message
       PipeFailure message -> "daemon: " <> message
+
+-- | Serve, and beside the serving run the cleanup, each on a thread of its
+-- own, while the thread that calls this waits for the serving.  A stop of
+-- the service, or an interrupt, is an exception of the thread that calls
+-- this, and so is the end of the serving, which fails or, for the serving
+-- that returns, answers; each ends both threads at once, the serving first,
+-- which is in a call a thread can be interrupted in, and then the cleanup,
+-- which may be in a call that cannot be interrupted and so ends when the call
+-- does, after at most 'Nix.Store.TreeWalk.heldNodeWaitSeconds'.  The serving
+-- winds down its connections beside that, so a stop takes as long as the
+-- longer of the two ('Nix.Daemon.Service.stopWaitSeconds'), and not the two
+-- in a row, as it would if the cleanup were ended once the serving had.  The
+-- caller then waits for both, and the exception that ended the serving, or
+-- the one that reached this thread, is raised.  The cleanup is given as an
+-- action that reports its own failures, so nothing it throws is read.
+serveBesideCleanup :: IO () -> IO a -> IO a
+serveBesideCleanup cleanup serve = mask $ \restore -> do
+  cleaned <- newEmptyMVar
+  cleaner <- forkIOWithUnmask $ \unmask -> unmask cleanup `finally` putMVar cleaned ()
+  served <- newEmptyMVar
+  server <- forkIOWithUnmask $ \unmask -> try (unmask serve) >>= putMVar served
+  let endBoth = do
+        killThread server
+        killThread cleaner
+        void (readMVar served)
+        readMVar cleaned
+  outcome <- restore (readMVar served) `onException` endBoth
+  endBoth
+  either (\failure -> throwIO (failure :: SomeException)) pure outcome
 
 -- | Disable the privileges the service's account is granted in this
 -- process's token, which the service holds: they stay held, so what the

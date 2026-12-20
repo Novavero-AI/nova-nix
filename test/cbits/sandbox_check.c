@@ -163,7 +163,8 @@ static int render_windows(struct buffer *buffer, const struct plan *plan)
         && append_token(buffer, plan->build_dir) && append_token(buffer, "token")
         && append_number(buffer, plan->token_handle) && append_token(buffer, "slot-sid")
         && append_token(buffer, plan->slot_sid) && append_token(buffer, "command-line")
-        && append_token(buffer, plan->command_line)
+        && append_token(buffer, plan->command_line) && append_token(buffer, "container")
+        && append_token(buffer, plan->container_sid != NULL ? plan->container_sid : "-")
         && (!plan->memory_capped || (append_token(buffer, "memory-cap") && append_token(buffer, cap)));
 }
 

@@ -190,9 +190,13 @@ module Nix.Builder.BuildUser
     -- * Handing a slot to the sandbox helper
     SlotToken (..),
     SlotLogon (..),
+    ContainerToken (..),
     SlotLock (..),
     SlotEnd (..),
     logOn,
+    containerName,
+    containerCapabilities,
+    buildUserContainer,
     handOverSlot,
     endSlotLogon,
     currentMoment,
@@ -223,20 +227,21 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Data.Word (Word32)
+import Data.Word (Word32, Word64)
 import Foreign.Ptr (Ptr, nullPtr)
 import Nix.Builder.LogonSession (LogonSession (..))
 import Nix.Builder.SlotWait (Moment (..))
 import Nix.Builder.Timeout (BuildTimeouts, BuilderExit (..))
 import Nix.Daemon.BuildAccounts (AccountPool (..), Slot (..), parseSlotName, servicePrivilegeName, startPrivileges)
 import Nix.Logger (Logger, logMessage)
-import Nix.Store.Access (Sid, SlotIdentity (..), sidText)
+import Nix.Store.Access (Sid, SlotIdentity (..), internetClientCapability, registryReadCapability, sidText, storeCapability)
+import Numeric (showHex)
 import qualified System.Process as Proc
 
 #if defined(mingw32_HOST_OS)
 
 import Control.Exception (IOException, bracket, displayException, finally, mask, mask_, onException, try, uninterruptibleMask_)
-import Control.Monad (filterM, unless, void, when)
+import Control.Monad (filterM, guard, unless, void, when)
 import Data.Bits (toIntegralSized)
 import Data.Bifunctor (first)
 import Data.Either (isRight)
@@ -244,7 +249,6 @@ import Data.Foldable (for_, traverse_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Maybe (fromMaybe)
 import Data.Traversable (for)
-import Data.Word (Word64)
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, peekCWStringLen, withCWString)
 import Foreign.C.Types (CInt (..))
 import Foreign.Marshal.Alloc (alloca)
@@ -257,11 +261,13 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import Nix.Builder.LogonSession (Ending (..), Findings (..), Sessions (..), awaitAbsent, decideEnding, logonSessionEndSeconds, processSweepSeconds, sessionPollMicros, sessionText)
 import Nix.Builder.Protection (Protections)
 import Nix.Builder.Quarantine (allSetAsideMessage, setSlotAside, slotSetAside)
+import Nix.Builder.Sandbox (Network (..), SlotContainment (..))
 import Nix.Builder.SlotWait (SlotWait (..), Standing (..), recordWait, settleWait, waitNotRecordedMessage, waitedTooLongMessage)
 import Nix.Daemon.BuildAccounts (Password, comLimitsRefusal, parsePasswordFile, passwordFileName, passwordText, poolName)
 import Nix.Daemon.NetworkRule (networkRuleRefusal)
 import Nix.Logger (logWarning)
-import Nix.Store.Access (DirAccess (PoolAccess), createDirectoryWith, giveSlotDirectory, sidFromText, storeSlotsRefusal)
+import Nix.Store.Access (DirAccess (PoolAccess), appContainerSid, createDirectoryWith, giveSlotDirectory, sidFromText, storeSlotsRefusal)
+import System.Random (randomIO)
 import Nix.Store.Win32Path (win32FilePath)
 import System.FilePath (takeDirectory, (</>))
 import System.IO.Error (ioeGetErrorString, isAlreadyExistsError, isUserError)
@@ -289,7 +295,7 @@ import GHC.IO.FD (fdFD)
 import GHC.IO.Handle.FD (handleToFd)
 import Nix.Builder.Log (BuilderEnd (..), childErrorStatus, execFailureOutput, logOutput, openLogPipe, streamBuildLog)
 import Nix.Builder.Protection (NewPrivileges (..), Personality (..), ProtectionStep (..), Protections (..), SyscallFilter (..))
-import Nix.Builder.Sandbox (errnoSuffix, protectionFailureMessage, setupContext)
+import Nix.Builder.Sandbox (Network (..), SlotContainment (..), errnoSuffix, protectionFailureMessage, setupContext)
 import System.Directory (createDirectoryIfMissing)
 import System.Exit (ExitCode (..))
 import System.FileLock (FileLock, SharedExclusive (Exclusive), tryLockFile, unlockFile)
@@ -535,14 +541,29 @@ data Member ident = Member
 -- the sandbox helper is given a copy of ('duplicateToken').
 newtype SlotToken = SlotToken (Ptr ())
 
+-- | The token of the less privileged AppContainer a slot's logon made for a
+-- build, and the container's SID.  The token's user is the slot's account
+-- and its logon session the logon's.
+data ContainerToken = ContainerToken
+  { -- | The container's SID, one of this build's own.
+    containerSid :: !Sid,
+    -- | The primary token of the container, which the sandbox helper is
+    -- given a copy of in place of the logon's.
+    containerToken :: !SlotToken
+  }
+
 -- | What a slot's logon made: its primary token, the SID of the logon
 -- session the token belongs to, which the build's files are open to (a
 -- t'Nix.Store.Access.SlotIdentity'), and the session's identifier, which
 -- the system lists until the last handle to the token is closed and the
 -- last process in the session ends ('endSlotLogon').
 data SlotLogon = SlotLogon
-  { -- | The logon's primary token.
+  { -- | The logon's primary token, at the Low integrity level, which the
+    -- service asks the system about the account's sessions as.
     logonToken :: !SlotToken,
+    -- | The container's token where the build runs in one, which is what
+    -- the sandbox helper starts the builder as.
+    logonContainer :: !(Maybe ContainerToken),
     -- | The logon session's SID, a group of the token.
     logonSid :: !Sid,
     -- | The logon session's identifier.
@@ -581,6 +602,11 @@ data BuildUser = BuildUser
     slotToken :: !(IORef (Maybe SlotToken)),
     -- | The SID of the logon session the token belongs to.
     slotLogonSid :: !Sid,
+    -- | The SID of the container the build runs in, where it runs in one.
+    slotContainer :: !(Maybe Sid),
+    -- | The container's token, until the release of the slot or the end of
+    -- its logon closes it, as 'slotToken' is held.
+    slotContainerToken :: !(IORef (Maybe SlotToken)),
     -- | The logon session's identifier.
     slotSession :: !LogonSession,
     slotLock :: !SlotLock,
@@ -676,10 +702,37 @@ buildUserSid _ = Nothing
 -- of its build directory.  POSIX has none.
 buildUserSlot :: BuildUser -> Maybe SlotIdentity
 #if defined(mingw32_HOST_OS)
-buildUserSlot user = Just (SlotIdentity (memberUid (slotMember user)) (slotLogonSid user))
+buildUserSlot user = Just (SlotIdentity (memberUid (slotMember user)) (slotLogonSid user) (slotContainer user))
 #else
 buildUserSlot _ = Nothing
 #endif
+
+-- | The SID of the less privileged AppContainer a slot's build runs in,
+-- for the plan that names it, where it runs in one.  POSIX has none.
+buildUserContainer :: BuildUser -> Maybe Sid
+#if defined(mingw32_HOST_OS)
+buildUserContainer = slotContainer
+#else
+buildUserContainer _ = Nothing
+#endif
+
+-- | The name of the less privileged AppContainer a build runs in, given a
+-- number drawn for the build: one of its own, so that its SID, and with it
+-- the directory of named objects Windows gives the container, is no other
+-- build's.  Lower case, as Windows takes such a name.
+containerName :: Word64 -> Text
+containerName number = "nova-nix-build-" <> T.pack (showHex number "")
+
+-- | The capabilities a build's container holds, given the network it is
+-- given: @registryRead@, which a process in a less privileged container
+-- needs to start a child or a 32-bit image, and nova-nix's own, which the
+-- store grants ('storeCapability'), and @internetClient@ for the host's
+-- network, which a fixed-output build has.  A container without it has no
+-- socket at all, as upstream's build that is not fixed-output has no
+-- network.  None of them is @lpacCom@, which Windows' own COM limits grant
+-- to such a container, so a build is refused COM.
+containerCapabilities :: Network -> [Sid]
+containerCapabilities network = [registryReadCapability, storeCapability] <> [internetClientCapability | network == HostNetwork]
 
 -- | What choosing a build user reads and locks, over a monad, with ids
 -- of type @ident@, holding a lock of type @lock@.
@@ -823,14 +876,16 @@ pollIntervalMicros = 5 * 1000000
 -- not keep the group from asking COM to start a server, or, for a build
 -- that is not fixed-output, the filters that keep the group off the
 -- network are not in place, or the store was not handed to the service
--- ('buildUsersRefusal'), which fails the build and leaves the slot.  A slot
--- whose account is locked out is passed over for this build alone, and the
--- build fails when every slot is.  However the action ends, returned or
--- threw, the logon's sessions are checked and the slot is set aside if a
--- process or another session of the account was found, or made to wait for
--- the build's own session where no process holds it ('endSlotLogon'), with
--- asynchronous exceptions masked.  POSIX has no slots to refuse.
-withBuildUser :: Logger -> BuildUsers -> Text -> (a -> Maybe Text) -> (Maybe BuildUser -> IO a) -> IO (Either Text a)
+-- ('buildUsersRefusal'), which fails the build and leaves the slot.  The
+-- slot's account is logged on with a container of the build's own where the
+-- build runs in one ('SlotContainment').  A slot whose account is locked out
+-- is passed over for this build alone, and the build fails when every slot
+-- is.  However the action ends, returned or threw, the logon's sessions are
+-- checked and the slot is set aside if a process or another session of the
+-- account was found, or made to wait for the build's own session where no
+-- process holds it ('endSlotLogon'), with asynchronous exceptions masked.
+-- POSIX has no slots to refuse.
+withBuildUser :: Logger -> BuildUsers -> SlotContainment -> Text -> (a -> Maybe Text) -> (Maybe BuildUser -> IO a) -> IO (Either Text a)
 
 -- | Kill every process of a build user, as upstream kills them before and
 -- after a build, from a child of this process that is that user, so the
@@ -847,11 +902,12 @@ killBuildUser :: BuildUser -> IO (Either Text ())
 -- ('Nix.Daemon.BuildAccounts.comLimitsRefusal'), the filters that keep the
 -- group of the builds that are not fixed-output off the network are not in
 -- place ('Nix.Daemon.NetworkRule.networkRuleRefusal'), or the store's
--- directory lacks what the install gives it for the group
--- ('Nix.Store.Access.storeSlotsRefusal').  It is what a daemon says as it
--- starts, which 'withBuildUser' enforces by refusing a build as a slot, each
--- time one is to be logged on.  The group's lookup that fails is a refusal
--- that says so.  POSIX has no COM limits and no slots, and refuses nothing.
+-- directory lacks what the install gives it for the group and the builds'
+-- containers ('Nix.Store.Access.storeSlotsRefusal').  It is what a daemon
+-- says as it starts, which 'withBuildUser' enforces by refusing a build as
+-- a slot, each time one is to be logged on.  The group's lookup that fails
+-- is a refusal that says so.  POSIX has no COM limits and no slots, and
+-- refuses nothing.
 buildUsersRefusal :: BuildUsers -> IO (Maybe Text)
 
 -- | Give a file or directory nova-nix made for a build to its build user,
@@ -865,19 +921,23 @@ giveToBuildUser :: BuildUser -> FilePath -> IO ()
 -- access list with the slot's ('Nix.Store.Access.giveSlotDirectory').
 giveBuildDirToBuildUser :: BuildUser -> FilePath -> IO ()
 
--- | Log a slot's account on for one build, given the password file and the
--- member of the build accounts' group, with asynchronous exceptions masked
--- by the caller, so that the token the logon makes is closed on every
--- path: the account's password, read from the password file now and not
--- kept, its batch logon and its token.  A logon that fails, or that gives
+-- | Log a slot's account on for one build, given the password file, what
+-- the build runs in besides the slot ('SlotContainment') and the member of
+-- the build accounts' group, with asynchronous exceptions masked by the
+-- caller, so that the tokens the logon makes are closed on every path: the
+-- account's password, read from the password file now and not kept, its
+-- batch logon, its token, and for a contained build the token of a
+-- container of the build's own, with the capabilities its network gives it
+-- ('containerCapabilities').  A logon that fails, or that gives
 -- another account than the one the slot's lock was taken for
 -- ('checkLogonSid'), fails the build, naming the account and the reason,
 -- and no other slot is tried.  Windows only: 'Left' is why it could not.
-logOn :: FilePath -> Member Sid -> IO (Either Text SlotLogon)
+logOn :: FilePath -> SlotContainment -> Member Sid -> IO (Either Text SlotLogon)
 
--- | Give the sandbox helper the slot's primary token and the handle of
--- its lock, given the helper's process, and answer the value of the
--- token's handle in the helper, which the plan names.  The helper must be
+-- | Give the sandbox helper the slot's primary token, or its container's
+-- where the build runs in one, and the handle of its lock, given the
+-- helper's process, and answer the value of the token's handle in the
+-- helper, which the plan names.  The helper must be
 -- running and must not yet have read its plan; a helper that ends first
 -- takes both handles with it.  Windows only: 'Left' is why it could not.
 handOverSlot :: BuildUser -> Proc.ProcessHandle -> IO (Either Text Word32)
@@ -1004,12 +1064,12 @@ groupNoSlotsMessage :: ByteString -> Text
 groupNoSlotsMessage group = "the build users group '" <> shownName group <> "' has members, but none is a build account the password file holds a password for"
 
 
-withBuildUser logger users drvPath refusal action = case users of
+withBuildUser logger users containment drvPath refusal action = case users of
   NoBuildUsers -> Right <$> action Nothing
   BuildUsersOf accounts group pool -> do
     privilege <- processPrivilege
     case privilege of
-      CanStartAsAccount -> takeSlot logger accounts group pool drvPath refusal action
+      CanStartAsAccount -> takeSlot logger accounts group pool containment drvPath refusal action
       _ -> pure (Left ("builds run as the members of '" <> shownName group <> "' only for a process that can start one as another account, and this process cannot"))
 
 -- | Run an action in the first free slot of the group, making the pool
@@ -1025,8 +1085,8 @@ withBuildUser logger users drvPath refusal action = case users of
 -- logon session than the build's, which is set aside, and one the action's
 -- result says was refused ('withBuildUser'); one whose account is locked
 -- out is passed over for this call alone.
-takeSlot :: Logger -> AccountPool -> ByteString -> FilePath -> Text -> (a -> Maybe Text) -> (Maybe BuildUser -> IO a) -> IO (Either Text a)
-takeSlot logger accounts group pool drvPath refusal action = do
+takeSlot :: Logger -> AccountPool -> ByteString -> FilePath -> SlotContainment -> Text -> (a -> Maybe Text) -> (Maybe BuildUser -> IO a) -> IO (Either Text a)
+takeSlot logger accounts group pool containment drvPath refusal action = do
   prepared <- try (createPool pool *> ownSid)
   case prepared of
     Left problem -> pure (Left (slotFailure problem))
@@ -1055,7 +1115,7 @@ takeSlot logger accounts group pool drvPath refusal action = do
     -- of the slot, and trying every other slot, as a wrong password would
     -- be, adds no failed logon to an account that is not locked out.
     loggedOn restore member lock = do
-      logged <- attemptLogon passwordFile member
+      logged <- attemptLogon passwordFile containment member
       case logged of
         Left (AccountLockedOut reason) -> SlotLockedOut <$ logWarning logger (lockedOutMessage reason)
         Left (LogonRefused reason) -> pure (SlotRan (Left reason))
@@ -1332,12 +1392,15 @@ closeLock (SlotLock handle) = closeHandle handle
 closeToken :: SlotToken -> IO ()
 closeToken (SlotToken handle) = closeHandle handle
 
--- | Close the token a build user holds, once: the reference is emptied
--- first, so a second call, or one that races the first, closes nothing.
+-- | Close the tokens a build user holds, its logon's and its container's,
+-- once: each reference is emptied first, so a second call, or one that
+-- races the first, closes nothing.
 closeSlotToken :: BuildUser -> IO ()
 closeSlotToken user = mask_ $ do
   held <- atomicModifyIORef' (slotToken user) (\token -> (Nothing, token))
+  contained <- atomicModifyIORef' (slotContainerToken user) (\token -> (Nothing, token))
   for_ held closeToken
+  for_ contained closeToken
 
 endSlotLogon user = endingResult <$> recordedEnding user
 
@@ -1377,7 +1440,7 @@ logonEnding user = do
 -- | 'logonEnding' for a token that was handed over.
 checkedEnding :: BuildUser -> IO LogonEnding
 checkedEnding user = do
-  logged <- logOn (passwordFileIn (slotPool user)) (slotMember user)
+  logged <- logOn (passwordFileIn (slotPool user)) Uncontained (slotMember user)
   ending <- case logged of
     Left reason -> pure (Unanswered (secondLogonFailedMessage reason))
     Right second -> withClosableToken (logonToken second) (checkedBy second)
@@ -1480,9 +1543,10 @@ releaseSlot logger user = uninterruptibleMask_ $ (recordedEnding user >>= setAsi
 slotUserOf :: Member Sid -> SlotLogon -> SlotLock -> FilePath -> IO BuildUser
 slotUserOf member logon lock pool = do
   held <- newIORef (Just (logonToken logon))
+  contained <- newIORef (containerToken <$> logonContainer logon)
   handed <- newIORef False
   ended <- newIORef Nothing
-  pure (BuildUser member held (logonSid logon) (logonSession logon) lock pool handed ended)
+  pure (BuildUser member held (logonSid logon) (containerSid <$> logonContainer logon) contained (logonSession logon) lock pool handed ended)
 
 -- | What a slot is set aside for when a process of its account outlived the
 -- build and holds the build's own logon session, given the account's SID, the
@@ -1614,7 +1678,7 @@ otherLogonIn account (SlotToken handle) (LogonSession own) (LogonSession also) =
         pure (Right (if found /= 0 then Just (LogonSession other) else Nothing))
       else Left <$> failureReason failedOut code
 
-logOn passwordFile member = first logonFailureText <$> attemptLogon passwordFile member
+logOn passwordFile containment member = first logonFailureText <$> attemptLogon passwordFile containment member
 
 -- | Why a slot's account cannot be logged on: it is locked out, which says
 -- nothing of the slot, or the logon is refused for another reason, which
@@ -1630,32 +1694,48 @@ logonFailureText failed = case failed of
   LogonRefused reason -> reason
 
 -- | 'logOn', with the failure that says the account is locked out told from
--- the others.
-attemptLogon :: FilePath -> Member Sid -> IO (Either LogonFailure SlotLogon)
-attemptLogon passwordFile member = do
+-- the others.  A contained build's container is named for a number drawn
+-- now ('containerName').
+attemptLogon :: FilePath -> SlotContainment -> Member Sid -> IO (Either LogonFailure SlotLogon)
+attemptLogon passwordFile containment member = do
   named <- try (windowsName (memberAccount member))
   case named of
     Left (problem :: IOException) -> pure (Left (LogonRefused (cannotLogOn (shownName (memberAccount member)) (slotFailure problem))))
     Right account -> do
       password <- readPassword passwordFile account
-      either (pure . Left . LogonRefused) (logOnWith account) password
+      container <- case containment of
+        Contained network -> (\number -> Just (appContainerSid (containerName number), containerCapabilities network)) <$> randomIO
+        Uncontained -> pure Nothing
+      either (pure . Left . LogonRefused) (logOnWith account container) password
   where
-    logOnWith account secret = withCWString (T.unpack account) $ \cName -> withCWString (T.unpack secret) $ \cPassword -> withCWString (T.unpack (sidText (memberGid member))) $ \cGroup ->
-      alloca $ \sidOut -> alloca $ \logonOut -> alloca $ \sessionOut -> alloca $ \tokenOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
-        code <- c_nn_slot_logon cName cPassword cGroup sidOut logonOut sessionOut tokenOut whyOut failedOut
-        if code == 0
-          then do
-            token <- SlotToken <$> peek tokenOut
-            found <- takeSids sidOut logonOut `onException` closeToken token
-            session <- LogonSession <$> peek sessionOut
-            case found of
-              (Just sid, Just logon) -> case checkLogonSid account (memberUid member) sid of
-                Left reason -> Left (LogonRefused reason) <$ closeToken token
-                Right _ -> pure (Right (SlotLogon token logon session))
-              _ -> Left (LogonRefused (cannotLogOn account "Windows gave no SID for the account or its logon")) <$ closeToken token
-          else do
+    logOnWith account container secret = withCWString (T.unpack account) $ \cName -> withCWString (T.unpack secret) $ \cPassword -> withCWString (T.unpack (sidText (memberGid member))) $ \cGroup ->
+      withContainer container $ \cContainer cCapabilities ->
+        alloca $ \sidOut -> alloca $ \logonOut -> alloca $ \sessionOut -> alloca $ \tokenOut -> alloca $ \containedOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
+          code <- c_nn_slot_logon cName cPassword cGroup cContainer cCapabilities sidOut logonOut sessionOut tokenOut containedOut whyOut failedOut
+          if code == 0
+            then do
+              token <- SlotToken <$> peek tokenOut
+              contained <- (\handle -> SlotToken handle <$ guard (handle /= nullPtr)) <$> peek containedOut
+              let closeBoth = traverse_ closeToken (token : maybe [] pure contained)
+              found <- takeSids sidOut logonOut `onException` closeBoth
+              session <- LogonSession <$> peek sessionOut
+              case (found, contained, container) of
+                ((Just sid, Just _), _, _)
+                  | Left reason <- checkLogonSid account (memberUid member) sid -> Left (LogonRefused reason) <$ closeBoth
+                ((Just _, Just logon), Just made, Just (package, _)) -> pure (Right (SlotLogon token (Just (ContainerToken package made)) logon session))
+                ((Just _, Just logon), Nothing, Nothing) -> pure (Right (SlotLogon token Nothing logon session))
+                ((Just _, Just _), _, _) -> Left (LogonRefused (cannotLogOn account "the logon made a container where none was asked for, or none where one was")) <$ closeBoth
+                _ -> Left (LogonRefused (cannotLogOn account "Windows gave no SID for the account or its logon")) <$ closeBoth
+            else do
             reason <- cannotLogOn account <$> refusal code whyOut failedOut
             pure (Left (if code == errorAccountLockedOut then AccountLockedOut reason else LogonRefused reason))
+    -- The container's SID and its capabilities, as a multi-string, for the
+    -- logon, or two null pointers for a build in none.
+    withContainer container use = case container of
+      Nothing -> use nullPtr nullPtr
+      Just (package, capabilities) ->
+        withCWString (T.unpack (sidText package)) $ \cPackage ->
+          withCWString (concatMap ((<> "\0") . T.unpack . sidText) capabilities) $ \cCapabilities -> use cPackage cCapabilities
     -- The account's SID and the logon's, each released once read.  The
     -- logon's string is released too where the account's is no SID, so that
     -- the read that throws leaves neither.
@@ -1708,7 +1788,7 @@ killBuildUser _ = pure (Right ())
 
 giveToBuildUser _ _ = pure ()
 
-giveBuildDirToBuildUser user path = for_ (siLogon <$> buildUserSlot user) (`giveSlotDirectory` path)
+giveBuildDirToBuildUser user path = for_ (buildUserSlot user) (`giveSlotDirectory` path)
 
 fixedOutputUsers users = case users of
   NoBuildUsers -> NoBuildUsers
@@ -1748,7 +1828,9 @@ endingProcesses account reason = do
   pure (maybe reason (\unfinished -> reason <> "; " <> unfinished) unended)
 
 handOverSlot user child = do
-  held <- readIORef (slotToken user)
+  held <- case slotContainer user of
+    Just _ -> readIORef (slotContainerToken user)
+    Nothing -> readIORef (slotToken user)
   case held of
     Nothing -> pure (Left "the slot's logon has ended")
     Just token -> do
@@ -1864,7 +1946,7 @@ foreign import ccall safe "nn_build_slots.h nn_slot_lock_open"
   c_nn_slot_lock_open :: CWString -> Ptr (Ptr ()) -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_build_slots.h nn_slot_logon"
-  c_nn_slot_logon :: CWString -> CWString -> CWString -> Ptr CWString -> Ptr CWString -> Ptr Word64 -> Ptr (Ptr ()) -> Ptr CWString -> Ptr CString -> IO ErrCode
+  c_nn_slot_logon :: CWString -> CWString -> CWString -> CWString -> CWString -> Ptr CWString -> Ptr CWString -> Ptr Word64 -> Ptr (Ptr ()) -> Ptr (Ptr ()) -> Ptr CWString -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_build_slots.h nn_slot_session_present"
   c_nn_slot_session_present :: Word64 -> Ptr CInt -> Ptr CString -> IO ErrCode
@@ -1916,7 +1998,7 @@ foreign import ccall unsafe "nn_winfs.h nn_token_user_sid"
 
 #else
 
-withBuildUser logger users drvPath _ action = case users of
+withBuildUser logger users _ drvPath _ action = case users of
   NoBuildUsers -> Right <$> action Nothing
   BuildUsersOf _ group pool -> do
     ownUids <- traverse (fmap fromIntegral) [User.getRealUserID, User.getEffectiveUserID]
@@ -1994,7 +2076,7 @@ fixedOutputUsers = id
 
 buildUsersRefusal _ = pure Nothing
 
-logOn _ _ = pure (Left unsupported)
+logOn _ _ _ = pure (Left unsupported)
 
 handOverSlot _ _ = pure (Left unsupported)
 
