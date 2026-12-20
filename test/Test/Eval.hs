@@ -110,6 +110,7 @@ module Test.Eval
     testFetchGitShallow,
     testFetchGitPins,
     testFetchGitIndexNames,
+    testFetchGitCommitTime,
     testFetchGitWorkTrees,
     testGitWorkTreeRules,
     testPathInterp,
@@ -11624,6 +11625,50 @@ testFetchGitIndexNames = do
           fetched <- (setLocaleEncoding char8 *> fetchedAt (nixEscape dir) ("ref = \"" <> branch <> "\"; ")) `finally` setLocaleEncoding saved
           outcome <- traverse (\(rev, tree) -> (rev,) <$> marked tree) fetched
           pure (assertEqual "executable" (Right (tip, sort ((Just "a.txt", False) : [(Just name, True) | name <- executables]))) outcome)
+      ]
+  maybe (unsetEnv "XDG_CACHE_HOME") (setEnv "XDG_CACHE_HOME") savedCacheHome
+  forceRemoveIfExists tmpStore
+  forceRemoveIfExists scenarios
+  forceRemoveIfExists cacheHome
+  pure results
+
+-- | A commit's time, fetched through a clone as fetchGit fetches one a
+-- revision names: a signature git would check, and report before the
+-- time where log.showSignature is set, is no part of it.  The clone
+-- reads the global configuration, not the repository's.
+testFetchGitCommitTime :: IO [Bool]
+testFetchGitCommitTime = do
+  putStrLn "eval/fetchgit-commit-time"
+  tmpBase <- getTemporaryDirectory
+  let tmpStore = tmpBase </> "nova-nix-test-commit-time-store"
+      scenarios = tmpBase </> "nova-nix-test-commit-time"
+      cacheHome = tmpBase </> "nova-nix-test-commit-time-cache"
+      storeDir = StoreDir tmpStore
+      nixEscape = T.concatMap (\c -> if c == '\\' then "\\\\" else T.singleton c) . T.pack
+  forceRemoveIfExists tmpStore
+  forceRemoveIfExists scenarios
+  forceRemoveIfExists cacheHome
+  savedCacheHome <- lookupEnv "XDG_CACHE_HOME"
+  setEnv "XDG_CACHE_HOME" cacheHome
+  keygen <- Dir.findExecutable "ssh-keygen"
+  results <-
+    sequence
+      [ case keygen of
+          Nothing -> runTest "fetchGit reads a signed commit's time through a clone (skipped: no ssh-keygen here)" Pass
+          Just program -> runTestM "fetchGit reads a signed commit's time through a clone" $ do
+            let dir = scenarios </> "signed"
+                key = scenarios </> "signing-key"
+                global = scenarios </> "show-signature.gitconfig"
+            _ <- makeGitFixture dir [("a.txt", "one\n")]
+            _ <- Proc.readProcess program ["-q", "-t", "ed25519", "-N", "", "-C", "nova-nix-test", "-f", key] ""
+            _ <- fixtureGit dir ["-c", "gpg.format=ssh", "-c", "user.signingkey=" <> key <> ".pub", "commit", "--quiet", "--allow-empty", "-S", "-m", "signed"]
+            tip <- fixtureGit dir ["rev-parse", "HEAD"]
+            signedAt <- fixtureGit dir ["show", "-s", "--no-show-signature", "--format=%ct", "HEAD"]
+            BS.writeFile global "[log]\n\tshowSignature = true\n"
+            outcome <- withEnvVar "GIT_CONFIG_GLOBAL" global (evalNixIOStore storeDir tmpBase ("(builtins.fetchGit { url = \"" <> nixEscape dir <> "\"; rev = \"" <> tip <> "\"; }).lastModified"))
+            pure $ case TR.decimal signedAt of
+              Right (signedTime, "") -> assertEqual "lastModified" (Right (VInt signedTime)) outcome
+              _ -> Fail ("git gave no commit time: " <> signedAt)
       ]
   maybe (unsetEnv "XDG_CACHE_HOME") (setEnv "XDG_CACHE_HOME") savedCacheHome
   forceRemoveIfExists tmpStore

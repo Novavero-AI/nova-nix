@@ -3329,6 +3329,12 @@ if command -v ssh-keygen >/dev/null 2>&1; then
   git -C "$fixture/signed" -c user.name=parity -c user.email=parity@localhost -c gpg.format=ssh -c user.signingkey="$fixture/signing-key.pub" commit --quiet -S -m signed
   git -C "$fixture/signed" config log.showSignature true
   withNovaStore check "fetchGit reads a signed HEAD commit's time" "($listTree) (builtins.fetchGit \"$fixture/signed\")"
+  # A commit a revision names is read from the commit too, where the
+  # global configuration, not the repository's, asks git to show a
+  # signature.
+  signedRev=$(git -C "$fixture/signed" rev-parse HEAD)
+  printf '[log]\n\tshowSignature = true\n' >"$fixture/show-signature.gitconfig"
+  GIT_CONFIG_GLOBAL="$fixture/show-signature.gitconfig" withNovaStore check "fetchGit of a revision reads a signed commit's time" "($listTree) (builtins.fetchGit { url = \"$fixture/signed\"; rev = \"$signedRev\"; })"
 fi
 git init --quiet "$fixture/assumed"
 printf 'one\n' >"$fixture/assumed/kept"
