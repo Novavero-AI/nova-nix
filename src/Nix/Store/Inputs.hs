@@ -71,7 +71,7 @@ where
 
 import Control.Applicative ((<|>))
 import Control.Exception (bracket)
-import Control.Monad (void)
+import Control.Monad (void, (>=>))
 import Data.Char (isAsciiLower, isAsciiUpper)
 import Data.Either (isLeft)
 import Data.List (stripPrefix)
@@ -86,6 +86,7 @@ import Nix.HostPath (asciiPath, hostPathBytes)
 import Nix.Store.Access (NamePrefix (..), createPrivateDirectory)
 import Nix.Store.EntryName (NameRules (..), checkEntryName, hostNameRules)
 import Nix.Store.Path (StoreDir (..), StorePath, parseStorePathBaseName)
+import Nix.Store.Tree (removeTree)
 import qualified System.Directory.OsPath as OsDir
 import System.IO.Error (isDoesNotExistError, tryIOError)
 import qualified System.Info as SI
@@ -305,16 +306,16 @@ failAbsent readAt = do
 
 -- | Run an action in a new directory of the system's temporary directory,
 -- open to the user nova-nix runs as alone ('createPrivateDirectory'), and
--- remove it however the action ends.  A removal that fails is let be: all
--- it leaves is an empty directory only this user can open, and its
--- failure must not stand in for how the action ended, an interrupt
--- among them.
+-- remove it however the action ends ('removeTree').  A removal that fails
+-- is let be: all it leaves is an empty directory only this user can open,
+-- and its failure must not stand in for how the action ended, an
+-- interrupt among them.
 withProbeDirectory :: (OsPath -> IO a) -> IO a
 withProbeDirectory use = do
   temporary <- OsDir.getTemporaryDirectory >>= OP.decodeFS
-  bracket (createPrivateDirectory temporary probeDirectoryPrefix >>= OP.encodeFS) removeLeavingEmpty use
+  bracket (createPrivateDirectory temporary probeDirectoryPrefix) removeLeavingEmpty (OP.encodeFS >=> use)
   where
-    removeLeavingEmpty directory = void (tryIOError (OsDir.removePathForcibly directory))
+    removeLeavingEmpty directory = void (tryIOError (removeTree directory))
 
 -- | The prefix of the name of the directory a read for the failure of a
 -- path that is not there is run in.

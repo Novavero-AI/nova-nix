@@ -1654,7 +1654,7 @@ instance MonadEval EvalIO where
     -- ancestors.
     dir <$ allowSpellings dir
 
-  removeScratchDir dir = wrapIO (Dir.removePathForcibly (T.unpack dir))
+  removeScratchDir dir = wrapIO (removeTree (T.unpack dir))
 
   copyPathToStore = copySource CheckedSource
 
@@ -3339,11 +3339,11 @@ zipDownloadName :: FilePath
 zipDownloadName = "download.zip"
 
 -- | Run an action with a scratch directory of its own ('newScratchDirectory'),
--- removed however the action ends.
+-- removed however the action ends ('removeTree').
 withScratchDirectory :: Text -> (FilePath -> EvalIO a) -> EvalIO a
 withScratchDirectory prefix use = EvalIO $ do
   st <- ask
-  liftIO (bracket (newScratchDirectory prefix) Dir.removePathForcibly (\dir -> let EvalIO action = use dir in runReaderT action st))
+  liftIO (bracket (newScratchDirectory prefix) removeTree (\dir -> let EvalIO action = use dir in runReaderT action st))
 
 -- | How a copy reads its source: through the evaluation's access checks,
 -- the root's symlinks followed, as a path value's copy does; or from the

@@ -22,8 +22,9 @@
 -- node a change acts on: the directories above it, links among them, are
 -- followed.  Each path given here must therefore be below a directory the
 -- service controls, whose ancestors no build account can replace with a
--- link: the store's directory, a build directory, or a directory under the
--- state directory.
+-- link: the store's directory, a build directory, a directory under the
+-- state directory, or the system's temporary directory, for a node the
+-- process made there.
 module Nix.Store.Tree
   ( removeTree,
     removeTreeCounting,

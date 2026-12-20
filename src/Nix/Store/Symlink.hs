@@ -1,13 +1,16 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
 -- | Symlink-aware filesystem primitives shared by the store walks.
 --
--- Two things every walk over store content needs and nothing in
+-- Three things every walk over store content needs and nothing in
 -- @directory@ gives directly: classifying a node WITHOUT following a
--- link, and creating a link whose Windows flavour (file or directory)
--- is read off the target.  They live in a leaf module so the collector's
--- root walk and the out-link creation ("Nix.Store.GC") share them with
--- the materializers in "Nix.Store" without importing either.
+-- link, creating a link whose Windows flavour (file or directory) is
+-- read off the target, and removing a link as itself whatever its
+-- flavour.  They live in a leaf module so the collector's root walk and
+-- the out-link creation ("Nix.Store.GC"), the materializers in
+-- "Nix.Store" and a profile's links ("Nix.Profile.Generation") share them
+-- without importing one another.
 module Nix.Store.Symlink
   ( -- * Classification
     WalkNode (..),
@@ -16,6 +19,9 @@ module Nix.Store.Symlink
     -- * Creation
     createSymlinkOfKind,
     createSymlinkProbing,
+
+    -- * Removal
+    unlinkIfExists,
   )
 where
 
@@ -25,8 +31,23 @@ import qualified Data.Text as T
 import Nix.Store.Exclusive (symlinkTakenMessage)
 import qualified System.Directory as Dir
 import qualified System.Directory.OsPath as OsDir
-import System.IO.Error (isAlreadyExistsError)
+import System.IO.Error (catchIOError, isAlreadyExistsError, isDoesNotExistError)
 import System.OsPath (OsPath, decodeFS, takeDirectory, (</>))
+
+#if defined(mingw32_HOST_OS)
+
+import Control.Exception (bracket)
+import Data.Bits ((.&.), (.|.))
+import Data.Foldable (traverse_)
+import GHC.IO.Exception (IOErrorType (InappropriateType), IOException (..))
+import Nix.Store.Node (Node, NodeInfo (..), accessDelete, accessReadAttributes, closeNode, deleteNode, isLinkNode, nodeInfo, openNodeAs)
+import Nix.Store.TreeWalk (attributeDirectory)
+
+#else
+
+import Control.Monad (unless)
+
+#endif
 
 -- | A node kind for store walks, classified WITHOUT following symlinks:
 -- the link test runs first because 'Dir.doesDirectoryExist' and
@@ -93,3 +114,37 @@ createSymlinkProbing isDirectory linkPath target = do
               <> ": "
               <> T.pack (show e)
               <> " (on Windows this needs Developer Mode or elevation)"
+
+-- | Remove the link or the file at the path as itself, as an unlink
+-- does, and do nothing where nothing is there.  What a link leads to is
+-- never touched, and a directory at the path that is no link, empty or
+-- not, is refused and left as it is.  On Windows the node at the path is
+-- opened once, as itself, judged through that handle and deleted through
+-- it (@deleteNode@ of @Nix.Store.Node@, which only Windows builds), so
+-- what goes is the node that was judged, whatever is put at the name
+-- meanwhile: a link of any kind, a junction among them, whether or not
+-- it leads to a directory, and a file, a read-only one as it is.  A
+-- refusal of the open or of the deletion is the failure, naming the
+-- path.
+unlinkIfExists :: OsPath -> IO ()
+#if defined(mingw32_HOST_OS)
+unlinkIfExists path = do
+  name <- decodeFS path
+  bracket (openThere name) (traverse_ closeNode) (traverse_ (unlinkNode name))
+  where
+    openThere name = (Just <$> openNodeAs (accessDelete .|. accessReadAttributes) name) `catchIOError` \failure ->
+      if isDoesNotExistError failure then pure Nothing else ioError failure
+
+-- | Delete a node opened to be deleted and to have its attributes read,
+-- unless it is a directory that is no link: a link to a directory is
+-- marked a directory as well, and goes as the link.
+unlinkNode :: FilePath -> Node -> IO ()
+unlinkNode name node = do
+  info <- nodeInfo name node
+  link <- isLinkNode name node
+  if niAttributes info .&. attributeDirectory /= 0 && not link
+    then ioError (IOError Nothing InappropriateType "unlinkIfExists" "is a directory" Nothing (Just name))
+    else deleteNode name node
+#else
+unlinkIfExists path = OsDir.removeFile path `catchIOError` \failure -> unless (isDoesNotExistError failure) (ioError failure)
+#endif

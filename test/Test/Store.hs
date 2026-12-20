@@ -14,6 +14,8 @@ module Test.Store
     testPathInfo,
     testStoreMoved,
     testStoreImports,
+    deepStagingChildFlag,
+    deepStagingChild,
     testParseStorePath,
     testStoreAccessIO,
     testStoreOpsIO,
@@ -28,6 +30,7 @@ module Test.Store
     testStoreMetadata,
     testStoreOps,
     testSymlinkWalksIO,
+    testUnlinkIfExistsIO,
     testLinkOrdering,
     testStoreNameSinks,
     testNarNameSafety,
@@ -36,7 +39,7 @@ module Test.Store
 where
 
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
-import Control.Exception (AsyncException (ThreadKilled), ErrorCall (..), IOException, SomeAsyncException (..), SomeException, asyncExceptionToException, bracket, bracket_, evaluate, finally, fromException, throwIO, try)
+import Control.Exception (AsyncException (ThreadKilled), ErrorCall (..), IOException, SomeAsyncException (..), SomeException, asyncExceptionToException, bracket, bracket_, displayException, evaluate, finally, fromException, throwIO, try)
 import Control.Monad (filterM, forM, join, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Bits (complement, popCount, shiftR, xor, (.&.), (.|.))
@@ -89,17 +92,20 @@ import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode (..), badStorePa
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Refusal (StoreRefusal (..), refusalReport, refusedWhile, untracedRefusal)
 import Nix.Store.Size (renderSize)
+import Nix.Store.Symlink (WalkNode (..), classifyWalkNode, unlinkIfExists)
+import Nix.Store.Tree (removeTree)
 import Nix.Store.Upstream (UpstreamHazard (..), upstreamManagedRefusal)
 import qualified Nix.Substituter as Subst
 import NodeStatus (NodeStatus (..), nodeStatus)
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as CHash
 import qualified NovaCache.NAR as NAR
+import NovaCache.NAR.Stream (narMaxDepth)
 import qualified NovaCache.NarInfo as NarInfo
 import qualified NovaCache.Signing as Signing
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getPermissions, getTemporaryDirectory, removeDirectoryRecursive, writable)
 import qualified System.Directory as Dir
-import System.Environment (lookupEnv)
+import System.Environment (getExecutablePath, lookupEnv)
 import System.Exit (ExitCode (..))
 import qualified System.FileLock as FileLock
 import System.FilePath (dropDrive, joinPath, pathSeparator, splitDirectories, takeDirectory, takeDrive, takeFileName, (</>))
@@ -108,9 +114,11 @@ import qualified System.Info as SI
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
+import Test.Builder (deepTreeSpareDescriptors)
 import Test.Harness (TestResult (..), andThen, assertEqual, assertEvalErrorIO, bytesText, cannotCheckMessage, canonicalAs, checkNamed, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, testWithShell, textLogger, walkWatchdogMicros, withTempStore, withTestShell)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
+import UserResources (limitOpenDescriptors)
 
 -- ---------------------------------------------------------------------------
 -- Tests: Store paths (existing)
@@ -1871,6 +1879,23 @@ testStoreImports = withTestShell $ \shell -> do
               hashed
               `andThen` assertEqual "size" (Left (untracedRefusal ("size mismatch importing path '" <> storePathToText defaultStoreDir sp <> "';\n  specified: " <> T.pack (show (BS.length nar + 1)) <> "\n  got:       " <> T.pack (show (BS.length nar))))) sized
               `andThen` assertEqual "written, valid" (False, False) (written, valid),
+      -- The limit is a process's, so a child lowers its own.  Windows has
+      -- no such limit, and removes a tree through handles.
+      runTestM "a NAR as deep as an archive may be, refused once it is unpacked, leaves no staging directory, however few descriptors the import may open" $
+        if SI.os == "mingw32"
+          then Pass <$ putStrLn "  SKIP  POSIX only"
+          else do
+            self <- getExecutablePath
+            let deep = tmpBase </> "nova-nix-test-deep-staging"
+                expected =
+                  unlines
+                    [ "limit below the archive: True",
+                      "import refused: True",
+                      "left in the store directory: []"
+                    ]
+            removeTree deep
+            (code, out, err) <- Proc.readCreateProcessWithExitCode ((Proc.proc self [deepStagingChildFlag, deep]) {Proc.close_fds = True}) "" `finally` removeTree deep
+            pure (assertEqual "what the child did" (ExitSuccess, expected, "") (code, out, err)),
       runTestM "a .drv with a wrong output path is refused under the line that names it, imported or added, and the one its name makes is taken" $
         inStore $ \store ->
           case derivationNamed "checked" of
@@ -2320,6 +2345,39 @@ testStoreImports = withTestShell $ \shell -> do
               Left (LeaseLost _) -> Pass
               Right () -> Fail "the lease was taken again"
     ]
+
+-- | The flag that makes the test binary a process that refuses the import
+-- of a NAR deeper than its limit on open descriptors.
+deepStagingChildFlag :: String
+deepStagingChildFlag = "--deep-staging-child"
+
+-- | In the directory given, open a store, lower this process's limit on
+-- open descriptors to a few beyond those it has open
+-- ('limitOpenDescriptors'), and import a NAR of a chain of directories as
+-- deep as an archive may be, whose claimed hash is not its own, so the
+-- import is refused once the chain is unpacked in its staging directory.
+-- What came of it, and what the store directory holds then that it did
+-- not before, is a line on standard output, for the parent to compare.
+deepStagingChild :: FilePath -> IO ()
+deepStagingChild root = do
+  let dir = StoreDir (root </> "nix" </> "store")
+      sp = StorePath (T.replicate 32 "d") "deep"
+      nar = NAR.serialise deepArchive
+      claim = PathRegistration sp (CHash.formatNixHash (CHash.hashBytes "not the nar")) (BS.length nar) Nothing [] NotUltimate Set.empty Nothing RegisteredNow
+  bracket (openStore testLogger dir) closeStore $ \store -> do
+    before <- Dir.listDirectory (unStoreDir dir)
+    limit <- limitOpenDescriptors deepTreeSpareDescriptors
+    imported <- try (chunkReader [nar] >>= importNar store SignaturesNotRequired claim)
+    after <- Dir.listDirectory (unStoreDir dir)
+    putStr . unlines $
+      [ "limit below the archive: " <> show (maybe False (< toInteger narMaxDepth) limit),
+        "import refused: " <> either (\(failure :: IOException) -> displayException failure) (show . isLeft) imported,
+        "left in the store directory: " <> show (filter (`notElem` before) after)
+      ]
+  where
+    -- A file below as many directories as an archive may nest, the root
+    -- among them.
+    deepArchive = foldr (const (\inner -> NAR.NarDirectory [("d", inner)])) (NAR.NarRegular False "the foot of the chain\n") (replicate (narMaxDepth - 1) ())
 
 -- | A collection up to a limit as a command makes one: under the
 -- collector lock, which it holds the way a command does.
@@ -5316,6 +5374,36 @@ testStoreGC = do
                           if isRight collected && all (`elem` logged) expected
                             then Pass
                             else Fail ("wrong lines: " <> T.pack (show (collected, logged))),
+              -- Upstream unlinks a stale record and passes over a failure
+              -- to: the record names no root, and the next collection
+              -- tries again.  Root may remove an entry of a directory its
+              -- owner may not write, and Windows an entry of a read-only
+              -- directory, so there the record goes, and the lines are the
+              -- same.
+              runTestM "a stale record the collector cannot remove is passed over: the collection logs its removal alone and goes on" $ do
+                registerTrio
+                rooted <- addOutLinkRoot store outLink top
+                case rooted of
+                  Left err -> pure (Fail err)
+                  Right link ->
+                    spellingOf link >>= \case
+                      Left err -> pure (Fail err)
+                      Right spelled -> do
+                        let autoDir = autoRootsDir sd
+                            record = autoDir </> indirectRootRecordName spelled
+                        Dir.removePathForcibly link
+                        permissions <- getPermissions autoDir
+                        (collected, logged) <-
+                          bracket_
+                            (Dir.setPermissions autoDir (Dir.setOwnerWritable False permissions))
+                            (Dir.setPermissions autoDir permissions *> Dir.removePathForcibly record)
+                            (withLogged store (`collectGarbage` Set.empty))
+                        pure $
+                          assertEqual "collected" True (isRight collected)
+                            `andThen` assertEqual
+                              "the lines that name the record"
+                              ["removing stale link from \"" <> T.pack record <> "\" to \"" <> T.pack link <> "\""]
+                              (filter (T.pack record `T.isInfixOf`) logged),
               runTestM "a root naming a path the store does not hold is logged in double quotes" $ do
                 let ghost = StorePath (T.replicate 32 "g") "gc-ghost"
                     ghostLink = gcRootsDir sd </> "ghost"
@@ -6286,6 +6374,91 @@ testStoreOps = do
           exists <- pathExists store sp
           pure (assertEqual "exists" True exists)
       ]
+
+-- | A link or a file removed as an unlink removes it ('unlinkIfExists'):
+-- nothing where nothing is, a file, a link to a file and a link to a
+-- directory, and on Windows a junction, each as itself, what a link leads
+-- to kept; and a directory that is no link, empty or holding a file,
+-- refused and kept as it was.  The links need the privilege to make one,
+-- which a junction on Windows does not.
+testUnlinkIfExistsIO :: IO [Bool]
+testUnlinkIfExistsIO = do
+  putStrLn "store/unlink-if-exists"
+  tmpBase <- getTemporaryDirectory
+  canLink <- symlinksAvailable
+  let root = tmpBase </> "nova-nix-test-unlink"
+      target = root </> "target"
+      at name = root </> name
+      unlinking :: FilePath -> IO (Either IOException ())
+      unlinking name = OP.encodeFS (at name) >>= try . unlinkIfExists
+      kind name = classifyWalkNode (at name)
+      removed name outcome = do
+        left <- kind name
+        pure (assertEqual "the unlink" (Right ()) outcome `andThen` assertEqual "what is at the name" WalkAbsent left)
+      refused name outcome before = do
+        left <- kind name
+        pure $ case outcome of
+          Left _ -> assertEqual "what is at the name" before left
+          Right () -> Fail "the directory was removed"
+      targetKept = do
+        listed <- Dir.listDirectory target
+        contents <- BS.readFile (target </> "kept")
+        pure (assertEqual "what the link led to" (["kept"], "kept") (listed, contents))
+      linkTests =
+        [ runTestM "a link to a file is removed as the link, and the file stays" $ do
+            Dir.createFileLink (target </> "kept") (at "file-link")
+            outcome <- unlinking "file-link"
+            gone <- removed "file-link" outcome
+            kept <- targetKept
+            pure (gone `andThen` kept),
+          runTestM "a link to a directory is removed as the link, and the directory and what it holds stay" $ do
+            Dir.createDirectoryLink target (at "directory-link")
+            outcome <- unlinking "directory-link"
+            gone <- removed "directory-link" outcome
+            kept <- targetKept
+            pure (gone `andThen` kept)
+        ]
+      junctionTests
+        | SI.os /= "mingw32" = []
+        | otherwise =
+            [ runTestM "a junction is removed as the link, and the directory it leads to stays" $ do
+                Proc.callCommand ("mklink /J \"" <> at "junction" <> "\" \"" <> target <> "\"")
+                outcome <- unlinking "junction"
+                gone <- removed "junction" outcome
+                kept <- targetKept
+                pure (gone `andThen` kept)
+            ]
+  bracket_
+    (removeTree root *> createDirectoryIfMissing True target *> BS.writeFile (target </> "kept") "kept")
+    (removeTree root)
+    $ do
+      plain <-
+        sequence
+          [ runTestM "nothing at the name is nothing to remove" $ do
+              outcome <- unlinking "absent"
+              removed "absent" outcome,
+            runTestM "a file is removed" $ do
+              BS.writeFile (at "file") "file"
+              outcome <- unlinking "file"
+              removed "file" outcome,
+            runTestM "an empty directory is refused and stays" $ do
+              createDirectoryIfMissing True (at "empty")
+              outcome <- unlinking "empty"
+              refused "empty" outcome WalkDirectory,
+            runTestM "a directory holding a file is refused and stays as it was" $ do
+              createDirectoryIfMissing True (at "full")
+              BS.writeFile (at "full" </> "inside") "inside"
+              outcome <- unlinking "full"
+              verdict <- refused "full" outcome WalkDirectory
+              inside <- BS.readFile (at "full" </> "inside")
+              pure (verdict `andThen` assertEqual "its file" "inside" inside)
+          ]
+      linked <-
+        if canLink
+          then sequence linkTests
+          else [] <$ putStrLn "  SKIP  links need Developer Mode or elevation on Windows"
+      junctions <- sequence junctionTests
+      pure (plain ++ linked ++ junctions)
 
 -- | Store walks treat a symlink as a leaf.  Each fixture plants a link
 -- the walk must not follow - out of the tree or back into it (a cycle) -

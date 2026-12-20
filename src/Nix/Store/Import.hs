@@ -96,7 +96,6 @@ import Nix.Substituter (checkContentAddress)
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
 import qualified NovaCache.Signing as Signing
-import qualified System.Directory as Dir
 import System.FilePath ((</>))
 import System.IO (Handle, hClose)
 import System.IO.Error (ioeGetErrorString, isUserError)
@@ -484,9 +483,9 @@ createStaging dir = Staging <$> createPrivateDirectory (unStoreDir dir) stagingP
 stagedTree :: Staging -> FilePath
 stagedTree (Staging dir) = dir </> "x"
 
--- | Remove a staging directory and what is left in it.
+-- | Remove a staging directory and what is left in it ('removeTree').
 removeStaging :: Staging -> IO ()
-removeStaging (Staging dir) = Dir.removePathForcibly dir
+removeStaging (Staging dir) = removeTree dir
 
 -- | Move staged contents to their path and register them there, under the
 -- path's lock: a path valid by then is left as it is, and otherwise the

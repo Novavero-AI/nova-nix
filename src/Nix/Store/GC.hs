@@ -183,7 +183,7 @@ module Nix.Store.GC
 where
 
 import Control.Exception (IOException, catch, catchJust, displayException, throwIO, try, tryJust)
-import Control.Monad (guard, join, unless, when)
+import Control.Monad (guard, join, unless, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
 import Data.Bifunctor (first)
@@ -207,16 +207,16 @@ import Nix.Store.Handle (CollectorLock, Store (..), heldStore, withCollectionDom
 import Nix.Store.Lock (lockFilePathOf, lockedPathOf, prepareLockDirectory, removeUnguardedLocks, withLockFile)
 import Nix.Store.Path (StoreDir (..), StorePath (spHash), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, storePathBasename, storePathHashLen, storePathToFilePath, storePathToText)
 import Nix.Store.Size (renderSize)
-import Nix.Store.Symlink (WalkNode (..), classifyWalkNode, createSymlinkOfKind)
+import Nix.Store.Symlink (WalkNode (..), classifyWalkNode, createSymlinkOfKind, unlinkIfExists)
 import Nix.Store.Tree (clearTree, clearTreeCounting)
 import Nix.Store.TreeWalk (isHeldOpenError)
 import Nix.Store.Upstream (UpstreamHazard (..), upstreamManagedRefusal, upstreamStateDir)
 import qualified NovaCache.Base32 as Base32
-import System.Directory (createDirectoryIfMissing, doesPathExist, getSymbolicLinkTarget, listDirectory, pathIsSymbolicLink, removePathForcibly, renamePath)
+import System.Directory (createDirectoryIfMissing, doesPathExist, getSymbolicLinkTarget, listDirectory, pathIsSymbolicLink, renamePath)
 import qualified System.Directory.OsPath as OsDir
 import System.FilePath (normalise, splitDirectories, takeDirectory, takeFileName, (</>))
 import qualified System.FilePath.Windows as Windows
-import System.IO.Error (ioeGetErrorType, isDoesNotExistError, isPermissionError)
+import System.IO.Error (ioeGetErrorType, isDoesNotExistError, isPermissionError, tryIOError)
 import System.OsPath (decodeFS, encodeFS)
 
 -- ---------------------------------------------------------------------------
@@ -462,8 +462,10 @@ walkRoots logger storeDir path = walk `catch` unreadable
 -- | The second hop of an indirect root: the out-link the record names.
 -- A symlink into the store is the root (reported under the out-link's
 -- own path, which is what the user created); an absent out-link makes
--- a record under @auto@ stale, and it is removed; anything else is not
--- a root.  The removal is reported to the logger.
+-- a record under @auto@ stale, and it is unlinked ('unlinkIfExists');
+-- anything else is not a root.  The removal is reported to the logger,
+-- and a record that cannot be unlinked is passed over, as upstream
+-- passes it over: it names no root, and the next collection tries again.
 followIndirect :: Logger -> StoreDir -> FilePath -> FilePath -> IO [RootCandidate]
 followIndirect logger storeDir record outLink = do
   node <- classifyWalkNode outLink
@@ -474,7 +476,7 @@ followIndirect logger storeDir record outLink = do
     WalkAbsent
       | isUnderDir (autoRootsDir storeDir) record -> do
           logMessage logger (removingStaleLinkMessage record outLink)
-          removePathForcibly record
+          void (tryIOError (encodeFS record >>= unlinkIfExists))
           pure []
     _ -> pure []
 
@@ -532,9 +534,11 @@ data LinkRooting = LinkRooting
 -- a failed link (Windows without Developer Mode) leaves no record naming
 -- it.  Whichever of the two fails is the answer.  Upstream replaces the
 -- link atomically through a temporary name and a rename; a rename cannot
--- replace a directory symlink on Windows, so the old link is removed and
--- the new one created, one code path for every platform, and the link is
--- briefly absent rather than briefly two things.
+-- replace a directory symlink on Windows, so the old link is unlinked
+-- ('unlinkIfExists'), never emptied as a directory should one be put at
+-- its name meanwhile, and the new one created, one code path for every
+-- platform, and the link is briefly absent rather than briefly two
+-- things.
 makeOutLinkRoot :: StoreDir -> LinkRooting -> FilePath -> StorePath -> IO (Either Text FilePath)
 makeOutLinkRoot dir rooting rawLink sp = do
   cwd <- OsDir.getCurrentDirectory
@@ -551,7 +555,7 @@ makeOutLinkRoot dir rooting rawLink sp = do
       _ -> pure False
     unless replaceable (throwError (alreadyExistsMessage link))
     liftIO $ do
-      when (node == WalkSymlink) (removePathForcibly link)
+      when (node == WalkSymlink) (unlinkIfExists spelled)
       createDirectoryIfMissing True (takeDirectory link)
     target <- liftIO (encodeFS (storePathToFilePath dir sp))
     ExceptT (createSymlinkOfKind spelled target)

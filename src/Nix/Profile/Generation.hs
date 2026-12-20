@@ -107,7 +107,7 @@ module Nix.Profile.Generation
 where
 
 import Control.Exception (bracket, mask_, onException)
-import Control.Monad (unless, when)
+import Control.Monad (when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
 import Data.Bifunctor (first)
@@ -138,9 +138,10 @@ import Nix.Store.Metadata (nodeModificationTime)
 import Nix.Store.Ops (StoreOps (..))
 import Nix.Store.Path (StoreDir (..), StorePath, parseStorePathPrefix, storePathToFilePath)
 import Nix.Store.Refusal (StoreRefusal, untracedRefusal)
+import Nix.Store.Symlink (unlinkIfExists)
 import qualified NovaCache.NAR as NAR
 import qualified System.Directory.OsPath as OsDir
-import System.IO.Error (catchIOError, isAlreadyExistsError, isDoesNotExistError, tryIOError)
+import System.IO.Error (isAlreadyExistsError, isDoesNotExistError, tryIOError)
 import qualified System.Info
 import System.OsPath (OsPath, (</>))
 import qualified System.OsPath as OP
@@ -917,24 +918,15 @@ wipeHistory logger profile scope changes = withProfileLock logger profile . runE
 numberText :: GenerationNumber -> Text
 numberText (GenerationNumber n) = T.pack (show n)
 
--- | Unlink what is at a generation's name, as upstream does: a link
--- itself and never what it leads to, or a file, and nothing when nothing
--- is there.  No call made here removes a directory's contents, so one
--- that stands there, even put there while this runs, is a failure, as
--- unlinking it is.  On Windows a directory link goes by RemoveDirectory,
--- and anything else there by DeleteFile, which a directory refuses.
+-- | Unlink what is at a generation's name, as upstream does
+-- ('unlinkIfExists'): a link itself and never what it leads to, or a
+-- file, and nothing when nothing is there.  A directory that stands
+-- there, even one put there while this runs, is a failure, as unlinking
+-- it is.
 removeGenerationLink :: OsPath -> IO (Either ProfileFailure ())
-removeGenerationLink path = do
-  removed <-
-    tryIOError $
-      if onWindows
-        then OsDir.removeDirectoryLink path `catchIOError` \failure -> unless (isDoesNotExistError failure) (OsDir.removeFile path)
-        else OsDir.removeFile path
-  pure $ case removed of
-    Right () -> Right ()
-    Left failure
-      | isDoesNotExistError failure -> Right ()
-      | otherwise -> Left (ProfileIOFailed ("removing \"" <> hostPathText path <> "\": " <> T.pack (show failure)))
+removeGenerationLink path = first failed <$> tryIOError (unlinkIfExists path)
+  where
+    failed failure = ProfileIOFailed ("removing \"" <> hostPathText path <> "\": " <> T.pack (show failure))
 
 -- ---------------------------------------------------------------------------
 -- Links
@@ -974,7 +966,7 @@ replaceLink link target
         then pure (Left ("cannot replace \"" <> hostPathText link <> "\", which is not a symbolic link"))
         else mask_ $ do
           previous <- if isLink then Just <$> OsDir.getSymbolicLinkTarget link else pure Nothing
-          when isLink (OsDir.removePathForcibly link)
+          when isLink (unlinkIfExists link)
           made <- tryIOError (OsDir.createDirectoryLink target link)
           case made of
             Right () -> pure (Right ())
