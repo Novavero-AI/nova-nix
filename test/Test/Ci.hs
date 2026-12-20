@@ -19,7 +19,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified System.Directory as Dir
-import System.FilePath ((</>))
+import System.FilePath (takeFileName, (</>))
 import Test.Harness (TestResult (..), bytesText, runTest)
 
 -- ---------------------------------------------------------------------------
@@ -63,6 +63,10 @@ ormoluVersions line =
 -- its jobs that run the package set's scripts pass to them, and a workflow
 -- that gave either key another literal would fail.  The copies inside a
 -- command line, which publish.yml's build-action spells, are not read.
+-- The third-party notices are saved under a key that names the plan
+-- @cabal install@ writes, so the install that caches.yml plans takes the
+-- arguments of the one @stage.sh@ runs, besides those that only install: a
+-- plan made under other arguments would never match the key CI looks for.
 -- Each value has one spelling, and the workflows known to name it are among
 -- those found naming it, so a reading that finds nothing fails.
 testWorkflowSpellings :: IO [Bool]
@@ -71,10 +75,12 @@ testWorkflowSpellings = do
   outcome <- try $ do
     names <- Dir.listDirectory workflowsDir
     let workflows = sort [name | name <- names, ".yml" `T.isSuffixOf` T.pack name]
-    traverse (\name -> (,) name . T.lines . bytesText <$> BS.readFile (workflowsDir </> name)) workflows
+    (,)
+      <$> traverse (\name -> (,) name . T.lines . bytesText <$> BS.readFile (workflowsDir </> name)) workflows
+      <*> (T.lines . bytesText <$> BS.readFile stageScriptPath)
   case outcome of
     Left (err :: IOException) -> sequence [runTest "the workflows read" (Fail (T.pack (workflowsDir <> ": " <> displayException err)))]
-    Right workflows ->
+    Right (workflows, stage) ->
       let code = [(name, line) | (name, ls) <- workflows, line <- ls, not ("#" `T.isPrefixOf` T.stripStart line)]
           ghc = [(name, version) | (name, line) <- code, version <- literalValues "ghc-version" [line]]
           ormolu =
@@ -82,6 +88,9 @@ testWorkflowSpellings = do
               ++ [(name, version) | (name, line) <- code, version <- literalValues "ORMOLU_VERSION" [line]]
           cacheUrl = [(name, url) | (name, line) <- code, url <- literalValues "CACHE_URL" [line]]
           cacheKey = [(name, key) | (name, line) <- code, key <- literalValues "CACHE_PUBLIC_KEY" [line]]
+          installPlan =
+            [(name, arguments) | (name, line) <- code, name == "caches.yml", dryRunFlag `T.isInfixOf` line, Just arguments <- [installArguments line]]
+              ++ [(takeFileName stageScriptPath, arguments) | line <- stage, not ("#" `T.isPrefixOf` T.stripStart line), Just arguments <- [installArguments line]]
        in sequence
             [ runTest "every workflow names one GHC version, ci.yml and caches.yml among them" $
                 oneSpelling "GHC's version" ["caches.yml", "ci.yml"] ghc,
@@ -90,7 +99,9 @@ testWorkflowSpellings = do
               runTest "every workflow names one public cache address, ci.yml among them" $
                 oneSpelling "the public cache's address" cacheWorkflows cacheUrl,
               runTest "every workflow names one public cache key, ci.yml among them" $
-                oneSpelling "the public cache's key" cacheWorkflows cacheKey
+                oneSpelling "the public cache's key" cacheWorkflows cacheKey,
+              runTest "caches.yml plans the install that stage.sh runs" $
+                oneSpelling "the install's arguments, besides those that only install," ["caches.yml", takeFileName stageScriptPath] installPlan
             ]
   where
     cacheWorkflows :: [FilePath]
@@ -100,6 +111,31 @@ testWorkflowSpellings = do
       ([], [_]) -> Pass
       ([], _) -> Fail (value <> " is spelled more than one way: " <> T.pack (show found))
       (missing, _) -> Fail (value <> " is named in none of " <> T.pack (show missing))
+
+-- | The script that stages the executables, whose @cabal install@ writes
+-- the plan the third-party notices are made from.
+stageScriptPath :: FilePath
+stageScriptPath = ".github" </> "executables" </> "stage.sh"
+
+-- | The flag that makes @cabal install@ plan and stop.
+dryRunFlag :: Text
+dryRunFlag = "--dry-run"
+
+-- | The flags of @cabal install@ that act only once the plan is made, and
+-- so leave the plan as it is.
+installOnlyFlags :: [Text]
+installOnlyFlags = [dryRunFlag, "--install-method", "--installdir", "--overwrite-policy"]
+
+-- | The arguments a line gives @cabal install@ that shape its plan: the
+-- words after it, without the flags that only install.  A line without
+-- @cabal install@ gives none.
+installArguments :: Text -> Maybe Text
+installArguments line = case T.breakOn marker line of
+  (_, rest)
+    | T.null rest -> Nothing
+    | otherwise -> Just (T.unwords [word | word <- T.words (T.drop (T.length marker) rest), not (any (`T.isPrefixOf` word) installOnlyFlags)])
+  where
+    marker = "cabal install "
 
 -- ---------------------------------------------------------------------------
 -- Tests: the gate of ci.yml

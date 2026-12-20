@@ -1,0 +1,55 @@
+name: Third-party notices
+description: >-
+  Restore the third-party notices saved for a build plan, make them where
+  none are saved, and check them.  third-party-notices.sh fetches every
+  dependency's tarball from Hackage to read its license files, so its result
+  is kept under what decides it: the runner's OS, the plan that cabal install
+  writes to dist-newstyle/cache/plan.json, the script and the texts under
+  .github/executables/third-party.  caches.yml saves the notices, from main
+  alone; CI's build job restores them.  A run with main's plan, script and
+  texts downloads nothing, and a run that changes one makes the notices
+  again, so that a dependency with no license fails there.
+inputs:
+  save:
+    description: Whether to save notices that were made, which only a run on main does
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: Name the notices file
+      id: file
+      shell: bash
+      run: echo "path=$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" >> "$GITHUB_OUTPUT"
+
+    # An exact key only: the notices of another plan list other packages.
+    - name: Restore the notices
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.file.outputs.path }}
+        key: third-party-notices-${{ runner.os }}-${{ hashFiles('dist-newstyle/cache/plan.json', '.github/executables/third-party-notices.sh', '.github/executables/third-party/**') }}
+
+    # RUNNER_TEMP is a Windows path with backslashes there, which Git Bash's
+    # tools read once it is written with slashes.
+    - name: Make the notices
+      if: steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        NOTICES: ${{ steps.file.outputs.path }}
+      run: |
+        set -euo pipefail
+        .github/executables/third-party-notices.sh dist-newstyle/cache/plan.json "${NOTICES//\\//}"
+
+    # Every plan has base, which the notices list at the start of a line.
+    - name: Check the notices
+      shell: bash
+      env:
+        NOTICES: ${{ steps.file.outputs.path }}
+      run: grep -q '^base-' "${NOTICES//\\//}"
+
+    - name: Save the notices
+      if: inputs.save == 'true' && steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.file.outputs.path }}
+        key: ${{ steps.restore.outputs.cache-primary-key }}

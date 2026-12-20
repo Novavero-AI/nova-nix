@@ -4386,16 +4386,12 @@ jobs:
       # plan, then builds an sdist of the package in a temporary project with
       # the same configuration, whose index-state pins the package index, so
       # the plan lists the versions the executable was built from.  The
-      # generator fetches each package's tarball from Hackage, about 10 MB.
-      # RUNNER_TEMP is a Windows path with backslashes there, which Git Bash's
-      # tools read once it is written with slashes.
-      - name: Generate the third-party notices
-        shell: bash
-        run: |
-          set -euo pipefail
-          notices="${RUNNER_TEMP//\\//}/THIRD-PARTY-NOTICES.txt"
-          .github/executables/third-party-notices.sh dist-newstyle/cache/plan.json "$notices"
-          grep -q '^base-' "$notices"
+      # generator fetches each package's tarball from Hackage, about 10 MB, so
+      # the notices are restored where caches.yml saved them for this plan,
+      # script and texts, and made only where it did not: a change to a
+      # dependency is checked, and Hackage is asked for nothing otherwise.
+      - name: The third-party notices
+        uses: ./.github/actions/third-party-notices
 
       - name: The executable carries its icon and manifest (Windows)
         if: runner.os == 'Windows'
