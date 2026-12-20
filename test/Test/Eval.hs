@@ -112,6 +112,7 @@ module Test.Eval
     testFetchGitIndexNames,
     testFetchGitCommitTime,
     testFetchGitClones,
+    testFetchGitCommittedBytes,
     testFetchGitWorkTrees,
     testGitWorkTreeRules,
     testPathInterp,
@@ -12331,6 +12332,245 @@ testFetchGitClones = do
   forceRemoveIfExists cacheHome
   pure results
 
+-- | A commit fetched through a clone holds the bytes its blobs hold, as
+-- upstream's git library reads them, and the clone runs no program the
+-- configuration names: no attribute converts a file as a checkout
+-- writes it, no filter runs on one, and no hook runs, whether the
+-- configuration names the hooks, defines them for an event, directly or
+-- by a conditional include, or names the template a repository is made
+-- from, in the commit or in its submodules; nor does the hook a fetch
+-- from this machine's repository would run its packs through.
+testFetchGitCommittedBytes :: IO [Bool]
+testFetchGitCommittedBytes = do
+  putStrLn "eval/fetchgit-committed-bytes"
+  tmpBase <- getTemporaryDirectory
+  let tmpStore = tmpBase </> "nova-nix-test-committed-store"
+      scenarios = tmpBase </> "nova-nix-test-committed"
+      cacheHome = tmpBase </> "nova-nix-test-committed-cache"
+      storeDir = StoreDir tmpStore
+      nixEscape = T.concatMap (\c -> if c == '\\' then "\\\\" else T.singleton c) . T.pack
+      fileUrl dir = bytesText (Url.renderUrl (Url.ParsedUrl "file" (Just Url.emptyAuthority) (Url.pathToUrlPath hostPathRules (TE.encodeUtf8 (T.pack dir))) Map.empty ""))
+      forwardSlashes = T.replace "\\" "/" . T.pack
+      -- Attributes that ask a checkout to convert a file each way git
+      -- has but a filter: the ends of its lines, the ident it expands
+      -- and the encoding it writes.
+      conversions = "* text eol=crlf ident\nw.txt working-tree-encoding=UTF-16LE\n"
+      -- A repository whose files are committed before the attributes
+      -- given, so each is held as it is written: the repository, its
+      -- commit, and its files as the commit holds them.
+      converted name attributes = do
+        let dir = scenarios </> name
+            files = [("a.txt", "one\n$Id$\n"), ("w.txt", "two\n")]
+        _ <- makeGitFixture dir files
+        BS.writeFile (dir </> ".gitattributes") attributes
+        _ <- fixtureGit dir ["add", "--", ".gitattributes"]
+        _ <- fixtureGit dir ["commit", "--quiet", "-m", "attributes"]
+        tip <- fixtureGit dir ["rev-parse", "HEAD"]
+        pure (dir, tip, (".gitattributes", bytesText attributes) : files)
+      -- A fetch's revision and the files of the directory given below the
+      -- tree it stored, each with its bytes.
+      fetchedFiles url extra below = do
+        outcome <- evalNixIOStore storeDir tmpBase ("builtins.fetchGit { url = \"" <> url <> "\"; " <> extra <> "}")
+        case outcome of
+          Left err -> pure (Left err)
+          Right val ->
+            fetchGitFields val ["rev", "outPath"] >>= \case
+              [("rev", VStr rev _), ("outPath", out)] | Just sp <- fetchedStorePath out -> do
+                let dir = storePathToFilePath storeDir sp </> below
+                names <- sort <$> Dir.listDirectory dir
+                Right . (bytesText rev,) <$> traverse (\name -> (,) name . bytesText <$> BS.readFile (dir </> name)) names
+              other -> pure (Left ("no store path: " <> T.pack (show other)))
+      -- An action run with git's global configuration a file of the
+      -- test's own, which holds the settings given.
+      underGlobal name settings action = do
+        let global = scenarios </> (name <> ".gitconfig")
+        BS.writeFile global (TE.encodeUtf8 settings)
+        withEnvVar "GIT_CONFIG_GLOBAL" global action
+      -- A directory of the hooks a checkout and the writes around it run,
+      -- each of which leaves the marker given.
+      hooksLeaving dir marker = do
+        Dir.createDirectoryIfMissing True dir
+        forM_ ["post-checkout", "reference-transaction", "post-index-change"] $ \name -> do
+          let hook = dir </> name
+          BS.writeFile hook (TE.encodeUtf8 ("#!/bin/sh\ntouch '" <> forwardSlashes marker <> "'\n"))
+          Dir.getPermissions hook >>= Dir.setPermissions hook . Dir.setOwnerExecutable True
+  forceRemoveIfExists tmpStore
+  forceRemoveIfExists scenarios
+  forceRemoveIfExists cacheHome
+  savedCacheHome <- lookupEnv "XDG_CACHE_HOME"
+  setEnv "XDG_CACHE_HOME" cacheHome
+  results <-
+    sequence
+      [ runTestM "fetchGit keeps the bytes of a commit whose attributes ask a checkout to convert them" $ do
+          (dir, tip, files) <- converted "conversions" conversions
+          outcome <- fetchedFiles (nixEscape dir) ("rev = \"" <> tip <> "\"; ") ""
+          pure (assertEqual "files" (Right (tip, files)) outcome),
+        runTestM "fetchGit runs no filter the global configuration names through a clone" $ do
+          (dir, tip, files) <- converted "filter" "* filter=upper\n"
+          outcome <- underGlobal "filter" "[filter \"upper\"]\n\tsmudge = tr a-z A-Z\n" (fetchedFiles (nixEscape dir) ("rev = \"" <> tip <> "\"; ") "")
+          pure (assertEqual "files" (Right (tip, files)) outcome),
+        runTestM "fetchGit runs no hook the global configuration names through a clone" $ do
+          let dir = scenarios </> "hooks-path"
+              hooks = scenarios </> "hooks"
+              marker = scenarios </> "hooks-ran"
+          _ <- makeGitFixture dir [("a.txt", "one\n")]
+          tip <- fixtureGit dir ["rev-parse", "HEAD"]
+          hooksLeaving hooks marker
+          outcome <- underGlobal "hooks-path" ("[core]\n\thooksPath = " <> forwardSlashes hooks <> "\n") (fetchedFiles (nixEscape dir) ("rev = \"" <> tip <> "\"; ") "")
+          ran <- Dir.doesFileExist marker
+          pure $
+            assertEqual "files" (Right (tip, [("a.txt", "one\n")])) outcome
+              `andThen` assertEqual "a hook ran" False ran,
+        runTestM "fetchGit runs no hook of the template the global configuration names through a clone" $ do
+          let dir = scenarios </> "hooks-template"
+              template = scenarios </> "template"
+              marker = scenarios </> "template-hooks-ran"
+          _ <- makeGitFixture dir [("a.txt", "one\n")]
+          tip <- fixtureGit dir ["rev-parse", "HEAD"]
+          hooksLeaving (template </> "hooks") marker
+          outcome <- underGlobal "hooks-template" ("[init]\n\ttemplateDir = " <> forwardSlashes template <> "\n") (fetchedFiles (nixEscape dir) ("rev = \"" <> tip <> "\"; ") "")
+          ran <- Dir.doesFileExist marker
+          pure $
+            assertEqual "files" (Right (tip, [("a.txt", "one\n")])) outcome
+              `andThen` assertEqual "a hook ran" False ran,
+        -- Each submodule's repository is made by git as the clone's is,
+        -- and checked out under the same configuration.
+        -- The update runs under the user's configuration, which its
+        -- fetch needs: the hooks it names, the one it defines for an event
+        -- and the template GIT_TEMPLATE_DIR names, which would make the
+        -- submodule's repository without the clone's attributes, are
+        -- each kept from it.
+        runTestM "fetchGit keeps the bytes of a commit's submodules and runs none of their filters or hooks" $ do
+          (sub, _, files) <- converted "sub" (conversions <> "a.txt filter=upper\n")
+          let dir = scenarios </> "super"
+              hooks = scenarios </> "super-hooks"
+              template = scenarios </> "super-template"
+              marker = scenarios </> "super-hooks-ran"
+          _ <- makeGitFixture dir [("b.txt", "one\n")]
+          _ <- fixtureGit dir ["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", "--", T.unpack (fileUrl sub), "sub"]
+          _ <- fixtureGit dir ["commit", "--quiet", "-m", "sub"]
+          tip <- fixtureGit dir ["rev-parse", "HEAD"]
+          hooksLeaving hooks marker
+          hooksLeaving (template </> "hooks") marker
+          let settings =
+                "[core]\n\thooksPath = "
+                  <> forwardSlashes hooks
+                  <> "\n[filter \"upper\"]\n\tsmudge = tr a-z A-Z\n[hook \"Sub\"]\n\tevent = post-checkout\n\tcommand = touch '"
+                  <> forwardSlashes marker
+                  <> "'\n"
+          outcome <-
+            withEnvVar "GIT_TEMPLATE_DIR" template $
+              underGlobal "super" settings (fetchedFiles (nixEscape dir) ("rev = \"" <> tip <> "\"; submodules = true; ") "sub")
+          ran <- Dir.doesFileExist marker
+          pure $
+            assertEqual "the submodule's files" (Right (tip, files)) outcome
+              `andThen` assertEqual "a hook ran" False ran,
+        -- A hook the configuration defines for an event (from git 2.54)
+        -- runs whatever directory git looks for hooks in; an older git
+        -- runs none, and passes.
+        runTestM "fetchGit runs no hook the global configuration defines for an event through a clone" $ do
+          let dir = scenarios </> "hook-events"
+              marker = scenarios </> "hook-events-ran"
+          _ <- makeGitFixture dir [("a.txt", "one\n")]
+          tip <- fixtureGit dir ["rev-parse", "HEAD"]
+          let settings = "[hook \"Marker\"]\n\tevent = post-checkout\n\tevent = reference-transaction\n\tcommand = touch '" <> forwardSlashes marker <> "'\n"
+          outcome <- underGlobal "hook-events" settings (fetchedFiles (nixEscape dir) ("rev = \"" <> tip <> "\"; ") "")
+          ran <- Dir.doesFileExist marker
+          pure $
+            assertEqual "files" (Right (tip, [("a.txt", "one\n")])) outcome
+              `andThen` assertEqual "a hook ran" False ran,
+        -- A hook whose name holds @=@ cannot be named on git's command
+        -- line, which ends a name at its first @=@: the submodules'
+        -- update, which runs under the user's configuration, refuses it,
+        -- and the rest of a fetch, which reads none of that, runs no hook.
+        runTestM "fetchGit refuses a hook the configuration defines that it cannot keep from running as it updates submodules" $ do
+          let dir = scenarios </> "hook-unnamed"
+              settings = "[hook \"a=b\"]\n\tevent = post-checkout\n\tcommand = true\n"
+          _ <- makeGitFixture dir [("a.txt", "one\n")]
+          tip <- fixtureGit dir ["rev-parse", "HEAD"]
+          withSubmodules <- underGlobal "hook-unnamed" settings (fetchedFiles (nixEscape dir) ("rev = \"" <> tip <> "\"; submodules = true; ") "")
+          without <- underGlobal "hook-unnamed" settings (fetchedFiles (nixEscape dir) ("rev = \"" <> tip <> "\"; name = \"hook-unnamed\"; ") "")
+          pure $
+            ( case withSubmodules of
+                Left err | "the configuration defines a hook, 'hook.a=b.event', which nova-nix cannot keep from running as it updates the submodules" `T.isInfixOf` err -> Pass
+                other -> Fail ("expected the hook refused, got " <> T.pack (show other))
+            )
+              `andThen` assertEqual "without submodules" (Right (tip, [("a.txt", "one\n")])) without,
+        -- A hook a conditional include defines whose condition holds only
+        -- once the clone is a repository, with a remote, reaches no step
+        -- that reads the commit, which runs under none of the user's
+        -- configuration.  An older git (before 2.54) runs no such hook,
+        -- and passes.
+        runTestM "fetchGit runs no hook a conditional include of the global configuration defines through a clone" $ do
+          let dir = scenarios </> "hook-includes"
+              marker = scenarios </> "hook-includes-ran"
+              byRemote = scenarios </> "hook-by-remote.gitconfig"
+              byDirectory = scenarios </> "hook-by-directory.gitconfig"
+              hookNamed name = "[hook \"" <> name <> "\"]\n\tevent = post-checkout\n\tevent = reference-transaction\n\tcommand = touch '" <> forwardSlashes marker <> "'\n"
+              settings =
+                "[includeIf \"hasconfig:remote.*.url:**\"]\n\tpath = "
+                  <> forwardSlashes byRemote
+                  <> "\n[includeIf \"gitdir:nova-nix-fetchgit-*/\"]\n\tpath = "
+                  <> forwardSlashes byDirectory
+                  <> "\n"
+          _ <- makeGitFixture dir [("a.txt", "one\n")]
+          tip <- fixtureGit dir ["rev-parse", "HEAD"]
+          BS.writeFile byRemote (TE.encodeUtf8 (hookNamed "ByRemote"))
+          BS.writeFile byDirectory (TE.encodeUtf8 (hookNamed "ByDirectory"))
+          outcome <- underGlobal "hook-includes" settings (fetchedFiles (nixEscape dir) ("rev = \"" <> tip <> "\"; ") "")
+          ran <- Dir.doesFileExist marker
+          pure $
+            assertEqual "files" (Right (tip, [("a.txt", "one\n")])) outcome
+              `andThen` assertEqual "a hook ran" False ran,
+        -- The template GIT_TEMPLATE_DIR names outranks the one the
+        -- configuration names, so the clone runs without it.
+        runTestM "fetchGit keeps the bytes of a commit whose attributes ask a checkout to convert them under GIT_TEMPLATE_DIR" $ do
+          (dir, tip, files) <- converted "template-variable" conversions
+          let template = scenarios </> "template-variable-template"
+          Dir.createDirectoryIfMissing True template
+          outcome <- withEnvVar "GIT_TEMPLATE_DIR" template (fetchedFiles (nixEscape dir) ("rev = \"" <> tip <> "\"; ") "")
+          pure (assertEqual "files" (Right (tip, files)) outcome),
+        -- Under submodule.recurse a checkout would check the submodules
+        -- out itself, and fail, before the update fetches them: the
+        -- clone's, and, in the update, a submodule's own.
+        runTestM "fetchGit fetches a commit's submodules, and theirs, under a global submodule.recurse" $ do
+          let nested = scenarios </> "recurse-nested"
+              sub = scenarios </> "recurse-sub"
+              dir = scenarios </> "recurse-super"
+          _ <- makeGitFixture nested [("n.txt", "nested\n")]
+          _ <- makeGitFixture sub [("s.txt", "sub\n")]
+          _ <- fixtureGit sub ["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", "--", T.unpack (fileUrl nested), "nested"]
+          _ <- fixtureGit sub ["commit", "--quiet", "-m", "nested"]
+          _ <- makeGitFixture dir [("a.txt", "one\n")]
+          _ <- fixtureGit dir ["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", "--", T.unpack (fileUrl sub), "sub"]
+          _ <- fixtureGit dir ["commit", "--quiet", "-m", "sub"]
+          tip <- fixtureGit dir ["rev-parse", "HEAD"]
+          outcome <- underGlobal "recurse" "[submodule]\n\trecurse = true\n\tactive = .\n" (fetchedFiles (nixEscape dir) ("rev = \"" <> tip <> "\"; submodules = true; ") ("sub" </> "nested"))
+          pure (assertEqual "the nested submodule's files" (Right (tip, [("n.txt", "nested\n")])) outcome),
+        -- A fetch from a repository on this machine runs upload-pack
+        -- there, which reads the global configuration whatever the
+        -- fetch's own settings; upstream reads such a repository in
+        -- place and runs nothing.
+        runTestM "fetchGit runs no pack-objects hook the global configuration names as it reads a repository on this machine" $ do
+          let dir = scenarios </> "pack-hook"
+              hook = scenarios </> "pack-hook.sh"
+              marker = scenarios </> "pack-hook-ran"
+          _ <- makeGitFixture dir [("a.txt", "one\n")]
+          tip <- fixtureGit dir ["rev-parse", "HEAD"]
+          BS.writeFile hook (TE.encodeUtf8 ("#!/bin/sh\ntouch '" <> forwardSlashes marker <> "'\nexec \"$@\"\n"))
+          Dir.getPermissions hook >>= Dir.setPermissions hook . Dir.setOwnerExecutable True
+          outcome <- underGlobal "pack-hook" ("[uploadpack]\n\tpackObjectsHook = " <> forwardSlashes hook <> "\n") (fetchedFiles (nixEscape dir) ("rev = \"" <> tip <> "\"; ") "")
+          ran <- Dir.doesFileExist marker
+          pure $
+            assertEqual "files" (Right (tip, [("a.txt", "one\n")])) outcome
+              `andThen` assertEqual "the hook ran" False ran
+      ]
+  maybe (unsetEnv "XDG_CACHE_HOME") (setEnv "XDG_CACHE_HOME") savedCacheHome
+  forceRemoveIfExists tmpStore
+  forceRemoveIfExists scenarios
+  forceRemoveIfExists cacheHome
+  pure results
+
 -- | The rules a work tree's status and read follow, from what git lists
 -- of its index, its HEAD, its settings and its attributes: each held
 -- against the other as upstream's git library holds them for a status,
@@ -16432,6 +16672,7 @@ instance MonadEval StubStoreEval where
   workTreeNode _ _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
   workTreeFile _ _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
   setExecutableFile _ _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
+  writeScratchFile _ _ _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
   lookupFetchCache key = stubAnswer (Map.lookup key . seFetchCache)
   adoptStorePath path = stubAnswer (Set.member path . seAdoptable)
   writeFetchCache _ _ = pure ()

@@ -324,7 +324,7 @@ import Nix.Hash
     sha256Digest,
   )
 import Nix.Host (Host (..), currentHost)
-import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes, hostPathText)
+import Nix.HostPath (absolutePath, asciiPath, hostPathBytes, hostPathFromBytes, hostPathText)
 import Nix.Http
   ( Delivery (..),
     ETag,
@@ -1686,6 +1686,17 @@ instance MonadEval EvalIO where
     dir <$ allowSpellings dir
 
   removeScratchDir dir = wrapIO (removeTree (T.unpack dir))
+
+  writeScratchFile root path bytes = do
+    accessPath root
+    resolved <- evalStoreTextPath root
+    case traverse scratchEntryName path of
+      Just names@(_ : _) -> wrapIO $ do
+        dir <- OP.encodeFS resolved
+        let file = foldl' (OP.</>) dir names
+        OsDir.createDirectoryIfMissing True (OP.takeDirectory file)
+        OP.decodeFS file >>= (`BS.writeFile` bytes)
+      _ -> throwEvalError ("no file below '" <> root <> "' is named '" <> bytesToTextLossy (BS.intercalate "/" path) <> "'")
 
   copyPathToStore = copySource CheckedSource
 
@@ -3444,6 +3455,15 @@ newScratchDirectory prefix = do
   suffix <- getRandomBytes scratchSuffixBytes
   let dir = tmpBase <> "/" <> T.unpack (prefix <> bytesToHexText suffix)
   dir <$ Dir.createDirectory dir
+
+-- | The host's spelling of a name that is one entry of a directory: not
+-- empty, @.@ or @..@, and holding no separator and no drive, so a path
+-- built of such names stays below the directory it starts from.
+scratchEntryName :: BS.ByteString -> Maybe OP.OsPath
+scratchEntryName bytes = do
+  name <- hostPathFromBytes bytes
+  guard (OP.isValid name && OP.splitDirectories name == [name] && not (OP.hasDrive name) && name `notElem` [asciiPath ".", asciiPath ".."])
+  pure name
 
 -- | The prefix of a tarball fetch's scratch directory.
 tarballScratchPrefix :: Text

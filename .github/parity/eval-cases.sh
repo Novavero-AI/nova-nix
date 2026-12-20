@@ -3334,6 +3334,20 @@ GIT_INDEX_FILE="$fixture/clean/.git/index.lock" GIT_DIR="$fixture/dirty/.git" wi
 if upstreamAtLeast 2.33.0; then
   GIT_INDEX_FILE="$fixture/clean/.git/index.lock" GIT_DIR="$fixture/dirty/.git" withNovaStore check "fetchGit of a bare repository reads it whatever git's variables name" "($listTree) (builtins.fetchGit \"$fixture/clean.git\")"
 fi
+# A commit's files are the bytes its blobs hold: upstream reads each with
+# its git library, which converts none, whatever the attributes ask a
+# checkout to convert.  The files are committed before the attributes,
+# and the attributes alone after them, so each is held as it is written:
+# adding every file again would convert one whose stat git cannot trust.
+git init --quiet "$fixture/converted"
+printf 'one\n\044Id\044\n' >"$fixture/converted/a"
+printf 'two\n' >"$fixture/converted/w"
+commitAll "$fixture/converted"
+printf '* text eol=crlf ident\nw working-tree-encoding=UTF-16LE\n' >"$fixture/converted/.gitattributes"
+git -C "$fixture/converted" add -- .gitattributes
+git -C "$fixture/converted" -c user.name=parity -c user.email=parity@localhost commit --quiet -m attributes
+convertedRev=$(git -C "$fixture/converted" rev-parse HEAD)
+withNovaStore check "fetchGit of a revision keeps the bytes of a commit whose attributes ask a checkout to convert them" "($readTree) (builtins.fetchGit { url = \"$fixture/converted\"; rev = \"$convertedRev\"; })"
 if command -v ssh-keygen >/dev/null 2>&1; then
   git init --quiet "$fixture/signed"
   printf 'one\n' >"$fixture/signed/a"
