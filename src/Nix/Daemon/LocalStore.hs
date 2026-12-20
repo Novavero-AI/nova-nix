@@ -790,8 +790,10 @@ stoppedWith stop = (daemonErrorBytes message) {Proto.errExitStatus = fromIntegra
 -- builder that failed is a permanent failure when upstream sandboxes the
 -- derivation and a transient one when it does not, which is so of a
 -- fixed-output derivation, and an output refused is a rejected output,
--- whichever of those a build stopped for.  An error that ends the call is
--- not the failure of a request, and has no kind of its own.
+-- whichever of those a build stopped for.  A derivation not built for
+-- input sources that were not substituted failed for a dependency, as
+-- upstream's goal records it.  An error that ends the call is not the
+-- failure of a request, and has no kind of its own.
 failureKind :: Realise.RealiseFailure -> Proto.FailureStatus
 failureKind = \case
   Realise.BuildFailed fault _ -> faultKind fault
@@ -804,6 +806,8 @@ failureKind = \case
   Realise.OutputsNotValid _ -> Proto.MiscFailure
   Realise.MissingDerivation _ -> Proto.MiscFailure
   Realise.MissingOutputs _ _ -> Proto.MiscFailure
+  Realise.MissingSource _ _ -> Proto.MiscFailure
+  Realise.SourcesFailed {} -> Proto.DependencyFailed
 
 -- | The kind of failure upstream gives what a build recorded.
 faultKind :: Realise.BuildFault -> Proto.FailureStatus

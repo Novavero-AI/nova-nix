@@ -2893,6 +2893,57 @@ testDaemonBuilds = withTestShell $ \shell -> do
                 "results"
                 (Right [Proto.KeyedBuildResult (Proto.DerivedOpaque missingPath) (Proto.BuildResult (Proto.Failed (Proto.Failure Proto.NoSubstituters message False)) 0 0 0 Nothing Nothing)])
                 (snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply),
+        -- Upstream's daemon builds through the goal that substitutes an
+        -- input source its store does not hold before the build, and that
+        -- refuses one in words of its own where substitution is disabled.
+        runTestM "a derivation whose input source the store does not hold has it substituted from a file:// cache through the daemon, and is built after" $
+          withServedStore $ \root store served _ _ -> do
+            let cache = root </> "cache"
+            holdDerivation (stDB store) (stDir store) builtDrvPath (sourcedDrv shell)
+            holdInFileCache cache cachedPath [] >>= \case
+              Left err -> pure (Fail ("the cache could not be written: " <> T.pack err))
+              Right publicKey -> do
+                let config = buildableConfig {ncSubstituters = [directoryUrl cache], ncTrustedPublicKeys = [publicKey]}
+                (_, reply) <- serveAdding served config Proto.Trusted [buildRequest 46 normalMode]
+                valid <- isValid store cachedPath
+                let output = storePathToFilePath (stDir store) builtPath
+                made <- Dir.doesFileExist output
+                held <- if made then Just <$> BS.readFile output else pure Nothing
+                pure $
+                  assertEqual
+                    "results"
+                    (Right [Proto.KeyedBuildResult (Proto.DerivedBuilt builtDrvPath Proto.AllOutputs) (Proto.BuildResult (Proto.Succeeded (Proto.Success Proto.Built (outputAt builtPath))) 1 0 0 Nothing Nothing)])
+                    (snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply)
+                    `andThen` assertEqual "the source valid, and what the output holds" (True, Just "cached\n") (valid, held),
+        runTestM "a derivation whose input source no cache holds is not built through the daemon, a dependency that failed in upstream's words" $
+          withBuildableDrv (sourcedDrv shell) $ \store serve -> do
+            let report = "Cannot build '" <> pathOnWire builtDrvPath <> "'.\nReason: 1 dependency failed.\nOutput paths:\n  " <> pathOnWire builtPath
+            (_, withResults) <- serve [buildRequest 46 normalMode]
+            (_, built) <- serve [buildRequest 9 normalMode]
+            valid <- traverse (isValid store) [cachedPath, builtPath]
+            pure $
+              assertEqual
+                "results"
+                (Right [keyedBuilt (Proto.Failed (Proto.Failure Proto.DependencyFailed report False))])
+                (snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) withResults)
+                `andThen` assertEqual "built" (msgError report) built
+                `andThen` assertEqual "valid" [False, False] valid,
+        runTestM "with substitute false a derivation whose input source the store does not hold stops a build through the daemon in upstream's words, and no cache is asked" $
+          withServedStore $ \root store served _ _ -> do
+            let cache = root </> "cache"
+                refusal = msgError ("dependency '" <> pathOnWire cachedPath <> "' of '" <> pathOnWire builtDrvPath <> "' does not exist, and substitution is disabled")
+            holdDerivation (stDB store) (stDir store) builtDrvPath (sourcedDrv shell)
+            holdInFileCache cache cachedPath [] >>= \case
+              Left err -> pure (Fail ("the cache could not be written: " <> T.pack err))
+              Right publicKey -> do
+                let config = buildableConfig {ncSubstitute = False, ncSubstituters = [directoryUrl cache], ncTrustedPublicKeys = [publicKey]}
+                (_, withResults) <- serveAdding served config Proto.Trusted [buildRequest 46 normalMode]
+                (_, built) <- serveAdding served config Proto.Trusted [buildRequest 9 normalMode]
+                valid <- traverse (isValid store) [cachedPath, builtPath]
+                pure $
+                  assertEqual "with results" refusal withResults
+                    `andThen` assertEqual "built" refusal built
+                    `andThen` assertEqual "valid" [False, False] valid,
         -- Every send after the request has been read fails, as one to a
         -- client that went away does: the build's reports are dropped,
         -- and the build still makes its output.
@@ -3217,6 +3268,13 @@ outputAt path = Map.singleton (Proto.OutputName "out") (Proto.UnkeyedRealisation
 -- that already holds it says.
 holdValid :: StoreDB -> StorePath -> IO ()
 holdValid db path = registerPath db (PathRegistration path (Hash.formatNixHash (Hash.hashBytes "")) 0 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
+
+-- | A derivation, at 'builtPath', whose builder copies the line its input
+-- source, 'cachedPath', holds to its output.
+sourcedDrv :: Text -> Derivation
+sourcedDrv shell = drv {drvInputSrcs = [cachedPath], drvEnv = Map.insert "src" (TE.encodeUtf8 (storePathToText defaultStoreDir cachedPath)) (drvEnv drv)}
+  where
+    drv = mkTestBuildDrv shell builtPath "read -r line < $src; echo $line > $out"
 
 -- | The derivation a daemon test builds, and its output.
 builtDrvPath, builtPath :: StorePath

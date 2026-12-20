@@ -13,14 +13,16 @@
 # its daemon every failed build is 1, as the daemon's error carries no
 # status.  So upstream runs as root, through passwordless sudo, on the local
 # store, which root opens directly beside the daemon.  nova-nix gets a store
-# of its own, as in build-cases.sh.  No substituter is named, so a row is
-# built and not looked for.
+# of its own, as in build-cases.sh.  Only the row of a cache that holds an
+# input source names a substituter, so every other row is built and not
+# looked for.
 #
 # Where the pinned releases differ there is no row: a fixed output that
 # references a store path is 102 from 2.32.0 and 1 before it, and a system
 # the machine does not build for is 100 at 2.34.9 and 2.36.0 and 1 at
 # 2.24.9.  The rows of a derivation's options, which nova-nix refuses as
-# 2.36.0 does, run from the release that refuses them in its words.
+# 2.36.0 does, run from the release that refuses them in its words, and so
+# does the row of an input source no substituter holds.
 #
 # NOVA_NIX_BIN names the executable under test; nix-build, nix-instantiate
 # and nix-store come from PATH.  Linux only, where the parity workflow
@@ -50,6 +52,7 @@ sudo -n true 2>/dev/null || {
 nixBuild=$(command -v nix-build)
 nixInstantiate=$(command -v nix-instantiate)
 nixStore=$(command -v nix-store)
+python=$(command -v python3)
 
 # A registered store path is read-only, so the cleanup makes the scratch
 # tree writable before removing it.
@@ -276,6 +279,87 @@ if upstreamAtLeast 2.34.0; then
   exits "a structured allowSubstitutes that is no Boolean, its output valid" 1 "Expected JSON value to be of type 'boolean' but it is of type 'string'"
   withoutSubstitutes buildBoth "$mistypedOption"
   exits "the same under substitute = false" 1 "Expected JSON value to be of type 'boolean' but it is of type 'string'"
+fi
+echo
+
+echo "== a derivation whose input source the store does not hold =="
+# Upstream's goal for a build substitutes each input source its store
+# does not hold once the derivation's inputs are built: with substitute =
+# false it stops with an error that exits 1; with no substituter that
+# holds the source it fails the build as a dependency that failed, which
+# exits 1; and with one that holds it, it builds.  2.24.9 words that
+# failure otherwise, so its row runs from 2.29.0, whose words these are.
+# Neither store registers a derivation without the sources it names, so
+# each loses the source once the derivation is written: the source's row
+# and the references to it are deleted from the store's database,
+# upstream's by root, and its file is removed, which leaves the derivation
+# valid.  Each build imports the derivation from its store.  nova-nix
+# pushes the source to the cache first, as build-cases.sh pushes an
+# output.
+cache=$scratch/cache
+sourceName=parity-status-$$-source
+sourced=$(derivationOf sourced 'read -r line < $src; echo $line > $out' "src = builtins.toFile \"$sourceName\" \"source\";")
+sourcedDrv=$("$nixInstantiate" --eval -E "($sourced).drvPath" | tr -d '"')
+sourcePath=$("$nixInstantiate" --eval -E "($sourced).src" | tr -d '"')
+# Delete the store path named by its base name from a database, with its
+# references and the references to it, as the database of a store that
+# lost it holds it.
+forgetPath='
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+with db:
+    (row,) = db.execute("select id from ValidPaths where path like ?", ("%/" + sys.argv[2],)).fetchone()
+    db.execute("delete from Refs where referrer = ? or reference = ?", (row, row))
+    db.execute("delete from ValidPaths where id = ?", (row,))
+'
+loseSource() {
+  local base=${sourcePath##*/}
+  sudo -n "$python" -I -c "$forgetPath" /nix/var/nix/db/db.sqlite "$base" 2>"$scratch/upstream.log" &&
+    sudo -n rm -f "/nix/store/$base" 2>>"$scratch/upstream.log"
+  upstreamStatus=$?
+  "$python" -I -c "$forgetPath" "$scratch/store/.nova-nix/db.sqlite" "$base" 2>"$scratch/nova.log" &&
+    rm -f "$scratch/store/$base" 2>>"$scratch/nova.log"
+  novaStatus=$?
+}
+# Push the source from nova-nix's store to the cache, signed with a key
+# made for the run, and set cacheConfig to the settings that read it, or
+# report the row that cannot run without them.
+cacheConfig=
+pushSource() {
+  local publicKey
+  if "$novaBin" key generate-secret --key-name parity-status-1 >"$scratch/secret-key" 2>"$scratch/setup.log" &&
+    publicKey=$("$novaBin" key convert-secret-to-public <"$scratch/secret-key" 2>"$scratch/setup.log") &&
+    "$novaBin" push --store "$scratch/store" --cache "file://$cache" --secret-key-file "$scratch/secret-key" "${sourcePath##*/}" >/dev/null 2>"$scratch/setup.log"; then
+    cacheConfig="substituters = file://$cache"$'\n'"trusted-public-keys = $publicKey"
+  else
+    checked=$((checked + 1))
+    failures=$((failures + 1))
+    printf '  DIFF  a build from a cache that holds the source: nova-nix did not push the source to the cache\n'
+    sed 's/^/            /' "$scratch/setup.log"
+    return 1
+  fi
+}
+# Run a command with the cache's settings beside the script's, as
+# withoutSubstitutes runs one with substitute = false.
+fromCache() {
+  local config="$config"$'\n'"$cacheConfig"
+  "$@"
+}
+instantiateBoth "$sourced"
+exits "the derivation written" 0
+pushSource
+pushed=$?
+loseSource
+exits "the source lost from both stores" 0
+withoutSubstitutes buildBoth "import $sourcedDrv"
+exits "a build under substitute = false" 1 "does not exist, and substitution is disabled"
+if upstreamAtLeast 2.29.0; then
+  buildBoth "import $sourcedDrv"
+  exits "a build with no substituter" 1 "Reason: 1 dependency failed."
+fi
+if [ "$pushed" -eq 0 ]; then
+  fromCache buildBoth "import $sourcedDrv"
+  exits "a build from a cache that holds the source" 0
 fi
 echo
 

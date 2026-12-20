@@ -198,6 +198,15 @@ fakeNode = fakeNodeWith Map.empty
 derivationOf :: Text -> Derivation
 derivationOf name = DepGraph.dnDerivation (snd (fakeNode name [name <> "-out"] []))
 
+-- | A node whose derivation takes the paths of the names given as input
+-- sources, in that order.
+withSources :: [Text] -> (StorePath, DepGraph.DepNode) -> (StorePath, DepGraph.DepNode)
+withSources sources = fmap (\node -> node {DepGraph.dnDerivation = (DepGraph.dnDerivation node) {drvInputSrcs = map fakePath sources}})
+
+-- | 'derivationOf' a name with the input sources given ('withSources').
+derivationWithSources :: [Text] -> Text -> Derivation
+derivationWithSources sources name = DepGraph.dnDerivation (snd (withSources sources (fakeNode name [name <> "-out"] [])))
+
 -- | 'fakeNode' with an environment.
 fakeNodeWith :: Map.Map Text BS.ByteString -> Text -> [Text] -> [(Text, [Text])] -> (StorePath, DepGraph.DepNode)
 fakeNodeWith env name outputs deps =
@@ -297,11 +306,21 @@ runRequests ::
   [(StorePath, DepGraph.DepNode)] ->
   [(Text, [Text])] ->
   (Either Realise.RequestsFailure (), [RealiseEvent], FakeWorld)
-runRequests world failing nodes requests =
+runRequests = runRequestsUnder (Realise.RealiseSettings Realise.NoFallback Realise.HeedAllowSubstitutes)
+
+-- | 'runRequests' under the settings given.
+runRequestsUnder ::
+  Realise.RealiseSettings ->
+  FakeWorld ->
+  Set.Set Text ->
+  [(StorePath, DepGraph.DepNode)] ->
+  [(Text, [Text])] ->
+  (Either Realise.RequestsFailure (), [RealiseEvent], FakeWorld)
+runRequestsUnder settings world failing nodes requests =
   let (result, final) =
         runState
           ( Realise.realiseRequests
-              (Realise.RealiseSettings Realise.NoFallback Realise.HeedAllowSubstitutes)
+              settings
               (fakeRealiseEffects failing)
               (DepGraph.DepGraph (Map.fromList nodes))
               [(fakePath (name <> ".drv"), Set.fromList outputs) | (name, outputs) <- requests]
@@ -957,6 +976,18 @@ testRealise = do
                 [fakeNode "hello" ["hello-out"] []]
                 "hello"
          in assertEqual "realise" (Right (), [EvBuilt "hello-out"]) (result, realiseWork events),
+      -- r-dep's failure reaches hello's goal and lib's in one pass, and
+      -- hello's goal, still waiting on lib's, stops waiting there; lib's
+      -- goal, which counted q-dep, ends after that unseen.  So hello's
+      -- goal counts no reference that had no substitute, and its failure
+      -- is a failed one, which stops the build.
+      runTest "a reference that had no substitute only through one that failed is not counted, so the path's goal fails and stops the build" $
+        let world = (fakeWorld [("hello-out", ["r-dep", "l-dep"]), ("l-dep", ["r-dep", "q-dep"]), ("r-dep", [])] []) {fwBroken = Set.singleton (fakePath "r-dep")}
+            (stopped, events, _) = runRealiseIn Realise.NoFallback world Set.empty [fakeNode "hello" ["hello-out"] []] "hello"
+            (fallenBack, fallbackEvents, _) = runRealiseIn Realise.BuildFromSource world Set.empty [fakeNode "hello" ["hello-out"] []] "hello"
+         in assertEqual "closure" Realise.ClosureReferenceFailed (evalState (Realise.substituteClosure fakeSubst [helloOut]) world)
+              `andThen` assertEqual "realise" (Left (Realise.SubstitutesFailed helloDrv), []) (stopped, realiseWork events)
+              `andThen` assertEqual "under fallback" (Right (), [EvBuilt "hello-out"]) (fallenBack, realiseWork fallbackEvents),
       runTestM "a closure lands exactly when all of it is cached, and stays closed" $ do
         result <-
           QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
@@ -1087,6 +1118,126 @@ testRealise = do
                 []
                 "hello"
          in assertEqual "realise" (Left (Realise.BuildFailed Realise.PermanentFault "building gcc-out failed"), []) (result, realiseWork events),
+      -- Upstream's goal for a build substitutes each input source the
+      -- store does not hold once the goals for the inputs are done, and
+      -- builds once every one has arrived.
+      runTest "an input source the store does not hold is substituted with what it references, after the inputs are built and before the build" $
+        let (result, events, valid) =
+              runRealise
+                Set.empty
+                [withSources ["src"] (fakeNode "hello" ["hello-out"] [("gcc", ["gcc-out"])]), fakeNode "gcc" ["gcc-out"] []]
+                [("src", ["dep"]), ("dep", [])]
+                []
+                "hello"
+         in assertEqual
+              "realise"
+              (Right (), [EvBuilt "gcc-out", EvFetched (fakePath "dep"), EvFetched (fakePath "src"), EvBuilt "hello-out"], True)
+              (result, realiseWork events, Set.member (fakePath "src") valid),
+      runTest "an input source the store holds is not asked about" $
+        let (result, events, _) = runRealise Set.empty [withSources ["src"] (fakeNode "hello" ["hello-out"] [])] [("src", [])] ["src"] "hello"
+         in assertEqual "realise" (Right (), [EvBuilt "hello-out"], False) (result, realiseWork events, EvQueried (fakePath "src") `elem` events),
+      runTest "an input source is substituted though the derivation forbids substitutes of its own outputs" $
+        let (result, events, _) = runRealise Set.empty [withSources ["src"] (fakeNodeWith forbidding "hello" ["hello-out"] [])] [("hello-out", []), ("src", [])] [] "hello"
+         in assertEqual "realise" (Right (), [EvFetched (fakePath "src"), EvBuilt "hello-out"]) (result, realiseWork events),
+      -- A path's goal that finds no substitute ends with no substituters,
+      -- which upstream's goal for the build counts as a failed dependency,
+      -- and the derivation is not built.
+      runTest "an input source no cache holds leaves the derivation unbuilt, a dependency that failed, with upstream's report and status" $
+        let (result, events, _) = runRealise Set.empty [withSources ["src"] (fakeNode "hello" ["hello-out"] [])] [] [] "hello"
+            failure = Realise.SourcesFailed helloDrv (derivationWithSources ["src"] "hello") (fakePath "src" :| [])
+         in assertEqual "realise" (Left failure, []) (result, realiseWork events)
+              `andThen` assertEqual
+                "message"
+                ("Cannot build '" <> helloDrvText <> "'.\nReason: 1 dependency failed.\nOutput paths:\n  /nix/store/" <> T.replicate 32 "h" <> "-hello-out")
+                (failureText defaultStoreDir failure)
+              `andThen` assertEqual "status" 1 (Realise.realiseFailureStatus failure),
+      -- Every source no cache holds ends without ending the wait for the
+      -- others, and the first whose substitute fails ends it.
+      runTest "input sources no cache holds are each a dependency that failed, and of those whose substitutes fail only the first is" $
+        let none = runRealise Set.empty [withSources ["b-src", "a-src"] (fakeNode "hello" ["hello-out"] [])] [] [] "hello"
+            world = (fakeWorld [("b-src", []), ("c-src", [])] []) {fwBroken = Set.fromList [fakePath "b-src", fakePath "c-src"]}
+            mixed = runRealiseIn Realise.NoFallback world Set.empty [withSources ["d-src", "c-src", "b-src", "a-src"] (fakeNode "hello" ["hello-out"] [])] "hello"
+            failed (result, events, _) = (either (Left . failureText defaultStoreDir) Right result, realiseWork events)
+            report count = "Cannot build '" <> helloDrvText <> "'.\nReason: " <> count <> " dependencies failed.\nOutput paths:\n  /nix/store/" <> T.replicate 32 "h" <> "-hello-out"
+            sources (result, _, _) = case result of
+              Left (Realise.SourcesFailed _ _ counted) -> Just counted
+              _ -> Nothing
+         in assertEqual "none held" (Left (report "2"), []) (failed none)
+              `andThen` assertEqual "two failing beside two none holds" (Left (report "3"), []) (failed mixed)
+              `andThen` assertEqual "counted" (Just (fakePath "a-src" :| [fakePath "d-src", fakePath "b-src"])) (sources mixed),
+      -- r-src's failure reaches the goal for the build and a-src's in one
+      -- pass, and the goal for the build, still waiting on a-src's, stops
+      -- waiting there: a-src's goal, which q-ref left with no substitute,
+      -- ends after that unseen, and is not counted.
+      runTest "an input source that had no substitute only through another that failed is not counted" $
+        let world = (fakeWorld [("a-src", ["r-src", "q-ref"]), ("r-src", [])] []) {fwBroken = Set.singleton (fakePath "r-src")}
+            (result, events, _) = runRealiseIn Realise.NoFallback world Set.empty [withSources ["a-src", "r-src"] (fakeNode "hello" ["hello-out"] [])] "hello"
+         in assertEqual
+              "realise"
+              (Left (Realise.SourcesFailed helloDrv (derivationWithSources ["a-src", "r-src"] "hello") (fakePath "r-src" :| [])), [])
+              (result, realiseWork events)
+              `andThen` assertEqual
+                "message"
+                (Left ("Cannot build '" <> helloDrvText <> "'.\nReason: 1 dependency failed.\nOutput paths:\n  /nix/store/" <> T.replicate 32 "h" <> "-hello-out"))
+                (messageOf result),
+      -- Under substitute = false upstream's goal for the build throws for
+      -- the first input source, in the order of their paths, that the
+      -- store does not hold, which ends the call.
+      runTest "under substitute = false an input source the store does not hold stops the call, naming the first not held in path order, and no cache is asked" $
+        let node = withSources ["c-src", "a-src", "b-src"] (fakeNode "hello" ["hello-out"] [])
+            (result, events, _) = runRealiseUnder noSubstituting Realise.BuildNormal (fakeWorld [("b-src", []), ("c-src", [])] ["a-src"]) Set.empty [node] "hello"
+            (requested, _, _) =
+              runRequestsUnder noSubstituting (fakeWorld [] ["a-src"]) Set.empty [node, fakeNode "z" ["z-out"] []] [("hello", ["hello-out"]), ("z", ["z-out"])]
+            missing = Realise.MissingSource (fakePath "b-src") helloDrv
+         in assertEqual "realise" (Left missing, [], []) (result, realiseWork events, [path | EvQueried path <- events])
+              `andThen` assertEqual
+                "message"
+                ("dependency '/nix/store/" <> T.replicate 32 "b" <> "-b-src' of '" <> helloDrvText <> "' does not exist, and substitution is disabled")
+                (failureText defaultStoreDir missing)
+              `andThen` assertEqual "status" 1 (Realise.realiseFailureStatus missing)
+              `andThen` assertEqual "requests" (Left (Realise.FailedWith missing)) requested,
+      runTest "a cache that cannot be asked about an input source stops the call" $
+        let world = (fakeWorld [] []) {fwUnreachable = Set.singleton (fakePath "src")}
+            (result, events, _) = runRealiseIn Realise.NoFallback world Set.empty [withSources ["src"] (fakeNode "hello" ["hello-out"] [])] "hello"
+         in assertEqual "realise" (Left (Realise.CacheQueryFailed (fakeQueryFailure (fakePath "src"))), []) (result, realiseWork events),
+      runTest "an input that fails stops the build before any cache is asked about an input source" $
+        let (result, events, _) =
+              runRealise
+                (Set.singleton "gcc-out")
+                [withSources ["src"] (fakeNode "hello" ["hello-out"] [("gcc", ["gcc-out"])]), fakeNode "gcc" ["gcc-out"] []]
+                [("src", [])]
+                []
+                "hello"
+         in assertEqual
+              "realise"
+              (Left (Realise.BuildFailed Realise.PermanentFault "building gcc-out failed"), [], False)
+              (result, realiseWork events, EvQueried (fakePath "src") `elem` events),
+      -- The input's goal is waited on, so it logs its failure, and the
+      -- request is not built for it.
+      runTest "an input whose input source no cache holds fails beneath the request that needs it" $
+        let nodes = [fakeNode "r" ["r-out"] [("a", ["a-out"])], withSources ["src"] (fakeNode "a" ["a-out"] [])]
+            (result, events, _) = runRequests (fakeWorld [] []) Set.empty nodes [("r", ["r-out"])]
+            failure = Realise.SourcesFailed (fakePath "a.drv") (derivationWithSources ["src"] "a") (fakePath "src" :| [])
+            beneath = Realise.FailedBeneath (fakePath "r.drv") (derivationOf "r") failure [Realise.GoalFailed failure]
+         in assertEqual "requests" (Left beneath, []) (result, realiseWork events)
+              `andThen` assertEqual "log" [failureText defaultStoreDir failure] (requestsLogText defaultStoreDir beneath)
+              `andThen` assertEqual "message" (Realise.dependencyFailedMessage (fakePath "r.drv") (Just (derivationOf "r"))) (requestsFailureText defaultStoreDir beneath),
+      -- Upstream's daemon gives a request whose derivation was not built
+      -- for its input sources the failure of a dependency.
+      runTest "a request whose input source no cache holds ends failed with that, and another request after it is not there" $
+        let (outcomes, _) = runEach [] [withSources ["src"] (fakeNode "a" ["a-out"] []), fakeNode "b" ["b-out"] []] ["a", "b"]
+            failure = Realise.SourcesFailed (fakePath "a.drv") (derivationWithSources ["src"] "a") (fakePath "src" :| [])
+         in assertEqual "outcomes" (Right (Map.singleton (fakePath "a.drv") (Realise.RequestFailed failure []))) outcomes,
+      -- A check builds the root again through the same goal as a build.
+      runTest "a check substitutes an input source before it builds the root again, and one no cache holds leaves nothing checked" $
+        let node = withSources ["src"] (fakeNode "hello" ["hello-out"] [])
+            (checked, events, _) = runCheck Set.empty [node] [("src", [])] ["hello-out"] "hello"
+            (unchecked, uncheckedEvents, _) = runCheck Set.empty [node] [] ["hello-out"] "hello"
+         in assertEqual "checked" (Right (), [EvFetched (fakePath "src"), EvChecked "hello-out"]) (checked, realiseWork events)
+              `andThen` assertEqual
+                "not checked"
+                (Left (Realise.SourcesFailed helloDrv (derivationWithSources ["src"] "hello") (fakePath "src" :| [])), [])
+                (unchecked, realiseWork uncheckedEvents),
       -- Upstream's ParsedDerivation::substitutesAllowed, read where
       -- DerivationGoal::haveDerivation reads it: before any cache is asked
       -- about the derivation's own outputs.
@@ -1501,7 +1652,7 @@ testRealise = do
       runTest "a rebuilt output that differs and a builder that fails have statuses of their own, and every other failure 1" $
         assertEqual
           "statuses"
-          [104, 100, 1, 1, 1, 1, 1, 1]
+          [104, 100, 1, 1, 1, 1, 1, 1, 1, 1]
           ( map
               Realise.realiseFailureStatus
               [ Realise.NotDeterministic helloDrv helloOut Realise.RebuildDiscarded,
@@ -1511,7 +1662,9 @@ testRealise = do
                 Realise.InvalidDerivation "",
                 Realise.OutputsNotValid helloDrv,
                 Realise.MissingDerivation helloDrv,
-                Realise.MissingOutputs helloDrv ("dev" :| [])
+                Realise.MissingOutputs helloDrv ("dev" :| []),
+                Realise.MissingSource helloOut helloDrv,
+                Realise.SourcesFailed helloDrv (derivationOf "hello") (helloOut :| [])
               ]
           ),
       -- realiseContext asks for one output of a derivation (primops.cc),

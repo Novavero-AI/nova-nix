@@ -206,6 +206,7 @@ import Nix.Builder
     buildDerivation,
     buildEnvironment,
     buildPath,
+    buildRequests,
     buildWithDeps,
     builderActionOf,
     builderCommandLine,
@@ -296,6 +297,7 @@ import Nix.Derivation
     X86_64Level (..),
     currentPlatform,
     platformToText,
+    toATerm,
   )
 import Nix.Environment (argumentBytes)
 import Nix.Eval (NixValue (..))
@@ -399,6 +401,7 @@ import Nix.Store
     waitingForLockMessage,
     withNewTreeFile,
     writeDrv,
+    writeDrvAterm,
   )
 import Nix.Store.Access (NamePrefix (..), createPrivateDirectory)
 import qualified Nix.Store.Access as Access
@@ -10449,6 +10452,31 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
         outcome <- traverse (substituteOffered config store) substitute
         (,,,) (map Subst.substitutePath (maybeToList substitute)) outcome <$> mapM (isValid store) [dep, top] <*> lockFree store path
       lockFree store path = tryAcquirePathLock (stDir store) path >>= maybe (pure False) (\lock -> True <$ releasePathLock lock)
+      -- A derivation whose builder copies the line its input source holds
+      -- to its output, with nothing but the shell, since a build's PATH
+      -- names nothing.
+      source = StorePath (T.replicate 32 "s") "src"
+      readsSourceOut = StorePath (T.replicate 32 "v") "reads-src"
+      readsSourceSP = StorePath (T.replicate 31 "v" <> "1") "reads-src.drv"
+      readsSource =
+        Derivation
+          { drvOutputs = [DerivationOutput "out" readsSourceOut "" ""],
+            drvInputDrvs = Map.empty,
+            drvInputSrcs = [source],
+            drvPlatform = currentPlatform,
+            drvBuilder = TE.encodeUtf8 shell,
+            drvArgs = ["-c", "read -r line < $src; echo $line > $out"],
+            drvEnv = Map.fromList [("name", "reads-src"), ("src", TE.encodeUtf8 (storePathToText defaultStoreDir source))]
+          }
+      -- Hold it registered without the input source it names, which no
+      -- registration of a store's own leaves, and build it as a command
+      -- asks: its result as the command reports it, whether the source is
+      -- valid, and what the output holds.
+      builtWithoutSource config store = do
+        writeDrvAterm store readsSourceSP (toATerm readsSource)
+        registrationFor store readsSourceSP Nothing [] >>= registerPaths (stDB store) . pure
+        built <- buildRequests config store [(readsSourceSP, Set.singleton "out")]
+        (,,) (either (Left . stopReported) Right built) <$> isValid store source <*> heldAt store readsSourceOut
   case (,,,,,) <$> servedPaths [(dep, []), (top, [dep])] <*> servedPaths chainEntries <*> servedPaths [(top, [])] <*> servedPaths [(top, [other]), (other, [])] <*> servedPaths [(multiOut, []), (multiDev, [])] <*> servedPaths [(multiOut, [])] of
     Left err -> (: []) <$> runTest "substitute-from-caches setup" (Fail (T.pack err))
     Right ((key, withDep), (_, links), (_, bare), (_, naming), (_, bothOutputs), (_, outOnly)) ->
@@ -10537,6 +10565,38 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
                   ]
                 )
                 (outcome, paths, seen),
+          -- Upstream's goal for a build substitutes an input source the
+          -- store does not hold before it builds, and with substitute off
+          -- refuses it in words of its own.
+          runTestM "an input source the store does not hold is substituted from a cache, and the build that reads it runs after" $
+            case servedPaths [(source, [])] of
+              Left err -> pure (Fail (T.pack err))
+              Right (_, serving) -> do
+                result <- substitutedFrom "input-source" key [const . serving] builtWithoutSource
+                pure $
+                  assertEqual
+                    "result, the source valid, what the output holds, and requests"
+                    ((Right (), True, Just "src\n"), [map narInfoRequest [readsSourceOut, source] ++ [narRequest source]])
+                    result,
+          runTestM "an input source no cache holds leaves the derivation unbuilt, as a dependency that failed, with status 1" $ do
+            let report = "Cannot build '" <> storePathToText defaultStoreDir readsSourceSP <> "'.\nReason: 1 dependency failed.\nOutput paths:\n  " <> storePathToText defaultStoreDir readsSourceOut
+            result <- substitutedFrom "input-source-unheld" key [\_ _ -> notFound] builtWithoutSource
+            pure $
+              assertEqual
+                "result, the source valid, what the output holds, and requests"
+                ((Left (TE.encodeUtf8 report, 1), False, Nothing), [map narInfoRequest [readsSourceOut, source]])
+                result,
+          runTestM "under substitute = false an input source the store does not hold stops the build in upstream's words, and no cache is asked" $
+            case servedPaths [(source, [])] of
+              Left err -> pure (Fail (T.pack err))
+              Right (_, serving) -> do
+                let refusal = "dependency '" <> storePathToText defaultStoreDir source <> "' of '" <> storePathToText defaultStoreDir readsSourceSP <> "' does not exist, and substitution is disabled"
+                result <- substitutedFrom "input-source-no-substitute" key [const . serving] (\config -> builtWithoutSource config {bcSubstitutes = Realise.NoSubstitutes})
+                pure $
+                  assertEqual
+                    "result, the source valid, what the output holds, and requests"
+                    ((Left (TE.encodeUtf8 refusal, 1), False, Nothing), [[]])
+                    result,
           -- The hole sends top to its input, whose output references the
           -- hole too.
           runTestM "a path no cache holds is asked about once in a run" $ do

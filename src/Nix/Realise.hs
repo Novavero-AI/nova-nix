@@ -35,6 +35,12 @@
 -- then its outputs have to make a kind of derivation
 -- ('Nix.Derivation.derivationType').
 --
+-- A derivation that is to be built has its inputs realised first, and then
+-- its input sources made valid, each one the store does not hold
+-- substituted as a path, as upstream's goal for the build substitutes them
+-- after the goals for its inputs are done ('sourcesRealised').  Under
+-- @substitute = false@ a source the store does not hold stops the call.
+--
 -- Under 'BuildCheck' the derivation asked for is not realised but checked:
 -- built again beside its valid outputs, each compared with the one the
 -- store holds, once the outputs asked of it are valid ('checkRoot').
@@ -115,6 +121,7 @@ where
 
 import Control.Monad (filterM)
 import Control.Monad.Except (ExceptT (..), runExceptT)
+import Control.Monad.State.Strict (State, evalState, gets, modify')
 import Data.Bifunctor (bimap, first)
 import Data.Bool (bool)
 import Data.ByteString (ByteString)
@@ -125,7 +132,7 @@ import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, maybeToList)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -210,10 +217,11 @@ data ClosureOutcome
   = -- | The paths and everything they reference are valid.
     ClosureComplete
   | -- | Each path that is not valid is one a cache has, short of something
-    -- it references that no cache supplied, whether or not the substitute
-    -- for another thing it references failed.  A derivation builds as it
-    -- does for a path no cache has ('ClosureUnavailable'), and only the
-    -- failure of a path made valid on its own tells the two apart
+    -- it references that no cache supplied and that its goal counted
+    -- ('countedFailures'), whether or not the substitute for another thing
+    -- it references failed.  A derivation builds as it does for a path no
+    -- cache has ('ClosureUnavailable'), and only the failure of a path
+    -- made valid on its own tells the two apart
     -- ('ReferencesUnsubstituted').
     ClosureIncomplete
   | -- | No cache supplied one of the paths, no path's own substitute
@@ -222,11 +230,11 @@ data ClosureOutcome
     -- something that an incomplete one references ('ClosureIncomplete').
     ClosureUnavailable
   | -- | The substitute for something one of the paths references failed,
-    -- where nothing else that path references is a hole, and no path's
-    -- own substitute failed.  A derivation stops as it does for a path
-    -- whose own substitute failed ('ClosureFailed'), and only the failure
-    -- of a path made valid on its own tells the two apart
-    -- ('ReferencesUnsubstituted').
+    -- where that path's goal counted no hole among what it references
+    -- ('countedFailures'), and no path's own substitute failed.  A
+    -- derivation stops as it does for a path whose own substitute failed
+    -- ('ClosureFailed'), and only the failure of a path made valid on its
+    -- own tells the two apart ('ReferencesUnsubstituted').
     ClosureReferenceFailed
   | -- | A substitute for one of the paths failed ('DeliveryFailed') and no
     -- later cache delivered it.
@@ -255,7 +263,7 @@ data ClosureOutcome
 --
 -- The outcome is the worst of the paths' ('ClosureOutcome').
 substituteClosure :: (Monad m) => SubstEffects s m -> [StorePath] -> m ClosureOutcome
-substituteClosure effects paths = either ClosureQueryFailed (foldr max ClosureComplete) . fst <$> goalsFor effects Map.empty paths
+substituteClosure effects paths = either ClosureQueryFailed (foldr (max . snd) ClosureComplete) . fst <$> goalsFor effects Map.empty paths
 
 -- | The paths a substitution has reached, each with where its goal stands.
 type Reached s = Map StorePath (Reach s)
@@ -274,14 +282,17 @@ data Reach s
     -- not trusted to be acyclic: the cycle ends there, and the
     -- registration it reaches refuses the referent that is not valid.
     UnderWay
-  | -- | Its goal ended with this outcome.
-    Ended !ClosureOutcome
+  | -- | Its goal ended with this outcome, after waiting last on the goals
+    -- of these paths it references: those its last offer named, when what
+    -- they came to ended the goal short of a fetch, and none otherwise.
+    Ended !ClosureOutcome ![StorePath]
 
 -- | Run the goals for several paths, as upstream's worker runs the goals
--- another goal waits on, and say how each ended.  Each path not reached
--- already is reached in 'substitutionOrder' ('reach'), so the caches are
--- asked about every one that is not valid, and then each goal runs to its
--- end in that order.
+-- another goal waits on, and say how each ended, each path with its
+-- outcome, in the 'substitutionOrder' of the paths given, which is the
+-- order their goals run in.  Each path not reached already is reached in
+-- 'substitutionOrder' ('reach'), so the caches are asked about every one
+-- that is not valid, and then each goal runs to its end in that order.
 -- A cache that cannot be asked ends them where it does ('Left'), as
 -- upstream's goal throws then, which ends the build.
 --
@@ -292,7 +303,7 @@ data Reach s
 -- waiting on what its path references is cancelled, so timing decides only
 -- whether those land.  Running each goal to its end is the reading where
 -- every copy has started by the time one fails, and every one lands.
-goalsFor :: (Monad m) => SubstEffects s m -> Reached s -> [StorePath] -> m (Either Text [ClosureOutcome], Reached s)
+goalsFor :: (Monad m) => SubstEffects s m -> Reached s -> [StorePath] -> m (Either Text [(StorePath, ClosureOutcome)], Reached s)
 goalsFor effects reached paths = do
   found <- runExceptT (traverse (\path -> (,) path <$> ExceptT (reach effects path)) [path | path <- ordered, Map.notMember path reached])
   either (\failure -> pure (Left failure, reached)) (\reaches -> inTurn (Map.union reached (Map.fromList reaches)) ordered) found
@@ -303,7 +314,7 @@ goalsFor effects reached paths = do
       (outcome, deeper) <- goalFor effects known path
       case outcome of
         ClosureQueryFailed failure -> pure (Left failure, deeper)
-        _ -> first (fmap (outcome :)) <$> inTurn deeper rest
+        _ -> first (fmap ((path, outcome) :)) <$> inTurn deeper rest
 
 -- | Reach a path for the first time: a valid one has ended complete, and
 -- the caches are asked about any other, which is the 'Left' when one of
@@ -311,7 +322,7 @@ goalsFor effects reached paths = do
 reach :: (Monad m) => SubstEffects s m -> StorePath -> m (Either Text (Reach s))
 reach effects path =
   seValid effects path >>= \case
-    True -> pure (Right (Ended ClosureComplete))
+    True -> pure (Right (Ended ClosureComplete []))
     False ->
       seReferences effects path <&> \case
         QueryFailed failure -> Left failure
@@ -324,11 +335,11 @@ reach effects path =
 -- what the caches answered about it.
 goalFor :: (Monad m) => SubstEffects s m -> Reached s -> StorePath -> m (ClosureOutcome, Reached s)
 goalFor effects reached path = case Map.lookup path reached of
-  Just (Ended outcome) -> pure (outcome, reached)
+  Just (Ended outcome _) -> pure (outcome, reached)
   Just UnderWay -> pure (ClosureComplete, reached)
   Just (Asked offer) -> do
-    (outcome, deeper) <- fromOffer effects (Map.insert path UnderWay reached) path NoneFailed offer
-    pure (outcome, Map.insert path (Ended outcome) deeper)
+    (outcome, waitedOn, deeper) <- fromOffer effects (Map.insert path UnderWay reached) path NoneFailed offer
+    pure (outcome, Map.insert path (Ended outcome waitedOn) deeper)
   Nothing -> reach effects path >>= either (\failure -> pure (ClosureQueryFailed failure, reached)) (\found -> goalFor effects (Map.insert path found reached) path)
 
 -- | Whether a cache has failed to deliver a path, which upstream's goal for
@@ -345,19 +356,20 @@ data Attempts = NoneFailed | SomeFailed
 -- and is otherwise unavailable, as a path no cache delivers and none
 -- failed to counts as one no cache offered.  A reference that cannot be
 -- realised ends the goal, whatever later caches offer, as upstream's goal
--- for a path is done once a reference's goal fails.
-fromOffer :: (Monad m) => SubstEffects s m -> Reached s -> StorePath -> Attempts -> Offer s -> m (ClosureOutcome, Reached s)
+-- for a path is done once a reference's goal fails; the paths whose goals
+-- it waited on then come with the outcome, and none otherwise.
+fromOffer :: (Monad m) => SubstEffects s m -> Reached s -> StorePath -> Attempts -> Offer s -> m (ClosureOutcome, [StorePath], Reached s)
 fromOffer effects reached path attempts = \case
-  NotOffered -> pure (ranOut attempts, reached)
-  QueryFailed failure -> pure (ClosureQueryFailed failure, reached)
+  NotOffered -> pure (ranOut attempts, [], reached)
+  QueryFailed failure -> pure (ClosureQueryFailed failure, [], reached)
   Offered substitute references -> do
     (held, deeper) <- referencesOf effects reached path references
     case held of
       ClosureComplete ->
         seFetch effects path substitute >>= \case
-          Fetched -> pure (ClosureComplete, deeper)
+          Fetched -> pure (ClosureComplete, [], deeper)
           NotFetched why -> seNextOffer effects path substitute >>= fromOffer effects deeper path (attemptsAfter why attempts)
-      _ -> pure (held, deeper)
+      _ -> pure (held, referenced path references, deeper)
 
 -- | A path's attempts once a cache has not delivered it, for this reason.
 attemptsAfter :: Undelivered -> Attempts -> Attempts
@@ -373,23 +385,116 @@ ranOut NoneFailed = ClosureUnavailable
 -- | Realise what a path references, every one of them ('goalsFor'), and
 -- say what that comes to for the path's goal, as upstream's goal reads the
 -- goals it waited on (@PathSubstitutionGoal::tryToRun@ at 2.24.9,
--- @PathSubstitutionGoal::substitute@ at 2.36.0): complete when each
--- landed; otherwise incomplete when one had no substitute, or lacked
+-- @PathSubstitutionGoal::substitute@ at 2.36.0), from those it counted
+-- ('countedFailures'): complete when it counted none, as each landed;
+-- otherwise incomplete when one it counted had no substitute, or lacked
 -- something of its own; and otherwise a reference failed, as its own
--- substitute or one for something it references failed.  Upstream's goal
--- stops waiting at the first reference that fails, and by then, in the
--- reading 'goalsFor' takes, each reference no cache holds has been asked
--- about and counted.  A failed query is passed on.  A path's reference to
--- itself is none.
+-- substitute or one for something it references failed.  A failed query
+-- is passed on.  A path's reference to itself is none.
 referencesOf :: (Monad m) => SubstEffects s m -> Reached s -> StorePath -> [StorePath] -> m (ClosureOutcome, Reached s)
-referencesOf effects reached path references =
-  first (either ClosureQueryFailed heldBy) <$> goalsFor effects reached (filter (/= path) references)
+referencesOf effects reached path references = do
+  (outcomes, deeper) <- goalsFor effects reached (referenced path references)
+  pure (either ClosureQueryFailed (heldBy . countedFailures deeper) outcomes, deeper)
   where
-    heldBy outcomes
-      | all (== ClosureComplete) outcomes = ClosureComplete
-      | any lacking outcomes = ClosureIncomplete
-      | otherwise = ClosureReferenceFailed
-    lacking outcome = outcome == ClosureUnavailable || outcome == ClosureIncomplete
+    heldBy = \case
+      Counted [] Nothing -> ClosureComplete
+      Counted (_ : _) _ -> ClosureIncomplete
+      Counted [] (Just _) -> ClosureReferenceFailed
+
+-- | What a path references, less the path itself, which is no reference
+-- its goal waits on.
+referenced :: StorePath -> [StorePath] -> [StorePath]
+referenced path = filter (/= path)
+
+-- | How a goal waiting on a path's goal takes the way it ended, as
+-- upstream's goal counts the goals it waits on.
+data Ending
+  = -- | The path landed, or was valid already.
+    EndedComplete
+  | -- | No cache supplied the path or something it references: counted as
+    -- failed, and the wait for the others goes on.
+    EndedLacking
+  | -- | The path's substitute, or one for something it references, failed:
+    -- counted as failed, and the wait ends there.  A failed query ends it
+    -- too, as it ends the call.
+    EndedFailing
+
+-- | How a goal waiting on a path's goal takes an outcome ('Ending').
+endingOf :: ClosureOutcome -> Ending
+endingOf = \case
+  ClosureComplete -> EndedComplete
+  ClosureUnavailable -> EndedLacking
+  ClosureIncomplete -> EndedLacking
+  ClosureReferenceFailed -> EndedFailing
+  ClosureFailed -> EndedFailing
+  ClosureQueryFailed _ -> EndedFailing
+
+-- | The goals a goal counts as failed once those it waited on are done
+-- ('countedFailures'): those that wanted a substitute, in the order their
+-- goals ran, and the failure that ended the wait, if one did.
+data Counted = Counted ![StorePath] !(Maybe StorePath)
+
+-- | The goals a goal counts as failed once those it waited on are done, as
+-- upstream's goal counts them, given the paths the substitution reached
+-- and each path waited on with how its goal ended, in the order their
+-- goals ran ('goalsFor').  A goal that ends tells each goal waiting on it,
+-- every one before any of them runs again: each counts it if it did not
+-- land, and one that failed ends the wait, so that the waiting goal
+-- counts nothing that ends after it.  So the first that failed is
+-- counted, and none after it, and with none failed every goal that wanted
+-- a substitute is.  One that wanted a substitute is not counted where it
+-- ends after a failure the waiting goal took, and is counted otherwise
+-- ('mayEndBefore'): in the reading 'goalsFor' takes, it ended before the
+-- failure, as a goal no cache can supply ends once the caches have
+-- answered, before any substitute fails.
+countedFailures :: Reached s -> [(StorePath, ClosureOutcome)] -> Counted
+countedFailures reached waited = case failing of
+  [] -> Counted lacking Nothing
+  firstFailure : _ -> Counted (mayEndBefore reached (Set.fromList failing) lacking) (Just firstFailure)
+  where
+    failing = [path | (path, outcome) <- waited, EndedFailing <- [endingOf outcome]]
+    lacking = [path | (path, outcome) <- waited, EndedLacking <- [endingOf outcome]]
+
+-- | Of the paths given last, those whose goals, in a substitution that
+-- reached these paths, may end before a goal among the failures given has
+-- ended: every one but those that end after one of them however the
+-- goals' work interleaves.  A goal is woken by the first goal it waits on
+-- to fail, or where none fails by the last of them, and ends only after
+-- it is woken.  So it ends after one of the failures when each goal it
+-- waits on that fails is one of them or ends after one, and, where none
+-- fails, when any goal it waits on is or does.  A goal that waited on
+-- nothing short of its fetch ends after none, and so does one a cycle a
+-- cache declared reaches again.
+mayEndBefore :: Reached s -> Set StorePath -> [StorePath] -> [StorePath]
+mayEndBefore reached failures = (`evalState` Map.empty) . filterM (fmap not . visit)
+  where
+    -- A path's answer is kept once it is known; while it is being found
+    -- it reads False, which is what a cycle reaching the path again gets.
+    visit :: StorePath -> State (Map StorePath Bool) Bool
+    visit path =
+      gets (Map.lookup path) >>= \case
+        Just known -> pure known
+        Nothing -> do
+          modify' (Map.insert path False)
+          after <- case Map.lookup path reached of
+            Just (Ended _ waitedOn) -> following waitedOn
+            _ -> pure False
+          after <$ modify' (Map.insert path after)
+    following waitedOn = case [path | path <- waitedOn, EndedFailing <- [endingAt path]] of
+      [] -> or <$> traverse atOrAfter waitedOn
+      failed -> and <$> traverse atOrAfter failed
+    atOrAfter path
+      | Set.member path failures = pure True
+      | otherwise = visit path
+    endingAt path = case Map.lookup path reached of
+      Just (Ended outcome _) -> endingOf outcome
+      _ -> EndedComplete
+
+-- | The paths whose goals a goal that waited on them counts as failed once
+-- they are done ('countedFailures').
+failedGoals :: Reached s -> [(StorePath, ClosureOutcome)] -> [StorePath]
+failedGoals reached waited = case countedFailures reached waited of
+  Counted lacking failure -> lacking ++ maybeToList failure
 
 -- | The order upstream's worker runs the substitution goals of several
 -- paths in: by key, @a$@ then the path's name, @$@ and the path
@@ -550,6 +655,14 @@ data RealiseFailure
   | -- | A fixed-output derivation's output was refused, with what
     -- upstream records of that and the builder's report.
     FixedOutputRejected !BuildFault !Text
+  | -- | Under 'NoSubstitutes', this input source of the derivation at
+    -- this path, which was to be built, is not valid.  It ends the call
+    -- ('failureReach'), as upstream's goal throws it.
+    MissingSource !StorePath !StorePath
+  | -- | The derivation, at this path and as given, was not built because
+    -- these of its input sources did not arrive: those the goal that
+    -- waited on their substitution counted as failed ('failedGoals').
+    SourcesFailed !StorePath !Derivation !(NonEmpty StorePath)
   | -- | An error ended the build that upstream's goals throw, as a build
     -- that could not be set up or finished does, with its message, as
     -- bytes.  It ends the call ('failureReach').
@@ -608,7 +721,10 @@ buildFailure = \case
 -- that found a difference, with each path in double quotes as upstream
 -- quotes a path and the rebuilt output named where it was kept, a root
 -- the graph does not hold as upstream reports a derivation it cannot
--- load, and an output asked of a derivation that does not have it.
+-- load, an output asked of a derivation that does not have it, an input
+-- source that is not valid where substitution is disabled, and a
+-- derivation not built for input sources that were not substituted,
+-- which counts them ('dependenciesFailed').
 --
 -- Of several outputs asked that a derivation does not have the message
 -- names the first alone, in the order of the outputs' names: upstream
@@ -663,6 +779,9 @@ realiseFailureMessage realDir failure = case failure of
     TE.encodeUtf8 ("cannot build missing derivation '" <> logical drvPath <> "'")
   MissingOutputs drvPath names ->
     TE.encodeUtf8 ("derivation '" <> logical drvPath <> "' does not have wanted outputs '" <> NE.head names <> "'")
+  MissingSource source drvPath ->
+    TE.encodeUtf8 ("dependency '" <> logical source <> "' of '" <> logical drvPath <> "' does not exist, and substitution is disabled")
+  SourcesFailed drvPath drv sources -> TE.encodeUtf8 (cannotBuildMessage drvPath (Just drv) (dependenciesFailed (length sources)))
   where
     logical = storePathToText defaultStoreDir
     quotedPath path = "\"" <> T.pack path <> "\""
@@ -743,7 +862,17 @@ buildLogTailMessage command drvPath = \case
 -- a failed goal ends every other its dependent waits on unless
 -- @keep-going@ is set, which nova-nix does not offer, so the count is one.
 dependencyFailedMessage :: StorePath -> Maybe Derivation -> Text
-dependencyFailedMessage drvPath drv = cannotBuildMessage drvPath drv "1 dependency failed"
+dependencyFailedMessage drvPath drv = cannotBuildMessage drvPath drv (dependenciesFailed 1)
+
+-- | Upstream's reason a derivation was not built, given how many of the
+-- goals it waited on failed: the count, then @dependency@ for one and
+-- @dependencies@ for any other count.
+dependenciesFailed :: Int -> Text
+dependenciesFailed count = T.pack (show count) <> noun <> " failed"
+  where
+    noun
+      | count == 1 = " dependency"
+      | otherwise = " dependencies"
 
 -- | Upstream's exit status for a build whose one failure is a check that
 -- found a difference: the check-mismatch bit and the two bits every
@@ -793,6 +922,8 @@ realiseFailureStatus failure = case failure of
   OutputsNotValid _ -> ordinaryFailureStatus
   MissingDerivation _ -> ordinaryFailureStatus
   MissingOutputs _ _ -> ordinaryFailureStatus
+  MissingSource _ _ -> ordinaryFailureStatus
+  SourcesFailed {} -> ordinaryFailureStatus
 
 -- | The exit status of a build whose one failure upstream records so.
 faultStatus :: BuildFault -> Int
@@ -851,19 +982,20 @@ checkedOutputPath realDir output = storePathToFilePath realDir output <> ".check
 data RealiseEffects s m = RealiseEffects
   { -- | The store and caches, which also say whether an output is valid.
     reSubst :: !(SubstEffects s m),
-    -- | Build one derivation, whose inputs are realised, given its @.drv@
-    -- path and the outputs the request that led to the build asks of it.
-    -- A build makes every output that is not valid, and leaves one that
-    -- is, such as one a cache supplied first, as the store holds it, as
-    -- upstream's builder does; so the store's builder leaves the outputs
-    -- asked unread, and they say what the build was for.
+    -- | Build one derivation, whose inputs are realised and whose input
+    -- sources are valid, given its @.drv@ path and the outputs the request
+    -- that led to the build asks of it.  A build makes every output that
+    -- is not valid, and leaves one that is, such as one a cache supplied
+    -- first, as the store holds it, as upstream's builder does; so the
+    -- store's builder leaves the outputs asked unread, and they say what
+    -- the build was for.
     reBuild :: !(Derivation -> StorePath -> Set Text -> m (Either FailedBuild ())),
-    -- | Build one derivation, whose inputs are realised, again beside its
-    -- valid outputs, given its @.drv@ path and the outputs asked of it,
-    -- at least one, each of them valid, and compare each valid output
-    -- with what the store holds.  It registers nothing, and keeps nothing
-    -- it built but a rebuild that differs, where the verdict says it was
-    -- kept.
+    -- | Build one derivation, whose inputs are realised and whose input
+    -- sources are valid, again beside its valid outputs, given its @.drv@
+    -- path and the outputs asked of it, at least one, each of them valid,
+    -- and compare each valid output with what the store holds.  It
+    -- registers nothing, and keeps nothing it built but a rebuild that
+    -- differs, where the verdict says it was kept.
     reCheck :: !(Derivation -> StorePath -> NonEmpty DerivationOutput -> m (Either FailedBuild CheckVerdict)),
     -- | Report how a derivation was realised.
     reReport :: !(Realised -> Derivation -> m ())
@@ -954,8 +1086,9 @@ allValid effects = fmap and . traverse (seValid (reSubst effects))
 -- With the outputs asked for valid the inputs are realised as under
 -- 'BuildNormal' (@gaveUpOnSubstitution@ gives each input's goal
 -- @bmNormal@): the rebuild needs them, and a root that was substituted
--- never fetched them.  Then the derivation is built again and compared
--- ('reCheck').
+-- never fetched them.  Then its input sources are made valid, as for a
+-- build ('sourcesRealised'), and the derivation is built again and
+-- compared ('reCheck').
 --
 -- The derivation's options and kind are read before its outputs are
 -- looked at, as 'realiseNode' reads them ('goalOptions').
@@ -990,7 +1123,7 @@ checkRoot settings effects graph (root, wanted) = case Map.lookup root (unDepGra
       inputs <- realiseAll settings effects graph (withOutputs root (outputNames drv) nothingRealised) (Map.toList (dnDeps depNode))
       case inputs of
         Left stopped -> pure (Left (waitingOn depNode stopped))
-        Right _ -> reCheck effects drv root asked >>= either (pure . rootFailed . buildFailure) (checked drv)
+        Right _ -> runExceptT (ExceptT (sourcesRealised settings effects root drv) *> ExceptT (first buildFailure <$> reCheck effects drv root asked)) >>= either (pure . rootFailed) (checked drv)
     checked drv OutputsMatch = Right () <$ reReport effects Checked drv
     checked _ (OutputDiffers output differing) = pure (rootFailed (NotDeterministic root output differing))
 
@@ -1087,7 +1220,8 @@ readOptions drvPath drv = derivationAttrs drvPath drv >>= first (attributeRefusa
 -- 'Nix.DependencyGraph.topoSort' refuses, still ends.
 --
 -- An output asked of it that does not arrive builds the derivation once
--- its inputs are realised, unless its substitution stops the build
+-- its inputs are realised and then its input sources made valid
+-- ('sourcesRealised'), unless its substitution stops the build
 -- ('substitutionStop'), and no cache is asked about the outputs again, as
 -- upstream's goal for the derivation asks none again, though an input may
 -- have made valid what a substitute lacked.
@@ -1121,9 +1255,9 @@ realiseNode settings effects graph realised request@(node, wanted) =
       case inputs of
         Left stopped -> pure (Left (waitingOn depNode stopped))
         Right done -> do
-          built <- reBuild effects drv node wanted
+          built <- runExceptT (ExceptT (sourcesRealised settings effects node drv) *> ExceptT (first buildFailure <$> reBuild effects drv node wanted))
           case built of
-            Left failed -> pure (failedWith done (buildFailure failed))
+            Left failure -> pure (failedWith done failure)
             Right () -> reported Built drv done {roOutputs = Map.insert node (outputNames drv) (roOutputs done)}
 
 -- | The failure a substitution attempt for a derivation stops the build
@@ -1142,6 +1276,32 @@ substitutionStop fallback drvPath outcome = case outcome of
     substitutesFailed = case fallback of
       NoFallback -> Just (SubstitutesFailed drvPath)
       BuildFromSource -> Nothing
+
+-- | Make valid the input sources of a derivation that is to be built, at
+-- a @.drv@ path, once the outputs of its inputs are realised, as
+-- upstream's goal that builds a derivation does before it builds it.  A
+-- source the store holds is left as it is, and every other is substituted
+-- with what it references, each on its own ('goalsFor'), whatever the
+-- derivation's @allowSubstitutes@ says.  A cache that cannot be asked
+-- stops the call ('CacheQueryFailed').  A source that does not arrive,
+-- whether no cache supplied it or its substitute failed, leaves the
+-- derivation unbuilt ('SourcesFailed'), counted as upstream's goal counts
+-- the sources it waited on ('failedGoals'): 'BuildFromSource' has no
+-- source to build it from.  Under 'NoSubstitutes' no cache is asked, and the first source
+-- that is not valid, in the order of their paths, stops the call
+-- ('MissingSource').
+sourcesRealised :: (Monad m) => RealiseSettings -> RealiseEffects s m -> StorePath -> Derivation -> m (Either RealiseFailure ())
+sourcesRealised settings effects drvPath drv = do
+  missing <- filterM (fmap not . seValid substituting) (Set.toAscList (Set.fromList (drvInputSrcs drv)))
+  case (missing, rsSubstitutes settings) of
+    ([], _) -> pure (Right ())
+    (source : _, NoSubstitutes) -> pure (Left (MissingSource source drvPath))
+    (_, _) ->
+      goalsFor substituting Map.empty missing <&> \case
+        (Left failure, _) -> Left (CacheQueryFailed failure)
+        (Right outcomes, reached) -> maybe (Right ()) (Left . SourcesFailed drvPath drv) (NE.nonEmpty (failedGoals reached outcomes))
+  where
+    substituting = reSubst effects
 
 -- | Realise nodes in order, each for the outputs asked of it, stopping at
 -- the first failure.
@@ -1281,10 +1441,12 @@ data FailureReach
 
 -- | How far a failure reaches.  A cache that cannot be asked ends the
 -- call, as do attributes that cannot be read, an output a derivation does
--- not have, a check of outputs that are not valid, and an error that ends
--- a build other than by its builder's status or its outputs, such as one
--- in its setup: no goal catches them.  A failed build or check, a failed
--- substitute and a derivation that cannot be loaded end their request.
+-- not have, a check of outputs that are not valid, an input source that is
+-- not valid where substitution is disabled, and an error that ends a build
+-- other than by its builder's status or its outputs, such as one in its
+-- setup: no goal catches them.  A failed build or check, a failed
+-- substitute, input sources that were not substituted and a derivation
+-- that cannot be loaded end their request.
 failureReach :: RealiseFailure -> FailureReach
 failureReach failure = case failure of
   BuildFailed _ _ -> EndsRequest
@@ -1297,6 +1459,8 @@ failureReach failure = case failure of
   InvalidDerivation _ -> EndsCall
   MissingOutputs _ _ -> EndsCall
   OutputsNotValid _ -> EndsCall
+  MissingSource _ _ -> EndsCall
+  SourcesFailed {} -> EndsRequest
 
 -- | Realise several derivations, each for the outputs a request asks of
 -- it, with one record of what is realised, so that a derivation is not
