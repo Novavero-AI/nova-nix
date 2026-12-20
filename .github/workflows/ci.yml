@@ -1219,6 +1219,8 @@ jobs:
           $fewerCounts = @($fewerAccounts, $fewerFixedOutputAccounts)
           $hiddenKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList'
           $passwordFile = Join-Path $state 'build-account-passwords'
+          $poolDirectory = Join-Path $state 'userpool'
+          $daemonOwnNames = @('db.sqlite', 'db.sqlite-wal', 'db.sqlite-shm', 'daemon.lock', 'gc.lock')
           $stagedFile = "$passwordFile.new"
           $keptFile = Join-Path $outside 'kept.txt'
           $groupRights = @('SeBatchLogonRight', 'SeDenyInteractiveLogonRight', 'SeDenyNetworkLogonRight', 'SeDenyRemoteInteractiveLogonRight', 'SeDenyServiceLogonRight')
@@ -1340,7 +1342,7 @@ jobs:
             "ok    $Label is owned by $Expected"
           }
           function Assert-Match([string]$Label, [string]$Text, [string]$Pattern) {
-            if ($Text -notmatch $Pattern) { throw "$Label does not match $Pattern; it is: $Text" }
+            if ($Text -cnotmatch $Pattern) { throw "$Label does not match $Pattern; it is: $Text" }
             "ok    $Label"
           }
           function Assert-Refused([string]$Label, $Result, [string]$Pattern) {
@@ -1421,6 +1423,53 @@ jobs:
             if ((Get-Snapshot) -ne $Snapshot) { throw "$Label changed an access list" }
             if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) { throw "$Label registered the service" }
             "ok    $Label changed no access list, made no build account and registered no service"
+          }
+          # What a dry run must leave as it is: what Get-Snapshot reads, the
+          # names in the store's root, its directory, its state directory and
+          # the build accounts' pool directory, the password file's content,
+          # the hidden build accounts' entries, the network rule, the root a
+          # store that is not there would be made in, and the service with the
+          # process it runs in and its Event Log source.  The files the running
+          # daemon makes in the state directory by itself are not among the
+          # names: it opens the store's database there, which SQLite keeps
+          # with a write-ahead log and a shared-memory file while it is open
+          # (src/Nix/Store/DB.hs), and holds its own lock and the collector's
+          # (src/Nix/Store/Handle.hs).  They come and go with the daemon and no
+          # dry run touches them, so leaving them out leaves a comparison that
+          # holds whether the daemon has made them by the time it is read.
+          # How many entries a dry run of the uninstall says it would hand back:
+          # none where it names no hand back.
+          function Get-HandBackCount([string]$Output) {
+            $found = [regex]::Match($Output, '(?m)^  handing back ([0-9]+) entr(?:y|ies) of the store ')
+            if (-not $found.Success) { return 0 }
+            return [int]$found.Groups[1].Value
+          }
+          function Get-Machine {
+            $names = @($parent, $store, $state, $poolDirectory) | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | ForEach-Object {
+              $present = @(Get-ChildItem -LiteralPath $_ -Force | ForEach-Object { $_.Name } | Where-Object { $daemonOwnNames -cnotcontains $_ } | Sort-Object)
+              '{0}: {1}' -f $_, ($present -join ',')
+            }
+            $passwords = 'no password file'
+            if (Test-Path -LiteralPath $passwordFile -PathType Leaf) { $passwords = (Get-FileHash -LiteralPath $passwordFile -Algorithm SHA256).Hash }
+            $hidden = Get-ItemProperty -LiteralPath $hiddenKey -ErrorAction SilentlyContinue
+            $hiddenAccounts = @()
+            if ($hidden) { $hiddenAccounts = @($hidden.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } | Sort-Object Name | ForEach-Object { '{0}={1}' -f $_.Name, $_.Value }) }
+            $registered = Get-CimInstance -ClassName Win32_Service -Filter "Name = '$serviceName'"
+            $running = 'no service'
+            if ($registered) { $running = '{0} {1} {2} {3}' -f $registered.State, $registered.ProcessId, $registered.PathName, $registered.StartName }
+            return (@((Get-Snapshot), ($names -join "`n"), "password file: $passwords", "hidden accounts: $($hiddenAccounts -join ',')", (Get-RuleText), $running, "Event Log source: $(Test-Path -LiteralPath $sourceKey)", "fresh root: $(Test-Path -LiteralPath $freshRoot)")) -join "`n"
+          }
+          # The command run again with --dry-run: it is refused in the
+          # command's own words, with its exit code, and changes nothing.
+          function Assert-DryRunRefused([string]$Label, [string]$File, [string[]]$Arguments, $Refused) {
+            $before = Get-Machine
+            $dry = Invoke-Native $File ($Arguments + '--dry-run')
+            if ($dry.ExitCode -eq 0) { throw "the dry run of $Label succeeded" }
+            if ($dry.ExitCode -ne $Refused.ExitCode -or $dry.Error -cne $Refused.Error) {
+              throw "the dry run of $Label exited $($dry.ExitCode) and said: $($dry.Error); the command exited $($Refused.ExitCode) and said: $($Refused.Error)"
+            }
+            if ((Get-Machine) -cne $before) { throw "the dry run of $Label changed the machine" }
+            "ok    the dry run of $Label is refused as the command is, and changed nothing"
           }
 
           function Get-StorePath([string]$Printed, [string]$Name, [string]$Directory = $store) {
@@ -2231,6 +2280,7 @@ jobs:
             Assert-Refused 'an install from a directory any user can change' $refused 'where only administrators can change it'
             Assert-Match 'the refusal names the directory' $refused.Error ([regex]::Escape($weak))
             Assert-Unchanged 'the install from a directory any user can change' $snapshot
+            Assert-DryRunRefused 'the install from a directory any user can change' (Join-Path $weak 'nova-nix.exe') @('daemon', 'install', '--store', $store) $refused
             $refused = Invoke-Native (Join-Path $percent 'nova-nix.exe') @('daemon', 'install', '--store', $store)
             Assert-Refused 'an install from a path with a percent sign' $refused 'percent sign'
             Assert-Unchanged 'the install from a path with a percent sign' $snapshot
@@ -2246,6 +2296,7 @@ jobs:
             Assert-Refused 'an install with no sandbox helper beside the executable' $refused 'does not exist'
             Assert-Match 'the refusal names the helper' $refused.Error ([regex]::Escape((Join-Path $bare $helperName)))
             Assert-Unchanged 'the install with no sandbox helper beside the executable' $snapshot
+            Assert-DryRunRefused 'the install with no sandbox helper beside the executable' (Join-Path $bare 'nova-nix.exe') @('daemon', 'install', '--store', $store) $refused
             $loosenedHelper = Join-Path $loosened $helperName
             Copy-Item -LiteralPath $helperBuilt -Destination $loosenedHelper
             icacls.exe $loosenedHelper /grant '*S-1-5-32-545:(M)' | Out-Null
@@ -2257,6 +2308,7 @@ jobs:
             Assert-Refused 'an install over a file with a name outside the store' $refused 'has another name outside the root'
             Assert-Match 'the refusal names the file' $refused.Error ([regex]::Escape($outsideLink))
             Assert-Unchanged 'the install over a file with a name outside the store' $snapshot
+            Assert-DryRunRefused 'the install over a file with a name outside the store' $installed @('daemon', 'install', '--store', $store) $refused
             Remove-Item -LiteralPath $outsideLink
 
             # A runner that holds no value for a COM limit has one planted, as
@@ -2275,6 +2327,7 @@ jobs:
             Assert-Refused 'an install under a directory any user can change' $refused 'it is above'
             Assert-Match 'the refusal names the directory' $refused.Error ([regex]::Escape($loose))
             Assert-Unchanged 'the install under a directory any user can change' $snapshot
+            Assert-DryRunRefused 'the install under a directory any user can change' $installed @('daemon', 'install', '--store', $looseStore) $refused
             $refused = Invoke-Native $installed @('daemon', 'install', '--store', $besideStore)
             Assert-Refused 'an install of a store that does not exist, in a root that holds another store' $refused 'is not the store'
             Assert-Match 'the refusal names the store that is there' $refused.Error ([regex]::Escape($store))
@@ -2337,10 +2390,12 @@ jobs:
                 Assert-Match 'the refusal gives the comment of that group' $refused.Error 'made by hand'
                 Assert-Match 'the refusal gives the comment that marks a group as nova-nix' $refused.Error ([regex]::Escape($groupComment))
                 Assert-Unchanged "the install beside the group $groupName that nova-nix did not make" $snapshot
+                Assert-DryRunRefused "the install beside the group $groupName that nova-nix did not make" $installed @('daemon', 'install', '--store', $store) $refused
                 $refused = Invoke-Native $installed @('daemon', 'install', '--store', $freshStore)
                 Assert-Refused "an install of a store that does not exist beside the group $groupName that nova-nix did not make" $refused "a local group named $groupName exists that nova-nix did not make"
                 if (Test-Path -LiteralPath $freshRoot) { throw "the install refused for the group $groupName made $freshRoot" }
                 Assert-Unchanged "the install of a store that does not exist beside the group $groupName" $snapshot
+                Assert-DryRunRefused "the install of a store that does not exist beside the group $groupName" $installed @('daemon', 'install', '--store', $freshStore) $refused
               } finally {
                 Remove-LocalGroup -Name $groupName
               }
@@ -2352,6 +2407,7 @@ jobs:
                 Assert-Refused "an install beside the account $foreignAccount that nova-nix did not make" $refused "a local account named $foreignAccount exists that nova-nix did not make"
                 Assert-Match 'the refusal gives the comment of that account' $refused.Error 'made by hand'
                 Assert-Unchanged "the install beside the account $foreignAccount that nova-nix did not make" $snapshot
+                Assert-DryRunRefused "the install beside the account $foreignAccount that nova-nix did not make" $installed @('daemon', 'install', '--store', $store) $refused
               } finally {
                 Remove-LocalUser -Name $foreignAccount
               }
@@ -2476,6 +2532,7 @@ jobs:
               Assert-Refused 'an install over a folder LOCAL SERVICE owns' $refused 'so another account may have made it'
               Assert-Match 'the refusal names the folder and the owner' $refused.Error ([regex]::Escape($configFolder) + ' belongs to S-1-5-19')
               Assert-Unchanged 'the install over a folder LOCAL SERVICE owns' $snapshot
+              Assert-DryRunRefused 'the install over a folder LOCAL SERVICE owns' $installed @('daemon', 'install', '--store', $store) $refused
               Assert-Owner 'the folder LOCAL SERVICE owns after the refusal' $configFolder $localService
             } finally {
               Remove-Item -LiteralPath $configFolder -Recurse -Force
@@ -2605,12 +2662,18 @@ jobs:
             # that is there is made through its handle, and one replaced after
             # the check is refused before the pool in it is touched; the
             # slots a build set aside are given back through the pool's
-            # handle.  A store directory that lets another account delete its
-            # entries, or lets one delete it, is refused.  The path of a
-            # store is refused for a drive that does not exist, a drive made by
-            # subst, a junction above the root, an extended-length spelling and
-            # a part that ends in a space or a dot; a store named by short 8.3
-            # names is the store the long names name, and a junction on a path
+            # handle, and the install's check of the handover names the files
+            # it gives back, counts none of them and removes none, so that a
+            # file it removes cannot refuse it, while a directory in the place
+            # of one, or one held open without sharing its deletion, is
+            # refused as the pass that writes would.  The check of a hand back
+            # leaves out the files the uninstall removes first.  A store
+            # directory that lets another account delete its entries, or
+            # lets one delete it, is refused.  The path of a store is refused
+            # for a drive that does not exist, a drive made by subst, a
+            # junction above the root, an extended-length spelling and a part
+            # that ends in a space or a dot; a store named by short 8.3 names
+            # is the store the long names name, and a junction on a path
             # keeps its name.
             $walk = Invoke-Native $suite @('--build-accounts-walk', $walkScratch)
             if ($walk.ExitCode -ne 0) { throw "the walk of the build accounts exited $($walk.ExitCode)" }
@@ -2629,6 +2692,7 @@ jobs:
               'making a directory where a junction is fails as taken and makes nothing through it',
               'a store that does not exist is made by a handover, each directory inside the one before',
               'a store whose directory is missing from its root is found to make it',
+              "an install that makes the store's directory and the state directory says it makes each, first",
               'a failure after the install made directories names them, says they stay and belong to the service, and says what hands them back',
               'a store directory that appears after the check is refused, with advice to inspect it and remove it',
               'a store directory that appears after the check is neither handed over nor given a state directory',
@@ -2647,6 +2711,15 @@ jobs:
               'a store directory that is gone since the check is refused as gone, with nothing made',
               'a store directory that lets another account delete its entries is refused by the check, naming the account, the right and the state directory',
               'a store directory that no longer lets another account delete its entries is accepted by the check again',
+              'a check that leaves out the files a hand back removes first does not count them, and one that does not counts them',
+              'a check that gives back names the files that set a slot aside and does not count them, and a check that does not give back counts them',
+              'a check that gives back removes nothing',
+              'an install that gives back says it removes each file that sets a slot aside, then how many entries it hands over',
+              'a file that sets a slot aside which a handover would refuse is refused by a check that does not give back and passes one that does',
+              'a check that gives back refuses a directory that has the name of a file it would remove, naming it, and removes nothing',
+              'a pass that removes the entries a plan names refuses a directory that has taken the name of a file since the check, and leaves it as it is',
+              'a check that gives back refuses an entry that another process holds open without sharing its deletion, naming it, and passes it once it is let go',
+              'a link that sets a slot aside is named as a link, and removed as itself, with what it leads to left as it is',
               "the slots set aside are given back through the pool's handle, and the rest of the pool is handed over",
               'a state directory that another directory has replaced since the check is refused before its pool is touched',
               'a drive no volume has is refused by the check as a drive that does not exist',
@@ -2705,6 +2778,32 @@ jobs:
             # under, as an install that stopped may have left, is deleted as
             # itself, and what it leads to is never written.
             New-Item -ItemType SymbolicLink -Path $stagedFile -Value $keptFile | Out-Null
+
+            # A dry run of the install on a machine that accepts it, for the
+            # store that is there and for one that is not: it says what the
+            # install would change, exits 0, and changes nothing, so the link
+            # at the name of the new password file is still there, the
+            # store's root is not made, and no account, service or system
+            # configuration folder is.
+            $beforeDry = Get-Machine
+            $dry = Invoke-Native $installed @('daemon', 'install', '--store', $store, '--dry-run')
+            if ($dry.ExitCode -ne 0) { throw "daemon install --dry-run failed with $($dry.ExitCode)" }
+            Assert-Match 'the dry run of the install says nothing was changed' $dry.Output '(?m)^Nothing was changed\. The install would change the machine by:\r?$'
+            Assert-Match 'the dry run of the install says it would make the system configuration folder' $dry.Output ('(?m)^  making the system configuration folder ' + [regex]::Escape($configFolder) + '\r?$')
+            Assert-Match 'the dry run of the install says it would hand the store over' $dry.Output ('(?m)^  handing [1-9][0-9]* entries of the store ' + [regex]::Escape($store) + ' to the service\r?$')
+            foreach ($pool in $pools) {
+              Assert-Match "the dry run of the install says it would make the group $($pool.Group)" $dry.Output ('(?m)^  making the group ' + [regex]::Escape($pool.Group) + '\r?$')
+            }
+            Assert-Match 'the dry run of the install says it would register the service' $dry.Output ('(?m)^  registering the service ' + $serviceName + ' to run ')
+            if ((Get-Machine) -cne $beforeDry) { throw 'the dry run of the install changed the machine' }
+            if ((Get-Item -LiteralPath $stagedFile -Force).LinkType -cne 'SymbolicLink') { throw 'the dry run of the install took the link away from the name of the new password file' }
+            $dryFresh = Invoke-Native $installed @('daemon', 'install', '--store', $freshStore, '--dry-run')
+            if ($dryFresh.ExitCode -ne 0) { throw "daemon install --dry-run of a store that is not there failed with $($dryFresh.ExitCode)" }
+            Assert-Match 'the dry run of the install of a store that is not there says it would make the root' $dryFresh.Output ('(?m)^  making the directory ' + [regex]::Escape($freshRoot) + '\r?$')
+            Assert-Match 'the dry run of the install of a store that is not there says it would make the store' $dryFresh.Output ('(?m)^  making the directory ' + [regex]::Escape($freshStore) + '\r?$')
+            if ((Get-Machine) -cne $beforeDry) { throw 'the dry run of the install of a store that is not there changed the machine' }
+            'ok    a dry run of the install says what it would change, for a store that is there and for one that is not, and changed nothing'
+
             $first = Invoke-Native $installed @('daemon', 'install', '--store', $store)
             if ($first.ExitCode -ne 0) { throw "daemon install failed with $($first.ExitCode)" }
             Assert-Match 'the install registers the service' $first.Output '^Registered the service nova-nix'
@@ -3341,6 +3440,15 @@ jobs:
             $beforeHeld = (Get-Snapshot) + "`n" + (Get-Sddls $namingGroup)
             $holder = [IO.File]::Open($passwordFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
             try {
+              # The dry run does not find the file held: that shows only when
+              # the uninstall removes it, after it has stopped the service, so
+              # the dry run goes on, and leaves the service as it was.
+              $beforeHeldDry = Get-Machine
+              $heldDry = Invoke-Native $installed @('daemon', 'uninstall', '--dry-run')
+              if ($heldDry.ExitCode -ne 0) { throw "daemon uninstall --dry-run while a process holds the password file open failed with $($heldDry.ExitCode): $($heldDry.Error)" }
+              Assert-Match 'the dry run of the uninstall says it would remove the password file a process holds open' $heldDry.Output ('(?m)^  removing the password file ' + [regex]::Escape($passwordFile) + '\r?$')
+              if ((Get-Machine) -cne $beforeHeldDry) { throw 'the dry run of the uninstall while a process holds the password file open changed the machine' }
+              'ok    a dry run of the uninstall does not find a password file a process holds open, which the uninstall finds when it removes the file, and changed nothing'
               $held = Invoke-Native $installed @('daemon', 'uninstall')
             } finally {
               $holder.Dispose()
@@ -3389,6 +3497,16 @@ jobs:
             $nothing = Invoke-Native $installed @('daemon', 'uninstall')
             if ($nothing.ExitCode -ne 0) { throw "the second daemon uninstall failed with $($nothing.ExitCode)" }
             Assert-Match 'a second uninstall finds nothing to remove' $nothing.Output 'is not installed'
+            # A dry run of an uninstall of a machine with nothing installed
+            # says no change: no service to stop or delete, no source to
+            # remove and no node to hand back.
+            $beforeNothing = Get-Machine
+            $dryNothing = Invoke-Native $installed @('daemon', 'uninstall', '--dry-run')
+            if ($dryNothing.ExitCode -ne 0) { throw "daemon uninstall --dry-run of nothing failed with $($dryNothing.ExitCode): $($dryNothing.Error)" }
+            Assert-Match 'the dry run of an uninstall of nothing says it would change nothing' $dryNothing.Output '(?m)^Nothing was changed\. The uninstall would change nothing\.\r?$'
+            if ($dryNothing.Output -cmatch '(?m)^  \S') { throw "the dry run of an uninstall of nothing listed a change: $($dryNothing.Output)" }
+            if ((Get-Machine) -cne $beforeNothing) { throw 'the dry run of an uninstall of nothing changed the machine' }
+            'ok    a dry run of an uninstall of nothing lists no change and changed nothing'
 
             # An uninstall that names the store, which hands it back where
             # the service is already gone, and is refused for another store
@@ -3455,6 +3573,72 @@ jobs:
             }
             $elsewhere = Invoke-Native $installed @('daemon', 'uninstall', '--store', $other)
             Assert-Refused 'an uninstall for another store' $elsewhere ('installed for the store ' + [regex]::Escape($store))
+            Assert-DryRunRefused 'the uninstall for another store' $installed @('daemon', 'uninstall', '--store', $other) $elsewhere
+            # The dry runs over the registered service while it is stopped, as
+            # the install leaves it: neither says it would stop it, the
+            # install says it would update it and the uninstall that it would
+            # delete it, and neither changes the machine.  The uninstall's
+            # count of what it hands back leaves out the file an install that
+            # stopped staged beside the password file, which the uninstall
+            # removes first and its hand back does not meet.
+            foreach ($stopped in @(@(@('daemon', 'install', '--store', $store, '--dry-run'), ('(?m)^  updating the service ' + $serviceName + ' to run ')), @(@('daemon', 'uninstall', '--dry-run'), ('(?m)^  deleting the service ' + $serviceName + '\r?$')))) {
+              $stoppedArguments = $stopped[0]
+              $beforeDry = Get-Machine
+              $dry = Invoke-Native $installed $stoppedArguments
+              if ($dry.ExitCode -ne 0) { throw "$($stoppedArguments -join ' ') over the stopped service failed with $($dry.ExitCode): $($dry.Error)" }
+              if ($dry.Output -cmatch '(?m)^  stopping the service') { throw "$($stoppedArguments -join ' ') says it would stop a service that is stopped: $($dry.Output)" }
+              Assert-Match "$($stoppedArguments -join ' ') over the stopped service says what it would do to the service" $dry.Output $stopped[1]
+              if ((Get-Machine) -cne $beforeDry) { throw "$($stoppedArguments -join ' ') over the stopped service changed the machine" }
+              "ok    $($stoppedArguments -join ' ') over the stopped service says nothing of stopping it and changed nothing"
+            }
+            $countBefore = Get-HandBackCount (Invoke-Native $installed @('daemon', 'uninstall', '--dry-run')).Output
+            [IO.File]::WriteAllText($stagedFile, 'left by an install that stopped')
+            try {
+              $countStaged = Get-HandBackCount (Invoke-Native $installed @('daemon', 'uninstall', '--dry-run')).Output
+            } finally {
+              Remove-Item -LiteralPath $stagedFile -Force
+            }
+            if ($countBefore -lt 1 -or $countStaged -ne $countBefore) { throw "the dry run of the uninstall hands back $countBefore entries, and $countStaged with a file staged beside the password file, which the uninstall removes first" }
+            'ok    the dry run of the uninstall does not count the file staged beside the password file among the entries it hands back'
+            # A dry run of the install over the service that is registered and
+            # running, as an upgrade is, and one of the uninstall that the
+            # uninstall accepts, whether the store is named or the service's
+            # is used: each says what the command would change, exits 0, and
+            # changes nothing, and the service, started for them, keeps
+            # running in the process it runs in.  The service is stopped again
+            # after, as the cases below find it.
+            Start-Service -Name $serviceName
+            Wait-ServiceStatus 'Running'
+            $processBefore = (Get-CimInstance -ClassName Win32_Service -Filter "Name = '$serviceName'").ProcessId
+            $beforeDry = Get-Machine
+            $dry = Invoke-Native $installed @('daemon', 'install', '--store', $store, '--dry-run')
+            if ($dry.ExitCode -ne 0) { throw "daemon install --dry-run over the running service failed with $($dry.ExitCode): $($dry.Error)" }
+            Assert-Match 'the dry run of the install over the running service says nothing was changed' $dry.Output '(?m)^Nothing was changed\. The install would change the machine by:\r?$'
+            Assert-Match 'the dry run of the install over the running service says it would stop the service' $dry.Output ('(?m)^  stopping the service ' + $serviceName + '\r?$')
+            Assert-Match 'the dry run of the install over the running service says it would update the service' $dry.Output ('(?m)^  updating the service ' + $serviceName + ' to run ')
+            if ((Get-Machine) -cne $beforeDry) { throw 'the dry run of the install over the running service changed the machine' }
+            Wait-ServiceStatus 'Running'
+            if ((Get-CimInstance -ClassName Win32_Service -Filter "Name = '$serviceName'").ProcessId -ne $processBefore) { throw 'the dry run of the install over the running service restarted the service' }
+            'ok    a dry run of the install over the running service says it would stop and update it, changed nothing, and the service still runs in the process it ran in'
+            foreach ($arguments in @(@('daemon', 'uninstall', '--dry-run'), @('daemon', 'uninstall', '--store', $store, '--dry-run'))) {
+              $beforeDry = Get-Machine
+              $dry = Invoke-Native $installed $arguments
+              if ($dry.ExitCode -ne 0) { throw "$($arguments -join ' ') failed with $($dry.ExitCode)" }
+              Assert-Match 'the dry run of the uninstall says nothing was changed' $dry.Output '(?m)^Nothing was changed\. The uninstall would change the machine by:\r?$'
+              Assert-Match 'the dry run of the uninstall says it would stop the service' $dry.Output ('(?m)^  stopping the service ' + $serviceName + '\r?$')
+              Assert-Match 'the dry run of the uninstall says it would hand the store back' $dry.Output ('(?m)^  handing back [1-9][0-9]* entr(y|ies) of the store ' + [regex]::Escape($store) + ', taking the entries of the groups ')
+              foreach ($pool in $pools) {
+                Assert-Match "the dry run of the uninstall says it would remove the group $($pool.Group)" $dry.Output ('(?m)^  removing the group ' + [regex]::Escape($pool.Group) + '\r?$')
+              }
+              Assert-Match 'the dry run of the uninstall says it would delete the service' $dry.Output ('(?m)^  deleting the service ' + $serviceName + '\r?$')
+              Assert-Match 'the dry run of the uninstall says it would remove the Event Log source' $dry.Output ('(?m)^  removing the Event Log source ' + $serviceName + '\r?$')
+              if ((Get-Machine) -cne $beforeDry) { throw "$($arguments -join ' ') changed the machine" }
+              Wait-ServiceStatus 'Running'
+              if ((Get-CimInstance -ClassName Win32_Service -Filter "Name = '$serviceName'").ProcessId -ne $processBefore) { throw "$($arguments -join ' ') restarted the service" }
+              "ok    $($arguments -join ' ') says what the uninstall would change and changed nothing, and the service still runs"
+            }
+            Stop-Service -Name $serviceName
+            Wait-ServiceStatus 'Stopped'
 
             # A service whose executable an account other than
             # administrators could change does not run: the daemon checks
@@ -3553,6 +3737,7 @@ jobs:
               if (-not (Get-LocalGroup -Name $pool.Group -ErrorAction SilentlyContinue)) { throw "the refused uninstall removed the group $($pool.Group)" }
             }
             Assert-Unchanged 'the uninstall of a store whose directory is not there' $keptState
+            Assert-DryRunRefused 'the uninstall of a store whose directory is not there' $installed @('daemon', 'uninstall', '--store', $nowhereStore) $missing
             # A store named through a junction is refused: the walk does not
             # enter a link, so the entries of the store's own nodes would stay
             # and name the groups the uninstall deletes.  The junction is
@@ -3561,6 +3746,7 @@ jobs:
             New-Item -ItemType Junction -Path $linkStore -Value $store | Out-Null
             $linked = Invoke-Native $installed @('daemon', 'uninstall', '--store', $linkStore)
             Assert-Refused 'an uninstall of a store whose directory is a junction' $linked 'is a link, or not a directory, so the entries of the groups the uninstall deletes cannot be taken off the store through it'
+            Assert-DryRunRefused 'the uninstall of a store whose directory is a junction' $installed @('daemon', 'uninstall', '--store', $linkStore) $linked
             [IO.Directory]::Delete($linkStore)
             Remove-Item -LiteralPath $linkRoot -Force
             foreach ($pool in $pools) {
@@ -3583,6 +3769,7 @@ jobs:
             if (((Get-Snapshot) + "`n" + (Get-Sddls @($builtPath))) -ne $refusedState) { throw 'the refused uninstall changed an access list, or the password file, or a group' }
             if (-not (Test-Path -LiteralPath $passwordFile)) { throw 'the refused uninstall removed the password file' }
             'ok    an uninstall of a store with a path that has an entry that denies a group is refused, and changed neither the groups nor the paths'
+            Assert-DryRunRefused 'the uninstall of a store with a path that has an entry that denies a group' $installed @('daemon', 'uninstall', '--store', $store) $blocked
             icacls.exe $builtPath /remove:d "*$($pools[0].Sid)" | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
             if (@(Get-GroupsNamed $builtPath).Count -ne 0) { throw "removing the entry that denies a group left $builtPath naming one" }
