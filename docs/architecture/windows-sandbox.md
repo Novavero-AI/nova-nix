@@ -1,17 +1,21 @@
 # The Windows sandbox
 
-In the Windows sandbox a build runs as a local account of its own, a build
-slot's, with a token at the Low integrity level, in a job none of its
-processes can break away from, with every process of that account ended
-before and after it and the logon sessions of that account checked for a
-process of it that outlived the build, against a store whose access lists
-let it add new paths and change no valid one. This page says how that
-sandbox works, why it is built that way, and which of it is built.
+In the Windows sandbox a build runs in a less privileged AppContainer of
+its own, as a local account of its own, a build slot's, with a token at the
+Low integrity level, in a job none of its processes can break away from,
+with every process of that account ended before and after it and the logon
+sessions of that account checked for a process of it that outlived the
+build, against a store whose access lists let it add new paths and change
+no valid one. A build that is not sandboxed runs as the slot in no
+container, as upstream's build that is not sandboxed runs as a build user.
+This page says how that sandbox works, why it is built that way, and which
+of it is built.
 
 The sandbox helper's Windows backend ([`sandbox/windows.c`]) is built, and
 a `nova-nix` process that holds the two privileges that start a process as
-another account runs every spawned builder through it, as a build slot
-([Who builds as a slot](#who-builds-as-a-slot)); the service `nova-nix
+another account runs every spawned builder through it, as a build slot, in
+a container where the build is sandboxed ([Who builds as a
+slot](#who-builds-as-a-slot), [The container](#the-container)); the service `nova-nix
 daemon install` registers holds them, and Windows CI runs the installed
 service and a test service that holds them. A process without them runs a
 build as [Windows](windows.md#how-a-build-runs) describes, in a job object
@@ -27,10 +31,13 @@ as a Windows service when the Service Control Manager starts it, and
 `NT SERVICE\nova-nix`, keeps the store
 ([Windows](windows.md#the-daemon-and-the-service)), and makes the groups
 `nixbld` and `nixfod`, the build accounts in them and the filters that stop
-the sockets of `nixbld`, and grants the service's account the two
+the sockets of `nixbld`, grants the service's account the two
 privileges ([The build accounts the install
 makes](#the-build-accounts-the-install-makes), [The network
-rule](#the-network-rule)), so the installed service builds as a build slot
+rule](#the-network-rule)), and registers the service that gives a build's
+container the access to `NUL` and the mount point manager ([The devices a
+container opens](#the-devices-a-container-opens)), so the installed service
+builds as a build slot
 ([What is open](#what-is-open) lists what the sandbox does not close).
 
 ## What a build may reach
@@ -51,13 +58,16 @@ What it may not reach, and what keeps it out:
 | change, rename or delete a valid path, the one it built included | the owner and access list registration gives each node ([A valid path](#a-valid-path)) |
 | read, add to or delete another build's outputs while they are built | the default access list of each build's token, which grants no other slot and no other logon of the slot's own account ([A build's new entries](#a-builds-new-entries)) |
 | write an object labelled above Low, whatever its access list grants the account: a file or a registry key of the system's or the user's, or a process of the service, which it may open for reading alone | the Low integrity level of its token ([The logon and the handover](#the-logon-and-the-handover)) |
-| have a process started for its account outside its job, through WMI, DCOM, the Task Scheduler or Secondary Logon | WMI, Secondary Logon and a Task Scheduler task of the account's own principal: the Low integrity level, and for WMI the machine's COM limits, which deny the group, as a second layer; DCOM is shown refused with the group denied, and a task with no password is shown refused, and not why. BITS is not tried ([Starting a process outside the job](#starting-a-process-outside-the-job)) |
+| have a process started for its account outside its job, through WMI, DCOM, the Task Scheduler or Secondary Logon | in a container, which holds no COM capability, Windows' own COM limits, which refuse it COM altogether, and the container's refusal of Secondary Logon; in no container, the Low integrity level, which refuses WMI, Secondary Logon and a Task Scheduler task of the account's own principal, where a task with no password is shown refused and not why. BITS is not tried ([Starting a process outside the job](#starting-a-process-outside-the-job)) |
+| give a password of any account a try, which would count against the account's lockout threshold | the container, which refuses a batch and a network logon, Secondary Logon, a change of the password and an NTLM exchange before the password is checked ([The container](#the-container)); a build in no container is not kept from it ([What is open](#what-is-open)) |
+| open a named object that a process outside its container made in the session's namespace, whatever the object's access list grants | the container, whose named objects are in a directory of its own ([The container](#the-container)); a check shows it for an event with no access list under a `Global\` name, and no check tries another kind of object ([What is open](#what-is-open)) |
 | leave a process of its account, a logon session of its own, or a copy of its token held by one, behind | the checks of the account's logon sessions after the build, which fail the build and set the slot aside for another session of the account or a process of it that the service can open; a build's own session that the system still lists with no such process leaves the slot waiting for Windows to end it, and registers the outputs from a copy no process of the account has open ([A slot set aside](#a-slot-set-aside)) |
 | reach the user's TEMP, profile or APPDATA, a file only the user may read, the user's registry hive or the user's processes | running as an account that is not the user |
-| open another build's window station | each logon having a station of its own ([The slot's logon](#the-slots-logon-and-its-window-station)) |
+| leave a tree at another derivation's output path before that derivation's build starts, whatever the tree's list grants the service | the service's move of a tree it cannot remove aside, through the store directory's right to delete what it holds, before the path is built ([A tree a slot controls](#a-tree-a-slot-controls)) |
+| open another build's window station or desktop | each logon having a station of its own, and for a build in a container a station and desktop whose lists grant that build's logon and container alone ([The slot's logon](#the-slots-logon-and-its-window-station)) |
 | leave a process running once it ends | the job, and the sweep of the slot's processes, within its limit ([The sweep](#the-sweep)) |
-| bind, connect, accept or receive on a socket of its own, loopback included, unless it is fixed-output | persistent filters on the `nixbld` group, which the accounts of fixed-output builds are not in ([The network rule](#the-network-rule)); what a service does for it is open ([What is open](#what-is-open)) |
-| create a file or a directory at the system drive's root, in ProgramData, in Public or in `Windows\Temp` | deny entries for `nixbld` ([The build accounts the install makes](#the-build-accounts-the-install-makes)) |
+| bind, connect, accept or receive on a socket of its own, loopback included, or resolve a name, unless it is fixed-output | the container, which has no socket at all without the `internetClient` capability, and, beneath it, persistent filters on the `nixbld` group, which the accounts of fixed-output builds are not in ([The network rule](#the-network-rule)); a build in no container resolves names through the DNS Client service ([What is open](#what-is-open)) |
+| create a file or a directory at the system drive's root, in ProgramData, in Public or in `Windows\Temp`, or in another folder that lets Users create in it | in a container, the container, which none of those folders grants the right to create (the drive's root grants the capability every container holds the right to list it, and no more); and deny entries for `nixbld` on the four ([The build accounts the install makes](#the-build-accounts-the-install-makes)) |
 
 The user is whoever asked for the build. The Windows account checks run a
 builder as a slot account against the CI runner's own user ([How a build
@@ -95,14 +105,13 @@ user's own fails one of those:
   write the store. **With the user's SID deny-only** it is refused reads
   and deletes, but opens the user's other processes for reading, and
   cannot write the store either.
-- **An AppContainer**, or a less privileged one (LPAC), runs no image
-  without a base relocation table. No stage0 program has one, so
-  nova-pkgs' bootstrap cannot run in one: every derivation a stage0
-  program builds, kaem's scripts included, declares `__noChroot`, which
-  asks to build outside the sandbox, and which `sandbox = true` refuses,
-  as upstream does ([Who builds as a slot](#who-builds-as-a-slot) says
-  what `relaxed` does with it). The programs tinycc-native links carry
-  one, as nova-pkgs links them with `-dynamicbase`.
+- **An AppContainer**, or a less privileged one (LPAC), made from the
+  user's own token still runs as the user: an object that grants the user
+  and ALL RESTRICTED APPLICATION PACKAGES, as a number of the system's do,
+  is the build's, and every build of the user shares the account, so
+  neither the store's access lists nor a build's own files tell one build
+  from another. Made from a build account's token it is the sandbox ([The
+  container](#the-container)).
 - **The limited token** (RESTRICTED, the build's SID, Users and Everyone
   as restricting SIDs, Chromium's `USER_LIMITED` less the logon SID)
   starts processes and compiles when gcc has a console, but reads the
@@ -129,9 +138,8 @@ An S4U logon, which needs no password, would need `SeTcbPrivilege`, and so
 LocalSystem. `CreateProcessWithTokenW`, which has the Secondary Logon
 service start the process and so asks no `SeAssignPrimaryTokenPrivilege` of
 its caller, is no way around that, since it does not run a build account's
-process. One thing a build account cannot do that the user can, start a
-process with a new console of its own, is why a build runs under a
-pseudoconsole ([The pseudoconsole](#the-pseudoconsole)).
+process. A build runs under a pseudoconsole, which its processes share
+([The pseudoconsole](#the-pseudoconsole)).
 
 ## How a build runs
 
@@ -206,32 +214,46 @@ it.
 
 The helper reads its plan from its standard input: the build directory,
 the value of the token's handle, the slot's SID, the builder's command
-line, a memory cap where the plan names one and the builder's environment
-([`sandbox/plan.h`]). Then `backend_run` in
-[`sandbox/windows.c`] takes these steps:
+line, the SID of the build's container or none, a memory cap where the plan
+names one and the builder's environment ([`sandbox/plan.h`]). Then
+`backend_run` in [`sandbox/windows.c`] takes these steps:
 
 1. It checks that the token is a primary token at the Low integrity level
-   whose user is the plan's slot, and makes its handle uninheritable, so
-   that no process of the build holds it.
+   whose user is the plan's slot, and that it is a token of the plan's
+   container, or of none where the plan names none (the stage
+   `token-container`), and makes its handle uninheritable, so that no
+   process of the build holds it.
 2. It ends every process running as the slot ([The sweep](#the-sweep)).
-3. It makes the pseudoconsole and the thread that drains it, then the
-   build's job. The pseudoconsole's host process starts as the service,
+3. For a build in a container, it makes the window station and the
+   desktop the builder runs on ([The slot's logon and its window
+   station](#the-slots-logon-and-its-window-station); the stages `station`,
+   `desktop` and `station-access`). It makes the pseudoconsole and the
+   thread that drains it, then the build's job. The pseudoconsole's host process starts as the service,
    with a copy of the helper's token in which the two privileges are
    disabled, and the builder runs on it ([What is open](#what-is-open)).
 4. It enables the two privileges in its own token, the service's, for the
    call that starts the builder alone. The helper's probe,
    `nova-nix-sandbox probe`, checks only that it can enable them and
    disable them again.
-5. It starts the builder suspended, impersonating the slot, on the window
-   station of the slot's logon, attached to the pseudoconsole, with `NUL`
-   as its standard input and the build log as its standard output and
-   error, the only two handles it inherits, and disables the two
-   privileges again.
-6. It puts the builder in the job, starts the thread that watches the
-   lifeline, and resumes the builder.
+5. It starts the builder suspended, impersonating the token it was given,
+   on the window station of the slot's logon, which for a build in a
+   container is the one the helper made, attached to the
+   pseudoconsole, opted out of ALL APPLICATION PACKAGES where the plan
+   names a container, with `NUL` as its standard input and the build log
+   as its standard output and error, the only two handles it inherits, and
+   disables the two privileges again.
+6. It puts the builder in the job and starts the thread that watches the
+   lifeline. For a build in a container it reads the token of the builder it
+   has started, which has not yet run, and ends the builder, failing the
+   build at the stage `container`, unless that token is of an AppContainer
+   with the SID the plan names and carries the security attribute
+   `WIN://NOALLAPPPKG`, which the system gives the token of a process
+   started opted out of ALL APPLICATION PACKAGES and no other token of an
+   AppContainer, or if it cannot read the token. It then resumes the
+   builder.
 7. It waits until the job holds no process, ends every process running as
-   the slot again, closes the pseudoconsole, and exits with the builder's
-   exit code.
+   the slot again, closes the window station and the desktop and the
+   pseudoconsole, and exits with the builder's exit code.
 
 A step that fails before the builder runs writes one record on the status
 channel, the helper's standard output, which no process of the build
@@ -250,29 +272,71 @@ names, which an unsandboxed build runs.
 ### The slot's logon and its window station
 
 A window station holds a clipboard, an atom table and desktops, which
-the processes on it share. A build gets the station Windows makes for its
-token's logon session, named for the logon's ID,
-`Service-0x<high>-<low>$`, and that station's `Default` desktop: the
-helper starts the builder with an empty desktop name, which is how a
-process gets that station. The service logs the slot on for each
-build, so that each build's logon, and with it its station, is new.
-While a build runs it may open its own station by name, though not for
+the processes on it share. A process that loads user32 or gdi32 connects to
+a window station and a desktop, and the helper starts the builder with an
+empty desktop name, which puts it on the station Windows makes for its
+token's logon session, named for the logon's ID, `Service-0x<high>-<low>$`,
+and that station's `Default` desktop. The service logs the slot on for each
+build, so that each build's logon, and with it its station, is new. While a
+build runs it may open its own station by name, though not for
 `GENERIC_READ`, and another slot's build may not open it at all.
 
-The helper makes no station, because it cannot: a virtual service account
-may not create a named window station, asking for an unnamed one returns
-its own, and it may not change the access list of its own, so no station
-it made could be opened to the slot. The service's own station is no
-alternative, since user32 does not load there.
+Windows checks every connection but the first against the access lists of the
+station and the desktop, and the lists it gives them grant the slot's account
+and Administrators and never a container. In no container the slot connects.
+In a container every process of the build that loads either library, except
+one that makes the station, would end with `0xC0000142`, among them a program
+GHC built that the build starts. So for a build in a container the helper
+makes the station and the desktop itself, before it makes the pseudoconsole,
+while it impersonates the container's token: the station is made for no name,
+which takes the logon's name, with a list that grants the logon's SID and the
+container's the rights a connection takes (`READ_CONTROL`,
+`WINSTA_READATTRIBUTES`, `WINSTA_ACCESSCLIPBOARD`, `WINSTA_ACCESSGLOBALATOMS`)
+and `WINSTA_CREATEDESKTOP`, and the Low mandatory label with no write up; the
+`Default` desktop is made on it, as the helper's own station is switched to it
+for that call, with a list that grants both `READ_CONTROL`,
+`DESKTOP_READOBJECTS`, `DESKTOP_CREATEWINDOW`, `DESKTOP_CREATEMENU`,
+`DESKTOP_ENUMERATE` and `DESKTOP_WRITEOBJECTS` and carries the same label. No
+other code of the helper touches window stations while its own is switched,
+and the switch is undone before the builder starts. The helper then takes
+`WINSTA_CREATEDESKTOP` from both entries, so that no process of the build can
+make a desktop, and holds both objects until the build is over. The list the
+station ends with and the desktop's list also hold an entry that grants OWNER
+RIGHTS (`S-1-3-4`) `READ_CONTROL` and nothing else. Windows documents that an
+entry for OWNER RIGHTS takes the place of the rights the owner of an object
+holds without the list's granting them, `READ_CONTROL` and `WRITE_DAC`, so
+that the owner holds the rights the entry grants and no others. CI's checks
+show that each list holds the entry; they do not show what the entry does, and
+whether it keeps a process outside the container that owns either object from
+changing its list has not been tried. The list the station is made with has no
+such entry, because the helper's own handle to the station is made with the
+right to change the list, which it holds through ownership, and narrowing the
+list needs it: with the entry in that list the narrowing is refused with
+`ERROR_ACCESS_DENIED`. CI's checks also show a process of the build in the
+container refused a desktop on its station, and refused opening the station by
+its name, even to read its list. A step that fails is the stage `station`,
+`desktop` or `station-access`. The rights of a connection are the set with
+which the processes tried start: the command interpreter, and a program GHC
+built, which loads user32. Which right each of them needs has not been tried
+one by one. The station's name is the logon's, so the station Windows would
+have made for the logon is not: the call that makes it fails where one of the
+name exists.
+
+A virtual service account may not name a window station, which is why
+the helper makes none for a build in no container, and the station it makes
+for a container is the logon's own, which the token it impersonates is of.
+The service's own station is no alternative, since user32 does not load
+there.
 
 ### The image, opened as the slot
 
 `CreateProcessAsUserW` opens the builder's image with the access of the
 thread that calls it, not of the token it starts the builder with: called
 as the service, it runs as the slot an image only the service may read.
-So the helper calls it while impersonating the slot
+So the helper calls it while impersonating the token it was given
 (`ImpersonateLoggedOnUser`) and reverts after, on every path, and a
-derivation cannot name as its builder a file its slot may not read. A
+derivation cannot name as its builder a file its slot may not read, nor,
+in a container, a file the container may not read. A
 revert that fails ends the builder and the helper. A launcher, the
 helper's own image started as the slot to start the builder with
 `CreateProcessW`, would open the image as the slot too, but adds a process
@@ -304,14 +368,15 @@ is in.
 
 ### The pseudoconsole
 
-A process started with a console of its own, as libiberty starts gcc's
-subprograms when gcc has none, ends at once with `0xC0000142` (a DLL's
-initialisation failed) under a build account, though it starts under the
-user's own, for a cause not yet known ([What is open](#what-is-open)). A
-process attached to a console its parent owns shares it and starts. So
-the builder is attached to a pseudoconsole the helper owns, which every
-process the build starts shares; gcc compiles there, and MSYS2's bash
-runs there.
+The helper has no console, since the service starts it with pipes for its
+standard streams, so it gives the builder one: the builder is attached to a
+pseudoconsole the helper owns, which every process the build starts shares
+unless it asks for one of its own, so that gcc and the bash of MSYS2 compile
+and run on it. A process started with a console of its own, as libiberty
+starts gcc's subprograms when gcc has none, starts under a build account,
+in a container and in none; CI's checks show both. That a build needs the
+pseudoconsole to run its tools, and not only to have a console to share, is
+not shown ([What is open](#what-is-open)).
 
 The pseudoconsole's output is the console's screen rendered as terminal
 sequences, not the build log, so a thread of the helper reads it and drops
@@ -375,66 +440,47 @@ service nothing was not measured.
 WMI, DCOM, the Task Scheduler and Secondary Logon each start a process for
 a caller: a service the caller asks, running as SYSTEM or as the caller's
 account, makes it, so it is in no job of the build. BITS can too, through
-the command a transfer job runs when it ends, and no check tries it. What
-refuses a slot each of the four differs, as CI's checks show it:
+the command a transfer job runs when it ends, and no check tries it.
 
-- **The Low integrity level** refuses WMI. A slot's token that asks WMI's
-  `Win32_Process.Create` for a process, with nothing denied in the machine's
-  COM limits, is answered access denied by WMI's own namespace security
+A build in a container is refused all of them: WMI, DCOM, the Task
+Scheduler and BITS are COM servers, and COM is refused to a less privileged
+container altogether, and the container refuses Secondary Logon ([The
+container](#the-container)). nova-nix writes nothing in the machine's COM
+limits for it: Windows' own limits grant no such container anything.
+
+A build in no container, as a build is under `sandbox = false`, or under
+`relaxed` for a client the daemon trusts where it is fixed-output or sets
+`__noChroot`, is held by its token's Low integrity level, as CI's checks
+show it:
+
+- **WMI.** A slot's token that asks WMI's `Win32_Process.Create` for a
+  process is answered access denied by WMI's own namespace security
   (`WBEM_E_ACCESS_DENIED`, `0x80041003`), which CI observed and a check
   requires. A process of the account at the Medium integrity level, as a
-  plain batch logon gives it, is not refused.
-- **The machine's COM limits** are what the install puts in the way of WMI
-  for a process that is not at the Low integrity level, and a second layer
-  for one that is. COM checks the launch and access limits,
-  `MachineLaunchRestriction` and `MachineAccessRestriction`, before the
-  access list of any server it starts or calls, and the entry that denies
-  `nixbld` every right in them ([The build accounts the install
-  makes](#the-build-accounts-the-install-makes)) is there to refuse the
-  group WMI's `Win32_Process.Create`. A check has a process of the account
-  at the Medium integrity level ask WMI for a process with nothing denied in
-  the limits and requires the call to be accepted. Two more have such a
-  process connect to WMI's `root\cimv2` namespace through COM alone, with no
-  host between: with nothing denied the connection is made, and with the
-  entry first in both limits COM refuses it with an access denied error, so
-  the entry is what refuses it. With the entry in place, PowerShell started
-  at the Medium level for an account of the group exited with 0x80131029
-  before it wrote anything, so these two checks use COM directly rather than
-  PowerShell. The slot's own
-  token is required to be refused with the entry in as well, for an access
-  denied. WMI over DCOM is required to be refused with access denied with
-  the entry in, and is not shown accepted without it: a DCOM session to the
-  machine is a network logon, which the denied network logon right an
-  install gives the group refuses too, and the checks' accounts hold no
-  such right. The service reads both limits and the policy key when it
-  starts, and warns where the entry is missing from either limit or is
-  behind an entry that allows, or a policy sets either, and again before
-  each slot's logon, where it refuses the build: a build is not made as a
-  slot where the limits do not deny the group. A change of the limits while
-  a build runs is not seen until the next logon.
-- **The Low integrity level** refuses Secondary Logon: a process of a slot's
-  account at Low integrity is refused a process started through the
-  service, with Win32 error 5 (access denied), and one at Medium integrity,
-  as a plain batch logon gives it, is not. A process at Low also cannot open
-  a process of a higher level for the rights that start a child under it or
-  take a handle from it (`PROCESS_CREATE_PROCESS` and `PROCESS_DUP_HANDLE`),
-  so it cannot make the helper's process or the service's the parent of a
-  process of its own.
-- **The Low integrity level also refuses the Task Scheduler a task for the
-  account.** It is refused with nothing denied in the COM limits, with an
-  access denied or a folder not found error. A task that names the
-  account's own principal is refused at Low integrity and taken at Medium,
-  which the checks show side by side, so the Low token is what refuses it.
-  A task that runs with no password (an S4U task, `schtasks /ru` the slot
-  `/np`) is refused at Low integrity in the checks, and was refused with
-  access denied at Medium in a measurement, so the Low token is not shown to
-  be what refuses it.
+  plain batch logon gives it, is not refused, and connects to WMI through
+  COM. DCOM's session to the machine is a network logon, which the denied
+  network logon right an install gives the group refuses, which no check
+  shows.
+- **Secondary Logon.** A process of a slot's account at Low integrity is
+  refused a process started through the service, with Win32 error 5 (access
+  denied), and one at Medium integrity, as a plain batch logon gives it, is
+  not. A process at Low also cannot open a process of a higher level for
+  the rights that start a child under it or take a handle from it
+  (`PROCESS_CREATE_PROCESS` and `PROCESS_DUP_HANDLE`), so it cannot make the
+  helper's process or the service's the parent of a process of its own.
+- **The Task Scheduler.** A task for the account is refused, with an access
+  denied or a folder not found error. A task that names the account's own
+  principal is refused at Low integrity and taken at Medium, which the
+  checks show side by side, so the Low token is what refuses it. A task
+  that runs with no password (an S4U task, `schtasks /ru` the slot `/np`)
+  is refused at Low integrity in the checks, and was refused with access
+  denied at Medium in a measurement, so the Low token is not shown to be
+  what refuses it.
 
-CI's checks have a build ask each of the four for a process as a slot, WMI
-with nothing denied in the limits and with the group denied in both, DCOM
-with the group denied and the others with nothing denied, and require the
-refusal each is said to give above and that the slot has no process running
-afterward. A process started anyway is ended by the sweep and sets the slot
+CI's checks have a build in no container ask WMI, the Task Scheduler and
+Secondary Logon for a process as a slot, and a build in a container connect
+to WMI through COM, and require the refusal each is said to give above and
+that the slot has no process running afterward. A process started anyway is ended by the sweep and sets the slot
 aside ([A slot set aside](#a-slot-set-aside)), and one that
 holds a logon session of its own is found by the checks of the account's
 sessions ([The logon and the handover](#the-logon-and-the-handover)). One
@@ -452,6 +498,208 @@ Scheduler's or another service's interface without the tools the four name,
 is not shown to be stopped by anything: what finds a process it starts is the
 sweep and the same session check.
 
+### The container
+
+A sandboxed build runs in a less privileged AppContainer (LPAC) of its own,
+layered on the slot. An AppContainer's token holds the account's SID and
+groups as any token does, and a container's SID and capabilities beside
+them, and Windows grants such a token access to an object only where the
+object's access list grants both the account and the container: the
+container's SID, one of its capabilities, ALL APPLICATION PACKAGES or ALL
+RESTRICTED APPLICATION PACKAGES. A less privileged container does not hold
+ALL APPLICATION PACKAGES, which much of the system grants, so only what
+grants it by its SID, a capability or ALL RESTRICTED APPLICATION PACKAGES
+lets it in. Upstream sandboxes a build in namespaces of its own on Linux;
+the container is the Windows counterpart, and the slot is the build user.
+
+The service makes the container's token when it logs the slot on
+(`nn_slot_logon` in [`cbits/nn_build_slots.c`][slots]). Windows'
+`CreateAppContainerToken`, which kernelbase exports and no import library
+names, so the service looks it up at run time and refuses the logon where
+the system lacks it, makes the token from another, and makes the
+directory of named objects the container gets; it refuses a token at the
+Low integrity level, and a caller that does not answer for the token's
+account, so the service calls it with the logon's token before it lowers
+it, while it impersonates that token. A container's token runs at Low
+whatever its source's level. The service then gives it the default access
+list of a slot's token with the container's SID granted all access beside
+the others, so that a process of the build opens again what it made, and
+lowers its own copy of the logon's token as it does for every slot. It
+keeps that copy for its questions about the account's logon sessions,
+which the system answers no container, and hands the helper the
+container's token alone; the helper starts the builder with the
+attribute `PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY`, which
+opts it out of ALL APPLICATION PACKAGES and makes the container a less
+privileged one. Each build's container is named for a number drawn for the
+build (`containerName`), so that its SID, and its directory of named
+objects, is no other build's. No profile is made for it.
+
+The container holds `registryRead`, which a process in a less privileged
+container needs to start a child process or a 32-bit image, and nova-nix's
+own capability `novaNixStore` ([`storeCapability`][access]), which a store
+the service keeps grants, and a fixed-output build's holds `internetClient`
+too (`containerCapabilities` in
+[`src/Nix/Builder/BuildUser.hs`][build-user]). What grants the container:
+
+- **The store.** The store's directory grants the capability the right to
+  create entries in it and, in an entry of its own, to list it, beside the
+  groups' grant, and a
+  valid path grants it read and execute, beside Users and the groups ([The
+  store's access lists](#the-stores-access-lists)). The install's handover
+  of a store gives each path in it that entry too, a store the service
+  already keeps among them, so that a path registered before is readable to
+  a container, and an uninstall takes it off again.
+- **The way to the build directory.** The capability may list each directory
+  from the drive's root to the build directory, each on itself alone. The
+  programs of a build find a path by listing the directory that holds each
+  part of it, as bash, make and the C runtime's `stat` do, which a container
+  refuses where it may not list the directory, so a path every account may
+  read is not found without it ([The directories on the way to the
+  store](#the-directories-on-the-way-to-the-store)).
+- **The build directory.** The service grants the container full control
+  of it beside the build's logon session ([The build
+  directory](#the-build-directory)).
+- **What the build makes.** The token's default access list grants the
+  container, so an output carries an entry for it until it is registered,
+  which the check of a slot's output accepts as it accepts the logon
+  session's ([An output a slot made](#an-output-a-slot-made)).
+- **The window station and the desktop.** The helper makes the station and
+  the desktop the builder runs on, with lists that grant the container and
+  the slot's logon the rights of a connection, so that a process of the
+  build that loads user32 or gdi32 starts ([The slot's logon and its window
+  station](#the-slots-logon-and-its-window-station)).
+- **The system.** System32 and the other folders Windows' own processes
+  load from grant ALL RESTRICTED APPLICATION PACKAGES, so the system's
+  libraries load.
+- **`NUL` and the mount point manager.** A system whose lists for the two
+  devices do not grant ALL RESTRICTED APPLICATION PACKAGES, Windows Server
+  among them, has an entry added that grants the capability the access
+  ([The devices a container opens](#the-devices-a-container-opens)).
+
+What a container refuses a build, as CI's checks and the measurements that
+chose the container show it:
+
+- **The network.** A container without `internetClient` has no socket at
+  all: it cannot connect, listen or resolve a name, the loopback address
+  included, and the WinHTTP proxy service's port is closed to it.
+  `internetClient` lets a fixed-output build connect and resolve as a
+  client, and still not reach the loopback address. It lets it reach a
+  private address too: on the machine the checks ran on, which is not
+  joined to a domain, a connection to its default gateway succeeded on the
+  ports the gateway answers on and the same container without
+  `internetClient` was refused. That is as upstream's fixed-output build,
+  which shares the machine's network. No check does it, since a CI runner has
+  no private host that answers.
+- **A password of any account.** A batch logon and a network logon, the
+  Secondary Logon service, a change of an account's password and an NTLM
+  exchange are each refused before the password is checked, so no build
+  can bring an account to the machine's lockout threshold.
+- **COM.** Windows' own COM limits grant ALL APPLICATION PACKAGES and the
+  `lpacCom` capability, and a less privileged container holds neither, so
+  `CoInitializeEx` itself is refused it, and with it WMI, DCOM, the Task
+  Scheduler and BITS.
+- **Named objects.** What the build makes as a named object is in its
+  container's own directory, out of reach of the session's namespace and of
+  every other build's, and an event a process outside any container made in
+  the session's namespace with no access list, under a `Global\` name, is
+  refused it as access denied, where a build in no container opens it.
+- **An account's name.** The lookup of an account's name from its SID is
+  refused as access denied, as a check shows for the account the build runs
+  as, so a program that asks for one, as `whoami` does, fails.
+- **Folders that let Users create in them.** A folder that grants Users
+  the right to create and carries the Low label, which a slot in no
+  container may create in, grants the container nothing.
+
+An image runs in a container only where it has a base relocation table,
+since Windows relocates every image a container loads, and an image built
+to load at one address keeps one base across every process that loads it.
+nova-pkgs' stages that cannot be built so, kaem, stage0 and Mes, declare
+`__noChroot`; they build in no container, for a client the daemon trusts,
+where the machine's own `nix.conf` sets `sandbox = relaxed`, and are
+substituted from a cache otherwise. MSYS2's runtime does not start in a
+container, since it makes a directory in the global namespace of named
+objects.
+
+### The devices a container opens
+
+A device grants a container what its access list grants the container's
+SID, one of its capabilities, or ALL RESTRICTED APPLICATION PACKAGES
+(`S-1-15-2-2`), which a less privileged container holds, as
+[The container](#the-container) says. Two devices need that access to run
+the programs a build starts:
+
+- **`\Device\Null`, which a program opens as `NUL`.** nova-pkgs' bash
+  opens it for `/dev/null`, as git and a configure script do. The access is
+  `0x001201bf`, `FILE_GENERIC_READ`, `FILE_GENERIC_WRITE` and
+  `FILE_GENERIC_EXECUTE`: the build opens it to read and to write.
+- **`\Device\MountPointManager`.** A program that asks for the path of an
+  open file with its drive letter, `GetFinalPathNameByHandleW` with the DOS
+  volume name, asks this device. A GHC program's `getExecutablePath`, git's
+  lookup of its working directory, Rust's `canonicalize` and the C++
+  library's `weakly_canonical` do. The access is `0x001200a0`,
+  `FILE_GENERIC_EXECUTE`: the build runs a device control on it.
+
+The lists of Windows 11 build 26300 grant ALL RESTRICTED APPLICATION
+PACKAGES both, which a reading of them shows. Windows Server 2025, build
+26100, grants neither: each list names Everyone, Restricted Code, SYSTEM and
+Administrators, and a container's token matches only an entry for ALL
+RESTRICTED APPLICATION PACKAGES, its own SID or a capability it holds. No
+check has read the lists of another build, Windows 10 22H2 and Windows
+Server 2022 among them. A container on a system whose lists grant neither
+can open neither device, so a tool that opens `NUL` fails, and so does a
+program that asks for a path's drive letter.
+
+Each device's access list is built again at every boot, and only SYSTEM and
+Administrators may change it. The service `nova-nix-devices`, which
+`nova-nix daemon install` registers, runs as `LocalSystem` and puts one
+allow entry for nova-nix's store capability (`novaNixStore`,
+[`storeCapability`][access]) on each list, with the mask above, so that
+every build's container opens both. The service `nova-nix` starts it when it
+starts, before it serves, and waits up to 30 seconds for it to stop. Before
+each build of a program in a container, it reads the two lists again and
+starts the service once more where either lacks the access, since a list
+kept since the boot may have been replaced; where the lists grant the access
+it starts nothing. A build in a container whose lists still lack the access
+after that is refused as a value with a message that names
+`nova-nix-devices`, the exit code it last stopped with and `nova-nix daemon
+install`. A build in no container and a builtin are not affected.
+
+The service is the one place nova-nix changes a system object that only
+SYSTEM may change, and it is kept to the change above:
+
+- **Its command.** `"nova-nix.exe" daemon grant-devices`, the executable
+  the service `nova-nix` runs, which takes no other argument, reads no
+  file or registry value, and no environment variable but `GHCRTS`, which
+  the Haskell runtime reads for every command, and fails at once, changing
+  nothing, where the Service Control Manager did not start it
+  ([`grantDevices`][devices]).
+- **Its token.** It holds `SeChangeNotifyPrivilege` and no other
+  privilege. The right to change a device's list is the device's own entry
+  for SYSTEM, which the token's user holds, so it needs no privilege for it.
+- **What it opens and writes.** It opens each device by its NT name with
+  `READ_CONTROL` and `WRITE_DAC` alone, which no DOS link stands in for, and
+  writes the device's access list, the list alone: the owner, the group, the
+  audit list, whether the list is protected from inheritance, and every
+  entry of another SID stay as they are. Where the list already grants ALL
+  RESTRICTED APPLICATION PACKAGES or the capability every right of the mask,
+  it writes nothing. Otherwise it writes the list with
+  every entry for the capability taken off and one allow entry for it with
+  the mask added.
+- **Who may start it.** SYSTEM and Administrators, and the service `nova-nix`
+  to start it and read its state, by the service's own access list; any
+  authenticated user may read its configuration, state and access list,
+  interrogate it, and send it a user-defined control, which it refuses as
+  not implemented. An account that could change its registration to run
+  another program is an administrator.
+
+`nova-nix daemon uninstall` stops and deletes the service and takes every
+entry for the capability off both lists, which it tries on each list whether
+or not it saw an entry, and leaves the entries of every other SID. A list
+that cannot be read or changed keeps its entry until the machine restarts,
+which the uninstall says, and the other list is done. A machine restart
+takes the entries away too, since the lists are built again then, and
+the service `nova-nix` puts them back when it next starts.
+
 ## Build slots
 
 ### Who builds as a slot
@@ -467,10 +715,28 @@ LocalService, NetworkService and a service running as one of them are such
 processes, as is the service `nova-nix daemon install` registers, whose
 account the install grants the two privileges that start a process as another
 account and whose token keeps them, and CI's test service, which is granted
-them. A derivation that sets `__noChroot` is
-refused under `sandbox = true`, as upstream refuses it, and under `relaxed`
-runs as a slot like every other, for a build that asks to be outside the
-sandbox is still not to run as the service.
+them. `sandbox` says whether the slot's build runs in a container of its own
+([The container](#the-container)), as upstream's says whether a build user's
+build runs in namespaces, and it is `true` by default for such a process, as
+upstream's is on Linux. A derivation that sets `__noChroot` is refused under
+`sandbox = true`, as upstream refuses it. Under `relaxed` a client the daemon
+trusts has such a build run as a slot in no container, for a build that asks
+to be outside the sandbox is still not to run as the service; so is its
+fixed-output build, and so is every build under `sandbox = false`, a
+`--no-sandbox` included. A client the daemon does not trust cannot send
+`sandbox`, and `relaxed` reads as `true` for its builds: a fixed-output build
+runs in a container with the host's network, as under `true`, and a
+derivation that sets `__noChroot` is refused in upstream's words for `true`,
+since upstream's `relaxed` would let that derivation take its own build out of
+the container. Only the machine's own `sandbox = false` puts a build of such a
+client in none.
+
+A daemon that runs as a service and builds as slots runs a program for
+every client it admits, one it does not trust included, as upstream's daemon
+runs every client's builds as build users, and holds them all to the same
+slot and container. What differs by trust is the builtins: a builtin runs
+in the service's own process, so a client the daemon does not trust has
+none run that decodes what it supplies ([What is open](#what-is-open)).
 
 Such a process that is not a service builds a program as itself only where
 its own configuration sets `build-users-group` to nothing (`nix.conf`,
@@ -719,7 +985,7 @@ until the session the process holds ends, and is set aside at the limit if
 it does not.
 
 A user allowed to build sets every slot aside only by getting a process
-started for each slot's account outside its job, which [the COM limits and
+started for each slot's account outside its job, which [the container and
 the Low integrity level](#starting-a-process-outside-the-job) refuse a slot
 through the ways the checks try; builds then fail until the slots are given
 back. Giving them back is `nova-nix daemon install`, which does so before
@@ -847,11 +1113,16 @@ is allowed, so it tells the Service Control Manager to wait 95 seconds, and
 ### The build directory
 
 The build directory is where it is for any build, under the store's state
-directory, and the service owns it. Before the builder starts the service
-gives it a protected access list that grants full control to the service
-and to the build's logon session, by its logon SID, and read control alone
-to OWNER RIGHTS, each passed down to what the directory holds, and nothing
-to any other account, the slot's own account, SYSTEM and Administrators
+directory, and the service owns it. The directory that holds every build
+directory is made with its own list, the state directory's with the
+capability's right to list it ([The directories on the way to the
+store](#the-directories-on-the-way-to-the-store)), and not with the list the
+state directory passes down. Before the builder starts the service
+gives it a protected access list that grants full control to the service,
+to the build's logon session, by its logon SID, and, for a build in a
+container, to the container, by its SID, and read control alone to OWNER
+RIGHTS, each passed down to what the directory holds, and nothing to any
+other account, the slot's own account, SYSTEM and Administrators
 included, and the Low label, which the directory and what is made below it
 carry. What the build makes is owned by the slot's account, whose owner
 holds the right to rewrite an access list unless an entry for OWNER RIGHTS
@@ -925,6 +1196,18 @@ unregistered and the rest of its tree on disk for a later collection to
 remove as a tree with no registration, and counting none of its bytes; and
 a delete of named paths fails with the held node's error, as upstream's
 delete fails.
+A tree a slot closed to the service is moved aside by a rename on a handle
+opened for the right to delete alone, which is not made for synchronous I/O,
+and the watchdog bounds a rename on it as it does on any other: a check
+holds an oplock the service's own account never acknowledges the break of
+on a file and moves it aside through that handle: the oplock breaks and the call
+fails naming the file, after the 35 seconds the watchdog allows. A slot that
+holds an oplock on a file and never acknowledges the break has each call a
+check makes on that file end within the wait the watchdog allows, and the
+check asserts nothing of whether the call succeeds or fails; it is shown to
+fail, naming the file, only for a file the service's own account holds.
+Whether the system, and not the watchdog, ends a call on a file a slot holds
+is not shown.
 A link, a junction and any other reparse point is a node of its own, acted
 on and never entered. A slot at Low integrity can lead a junction only to a
 directory it may write, which the system checks as it sets the junction's
@@ -981,6 +1264,20 @@ drivers):
   directory's `leftover` directory, so a planted root does not block its
   path, unless another process holds a node of it open and does not let go,
   which fails the removal, naming the node.
+- **Clearing the paths a build writes**, before the builder runs and after
+  a build that fails. A slot can create an entry at any name in the store
+  directory, the path of another derivation's output included, and give it
+  a list that grants the service nothing as it creates it, which needs no
+  right to change a list. A tree there that the service cannot remove is
+  moved, whole, to the same `leftover` directory: the service opens its
+  root for the right to delete it alone, which the store directory grants
+  the service whatever the root's own list says, so the derivation it
+  blocked builds. Once the service reports running, a thread of its own
+  tries to remove each entry of the `leftover` directory, so that a removal
+  that waits on a held file does not hold up the service's start. An entry it
+  cannot remove, because the slot that made it closed it, stays, and a
+  warning names it; a directory it cannot list is a warning that names it,
+  and the service goes on.
 
 The service writes the files it puts in a build directory for the builder
 (structured attributes and `passAsFile` files) through a handle on the
@@ -1021,11 +1318,14 @@ Its protected access list applies to the directory alone and passes nothing
 down: full control for the service, SYSTEM and Administrators, read and
 execute for Users, and for each build group the right to create files and
 directories and nothing else (`FILE_ADD_FILE`, `FILE_ADD_SUBDIRECTORY`,
-traverse, read attributes and synchronize, `0x1000a6`). A build can add an
+traverse, read attributes and synchronize, `0x1000a6`), and the same for the
+capability of the builds' containers, which also has the right to list the
+directory in an entry of its own (`0x100081`; [The directories on the way to
+the store](#the-directories-on-the-way-to-the-store)). A build can add an
 entry, its output, but cannot delete, rename or change another's, nor
 change the directory. The check that refuses a store directory another
-account can change ([`securityDistrust`][access]) accepts that grant, on
-the store directory alone and only as it is written there. The group's
+account can change ([`securityDistrust`][access]) accepts those grants, on
+the store directory alone and only as they are written there. The group's
 entry is the only one that lets a slot create in the directory, so a slot
 making its output there shows a group's entry standing for its members'.
 The directory carries the Low label, on itself alone, which lets a token at
@@ -1039,19 +1339,34 @@ directory that layout whatever it was before: the owner Administrators, the
 list above with an entry for the group of each pool, and the label, so a
 store made before a group, or before the label, has them, and so does a store
 directory the install makes. It is the one
-directory whose list the install rewrites, and the install writes it alone:
-what the directory holds is not touched, and a path registered before the
-install stays readable to a slot, which holds Users. A later step of the
-install that fails puts the owner, the list and the label back. An uninstall
-takes the groups' entries and the label off the directory where it still has
-exactly what the install gave it, and hands the store back by replacing the
-service's entry with the user's on every node under the store's root, taking
-off every node the entries that allow the groups too, the registered paths'
-among them, before it deletes the groups. A node with an entry that may name
-a group and is anything but a plain allow entry, and a store directory that
-is a link, refuse the uninstall before anything changes. The next install
-replaces the owner, the list and the label whatever the directory holds, and
-does not refuse the store for what it holds.
+directory whose list the install rewrites. The install's handover of the
+store gives each path in it, by its name, the entry a registered path has
+for the containers' capability, as it hands the path to the service, so that
+a path registered before the install is readable to a build in a container,
+as it is to a slot, which holds Users; a path of a store the service already
+keeps is given it too. A later step of the install that fails puts the
+owner, the list and the label back. An uninstall takes the groups' entries,
+the capability's and the label off the directory where it still has exactly
+what the install gave it, with or without the capability's entry, and hands
+the store back by replacing the service's entry with the user's on every
+node under the store's root, taking off every node the entries that allow
+the groups and the capability too, the registered paths' among them, before
+it deletes the groups. A node with an entry
+that may name a group and is anything but a plain allow entry, and a store
+directory that is a link, refuse the uninstall before anything changes. The
+next install replaces the owner, the list and the label whatever the
+directory holds, and does not refuse the store for what it holds.
+Both commands walk the store with `SeBackupPrivilege` and
+`SeRestorePrivilege` enabled on the process's token, which every open of a
+node uses through its backup intent, for the walk alone and put back as
+they were found. A build can close a tree to every account, the
+administrator who installs among them, with a protected list that grants its
+own account alone, and a tree closed so is opened, listed, handed over and
+handed back like any other. Each refusal the walk makes, of a link, of a
+file with a name outside the root and of a node the handover cannot carry, is
+made of the node once it is open, so it holds for a node opened that way. A
+token that does not hold a privilege is left as it is, and the walk goes on
+as its rights allow.
 The service checks for both before it logs a slot
 on, and refuses the build, saying the store was not handed to
 a service by `nova-nix daemon install`, where either is missing: an account
@@ -1072,15 +1387,61 @@ nova-nix release that keeps the lock beside the path and one that keeps it
 here do not exclude each other on a path, so a store is used by one or the
 other at a moment.
 
+### The directories on the way to the store
+
+A program in a build's container looks up each part of a path by listing the
+directory that holds it: bash in POSIX mode, make and a C runtime's `stat`
+call `FindFirstFileW` on every prefix of a path, and a container that may not
+list the directory fails the lookup, though the path itself is readable to
+it. The capability every build's container holds ([The
+container](#the-container)) is therefore given the right to list each
+directory on the way to the build directory, in an entry of its own that
+applies to the directory itself and nothing it holds: `FILE_LIST_DIRECTORY`,
+`FILE_READ_ATTRIBUTES` and `SYNCHRONIZE`, `0x100081`. It grants no right that
+changes a directory, which is why the check of a directory another account can
+change ([`securityDistrust`][access]) accepts it on every directory it
+reads. The directories are:
+
+- the drive's root and each directory above the store's root, which exist
+  before the install and are not otherwise changed: the install opens each,
+  without following a link, for reading and changing its access list, reads
+  the list, adds the entry after the entries it has where none already lets the
+  capability list it, and writes the list back through that handle, with the
+  kernel call that stores a list as given, so that nothing is passed to what
+  the directory holds and every entry and flag it had stays. A directory that
+  cannot be opened so, or is a link, refuses the install before anything
+  changes. The uninstall takes off the entry that is exactly the one the
+  install adds, from each, and no other entry, so the drive's root has the
+  list it had before the install, while the service that names the store is
+  still registered; an uninstall that names no store, with no service to
+  name one, does not know which directories those are, leaves the entries
+  and says so, whether or not it has any account to remove, as a run after
+  one that stopped once the service was deleted has none, and one that names
+  the store takes them off;
+- the root where it is not the store directory, and the state directory,
+  which the install gives the entry the same way once it has handed the store
+  over;
+- the store directory, in an entry of its own beside the capability's right
+  to create entries in it, since the check accepts the capability's grant on
+  that directory only as the create entry is written
+  ([The store directory](#the-store-directory));
+- the directory that holds the build directories, which the service makes with
+  the state directory's list and the capability's right to list it, and which
+  the install gives the entry where one is already there.
+
+The uninstall's hand back takes the capability's entries off every node under
+the root, those of the root, the state directory and the build directory
+among them.
+
 ### A build's new entries
 
 What a build creates in the store directory takes nothing from it, so it
 gets the default access list of the build's token, and what the build makes
 inside it gets the same. The service sets that default to full control for
-itself, SYSTEM and the build's logon session, and read control to its own
-list for OWNER RIGHTS ([The logon and the
-handover](#the-logon-and-the-handover)). No other slot is granted, and no
-other logon of the slot's account, so another build can neither read, add
+itself, SYSTEM, the build's logon session and, for a build in a container,
+the container, and read control to its own list for OWNER RIGHTS ([The logon
+and the handover](#the-logon-and-the-handover)). No other slot is granted,
+and no other logon of the slot's account, so another build can neither read, add
 to nor delete an output while it is built.
 
 A slot's build directory is the service's and the build's logon session's
@@ -1099,9 +1460,10 @@ before its entries. Each file and directory gets the read-only attribute
 and the store's modification time, and then each node, in one call through
 its handle, the service as its owner, a protected access list and an empty
 label list ([`validPathSddl`][access]). The list is full control for the
-service, SYSTEM and Administrators, read and execute for Users and
-each build group, and read-control alone for OWNER RIGHTS, which takes the place of
-the rights a node's owner otherwise holds whatever its list says. A
+service, SYSTEM and Administrators, read and execute for Users, each build
+group and, where there is a group, the capability every build's container
+holds, and read-control alone for OWNER RIGHTS, which takes the place of the
+rights a node's owner otherwise holds whatever its list says. A
 directory's entries pass down; a file's or a link's carry no inheritance
 flags, which Windows keeps on no such node. The empty label list takes away
 the Low label a node a slot at Low integrity made carries, which no other
@@ -1120,9 +1482,10 @@ requires every node to be the slot's: the slot owns it, whatever its number
 of names, and no entry of its access list grants a right that changes it
 (writing, appending, deleting, changing the list or the owner, in an entry
 that applies to the node or that it passes down) to an account but the
-build's logon session, the service, SYSTEM and Administrators, so an entry
-that names the slot's own account, or `OWNER RIGHTS`, which stands for it,
-fails where it grants such a right. The entry `CREATOR OWNER` grants
+build's logon session, its container where it runs in one, the service,
+SYSTEM and Administrators, so an entry that names the slot's own account,
+or `OWNER RIGHTS`, which stands for it, fails where it grants such a right.
+The entry `CREATOR OWNER` grants
 another account nothing and is not counted, and the `OWNER RIGHTS` entry
 the token's default list gives, to read the list, grants no such right.
 The node's owner holds the right to rewrite its list unless an entry for
@@ -1147,7 +1510,8 @@ that gives a node a list granting a group write, as a POSIX emulation's
 The service takes a node through the access the build's default list
 gives it, and holds no take-ownership or restore privilege. A build can
 lock its output against it by giving a node a list that grants the slot
-alone. The service then cannot list it, and registration fails, naming
+alone, and clearing the path moves such a tree aside ([A tree a slot
+controls](#a-tree-a-slot-controls)). The service then cannot list it, and registration fails, naming
 the node, rather than passing it over with the access its build gave it.
 The slot that owns the output can still remove it, and the design has
 the service remove it as that slot. Holding `SeTakeOwnershipPrivilege`
@@ -1218,27 +1582,6 @@ slot](#who-builds-as-a-slot)). An install makes:
   covers the directory itself: a subdirectory of ProgramData, of
   `Windows\Temp` or of Public keeps the right to create that it inherited
   for Users from that directory, which a slot holds through Users.
-- **Two entries that deny each group the machine's COM limits**, one ahead of
-  every entry that allows in the list of each of the values `MachineLaunchRestriction` and
-  `MachineAccessRestriction` under `HKLM\SOFTWARE\Microsoft\Ole`. COM
-  checks these two lists before the access list of any server it starts or
-  calls, so an entry that denies a group every right in them refuses that
-  group WMI's `Win32_Process.Create`, which is what the entry is for; the
-  checks show a process of the account at the Medium integrity level
-  connect to WMI through COM without it and be refused with it in place, and
-  a slot's own token refused by WMI itself
-  ([Starting a process outside the job](#starting-a-process-outside-the-job)).
-  The entry denies every right a limit knows: `0x1F`
-  (execute, local and remote execute, local and remote activation) in the
-  launch limit and `0x07` (execute, local and remote execute) in the access
-  limit. Every other byte of a
-  value is kept: the entry is inserted at the start of the list and the
-  offsets of the parts behind it move with it, so removing it again gives
-  back the bytes that were there. A value that is absent is refused: the
-  install writes no limit of its own. An entry for the
-  group that is already in the list is moved to the head of it, which an
-  uninstall removes and an undo of the install does not. The uninstall
-  removes only an entry that denies the group exactly these rights.
 - **Twelve filters in the Windows Filtering Platform**, a permit and a block
   at each of six layers, which stop the sockets of `nixbld` ([The network
   rule](#the-network-rule)). They are added after the group's entries and
@@ -1273,13 +1616,12 @@ slot](#who-builds-as-a-slot)). An install makes:
   `nova-nix daemon uninstall` removes it.
 
 An install also gives back the slots a build set aside ([A slot set
-aside](#a-slot-set-aside)), which is no change to the machine to undo. The
-service checks the two limits and the policy key itself, when it starts and
-before it logs a slot on, and builds as a slot only where the group's entry
-denies it in both, behind no entry that allows, and no policy sets either
-([Starting a process outside the job](#starting-a-process-outside-the-job)).
-It reads the network rule's filters the same way before it logs a slot of
-`nixbld` on ([The network rule](#the-network-rule)).
+aside](#a-slot-set-aside)), which is no change to the machine to undo. An
+install changes nothing in the machine's COM limits, which refuse a build's
+container COM as Windows sets them ([Starting a process outside the
+job](#starting-a-process-outside-the-job)). The service reads the network
+rule's filters before it logs a slot of `nixbld` on ([The network
+rule](#the-network-rule)).
 
 Everything that refuses is found before the first change, and a step that
 fails undoes itself and each step before it, the last first, and the failure
@@ -1289,14 +1631,7 @@ administrators could change it, as the service runs every builder through it;
 on a Windows build older than 17763, that of Windows 10 version 1809 and
 Windows Server 2019, the first whose rename and deletion can replace and
 remove a read-only file with its attribute left as it is; on a domain
-controller, whose accounts are the domain's; where Group Policy sets
-`MachineLaunchRestriction` or `MachineAccessRestriction` under
-`HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DCOM`, which COM reads in place
-of the value under `Ole`, so that an entry there would deny the group
-nothing; where a value under `Ole` is absent, or is not a security
-descriptor COM can use (a value of another type, a null or missing access
-list, an entry that does not hold `COM_RIGHTS_EXECUTE`, or the old format of
-entries, which holds that right alone and cannot be mixed with the new); where
+controller, whose accounts are the domain's; where
 the Base Filtering Engine, through which the filters are added, cannot be
 asked, who may open the socket driver cannot be read where the filters are to
 be added, or an object under the rule's keys is not what an install makes; and
@@ -1315,8 +1650,8 @@ finds by the SID the service's name gives, so that it does so where the
 service is already gone, and before the store is handed back and before any
 part that confines a slot is removed. The account is the one that SID names,
 which no uninstall deletes. It then hands the store back, and then removes,
-for each pool, the entries, the COM entries, the accounts, the filters of the
-network rule and the rights, and last the groups, and leaves a group or an
+for each pool, the entries, the accounts, the filters of the network rule
+and the rights, and last the groups, and leaves a group or an
 account of these names that nova-nix did not make. It is refused where the
 Base Filtering Engine cannot be asked and the group `nixbld` or an account of
 it is nova-nix's, since the filters are removed through it. It is refused too
@@ -1346,7 +1681,10 @@ a member of `nixfod`, which no filter names ([The pool](#the-pool)). The
 install adds the filters ([The build accounts the install
 makes](#the-build-accounts-the-install-makes)) and the uninstall removes
 them. What the filters do is stop the build's own sockets: they cannot bind,
-connect, accept or receive. What they do not stop is under [What is
+connect, accept or receive. A sandboxed build's container has no socket at
+all unless it is fixed-output ([The container](#the-container)), so the
+filters are the rule for a build in no container and a second layer for one
+in a container. What they do not stop is under [What is
 open](#what-is-open).
 
 There are two filters at each of the six layers where the system authorises
@@ -1418,8 +1756,8 @@ the engine cannot be asked, it is refused if the group or an account of it is
 nova-nix's, and goes on otherwise.
 
 The service never modifies the engine. It opens it as itself and reads each
-object by its key, at start and before it logs a slot of `nixbld` on, as it
-reads the machine's COM limits, and refuses a build that is not fixed-output,
+object by its key, at start and before it logs a slot of `nixbld` on, and
+refuses a build that is not fixed-output,
 saying why, where a part of the rule is missing or was changed, where a
 filter names another group or allows other principals than the driver does
 now, where the provider is disabled or the sub-layer is not as an install
@@ -1475,8 +1813,9 @@ Rejected:
 - **A single block per layer on the group.** A restricted token in which the
   group is deny-only does not match a filter that allows the group, so the
   process it was made for would not be blocked.
-- **An AppContainer**, which denies the network unless a capability grants
-  it, but runs no TinyCC image ([Why build accounts](#why-build-accounts)).
+- **An AppContainer alone**, which denies the network unless a capability
+  grants it, and so holds a sandboxed build ([The container](#the-container)),
+  but not a build in no container, which the rule holds too.
 
 ## What is open
 
@@ -1489,11 +1828,11 @@ are open in it:
   a symbolic link.** A fetch that is not unpacked and `builtin:buildenv` run
   there for every client the service serves, one it does not trust
   included, and so do `builtin:unpack`, `builtin:fetchzip` and a fetch that
-  unpacks, which decode what a client supplies, for a client it trusts. A
-  flaw in one of them would run with `SeAssignPrimaryTokenPrivilege` and
-  `SeIncreaseQuotaPrivilege`, and with `SeCreateSymbolicLinkPrivilege`, which
-  creates a link wherever the service may write. Running a builtin as a slot
-  is the planned remedy.
+  unpacks, which decode what a client supplies, for a client it trusts; a
+  client it does not trust is refused those. A flaw in one of them would
+  run with `SeAssignPrimaryTokenPrivilege` and `SeIncreaseQuotaPrivilege`,
+  and with `SeCreateSymbolicLinkPrivilege`, which creates a link wherever
+  the service may write. Running a builtin as a slot is the planned remedy.
 
 - **The console host of a build runs as the service.** `conhost.exe`
   starts as the account that owns the console, the helper's, which is the
@@ -1509,6 +1848,14 @@ are open in it:
   can be enabled by any code that runs in the process, so a flaw in that host
   would still let its code enable them.
 
+- **A running build can deny another derivation's output path.** The
+  service moves a tree it finds at an output's path aside before it builds
+  there, but a build that runs while that derivation is built can make the
+  entry again after the move, or hold it open without sharing delete, so
+  that the service's move or the registration of the output fails and the
+  derivation's build fails with it. The owner check refuses a tree that is
+  not the service's, so nothing the build makes there is used, and the
+  denial lasts as long as the build does.
 - **A holder of an oplock can hold the service up for the bound, as often
   as it has nodes to hold.** Any local account can request a read-handle
   oplock on a store file, since store files are readable by everyone, and
@@ -1529,17 +1876,19 @@ are open in it:
   survivor fails the build before its outputs are scanned ([A slot set
   aside](#a-slot-set-aside)), so the stall is possible only for a holder
   those checks miss.
-- **A build can send data out and take data in through name resolution.**
-  The filters do not stop it: the DNS Client service resolves a name as
-  itself, so a build that is not fixed-output reaches the machine's resolver
-  through it, and a name it asks for goes to the network. A build can send
-  data out in the names, and the answers carry data back, in the text
-  records and in the addresses. A check asserts that a name resolves from a
-  slot, so that a change in what is open shows.
-- **The system acts for a build in a few ways that are not a socket of its
-  own.** The WebClient service reaches a server for WebDAV, where it runs,
-  and the WinHTTP proxy auto-discovery service fetches a script for a caller
-  that asks. A check asserts that a file read over SMB from the loopback
+- **A build in no container can send data out and take data in through
+  name resolution.** The filters do not stop it: the DNS Client service
+  resolves a name as itself, so a build that is not fixed-output reaches the
+  machine's resolver through it, and a name it asks for goes to the network.
+  A build can send data out in the names, and the answers carry data back,
+  in the text records and in the addresses. A check asserts that a name
+  resolves from a slot in no container, so that a change in what is open
+  shows, and another that a build in a container resolves none.
+- **The system acts for a build in no container in a few ways that are not
+  a socket of its own.** The WebClient service reaches a server for WebDAV,
+  where it runs, and the WinHTTP proxy auto-discovery service fetches a
+  script for a caller that asks; the service's port is closed to a
+  container, which a measurement showed and no check does. A check asserts that a file read over SMB from the loopback
   address is refused to a slot of either pool, as network access denied. The
   rule is not what refuses it, since a slot of `nixfod` is refused alike.
   What does is not shown: the denied network logon right an install gives
@@ -1552,7 +1901,8 @@ are open in it:
   build that is not.** The filters see sockets, and a named pipe in the
   session of the service or a Unix domain socket between two accounts is not
   one, so a slot of `nixfod` that has the network can relay it for a slot of
-  `nixbld`.
+  `nixbld`. Whether two containers can reach each other's pipes is not
+  measured.
 - **The filters decide within their own sub-layer.** Its weight is the
   highest a sub-layer has, so a hard permit of a sub-layer evaluated before it
   cannot win, and a sub-layer of the same weight, which another product may
@@ -1580,27 +1930,34 @@ are open in it:
   account's. That it tells a session an S4U task or Secondary Logon makes
   the same way has not been seen: the Low token refuses a slot making one,
   so no check meets it.
-- **A build can lock any slot's account out.** A slot's process can log on
-  to any slot's account with a wrong password, which counts against the
-  machine's lockout threshold where it sets one. The service passes over a
-  slot whose account is locked out when a build is to take it, and a build
-  already running as a slot whose account is locked out fails at its second
-  logon, which asks about the account's other sessions, naming the logon
-  that failed, and the slot stays in the pool.
+- **A build in no container can lock any slot's account out.** A slot's
+  process outside a container can log on to any slot's account with a wrong
+  password, which counts against the machine's lockout threshold where it
+  sets one; a container refuses it ([The container](#the-container)), so
+  this is open only for a build in no container: under `sandbox = false`,
+  which the machine's own configuration sets for every client and a client
+  the daemon trusts sets for its own builds, or under `relaxed` for a build of
+  a client the daemon trusts that is fixed-output or sets `__noChroot`. A
+  client the daemon does not trust cannot send `sandbox`, and `relaxed` reads
+  as `true` for its builds, so only the machine's `sandbox = false` puts one
+  in none. The service passes over a slot whose account is locked out when
+  a build is to take it, and a build already running as a slot whose
+  account is locked out fails at its second logon, which asks about the
+  account's other sessions, naming the logon that failed, and the slot
+  stays in the pool.
+- **A store handed to the service without the containers' grants lacks
+  what a container needs until `nova-nix daemon install` is run again.**
+  Its directory lacks the capability's grant to create, which the service
+  refuses a build for, and its paths the capability's grant to read; the
+  install gives both.
 
-Not built: the daemon's serving a client it does not trust a program or a
-builtin that decodes data the client supplies, which it refuses on Windows
-whatever its builds run as; the probe that the service and its slots are
-there; and a build of nova-pkgs in the sandbox.
+Not built: a builtin that decodes data a client supplies, run as a slot for
+a client the daemon does not trust, which the service refuses; the probe
+that the service and its slots are there; and a build of nova-pkgs in the
+sandbox.
 
 Not designed:
 
-- **A Group Policy that sets the COM limits while a build runs.** COM reads
-  the policy's value in place of the one under `Ole`, which holds no entry
-  for the group. The service reads the limits and the policy key when it
-  starts and before each slot's logon, and refuses the build then, so a
-  policy that appears while a build runs is seen at the next logon and not
-  before.
 - **A group deleted by hand.** The uninstall finds each group by name, so if
   an administrator deleted `nixbld` or `nixfod` by hand, its deny entries and
   rights stay on the unresolvable SID, and the filters of the network rule
@@ -1637,15 +1994,26 @@ Not yet shown, among others:
   checks try WMI, DCOM, the Task Scheduler and Secondary Logon, and none
   tries BITS
   ([Starting a process outside the job](#starting-a-process-outside-the-job));
-- that DCOM is refused for the entry in the COM limits and not for its
-  network logon, which the checks' accounts, holding no denied network logon
-  right, cannot tell;
-- that a named object or a pipe a build makes is out of reach of a
-  concurrent build: slots share session 0's namespace for named objects and
-  pipes, so one a tool creates with a permissive access list is reachable by
-  a concurrent build, whatever the Low token refuses, and no check makes
-  one;
-- why a new console fails under a build token;
+- that DCOM is refused a build in no container for its network logon,
+  which the checks' accounts, holding no denied network logon right, cannot
+  show;
+- that a pipe a build makes is out of reach of a concurrent build: builds
+  in no container share session 0's namespace for named objects and pipes,
+  so one a tool creates with a permissive access list is reachable by a
+  concurrent build, whatever the Low token refuses; a named object a build
+  in a container makes is its container's alone, which a check shows, and
+  no check makes a pipe;
+- that a build's tools need the pseudoconsole, and not merely a console of
+  their own, to run;
+- that the check of the builder's token, which reads a token security
+  attribute and not a flag, reads a less privileged container's token on a
+  Windows build older than 26100, the one the checks ran on, back to the
+  build 17763 the install accepts;
+- that a container is refused every named object of the system's, which no
+  check tries, and a named object of any kind but an event;
+- that a container with `internetClient` reaches a private address on a
+  machine joined to a domain or one whose network is classed as private,
+  which no check has been run on;
 - that the user's processes at Medium integrity are refused by their
   access lists, since the process CI's checks try runs elevated, at High
   integrity, which refuses a build before its access list does;
@@ -1660,6 +2028,9 @@ Not yet shown, among others:
   untried.
 
 [access]: ../../src/Nix/Store/Access.hs
+[devices]: ../../src/Nix/Builder/Devices.hs
+[build-user]: ../../src/Nix/Builder/BuildUser.hs
+[slots]: ../../cbits/nn_build_slots.c
 [build-accounts]: ../../src/Nix/Daemon/BuildAccounts.hs
 [admin]: ../../cbits/nn_service_admin.h
 [builder]: ../../src/Nix/Builder.hs

@@ -212,16 +212,20 @@ exceptions noted below.
   filters.
 - On Windows the network follows the derivation's kind alone: a fixed-output
   build runs as a build account of the group `nixfod`, which is not filtered,
-  and any other build as one of `nixbld`, which is. Upstream gives the network
-  to a build under `sandbox = false`, to one relaxed with `__noChroot` and to
-  an `__impure` one as well, which on Windows get none. The difference fails
-  closed: no build is given a network that upstream withholds.
+  and its container, where it runs in one, holds `internetClient`; any other
+  build runs as one of `nixbld`, which is filtered, and its container holds
+  no network capability. Upstream gives the network to a build under
+  `sandbox = false`, to one relaxed with `__noChroot` and to an `__impure`
+  one as well, which on Windows get none. The difference fails closed: no
+  build is given a network that upstream withholds.
 - A daemon on Windows ignores a client's `build-users-group`, trusted or not,
   and warns of it. Upstream's daemon applies a trusted client's, which would
   let a client change who builds.
-- The daemon runs no program, and no builtin that decodes data the client
-  supplies, for a client `trusted-users` does not name. Upstream's daemon
-  builds for every client it admits. The [command-line reference](https://novavero.ai/docs/nova-nix/cli)
+- A daemon that builds as itself runs no program for a client
+  `trusted-users` does not name, and no daemon runs a builtin that decodes
+  data the client supplies for one, since a builtin runs in the daemon's
+  own process. Upstream's daemon builds for every client it admits, as the
+  Windows service does a program, which it builds as a build account. The [command-line reference](https://novavero.ai/docs/nova-nix/cli)
   says what such a client is served.
 - A Windows service that holds the privileges that start a process as another
   account runs no program for any client, one it trusts included, where its
@@ -342,7 +346,8 @@ Upstream passes none and leaves the transports to git's defaults.
 ### What nova-nix does not implement
 
 - Flakes, `nix-shell` and `nix-env`, and `builtins.fetchMercurial`.
-- A sandbox on Windows, and on macOS unless `sandbox = true`.
+- A sandbox on Windows for a process that cannot start a build as another
+  account, and on macOS unless `sandbox = true`.
 - The system call filter on Linux for processors other than x86, ARM and
   64-bit RISC-V. A build there is refused unless `filter-syscalls` is off.
 - A URL as a target. A target is a file, a directory, a `<NAME>` the search
