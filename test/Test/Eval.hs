@@ -111,6 +111,7 @@ module Test.Eval
     testFetchGitPins,
     testFetchGitIndexNames,
     testFetchGitCommitTime,
+    testFetchGitClones,
     testFetchGitWorkTrees,
     testGitWorkTreeRules,
     testPathInterp,
@@ -118,7 +119,7 @@ module Test.Eval
     testScratchDirs,
     deepScratchChildFlag,
     deepScratchChild,
-    testRunProcessDescriptors,
+    testRunProgramDescriptors,
     testRealiseContext,
     testRealiseContextIO,
     testEnsureStorePathIO,
@@ -234,6 +235,7 @@ import Foreign.Ptr (Ptr, WordPtr, castPtr, nullPtr, ptrToWordPtr)
 import Foreign.Storable (peekElemOff)
 import GHC.IO.Encoding (char8, getLocaleEncoding, setLocaleEncoding)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
+import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import HttpFixture
   ( FixtureRequest (..),
     Reply (..),
@@ -285,10 +287,12 @@ import Nix.Eval
     evaluated,
     fetchCacheKey,
     force,
+    gitFetchUrl,
     gitRemote,
     gitRemoteText,
     gitUrlAttribute,
     listedBuiltins,
+    lsRemoteHead,
     mkStr,
     readThunkValue,
     runPureEval,
@@ -448,6 +452,8 @@ import Nix.Eval.Symbol (Symbol (..), symbolCount, symbolIntern, symbolText)
 import Nix.Eval.Types
   ( AttrSet (..),
     Env (..),
+    ErrorStream (..),
+    InputStream (..),
     Pending (..),
     ProgramResult (..),
     ProgramRun (..),
@@ -468,6 +474,7 @@ import Nix.Eval.Types
     mkThunkBc,
     newEnv,
     newScopeEnv,
+    programEnvironment,
     pushLazyWithScope,
     raiseKeptFailure,
     readComputed,
@@ -572,7 +579,7 @@ import qualified System.Directory.OsPath as OsDir
 import System.Environment (getExecutablePath, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (dropDrive, makeRelative, takeDirectory, takeFileName, (</>))
-import System.IO (hClose)
+import System.IO (IOMode (WriteMode), hClose, hFlush, stderr, withFile)
 import System.IO.Error (isDoesNotExistError)
 import qualified System.Info as SI
 import qualified System.OsPath as OP
@@ -11929,7 +11936,7 @@ testFetchGitPins = do
         -- counts none.  A linked work tree, which holds a .git file in
         -- place of a directory, is no bare repository either.
         runTestM "fetchGit takes a work tree's lastModified and revCount over given ones" $ do
-          _ <- fixtureGit repoDir ["worktree", "add", "--quiet", "--detach", linkedDir]
+          _ <- fixtureGit repoDir ["worktree", "add", "--quiet", "--detach", "--", linkedDir]
           let facts dir extra = factsAt dir extra ["lastModified", "revCount"]
               givenOver dir = do
                 own <- facts dir ""
@@ -11948,7 +11955,7 @@ testFetchGitPins = do
         -- neither a ref nor a revision reads a commit, whose lastModified
         -- and revCount the call gives.
         runTestM "fetchGit takes a given lastModified and revCount for a bare repository" $ do
-          _ <- fixtureGit tmpBase ["clone", "--quiet", "--bare", repoDir, bareDir]
+          _ <- fixtureGit tmpBase ["clone", "--quiet", "--bare", "--", repoDir, bareDir]
           outcome <- factsAt bareDir "lastModified = 5; revCount = 7; " ["lastModified", "revCount"]
           pure (assertEqual "given" (Right [("lastModified", VInt 5), ("revCount", VInt 7)]) outcome),
         -- exportIgnore is the git scheme's own.  Nothing in the fixture
@@ -12005,6 +12012,322 @@ testFetchGitPins = do
   forceRemoveIfExists repoDir
   forceRemoveIfExists bareDir
   forceRemoveIfExists linkedDir
+  forceRemoveIfExists cacheHome
+  pure results
+
+-- | Run an action with this process's standard error, the descriptor a
+-- program it starts is handed among it, going to the file given, and put
+-- back after.
+withStandardErrorTo :: FilePath -> IO a -> IO a
+withStandardErrorTo file action = do
+  hFlush stderr
+  saved <- hDuplicate stderr
+  withFile file WriteMode $ \captured ->
+    (hDuplicateTo captured stderr *> action)
+      `finally` (hFlush stderr *> hDuplicateTo saved stderr *> hClose saved)
+
+-- | A commit fetched through a clone, as fetchGit fetches one a ref or a
+-- revision names, or the HEAD of a bare repository: the commit is read
+-- from the repository handed whatever git's variables name, and no other
+-- repository changes; git reads the clone as upstream's git library reads
+-- a repository; and a commit of a bare repository or a remote is fetched
+-- as upstream fetches one.
+testFetchGitClones :: IO [Bool]
+testFetchGitClones = do
+  putStrLn "eval/fetchgit-clones"
+  tmpBase <- getTemporaryDirectory
+  let tmpStore = tmpBase </> "nova-nix-test-clones-store"
+      scenarios = tmpBase </> "nova-nix-test-clones"
+      cacheHome = tmpBase </> "nova-nix-test-clones-cache"
+      storeDir = StoreDir tmpStore
+      nixEscape = T.concatMap (\c -> if c == '\\' then "\\\\" else T.singleton c) . T.pack
+      fileUrl dir = bytesText (Url.renderUrl (Url.ParsedUrl "file" (Just Url.emptyAuthority) (Url.pathToUrlPath hostPathRules (TE.encodeUtf8 (T.pack dir))) Map.empty ""))
+      -- A repository of a test's own, one commit for each file given.
+      scenario name files = do
+        let dir = scenarios </> name
+        _ <- makeGitFixture dir files
+        pure dir
+      -- A fetch's revision and where the tree it stored is.
+      fetchedAt url extra = do
+        outcome <- evalNixIOStore storeDir tmpBase ("builtins.fetchGit { url = \"" <> url <> "\"; " <> extra <> "}")
+        case outcome of
+          Left err -> pure (Left err)
+          Right val ->
+            fetchGitFields val ["rev", "outPath"] <&> \case
+              [("rev", VStr rev _), ("outPath", out)] | Just sp <- fetchedStorePath out -> Right (bytesText rev, storePathToFilePath storeDir sp)
+              other -> Left ("no store path: " <> T.pack (show other))
+      -- A fetch's revision and the tree it stored, with what is read of
+      -- each name below the tree's top.
+      fetchedWith url extra readNode =
+        fetchedAt url extra
+          >>= traverse
+            ( \(rev, tree) -> do
+                names <- sort <$> Dir.listDirectory tree
+                (rev,) <$> traverse (\name -> (,) name <$> readNode (tree </> name)) names
+            )
+      contentOf node = bytesText <$> BS.readFile node
+      -- A fetch's value, or why it failed, and the warnings it told.
+      toldAt url extra = do
+        told <- newIORef []
+        let logger = textLogger (\_ message -> modifyIORef' told (message :)) (const (pure ()))
+        st <- newEvalStateWith logger unrestrictedPolicy [] (testSessionStore storeDir) storeDir tmpBase
+        answer <- evalNixIOIn st tmpBase ("builtins.fetchGit { url = \"" <> url <> "\"; " <> extra <> "}")
+        warnings <- reverse . filter ("warning: " `T.isPrefixOf`) <$> readIORef told
+        pure (answer, warnings)
+      -- A repository with a commit on its default branch and another on
+      -- side, and a bare clone of it under the name given: the bare
+      -- clone's path, and the tips of the default branch and of side.
+      bareRemote name = do
+        dir <- scenario name [("a.txt", "one\n")]
+        defaultTip <- fixtureGit dir ["rev-parse", "HEAD"]
+        _ <- fixtureGit dir ["checkout", "--quiet", "-b", "side"]
+        BS.writeFile (dir </> "b.txt") "two\n"
+        _ <- fixtureGit dir ["add", "--", "b.txt"]
+        _ <- fixtureGit dir ["commit", "--quiet", "-m", "side"]
+        sideTip <- fixtureGit dir ["rev-parse", "HEAD"]
+        _ <- fixtureGit dir ["checkout", "--quiet", "-"]
+        let bare = scenarios </> (name <> ".git")
+        _ <- fixtureGit scenarios ["clone", "--quiet", "--bare", "--", dir, bare]
+        pure (bare, defaultTip, sideTip)
+      -- What a fetch wrote to standard error, by line, with its outcome.
+      shownWhile name fetch = do
+        let shown = scenarios </> (name <> ".stderr")
+        outcome <- withStandardErrorTo shown fetch
+        written <- BS8.splitWith (\c -> c == '\n' || c == '\r') <$> BS.readFile shown
+        pure (outcome, written)
+      -- git's configuration, as git's variables give it, naming a
+      -- repository among the scenarios by an https URL of no host.
+      underAlias action =
+        withEnvVar "GIT_CONFIG_COUNT" "1"
+          $ withEnvVar "GIT_CONFIG_KEY_0" ("url." <> T.unpack (fileUrl scenarios) <> "/.insteadOf")
+          $ withEnvVar "GIT_CONFIG_VALUE_0" "https://nova-nix.invalid/" action
+      revOf = fmap fst
+  forceRemoveIfExists tmpStore
+  forceRemoveIfExists scenarios
+  forceRemoveIfExists cacheHome
+  savedCacheHome <- lookupEnv "XDG_CACHE_HOME"
+  setEnv "XDG_CACHE_HOME" cacheHome
+  results <-
+    sequence
+      [ -- An index file or a git directory this process's environment
+        -- names, as git names them to a hook it runs, is neither read nor
+        -- written in place of the clone's: each fetch reads the commit of
+        -- the repository it is handed, and the other repository keeps its
+        -- HEAD, its remotes and its index.
+        runTestM "fetchGit clones the repository it is handed whatever git's variables name, and leaves another as it was" $ do
+          dir <- scenario "environment" [("a.txt", "one\n")]
+          tip <- fixtureGit dir ["rev-parse", "HEAD"]
+          branch <- fixtureGit dir ["rev-parse", "--abbrev-ref", "HEAD"]
+          let bare = scenarios </> "environment.git"
+          _ <- fixtureGit scenarios ["clone", "--quiet", "--bare", "--", dir, bare]
+          other <- scenario "environment-other" [("b.txt", "two\n")]
+          let -- A ref and a revision of the repository by its path, a ref
+              -- by its file URL, and the HEAD of a bare clone of it, each
+              -- under a name of the run's own, so that none is answered
+              -- from what an earlier fetch remembered.
+              fetches run =
+                traverse
+                  (\(url, extra) -> fetchedWith url (extra <> "name = \"" <> run <> "\"; ") contentOf)
+                  [ (nixEscape dir, "ref = \"" <> branch <> "\"; "),
+                    (nixEscape dir, "rev = \"" <> tip <> "\"; "),
+                    (fileUrl dir, "ref = \"" <> branch <> "\"; "),
+                    (nixEscape bare, "")
+                  ]
+              standing = traverse (fixtureGit other) [["rev-parse", "HEAD"], ["remote"], ["status", "--porcelain"]]
+          before <- standing
+          withDir <- withEnvVar "GIT_DIR" (other </> ".git") (fetches "git-dir")
+          withIndex <- withEnvVar "GIT_INDEX_FILE" (other </> ".git" </> "index") (fetches "index-file")
+          after <- standing
+          let expected = replicate 4 (Right (tip, [("a.txt", "one\n")]))
+          pure $
+            assertEqual "a git directory" expected withDir
+              `andThen` assertEqual "an index file" expected withIndex
+              `andThen` assertEqual "the other repository" before after,
+        -- No program the configuration names runs as git reads the
+        -- clone's index, as upstream's git library, which reads the
+        -- commit where it is, runs none: a file system monitor, which git
+        -- starts for every read of the index, is none.
+        runTestM "fetchGit runs no file system monitor the global configuration names through a clone" $ do
+          dir <- scenario "fsmonitor" [("a.txt", "one\n")]
+          tip <- fixtureGit dir ["rev-parse", "HEAD"]
+          let marker = scenarios </> "fsmonitor-ran"
+              hook = scenarios </> "fsmonitor-hook"
+              global = scenarios </> "fsmonitor.gitconfig"
+              forwardSlashes = T.replace "\\" "/" . T.pack
+          BS.writeFile hook (TE.encodeUtf8 ("#!/bin/sh\ntouch '" <> forwardSlashes marker <> "'\nexit 1\n"))
+          Dir.getPermissions hook >>= Dir.setPermissions hook . Dir.setOwnerExecutable True
+          BS.writeFile global (TE.encodeUtf8 ("[core]\n\tfsmonitor = " <> forwardSlashes hook <> "\n"))
+          outcome <- withEnvVar "GIT_CONFIG_GLOBAL" global (fetchedWith (nixEscape dir) ("rev = \"" <> tip <> "\"; name = \"fsmonitor\"; ") contentOf)
+          ran <- Dir.doesFileExist marker
+          pure $
+            assertEqual "fetched" (Right (tip, [("a.txt", "one\n")])) outcome
+              `andThen` assertEqual "the monitor ran" False ran,
+        -- A commit of a bare repository is fetched as upstream fetches
+        -- one, by git run with its standard error this process's: what
+        -- the remote reports of its objects, the URL git fetches from and
+        -- the branch it writes reach whoever runs the evaluation.  POSIX
+        -- only: a Windows child is handed the process's standard handle,
+        -- which moving the C runtime's descriptor does not move.
+        if SI.os == "mingw32"
+          then runTest "fetchGit of a bare repository shows git's progress on standard error (skipped: POSIX only)" Pass
+          else runTestM "fetchGit of a bare repository shows git's progress on standard error" $ do
+            dir <- scenario "progress" [("a.txt", "one\n")]
+            tip <- fixtureGit dir ["rev-parse", "HEAD"]
+            branch <- fixtureGit dir ["rev-parse", "--abbrev-ref", "HEAD"]
+            let bare = scenarios </> "progress.git"
+                shown = scenarios </> "progress.stderr"
+            _ <- fixtureGit scenarios ["clone", "--quiet", "--bare", "--", dir, bare]
+            outcome <- withStandardErrorTo shown (fetchedWith (nixEscape bare) "" contentOf)
+            written <- BS8.splitWith (\c -> c == '\n' || c == '\r') <$> BS.readFile shown
+            let wrote line = TE.encodeUtf8 line `elem` written
+                -- git names a repository without its .git.
+                from = "From " <> fileUrl (scenarios </> "progress")
+            pure $
+              assertEqual "fetched" (Right (tip, [("a.txt", "one\n")])) outcome
+                `andThen` assertEqual "the remote's report" True (any ("remote: " `BS.isPrefixOf`) written)
+                `andThen` assertEqual ("a line " <> from) True (wrote from)
+                `andThen` assertEqual
+                  "the branch written"
+                  True
+                  (any (\line -> " * [new branch]" `BS.isPrefixOf` line && TE.encodeUtf8 ("-> " <> branch) `BS.isSuffixOf` line) written),
+        -- A commit of a bare repository reaches the clone by the refspec
+        -- upstream fetches: a pinned revision into a ref of upstream's
+        -- own, a named ref into the same ref, every ref under allRefs,
+        -- and one commit deep under shallow.
+        runTestM "fetchGit fetches a bare repository's commit by the refspec upstream fetches" $ do
+          (bare, _, sideTip) <- bareRemote "refspecs"
+          let url = nixEscape bare
+              wrote written suffix = any (TE.encodeUtf8 suffix `BS.isSuffixOf`) written
+          (pinned, pinnedShown) <- shownWhile "refspecs-pinned" (fetchedAt url ("rev = \"" <> sideTip <> "\"; "))
+          (named, namedShown) <- shownWhile "refspecs-named" (fetchedAt url "ref = \"side\"; name = \"named\"; ")
+          (every, everyShown) <- shownWhile "refspecs-every" (fetchedAt url "ref = \"side\"; allRefs = true; name = \"every\"; ")
+          (shallow, _) <- shownWhile "refspecs-shallow" (evalNixIOStore storeDir tmpBase ("(builtins.fetchGit { url = \"" <> url <> "\"; ref = \"side\"; shallow = true; name = \"shallow\"; }).revCount"))
+          pure $
+            assertEqual "a pinned revision" (Right sideTip, True) (revOf pinned, wrote pinnedShown ("-> refs/__nix_internal_fetchers_48ae34d6b380c5ec__/tip-" <> T.take 2 sideTip))
+              `andThen` assertEqual "a named ref" (Right sideTip, True) (revOf named, wrote namedShown "-> side")
+              `andThen` assertEqual "every ref" (Right sideTip, True) (revOf every, wrote everyShown "-> side" && length (filter (" * [new branch]" `BS.isPrefixOf`) everyShown) >= 2)
+              `andThen` assertEqual "shallow" (Right (VInt 0)) shallow,
+        -- A fetch git fails is refused as upstream refuses it, naming the
+        -- URL git was handed.
+        runTestM "fetchGit refuses a bare repository's fetch git fails as upstream does" $ do
+          (bare, _, _) <- bareRemote "refused"
+          (outcome, _) <- shownWhile "refused" (fetchedAt (nixEscape bare) "ref = \"no-such-branch\"; ")
+          pure $ case outcome of
+            Left err
+              | ("Failed to fetch git repository '" <> fileUrl bare <> "'") `T.isInfixOf` err -> Pass
+              | otherwise -> Fail err
+            Right _ -> Fail "fetched",
+        -- Where git reports no ref a bare repository's HEAD names, master
+        -- is fetched, under upstream's warning; where it names a branch
+        -- whose name holds a byte past ASCII that white space would take,
+        -- that branch is.
+        runTestM "fetchGit fetches the branch a bare repository's HEAD names, and master under a warning where git reports none" $ do
+          (dangling, _, masterTip) <- bareRemote "dangling"
+          _ <- fixtureGit dangling ["symbolic-ref", "HEAD", "refs/heads/missing"]
+          _ <- fixtureGit dangling ["update-ref", "refs/heads/master", T.unpack masterTip]
+          (fallback, fallbackWarnings) <- toldAt (nixEscape dangling) ""
+          fallbackRev <- either (pure . Left) (\val -> Right <$> fetchGitFields val ["rev"]) fallback
+          (accented, _, sideTip) <- bareRemote "accented"
+          root <- OP.encodeFS accented
+          let branchName = "voil\195\160"
+          placed <- case hostPathFromBytes branchName of
+            Nothing -> pure False
+            Just named -> do
+              Dir.createDirectoryIfMissing True (accented </> "refs" </> "heads")
+              BS.writeFile (accented </> "refs" </> "heads" </> "placed") (TE.encodeUtf8 sideTip <> "\n")
+              moved <- try (OsDir.renameFile (root OP.</> asciiPath "refs" OP.</> asciiPath "heads" OP.</> asciiPath "placed") (root OP.</> asciiPath "refs" OP.</> asciiPath "heads" OP.</> named)) :: IO (Either IOException ())
+              pure (isRight moved)
+          BS.writeFile (accented </> "HEAD") ("ref: refs/heads/" <> branchName <> "\n")
+          (headed, headedWarnings) <- toldAt (nixEscape accented) ""
+          headedRev <- either (pure . Left) (\val -> Right <$> fetchGitFields val ["rev"]) headed
+          pure $
+            assertEqual
+              "master, under the warning"
+              (Right [("rev", mkStr masterTip)], ["warning: could not read HEAD ref from repo at '" <> fileUrl dangling <> "', using 'master'"])
+              (fallbackRev, fallbackWarnings)
+              `andThen` if placed
+                then assertEqual "the branch HEAD names" (Right [("rev", mkStr sideTip)], []) (headedRev, headedWarnings)
+                else Pass,
+        -- A bare repository's URL is handed to git without its query; a
+        -- remote's without its dir, and under the configuration git's
+        -- variables give, which may name it by another URL.
+        runTestM "fetchGit hands git a bare repository's URL without its query, and a remote's without its dir under git's configuration" $ do
+          (bare, _, sideTip) <- bareRemote "queried"
+          queried <- fetchedAt (fileUrl bare <> "?foo=bar") "ref = \"side\"; "
+          (_, _, aliasTip) <- bareRemote "aliased"
+          (aliased, _) <- shownWhile "aliased" (underAlias (fetchedAt "https://nova-nix.invalid/aliased.git?dir=sub" "ref = \"side\"; "))
+          pure $
+            assertEqual "a bare repository's query" (Right sideTip) (revOf queried)
+              `andThen` assertEqual "a remote's dir, under the configuration" (Right aliasTip) (revOf aliased),
+        -- Under the quarantine git gives a hook that receives a push, in
+        -- which git refuses to write any ref, the clone of a commit a ref
+        -- or a revision names is still made, as upstream's git library,
+        -- which reads the commit where it is, reads no such variable.
+        runTestM "fetchGit clones a commit under the quarantine git gives a hook that receives a push" $ do
+          dir <- scenario "quarantine" [("a.txt", "one\n")]
+          tip <- fixtureGit dir ["rev-parse", "HEAD"]
+          branch <- fixtureGit dir ["rev-parse", "--abbrev-ref", "HEAD"]
+          let quarantine = scenarios </> "quarantine-objects"
+          Dir.createDirectoryIfMissing True quarantine
+          outcome <-
+            withEnvVar "GIT_QUARANTINE_PATH" quarantine $
+              traverse
+                (\extra -> fetchedWith (nixEscape dir) extra contentOf)
+                ["ref = \"" <> branch <> "\"; name = \"quarantine-ref\"; ", "rev = \"" <> tip <> "\"; name = \"quarantine-rev\"; "]
+          pure (assertEqual "by a ref and by a revision" (replicate 2 (Right (tip, [("a.txt", "one\n")]))) outcome),
+        -- A commit's submodules are fetched under the configuration git's
+        -- variables give, which git keeps where it runs in another
+        -- repository: here it names the submodule's repository by the
+        -- URL .gitmodules gives.
+        runTestM "fetchGit fetches a commit's submodules under the configuration git's variables give" $ do
+          sub <- scenario "config-sub" [("s.txt", "sub\n")]
+          dir <- scenario "config-super" [("a.txt", "one\n")]
+          _ <- fixtureGit dir ["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", "--", T.unpack (fileUrl sub), "sub"]
+          _ <- fixtureGit dir ["config", "--file", ".gitmodules", "submodule.sub.url", "https://nova-nix.invalid/config-sub"]
+          _ <- fixtureGit dir ["add", "--", ".gitmodules"]
+          _ <- fixtureGit dir ["commit", "--quiet", "-m", "sub"]
+          tip <- fixtureGit dir ["rev-parse", "HEAD"]
+          branch <- fixtureGit dir ["rev-parse", "--abbrev-ref", "HEAD"]
+          outcome <- underAlias (fetchedAt (nixEscape dir) ("ref = \"" <> branch <> "\"; submodules = true; "))
+          inner <- traverse (\(_, tree) -> bytesText <$> BS.readFile (tree </> "sub" </> "s.txt")) outcome
+          pure (assertEqual "the submodule's file" (Right "sub\n") inner `andThen` assertEqual "rev" (Right tip) (revOf outcome)),
+        -- The environment a program is given leaves out each variable the
+        -- run names, by any spelling of its name where the host takes
+        -- names without regard to case, as Windows does.
+        runTest "a program's environment leaves out the variables the run names, by any spelling where names are caseless" $
+          let run = ProgramRun "git" [] ["GIT_DIR", "GIT_INDEX_FILE"] [("GIT_NO_LAZY_FETCH", "1")] (WrittenInput "") CapturedErrors
+              inherited = [("git_dir", "/x"), ("Path", "p"), ("GIT_INDEX_FILE", "i"), ("git_no_lazy_fetch", "0")]
+           in assertEqual "caseless" [("Path", "p"), ("GIT_NO_LAZY_FETCH", "1")] (programEnvironment True inherited run)
+                `andThen` assertEqual "cased" [("git_dir", "/x"), ("Path", "p"), ("git_no_lazy_fetch", "0"), ("GIT_NO_LAZY_FETCH", "1")] (programEnvironment False inherited run),
+        -- The line git ls-remote --symref writes of HEAD is read as
+        -- upstream reads it, white space ASCII's alone, its target as
+        -- bytes.
+        runTest "the ref git ls-remote reports HEAD names is read by its bytes" $
+          assertEqual
+            "targets"
+            [ Just "refs/heads/voil\195\160",
+              Just "refs/heads/a\255b",
+              Just "0123abcd",
+              Just "refs/heads/a",
+              Nothing,
+              Nothing,
+              Nothing
+            ]
+            ( map
+                lsRemoteHead
+                [ "ref: refs/heads/voil\195\160\tHEAD\n0123abcd\tHEAD\n",
+                  "ref: refs/heads/a\255b\tHEAD\n",
+                  "0123abcd\tHEAD\n",
+                  "ref:refs/heads/a\t\tHEAD",
+                  "ref: refs/heads/a\tmain\n",
+                  "ref: refs/heads/a b\tHEAD\n",
+                  ""
+                ]
+            )
+      ]
+  maybe (unsetEnv "XDG_CACHE_HOME") (setEnv "XDG_CACHE_HOME") savedCacheHome
+  forceRemoveIfExists tmpStore
+  forceRemoveIfExists scenarios
   forceRemoveIfExists cacheHome
   pure results
 
@@ -12346,7 +12669,7 @@ testFetchGitWorkTrees = do
           runTestM "fetchGit reads a staged file of a dirty work tree, and no untracked one" $ do
             BS.writeFile (repoDir </> "new.txt") (TE.encodeUtf8 "new\n")
             BS.writeFile (repoDir </> "loose.txt") (TE.encodeUtf8 "loose\n")
-            _ <- fixtureGit repoDir ["add", "new.txt"]
+            _ <- fixtureGit repoDir ["add", "--", "new.txt"]
             outcome <- fetchedAt repoDir "" factNames ["a.txt", "new.txt", "loose.txt"]
             restore
             pure (assertEqual "staged" (Right (dirtyFacts headRev time, [("a.txt", Just "one\n"), ("new.txt", Just "new\n"), ("loose.txt", Nothing)], dirtyWarning repoDir)) outcome),
@@ -12355,7 +12678,7 @@ testFetchGitWorkTrees = do
           runTestM "fetchGit leaves a deleted tracked file out of a dirty work tree" $ do
             Dir.removeFile (repoDir </> "b.txt")
             unstaged <- fetchedAt repoDir "" factNames ["a.txt", "b.txt"]
-            _ <- fixtureGit repoDir ["rm", "--quiet", "a.txt"]
+            _ <- fixtureGit repoDir ["rm", "--quiet", "--", "a.txt"]
             staged <- fetchedAt repoDir "" factNames ["a.txt", "b.txt"]
             restore
             pure $
@@ -12395,7 +12718,7 @@ testFetchGitWorkTrees = do
             nothing <- hashed
             BS.writeFile (emptyDir </> "x") (TE.encodeUtf8 "foo\n")
             untracked <- hashed
-            _ <- fixtureGit emptyDir ["add", "x"]
+            _ <- fixtureGit emptyDir ["add", "--", "x"]
             added <- hashed
             let withHash hash = none ++ [("narHash", mkStr hash)]
                 emptyTree = withHash "sha256-pQpattmS9VmO3ZIQUFn66az8GSmB4IvYhTTCFn6SUmo="
@@ -12412,8 +12735,8 @@ testFetchGitWorkTrees = do
             _ <- makeGitFixture gitlinkDir [("a.txt", "one\n")]
             BS.writeFile (gitlinkDir </> "run") (TE.encodeUtf8 "#!/bin/sh\n")
             Dir.getPermissions (gitlinkDir </> "run") >>= Dir.setPermissions (gitlinkDir </> "run") . Dir.setOwnerExecutable True
-            _ <- fixtureGit gitlinkDir ["add", "run"]
-            _ <- fixtureGit gitlinkDir ["update-index", "--chmod=+x", "run"]
+            _ <- fixtureGit gitlinkDir ["add", "--", "run"]
+            _ <- fixtureGit gitlinkDir ["update-index", "--chmod=+x", "--", "run"]
             _ <- fixtureGit gitlinkDir ["update-index", "--add", "--cacheinfo", "160000," <> T.unpack headRev <> ",sub"]
             _ <- fixtureGit gitlinkDir ["commit", "--quiet", "-m", "sub"]
             subRev <- fixtureGit gitlinkDir ["rev-parse", "HEAD"]
@@ -12561,8 +12884,8 @@ testFetchGitWorkTrees = do
           runTestM "fetchGit takes a file skipped in the work tree or assumed unchanged as unchanged while it is there" $ do
             dir <- scenario "marks" [("skipped", "one\n"), ("assumed", "one\n"), ("sparse", "one\n")]
             tip <- fixtureGit dir ["rev-parse", "HEAD"]
-            _ <- fixtureGit dir ["update-index", "--skip-worktree", "skipped", "sparse"]
-            _ <- fixtureGit dir ["update-index", "--assume-unchanged", "assumed"]
+            _ <- fixtureGit dir ["update-index", "--skip-worktree", "--", "skipped", "sparse"]
+            _ <- fixtureGit dir ["update-index", "--assume-unchanged", "--", "assumed"]
             BS.writeFile (dir </> "skipped") "changed\n"
             BS.writeFile (dir </> "assumed") "changed\n"
             there <- storedAt dir ""
@@ -12646,7 +12969,7 @@ testFetchGitWorkTrees = do
               Dir.createFileLink "a.txt" (dir </> "real")
               commitAll dir "real"
             BS.writeFile (dir </> "target") "a.txt"
-            blob <- fixtureGit dir ["hash-object", "-w", "target"]
+            blob <- fixtureGit dir ["hash-object", "-w", "--", "target"]
             Dir.removeFile (dir </> "target")
             _ <- fixtureGit dir ["update-index", "--add", "--cacheinfo", "120000," <> T.unpack blob <> ",written"]
             _ <- fixtureGit dir ["commit", "--quiet", "-m", "written"]
@@ -12705,11 +13028,11 @@ testFetchGitWorkTrees = do
           runTestM "fetchGit takes a file assumed unchanged as unchanged, there or not" $ do
             dir <- scenario "assumed" [("kept", "one\n"), ("gone", "one\n")]
             tip <- fixtureGit dir ["rev-parse", "HEAD"]
-            _ <- fixtureGit dir ["update-index", "--assume-unchanged", "gone"]
+            _ <- fixtureGit dir ["update-index", "--assume-unchanged", "--", "gone"]
             Dir.removeFile (dir </> "gone")
             BS.writeFile (dir </> "added") "added\n"
-            _ <- fixtureGit dir ["add", "added"]
-            _ <- fixtureGit dir ["update-index", "--assume-unchanged", "added"]
+            _ <- fixtureGit dir ["add", "--", "added"]
+            _ <- fixtureGit dir ["update-index", "--assume-unchanged", "--", "added"]
             outcome <- storedAt dir ""
             case outcome of
               Left err -> pure (Fail err)
@@ -12729,7 +13052,7 @@ testFetchGitWorkTrees = do
             _ <- fixtureGit dir ["config", "uploadpack.allowFilter", "true"]
             let partial = scenarios </> "crlf-partial"
                 fileUrl = "file://" <> (if "/" `isPrefixOf` dir then "" else "/") <> T.unpack (T.replace "\\" "/" (T.pack dir))
-            _ <- fixtureGit scenarios ["-c", "protocol.file.allow=always", "clone", "--quiet", "--filter=blob:none", "--no-checkout", fileUrl, partial]
+            _ <- fixtureGit scenarios ["-c", "protocol.file.allow=always", "clone", "--quiet", "--filter=blob:none", "--no-checkout", "--", fileUrl, partial]
             _ <- withEnvVar "GIT_NO_LAZY_FETCH" "1" (fixtureGit partial ["read-tree", "HEAD"])
             BS.writeFile (partial </> ".gitattributes") "*.txt text=auto eol=crlf\n"
             BS.writeFile (partial </> "t.txt") "a\r\nb\r\n"
@@ -12862,7 +13185,7 @@ testFetchGitWorkTrees = do
           -- did not read cannot be written.
           runTestM "a program that ends before it reads its input is answered with its status" $ do
             st <- testEvalState storeDir tmpBase
-            ran <- runEvalIO st (runProgram (ProgramRun "git" ["--version"] [] [] (BS.replicate (4 * 1024 * 1024) 0x61)))
+            ran <- runEvalIO st (runProgram (ProgramRun "git" ["--version"] [] [] (WrittenInput (BS.replicate (4 * 1024 * 1024) 0x61)) CapturedErrors))
             pure $ case ran of
               Right result | resultStatus result == 0, "git version" `BS.isPrefixOf` resultOutput result -> Pass
               other -> Fail (T.pack (show other))
@@ -13154,55 +13477,52 @@ deepScratchChild root = do
       "outside kept: " <> show (kept == "host")
     ]
 
--- | A program the evaluator runs ('runProcess'), as fetchGit runs git,
+-- | A program the evaluator runs ('runProgram'), as fetchGit runs git,
 -- starts with the descriptors a process started with none of this
 -- process's has, while this process holds a pipe whose ends a process
 -- started otherwise inherits, and while it holds descriptors numbered
--- past its soft limit on open files, more than one listing of them names.
--- POSIX only: a Windows process lists no descriptors.
-testRunProcessDescriptors :: IO [Bool]
-testRunProcessDescriptors = do
-  putStrLn "eval/run-process-descriptors"
+-- past its soft limit on open files, more than one listing of them names;
+-- alike where its standard error is read and where it is the evaluator's
+-- own.  POSIX only: a Windows process lists no descriptors.
+testRunProgramDescriptors :: IO [Bool]
+testRunProgramDescriptors = do
+  putStrLn "eval/run-program-descriptors"
   if SI.os == "mingw32"
     then [] <$ putStrLn "  SKIP  POSIX only"
     else do
       st <- testEvalState platformStoreDir "."
       let listing = Proc.proc "/bin/sh" ["-c", "ls /dev/fd/"]
+          listed errors = runEvalIO st (runProgram (ProgramRun "/bin/sh" ["-c", "ls /dev/fd/"] [] [] (WrittenInput BS.empty) errors))
+          -- Its standard error read, and given as the evaluator's own,
+          -- which the start leaves as it is.
+          streams = [(CapturedErrors, "read"), (InheritedErrors, "the evaluator's")]
       (_, alone, _) <- Proc.readCreateProcessWithExitCode listing {Proc.close_fds = True} ""
       bracket Proc.createPipe (\(readEnd, writeEnd) -> hClose readEnd *> hClose writeEnd) $ \_ -> do
         (_, inherited, _) <- Proc.readCreateProcessWithExitCode listing ""
         (_, closed, _) <- Proc.readCreateProcessWithExitCode listing {Proc.close_fds = True} ""
-        ran <- runEvalIO st (runProcess "/bin/sh" ["-c", "ls /dev/fd/"] "")
-        sequence
-          [ runTest "a program the evaluator runs starts with no descriptor of the evaluator's past its standard ones" $
+        ran <- traverse (listed . fst) streams
+        sequence $
+          [ runTest ("a program the evaluator runs, its standard error " <> how <> ", starts with no descriptor of the evaluator's past its standard ones") $
               assertEqual "a process started without closing them inherits the pipe" True (inherited /= closed)
-                `andThen` assertRight "ran" ran (\(code, out, _) -> assertEqual "listing" (0, T.pack closed) (code, out)),
+                `andThen` assertRight "ran" result (\answer -> assertEqual "listing" (0, BS8.pack closed) (resultStatus answer, resultOutput answer))
+          | ((_, how), result) <- zip streams ran
+          ]
             -- The listing alone is taken before the descriptors are held,
             -- since the process library closes none numbered past the
             -- soft limit.
-            runTestM "a program the evaluator runs holds no descriptor of the evaluator's numbered past the soft limit on open files, among them more than one listing names" $ do
-              held <- withDescriptorsPastFileLimit $ \descriptors -> do
-                (_, holding, _) <- Proc.readCreateProcessWithExitCode listing ""
-                listed <- runEvalIO st (runProcess "/bin/sh" ["-c", "ls /dev/fd/"] "")
-                pure (descriptors, holding, listed)
-              case held of
-                Nothing -> Pass <$ putStrLn "  SKIP  no descriptor can be held past the soft limit on open files here"
-                Just (descriptors, holding, listed) ->
-                  pure $
-                    assertEqual "those a program started without closing them does not hold" [] (filter (`Set.notMember` Set.fromList (lines holding)) (map show descriptors))
-                      `andThen` assertRight "ran" listed (\(code, out, _) -> assertEqual "listing" (0, T.pack alone) (code, out)),
-            runTestM "a program a builtin runs with its output folded holds no descriptor of the evaluator's numbered past the soft limit on open files, among them more than one listing names" $ do
-              held <- withDescriptorsPastFileLimit $ \descriptors -> do
-                (_, holding, _) <- Proc.readCreateProcessWithExitCode listing ""
-                listed <- runEvalIO st (runProgram (ProgramRun "/bin/sh" ["-c", "ls /dev/fd/"] [] [] BS.empty))
-                pure (descriptors, holding, listed)
-              case held of
-                Nothing -> Pass <$ putStrLn "  SKIP  no descriptor can be held past the soft limit on open files here"
-                Just (descriptors, holding, listed) ->
-                  pure $
-                    assertEqual "those a program started without closing them does not hold" [] (filter (`Set.notMember` Set.fromList (lines holding)) (map show descriptors))
-                      `andThen` assertRight "ran" listed (\result -> assertEqual "listing" (0, BS8.pack alone) (resultStatus result, resultOutput result))
-          ]
+            ++ [ runTestM ("a program the evaluator runs, its standard error " <> how <> ", holds no descriptor of the evaluator's numbered past the soft limit on open files, among them more than one listing names") $ do
+                   held <- withDescriptorsPastFileLimit $ \descriptors -> do
+                     (_, holding, _) <- Proc.readCreateProcessWithExitCode listing ""
+                     result <- listed errors
+                     pure (descriptors, holding, result)
+                   case held of
+                     Nothing -> Pass <$ putStrLn "  SKIP  no descriptor can be held past the soft limit on open files here"
+                     Just (descriptors, holding, result) ->
+                       pure $
+                         assertEqual "those a program started without closing them does not hold" [] (filter (`Set.notMember` Set.fromList (lines holding)) (map show descriptors))
+                           `andThen` assertRight "ran" result (\answer -> assertEqual "listing" (0, BS8.pack alone) (resultStatus answer, resultOutput answer))
+               | (errors, how) <- streams
+               ]
 
 -- ---------------------------------------------------------------------------
 -- Tests: realising a string's context
@@ -16102,7 +16422,6 @@ instance MonadEval StubStoreEval where
   scopedImportFile _ _ = throwEvalError "scopedImport: not available in the stub evaluator"
   readFileBytes _ = throwEvalError "readFile: not available in the stub evaluator"
   getFileType path = stubAnswer (Map.lookup path . seFileTypes) >>= maybe (throwEvalError ("readFileType: no type of " <> path <> " in the stub evaluator")) pure
-  runProcess _ _ _ = throwEvalError "runProcess: not available in the stub evaluator"
   foldProgramOutput _ _ _ = throwEvalError "foldProgramOutput: not available in the stub evaluator"
   createScratchDir _ = throwEvalError "createScratchDir: not available in the stub evaluator"
   removeScratchDir _ = pure ()
@@ -17430,8 +17749,12 @@ testEvalPolicyRules = do
       -- UNC server name the path they name (RFC 8089); store text stays
       -- store text; and any other URL reaches git as it is.
       runTest "a fetchGit url is collected, and reaches git as the path or URL it names" $
-        let reaches stub rules url expected =
-              assertEqual (bytesText url) (Right expected) (stub (gitUrlAttribute rules url >>= \attr -> (,) attr . gitRemoteText <$> gitRemote rules (bytesText attr)))
+        let reaches stub rules url (attribute, handed) =
+              assertEqual (bytesText url) (Right (attribute, handed)) (stub (gitUrlAttribute rules url >>= \attr -> (,) attr . gitRemoteText <$> gitRemote rules (bytesText attr)))
+            -- The URL git fetches a repository from, as a bare repository
+            -- or a remote is fetched: a path's by the path git is handed.
+            fetchesFrom stub rules url expected =
+              assertEqual ("fetched from " <> bytesText url) (Right expected) (stub (gitUrlAttribute rules url >>= gitRemote rules . bytesText >>= gitFetchUrl rules))
             store = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x" :: Text
          in foldr
               andThen
@@ -17456,6 +17779,20 @@ testEvalPolicyRules = do
                 reaches onPosixStore PosixPaths "//x/y" ("file:///x/y", "/x/y"),
                 reaches onPosixStore PosixPaths (TE.encodeUtf8 store) (TE.encodeUtf8 ("file://" <> store), store)
               ]
+              `andThen` foldr
+                andThen
+                Pass
+                [ fetchesFrom onWindowsStore WindowsPaths "file:///probe/repo" "file:///C:/probe/repo",
+                  fetchesFrom onWindowsStore WindowsPaths "/src/my repo" "file:///C:/src/my%20repo",
+                  fetchesFrom onWindowsStore WindowsPaths "file://D:/probe/repo" "file:///D:/probe/repo",
+                  fetchesFrom onWindowsStore WindowsPaths "//server/share/repo" "file:////server/share/repo",
+                  fetchesFrom onUncStore WindowsPaths "/src/repo" "file:///src/repo",
+                  fetchesFrom onPosixStore PosixPaths "/p/my repo" "file:///p/my%20repo",
+                  fetchesFrom onPosixStore PosixPaths "file:///p/repo.git?ref=x" "file:///p/repo.git",
+                  fetchesFrom onWindowsStore WindowsPaths "https://h/r" "https://h/r",
+                  fetchesFrom onWindowsStore WindowsPaths "https://h/r?dir=sub" "https://h/r",
+                  fetchesFrom onPosixStore PosixPaths "https://h/r?dir=sub&x=1" "https://h/r?x=1"
+                ]
               `andThen` assertEqual "localhost" (Left "file:// URL 'file://localhost/C:/x' has unexpected authority 'localhost'") (onWindowsStore (gitUrlAttribute WindowsPaths "file://localhost/C:/x"))
               `andThen` assertEqual "unparsed" (Left "'file://server/a b' is not a valid URL: leftover") (onWindowsStore (gitUrlAttribute WindowsPaths "file://server/a b"))
               `andThen` assertEqual "posix-host" (Left "file:// URL 'file://server/share/repo' has unexpected authority 'server'") (onPosixStore (gitUrlAttribute PosixPaths "file://server/share/repo")),

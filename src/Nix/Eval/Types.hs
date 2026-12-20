@@ -142,6 +142,9 @@ module Nix.Eval.Types
     warnMessageBytes,
     PathExistence (..),
     ProgramRun (..),
+    InputStream (..),
+    ErrorStream (..),
+    programEnvironment,
     ProgramResult (..),
     runProgram,
     EvalPolicy (..),
@@ -156,6 +159,7 @@ import Control.Monad (forM_, void, zipWithM_)
 import Data.Bits (bit, complement, shiftL, testBit, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import Data.Char (toUpper)
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -1486,8 +1490,45 @@ data ProgramRun = ProgramRun
     -- of any this process's environment holds.
     runWith :: ![(Text, Text)],
     -- | What the program reads on its standard input.
-    runInput :: !ByteString
+    runInput :: !InputStream,
+    -- | Where the program writes its standard error.
+    runErrors :: !ErrorStream
   }
+  deriving (Eq, Show)
+
+-- | What a program a builtin runs reads on its standard input, as a
+-- t'ProgramRun' says.
+data InputStream
+  = -- | The bytes given, written as the program reads them.
+    WrittenInput !ByteString
+  | -- | This process's own standard input, as upstream leaves a program
+    -- it runs.
+    InheritedInput
+  deriving (Eq, Show)
+
+-- | The environment a program a builtin runs is given, from this
+-- process's: without the variables the run leaves out, and with those it
+-- sets in place of any of the same name.  Where the host takes a
+-- variable's name without regard to case, as Windows does, so are the
+-- names compared, so no spelling of a name the run leaves out reaches
+-- the program.
+programEnvironment :: Bool -> [(String, String)] -> ProgramRun -> [(String, String)]
+programEnvironment caseless inherited run =
+  [binding | binding@(name, _) <- inherited, key name `notElem` without] ++ given
+  where
+    given = [(T.unpack name, T.unpack value) | (name, value) <- runWith run]
+    without = map (key . T.unpack) (runWithout run) ++ map (key . fst) given
+    key = if caseless then map toUpper else id
+
+-- | Where a program a builtin runs writes its standard error, as a
+-- t'ProgramRun' says.
+data ErrorStream
+  = -- | Into what the run answers ('resultErrors').
+    CapturedErrors
+  | -- | To this process's own standard error, as upstream leaves a
+    -- program it runs, so what the program reports reaches whoever runs
+    -- the evaluation; what the run answers holds none of it.
+    InheritedErrors
   deriving (Eq, Show)
 
 -- | How a program a builtin ran ended ('foldProgramOutput'), with what
@@ -1692,9 +1733,6 @@ class (MonadCData m) => MonadEval m where
   -- symlink, so the lstats of the walk that follows never meet one
   -- above the entry they classify.
   resolveSymlinks :: Text -> m Text
-
-  -- | Run an external process: @(command, args, stdin) -> (exitCode, stdout, stderr)@.
-  runProcess :: Text -> [Text] -> Text -> m (Int, Text, Text)
 
   -- | Run a program with its standard streams as bytes, which no locale
   -- decodes, so a file name a program writes keeps its bytes.  It
@@ -2157,7 +2195,6 @@ instance MonadEval PureEval where
 
   -- No filesystem, so no symlinks: a path resolves to itself.
   resolveSymlinks = pure
-  runProcess _ _ _ = throwEvalError "runProcess: not available in pure evaluation"
   foldProgramOutput _ _ _ = throwEvalError "foldProgramOutput: not available in pure evaluation"
   createScratchDir _ = throwEvalError "createScratchDir: not available in pure evaluation"
   removeScratchDir _ = pure ()

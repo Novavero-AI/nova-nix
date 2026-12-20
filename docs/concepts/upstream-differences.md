@@ -307,6 +307,24 @@ tree and warn twice, where upstream answers the second from what it fetched
 first. Files `.gitattributes` marks `export-ignore` are kept, in a work
 tree as in a commit.
 
+### Fetching a Git commit
+
+A commit of a remote or a bare repository is fetched by git, as upstream
+fetches one, with git's report of the fetch on standard error. Upstream
+keeps the commits it fetched in a cache, and while that cache is fresh
+(`tarball-ttl`) it fetches a ref again without running git, so shows no
+report. nova-nix keeps no such cache for a ref, so every fetch of a ref
+runs git and shows its report. A pinned revision nova-nix fetched before
+is answered from its own cache, with no git run, as upstream answers one.
+
+Where the call names no ref, the branch the remote's HEAD names is
+fetched. A branch whose name is no UTF-8 is refused, since nova-nix cannot
+hand git such a name as an argument, where upstream fetches it.
+
+nova-nix holds git to the transports a fetch may use, as it does for
+every fetch, with settings it passes to the fetch and to `git ls-remote`.
+Upstream passes none and leaves the transports to git's defaults.
+
 ### What nova-nix does not implement
 
 - Flakes, `nix-shell` and `nix-env`, and `builtins.fetchMercurial`.

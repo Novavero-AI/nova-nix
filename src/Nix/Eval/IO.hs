@@ -245,6 +245,8 @@ import Nix.Eval.SourceFile (readRegularFile)
 import Nix.Eval.Types
   ( AttrSet (..),
     Env (..),
+    ErrorStream (..),
+    InputStream (..),
     MonadEval (..),
     NixValue (..),
     PathExistence (..),
@@ -262,6 +264,7 @@ import Nix.Eval.Types
     mkThunkBc,
     pathCell,
     primopCell,
+    programEnvironment,
     raiseKeptFailure,
     readComputed,
     readPending,
@@ -386,6 +389,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath (isRelative, pathSeparator, takeDirectory, (</>))
 import System.IO (hClose, hSetBinaryMode)
 import System.IO.Error (ioeGetErrorString, isResourceVanishedError, isUserError)
+import qualified System.Info
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 
@@ -1630,40 +1634,37 @@ instance MonadEval EvalIO where
   -- The program starts with no descriptor of this process past its
   -- standard ones, as each program upstream runs starts ("Nix.Process"):
   -- a connection the HTTP client's pool keeps open stays this process's.
-  runProcess cmd cmdArgs stdinText = wrapIO $ do
-    (exitCode, stdoutStr, stderrStr) <-
-      Process.readCreateProcessWithExitCode (Proc.proc (T.unpack cmd) (map T.unpack cmdArgs)) (T.unpack stdinText)
-    let code = case exitCode of
-          ExitSuccess -> 0
-          ExitFailure n -> n
-    pure (code, T.pack stdoutStr, T.pack stderrStr)
-
-  -- Started as 'runProcess' starts a program, its streams binary.  Its
-  -- input is written on a thread of its own and its errors read on
-  -- another while its output is read here; a program that ends before it
-  -- has read all its input leaves the rest unwritten.
+  -- Its streams are binary.  Its input is written on a thread of its own
+  -- and its errors, where they are read, on another while its output is
+  -- read here; a program that ends before it has read all its input
+  -- leaves the rest unwritten.  A standard input or error the run gives
+  -- the program as this process's own is left as it is ("Nix.Process").
   foldProgramOutput run start step = wrapIO $ do
     inherited <- getEnvironment
-    let given = [(T.unpack name, T.unpack value) | (name, value) <- runWith run]
-        without = map T.unpack (runWithout run) ++ map fst given
-        cp =
+    let cp =
           (Proc.proc (T.unpack (runName run)) (map T.unpack (runArguments run)))
-            { Proc.std_in = Proc.CreatePipe,
+            { Proc.std_in = case runInput run of
+                WrittenInput _ -> Proc.CreatePipe
+                InheritedInput -> Proc.Inherit,
               Proc.std_out = Proc.CreatePipe,
-              Proc.std_err = Proc.CreatePipe,
-              Proc.env = Just ([binding | binding@(name, _) <- inherited, name `notElem` without] ++ given)
+              Proc.std_err = case runErrors run of
+                CapturedErrors -> Proc.CreatePipe
+                InheritedErrors -> Proc.Inherit,
+              Proc.env = Just (programEnvironment (System.Info.os == "mingw32") inherited run)
             }
     Process.withCreateProcess cp $ \inputEnd outputEnd errorsEnd process -> do
       traverse_ (`hSetBinaryMode` True) (catMaybes [inputEnd, outputEnd, errorsEnd])
       -- The close flushes what the write left, and fails as the write
       -- does once the program has stopped reading.
-      let write handle = (BS.hPut handle (runInput run) `catch` endedEarly) `finally` (hClose handle `catch` endedEarly)
+      let writeInput = case (runInput run, inputEnd) of
+            (WrittenInput bytes, Just handle) -> (BS.hPut handle bytes `catch` endedEarly) `finally` (hClose handle `catch` endedEarly)
+            _ -> pure ()
           readErrors = maybe (pure BS.empty) BS.hGetContents
           foldOutput = maybe (pure start) (foldPieces start)
           foldPieces !state handle = do
             piece <- BS.hGetSome handle 32768
             if BS.null piece then pure state else foldPieces (step state piece) handle
-      (_, (errors, output)) <- overlapped (traverse_ write inputEnd) (overlapped (readErrors errorsEnd) (foldOutput outputEnd))
+      (_, (errors, output)) <- overlapped writeInput (overlapped (readErrors errorsEnd) (foldOutput outputEnd))
       exitCode <- Proc.waitForProcess process
       let code = case exitCode of
             ExitSuccess -> 0

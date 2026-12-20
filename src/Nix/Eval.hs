@@ -94,6 +94,8 @@ module Nix.Eval
     gitRemote,
     GitRemote (..),
     gitRemoteText,
+    gitFetchUrl,
+    lsRemoteHead,
 
     -- * Remembered fetches (pure, exported for tests)
     FetchCache (..),
@@ -125,7 +127,7 @@ module Nix.Eval
   )
 where
 
-import Control.Monad (foldM, foldM_, forM_, mfilter, unless, void, when, (>=>))
+import Control.Monad (foldM, foldM_, forM_, guard, mfilter, unless, void, when, (>=>))
 import qualified Crypto.Hash as CH
 import qualified Data.Array as Array
 import Data.Bits (toIntegralSized, xor, (.&.), (.|.))
@@ -188,10 +190,12 @@ import Nix.Eval.Types
     BuiltinArg (..),
     CAttrSet,
     Env (..),
+    ErrorStream (..),
     EvalFormal (..),
     EvalFormals (..),
     EvalPolicy (..),
     HeldBytes (..),
+    InputStream (..),
     MonadEval (..),
     NixValue (..),
     PathExistence (..),
@@ -5059,27 +5063,19 @@ fetchGitCommit args checkedRef remote = do
 fetchGitInClone :: (MonadEval m) => FetchGitArgs -> Maybe Text -> GitRemote -> Text -> m FetchCache
 fetchGitInClone args checkedRef remote cloneDir = do
   let ctx = "builtins.fetchGit"
-      git = gitRun ctx cloneDir
+      clone = cloneSite RepositoryEnvironment cloneDir
+      git subcommand = void (gitOutput clone subcommand "")
       url = fgaUrl args
       name = fgaName args
       submodules = fgaSubmodules args
       shallow = fgaShallow args
       depthArgs = if shallow then ["--depth", "1"] else []
-      -- An allRefs fetch writes every remote ref, including the one the
-      -- scratch clone's unborn HEAD names, which git refuses in a repo
-      -- with a worktree (upstream fetches into a BARE cache repo and
-      -- never hits this).  The refusal protects a checked-out branch
-      -- from moving under the worktree; the explicit checkout below
-      -- replaces the worktree state anyway, so allowing it is safe.
-      updateHeadArgs = ["--update-head-ok" | fgaAllRefs args]
-      -- Upstream's refspec ternary, in its order.  @allRefs@ fetches
-      -- everything.  Otherwise a pinned rev is itself the refspec: a
-      -- depth-1 fetch of a branch tip cannot contain any other revision,
-      -- so asking the remote for the SHA is what lets @shallow@ and
-      -- @rev@ compose (and what finds a rev not on the fetched ref).  A
-      -- server may refuse a SHA it does not advertise; that surfaces as
-      -- git's own fetch error, the same surface upstream has, and
-      -- @allRefs = true@ is the caller's way around it.
+      -- A repository read where it is, where upstream fetches nothing:
+      -- @allRefs@ fetches everything, and otherwise a pinned rev is
+      -- itself the refspec: a depth-1 fetch of a branch tip cannot
+      -- contain any other revision, so asking for the SHA is what lets
+      -- @shallow@ and @rev@ compose (and what finds a rev not on the
+      -- fetched ref).
       fetchTarget
         | fgaAllRefs args = allRefsFetchSpec
         | Just pinned <- fgaRev args = pinned
@@ -5088,22 +5084,38 @@ fetchGitInClone args checkedRef remote cloneDir = do
       -- only a ref, that ref (FETCH_HEAD after a refs/* fetch is
       -- whichever ref arrived last, not the named one); otherwise
       -- whatever the fetch brought down.
-      checkoutTarget = case (fgaRev args, fgaAllRefs args, checkedRef) of
+      fetchedTarget = case (fgaRev args, fgaAllRefs args, checkedRef) of
         (Just pinned, _, _) -> pinned
         (Nothing, True, Just ref) -> ref
         _ -> fetchHeadRef
-  _ <- git ["init", "--quiet", "."]
-  _ <- git ["remote", "add", "origin", "--", gitRemoteText remote]
-  -- @--@ before the remote: git keeps parsing options after it, so
-  -- without a separator a refspec is indistinguishable from a flag.
-  _ <- git (["fetch", "--quiet"] ++ depthArgs ++ updateHeadArgs ++ ["--", "origin", fetchTarget])
-  -- Trailing @--@, not leading: @git checkout -- X@ reads X as a
-  -- pathspec, the opposite of what a leading separator means elsewhere.
-  _ <- git ["checkout", "--quiet", checkoutTarget, "--"]
+  -- The commit reaches the clone as upstream's fetch reaches it
+  -- ('commitReach'); every other step runs in the clone as
+  -- upstream's git library reads a repository, under none of the
+  -- variables that would point git at another.
+  reach <- commitReach remote
+  -- The clone's repository is bare while the commit is fetched into it,
+  -- as upstream's cache is, so a fetch may write any branch, the one its
+  -- HEAD names among them, which git refuses to move under a work tree;
+  -- it takes its work tree once the commit is there.
+  git ["init", "--quiet", "--bare", ".git"]
+  git ["remote", "add", "origin", "--", gitRemoteText remote]
+  checkoutTarget <- case reach of
+    ReadInPlace -> do
+      -- @--@ before the remote: git keeps parsing options after it, so
+      -- without a separator a refspec is indistinguishable from a flag.
+      git (["fetch", "--quiet"] ++ depthArgs ++ ["--", "origin", fetchTarget])
+      pure fetchedTarget
+    FetchedByGit -> fetchAsUpstream args checkedRef remote (cloneSite InheritedEnvironment cloneDir)
+  git ["config", "core.bare", "false"]
+  -- Forced, as a fetch may have given HEAD the commit the work tree,
+  -- empty, is then taken to have deleted.  Trailing @--@, not leading:
+  -- @git checkout -- X@ reads X as a pathspec, the opposite of what a
+  -- leading separator means elsewhere.
+  git ["checkout", "--quiet", "--force", checkoutTarget, "--"]
   when submodules $
-    void (git ["submodule", "update", "--init", "--recursive"])
-  markExecutablesFromIndex ctx cloneDir
-  rev <- git ["rev-parse", "HEAD"]
+    void (gitOutput (cloneSite SubmoduleEnvironment cloneDir) ["submodule", "update", "--init", "--recursive"] "")
+  markExecutablesFromIndex clone
+  rev <- gitText clone ["rev-parse", "HEAD"]
   -- Truncated history cannot answer rev-list: the count would be the
   -- fetch depth, not the revision's depth, and @revCount@ can reach a
   -- derivation's environment.  Upstream reports 0 under @shallow@ (its
@@ -5113,15 +5125,12 @@ fetchGitInClone args checkedRef remote cloneDir = do
   revCount <-
     if shallow
       then pure 0
-      else decodeDecimal ctx =<< git ["rev-list", "--count", "HEAD"]
-  -- A signature git would check, and report before the time where
-  -- log.showSignature is set, is no part of it.
-  lastModifiedText <- git ["show", "-s", "--no-show-signature", "--format=%ct", "HEAD"]
+      else gitDecimal clone ["rev-list", "--count", "HEAD"]
+  lastModified <- commitTime clone "HEAD"
   removeGitMetadata ctx cloneDir
   storePath <- copyPathToStore Fetched cloneDir name Set.empty Nothing
   narHash <- narHashOfPath cloneDir
   removeScratchDir cloneDir
-  lastModified <- decodeDecimal ctx lastModifiedText
   let fields =
         FetchCache
           { fcStorePath = storePath,
@@ -5157,10 +5166,9 @@ fetchWorkTree args path = do
   case state of
     DirtyWorkTree _ -> warnMessage ("Git tree '" <> path <> "' is dirty")
     CleanWorkTree -> pure ()
-  -- A signature git would check and report first is no part of the time.
-  lastModified <- maybe (pure 0) (\commit -> workTreeDecimal path ["show", "-s", "--no-show-signature", "--format=%ct", commit]) headRev
+  lastModified <- maybe (pure 0) (commitTime (workTreeSite path)) headRev
   revCount <- case (state, headRev) of
-    (CleanWorkTree, Just commit) | not (fgaShallow args) -> workTreeDecimal path ["rev-list", "--count", commit]
+    (CleanWorkTree, Just commit) | not (fgaShallow args) -> gitDecimal (workTreeSite path) ["rev-list", "--count", commit]
     _ -> pure 0
   (storePath, narHash) <- copyWorkTreeToStore path files (fgaName args)
   let fields =
@@ -5185,20 +5193,22 @@ fetchWorkTree args path = do
 workTreeStatus :: (MonadEval m) => Text -> Maybe Text -> m (Bool, WorkTreeFiles)
 workTreeStatus path headRev = do
   -- git answers 1 where no key matches, and the defaults stand.
-  listedSettings <- workTreeOutputUnless [1] path ["config", "-z", "--get-regexp", "^core\\.(autocrlf|filemode|symlinks|eol|safecrlf)$"] ""
+  listedSettings <- gitOutputUnless [1] site ["config", "-z", "--get-regexp", "^core\\.(autocrlf|filemode|symlinks|eol|safecrlf)$"] ""
   settings <- either (throwEvalError . ("builtins.fetchGit: " <>)) pure (workTreeSettings listedSettings)
-  entries <- indexEntries <$> workTreeOutput path ["ls-files", "-z", "-v", "--stage"] ""
-  headTree <- traverse (\commit -> treeEntries <$> workTreeOutput path ["ls-tree", "-r", "-z", "--full-tree", commit] "") headRev
+  entries <- indexEntries <$> gitOutput site ("ls-files" : indexListingOptions) ""
+  headTree <- traverse (\commit -> treeEntries <$> gitOutput site ["ls-tree", "-r", "-z", "--full-tree", commit] "") headRev
   let files = [entry | entry <- entries, isRegularFile (ieMode entry), ieStage entry == 0]
   attributes <-
     if null files
       then pure Map.empty
-      else pathAttributes <$> workTreeOutput path ["check-attr", "-z", "--stdin", "text", "crlf", "eol", "ident"] (BS.concat [pathBytes (iePath entry) <> "\0" | entry <- files])
+      else pathAttributes <$> gitOutput site ["check-attr", "-z", "--stdin", "text", "crlf", "eol", "ident"] (BS.concat [pathBytes (iePath entry) <> "\0" | entry <- files])
   compared <- traverse (\entry -> (,) entry <$> compareIndexEntry path settings attributes entry) entries
   carriageReturns <- indexBlobsHoldingCr path (Set.toList (Set.fromList [object | (_, HangsOnIndexCr object _ _) <- compared]))
   let states = [(entry, settledState carriageReturns outcome) | (entry, outcome) <- compared]
       changed = any ((/= Unchanged) . snd) states
   pure (indexDiffersFromHead headTree entries || changed, workTreeListing entries states)
+  where
+    site = workTreeSite path
 
 -- | How an index entry stands against what the work tree holds at its
 -- path ('entryComparison'), or, where an automatic end-of-line conversion
@@ -5239,11 +5249,11 @@ compareIndexEntry path settings attributes entry = do
 indexBlobsHoldingCr :: (MonadEval m) => Text -> [BS.ByteString] -> m (Set.Set BS.ByteString)
 indexBlobsHoldingCr _ [] = pure Set.empty
 indexBlobsHoldingCr path objects = do
-  result <- foldProgramOutput (workTreeRun path args (BS.concat [object <> "\n" | object <- objects])) (blobAnswers objects) readBlobAnswers
+  result <- foldProgramOutput (gitProgram (workTreeSite path) args (BS.concat [object <> "\n" | object <- objects])) (blobAnswers objects) readBlobAnswers
   case (resultStatus result, blobsHoldingCr (resultOutput result)) of
     (0, Right holding) -> pure holding
     (0, Left unread) -> throwEvalError ("builtins.fetchGit: git " <> T.unwords args <> " gave " <> unread)
-    _ -> throwEvalError (workTreeGitFailure args result)
+    _ -> throwEvalError (gitFailure args result)
   where
     args = ["cat-file", "--batch"]
 
@@ -5257,75 +5267,145 @@ nullRevision = T.replicate 40 "0"
 -- with the status it gives a name that names nothing.
 workTreeHead :: (MonadEval m) => Text -> m (Maybe Text)
 workTreeHead path = do
-  result <- workTreeGit path args ""
+  result <- runGit (workTreeSite path) args ""
   case resultStatus result of
     0 -> pure (Just (T.strip (TE.decodeUtf8Lenient (resultOutput result))))
     1 -> pure Nothing
-    _ -> throwEvalError (workTreeGitFailure args result)
+    _ -> throwEvalError (gitFailure args result)
   where
     args = ["rev-parse", "--verify", "--quiet", "HEAD"]
 
--- | What git writes running in a work tree's repository with the input
--- given; a nonzero exit throws with git's stderr.
-workTreeOutput :: (MonadEval m) => Text -> [Text] -> BS.ByteString -> m BS.ByteString
-workTreeOutput = workTreeOutputUnless []
+-- | Where a fetch runs git: in the repository at a path, with the
+-- settings given ahead of each subcommand, under an environment.
+data GitSite = GitSite
+  { gsRepository :: !Text,
+    gsSettings :: ![Text],
+    gsEnvironment :: !GitEnvironment
+  }
 
--- | 'workTreeOutput' where git's exit with one of the statuses given
--- writes nothing that counts.
-workTreeOutputUnless :: (MonadEval m) => [Int] -> Text -> [Text] -> BS.ByteString -> m BS.ByteString
-workTreeOutputUnless silent path args input = do
-  result <- workTreeGit path args input
-  case resultStatus result of
-    0 -> pure (resultOutput result)
-    status | status `elem` silent -> pure BS.empty
-    _ -> throwEvalError (workTreeGitFailure args result)
+-- | How git runs at a site, as what upstream reads there with.
+data GitEnvironment
+  = -- | As upstream's git library reads a repository: under this process's
+    -- environment without the variables that would point git at another
+    -- repository than the one at the site ('repositoryVariables') and the
+    -- configuration it gives ('configurationVariables'), which the library
+    -- reads none of, and as 'gitProgram' says.
+    RepositoryEnvironment
+  | -- | As upstream reaches a commit's submodules, each fetched by git
+    -- under the environment upstream inherits: as 'RepositoryEnvironment'
+    -- but with the configuration the environment gives, which git itself
+    -- keeps when it runs in another repository.
+    SubmoduleEnvironment
+  | -- | As upstream runs git itself to fetch a commit: under this process's
+    -- whole environment, with the git directory of the repository at the
+    -- site named on the command line, which no variable overrides, as
+    -- upstream names its own, and with its standard input and error this
+    -- process's, as upstream leaves a program it runs.  Of the settings
+    -- the site gives ('gitTransportConfig'), those that hold git to the
+    -- transports a fetch may use are ones upstream does not pass; the
+    -- rest are of a checkout, which a fetch does not read.
+    InheritedEnvironment
 
--- | A decimal git writes of a work tree's repository.
-workTreeDecimal :: (MonadEval m) => Text -> [Text] -> m Integer
-workTreeDecimal path args = decodeDecimal "builtins.fetchGit" . T.strip . TE.decodeUtf8Lenient =<< workTreeOutput path args ""
+-- | A work tree's repository, under the repository's own configuration,
+-- as upstream's git library reads one: none of the settings a clone is
+-- made under ('gitTransportConfig'), which would change what git sees
+-- there.
+workTreeSite :: Text -> GitSite
+workTreeSite path = GitSite path [] RepositoryEnvironment
 
--- | Run git in a work tree's repository, under the repository's own
--- configuration, as upstream's git library reads one: none of the
--- settings a clone is made under ('gitTransportConfig'), which would
--- change what git sees there, and none of the variables that would point
--- git at another repository ('repositoryVariables').
-workTreeGit :: (MonadEval m) => Text -> [Text] -> BS.ByteString -> m (ProgramResult BS.ByteString)
-workTreeGit path args input = runProgram (workTreeRun path args input)
+-- | The scratch clone a commit is fetched into, under the settings that
+-- hold git to the transports a fetch allows ('gitTransportConfig').
+cloneSite :: GitEnvironment -> Text -> GitSite
+cloneSite environment cloneDir = GitSite cloneDir gitTransportConfig environment
 
--- | How git runs in a work tree's repository ('workTreeGit'), as
--- upstream's git library reads one: with no file system monitor, a
+-- | Run git at a site with the arguments and the input given, its
+-- streams as bytes, which no locale decodes ('runProgram').
+runGit :: (MonadEval m) => GitSite -> [Text] -> BS.ByteString -> m (ProgramResult BS.ByteString)
+runGit site args input = runProgram (gitProgram site args input)
+
+-- | How git runs at a site with the arguments and the input given
+-- ('runGit').  Where upstream reads the repository with its git library,
+-- git reads it as that library does: with no file system monitor, a
 -- program the configuration may name that git starts as it reads the
 -- index, which an empty @core.fsmonitor@ turns off in every release of
 -- git, where an older one takes @false@ for a program to run; with the
 -- replacements @refs\/replace@ names ignored; with attributes read from
--- the work tree whatever @attr.tree@ names; and with no object a partial
+-- the work tree whatever @attr.tree@ names; with no object a partial
 -- clone lacks fetched from its remote, where git is new enough to read
--- the variable that says so.
-workTreeRun :: Text -> [Text] -> BS.ByteString -> ProgramRun
-workTreeRun path args input =
-  ProgramRun
-    { runName = "git",
-      runArguments = ["-c", "core.fsmonitor=", "-c", "attr.tree=", "--no-replace-objects", "-C", path] ++ args,
-      runWithout = repositoryVariables,
-      runWith = [("GIT_NO_LAZY_FETCH", "1")],
-      runInput = input
-    }
+-- the variable that says so; and under none of the variables that point
+-- git at another repository ('GitEnvironment' says which), reading the
+-- input given.  Where upstream runs git itself to fetch a commit, git
+-- runs as upstream runs it, with none of these and its standard input
+-- this process's, so no input is given.
+gitProgram :: GitSite -> [Text] -> BS.ByteString -> ProgramRun
+gitProgram site args input = case gsEnvironment site of
+  RepositoryEnvironment -> asLibraryReads (repositoryVariables ++ configurationVariables)
+  SubmoduleEnvironment -> asLibraryReads repositoryVariables
+  InheritedEnvironment ->
+    ProgramRun
+      { runName = "git",
+        runArguments = gsSettings site ++ ["-C", gsRepository site, "--git-dir", ".git"] ++ args,
+        runWithout = [],
+        runWith = [],
+        runInput = InheritedInput,
+        runErrors = InheritedErrors
+      }
+  where
+    asLibraryReads without =
+      ProgramRun
+        { runName = "git",
+          runArguments = gsSettings site ++ ["-c", "core.fsmonitor=", "-c", "attr.tree=", "--no-replace-objects", "-C", gsRepository site] ++ args,
+          runWithout = without,
+          runWith = [("GIT_NO_LAZY_FETCH", "1")],
+          runInput = WrittenInput input,
+          runErrors = CapturedErrors
+        }
 
--- | The variables of this process's environment git runs without in a
--- work tree's repository, so it reads the repository at the path it is
--- handed, as upstream's git library, which reads none of them, does: an
--- index file, an object directory or a git directory one names, as git
--- names them to a hook it runs, would be read in place of the
--- repository's.  They are those git itself drops to reach another
--- repository than the one its environment names (@git rev-parse
--- --local-env-vars@), the namespace its refs are read under, and the tree
--- it would read attributes from in place of the work tree.
+-- | What git writes at a site with the input given; a nonzero exit
+-- throws with git's stderr.
+gitOutput :: (MonadEval m) => GitSite -> [Text] -> BS.ByteString -> m BS.ByteString
+gitOutput = gitOutputUnless []
+
+-- | 'gitOutput' where git's exit with one of the statuses given writes
+-- nothing that counts.
+gitOutputUnless :: (MonadEval m) => [Int] -> GitSite -> [Text] -> BS.ByteString -> m BS.ByteString
+gitOutputUnless silent site args input = do
+  result <- runGit site args input
+  case resultStatus result of
+    0 -> pure (resultOutput result)
+    status | status `elem` silent -> pure BS.empty
+    _ -> throwEvalError (gitFailure args result)
+
+-- | The text git writes at a site, a revision or a decimal, without the
+-- space around it.
+gitText :: (MonadEval m) => GitSite -> [Text] -> m Text
+gitText site args = T.strip . TE.decodeUtf8Lenient <$> gitOutput site args ""
+
+-- | A decimal git writes at a site.
+gitDecimal :: (MonadEval m) => GitSite -> [Text] -> m Integer
+gitDecimal site args = decodeDecimal "builtins.fetchGit" =<< gitText site args
+
+-- | The time of a commit, as git shows it of the repository at a site.  A
+-- signature git would check, and report before the time where
+-- @log.showSignature@ is set, is no part of it.
+commitTime :: (MonadEval m) => GitSite -> Text -> m Integer
+commitTime site commit = gitDecimal site ["show", "-s", "--no-show-signature", "--format=%ct", commit]
+
+-- | The variables of this process's environment git runs without where
+-- it reads a repository as upstream's git library does, which reads none
+-- of them: an index file, an object directory or a git directory one
+-- names, as git names them to a hook it runs, would be read and written
+-- in place of the repository's.  They are those git itself drops to
+-- reach another repository than the one its environment names (@git
+-- rev-parse --local-env-vars@) but the configuration it gives
+-- ('configurationVariables'), which git keeps there; the namespace its
+-- refs are read under; the tree it would read attributes from in place
+-- of the work tree; and the quarantine git gives a hook that receives a
+-- push, under which git refuses to write any ref.
 repositoryVariables :: [Text]
 repositoryVariables =
   [ "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_CONFIG",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
     "GIT_OBJECT_DIRECTORY",
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -5338,27 +5418,36 @@ repositoryVariables =
     "GIT_SHALLOW_FILE",
     "GIT_COMMON_DIR",
     "GIT_NAMESPACE",
-    "GIT_ATTR_SOURCE"
+    "GIT_ATTR_SOURCE",
+    "GIT_QUARANTINE_PATH"
   ]
 
--- | The refusal of a git subcommand run in a work tree that failed.
-workTreeGitFailure :: [Text] -> ProgramResult output -> Text
-workTreeGitFailure args result = "builtins.fetchGit: git " <> T.unwords args <> " failed: " <> bytesToTextLossy (resultErrors result)
+-- | The variables of this process's environment that give git
+-- configuration, each key and value of @GIT_CONFIG_COUNT@'s numbered
+-- among it, which upstream's git library reads none of and git keeps
+-- where it runs in another repository than the one its environment
+-- names.
+configurationVariables :: [Text]
+configurationVariables = ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]
 
--- | Mark every file git records as executable in the checked-out tree,
--- each by the bytes git lists its path with, which no locale decodes, git
--- run as the clone's other commands run.  On POSIX git's checkout has
--- set the bit; on Windows the mode has nowhere to live on disk, so it is
--- read back from the index, each submodule's included, before @.git@ is
--- stripped.
-markExecutablesFromIndex :: (MonadEval m) => Text -> Text -> m ()
-markExecutablesFromIndex ctx cloneDir = do
-  result <- runProgram (ProgramRun "git" (gitTransportConfig ++ ["-C", cloneDir] ++ listing) [] [] "")
-  unless (resultStatus result == 0) $
-    throwEvalError (ctx <> ": git " <> T.unwords listing <> " failed: " <> bytesToTextLossy (resultErrors result))
-  traverse_ (setExecutableFile cloneDir) (executablePaths (indexEntries (resultOutput result)))
-  where
-    listing = ["ls-files", "--recurse-submodules", "-z", "-v", "--stage"]
+-- | The refusal of a git subcommand that failed.
+gitFailure :: [Text] -> ProgramResult output -> Text
+gitFailure args result = "builtins.fetchGit: git " <> T.unwords args <> " failed: " <> bytesToTextLossy (resultErrors result)
+
+-- | The options @git ls-files@ lists the index under as 'indexEntries'
+-- reads it.
+indexListingOptions :: [Text]
+indexListingOptions = ["-z", "-v", "--stage"]
+
+-- | Mark every file git records as executable in the work tree of the
+-- repository at a site, each by the bytes git lists its path with, which
+-- no locale decodes.  On POSIX git's checkout has set the bit; on
+-- Windows the mode has nowhere to live on disk, so it is read back from
+-- the index, each submodule's included, before @.git@ is stripped.
+markExecutablesFromIndex :: (MonadEval m) => GitSite -> m ()
+markExecutablesFromIndex site = do
+  listing <- gitOutput site ("ls-files" : "--recurse-submodules" : indexListingOptions) ""
+  traverse_ (setExecutableFile (gsRepository site)) (executablePaths (indexEntries listing))
 
 -- | What @builtins.fetchGit@ hands back, from the few facts about a fetch
 -- that are worth keeping.  Shared by the fetch and by the cache, so the two
@@ -5490,15 +5579,6 @@ decodeFetchCache raw = case T.splitOn "\n" raw of
         else Nothing
     isBase64Char c = isAsciiUpper c || isAsciiLower c || isDigit c || c == '+' || c == '/'
 
--- | Run one git subcommand under the same transport allowlist as the URL
--- check.  Returns trimmed stdout; a nonzero exit throws with git's stderr.
-gitRun :: (MonadEval m) => Text -> Text -> [Text] -> m Text
-gitRun ctx cloneDir args = do
-  (code, out, err) <- runProcess "git" (gitTransportConfig ++ ["-C", cloneDir] ++ args) ""
-  if code == 0
-    then pure (T.strip out)
-    else throwEvalError (ctx <> ": git " <> T.unwords args <> " failed: " <> err)
-
 -- | The remote git is handed for a git input's URL under the path rules
 -- given, as upstream's git scheme hands git one (@getRepoInfo@ in
 -- git.cc): for a @file@ URL, a 'LocalRepository' at the URL's path
@@ -5535,6 +5615,129 @@ gitRemoteText :: GitRemote -> Text
 gitRemoteText remote = case remote of
   LocalRepository path -> path
   RemoteRepository url -> url
+
+-- | How upstream's git scheme reaches a commit of the repository it is
+-- handed ('commitReach').
+data CommitReach
+  = -- | It reads the repository where it is with its git library.
+    ReadInPlace
+  | -- | It fetches the commit with git, under the environment it
+    -- inherits.
+    FetchedByGit
+
+-- | How upstream's git scheme reaches a commit of the repository git is
+-- handed: one of a repository on this machine that is not bare it reads
+-- where it is, and one of a bare repository, as of a remote, it fetches.
+commitReach :: (MonadEval m) => GitRemote -> m CommitReach
+commitReach remote = case remote of
+  LocalRepository path -> do
+    bare <- isBareGitRepository path
+    pure (if bare then FetchedByGit else ReadInPlace)
+  RemoteRepository _ -> pure FetchedByGit
+
+-- | A commit of a remote or a bare repository fetched into the clone at
+-- the site as upstream's git scheme fetches one into the bare cache it
+-- keeps: git run as upstream runs it ('InheritedEnvironment'), its
+-- progress on this process's standard error, from the URL upstream hands
+-- it ('gitFetchUrl'), for the refspec upstream asks for: every ref under
+-- @allRefs@, a pinned revision into a ref of upstream's own, and
+-- otherwise the ref the call names, or the one the remote's HEAD names
+-- where it names none ('remoteHeadRef').  A fetch git fails is refused
+-- with upstream's words.  Answers what the clone then checks out: the
+-- revision, or the ref the fetch wrote.
+fetchAsUpstream :: (MonadEval m) => FetchGitArgs -> Maybe Text -> GitRemote -> GitSite -> m Text
+fetchAsUpstream args checkedRef remote site = do
+  url <- gitFetchUrl hostPathRules remote
+  ref <- case checkedRef of
+    Just given -> pure given
+    Nothing
+      | isNothing (fgaRev args) || fgaAllRefs args -> remoteHeadRef url
+      | otherwise -> pure "HEAD"
+  let fetchRef
+        | fgaAllRefs args = allRefsFetchSpec
+        | Just pinned <- fgaRev args = pinned <> ":refs/" <> upstreamRefNamespace <> "/tip-" <> T.take 2 pinned
+        | "refs/" `T.isPrefixOf` ref = ref <> ":" <> ref
+        | ref == "HEAD" = "HEAD:HEAD"
+        | otherwise = "refs/heads/" <> ref <> ":refs/heads/" <> ref
+      depthArgs = if fgaShallow args then ["--depth", "1"] else []
+  result <- runGit site (["fetch", "--progress", "--force"] ++ depthArgs ++ ["--", url, fetchRef]) ""
+  when (resultStatus result /= 0) $
+    throwEvalError ("Failed to fetch git repository '" <> url <> "'")
+  pure $ case fgaRev args of
+    Just pinned -> pinned
+    Nothing
+      | fgaAllRefs args || "refs/" `T.isPrefixOf` ref || ref == "HEAD" -> ref
+      | otherwise -> "refs/heads/" <> ref
+
+-- | The namespace upstream's git scheme fetches a pinned revision into, a
+-- ref of its own, so that a later fetch of a revision near it has
+-- something to negotiate against.
+upstreamRefNamespace :: Text
+upstreamRefNamespace = "__nix_internal_fetchers_48ae34d6b380c5ec__"
+
+-- | The URL git is handed to fetch a repository from where it fetches as
+-- upstream does, under the path rules given: a remote's URL without the
+-- @dir@ its query may name, a directory of a flake that is no part of the
+-- repository's address, and a repository on this machine by the path
+-- 'gitRemote' qualifies, so that git, which runs in a scratch directory,
+-- reaches the drive or the share the path is on, as the file URL
+-- 'gitUrlAttribute' makes of a path, with no query, which git would take
+-- for part of the file's name.
+gitFetchUrl :: (MonadEval m) => PathRules -> GitRemote -> m Text
+gitFetchUrl rules remote = case remote of
+  LocalRepository path -> do
+    parsed <- inputStep (const (Url.fetchGitUrl rules (TE.encodeUtf8 path)))
+    decodedText "builtins.fetchGit" (Url.renderUrl parsed {Url.urlQuery = Map.empty})
+  RemoteRepository url -> do
+    parsed <- inputStep (const (Url.parseUrl Url.Strict (TE.encodeUtf8 url)))
+    decodedText "builtins.fetchGit" (Url.renderUrl parsed {Url.urlQuery = Map.delete "dir" (Url.urlQuery parsed)})
+
+-- | The ref a remote's HEAD names, read as upstream's git scheme reads it
+-- where the call names none: what the first line @git ls-remote --symref@
+-- writes names, where that line is HEAD's ('lsRemoteHead'), git run as
+-- upstream runs it there, in this process's directory and under its
+-- environment, its standard input and error this process's, with only
+-- the settings that hold it to the transports a fetch may use; and
+-- @master@, under upstream's warning, where git gives no such line.  A
+-- ref that is no UTF-8 is refused, as no argument of a program nova-nix
+-- runs can hand git bytes that are none.
+remoteHeadRef :: (MonadEval m) => Text -> m Text
+remoteHeadRef url = do
+  result <-
+    runProgram
+      ProgramRun
+        { runName = "git",
+          runArguments = gitTransportConfig ++ ["ls-remote", "--symref", url],
+          runWithout = [],
+          runWith = [],
+          runInput = InheritedInput,
+          runErrors = InheritedErrors
+        }
+  case (resultStatus result, lsRemoteHead (resultOutput result)) of
+    (0, Just target) -> case TE.decodeUtf8' target of
+      Right named -> pure named
+      Left _ -> throwEvalError ("builtins.fetchGit: the HEAD of '" <> url <> "' names '" <> bytesToTextLossy target <> "', which is no UTF-8 and so no argument nova-nix can hand git")
+    _ -> "master" <$ warnMessage ("could not read HEAD ref from repo at '" <> url <> "', using 'master'")
+
+-- | What the first line @git ls-remote --symref@ writes names, as its
+-- bytes, where that line is HEAD's, read as upstream reads one: @ref:@
+-- and any spaces before a branch, or nothing before a commit, then that
+-- target, which white space ends, then tabs and the name of the line's
+-- ref.  White space is ASCII's alone, as upstream's reading has it: a
+-- byte past ASCII is part of the target.
+lsRemoteHead :: BS.ByteString -> Maybe BS.ByteString
+lsRemoteHead output = do
+  let line = BS.takeWhile (/= newline) output
+      named = maybe line (BS.dropWhile (== space)) (BS.stripPrefix "ref:" line)
+      (target, rest) = BS.break asciiSpace named
+  reference <- BS.stripPrefix "\t" rest
+  guard (not (BS.null target) && BS.dropWhile (== tab) reference == "HEAD")
+  pure target
+  where
+    newline = 0x0A
+    space = 0x20
+    tab = 0x09
+    asciiSpace byte = byte `elem` [0x20, 0x09, 0x0A, 0x0B, 0x0C, 0x0D]
 
 -- | Strip every @.git@ entry (clone's own, and each submodule's) before the
 -- tree is copied to the store.  Walked directly, not shelled out to
