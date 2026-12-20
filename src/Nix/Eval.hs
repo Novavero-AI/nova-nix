@@ -137,6 +137,7 @@ import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (chr, digitToInt, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, isOctDigit)
+import Data.Containers.ListUtils (nubOrd)
 import Data.Either (fromRight, partitionEithers)
 import Data.Foldable (toList, traverse_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
@@ -5063,8 +5064,6 @@ fetchGitCommit args checkedRef remote = do
 fetchGitInClone :: (MonadEval m) => FetchGitArgs -> Maybe Text -> GitRemote -> Text -> m FetchCache
 fetchGitInClone args checkedRef remote cloneDir = do
   let ctx = "builtins.fetchGit"
-      clone = cloneSite RepositoryEnvironment cloneDir
-      git subcommand = void (gitOutput clone subcommand "")
       url = fgaUrl args
       name = fgaName args
       submodules = fgaSubmodules args
@@ -5089,15 +5088,22 @@ fetchGitInClone args checkedRef remote cloneDir = do
         (Nothing, True, Just ref) -> ref
         _ -> fetchHeadRef
   -- The commit reaches the clone as upstream's fetch reaches it
-  -- ('commitReach'); every other step runs in the clone as
-  -- upstream's git library reads a repository, under none of the
-  -- variables that would point git at another.
+  -- ('commitReach'); every other step but the submodules' update runs in
+  -- the clone as upstream's git library reads a commit, under none of
+  -- the variables that would point git at another repository and none of
+  -- the user's configuration ('CommitEnvironment').
   reach <- commitReach remote
+  -- The template, and the empty file git reads as the global
+  -- configuration, are written before the repository is made.
+  writeScratchFile cloneDir (map TE.encodeUtf8 (cloneTemplate ++ ["info", "attributes"])) committedAttributes
+  writeScratchFile cloneDir (map TE.encodeUtf8 cloneConfiguration) ""
+  let clone = GitSite cloneDir commitConfig (CommitEnvironment (T.intercalate "/" (cloneDir : cloneConfiguration)))
+      git subcommand = void (gitOutput clone subcommand "")
   -- The clone's repository is bare while the commit is fetched into it,
   -- as upstream's cache is, so a fetch may write any branch, the one its
   -- HEAD names among them, which git refuses to move under a work tree;
   -- it takes its work tree once the commit is there.
-  git ["init", "--quiet", "--bare", ".git"]
+  git ["init", "--quiet", "--bare", "--template=" <> templateDirectory cloneDir, ".git"]
   git ["remote", "add", "origin", "--", gitRemoteText remote]
   checkoutTarget <- case reach of
     ReadInPlace -> do
@@ -5105,15 +5111,16 @@ fetchGitInClone args checkedRef remote cloneDir = do
       -- without a separator a refspec is indistinguishable from a flag.
       git (["fetch", "--quiet"] ++ depthArgs ++ ["--", "origin", fetchTarget])
       pure fetchedTarget
-    FetchedByGit -> fetchAsUpstream args checkedRef remote (cloneSite InheritedEnvironment cloneDir)
+    FetchedByGit -> fetchAsUpstream args checkedRef remote (GitSite cloneDir gitTransportConfig InheritedEnvironment)
   git ["config", "core.bare", "false"]
   -- Forced, as a fetch may have given HEAD the commit the work tree,
   -- empty, is then taken to have deleted.  Trailing @--@, not leading:
   -- @git checkout -- X@ reads X as a pathspec, the opposite of what a
   -- leading separator means elsewhere.
   git ["checkout", "--quiet", "--force", checkoutTarget, "--"]
-  when submodules $
-    void (gitOutput (cloneSite SubmoduleEnvironment cloneDir) ["submodule", "update", "--init", "--recursive"] "")
+  when submodules $ do
+    hooks <- configuredHooks cloneDir
+    void (gitOutput (GitSite cloneDir (gitTransportConfig ++ submoduleConfig hooks cloneDir) SubmoduleEnvironment) ["submodule", "update", "--init", "--recursive"] "")
   markExecutablesFromIndex clone
   rev <- gitText clone ["rev-parse", "HEAD"]
   -- Truncated history cannot answer rev-list: the count would be the
@@ -5291,6 +5298,15 @@ data GitEnvironment
     -- configuration it gives ('configurationVariables'), which the library
     -- reads none of, and as 'gitProgram' says.
     RepositoryEnvironment
+  | -- | As upstream's git library reads a commit it fetched, whose files
+    -- no configuration changes: as 'RepositoryEnvironment', and under none
+    -- of the user's configuration files, the system's
+    -- (@GIT_CONFIG_NOSYSTEM@) nor the global one, for which git reads the
+    -- file named here, an empty one (@GIT_CONFIG_GLOBAL@, under which git
+    -- reads no XDG one either).  So no hook, filter, template or other
+    -- program the user's configuration names, by a conditional include
+    -- or not, reaches git there.
+    CommitEnvironment !Text
   | -- | As upstream reaches a commit's submodules, each fetched by git
     -- under the environment upstream inherits: as 'RepositoryEnvironment'
     -- but with the configuration the environment gives, which git itself
@@ -5313,10 +5329,82 @@ data GitEnvironment
 workTreeSite :: Text -> GitSite
 workTreeSite path = GitSite path [] RepositoryEnvironment
 
--- | The scratch clone a commit is fetched into, under the settings that
--- hold git to the transports a fetch allows ('gitTransportConfig').
-cloneSite :: GitEnvironment -> Text -> GitSite
-cloneSite environment cloneDir = GitSite cloneDir gitTransportConfig environment
+-- | The settings of each step of a commit's fetch that runs as upstream's
+-- git library reads a commit ('CommitEnvironment'): those that hold git
+-- to the transports a fetch allows ('gitTransportConfig'), and long
+-- paths, which Git for Windows writes past the limit Windows sets only
+-- where @core.longpaths@ says so, a setting the user's configuration,
+-- which git does not read there, would otherwise give.
+commitConfig :: [Text]
+commitConfig = gitTransportConfig ++ ["-c", "core.longpaths=true"]
+
+-- | The settings under which @git submodule update@ writes a submodule's
+-- files as upstream's git library reads them, the bytes each blob holds,
+-- and runs none of the programs the configuration names, where it runs
+-- under the user's configuration, which its fetch needs for the
+-- transports it reaches a submodule by.  Each submodule's repository is
+-- made from the clone's template ('templateDirectory'), whose attributes
+-- outrank every other, convert nothing and run no filter
+-- ('committedAttributes'); git looks for a hook in the template's hooks
+-- directory, which holds none, and runs none of those the configuration
+-- defines for an event (@hook.<name>.event@, from git 2.54;
+-- 'configuredHooks'), each turned off by its name; a checkout leaves a
+-- submodule's own submodules to the update, which @submodule.recurse@
+-- would otherwise have it check out, and fail to, before they are there;
+-- and a submodule's paths are written past the limit Windows sets, as
+-- the commit's are ('commitConfig').
+submoduleConfig :: [Text] -> Text -> [Text]
+submoduleConfig hooks cloneDir =
+  [ "-c",
+    "init.templateDir=" <> templateDirectory cloneDir,
+    "-c",
+    "core.hooksPath=" <> templateDirectory cloneDir <> "/hooks",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "core.longpaths=true"
+  ]
+    ++ concat [["-c", "hook." <> name <> ".enabled=false"] | name <- hooks]
+
+-- | The clone's template, as git is handed it.
+templateDirectory :: Text -> Text
+templateDirectory cloneDir = T.intercalate "/" (cloneDir : cloneTemplate)
+
+-- | Where the clone's template is below the clone, as the components that
+-- name it: in its git directory, which no checkout writes into and the
+-- copy to the store leaves out.
+cloneTemplate :: [Text]
+cloneTemplate = [".git", "nova-nix-template"]
+
+-- | Where the empty file git reads as the global configuration at the
+-- clone is below the clone ('CommitEnvironment'), in its git directory
+-- too.
+cloneConfiguration :: [Text]
+cloneConfiguration = [".git", "nova-nix-configuration"]
+
+-- | The attributes of the clone's template, which git reads from each
+-- repository's @info/attributes@ ahead of every other: none of those
+-- that convert a file as a checkout writes it holds, whatever a
+-- @.gitattributes@ or the configuration says.
+committedAttributes :: BS.ByteString
+committedAttributes = "* -text -eol -crlf -ident -filter -working-tree-encoding\n"
+
+-- | The names of the hooks the configuration defines for an event
+-- (@hook.<name>.event@), which 'submoduleConfig' turns off for the
+-- submodules' update: read as that update reads the configuration, at
+-- the clone, a repository by then.  A hook a conditional include defines
+-- only for a submodule's own repository, which the read cannot see, is
+-- not among them.  A name @-c@ cannot carry, one holding @=@, which ends
+-- the name there, or one that is no UTF-8, is refused, as nova-nix could
+-- not keep its hook from running.
+configuredHooks :: (MonadEval m) => Text -> m [Text]
+configuredHooks cloneDir = do
+  listing <- gitOutputUnless [1] (GitSite cloneDir [] SubmoduleEnvironment) ["config", "--null", "--name-only", "--get-regexp", "^hook\\..*\\.event$"] ""
+  traverse hookName (nubOrd (filter (not . BS.null) (BS.split 0 listing)))
+  where
+    hookName key = case TE.decodeUtf8' <$> (BS.stripSuffix ".event" =<< BS.stripPrefix "hook." key) of
+      Just (Right name) | not ("=" `T.isInfixOf` name) -> pure name
+      _ -> throwEvalError ("builtins.fetchGit: the configuration defines a hook, '" <> bytesToTextLossy key <> "', which nova-nix cannot keep from running as it updates the submodules")
 
 -- | Run git at a site with the arguments and the input given, its
 -- streams as bytes, which no locale decodes ('runProgram').
@@ -5339,8 +5427,9 @@ runGit site args input = runProgram (gitProgram site args input)
 -- this process's, so no input is given.
 gitProgram :: GitSite -> [Text] -> BS.ByteString -> ProgramRun
 gitProgram site args input = case gsEnvironment site of
-  RepositoryEnvironment -> asLibraryReads (repositoryVariables ++ configurationVariables)
-  SubmoduleEnvironment -> asLibraryReads repositoryVariables
+  RepositoryEnvironment -> asLibraryReads (repositoryVariables ++ configurationVariables) []
+  CommitEnvironment global -> asLibraryReads (repositoryVariables ++ configurationVariables) [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", global)]
+  SubmoduleEnvironment -> asLibraryReads repositoryVariables []
   InheritedEnvironment ->
     ProgramRun
       { runName = "git",
@@ -5351,12 +5440,12 @@ gitProgram site args input = case gsEnvironment site of
         runErrors = InheritedErrors
       }
   where
-    asLibraryReads without =
+    asLibraryReads without with =
       ProgramRun
         { runName = "git",
           runArguments = gsSettings site ++ ["-c", "core.fsmonitor=", "-c", "attr.tree=", "--no-replace-objects", "-C", gsRepository site] ++ args,
           runWithout = without,
-          runWith = [("GIT_NO_LAZY_FETCH", "1")],
+          runWith = ("GIT_NO_LAZY_FETCH", "1") : with,
           runInput = WrittenInput input,
           runErrors = CapturedErrors
         }
@@ -5400,8 +5489,10 @@ commitTime site commit = gitDecimal site ["show", "-s", "--no-show-signature", "
 -- rev-parse --local-env-vars@) but the configuration it gives
 -- ('configurationVariables'), which git keeps there; the namespace its
 -- refs are read under; the tree it would read attributes from in place
--- of the work tree; and the quarantine git gives a hook that receives a
--- push, under which git refuses to write any ref.
+-- of the work tree; the quarantine git gives a hook that receives a
+-- push, under which git refuses to write any ref; and the template a
+-- repository git makes is made from, which outranks the one a command
+-- line names in its configuration.
 repositoryVariables :: [Text]
 repositoryVariables =
   [ "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -5419,7 +5510,8 @@ repositoryVariables =
     "GIT_COMMON_DIR",
     "GIT_NAMESPACE",
     "GIT_ATTR_SOURCE",
-    "GIT_QUARANTINE_PATH"
+    "GIT_QUARANTINE_PATH",
+    "GIT_TEMPLATE_DIR"
   ]
 
 -- | The variables of this process's environment that give git

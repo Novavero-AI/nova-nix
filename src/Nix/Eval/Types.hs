@@ -1755,6 +1755,14 @@ class (MonadCData m) => MonadEval m where
   -- | Recursively remove a directory 'createScratchDir' created.
   removeScratchDir :: Text -> m ()
 
+  -- | Write a file below a directory 'createScratchDir' created, at the
+  -- path given by its components as the bytes that name them, with the
+  -- directories above it that are not there.  A path that names no file
+  -- below the directory is refused: one with no component, or with one
+  -- no host path spells, that is empty, @.@ or @..@, or that holds a
+  -- separator or a drive.
+  writeScratchFile :: Text -> [ByteString] -> ByteString -> m ()
+
   -- | Resolve a path literal to a canonical path.
   -- In IO evaluation, @~/@ resolves against the home directory and other
   -- relative paths resolve against the current file's directory
@@ -2206,6 +2214,7 @@ instance MonadEval PureEval where
   workTreeFile _ _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
   isExecutableFile _ = throwEvalError "builtins.path: not available in pure evaluation"
   setExecutableFile _ _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
+  writeScratchFile _ _ _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
   lookupFetchCache _ = pure Nothing
   adoptStorePath _ = pure False
   pinnedFetchHeld _ = pure False
