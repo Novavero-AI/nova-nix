@@ -118,6 +118,44 @@ unsigned long nn_entry_set_owner_dacl(const wchar_t *path, void *descriptor,
  * *failed naming that call (a static string). */
 unsigned long nn_job_die_on_unhandled_exception(void *job, const char **failed);
 
+/* Watch the job whose handle is given: *watched is a handle of the job of
+ * the watch's own and *port a completion port the job reports to, both
+ * for nn_job_unwatch.  A job reports to one port at most, and the process
+ * library gives its jobs none.  Returns 0, or the Win32 error code of the
+ * call that failed, with *failed naming that call (a static string). */
+unsigned long nn_job_watch(void *job, void **watched, void **port,
+                           const char **failed);
+
+/* Wait up to timeout_ms milliseconds for the job a watch is on to hold no
+ * process, as the sandbox helper waits for its build's job
+ * (sandbox/windows.c): *empty is 1 once it holds none, and 0 when a
+ * message of the job's, or the time, ended the wait first.  Returns 0, or
+ * the Win32 error code of the call that failed, with *failed naming that
+ * call (a static string). */
+unsigned long nn_job_await_empty(void *job, void *port,
+                                 unsigned long timeout_ms, int *empty,
+                                 const char **failed);
+
+/* Close a watch's handle of its job and its completion port. */
+void nn_job_unwatch(void *watched, void *port);
+
+/* Watch the process whose handle is given: *watched is a handle of the
+ * process of the watch's own, for nn_process_unwatch.  Returns 0, or the
+ * Win32 error code of the call that failed, with *failed naming that call
+ * (a static string). */
+unsigned long nn_process_watch(void *process, void **watched,
+                               const char **failed);
+
+/* Wait up to timeout_ms milliseconds for the process a watch is on to
+ * exit: *exited is 1 once it has, and 0 when the time ended the wait
+ * first.  Returns 0, or the Win32 error code of the call that failed,
+ * with *failed naming that call (a static string). */
+unsigned long nn_process_await_exit(void *process, unsigned long timeout_ms,
+                                    int *exited, const char **failed);
+
+/* Close a watch's handle of its process. */
+void nn_process_unwatch(void *watched);
+
 /* The daemon's named pipe.  Every handle is opened for overlapped I/O, so
  * one connection can be read and written at once from two threads, and
  * every call that waits also wakes when the event stop is set, which

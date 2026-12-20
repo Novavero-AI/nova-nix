@@ -82,7 +82,8 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
-import Nix.Builder.Log (openLogPipe, streamBuildLog)
+import Nix.Builder.Log (BuilderEnd (..), openLogPipe, streamBuildLog)
+import Nix.Builder.Timeout (BuildTimeouts, TimedOut)
 import Nix.Logger (Logger, logWarning)
 import qualified Nix.Process as Process
 import System.Exit (ExitCode (..))
@@ -205,19 +206,22 @@ processIsRoot = (== 0) <$> getRealUserID
 -- ---------------------------------------------------------------------------
 
 -- | What a run of the helper came to: whether the plan reached it, how it
--- exited, and what it wrote on its status output.
+-- exited, what it wrote on its status output, and the limit its builder
+-- ran past, if one stopped it.
 data HelperRun = HelperRun
   { hrDelivered :: !(Either Text ()),
     hrExit :: !ExitCode,
-    hrStatus :: !ByteString
+    hrStatus :: !ByteString,
+    hrTimedOut :: !(Maybe TimedOut)
   }
   deriving (Eq, Show)
 
--- | Run the helper over a builder, given the logger, the helper, the
--- plan, the build directory, and the program and arguments it runs.  The
--- helper starts in the build directory, except on Windows, where it starts
--- in its own folder ('helperDirectory') and the plan alone says where the
--- builder starts.  It is spawned as a builder is ("Nix.Builder"), with its
+-- | Run the helper over a builder, given the logger, the limits the
+-- builder runs under ("Nix.Builder.Timeout"), the helper, the plan, the
+-- build directory, and the program and arguments it runs.  The helper
+-- starts in the build directory, except on Windows, where it starts in its
+-- own folder ('helperDirectory') and the plan alone says where the builder
+-- starts.  It is spawned as a builder is ("Nix.Builder"), with its
 -- protocol around it ("Nix.Builder.Sandbox"): an empty environment, so the
 -- loader reads no variable a derivation set; the plan on its standard
 -- input, which stays open after it as the lifeline the helper kills the
@@ -226,7 +230,12 @@ data HelperRun = HelperRun
 -- the log as well; on macOS it writes to a pipe of the helper's, which
 -- the helper copies into the log, so the log ends when the helper does.
 -- The status is read once the log ends and the helper is gone, since it
--- holds at most one short record, which the pipe buffers.
+-- holds at most one short record, which the pipe buffers.  A builder that
+-- runs past a limit has its helper ended as a run cut short does
+-- ('endHelper'), while the log is still read, and the status is then read
+-- as after any run, so that what the helper says of the build's
+-- processes, a Windows slot's that outlived the build among it, is not
+-- lost.
 --
 -- The helper starts, for a run and for its probe, with no descriptor of
 -- this process past its standard ones ("Nix.Process").  The builder it
@@ -269,8 +278,8 @@ data HelperRun = HelperRun
 -- it cannot get there it fails the build, and a process of the build may
 -- be left, as one may be where the helper is killed by a signal no process
 -- can handle.
-runHelper :: Logger -> FilePath -> ByteString -> FilePath -> [String] -> IO HelperRun
-runHelper logger helper plan = runHelperWith logger helper (\_ -> pure (Right plan))
+runHelper :: Logger -> BuildTimeouts -> FilePath -> ByteString -> FilePath -> [String] -> IO HelperRun
+runHelper logger limits helper plan = runHelperWith logger limits helper (\_ -> pure (Right plan))
 
 -- | 'runHelper' with the plan made once the helper has started, from its
 -- process: a plan that names a handle the helper holds by duplication
@@ -278,8 +287,8 @@ runHelper logger helper plan = runHelperWith logger helper (\_ -> pure (Right pl
 -- be made ends the helper as a run cut short does ('endHelper'), so on
 -- Linux the lifeline stays open to the watch that reads it ('startHelper'),
 -- and is the reason the plan never reached it ('hrDelivered').
-runHelperWith :: Logger -> FilePath -> (Proc.ProcessHandle -> IO (Either Text ByteString)) -> FilePath -> [String] -> IO HelperRun
-runHelperWith logger helper planFor workDir command =
+runHelperWith :: Logger -> BuildTimeouts -> FilePath -> (Proc.ProcessHandle -> IO (Either Text ByteString)) -> FilePath -> [String] -> IO HelperRun
+runHelperWith logger limits helper planFor workDir command =
   bracket openLogPipe closePipe $ \(fromBuilder, toLog) ->
     E.mask $ \restore -> do
       started <- startHelper (spawnWith toLog)
@@ -292,11 +301,11 @@ runHelperWith logger helper planFor workDir command =
         restore
           ( do
               delivered <- maybe (pure (Left "the sandbox helper has no standard input")) (deliver process) (shInput started)
-              streamBuildLog fromBuilder logger
+              logged <- streamBuildLog limits (endHelper (shInput started) process) (EndsWithLog ()) fromBuilder logger
               exitCode <- Proc.waitForProcess process
               shBuilderEnded started >>= either E.throwIO pure
               status <- maybe (pure BS.empty) BS.hGetContents (shStatus started)
-              pure (HelperRun delivered exitCode status)
+              pure (HelperRun delivered exitCode status (either Just (const Nothing) logged))
           )
           `E.onException` (hCloseQuietly fromBuilder *> (stop `E.finally` release))
       release

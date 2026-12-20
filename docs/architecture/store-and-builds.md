@@ -182,6 +182,23 @@ and the other actions are read and ignored. A line that begins with
 `@nix ` and is not a message upstream can read is reported, and is a line
 of the build log as well.
 
+A builder that has run for `timeout` seconds, or written nothing to its log
+for `max-silent-time` seconds, is killed with everything it started: its
+process group and, when it runs as a build user, every process of that user,
+its sandbox, or on Windows its job or its build slot's processes. Its build
+fails with `timed out after N seconds`, as upstream's does, and a command
+exits from it with status 101. The clocks start once the builder's process,
+or the sandbox helper that runs it, has started, and any bytes the builder
+writes to its log start its silence over from the moment they are read, as
+upstream's worker counts them: the time a slow logger takes to take them
+counts, and what the builder wrote meanwhile is read as output before its
+silence is looked at again. On Windows outside the sandbox both limits hold
+until the builder's own process has exited, which can be after its log
+has ended; then its job is ended, so a process the builder left running
+ends, as upstream ends a build's leftover processes, and the build goes
+on only once the job holds no process, however it ended. A builtin, which
+runs in nova-nix's own process, is not held to either limit.
+
 When the builder exits, each output is scanned for references by the
 32-character hash of each path it may refer to, which finds a reference
 however the build spelled the store directory. The outputs are ordered

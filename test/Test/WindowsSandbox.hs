@@ -94,6 +94,7 @@ import Nix.Builder.Quarantine (quarantineFileName, slotSetAside)
 import qualified Nix.Builder.Sandbox as Sandbox
 import qualified Nix.Builder.Sandbox.Spawn as Spawn
 import Nix.Builder.Settings (MachineDefaults (..), UserPool (..), settingsBuildConfig)
+import Nix.Builder.Timeout (BuildTimeouts (..), TimedOut (..), noTimeouts)
 import Nix.Config (NixConfig (..), defaultNixConfig)
 import Nix.Daemon.BuildAccounts (AccountPool (..), addLimitEntry, parseSlotName, passwordFilePath, passwordFromText, removeLimitEntry, renderPasswordFile, slotName, stateDirectory)
 import qualified Nix.Daemon.BuildAccounts as Accounts (Slot (..))
@@ -577,7 +578,7 @@ unprivilegedChecksAs helper system = do
   scratch <- Dir.getTemporaryDirectory
   let command = ["cmd.exe"]
       plan = Sandbox.WindowsPlan (pathBytes scratch) unreachedToken system (commandLineOf command) Nothing []
-      runPlan rendered = fst <$> capturingBuildLog (\logger -> Spawn.runHelper logger helper rendered scratch command)
+      runPlan rendered = fst <$> capturingBuildLog (\logger -> Spawn.runHelper logger noTimeouts helper rendered scratch command)
   sequence
     [ runTestM "without the privileges that start a build as another account, the probe fails at enabling them, as a run does" $ do
         (code, out, _) <- Proc.readCreateProcessWithExitCode ((Proc.proc helper ["probe"]) {Proc.env = Just []}) ""
@@ -1410,7 +1411,7 @@ runCommand fixture slot = runCommandHanding fixture slot (duplicating (slotToken
 -- | 'runCommand' with the token reaching the helper as given.
 runCommandHanding :: Fixture -> Slot -> Handover -> (Sandbox.WindowsPlan -> Sandbox.WindowsPlan) -> [String] -> IO Run
 runCommandHanding fixture slot handover change command = do
-  (run, logBytes) <- capturingBuildLog (\logger -> Spawn.runHelperWith logger (fxHelper fixture) (planHanded fixture slot handover change command) (slotBuildDir slot) command)
+  (run, logBytes) <- capturingBuildLog (\logger -> Spawn.runHelperWith logger noTimeouts (fxHelper fixture) (planHanded fixture slot handover change command) (slotBuildDir slot) command)
   pure (Run (Spawn.hrExit run) (Spawn.hrStatus run) logBytes)
 
 -- | Run an action with a logger that keeps each build line it is given,
@@ -1776,7 +1777,7 @@ accountCheckList fixture checks one two =
             go = started <> ".go"
             command = builderCommand (fxBuilder fixture) ["gated", started, go, "wait"]
             outside = unwords (map quoted (builderCommand (fxBuilder fixture) ["wait"]))
-            helped logger = Spawn.runHelperWith logger (fxHelper fixture) (planHanded fixture one (duplicating (slotToken one)) id command) (slotBuildDir one) command
+            helped logger = Spawn.runHelperWith logger noTimeouts (fxHelper fixture) (planHanded fixture one (duplicating (slotToken one)) id command) (slotBuildDir one) command
         withAsync (capturingBuildLog helped) $ \build -> do
           running <- waitUntilWithin startWaitMicros (Dir.doesFileExist started)
           -- This process starts the process once the builder runs, as the
@@ -1791,6 +1792,20 @@ accountCheckList fixture checks one two =
             assertEqual "the builder ran" True running
               `andThen` assertEqual "the process outside the job ran while the build did" 1 before
               `andThen` assertEqual "the process outside the job is gone once the interrupted run has returned" True gone,
+      -- The builder waits, writing nothing, and ends by itself well after
+      -- its limit, which a run that is not stopped fails on; a run that
+      -- outlasts even that is cancelled, which ends its build.
+      runTestM "a run whose builder writes nothing for max-silent-time is stopped, its build ended and the slot's account swept, and says the limit it ran past" $ do
+        let command = builderCommand (fxBuilder fixture) ["wait"]
+            helped logger = Spawn.runHelperWith logger (BuildTimeouts 0 1) (fxHelper fixture) (planHanded fixture one (duplicating (slotToken one)) id command) (slotBuildDir one) command
+        begun <- getMonotonicTime
+        finished <- withAsync (capturingBuildLog helped) (timeout startWaitMicros . wait)
+        ended <- getMonotonicTime
+        pure $ case finished of
+          Just (run, _) ->
+            assertEqual "the limit it ran past, and the status, which names no process of the account left" (Just (TimedOutAfter 1), "") (Spawn.hrTimedOut run, Spawn.hrStatus run)
+              `andThen` assertEqual "stopped well before the builder would have ended by itself" True (ended - begun < fromIntegral startWaitMicros / 2000000)
+          Nothing -> Fail "the run went on past its limit and the builder's own end",
       runTestM "a process of the slot's account that is outside the build's job when the build ends is ended with it, and the build fails and names that process" $ do
         shared <- accountDirectory fixture one "survivor"
         let started = shared </> "started"

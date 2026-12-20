@@ -41,6 +41,7 @@ module Test.Cli
     testConfigBytesCLI,
     testNixConfigHomeCLI,
     testStoreChoiceCLI,
+    testBuildTimeoutsCLI,
   )
 where
 
@@ -4470,10 +4471,16 @@ globalAnswer flagName = case flagName of
   Ref.VersionFlag -> Just Cli.CmdVersion
   _ -> Nothing
 
--- | A value for each value a flag needs, which the parser accepts
--- unchecked: one for each name its entry gives outside brackets.
+-- | A value for each value a flag needs, one for each name its entry gives
+-- outside brackets: a number for @N@, which the flags that set a number of
+-- seconds read as they are parsed, and otherwise a word the parser accepts
+-- unchecked.
 cliValue :: Ref.FlagEntry -> [String]
-cliValue entry = maybe [] (map (const "value") . filter (not . ("[" `T.isPrefixOf`)) . T.words) (Ref.flagArgument entry)
+cliValue entry = maybe [] (map sample . filter (not . ("[" `T.isPrefixOf`)) . T.words) (Ref.flagArgument entry)
+  where
+    sample name
+      | name == "N" = "1"
+      | otherwise = "value"
 
 -- | A command line with a flag and its values in it, completed by the
 -- operands the command needs: after the flag, or before it for
@@ -4588,7 +4595,8 @@ genStoreAssignment =
       assign (pure "sandbox") (QC.elements ["true", "relaxed", "false"]),
       assign (spellings ["sandbox-paths", "build-chroot-dirs", "allowed-impure-host-deps"]) genTokens,
       assign (QC.elements ["sandbox-build-dir", "sandbox-dev-shm-size", "ssl-cert-file", "build-users-group"]) genToken,
-      assign (QC.elements ["filetransfer-retry-attempts", "download-attempts", "log-lines", "connect-timeout", "stalled-download-timeout"]) (BS8.pack . show <$> QC.choose (0 :: Int, 99))
+      assign (QC.elements ["filetransfer-retry-attempts", "download-attempts", "log-lines", "connect-timeout", "stalled-download-timeout"]) (BS8.pack . show <$> QC.choose (0 :: Int, 99)),
+      assign (QC.elements ["timeout", "build-timeout"]) (BS8.pack . show <$> QC.choose (-99 :: Int, 99))
     ]
   where
     assign name value = Config.ConfigAssignment <$> name <*> value
@@ -4677,6 +4685,7 @@ testNixConfig = do
       tarballTtl = fmap ncTarballTtl . resolveTexts
       logLines = fmap ncLogLines . resolveTexts
       waits = fmap (\config -> (ncConnectTimeout config, ncStalledDownloadTimeout config)) . resolveTexts
+      limits = fmap (\config -> (ncBuildTimeout config, ncMaxSilentTime config)) . resolveTexts
       -- The global flake registry and the warnings successive texts as
       -- successive files give.
       loadedRegistry texts =
@@ -4746,6 +4755,26 @@ testNixConfig = do
               ]
               `andThen` assertEqual "the later" (Right (Just True)) (substituting ["build", "--no-substitute", "--expr", "1", "--substitute"])
               `andThen` assertEqual "none" (Right Nothing) (substituting ["build", "--expr", "1"]),
+      -- The flags upstream's legacy commands take for the limits on a
+      -- builder's time, each followed by the seconds, which the command's
+      -- settings then take.
+      runTest "the commands that build take --timeout and --max-silent-time, before the command or after it, the later flag winning, and a value no setting takes is refused in upstream's words" $
+        let limitsOf args = (\opts -> (Cli.optTimeout opts, Cli.optMaxSilentTime opts)) <$> Cli.parseArgs args
+         in foldr
+              andThen
+              Pass
+              [ assertEqual (T.pack (unwords arguments)) (Right expected) (limitsOf arguments)
+              | (flag, expected) <- [("--timeout", (Just 2, Nothing)), ("--max-silent-time", (Nothing, Just 2))],
+                command <- ["build", "eval", "instantiate", "develop"],
+                arguments <- [[flag, "2", command, "--expr", "1"], [command, flag, "2", "--expr", "1"], [command, "--expr", "1", flag, "2"]]
+              ]
+              `andThen` assertEqual "both, and the later" (Right (Just 1024, Just 3)) (limitsOf ["build", "--timeout", "5", "--max-silent-time", "3", "--expr", "1", "--timeout", "1K"])
+              `andThen` assertEqual "none" (Right (Nothing, Nothing)) (limitsOf ["build", "--expr", "1"])
+              `andThen` assertEqual "a letter" (Left "error: invalid unit specifier 'C'") (limitsOf ["build", "--timeout", "abc", "--expr", "1"])
+              `andThen` assertEqual "a minus" (Left "error: '-1' is not an integer") (limitsOf ["build", "--max-silent-time", "-1", "--expr", "1"])
+              `andThen` assertEqual "past the setting" (Left "error: setting 'timeout' has invalid value '9223372036854775808'") (limitsOf ["--timeout", "9223372036854775808", "build", "--expr", "1"])
+              `andThen` assertEqual "no value" (Left "--timeout requires a value") (limitsOf ["build", "--expr", "1", "--timeout"])
+              `andThen` assertEqual "trust runs no builder" (Left "unknown trust flag: --timeout") (limitsOf ["trust", "--expr", "1", "--timeout", "2"]),
       runTest "keep-failed is a Boolean, off by default" $
         assertEqual "default" (Right False) (keepFailed [])
           `andThen` assertEqual "on" (Right True) (keepFailed ["keep-failed = yes"])
@@ -4927,6 +4956,36 @@ testNixConfig = do
           "ttl-invalid"
           (Left "setting 'tarball-ttl' has invalid value 'soon'", Left "setting 'tarball-ttl' has invalid value '4294967296'", Left "setting 'tarball-ttl' has invalid value '-1'")
           (tarballTtl ["tarball-ttl = soon"], tarballTtl ["tarball-ttl = 4294967296"], tarballTtl ["tarball-ttl = -1"]),
+      -- timeout and max-silent-time: seconds, which upstream holds in a
+      -- signed time_t, of the same grammar with a sign.
+      runTest "timeout and max-silent-time are seconds, 0 until a source sets them, which build-timeout and build-max-silent-time alias, with a sign and a unit letter" $
+        assertEqual "defaults" (Right (0, 0)) (limits [])
+          `andThen` assertEqual "set" (Right (5, 7)) (limits ["timeout = 5", "max-silent-time = 7"])
+          `andThen` assertEqual "aliases" (Right (3, 4)) (limits ["build-timeout = 3", "build-max-silent-time = 4"])
+          `andThen` assertEqual "replaced" (Right (2, 0)) (limits ["timeout = 9", "build-timeout = 2"])
+          `andThen` assertEqual "signs" (Right (-1, 2)) (limits ["timeout = -1", "max-silent-time = +2"])
+          `andThen` assertEqual "units" (Right (1024, -2097152)) (limits ["timeout = 1K", "max-silent-time = -2m"])
+          `andThen` assertEqual "the widest" (Right (9223372036854775807, -9223372036854775808)) (limits ["timeout = 9223372036854775807", "max-silent-time = -9223372036854775808"]),
+      runTest "a timeout or max-silent-time that is no number of seconds is refused in upstream's words, which name the setting, and extra- names neither" $
+        assertEqual "a word" (Left "setting 'timeout' has invalid value 'soon'") (limits ["timeout = soon"])
+          `andThen` assertEqual "past 64 bits" (Left "setting 'timeout' has invalid value '9223372036854775808'") (limits ["timeout = 9223372036854775808"])
+          `andThen` assertEqual "a unit past 64 bits" (Left "setting 'max-silent-time' has invalid value '-8589934593G'") (limits ["max-silent-time = -8589934593G"])
+          `andThen` assertEqual "through an alias" (Left "setting 'max-silent-time' has invalid value '1.5'") (limits ["build-max-silent-time = 1.5"])
+          `andThen` assertEqual "two signs" (Left "setting 'timeout' has invalid value '--1'") (limits ["timeout = --1"])
+          `andThen` assertEqual "extra-" (Right (0, 0)) (limits ["extra-timeout = 5", "extra-max-silent-time = 5"]),
+      -- A flag of upstream's legacy commands takes an unsigned number
+      -- with a unit letter, then sets the setting to it, which takes it as
+      -- a number of seconds.
+      runTest "--timeout and --max-silent-time take an unsigned number of 64 bits with a unit letter, refused in upstream's words, which the setting then takes" $
+        assertEqual "a number" (Right 2) (Config.parseSecondsFlag "timeout" "2")
+          `andThen` assertEqual "a plus and a unit" (Right 3072) (Config.parseSecondsFlag "timeout" "+3k")
+          `andThen` assertEqual "another letter" (Left "invalid unit specifier 'C'") (Config.parseSecondsFlag "timeout" "abc")
+          `andThen` assertEqual "no number" (Left "'x1' is not an integer") (Config.parseSecondsFlag "timeout" "x1")
+          `andThen` assertEqual "a unit alone" (Left "'' is not an integer") (Config.parseSecondsFlag "timeout" "K")
+          `andThen` assertEqual "a minus" (Left "'-1' is not an integer") (Config.parseSecondsFlag "max-silent-time" "-1")
+          `andThen` assertEqual "past 64 bits" (Left "'18446744073709551616' is not an integer") (Config.parseSecondsFlag "timeout" "18446744073709551616")
+          `andThen` assertEqual "past the setting" (Left "setting 'max-silent-time' has invalid value '9223372036854775808'") (Config.parseSecondsFlag "max-silent-time" "9223372036854775808")
+          `andThen` assertEqual "a product past the setting" (Left "setting 'timeout' has invalid value '9223372036854775808'") (Config.parseSecondsFlag "timeout" "8589934592G"),
       runTest "tarball-ttl is a setting the client keeps, so no daemon is sent it" $
         assertEqual "ttl-kept" Map.empty (Config.storeSettingOverrides (Config.AssignedSettings (Set.fromList ["tarball-ttl"])) Config.defaultNixConfig {ncTarballTtl = 7}),
       -- Includes.
@@ -5170,8 +5229,8 @@ testNixConfig = do
               (assigned [("binary-caches", "https://a"), ("extra-substituters", "https://b"), ("no-such-setting", "x"), ("extra-no-such-setting", "x")])
               `andThen` assertEqual
                 "aliases"
-                (assignedNames ["cores", "filetransfer-retry-attempts", "sandbox", "sandbox-paths", "trusted-public-keys"])
-                (assigned [("build-cores", "2"), ("download-attempts", "3"), ("build-use-chroot", "false"), ("extra-build-chroot-dirs", "/bin"), ("extra-binary-cache-public-keys", "k")])
+                (assignedNames ["cores", "filetransfer-retry-attempts", "max-silent-time", "sandbox", "sandbox-paths", "timeout", "trusted-public-keys"])
+                (assigned [("build-cores", "2"), ("download-attempts", "3"), ("build-use-chroot", "false"), ("extra-build-chroot-dirs", "/bin"), ("extra-binary-cache-public-keys", "k"), ("build-timeout", "4"), ("build-max-silent-time", "5")])
               `andThen` assertEqual "extra- on a setting that has no list is no setting" (assignedNames []) (assigned [("extra-max-call-depth", "5"), ("extra-sandbox", "true")]),
       runTest "the settings the sources set are told with the configuration they make, whichever source sets them, and a value no setting takes fails as it does without them" $
         let files = Map.fromList [(asciiPath (root </> "a.conf"), "binary-caches = https://a\nbuild-cores = 2"), (asciiPath (root </> "b.conf"), "restrict-eval = yes")]
@@ -5227,6 +5286,8 @@ testNixConfig = do
                   ("cores", "3"),
                   ("fallback", "true"),
                   ("substitute", "false"),
+                  ("build-timeout", "-5"),
+                  ("build-max-silent-time", "9"),
                   ("experimental-features", "nix-command"),
                   ("use-xdg-base-directories", "true"),
                   ("max-call-depth", "7"),
@@ -5258,7 +5319,8 @@ testNixConfig = do
                           ("filetransfer-retry-delay", "50"),
                           ("filetransfer-retry-jitter", "false"),
                           ("connect-timeout", "2"),
-                          ("stalled-download-timeout", "1024")
+                          ("stalled-download-timeout", "1024"),
+                          ("timeout", "-5")
                         ]
                           -- A Windows client leaves the build users' group to its daemon.
                           ++ [("build-users-group", "nixbld") | SI.os /= "mingw32"]
@@ -6501,6 +6563,69 @@ withListeningDaemon exe environment dir trustFlag action = do
       exited <- isJust <$> Proc.getProcessExitCode daemon
       present <- (== AddressPresent) <$> addressPresence bytes
       pure (exited || present)
+
+-- | The limits on a builder's time through the real CLI: a build past
+-- @--timeout@, past @--max-silent-time@ or past the @timeout@ setting
+-- fails with upstream's message and status 101, as @nix-build@'s does;
+-- through a daemon, which the client sends both limits, it fails with the
+-- daemon's message and status 1, as upstream's client reports its
+-- daemon's failure.  The daemon trusts the client, as a Windows daemon
+-- runs a builder only for one it trusts.  Each builder ends by itself well
+-- after its limit, so a limit that is not kept fails its test rather than
+-- holding the suite.
+testBuildTimeoutsCLI :: IO [Bool]
+testBuildTimeoutsCLI = withTestShell $ \shell -> do
+  putStrLn "cli/build-timeouts"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nn-bt"
+  ambient <- isolatedStoreEnvironment root
+  exe <- builtExecutable
+  let environment config =
+        ("NIX_CONFIG", noCachesConfig <> "sandbox = false\n" <> config)
+          : ("XDG_CONFIG_HOME", root </> "config")
+          : filter ((`notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME"]) . fst) ambient
+      -- How a build ended: its status and the last line it wrote on stderr.
+      run config args = do
+        (code, _, err) <- Proc.readCreateProcessWithExitCode ((Proc.proc exe args) {Proc.env = Just (environment config)}) ""
+        pure (code, listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') err)))))
+      -- A derivation of its own name whose builder writes nothing for ten
+      -- seconds.
+      silent name =
+        T.unpack
+          ( "derivation { name = \""
+              <> name
+              <> "\"; system = builtins.currentSystem; builder = "
+              <> nixQuotedPath (T.unpack shell)
+              <> "; args = [ \"-c\" \"sleep 10; echo built > $out\" ]; "
+              <> hostToolsAttrs
+              <> "}"
+          )
+      built config store flags name = run config (["build", "--no-out-link", "--store", store] ++ flags ++ ["--expr", silent name])
+      timedOut = Just "error: timed out after 1 seconds"
+  bracket_
+    (forceRemoveIfExists root >> createDirectoryIfMissing True root)
+    (forceRemoveIfExists root)
+    ( sequence
+        [ runTestM "a build past --timeout, past --max-silent-time or past the timeout setting fails with upstream's message and status 101" $ do
+            flagged <- built "" (root </> "s") ["--timeout", "1"] "past-timeout"
+            silenced <- built "" (root </> "s") ["--max-silent-time", "1"] "past-silence"
+            configured <- built "timeout = 1\n" (root </> "s") [] "past-setting"
+            pure $
+              assertEqual "--timeout" (ExitFailure 101, timedOut) flagged
+                `andThen` assertEqual "--max-silent-time" (ExitFailure 101, timedOut) silenced
+                `andThen` assertEqual "the setting" (ExitFailure 101, timedOut) configured,
+          runTestM "a build through a daemon past --timeout or --max-silent-time fails with the daemon's message and status 1" $ do
+            outcome <- withDaemonProcess exe (environment "") (root </> "d") "--force-trusted" $ \address -> do
+              flagged <- built "" ("unix://" <> address) ["--timeout", "1"] "daemon-past-timeout"
+              silenced <- built "" ("unix://" <> address) ["--max-silent-time", "1"] "daemon-past-silence"
+              pure (flagged, silenced)
+            pure $ case outcome of
+              Left problem -> Fail problem
+              Right (flagged, silenced) ->
+                assertEqual "--timeout" (ExitFailure 1, timedOut) flagged
+                  `andThen` assertEqual "--max-silent-time" (ExitFailure 1, timedOut) silenced
+        ]
+    )
 
 -- | Which store a command uses, through the real CLI.  What each command
 -- needs of the store is refused where the store is reached through a

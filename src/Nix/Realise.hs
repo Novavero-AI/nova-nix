@@ -688,8 +688,9 @@ data FailedBuild
 -- | What upstream's worker records of a failed build, which the exit
 -- status of the call is composed from ('realiseFailureStatus') and the
 -- kind of failure a daemon's result gives it: whether the builder failed
--- for good, or for a reason that may not recur, whether a fixed output's
--- hash was wrong, and whether the outputs were refused.
+-- for good, or for a reason that may not recur, whether it ran past a
+-- limit, whether a fixed output's hash was wrong, and whether the outputs
+-- were refused.
 data BuildFault
   = -- | Upstream's @PermanentFailure@: the builder of a derivation upstream
     -- sandboxes failed.
@@ -706,6 +707,9 @@ data BuildFault
   | -- | Upstream's @InputRejected@: the build was refused before a builder
     -- was run, which upstream also counts a permanent failure.
     InputRejectedFault
+  | -- | Upstream's @TimedOut@: the builder ran past @timeout@ or
+    -- @max-silent-time@ and was killed ("Nix.Builder.Timeout").
+    TimedOutFault
   deriving (Eq, Show)
 
 -- | The failure a failed build stops a realisation with.
@@ -891,6 +895,13 @@ permanentFailureStatus = 100
 hashMismatchStatus :: Int
 hashMismatchStatus = 102
 
+-- | Upstream's exit status for a build whose one failure is a builder that
+-- ran past a limit: the timeout bit, @0x01@, the build-failure bit,
+-- @0x04@, which a timeout also sets, and the two bits every failing status
+-- carries, @0x60@.
+timedOutStatus :: Int
+timedOutStatus = 101
+
 -- | The exit status of every failure that is not one of a build's recorded
 -- by upstream's worker: an error a command reports bare, a build that
 -- could not be set up, a refused output.
@@ -907,9 +918,9 @@ statusExitCode status
 
 -- | The exit status of a build that stopped with this failure, as
 -- upstream composes it from what its worker recorded: a check that found
--- a difference, a permanent failure and a hash mismatch each exit with
--- upstream's status for it, so a caller can tell them apart, and every
--- other failure exits 1.
+-- a difference, a permanent failure, a builder that ran past a limit and
+-- a hash mismatch each exit with upstream's status for it, so a caller can
+-- tell them apart, and every other failure exits 1.
 realiseFailureStatus :: RealiseFailure -> Int
 realiseFailureStatus failure = case failure of
   NotDeterministic {} -> checkMismatchStatus
@@ -933,6 +944,7 @@ faultStatus = \case
   TransientFault -> ordinaryFailureStatus
   OutputRejectedFault -> ordinaryFailureStatus
   InputRejectedFault -> permanentFailureStatus
+  TimedOutFault -> timedOutStatus
 
 -- | How one derivation came to be realised.
 data Realised

@@ -1265,6 +1265,66 @@ unsigned long nova_test_directory_with_sddl(const wchar_t *path, const wchar_t *
     return error;
 }
 
+/* Start the command line COMMAND as a process that holds none of this
+ * process's handles, and *PID its ID.  It inherits one handle, the null
+ * device opened for it alone, which is each of its standard handles, the
+ * list of handles it inherits naming that one and no other; it has no
+ * console.  A process started in a job joins the job.  Answers 0, or the
+ * Win32 error of the call that failed. */
+unsigned long nova_test_start_holding_nothing(const wchar_t *command, unsigned long *pid)
+{
+    SECURITY_ATTRIBUTES inheritable;
+    STARTUPINFOEXW startup;
+    PROCESS_INFORMATION started;
+    SIZE_T size = 0;
+    size_t length = wcslen(command) + 1;
+    WCHAR *line;
+    HANDLE null_device;
+    unsigned long error = 0;
+
+    *pid = 0;
+    memset(&inheritable, 0, sizeof inheritable);
+    inheritable.nLength = sizeof inheritable;
+    inheritable.bInheritHandle = TRUE;
+    null_device = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable,
+                              OPEN_EXISTING, 0, NULL);
+    if (null_device == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    memset(&startup, 0, sizeof startup);
+    startup.StartupInfo.cb = sizeof startup;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = null_device;
+    startup.StartupInfo.hStdOutput = null_device;
+    startup.StartupInfo.hStdError = null_device;
+    /* Asked of no list, the call fails, answering the size a list takes. */
+    InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+    startup.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(size);
+    line = malloc(length * sizeof *line);
+    if (startup.lpAttributeList == NULL || line == NULL) {
+        error = ERROR_NOT_ENOUGH_MEMORY;
+    } else if (!InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &size)) {
+        error = GetLastError();
+    } else {
+        memcpy(line, command, length * sizeof *line);
+        if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &null_device,
+                                       sizeof null_device, NULL, NULL)) {
+            error = GetLastError();
+        } else if (CreateProcessW(NULL, line, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS, NULL,
+                                  NULL, &startup.StartupInfo, &started)) {
+            CloseHandle(started.hThread);
+            CloseHandle(started.hProcess);
+            *pid = started.dwProcessId;
+        } else {
+            error = GetLastError();
+        }
+        DeleteProcThreadAttributeList(startup.lpAttributeList);
+    }
+    free(line);
+    free(startup.lpAttributeList);
+    CloseHandle(null_device);
+    return error;
+}
+
 /* Whether the process PID is running: 1 when it is, 0 when it has ended
  * or no process has the ID, and -1 when it cannot be told. */
 int nova_test_process_running(unsigned long pid)
@@ -3024,6 +3084,13 @@ unsigned long nova_test_directory_with_sddl(const wchar_t *path, const wchar_t *
 {
     (void)path;
     (void)sddl;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_start_holding_nothing(const wchar_t *command, unsigned long *pid)
+{
+    (void)command;
+    *pid = 0;
     return NOT_ON_WINDOWS;
 }
 

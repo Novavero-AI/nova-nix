@@ -38,6 +38,8 @@ import Test.Builder
     deepTreeChildFlag,
     environmentChild,
     environmentChildFlag,
+    lingeringChild,
+    lingeringChildFlag,
     sandboxBuildChild,
     sandboxBuildChildFlag,
     sandboxEscapeChild,
@@ -58,6 +60,8 @@ import Test.Builder
     testBuildEnvironmentIO,
     testBuildLogIO,
     testBuildOrchestrator,
+    testBuildTimeouts,
+    testBuildTimeoutsIO,
     testBuildenvBuildIO,
     testBuildenvDerivations,
     testBuildenvInputs,
@@ -127,6 +131,7 @@ import Test.Ci (testCiGate, testWorkflowSpellings)
 import Test.Cli
   ( cliJsonPath,
     testBuildCoresCLI,
+    testBuildTimeoutsCLI,
     testBuildUmaskCLI,
     testCheckCLI,
     testCliReference,
@@ -512,6 +517,7 @@ main = do
     [flag, source] | flag == namesOnlyChildFlag -> inTestSession (namesOnlyChild source)
     [flag] | flag == arenaCycleChildFlag -> arenaCycleChild
     [flag] | flag == builderJobChildFlag -> builderJobChild
+    flag : rest | flag == lingeringChildFlag -> lingeringChild rest
     [flag] | flag == sessionChildFlag -> sessionChild
     [flag, record] | flag == environmentChildFlag -> environmentChild record
     [flag] | flag == idleProgramFlag -> idleProgram
@@ -566,6 +572,8 @@ runSuite = do
           testBuildDirIO,
           testStoreAccessIO,
           testBuildLogIO,
+          testBuildTimeouts,
+          testBuildTimeoutsIO,
           testCharacterWidths,
           testBuilderMessagesIO,
           testSourceDateEpochIO,
@@ -795,6 +803,7 @@ runSuite = do
           testSearchPathIO,
           testNixConfigHomeCLI,
           testStoreChoiceCLI,
+          testBuildTimeoutsCLI,
           testBuildCores,
           testProxyRules,
           testProxyRoutingIO,

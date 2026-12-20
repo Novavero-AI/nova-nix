@@ -1838,8 +1838,9 @@ refuseUpstreamManaged commandName = \case
 -- settings.  @--substituter@ and @--trusted-key@ append to theirs, so a
 -- flag adds to the configured set rather than being overridden by it;
 -- @--fallback@ and @--keep-failed@ only turn theirs on; @--substitute@
--- and @--no-substitute@ set @substitute@ either way; and a sandbox flag
--- replaces @sandbox@.
+-- and @--no-substitute@ set @substitute@ either way; a sandbox flag
+-- replaces @sandbox@; and @--timeout@ and @--max-silent-time@ replace
+-- theirs.
 cliSettings :: CliOpts -> NixConfig -> NixConfig
 cliSettings opts config =
   config
@@ -1848,33 +1849,37 @@ cliSettings opts config =
       ncFallback = optFallback opts || ncFallback config,
       ncKeepFailed = optKeepFailed opts || ncKeepFailed config,
       ncSubstitute = fromMaybe (ncSubstitute config) (optSubstitute opts),
-      ncSandbox = optSandbox opts <|> ncSandbox config
+      ncSandbox = optSandbox opts <|> ncSandbox config,
+      ncBuildTimeout = fromMaybe (ncBuildTimeout config) (optTimeout opts),
+      ncMaxSilentTime = fromMaybe (ncMaxSilentTime config) (optMaxSilentTime opts)
     }
 
 -- | The assignments the flags that set a setting stand for, named as
 -- nix.conf names them, so that 'Config.assignedSettings' records which
 -- settings a flag set as it records which a file did: the flags that
 -- append stand for @extra-@ assignments, and a sandbox flag for a plain
--- one, and only the setting each names is recorded.  This mirrors
--- 'cliSettings', which applies the same flags to the configuration, and
--- is what tells a daemon which settings the command line set.
--- @--fallback@, @--keep-failed@ and the substitute flags are sent as the
--- options they are, and @--store@ is not recorded here: the @store@
--- setting is sent by 'storeOverride', which knows how the command's flag
--- sets it.
+-- one, and only the setting each names is recorded, as @--timeout@'s is.
+-- This mirrors 'cliSettings', which applies the same flags to the
+-- configuration, and is what tells a daemon which settings the command
+-- line set.  @--fallback@, @--keep-failed@, the substitute flags and
+-- @--max-silent-time@ are sent as the options they are, and @--store@ is
+-- not recorded here: the @store@ setting is sent by 'storeOverride', which
+-- knows how the command's flag sets it.
 cliAssignments :: CliOpts -> [Config.ConfigAssignment]
 cliAssignments opts =
   [Config.ConfigAssignment extraSubstitutersSetting (spelled url) | Just url <- [optSubstituter opts]]
     ++ [Config.ConfigAssignment extraTrustedKeysSetting (spelled key) | Just key <- [optTrustedKey opts]]
     ++ [Config.ConfigAssignment sandboxSetting (renderSandboxMode mode) | Just mode <- [optSandbox opts]]
+    ++ [Config.ConfigAssignment timeoutSetting (BC.pack (show seconds)) | Just seconds <- [optTimeout opts]]
   where
     spelled = TE.encodeUtf8 . T.pack
 
 -- | The names nix.conf gives the settings a flag sets.
-extraSubstitutersSetting, extraTrustedKeysSetting, sandboxSetting :: BS.ByteString
+extraSubstitutersSetting, extraTrustedKeysSetting, sandboxSetting, timeoutSetting :: BS.ByteString
 extraSubstitutersSetting = "extra-substituters"
 extraTrustedKeysSetting = "extra-trusted-public-keys"
 sandboxSetting = "sandbox"
+timeoutSetting = "timeout"
 
 -- | What this run does with the derivation it is asked for: with
 -- @--check@ it checks it, as @nix-build --check@ selects upstream's

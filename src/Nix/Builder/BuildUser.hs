@@ -211,10 +211,10 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Foreign.Ptr (Ptr, nullPtr)
 import Nix.Builder.LogonSession (LogonSession (..))
+import Nix.Builder.Timeout (BuildTimeouts, BuilderExit (..))
 import Nix.Daemon.BuildAccounts (AccountPool (..), Slot (..), allServicePrivileges, parseSlotName, servicePrivilegeName)
 import Nix.Logger (Logger, logMessage)
 import Nix.Store.Access (Sid, SlotIdentity (..), sidText)
-import System.Exit (ExitCode (..))
 import qualified System.Process as Proc
 
 #if defined(mingw32_HOST_OS)
@@ -267,10 +267,11 @@ import qualified GHC.Foreign as GHC
 import GHC.IO.Encoding (getFileSystemEncoding)
 import GHC.IO.FD (fdFD)
 import GHC.IO.Handle.FD (handleToFd)
-import Nix.Builder.Log (childErrorStatus, execFailureOutput, logOutput, openLogPipe, streamBuildLog)
+import Nix.Builder.Log (BuilderEnd (..), childErrorStatus, execFailureOutput, logOutput, openLogPipe, streamBuildLog)
 import Nix.Builder.Protection (NewPrivileges (..), Personality (..), ProtectionStep (..), Protections (..), SyscallFilter (..))
 import Nix.Builder.Sandbox (errnoSuffix, protectionFailureMessage, setupContext)
 import System.Directory (createDirectoryIfMissing)
+import System.Exit (ExitCode (..))
 import System.FileLock (FileLock, SharedExclusive (Exclusive), tryLockFile, unlockFile)
 import System.FilePath (dropTrailingPathSeparator, takeDirectory, (</>))
 import System.IO (hClose)
@@ -876,14 +877,15 @@ duplicateToken :: Proc.ProcessHandle -> SlotToken -> IO (Either Text Word32)
 duplicateLock :: Proc.ProcessHandle -> SlotLock -> IO (Either Text Word32)
 
 -- | Run a builder as a build user, outside any sandbox, given the logger
--- its lines go to ('streamBuildLog'), its protections
--- ("Nix.Builder.Protection"), the user, the program, its arguments, its
--- environment as @NAME=VALUE@ entries, and the directory it starts in.
--- It is started and ended as 'runAsInvoker' starts and ends one, with the
--- user's uid, the build users' group and the user's supplementary groups,
--- set between the fork and the exec.  The processes it leaves outside its
--- process group are the caller's to kill ('killBuildUser').
-runAsBuildUser :: Logger -> Protections -> BuildUser -> FilePath -> [String] -> [ByteString] -> FilePath -> IO (Either Text ExitCode)
+-- its lines go to ('streamBuildLog'), the limits it runs under
+-- ("Nix.Builder.Timeout"), its protections ("Nix.Builder.Protection"), the
+-- user, the program, its arguments, its environment as @NAME=VALUE@
+-- entries, and the directory it starts in.  It is started and ended as
+-- 'runAsInvoker' starts and ends one, with the user's uid, the build users'
+-- group and the user's supplementary groups, set between the fork and the
+-- exec.  The processes it leaves outside its process group are the
+-- caller's to kill ('killBuildUser').
+runAsBuildUser :: Logger -> BuildTimeouts -> Protections -> BuildUser -> FilePath -> [String] -> [ByteString] -> FilePath -> IO (Either Text BuilderExit)
 
 -- | Run a builder outside any sandbox as the user nova-nix runs as, given
 -- what 'runAsBuildUser' is given but the user, as upstream runs one.  The
@@ -898,12 +900,14 @@ runAsBuildUser :: Logger -> Protections -> BuildUser -> FilePath -> [String] -> 
 -- finite, keeping its soft limit.  Once the log ends, or when an
 -- interrupt comes, every process left in its group is sent SIGKILL and
 -- the builder is reaped, as upstream takes a builder's status, so a
--- builder that closed its log and ran on ends on SIGKILL.  Answers how it
+-- builder that closed its log and ran on ends on SIGKILL.  So does one
+-- that runs past a limit, as upstream's worker kills one.  Answers how it
 -- exited, a signal as the process library reports one (the signal's
--- number, negated), or why its setup failed, in upstream's words for each
--- step; a program that could not be executed is, as upstream's, a line in
--- the build log and an exit of 1.  Linux and macOS only.
-runAsInvoker :: Logger -> Protections -> FilePath -> [String] -> [ByteString] -> FilePath -> IO (Either Text ExitCode)
+-- number, negated), the limit it ran past, or why its setup failed, in
+-- upstream's words for each step; a program that could not be executed
+-- is, as upstream's, a line in the build log and an exit of 1.  Linux and
+-- macOS only.
+runAsInvoker :: Logger -> BuildTimeouts -> Protections -> FilePath -> [String] -> [ByteString] -> FilePath -> IO (Either Text BuilderExit)
 
 -- | Open a store's directory to the build users, as upstream opens it
 -- when it runs as root with build users: owned by root and their group,
@@ -1614,9 +1618,9 @@ duplicatedInto source handle = case handle of
 handleValue :: Ptr () -> Either Text Word32
 handleValue handle = maybe (Left "the sandbox helper's handle is not a value a 32-bit handle has") Right (toIntegralSized (ptrToWordPtr handle))
 
-runAsBuildUser _ _ _ _ _ _ _ = pure (Left unsupported)
+runAsBuildUser _ _ _ _ _ _ _ _ = pure (Left unsupported)
 
-runAsInvoker _ _ _ _ _ _ = pure (Left unsupported)
+runAsInvoker _ _ _ _ _ _ _ = pure (Left unsupported)
 
 openStoreToBuildUsers _ _ = pure ()
 
@@ -1838,11 +1842,11 @@ duplicateLock _ _ = pure (Left unsupported)
 unsupported :: Text
 unsupported = "build slots need Windows"
 
-runAsBuildUser logger protections user program arguments environment workDir =
-  runStarted logger (spawnAsBuildUser protections user program arguments environment workDir)
+runAsBuildUser logger limits protections user program arguments environment workDir =
+  runStarted logger limits (spawnAsBuildUser protections user program arguments environment workDir)
 
-runAsInvoker logger protections program arguments environment workDir =
-  runStarted logger (spawnAsInvoker protections program arguments environment workDir)
+runAsInvoker logger limits protections program arguments environment workDir =
+  runStarted logger limits (spawnAsInvoker protections program arguments environment workDir)
 
 -- | Why a builder did not start: a step of its setup failed, given in
 -- upstream's words for the build's failure, or its program could not be
@@ -1853,9 +1857,9 @@ data StartFailure
   | ExecFailed !ByteString !Int
 
 -- | Run the builder a start begins, given its standard input and its log,
--- to its end, as 'runAsInvoker' says.
-runStarted :: Logger -> (Fd -> Fd -> IO (Either StartFailure ProcessID)) -> IO (Either Text ExitCode)
-runStarted logger start =
+-- to its end, or until it runs past a limit, as 'runAsInvoker' says.
+runStarted :: Logger -> BuildTimeouts -> (Fd -> Fd -> IO (Either StartFailure ProcessID)) -> IO (Either Text BuilderExit)
+runStarted logger limits start =
   bracket openLogPipe closePipe $ \(fromBuilder, toLog) ->
     bracket (openFd nullDevice ReadWrite defaultFileFlags {cloexec = True}) closeFd $ \input -> do
       output <- Fd . fdFD <$> handleToFd toLog
@@ -1869,18 +1873,20 @@ runStarted logger start =
           Left (SetupFailed reason) -> pure (Left reason)
           -- Upstream's child writes why its exec failed to the build log,
           -- as an error, and exits 1.
-          Left (ExecFailed program errno) -> Right (ExitFailure childErrorStatus) <$ logOutput logger (execFailureOutput program errno)
+          Left (ExecFailed program errno) -> Right (BuilderExited (ExitFailure childErrorStatus)) <$ logOutput logger (execFailureOutput program errno)
           Right pid -> do
             let reap = getProcessStatus True False pid
-                -- An interrupt may come once the group has ended, which
-                -- the kill then fails on.
+                -- An interrupt, or a limit, may come once the group has
+                -- ended, which the kill then fails on.
                 quietly action = void (try action :: IO (Either IOException ()))
-                stop = uninterruptibleMask_ (quietly (signalProcessGroup sigKILL pid) *> quietly (void reap))
+                killGroup = quietly (signalProcessGroup sigKILL pid)
+                stop = uninterruptibleMask_ (killGroup *> quietly (void reap))
                 -- The builder's tree holds the only write ends once this
                 -- process closes its own, so the tree's end ends the log.
-                follow = hClose toLog *> streamBuildLog fromBuilder logger
-            (restore follow *> endGroup logger pid) `onException` stop
-            Right . exitOf <$> uninterruptibleMask_ reap
+                follow = hClose toLog *> streamBuildLog limits killGroup (EndsWithLog ()) fromBuilder logger
+            logged <- (restore follow <* endGroup logger pid) `onException` stop
+            ended <- uninterruptibleMask_ reap
+            pure (Right (either BuilderTimedOut (const (BuilderExited (exitOf ended))) logged))
   where
     closePipe (fromBuilder, toLog) = hClose fromBuilder *> hClose toLog
     nullDevice = "/dev/null"

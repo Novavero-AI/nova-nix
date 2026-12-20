@@ -3,9 +3,10 @@
 # the status each exits with.  Upstream's worker composes it from what
 # failed (Worker::failingExitStatus in worker.cc at 2.24.9, ExitStatusFlags
 # in build-result.cc at 2.36.0): 100 when the builder of a derivation that is
-# not fixed-output fails, 102 when a fixed output is not the one its
-# derivation fixes, 104 when a check finds an output different, and 1 for a
-# failure it records nothing of, such as a fixed-output builder's.  A build
+# not fixed-output fails, 101 when a builder runs past timeout or
+# max-silent-time, 102 when a fixed output is not the one its derivation
+# fixes, 104 when a check finds an output different, and 1 for a failure it
+# records nothing of, such as a fixed-output builder's.  A build
 # that fails beneath another, or beneath an import from derivation, gives
 # the status of what failed.
 #
@@ -149,6 +150,13 @@ withoutSubstitutes() {
   "$@"
 }
 
+# Run a command with timeout = 2 beside the script's settings, as
+# withoutSubstitutes runs one with substitute = false.
+withTimeout() {
+  local config="$config"$'\n'"timeout = 2"
+  "$@"
+}
+
 # Write an expression's derivations with both.
 instantiateBoth() {
   asRoot "$nixInstantiate" -E "$1" >/dev/null 2>"$scratch/upstream.log"
@@ -201,6 +209,24 @@ buildBoth "let failing = $(derivationOf beneath-failing 'exit 1'); in $(derivati
 exits "a failing builder beneath the derivation asked for" 100
 buildBoth "let mismatched = $(derivationOf beneath-mismatched 'echo built > $out' "$fixedOutput"); in $(derivationOf above-mismatched 'echo ${mismatched} > $out')"
 exits "a fixed output of another hash beneath the derivation asked for" 102
+echo
+
+echo "== a builder past its limit =="
+# Upstream's worker kills a builder that has run for timeout seconds, or
+# written nothing to its log for max-silent-time seconds, and fails its
+# build in words of its own.  2.24.9 names the derivation before them, and
+# after them says a silence was of silence, so each row matches the words
+# the three releases share.  The builders loop in the shell, since the
+# shell the sandbox holds may have no sleep, and end by themselves long
+# after the limit.
+silentLoop='i=0; while [ $i -lt 30000000 ]; do i=$((i + 1)); done; echo late > $out'
+writingLoop='i=0; while [ $i -lt 30000000 ]; do i=$((i + 1)); [ $((i % 100000)) -ne 0 ] || echo $i; done; echo late > $out'
+buildBoth "$(derivationOf timed-out "$writingLoop")" --timeout 2
+exits "a builder that writes all the while, past --timeout" 101 "timed out after 2 seconds"
+buildBoth "$(derivationOf silent "$silentLoop")" --max-silent-time 2
+exits "a builder silent past --max-silent-time" 101 "timed out after 2 seconds"
+withTimeout buildBoth "$(derivationOf timed-out-setting "$writingLoop")"
+exits "a builder past the timeout setting" 101 "timed out after 2 seconds"
 echo
 
 echo "== a check of the output selected =="

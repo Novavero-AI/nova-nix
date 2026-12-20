@@ -35,11 +35,15 @@ module Test.Builder
     testBuilderJobIO,
     builderJobChildFlag,
     builderJobChild,
+    lingeringChildFlag,
+    lingeringChild,
     testBuilderStartIO,
     sessionChildFlag,
     sessionChild,
     testBuildDirIO,
     testBuildLogIO,
+    testBuildTimeouts,
+    testBuildTimeoutsIO,
     testBuilderMessages,
     testBuilderMessagesIO,
     testSourceDateEpochIO,
@@ -111,7 +115,7 @@ import Control.Concurrent.Async
     withAsync,
     withAsyncBound,
   )
-import Control.Concurrent.MVar (isEmptyMVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar)
+import Control.Concurrent.MVar (isEmptyMVar, newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryReadMVar)
 import Control.Exception
   ( AsyncException (..),
     Exception,
@@ -139,7 +143,7 @@ import Data.Foldable (for_, toList, traverse_)
 import Data.Functor.Identity (Identity (..))
 import qualified Data.Graph as Graph
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
-import Data.Int (Int32)
+import Data.Int (Int32, Int64)
 import Data.List (find, inits, isPrefixOf, mapAccumL, nub, partition, sort, stripPrefix)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
@@ -170,11 +174,12 @@ import Foreign.C.Error
     errnoToIOError,
     getErrno,
   )
-import Foreign.C.String (withCString)
+import Foreign.C.String (CWString, withCString, withCWString)
 import Foreign.C.Types (CChar, CInt (..), CLong (..), CSize (..), CULong (..))
 import Foreign.Marshal.Alloc (alloca, free)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (peek)
+import GHC.Clock (getMonotonicTime)
 import GHC.Conc (BlockReason (..), ThreadStatus (..), threadStatus)
 import GHC.IO.Exception (IOException (ioe_description, ioe_errno))
 import HttpFixture
@@ -280,6 +285,7 @@ import Nix.Builder.Protection (NewPrivileges (..), Personality (..), Protections
 import qualified Nix.Builder.Sandbox as Sandbox
 import qualified Nix.Builder.Sandbox.Spawn as Spawn
 import Nix.Builder.Settings (helperCandidates)
+import Nix.Builder.Timeout (BuildTimeouts (..), Silence (..), TimedOut (..), Watch (..), nanosPerSecond, noTimeouts, releasedSilence, timedOutMessage, watchBuilder)
 import Nix.Builder.Unpack
   ( UnpackLimits (..),
     builtinUnpackBuilder,
@@ -2310,7 +2316,7 @@ testSandboxSpawnIO = do
           runFake name plan command = do
             let logPath = root </> (name <> ".log")
             run <- withBinaryFile logPath WriteMode $ \logHandle ->
-              Spawn.runHelper (handleLogger DropEscapes logHandle) (helperAt name) plan root command
+              Spawn.runHelper (handleLogger DropEscapes logHandle) noTimeouts (helperAt name) plan root command
             logged <- BS.readFile logPath
             pure (run, logged)
           framedPlan bytes = Sandbox.planVersionLine <> BS8.pack (show (BS.length bytes)) <> "\n" <> bytes
@@ -2484,19 +2490,19 @@ testSandboxSpawnIO = do
                   delivered <- BS.readFile (root </> "plan-copy")
                   environment <- BS.readFile (root </> "environment")
                   pure $
-                    assertEqual "run" (Spawn.HelperRun (Right ()) (ExitFailure 3) "") run
+                    assertEqual "run" (Spawn.HelperRun (Right ()) (ExitFailure 3) "" Nothing) run
                       `andThen` assertEqual "plan" "root\0/r\0" delivered
                       `andThen` assertEqual "log" "built\n" logged
                       `andThen` assertEqual "ambient in the helper" [] (filter ("NOVA_NIX_TEST_AMBIENT=" `BS.isPrefixOf`) (BS8.lines environment)),
                 runTestM "a step the helper reports failing comes back as its record" $ do
                   writeHelper "failing" (readPlanInto "/dev/null" <> "printf 'bind 2 0\\n'\nexit 1\n")
                   (run, _) <- runFake "failing" (framedPlan "") ["/bin/sh"]
-                  pure (assertEqual "run" (Spawn.HelperRun (Right ()) (ExitFailure 1) "bind 2 0\n") run),
+                  pure (assertEqual "run" (Spawn.HelperRun (Right ()) (ExitFailure 1) "bind 2 0\n" Nothing) run),
                 runTestM "a helper that ends before it reads the plan leaves the plan undelivered" $ do
                   writeHelper "early" "exit 1\n"
                   (run, _) <- runFake "early" (framedPlan (BS.replicate (4 * 1024 * 1024) 0x61)) ["/bin/sh"]
                   pure $ case run of
-                    Spawn.HelperRun (Left _) (ExitFailure 1) "" -> Pass
+                    Spawn.HelperRun (Left _) (ExitFailure 1) "" Nothing -> Pass
                     other -> Fail ("expected an undelivered plan and exit 1, got " <> T.pack (show other)),
                 runTestM "a run that is interrupted returns only once the helper has ended" $ do
                   let started = root </> "started"
@@ -2541,7 +2547,7 @@ testSandboxSpawnIO = do
                       pure $
                         assertEqual "those a process started without closing them does not hold" [] (filter (`Set.notMember` Set.fromList (lines inherited)) (map show descriptors))
                           `andThen` assertRight "probe" available (const Pass)
-                          `andThen` assertEqual "run" (Spawn.HelperRun (Right ()) ExitSuccess "") run
+                          `andThen` assertEqual "run" (Spawn.HelperRun (Right ()) ExitSuccess "" Nothing) run
                           `andThen` assertEqual "the probe's listing" (BS8.pack closed) probed
                           `andThen` assertEqual "the run's listing" (BS8.pack closed) ran,
                 runTestM "a probe that failed is run again by the next build, and one that passed is not" $ do
@@ -3283,7 +3289,7 @@ testDarwinSandboxBody helper = do
                     }
               plan = Sandbox.DarwinPlan realScratch profile Nothing (Sandbox.darwinParameters realScratch realScratch Sandbox.LocalNetworkingDenied) []
           run <- withBinaryFile (root </> "large-profile.log") WriteMode $ \logHandle ->
-            Spawn.runHelper (handleLogger DropEscapes logHandle) helper (Sandbox.renderDarwinPlan plan) scratch ["/bin/sh", "-c", "exit 7"]
+            Spawn.runHelper (handleLogger DropEscapes logHandle) noTimeouts helper (Sandbox.renderDarwinPlan plan) scratch ["/bin/sh", "-c", "exit 7"]
           pure $
             assertEqual "the profile's size" True (BS.length profile > 65536)
               `andThen` assertEqual
@@ -3307,6 +3313,22 @@ testDarwinSandboxBody helper = do
                 assertEqual "started" True appeared
                   `andThen` assertEqual "processes gone" True gone
                   `andThen` assertEqual "build directory left" False buildDirLeft,
+        -- The builder ends by itself once its sleeps do, so a limit that is
+        -- not kept fails the test rather than holding the suite.
+        runTestM "a sandboxed builder silent past max-silent-time is killed with every process of its build, and its build fails as timed out, leaving no build directory" $
+          withSandboxStore $ \store -> do
+            let marker = "37"
+                sleeper = (("/bin/sleep " <> TE.encodeUtf8 marker) `BS.isPrefixOf`)
+                sleepers = length . filter sleeper <$> runningCommands
+                buildDir = buildDirFor (stDir store) (outputAt 'u')
+                script = "/bin/sleep " <> marker <> " & /bin/sleep " <> marker <> "; echo ran > $out"
+            result <- buildDerivation (configFor store) {bcTimeouts = BuildTimeouts 0 1} store (drvFor 'u' script) testDrvPath
+            gone <- waitUntil ((== 0) <$> sleepers)
+            buildDirLeft <- Dir.doesPathExist buildDir
+            pure $
+              assertEqual "result" (failedText "timed out after 1 seconds" 101) result
+                `andThen` assertEqual "processes gone" True gone
+                `andThen` assertEqual "build directory left" False buildDirLeft,
         runTestM "a process of the build that leaves the builder's group ends with the build, before its output is registered" $
           withSandboxStore $ \store -> do
             result <- buildDerivation (escapeConfig store) store (drvFor 'n' (escapeScript <> "echo built > $out")) testDrvPath
@@ -3997,6 +4019,23 @@ testLinuxSandboxBody helper busybox = do
                     `andThen` assertEqual "processes left" [] left
                     `andThen` assertEqual "chroot left" False chrootLeft
                     `andThen` assertEqual "build directory left" False buildDirLeft,
+          -- The builder ends by itself once its sleeps do, so a limit that
+          -- is not kept fails the test rather than holding the suite.
+          runTestM "a sandboxed builder silent past max-silent-time is killed, and its build fails as timed out once no process of the build, nor its chroot or build directory, is left" $
+            withSandboxStore $ \store -> do
+              let marker = "37"
+                  sleepLine = "sleep\0" <> TE.encodeUtf8 marker
+                  buildDir = buildDirFor (stDir store) (outputAt 'u')
+                  script = "/bin/busybox sleep " <> marker <> " & /bin/busybox sleep " <> marker <> "; echo ran > $out"
+              result <- buildDerivation (configFor store) {bcTimeouts = BuildTimeouts 0 1} store (drvFor 'u' script) testDrvPath
+              left <- processesWith sleepLine
+              chrootLeft <- Dir.doesPathExist (Spawn.chrootDirFor buildDir)
+              buildDirLeft <- Dir.doesPathExist buildDir
+              pure $
+                assertEqual "result" (failedText "timed out after 1 seconds" 101) result
+                  `andThen` assertEqual "processes left" [] left
+                  `andThen` assertEqual "chroot left" False chrootLeft
+                  `andThen` assertEqual "build directory left" False buildDirLeft,
           runTestM "killing the helper ends a build whose builder keeps its parent-death signal" $
             withSandboxStore $ \store -> do
               helperBytes <- Spawn.filePathBytes helper
@@ -4275,6 +4314,73 @@ builderJobChild = do
 foreign import ccall unsafe "nova_test_job_limits"
   c_job_limits :: Ptr CULong -> IO CULong
 
+-- | The flag that makes the test binary a builder that makes @$out@ and
+-- starts a process of its own in its job, which holds none of the build
+-- log, then ends at once, or with 'lingerWriting' after it writes a line
+-- a tenth of a second for half a minute; or, with 'lingerVerb' after it,
+-- that process.
+lingeringChildFlag :: String
+lingeringChildFlag = "--lingering-child"
+
+-- | The word the process the lingering child starts is started with.
+lingerVerb :: String
+lingerVerb = "linger"
+
+-- | The word that has the lingering child write before it ends.
+lingerWriting :: String
+lingerWriting = "writing"
+
+-- | How long the process the lingering child starts waits before it
+-- writes its marker, in seconds: 'lingerTimeout' and as long again, for
+-- a loaded runner to end it.
+lingerMarkerSeconds :: Int
+lingerMarkerSeconds = 10
+
+-- | The timeout the lingering child's builds run under, long enough for
+-- a loaded runner to start the builder.
+lingerTimeout :: Int64
+lingerTimeout = 5
+
+-- | The lingering child, given the file it writes the id of the process
+-- it starts to and the one that process writes once 'lingerMarkerSeconds'
+-- have passed, a minute before it ends.
+lingeringChild :: [String] -> IO ()
+lingeringChild = \case
+  [verb, marker] | verb == lingerVerb -> do
+    threadDelay (lingerMarkerSeconds * 1000000)
+    BS.writeFile marker "late"
+    threadDelay (60 * 1000000)
+  idFile : marker : writes -> do
+    out <- lookupEnv "out"
+    self <- getExecutablePath
+    maybe exitFailure (`BS.writeFile` "built") out
+    -- Started with handles to inherit, a process would inherit this one's
+    -- of the build log: its standard handles and the copies of the pipe's
+    -- ends it inherited from nova-nix, which holds them inheritable.  This
+    -- one inherits the null device alone, so the build log ends as this
+    -- process does, which the build's success shows.
+    let quoted argument = "\"" <> argument <> "\""
+    lingering <- withCWString (unwords (map quoted [self, lingeringChildFlag, lingerVerb, marker])) $ \command ->
+      alloca $ \pidOut -> do
+        code <- c_start_holding_nothing command pidOut
+        if code == 0 then Just <$> peek pidOut else pure Nothing
+    maybe exitFailure (BS.writeFile idFile . BS8.pack . show) lingering
+    when (writes == [lingerWriting]) $
+      replicateM_ 300 (BS8.putStrLn "tick" *> hFlush stdout *> threadDelay 100000)
+  _ -> exitFailure
+
+-- | Start a command line as a process that holds none of this process's
+-- handles, its standard handles the null device, writing its id: 0, or
+-- the Win32 error of the call that failed ("nn_test_sandbox_windows.c").
+foreign import ccall unsafe "nova_test_start_holding_nothing"
+  c_start_holding_nothing :: CWString -> Ptr CULong -> IO CULong
+
+-- | Whether the process with the id given runs: 1 when it does, 0 when it
+-- has ended or no process has the id, -1 when it cannot be told
+-- ("nn_test_sandbox_windows.c").
+foreign import ccall unsafe "nova_test_process_running"
+  c_job_process_running :: CULong -> IO CInt
+
 -- | Start ls on @\/dev\/fd@ as a builder whose kernel refuses close_range,
 -- writing its listing to the file named, from a child of this process
 -- that holds descriptors past its soft limit on open files: 1 once ls has
@@ -4333,8 +4439,55 @@ testBuilderJobIO = do
         [ runTest "a builder's job has the limit that ends a process at an unhandled exception without the crash reporter" $
             assertEqual "read, and the limit held" (Right (0 :: CULong, True)) (held dieOnUnhandledExceptionLimit),
           runTest "a builder's job keeps the limit that ends its processes when it closes" $
-            assertEqual "read, and the limit held" (Right (0 :: CULong, True)) (held killOnJobClose)
+            assertEqual "read, and the limit held" (Right (0 :: CULong, True)) (held killOnJobClose),
+          -- The process the builder starts holds none of the log, so the
+          -- log ends as the builder exits, and the job does not.  Upstream
+          -- ends a build's leftover processes once its builder has ended,
+          -- and the build is no worse for them.
+          runTestM "a builder that leaves a process in its job holding none of its log builds, and the process is ended by the time the build returns" $
+            lingered store 'l' [] (BuildSuccess (lingeredOut 'l')),
+          -- Ending a job only starts its processes' end, and a build that
+          -- returned before they had ended would take its outputs and its
+          -- build directory away from under them.
+          runTestM "a builder stopped for timeout while it writes is not taken for stopped until its job has no process left" $
+            lingered store 'w' [lingerWriting] (failedText ("timed out after " <> T.pack (show lingerTimeout) <> " seconds") 101)
         ]
+  where
+    lingeredOut letter = StorePath (T.replicate 31 "j" <> T.singleton letter) "builder-job"
+    -- A build of the lingering child under 'lingerTimeout', in a scratch
+    -- directory of its own, with the result it is to have.
+    lingered store letter writes expected = do
+      tmpBase <- getTemporaryDirectory
+      let scratch = tmpBase </> "nova-nix-test-builder-job"
+          idFile = scratch </> "id"
+          marker = scratch </> "late"
+      bracket_ (forceRemoveIfExists scratch *> createDirectoryIfMissing True scratch) (forceRemoveIfExists scratch) $ do
+        self <- getExecutablePath >>= Spawn.filePathBytes
+        idBytes <- Spawn.filePathBytes idFile
+        markerBytes <- Spawn.filePathBytes marker
+        let lingering =
+              Derivation
+                { drvOutputs = [DerivationOutput {doName = "out", doPath = lingeredOut letter, doHashAlgo = "", doHash = ""}],
+                  drvInputDrvs = Map.empty,
+                  drvInputSrcs = [],
+                  drvPlatform = currentPlatform,
+                  drvBuilder = self,
+                  drvArgs = [BS8.pack lingeringChildFlag, idBytes, markerBytes] <> map BS8.pack writes,
+                  drvEnv = Map.empty
+                }
+        begun <- getMonotonicTime
+        ended <- buildDerivation (defaultBuildConfig (stDir store)) {bcTimeouts = BuildTimeouts lingerTimeout 0} store lingering testDrvPath
+        finished <- getMonotonicTime
+        recorded <- Dir.doesFileExist idFile
+        started <- if recorded then readMaybe . BS8.unpack <$> BS.readFile idFile else pure Nothing
+        running <- traverse (c_job_process_running . fromInteger) started
+        threadDelay ((lingerMarkerSeconds + 2) * 1000000)
+        late <- Dir.doesPathExist marker
+        pure $
+          assertEqual "result" expected ended
+            `andThen` assertEqual "ended before the process it left would have written its marker" True (finished - begun < fromIntegral lingerMarkerSeconds)
+            `andThen` assertEqual "the process it left, ended as the build returned" (Just 0) running
+            `andThen` assertEqual "what it left wrote after the build had returned" False late
 
 -- | The flag that makes the test binary a builder that writes its process
 -- id and its session's to @$out@.
@@ -4494,7 +4647,7 @@ testBuilderStartIO = do
           runTestM "a builder whose directory is not there does not start, the step that failed said in upstream's words" $
             inMarkerDir $ do
               let absent = markerDir </> "no-such-directory"
-              started <- runAsInvoker testLogger strictProtections (T.unpack shell) [] [] absent
+              started <- runAsInvoker testLogger noTimeouts strictProtections (T.unpack shell) [] [] absent
               pure (assertEqual "the start" (Left ("while setting up the build environment: changing into \"" <> T.pack absent <> "\": No such file or directory")) started),
           runTestM "a build whose builder leaves a process running succeeds, and the process is ended" $
             inMarkerDir $ do
@@ -4957,7 +5110,8 @@ testBuildLogIO = withTestShell $ \shell -> do
       -- the failure is recorded as is what the command exits with.
       runTest "a failed builder's stop reports the status its fault exits with, and its result the builder's own code" $
         assertEqual "command" ("report", 100) (stopReported (BuilderFailed Realise.PermanentFault "report" (ExitedWith 3)))
-          `andThen` assertEqual "refused" ("refused", 1) (stopReported (BuildStop "refused" 1)),
+          `andThen` assertEqual "refused" ("refused", 1) (stopReported (BuildStop "refused" 1))
+          `andThen` assertEqual "timed out" ("timed out after 2 seconds", 101) (stopReported (BuildTimedOut (TimedOutAfter 2))),
       -- A signal that ends the builder is its status as the process
       -- library gives it, the number negated, and upstream words it by the
       -- signal and the system's description of it.
@@ -5190,6 +5344,235 @@ decodeErrorOutput output = do
 -- carriage return or a tab.
 trimmed :: BS.ByteString -> BS.ByteString
 trimmed = BS.dropWhileEnd (`BS.elem` " \n\r\t")
+
+-- | What the limits make of a builder at a moment ('watchBuilder'), as
+-- upstream's worker decides it each time it wakes, how a builder's
+-- silence is held while the copy of its log hands lines on, and the words
+-- of the report of a builder a limit stopped.
+testBuildTimeouts :: IO [Bool]
+testBuildTimeouts = do
+  putStrLn "builder/timeouts"
+  let started = 5 * second
+      at = toInteger
+      since = SilentSince
+  sequence
+    [ runTest "no limit holds a builder whose limits are both 0" $
+        assertEqual "watch" Unlimited (watchBuilder noTimeouts started (since started) (started + 1000 * second)),
+      runTest "a builder is within timeout until it has run for its seconds, whatever it writes, and past it from then" $
+        assertEqual "within" (WithinUntil (at (started + 2 * second))) (watchBuilder (BuildTimeouts 2 0) started (since (started + second)) (started + second))
+          `andThen` assertEqual "a nanosecond short" (WithinUntil (at (started + 2 * second))) (watchBuilder (BuildTimeouts 2 0) started (since (started + 2 * second - 1)) (started + 2 * second - 1))
+          `andThen` assertEqual "past" (PastLimit (TimedOutAfter 2)) (watchBuilder (BuildTimeouts 2 0) started (since (started + 2 * second)) (started + 2 * second)),
+      runTest "a builder's silence is counted from what it last wrote, and is past max-silent-time once it has lasted its seconds" $
+        assertEqual "within" (WithinUntil (at (started + 4 * second))) (watchBuilder (BuildTimeouts 0 3) started (since (started + second)) (started + 3 * second))
+          `andThen` assertEqual "past" (PastLimit (TimedOutAfter 3)) (watchBuilder (BuildTimeouts 0 3) started (since (started + second)) (started + 4 * second)),
+      runTest "a held silence reaches no limit, however long it lasts, and the run's limit holds all the while" $
+        assertEqual "silence alone" Unlimited (watchBuilder (BuildTimeouts 0 3) started (SilenceHeld started) (started + 100 * second))
+          `andThen` assertEqual "within the run" (WithinUntil (at (started + 9 * second))) (watchBuilder (BuildTimeouts 9 3) started (SilenceHeld started) (started + 5 * second))
+          `andThen` assertEqual "past the run" (PastLimit (TimedOutAfter 9)) (watchBuilder (BuildTimeouts 9 3) started (SilenceHeld started) (started + 9 * second)),
+      -- Upstream's worker takes the moment it woke to read for the last
+      -- output, and the time its logger takes to take what it read counts.
+      runTest "a held silence let go counts from the output it was held at, the time it was held included" $
+        assertEqual "let go" (since (started + second)) (releasedSilence (SilenceHeld (started + second)))
+          `andThen` assertEqual "past at once" (PastLimit (TimedOutAfter 3)) (watchBuilder (BuildTimeouts 0 3) started (releasedSilence (SilenceHeld (started + second))) (started + 5 * second))
+          `andThen` assertEqual "a silence counting is left as it is" (since started) (releasedSilence (since started)),
+      runTest "the earlier of two limits is the moment to look again, and of two reached at once max-silent-time is the one passed" $
+        assertEqual "earlier" (WithinUntil (at (started + 3 * second))) (watchBuilder (BuildTimeouts 3 9) started (since started) started)
+          `andThen` assertEqual "both" (PastLimit (TimedOutAfter 3)) (watchBuilder (BuildTimeouts 5 3) started (since (started + 2 * second)) (started + 5 * second)),
+      runTest "a limit below 0 has passed as the builder starts" $
+        assertEqual "timeout" (PastLimit (TimedOutAfter (-1))) (watchBuilder (BuildTimeouts (-1) 0) started (since started) started)
+          `andThen` assertEqual "max-silent-time" (PastLimit (TimedOutAfter (-4))) (watchBuilder (BuildTimeouts 0 (-4)) started (since started) started),
+      runTest "a limit as long as its type holds neither wraps nor passes early" $
+        assertEqual "watch" (WithinUntil (at started + toInteger (maxBound :: Int64) * nanosPerSecond)) (watchBuilder (BuildTimeouts maxBound 0) started (since started) (maxBound :: Word64)),
+      runTest "a builder a limit stopped is reported in upstream's words" $
+        assertEqual "message" "timed out after 2 seconds" (timedOutMessage (TimedOutAfter 2))
+          `andThen` assertEqual "below 0" "timed out after -1 seconds" (timedOutMessage (TimedOutAfter (-1))),
+      -- The laws: no limit holds a builder whose limits are both 0 and one
+      -- whose silence is held has no silence's limit; one past a limit is
+      -- past the first, @max-silent-time@ before @timeout@, whose deadline
+      -- has come, and stays past one as time goes on; and one within its
+      -- limits is to be looked at again at the first deadline, which is
+      -- still to come.
+      runTestM "a builder is past the first limit whose deadline has come, stays past one, and is otherwise looked at again at the first deadline" $ do
+        result <-
+          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+            QC.forAll genWatched $ \(limits, startedAt, silence, now, later) ->
+              let silentFrom = case silence of
+                    SilentSince from -> [from]
+                    SilenceHeld _ -> []
+                  deadlines = [(seconds, toInteger from + toInteger seconds * nanosPerSecond) | (seconds, froms) <- [(btMaxSilentTime limits, silentFrom), (btTimeout limits, [startedAt])], seconds /= 0, from <- froms]
+                  isPast = \case
+                    PastLimit _ -> True
+                    _ -> False
+               in case watchBuilder limits startedAt silence now of
+                    Unlimited -> QC.counterexample "unlimited with a limit" (null deadlines)
+                    PastLimit (TimedOutAfter seconds) ->
+                      QC.counterexample "not the first limit whose deadline has come" (listToMaybe [limit | (limit, deadline) <- deadlines, toInteger now >= deadline] QC.=== Just seconds)
+                        QC..&&. QC.counterexample "within its limits later" (isPast (watchBuilder limits startedAt silence (now + later)))
+                    WithinUntil deadline ->
+                      QC.counterexample "a deadline that has come" (all ((> toInteger now) . snd) deadlines)
+                        QC..&&. Just deadline QC.=== fmap minimum (NE.nonEmpty (map snd deadlines))
+        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      -- The law of a hold: a silence let go is what it would have been had
+      -- it never been held, at every moment.
+      runTestM "a held silence let go is looked at as one never held, at any moment" $ do
+        result <-
+          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+            QC.forAll ((,,,) <$> (BuildTimeouts <$> genLimit <*> genLimit) <*> QC.choose (0, 1000 * second) <*> QC.choose (0, 10 * second) <*> QC.choose (0, 20 * second)) $ \(limits, startedAt, wrote, after) ->
+              let output = startedAt + wrote
+               in watchBuilder limits startedAt (releasedSilence (SilenceHeld output)) (output + after) QC.=== watchBuilder limits startedAt (SilentSince output) (output + after)
+        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+    ]
+  where
+    -- Limits of a few seconds either way and 0, a start, the builder's
+    -- silence, counting from a moment after the start or held there, a
+    -- moment, and a time after that moment.
+    genWatched = do
+      limits <- BuildTimeouts <$> genLimit <*> genLimit
+      startedAt <- QC.choose (0, 1000 * second)
+      wrote <- QC.choose (0, 10 * second)
+      silence <- QC.elements [SilentSince (startedAt + wrote), SilenceHeld (startedAt + wrote)]
+      now <- (startedAt +) <$> QC.choose (wrote, 20 * second)
+      later <- QC.choose (0, 10 * second)
+      pure (limits, startedAt, silence, now, later)
+    genLimit = QC.frequency [(2, pure 0), (5, QC.choose (1, 9)), (1, QC.choose (-3, -1))]
+    second = fromInteger nanosPerSecond :: Word64
+
+-- | A builder held to its limits, as the platform starts one outside the
+-- sandbox: one that runs past @timeout@, or writes nothing for
+-- @max-silent-time@, is killed with everything it started, what it wrote
+-- is taken back out of the store, and its build fails in upstream's words
+-- with the timeout's status, as upstream's does; output keeps a builder
+-- within @max-silent-time@, output it wrote while a logger was slow to
+-- take a line among it, though the time the logger takes counts as
+-- silence, as upstream's does; and a stop past a limit waits for a line
+-- being handed on where any other stop does not.  Each builder ends by
+-- itself well after its limit, so a limit that is not kept fails its test
+-- rather than holding the suite.
+testBuildTimeoutsIO :: IO [Bool]
+testBuildTimeoutsIO = withTestShell $ \shell -> do
+  putStrLn "builder/timeouts-io"
+  tmpBase <- getTemporaryDirectory
+  let markerDir = tmpBase </> "nova-nix-test-build-timeouts"
+      marker = markerDir </> "late"
+  withTempStore $ \store -> do
+    let outAt letter = StorePath (T.replicate 31 "t" <> T.singleton letter) "timeouts"
+        -- A build under the limits given, how long it took, and whether
+        -- its output is left in the store.
+        build limits letter script = do
+          begun <- getMonotonicTime
+          result <- buildDerivation (defaultBuildConfig (stDir store)) {bcTimeouts = limits} store (mkTestBuildDrv shell (outAt letter) script) testDrvPath
+          ended <- getMonotonicTime
+          left <- Dir.doesPathExist (storePathToFilePath (stDir store) (outAt letter))
+          pure (result, ended - begun, left)
+        timedOutAfter :: Int64 -> BuildResult
+        timedOutAfter seconds = failedText ("timed out after " <> T.pack (show seconds) <> " seconds") 101
+        stopped limit (result, elapsed, left) =
+          assertEqual "result" (timedOutAfter limit) result
+            `andThen` assertEqual "stopped well before the builder would have ended by itself" True (elapsed < builderStopSeconds)
+            `andThen` assertEqual "output left in the store" False left
+        -- A builder that writes a line each tenth of a second, for ten
+        -- seconds, and makes its output first.
+        writing = "touch $out; i=0; while [ $i -lt 100 ]; do echo tick; sleep 0.1; i=$((i + 1)); done; echo built > $out"
+        silent = "touch $out; sleep 10; echo built > $out"
+        -- A logger that holds the first build line it is handed for the
+        -- microseconds given before it takes it, as a log whose reader has
+        -- stopped reading holds a write; where it puts the moment it began
+        -- to hold one; and an action that reads the lines it took, oldest
+        -- first.
+        holdingFirst micros = do
+          holding <- newEmptyMVar
+          taken <- newIORef []
+          handed <- newIORef (0 :: Int)
+          let takeLine line = do
+                first <- atomicModifyIORef' handed (\count -> (count + 1, count == 0))
+                when first ((getMonotonicTime >>= void . tryPutMVar holding) *> threadDelay micros)
+                atomicModifyIORef' taken (\earlier -> (line : earlier, ()))
+          pure (plainLogger (\_ _ -> pure ()) takeLine, holding, reverse <$> readIORef taken)
+        buildLogged limits logger letter script = buildDerivation (defaultBuildConfig (stDir store)) {bcTimeouts = limits} store {stLogger = logger} (mkTestBuildDrv shell (outAt letter) script) testDrvPath
+    bracket_
+      (forceRemoveIfExists markerDir *> createDirectoryIfMissing True markerDir)
+      (forceRemoveIfExists markerDir)
+      ( sequence
+          [ runTestM "a builder that runs past timeout is killed, though it writes all the while, its output is taken back, and its build fails as timed out, with status 101" $
+              stopped 1 <$> build (BuildTimeouts 1 0) 'a' writing,
+            runTestM "a builder that writes nothing for max-silent-time is killed, its output is taken back, and its build fails as timed out, with status 101" $
+              stopped 1 <$> build (BuildTimeouts 0 1) 'b' silent,
+            runTestM "a builder that writes within max-silent-time builds, however long it runs" $ do
+              (result, _, _) <- build (BuildTimeouts 0 2) 'c' "i=0; while [ $i -lt 6 ]; do echo tick; sleep 0.5; i=$((i + 1)); done; echo built > $out"
+              pure (assertEqual "result" (BuildSuccess (outAt 'c')) result),
+            runTestM "a limit below 0 stops a builder as it starts" $
+              stopped (-1) <$> build (BuildTimeouts (-1) 0) 'd' silent,
+            runTestM "what a builder past its limit started is killed with it" $ do
+              outcome <- build (BuildTimeouts 1 0) 'e' ("(sleep 3; echo late > '" <> T.pack marker <> "') & sleep 10; echo built > $out")
+              threadDelay (4 * 1000000)
+              written <- Dir.doesPathExist marker
+              pure (stopped 1 outcome `andThen` assertEqual "what it started wrote after the build had failed" False written),
+            -- The builder never blocks on its pipe here, but its lines wait
+            -- in it while the logger holds the first, and are read as
+            -- output once the logger has taken it.
+            runTestM "a builder that writes all the while is not taken for silent while a logger holds a line for longer than max-silent-time" $ do
+              (logger, _, taken) <- holdingFirst (4 * 1000000)
+              result <- buildLogged (BuildTimeouts 0 2) logger 'f' "i=0; while [ $i -lt 60 ]; do echo tick; sleep 0.1; i=$((i + 1)); done; echo built > $out"
+              lines_ <- taken
+              pure (assertEqual "result" (BuildSuccess (outAt 'f')) result `andThen` assertEqual "lines taken" 60 (length lines_)),
+            runTestM "a builder that runs past timeout while a logger holds a line is stopped for its run, and the line is taken whole" $ do
+              (logger, _, taken) <- holdingFirst (5 * 1000000)
+              result <- buildLogged (BuildTimeouts 3 2) logger 'g' ("echo first; " <> writing)
+              lines_ <- taken
+              pure (assertEqual "result" (timedOutAfter 3) result `andThen` assertEqual "the line held, taken" (Just "first") (listToMaybe lines_)),
+            -- Upstream's worker takes the moment it read the line for the
+            -- builder's last output, and stops the builder five seconds on,
+            -- not five seconds after the logger has taken the line.
+            runTestM "the time a logger takes to take a builder's last line counts as its silence" $ do
+              (logger, holding, taken) <- holdingFirst 4500000
+              result <- buildLogged (BuildTimeouts 0 5) logger 'i' "touch $out; echo first; sleep 20; echo built > $out"
+              ended <- getMonotonicTime
+              heldFrom <- tryReadMVar holding
+              lines_ <- taken
+              pure $
+                assertEqual "result" (timedOutAfter 5) result
+                  `andThen` assertEqual "the logger was handed the line" True (isJust heldFrom)
+                  `andThen` assertEqual "stopped five seconds after the line, not after the logger took it" True (maybe False (\from -> ended - from < silenceCountedSeconds) heldFrom)
+                  `andThen` assertEqual "the line held, taken" ["first"] lines_,
+            -- Upstream's worker looks at the clocks once, at the moment
+            -- the log ends, before it hands on the line left pending.
+            runTestM "a builder whose log ends within timeout builds, however long a logger takes to take its last line" $ do
+              (logger, _, taken) <- holdingFirst (10 * 1000000)
+              result <- buildLogged (BuildTimeouts 6 0) logger 'j' "echo built > $out; printf last"
+              lines_ <- taken
+              pure (assertEqual "result" (BuildSuccess (outAt 'j')) result `andThen` assertEqual "the line held, taken" ["last"] lines_),
+            -- A logger that never takes its line, as a client that stopped
+            -- reading its connection, holds no stop but a limit's.
+            runTestM "a build stopped while a logger holds a line returns at once" $ do
+              (logger, holding, _) <- holdingFirst (20 * 1000000)
+              withAsync (buildLogged noTimeouts logger 'h' ("echo first; " <> silent)) $ \running -> do
+                held <- timeout startWaitMicros (readMVar holding)
+                begun <- getMonotonicTime
+                cancel running
+                ended <- getMonotonicTime
+                pure (assertEqual "the logger held a line" True (isJust held) `andThen` assertEqual "stopped at once" True (ended - begun < cancelSeconds))
+          ]
+      )
+
+-- | The most a build a limit stopped may take in the tests of a builder's
+-- limits: well short of the ten seconds each such builder runs by itself,
+-- and long enough for a loaded runner to start one.
+builderStopSeconds :: Double
+builderStopSeconds = 7
+
+-- | The most a stop of a build whose logger holds a line may take in the
+-- tests of a builder's limits: well short of the twenty seconds the
+-- logger holds it.
+cancelSeconds :: Double
+cancelSeconds = 5
+
+-- | The most a build may take, from when a logger began to hold its line,
+-- to be stopped five seconds after the line in the tests of a builder's
+-- limits: four seconds more, for a loaded runner to stop it, and short of
+-- the nine and a half it takes at least if the silence counts from when
+-- the logger took the line.
+silenceCountedSeconds :: Double
+silenceCountedSeconds = 9
 
 -- | A line a builder writes is read as upstream's build log reads it: one
 -- that begins as a JSON log message and upstream takes is no output of

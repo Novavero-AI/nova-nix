@@ -39,6 +39,7 @@ where
 
 import Control.Applicative ((<|>))
 import Data.Char (isAsciiLower, isAsciiUpper)
+import Data.Int (Int64)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -46,7 +47,9 @@ import Data.Maybe (listToMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Nix.Builder.Sandbox (SandboxMode (..))
+import qualified Nix.Config as Config
 import Nix.Daemon.Listen (TrustOverride (..))
 import Nix.Daemon.StoreChoice (StoreFlag (..))
 import Nix.Develop.Shell (EnvironmentBase (..), NameMatching, nameMatchingFor, sameVariable)
@@ -120,6 +123,12 @@ data CliOpts = CliOpts
     -- | @--substitute@ or @--no-substitute@, the last given: upstream's
     -- @substitute@ on this run.
     optSubstitute :: !(Maybe Bool),
+    -- | The seconds the last @--timeout@ given sets upstream's @timeout@ to
+    -- on this run ('Config.parseSecondsFlag').
+    optTimeout :: !(Maybe Int64),
+    -- | The seconds the last @--max-silent-time@ given sets upstream's
+    -- @max-silent-time@ to on this run.
+    optMaxSilentTime :: !(Maybe Int64),
     -- | Each @--extra-experimental-features@ value, in order: features
     -- turned on for this run beside those the configuration turns on.
     optExtraExperimentalFeatures :: ![String],
@@ -681,7 +690,7 @@ parseArgs = parseArgsMatching (nameMatchingFor currentHost)
 -- are one variable as the matching says: the shell's environment holds one
 -- variable for each, so the refusals are made for the names it would join.
 parseArgsMatching :: NameMatching -> [String] -> Either String CliOpts
-parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLocations Nothing Nothing Nothing [] False PurityNotFlagged False False False False False False Nothing Nothing [] CmdUsage)
+parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLocations Nothing Nothing Nothing [] False PurityNotFlagged False False False False False False Nothing Nothing Nothing Nothing [] CmdUsage)
   where
     go opts [] = Right opts
     go opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
@@ -721,6 +730,8 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       go (opts {optFallback = True}) rest
     go opts (flag : rest)
       | flag `elem` keepFailedFlags = go (opts {optKeepFailed = True}) rest
+    go opts (flag : value : rest)
+      | Just seconds <- secondsFlag flag value = seconds opts >>= (`go` rest)
     go opts ("--read-write-mode" : rest) =
       go (opts {optReadWriteMode = True}) rest
     go opts (flag : rest)
@@ -785,6 +796,8 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       goEval (opts {optFallback = True}) rest
     goEval opts (flag : rest)
       | flag `elem` keepFailedFlags = goEval (opts {optKeepFailed = True}) rest
+    goEval opts (flag : value : rest)
+      | Just seconds <- secondsFlag flag value = seconds opts >>= (`goEval` rest)
     goEval opts ("--read-write-mode" : rest) =
       goEval (opts {optReadWriteMode = True}) rest
     goEval opts ("--substituter" : url : rest) =
@@ -847,6 +860,10 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       goTarget kind (opts {optFallback = True}) targetArgs rest
     goTarget kind opts targetArgs (flag : rest)
       | flag `elem` keepFailedFlags, runsBuilders kind = goTarget kind (opts {optKeepFailed = True}) targetArgs rest
+    goTarget kind opts targetArgs (flag : value : rest)
+      | runsBuilders kind,
+        Just seconds <- secondsFlag flag value =
+          seconds opts >>= \given -> goTarget kind given targetArgs rest
     goTarget BuildsTarget opts targetArgs ("--check" : rest) =
       goTarget BuildsTarget (opts {optCheck = True}) targetArgs rest
     goTarget kind opts targetArgs (flag : rest)
@@ -1194,9 +1211,18 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     substituteFlag "--no-substitute" = Just False
     substituteFlag "--build-use-substitutes" = Just False
     substituteFlag _ = Nothing
+    -- The flags upstream's legacy commands take for the two limits on a
+    -- builder's time, each the setting's name, followed by the number of
+    -- seconds, which is refused, after error:, as upstream's flag refuses
+    -- it.
+    secondsFlag flag value = case flag of
+      "--timeout" -> Just (\opts -> (\seconds -> opts {optTimeout = Just seconds}) <$> secondsIn "timeout" value)
+      "--max-silent-time" -> Just (\opts -> (\seconds -> opts {optMaxSilentTime = Just seconds}) <$> secondsIn "max-silent-time" value)
+      _ -> Nothing
+    secondsIn setting value = either (Left . ("error: " ++) . T.unpack) Right (Config.parseSecondsFlag setting (TE.encodeUtf8 (T.pack value)))
     -- Flags that consume the following argument as their value.
     valueFlags =
-      [extraFeaturesFlag, "-I", "--include", "--nix-path", "--extra-nix-path", "--store", "--substituter", "--trusted-key", "--exec-wrapper", "--expr", "--add-root", "--cache", "--key-file", "--secret-key-file", "--compression", "--profile", "--priority", "--regex", "--to", "--older-than", "--key-name", "--socket-path", "--build-accounts", "--fixed-output-accounts"]
+      [extraFeaturesFlag, "-I", "--include", "--nix-path", "--extra-nix-path", "--store", "--substituter", "--trusted-key", "--exec-wrapper", "--expr", "--add-root", "--cache", "--key-file", "--secret-key-file", "--compression", "--profile", "--priority", "--regex", "--to", "--older-than", "--key-name", "--socket-path", "--build-accounts", "--fixed-output-accounts", "--timeout", "--max-silent-time"]
         ++ attrFlags
         ++ outLinkFlags
     -- Attribute selection, under both of upstream's spellings.
