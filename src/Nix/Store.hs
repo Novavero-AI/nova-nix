@@ -171,6 +171,7 @@ import Nix.Store.GC
 import Nix.Store.Handle
 import Nix.Store.Lock
 import Nix.Store.Metadata (canonicalizeMetadata)
+import Nix.Store.Optimise (registerAdded)
 import Nix.Store.Path
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode, createSymlinkOfKind)
 import Nix.Store.Tree (clearTree, occupied, ownedTree, placeFile, removeTree)
@@ -280,7 +281,7 @@ addToStore ::
   IO ()
 addToStore store srcPath sp deriver refs = do
   reg <- placeInStore store srcPath sp deriver refs
-  registerPath (stDB store) reg
+  registerAdded store [reg]
 
 -- | Move a build output into the store, make its metadata canonical
 -- ('canonicalizeMetadata'), and compute its registration (NAR hash, size,
@@ -666,7 +667,7 @@ writeDrv store drv sp = do
   let aterm = toATerm drv
   writeDrvAterm store sp aterm
   reg <- registrationFor store sp Nothing (drvReferences drv)
-  registerPath (stDB store) reg {prContentAddress = textAddress aterm}
+  registerAdded store [reg {prContentAddress = textAddress aterm}]
 
 -- | The content address of a store object made from a text, as a @.drv@
 -- is: the SHA-256 of its bytes under the text method.
@@ -707,7 +708,7 @@ readRecordedDerivations = traverse readRecorded . Map.toAscList
 -- 'writeEvalClosure' registers the trees evaluation wrote in the same
 -- batch.
 writeDrvClosure :: Store -> [(StorePath, Derivation, BS.ByteString)] -> IO ()
-writeDrvClosure store derivations = drvClosureRegistrations store derivations >>= registerPaths (stDB store)
+writeDrvClosure store derivations = drvClosureRegistrations store derivations >>= registerAdded store
 
 -- | Write each derivation to the store and give its registration, with
 -- the text address its path is made from.
@@ -731,7 +732,7 @@ writeEvalClosure :: Store -> Map Text ([StorePath], StoreWriteMode) -> [(StorePa
 writeEvalClosure store storeWrites derivations = do
   writes <- evalStoreWriteRegistrations store storeWrites
   drvs <- drvClosureRegistrations store derivations
-  registerPaths (stDB store) (writes <> drvs)
+  registerAdded store (writes <> drvs)
 
 -- ---------------------------------------------------------------------------
 -- Exclusive creation
@@ -1529,7 +1530,7 @@ materializeEvalSources store sourceCache = do
             Nothing -> do
               when there (clearTree (stLogger store) dest)
               restoreSource store srcText sp >>= either (refuse (storePathToText defaultStoreDir sp)) pure
-          registerPath (stDB store) reg
+          registerAdded store [reg]
     refuse spText reason =
       throwIO (userError (T.unpack ("refusing to register " <> spText <> ": " <> reason)))
 
@@ -1608,7 +1609,7 @@ sourceAddress sp (Hash.NixHash digest)
 materializeEvalStoreWrites :: Store -> Map Text ([StorePath], StoreWriteMode) -> IO ()
 materializeEvalStoreWrites store storeWrites = do
   regs <- evalStoreWriteRegistrations store storeWrites
-  unless (null regs) (registerPaths (stDB store) regs)
+  unless (null regs) (registerAdded store regs)
 
 -- | The registration of each store object evaluation wrote that the store
 -- does not hold yet and whose tree is still there, its metadata made
@@ -1698,7 +1699,7 @@ addSourceTree store name refs entry =
       clearTree (stLogger store) dest
       placed <- (unpackNarEntry (stCaseSensitivity store) dest entry >>= traverse (const (sealed sp dest))) `onException` removeTree dest
       case placed of
-        Right (Just reg) -> Right sp <$ registerPath (stDB store) reg
+        Right (Just reg) -> Right sp <$ registerAdded store [reg]
         Right Nothing -> Left (storePathToText defaultStoreDir sp <> ": the unpacked tree does not serialise to the NAR it was unpacked from") <$ removeTree dest
         Left reason -> Left reason <$ removeTree dest
     sealed sp dest = do

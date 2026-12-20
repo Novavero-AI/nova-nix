@@ -49,10 +49,11 @@
 -- live, and so is everything a live path references.  'sweepPlan', also
 -- pure, turns the valid set, the live set and the store directory's
 -- entries into what to remove: every dead row, and every directory entry
--- that is neither live, nor the metadata directory, nor the lock file of
--- a registered path, as upstream's sweep removes them (a dead path's
--- tree, a tree with no row from a build interrupted before registration,
--- the lock file a failed or interrupted operation left, and junk).
+-- that is neither live, nor the metadata directory, nor the links
+-- directory, nor the lock file of a registered path, as upstream's sweep
+-- removes them (a dead path's tree, a tree with no row from a build
+-- interrupted before registration, the lock file a failed or interrupted
+-- operation left, and junk).
 -- 'collectGarbage' removes one dead path at a time, a path after every
 -- dead path that references it, and for each its row, with its lock file,
 -- and then its tree, for the reason 'deleteStorePathRaw' gives.
@@ -81,6 +82,13 @@
 -- a lock file.  There a collection removes the lock file of each path
 -- that is neither live nor registered, which is no entry of the store
 -- directory, without naming or counting it.
+--
+-- A collection that deletes, and a delete of named paths, end as
+-- upstream's do: they remove each entry of the links directory whose file
+-- no path uses any more and say what the links save
+-- ('Nix.Store.Optimise.deleteUnusedLinks').  A file with two names, one of
+-- them in the links directory, counts as freed when the path that held the
+-- other is deleted, as upstream counts it.
 --
 -- 'collectGarbageUpTo' stops once the bytes freed pass a limit, as
 -- upstream's @max-freed@ does.  A path past the one that passed the limit
@@ -182,6 +190,7 @@ module Nix.Store.GC
     collectGarbage,
     collectGarbageUpTo,
     rootsOnly,
+    UnusedLinks (..),
     Survey (..),
     surveyGarbage,
     SweepPlan (..),
@@ -225,9 +234,10 @@ import GHC.IO.Exception (IOErrorType (InappropriateType))
 import Nix.Hash (sha256Digest)
 import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes)
 import Nix.Logger (Logger, logMessage, logWarning)
-import Nix.Store.DB (UnregisterResult (..), isValidPath, metaDirName, queryAllReferences, queryAllValidPaths, queryReferences, queryReferrers, unregisterPathRow, unregisterPathRows)
+import Nix.Store.DB (UnregisterResult (..), isValidPath, linksDirName, metaDirName, queryAllReferences, queryAllValidPaths, queryReferences, queryReferrers, unregisterPathRow, unregisterPathRows)
 import Nix.Store.Handle (CollectorLock, Store (..), heldStore, withCollectionDomain, withCollectorLock)
 import Nix.Store.Lock (LockPlacement (..), lockFilePathOf, lockPlacement, lockedPathOf, prepareLockDirectory, removeLockFileOf, removeUnguardedLocks, withLockFile)
+import Nix.Store.Optimise (deleteUnusedLinks)
 import Nix.Store.Path (StoreDir (..), StorePath (spHash), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, storePathBasename, storePathHashLen, storePathToFilePath, storePathToText)
 import Nix.Store.Size (renderSize)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode, createSymlinkOfKind, unlinkIfExists)
@@ -774,8 +784,9 @@ data SweepPlan = SweepPlan
     -- names it: a dead path's tree, a store-shaped tree with no row (a
     -- build interrupted before registration), the lock file a failed or
     -- interrupted operation left beside a path that is not live, and junk.
-    -- The metadata directory, every live path and the lock file of every
-    -- registered path stay, a dead path's to go with its row.
+    -- The metadata directory, the links directory, every live path and the
+    -- lock file of every registered path stay, a dead path's to go with
+    -- its row.
     spTrees :: ![FilePath]
   }
   deriving (Eq, Show)
@@ -800,7 +811,7 @@ sweepPlan placement storeDir valid live entries =
     -- entry whose name is no text matches none of them.
     spelled = T.pack . fullPath
     swept entry =
-      entry /= metaDirName
+      entry `notElem` [metaDirName, linksDirName]
         && not (Set.member (spelled entry) live)
         && isNothing (registeredPathLock placement registered (T.pack entry))
         && (Set.member (spelled entry) valid || not (guardsLivePath entry))
@@ -834,7 +845,9 @@ registeredPathLock placement registered entry = case placement of
 -- database may also manage, before the lock is taken, over a database
 -- keyed under another spelling of the directory, and while a daemon
 -- serves the store.  The progress lines are upstream's, told to the
--- handle's logger; the summary is the caller's to print ('gcSummaryLine').
+-- handle's logger, the links no path uses among them
+-- ('deleteUnusedLinks'); the summary is the caller's to print
+-- ('gcSummaryLine').
 collectGarbage :: Store -> Set StorePath -> IO (Either Text GcResults)
 collectGarbage store extraRoots = underLock Collecting store (\held -> collectGarbageUpTo held (pure extraRoots) Nothing)
 
@@ -851,6 +864,9 @@ collectGarbage store extraRoots = underLock Collecting store (\held -> collectGa
 -- it removes goes with the row unreported ('unregisterRow'), and so,
 -- where lock files are kept in the state directory, does the lock file of
 -- each path that is neither live nor registered.
+-- Once the sweep has stopped, whether at its end or at the limit, the
+-- links no path uses are removed ('deleteUnusedLinks'), as upstream's
+-- collection ends.
 collectGarbageUpTo :: CollectorLock s -> IO (Set StorePath) -> Maybe Integer -> IO (Either Text GcResults)
 collectGarbageUpTo held extraRoots limit = planned held extraRoots $ \_ holds plan referrers -> do
   logMessage (stLogger store) deletingGarbageMessage
@@ -859,7 +875,7 @@ collectGarbageUpTo held extraRoots limit = planned held extraRoots $ \_ holds pl
       removing path = Removal {unregister = unregisterDead store dead path, hasTree = Set.member path trees}
   results <- sweep store limit removing (deletionOrder referrers dead (Set.toAscList (Set.union (Set.map T.unpack dead) trees)))
   removeUnguardedLocks (stLogger store) (stDir store) (\path -> if holds path then pure True else stillRegistered path)
-  pure results
+  results <$ deleteUnusedLinks store
   where
     store = heldStore held
     -- A dead path a limited sweep did not reach is still registered, and
@@ -867,11 +883,22 @@ collectGarbageUpTo held extraRoots limit = planned held extraRoots $ \_ holds pl
     stillRegistered path = maybe (pure False) (isValidPath (stDB store)) (parseStorePath (stDir store) (T.pack path))
 
 -- | What a collection of the whole store that may free no byte does: it
--- takes the lock, says it finds the roots, finds them, and returns with
--- nothing, naming no sweep.  Upstream's does the same and then says the
--- lines of its link cleanup, which nova-nix has no counterpart for.
-rootsOnly :: CollectorLock s -> IO (Either Text ())
-rootsOnly held = inspecting held (pure Set.empty) (\_ _ _ -> pure ())
+-- takes the lock, says it finds the roots, finds them, and, naming no
+-- sweep, removes the links no path uses where the collection is one that
+-- deletes ('deleteUnusedLinks'), and returns with nothing, as upstream's
+-- does.
+rootsOnly :: CollectorLock s -> UnusedLinks -> IO (Either Text ())
+rootsOnly held links = inspecting held (pure Set.empty) $ \_ _ _ -> case links of
+  DeletesUnusedLinks -> deleteUnusedLinks (heldStore held)
+  KeepsUnusedLinks -> pure ()
+
+-- | Whether a collection ends by removing the links no path uses.
+data UnusedLinks
+  = -- | It does, as one that deletes does.
+    DeletesUnusedLinks
+  | -- | It does not, as one that only lists paths does not.
+    KeepsUnusedLinks
+  deriving (Eq, Show)
 
 -- | What removing one entry of a sweep takes: its row unregistered, when
 -- it has one, and its tree removed, when it has one.
@@ -1147,10 +1174,11 @@ storeEntryNameText (StoreEntryName name) = name
 -- referrer named earlier is unregistered before the path it references
 -- is checked.  Refused, with nothing deleted or reported, for a store
 -- upstream Nix's database may also manage and over a database keyed
--- under another spelling of the directory.
+-- under another spelling of the directory.  Once every entry is deleted,
+-- the links no path uses are removed ('afterDeleting').
 deleteStorePaths :: Store -> [StoreEntryName] -> (StoreEntryName -> DeleteOutcome -> IO ()) -> IO (Either Text ())
 deleteStorePaths store names report =
-  join <$> withLiveSet store (pure Set.empty) (\live -> runExceptT (traverse_ (deleteAndReport live) names))
+  join <$> withLiveSet store (pure Set.empty) (\live -> runExceptT (traverse_ (deleteAndReport live) names) >>= afterDeleting store)
   where
     deleteAndReport live name = do
       removed <- ExceptT (deleteStorePathChecked store live name)
@@ -1181,10 +1209,18 @@ deleteStorePaths store names report =
 -- 'deleteStorePaths', which shares one lock and one live set among the
 -- entries it is given.  Refused, with nothing deleted, for a store
 -- upstream Nix's database may also manage and over a database keyed
--- under another spelling of the directory.
+-- under another spelling of the directory.  Once the entry is deleted,
+-- the links no path uses are removed ('afterDeleting').
 deleteStorePathRaw :: Store -> StoreEntryName -> IO (Either Text DeleteOutcome)
 deleteStorePathRaw store name =
-  join <$> withLiveSet store (pure Set.empty) (\live -> deleteStorePathChecked store live name)
+  join <$> withLiveSet store (pure Set.empty) (\live -> deleteStorePathChecked store live name >>= afterDeleting store)
+
+-- | What a delete of named paths does once it has deleted them all: it
+-- removes the links no path uses ('deleteUnusedLinks'), as upstream's
+-- delete ends.  A delete that was refused stops where it was, as
+-- upstream's refusal ends its collection.
+afterDeleting :: Store -> Either Text a -> IO (Either Text a)
+afterDeleting store outcome = outcome <$ traverse_ (const (deleteUnusedLinks store)) outcome
 
 -- | Delete store paths as upstream's collector deletes the paths it is
 -- named, under the collector lock the caller holds, with the extra roots
@@ -1208,6 +1244,8 @@ deleteStorePathRaw store name =
 -- process, so nothing holds the lock file of a path.  The caller names at
 -- least one path, since upstream returns at once, before any lock, when it
 -- is named none.
+-- A delete that is not refused, whether or not it stopped at the limit,
+-- ends by removing the links no path uses ('afterDeleting').
 deleteSpecificPaths :: CollectorLock s -> IO (Set StorePath) -> Set StorePath -> Maybe Integer -> IO (Either Text GcResults)
 deleteSpecificPaths held extraRoots targets limit = join <$> inspecting held extraRoots (\valid live _ -> deleteNamed valid live)
   where
@@ -1216,7 +1254,7 @@ deleteSpecificPaths held extraRoots targets limit = join <$> inspecting held ext
     named = Set.map pathText targets
     deleteNamed valid live = do
       logMessage (stLogger store) deletingSpecifiedMessage
-      runExceptT (deleteEach valid live emptyTally Set.empty (Set.toAscList targets))
+      runExceptT (deleteEach valid live emptyTally Set.empty (Set.toAscList targets)) >>= afterDeleting store
     deleteEach :: Set Text -> LiveSet -> Tally -> Set Text -> [StorePath] -> ExceptT Text IO GcResults
     deleteEach valid live tally dead = \case
       [] -> pure (tallyResults tally)

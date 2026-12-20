@@ -32,6 +32,7 @@ module Nix.Store.Node
   ( -- * Nodes
     Node (..),
     NodeInfo (..),
+    attributeReadOnly,
     Child (..),
     childIsDirectory,
     Volume (..),
@@ -75,6 +76,9 @@ module Nix.Store.Node
     writeNodeBytes,
     deleteNode,
     renameNode,
+    tryRenameNode,
+    tryReplaceNode,
+    linkNode,
     KeptStream (..),
     stripNode,
 
@@ -86,6 +90,8 @@ module Nix.Store.Node
     errorAccessDenied,
     errorInvalidParameter,
     errorAlreadyExists,
+    errorTooManyLinks,
+    errorDiskFull,
     errorSharingViolation,
     accessReadControl,
     accessWriteDac,
@@ -102,13 +108,14 @@ module Nix.Store.Node
   )
 where
 
-import Control.Exception (bracket, throwIO)
-import Control.Monad (unless, void)
+import Control.Exception (bracket, onException, throwIO)
+import Control.Monad (unless, void, when)
 import Data.Bits (toIntegralSized, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Internal as BSI
 import qualified Data.ByteString.Unsafe as BSU
+import Data.Either (isLeft)
 import Data.Maybe (fromMaybe)
 import Data.Word (Word32, Word64)
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, peekCWStringLen, withCWString)
@@ -246,6 +253,9 @@ foreign import ccall safe "nn_winfs.h nn_node_rename"
 
 foreign import ccall safe "nn_winfs.h nn_node_rename_plain"
   c_nn_node_rename_plain :: HANDLE -> HANDLE -> CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_winfs.h nn_node_link"
+  c_nn_node_link :: HANDLE -> HANDLE -> CWString -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_winfs.h nn_node_strip"
   c_nn_node_strip :: HANDLE -> CWString -> Ptr () -> CULLong -> Ptr CString -> IO ErrCode
@@ -727,14 +737,72 @@ plainDeletionAccess = accessDelete .|. accessReadAttributes .|. accessWriteAttri
 -- then given up on, a rename of a directory included, which waits for the
 -- holder of an oplock on a node below it.
 renameNode :: FilePath -> Node -> Node -> FilePath -> IO ()
-renameNode path (Node handle) (Node directory) name =
+renameNode path node directory name = tryRenameNode node directory name >>= either (failNode path) pure
+
+-- | 'renameNode', answering how the system refused the rename, if it did,
+-- for the caller to tell one it expects, a file another process holds open
+-- without sharing delete access among them ('errorSharingViolation'), from a
+-- failure it raises with 'failNode'.
+tryRenameNode :: Node -> Node -> FilePath -> IO (Either NodeFailure ())
+tryRenameNode (Node handle) (Node directory) name =
   withCWString name $ \cName -> do
     posix <- nodeAttempt "nn_node_rename" (c_nn_node_rename handle directory cName)
     case posix of
-      Right () -> pure ()
-      Left failure@(_, code)
-        | posixSemanticsUnsupported code -> nodeCall path "nn_node_rename_plain" (c_nn_node_rename_plain handle directory cName)
-        | otherwise -> failNode path failure
+      Left (_, code)
+        | posixSemanticsUnsupported code -> nodeAttempt "nn_node_rename_plain" (c_nn_node_rename_plain handle directory cName)
+      _ -> pure posix
+
+-- | 'tryRenameNode' over a file at the name that may be read-only, as every
+-- file of a valid store path is, named by the path given in a failure.  The
+-- POSIX rename replaces such a file as it is.  The plain rename a volume
+-- without it gets ('posixSemanticsUnsupported') refuses one, with the error
+-- it gives a file another process holds open, so there the file at the name
+-- is made writable first, through a handle opened on it below the
+-- directory and closed before the rename, which refuses a file any handle
+-- holds open, and is made read-only again where the rename is refused.  A
+-- name nothing has is renamed to as 'tryRenameNode' renames.
+tryReplaceNode :: FilePath -> Node -> Node -> FilePath -> IO (Either NodeFailure ())
+tryReplaceNode target (Node handle) parent@(Node directory) name =
+  withCWString name $ \cName -> do
+    posix <- nodeAttempt "nn_node_rename" (c_nn_node_rename handle directory cName)
+    case posix of
+      Left (_, code)
+        | posixSemanticsUnsupported code -> overWritable (nodeAttempt "nn_node_rename_plain" (c_nn_node_rename_plain handle directory cName))
+      _ -> pure posix
+  where
+    targetAccess = accessReadAttributes .|. accessWriteAttributes
+    overWritable rename = do
+      cleared <- withEntryNode parent name targetAccess clearReadOnly
+      case cleared of
+        Left failure@(_, code)
+          | code `elem` [errorFileNotFound, errorPathNotFound] -> rename
+          | otherwise -> pure (Left failure)
+        Right False -> rename
+        Right True -> do
+          renamed <- rename `onException` putBack
+          renamed <$ when (isLeft renamed) putBack
+    -- Whether the file was read-only, which it is not from then on.
+    clearReadOnly file = do
+      info <- nodeInfo target file
+      let readOnly = niAttributes info .&. attributeReadOnly /= 0
+      readOnly <$ when readOnly (setNodeReadOnly target file ClearReadOnly)
+    -- A file that stays is left as it was found, and a failure to put the
+    -- attribute back is not what the caller is told, as for the plain
+    -- deletion.
+    putBack = void (withEntryNode parent name targetAccess (\(Node file) -> nodeAttempt "nn_node_set_read_only" (c_nn_node_set_read_only file 1)))
+
+-- | Give the file a node is, opened with 'accessWriteAttributes', another
+-- name: the entry of the name given in the directory whose node is given, a
+-- hard link, made through the two handles and by no path.  An entry of the
+-- name is not replaced.  The answer is how the system refused the link, if
+-- it did, for the caller to tell a name that is taken ('errorAlreadyExists'),
+-- a file with as many names as its volume allows ('errorTooManyLinks') and
+-- a full volume ('errorDiskFull') from a failure it raises with 'failNode'.
+-- The link waits for another process that holds the node open at most
+-- 'Nix.Store.TreeWalk.heldNodeWaitSeconds'.
+linkNode :: Node -> Node -> FilePath -> IO (Either NodeFailure ())
+linkNode (Node handle) (Node directory) name =
+  withCWString name $ \cName -> nodeAttempt "nn_node_link" (c_nn_node_link handle directory cName)
 
 -- | A named stream of data 'stripNode' leaves on a file, and the bytes it
 -- is made to hold.
@@ -785,6 +853,17 @@ errorAlreadyExists = 183
 errorFileNotFound, errorPathNotFound :: ErrCode
 errorFileNotFound = 2
 errorPathNotFound = 3
+
+-- | @FILE_ATTRIBUTE_READONLY@ (winnt.h), a bit of 'niAttributes'.
+attributeReadOnly :: Word32
+attributeReadOnly = 0x1
+
+-- | @ERROR_TOO_MANY_LINKS@ and @ERROR_DISK_FULL@ (winerror.h): a file has
+-- as many names as its volume allows, and a volume has no room for what
+-- is asked of it.
+errorTooManyLinks, errorDiskFull :: ErrCode
+errorTooManyLinks = 1142
+errorDiskFull = 112
 
 -- | @ERROR_SHARING_VIOLATION@ (winerror.h): another process has the file
 -- open without sharing the access asked for.

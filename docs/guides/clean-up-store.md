@@ -2,8 +2,8 @@
 
 The store keeps every path a build or a download made. `nova-nix store gc`
 deletes the paths nothing keeps. This page lists what keeps a path, frees the
-space of old builds and old profile generations, keeps a path you want, and
-deletes one path by name.
+space of old builds and old profile generations, shares the space of identical
+files, keeps a path you want, and deletes one path by name.
 
 ## What keeps a path
 
@@ -69,11 +69,13 @@ nova-nix store gc
 
 Progress goes to stderr: `finding garbage collector roots...`, then
 `deleting garbage...`, then a `deleting '/nix/store/NAME'` line for each entry,
-which names the path under `/nix/store` wherever the store keeps its files. The last
-line goes to stdout and has the form `N store paths deleted, SIZE freed`. `N`
-counts those entries. `SIZE` is the bytes freed to one decimal place in KiB,
-MiB, GiB or a larger unit, the first in which they are 1024 whole units or
-fewer, so 1536 bytes is `1.5 KiB` and a mebibyte is `1024.0 KiB`.
+which names the path under `/nix/store` wherever the store keeps its files,
+then `deleting unused links...` and `note: hard linking is currently saving SIZE`
+for the store's hard links (see the next section). The last line goes to stdout
+and has the form `N store paths deleted, SIZE freed`. `N` counts those
+entries. Each `SIZE` is a number of bytes to one decimal place in KiB, MiB, GiB
+or a larger unit, the first in which they are 1024 whole units or fewer, so
+1536 bytes is `1.5 KiB` and a mebibyte is `1024.0 KiB`.
 
 A path's lock file is beside it, or on Windows in `.nova-nix\locks`. nova-nix
 keeps it once the path is registered, where upstream Nix deletes it then, so
@@ -99,6 +101,25 @@ node.
 A collection waits while another process has the store open. A daemon is the
 exception: where `nova-nix daemon` serves the store, a collection opened
 directly is refused, and the daemon collects, as the last section describes.
+
+## Share identical files
+
+Different store paths often hold files with the same bytes. `store optimise`
+replaces each such file by a hard link to one copy, as upstream's
+`nix-store --optimise` does, and says how much space that freed:
+
+```sh
+nova-nix store optimise
+```
+
+The copies have a name in the store's `.links` directory. A collection removes
+each one no store path uses any more, and a file another path still shares
+does not count toward the space a collection frees. To link the files of each
+path as it is added, turn on `auto-optimise-store` in `nix.conf`:
+
+```text
+auto-optimise-store = true
+```
 
 ## Keep a path
 
@@ -129,6 +150,10 @@ the order given. It prints `deleted NAME` for each:
 ```sh
 nova-nix store delete HASH-hello
 ```
+
+Once it has deleted them all, it removes the copies in `.links` that no path
+uses any more, as a collection does, and says so on stderr with
+`deleting unused links...` and `note: hard linking is currently saving SIZE`.
 
 A path a root keeps is refused with `Cannot delete path`, which names
 `nova-nix store gc --print-roots` as the way to find the root. A path another
@@ -181,7 +206,9 @@ not trust the client.
 
 In a store directory that upstream Nix also manages, such as `/nix/store`
 where upstream Nix is installed, collecting and deleting refuse as well, and
-`store gc --print-roots` still lists the roots.
+`store gc --print-roots` still lists the roots. `store optimise` refuses there
+too, since it would optimise none of the paths upstream registers; upstream's
+`nix-store --optimise` optimises them.
 [The store](../reference/store.md) says why, and how to give nova-nix a store
 of its own.
 

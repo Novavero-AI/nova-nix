@@ -49,6 +49,7 @@ import qualified Data.ByteString as BS
 import Data.Foldable (traverse_)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
+import Data.Word (Word64)
 import Foreign.C.Error (Errno (..), eACCES, eINTR, eNOENT, errnoToIOError, getErrno, throwErrnoIfMinus1Retry)
 import Foreign.C.String (CString)
 import Foreign.C.Types (CInt (..))
@@ -58,6 +59,7 @@ import Foreign.Storable (peek)
 import qualified GHC.Foreign as GHC
 import GHC.IO.Encoding (TextEncoding, getFileSystemEncoding)
 import GHC.IO.Exception (IOErrorType (InvalidArgument), IOException (..))
+import Nix.Store.TreeWalk (freesBytes)
 import System.FilePath (dropTrailingPathSeparator, splitFileName, (</>))
 import System.IO.Error (illegalOperationErrorType, ioeSetErrorString, ioeSetFileName, isDoesNotExistError, mkIOError)
 import System.Posix.Directory.ByteString (closeDirStream, readDirStream)
@@ -70,9 +72,12 @@ import System.Posix.Types (DeviceID, Fd (..), FileID, FileMode)
 -- The removal
 -- ---------------------------------------------------------------------------
 
--- | Remove the tree at the path, answering the bytes of the nodes it
--- removed that are not directories: a file's size, and a link's, which is
--- the length of its target.  A tree that is not there is 0 bytes.  The
+-- | Remove the tree at the path, answering the bytes its removal frees, as
+-- upstream's deletion counts them: the size of each node it removed that
+-- is not a directory, a link's being the length of its target, where the
+-- number of names the node had just before it was removed is one
+-- 'freesBytes' counts, so a file another path shares through the store's
+-- links counts for nothing.  A tree that is not there is 0 bytes.  The
 -- directories above the tree's root are reached as any path's are, links
 -- among them followed.  A node that cannot be removed leaves the rest of
 -- the tree to be removed, and the removal then fails with the failure of
@@ -136,7 +141,7 @@ removeEntry walk here place name removal = do
     Left errno
       | errno == eNOENT -> pure removal
       | otherwise -> (`failedWith` removal) <$> failure walk "fstatat" place errno
-    Right entry@(LeafEntry size) -> unlinkEntry walk name entry >>= settle (counted size removal)
+    Right entry@(LeafEntry size names) -> unlinkEntry walk name entry >>= settle (counted size names removal)
     Right entry@DirectoryEntry -> do
       entered <- enter walk place name
       case entered of
@@ -312,9 +317,12 @@ placePath encoding (Place root names) = foldl' (</>) root <$> traverse spell (re
 -- failure of the first node it could not remove.
 data Removal = Removal !Integer !(Maybe IOException)
 
--- | The removal with a node of the size given removed.
-counted :: Int64 -> Removal -> Removal
-counted size (Removal bytes first) = Removal (bytes + toInteger size) first
+-- | The removal with a node of the size and the number of names given
+-- removed: its size counts where 'freesBytes' counts that number.
+counted :: Int64 -> Word64 -> Removal -> Removal
+counted size names removal@(Removal bytes first)
+  | freesBytes names = Removal (bytes + toInteger size) first
+  | otherwise = removal
 
 -- | The removal with a node that could not be removed, the first such
 -- kept.
@@ -343,21 +351,22 @@ permissionBits = 0o7777
 data Entry
   = -- | A directory.
     DirectoryEntry
-  | -- | Any other node, a link among them, with its size in bytes.
-    LeafEntry !Int64
+  | -- | Any other node, a link among them, with its size in bytes and its
+    -- number of names.
+    LeafEntry !Int64 !Word64
 
 -- | What the entry of the directory open at the descriptor with the name
 -- given is, a link not followed.
 entryAt :: Fd -> ByteString -> IO (Either Errno Entry)
 entryAt (Fd dir) name =
   BS.useAsCString name $ \cname ->
-    alloca $ \isDirectory -> alloca $ \sizeOut -> do
-      answered <- attempt (c_nn_tree_entry dir cname isDirectory sizeOut)
+    alloca $ \isDirectory -> alloca $ \sizeOut -> alloca $ \namesOut -> do
+      answered <- attempt (c_nn_tree_entry dir cname isDirectory sizeOut namesOut)
       case answered of
         Left errno -> pure (Left errno)
         Right () ->
           peek isDirectory >>= \case
-            0 -> Right . LeafEntry <$> peek sizeOut
+            0 -> Right <$> (LeafEntry <$> peek sizeOut <*> peek namesOut)
             _ -> pure (Right DirectoryEntry)
 
 -- | Remove the entry of the directory open at the descriptor with the
@@ -367,7 +376,7 @@ unlinkAt (Fd dir) name entry = BS.useAsCString name $ \cname -> attempt (c_nn_tr
   where
     kind = case entry of
       DirectoryEntry -> 1
-      LeafEntry _ -> 0
+      LeafEntry _ _ -> 0
 
 -- | Give the directory entry of the directory open at the descriptor with
 -- the name given its owner's read, write and search, without opening it.
@@ -392,7 +401,7 @@ attempt call = call >>= settle
       | otherwise = pure (Left errno)
 
 foreign import ccall unsafe "nn_tree.h nn_tree_entry"
-  c_nn_tree_entry :: CInt -> CString -> Ptr CInt -> Ptr Int64 -> IO CInt
+  c_nn_tree_entry :: CInt -> CString -> Ptr CInt -> Ptr Int64 -> Ptr Word64 -> IO CInt
 
 foreign import ccall unsafe "nn_tree.h nn_tree_unlink"
   c_nn_tree_unlink :: CInt -> CString -> CInt -> IO CInt

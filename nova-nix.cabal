@@ -128,6 +128,7 @@ library
     Nix.Store.ExecBit
     Nix.Store.Metadata
     Nix.Store.Ops
+    Nix.Store.Optimise
     Nix.Store.Refusal
     Nix.Store.Size
     Nix.Store.Upstream
@@ -608,6 +609,7 @@ test-suite nova-nix-test
     Test.Harness
     Test.Key
     Test.LogonSession
+    Test.Optimise
     Test.Parser
     Test.Proxy
     Test.Push

@@ -19,6 +19,9 @@ module Nix.Store.TreeWalk
     Entry (..),
     posixSemanticsUnsupported,
 
+    -- * What a removal frees
+    freesBytes,
+
     -- * A node another process holds open
     heldNodeWaitSeconds,
     heldOpenError,
@@ -151,6 +154,16 @@ data Facts = Facts
     factNames :: !Word32
   }
   deriving (Eq, Show)
+
+-- | Whether removing one name of a file, given the number of names it has
+-- just before, counts its bytes as freed, as upstream's deletion counts
+-- them: a file with one name is freed, and one with two is taken to be,
+-- since a file the store optimised has its other name in the links
+-- directory, which the collection then removes ("Nix.Store.Optimise").
+-- Any other number counts nothing: a file with more names keeps its bytes
+-- for the others.
+freesBytes :: (Integral a) => a -> Bool
+freesBytes names = names == 1 || names == 2
 
 -- | An entry a directory lists: its name, and whether the listing says it
 -- is a directory to list, which an open of it asks the right to list for.

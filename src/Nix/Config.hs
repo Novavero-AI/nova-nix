@@ -17,6 +17,8 @@
 -- them), which systems' builders the machine runs (@extra-platforms@),
 -- whom builds run as when nova-nix runs as root
 -- (@build-users-group@), what a build that fails leaves (@keep-failed@),
+-- whether the store hard-links the files of each path it adds to the
+-- identical files it holds (@auto-optimise-store@),
 -- where the link to the default profile is
 -- (@use-xdg-base-directories@), the prompt of a @develop@ shell
 -- (@bash-prompt@ and its prefix and suffix), which experimental features
@@ -332,6 +334,10 @@ data NixConfig = NixConfig
     -- | Upstream's @keep-failed@: a build that fails keeps its directory,
     -- and a check its rebuild of an output that differs.
     ncKeepFailed :: !Bool,
+    -- | Upstream's @auto-optimise-store@: each path the store adds has its
+    -- files hard-linked to the identical files it holds
+    -- ("Nix.Store.Optimise").
+    ncAutoOptimiseStore :: !Bool,
     -- | Upstream's @experimental-features@, with the warnings its values
     -- gave, which the caller reports.
     ncExperimentalFeatures :: !FeatureSet,
@@ -409,7 +415,8 @@ defaultNixConfig = defaultNixConfigFor currentHost
 -- those whose defaults take the platform or IO unset or kept for the
 -- caller, the default profile's link in the home, the three prompt
 -- settings empty, as upstream's are, nothing kept of a build that
--- fails, and upstream's number of download attempts.
+-- fails, no path optimised as it is added, and upstream's number of
+-- download attempts.
 --
 -- The host is an argument so that each host's defaults can be computed on
 -- any other.  A plain assignment of @substituters@ or
@@ -458,6 +465,7 @@ defaultNixConfigFor host =
       ncDarwinLogSandboxViolations = False,
       ncExtraPlatforms = StringSetValue KeepsDefault Set.empty,
       ncKeepFailed = False,
+      ncAutoOptimiseStore = False,
       ncExperimentalFeatures = noFeatures,
       ncTrustedUsers = defaultTrustedUsers host,
       ncAllowedUsers = ["*"],
@@ -1148,6 +1156,7 @@ resolveName name = case baseSetting name of
       | n == extraPlatformsKey = Just (StringSetSetting ExtraPlatformsField)
       | n == darwinLogSandboxViolationsKey = Just (BoolSetting DarwinLogSandboxViolationsField)
       | n == keepFailedKey = Just (BoolSetting KeepFailedField)
+      | n == autoOptimiseStoreKey = Just (BoolSetting AutoOptimiseStoreField)
       | n == sandboxBuildDirKey = Just (BytesSetting SandboxBuildDirField)
       | n == sandboxDevShmSizeKey = Just (BytesSetting SandboxDevShmSizeField)
       | n == requireDropGroupsKey = Just (BoolSetting RequireDropGroupsField)
@@ -1218,6 +1227,7 @@ data BoolField
   | UseXdgBaseDirectoriesField
   | DarwinLogSandboxViolationsField
   | KeepFailedField
+  | AutoOptimiseStoreField
   | RequireSigsField
   | RetryJitterField
   deriving (Eq, Show)
@@ -1372,6 +1382,7 @@ boolFieldKey AllowNewPrivilegesField = allowNewPrivilegesKey
 boolFieldKey UseXdgBaseDirectoriesField = useXdgBaseDirectoriesKey
 boolFieldKey DarwinLogSandboxViolationsField = darwinLogSandboxViolationsKey
 boolFieldKey KeepFailedField = keepFailedKey
+boolFieldKey AutoOptimiseStoreField = autoOptimiseStoreKey
 boolFieldKey RetryJitterField = retryJitterKey
 boolFieldKey RequireSigsField = requireSigsKey
 
@@ -1393,6 +1404,7 @@ getBool AllowNewPrivilegesField = Just . ncAllowNewPrivileges
 getBool UseXdgBaseDirectoriesField = Just . ncUseXdgBaseDirectories
 getBool DarwinLogSandboxViolationsField = Just . ncDarwinLogSandboxViolations
 getBool KeepFailedField = Just . ncKeepFailed
+getBool AutoOptimiseStoreField = Just . ncAutoOptimiseStore
 getBool RetryJitterField = Just . ncRetryJitter
 getBool RequireSigsField = Just . ncRequireSigs
 
@@ -1412,6 +1424,7 @@ setBool AllowNewPrivilegesField v config = config {ncAllowNewPrivileges = v}
 setBool UseXdgBaseDirectoriesField v config = config {ncUseXdgBaseDirectories = v}
 setBool DarwinLogSandboxViolationsField v config = config {ncDarwinLogSandboxViolations = v}
 setBool KeepFailedField v config = config {ncKeepFailed = v}
+setBool AutoOptimiseStoreField v config = config {ncAutoOptimiseStore = v}
 setBool RetryJitterField v config = config {ncRetryJitter = v}
 setBool RequireSigsField v config = config {ncRequireSigs = v}
 
@@ -1704,6 +1717,7 @@ boolCarriage AllowNewPrivilegesField = Sent (OnlySystems [linuxOs])
 boolCarriage UseXdgBaseDirectoriesField = ClientsOwn
 boolCarriage DarwinLogSandboxViolationsField = Sent (OnlySystems [darwinOs])
 boolCarriage KeepFailedField = InOptions
+boolCarriage AutoOptimiseStoreField = everySystem
 boolCarriage RetryJitterField = everySystem
 boolCarriage RequireSigsField = everySystem
 
@@ -1907,6 +1921,11 @@ experimentalFeaturesKey = "experimental-features"
 -- other name.
 keepFailedKey :: ByteString
 keepFailedKey = "keep-failed"
+
+-- | The setting for whether the store optimises each path it adds, which
+-- upstream gives no other name.
+autoOptimiseStoreKey :: ByteString
+autoOptimiseStoreKey = "auto-optimise-store"
 
 -- | Upstream's older names for @sandbox@ and @sandbox-paths@
 -- (the aliases of @sandboxMode@ and @sandboxPaths@ in globals.hh at

@@ -11,7 +11,10 @@
 -- clears only a tree that does not reproduce its address, but which
 -- tree that is depends on how the names on disk are read, and upstream
 -- may be writing the path at that moment.  A root keeps only a path with
--- a row, so the root of an out-link made there would keep no such path.
+-- a row, so the root of an out-link made there would keep no such path,
+-- and the optimisation of the store links only the files of a path with a
+-- row, so it would leave every such path as it is and still say what it
+-- freed, as if the store were optimised.
 -- Each of these operations refuses, before it touches anything, a store
 -- whose directory, as spelled or as its links resolve, has upstream's
 -- database where upstream's local store keeps it ('upstreamDatabasePath'):
@@ -96,6 +99,10 @@ data UpstreamHazard
   | -- | Record a root that keeps none of them, as a root keeps only a
     -- path this store's database holds: the rooting of an out-link.
     RootsUpstreamPaths
+  | -- | Optimise none of them, as only a path this store's database holds
+    -- is optimised, and say what it freed as if the store were
+    -- optimised: the optimisation of the store.
+    SkipsUpstreamPaths
   deriving (Eq, Show)
 
 -- | Why an operation on this store directory is refused, or 'Nothing'
@@ -162,3 +169,4 @@ hazardOutcome hazard paths = case hazard of
   DeletesUpstreamPaths -> "nova-nix would delete " <> paths <> " as unregistered"
   ReplacesUpstreamPaths -> "nova-nix would replace " <> paths <> " as unregistered"
   RootsUpstreamPaths -> "a root nova-nix records would keep none of " <> paths
+  SkipsUpstreamPaths -> "nova-nix would optimise none of " <> paths <> ", which upstream's nix-store --optimise optimises"

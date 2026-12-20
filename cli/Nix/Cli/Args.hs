@@ -181,6 +181,8 @@ data Command
   | CmdStoreDelete ![String]
   | -- | @store gc@: collect, or with the flag only list the roots.
     CmdStoreGc !Bool
+  | -- | @store optimise@: hard-link the identical files of the store.
+    CmdStoreOptimise
   | -- | @profile add@: add the target's derivation, built, or a store
     -- path a file argument leads to, to a profile, with the attribute
     -- path when one is given, and the priority @--priority@ gives, as the
@@ -252,6 +254,7 @@ storeFlagOf (CmdTrust {}) = ValueFlag
 storeFlagOf (CmdPush {}) = ValueFlag
 storeFlagOf (CmdStoreDelete {}) = ValueFlag
 storeFlagOf (CmdStoreGc {}) = ValueFlag
+storeFlagOf CmdStoreOptimise = ValueFlag
 storeFlagOf (CmdProfileList {}) = ValueFlag
 storeFlagOf (CmdProfileHistory {}) = ValueFlag
 storeFlagOf (CmdProfileRollback {}) = ValueFlag
@@ -970,11 +973,14 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goPush opts pushArgs (path : rest) =
       goPush opts (pushArgs {paPaths = paPaths pushArgs ++ [path]}) rest
     -- Sub-parser for store maintenance verbs.
-    goStore _ [] = Left "store: expected a subcommand (delete, gc)"
+    goStore _ [] = Left "store: expected a subcommand (delete, gc, optimise)"
     goStore opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goStore opts ("delete" : rest) = goStoreDelete opts [] rest
     goStore opts ("gc" : rest) = goStoreGc opts False rest
-    goStore _ (sub : _) = Left ("unknown store subcommand: " ++ sub ++ " (expected: delete, gc)")
+    -- Upstream's command takes the American spelling as well.
+    goStore opts (word : rest)
+      | word `elem` ["optimise", "optimize"] = goStoreOptimise opts rest
+    goStore _ (sub : _) = Left ("unknown store subcommand: " ++ sub ++ " (expected: delete, gc, optimise)")
     goStoreDelete opts paths []
       | null paths = Left "store delete: name at least one store path"
       | otherwise = Right opts {optCommand = CmdStoreDelete paths}
@@ -994,6 +1000,13 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goStoreGc _ _ [flag]
       | flag `elem` valueFlags = Left (flag ++ " requires a value")
     goStoreGc _ _ (arg : _) = Left ("unknown store gc argument: " ++ arg)
+    goStoreOptimise opts [] = Right opts {optCommand = CmdStoreOptimise}
+    goStoreOptimise opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goStoreOptimise opts ("--store" : dir : rest) =
+      goStoreOptimise (opts {optStore = Just dir}) rest
+    goStoreOptimise _ [flag]
+      | flag `elem` valueFlags = Left (flag ++ " requires a value")
+    goStoreOptimise _ (arg : _) = Left ("unknown store optimise argument: " ++ arg)
     -- The daemon's verbs, which nova-nix adds to upstream's daemon command:
     -- a first argument that is not one is a flag of the daemon itself.
     goDaemonWord opts ("install" : rest) = goDaemonInstall opts Nothing Nothing MakeChanges rest

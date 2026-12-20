@@ -48,6 +48,7 @@ module Nix.Store.Handle
   ( -- * Handle
     Store (..),
     StoreUse (..),
+    AutoOptimise (..),
     openStore,
     openDaemonStore,
     closeStore,
@@ -101,8 +102,23 @@ data Store = Store
     -- messages, a build's messages and the lines its builder writes.
     stLogger :: !Logger,
     -- | Whether a daemon serves the store through this handle.
-    stUse :: !StoreUse
+    stUse :: !StoreUse,
+    -- | Whether a path added through the handle has its files linked to
+    -- the identical files the store holds as it is added, upstream's
+    -- @auto-optimise-store@ ("Nix.Store.Optimise").  A handle is opened
+    -- with 'LeavesAdded', and its user sets what its configuration
+    -- says.
+    stAutoOptimise :: !AutoOptimise
   }
+
+-- | Whether the store hard-links the files of each path it adds to the
+-- identical files it already holds, upstream's @auto-optimise-store@.
+data AutoOptimise
+  = -- | It does, as each path is added.
+    OptimisesAdded
+  | -- | It does not: only an optimisation of the whole store links them.
+    LeavesAdded
+  deriving (Eq, Show)
 
 -- | What a handle is for: a command's own use of the store, or the
 -- daemon's serving of it, which holds the daemon's lock for as long as
@@ -168,7 +184,7 @@ openStoreAt logger dir use =
       -- and a fresh store's directory sits on the volume it will live on.
       sensitivity <- probeCaseSensitivity (unStoreDir dir)
       leaseVar <- newMVar lease
-      pure Store {stDir = dir, stDB = db, stGcLease = leaseVar, stCaseSensitivity = sensitivity, stLogger = logger, stUse = use}
+      pure Store {stDir = dir, stDB = db, stGcLease = leaseVar, stCaseSensitivity = sensitivity, stLogger = logger, stUse = use, stAutoOptimise = LeavesAdded}
 
 -- | Open the store for a daemon to serve, as 'openStore' does, and take
 -- the daemon's lock exclusively for as long as the handle is open.  The

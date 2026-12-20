@@ -109,7 +109,8 @@ upstream's tables, so a store is one self-contained directory. It has no rows
 for the paths upstream Nix registers and would take them for debris. So in a
 store directory that upstream Nix's database also manages, such as `/nix/store`
 where upstream Nix is installed, a command that would add, replace or delete a
-path refuses before it writes anything.
+path refuses before it writes anything, and so does `store optimise`, which
+would optimise none of upstream's paths.
 
 One process collects a store. Upstream's root can collect directly while its
 daemon runs, but `nova-nix daemon` holds the store's `daemon.lock` while it
@@ -295,6 +296,9 @@ tree as in a commit.
   open.
 - Through the daemon, a collection within given paths and a delete that also
   takes the referrers of the paths it names.
+- Upstream's `--verbose` (`-v`) and the messages it shows, such as the hash
+  inodes `store optimise` loads, each file it links and each unused link a
+  collection deletes.
 
 The [roadmap](https://github.com/orgs/Novavero-AI/projects/1) tracks the
 planned work.
