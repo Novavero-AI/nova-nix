@@ -1721,9 +1721,12 @@ instance MonadEval EvalIO where
     accessPath path
     evalStoreTextPath path >>= \resolved -> wrapIO (ExecBit.isExecutable resolved)
 
-  setExecutableFile path = do
-    accessPath path
-    evalStoreTextPath path >>= \resolved -> wrapIO (ExecBit.markExecutable resolved)
+  setExecutableFile root path = do
+    accessPath root
+    resolved <- evalStoreTextPath root
+    wrapIO $ case traverse hostPathFromBytes path of
+      Nothing -> pure ()
+      Just names -> OP.encodeFS resolved >>= \dir -> ExecBit.markExecutableOsPath (foldl' (OP.</>) dir names)
 
   lookupFetchCache key = wrapIO $ do
     file <- fetchCacheFile key

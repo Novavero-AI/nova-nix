@@ -136,7 +136,7 @@ import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (chr, digitToInt, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, isOctDigit)
 import Data.Either (fromRight, partitionEithers)
-import Data.Foldable (toList)
+import Data.Foldable (toList, traverse_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.Int (Int64)
 import Data.List (sort, sortOn)
@@ -284,7 +284,7 @@ import Nix.Fetch.GitConvert (PathAttributes, asksIndexCarriageReturn, blobObject
 import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputNarHash, inputRev, inputToUrlString, isNullRev, matchesRefRegex, tarballInputUrl, tarballUrl)
 import Nix.Fetch.Url (Checked, refuse, renderUrl, resolvePseudoUrl, runChecked)
 import qualified Nix.Fetch.Url as Url
-import Nix.Fetch.WorkTree (Comparison (..), EntryOutcome (..), EntryState (..), IndexEntry (..), WorkTreeFiles, WorkTreeSettings (..), blobAnswers, blobsHoldingCr, entryComparison, indexDiffersFromHead, indexEntries, isRegularFile, pathAttributes, pathBytes, readBlobAnswers, settledState, treeEntries, workTreeListing, workTreeSettings)
+import Nix.Fetch.WorkTree (Comparison (..), EntryOutcome (..), EntryState (..), IndexEntry (..), WorkTreeFiles, WorkTreeSettings (..), blobAnswers, blobsHoldingCr, entryComparison, executablePaths, indexDiffersFromHead, indexEntries, isRegularFile, pathAttributes, pathBytes, readBlobAnswers, settledState, treeEntries, workTreeListing, workTreeSettings)
 import Nix.Flake.Ref (FlakeRef, flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, fileIngestionPrefix, fixedOutputReferences, hashAlgoRefusal, hashPlaceholder, makeFixedOutputPath, makeFixedOutputPathWithReferences, parseAnyHash, parseHashAlgo, parseHashAlgoOpt, sha256Digest)
 import Nix.Host (currentHost)
@@ -5343,21 +5343,20 @@ repositoryVariables =
 workTreeGitFailure :: [Text] -> ProgramResult output -> Text
 workTreeGitFailure args result = "builtins.fetchGit: git " <> T.unwords args <> " failed: " <> bytesToTextLossy (resultErrors result)
 
--- | Mark every file git records as executable (mode 100755) in the
--- checked-out tree.  A no-op on Unix; on Windows the mode has nowhere to
--- live on disk, so it's read back from the index before @.git@ is stripped.
+-- | Mark every file git records as executable in the checked-out tree,
+-- each by the bytes git lists its path with, which no locale decodes, git
+-- run as the clone's other commands run.  On POSIX git's checkout has
+-- set the bit; on Windows the mode has nowhere to live on disk, so it is
+-- read back from the index, each submodule's included, before @.git@ is
+-- stripped.
 markExecutablesFromIndex :: (MonadEval m) => Text -> Text -> m ()
 markExecutablesFromIndex ctx cloneDir = do
-  listing <- gitRun ctx cloneDir ["ls-files", "--recurse-submodules", "--stage", "-z"]
-  mapM_ markOne (T.split (== '\0') listing)
+  result <- runProgram (ProgramRun "git" (gitTransportConfig ++ ["-C", cloneDir] ++ listing) [] [] "")
+  unless (resultStatus result == 0) $
+    throwEvalError (ctx <> ": git " <> T.unwords listing <> " failed: " <> bytesToTextLossy (resultErrors result))
+  traverse_ (setExecutableFile cloneDir) (executablePaths (indexEntries (resultOutput result)))
   where
-    markOne row
-      | Just rest <- T.stripPrefix "100755 " row,
-        (_, tabbed) <- T.breakOn "\t" rest,
-        Just relPath <- T.stripPrefix "\t" tabbed,
-        not (T.null relPath) =
-          setExecutableFile (cloneDir <> "/" <> relPath)
-      | otherwise = pure ()
+    listing = ["ls-files", "--recurse-submodules", "-z", "-v", "--stage"]
 
 -- | What @builtins.fetchGit@ hands back, from the few facts about a fetch
 -- that are worth keeping.  Shared by the fetch and by the cache, so the two

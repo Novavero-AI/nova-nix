@@ -1780,9 +1780,12 @@ class (MonadCData m) => MonadEval m where
   -- | Whether a regular file carries the executable bit (NAR encodes it).
   isExecutableFile :: Text -> m Bool
 
-  -- | Mark a regular file executable (mode bit on Unix, an alternate data
-  -- stream on Windows). Run before the tree is copied to the store.
-  setExecutableFile :: Text -> m ()
+  -- | Mark the regular file at the path below a directory, given by its
+  -- components as the bytes that name them, executable (mode bit on Unix,
+  -- an alternate data stream on Windows); a name no host path spells
+  -- names no file, and nothing is marked. Run before the tree is copied
+  -- to the store.
+  setExecutableFile :: Text -> [ByteString] -> m ()
 
   -- | Look up a previously recorded fetch by a key naming exactly what was
   -- fetched. 'Nothing' when nothing readable was recorded.  A record is
@@ -2165,7 +2168,7 @@ instance MonadEval PureEval where
   workTreeNode _ _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
   workTreeFile _ _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
   isExecutableFile _ = throwEvalError "builtins.path: not available in pure evaluation"
-  setExecutableFile _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
+  setExecutableFile _ _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
   lookupFetchCache _ = pure Nothing
   adoptStorePath _ = pure False
   pinnedFetchHeld _ = pure False
