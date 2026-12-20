@@ -77,6 +77,7 @@ module Nix.Daemon.Client
     addIndirectRoot,
     findRoots,
     collectGarbage,
+    optimiseStore,
 
     -- * The daemon's messages
     Relayed (..),
@@ -510,6 +511,11 @@ findRoots = do
 -- never ignored, which no daemon allows.
 collectGarbage :: (Monad m) => GCRequest -> ClientT m GCResult
 collectGarbage request = ask (CollectGarbage request KeepLiveness) getGCResult
+
+-- | Have the daemon hard-link the identical files of its store, as
+-- upstream's client asks, which it says what that freed of while it works.
+optimiseStore :: (Monad m) => ClientT m ()
+optimiseStore = done OptimiseStore
 
 -- ---------------------------------------------------------------------------
 -- The daemon's messages

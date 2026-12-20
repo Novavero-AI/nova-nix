@@ -20,9 +20,10 @@
 
 /* What the entry NAME of the directory open at DIR is, read as itself, a
  * link not followed (fstatat with AT_SYMLINK_NOFOLLOW): *directory is 1
- * for a directory and 0 for any other node, and *size its size in bytes,
- * which for a link is its target's length. */
-int nn_tree_entry(int dir, const char *name, int *directory, int64_t *size);
+ * for a directory and 0 for any other node, *size its size in bytes,
+ * which for a link is its target's length, and *names its number of
+ * names, its hard links. */
+int nn_tree_entry(int dir, const char *name, int *directory, int64_t *size, uint64_t *names);
 
 /* Remove the entry NAME of the directory open at DIR (unlinkat): an empty
  * directory where DIRECTORY is nonzero, and any other node, a link as

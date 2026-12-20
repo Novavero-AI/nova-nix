@@ -59,7 +59,8 @@ tree would be believed.
 nova-nix has no rows for the paths upstream Nix registers in its own
 database, and would take each of them for debris. So every operation that
 could replace or delete a path refuses, before it touches anything, a
-store directory that upstream's database also manages.
+store directory that upstream's database also manages, and so does the
+optimisation, which would link none of those paths' files.
 
 ## Realisation
 
@@ -302,14 +303,16 @@ keep under `/nix/var/nix` count too.
 The collector walks the references in the database from the roots and
 removes every other path one at a time, referrers first, its row and with
 it the path's lock file, and then its tree, and then anything else in the
-store directory that no row names but a live path's lock file. A
-registered path keeps its lock file, where upstream deletes it once the
-path is valid, so a collection names and counts none of those, while it
-names and counts the lock file a failed build left beside the output it
-did not make, as upstream's does. A collection that stops at the byte
-limit a daemon client gave leaves the paths past it valid and on disk,
-except the rest of a cycle of dead paths it stopped in, whose rows go with
-the cycle's and whose trees the next collection removes.
+store directory that no row names but for `.nova-nix`, `.links` and a live
+path's lock file. It ends by removing each file in `.links` that no path
+uses any more, as upstream's does. A registered path keeps its lock file,
+where upstream deletes it once the path is valid, so a collection names
+and counts none of those, while it names and counts the lock file a failed
+build left beside the output it did not make, as upstream's does. A
+collection that stops at the byte limit a daemon client gave leaves the
+paths past it valid and on disk, except the rest of a cycle of dead paths
+it stopped in, whose rows go with the cycle's and whose trees the next
+collection removes.
 
 Every open store handle holds a store-wide lock shared, and the
 collector takes it exclusively. A collection therefore runs only while
@@ -335,6 +338,25 @@ and outputs a request was asked to realise are temporary roots of its
 connection before it ends, so a collection keeps them and their closures.
 The collector keeps no roots for files a running program has open, does not
 keep a live output's `.drv`, and runs only when asked.
+
+## Optimisation
+
+`store optimise` replaces each file of a valid path that holds the same
+bytes as another by a hard link to one copy, as upstream's
+`nix-store --optimise` does. The copy has a name in the store's `.links`
+directory, the nix-base32 SHA-256 of the file's NAR, so an executable file
+is linked only to an executable copy and a plain file only to a plain one.
+A new name of the copy is made beside the store's paths and renamed over
+the file, so the file is never missing, and its directory is made canonical
+again after. With `auto-optimise-store` each path is optimised once it is
+registered. A collection counts the bytes of a file it removes a name of as
+freed where the file has one name or two just before, the other taken to be
+its copy in `.links`, which the collection then removes, as upstream's
+counts them, so a file another path still shares counts for nothing. On
+Windows the links are made through the handles of the file and of the
+directory, and only the store's keeper and administrators can change
+`.links`, as only they can change `.nova-nix`, so no build account can put
+a file in it.
 
 ## The daemon
 

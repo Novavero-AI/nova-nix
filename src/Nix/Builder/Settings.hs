@@ -4,8 +4,8 @@
 -- download is tried, the cores a builder is told of, how builds are
 -- sandboxed, whom they run as, the systems they run for, the keys their
 -- outputs are signed with, what a failed build keeps and how many lines of
--- its log its report shows, each with upstream's default where no setting
--- gives it.
+-- its log its report shows, and whether the store optimises each path it
+-- adds, each with upstream's default where no setting gives it.
 --
 -- The defaults that take the machine to find ('machineDefaults') are
 -- found once, and what settings give is then pure
@@ -23,6 +23,7 @@ module Nix.Builder.Settings
     settingsBuildUsers,
     configToCaches,
     settingsFallback,
+    settingsAutoOptimise,
     settingsSubstitutes,
     settingsFetchRetry,
   )
@@ -54,6 +55,7 @@ import Nix.Http (FetchRetryPolicy (..), Jitter (..))
 import Nix.Realise (Fallback (..), SubstitutesSetting (..))
 import Nix.StateDir (readSystemStateDirectoryBytes)
 import Nix.Store.DB (metaDirName)
+import Nix.Store.Handle (AutoOptimise (..))
 import Nix.Store.Path (StoreDir (..))
 import Nix.Substituter (CacheConfig (..), OpeningScope, RequireSigs (..))
 import Paths_nova_nix (getBinDir)
@@ -161,6 +163,7 @@ settingsBuildConfig defaults scope config storeDir =
       bcBuildUsers = settingsBuildUsers defaults config storeDir,
       bcSecretKeyFiles = ncSecretKeyFiles config,
       bcFailedBuilds = if ncKeepFailed config then KeepFailed else RemoveFailed,
+      bcAutoOptimise = settingsAutoOptimise config,
       bcLogLines = ncLogLines config,
       bcExperimentalFeatures = ncExperimentalFeatures config,
       bcCacheOpenings = scope
@@ -209,6 +212,13 @@ settingsFallback :: NixConfig -> Fallback
 settingsFallback config
   | ncFallback config = BuildFromSource
   | otherwise = NoFallback
+
+-- | Whether the store optimises each path it adds: under
+-- @auto-optimise-store@.
+settingsAutoOptimise :: NixConfig -> AutoOptimise
+settingsAutoOptimise config
+  | ncAutoOptimiseStore config = OptimisesAdded
+  | otherwise = LeavesAdded
 
 -- | Whether a derivation's outputs may be substituted: none under
 -- @substitute = false@, whatever @always-allow-substitutes@ says, as

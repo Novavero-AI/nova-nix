@@ -247,6 +247,9 @@ madeAnotherPath made computed = "the store added '" <> storePathToText defaultSt
 -- 'checkStored'), whatever its 'bcMode' says.  The operations report
 -- through the logger given.
 --
+-- The store optimises each path it adds as the configuration says
+-- ('bcAutoOptimise').
+--
 -- An add, a build, a check or the rooting of an out-link in a store
 -- upstream Nix's database may also manage is refused before the store is
 -- opened, since opening it would make this store's database there
@@ -266,9 +269,10 @@ madeAnotherPath made computed = "the store added '" <> storePathToText defaultSt
 -- anything is written, with the words of
 -- 'Nix.Store.readRecordedDerivations'.
 withLocalStore :: Logger -> BuildConfig -> (StoreOps IO -> IO a) -> IO a
-withLocalStore logger config action = withOpenedOnFirstUse (openStore logger dir) closeStore (action . localOps)
+withLocalStore logger config action = withOpenedOnFirstUse opening closeStore (action . localOps)
   where
     dir = bcStoreDir config
+    opening = (\store -> store {stAutoOptimise = bcAutoOptimise config}) <$> openStore logger dir
     refusing = upstreamManagedRefusal ReplacesUpstreamPaths dir
     localOps useStore =
       StoreOps

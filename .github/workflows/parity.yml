@@ -12,14 +12,16 @@ name: Parity
 # refuses, that a build that fails exits with the status upstream's does,
 # that a collection reports the paths it deleted and the space it freed as
 # upstream's does, in upstream's units, that a profile nova-nix keeps goes
-# through the generations upstream's does, that upstream's client reaches
-# nova-nix's daemon at a socket path too long for a socket address, that
-# `derivation show` prints the JSON upstream's does, that `print-dev-env`
-# and `develop` capture, print and enter the build environment of a
-# derivation as upstream's do, and, on the row of the Nix the package set
-# holds itself to, that both evaluators print the same derivation graph for
-# the package set that .github/nova-pkgs.json locks and find its fetchurl
-# to have the identity of upstream's <nix/fetchurl.nix>.
+# through the generations upstream's does, that an optimisation and a
+# collection leave the store's hard links as upstream's do, that upstream's
+# client reaches nova-nix's daemon at a socket path too long for a socket
+# address, that `derivation show` prints the JSON upstream's does, that
+# `print-dev-env` and `develop` capture, print and enter the build
+# environment of a derivation as upstream's do, and, on the row of the Nix
+# the package set holds itself to, that both evaluators print the same
+# derivation graph for the package set that .github/nova-pkgs.json locks
+# and find its fetchurl to have the identity of upstream's
+# <nix/fetchurl.nix>.
 #
 # Linux-only on purpose: it is the one place a real Nix exists to diff
 # against.  The "runs natively on Windows" claim is proven separately by the
@@ -325,6 +327,18 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.develop }}
         run: |
           NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/develop-cases.sh
+
+      # The same source paths in a store of each, optimised twice, then a
+      # path deleted and the rest collected: after each step the two stores
+      # must hold the same names in .links and give each file of each path
+      # the same number of names, and from 2.33.0 say what the
+      # optimisation freed, what the links save and what the collection
+      # freed in the same words.  It reads nothing of the nixpkgs tree, so
+      # it runs whatever the evaluator cases found.
+      - name: The store's optimisation vs upstream Nix
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/optimise-cases.sh
 
       # A daemon of nova-nix's at a socket path a socket address has no room
       # for, which this row's upstream must add a file through, and from

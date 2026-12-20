@@ -71,6 +71,7 @@ import Nix.Builder.Sandbox.Spawn (filePathBytes)
 import Nix.Builder.Settings
   ( configToCaches,
     machineDefaults,
+    settingsAutoOptimise,
     settingsBuildConfig,
     settingsBuildUsers,
     settingsFallback,
@@ -447,6 +448,7 @@ import Nix.Store.Ops
     localQueries,
     withLocalStore,
   )
+import Nix.Store.Optimise (optimiseStore)
 import Nix.Store.Path
   ( StoreDir (..),
     StorePath (spName),
@@ -666,6 +668,7 @@ main = withUtf8Console $ \console -> do
     CmdPush pushArgs -> chosenStore >>= \store -> pushCommand config opts store pushArgs
     CmdStoreDelete paths -> chosenStore >>= \store -> storeDeleteCommand config opts store paths
     CmdStoreGc printRoots -> chosenStore >>= \store -> storeGcCommand config opts store printRoots
+    CmdStoreOptimise -> chosenStore >>= storeOptimiseCommand config opts
     CmdProfileAdd target attrPath selection priority -> attributePath attrPath >>= \path -> chosenStore >>= \store -> profileAddCommand config opts store openings dataDir target path selection priority
     CmdProfileRemove selection removals -> chosenStore >>= \store -> profileRemoveCommand config opts store selection removals
     CmdProfileList selection format -> chosenStore >>= \store -> profileListCommand config (commandStoreDir store) selection format
@@ -1655,7 +1658,7 @@ shownDerivations storeDir st shown drvSPs = evalOrExit st $ case shown of
 -- opens the caches in the command's scope, so a cache is opened once for
 -- all of them.
 localFixedOutputs :: NixConfig -> CliOpts -> OpeningScope -> Store -> FixedOutputStore IO
-localFixedOutputs config opts openings store =
+localFixedOutputs config opts openings opened =
   FixedOutputStore
     { fosFetch = \node -> built <$> buildWithDeps buildConfig store (dnDerivation node) (dnDrvPath node),
       fosSubstitute = \output -> Right <$> substituteFromCaches buildConfig store [output],
@@ -1664,15 +1667,17 @@ localFixedOutputs config opts openings store =
     }
   where
     settings = cliSettings opts config
+    store = opened {stAutoOptimise = bcAutoOptimise buildConfig}
     buildConfig =
-      (defaultBuildConfig (stDir store))
+      (defaultBuildConfig (stDir opened))
         { bcCaches = configToCaches settings,
           bcFallback = settingsFallback settings,
           bcSubstitutes = settingsSubstitutes settings,
           bcFetchRetry = settingsFetchRetry settings,
           bcSecretKeyFiles = ncSecretKeyFiles settings,
           bcExperimentalFeatures = ncExperimentalFeatures config,
-          bcCacheOpenings = openings
+          bcCacheOpenings = openings,
+          bcAutoOptimise = settingsAutoOptimise settings
         }
     built = \case
       BuildSuccess _ -> Right ()
@@ -2518,6 +2523,21 @@ storeGcCommand config opts store printRoots = case store of
       closeStore opened
       either failed (toStdout . TIO.putStrLn . gcSummaryLine) results
     daemonSummary results = freedSummaryLine (Set.size (gcResultPaths results)) (toInteger (gcResultBytesFreed results))
+
+-- | Hard-link the identical files of the store, as @nix-store --optimise@
+-- and @nix store optimise@ do: every valid path's files are linked to the
+-- one copy of their content the store keeps ("Nix.Store.Optimise"), and
+-- upstream's line says what that freed, on stderr with the other lines
+-- the library says.  Through a daemon the daemon optimises its store and
+-- says it.
+storeOptimiseCommand :: NixConfig -> CliOpts -> CommandStore -> IO ()
+storeOptimiseCommand config opts store = do
+  logger <- cliLogger
+  case store of
+    LocalCommandStore dir -> bracket (openStore logger dir) closeStore optimiseStore >>= either (failWith . ("store optimise: " <>)) (const (pure ()))
+    DaemonCommandStore address dir assigned storeSetting ->
+      withDaemonCollector (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) colOptimise
+        >>= either (failWith . ("store optimise: " <>)) pure
 
 -- ---------------------------------------------------------------------------
 -- The daemon

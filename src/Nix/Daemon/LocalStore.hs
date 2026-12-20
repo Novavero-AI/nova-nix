@@ -82,10 +82,17 @@
 -- daemon cannot take again afterwards stops the daemon, by a t'LeaseLost'
 -- thrown to the thread that serves.
 --
+-- A client optimises the store as upstream's daemon lets it, whatever its
+-- trust: every valid path's files are linked to the identical files the
+-- store holds ("Nix.Store.Optimise"), as a write the gate holds, and what
+-- that freed is said to the client.  A path a connection adds, builds or
+-- substitutes is optimised as it is added where the connection's settings
+-- say @auto-optimise-store@, which a client the daemon trusts may set.
+--
 -- What the store does not do through a daemon yet is refused, with the
 -- client told so: adding signatures, collecting garbage within given
--- paths and repairing, and optimising and verifying the store, which
--- nova-nix does not do at all.
+-- paths and repairing, and verifying the store, which nova-nix does not
+-- do at all.
 --
 -- What the daemon tells a client names a path under @\/nix\/store@, the
 -- directory every store path is computed under, as the wire does,
@@ -156,8 +163,9 @@ import Nix.Store (CollectorLock, LeaseLost (..), SignatureRequirement (..), Stor
 import Nix.Store.CaseSensitive (volumeCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), Ultimate (..), closeStoreDB, openStoreDB, queryAllValidPaths, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, statedRegistrationTime)
 import qualified Nix.Store.ExecBit as ExecBit
-import Nix.Store.GC (GcResults (..), GcRoot (..), Survey (..), addIndirectRoot, collectGarbageUpTo, deleteSpecificPaths, findRoots, rootsOnly, surveyGarbage)
+import Nix.Store.GC (GcResults (..), GcRoot (..), Survey (..), UnusedLinks (..), addIndirectRoot, collectGarbageUpTo, deleteSpecificPaths, findRoots, rootsOnly, surveyGarbage)
 import Nix.Store.Import (NarImportStart (..), NarImportStep (..), abandonDumpAdd, abandonNarImport, admitNar, beginDumpAdd, beginNarImport, endDumpAdd, endNarImport, endedDumpPath, feedDumpAdd, feedNarImport, placeDump)
+import Nix.Store.Optimise (optimiseStore)
 import Nix.Store.Path (StorePath (spName), defaultStoreDir, defaultStoreDirText, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Refusal (StoreRefusal (..), refusedWhile, untracedRefusal)
 import Nix.Substituter (CacheOpenings, OpeningScope (..), newCacheOpenings)
@@ -328,9 +336,10 @@ gatedStore gate hold inner =
       dsFindRoots = \w censoring -> readOnly (dsFindRoots inner w censoring),
       -- Takes the gate alone, where it collects.
       dsCollectGarbage = dsCollectGarbage inner,
+      -- Writes: an optimisation replaces files of valid paths by links.
+      dsOptimiseStore = writing . dsOptimiseStore inner,
       -- Refused today; each of these writes to the store once it is served,
       -- so each is held to the gate as a write.
-      dsOptimiseStore = writing . dsOptimiseStore inner,
       dsVerifyStore = \w contents repair -> writing (dsVerifyStore inner w contents repair),
       dsAddSignatures = \w path signatures -> writing (dsAddSignatures inner w path signatures),
       -- Reads a path's tree, which it holds open until the NAR has gone.
@@ -400,7 +409,7 @@ connectionStore served daemonConfig store number hold openings connected =
       dsAddIndirectRoot = \_ link -> reading (addIndirectRoot store link),
       dsFindRoots = \_ censoring -> roots censoring,
       dsCollectGarbage = collecting . reporting,
-      dsOptimiseStore = \_ -> pure (Left (daemonError "optimising the store is not available in nova-nix")),
+      dsOptimiseStore = \w -> (>>= bimap daemonError (const ())) <$> reading (optimiseStore (reporting w)),
       dsVerifyStore = \_ _ _ -> pure (Left (daemonError "verifying the store is not available in nova-nix")),
       dsAddSignatures = \_ _ _ -> pure (Left (daemonError "the nova-nix daemon does not add signatures yet")),
       dsNarFromPath = narFromPath
@@ -431,7 +440,7 @@ connectionStore served daemonConfig store number hold openings connected =
     collecting opStore request = case collectionOf request of
       NothingToCollect -> pure (Right (Proto.GCResult Set.empty 0))
       CollectionRefused reason -> pure (Left (daemonError reason))
-      FindRootsOnly -> alone served connected opStore (\held -> collected (rootsOnly held) >>= either (pure . Left) (\() -> reported [] 0))
+      FindRootsOnly links -> alone served connected opStore (\held -> collected (rootsOnly held links) >>= either (pure . Left) (\() -> reported [] 0))
       ListLive -> alone served connected opStore (listed (map T.unpack . surveyLive))
       ListDead -> alone served connected opStore (listed surveyDead)
       SweepDead limit -> alone served connected opStore (\held -> swept (collectGarbageUpTo held tempRoots (Just (toInteger limit))))
@@ -554,7 +563,7 @@ data Working = Working !BuildConfig !Store
 -- does not let have its builders run is refused where one would run
 -- ('builderAdmission').
 operationStore :: ServedStore -> NixConfig -> Store -> CacheOpenings -> Work IO -> Working
-operationStore served daemonConfig store openings w = Working config store {stLogger = tunnelLogger served (workReport w)}
+operationStore served daemonConfig store openings w = Working config store {stLogger = tunnelLogger served (workReport w), stAutoOptimise = bcAutoOptimise config}
   where
     settingsConfig = settingsBuildConfig (ssDefaults served) (OpeningsShared openings) (storeSettings daemonConfig (workSettings w)) (stDir store)
     config = settingsConfig {bcBuilderAdmission = builderAdmission (workBuilderAccount w) (workTrust w) (bcBuildUsers settingsConfig)}
@@ -928,9 +937,9 @@ data Collection
     NothingToCollect
   | -- | The whole store with no byte to free, which upstream's collector
     -- answers with an empty result, once it has taken the lock and found
-    -- the roots; it then goes on to clean up its links, which this store
-    -- has nothing like.
-    FindRootsOnly
+    -- the roots and, for a collection that deletes, removed the links no
+    -- path uses.
+    FindRootsOnly !UnusedLinks
   | -- | The collection is refused, for this reason.
     CollectionRefused !Text
   | -- | Name every live path.
@@ -947,13 +956,14 @@ data Collection
 -- | What a request comes to, as upstream's collector reads it: a
 -- collection of no named path does nothing, at once, a collection of the
 -- whole store that may free no byte does nothing once it has found the
--- roots, and deleting the whole store is an error.  A collection within the
+-- roots but remove the links no path uses where it deletes, and deleting
+-- the whole store is an error.  A collection within the
 -- paths named, and a delete of them that also takes the dead paths that
 -- reference them, are what this store does not do, and are refused.
 collectionOf :: GCRequest -> Collection
 collectionOf (GCRequest action considered maxFreed) = case considered of
   Proto.WholeStore
-    | maxFreed == 0 -> FindRootsOnly
+    | maxFreed == 0 -> FindRootsOnly linksAfter
     | otherwise -> case action of
         Proto.ReturnLive -> ListLive
         Proto.ReturnDead -> ListDead
@@ -970,6 +980,11 @@ collectionOf (GCRequest action considered maxFreed) = case considered of
         Proto.DeleteDead -> withinPaths
   where
     withinPaths = CollectionRefused "the nova-nix daemon does not collect garbage within specific paths yet"
+    linksAfter = case action of
+      Proto.DeleteDead -> DeletesUnusedLinks
+      Proto.DeleteSpecific -> DeletesUnusedLinks
+      Proto.ReturnLive -> KeepsUnusedLinks
+      Proto.ReturnDead -> KeepsUnusedLinks
 
 -- | What a collection waits for.
 data Waiting

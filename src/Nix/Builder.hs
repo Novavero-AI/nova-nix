@@ -208,11 +208,12 @@ import Nix.Key (signingKeys)
 import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Logger (logBuildDisplay), logError, logMessage, logWarning, withActivity)
 import Nix.Push (narHashMatches)
 import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome (..), DifferingRebuild (..), EnsureFailure (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), PathEnsured (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noOutputsMessage, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, refusedBuildMessage, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
-import Nix.Store (ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), RegistrationTime (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, narParseRefusal, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, signRegistration, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
+import Nix.Store (ArchiveEnd (..), AutoOptimise (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), RegistrationTime (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, narParseRefusal, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, signRegistration, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
 import Nix.Store.Access (checkServiceBinary)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Inputs (newInputClosure)
 import Nix.Store.Metadata (OutputOwner (..), canonicalizeOutput, isPlainFile, ownedByAnother, writableByOthers)
+import Nix.Store.Optimise (notYetValid, optimiseAdded)
 import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spHash, spName), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathPrefix, storePathToFilePath, storePathToText, unStoreDir)
 import Nix.Store.Refusal (StoreRefusal (..))
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
@@ -534,7 +535,12 @@ data BuildConfig = BuildConfig
     -- | Whether a build, or a check, under this configuration may run the
     -- builder of a derivation whose outputs "Nix.Realise" finds neither
     -- valid nor substitutable ('builderRefusalFor').
-    bcBuilderAdmission :: !BuilderAdmission
+    bcBuilderAdmission :: !BuilderAdmission,
+    -- | Whether the store links the files of each path it adds to the
+    -- identical files it holds as the path is added, upstream's
+    -- @auto-optimise-store@, which the store a command or a daemon's
+    -- operation opens takes from it ('Nix.Store.Handle.stAutoOptimise').
+    bcAutoOptimise :: !AutoOptimise
   }
   deriving (Eq, Show)
 
@@ -625,7 +631,8 @@ defaultBuildConfig dir =
       bcLogLines = defaultLogLines,
       bcExperimentalFeatures = noFeatures,
       bcCacheOpenings = OpeningsPerRun,
-      bcBuilderAdmission = BuildersAdmitted
+      bcBuilderAdmission = BuildersAdmitted,
+      bcAutoOptimise = LeavesAdded
     }
 
 -- | The cores 'defaultBuildConfig' tells a builder of: one, which is what
@@ -3349,7 +3356,10 @@ malformedExpectedHash label url = label <> ": malformed expected hash for " <> u
 -- what the builder made, a flat fixed output's form among them, and
 -- before a fixed output's hash or references are refused, with upstream's
 -- error, which ends the call as the error upstream throws does
--- ('Nix.Realise.BuildErrored').
+-- ('Nix.Realise.BuildErrored').  Where the store optimises what it adds,
+-- each output that was not valid is optimised once the outputs are
+-- registered ('optimiseAdded'), as upstream optimises an output it
+-- registers.
 registerOutputs ::
   [ByteString] ->
   Store ->
@@ -3365,7 +3375,13 @@ registerOutputs keyFiles store drv drvPath inputPaths plans written commit = run
   ordered <- liftEither (orderScanned drvPath (siblingsReferenced (drvOutputs drv)) scanned)
   keys <- withExceptT SigningRefused (ExceptT (signingKeys keyFiles))
   regs <- withExceptT FixedOutputRefused (traverse (ExceptT . placeOutput store drvPath deriver . snd) ordered)
-  liftIO (commit (registerPaths (stDB store) (map (signRegistration keys) (catMaybes regs))))
+  let registrations = map (signRegistration keys) (catMaybes regs)
+  liftIO $ do
+    added <- notYetValid store registrations
+    commit (registerPaths (stDB store) registrations)
+    -- Out of the commit, which no interruption breaks into: the outputs
+    -- are registered, and an interruption leaves them partly linked.
+    optimiseAdded store added
   case drvOutputs drv of
     (firstOut : _) -> pure (doPath firstOut)
     [] -> throwError (BuildStop noOutputsMessage ordinaryFailureStatus)
@@ -4355,9 +4371,10 @@ substituteOffered config store substitute = do
   where
     path = substitutePath substitute
     register row = do
+      added <- notYetValid store [row]
       registered <- try (registerPaths (stDB store) [row])
       case registered of
-        Right () -> pure Fetched
+        Right () -> Fetched <$ optimiseAdded store added
         Left (e :: IOException) -> NotFetched DeliveryFailed <$ logMessage (stLogger store) ("  [subst] registration refused: " <> T.pack (displayException e))
 
 -- | Format a derivation name for status output (display-only, so the

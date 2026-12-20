@@ -80,14 +80,15 @@ import Nix.Store.PosixTree (removePosixTree)
 -- holding a NUL is refused.
 removeTree :: FilePath -> IO ()
 
--- | 'removeTree', answering the bytes the tree held: a regular file's size,
--- a symlink's target length (upstream counts a link's own size, which is
--- that), nothing for a directory itself.  Upstream skips files with three
--- or more hard links as shared with its @.links@ optimisation; this store
--- has no such optimisation, so every file counts.  On Windows the sizes are
--- read through the handles the tree is deleted by, so a link a build account
--- planted is never entered or measured, and a link counts for nothing; a tree
--- that is not there is 0 bytes.
+-- | 'removeTree', answering the bytes its removal frees, as upstream's
+-- deletion counts them: a file's size, a symlink's own size, which is its
+-- target's length, and nothing for a directory itself, each read with the
+-- node's number of names just before the node is removed, and counted
+-- where 'Nix.Store.TreeWalk.freesBytes' counts that number, so a file
+-- another path shares through the store's links counts for nothing.  On
+-- Windows the sizes are read through the handles the tree is deleted by,
+-- so a link a build account planted is never entered or measured, and a
+-- link counts for nothing; a tree that is not there is 0 bytes.
 removeTreeCounting :: FilePath -> IO Integer
 
 -- | Clear the path of what is there ('removeTree'), or where a node of it

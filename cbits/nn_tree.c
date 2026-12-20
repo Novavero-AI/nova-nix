@@ -27,13 +27,14 @@
  * the set-user-ID, set-group-ID and sticky bits. */
 #define PERMISSION_BITS 07777
 
-int nn_tree_entry(int dir, const char *name, int *directory, int64_t *size) {
+int nn_tree_entry(int dir, const char *name, int *directory, int64_t *size, uint64_t *names) {
   struct stat status;
 
   if (fstatat(dir, name, &status, AT_SYMLINK_NOFOLLOW) != 0)
     return -1;
   *directory = S_ISDIR(status.st_mode) ? 1 : 0;
   *size = (int64_t)status.st_size;
+  *names = (uint64_t)status.st_nlink;
   return 0;
 }
 
