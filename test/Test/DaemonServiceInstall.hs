@@ -18,6 +18,7 @@ import Data.Char (toUpper)
 import Data.Either (fromLeft, isLeft, isRight)
 import Data.Functor.Identity (Identity (..), runIdentity)
 import Data.List (intercalate, isInfixOf, nub)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
@@ -25,11 +26,13 @@ import Data.Word (Word32, Word64, Word8)
 import Nix.Builder.BuildUser (ProcessPrivilege (..))
 import Nix.Builder.Settings (helperBeside, helperCandidates)
 import Nix.Cli.Args (CliOpts (..), Command (..), parseArgs)
-import Nix.Daemon.BuildAccounts (defaultPoolSizes)
+import Nix.Daemon.BuildAccounts (AccountPool (..), Action (..), Described (..), GroupsEnd (..), Plan (..), Step (..), StoreHandBack (..), Uninstall (..), allServicePrivileges, defaultPoolSizes, groupKeptReason)
 import Nix.Daemon.Listen (TrustOverride (..))
-import Nix.Daemon.ServiceInstall (checkServiceHelper, commandLineRefusal, installService, installSpellingRefusal, installedStore, quoteArgument, sameDirectory, serviceAccount, serviceCommandLine, splitCommandLine, uninstallService)
+import Nix.Daemon.ServiceInstall (carryOutInstall, carryOutUninstall, checkServiceHelper, commandLineRefusal, describeInstall, describeUninstall, installService, installSpellingRefusal, installedStore, planInstall, planUninstall, quoteArgument, sameDirectory, serviceAccount, serviceCommandLine, splitCommandLine, uninstallService)
+import Nix.Daemon.ServiceInstall.Internal (EventSource (..), InstallPlan (..), ServiceState (..), UninstallPlan (..))
 import Nix.Host (Host (..))
-import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), ConfigWayNode (..), DirAccess (..), DirSecurity (..), Distrust (..), DroppedGroup (..), FolderOrigin (..), HandoverDirection (..), HandoverLayout (..), NodeLink (..), NodeShown (..), Sid, Standing (..), StoreAccounts (..), StoreMaking (..), TrustedAccounts (..), Unopened (..), WayProblem (..), administratorAccounts, administratorsSid, ancestorDistrust, binaryDistrust, checkServiceBinary, configFileDistrust, configFolderDistrust, configNodeRefusals, configWay, distrustMessage, driveRootDistrust, driveRootRefusal, entryInherited, entryMayName, handoverEntries, handoverFor, handoverLayout, handoverResult, handoverSddl, handoverUserRefusal, linkedInside, localSystemSid, madeDirectories, madeDirectorySddl, noTrustedAccounts, nodeProblem, novaNixServiceSid, plainFinalPath, reparseAsLink, rootForeignEntry, rootTrustNames, securityDistrust, sidFromText, sidText, spelledAs, startingTrust, storeDirectoryDistrust, storeDirectoryRefusal, storeDirectorySecurity, storeMaking, storeOwnerDistrust, storeSpellingRefusal, symlinkRefusal, systemConfigFolderSecurity, trustFound, trustedInstallerSid, unopenedRefusal, walkableConfigPath, wayMessage, wayPath)
+import Nix.Profile.Generation (Changes (..))
+import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), ConfigWayNode (..), DirAccess (..), DirSecurity (..), Distrust (..), DroppedGroup (..), FolderOrigin (..), HandoverDirection (..), HandoverLayout (..), HandoverPlan, NodeLink (..), NodeShown (..), Sid, Standing (..), StoreAccounts (..), StoreMaking (..), TrustedAccounts (..), Unopened (..), WayProblem (..), administratorAccounts, administratorsSid, ancestorDistrust, binaryDistrust, checkHandover, checkServiceBinary, configFileDistrust, configFolderDistrust, configNodeRefusals, configWay, distrustMessage, driveRootDistrust, driveRootRefusal, entryInherited, entryMayName, handoverEntries, handoverFor, handoverLayout, handoverResult, handoverSddl, handoverUserRefusal, linkedInside, localSystemSid, madeDirectories, madeDirectorySddl, noTrustedAccounts, nodeProblem, novaNixServiceSid, plainFinalPath, reparseAsLink, rootForeignEntry, rootTrustNames, securityDistrust, sidFromText, sidText, spelledAs, startingTrust, storeDirectoryDistrust, storeDirectoryRefusal, storeDirectorySecurity, storeMaking, storeOwnerDistrust, storeSpellingRefusal, symlinkRefusal, systemConfigFolderSecurity, trustFound, trustedInstallerSid, unopenedRefusal, walkableConfigPath, wayMessage, wayPath)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, removePathForcibly)
 import System.FilePath (takeDirectory, (</>))
 import qualified System.FilePath.Windows as Windows
@@ -109,17 +112,17 @@ pureTests =
                   sameDirectory path (map slash path) QC.=== True
                 ],
     runTest "daemon install and daemon uninstall are commands of their own, and daemon still takes its flags" $
-      assertEqual "install" (Right (CmdDaemonInstall Nothing Nothing)) (command ["daemon", "install"])
-        `andThen` assertEqual "uninstall" (Right CmdDaemonUninstall) (command ["daemon", "uninstall"])
+      assertEqual "install" (Right (CmdDaemonInstall Nothing Nothing MakeChanges)) (command ["daemon", "install"])
+        `andThen` assertEqual "uninstall" (Right (CmdDaemonUninstall MakeChanges)) (command ["daemon", "uninstall"])
         `andThen` assertEqual "install takes --store" (Right (Just "D:\\nix\\store")) (optStore <$> parseArgs ["daemon", "install", "--store", "D:\\nix\\store"])
         `andThen` assertEqual "install takes --store before the command" (Right (Just "S")) (optStore <$> parseArgs ["--store", "S", "daemon", "install"])
         `andThen` assertEqual "install needs a value for --store" (Left "--store requires a value") (command ["daemon", "install", "--store"])
-        `andThen` assertEqual "install takes the number of build accounts as it is written" (Right (CmdDaemonInstall (Just "8") Nothing)) (command ["daemon", "install", "--build-accounts", "8"])
-        `andThen` assertEqual "install takes a number that is out of range, which the command refuses" (Right (CmdDaemonInstall (Just "0") Nothing)) (command ["daemon", "install", "--build-accounts", "0"])
-        `andThen` assertEqual "install takes the number, then the store" (Right (CmdDaemonInstall (Just "2") Nothing, Just "S")) (commandAndStore ["daemon", "install", "--build-accounts", "2", "--store", "S"])
-        `andThen` assertEqual "install takes the store, then the number" (Right (CmdDaemonInstall (Just "2") Nothing, Just "S")) (commandAndStore ["daemon", "install", "--store", "S", "--build-accounts", "2"])
-        `andThen` assertEqual "install takes the number of fixed-output build accounts as it is written, in either order with the other" (Right (CmdDaemonInstall (Just "4") (Just "3")), Right (CmdDaemonInstall (Just "4") (Just "3"))) (command ["daemon", "install", "--fixed-output-accounts", "3", "--build-accounts", "4"], command ["daemon", "install", "--build-accounts", "4", "--fixed-output-accounts", "3"])
-        `andThen` assertEqual "install takes the fixed-output number alone, and one out of range, which the command refuses" (Right (CmdDaemonInstall Nothing (Just "0"))) (command ["daemon", "install", "--fixed-output-accounts", "0"])
+        `andThen` assertEqual "install takes the number of build accounts as it is written" (Right (CmdDaemonInstall (Just "8") Nothing MakeChanges)) (command ["daemon", "install", "--build-accounts", "8"])
+        `andThen` assertEqual "install takes a number that is out of range, which the command refuses" (Right (CmdDaemonInstall (Just "0") Nothing MakeChanges)) (command ["daemon", "install", "--build-accounts", "0"])
+        `andThen` assertEqual "install takes the number, then the store" (Right (CmdDaemonInstall (Just "2") Nothing MakeChanges, Just "S")) (commandAndStore ["daemon", "install", "--build-accounts", "2", "--store", "S"])
+        `andThen` assertEqual "install takes the store, then the number" (Right (CmdDaemonInstall (Just "2") Nothing MakeChanges, Just "S")) (commandAndStore ["daemon", "install", "--store", "S", "--build-accounts", "2"])
+        `andThen` assertEqual "install takes the number of fixed-output build accounts as it is written, in either order with the other" (Right (CmdDaemonInstall (Just "4") (Just "3") MakeChanges), Right (CmdDaemonInstall (Just "4") (Just "3") MakeChanges)) (command ["daemon", "install", "--fixed-output-accounts", "3", "--build-accounts", "4"], command ["daemon", "install", "--build-accounts", "4", "--fixed-output-accounts", "3"])
+        `andThen` assertEqual "install takes the fixed-output number alone, and one out of range, which the command refuses" (Right (CmdDaemonInstall Nothing (Just "0") MakeChanges)) (command ["daemon", "install", "--fixed-output-accounts", "0"])
         `andThen` assertEqual "install needs a value for --fixed-output-accounts" (Left "--fixed-output-accounts requires a value") (command ["daemon", "install", "--fixed-output-accounts"])
         `andThen` assertEqual "install needs a value for --build-accounts" (Left "--build-accounts requires a value") (command ["daemon", "install", "--build-accounts"])
         `andThen` assertEqual "install takes no daemon flag" (Left "unknown daemon install argument: --force-trusted") (command ["daemon", "install", "--force-trusted"])
@@ -132,6 +135,45 @@ pureTests =
         `andThen` assertEqual "help after uninstall" (Right CmdHelp) (command ["daemon", "uninstall", "--help"])
         `andThen` assertEqual "the daemon itself" (Right (CmdDaemon ForceUntrusted (Just "P"))) (command ["daemon", "--socket-path", "P", "--force-untrusted"])
         `andThen` assertEqual "an unknown daemon argument" (Left "unknown daemon argument: installed") (command ["daemon", "installed"]),
+    runTest "daemon install and daemon uninstall take --dry-run among their other flags, and daemon itself does not" $
+      assertEqual "install" (Right (CmdDaemonInstall Nothing Nothing DryRun)) (command ["daemon", "install", "--dry-run"])
+        `andThen` assertEqual "install, among the others" (Right (CmdDaemonInstall (Just "4") (Just "2") DryRun, Just "S")) (commandAndStore ["daemon", "install", "--build-accounts", "4", "--dry-run", "--fixed-output-accounts", "2", "--store", "S"])
+        `andThen` assertEqual "install, given twice" (Right (CmdDaemonInstall Nothing Nothing DryRun)) (command ["daemon", "install", "--dry-run", "--dry-run"])
+        `andThen` assertEqual "uninstall" (Right (CmdDaemonUninstall DryRun)) (command ["daemon", "uninstall", "--dry-run"])
+        `andThen` assertEqual "uninstall, with the store" (Right (CmdDaemonUninstall DryRun, Just "S")) (commandAndStore ["daemon", "uninstall", "--dry-run", "--store", "S"])
+        `andThen` assertEqual "help after it" (Right CmdHelp) (command ["daemon", "install", "--dry-run", "--help"])
+        `andThen` assertEqual "the daemon itself" (Left "unknown daemon argument: --dry-run") (command ["daemon", "--dry-run"]),
+    runTestM "an install's dry run says each change in the order the install makes it: the system configuration, the stop of the service, the build accounts, and the registration" $
+      withNoHandover $ \none ->
+        let stopped = ["stopping the service nova-nix"]
+            registering verb = [verb <> " the service nova-nix to run \"C:\\Program Files\\nova-nix\\nova-nix.exe\" daemon --store C:\\nix\\store as NT SERVICE\\nova-nix", "registering the Event Log source nova-nix"]
+            accounts = ["making the group nixbld", "granting the service's account the privileges SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege"]
+            installPlanFor registered state = InstallPlan "C:\\Program Files\\nova-nix\\nova-nix.exe" "C:\\nix\\store" registered state none
+            somePlan = Plan Map.empty [MakeConfigFolder "C:\\ProgramData\\nix"] [MakeGroup OrdinaryPool, GrantServicePrivileges allServicePrivileges]
+            configuring = ["making the system configuration folder C:\\ProgramData\\nix"]
+            handoverLines = filter (\line -> any (`T.isPrefixOf` line) ["handing ", "making the directory ", "removing the file "])
+         in assertEqual "a first install of a store that is whole" (configuring <> accounts <> registering "registering") (describeInstall (installPlanFor Nothing ServiceNotRunning somePlan))
+              `andThen` assertEqual "an install over a service that is running stops it, after the configuration, and updates it" (configuring <> stopped <> accounts <> registering "updating") (describeInstall (installPlanFor (Just "old command line") ServiceRunning somePlan))
+              `andThen` assertEqual "an install over a service that is stopped updates it and stops nothing" (configuring <> accounts <> registering "updating") (describeInstall (installPlanFor (Just "old command line") ServiceNotRunning somePlan))
+              `andThen` assertEqual "no configuration to make, and no account to make" (registering "registering") (describeInstall (installPlanFor Nothing ServiceNotRunning (Plan Map.empty [] [])))
+              `andThen` assertEqual "a handover that rewrites no node, makes no directory and gives nothing back is no change" [] (handoverLines (describeInstall (installPlanFor Nothing ServiceNotRunning somePlan))),
+    runTestM "an uninstall's dry run says each change in the order the uninstall makes it, around the build accounts' removal: the stop of the service, the removal, and the deletion of the service and its source, and says what it leaves as notes" $
+      withNoHandover $ \none ->
+        let target = "C:\\nix\\store"
+            removing = ["taking every right from the service's account", "taking every right from the group nixbld", "removing the group nixbld"]
+            named = Uninstall [RevokeServiceRights] [RevokeAllRights OrdinaryPool administratorsSid] (GroupsDeleted (StoreHandBack target [] [] [(OrdinaryPool, administratorsSid)] none))
+            kept = Uninstall [] [RevokeAllRights OrdinaryPool administratorsSid] (GroupsKept [(OrdinaryPool, administratorsSid)])
+            bare = Uninstall [] [] (GroupsKept [])
+            service = Just "the service's command line"
+            described registered state store source removal = let said = describeUninstall (UninstallPlan registered state store source removal) in (describedChanges said, describedNotes said)
+         in assertEqual "a service that is running and its store: the hand back of a store with no node to rewrite is no change" (["stopping the service nova-nix"] <> removing <> ["deleting the service nova-nix", "removing the Event Log source nova-nix"], []) (described service ServiceRunning (Just target) SourceRegistered named)
+              `andThen` assertEqual "a service that is stopped is deleted and not stopped" (removing <> ["deleting the service nova-nix", "removing the Event Log source nova-nix"], []) (described service ServiceNotRunning (Just target) SourceRegistered named)
+              `andThen` assertEqual "a store whose service is gone" (removing <> ["removing the Event Log source nova-nix"], []) (described Nothing ServiceNotRunning (Just target) SourceRegistered named)
+              `andThen` assertEqual "a source that is not registered is not removed" (removing, []) (described Nothing ServiceNotRunning (Just target) SourceAbsent named)
+              `andThen` assertEqual "no store named: the group it keeps is a note, and no change" ["taking every right from the group nixbld", "removing the Event Log source nova-nix"] (fst (described Nothing ServiceNotRunning Nothing SourceRegistered kept))
+              `andThen` assertEqual "and the group is kept for the reason the run gives, then the password file it leaves is said" True (let notes = snd (described Nothing ServiceNotRunning Nothing SourceRegistered kept) in take 1 notes == ["keeping the group nixbld: " <> groupKeptReason] && any (T.isInfixOf "is left in place if there is one") (drop 1 notes))
+              `andThen` assertEqual "no account to remove, no file to leave" (["removing the Event Log source nova-nix"], []) (described Nothing ServiceNotRunning Nothing SourceRegistered bare)
+              `andThen` assertEqual "nothing installed, nothing to remove: no change" ([], []) (described Nothing ServiceNotRunning Nothing SourceAbsent bare),
     runTest "a command line with a percent sign in a path is refused, as Windows expands those in a service's command line" $
       assertEqual "plain" Nothing (commandLineRefusal "C:\\Program Files\\nova-nix\\nova-nix.exe" "C:\\nix\\store")
         `andThen` assertEqual "in the executable" True (isJust (commandLineRefusal "C:\\100%\\nova-nix.exe" "C:\\nix\\store"))
@@ -955,18 +997,43 @@ withScratchDirectory action = do
 -- says run on every system but Windows, where installing would change the
 -- machine.
 refusalTests :: [IO Bool]
-refusalTests =
-  [ runTestM "installing and removing the service are refused where there are no Windows services" $ do
-      installed <- installService "/usr/bin/nova-nix" "/nix/store" defaultPoolSizes Nothing
-      removed <- uninstallService Nothing
-      pure $
-        assertEqual "install" True (refusedForWindows installed)
-          `andThen` assertEqual "uninstall" True (refusedForWindows removed)
-  | Info.os /= windowsOs
-  ]
+refusalTests
+  | Info.os == windowsOs = []
+  | otherwise =
+      [ runTestM "installing and removing the service are refused where there are no Windows services" $ do
+          installed <- installService "/usr/bin/nova-nix" "/nix/store" defaultPoolSizes Nothing
+          removed <- uninstallService Nothing
+          pure $
+            assertEqual "install" True (refusedForWindows installed)
+              `andThen` assertEqual "uninstall" True (refusedForWindows removed),
+        runTestM "the checks of an install and of an uninstall refuse as the command does, and so do the changes, so that a dry run is refused as the command is" $ do
+          installed <- installService "/usr/bin/nova-nix" "/nix/store" defaultPoolSizes Nothing
+          removed <- uninstallService Nothing
+          planned <- planInstall "/usr/bin/nova-nix" "/nix/store" defaultPoolSizes Nothing
+          unplanned <- planUninstall Nothing
+          found <- noStoreHandover
+          carried <- either (const (pure Nothing)) (\handover -> Just <$> carryOutInstall (InstallPlan "/usr/bin/nova-nix" "/nix/store" Nothing ServiceNotRunning handover (Plan Map.empty [] []))) found
+          uncarried <- carryOutUninstall (UninstallPlan Nothing ServiceNotRunning Nothing SourceAbsent (Uninstall [] [] (GroupsKept [])))
+          pure $
+            assertEqual "the install's checks" (refusalOf installed) (refusalOf planned)
+              `andThen` assertEqual "the uninstall's checks" (refusalOf removed) (refusalOf unplanned)
+              `andThen` assertEqual "the install's changes" (Just True) (refusedForWindows <$> carried)
+              `andThen` assertEqual "the uninstall's changes" True (refusedForWindows uncarried)
+      ]
   where
+    refusalOf = either Just (const Nothing)
     refusedForWindows = either (T.isInfixOf "Windows") (const False)
     windowsOs = "mingw32"
+
+-- | The check of the handover back of a store that is not there, which finds
+-- no node to rewrite, no directory to make and no entry to give back, and is
+-- the same check on every system.
+noStoreHandover :: IO (Either String HandoverPlan)
+noStoreHandover = checkHandover (FromService []) "C:\\nova-nix-no-such-root\\store\\.nova-nix"
+
+-- | A test that needs the handover plan of a store that is not there.
+withNoHandover :: (HandoverPlan -> TestResult) -> IO TestResult
+withNoHandover test = either (assertEqual "the check of a store that is not there" "") test <$> noStoreHandover
 
 -- | What a handover says of a node it cannot carry over.
 uncarriable :: String

@@ -4454,7 +4454,7 @@ cliSelects name parsed = case (name, parsed) of
   (Ref.KeyConvertSecretToPublicCommand, Cli.CmdKeyConvertSecretToPublic) -> True
   (Ref.DaemonCommand, Cli.CmdDaemon {}) -> True
   (Ref.DaemonInstallCommand, Cli.CmdDaemonInstall {}) -> True
-  (Ref.DaemonUninstallCommand, Cli.CmdDaemonUninstall) -> True
+  (Ref.DaemonUninstallCommand, Cli.CmdDaemonUninstall {}) -> True
   _ -> False
 
 -- | One word read back as a POSIX shell reads it, for what

@@ -177,6 +177,7 @@ library
     Nix.Daemon.Protocol
     Nix.Daemon.Service
     Nix.Daemon.ServiceInstall
+    Nix.Daemon.ServiceInstall.Internal
     Nix.Daemon.StoreChoice
     Nix.Daemon.Wire
     Nix.Environment

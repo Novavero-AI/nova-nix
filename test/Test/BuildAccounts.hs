@@ -48,6 +48,7 @@ import Nix.Daemon.BuildAccounts
     Change (..),
     DenyPlace (..),
     DenyTarget (..),
+    Described (..),
     DirectoryFault (..),
     DomainRole (..),
     Effect (..),
@@ -86,11 +87,16 @@ import Nix.Daemon.BuildAccounts
     defaultPoolSizes,
     defaultSlotCount,
     denyMask,
+    describeChange,
+    describeEntries,
+    describeRemoval,
+    describeStep,
     failureText,
     fileStateOf,
     groupComment,
     groupKeptReason,
     handBackDropped,
+    handBackRemoved,
     installPlan,
     makeBuildAccounts,
     maxSlotCount,
@@ -205,7 +211,9 @@ import Data.List (isInfixOf)
 import qualified Nix.Daemon.BuildAccounts as Accounts
 import Nix.Daemon.ComLimit (MachineKey (..), limitValueName)
 import DirDacl (Dacl, entryDacl, entryOwner, processUserSid)
-import Nix.Store.Access (DirAccess (..), GiveBack (..), Handed (..), HandoverDirection (..), checkHandover, daclProtected, handStore, handStoreGivingBack, longStorePath, madeDirectorySddl, parseSecurityDescriptor, planMaking)
+import Nix.Daemon.ServiceInstall (describeInstall)
+import Nix.Daemon.ServiceInstall.Internal (InstallPlan (..), ServiceState (..))
+import Nix.Store.Access (DirAccess (..), GiveBack (..), Given (..), GivenKind (..), Handed (..), HandoverDirection (..), HandoverPlan, checkHandover, checkHandoverAfterRemoving, checkHandoverGivingBack, daclProtected, handStore, longStorePath, madeDirectorySddl, parseSecurityDescriptor, planGivenBack, planMaking, planNodes)
 import Nix.Builder.BuildUser (userPoolDir)
 import Nix.Builder.Quarantine (quarantineSuffix)
 import Test.ComLimit (descriptorHeaderBytes, overreachingLimit)
@@ -216,9 +224,9 @@ import Foreign.Marshal.Array (peekArray, withArray, withArrayLen)
 import Foreign.Marshal.Utils (withMany)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, listDirectory, removeDirectoryLink, removePathForcibly, renameDirectory)
+import System.Directory (createDirectoryIfMissing, createFileLink, doesDirectoryExist, doesFileExist, doesPathExist, listDirectory, removeDirectoryLink, removeFile, removePathForcibly, renameDirectory)
 import System.FilePath (takeDrive)
-import System.IO (hPutStrLn, stderr)
+import System.IO (IOMode (ReadMode), hPutStrLn, stderr, withFile)
 import qualified System.Process as Proc
 import Text.Read (readMaybe)
 #endif
@@ -1724,6 +1732,72 @@ planTests =
             `andThen` assertEqual "and nothing of the store, a pool or a group was done" (map Performed [DeletePasswordFile storedPasswordFile, RevokeServiceRights]) rightsTrace
             `andThen` assertEqual "where no store is named, it stops there too" (Left (UninstallStop HandBackNotBegun rightsFailure), [Performed RevokeServiceRights]) (keptStop, keptStopTrace)
             `andThen` assertEqual "a file that cannot be removed stops the run before the rights are taken, so that the service still starts" (True, [Performed (DeletePasswordFile storedPasswordFile)]) (either ((== HandBackNotBegun) . stopStage) (const False) fileStop, fileTrace),
+    runTest "an uninstall is described in the order the run changes things, with the hand back of the store where the run makes it and the groups it keeps said after, as notes and not changes" $
+      let named = uninstallOf [(OrdinaryPool, [1])]
+          namedBoth = uninstallOf [(OrdinaryPool, [1]), (FixedOutputPool, [1])]
+          kept = revoked (uninstallKept (poolRemovals OrdinaryPool [1]) [OrdinaryPool])
+          changes = map (describeChange . Take)
+          handBack count suffix = "handing back " <> count <> " of the store " <> T.pack storeDirectory <> suffix
+          rewriting = const 12
+       in assertEqual "a store named: its file, the service's rights, the hand back, the pool, the group" (changes ([DeletePasswordFile storedPasswordFile] <> serviceRevoked) <> [handBack "12 entries" ", taking the entries of the group nixbld off them"] <> changes (poolRemovals OrdinaryPool [1]) <> ["removing the group nixbld"]) (describedChanges (describeRemoval rewriting named))
+            `andThen` assertEqual "of both pools the hand back names both groups" True (handBack "12 entries" ", taking the entries of the groups nixbld and nixfod off them" `elem` describedChanges (describeRemoval rewriting namedBoth))
+            `andThen` assertEqual "a hand back of one entry says one entry" True (handBack "1 entry" ", taking the entries of the group nixbld off them" `elem` describedChanges (describeRemoval (const 1) named))
+            `andThen` assertEqual "a hand back that rewrites no node is no change, and the rest is as it was" (filter (not . T.isPrefixOf "handing back") (describedChanges (describeRemoval rewriting named))) (describedChanges (describeRemoval (const 0) named))
+            `andThen` assertEqual "a store named keeps no group, and passes nothing over" [] (describedNotes (describeRemoval rewriting named))
+            `andThen` assertEqual "no store named: the service's rights and the pool, and no hand back" (changes (serviceRevoked <> poolRemovals OrdinaryPool [1])) (describedChanges (describeRemoval rewriting kept))
+            `andThen` assertEqual "and the group it keeps is said as a note, with why, which is no change" ["keeping the group nixbld: " <> groupKeptReason] (describedNotes (describeRemoval rewriting kept)),
+    runTest "the entries a hand back removes first are the password file and what is staged beside it, which a preview of the walk leaves out" $
+      let staged = storedPasswordFile <> ".new"
+          handBackOf files = StoreHandBack storeDirectory files [] [] ()
+       in assertEqual "a staged file, a staged link or directory, and the password file" [staged, staged, storedPasswordFile] (handBackRemoved (handBackOf [DeleteStagedFile storedPasswordFile stagedIdentity, DeleteStagedEntry storedPasswordFile, DeletePasswordFile storedPasswordFile]))
+            `andThen` assertEqual "a hand back that removes none" [] (handBackRemoved (handBackOf [])),
+    runTest "a look in a COM limit that holds no descriptor to look in is no change, and the note is what the run says of it" $
+      let reason = "the limit holds no descriptor; an entry that denies the group may be in it"
+          looking = Take (LeaveComLimit OrdinaryPool LaunchLimit reason)
+          limited = Uninstall [] [RevokeAllRights OrdinaryPool groupSid, LeaveComLimit OrdinaryPool LaunchLimit reason] (GroupsKept [])
+          described = describeRemoval (const 0) limited
+       in assertEqual "the right is taken, and the look is no change" [describeChange (Take (RevokeAllRights OrdinaryPool groupSid))] (describedChanges described)
+            `andThen` assertEqual "the note is the change and why, as the run says it" [describeChange looking <> ": " <> reason] (describedNotes described),
+    runTestM "what an uninstall is described as doing is what the run does, in its order, the hand back of the store after the files, the service's rights and the store's directory, and a group is kept as often as it is described as kept" $
+      property $
+        QC.forAll ((,) <$> storeDirectoryGen <*> QC.sublistOf allPools) $ \(store, pools) ->
+          case uninstallPlan ((installedPools [(pool, [1, 2]) | pool <- pools]) {svStore = store}) of
+            Left reason -> QC.counterexample ("refused: " <> T.unpack reason) False
+            Right plan ->
+              let changes = map describeChange (actionsOf plan)
+                  described = describedChanges (describeRemoval (const 1) plan)
+                  keptGroups = case uninstallGroups plan of
+                    GroupsKept groups -> length groups
+                    GroupsDeleted _ -> 0
+               in length (describedNotes (describeRemoval (const 1) plan)) QC.=== keptGroups
+                    QC..&&. case storeOf plan of
+                      Nothing -> described QC.=== changes
+                      Just handing ->
+                        let before = length (handBackFiles handing) + length (uninstallServiceRights plan) + length (handBackFirst handing)
+                            (first, rest) = splitAt before described
+                         in QC.conjoin
+                              [ first QC.=== take before changes,
+                                map (T.isPrefixOf ("handing back 1 entry of the store " <> T.pack storeDirectory)) (take 1 rest) QC.=== [True],
+                                drop 1 rest QC.=== drop before changes
+                              ],
+    runTest "a count of entries says entry for one and entries for any other" $
+      assertEqual "none" "0 entries" (describeEntries 0)
+        `andThen` assertEqual "one" "1 entry" (describeEntries 1)
+        `andThen` assertEqual "many" "12 entries" (describeEntries 12),
+    runTestM "the steps of an install are described one to a line, and no line shows a password" $
+      property $
+        QC.forAll ((,) <$> QC.choose (1, accountRange) <*> installedGen) $ \(count, survey) ->
+          case installPlan passwordFile (passwordsFor count) survey of
+            Left refusals -> QC.counterexample (show refusals) False
+            Right steps ->
+              let plan = splitPlan (ourGroups survey) steps
+                  described = map describeStep (planConfig plan <> planSteps plan)
+                  passwords = map passwordText (Map.elems (passwordsFor count))
+               in length described QC.=== length steps
+                    QC..&&. QC.counterexample "a line shows a password" (not (any (\line -> any (`T.isInfixOf` line) passwords) described)),
+    runTest "the steps of an install of a machine with none of it are described by what they change" $
+      let described = map describeStep (freshSteps 1)
+       in assertEqual "the group, the account, the password file and the service's privileges" True (all (`elem` described) ["making the group nixbld", "making the account nixbld1", "replacing the password file " <> T.pack passwordFile, "granting the service's account the privileges SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege"]),
     runTest "the grant of the service's privileges is undone by taking back only what the run granted, and a grant that changed nothing is not undone" $
       let grant = GrantServicePrivileges allServicePrivileges
        in assertEqual "both granted" [Reverse (RevokeServicePrivileges allServicePrivileges)] (undoStep Nothing Granted (GrantServicePrivileges allServicePrivileges))
@@ -3264,6 +3338,7 @@ rootedChecks root = do
   removePathForcibly stray
   removePathForcibly store
   replanned <- checkHandover ToService state
+  let describedMaking = either (const []) (take 2 . describeInstall . installOf store) replanned
   createDirectoryIfMissing True store
   BS.writeFile file madeFileContents
   givenTo user "(OI)(CI)F" store
@@ -3296,12 +3371,18 @@ rootedChecks root = do
   pure
     [ ("a store that does not exist is made by a handover, each directory inside the one before", fmap (map (map toLower) . handedMade) made == Right (map (map toLower) [root, store, state])),
       ("a store whose directory is missing from its root is found to make it", fmap planMaking replanned == Right MakesStore),
+      ("an install that makes the store's directory and the state directory says it makes each, first", describedMaking == map (("making the directory " <>) . T.pack) [store, state]),
       ("a failure after the install made directories names them, says they stay and belong to the service, and says what hands them back", refusedSaying ["is not the store", "the install made " <> store <> ", " <> state <> " first, which stay and belong to the service now", "nova-nix daemon uninstall --store"] failedLater && keptMade == [True, True]),
       ("a store directory that appears after the check is refused, with advice to inspect it and remove it", refusedSaying ["appeared after the install looked at the store", "inspect it, and remove it if it is not yours"] collided),
       ("a store directory that appears after the check is neither handed over nor given a state directory", before == after && inside == [victimName] && kept == madeFileContents),
       ("a store directory whose owner changed since the check is refused before what it holds is handed over", fmap planMaking ownedPlan == Right MakesNone && refusedSaying ["belongs to " <> foreignOwner] disowned && ownedBefore == ownedAfter),
       ("a root that another directory has replaced since the check is refused before the store's directory is made in it", fmap planMaking swappablePlan == Right MakesStore && refusedSaying ["is not the directory the check of the store entered at that path", "nothing of the store has changed"] swapped && not madeInSwapped)
     ]
+
+-- | The install of the store at the path, with no executable of its own and no
+-- build accounts, over the handover plan given, as 'describeInstall' says it.
+installOf :: FilePath -> HandoverPlan -> InstallPlan
+installOf store plan = InstallPlan "C:\\nova-nix\\nova-nix.exe" store Nothing ServiceNotRunning plan (Plan Map.empty [] [])
 
 -- | A store whose root and store directory are there and whose state
 -- directory is not: the handover makes the state directory through the store
@@ -3322,7 +3403,12 @@ belowChecks root = do
       kept = pool </> "kept.txt"
       away = state <> "-away"
       giving = GiveBack pool quarantineSuffix
-      handBack plan = handStoreGivingBack giving plan state
+      handBack plan = handStore plan ToService state
+      directoryAside = pool </> ("directory" <> quarantineSuffix)
+      linkAside = pool </> ("link" <> quarantineSuffix)
+      passwords = Accounts.passwordFilePath store
+      staged = passwords <> ".new"
+  user <- maybe (ioError (userError "the user the checks run as has no SID")) (pure . T.unpack) =<< processUserSid
   removePathForcibly root
   _ <- handOverNow state
   removePathForcibly state
@@ -3343,15 +3429,66 @@ belowChecks root = do
   deletableItself <- checkHandover ToService state
   Proc.callProcess "icacls" [store, "/remove:g", "*" <> foreignOwner]
   mended <- checkHandover ToService state
+  -- The files a hand back removes first are not among what it rewrites: the
+  -- check that leaves them out counts two nodes fewer than the one that does
+  -- not.
+  BS.writeFile passwords madeFileContents
+  BS.writeFile staged madeFileContents
+  backAll <- checkHandover (FromService []) state
+  backWithout <- checkHandoverAfterRemoving (FromService []) [passwords, staged] state
+  mapM_ removeFile [passwords, staged]
   createDirectoryIfMissing True pool
   BS.writeFile aside madeFileContents
   BS.writeFile kept madeFileContents
-  poolPlan <- checkHandover ToService state
-  givenBack <- either (pure . Left) handBack poolPlan
+  givenTo user "F" aside
+  givenTo user "F" kept
+  plainPlan <- checkHandover ToService state
+  poolPlan <- checkHandoverGivingBack giving state
+  asideKept <- doesPathExist aside
+  let describedGiving = either (const []) (take 2 . describeInstall . installOf store) poolPlan
+      handing = either (const "") (\plan -> "handing " <> describeEntries (planNodes plan) <> " of the store " <> T.pack store <> " to the service") poolPlan
+  -- An entry of the user that is no plain allow entry is one a handover
+  -- refuses, and the install removes this file before it walks it.
+  Proc.callProcess "icacls" [aside, "/deny", "*" <> user <> ":(WD)"]
+  refusedPlain <- checkHandover ToService state
+  refusedAside <- checkHandoverGivingBack giving state
+  givenBack <- either (pure . Left) handBack refusedAside
   asideLeft <- doesPathExist aside
   keptLeft <- doesFileExist kept
+  -- A directory under a name the give-back names is no file for the removal,
+  -- which removes a directory only where it is empty: the check refuses it,
+  -- and so does the pass that writes where one takes the place of a file the
+  -- check named.
+  createDirectoryIfMissing True directoryAside
+  BS.writeFile (directoryAside </> victimName) madeFileContents
+  directoryRefused <- checkHandoverGivingBack giving state
+  insideKept <- doesFileExist (directoryAside </> victimName)
+  removePathForcibly directoryAside
   BS.writeFile aside madeFileContents
-  replacedPlan <- checkHandover ToService state
+  givenTo user "F" aside
+  namedFile <- checkHandoverGivingBack giving state
+  removeFile aside
+  createDirectoryIfMissing True aside
+  BS.writeFile (aside </> victimName) madeFileContents
+  directoryTook <- either (pure . Left) handBack namedFile
+  tookKept <- doesFileExist (aside </> victimName)
+  removePathForcibly aside
+  -- A file another process holds open without sharing its deletion cannot be
+  -- opened for the removal: the check fails naming it, as the pass that
+  -- writes does, and passes once the file is let go.
+  BS.writeFile aside madeFileContents
+  givenTo user "F" aside
+  heldOpen <- withFile aside ReadMode (\_ -> try (checkHandoverGivingBack giving state))
+  letGo <- checkHandoverGivingBack giving state
+  removeFile aside
+  -- A link is removed as itself, and what it leads to is left as it is.
+  linked <- try (createFileLink kept linkAside) :: IO (Either IOException ())
+  linkPlan <- checkHandoverGivingBack giving state
+  linkGiven <- either (pure . Left) handBack linkPlan
+  linkLeft <- doesPathExist linkAside
+  targetLeft <- doesFileExist kept
+  BS.writeFile aside madeFileContents
+  replacedPlan <- checkHandoverGivingBack giving state
   renameDirectory state away
   createDirectoryIfMissing True pool
   BS.writeFile aside madeFileContents
@@ -3365,6 +3502,15 @@ belowChecks root = do
       ("a store directory that lets another account delete its entries is refused by the check, naming the account, the right and the state directory", refusedSaying [store <> " lets " <> foreignOwner <> " change it, granting FILE_DELETE_CHILD", "and it holds " <> state] deletable),
       ("a store directory that lets another account delete it is refused by the check, naming the account, the right and the state directory, since it can be renamed away with the state directory in it", refusedSaying [store <> " lets " <> foreignOwner <> " change it, granting DELETE", "and it holds " <> state] deletableItself),
       ("a store directory that no longer lets another account delete its entries is accepted by the check again", fmap planMaking mended == Right MakesNone),
+      ("a check that leaves out the files a hand back removes first does not count them, and one that does not counts them", fmap planNodes backAll == fmap ((+ 2) . planNodes) backWithout),
+      ("a check that gives back names the files that set a slot aside and does not count them, and a check that does not give back counts them", fmap planGivenBack poolPlan == Right [Given aside GivenFile] && fmap planGivenBack plainPlan == Right [] && fmap planNodes poolPlan == fmap (subtract 1 . planNodes) plainPlan),
+      ("a check that gives back removes nothing", asideKept),
+      ("an install that gives back says it removes each file that sets a slot aside, then how many entries it hands over", describedGiving == ["removing the file " <> T.pack aside <> ", which sets a build account aside", handing]),
+      ("a file that sets a slot aside which a handover would refuse is refused by a check that does not give back and passes one that does", refusedSaying [aside, "plain allow entries only"] refusedPlain && isRight refusedAside),
+      ("a check that gives back refuses a directory that has the name of a file it would remove, naming it, and removes nothing", refusedSaying [directoryAside, "is a directory"] directoryRefused && insideKept),
+      ("a pass that removes the entries a plan names refuses a directory that has taken the name of a file since the check, and leaves it as it is", refusedSaying [aside, "is a directory"] directoryTook && tookKept),
+      ("a check that gives back refuses an entry that another process holds open without sharing its deletion, naming it, and passes it once it is let go", either (\problem -> aside `isInfixOf` show (problem :: IOException)) (const False) heldOpen && isRight letGo),
+      ("a link that sets a slot aside is named as a link, and removed as itself, with what it leads to left as it is", isRight linked && fmap planGivenBack linkPlan == Right [Given linkAside GivenLink] && fmap (take 1 . describeInstall . installOf store) linkPlan == Right ["removing the link " <> T.pack linkAside <> ", which sets a build account aside"] && isRight linkGiven && not linkLeft && targetLeft),
       ("the slots set aside are given back through the pool's handle, and the rest of the pool is handed over", isRight givenBack && not asideLeft && keptLeft),
       ("a state directory that another directory has replaced since the check is refused before its pool is touched", refusedSaying ["is not the directory the check of the store entered at that path", "nothing of the store has changed"] replaced && strangerLeft && originalLeft)
     ]

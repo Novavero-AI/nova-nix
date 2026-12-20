@@ -6,6 +6,31 @@
 -- virtual account @NT SERVICE\\nova-nix@, and the commands change the
 -- machine, so they run elevated and on Windows alone.
 --
+-- == Checks and changes
+--
+-- Each command is its checks followed by its changes.  'planInstall' makes
+-- the checks the install section below gives, and 'planUninstall' those the
+-- uninstall section gives, and neither changes the machine, the store or
+-- @%ProgramData%\\nix@.  Each answers what the changes need: the path the
+-- executable was checked at, the store as its volume spells it, the command
+-- line of the service that is there, the handover found and the plans of the
+-- build accounts.  'carryOutInstall' and 'carryOutUninstall' make the changes
+-- from what they were given.  'installService' and 'uninstallService' are the
+-- two together.  A dry run is the checks alone, and 'describeInstall' and
+-- 'describeUninstall' say what the changes would do, as the changes themselves
+-- do not run: the dry run of a command whose checks refuse is refused with the
+-- command's own words.
+--
+-- A check sees the machine as it is when it is made, so a plan finds what a
+-- change would find unless the machine changes in between.  What it cannot
+-- find is what only a change shows: a password file, or the file staged beside
+-- it by an install that stopped, that another process holds open without
+-- sharing its deletion is found by the uninstall when it removes the file,
+-- after it stopped the service, and the install's checks cannot know the
+-- access of the service's own account.  The executable it checks, and the
+-- sandbox helper beside it, are those of the program that runs it: a dry run
+-- says nothing of another copy of the program.
+--
 -- == Install
 --
 -- Everything that can refuse is checked before anything changes: the
@@ -14,7 +39,8 @@
 -- the path it checked, and that is the path registered), the sandbox helper
 -- beside that executable, which must be there and pass the same check
 -- ('checkServiceHelper'), a service
--- installed for another store, every node of the store (@checkHandover@),
+-- installed for another store, every node of the store
+-- (@checkHandoverGivingBack@),
 -- and the build accounts' part (@checkBuildAccounts@ of
 -- "Nix.Daemon.BuildAccounts"): a domain controller, a group or an account
 -- of their names that nova-nix did not make, a directory that cannot have
@@ -55,15 +81,21 @@
 -- service starts, and an install that passes it does not.
 --
 -- Then a service already there is stopped, and the store is handed to the
--- service (@handStoreGivingBack@).  The build accounts a build set aside, for
--- processes it left running, are given back as that walk enters the build
--- accounts' directory: each file that sets an account aside is removed
--- through the handle of the directory that holds it, once the root, the
--- store's directory and the state directory are each held to the directory
--- the check found, so that a file that sets an account aside is not among
--- what the handover changes and no path is followed to it.  Removing the
--- files that end in @.quarantine@ in the build accounts' directory gives them
--- back without an install.  In the store's root and every node in it, the
+-- service (@handStore@, given the plan of @checkHandoverGivingBack@).  The
+-- build accounts a build set aside, for processes it left running, are given
+-- back as that walk enters the build accounts' directory: each file that sets
+-- an account aside is removed through the handle of the directory that holds
+-- it, once the root, the store's directory and the state directory are each
+-- held to the directory the check found, so that a file that sets an account
+-- aside is not among what the handover changes and no path is followed to it.
+-- The check before it gives them back in the same way, so that a file the
+-- install removes neither counts among the nodes it hands over nor refuses
+-- the install, and the dry run names each.  The check opens each file for the
+-- removal, as the install does, and refuses a directory of that name, which
+-- the removal does not remove, and a file that another process holds open
+-- without sharing its deletion, which the removal would stop at once the
+-- service is stopped.  Removing the files that end in @.quarantine@ in the
+-- build accounts' directory gives them back without an install.  In the store's root and every node in it, the
 -- user who runs the install is replaced by the service in the access list, and
 -- in the owner too where the user owns the node, which then goes to
 -- Administrators; a node another account owns keeps its owner.  The
@@ -178,22 +210,32 @@ module Nix.Daemon.ServiceInstall
     Registration (..),
     Installation (..),
     installSpellingRefusal,
+    InstallPlan,
+    planInstall,
+    carryOutInstall,
+    describeInstall,
     installService,
 
     -- * Uninstalling
     Removal (..),
+    UninstallPlan,
+    planUninstall,
+    carryOutUninstall,
+    describeUninstall,
     uninstallService,
   )
 where
 
 import Data.Map.Strict (Map)
+import Data.Maybe (isJust, isNothing, maybeToList)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Builder.Settings (helperBeside)
-import Nix.Daemon.BuildAccounts (AccountPool, ConfigPlaces, PoolSizes)
+import Nix.Daemon.BuildAccounts (AccountPool, ConfigPlaces, Described (..), Plan (..), PoolSizes, Uninstall (..), describeEntries, describeRemoval, describeStep, passwordFileName, stateDirectory)
 import Nix.Daemon.Service (serviceName)
+import Nix.Daemon.ServiceInstall.Internal (EventSource (..), InstallPlan (..), ServiceState (..), UninstallPlan (..))
 import Nix.Host (Host (..))
-import Nix.Store.Access (Sid, checkServiceBinary, sameDirectory, storeSpellingRefusal)
+import Nix.Store.Access (Given (..), GivenKind (..), Sid, checkServiceBinary, handoverLayout, madeDirectories, planGivenBack, planMaking, planNodes, sameDirectory, storeSpellingRefusal)
 import System.Directory (doesFileExist)
 import System.FilePath (takeDirectory, takeFileName)
 #if defined(mingw32_HOST_OS)
@@ -201,7 +243,7 @@ import Control.Exception (IOException, bracket, try)
 import Control.Monad (forM_, unless, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
-import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Maybe (fromMaybe)
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, withCWString)
 import Foreign.C.Types (CInt, CULong (..))
 import Foreign.Marshal.Alloc (alloca)
@@ -210,9 +252,9 @@ import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
 import Nix.Builder.BuildUser (userPoolDir)
 import Nix.Builder.Quarantine (quarantineSuffix)
-import Nix.Daemon.BuildAccounts (AccountsRemoval (..), HandBackStage (..), Made, StoreHandBack (handBackStore), Uninstall (uninstallPools), UninstallStop (..), checkBuildAccounts, failureText, handBackDropped, madeAccounts, makeBuildAccounts, makeSystemConfig, passwordFileName, planPrincipals, planRemoval, previewing, removeBuildAccounts, stateDirectory, undoConfigMade, undoMade, uninstallStoreDirectory)
+import Nix.Daemon.BuildAccounts (AccountsRemoval (..), HandBackStage (..), Made, StoreHandBack (handBackStore), UninstallStop (..), checkBuildAccounts, failureText, handBackDropped, handBackRemoved, madeAccounts, makeBuildAccounts, makeSystemConfig, planPrincipals, planRemoval, previewing, removeBuildAccounts, undoConfigMade, undoMade, uninstallStoreDirectory)
 import Nix.Daemon.Service (stopWaitSeconds)
-import Nix.Store.Access (GiveBack (..), Handed (..), HandoverDirection (..), HandoverPlan, checkHandover, handStoreGivingBack, longStorePath, planMaking)
+import Nix.Store.Access (GiveBack (..), Handed (..), HandoverDirection (..), HandoverPlan, checkHandoverAfterRemoving, checkHandoverGivingBack, handStore, longStorePath)
 import System.Win32.Types (ErrCode, failWith, localFree)
 #endif
 
@@ -430,6 +472,53 @@ installSpellingRefusal host path = case host of
 notWindows :: Text
 notWindows = "the daemon runs as a service on Windows only"
 
+-- | Make the checks of an install, given what 'installService' is given, and
+-- change nothing: the machine, the store and @%ProgramData%\\nix@ are as they
+-- were.  The reasons for a refusal are those of 'installService'.  The
+-- executable is the one the plan is made for, and is checked where it is, with
+-- the sandbox helper beside it.
+planInstall :: FilePath -> FilePath -> PoolSizes -> Maybe ConfigPlaces -> IO (Either Text InstallPlan)
+
+-- | Make the changes of an install, which 'planInstall' found it may make,
+-- and say what it did, or why it could not.  A failure is as 'installService'
+-- says.
+carryOutInstall :: InstallPlan -> IO (Either Text Installation)
+
+-- | What an install would change, each change as a message, in the order the
+-- install makes them: the system configuration, the stop of a service that is
+-- there, the directories of the store it makes, the files that set a build
+-- account aside, which it removes as it hands over the entries, the entries
+-- it hands over, the build accounts, and the registration of the service and
+-- of its Event Log source.  A handover that rewrites no node is no change.
+describeInstall :: InstallPlan -> [Text]
+describeInstall plan =
+  map describeStep (planConfig accounts)
+    <> [stoppingService | ipState plan == ServiceRunning]
+    <> map (("making the directory " <>) . T.pack) made
+    <> map removing (planGivenBack found)
+    <> [handingLine | nodes > 0]
+    <> map describeStep (planSteps accounts)
+    <> [registration, "registering the Event Log source " <> serviceName]
+  where
+    accounts = ipAccounts plan
+    found = ipHandover plan
+    nodes = planNodes found
+    made = [directory | layout <- maybeToList (handoverLayout (ipStore plan)), (directory, _) <- madeDirectories layout (stateDirectory (ipStore plan)) (planMaking found)]
+    removing (Given file kind) = "removing the " <> givenWord kind <> " " <> T.pack file <> ", which sets a build account aside"
+    handingLine = "handing " <> describeEntries nodes <> " of the store " <> T.pack (ipStore plan) <> " to the service"
+    registration = verb <> " the service " <> serviceName <> " to run " <> T.pack (serviceCommandLine (ipExecutable plan) (ipStore plan)) <> " as " <> serviceAccount
+    verb = maybe "registering" (const "updating") (ipRegistered plan)
+
+-- | What an entry that a give-back removes is called in a message.
+givenWord :: GivenKind -> Text
+givenWord GivenFile = "file"
+givenWord GivenLink = "link"
+
+-- | The stop of the service as a message, which a plan lists for a service
+-- that is running: the stop of one that is stopped changes nothing.
+stoppingService :: Text
+stoppingService = "stopping the service " <> serviceName
+
 -- | Install the service, given the path of the nova-nix executable it runs,
 -- the directory of the store it serves, how many build accounts to make in
 -- each pool and where the system configuration is where the machine has one
@@ -453,6 +542,7 @@ notWindows = "the daemon runs as a service on Windows only"
 -- failure came after the store was handed over, and that the service is left
 -- stopped where the install stopped it.
 installService :: FilePath -> FilePath -> PoolSizes -> Maybe ConfigPlaces -> IO (Either Text Installation)
+installService executable given accounts configPlaces = planInstall executable given accounts configPlaces >>= either (pure . Left) carryOutInstall
 
 -- | What an uninstall did.
 data Removal
@@ -467,6 +557,48 @@ data Removal
     Removed !Int !Int ![Text]
   deriving (Eq, Show)
 
+-- | Make the checks of an uninstall, given what 'uninstallService' is given,
+-- and change nothing: the machine, the store and @%ProgramData%\\nix@ are as
+-- they were, and the service keeps running.  The reasons for a refusal are
+-- those of 'uninstallService', but for a password file, or the file staged
+-- beside it, that another process holds open without sharing its deletion,
+-- which the uninstall finds when it removes the file, after it stopped the
+-- service.
+planUninstall :: Maybe FilePath -> IO (Either Text UninstallPlan)
+
+-- | Make the changes of an uninstall, which 'planUninstall' found it may make,
+-- and say what it did, or why it stopped.  A failure is as 'uninstallService'
+-- says.
+carryOutUninstall :: UninstallPlan -> IO (Either Text Removal)
+
+-- | What an uninstall would change, each change as a message, in the order the
+-- uninstall makes them: the stop of a service that is running, the build
+-- accounts and the store, and the deletion of the service and of its Event Log
+-- source where each is there; and what it would say it left, each as the
+-- message the uninstall gives, which are no change.
+describeUninstall :: UninstallPlan -> Described
+describeUninstall plan = Described changes (describedNotes removing <> passwordFileNote (upTarget plan) (upRemoval plan))
+  where
+    registered = isJust (upRegistered plan)
+    removing = describeRemoval planNodes (upRemoval plan)
+    changes =
+      [stoppingService | upState plan == ServiceRunning]
+        <> describedChanges removing
+        <> ["deleting the service " <> serviceName | registered]
+        <> ["removing the Event Log source " <> serviceName | upSource plan == SourceRegistered]
+
+-- | What an uninstall says of the file of the build accounts' passwords where
+-- it names no store and has accounts to remove: the file is in the state
+-- directory of a store it does not know, and is left there.
+passwordFileNote :: Maybe FilePath -> Uninstall preview -> [Text]
+passwordFileNote target removal = [passwordFileLeft | isNothing target, not (null (uninstallPools removal))]
+
+-- | What an uninstall says where no store is named and none could be read
+-- from a service: the file of the build accounts' passwords is in the
+-- state directory of a store it does not know, and is left there.
+passwordFileLeft :: Text
+passwordFileLeft = "no store is named, so the file of the build accounts' passwords, " <> T.pack passwordFileName <> " in the store's state directory, is left in place if there is one; nova-nix daemon uninstall --store DIR removes it"
+
 -- | Remove the service and the build accounts (the module header says what
 -- that does), handing back the store given (spelled as its volume spells it,
 -- after the check that the process is elevated), or where none is the one the
@@ -475,8 +607,8 @@ data Removal
 -- is not made for, a store other than the one the service is installed
 -- for, a store whose directory is not there or cannot be read where a group
 -- of the build accounts is nova-nix's, a service that did not stop in time,
--- a store that cannot be handed back, a password file that could not be
--- removed, which says the service is left stopped and to close what holds the
+-- a store that cannot be handed back, a password file or a staged file that
+-- could not be removed, which says the service is left stopped and to close what holds the
 -- file, or a build account that could not be removed, which says the store
 -- may have been handed back and to run the uninstall again, or where no store
 -- is named that the service is left stopped.  A COM limit that holds no
@@ -485,10 +617,11 @@ data Removal
 -- looked for for want of a store, do not stop it: what it left is in the
 -- result.  A failure of a call to Windows is thrown as the error it is.
 uninstallService :: Maybe FilePath -> IO (Either Text Removal)
+uninstallService given = planUninstall given >>= either (pure . Left) carryOutUninstall
 
 #if defined(mingw32_HOST_OS)
 
-installService executable given accounts configPlaces = runExceptT $ do
+planInstall executable given accounts configPlaces = runExceptT $ do
   requireElevated
   store <- spelledByVolume given
   verdict <- liftIO (checkServiceBinary executable)
@@ -498,19 +631,29 @@ installService executable given accounts configPlaces = runExceptT $ do
   existing <- liftIO installedCommand
   forM_ (existing >>= installedStore) $ \other ->
     unless (sameDirectory other store) (throwError (installedElsewhere other))
-  plan <- handover (checkHandover ToService (stateDirectory store))
-  accountPlan <- ExceptT (checkBuildAccounts accounts store (planMaking plan) configPlaces)
+  state <- liftIO serviceState
+  found <- handover (checkHandoverGivingBack (setAsideFiles store) (stateDirectory store))
+  accountPlan <- ExceptT (checkBuildAccounts accounts store (planMaking found) configPlaces)
+  pure (InstallPlan path store existing state found accountPlan)
+
+-- | The entries an install gives back as it hands the store over: the files
+-- that set a build account aside, in the build accounts' directory of the
+-- store's state directory.
+setAsideFiles :: FilePath -> GiveBack
+setAsideFiles store = GiveBack (userPoolDir (stateDirectory store)) quarantineSuffix
+
+carryOutInstall (InstallPlan path store existing _ found accountPlan) = runExceptT $ do
   configMade <- ExceptT (makeSystemConfig accountPlan)
   undoingConfig configMade $ do
     when (isJust existing) (ExceptT stopService)
     leavingStopped (stopOf existing) $ do
-      handed <- handing (handStoreGivingBack (GiveBack (userPoolDir (stateDirectory store)) quarantineSuffix) plan (stateDirectory store))
+      handed <- handing (handStore found ToService (stateDirectory store))
       keepingHandover store (handedMade handed) $ do
         made <- ExceptT (makeBuildAccounts accountPlan)
         registration <- ExceptT (registerAndSource made (serviceCommandLine path store))
         pure (Installation registration store (handedNodes handed) (handedMade handed) (madeAccounts made) (planPrincipals accountPlan))
 
-uninstallService given = runExceptT $ do
+planUninstall given = runExceptT $ do
   requireElevated
   named <- traverse spelledByVolume given
   existing <- liftIO installedCommand
@@ -522,18 +665,24 @@ uninstallService given = runExceptT $ do
     (Nothing, _) -> pure registered
   removals <- ExceptT (planRemoval target)
   previewed <- previewing previewHandBack removals
+  state <- liftIO serviceState
+  source <- liftIO eventSourceRegistration
+  pure (UninstallPlan existing state target source previewed)
+
+carryOutUninstall (UninstallPlan existing _ target _ previewed) = runExceptT $ do
   when (isJust existing) (ExceptT stopService)
   AccountsRemoval accounts nodes passedOver <- leavingUninstalled (uninstallStoreDirectory previewed) (stopOf existing) (removeBuildAccounts previewed)
   when (isJust existing) (liftIO deleteService)
   liftIO removeEventSource
-  let left = passedOver <> [passwordFileLeft | isNothing target, not (null (uninstallPools removals))]
+  let left = passedOver <> passwordFileNote target previewed
   pure (if isJust existing then Removed nodes accounts left else NotInstalled nodes accounts left)
 
 -- | The preview of the hand back an uninstall makes of its store: every node
--- of the store read, and the entries of the groups the hand back takes off,
--- checked to be ones a hand back can carry.  Nothing is written.
+-- of the store read, but for the files the uninstall removes first, which the
+-- hand back does not meet, and the entries of the groups the hand back takes
+-- off, checked to be ones a hand back can carry.  Nothing is written.
 previewHandBack :: StoreHandBack () -> ExceptT Text IO HandoverPlan
-previewHandBack store = handover (checkHandover (FromService (handBackDropped store)) (stateDirectory (handBackStore store)))
+previewHandBack store = handover (checkHandoverAfterRemoving (FromService (handBackDropped store)) (handBackRemoved store) (stateDirectory (handBackStore store)))
 
 -- | The rest of an install, which follows the making of the system
 -- configuration folder: a failure of it, a refusal or an error thrown,
@@ -664,12 +813,6 @@ serviceLeftToStart = "; the service " <> serviceName <> " is left stopped, and s
 -- uninstall removes it.
 serviceLeftStopped :: Text
 serviceLeftStopped = "; the service " <> serviceName <> " is left stopped, and may not start until the command is run again: nova-nix daemon install restores it, and nova-nix daemon uninstall removes it"
-
--- | What an uninstall says where no store was named and none could be read
--- from a service: the file of the build accounts' passwords is in the
--- state directory of a store it does not know, and is left there.
-passwordFileLeft :: Text
-passwordFileLeft = "no store is named, so the file of the build accounts' passwords, " <> T.pack passwordFileName <> " in the store's state directory, is left in place if there is one; nova-nix daemon uninstall --store DIR removes it"
 
 -- | Register the service and then its Event Log source, as two steps: a
 -- failure of either undoes the build accounts made, and a failure of the
@@ -827,6 +970,23 @@ addEventSource = withServiceName $ \name -> checked (c_source_add name)
 removeEventSource :: IO ()
 removeEventSource = withServiceName $ \name -> checked (c_source_remove name)
 
+-- | Whether the service is running, which changes nothing: one that is not
+-- registered is not.
+serviceState :: IO ServiceState
+serviceState = withServiceName $ \name -> alloca $ \runningOut -> alloca $ \failedOut -> do
+  code <- c_running name runningOut failedOut
+  case code of
+    0 -> (\running -> if running /= 0 then ServiceRunning else ServiceNotRunning) <$> peek runningOut
+    _
+      | code == errorServiceDoesNotExist -> pure ServiceNotRunning
+      | otherwise -> failure failedOut code
+
+-- | Whether the Event Log source is registered, which changes nothing.
+eventSourceRegistration :: IO EventSource
+eventSourceRegistration = withServiceName $ \name -> alloca $ \presentOut -> do
+  checked (c_source_present name presentOut)
+  (\present -> if present /= 0 then SourceRegistered else SourceAbsent) <$> peek presentOut
+
 -- ---------------------------------------------------------------------------
 -- Foreign calls
 -- ---------------------------------------------------------------------------
@@ -849,6 +1009,9 @@ foreign import ccall safe "nn_service_admin.h nn_service_variable"
 foreign import ccall safe "nn_service_admin.h nn_service_stop"
   c_stop :: CWString -> CULong -> Ptr CString -> IO ErrCode
 
+foreign import ccall safe "nn_service_admin.h nn_service_admin_running"
+  c_running :: CWString -> Ptr CInt -> Ptr CString -> IO ErrCode
+
 foreign import ccall safe "nn_service_admin.h nn_service_delete"
   c_delete :: CWString -> Ptr CString -> IO ErrCode
 
@@ -858,12 +1021,19 @@ foreign import ccall safe "nn_service_admin.h nn_event_source_add"
 foreign import ccall safe "nn_service_admin.h nn_event_source_remove"
   c_source_remove :: CWString -> Ptr CString -> IO ErrCode
 
+foreign import ccall safe "nn_service_admin.h nn_event_source_present"
+  c_source_present :: CWString -> Ptr CInt -> Ptr CString -> IO ErrCode
+
 #else
 
 serviceEnvironmentVariable _ = pure Nothing
 
-installService _ _ _ _ = pure (Left notWindows)
+planInstall _ _ _ _ = pure (Left notWindows)
 
-uninstallService _ = pure (Left notWindows)
+carryOutInstall _ = pure (Left notWindows)
+
+planUninstall _ = pure (Left notWindows)
+
+carryOutUninstall _ = pure (Left notWindows)
 
 #endif

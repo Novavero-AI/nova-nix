@@ -215,11 +215,13 @@ data Command
     -- the selected store and make the build accounts, as many as the counts
     -- given, as the command line spells them, or the defaults: the first
     -- for builds that are not fixed-output, the second for fixed-output
-    -- builds.  The counts are checked when the command runs.
-    CmdDaemonInstall !(Maybe String) !(Maybe String)
+    -- builds.  The counts are checked when the command runs.  With
+    -- @--dry-run@ it makes the checks and changes nothing.
+    CmdDaemonInstall !(Maybe String) !(Maybe String) !Changes
   | -- | @daemon uninstall@: remove that service, handing back the store it
-    -- serves or, with @--store@, the one that flag names.
-    CmdDaemonUninstall
+    -- serves or, with @--store@, the one that flag names.  With @--dry-run@
+    -- it makes the checks and changes nothing.
+    CmdDaemonUninstall !Changes
   | -- | No command given.  Usage on stderr, non-zero: a bare invocation
     -- is a usage error, and a caller testing the exit status must see one.
     CmdUsage
@@ -258,7 +260,7 @@ storeFlagOf (CmdKeyGenerateSecret {}) = ValueFlag
 storeFlagOf CmdKeyConvertSecretToPublic = ValueFlag
 storeFlagOf (CmdDaemon {}) = ValueFlag
 storeFlagOf (CmdDaemonInstall {}) = ValueFlag
-storeFlagOf CmdDaemonUninstall = ValueFlag
+storeFlagOf (CmdDaemonUninstall {}) = ValueFlag
 storeFlagOf CmdUsage = ValueFlag
 storeFlagOf CmdHelp = ValueFlag
 storeFlagOf CmdVersion = ValueFlag
@@ -994,28 +996,30 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goStoreGc _ _ (arg : _) = Left ("unknown store gc argument: " ++ arg)
     -- The daemon's verbs, which nova-nix adds to upstream's daemon command:
     -- a first argument that is not one is a flag of the daemon itself.
-    goDaemonWord opts ("install" : rest) = goDaemonInstall opts Nothing Nothing rest
-    goDaemonWord opts ("uninstall" : rest) = goDaemonUninstall opts rest
+    goDaemonWord opts ("install" : rest) = goDaemonInstall opts Nothing Nothing MakeChanges rest
+    goDaemonWord opts ("uninstall" : rest) = goDaemonUninstall opts MakeChanges rest
     goDaemonWord opts args = goDaemon opts DefaultTrust Nothing args
     -- The install takes the store and how many build accounts to make of
     -- each kind, as the text it was given: the counts are not read here, so
     -- that a number out of range is refused by the command with its own
     -- message.
-    goDaemonInstall opts accounts fixedOutput [] = Right opts {optCommand = CmdDaemonInstall accounts fixedOutput}
-    goDaemonInstall opts _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
-    goDaemonInstall opts accounts fixedOutput ("--store" : dir : rest) = goDaemonInstall (opts {optStore = Just dir}) accounts fixedOutput rest
-    goDaemonInstall opts _ fixedOutput ("--build-accounts" : count : rest) = goDaemonInstall opts (Just count) fixedOutput rest
-    goDaemonInstall opts accounts _ ("--fixed-output-accounts" : count : rest) = goDaemonInstall opts accounts (Just count) rest
-    goDaemonInstall _ _ _ [flag]
+    goDaemonInstall opts accounts fixedOutput changes [] = Right opts {optCommand = CmdDaemonInstall accounts fixedOutput changes}
+    goDaemonInstall opts _ _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goDaemonInstall opts accounts fixedOutput changes ("--store" : dir : rest) = goDaemonInstall (opts {optStore = Just dir}) accounts fixedOutput changes rest
+    goDaemonInstall opts _ fixedOutput changes ("--build-accounts" : count : rest) = goDaemonInstall opts (Just count) fixedOutput changes rest
+    goDaemonInstall opts accounts _ changes ("--fixed-output-accounts" : count : rest) = goDaemonInstall opts accounts (Just count) changes rest
+    goDaemonInstall opts accounts fixedOutput _ ("--dry-run" : rest) = goDaemonInstall opts accounts fixedOutput DryRun rest
+    goDaemonInstall _ _ _ _ [flag]
       | flag `elem` valueFlags = Left (flag ++ " requires a value")
-    goDaemonInstall _ _ _ (arg : _) = Left ("unknown daemon install argument: " ++ arg)
-    -- The uninstall takes the store alone.
-    goDaemonUninstall opts [] = Right opts {optCommand = CmdDaemonUninstall}
-    goDaemonUninstall opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
-    goDaemonUninstall opts ("--store" : dir : rest) = goDaemonUninstall (opts {optStore = Just dir}) rest
-    goDaemonUninstall _ [flag]
+    goDaemonInstall _ _ _ _ (arg : _) = Left ("unknown daemon install argument: " ++ arg)
+    -- The uninstall takes the store, and takes no count of accounts.
+    goDaemonUninstall opts changes [] = Right opts {optCommand = CmdDaemonUninstall changes}
+    goDaemonUninstall opts _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goDaemonUninstall opts changes ("--store" : dir : rest) = goDaemonUninstall (opts {optStore = Just dir}) changes rest
+    goDaemonUninstall opts _ ("--dry-run" : rest) = goDaemonUninstall opts DryRun rest
+    goDaemonUninstall _ _ [flag]
       | flag `elem` valueFlags = Left (flag ++ " requires a value")
-    goDaemonUninstall _ (arg : _) = Left ("unknown daemon uninstall argument: " ++ arg)
+    goDaemonUninstall _ _ (arg : _) = Left ("unknown daemon uninstall argument: " ++ arg)
     -- Sub-parser for daemon: a later trust flag replaces an earlier one, as
     -- upstream's handlers assign it.
     goDaemon opts trust socketPath [] = Right opts {optCommand = CmdDaemon trust socketPath}

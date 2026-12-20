@@ -766,7 +766,7 @@ findGenerations profile = runExceptT $ do
 -- Rolling back and wiping history
 -- ---------------------------------------------------------------------------
 
--- | Whether a command changes the profile, or with @--dry-run@ only says
+-- | Whether a command changes what it works on, or with @--dry-run@ only says
 -- what it would change.
 data Changes = MakeChanges | DryRun
   deriving (Eq, Show)

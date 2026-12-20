@@ -329,6 +329,28 @@ unsigned long nn_service_stop(const wchar_t *name, unsigned long timeout_ms,
   return error;
 }
 
+unsigned long nn_service_admin_running(const wchar_t *name, int *running,
+                                       const char **failed) {
+  SC_HANDLE manager = NULL;
+  SC_HANDLE service = NULL;
+  SERVICE_STATUS status;
+  unsigned long error;
+
+  *running = 0;
+  *failed = NULL;
+  error = open_service(name, SERVICE_QUERY_STATUS, &manager, &service, failed);
+  if (error == ERROR_SUCCESS) {
+    if (QueryServiceStatus(service, &status)) {
+      *running = status.dwCurrentState != SERVICE_STOPPED;
+    } else {
+      *failed = "QueryServiceStatus";
+      error = GetLastError();
+    }
+  }
+  close_service(manager, service);
+  return error;
+}
+
 unsigned long nn_service_delete(const wchar_t *name, const char **failed) {
   SC_HANDLE manager = NULL;
   SC_HANDLE service = NULL;
@@ -415,6 +437,32 @@ unsigned long nn_event_source_remove(const wchar_t *name,
   if (status != ERROR_SUCCESS) {
     *failed = "RegDeleteKeyW";
   }
+  return (unsigned long)status;
+}
+
+unsigned long nn_event_source_present(const wchar_t *name, int *present,
+                                      const char **failed) {
+  WCHAR key[EVENT_KEY_CHARS];
+  HKEY source = NULL;
+  LONG status;
+
+  *present = 0;
+  *failed = NULL;
+  status = (LONG)source_key(name, key);
+  if (status != ERROR_SUCCESS) {
+    *failed = "the source's name";
+    return (unsigned long)status;
+  }
+  status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_READ, &source);
+  if (status == ERROR_SUCCESS) {
+    RegCloseKey(source);
+    *present = 1;
+    return ERROR_SUCCESS;
+  }
+  if (status == ERROR_FILE_NOT_FOUND) {
+    return ERROR_SUCCESS;
+  }
+  *failed = "RegOpenKeyExW";
   return (unsigned long)status;
 }
 

@@ -390,6 +390,9 @@ module Nix.Store.Access
     HandoverPlan,
     planNodes,
     planMaking,
+    planGivenBack,
+    Given (..),
+    GivenKind (..),
     storeSpellingRefusal,
     spelledAs,
     longStorePath,
@@ -406,8 +409,9 @@ module Nix.Store.Access
     Handed (..),
     GiveBack (..),
     checkHandover,
+    checkHandoverGivingBack,
+    checkHandoverAfterRemoving,
     handStore,
-    handStoreGivingBack,
     linkedInside,
     sameDirectory,
 
@@ -2138,7 +2142,9 @@ storeOwnerDistrust user (DirSecurity owner _)
 -- | What a read-only pass over a store found, which the pass that writes
 -- holds to: how many nodes it would rewrite, which directories the root
 -- holds, the file ID of each of the root, the store's directory and the
--- state directory that it found there, and what is to be made of the store.
+-- state directory that it found there, what is to be made of the store, the
+-- give-back the pass was made with, and which entries it removes in place of
+-- handing them over.
 data HandoverPlan
   = HandoverPlan
       -- | The nodes the pass would rewrite.
@@ -2152,15 +2158,47 @@ data HandoverPlan
       !(Map FilePath Word64)
       -- | What the pass would make of the store.
       !StoreMaking
+      -- | The give-back the pass was made with, which the pass that writes
+      -- removes the entries of.
+      !(Maybe GiveBack)
+      -- | The entries the pass would remove in place of handing them over,
+      -- which are those the give-back names, in the order it found them: none
+      -- for a pass with no give-back.
+      ![Given]
   deriving (Eq, Show)
 
--- | How many nodes the pass that found a plan would rewrite.
+-- | An entry a give-back removes in place of handing it over, as the pass
+-- that looked at it found it.
+data Given = Given
+  { -- | The path of the entry.
+    givenPath :: !FilePath,
+    -- | What the entry is.
+    givenKind :: !GivenKind
+  }
+  deriving (Eq, Show)
+
+-- | What an entry that a give-back removes is.  A directory is none of
+-- them: the pass refuses one, since what a give-back removes are files.
+data GivenKind
+  = -- | A file.
+    GivenFile
+  | -- | A link, which is removed as itself and not what it leads to.
+    GivenLink
+  deriving (Eq, Show)
+
+-- | How many nodes the pass that found a plan would rewrite, which are
+-- not the entries it would give back.
 planNodes :: HandoverPlan -> Int
-planNodes (HandoverPlan nodes _ _ _) = nodes
+planNodes (HandoverPlan nodes _ _ _ _ _) = nodes
 
 -- | What the pass that found a plan would make of the store.
 planMaking :: HandoverPlan -> StoreMaking
-planMaking (HandoverPlan _ _ _ making) = making
+planMaking (HandoverPlan _ _ _ making _ _) = making
+
+-- | The entries the pass that found a plan would remove in place of handing
+-- them over, each with what it is.
+planGivenBack :: HandoverPlan -> [Given]
+planGivenBack (HandoverPlan _ _ _ _ _ given) = given
 
 -- | Why the install of a store refuses the spelling of its path, or
 -- 'Nothing' for a path that begins with a drive letter and a separator, as
@@ -2318,6 +2356,29 @@ linkedInside directories = all (`Set.member` directories)
 -- over, so nothing is refused.
 checkHandover :: HandoverDirection -> FilePath -> IO (Either String HandoverPlan)
 
+-- | 'checkHandover' of a handover to the service that also gives back the
+-- entries t'GiveBack' names, which 'handStore' removes as the plan says: the
+-- entries that end as the give-back says are not walked, since the pass that
+-- writes removes them before it walks their directory, so they are not among
+-- the nodes the plan counts and what the plan holds the pass to, and the plan
+-- names them ('planGivenBack'), each with what it is.  Each is opened for the
+-- removal, as the pass that writes opens it, and none is removed: a
+-- directory, which the removal does not remove, is refused naming it, and an
+-- entry that cannot be opened for the removal (one that another process
+-- holds open without sharing its deletion) fails the check naming it, as it
+-- fails the pass that writes.  A store whose only refusal is an entry the
+-- pass would remove is not refused.  On POSIX nothing is handed over, so
+-- nothing is refused.
+checkHandoverGivingBack :: GiveBack -> FilePath -> IO (Either String HandoverPlan)
+
+-- | 'checkHandover' of a handover that leaves out of the walk the entries at
+-- the paths given, which the caller removes before it hands the store over,
+-- so that what the plan counts is what the handover rewrites once they are
+-- gone.  Nothing is opened or removed for them: the check does not find an
+-- entry that cannot be removed, which the caller finds when it removes it.
+-- On POSIX nothing is handed over, so nothing is refused.
+checkHandoverAfterRemoving :: HandoverDirection -> [FilePath] -> FilePath -> IO (Either String HandoverPlan)
+
 -- | Hand over the store whose state directory is given, in the direction
 -- given (the module header says what it does to each node, and a handover
 -- back also takes the entries of its groups off each), holding to the plan
@@ -2347,13 +2408,24 @@ checkHandover :: HandoverDirection -> FilePath -> IO (Either String HandoverPlan
 -- message says to inspect it and remove it if it is not the user's.  A
 -- failure after a directory was made, of a later one or of a node, names
 -- the directories made, which stay, are the service's now, and are handed
--- back by @nova-nix daemon uninstall --store@.  On POSIX it does nothing.
+-- back by @nova-nix daemon uninstall --store@.
+--
+-- A plan that 'checkHandoverGivingBack' made also has the pass remove the
+-- entries its give-back names, each through the handle of the directory that
+-- holds it, once the walk has entered that directory below the root, the
+-- store's directory and the state directory, each held to the directory the
+-- plan found, so that no path is followed and nothing outside the store is
+-- removed.  They go before the rest of their directory is handed over.  An
+-- entry that cannot be removed fails the run naming it, the nodes handed over
+-- before it staying handed over, as a node that cannot be written does, and a
+-- directory in the place of one is refused, as the check refuses it.  On
+-- POSIX it does nothing.
 handStore :: HandoverPlan -> HandoverDirection -> FilePath -> IO (Either String Handed)
 
 -- | Entries a handover to the service removes in place of handing them over:
 -- those of the directory at the path whose names end as given, which the
 -- handover walks.  The build accounts' pool holds the files that set a slot
--- aside, which an install gives back this way.
+-- aside, which an install gives back this way ('checkHandoverGivingBack').
 data GiveBack = GiveBack
   { -- | The directory whose entries are removed.
     giveBackDirectory :: !FilePath,
@@ -2361,16 +2433,6 @@ data GiveBack = GiveBack
     giveBackSuffix :: !String
   }
   deriving (Eq, Show)
-
--- | 'handStore' to the service that also removes the entries t'GiveBack'
--- names, each through the handle of the directory that holds it, once the
--- walk has entered that directory below the root, the store's directory and
--- the state directory, each held to the directory the plan found, so that no
--- path is followed and nothing outside the store is removed.  They go before
--- the rest of the directory is handed over.  An entry that cannot be removed
--- fails the run naming it, the nodes handed over before it staying handed
--- over, as a node that cannot be written does.
-handStoreGivingBack :: GiveBack -> HandoverPlan -> FilePath -> IO (Either String Handed)
 
 -- | The path with each directory of it that exists spelled as its volume
 -- spells it ('spelledAs'): a short 8.3 name, as @NIX-ST~1@ is for
@@ -2409,11 +2471,13 @@ volumeName candidate = do
 linkedOutsideNode :: String
 linkedOutsideNode = "has another name outside the root, and its security is one for every name, so handing it over would hand over that name too; remove the other name first"
 
-checkHandover direction stateDir = runExceptT (fst <$> handoverPass Preview direction Nothing stateDir)
+checkHandover direction stateDir = runExceptT (fst <$> handoverPass (Preview Nothing []) direction stateDir)
 
-handStore plan direction stateDir = handedBy <$> runExceptT (handoverPass (Apply plan) direction Nothing stateDir)
+checkHandoverGivingBack giveBack stateDir = runExceptT (fst <$> handoverPass (Preview (Just giveBack) []) ToService stateDir)
 
-handStoreGivingBack giveBack plan stateDir = handedBy <$> runExceptT (handoverPass (Apply plan) ToService (Just giveBack) stateDir)
+checkHandoverAfterRemoving direction removed stateDir = runExceptT (fst <$> handoverPass (Preview Nothing removed) direction stateDir)
+
+handStore plan direction stateDir = handedBy <$> runExceptT (handoverPass (Apply plan) direction stateDir)
 
 -- | What a pass that writes did, from what it answered.
 handedBy :: Either String (HandoverPlan, [FilePath]) -> Either String Handed
@@ -2421,11 +2485,28 @@ handedBy = fmap (\(done, made) -> Handed (planNodes done) made)
 
 -- | Whether a pass over the store writes what it works out.
 data Pass
-  = -- | It reads every node and writes none.
-    Preview
+  = -- | It reads every node and writes none.  It leaves out of the walk the
+    -- entries the give-back names, which a pass that writes removes, and
+    -- the entries at the paths given, which the caller removes before the
+    -- pass that writes.
+    Preview !(Maybe GiveBack) ![FilePath]
   | -- | It writes each node that is to change, and holds to what a preview
-    -- found.
+    -- found, the give-back it was made with included.
     Apply !HandoverPlan
+
+-- | The give-back a pass is made with: the one a preview is given, and the
+-- one the plan a pass that writes holds to was made with, so that no pass
+-- that writes has a give-back other than its plan's.
+passGiveBack :: Pass -> Maybe GiveBack
+passGiveBack (Preview giving _) = giving
+passGiveBack (Apply (HandoverPlan _ _ _ _ giving _)) = giving
+
+-- | The paths of the entries the caller removes before the pass that
+-- writes, which a preview leaves out of the walk and a pass that writes
+-- meets only if they are still there.
+passRemovedFirst :: Pass -> [FilePath]
+passRemovedFirst (Preview _ removed) = removed
+passRemovedFirst (Apply _) = []
 
 -- | What a walk over a store works from.
 data Env = Env
@@ -2443,10 +2524,7 @@ data Env = Env
     -- | The user who installs, where the store's directory is held to the
     -- owner 'storeOwnerDistrust' says, which is a handover to the service;
     -- none for a handover back, which takes the directory whoever owns it.
-    envInstaller :: !(Maybe Sid),
-    -- | The entries a pass that writes removes instead of handing them
-    -- over, none for a preview and a handover back.
-    envGiveBack :: !(Maybe GiveBack)
+    envInstaller :: !(Maybe Sid)
   }
 
 -- | What a walk over a part of the store found.
@@ -2461,14 +2539,17 @@ data Walk = Walk
     -- | The files it found with more than one name, with the file
     -- reference number of the directory each name is in, where it could
     -- not yet tell whether every one is under the root.
-    wkLinked :: ![(FilePath, [Word64])]
+    wkLinked :: ![(FilePath, [Word64])],
+    -- | The entries it removed in place of handing them over, or on a
+    -- preview would have.
+    wkGivenBack :: ![Given]
   }
 
 instance Semigroup Walk where
-  first <> second = Walk (wkNodes first + wkNodes second) (wkDirectories first <> wkDirectories second) (wkHeld first <> wkHeld second) (wkLinked first <> wkLinked second)
+  first <> second = Walk (wkNodes first + wkNodes second) (wkDirectories first <> wkDirectories second) (wkHeld first <> wkHeld second) (wkLinked first <> wkLinked second) (wkGivenBack first <> wkGivenBack second)
 
 instance Monoid Walk where
-  mempty = Walk 0 Set.empty Map.empty []
+  mempty = Walk 0 Set.empty Map.empty [] []
 
 -- | One pass of a handover: the account that runs it, the layout of the
 -- store, the path of the store, the directories above its root, what is made
@@ -2477,8 +2558,8 @@ instance Monoid Walk where
 -- its directories with ('longStorePath') before the layout is made of it, so
 -- that the names of the store's directories are the ones a listing of the
 -- root shows.
-handoverPass :: Pass -> HandoverDirection -> Maybe GiveBack -> FilePath -> ExceptT String IO (HandoverPlan, [FilePath])
-handoverPass pass direction giveBack stateDir = do
+handoverPass :: Pass -> HandoverDirection -> FilePath -> ExceptT String IO (HandoverPlan, [FilePath])
+handoverPass pass direction stateDir = do
   user <- liftIO tokenUserSid
   forM_ (handoverUserRefusal user) throwError
   given <- liftIO (getFullPathName stateDir)
@@ -2494,9 +2575,9 @@ handoverPass pass direction giveBack stateDir = do
       closedStoreDirectory layout state
       builders <- liftIO localGroupSids
       let checks = case pass of
-            Preview -> serviceChecks layout state
+            Preview _ _ -> serviceChecks layout state
             Apply _ -> []
-          env = Env pass (handoverFor direction user) layout state checks (storeAccountsFor novaNixServiceSid builders) (Just user) giveBack
+          env = Env pass (handoverFor direction user) layout state checks (storeAccountsFor novaNixServiceSid builders) (Just user)
           missing = madeDirectories layout state making
       (walked, made) <- case making of
         MakesRoot -> makeRoot env missing
@@ -2510,11 +2591,11 @@ handoverPass pass direction giveBack stateDir = do
       rootThere <- liftIO (doesPathExist (hlRoot layout))
       if rootThere
         then do
-          (walked, _) <- walkStore (Env pass (handoverFor direction user) layout state [] serviceAlone Nothing Nothing) BelowNothing
+          (walked, _) <- walkStore (Env pass (handoverFor direction user) layout state [] serviceAlone Nothing) BelowNothing
           pure (planOf walked MakesNone, [])
-        else pure (HandoverPlan 0 Set.empty Map.empty MakesNone, [])
+        else pure (HandoverPlan 0 Set.empty Map.empty MakesNone (passGiveBack pass) [], [])
   where
-    planOf walked = HandoverPlan (wkNodes walked) (wkDirectories walked) (wkHeld walked)
+    planOf walked making = HandoverPlan (wkNodes walked) (wkDirectories walked) (wkHeld walked) making (passGiveBack pass) (wkGivenBack walked)
 
 -- | What is made of the store: what the plan of a pass that writes says,
 -- and for a preview what is missing of it, each directory looked at as
@@ -2524,7 +2605,7 @@ handoverPass pass direction giveBack stateDir = do
 -- is refused.
 storeMakingOf :: Pass -> HandoverLayout -> FilePath -> ExceptT String IO StoreMaking
 storeMakingOf (Apply plan) _ _ = pure (planMaking plan)
-storeMakingOf Preview layout state = do
+storeMakingOf (Preview _ _) layout state = do
   present <- liftIO (Set.fromList <$> filterM (fmap isJust . entrySecurity) (hlAbove layout <> [hlRoot layout, hlStore layout, state]))
   either (throwError . missingAbove) pure (storeMaking layout state (`Set.member` present))
   where
@@ -2701,8 +2782,8 @@ walkStore env below = ExceptT . withNodeAt root $ \node -> runExceptT $ do
 -- preview is not held to anything.
 holdToPlan :: Env -> FilePath -> NodeInfo -> ExceptT String IO ()
 holdToPlan env path info = case envPass env of
-  Preview -> pure ()
-  Apply (HandoverPlan _ _ held _)
+  Preview _ _ -> pure ()
+  Apply (HandoverPlan _ _ held _ _ _)
     | Map.lookup (directoryKey path) held == Just (niId info) -> pure ()
     | otherwise -> throwError (path <> " is not the directory the check of the store entered at that path, so another directory has the name since, and nothing of the store has changed; inspect it, and run the command again")
 
@@ -2734,7 +2815,7 @@ heldWalk env path info
 -- is gone is refused.
 holdChildren :: Env -> FilePath -> [Child] -> ExceptT String IO ()
 holdChildren env path children = case envPass env of
-  Apply (HandoverPlan _ _ held making) | isJust (envInstaller env) ->
+  Apply (HandoverPlan _ _ held making _ _) | isJust (envInstaller env) ->
     forM_ (filter (sameDirectory path . Windows.takeDirectory) (heldDirectories env)) $ \heldPath -> do
       let named = find (sameName (Windows.takeFileName heldPath) . childName) children
       case (Map.lookup (directoryKey heldPath) held, named) of
@@ -2749,28 +2830,61 @@ holdChildren env path children = case envPass env of
   where
     sameName first second = map toLower first == map toLower second
 
--- | Remove the entries of the directory at the path, which is open as given
--- and listed as given, that the give-back of a pass that writes names, each
--- through the directory's handle, and answer the entries left.  A pass that
--- reads removes none, and a directory the give-back does not name loses
--- none.  An entry that is gone when it is opened is passed over, and one
--- that cannot be removed fails the run naming it.
-givingBack :: Env -> FilePath -> Node -> [Child] -> ExceptT String IO [Child]
-givingBack env path node children = case (envPass env, envGiveBack env) of
-  (Apply _, Just giving) | sameDirectory path (giveBackDirectory giving) -> do
-    let (given, kept) = partition ((giveBackSuffix giving `isSuffixOf`) . childName) children
-    forM_ given $ \child -> do
-      removed <- liftIO (withEntryNode node (childName child) removeRights (deleteNode (path </> childName child)))
-      case removed of
-        Right () -> pure ()
+-- | The entries of the directory at the path, which is open as given and
+-- listed as given, that the give-back names, each opened for the removal
+-- ('removeRights') through the directory's handle: a pass that writes removes
+-- each, and a pass that reads removes none and finds what it would find.
+-- Answer the entries left, which the pass walks, and the entries given
+-- back, or on a preview that would be, each with what it is.  A directory
+-- the give-back does not name loses none.  An entry that is gone when it is
+-- opened is passed over and not named, one that cannot be opened for the
+-- removal, or cannot be removed, fails the run naming it, and a directory
+-- is refused, since the removal is of files and links.
+givingBack :: Env -> FilePath -> Node -> [Child] -> ExceptT String IO ([Child], [Given])
+givingBack env path node children = case passGiveBack (envPass env) of
+  Just giving | sameDirectory path (giveBackDirectory giving) -> do
+    let (named, kept) = partition ((giveBackSuffix giving `isSuffixOf`) . childName) children
+    given <- traverse (giveEntry . childName) named
+    pure (kept, catMaybes given)
+  _ -> pure (children, [])
+  where
+    giveEntry :: FilePath -> ExceptT String IO (Maybe Given)
+    giveEntry name = do
+      let entry = path </> name
+      opened <- liftIO (withEntryNode node name removeRights (removable entry))
+      case opened of
+        Right (Left refusal) -> throwError refusal
+        Right (Right kind) -> pure (Just (Given entry kind))
         Left failure@(_, code)
-          | code `elem` entryGone || code == errorPathNotFound -> pure ()
-          | otherwise -> liftIO (failNode (path </> childName child) failure)
-    pure kept
-  _ -> pure children
+          | code `elem` entryGone || code == errorPathNotFound -> pure Nothing
+          | otherwise -> liftIO (failNode entry failure)
+    -- What the entry is, or why a directory is refused, which is left as it
+    -- is; a pass that writes removes the rest through the handle it was
+    -- opened with.
+    removable entry opened = do
+      info <- nodeInfo entry opened
+      case kindOfAttributes (niAttributes info) of
+        TreeDirectory -> pure (Left (entry <> " " <> giveBackDirectoryRefusal))
+        TreeLink -> Right GivenLink <$ removeIfWriting entry opened
+        TreeFile -> Right GivenFile <$ removeIfWriting entry opened
+    removeIfWriting entry opened = case envPass env of
+      Preview _ _ -> pure ()
+      Apply _ -> deleteNode entry opened
 
--- | What an entry that is removed is opened for: to delete it and to read its
--- attributes, which the removal asks about.
+-- | Why a pass refuses a directory where a give-back finds an entry to
+-- remove, after the entry's path.
+giveBackDirectoryRefusal :: String
+giveBackDirectoryRefusal = "is a directory, and a handover that gives back entries removes files and links, not a directory; inspect it, and remove it if it is not the user's, and run the command again"
+
+-- | The entries of the directory at the path that the caller removes before
+-- the pass that writes, which a preview does not walk.
+withoutRemovedFirst :: Env -> FilePath -> [Child] -> [Child]
+withoutRemovedFirst env path = filter (not . removed . childName)
+  where
+    removed name = any (sameDirectory (path </> name)) (passRemovedFirst (envPass env))
+
+-- | What an entry that is removed is opened for: to delete it, and to read its
+-- attributes, which say what it is and which the removal asks about.
 removeRights :: Word32
 removeRights = accessDelete .|. accessReadAttributes
 
@@ -2813,7 +2927,7 @@ makeBelow env root below = case below of
 -- makes none.
 makeIn :: Env -> Node -> [(FilePath, DirAccess)] -> ExceptT String IO [FilePath]
 makeIn env parent directories = case envPass env of
-  Preview -> pure []
+  Preview _ _ -> pure []
   Apply _ -> ExceptT $
     withSddlDescriptors (map (madeDirectorySddl . snd) directories) $ \descriptors ->
       runExceptT (makeEach env parent (zip (map fst directories) descriptors) [])
@@ -2936,14 +3050,14 @@ visit env path node = do
     DirectoryNode -> do
       vetStoreOwner env path node
       listed <- liftIO (nodeChildren path node)
-      children <- givingBack env path node listed
+      (children, given) <- givingBack env path node (withoutRemovedFirst env path listed)
       vetRoot env path children
       refuseGroupEntries env path node
       holdChildren env path children
       visited <- traverse (visitChild env path node) children
       confirmGone path node [child | Vanished child <- visited]
       own <- handoverNode env path node
-      pure (mconcat [walked | Visited walked <- visited] <> nodesWalk own <> directoryWalk (niId info) <> heldWalk env path info)
+      pure (mconcat [walked | Visited walked <- visited] <> nodesWalk own <> directoryWalk (niId info) <> heldWalk env path info <> givenBackWalk given)
 
 -- | Refuse a directory that a hand back of the store drops groups from, as
 -- 'handoverNode' would refuse it, before the entries it holds are visited.
@@ -2985,6 +3099,10 @@ linkedStoreRefusal env path
 nodesWalk :: Int -> Walk
 nodesWalk count = mempty {wkNodes = count}
 
+-- | A walk that gave back the entries given.
+givenBackWalk :: [Given] -> Walk
+givenBackWalk given = mempty {wkGivenBack = given}
+
 -- | A walk that entered the directory with the file ID given.
 directoryWalk :: Word64 -> Walk
 directoryWalk identifier = mempty {wkDirectories = Set.singleton identifier}
@@ -3009,8 +3127,8 @@ linkedNames env path node info
       when (length parents /= fromIntegral (niNames info)) $
         throwError (path <> " has " <> show (niNames info) <> " names and Windows listed " <> show (length parents) <> ", so not every name can be checked to be under the root")
       case envPass env of
-        Preview -> pure (linkedWalk path parents)
-        Apply (HandoverPlan _ directories _ _) -> do
+        Preview _ _ -> pure (linkedWalk path parents)
+        Apply (HandoverPlan _ directories _ _ _ _) -> do
           unless (linkedInside directories parents) (throwError (path <> " " <> linkedOutsideNode))
           pure mempty
 
@@ -3133,11 +3251,13 @@ nodeIsLink path node = (\link -> if link then NodeIsLink else NodeIsNoLink) <$> 
 
 longStorePath = pure . Right
 
-checkHandover _ _ = pure (Right (HandoverPlan 0 Set.empty Map.empty MakesNone))
+checkHandover _ _ = pure (Right (HandoverPlan 0 Set.empty Map.empty MakesNone Nothing []))
+
+checkHandoverGivingBack _ = checkHandover ToService
+
+checkHandoverAfterRemoving direction _ = checkHandover direction
 
 handStore _ _ _ = pure (Right (Handed 0 []))
-
-handStoreGivingBack _ _ _ = pure (Right (Handed 0 []))
 
 #endif
 

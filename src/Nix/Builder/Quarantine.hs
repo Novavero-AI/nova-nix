@@ -18,8 +18,9 @@
 -- build fails with a message that says so, and does not wait.  A process
 -- the sweep cannot open is not one it can tell is the account's, and so is
 -- not one a slot is set aside for.  The install gives the slots back as its
--- handover walks the pool's directory (@handStoreGivingBack@ of
--- "Nix.Store.Access"), and so does removing a file by hand.
+-- handover walks the pool's directory (@handStore@ of "Nix.Store.Access",
+-- given the plan of @checkHandoverGivingBack@), and so does removing a file by
+-- hand.
 --
 -- A slot is also set aside for its logon sessions
 -- ("Nix.Builder.LogonSession"): when, once a build ended and its own session
