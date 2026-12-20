@@ -32,7 +32,9 @@
 -- (@connect-timeout@, @stalled-download-timeout@), how long a
 -- fetch's download is kept for the fetch before the server is asked about
 -- it (@tarball-ttl@), how many lines of a failed build's log its report
--- shows (@log-lines@), and which store a command uses (@store@).
+-- shows (@log-lines@), how long a builder may run and go silent
+-- (@timeout@, @max-silent-time@), and which store a command uses
+-- (@store@).
 --
 -- == The format
 --
@@ -48,7 +50,8 @@
 -- (upstream's @BaseSetting\<bool\>::parse@), and any other spelling is
 -- an error.  An integer value is upstream's too ('parseUnsignedSetting'):
 -- decimal digits, an optional leading @+@, and an optional binary unit
--- suffix (@K@, @M@, @G@, @T@).
+-- suffix (@K@, @M@, @G@, @T@); a number of seconds, which upstream holds
+-- in a @time_t@, may have a @-@ ('parseSecondsSetting').
 --
 -- == Bytes
 --
@@ -179,6 +182,8 @@ module Nix.Config
     trimConfigSpace,
     collapsedAbsolutePath,
     parseUnsignedSetting,
+    parseSecondsSetting,
+    parseSecondsFlag,
     applyAssignment,
     resolveConfig,
     resolveConfigWarnings,
@@ -194,8 +199,9 @@ import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
-import Data.Char (isDigit, ord, toUpper)
+import Data.Char (isAsciiLower, isAsciiUpper, isDigit, ord, toUpper)
 import Data.Either (rights)
+import Data.Int (Int64)
 import Data.List (dropWhileEnd, intercalate, partition)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
@@ -205,6 +211,7 @@ import Data.Maybe (catMaybes, fromMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
+import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32, Word64)
 import Foreign.C.Types (CULong)
@@ -380,7 +387,15 @@ data NixConfig = NixConfig
     ncTarballTtl :: !Word32,
     -- | Upstream's @log-lines@: how many of the last lines of a failed
     -- build's log its report shows, which upstream holds in a @size_t@.
-    ncLogLines :: !Word64
+    ncLogLines :: !Word64,
+    -- | Upstream's @timeout@, also named @build-timeout@: how many seconds
+    -- a builder may run before it is killed, 0 for no limit
+    -- ("Nix.Builder.Timeout").
+    ncBuildTimeout :: !Int64,
+    -- | Upstream's @max-silent-time@, also named @build-max-silent-time@:
+    -- how many seconds a builder may write nothing to its log before it is
+    -- killed, 0 for no limit.
+    ncMaxSilentTime :: !Int64
   }
   deriving (Eq, Show)
 
@@ -415,8 +430,8 @@ defaultNixConfig = defaultNixConfigFor currentHost
 -- those whose defaults take the platform or IO unset or kept for the
 -- caller, the default profile's link in the home, the three prompt
 -- settings empty, as upstream's are, nothing kept of a build that
--- fails, no path optimised as it is added, and upstream's number of
--- download attempts.
+-- fails, no path optimised as it is added, upstream's number of download
+-- attempts, and no limit on how long a builder runs or goes silent.
 --
 -- The host is an argument so that each host's defaults can be computed on
 -- any other.  A plain assignment of @substituters@ or
@@ -478,8 +493,14 @@ defaultNixConfigFor host =
       ncConnectTimeout = defaultConnectTimeout,
       ncStalledDownloadTimeout = defaultStalledDownloadTimeout,
       ncTarballTtl = defaultTarballTtl,
-      ncLogLines = defaultLogLines
+      ncLogLines = defaultLogLines,
+      ncBuildTimeout = noTimeLimit,
+      ncMaxSilentTime = noTimeLimit
     }
+
+-- | Upstream's default for @timeout@ and @max-silent-time@: no limit.
+noTimeLimit :: Int64
+noTimeLimit = 0
 
 -- | The default of @substituters@: upstream's, spelled as it spells it
 -- (with the trailing slash), on a Posix host, and the Windows cache on
@@ -998,18 +1019,63 @@ trimConfigSpace = BS8.dropWhileEnd isSeparator . BS8.dropWhile isSeparator
 -- a ceiling that cannot mean what it says must not quietly become another
 -- number.
 parseUnsignedSetting :: (Integral n) => ByteString -> ByteString -> Either Text n
-parseUnsignedSetting name value = maybe (Left invalid) Right (unitValue >>= inRange)
+parseUnsignedSetting name value =
+  maybe (Left (invalidValue name value)) Right (withUnit (fromMaybe value (BS.stripPrefix plusSign value)) >>= narrowed)
+
+-- | Parse a number of seconds the way upstream parses a setting it holds
+-- in a @time_t@, @timeout@ and @max-silent-time@: as
+-- 'parseUnsignedSetting' parses an unsigned one, with a @-@ taken where a
+-- @+@ is, so a negative number is a limit that has passed by the time a
+-- builder starts ("Nix.Builder.Timeout").  Digits past 64 bits are refused
+-- there as here.  The divergence 'parseUnsignedSetting' makes holds too:
+-- upstream multiplies by the unit in 64 unsigned bits and narrows the
+-- product, so @8589934592G@ wraps to the most negative @time_t@ there, a
+-- limit passed at once, and is refused here.
+parseSecondsSetting :: ByteString -> ByteString -> Either Text Int64
+parseSecondsSetting name value = maybe (Left (invalidValue name value)) Right (signed >>= narrowed)
   where
-    invalid = "setting '" <> shownBytes name <> "' has invalid value '" <> shownBytes value <> "'"
-    unsigned = fromMaybe value (BS.stripPrefix plusSign value)
-    unitValue = case BS8.unsnoc unsigned of
-      Just (digits, unit) | Just multiplier <- unitMultiplier unit -> (* multiplier) <$> decimalInteger digits
-      _ -> decimalInteger unsigned
-    inRange n
-      | toInteger narrowed == n = Just narrowed
-      | otherwise = Nothing
-      where
-        narrowed = fromInteger n
+    signed = case BS8.uncons value of
+      Just ('-', magnitude) -> negate <$> withUnit magnitude
+      Just ('+', magnitude) -> withUnit magnitude
+      _ -> withUnit value
+
+-- | The seconds a flag of upstream's that sets a setting of seconds gives
+-- it, @--max-silent-time@ and @--timeout@, named by the setting: the flag
+-- takes an unsigned number of 64 bits, with an optional @+@ and unit
+-- letter, refusing another letter as an invalid unit specifier and
+-- anything else as no integer, in upstream's words, and the setting then
+-- takes the number as an assignment would ('parseSecondsSetting').  A
+-- product of the number and its unit past 64 bits, which upstream's flag
+-- wraps, is refused by the setting.
+parseSecondsFlag :: ByteString -> ByteString -> Either Text Int64
+parseSecondsFlag name value = do
+  (number, multiplier) <- case BS8.unsnoc value of
+    Just (digits, unit)
+      | isAsciiUpper unit || isAsciiLower unit ->
+          maybe (Left ("invalid unit specifier '" <> T.singleton (toUpper unit) <> "'")) (Right . (,) digits) (unitMultiplier unit)
+    _ -> Right (value, 1)
+  magnitude <- maybe (Left ("'" <> shownBytes number <> "' is not an integer")) Right (decimalInteger (fromMaybe number (BS.stripPrefix plusSign number)) >>= narrowed)
+  parseSecondsSetting name (BS8.pack (show (toInteger (magnitude :: Word64) * multiplier)))
+
+-- | Upstream's refusal of a value a setting cannot take, which names the
+-- setting alone.
+invalidValue :: ByteString -> ByteString -> Text
+invalidValue name value = "setting '" <> shownBytes name <> "' has invalid value '" <> shownBytes value <> "'"
+
+-- | A run of decimal digits with an optional unit letter after it, as the
+-- number it makes; anything else is 'Nothing'.
+withUnit :: ByteString -> Maybe Integer
+withUnit text = case BS8.unsnoc text of
+  Just (digits, unit) | Just multiplier <- unitMultiplier unit -> (* multiplier) <$> decimalInteger digits
+  _ -> decimalInteger text
+
+-- | A number as the type it is parsed for, where it is within the type.
+narrowed :: (Integral n) => Integer -> Maybe n
+narrowed n
+  | toInteger fitted == n = Just fitted
+  | otherwise = Nothing
+  where
+    fitted = fromInteger n
 
 -- | A whole run of decimal digits as an 'Integer'; anything else, the
 -- empty run included, is 'Nothing'.
@@ -1043,7 +1109,9 @@ unitBase = 1024
 -- @build-fallback@ -> @fallback@, @build-cores@ -> @cores@,
 -- @build-use-chroot@ and @build-use-sandbox@ -> @sandbox@,
 -- @build-chroot-dirs@ and @build-sandbox-paths@ -> @sandbox-paths@,
--- @download-attempts@ -> @filetransfer-retry-attempts@) and the
+-- @download-attempts@ -> @filetransfer-retry-attempts@,
+-- @build-timeout@ -> @timeout@,
+-- @build-max-silent-time@ -> @max-silent-time@) and the
 -- @extra-@ prefix (append rather than replace, list and set settings
 -- only).  A name
 -- outside the known set is ignored, not an error: upstream warns and
@@ -1071,6 +1139,8 @@ applyAssignment config (ConfigAssignment name value) =
       (\size -> setSize field size config) <$> parseUnsignedSetting (sizeFieldKey field) value
     Just (LongSetting field, _) ->
       (\number -> setLong field number config) <$> parseUnsignedSetting (longFieldKey field) value
+    Just (SecondsSetting field, _) ->
+      (\seconds -> setSeconds field seconds config) <$> parseSecondsSetting (secondsFieldKey field) value
     Just (ModeSetting, _) ->
       (\mode -> config {ncSandbox = Just mode}) <$> parseSandboxMode value
     Just (BytesSetting field, _) -> Right (setBytes field value config)
@@ -1149,6 +1219,8 @@ resolveName name = case baseSetting name of
       | n == logLinesKey = Just (SizeSetting LogLinesField)
       | n == connectTimeoutKey = Just (LongSetting ConnectTimeoutField)
       | n == stalledDownloadTimeoutKey = Just (LongSetting StalledDownloadTimeoutField)
+      | n == buildTimeoutKey || n == buildTimeoutAlias = Just (SecondsSetting BuildTimeoutField)
+      | n == maxSilentTimeKey || n == maxSilentTimeAlias = Just (SecondsSetting MaxSilentTimeField)
       | n == sandboxKey || n `elem` sandboxAliases = Just ModeSetting
       | n == sandboxFallbackKey = Just (BoolSetting SandboxFallbackField)
       | n == sandboxPathsKey || n `elem` sandboxPathsAliases = Just (StringSetSetting SandboxPathsField)
@@ -1176,9 +1248,8 @@ resolveName name = case baseSetting name of
 -- | A setting this layer resolves, by the shape of its value: a list of
 -- text, a list of tokens kept as bytes, a Boolean, an unsigned integer
 -- of 32 bits, a size of 64, a C @unsigned long@, as wide as the system
--- makes one,
--- @sandbox@'s mode, a string kept as bytes, a set of strings, or
--- @experimental-features@' set of features.
+-- makes one, a number of seconds, @sandbox@'s mode, a string kept as
+-- bytes, a set of strings, or @experimental-features@' set of features.
 data Setting
   = ListSetting !ListField
   | WordsSetting !WordsField
@@ -1186,6 +1257,7 @@ data Setting
   | ScalarSetting !ScalarField
   | SizeSetting !SizeField
   | LongSetting !LongField
+  | SecondsSetting !SecondsField
   | ModeSetting
   | BytesSetting !BytesField
   | StringSetSetting !StringSetField
@@ -1256,6 +1328,11 @@ data SizeField = LogLinesField
 -- | The settings upstream holds in an @unsigned long@, which only ever
 -- replace.
 data LongField = ConnectTimeoutField | StalledDownloadTimeoutField
+  deriving (Eq, Show)
+
+-- | The settings of seconds, upstream's @time_t@ ones, which only ever
+-- replace.
+data SecondsField = BuildTimeoutField | MaxSilentTimeField
   deriving (Eq, Show)
 
 -- | Whether an assignment replaces the accumulated value or appends to it.
@@ -1365,6 +1442,19 @@ sizeFieldKey LogLinesField = logLinesKey
 longFieldKey :: LongField -> ByteString
 longFieldKey ConnectTimeoutField = connectTimeoutKey
 longFieldKey StalledDownloadTimeoutField = stalledDownloadTimeoutKey
+
+-- | What a setting of seconds holds.
+getSeconds :: SecondsField -> NixConfig -> Int64
+getSeconds BuildTimeoutField = ncBuildTimeout
+getSeconds MaxSilentTimeField = ncMaxSilentTime
+
+setSeconds :: SecondsField -> Int64 -> NixConfig -> NixConfig
+setSeconds BuildTimeoutField v config = config {ncBuildTimeout = v}
+setSeconds MaxSilentTimeField v config = config {ncMaxSilentTime = v}
+
+secondsFieldKey :: SecondsField -> ByteString
+secondsFieldKey BuildTimeoutField = buildTimeoutKey
+secondsFieldKey MaxSilentTimeField = maxSilentTimeKey
 
 boolFieldKey :: BoolField -> ByteString
 boolFieldKey FallbackField = fallbackKey
@@ -1586,6 +1676,7 @@ overrideOf config setting = case setting of
   ScalarSetting field -> named (spellNumber <$> getScalar field config)
   SizeSetting field -> named (Just (spellNumber (getSize field config)))
   LongSetting field -> named (Just (spellNumber (getLong field config)))
+  SecondsSetting field -> named (Just (spellNumber (getSeconds field config)))
   ModeSetting -> named (renderSandboxMode <$> ncSandbox config)
   BytesSetting field -> named (getBytes field config)
   StringSetSetting field -> stringSetOverride key (getStringSet field config)
@@ -1676,6 +1767,7 @@ carriage setting = case setting of
   ScalarSetting field -> scalarCarriage field
   SizeSetting field -> sizeCarriage field
   LongSetting field -> longCarriage field
+  SecondsSetting field -> secondsCarriage field
   ModeSetting -> everySystem
   BytesSetting field -> bytesCarriage field
   StringSetSetting field -> stringSetCarriage field
@@ -1740,6 +1832,13 @@ longCarriage :: LongField -> Carriage
 longCarriage ConnectTimeoutField = everySystem
 longCarriage StalledDownloadTimeoutField = everySystem
 
+-- | How a setting of seconds is carried: @max-silent-time@ as a field of
+-- the @SetOptions@ message, which upstream's client takes out of its
+-- overrides, and @timeout@ as an override.
+secondsCarriage :: SecondsField -> Carriage
+secondsCarriage BuildTimeoutField = everySystem
+secondsCarriage MaxSilentTimeField = InOptions
+
 -- | Upstream declares @sandbox-build-dir@ on Linux and FreeBSD and
 -- @sandbox-dev-shm-size@ on Linux alone.  A Windows daemon builds as the
 -- accounts of the group its own configuration names and ignores a client's
@@ -1770,6 +1869,7 @@ settingKey setting = case setting of
   ScalarSetting field -> scalarFieldKey field
   SizeSetting field -> sizeFieldKey field
   LongSetting field -> longFieldKey field
+  SecondsSetting field -> secondsFieldKey field
   ModeSetting -> sandboxKey
   BytesSetting field -> bytesFieldKey field
   StringSetSetting field -> stringSetFieldKey field
@@ -1823,6 +1923,13 @@ coresAlias = "build-cores"
 
 logLinesKey :: ByteString
 logLinesKey = "log-lines"
+
+-- | The limits on a builder's time, each with its older name.
+buildTimeoutKey, buildTimeoutAlias, maxSilentTimeKey, maxSilentTimeAlias :: ByteString
+buildTimeoutKey = "timeout"
+buildTimeoutAlias = "build-timeout"
+maxSilentTimeKey = "max-silent-time"
+maxSilentTimeAlias = "build-max-silent-time"
 
 tarballTtlKey :: ByteString
 tarballTtlKey = "tarball-ttl"

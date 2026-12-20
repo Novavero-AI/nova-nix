@@ -521,6 +521,120 @@ unsigned long nn_job_die_on_unhandled_exception(void *job, const char **failed) 
   return ERROR_SUCCESS;
 }
 
+unsigned long nn_job_watch(void *job, void **watched, void **port,
+                           const char **failed) {
+  HANDLE self = GetCurrentProcess();
+  JOBOBJECT_ASSOCIATE_COMPLETION_PORT association;
+  unsigned long error;
+
+  *watched = NULL;
+  *port = NULL;
+  *failed = NULL;
+  /* A handle of the watch's own, so the job outlives the wait whoever
+   * closes the handle given. */
+  if (!DuplicateHandle(self, job, self, watched, 0, FALSE,
+                       DUPLICATE_SAME_ACCESS)) {
+    *failed = "DuplicateHandle";
+    return GetLastError();
+  }
+  *port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+  if (*port == NULL) {
+    *failed = "CreateIoCompletionPort";
+    error = GetLastError();
+    CloseHandle(*watched);
+    *watched = NULL;
+    return error;
+  }
+  association.CompletionKey = *watched;
+  association.CompletionPort = *port;
+  if (!SetInformationJobObject(*watched,
+                               JobObjectAssociateCompletionPortInformation,
+                               &association, sizeof association)) {
+    *failed = "SetInformationJobObject";
+    error = GetLastError();
+    nn_job_unwatch(*watched, *port);
+    *watched = NULL;
+    *port = NULL;
+    return error;
+  }
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_job_await_empty(void *job, void *port,
+                                 unsigned long timeout_ms, int *empty,
+                                 const char **failed) {
+  JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting;
+  DWORD message = 0;
+  ULONG_PTR key = 0;
+  LPOVERLAPPED detail = NULL;
+
+  *empty = 0;
+  *failed = NULL;
+  /* The job's own count of its processes says whether it holds any: the
+   * port's messages, ACTIVE_PROCESS_ZERO among them, only wake the wait,
+   * since a job a process of the build makes nests in this one and its
+   * messages can reach this port too.  The count is read before each
+   * wait, and the port was the job's before the first, so a job that
+   * empties between the two still wakes the wait. */
+  if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
+                                 &accounting, sizeof accounting, NULL)) {
+    *failed = "QueryInformationJobObject";
+    return GetLastError();
+  }
+  if (accounting.ActiveProcesses == 0) {
+    *empty = 1;
+    return ERROR_SUCCESS;
+  }
+  if (!GetQueuedCompletionStatus(port, &message, &key, &detail,
+                                 (DWORD)timeout_ms)) {
+    unsigned long error = GetLastError();
+    /* No message within the time is no failure: the caller looks again. */
+    if (detail != NULL || error != WAIT_TIMEOUT) {
+      *failed = "GetQueuedCompletionStatus";
+      return error;
+    }
+  }
+  return ERROR_SUCCESS;
+}
+
+void nn_job_unwatch(void *watched, void *port) {
+  CloseHandle(port);
+  CloseHandle(watched);
+}
+
+unsigned long nn_process_watch(void *process, void **watched,
+                               const char **failed) {
+  HANDLE self = GetCurrentProcess();
+
+  *failed = NULL;
+  if (!DuplicateHandle(self, process, self, watched, 0, FALSE,
+                       DUPLICATE_SAME_ACCESS)) {
+    *watched = NULL;
+    *failed = "DuplicateHandle";
+    return GetLastError();
+  }
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_process_await_exit(void *process, unsigned long timeout_ms,
+                                    int *exited, const char **failed) {
+  DWORD waited = WaitForSingleObject(process, (DWORD)timeout_ms);
+
+  *exited = 0;
+  *failed = NULL;
+  if (waited == WAIT_OBJECT_0) {
+    *exited = 1;
+    return ERROR_SUCCESS;
+  }
+  if (waited == WAIT_TIMEOUT) {
+    return ERROR_SUCCESS;
+  }
+  *failed = "WaitForSingleObject";
+  return GetLastError();
+}
+
+void nn_process_unwatch(void *watched) { CloseHandle(watched); }
+
 /* What each direction of a pipe instance holds before a write waits for
  * the reader. */
 enum { NN_PIPE_BUFFER_BYTES = 65536 };

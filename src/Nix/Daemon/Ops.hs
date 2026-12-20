@@ -83,6 +83,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.ByteString.Builder (Builder)
 import qualified Data.ByteString.Char8 as BS8
+import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (mapMaybe)
@@ -742,7 +743,10 @@ data ClientSettings = ClientSettings
     -- a louder one is taken as that.
     csVerbosity :: !Verbosity,
     csMaxBuildJobs :: !Word32,
-    csMaxSilentTime :: !Word32,
+    -- | @max-silent-time@, which upstream holds in a @time_t@: its client
+    -- writes the number as it holds it, and its daemon reads it as an
+    -- @unsigned int@, which a negative one is not.
+    csMaxSilentTime :: !Int64,
     csVerboseBuild :: !Bool,
     -- | The cores a builder may use, 'unsetCores' for the machine's own
     -- default.
@@ -776,7 +780,7 @@ getClientSettings = do
   tryFallback <- intFlag
   verbosity <- Verbosity . min loudestVerbosity <$> getWord32
   maxBuildJobs <- getWord32
-  maxSilentTime <- getWord32
+  maxSilentTime <- fromIntegral <$> getWord32
   _useBuildHook <- getWord32
   verboseBuild <- (== errorVerbosity) . Verbosity <$> getWord32
   _logType <- getWord32
@@ -844,10 +848,10 @@ data ConnectionSettings = ConnectionSettings
 -- applies them, with the warnings it gives on the way, each the message a
 -- warning-level line carries.
 --
--- The client's verbosity, keep-failed, fallback and cores apply
--- whatever its trust.  The client's cores replace the daemon's own, a 0
--- included: a build reads a 0 as the default count of the machine it
--- runs on, whatever the daemon's own @cores@ says.  Then each other
+-- The client's verbosity, keep-failed, fallback, @max-silent-time@ and
+-- cores apply whatever its trust.  The client's cores replace the daemon's
+-- own, a 0 included: a build reads a 0 as the default count of the machine
+-- it runs on, whatever the daemon's own @cores@ says.  Then each other
 -- setting, in name order: an obsolete one is ignored, as are experimental features
 -- (nova-nix knows none, so a client's list always reads as the daemon's
 -- own, and upstream's note that it differs never fires), and @plugin-files@ is
@@ -884,6 +888,7 @@ applyClientSettings host trust client current =
       (connConfig current)
         { ncKeepFailed = csKeepFailed client,
           ncFallback = csTryFallback client,
+          ncMaxSilentTime = csMaxSilentTime client,
           ncCores = Just (csBuildCores client),
           ncSubstitute = csUseSubstitutes client
         }

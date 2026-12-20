@@ -63,6 +63,7 @@ import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), ProcessPrivilege (..), 
 import Nix.Builder.Protection (NewPrivileges (..), SyscallFilter (..))
 import Nix.Builder.Sandbox (SandboxMode (..))
 import Nix.Builder.Settings (MachineDefaults (..), UserPool (..), settingsBuildConfig)
+import Nix.Builder.Timeout (BuildTimeouts (..))
 import Nix.CacheDirectory (cacheInfoFileName, cacheInfoText, directoryUrl)
 import Nix.Config (ConfigAssignment (..), DefaultUse (..), NixConfig (..), StringSetValue (..), defaultNixConfig, resolveConfig)
 import qualified Nix.Daemon.Auth as Auth
@@ -532,8 +533,8 @@ refusalFor version = \case
 requestReader :: Proto.Version -> Wire.Decoder Ops.Request
 requestReader version = Wire.getWord32 >>= \code -> fromMaybe (Wire.malformed ("no request has code " <> T.pack (show code))) (Ops.getRequest wireStoreDir version code)
 
--- | A client's settings: its verbosity at most upstream's loudest, as a
--- daemon reads it.
+-- | A client's settings: its verbosity at most upstream's loudest, and its
+-- max-silent-time an @unsigned int@, as a daemon reads them.
 genClientSettings :: QC.Gen Ops.ClientSettings
 genClientSettings =
   Ops.ClientSettings
@@ -542,7 +543,7 @@ genClientSettings =
     <*> QC.arbitrary
     <*> (Proto.Verbosity <$> QC.choose (0, 7))
     <*> QC.arbitrary
-    <*> QC.arbitrary
+    <*> (fromIntegral <$> (QC.arbitrary :: QC.Gen Word32))
     <*> QC.arbitrary
     <*> QC.arbitrary
     <*> QC.arbitrary
@@ -1471,9 +1472,14 @@ reqPath code path = le64 code <> wstr (pathOnWire path)
 -- | Settings as upstream's client sends them, at a verbosity, with the
 -- other settings given.
 setOptionsAt :: Word64 -> [(BS.ByteString, BS.ByteString)] -> BS.ByteString
-setOptionsAt verbosity overrides =
+setOptionsAt verbosity = setOptionsWith verbosity 0
+
+-- | 'setOptionsAt' with the max-silent-time given, which the message
+-- carries in a field of its own.
+setOptionsWith :: Word64 -> Word64 -> [(BS.ByteString, BS.ByteString)] -> BS.ByteString
+setOptionsWith verbosity maxSilentTime overrides =
   le64 19
-    <> foldMap le64 [1, 0, 1, verbosity, 1, 0, 1, 7, 0, 0, 4, 1]
+    <> foldMap le64 [1, 0, 1, verbosity, 1, maxSilentTime, 1, 7, 0, 0, 4, 1]
     <> le64 (fromIntegral (length overrides))
     <> foldMap (\(name, value) -> wstr name <> wstr value) overrides
 
@@ -2481,6 +2487,28 @@ testDaemonBuilds = withTestShell $ \shell -> do
                  in bcCores (settingsBuildConfig testDefaults {mdCores = 5} OpeningsPerRun (Ops.connConfig applied) defaultStoreDir)
            in assertEqual "zero" 5 (buildCores Ops.unsetCores)
                 `andThen` assertEqual "set" 3 (buildCores 3),
+        -- Upstream's daemon takes the client's max-silent-time, a field of
+        -- its settings, whatever its trust, and a client it does not trust
+        -- may set timeout and max-silent-time by their own names, as one
+        -- it trusts may by any.
+        runTest "a client's max-silent-time, and its timeout and max-silent-time overrides, give its builds their limits whatever its trust, and an untrusted client's alias is refused" $
+          let current = Ops.ConnectionSettings (Proto.Verbosity 3) defaultNixConfig {ncBuildTimeout = 9, ncMaxSilentTime = 8} Nothing
+              client overrides = Ops.ClientSettings False False False (Proto.Verbosity 3) 1 3 True Ops.unsetCores True (Map.fromList overrides)
+              limitsFor trust overrides =
+                let (applied, warned) = Ops.applyClientSettings currentHost trust (client overrides) current
+                 in (bcTimeouts (settingsBuildConfig testDefaults OpeningsPerRun (Ops.connConfig applied) defaultStoreDir), warned)
+              restricted name = "warning: ignoring the client-specified setting '" <> name <> "', because it is a restricted setting and you are not a trusted user\n"
+           in allFailures
+                ( concat
+                    [ [ assertEqual "the field" (BuildTimeouts 9 3, []) (limitsFor trust []),
+                        assertEqual "timeout" (BuildTimeouts 2 3, []) (limitsFor trust [("timeout", "2")]),
+                        assertEqual "max-silent-time, after the field" (BuildTimeouts 9 5, []) (limitsFor trust [("max-silent-time", "5")])
+                      ]
+                    | trust <- [Proto.Trusted, Proto.NotTrusted]
+                    ]
+                )
+                `andThen` assertEqual "a trusted client's alias" (BuildTimeouts 2 3, []) (limitsFor Proto.Trusted [("build-timeout", "2")])
+                `andThen` assertEqual "an untrusted client's alias" (BuildTimeouts 9 3, [restricted "build-timeout"]) (limitsFor Proto.NotTrusted [("build-timeout", "2")]),
         -- Upstream's daemon takes the client's substitute flag over its
         -- own setting, and a trusted client's override after it; the
         -- worker then has no substituter (daemon.cc, the worker's goals).
@@ -2586,6 +2614,27 @@ testDaemonBuilds = withTestShell $ \shell -> do
           withBuildableDrv (mkTestBuildDrv shell builtPath "exit 1") (failureKindIs Proto.PermanentFailure),
         runTestM "a fixed output's builder that fails is reported as a transient failure, as upstream reports one it does not sandbox" $
           either (pure . Fail) (`withBuildableDrv` failureKindIs Proto.TransientFailure) (fixedBuilt (mkTestBuildDrv shell builtPath "exit 1")),
+        -- Each builder ends by itself well after its limit, so a limit that
+        -- is not kept fails its test rather than holding the suite.
+        runTestM "a builder silent past the max-silent-time a client sends is killed, and its result says it timed out, in upstream's words" $
+          withBuildableFor Proto.NotTrusted Ops.AdmittedRunBuilders buildableConfig (mkTestBuildDrv shell builtPath "sleep 10; echo built > $out") $ \store serve -> do
+            (ended, reply) <- serve [setOptionsWith 3 1 [], buildRequest 46 normalMode]
+            valid <- isValid store builtPath
+            pure $
+              assertEqual "ended" Conn.ClientClosed ended
+                `andThen` assertEqual
+                  "results"
+                  (Right [keyedBuilt (Proto.Failed (Proto.Failure Proto.TimedOut "timed out after 1 seconds" False))])
+                  (snd <$> decodeWhole (workThenReply (pure ()) *> workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply)
+                `andThen` assertEqual "valid" False valid,
+        runTestM "a build past the timeout a client sends is sent its failure as an error, in upstream's words, and the connection goes on" $
+          withBuildableFor Proto.NotTrusted Ops.AdmittedRunBuilders buildableConfig (mkTestBuildDrv shell builtPath "i=0; while [ $i -lt 50 ]; do echo tick; sleep 0.2; i=$((i + 1)); done; echo built > $out") $ \store serve -> do
+            (ended, reply) <- serve [setOptionsWith 3 0 [("timeout", "1")], buildRequest 9 normalMode, reqPath 1 builtPath]
+            valid <- isValid store builtPath
+            pure $
+              assertEqual "ended" Conn.ClientClosed ended
+                `andThen` assertEqual "the error, then the next request answered" True ((msgError "timed out after 1 seconds" <> msgLast <> le64 0) `BS.isSuffixOf` reply)
+                `andThen` assertEqual "valid" False valid,
         -- Upstream's goal for an input logs the input's failure whatever
         -- asked for the build, which its daemon sends as an error with no
         -- line feed after it, and the request ends as not built for it.

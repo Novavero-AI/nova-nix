@@ -473,15 +473,15 @@ data DaemonStoreConfig = DaemonStoreConfig
   }
 
 -- | The settings a client sends, from its configuration and the settings a
--- source set: keep-failed, fallback and cores as the configuration has
--- them, cores being 'unsetCores' where it sets none, as upstream's client
--- sends its own default for the daemon to read as its machine's, the
--- verbosity the daemon's messages are reported at, and as overrides the
--- store settings a source set that the configuration reads
--- ('storeSettingOverrides'): a store setting it does not read, such as
--- @builders@ or @http-connections@, is not sent whatever a source says.
--- Each setting the configuration does not model takes the default
--- upstream's client sends.
+-- source set: keep-failed, fallback, @max-silent-time@ and cores as the
+-- configuration has them, cores being 'unsetCores' where it sets none, as
+-- upstream's client sends its own default for the daemon to read as its
+-- machine's, the verbosity the daemon's messages are reported at, and as
+-- overrides the store settings a source set that the configuration reads
+-- ('storeSettingOverrides'), @timeout@ among them: a store setting it does
+-- not read, such as @builders@ or @http-connections@, is not sent whatever
+-- a source says.  Each setting the configuration does not model takes the
+-- default upstream's client sends.
 clientSettings :: AssignedSettings -> NixConfig -> ClientSettings
 clientSettings assigned config =
   ClientSettings
@@ -490,7 +490,7 @@ clientSettings assigned config =
       csTryFallback = ncFallback config,
       csVerbosity = reportVerbosity,
       csMaxBuildJobs = defaultMaxBuildJobs,
-      csMaxSilentTime = noSilentTimeLimit,
+      csMaxSilentTime = ncMaxSilentTime config,
       csVerboseBuild = True,
       csBuildCores = fromMaybe unsetCores (ncCores config),
       csUseSubstitutes = ncSubstitute config,
@@ -500,11 +500,6 @@ clientSettings assigned config =
 -- | Upstream's default for @max-jobs@: one build at a time.
 defaultMaxBuildJobs :: Word32
 defaultMaxBuildJobs = 1
-
--- | Upstream's default for @max-silent-time@: a build is never stopped for
--- its silence.
-noSilentTimeLimit :: Word32
-noSilentTimeLimit = 0
 
 -- | Run an action with a command's store operations through a daemon,
 -- over a session ('withDaemonSession') that connects only when an

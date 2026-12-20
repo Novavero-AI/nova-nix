@@ -188,11 +188,12 @@ import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), 
 import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), ProcessPrivilege (CanStartAsAccount), buGid, buUid, buildUserSid, buildUserSlot, endSlotLogon, fixedOutputUsers, giveBuildDirToBuildUser, giveToBuildUser, handOverSlot, invokingUserIds, killBuildUser, openStoreToBuildUsers, processPrivilege, quarantineSlot, runAsBuildUser, runAsInvoker, signalDescription, withBuildUser, worldWritableAncestor, worldWritableMessage)
 import Nix.Builder.Buildenv (buildenvLabel, builtinBuildenvBuilder, runBuiltinBuildenv)
 import Nix.Builder.Fetchzip (attrIsTrue, builtinFetchzipBuilder, rootFor, rootedTree, unpackFailure)
-import Nix.Builder.Job (dieOnUnhandledException)
-import Nix.Builder.Log (childErrorStatus, defaultLogLines, errorOutput, execFailureOutput, logOutput, messageArgument, openLogPipe, streamBuildLog, withLogTail)
+import Nix.Builder.Job (awaitBuilderExit, dieOnUnhandledException, reapJob)
+import Nix.Builder.Log (BuilderEnd (..), childErrorStatus, defaultLogLines, errorOutput, execFailureOutput, logOutput, messageArgument, openLogPipe, streamBuildLog, withLogTail)
 import Nix.Builder.Protection (NewPrivileges (..), Protections (..), SyscallFilter (..), hostPersonalityFor)
 import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network (..), PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), SetupStage (..), Unavailability (..), WindowsPlan (..), backendFallback, buildNetwork, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, renderDarwinPlan, renderPlan, renderWindowsPlan, rootRefusal, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, slotBuildRefusal, stopsBuilder, unavailableMessage, windowsHelperOutcome)
 import Nix.Builder.Sandbox.Spawn (HelperRun (..), bytesFilePath, filePathBytes, processIsRoot, profileFilters, resolvedPath, runHelperWith, sandboxAvailability, sealChroot, warnFallback, withChroot)
+import Nix.Builder.Timeout (BuildTimeouts, BuilderExit (..), TimedOut, noTimeouts, timedOutMessage)
 import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, runBuiltinUnpack, unpackLabel)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts)
 import Nix.DependencyGraph (DepGraph (..), DepNode (..), TopoResult (..), buildDepGraph, buildDepGraphFrom, topoSort)
@@ -518,6 +519,12 @@ data BuildConfig = BuildConfig
     -- shows where its logger does not print the log: upstream's
     -- @log-lines@.
     bcLogLines :: !Word64,
+    -- | How long a spawned builder may run, and how long it may write
+    -- nothing to its log, before it is killed and its build fails as timed
+    -- out: upstream's @timeout@ and @max-silent-time@
+    -- ("Nix.Builder.Timeout").  A builtin runs in this process, and no
+    -- limit stops it.
+    bcTimeouts :: !BuildTimeouts,
     -- | The experimental features the configuration enables, which a
     -- @.drv@ read for a build is held to ('readStoredDerivation'): none of
     -- the features a @.drv@ can need (content-addressed and impure outputs,
@@ -602,7 +609,8 @@ data SubstitutionAccess
 -- runs as, where upstream builds as a build user for root, since whether
 -- this process is root takes IO to find.  It signs nothing, as upstream's
 -- @secret-key-files@ names no file by default.  A build that fails
--- keeps nothing, as upstream's @keep-failed@ defaults off.  Each run opens
+-- keeps nothing, as upstream's @keep-failed@ defaults off.  No limit
+-- stops a builder, as none does by upstream's default.  Each run opens
 -- the caches it asks ('OpeningsPerRun'), since a cell to share takes IO to
 -- make: this is the configuration of a test or a library caller that makes
 -- a single run.  A command or a daemon connection, whose runs share what
@@ -629,6 +637,7 @@ defaultBuildConfig dir =
       bcSecretKeyFiles = [],
       bcFailedBuilds = RemoveFailed,
       bcLogLines = defaultLogLines,
+      bcTimeouts = noTimeouts,
       bcExperimentalFeatures = noFeatures,
       bcCacheOpenings = OpeningsPerRun,
       bcBuilderAdmission = BuildersAdmitted,
@@ -725,6 +734,10 @@ data BuildStop
     -- none is or the slot could not be set aside.  It exits as a build that
     -- stops otherwise does ('stopReported').
     SlotUnusable !Text
+  | -- | The builder ran past a limit and was killed: upstream's timed-out
+    -- build, reported in its words ('timedOutMessage'), which exits with
+    -- the timeout's status ('stopReported').
+    BuildTimedOut !TimedOut
   deriving (Eq, Show)
 
 -- | How a build that stopped ended, for its directory: one whose builder
@@ -762,6 +775,7 @@ stopReported = \case
   SigningRefused report -> (report, ordinaryFailureStatus)
   DerivationRefused refusal -> (TE.encodeUtf8 (srMessage refusal), ordinaryFailureStatus)
   SlotUnusable reason -> (TE.encodeUtf8 reason, ordinaryFailureStatus)
+  BuildTimedOut timedOut -> (TE.encodeUtf8 (timedOutMessage timedOut), faultStatus TimedOutFault)
 
 -- | The lines of context a stop's message is reported under, outermost
 -- first, as bytes as the message is ('stopReported'): those of the
@@ -775,6 +789,7 @@ stopContext = \case
   RealisationStopped {} -> []
   SigningRefused {} -> []
   SlotUnusable {} -> []
+  BuildTimedOut {} -> []
   DerivationRefused refusal -> map TE.encodeUtf8 (srTraces refusal)
 
 -- | The build result a stopped build reports: the message, and the code
@@ -790,6 +805,7 @@ stoppedResult stop = case stop of
   SigningRefused {} -> reported
   DerivationRefused {} -> reported
   SlotUnusable {} -> reported
+  BuildTimedOut {} -> reported
   where
     reported = uncurry BuildFailure (stopReported stop)
 
@@ -1739,7 +1755,7 @@ runSpawnedBuilder config context drv identity placement buildDir plans continue 
       Right invocation -> do
         writeBuilderFiles identity invocation
         protections <- protectionsFor config drv
-        ran <- endingBuildUser identity (runBuilderAs (buildLogger context) protections identity invocation)
+        ran <- endingBuildUser identity (runBuilderAs (buildLogger context) (bcTimeouts config) protections identity invocation)
         traverse (\() -> continue (Written (scratchPathOf config) (writableByOthers (outputOwnerOf identity) . scratchPathOf config) (outputOwnerOf identity))) ran
 
 -- | What a derivation's builder is held to on this machine besides its
@@ -1771,19 +1787,19 @@ endingBuildUser identity run = case identity of
 -- | Run an unsandboxed builder as whom it runs as: as the user nova-nix
 -- runs as, through the process library on Windows ('runBuilder') and
 -- elsewhere as upstream starts one ('runAsInvoker'), or as a build user
--- ('runAsBuildUser'), with the protections given, which Windows has none
--- of.
-runBuilderAs :: Logger -> Protections -> BuilderIdentity -> BuilderInvocation -> IO (Either BuilderFailure ())
-runBuilderAs logger protections identity invocation = case identity of
+-- ('runAsBuildUser'), under the limits given, with the protections given,
+-- which Windows has none of.
+runBuilderAs :: Logger -> BuildTimeouts -> Protections -> BuilderIdentity -> BuilderInvocation -> IO (Either BuilderFailure ())
+runBuilderAs logger limits protections identity invocation = case identity of
   AsInvoker
-    | isWindows -> runBuilder logger invocation
-    | otherwise -> started (runAsInvoker logger protections)
-  AsBuildUser user -> started (runAsBuildUser logger protections user)
+    | isWindows -> runBuilder logger limits invocation
+    | otherwise -> started (runAsInvoker logger limits protections)
+  AsBuildUser user -> started (runAsBuildUser logger limits protections user)
   where
     started run = do
       environment <- builderEnvironment invocation
       ran <- run (invProgram invocation) (invArgs invocation) (map TE.encodeUtf8 environment) (invWorkDir invocation)
-      pure (either (Left . BuilderRefused) builderExit ran)
+      pure (either (Left . BuilderRefused) limitedExit ran)
 
 -- | The ids a builder runs as outside its sandbox.
 builderIdsOf :: BuilderIdentity -> IO BuilderIds
@@ -1854,7 +1870,7 @@ runSandboxedBuild config context drv identity outerBuildDir plans helper network
               Left reason -> pure (Left (BuilderSandboxFailed reason))
               Right plan -> do
                 writeBuilderFiles identity invocation
-                ran <- endingBuildUser identity (runSandboxedBuilder (buildLogger context) helper (renderPlan plan) (helperOutcome StageExec setupStageName . setupFailureMessage plan) invocation)
+                ran <- endingBuildUser identity (runSandboxedBuilder (buildLogger context) (bcTimeouts config) helper (renderPlan plan) (helperOutcome StageExec setupStageName . setupFailureMessage plan) invocation)
                 case ran of
                   Left failure -> pure (Left failure)
                   Right () -> do
@@ -1961,7 +1977,7 @@ runDarwinSandboxedBuild config context drv identity buildDir plans helper networ
   let buildUser = (\user -> BuilderIds (buUid user) (buGid user)) <$> buildUserOf identity
       plan = DarwinPlan realBuild profile buildUser (darwinParameters realBuild tmpDir (doLocalNetworking options)) (map TE.encodeUtf8 environment)
   liftIO (writeBuilderFiles identity invocation)
-  ExceptT (endingBuildUser identity (runSandboxedBuilder (buildLogger context) helper (renderDarwinPlan plan) (helperOutcome DarwinStageExec darwinStageName . darwinSetupFailureMessage plan) invocation))
+  ExceptT (endingBuildUser identity (runSandboxedBuilder (buildLogger context) (bcTimeouts config) helper (renderDarwinPlan plan) (helperOutcome DarwinStageExec darwinStageName . darwinSetupFailureMessage plan) invocation))
   liftIO (continue (Written (scratchPathOf config) (writableByOthers (outputOwnerOf identity) . scratchPathOf config) (outputOwnerOf identity)))
 
 -- | Run a builder as a build slot's account through the helper's Windows
@@ -2003,7 +2019,7 @@ runWindowsSandboxedBuild config context drv identity buildDir plans helper conti
             }
       planFor child = fmap planWith <$> handOverSlot user child
   liftIO (writeBuilderFiles identity invocation)
-  ran <- liftIO (endingBuildUser identity (runSandboxedBuilderWith (buildLogger context) helper planFor (windowsHelperOutcome buildBytes) invocation))
+  ran <- liftIO (endingBuildUser identity (runSandboxedBuilderWith (buildLogger context) (bcTimeouts config) helper planFor (windowsHelperOutcome buildBytes) invocation))
   ended <- liftIO (endLogonAfter user ran)
   liftIO (setAsideIfProcessesRemain (buildLogger context) user ran)
   liftEither (withLogonEnd ran ended)
@@ -2069,14 +2085,17 @@ data BuilderFailure
     -- the slot's account running before the build, or could not look
     -- ('SlotRefused').
     BuilderSlotRefused !Text
+  | -- | The builder ran past a limit and was killed ("Nix.Builder.Timeout").
+    BuilderPastLimit !TimedOut
 
 -- | The stop a failed builder step reports.  A builder that ran and failed
 -- is the derivation's build that cannot be done, in upstream's report of
--- it ('cannotBuildMessage').  The other failures are reported as they are,
--- bare, exiting 1: a builder that could not be started, whose sandbox
--- could not be made or whose build user's processes could not be killed
--- is, as upstream reports it, an error raised while the build is set up or
--- finished, not a builder's status.
+-- it ('cannotBuildMessage'), and one a limit stopped is a build that timed
+-- out, in upstream's words for that.  The other failures are reported as
+-- they are, bare, exiting 1: a builder that could not be started, whose
+-- sandbox could not be made or whose build user's processes could not be
+-- killed is, as upstream reports it, an error raised while the build is
+-- set up or finished, not a builder's status.
 builderStop :: BuildContext -> Derivation -> BuilderFailure -> IO BuildStop
 builderStop context drv failure = case failure of
   BuilderEnded ending -> do
@@ -2088,6 +2107,7 @@ builderStop context drv failure = case failure of
   BuilderSandboxFailed reason -> pure (BuildStop reason ordinaryFailureStatus)
   BuilderNotEnded reason -> pure (BuildStop reason ordinaryFailureStatus)
   BuilderSlotRefused reason -> pure (SlotUnusable reason)
+  BuilderPastLimit timedOut -> pure (BuildTimedOut timedOut)
   where
     cannotBuild = cannotBuildMessage (bxDrvPath context) (Just drv)
 
@@ -2141,6 +2161,13 @@ builderExit :: ExitCode -> Either BuilderFailure ()
 builderExit = \case
   ExitSuccess -> Right ()
   ExitFailure status -> Left (BuilderEnded (endingOfStatus hostStatusReading status))
+
+-- | How the end of a builder that ran under its limits leaves the build:
+-- as its exit does ('builderExit'), or failed for the limit it ran past.
+limitedExit :: BuilderExit -> Either BuilderFailure ()
+limitedExit = \case
+  BuilderExited exit -> builderExit exit
+  BuilderTimedOut timedOut -> Left (BuilderPastLimit timedOut)
 
 -- | The exit code a build that ended so reports: a status as it is, and a
 -- signal as the negative of its number.
@@ -2723,7 +2750,8 @@ independentOfWorkDir dir = isAbsolute dir || maybe False (isPathSeparator . fst)
 
 -- | Run the builder process on Windows, through the process library,
 -- handing what it writes to the logger a line at a time
--- ('streamBuildLog'), and report how it exited.
+-- ('streamBuildLog'), and report how it exited, or the limit it ran past,
+-- for which its job is ended, as an interrupt ends it.
 --
 -- Its standard output and standard error are one pipe ('openLogPipe'),
 -- so the log holds both in the order the builder wrote them, as
@@ -2744,8 +2772,8 @@ independentOfWorkDir dir = isAbsolute dir || maybe False (isPathSeparator . fst)
 -- over them, and on Linux and macOS before 'closingVariables', which
 -- 'builderInvocation' therefore leaves them out of.  Names match exactly,
 -- as upstream's do.
-runBuilder :: Logger -> BuilderInvocation -> IO (Either BuilderFailure ())
-runBuilder logger invocation = do
+runBuilder :: Logger -> BuildTimeouts -> BuilderInvocation -> IO (Either BuilderFailure ())
+runBuilder logger limits invocation = do
   envList <- builderProcessEnv invocation
   let spawnWith toLog =
         (mkBuilderProcess (invProgram invocation) (invArgs invocation))
@@ -2763,28 +2791,34 @@ runBuilder logger invocation = do
             -- interrupt: terminateProcess reaches only the direct child,
             -- so the tree is orphaned and keeps running.  With the job,
             -- terminateProcess becomes TerminateJobObject and reaps the
-            -- tree, and waitForProcess waits for all of it.
-            -- A deliberately daemonizing grandchild changes from leaking
-            -- to blocking the build until it exits; that is the correct
-            -- trade for a build, which owns everything it spawned.  The
-            -- job also ends a process at an unhandled exception without
-            -- Windows Error Reporting ("Nix.Builder.Job").
+            -- tree.  A process the builder leaves running, a daemonizing
+            -- grandchild among them, is ended once the builder has ended,
+            -- as upstream ends a build's leftover processes ('reapJob').
+            -- The job also ends a process at an unhandled exception
+            -- without Windows Error Reporting ("Nix.Builder.Job").
             Proc.use_process_jobs = True
           }
       closePipe (fromBuilder, toLog) = System.IO.hClose fromBuilder *> System.IO.hClose toLog
-  exitCode <-
+  ended <-
     bracket openLogPipe closePipe $ \(fromBuilder, toLog) ->
       Proc.withCreateProcess (spawnWith toLog) $ \stdinEnd _ _ process -> do
         -- Before the builder's input ends, so a builder that reads it to
         -- the end runs on in a job with the limit in place.
         dieOnUnhandledException process
         for_ stdinEnd System.IO.hClose
-        -- A build that is stopped ends the builder's job, and with it the
-        -- whole tree, and unwinds only once the tree has ended, as
-        -- 'runAsInvoker' reaps its builder before it unwinds.
-        (streamBuildLog fromBuilder logger *> Proc.waitForProcess process)
-          `onException` uninterruptibleMask_ (Proc.terminateProcess process *> void (Proc.waitForProcess process))
-  pure (builderExit exitCode)
+        -- The builder has ended once its log has and its own process has
+        -- exited, a wait the limits hold too; then its job is ended, so
+        -- whatever it left running ends, as 'runAsInvoker' kills the
+        -- builder's process group once its log has ended, and the build
+        -- unwinds only once the job holds no process, however it ended:
+        -- ending a job only starts its processes' end.
+        ( do
+            logged <- streamBuildLog limits (Proc.terminateProcess process) (AwaitedBy (awaitBuilderExit process)) fromBuilder logger
+            exitCode <- reapJob process
+            pure (either BuilderTimedOut (const (BuilderExited exitCode)) logged)
+          )
+          `onException` uninterruptibleMask_ (Proc.terminateProcess process *> void (reapJob process))
+  pure (limitedExit ended)
 
 -- | A builder's string as exec takes it, a C string: its text up to the
 -- first NUL, as upstream's execve takes each argument and each
@@ -2824,27 +2858,36 @@ builderProcessEnv invocation = mapMaybe asPair <$> builderEnvironment invocation
       _ -> Nothing
 
 -- | Run a builder through the sandbox helper ('runHelperWith'), given the
--- logger its lines go to, the plan as the helper reads it, with the
--- builder's environment in it ('builderEnvironment'), and how a run is
--- read for the program it executes ('helperOutcome').  A program that
--- cannot be executed in the sandbox is written to the build log as an
--- error and ends the builder with a failure status, as it does outside
--- the sandbox ('runAsInvoker').
-runSandboxedBuilder :: Logger -> FilePath -> BS.ByteString -> (BS.ByteString -> Either Text () -> ExitCode -> BS.ByteString -> HelperOutcome) -> BuilderInvocation -> IO (Either BuilderFailure ())
-runSandboxedBuilder logger helper plan = runSandboxedBuilderWith logger helper (\_ -> pure (Right plan))
+-- logger its lines go to, the limits it runs under, the plan as the helper
+-- reads it, with the builder's environment in it ('builderEnvironment'),
+-- and how a run is read for the program it executes ('helperOutcome').  A
+-- program that cannot be executed in the sandbox is written to the build
+-- log as an error and ends the builder with a failure status, as it does
+-- outside the sandbox ('runAsInvoker').
+--
+-- A run a limit stopped fails for the limit, whatever the helper made of
+-- the builder's end, unless the helper says a process of a Windows slot's
+-- account outlived the build, or was running before it and kept the
+-- builder from starting: those keep their own failures, for which the slot
+-- is set aside.  A builder that never started is no builder a limit
+-- stopped, and upstream's worker fails a build whose user's processes it
+-- cannot kill with that error, not with the timeout.
+runSandboxedBuilder :: Logger -> BuildTimeouts -> FilePath -> BS.ByteString -> (BS.ByteString -> Either Text () -> ExitCode -> BS.ByteString -> HelperOutcome) -> BuilderInvocation -> IO (Either BuilderFailure ())
+runSandboxedBuilder logger limits helper plan = runSandboxedBuilderWith logger limits helper (\_ -> pure (Right plan))
 
 -- | 'runSandboxedBuilder' with the plan made once the helper has started,
 -- from its process ('runHelperWith').
-runSandboxedBuilderWith :: Logger -> FilePath -> (Proc.ProcessHandle -> IO (Either Text BS.ByteString)) -> (BS.ByteString -> Either Text () -> ExitCode -> BS.ByteString -> HelperOutcome) -> BuilderInvocation -> IO (Either BuilderFailure ())
-runSandboxedBuilderWith logger helper planFor outcomeOf invocation = do
+runSandboxedBuilderWith :: Logger -> BuildTimeouts -> FilePath -> (Proc.ProcessHandle -> IO (Either Text BS.ByteString)) -> (BS.ByteString -> Either Text () -> ExitCode -> BS.ByteString -> HelperOutcome) -> BuilderInvocation -> IO (Either BuilderFailure ())
+runSandboxedBuilderWith logger limits helper planFor outcomeOf invocation = do
   program <- filePathBytes (invProgram invocation)
-  run <- runHelperWith logger helper planFor (invWorkDir invocation) (invProgram invocation : invArgs invocation)
-  case outcomeOf program (hrDelivered run) (hrExit run) (hrStatus run) of
-    SetupIncomplete reason -> pure (Left (BuilderSandboxFailed reason))
-    ProcessesRemain reason -> pure (Left (BuilderNotEnded reason))
-    SlotRefused reason -> pure (Left (BuilderSlotRefused reason))
-    ProgramNotExecuted errno -> Left (BuilderEnded (ExitedWith childErrorStatus)) <$ logOutput logger (execFailureOutput program errno)
-    BuilderRan exit -> pure (builderExit exit)
+  run <- runHelperWith logger limits helper planFor (invWorkDir invocation) (invProgram invocation : invArgs invocation)
+  case (outcomeOf program (hrDelivered run) (hrExit run) (hrStatus run), hrTimedOut run) of
+    (ProcessesRemain reason, _) -> pure (Left (BuilderNotEnded reason))
+    (SlotRefused reason, _) -> pure (Left (BuilderSlotRefused reason))
+    (_, Just timedOut) -> pure (Left (BuilderPastLimit timedOut))
+    (SetupIncomplete reason, Nothing) -> pure (Left (BuilderSandboxFailed reason))
+    (ProgramNotExecuted errno, Nothing) -> Left (BuilderEnded (ExitedWith childErrorStatus)) <$ logOutput logger (execFailureOutput program errno)
+    (BuilderRan exit, Nothing) -> pure (builderExit exit)
 
 -- | Create the appropriate process spec for the builder.
 --
@@ -4302,17 +4345,18 @@ buildReporting config store drv drvPath = bimap failedBuild (const ()) <$> build
 -- | A stopped build as the realisation takes it: the message it stopped
 -- with, and what upstream's worker records of the failure for its exit
 -- status and a daemon's result.  A builder that fails is what it was
--- recorded as ('builderFault').  Outputs a builder made and are refused
--- are rejected outputs, and a fixed output whose hash differs, or that
--- references a store path, is a hash mismatch ('verifyFixedOutput').  Any
--- other stop is an error upstream's goals throw, which a build that could
--- not be set up or finished ends in, and is not a failure of the builder
--- or its outputs.
+-- recorded as ('builderFault'), and one a limit stopped timed out.
+-- Outputs a builder made and are refused are rejected outputs, and a fixed
+-- output whose hash differs, or that references a store path, is a hash
+-- mismatch ('verifyFixedOutput').  Any other stop is an error upstream's
+-- goals throw, which a build that could not be set up or finished ends in,
+-- and is not a failure of the builder or its outputs.
 failedBuild :: BuildStop -> FailedBuild
 failedBuild stop = case stop of
   FixedOutputRefused (HashMismatched message) -> FixedOutputMismatch HashMismatchFault message
   FixedOutputRefused (OutputUnfixable message) -> FixedOutputMismatch OutputRejectedFault message
   BuilderFailed fault report _ -> BuilderStopped fault report
+  BuildTimedOut timedOut -> BuilderStopped TimedOutFault (TE.encodeUtf8 (timedOutMessage timedOut))
   OutputsRejected message -> BuilderStopped OutputRejectedFault (TE.encodeUtf8 message)
   BuildStop message _ -> BuildThrew (TE.encodeUtf8 message)
   -- A realisation's stop does not come of one build; it is an error that

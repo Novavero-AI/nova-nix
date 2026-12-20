@@ -30,9 +30,9 @@ held to it in five places:
 - **What you see.** `eval` prints a value as `nix-instantiate --eval` does,
   `derivation show` prints the JSON that `nix derivation show` prints, a
   profile keeps its generations as `nix profile` does, a failed build exits
-  with status 100, 102 or 104 as upstream's worker gives, and settings come
-  from `nix.conf` and `NIX_CONFIG`. nova-nix uses upstream's wording for the
-  errors and warnings it shares.
+  with status 100, 101, 102 or 104 as upstream's worker gives, and settings
+  come from `nix.conf` and `NIX_CONFIG`. nova-nix uses upstream's wording for
+  the errors and warnings it shares.
 
 Upstream's releases do not always agree. Where they differ, nova-nix follows
 the newest of the releases the parity jobs pin, in behaviour and in messages.
@@ -132,6 +132,16 @@ paths, but a build there can write that directory into its output, and then
 the output's bytes differ from upstream's at the same path. A program from
 cache.nixos.org keeps `/nix/store` inside it and finds its libraries only in a
 store there. The [store reference](../reference/store.md) has the details.
+
+### Builds
+
+A builtin builder, such as `builtin:fetchurl`, runs in nova-nix's own process,
+where upstream runs it in a child process as it runs a program. `timeout` and
+`max-silent-time` stop a builder that is a program, and not a builtin, which
+upstream stops as it stops a program. Their clocks start once a builder's
+process has started, or for a sandboxed build the sandbox helper's, so the
+helper's setup of the sandbox counts; upstream's start once its child has set
+the sandbox up.
 
 ### Linux builds
 

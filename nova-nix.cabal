@@ -155,6 +155,7 @@ library
     Nix.Builder.Sandbox
     Nix.Builder.Sandbox.Spawn
     Nix.Builder.Settings
+    Nix.Builder.Timeout
     Nix.Builder.Unpack
     Nix.CacheDirectory
     Nix.Compression

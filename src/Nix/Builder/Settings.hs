@@ -4,8 +4,9 @@
 -- download is tried, the cores a builder is told of, how builds are
 -- sandboxed, whom they run as, the systems they run for, the keys their
 -- outputs are signed with, what a failed build keeps and how many lines of
--- its log its report shows, and whether the store optimises each path it
--- adds, each with upstream's default where no setting gives it.
+-- its log its report shows, whether the store optimises each path it adds,
+-- and how long a builder may run and go silent, each with upstream's
+-- default where no setting gives it.
 --
 -- The defaults that take the machine to find ('machineDefaults') are
 -- found once, and what settings give is then pure
@@ -48,6 +49,7 @@ import qualified Nix.Builder.Cores as Cores
 import Nix.Builder.Protection (NewPrivileges (..), SyscallFilter (..))
 import Nix.Builder.Sandbox (DropGroups (..), SandboxConfig (..), SandboxFallback (..), SandboxMode (..), ViolationLog (..), darwinImpureHostPrefixes, darwinSandboxPaths, parseSandboxPaths)
 import Nix.Builder.Sandbox.Spawn (bytesFilePath, filePathBytes)
+import Nix.Builder.Timeout (BuildTimeouts (..))
 import Nix.Config (DefaultUse (..), NixConfig (..), StringSetValue (..))
 import Nix.Derivation (Platform, currentPlatform, extraPlatforms, platformToText, textToPlatform)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
@@ -166,6 +168,7 @@ settingsBuildConfig defaults scope config storeDir =
       bcFailedBuilds = if ncKeepFailed config then KeepFailed else RemoveFailed,
       bcAutoOptimise = settingsAutoOptimise config,
       bcLogLines = ncLogLines config,
+      bcTimeouts = BuildTimeouts (ncBuildTimeout config) (ncMaxSilentTime config),
       bcExperimentalFeatures = ncExperimentalFeatures config,
       bcCacheOpenings = scope
     }
