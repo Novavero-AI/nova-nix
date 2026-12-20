@@ -112,6 +112,8 @@ module Test.Eval
     testPathInterp,
     testOutPathCoercion,
     testScratchDirs,
+    deepScratchChildFlag,
+    deepScratchChild,
     testRunProcessDescriptors,
     testRealiseContext,
     testRealiseContextIO,
@@ -544,6 +546,7 @@ import Nix.Store.Path
   )
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Refusal (StoreRefusal (..), untracedRefusal)
+import Nix.Store.Tree (removeTree)
 import NodeStatus (NodeStatus (..), nodeStatus)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
@@ -565,7 +568,7 @@ import qualified System.Info as SI
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Builder (startWaitMicros)
+import Test.Builder (deepChainLength, deepTreeSpareDescriptors, makeDeepChain, startWaitMicros)
 import Test.Harness
   ( TestResult (..),
     andThen,
@@ -643,6 +646,7 @@ import Test.Harness
     withTestShell,
   )
 import qualified Test.QuickCheck as QC
+import UserResources (limitOpenDescriptors)
 
 -- ---------------------------------------------------------------------------
 -- Test harness
@@ -12091,7 +12095,59 @@ testScratchDirs = do
               Left err -> Fail ("removeScratchDir failed: " <> err)
               Right ()
                 | "nova-nix-test-scratch-" `T.isInfixOf` dir -> Pass
-                | otherwise -> Fail ("prefix missing from: " <> dir)
+                | otherwise -> Fail ("prefix missing from: " <> dir),
+      -- The limit is a process's, so a child lowers its own.  Windows has
+      -- no such limit, and removes a tree through handles.
+      runTestM "a scratch directory holding a chain of directories deeper than the limit on open descriptors and longer than any path the system takes, read-only and linking outside, is removed, and what the chain links to stays" $
+        if SI.os == "mingw32"
+          then Pass <$ putStrLn "  SKIP  POSIX only"
+          else do
+            self <- getExecutablePath
+            tmpBase <- getTemporaryDirectory
+            let root = tmpBase </> "nova-nix-test-deep-scratch"
+                expected =
+                  unlines
+                    [ "limit below the chain: True",
+                      "removed: Right ()",
+                      "left in the temporary directory: []",
+                      "outside kept: True"
+                    ]
+            removeTree root
+            (code, out, err) <- Proc.readCreateProcessWithExitCode ((Proc.proc self [deepScratchChildFlag, root]) {Proc.close_fds = True}) "" `finally` removeTree root
+            pure (assertEqual "what the child did" (ExitSuccess, expected, "") (code, out, err))
+    ]
+
+-- | The flag that makes the test binary a process that removes a scratch
+-- directory deeper than its limit on open descriptors.
+deepScratchChildFlag :: String
+deepScratchChildFlag = "--deep-scratch-child"
+
+-- | With the system's temporary directory in the directory given, make an
+-- evaluator's scratch directory, lower this process's limit on open
+-- descriptors to a few beyond those it has open ('limitOpenDescriptors'),
+-- make in the scratch directory a chain of directories deeper than that
+-- ('makeDeepChain'), and remove it as the evaluator removes one.  What
+-- came of it is a line on standard output, for the parent to compare.
+deepScratchChild :: FilePath -> IO ()
+deepScratchChild root = do
+  let temporary = root </> "tmp"
+      outside = root </> "outside"
+  traverse_ (createDirectoryIfMissing True) [temporary, outside]
+  BS.writeFile (outside </> "kept") "host"
+  setEnv "TMPDIR" temporary
+  st <- testEvalState platformStoreDir "."
+  created <- runEvalIO st (createScratchDir "nova-nix-test-deep-scratch-")
+  limit <- limitOpenDescriptors deepTreeSpareDescriptors
+  removed <- case created of
+    Left failure -> pure (Left failure)
+    Right dir -> makeDeepChain (T.unpack dir) outside *> runEvalIO st (removeScratchDir dir)
+  left <- Dir.listDirectory temporary
+  kept <- BS.readFile (outside </> "kept")
+  putStr . unlines $
+    [ "limit below the chain: " <> show (maybe False (< toInteger deepChainLength) limit),
+      "removed: " <> show removed,
+      "left in the temporary directory: " <> show left,
+      "outside kept: " <> show (kept == "host")
     ]
 
 -- | A program the evaluator runs ('runProcess'), as fetchGit runs git,

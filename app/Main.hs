@@ -454,6 +454,7 @@ import Nix.Store.Path
     storePathToText,
   )
 import Nix.Store.Refusal (StoreRefusal (..), refusalReport)
+import Nix.Store.Tree (removeTree)
 import Nix.Substituter (OpeningScope (..), newCacheOpenings)
 import Nix.Trust (fixedOutputInputs, renderTrustReport, trustReport, trustReportJson)
 import Nix.Trust.Fetch (FixedOutputStore (..), fetchAndScan)
@@ -2259,10 +2260,10 @@ environmentChanges args =
 writeScriptFiles :: EnvironmentScript -> IO ()
 writeScriptFiles = mapM_ (\file -> bytesHostPath (scriptFilePath file) >>= (`OsFile.writeFile'` scriptFileContents file)) . scriptFiles
 
--- | Remove a temporary file, or a directory with what it holds, passing
--- over one already gone.
+-- | Remove a temporary file, or a directory with what it holds
+-- ('removeTree'), passing over one already gone.
 removeHostPath :: BS.ByteString -> IO ()
-removeHostPath path = bytesHostPath path >>= OsDir.removePathForcibly
+removeHostPath path = bytesHostPath path >>= OP.decodeFS >>= removeTree
 
 -- | The host path a path's bytes name ('hostPathFromBytes').
 bytesHostPath :: BS.ByteString -> IO OsPath

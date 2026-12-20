@@ -207,6 +207,8 @@ import Test.DerivationShow
 import Test.Eval
   ( arenaCycleChild,
     arenaCycleChildFlag,
+    deepScratchChild,
+    deepScratchChildFlag,
     failureChild,
     failureChildFlag,
     internOrderChild,
@@ -421,7 +423,9 @@ import Test.Push
 import Test.Realise (testDepGraph, testRealise)
 import Test.SearchPath (testSearchPath, testSearchPathCLI, testSearchPathIO)
 import Test.Store
-  ( testCaseSensitiveVolumeIO,
+  ( deepStagingChild,
+    deepStagingChildFlag,
+    testCaseSensitiveVolumeIO,
     testExecBit,
     testFoldingVolumeIO,
     testGcPure,
@@ -449,6 +453,7 @@ import Test.Store
     testStoreSize,
     testStoreWritesUpstreamManaged,
     testSymlinkWalksIO,
+    testUnlinkIfExistsIO,
   )
 import Test.StoreChoice (testStoreChoice, testStoreChoiceIO)
 import Test.Substituter
@@ -490,6 +495,8 @@ main = do
     [flag, helper, busybox, storeRoot, marker] | flag == sandboxBuildChildFlag -> sandboxBuildChild helper busybox storeRoot marker
     [flag, storeRoot] | flag == sandboxFallbackChildFlag -> sandboxFallbackChild storeRoot
     [flag, root] | flag == deepTreeChildFlag -> deepTreeChild root
+    [flag, root] | flag == deepScratchChildFlag -> inTestSession (deepScratchChild root)
+    [flag, root] | flag == deepStagingChildFlag -> deepStagingChild root
     [flag, base] | flag == treeRaceChildFlag -> treeRaceChild base
     [flag, setting, helper, storeRoot] | flag == windowsFallbackChildFlag -> windowsFallbackChild setting helper storeRoot
     [flag, out, ready] | flag == sandboxEscapeChildFlag -> sandboxEscapeChild out ready
@@ -850,6 +857,7 @@ runSuite = do
           testStoreGCUpstreamManaged,
           testStoreWritesUpstreamManaged,
           testSymlinkWalksIO,
+          testUnlinkIfExistsIO,
           testTreeRemovalIO,
           testLinkOrdering,
           testFromATerm,

@@ -88,6 +88,11 @@ module Test.Builder
     startWaitMicros,
     waitUntil,
     waitUntilWithin,
+
+    -- * What the removals of a deep tree share
+    makeDeepChain,
+    deepChainLength,
+    deepTreeSpareDescriptors,
   )
 where
 
@@ -2708,8 +2713,9 @@ makeDeepChain top outside =
     readOnly = Dir.getPermissions "." >>= Dir.setPermissions "." . Dir.setOwnerWritable False
 
 -- | How many directories deep 'makeDeepChain' goes: more than the limit
--- 'deepTreeChild' sets, which a removal that kept a directory open for
--- each level of the chain would reach.
+-- 'deepTreeChild' and the other removals of a deep tree set, which a
+-- removal that kept a directory open for each level of the chain would
+-- reach.
 deepChainLength :: Int
 deepChainLength = 128
 
@@ -2723,9 +2729,10 @@ deepChainName = "a-directory-of-a-chain-longer-than-paths"
 deepChainFoot :: BS.ByteString
 deepChainFoot = "the foot of the chain\n"
 
--- | How many descriptors 'deepTreeChild' may open beyond those it has
--- open: enough for a removal that holds a few, too few for one that
--- holds one for each level of 'makeDeepChain'.
+-- | How many descriptors 'deepTreeChild', and each other process that
+-- removes a deep tree, may open beyond those it has open: enough for a
+-- removal that holds a few, too few for one that holds one for each level
+-- of 'makeDeepChain', or of a NAR as deep as an archive may be.
 deepTreeSpareDescriptors :: Int
 deepTreeSpareDescriptors = 16
 
@@ -8510,6 +8517,13 @@ testProfileUpdateIO = do
       Dir.createDirectoryLink "profile-2-link" (root </> "wiped" </> "profile")
       wipedDirectory <- Gen.wipeHistory testLogger wiped Gen.WipeEveryOld Gen.MakeChanges
       directoryKept <- Dir.doesFileExist (root </> "wiped" </> "profile-1-link" </> "kept")
+      -- An empty directory there, which a removal of a directory, as
+      -- against an unlink, would take.
+      let wipedEmpty = rootPath OP.</> asciiPath "wiped-empty" OP.</> asciiPath "profile"
+      createDirectoryIfMissing True (root </> "wiped-empty" </> "profile-1-link")
+      Dir.createDirectoryLink "profile-2-link" (root </> "wiped-empty" </> "profile")
+      wipedEmptyDirectory <- Gen.wipeHistory testLogger wipedEmpty Gen.WipeEveryOld Gen.MakeChanges
+      emptyDirectoryKept <- Dir.doesDirectoryExist (root </> "wiped-empty" </> "profile-1-link")
       linked <- osLinkIfThere profile
       helloRun <- either (\(_ :: IOException) -> Nothing) Just <$> try (BS.readFile (root </> "home" </> ".nix-profile" </> "bin" </> "hello"))
       gens <- Gen.listGenerations profile
@@ -8566,6 +8580,10 @@ testProfileUpdateIO = do
           runTest "wiping the history unlinks a generation's name and never removes a directory standing there" $
             case wipedDirectory of
               Left (Gen.ProfileIOFailed reason) | "removing \"" `T.isPrefixOf` reason -> assertEqual "the directory's file" True directoryKept
+              other -> Fail (T.pack (show other)),
+          runTest "wiping the history never removes an empty directory standing at a generation's name" $
+            case wipedEmptyDirectory of
+              Left (Gen.ProfileIOFailed reason) | "removing \"" `T.isPrefixOf` reason -> assertEqual "the directory" True emptyDirectoryKept
               other -> Fail (T.pack (show other))
         ]
 
