@@ -213,7 +213,7 @@ import Nix.Daemon.ComLimit (MachineKey (..), limitValueName)
 import DirDacl (Dacl, entryDacl, entryOwner, processUserSid)
 import Nix.Daemon.ServiceInstall (describeInstall)
 import Nix.Daemon.ServiceInstall.Internal (InstallPlan (..), ServiceState (..))
-import Nix.Store.Access (DirAccess (..), GiveBack (..), Given (..), GivenKind (..), Handed (..), HandoverDirection (..), HandoverPlan, checkHandover, checkHandoverAfterRemoving, checkHandoverGivingBack, daclProtected, handStore, longStorePath, madeDirectorySddl, parseSecurityDescriptor, planGivenBack, planMaking, planNodes)
+import Nix.Store.Access (DirAccess (..), GiveBack (..), Given (..), GivenKind (..), Handed (..), HandoverDirection (..), HandoverPlan, RootListing (..), checkHandover, checkHandoverAfterRemoving, checkHandoverGivingBack, daclProtected, handStore, longStorePath, madeDirectorySddl, parseSecurityDescriptor, planGivenBack, planMaking, planNodes, storeRootListing)
 import Nix.Builder.BuildUser (userPoolDir)
 import Nix.Builder.Quarantine (quarantineSuffix)
 import Test.ComLimit (descriptorHeaderBytes, overreachingLimit)
@@ -3087,7 +3087,7 @@ buildAccountsWalk args = case args of
   [scratch] -> do
     existing <- doesPathExist scratch
     when existing (putStrLn (buildAccountsWalkFlag <> ": " <> scratch <> " exists already") >> exitFailure)
-    checks <- (concat <$> sequence [walkChecks scratch, nameChecks scratch, madeDirectoryChecks scratch, storeChecks scratch, realPathChecks scratch, spellingChecks scratch]) `finally` removeWalkTrees scratch
+    checks <- (concat <$> sequence [walkChecks scratch, nameChecks scratch, madeDirectoryChecks scratch, storeChecks scratch, realPathChecks scratch, spellingChecks scratch, listingChecks scratch]) `finally` removeWalkTrees scratch
     mapM_ (\(label, held) -> putStrLn (buildAccountsWalkFlag <> ": " <> (if held then "ok " else "FAILED ") <> label)) checks
     unless (all snd checks) exitFailure
   _ -> putStrLn (buildAccountsWalkFlag <> ": expected the directory to make the trees in") >> exitFailure
@@ -3135,7 +3135,7 @@ removeWalkTrees :: FilePath -> IO ()
 removeWalkTrees scratch = do
   existing <- filterM doesPathExist (junctionsOf scratch)
   mapM_ removeDirectoryLink existing
-  mapM_ removePathForcibly [scratch, rootedRoot scratch, driveStoreDirectory scratch, substRoot scratch, spelledRoot scratch]
+  mapM_ removePathForcibly [scratch, rootedRoot scratch, driveStoreDirectory scratch, substRoot scratch, spelledRoot scratch, listingRoot scratch]
 
 -- | What reading the password file of each tree found, and whether it is
 -- what the walk is to find.
@@ -3250,6 +3250,11 @@ strayName = "stray"
 rootedRoot, driveStoreDirectory :: FilePath -> FilePath
 rootedRoot scratch = scratch <> "-rooted"
 driveStoreDirectory scratch = scratch <> "-drive"
+
+-- | The directory above the root of the store the listing checks hand over,
+-- beside the scratch directory for the same reason.
+listingRoot :: FilePath -> FilePath
+listingRoot scratch = scratch <> "-listing"
 
 -- | The root of the store the spelling checks hand over, beside the scratch
 -- directory for the same reason, and the name its store's directory has.
@@ -3651,6 +3656,51 @@ spellingChecks scratch = do
       ("a store whose path has a part that ends in a space is refused by the check, naming the part", refusedFor "a " endsInSpace),
       ("a store whose path has a part that ends in two dots is refused by the check, naming the part", refusedFor "a.." endsInDots),
       ("a store whose directory has a name that ends in a space is refused by the check, naming the part, and nothing is made", refusedFor "store " storeEndsInSpace && not (or madeFor))
+    ]
+
+-- | What the install holds the directories of a store to be able to list, and
+-- what it does to a root that Users cannot.  A store two directories below
+-- the drive's root, whose two directories above the root are changeable by
+-- administrators alone and grant Users nothing, is refused by the check, which
+-- names the first directory Users cannot list, then the second once the first
+-- lets them, and found to make its root once both do.  A root without the
+-- entry that lets Users list it is found not to be listed, and a handover
+-- gives it the entry, rewriting that node alone, which a second handover then
+-- leaves as it is.
+listingChecks :: FilePath -> IO [(String, Bool)]
+listingChecks scratch = do
+  let top = listingRoot scratch
+      middle = top </> "middle"
+      root = middle </> "root"
+      store = root </> walkStoreName
+      state = Accounts.stateDirectory store
+      closedTo dir = do
+        Proc.callProcess "icacls" [dir, "/setowner", "*" <> T.unpack (sidText administratorsSid)]
+        Proc.callProcess "icacls" ([dir, "/inheritance:r", "/grant:r"] <> map (<> ":(OI)(CI)F") ["*S-1-5-18", "*S-1-5-32-544"])
+      listableBy dir = Proc.callProcess "icacls" [dir, "/grant", "*" <> foreignOwner <> ":(RX)"]
+      refusedFor dir = refusedSaying [dir <> " grants Everyone, Authenticated Users and Users no right to list it", "give Users read and execute on it"]
+  removePathForcibly top
+  createDirectoryIfMissing True middle
+  mapM_ closedTo [top, middle]
+  topClosed <- checkHandover ToService state
+  listableBy top
+  middleClosed <- checkHandover ToService state
+  listableBy middle
+  listed <- checkHandover ToService state
+  made <- handOverNow state
+  rootListed <- storeRootListing store
+  Proc.callProcess "icacls" [root, "/remove:g", "*" <> foreignOwner]
+  rootClosed <- storeRootListing store
+  upgraded <- handOverNow state
+  rootUpgraded <- storeRootListing store
+  again <- handOverNow state
+  pure
+    [ ("a directory above the root that the build accounts cannot list is refused by the check, naming it and what to do", refusedFor top topClosed),
+      ("the next directory above the root is refused once the first lists, and the refusal names that one", refusedFor middle middleClosed),
+      ("a store whose directories above the root all let the build accounts list them is found to make its root", fmap planMaking listed == Right MakesRoot),
+      ("a root the install made lists for Users", isRight made && rootListed == UsersListRoot),
+      ("a root without the entry that lets Users list it is found not to be listed", rootClosed == UsersCannotListRoot),
+      ("a handover gives such a root the entry, rewriting that node alone, and a second handover changes nothing", fmap handedNodes upgraded == Right 1 && rootUpgraded == UsersListRoot && fmap handedNodes again == Right 0)
     ]
 
 -- | Give the directory a short 8.3 name, where the volume allows one to be
