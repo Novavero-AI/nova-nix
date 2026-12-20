@@ -11,7 +11,8 @@ name: Parity
 # directory, that it builds what upstream builds and refuses what upstream
 # refuses, that a build that fails exits with the status upstream's does,
 # that a collection reports the paths it deleted and the space it freed as
-# upstream's does, in upstream's units, that a profile nova-nix keeps goes
+# upstream's does, in upstream's units, and a delete of named paths ends
+# with the line upstream's ends with, that a profile nova-nix keeps goes
 # through the generations upstream's does, that an optimisation and a
 # collection leave the store's hard links as upstream's do, that upstream's
 # client reaches nova-nix's daemon at a socket path too long for a socket
@@ -280,9 +281,12 @@ jobs:
       # The same source paths, and then a derivation whose builder fails, in
       # a store of each, collected by both, which from 2.33.0 must report
       # the same paths deleted and the same space freed, in upstream's
-      # units.  Upstream runs as root, through sudo, in a store rooted in
-      # the scratch directory.  It reads nothing of the nixpkgs tree, so it
-      # runs whatever the evaluator cases found.
+      # units, and then named paths deleted by both, a rooted path that both
+      # refuse and the lock file the failed build left among them, which
+      # must end with the same line and the same outcome and say the same
+      # lines for the paths they delete.  Upstream runs as root, through
+      # sudo, in a store rooted in the scratch directory.  It reads nothing
+      # of the nixpkgs tree, so it runs whatever the evaluator cases found.
       - name: Garbage collection vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
@@ -333,9 +337,9 @@ jobs:
       # path deleted and the rest collected: after each step the two stores
       # must hold the same names in .links and give each file of each path
       # the same number of names, and from 2.33.0 say what the
-      # optimisation freed, what the links save and what the collection
-      # freed in the same words.  It reads nothing of the nixpkgs tree, so
-      # it runs whatever the evaluator cases found.
+      # optimisation freed, what the links save and what the delete and the
+      # collection freed in the same words.  It reads nothing of the nixpkgs
+      # tree, so it runs whatever the evaluator cases found.
       - name: The store's optimisation vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |

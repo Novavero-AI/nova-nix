@@ -2506,7 +2506,7 @@ testStoreImports = withTestShell $ \shell -> do
               second <- openDaemonStore testLogger dir
               traverse_ closeStore second
               collected <- collectGarbage direct Set.empty
-              deleted <- either (pure . Left) (\entry -> deleteStorePaths direct [entry] (\_ _ -> pure ())) besideEntry
+              deleted <- either (pure . Left) (\entry -> deleteStorePaths direct [entry] (\_ _ -> pure ()) (const (pure ()))) besideEntry
               standing <- (,) <$> isValid daemon beside <*> onDisk beside
               pure (fromLeft "a second daemon opened" second, collected, deleted, standing)
         outcome <-
@@ -4723,12 +4723,18 @@ testStoreDelete = do
             other -> Fail ("chain deletion failed: " <> T.pack (show other)),
         -- One call deletes in the order given under one live set: a
         -- referrer named first clears the way for the path it references,
-        -- each deletion is reported before the next begins, and the first
-        -- entry that cannot be deleted ends the call with the entries
-        -- after it untouched.  The referrer's hash sorts after its
-        -- reference's, so a call that reordered its arguments would fail
-        -- on the reference.
-        runTestM "a batch delete reports each deletion in argument order and stops at the first failure" $ do
+        -- each deletion is reported before the next begins, with the bytes
+        -- its tree held, and the first entry that cannot be deleted ends
+        -- the call with the entries after it untouched.  The referrer's
+        -- hash sorts after its reference's, so a call that reordered its
+        -- arguments would fail on the reference.  The lines said are
+        -- upstream's for a delete of named paths: the roots, the delete,
+        -- and each path deleted, under the store directory every store
+        -- path is computed under.  The delete ends by giving what it
+        -- counted, as upstream's ends with its summary of it, the refusal
+        -- included, once the collector lock is released, as upstream's
+        -- collector lets go of its lock before its summary is printed.
+        runTestM "a batch delete reports each deletion in argument order with the bytes it freed, says upstream's lines, stops at the first failure, and ends with what it counted" $ do
           let batchDep = StorePath (T.replicate 32 "l") "del-batch-dep"
               batchUser = StorePath (T.replicate 32 "m") "del-batch-user"
               batchAfter = StorePath (T.replicate 32 "p") "del-batch-after"
@@ -4745,28 +4751,110 @@ testStoreDelete = do
               PathRegistration batchAfter "sha256:ba" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow
             ]
           reports <- newIORef []
-          let report name removed = do
+          ended <- newIORef []
+          let ending results = do
+                -- A shared hold of the collector's lock is refused while
+                -- the delete holds it exclusively.
+                probe <- FileLock.tryLockFile (gcLockFilePath sd) FileLock.Shared
+                traverse_ FileLock.unlockFile probe
+                modifyIORef' ended ((results, isJust probe) :)
+              report name removed = do
                 stillValid <- mapM (isValid store) batchPaths
                 modifyIORef' reports ((storeEntryNameText name, removed, stillValid) :)
-          result <-
+          (result, said) <-
             either
-              (pure . Left)
-              (\names -> deleteStorePaths store names report)
+              (\refusal -> pure (Left refusal, []))
+              (\names -> withLogged store (\logging -> deleteStorePaths logging names report ending))
               (traverse storeEntryName [basenameOf batchUser, basenameOf batchDep, missing, basenameOf batchAfter])
           reported <- reverse <$> readIORef reports
+          endedWith <- readIORef ended
           afterKept <- (&&) <$> isValid store batchAfter <*> Dir.doesPathExist (storePathToFilePath sd batchAfter </> "data.txt")
           let expected =
-                [ (basenameOf batchUser, DeleteOutcome True True, [False, True, True]),
-                  (basenameOf batchDep, DeleteOutcome True True, [False, False, True])
+                [ (basenameOf batchUser, DeleteOutcome True True 5, [False, True, True]),
+                  (basenameOf batchDep, DeleteOutcome True True 5, [False, False, True])
+                ]
+              expectedSaid =
+                [ "finding garbage collector roots...",
+                  "deleting specified paths...",
+                  "deleting '" <> defaultStoreDirText <> "/" <> basenameOf batchUser <> "'",
+                  "deleting '" <> defaultStoreDirText <> "/" <> basenameOf batchDep <> "'"
                 ]
           pure $ case result of
             Left err
               | missing `T.isPrefixOf` err,
                 "not in this store" `T.isInfixOf` err,
                 reported == expected,
+                said == expectedSaid,
+                endedWith == [(GcResults (map (storePathToFilePath sd) [batchUser, batchDep]) 10, True)],
                 afterKept ->
                   Pass
-            other -> Fail ("wrong batch: " <> T.pack (show (other, reported, afterKept))),
+            other -> Fail ("wrong batch: " <> T.pack (show (other, reported, said, endedWith, afterKept))),
+        -- Upstream prints its summary from a guard around its collector's
+        -- call, so a delete an exception ends still gives what it counted,
+        -- the entry the exception came after counted with its bytes, before
+        -- the exception goes on, and the entries after it are untouched.
+        -- The exception is the report's, which this can make on every
+        -- system.  The entry's lock file, which was there before the
+        -- delete, goes with its row.
+        runTestM "a delete an exception ends gives what it counted before the exception goes on, and leaves the lock file of no path it unregistered" $ do
+          let thrown = StorePath (T.replicate 32 "q") "del-thrown-first"
+              untouched = StorePath (T.replicate 32 "r") "del-thrown-after"
+          for_ [thrown, untouched] $ \sp -> do
+            registerPath (stDB store) (PathRegistration sp "sha256:q" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
+            createDirectoryIfMissing True (storePathToFilePath sd sp)
+            TIO.writeFile (storePathToFilePath sd sp </> "data.txt") "thrown"
+          prepareLockDirectory sd
+          TIO.writeFile (pathLockFilePath sd thrown) ""
+          ended <- newIORef []
+          outcome <-
+            try
+              ( either
+                  (throwIO . userError . T.unpack)
+                  (\names -> deleteStorePaths store names (\_ _ -> throwIO (userError "the report fails")) (modifyIORef' ended . (:)))
+                  (traverse storeEntryName [basenameOf thrown, basenameOf untouched])
+              )
+          endedWith <- readIORef ended
+          standing <- traverse (isValid store) [thrown, untouched]
+          locksLeft <- traverse (Dir.doesPathExist . pathLockFilePath sd) [thrown, untouched]
+          void (deleteNamed store (basenameOf untouched))
+          pure $
+            assertEqual "the exception" (Left "user error (the report fails)") (either (\(failure :: IOException) -> Left (show failure)) Right outcome)
+              `andThen` assertEqual "what it counted" [GcResults [storePathToFilePath sd thrown] 6] endedWith
+              `andThen` assertEqual "valid" [False, True] standing
+              `andThen` assertEqual "the lock files left" [False, False] locksLeft,
+        -- On Windows a file another process holds open without sharing its
+        -- deletion refuses the removal's open of it at once, for sharing,
+        -- and the tree it is in cannot be moved aside while the file is
+        -- open, so the delete ends with the removal's failure, as
+        -- upstream's ends with its deletion's.  The path's row is gone and
+        -- its line said by then, so it counts, with none of its bytes, as
+        -- upstream counts a path from its line on, before the failure goes
+        -- on.
+        runTestM "a delete ended by a file another process holds open without sharing counts that path with none of its bytes before the failure goes on" $
+          if SI.os /= "mingw32"
+            then Pass <$ putStrLn "  SKIP  an open that shares nothing is Windows's"
+            else do
+              let freed = StorePath (T.replicate 32 "s") "del-held-before"
+                  held = StorePath (T.replicate 32 "v") "del-held-open"
+                  heldFile = storePathToFilePath sd held </> "data.txt"
+              for_ [freed, held] $ \sp -> do
+                registerPath (stDB store) (PathRegistration sp "sha256:h" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
+                createDirectoryIfMissing True (storePathToFilePath sd sp)
+                TIO.writeFile (storePathToFilePath sd sp </> "data.txt") "held"
+              ended <- newIORef []
+              outcome <-
+                try . withFileHeldOpen heldFile $
+                  either
+                    (pure . Left)
+                    (\names -> deleteStorePaths store names (\_ _ -> pure ()) (modifyIORef' ended . (:)))
+                    (traverse storeEntryName [basenameOf freed, basenameOf held])
+              endedWith <- readIORef ended
+              standing <- traverse (isValid store) [freed, held]
+              void (deleteNamed store (basenameOf held))
+              pure $
+                assertEqual "the file the removal failed on" (Left (Just heldFile)) (either (Left . ioeGetFileName) (const (Right ())) (outcome :: Either IOException (Either Text ())))
+                  `andThen` assertEqual "what it counted" [GcResults (map (storePathToFilePath sd) [freed, held]) 4] endedWith
+                  `andThen` assertEqual "valid" [False, False] standing,
         runTestM "a registered row without a tree deletes (repair case)" $ do
           let ghost = StorePath (T.replicate 32 "c") "del-ghost"
           registerPath (stDB store) (PathRegistration ghost "sha256:g" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
@@ -4807,7 +4895,7 @@ testStoreDelete = do
           let selfp = StorePath (T.replicate 32 "f") "del-self"
           registerPath (stDB store) (PathRegistration selfp "sha256:f" 1 Nothing [selfp] NotUltimate Set.empty Nothing RegisteredNow)
           outcome <- deleteNamed store (basenameOf selfp)
-          pure (assertEqual "self delete" (Right (DeleteOutcome True False)) outcome),
+          pure (assertEqual "self delete" (Right (DeleteOutcome True False 0)) outcome),
         runTestM "a target with neither row nor tree is an error" $ do
           outcome <- deleteNamed store (T.replicate 32 "9" <> "-del-nothing")
           pure $ case outcome of
@@ -4886,7 +4974,7 @@ testStoreDelete = do
                   T.replicate 32 "q" <> "-del\NULname"
                 ]
               deleteOne escapeStore form =
-                either (pure . Left) (\name -> deleteStorePaths escapeStore [name] (\_ _ -> pure ())) (storeEntryName form)
+                either (pure . Left) (\name -> deleteStorePaths escapeStore [name] (\_ _ -> pure ()) (const (pure ()))) (storeEntryName form)
               -- A delete's refusal, or what it did instead, so every form
               -- runs and the listings below see all that reached the disk.
               refusalOf delete = do

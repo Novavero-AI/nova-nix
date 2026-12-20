@@ -1912,7 +1912,7 @@ servedTests =
           Right (pair@(drvPath, _, _), devPath) -> do
             built <- withDaemonStore (servedConfig served) (servedConnector served) $ \ops ->
               soAddEvalObjects ops noObjects {eoDerivations = derivationMap [pair]} *> soBuild ops [(drvPath, Set.singleton "out")]
-            deleted <- either (pure . Left) (\name -> deleteStorePaths (servedStore served) [name] (\_ _ -> pure ())) (storeEntryName (spHash devPath <> "-" <> spName devPath))
+            deleted <- either (pure . Left) (\name -> deleteStorePaths (servedStore served) [name] (\_ _ -> pure ()) (const (pure ()))) (storeEntryName (spHash devPath <> "-" <> spName devPath))
             (checkedOut, checkedDev) <- withDaemonStore (servedConfig served) (servedConnector served) $ \ops ->
               (,) <$> soCheck ops drvPath ("out" :| []) <*> soCheck ops drvPath ("dev" :| [])
             pure $
@@ -1945,7 +1945,7 @@ servedTests =
             built <- withDaemonStore config (servedConnector served) $ \ops ->
               soAddEvalObjects ops noObjects {eoDerivations = derivationMap [pair]} *> soBuild ops [(drvPath, Set.singleton "out")]
             bothValid <- checkedBoth
-            deleted <- either (pure . Left) (\name -> deleteStorePaths (servedStore served) [name] (\_ _ -> pure ())) (storeEntryName (spHash devPath <> "-" <> spName devPath))
+            deleted <- either (pure . Left) (\name -> deleteStorePaths (servedStore served) [name] (\_ _ -> pure ()) (const (pure ()))) (storeEntryName (spHash devPath <> "-" <> spName devPath))
             devNotValid <- checkedBoth
             pure $
               assertEqual "built" (Right ()) built
