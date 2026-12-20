@@ -30,7 +30,10 @@ where
 
 import Control.Exception (Handler (..), IOException, bracket_, catches)
 import Control.Monad (unless, when)
-#if !defined(mingw32_HOST_OS)
+#if defined(mingw32_HOST_OS)
+import Control.Exception (bracket, catch)
+import Data.Bits ((.|.))
+#else
 import Data.Bits (testBit)
 #endif
 import qualified Data.ByteString as BS
@@ -41,7 +44,10 @@ import qualified System.Directory as Dir
 import qualified System.Directory.OsPath as OsDir
 import qualified System.Info
 import System.OsPath (OsPath, decodeFS, encodeFS)
-#if !defined(mingw32_HOST_OS)
+#if defined(mingw32_HOST_OS)
+import Nix.Store.Win32Path (win32FilePath)
+import System.Win32.File (closeHandle, createFile, fILE_ATTRIBUTE_NORMAL, fILE_SHARE_DELETE, fILE_SHARE_READ, fILE_SHARE_WRITE, oPEN_EXISTING)
+#else
 import System.Posix.Files (fileMode, getSymbolicLinkStatus)
 #endif
 
@@ -80,10 +86,28 @@ execStreamPath path = path ++ ":" ++ execStreamName
 -- platform keeps it in.  On Unix that is the owner-execute bit of the
 -- file's own mode, as upstream's dump reads it, not what this process may
 -- do, which root or an access control entry would answer otherwise;
--- the flag lands in NAR bytes, so a divergence moves a hash.
+-- the flag lands in NAR bytes, so a divergence moves a hash.  On Windows
+-- it is whether the file has the stream, asked of the system by the name
+-- 'markExecutable' writes the stream under, whatever the file is named.
 isExecutable :: FilePath -> IO Bool
 #if defined(mingw32_HOST_OS)
-isExecutable path = Dir.doesFileExist (execStreamPath path)
+-- The stream is opened by its name spelled as @base@ spells a path it
+-- opens, which the write goes through ('win32FilePath'), and is not asked
+-- of "System.Directory": that rebuilds a path from its components with
+-- @filepath@'s @joinPath@, which reads a component that starts with an
+-- ASCII letter and a colon as a drive and drops every component before
+-- it, so the stream of a file whose name is one ASCII letter would be
+-- looked for on a file of that name at the root of the drive.  No right
+-- to the stream's data is asked for, so an access list that refuses its
+-- reading does not stop the open; any open that fails, nothing having the
+-- name or the volume keeping no streams among the causes, reads as a file
+-- that is not executable, as the read answered before.
+isExecutable path =
+  bracket (open =<< win32FilePath (execStreamPath path)) closeHandle (const (pure True)) `catch` absent
+  where
+    open stream = createFile stream 0 (fILE_SHARE_READ .|. fILE_SHARE_WRITE .|. fILE_SHARE_DELETE) Nothing oPEN_EXISTING fILE_ATTRIBUTE_NORMAL Nothing
+    absent :: IOException -> IO Bool
+    absent _ = pure False
 #else
 isExecutable path = (`testBit` ownerExecuteBit) . fileMode <$> getSymbolicLinkStatus path
 #endif

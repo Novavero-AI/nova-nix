@@ -528,6 +528,26 @@ testExecBit = do
         pure $ case entry of
           NAR.NarDirectory [(_, NAR.NarDirectory [(_, NAR.NarRegular True _)])] -> Pass
           other -> Fail ("expected one marked child, got: " <> T.pack (show other)),
+      -- On Windows the mark is the stream after the file's name and a
+      -- colon, and a name of one letter with that colon is spelled like a
+      -- drive: a reader that rebuilds the path from its components takes
+      -- it for one and looks at the root of the drive.
+      runTestM "a file whose name is one letter reads back its exec mark, and its NAR carries it" $ do
+        dir <- freshExecBitDir "one-letter"
+        let marked = dir </> "f"
+            plain = dir </> "g"
+        BS.writeFile marked "#!x"
+        BS.writeFile plain "hello"
+        ExecBit.markExecutable marked
+        flags <- traverse ExecBit.isExecutable [marked, plain]
+        entry <- ExecBit.serialiseFromPath processCaseHack dir
+        forceRemoveIfExists dir
+        pure $
+          assertEqual "flags of (f, g)" [True, False] flags
+            `andThen` case entry of
+              NAR.NarDirectory entries ->
+                assertEqual "the NAR's flags" [("f", True), ("g", False)] [(n, e) | (n, NAR.NarRegular e _) <- entries]
+              other -> Fail ("expected a directory entry, got: " <> T.pack (show other)),
       -- Upstream's dump refuses an entry 64 levels below the root, the
       -- root at 0, before reading it, and no parser accepts its archive,
       -- so neither the walk nor a reader of what is on disk takes it.
