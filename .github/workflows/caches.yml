@@ -1,14 +1,15 @@
 name: Caches
 
-# The Actions caches CI and Parity restore, saved from main alone: each
-# OS's Cabal store, the Linux store with the dependencies' documentation,
-# the sdist build's store, the macOS GHC installation, the formatter binary
-# and the nixpkgs trees Parity reads.  A cache saved by a pull request's run
-# or a merge group's run is scoped to that ref, so no other run restores
-# it, and it counts against the repository's 10 GB, where GitHub evicts the
-# entries accessed longest ago to make room, main's among them.  This
-# workflow is what saves these caches, each where main lacks it, and those
-# workflows' jobs restore them, so that a run on any ref finds main's.
+# The Actions caches CI and Parity restore, saved from main alone: each OS's
+# Cabal store, the Linux store with the dependencies' documentation, the sdist
+# build's store, the macOS GHC installation, the formatter binary, the nixpkgs
+# trees Parity reads and the third-party notices CI's build job restores.  A
+# cache saved by a pull request's run or a merge group's run is scoped to that
+# ref, so no other run restores it, and it counts against the repository's
+# 10 GB, where GitHub evicts the entries accessed longest ago to make room,
+# main's among them.  This workflow is what saves these caches, each where
+# main lacks it, and those workflows' jobs restore them, so that a run on any
+# ref finds main's.
 #
 # Two workflows keep caches apart from these.  Scoreboard restores the
 # nixpkgs trees under the keys this workflow saves them with, and saves
@@ -19,16 +20,18 @@ name: Caches
 # A cache is keyed by what decides its contents: a Cabal store by the build
 # plan (.github/actions/cabal-store), the GHC installation by the runner
 # image and its version (.github/actions/macos-ghc), the formatter by its
-# version, a nixpkgs tree by its revision.  A job here asks for its key
-# without downloading, and on a miss restores the nearest cache, adds what
-# the key needs and saves it; the GHC installation, which setup here uses,
-# is restored whole.  It runs on a push to main that changes what
-# a key reads, this workflow included, where the GHC and ormolu versions are
-# spelled (test/Test/Ci.hs holds them to the other workflows'), as is the
-# haskell-actions/setup pin, whose bundled version list decides the cabal
-# "latest" resolves to; daily, for the Hackage index the sdist build
-# resolves against, for a new macOS image and for a cache GitHub evicted;
-# and when dispatched.
+# version, a nixpkgs tree by its revision, the notices by the install plan,
+# the generator and its texts (.github/actions/third-party-notices).  A job
+# here asks for its key without downloading, and on a miss restores the
+# nearest cache, adds what the key needs and saves it; the GHC installation,
+# which setup here uses, is restored whole, and the notices, which no other
+# plan's can stand in for, are restored by their key alone.  It runs on a
+# push to main that changes what a key reads, this workflow included, where
+# the GHC and ormolu versions are spelled (test/Test/Ci.hs holds them to the
+# other workflows'), as is the haskell-actions/setup pin, whose bundled
+# version list decides the cabal "latest" resolves to; daily, for the
+# Hackage index the sdist build resolves against, for a new macOS image and
+# for a cache GitHub evicted; and when dispatched.
 on:
   push:
     branches: [main]
@@ -37,6 +40,10 @@ on:
       - cabal.project
       - .github/actions/cabal-store/action.yml
       - .github/actions/macos-ghc/action.yml
+      - .github/actions/third-party-notices/action.yml
+      - .github/executables/stage.sh
+      - .github/executables/third-party-notices.sh
+      - .github/executables/third-party/**
       - .github/workflows/caches.yml
       - .github/workflows/parity.yml
   schedule:
@@ -275,6 +282,44 @@ jobs:
         with:
           path: ${{ steps.setup.outputs.cabal-store }}
           key: ${{ steps.lookup.outputs.key }}
+
+  # The notices a release archive carries, made as ci.yml's build job makes
+  # them, from the plan stage.sh's cabal install writes: planned here
+  # without building, since the plan is written before anything is built.
+  # test/Test/Ci.hs holds the command's arguments to stage.sh's, besides
+  # those that only install.  The generator needs GHC and its package
+  # database, so setup runs here as in the Cabal store job, and on macOS
+  # from the GHC installation that job saves.
+  notices:
+    name: Third-party notices (${{ matrix.os }})
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Restore the GHC installation (macOS)
+        if: runner.os == 'macOS'
+        uses: ./.github/actions/macos-ghc
+        with:
+          ghc-version: "9.14.1"
+
+      - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
+        with:
+          ghc-version: "9.14.1"
+          cabal-version: "latest"
+
+      - name: Plan the install
+        run: cabal install exe:nova-nix exe:nova-nix-sandbox --dry-run
+
+      - name: Make and save the third-party notices
+        uses: ./.github/actions/third-party-notices
+        with:
+          save: "true"
 
   # The formatter Ormolu runs, built from Hackage as that job builds it on
   # a miss; the version is the one ci.yml's Ormolu job pins.
