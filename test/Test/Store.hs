@@ -2927,8 +2927,9 @@ testParseStorePath = do
 -- the refusal's words.  On Windows a new store's directories, the
 -- parents made for them and a build directory are read back through the
 -- API: protected, with nothing inherited, and granting what
--- install-nova-nix grants on @C:\\nix@, that less Users' entry, or the
--- user alone, so no entry names Authenticated Users or Everyone.  A
+-- install-nova-nix grants on @C:\\nix@, with Users' entry on a parent
+-- applying to it alone, or the user alone, so no entry names
+-- Authenticated Users or Everyone.  A
 -- store nova-nix made opens again, and one whose parent another account
 -- owns, or whose parent's DACL lets another account change it, is
 -- refused naming that parent.
@@ -2961,9 +2962,10 @@ testStoreAccessIO = do
       intendedEntries user access = case access of
         StoreAccess -> trustedEntries user <> [sddlEntry "0x1200a9" "S-1-5-32-545"]
         StateAccess -> trustedEntries user <> [sddlEntry "0x1200a9" "S-1-5-32-545"]
-        ParentAccess -> trustedEntries user
+        RootAccess -> trustedEntries user <> [["A", "", "0x1200a9", "", "", "S-1-5-32-545"]]
+        PoolAccess -> trustedEntries user
         OwnerAccess -> [sddlEntry "0x1f01ff" user]
-      everyAccess = [StoreAccess, StateAccess, ParentAccess, OwnerAccess]
+      everyAccess = [StoreAccess, StateAccess, RootAccess, PoolAccess, OwnerAccess]
       -- Every access renders the accepted SID as the trustee of exactly
       -- the entries it intends, and nothing else.
       rendersIntended user sid =
@@ -3003,6 +3005,8 @@ testStoreAccessIO = do
         [allow user fullControl | user /= localSystem]
           <> [allow localSystem fullControl, allow "S-1-5-32-544" fullControl]
       storeEntries user = parentEntries user <> [allow "S-1-5-32-545" readAndExecute]
+      -- A parent lets Users list it and passes that to nothing it holds.
+      rootEntries user = parentEntries user <> [DaclEntry 0 0 readAndExecute (Just "S-1-5-32-545")]
       -- Entries compare as a set: their order grants nothing.
       carries label expected path = do
         dacl <- entryDacl path
@@ -3117,7 +3121,7 @@ testStoreAccessIO = do
       decision owner entries = do
         user <- sidFromText someUser
         security <- DirSecurity <$> traverse sidFromText owner <*> traverse sequenceA entries
-        pure (securityDistrust (singleUser user) ParentAccess security)
+        pure (securityDistrust (singleUser user) RootAccess security)
       decides label owner entries expected =
         runTest label (fromMaybe (Fail "a SID in the case is not one") (assertEqual label <$> expected <*> decision owner entries))
       -- The decision for a directory of the access given, with someUser
@@ -3249,11 +3253,16 @@ testStoreAccessIO = do
           "SDDL"
           "D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)(A;OICI;0x1200a9;;;S-1-5-32-545)"
           (sddlFor someUser StoreAccess),
-      runTest "a parent made for a store has a protected DACL with full control for the user, SYSTEM and Administrators alone, passed down" $
+      runTest "a parent made for a store has a protected DACL with full control for the user, SYSTEM and Administrators, passed down, and read and execute for Users on the parent alone" $
+        assertEqual
+          "SDDL"
+          "D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)(A;;0x1200a9;;;S-1-5-32-545)"
+          (sddlFor someUser RootAccess),
+      runTest "the directory of the build accounts' pool has a protected DACL with full control for the user, SYSTEM and Administrators alone, passed down" $
         assertEqual
           "SDDL"
           "D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)"
-          (sddlFor someUser ParentAccess),
+          (sddlFor someUser PoolAccess),
       runTest "a store directory's DACL names SYSTEM once when nova-nix runs as SYSTEM" $
         assertEqual
           "SDDL"
@@ -3297,10 +3306,10 @@ testStoreAccessIO = do
       runTest "the Low label is on a store's directory alone, and only where there is a build accounts' group, and on no other directory" $
         withBuilders $ \accounts ->
           let labelled = T.isInfixOf "S:(ML;;NW;;;LW)"
-           in assertEqual "with the group" [True, False, False, False] [labelled (accessSddl accounts access) | access <- everyAccess]
+           in assertEqual "with the group" [True, False, False, False, False] [labelled (accessSddl accounts access) | access <- everyAccess]
                 `andThen` assertEqual
                   "without it"
-                  [False, False, False, False]
+                  [False, False, False, False, False]
                   [labelled (accessSddl accounts {saBuilders = []} access) | access <- everyAccess],
       -- A user's own store on a machine that has the group, because the
       -- service is installed, is as a single-user store's always is: no
@@ -3416,8 +3425,8 @@ testStoreAccessIO = do
         fresh "new" $
           bracket (openStore testLogger (StoreDir (scratch "new" </> "nix" </> "store"))) closeStore $ \store -> do
             let root = unStoreDir (stDir store)
-            outer <- carries "the outer parent" (parentEntries user) (scratch "new")
-            inner <- carries "the inner parent" (parentEntries user) (scratch "new" </> "nix")
+            outer <- carries "the outer parent" (rootEntries user) (scratch "new")
+            inner <- carries "the inner parent" (rootEntries user) (scratch "new" </> "nix")
             storeDir <- carries "the store directory" (storeEntries user) root
             stateDir <- carries "the state directory" (storeEntries user) (root </> metaDirName)
             pure (outer `andThen` inner `andThen` storeDir `andThen` stateDir),
@@ -3454,18 +3463,18 @@ testStoreAccessIO = do
           pure $
             assertEqual "protected before the open" (Just False) (daclProtected <$> before)
               `andThen` assertEqual "the DACL after the open" before after,
-      runTest "the directories down to a store are those below its volume root, outermost first, the store's made with StoreAccess and its parents with ParentAccess" $
-        assertEqual "the default store" [("C:\\nix", ParentAccess), ("C:\\nix\\store", StoreAccess)] (storeDirectories "C:\\nix\\store")
+      runTest "the directories down to a store are those below its volume root, outermost first, the store's made with StoreAccess and its parents with RootAccess" $
+        assertEqual "the default store" [("C:\\nix", RootAccess), ("C:\\nix\\store", StoreAccess)] (storeDirectories "C:\\nix\\store")
           `andThen` assertEqual
             "a store further down"
-            [("D:\\a", ParentAccess), ("D:\\a\\_temp", ParentAccess), ("D:\\a\\_temp\\store", StoreAccess)]
+            [("D:\\a", RootAccess), ("D:\\a\\_temp", RootAccess), ("D:\\a\\_temp\\store", StoreAccess)]
             (storeDirectories "D:\\a\\_temp\\store")
           `andThen` assertEqual "a store at a drive root" [] (storeDirectories "E:\\")
-          `andThen` assertEqual "a trailing separator" [("C:\\nix", ParentAccess), ("C:\\nix\\store", StoreAccess)] (storeDirectories "C:\\nix\\store\\"),
+          `andThen` assertEqual "a trailing separator" [("C:\\nix", RootAccess), ("C:\\nix\\store", StoreAccess)] (storeDirectories "C:\\nix\\store\\"),
       runTest "the directories a store's open checks are those down to the store, then its state directory, made with StateAccess" $
         assertEqual
           "the default store"
-          [("C:\\nix", ParentAccess), ("C:\\nix\\store", StoreAccess), ("C:\\nix\\store\\.nova-nix", StateAccess)]
+          [("C:\\nix", RootAccess), ("C:\\nix\\store", StoreAccess), ("C:\\nix\\store\\.nova-nix", StateAccess)]
           (stateDirectories "C:\\nix\\store\\.nova-nix")
           `andThen` assertEqual "a store at a drive root" [("E:\\.nova-nix", StateAccess)] (stateDirectories "E:\\.nova-nix"),
       decides "install-nova-nix's DACL, on a directory the user owns, is trusted with a store" (Just someUser) (Just installerEntries) accepted,
@@ -3535,7 +3544,7 @@ testStoreAccessIO = do
         fromMaybe (Fail "not a SID") $ do
           user <- sidFromText "S-1-0x123456789abc-1"
           spelled <- sidFromText "S-1-0x123456789ABC-1"
-          pure (assertEqual "the decision" Nothing (securityDistrust (singleUser user) ParentAccess (DirSecurity (Just spelled) (Just [AllowEntry passedDownFlags fullControl spelled])))),
+          pure (assertEqual "the decision" Nothing (securityDistrust (singleUser user) RootAccess (DirSecurity (Just spelled) (Just [AllowEntry passedDownFlags fullControl spelled])))),
       -- What nova-nix creates a directory with, read back from the SDDL
       -- it writes.
       runTestM "a directory nova-nix creates, owned by the user, is trusted with a store, for every user and access, with a build accounts' group or none" $
@@ -3594,14 +3603,14 @@ testStoreAccessIO = do
           user <- sidFromText someUser
           grantee <- sidFromText creatorOwner
           -- OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERIT_ONLY_ACE
-          pure (assertEqual "the decision" (Just (WritableBy grantee)) (descriptorDistrust (singleUser user) ParentAccess (ownedByUser [common 0x0 0x0B 0x10000000 creatorOwnerBytes BS.empty]))),
+          pure (assertEqual "the decision" (Just (WritableBy grantee)) (descriptorDistrust (singleUser user) RootAccess (ownedByUser [common 0x0 0x0B 0x10000000 creatorOwnerBytes BS.empty]))),
       runTest "a null DACL, a descriptor that says it has no DACL, and one with no owner are refused" $
         fromMaybe (Fail "not a SID") $ do
           user <- sidFromText someUser
           pure $
-            assertEqual "a null DACL" (Just NoDacl) (descriptorDistrust (singleUser user) ParentAccess (descriptorOf (Just userBytes) (Just Nothing)))
-              `andThen` assertEqual "no DACL" (Just NoDacl) (descriptorDistrust (singleUser user) ParentAccess (descriptorOf (Just userBytes) Nothing))
-              `andThen` assertEqual "no owner" (Just (OwnedBy Nothing)) (descriptorDistrust (singleUser user) ParentAccess (descriptorOf Nothing (Just (Just (aclOf []))))),
+            assertEqual "a null DACL" (Just NoDacl) (descriptorDistrust (singleUser user) RootAccess (descriptorOf (Just userBytes) (Just Nothing)))
+              `andThen` assertEqual "no DACL" (Just NoDacl) (descriptorDistrust (singleUser user) RootAccess (descriptorOf (Just userBytes) Nothing))
+              `andThen` assertEqual "no owner" (Just (OwnedBy Nothing)) (descriptorDistrust (singleUser user) RootAccess (descriptorOf Nothing (Just (Just (aclOf []))))),
       runTest "an allow entry of every kind is read with its kind, past a callback's data and an object entry's GUIDs, and a compound entry with both its accounts" $
         fromMaybe (Fail "not a SID") $ do
           user <- sidFromText someUser
@@ -3643,7 +3652,7 @@ testStoreAccessIO = do
               restricting = [0x1, 0x2, 0x3, 0xA, 0xD, 0xE, 0x6, 0x7, 0x8, 0xC, 0xF, 0x10]
           pure $
             assertEqual "the entries" (Just (DirSecurity (Just user) (Just (map (const (OtherEntry 0x0 grantee)) restricting)))) (parseSecurityDescriptor (ownedByUser (map granting restricting)))
-              `andThen` assertEqual "a mandatory label" (Just UnreadableEntry) (descriptorDistrust (singleUser user) ParentAccess (ownedByUser [common 0x11 0x0 0x1 authenticatedBytes BS.empty])),
+              `andThen` assertEqual "a mandatory label" (Just UnreadableEntry) (descriptorDistrust (singleUser user) RootAccess (ownedByUser [common 0x11 0x0 0x1 authenticatedBytes BS.empty])),
       runTest "bytes that are not a security descriptor are refused as unreadable" $
         fromMaybe (Fail "not a SID") $ do
           user <- sidFromText someUser
@@ -3660,7 +3669,7 @@ testStoreAccessIO = do
                   ("a SID of another revision", setByte 20 2 fixture),
                   ("a SID of sixteen subauthorities", descriptorOf (Just (BS.pack [1, 16, 0, 0, 0, 0, 0, 5] <> foldMap le32 (replicate 16 1))) Nothing)
                 ]
-          pure (foldr (\(name, bytes) rest -> assertEqual name (Just UnreadableDescriptor) (descriptorDistrust (singleUser user) ParentAccess bytes) `andThen` rest) Pass malformed),
+          pure (foldr (\(name, bytes) rest -> assertEqual name (Just UnreadableDescriptor) (descriptorDistrust (singleUser user) RootAccess bytes) `andThen` rest) Pass malformed),
       runTestM "a descriptor is read back as it was laid out, and no part of it cut short is read" $
         property $
           QC.forAll ((,) <$> QC.oneof [pure Nothing, Just <$> genSid] <*> genDacl) $ \spec -> case encodedDescriptor spec of
@@ -3767,8 +3776,8 @@ testStoreAccessIO = do
         fresh "eval-first" $ do
           let root = scratch "eval-first" </> "nix" </> "store"
           written <- evalNixIOStore (StoreDir root) tmpBase "builtins.toFile \"written\" \"by an evaluation\""
-          outer <- carries "the outer parent" (parentEntries user) (scratch "eval-first")
-          inner <- carries "the inner parent" (parentEntries user) (scratch "eval-first" </> "nix")
+          outer <- carries "the outer parent" (rootEntries user) (scratch "eval-first")
+          inner <- carries "the inner parent" (rootEntries user) (scratch "eval-first" </> "nix")
           storeDir <- carries "the store directory" (storeEntries user) root
           stateMade <- doesDirectoryExist (root </> metaDirName)
           pure $

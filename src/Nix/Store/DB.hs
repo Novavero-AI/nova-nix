@@ -302,7 +302,7 @@ openStoreDB dir = do
 -- 'Nix.Store.Access.StoreAccess' says, the metadata and links directories
 -- to whom 'Nix.Store.Access.StateAccess' says, so no build account can
 -- add a name to the links, and a parent this creates to whom
--- 'Nix.Store.Access.ParentAccess' says.  A directory already there keeps
+-- 'Nix.Store.Access.RootAccess' says.  A directory already there keeps
 -- the access it has, and on Windows one another account could change is
 -- refused before anything is created in it.  Upstream's local store makes
 -- its links directory as it opens, whether or not anything is linked.

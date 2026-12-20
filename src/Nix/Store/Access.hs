@@ -7,11 +7,12 @@
 -- A store's directory and its state directory are readable by every
 -- user and changeable only by the user nova-nix runs as and the
 -- system's administrators ('StoreAccess', 'StateAccess').  A directory created on the
--- way to a store, @C:\\nix@ when the installer has not made it, is
--- theirs alone on Windows, and on POSIX as open as a store's directory
--- ('ParentAccess'); a build directory is that user's alone ('OwnerAccess');
--- and a lock file is the user's, SYSTEM's and the administrators' alone
--- ('createTrustedFile').
+-- way to a store, @C:\\nix@ for the platform's store, is changeable by them
+-- alone on Windows and listable by every user, and on POSIX as open as a
+-- store's directory ('RootAccess'); the directory of the build accounts' pool
+-- is theirs alone ('PoolAccess'); a build directory
+-- is that user's alone ('OwnerAccess'); and a lock file is the user's,
+-- SYSTEM's and the administrators' alone ('createTrustedFile').
 --
 -- == POSIX
 --
@@ -40,14 +41,16 @@
 --
 -- A store's directories grant full control to the user nova-nix runs
 -- as, SYSTEM and Administrators, and read and execute to Users, naming
--- the user once when it is SYSTEM: the protected DACL install-nova-nix's
--- @install.ps1@ sets on @C:\\nix@, with the same rights, inheritance and
--- principals.  The installer sets it on @C:\\nix@, which the store then
--- inherits; nova-nix sets it on each store directory it creates, since a
--- store can be wherever @--store@ names.  A build directory grants full
--- control to that user alone.  The user is the process token's, as the
--- installer's @WindowsIdentity.GetCurrent().User@ is, and neither sets
--- the owner, which stays the token's default.
+-- the user once when it is SYSTEM, each entry inherited by what the
+-- directory holds.  nova-nix sets that protected DACL on each store directory
+-- it creates, since a store can be wherever @--store@ names.  A build
+-- directory grants full control to that user alone.  The user is the process
+-- token's, and the owner stays the token's default.  install-nova-nix's
+-- @install.ps1@ gives @C:\\nix@ a protected DACL that grants the same
+-- accounts the same rights, inherited by what the directory holds
+-- (ContainerInherit and ObjectInherit), and writes it again on a @C:\\nix@
+-- whose DACL differs, once it has checked that no account but those owns or
+-- can change what the directory holds.
 --
 -- == Build accounts
 --
@@ -80,12 +83,19 @@
 -- runs.
 --
 -- A parent created on the way to a store grants full control to the
--- user, SYSTEM and Administrators and nothing to other users, so no
--- other user can rename it and put a store of their own in its place,
--- and nothing it holds is opened to other users unless it says so
--- itself.  The installer accepts such a @C:\\nix@, whose every entry
--- names an account it trusts, and gives it its own DACL, which adds read
--- and execute for Users.
+-- user, SYSTEM and Administrators, passed down, and read and execute to
+-- Users on the directory itself alone.  No other user can then rename it
+-- and put a store of their own in its place, nothing it holds is opened to
+-- other users unless it says so itself, and every user can list it, which
+-- the programs of a build need: the C runtime they link finds a directory
+-- for @stat@ by listing its parent, which fails where the caller cannot list
+-- the parent.  @nova-nix daemon install@ accepts a @C:\\nix@ none of whose
+-- entries grants an account it does not trust a right that changes it, and
+-- gives it its own DACL, which has that entry for Users where it had none.
+-- Every directory above the root, the volume's root included, must let a
+-- group every build account's token holds (Everyone, Authenticated Users or
+-- Users) list it as well, since a path is looked up by listing each
+-- directory on the way to it ('unlistableDirectory').
 --
 -- nova-nix changes the list of a directory that already exists in one
 -- place, the store's directory, which @nova-nix daemon install@ gives the
@@ -178,9 +188,11 @@
 -- starts.  Each directory is made by one call that gives it its owner,
 -- Administrators, and its protected list ('madeDirectorySddl'), so that it
 -- never exists with any other, and those are what a handover leaves on a
--- directory the user who installs made.  The root holds the store's
--- directory alone, since a handover changes all it holds
--- ('rootForeignEntry').  What is missing is made before anything that is
+-- directory the user who installs made.  A root that is there, and is not
+-- the store's directory, is given the entry that lets Users list it where it
+-- has none, as the root a handover makes has it ('rootHandoverResult').  The
+-- root holds the store's directory alone, since a handover changes all it
+-- holds ('rootForeignEntry').  What is missing is made before anything that is
 -- there is handed over, so that a name that something takes between the
 -- check and the write fails the install before any node has changed.  No
 -- directory above the root is made or written.
@@ -380,6 +392,13 @@ module Nix.Store.Access
     handoverFor,
     handoverUserRefusal,
     handoverEntries,
+    rootHandoverResult,
+    rootHandoverSddl,
+    RootListing (..),
+    storeRootListing,
+    rootListingGap,
+    unlistableDirectory,
+    unlistableRefusal,
     entryMayName,
     entryInherited,
     handoverResult,
@@ -626,10 +645,18 @@ data DirAccess
     -- SYSTEM and Administrators, and passing that down to all it holds: a
     -- store's state directory.
     StateAccess
+  | -- | On Windows changeable by the user nova-nix runs as, SYSTEM and
+    -- Administrators alone, and listable by Users: the store's root and a
+    -- directory created above it on the way to a store.  The programs of a
+    -- build find a directory for @stat@ by listing its parent, so Users
+    -- hold read and execute on each of these directories themselves,
+    -- passed down to nothing.  On POSIX the mode of a store's directory.
+    RootAccess
   | -- | On Windows readable and changeable by the user nova-nix runs as,
     -- SYSTEM and Administrators alone, and on POSIX the mode of a store's
-    -- directory: a directory created on the way to a store.
-    ParentAccess
+    -- directory: a directory no other account may list, the build
+    -- accounts' pool.
+    PoolAccess
   | -- | The user nova-nix runs as alone: a build directory.
     OwnerAccess
   deriving (Eq, Show)
@@ -687,7 +714,7 @@ data SlotIdentity = SlotIdentity
 -- 'System.IO.Error.isAlreadyExistsError' exception when anything already
 -- answers to the name, a symlink included, which is not followed.  Its
 -- parent must exist.  On POSIX its mode is 0777 for 'StoreAccess',
--- 'StateAccess' and 'ParentAccess' and 0700 for 'OwnerAccess', each
+-- 'StateAccess', 'RootAccess' and 'PoolAccess' and 0700 for 'OwnerAccess', each
 -- narrowed by the umask; on Windows it is created with the protected DACL
 -- 'accessSddl' describes for the t'StoreAccounts' of this machine.
 createDirectoryWith :: DirAccess -> FilePath -> IO ()
@@ -699,7 +726,8 @@ createDirectoryWith access path = do
 createDirectoryWith access path = Posix.createDirectory path $ case access of
   StoreAccess -> accessModes
   StateAccess -> accessModes
-  ParentAccess -> accessModes
+  RootAccess -> accessModes
+  PoolAccess -> accessModes
   OwnerAccess -> ownerModes
 #endif
 
@@ -793,7 +821,7 @@ data ValidNode
 -- the state directory, for what is written into a store before it is
 -- opened.  On POSIX that is all it does.  On Windows the store's
 -- directory is open to whom 'StoreAccess' says and each parent to whom
--- 'ParentAccess' says, and one already there is refused as
+-- 'RootAccess' says, and one already there is refused as
 -- 'createStateDirectory' refuses one.
 createStoreDirectory :: FilePath -> IO ()
 #if defined(mingw32_HOST_OS)
@@ -1242,12 +1270,12 @@ tokenUserSid =
 -- | The directories down to a store's directory, given its full path on
 -- Windows, outermost first, each with the access it is created with
 -- where it is missing: the store's directory with 'StoreAccess', and
--- each parent of it with 'ParentAccess'.  The volume root, the drive
+-- each parent of it with 'RootAccess'.  The volume root, the drive
 -- 'System.FilePath.Windows.splitDrive' gives, is never among them (the
 -- module header says why), so a store at a drive root has none.  It
 -- follows Windows' path rules on every platform.
 storeDirectories :: FilePath -> [(FilePath, DirAccess)]
-storeDirectories storeDir = reverse (zip (reverse below) (StoreAccess : repeat ParentAccess))
+storeDirectories storeDir = reverse (zip (reverse below) (StoreAccess : repeat RootAccess))
   where
     (root, rest) = Windows.splitDrive storeDir
     below = map (root Windows.</>) (scanl1 (Windows.</>) (Windows.splitDirectories rest))
@@ -1935,13 +1963,104 @@ groupEntriesOf handover = filter (\entry -> namesDropped handover entry && not (
 -- A reason, to follow the node's path, where the node cannot be carried
 -- over.
 handoverSddl :: Handover -> DirSecurity -> Either String (Maybe Text)
-handoverSddl handover security@(DirSecurity owner _) = handoverResult handover security >>= traverse descriptor
+handoverSddl handover security = handoverResult handover security >>= traverse (resultSddl security)
+
+-- | What a handover leaves on the store's root: what 'handoverResult' says
+-- of any node and, where no entry of the root lets Users list it, the entry
+-- 'RootAccess' grants them, as the root an install makes has it from its
+-- first moment.  Without it the programs of a build cannot resolve a path
+-- below the root.
+-- A root that has to be rewritten for it and holds an entry that is no plain
+-- allow entry is refused, as any node the handover would have to rewrite is.
+-- It is the result for the root of a handover to the service alone: a hand
+-- back leaves the entry where it is, as it leaves every entry that names
+-- neither account.
+rootHandoverResult :: Handover -> DirSecurity -> Either String (Maybe DirSecurity)
+rootHandoverResult handover security = do
+  swapped <- handoverResult handover security
+  let carried = fromMaybe security swapped
+  case dsDacl carried of
+    Just entries
+      | not (listsDirectory entries) -> do
+          kept <- maybe (Left uncarriableNode) Right (handoverEntries handover entries)
+          Right (Just carried {dsDacl = Just (kept <> [grantEntry rootListing])})
+    _ -> Right swapped
+
+-- | 'handoverSddl' for the store's root, which 'rootHandoverResult' leaves
+-- as it says.
+rootHandoverSddl :: Handover -> DirSecurity -> Either String (Maybe Text)
+rootHandoverSddl handover security = rootHandoverResult handover security >>= traverse (resultSddl security)
+
+-- | What a running service lacks where Users cannot list the root of its
+-- store, given the store's directory and what 'storeRootListing' found, or
+-- 'Nothing' where they can.  A service whose install gave the root no entry
+-- for Users has such a root, and @nova-nix daemon install@ gives it the
+-- entry.
+rootListingGap :: FilePath -> RootListing -> Maybe Text
+rootListingGap store listing = case (listing, handoverLayout store) of
+  (UsersListRoot, _) -> Nothing
+  (UsersCannotListRoot, root) -> Just ("Users cannot list " <> T.pack (maybe store hlRoot root) <> ", the root of the store " <> T.pack store <> ", so the programs of a build cannot resolve a path below it; run nova-nix daemon install again, which gives Users read and execute on it")
+
+-- | Whether an access list lets Users list the directory it is on: an allow
+-- entry for Users that grants read and execute and applies to the directory
+-- itself, which an entry that is only inherited by what it holds does not,
+-- and no deny entry for Users that applies to it.
+listsDirectory :: [AclEntry] -> Bool
+listsDirectory = listsFor [usersSid]
+
+-- | Whether an access list lets the accounts that hold the groups list the
+-- directory it is on: an allow entry for one of the groups that grants read
+-- and execute and applies to the directory itself, and no deny entry that
+-- applies to it and names one of them.  A deny entry is read as denying
+-- listing whatever rights it names, since the entry keeps none, so that a
+-- directory is never taken as listable on the strength of an allow entry
+-- that a deny entry of the same account may override.
+listsFor :: [Sid] -> [AclEntry] -> Bool
+listsFor groups entries = any allowsListing entries && not (any deniesListing entries)
   where
-    descriptor (DirSecurity _ Nothing) = Left noDaclNode
-    descriptor (DirSecurity newOwner (Just entries)) = case traverse entrySddl entries of
-      Just grants -> Right (ownerSddl newOwner <> protectedDacl <> mconcat grants)
-      Nothing -> Left uncarriableNode
-    ownerSddl newOwner
+    allowsListing entry = case entry of
+      AllowEntry flags rights sid -> sid `elem` groups && rights .&. readAndExecute == readAndExecute && flags .&. inheritOnlyAce == 0
+      _ -> False
+    deniesListing entry = case entry of
+      OtherEntry flags sid -> sid `elem` groups && flags .&. inheritOnlyAce == 0
+      _ -> False
+
+-- | The groups the token of every build account holds: Everyone,
+-- Authenticated Users and Users.  A directory that lets one of them list it
+-- can be listed by a build's programs.
+buildAccountGroups :: [Sid]
+buildAccountGroups = [everyoneSid, authenticatedUsersSid, usersSid]
+
+-- | Whether the build accounts can list a directory whose security is given:
+-- one with no access list lets every account, and one with a list does where
+-- an entry lets one of 'buildAccountGroups' list it.
+listableByBuildAccounts :: DirSecurity -> Bool
+listableByBuildAccounts security = maybe True (listsFor buildAccountGroups) (dsDacl security)
+
+-- | The first of the directories, each given with its security, that the
+-- build accounts cannot list ('listableByBuildAccounts'), which a build's
+-- programs need of every directory on the way to a path in the store: they
+-- find a directory by listing the one above it.
+unlistableDirectory :: [(FilePath, DirSecurity)] -> Maybe FilePath
+unlistableDirectory = fmap fst . find (not . listableByBuildAccounts . snd)
+
+-- | The refusal of a store whose directory above the root, given first, the
+-- build accounts cannot list, naming the root it is above and what to do.
+unlistableRefusal :: FilePath -> FilePath -> String
+unlistableRefusal dir root =
+  dir <> " grants Everyone, Authenticated Users and Users no right to list it, and it is above " <> root <> ", which the service is to keep: the programs of a build find each directory on the way to a path in the store by listing the one above it, so no build could resolve a path there; give Users read and execute on it, keeping it changeable by administrators alone"
+
+-- | The security descriptor, in SDDL, of a node's result once it is handed
+-- over, given the security it had: its DACL, protected, and its owner only
+-- where that changes.  A reason where the DACL is missing or holds an entry
+-- that is no plain allow entry.
+resultSddl :: DirSecurity -> DirSecurity -> Either String Text
+resultSddl _ (DirSecurity _ Nothing) = Left noDaclNode
+resultSddl (DirSecurity owner _) (DirSecurity newOwner (Just entries)) = case traverse entrySddl entries of
+  Just grants -> Right (ownerSddl <> protectedDacl <> mconcat grants)
+  Nothing -> Left uncarriableNode
+  where
+    ownerSddl
       | newOwner /= owner = maybe "" (("O:" <>) . sidText) newOwner
       | otherwise = ""
 
@@ -2098,14 +2217,14 @@ storeMaking layout state exists
 -- | The directories an install makes for a store of this layout and this
 -- state directory, as 'storeMaking' says, each with the access it is
 -- made with, outermost first: the root, only where it is not the store's
--- directory, with 'ParentAccess'; the store's directory with 'StoreAccess';
+-- directory, with 'RootAccess'; the store's directory with 'StoreAccess';
 -- and the state directory with 'StateAccess'.
 madeDirectories :: HandoverLayout -> FilePath -> StoreMaking -> [(FilePath, DirAccess)]
 madeDirectories layout state making = case making of
   MakesNone -> []
   MakesState -> [stateEntry]
   MakesStore -> [storeEntry, stateEntry]
-  MakesRoot -> [(hlRoot layout, ParentAccess) | hlRoot layout /= hlStore layout] <> [storeEntry, stateEntry]
+  MakesRoot -> [(hlRoot layout, RootAccess) | hlRoot layout /= hlStore layout] <> [storeEntry, stateEntry]
   where
     storeEntry = (hlStore layout, StoreAccess)
     stateEntry = (state, StateAccess)
@@ -2446,12 +2565,37 @@ data GiveBack = GiveBack
 -- given.
 longStorePath :: FilePath -> IO (Either String FilePath)
 
+-- | Whether Users can list the root of a store.
+data RootListing
+  = -- | An entry of the root's access list lets Users list it ('listsDirectory'),
+    -- or the root has no access list.
+    UsersListRoot
+  | -- | No entry does, or the root cannot be found or read.
+    UsersCannotListRoot
+  deriving (Eq, Show)
+
+-- | Whether Users can list the root of the store whose directory is given,
+-- full: the directory that holds it, which a handover to the service leaves
+-- with the entry that lets Users list it ('rootHandoverResult'), or the
+-- store's directory itself where that is in a drive's root.  The root's access
+-- list is read as Windows keeps it, inherited entries included.  On POSIX
+-- every store's directory is open as its mode says, and Users can.
+storeRootListing :: FilePath -> IO RootListing
+
 #if defined(mingw32_HOST_OS)
 
 longStorePath path = either (Left . failed) Right <$> try (spelledAs volumeName path)
   where
     failed :: IOException -> String
     failed problem = "the names of the directories of " <> path <> " cannot be read: " <> displayException problem
+
+storeRootListing store = case handoverLayout store of
+  Nothing -> pure UsersCannotListRoot
+  Just layout -> maybe UsersCannotListRoot listingOf . (>>= parseSecurityDescriptor) <$> entrySecurity (hlRoot layout)
+  where
+    listingOf security
+      | maybe True listsDirectory (dsDacl security) = UsersListRoot
+      | otherwise = UsersCannotListRoot
 
 -- | The name a directory has on its volume, asked of the directory opened as
 -- itself, or 'Nothing' where nothing is at the path.  A link keeps the name
@@ -2572,6 +2716,7 @@ handoverPass pass direction stateDir = do
       making <- storeMakingOf pass layout state
       closedAbove layout
       closedDriveRoot layout
+      listableAbove layout
       closedStoreDirectory layout state
       builders <- liftIO localGroupSids
       let checks = case pass of
@@ -2632,7 +2777,7 @@ serviceChecks layout state = [(hlRoot layout, rootAccess), (state, StateAccess)]
   where
     rootAccess
       | hlRoot layout == hlStore layout = StoreAccess
-      | otherwise = ParentAccess
+      | otherwise = RootAccess
 
 -- | Fail where a directory above the root of a handover could be changed
 -- by an account other than the service, SYSTEM and Administrators, which
@@ -2640,9 +2785,22 @@ serviceChecks layout state = [(hlRoot layout, rootAccess), (state, StateAccess)]
 -- own check of a store accepts above it.
 closedAbove :: HandoverLayout -> ExceptT String IO ()
 closedAbove layout = do
-  found <- liftIO (distrustedDirectories serviceAlone [(dir, ParentAccess) | dir <- hlAbove layout])
+  found <- liftIO (distrustedDirectories serviceAlone [(dir, RootAccess) | dir <- hlAbove layout])
   forM_ found $ \(dir, reason) ->
-    throwError (dir <> " " <> distrustWhy "the service, SYSTEM or Administrators" reason <> ", and it is above " <> hlRoot layout <> ", which the service is to keep: a handover changes no directory above the root, and an account that can change one can replace the root; make it changeable by administrators alone first")
+    throwError (dir <> " " <> distrustWhy "the service, SYSTEM or Administrators" reason <> ", and it is above " <> hlRoot layout <> ", which the service is to keep: a handover changes no directory above the root, and an account that can change one can replace the root; make it changeable by administrators alone, keeping Users' read and execute, first")
+
+-- | Fail where a directory from the volume's root down to the root's parent
+-- grants the build accounts no right to list it ('unlistableDirectory'): a
+-- store installs cleanly under such a directory and then no build can
+-- resolve a path in it.  A directory that does not exist is passed over, as
+-- 'storeMakingOf' refuses it.
+listableAbove :: HandoverLayout -> ExceptT String IO ()
+listableAbove layout = do
+  found <- liftIO (traverse withSecurity (Windows.takeDrive (hlRoot layout) : hlAbove layout))
+  secured <- either (throwError . (<> " " <> unreadableNode)) pure (sequence (catMaybes found))
+  forM_ (unlistableDirectory secured) (throwError . (`unlistableRefusal` hlRoot layout))
+  where
+    withSecurity dir = fmap (\bytes -> maybe (Left dir) (Right . (,) dir) (parseSecurityDescriptor bytes)) <$> entrySecurity dir
 
 -- | Fail where the path of the store is not the volume's own: the spelling
 -- is no path of a drive letter ('storeSpellingRefusal'), the drive does not
@@ -3196,15 +3354,28 @@ entryGone = [errorFileNotFound, errorInvalidParameter]
 handoverNode :: Env -> FilePath -> Node -> ExceptT String IO Int
 handoverNode env path node = do
   security <- nodeDescriptor path node
-  changed <- either (refuseNode path) pure (handoverResult (envHandover env) security)
+  changed <- either (refuseNode path) pure (nodeResult env path security)
   forM_ (watchedAccess env path) $ \access ->
     forM_ (securityDistrust (envAccounts env) access (fromMaybe security changed)) (throwError . serviceRefusal access path)
   case (envPass env, changed) of
-    (Apply _, Just _) -> do
-      sddl <- either (refuseNode path) pure (handoverSddl (envHandover env) security)
-      forM_ sddl (\text -> liftIO (withSddlDescriptor text (setNodeSecurity path node)))
+    (Apply _, Just result) -> do
+      sddl <- either (refuseNode path) pure (resultSddl security result)
+      liftIO (withSddlDescriptor sddl (setNodeSecurity path node))
     _ -> pure ()
   pure (maybe 0 (const 1) changed)
+
+-- | The owner and DACL the node at the path is to have once handed over, or
+-- 'Nothing' where there is nothing to change: 'handoverResult', and for the
+-- root of a store a handover to the service, which the installer's account
+-- marks ('envInstaller'), makes, 'rootHandoverResult'.  A root that is the
+-- store's directory is a store's directory, which has an entry for Users as
+-- 'StoreAccess' grants it.
+nodeResult :: Env -> FilePath -> DirSecurity -> Either String (Maybe DirSecurity)
+nodeResult env path security
+  | isJust (envInstaller env), hlRoot layout /= hlStore layout, sameDirectory path (hlRoot layout) = rootHandoverResult (envHandover env) security
+  | otherwise = handoverResult (envHandover env) security
+  where
+    layout = envLayout env
 
 -- | Refuse the store's directory where its owner is not one a handover takes
 -- it from ('storeOwnerDistrust'); any other directory, and a handover back,
@@ -3250,6 +3421,8 @@ nodeIsLink path node = (\link -> if link then NodeIsLink else NodeIsNoLink) <$> 
 #else
 
 longStorePath = pure . Right
+
+storeRootListing _ = pure UsersListRoot
 
 checkHandover _ _ = pure (Right (HandoverPlan 0 Set.empty Map.empty MakesNone Nothing []))
 
@@ -4654,8 +4827,12 @@ wideHighDigits = 4
 -- directory itself, and nothing it holds, has the Low mandatory label
 -- (@S:(ML;;NW;;;LW)@), which lets a process of Low integrity create
 -- entries in it that the DACL lets it create.
--- 'ParentAccess' grants what 'StateAccess' does less Users' entry, and
--- 'OwnerAccess' grants full control to the service alone.
+-- 'RootAccess' grants full control to the service, SYSTEM and Administrators,
+-- passed down, and read and execute to Users on the directory itself alone
+-- (no inheritance flags), which lists it and passes nothing to what it
+-- holds.  'PoolAccess' grants the service, SYSTEM and Administrators what
+-- 'RootAccess' does and nothing to Users, and 'OwnerAccess' grants full
+-- control to the service alone.
 accessSddl :: StoreAccounts -> DirAccess -> Text
 accessSddl accounts access = protectedDacl <> foldMap grantSddl (accessGrants accounts access) <> label
   where
@@ -4796,11 +4973,18 @@ accessGrants accounts access = case access of
     | null (saBuilders accounts) -> stateGrants
     | otherwise -> map (Grant ItselfAlone fileAllAccess) trusted <> [Grant ItselfAlone readAndExecute usersSid] <> map (Grant ItselfAlone createOnly) (saBuilders accounts)
   StateAccess -> stateGrants
-  ParentAccess -> map (Grant PassedDown fileAllAccess) trusted
+  RootAccess -> map (Grant PassedDown fileAllAccess) trusted <> [rootListing]
+  PoolAccess -> map (Grant PassedDown fileAllAccess) trusted
   OwnerAccess -> [Grant PassedDown fileAllAccess (saService accounts)]
   where
     trusted = trustedAccounts accounts
     stateGrants = map (Grant PassedDown fileAllAccess) trusted <> [Grant PassedDown readAndExecute usersSid]
+
+-- | The entry 'RootAccess' grants Users: read and execute on the directory
+-- itself, passed to nothing it holds.  It lets every account list the
+-- directory, which resolving a path below it takes, and not change it.
+rootListing :: Grant
+rootListing = Grant ItselfAlone readAndExecute usersSid
 
 -- | The accounts the installer trusts with a store, the service in the
 -- user's place: the service, named once when it is SYSTEM itself,

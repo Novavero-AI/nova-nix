@@ -14,12 +14,13 @@ where
 
 import Control.Exception (bracket_)
 import Control.Monad.State.Strict (modify', runState)
+import Data.Bits ((.&.))
 import Data.Char (toUpper)
 import Data.Either (fromLeft, isLeft, isRight)
 import Data.Functor.Identity (Identity (..), runIdentity)
-import Data.List (intercalate, isInfixOf, nub)
+import Data.List (intercalate, isInfixOf, isPrefixOf, nub)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isJust, listToMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import Data.Word (Word32, Word64, Word8)
@@ -32,7 +33,7 @@ import Nix.Daemon.ServiceInstall (carryOutInstall, carryOutUninstall, checkServi
 import Nix.Daemon.ServiceInstall.Internal (EventSource (..), InstallPlan (..), ServiceState (..), UninstallPlan (..))
 import Nix.Host (Host (..))
 import Nix.Profile.Generation (Changes (..))
-import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), ConfigWayNode (..), DirAccess (..), DirSecurity (..), Distrust (..), DroppedGroup (..), FolderOrigin (..), HandoverDirection (..), HandoverLayout (..), HandoverPlan, NodeLink (..), NodeShown (..), Sid, Standing (..), StoreAccounts (..), StoreMaking (..), TrustedAccounts (..), Unopened (..), WayProblem (..), administratorAccounts, administratorsSid, ancestorDistrust, binaryDistrust, checkHandover, checkServiceBinary, configFileDistrust, configFolderDistrust, configNodeRefusals, configWay, distrustMessage, driveRootDistrust, driveRootRefusal, entryInherited, entryMayName, handoverEntries, handoverFor, handoverLayout, handoverResult, handoverSddl, handoverUserRefusal, linkedInside, localSystemSid, madeDirectories, madeDirectorySddl, noTrustedAccounts, nodeProblem, novaNixServiceSid, plainFinalPath, reparseAsLink, rootForeignEntry, rootTrustNames, securityDistrust, sidFromText, sidText, spelledAs, startingTrust, storeDirectoryDistrust, storeDirectoryRefusal, storeDirectorySecurity, storeMaking, storeOwnerDistrust, storeSpellingRefusal, symlinkRefusal, systemConfigFolderSecurity, trustFound, trustedInstallerSid, unopenedRefusal, walkableConfigPath, wayMessage, wayPath)
+import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), ConfigWayNode (..), DirAccess (..), DirSecurity (..), Distrust (..), DroppedGroup (..), FolderOrigin (..), Handover, HandoverDirection (..), HandoverLayout (..), HandoverPlan, NodeLink (..), NodeShown (..), RootListing (..), Sid, Standing (..), StoreAccounts (..), StoreMaking (..), TrustedAccounts (..), Unopened (..), WayProblem (..), administratorAccounts, administratorsSid, ancestorDistrust, binaryDistrust, checkHandover, checkServiceBinary, configFileDistrust, configFolderDistrust, configNodeRefusals, configWay, distrustMessage, driveRootDistrust, driveRootRefusal, entryInherited, entryMayName, handoverEntries, handoverFor, handoverLayout, handoverResult, handoverSddl, handoverUserRefusal, linkedInside, localSystemSid, madeDirectories, madeDirectorySddl, noTrustedAccounts, nodeProblem, novaNixServiceSid, plainFinalPath, reparseAsLink, rootForeignEntry, rootHandoverResult, rootHandoverSddl, rootListingGap, rootTrustNames, securityDistrust, sidFromText, sidText, spelledAs, startingTrust, storeDirectoryDistrust, storeDirectoryRefusal, storeDirectorySecurity, storeMaking, storeOwnerDistrust, storeSpellingRefusal, symlinkRefusal, systemConfigFolderSecurity, trustFound, trustedInstallerSid, unlistableDirectory, unlistableRefusal, unopenedRefusal, walkableConfigPath, wayMessage, wayPath)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, removePathForcibly)
 import System.FilePath (takeDirectory, (</>))
 import qualified System.FilePath.Windows as Windows
@@ -229,20 +230,22 @@ pureTests =
        in assertEqual "none" [] (madeDirectories nix nixState MakesNone)
             `andThen` assertEqual "the state directory" [(nixState, StateAccess)] (madeDirectories nix nixState MakesState)
             `andThen` assertEqual "the store's directory and the state directory" [("C:\\nix\\store", StoreAccess), (nixState, StateAccess)] (madeDirectories nix nixState MakesStore)
-            `andThen` assertEqual "everything" [("C:\\nix", ParentAccess), ("C:\\nix\\store", StoreAccess), (nixState, StateAccess)] (madeDirectories nix nixState MakesRoot)
+            `andThen` assertEqual "everything" [("C:\\nix", RootAccess), ("C:\\nix\\store", StoreAccess), (nixState, StateAccess)] (madeDirectories nix nixState MakesRoot)
             `andThen` assertEqual "a root that is the store's directory is made once" [("D:\\store", StoreAccess), (driveState, StateAccess)] (madeDirectories atDrive driveState MakesRoot),
     runTest "the directories an install makes have the owner and list a handover leaves on the ones the user made, in the same bytes" $
       withAccounts $ \user users _ ->
         let toService = handoverFor ToService user
             userMade = userMadeSecurity user users
             service = sidText novaNixServiceSid
-            parentSddl = "O:S-1-5-32-544D:P(A;OICI;0x1f01ff;;;" <> service <> ")(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)"
-            usersSddl = parentSddl <> "(A;OICI;0x1200a9;;;S-1-5-32-545)"
+            poolSddl = "O:S-1-5-32-544D:P(A;OICI;0x1f01ff;;;" <> service <> ")(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)"
+            rootSddl = poolSddl <> "(A;;0x1200a9;;;S-1-5-32-545)"
+            usersSddl = poolSddl <> "(A;OICI;0x1200a9;;;S-1-5-32-545)"
          in foldr
-              (\access rest -> assertEqual ("what a handover leaves on a directory the user made as " <> T.pack (show access)) (Right (Just (madeDirectorySddl access))) (handoverSddl toService (userMade access)) `andThen` rest)
+              (\access rest -> assertEqual ("what a handover leaves on a directory the user made as " <> T.pack (show access)) (Right (Just (madeDirectorySddl access))) (handoverSddlOf access toService (userMade access)) `andThen` rest)
               Pass
-              [ParentAccess, StoreAccess, StateAccess]
-              `andThen` assertEqual "a parent's descriptor" parentSddl (madeDirectorySddl ParentAccess)
+              [RootAccess, PoolAccess, StoreAccess, StateAccess]
+              `andThen` assertEqual "a root's descriptor, which lets Users list it and passes that to nothing" rootSddl (madeDirectorySddl RootAccess)
+              `andThen` assertEqual "a pool's descriptor, which Users cannot list" poolSddl (madeDirectorySddl PoolAccess)
               `andThen` assertEqual "a store's directory's descriptor, which has no label before the groups exist" usersSddl (madeDirectorySddl StoreAccess)
               `andThen` assertEqual "a state directory's descriptor" usersSddl (madeDirectorySddl StateAccess)
               `andThen` assertEqual "a store's directory is what a store with no group has" (storeDirectorySecurity []) (leftByHandover user users StoreAccess),
@@ -257,7 +260,91 @@ pureTests =
                 `andThen` assertEqual ("the service's check of " <> T.pack (show access) <> " with a group") Nothing (serviceSees [group] access)
                 `andThen` assertEqual ("the user's check of " <> T.pack (show access) <> " handed back") (Right Nothing) (userSees access)
                 `andThen` assertEqual ("a second handover of " <> T.pack (show access)) (Right Nothing) (handedAgain access)
-         in foldr (andThen . checks) Pass [ParentAccess, StoreAccess, StateAccess],
+         in foldr (andThen . checks) Pass [RootAccess, PoolAccess, StoreAccess, StateAccess],
+    runTest "a handover gives the store's root the entry that lets Users list it where none does, as the root an install makes has it" $
+      withAccounts $ \user users other ->
+        let toService = handoverFor ToService user
+            service = sidText novaNixServiceSid
+            trusted flags = [AllowEntry flags fullControl account | account <- [user, localSystemSid, administratorsSid]]
+            listing = AllowEntry 0 readAndExecute users
+            servicesRoot = [AllowEntry 0x3 fullControl novaNixServiceSid, AllowEntry 0x3 fullControl localSystemSid, AllowEntry 0x3 fullControl administratorsSid]
+            handed = rootHandoverResult toService
+            installersRoot = DirSecurity (Just administratorsSid) (Just (trusted 0x3 <> [AllowEntry 0x3 readAndExecute users]))
+         in assertEqual
+              "a root with no entry for Users, which a user's nova-nix made as a parent"
+              (Right (Just (DirSecurity (Just administratorsSid) (Just (servicesRoot <> [listing])))))
+              (handed (DirSecurity (Just administratorsSid) (Just (trusted 0x3))))
+              `andThen` assertEqual
+                "and it is what an install makes, in the same bytes"
+                (Right (Just (madeDirectorySddl RootAccess)))
+                (rootHandoverSddl toService (userMadeSecurity user users PoolAccess))
+              `andThen` assertEqual "a root install-nova-nix made, whose entry for Users is passed down to what it holds, has the entry already" (handoverResult toService installersRoot) (handed installersRoot)
+              `andThen` assertEqual
+                "a root the service already holds is given it, and its owner and entries stay, and its descriptor names no owner"
+                (Right (Just ("D:P(A;OICI;0x1f01ff;;;" <> service <> ")(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)(A;;0x1200a9;;;S-1-5-32-545)")))
+                (rootHandoverSddl toService (DirSecurity (Just administratorsSid) (Just servicesRoot)))
+              `andThen` assertEqual "an entry for Users that only what the root holds inherits does not list the root" (Right (Just (DirSecurity (Just administratorsSid) (Just (servicesRoot <> [AllowEntry 0xB readAndExecute users, listing]))))) (handed (DirSecurity (Just administratorsSid) (Just (servicesRoot <> [AllowEntry 0xB readAndExecute users]))))
+              `andThen` assertEqual "an entry for Users that grants less than reading and running does not" (Right (Just (DirSecurity (Just administratorsSid) (Just (servicesRoot <> [AllowEntry 0 readControl users, listing]))))) (handed (DirSecurity (Just administratorsSid) (Just (servicesRoot <> [AllowEntry 0 readControl users]))))
+              `andThen` assertEqual "an entry for another account that lists the root is no entry for Users" (Right (Just (DirSecurity (Just administratorsSid) (Just (servicesRoot <> [AllowEntry 0 readAndExecute other, listing]))))) (handed (DirSecurity (Just administratorsSid) (Just (servicesRoot <> [AllowEntry 0 readAndExecute other]))))
+              `andThen` assertEqual "a root that has the entry is handed over again with nothing changed" (Right Nothing) (handed (DirSecurity (Just administratorsSid) (Just (servicesRoot <> [listing]))))
+              `andThen` assertEqual "a root that holds an entry no handover carries, and lacks the entry, is refused, as any node it would have to rewrite is" (Left uncarriable) (handed (DirSecurity (Just administratorsSid) (Just (servicesRoot <> [OtherEntry 0 other]))))
+              `andThen` assertEqual "and one that has the entry is left as it is" (Right Nothing) (handed (DirSecurity (Just administratorsSid) (Just (servicesRoot <> [OtherEntry 0 other, listing]))))
+              `andThen` assertEqual "a root with no list is refused as a node that names the user is" (handoverResult toService (DirSecurity (Just user) Nothing)) (handed (DirSecurity (Just user) Nothing))
+              `andThen` assertEqual
+                "a hand back keeps the entry, and replaces the service as any node's"
+                (Right (Just (DirSecurity (Just user) (Just (trusted 0x3 <> [listing])))))
+                (handoverResult (handoverFor (FromService []) user) (DirSecurity (Just novaNixServiceSid) (Just (servicesRoot <> [listing]))))
+              `andThen` assertEqual "the root the handover leaves passes the service's check" (Right Nothing) (afterHandover user RootAccess (DirSecurity (Just user) (Just (trusted 0x3))))
+              `andThen` assertEqual "and a root the service holds, without or with the entry" [Nothing, Nothing] [securityDistrust (StoreAccounts novaNixServiceSid []) RootAccess (DirSecurity (Just administratorsSid) (Just entries)) | entries <- [servicesRoot, servicesRoot <> [listing]]],
+    runTest "a directory above the root that no group every build account holds can list is found, and the refusal names it, the root and what to do" $
+      withBinarySids $ \users authenticated everyone _ _ _ ->
+        let trusted = [AllowEntry 0x3 fullControl account | account <- [localSystemSid, administratorsSid]]
+            secured entries = DirSecurity (Just administratorsSid) (Just entries)
+            closed = secured trusted
+            listedBy group = secured (trusted <> [AllowEntry 0x3 readAndExecute group])
+            refusal = unlistableRefusal "C:\\a" "C:\\a\\root"
+         in assertEqual "directories that Users, Authenticated Users and Everyone each let list pass" Nothing (unlistableDirectory [("C:\\", listedBy users), ("C:\\a", listedBy authenticated), ("C:\\a\\b", listedBy everyone)])
+              `andThen` assertEqual "the first that none lets list is found" (Just "C:\\a") (unlistableDirectory [("C:\\", listedBy users), ("C:\\a", closed), ("C:\\a\\b", closed)])
+              `andThen` assertEqual "a volume's root that is closed is found" (Just "C:\\") (unlistableDirectory [("C:\\", closed), ("C:\\a", listedBy users)])
+              `andThen` assertEqual "an entry that only what the directory holds inherits does not let it list" (Just "C:\\a") (unlistableDirectory [("C:\\a", secured (trusted <> [AllowEntry 0xB readAndExecute users]))])
+              `andThen` assertEqual "an entry that grants less than reading and running does not" (Just "C:\\a") (unlistableDirectory [("C:\\a", secured (trusted <> [AllowEntry 0 readControl users]))])
+              `andThen` assertEqual "an entry that is no plain allow entry does not" (Just "C:\\a") (unlistableDirectory [("C:\\a", secured (trusted <> [OtherEntry 0 users]))])
+              `andThen` assertEqual "a deny entry for Users, Authenticated Users or Everyone that applies to the directory stops an allow entry from letting it list" [Just "C:\\a", Just "C:\\a", Just "C:\\a"] [unlistableDirectory [("C:\\a", secured (trusted <> [OtherEntry 0 denied, AllowEntry 0x3 readAndExecute users, AllowEntry 0x3 readAndExecute everyone]))] | denied <- [users, authenticated, everyone]]
+              `andThen` assertEqual "a deny entry that only what the directory holds inherits, or that names another account, does not" [Nothing, Nothing] [unlistableDirectory [("C:\\a", secured (trusted <> [denying, AllowEntry 0x3 readAndExecute users]))] | denying <- [OtherEntry 0xB users, OtherEntry 0 localSystemSid]]
+              `andThen` assertEqual "a directory with no access list lets every account list it" Nothing (unlistableDirectory [("C:\\a", DirSecurity (Just administratorsSid) Nothing)])
+              `andThen` assertEqual "no directory above the root is none to find" Nothing (unlistableDirectory [])
+              `andThen` assertEqual "the refusal names the directory, the root, the groups and the remedy" [True, True, True, True] (map (`isInfixOf` refusal) ["C:\\a grants Everyone, Authenticated Users and Users no right to list it", "above C:\\a\\root", "by listing the one above it", "give Users read and execute on it, keeping it changeable by administrators alone"]),
+    runTest "a service says where Users cannot list the root of its store, naming the root, the store and the command that mends it" $
+      let gap = rootListingGap "C:\\nix\\store" UsersCannotListRoot
+       in assertEqual "a root Users list has no gap" Nothing (rootListingGap "C:\\nix\\store" UsersListRoot)
+            `andThen` assertEqual "a root they cannot list is named, with its store" (Just True) (T.isInfixOf "Users cannot list C:\\nix, the root of the store C:\\nix\\store" <$> gap)
+            `andThen` assertEqual "and the command that gives it the entry" (Just True) (T.isInfixOf "run nova-nix daemon install again, which gives Users read and execute on it" <$> gap)
+            `andThen` assertEqual "a store that is its own root names it once" (Just True) (T.isInfixOf "Users cannot list D:\\store, the root of the store D:\\store" <$> rootListingGap "D:\\store" UsersCannotListRoot),
+    runTestM "the root a handover leaves lets Users list it unless the handover refused it, handing it over again changes nothing, and it keeps what a handover of any node leaves" $
+      withAccountList $ \user accounts ->
+        case sidFromText "S-1-5-32-545" of
+          Nothing -> pure (Fail "the SID the test names is not a SID")
+          Just users ->
+            property $
+              QC.forAllShow (securityOf (novaNixServiceSid : accounts) [localSystemSid, administratorsSid]) show $ \security ->
+                let toService = handoverFor ToService user
+                    startsWith kept node = case (dsDacl kept, dsDacl node) of
+                      (Just before, Just after) -> before `isPrefixOf` after
+                      _ -> False
+                    -- The entry applies to the directory itself, which an
+                    -- entry marked inherit-only (0x8) does not.
+                    listsUsers (AllowEntry flags rights sid) = sid == users && rights .&. readAndExecute == readAndExecute && flags .&. 0x8 == 0
+                    listsUsers _ = False
+                    lists node = any listsUsers (fromMaybe [] (dsDacl node))
+                 in case rootHandoverResult toService security of
+                      Left _ -> QC.property True
+                      Right Nothing -> QC.counterexample "a root left as it is cannot be listed by Users" (isNothing (dsDacl security) || lists security)
+                      Right (Just result) ->
+                        QC.conjoin
+                          [ QC.counterexample "Users cannot list the root" (QC.property (lists result)),
+                            QC.counterexample "handing the result over again changes it" (rootHandoverResult toService result QC.=== Right Nothing),
+                            QC.counterexample "the entries a handover of any node leaves are not all there, in their order" (either (const True) (maybe True (`startsWith` result)) (handoverResult toService security))
+                          ],
     runTest "the owner of a store's directory the install did not make is the user who installs, the service, SYSTEM or Administrators, and no other account, whatever its list says" $
       withAccounts $ \user users other ->
         let owned owner = DirSecurity owner (Just (userEntries user users StoreAccess))
@@ -773,10 +860,10 @@ pureTests =
     runTest "the service's own check of a store is made of the node as the handover leaves it" $
       withAccounts $ \user users other ->
         let installer = [AllowEntry 0x3 fullControl user, AllowEntry 0x3 fullControl localSystemSid, AllowEntry 0x3 fullControl administratorsSid, AllowEntry 0x3 readAndExecute users]
-         in assertEqual "a root the installer made is trusted once handed over" (Right Nothing) (afterHandover user ParentAccess (DirSecurity (Just user) (Just installer)))
-              `andThen` assertEqual "a root another account may change is not" (Right (Just (WritableBy other))) (afterHandover user ParentAccess (DirSecurity (Just user) (Just (installer <> [AllowEntry 0x3 modify other]))))
-              `andThen` assertEqual "a root another account owns is not" (Right (Just (OwnedBy (Just other)))) (afterHandover user ParentAccess (DirSecurity (Just other) (Just installer)))
-              `andThen` assertEqual "a root already handed over is judged as it is" (Right (Just (WritableBy other))) (afterHandover user ParentAccess (DirSecurity (Just administratorsSid) (Just [AllowEntry 0 fullControl novaNixServiceSid, AllowEntry 0 modify other]))),
+         in assertEqual "a root the installer made is trusted once handed over" (Right Nothing) (afterHandover user RootAccess (DirSecurity (Just user) (Just installer)))
+              `andThen` assertEqual "a root another account may change is not" (Right (Just (WritableBy other))) (afterHandover user RootAccess (DirSecurity (Just user) (Just (installer <> [AllowEntry 0x3 modify other]))))
+              `andThen` assertEqual "a root another account owns is not" (Right (Just (OwnedBy (Just other)))) (afterHandover user RootAccess (DirSecurity (Just other) (Just installer)))
+              `andThen` assertEqual "a root already handed over is judged as it is" (Right (Just (WritableBy other))) (afterHandover user RootAccess (DirSecurity (Just administratorsSid) (Just [AllowEntry 0 fullControl novaNixServiceSid, AllowEntry 0 modify other]))),
     runTest "handing a store to the service gives the owner and the entries the SDDL writes" $
       withAccounts $ \user _ _ ->
         let toService = handoverFor ToService user
@@ -1056,14 +1143,33 @@ userMadeSecurity user users access = DirSecurity (Just user) (Just (userEntries 
 -- | What a handover to the service leaves on a directory the user made as the
 -- access given, which an install makes in place ('madeDirectorySddl').
 leftByHandover :: Sid -> Sid -> DirAccess -> DirSecurity
-leftByHandover user users access = either (const made) (fromMaybe made) (handoverResult (handoverFor ToService user) made)
+leftByHandover user users access = either (const made) (fromMaybe made) (handoverResultOf access (handoverFor ToService user) made)
   where
     made = userMadeSecurity user users access
+
+-- | The result of a handover to the service for a directory of the access
+-- given: the root's, which also lets Users list it, or any other node's.
+handoverResultOf :: DirAccess -> Handover -> DirSecurity -> Either String (Maybe DirSecurity)
+handoverResultOf access = case access of
+  RootAccess -> rootHandoverResult
+  _ -> handoverResult
+
+-- | The SDDL a handover to the service leaves on a directory of the access
+-- given, as 'handoverResultOf' says.
+handoverSddlOf :: DirAccess -> Handover -> DirSecurity -> Either String (Maybe T.Text)
+handoverSddlOf access = case access of
+  RootAccess -> rootHandoverSddl
+  _ -> handoverSddl
 
 -- | The entries a directory has that the user made as the access given, the
 -- user in the place of the service: Windows reads them back as these.
 userEntries :: Sid -> Sid -> DirAccess -> [AclEntry]
-userEntries user users access = [AllowEntry 0x3 fullControl account | account <- [user, localSystemSid, administratorsSid]] <> [AllowEntry 0x3 readAndExecute users | access /= ParentAccess]
+userEntries user users access = [AllowEntry 0x3 fullControl account | account <- [user, localSystemSid, administratorsSid]] <> usersEntry
+  where
+    usersEntry = case access of
+      RootAccess -> [AllowEntry 0 readAndExecute users]
+      PoolAccess -> []
+      _ -> [AllowEntry 0x3 readAndExecute users]
 
 -- | The rights nova-nix gives the accounts that keep a store, and Users.
 fullControl, modify, readAndExecute, readControl :: Word32
@@ -1073,13 +1179,13 @@ readAndExecute = 0x1200A9
 readControl = 0x20000
 
 -- | Why the service would refuse a directory of the access given, if the
--- handover to the service leaves it as 'handoverResult' says, where the
+-- handover to the service leaves it as 'handoverResultOf' says, where the
 -- user is the account the store is handed over from: a node the handover
 -- does not change is judged as it is.
 afterHandover :: Sid -> DirAccess -> DirSecurity -> Either String (Maybe Distrust)
 afterHandover user access security =
   securityDistrust (StoreAccounts novaNixServiceSid []) access . fromMaybe security
-    <$> handoverResult (handoverFor ToService user) security
+    <$> handoverResultOf access (handoverFor ToService user) security
 
 -- | The entries of the list Windows gives ProgramData: SYSTEM and
 -- Administrators full control and Users read and execute, passed down, and

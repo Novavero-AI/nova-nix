@@ -58,11 +58,15 @@ with the list its parent would pass down:
 | Directory | Full control | Read and execute |
 | --- | --- | --- |
 | The store and `.nova-nix` | the user, SYSTEM, Administrators | Users |
-| A parent made on the way, such as `C:\nix` | the user, SYSTEM, Administrators | nobody else |
+| A parent made on the way, such as `C:\nix` | the user, SYSTEM, Administrators | Users, on the parent itself and nothing it holds |
 | A build directory | the user | nobody else |
 
 The user is the one nova-nix runs as, and what is made below each
-directory inherits its grants.
+directory inherits its grants, except the read and execute that a parent
+gives Users, which its entries do not inherit. Users can list a parent
+because the C runtime that GNU bash, make and gcc link against finds a
+directory for `stat` by listing the directory above it, so a build that
+resolves a path below `C:\nix` needs to list `C:\nix`.
 [install-nova-nix](https://github.com/Novavero-AI/install-nova-nix#readme)
 gives `C:\nix` the store's list. A directory that already exists keeps
 the list it has, and is used only when no account but the user, SYSTEM
@@ -322,7 +326,16 @@ assign Administrators as an owner where the service's SID is one only a
 process with the restore privilege may. A node another account owns keeps
 its owner. The service is then the one account that writes the store: a
 user who cannot write it reads it and has paths added to it through the
-service, and builds through it if `trusted-users` names them.
+service, and builds through it if `trusted-users` names them. A root that is
+not the store directory also gets read and execute for Users on itself, where
+none of its entries gives it, which a build's programs need: the C runtime they
+link finds a directory for `stat` by listing its parent, which fails where the
+caller cannot list the parent, so a tool that resolves a path below the root
+fails on the store directory without it. The service checks that Users can list
+the root each time it starts, and says in the event log, naming
+`nova-nix daemon install`, where they cannot, as they cannot on a root whose
+install gave Users no entry; it runs on, and the install gives the root the
+entry.
 
 The store's path must be the volume's own, as upstream Nix requires of a store
 and its parent directories, which it refuses as symlinks. It begins with a
@@ -346,8 +359,14 @@ is always refused.
 
 Nothing above the root is changed or made. Each directory above it must
 already exist and be changeable by no account but the service, SYSTEM and
-Administrators, since an account that could change one could replace the root.
-The drive's root is not closed by default, since any account may create a
+Administrators, since an account that could change one could replace the root;
+making it changeable by administrators alone, keeping Users' read and execute,
+mends one that is not. The drive's root and every directory above the root
+must also let Everyone, Authenticated Users or Users list it, since the
+programs of a build find each directory on the way to a path by listing the one
+above it, so a store below a directory the build accounts cannot list would
+install and could build nothing. The install refuses one, naming it and saying
+to give Users read and execute on it. The drive's root is not closed by default, since any account may create a
 folder in it, and the install does not close it, but it must let no account but
 SYSTEM, Administrators, TrustedInstaller, the service's own account
 `NT SERVICE\nova-nix` and an account that is a member of Administrators delete
@@ -377,10 +396,12 @@ root, the store directory and the state directory `.nova-nix`, whichever are
 missing, each inside the one before. Each is made by its own name through the
 handle of the directory that holds it, by a call that gives it its owner,
 Administrators, and a protected access list, so it never exists with the list
-its parent would pass down. The root is open to the service, SYSTEM and
-Administrators alone, and the state directory and the store directory add read
-and execute for Users; the install then gives the store directory the list of a
-service's store, as it does for one that was there. These are the owner and
+its parent would pass down. The service, SYSTEM and Administrators alone can
+change the root, which Users can list: read and execute on the root itself,
+passed down to nothing it holds. The state directory and the store directory
+add read and execute for Users to what they hold; the install then gives the
+store directory the list of a service's store, as it does for one that was
+there. These are the owner and
 list a handover leaves on a directory the user made. The parent of a root the
 install makes must be a directory, not a link, on an NTFS volume, and the
 database is not made: the service makes it when it first starts.

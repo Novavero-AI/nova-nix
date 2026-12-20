@@ -1122,6 +1122,12 @@ jobs:
           $installerRoot = Join-Path $env:SystemDrive "$id-installer"
           $installerStore = Join-Path $installerRoot 'store'
           $installerState = Join-Path $installerStore '.nova-nix'
+          # A directory above a root that the build accounts cannot list until
+          # a case grants Users read and execute on it, and the root below it
+          # that has no entry for Users.
+          $unlisted = Join-Path $env:SystemDrive "$id-unlisted"
+          $unlistedRoot = Join-Path $unlisted 'root'
+          $unlistedStore = Join-Path $unlistedRoot 'store'
           # A short 8.3 name the installer's store is given, which no name of
           # the volume's own is.
           $shortStoreName = 'NVSTOR~1'
@@ -1415,6 +1421,25 @@ jobs:
               icacls $Path /grant $grant | Out-Null
               if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
             }
+          }
+          # A directory with the protected list of a root whose install gave
+          # Users no entry: full control for SYSTEM and Administrators, passed
+          # down, no entry for Users, and Administrators as its owner.
+          function New-UnlistedDirectory([string]$Path) {
+            New-Item -ItemType Directory -Path $Path | Out-Null
+            icacls $Path /setowner '*S-1-5-32-544' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            icacls $Path /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+          }
+          # A root that grants Users read and execute on itself alone, which
+          # lists it and passes nothing to what it holds.
+          function Assert-RootListsForUsers([string]$Label, [string]$Path) {
+            $listing = @((Get-Acl -LiteralPath $Path).Access | Where-Object { (Get-Name $_) -eq $users })
+            if ($listing.Count -ne 1 -or [int]$listing[0].FileSystemRights -ne $readAndExecute -or "$($listing[0].InheritanceFlags)" -ne 'None' -or "$($listing[0].PropagationFlags)" -ne 'None') {
+              throw "$Label does not grant $users read and execute on itself alone: $($listing | Out-String)"
+            }
+            "ok    $Label lets Users read and execute on itself and passes that to nothing it holds"
           }
           function Get-Snapshot {
             return (Get-Sddls @($parent, $store, $state, $seededPath)) + "`n" + (Get-Outside) + "`n" + (Get-BuildState) + "`n" + (Get-ConfigState)
@@ -2264,6 +2289,8 @@ jobs:
             foreach ($directory in $looseStore, $openStore, $crowdedStore, $stray) {
               New-Item -ItemType Directory -Path $directory -Force | Out-Null
             }
+            New-UnlistedDirectory $unlisted
+            New-UnlistedDirectory $unlistedRoot
             if (Test-Path -LiteralPath $configFolder) { throw "$configFolder is there before the install checks, which make it" }
             $snapshot = Get-Snapshot
             $outsideBefore = Get-Outside
@@ -2372,6 +2399,16 @@ jobs:
             Assert-Refused 'an install whose root holds more than the store' $refused 'is not the store'
             Assert-Match 'the refusal names the entry' $refused.Error ([regex]::Escape($stray))
             Assert-Unchanged 'the install whose root holds more than the store' $snapshot
+            # A directory above the root that only SYSTEM and Administrators can
+            # list is closed to every account but the service, SYSTEM and
+            # Administrators, as the install requires, and no build could
+            # resolve a path below it.
+            $refused = Invoke-Native $installed @('daemon', 'install', '--store', $unlistedStore)
+            Assert-Refused 'an install of a store below a directory the build accounts cannot list' $refused 'grants Everyone, Authenticated Users and Users no right to list it'
+            Assert-Match 'the refusal names the directory' $refused.Error ('(?m)^daemon install: ' + [regex]::Escape($unlisted) + ' grants ')
+            Assert-Match 'the refusal says what to do' $refused.Error 'give Users read and execute on it, keeping it changeable by administrators alone'
+            Assert-Unchanged 'the install of a store below a directory the build accounts cannot list' $snapshot
+            Assert-DryRunRefused 'the install of a store below a directory the build accounts cannot list' $installed @('daemon', 'install', '--store', $unlistedStore) $refused
             $refused = Invoke-Native $installed @('daemon', 'install', '--store', $openStore)
             Assert-Refused 'an install of a store the service would refuse' $refused 'the service refuses a store whose directories any other account can change'
             Assert-Unchanged 'the install of a store the service would refuse' $snapshot
@@ -2736,14 +2773,20 @@ jobs:
               'a path on a drive no volume has is spelled as it was given',
               'a store whose path has a part that ends in a space is refused by the check, naming the part',
               'a store whose path has a part that ends in two dots is refused by the check, naming the part',
-              'a store whose directory has a name that ends in a space is refused by the check, naming the part, and nothing is made'
+              'a store whose directory has a name that ends in a space is refused by the check, naming the part, and nothing is made',
+              'a directory above the root that the build accounts cannot list is refused by the check, naming it and what to do',
+              'the next directory above the root is refused once the first lists, and the refusal names that one',
+              'a store whose directories above the root all let the build accounts list them is found to make its root',
+              'a root the install made lists for Users',
+              'a root without the entry that lets Users list it is found not to be listed',
+              'a handover gives such a root the entry, rewriting that node alone, and a second handover changes nothing'
             )
             foreach ($result in $walkChecks) {
               Assert-Match "the walk of the build accounts, $result" $walk.Output ('(?m)^--build-accounts-walk: ok ' + [regex]::Escape($result) + '\r?$')
             }
             $refusedNames = [regex]::Matches($walk.Output, '(?m)^--build-accounts-walk: ok (opening|renaming to) .* is an invalid name\r?$').Count
             if ($refusedNames -ne $walkInvalidNames) { throw "the walk of the build accounts refused $refusedNames names, not $walkInvalidNames" }
-            foreach ($left in @($walkScratch, "$walkScratch-rooted", "$walkScratch-drive", "$walkScratch-subst", "$walkScratch-spelled")) {
+            foreach ($left in @($walkScratch, "$walkScratch-rooted", "$walkScratch-drive", "$walkScratch-subst", "$walkScratch-spelled", "$walkScratch-listing")) {
               if (Test-Path -LiteralPath $left) { throw "the walk of the build accounts left $left" }
             }
 
@@ -2848,7 +2891,7 @@ jobs:
             $trusted = @((New-Grant $administrators $fullControl), (New-Grant $system $fullControl), (New-Grant $account $fullControl))
             Assert-StoreDirectory 'the install' $trusted
             Assert-Grants 'the state directory' $state ($trusted + @((New-Grant $users $readAndExecute)))
-            Assert-Grants 'the parent made for the store' $parent $trusted
+            Assert-Grants 'the parent made for the store' $parent ($trusted + @((New-Grant $users $readAndExecute)))
             if ((Get-Allowed $seededPath) -contains $runner) { throw "$seededPath still names $runner" }
             if ((Get-Allowed $seededPath) -notcontains $account) { throw "$seededPath does not name $account" }
             "ok    a path registered before the install names $account and not $runner"
@@ -3482,7 +3525,7 @@ jobs:
             if ([IO.File]::ReadAllText($configFile) -ne $keptConfig) { throw 'the uninstall changed what the nix.conf holds' }
             $handedBack = @((New-Grant $runner $fullControl), (New-Grant $administrators $fullControl), (New-Grant $system $fullControl))
             Assert-Grants 'the store' $store ($handedBack + @((New-Grant $users $readAndExecute)))
-            Assert-Grants 'the parent made for the store' $parent $handedBack
+            Assert-Grants 'the parent made for the store' $parent ($handedBack + @((New-Grant $users $readAndExecute)))
             foreach ($path in $paths + @($seededPath)) {
               if ((Get-Allowed $path) -contains $account) { throw "$path still names the service" }
               if ((Get-Allowed $path) -notcontains $runner) { throw "$path does not name $runner again" }
@@ -3813,7 +3856,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
             if ($handedBackLabel -match 'Mandatory Label') { throw "the store handed back without its service still carries a label: $handedBackLabel" }
             'ok    the store handed back without its service names no group that is gone and carries no label'
-            Assert-Grants 'the parent handed back without its service' $parent $handedBack
+            Assert-Grants 'the parent handed back without its service' $parent ($handedBack + @((New-Grant $users $readAndExecute)))
             # A directory at that name is deleted too.
             New-Item -ItemType Directory -Path $stagedFile | Out-Null
             $directoryLeft = Invoke-Native $installed @('daemon', 'uninstall', '--store', $store)
@@ -3847,7 +3890,7 @@ jobs:
             Assert-Match 'the install says what it made and who can change it' $freshInstall.Output ('(?m)^Made ' + [regex]::Escape($freshRoot) + ', ' + [regex]::Escape($freshStore) + ' and ' + [regex]::Escape($freshState) + ' for the service\. Only the service, SYSTEM and Administrators can change them, except that the build accounts'' groups can create entries in ' + [regex]::Escape($freshStore) + '\.\r?$')
             Assert-Match 'the install has nothing in the store to hand over' $freshInstall.Output '(?m)^0 entries of the store'
             Read-PoolSids
-            Assert-Grants 'the root the install made' $freshRoot $trusted
+            Assert-Grants 'the root the install made' $freshRoot ($trusted + @((New-Grant $users $readAndExecute)))
             Assert-Owner 'the root the install made' $freshRoot $administrators
             Assert-StoreDirectory 'the install onto a store that does not exist' $trusted $freshStore
             Assert-Grants 'the state directory the install made' $freshState ($trusted + @((New-Grant $users $readAndExecute)))
@@ -3889,7 +3932,7 @@ jobs:
             Wait-ServiceGone 'the uninstall of the store the install made'
             Assert-NoBuildAccounts 'the uninstall of the store the install made'
             if (Test-Path -LiteralPath $freshPasswordFile) { throw 'the uninstall left the password file in the store the install made' }
-            Assert-Grants 'the root the install made, after the uninstall' $freshRoot $handedBack
+            Assert-Grants 'the root the install made, after the uninstall' $freshRoot ($handedBack + @((New-Grant $users $readAndExecute)))
             Assert-Grants 'the store the install made, after the uninstall' $freshStore ($handedBack + @((New-Grant $users $readAndExecute)))
             Assert-Grants 'the state directory the install made, after the uninstall' $freshState ($handedBack + @((New-Grant $users $readAndExecute)))
             Assert-Owner $freshPath $freshPath $runner
@@ -3924,6 +3967,30 @@ jobs:
             $inRootAgain = Invoke-Native $exe @('eval', '--read-write-mode', '--store', $installerStore, $seedExpr)
             if ($inRootAgain.ExitCode -ne 0) { throw "this user cannot use the store made in a root that was there directly again: $($inRootAgain.ExitCode): $($inRootAgain.Error)" }
             'ok    the store made in a root that was there is the runner''s again, and usable directly'
+
+            # A root with no entry for Users, below a directory that lets Users
+            # list it once the case has granted that: the install gives the
+            # root the entry, on the root itself alone, and says it rewrote
+            # that one entry.  The root names neither the account that runs
+            # this nor the service, and an administrator owns it, so the entry
+            # is the only change.
+            icacls $unlisted /grant '*S-1-5-32-545:(RX)' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            Assert-Grants 'the root before the install' $unlistedRoot @((New-Grant $administrators $fullControl), (New-Grant $system $fullControl))
+            $upgradeDry = Invoke-Native $installed @('daemon', 'install', '--store', $unlistedStore, '--build-accounts', "$fewerAccounts", '--fixed-output-accounts', "$fewerFixedOutputAccounts", '--dry-run')
+            if ($upgradeDry.ExitCode -ne 0) { throw "the dry run of the daemon install over a root with no entry for Users failed with $($upgradeDry.ExitCode): $($upgradeDry.Error)" }
+            Assert-Match 'the dry run says it would rewrite the root alone' $upgradeDry.Output ('(?m)^  handing 1 entry of the store ' + [regex]::Escape($unlistedStore) + ' to the service\r?$')
+            Assert-Grants 'the root after the dry run' $unlistedRoot @((New-Grant $administrators $fullControl), (New-Grant $system $fullControl))
+            $upgraded = Invoke-Native $installed @('daemon', 'install', '--store', $unlistedStore, '--build-accounts', "$fewerAccounts", '--fixed-output-accounts', "$fewerFixedOutputAccounts")
+            if ($upgraded.ExitCode -ne 0) { throw "the daemon install over a root with no entry for Users failed with $($upgraded.ExitCode): $($upgraded.Error)" }
+            Assert-Match 'the install makes the store and the state directory, and not the root' $upgraded.Output ('(?m)^Made ' + [regex]::Escape($unlistedStore) + ' and ')
+            Assert-Match 'the install says it rewrote the root alone' $upgraded.Output '(?m)^1 entries of the store were handed to the service\.\r?$'
+            Assert-RootListsForUsers 'the root the install gave the entry' $unlistedRoot
+            Assert-Grants 'the root, after the install' $unlistedRoot @((New-Grant $administrators $fullControl), (New-Grant $system $fullControl), (New-Grant $users $readAndExecute))
+            $upgradedRemoved = Invoke-Native $installed @('daemon', 'uninstall', '--store', $unlistedStore)
+            if ($upgradedRemoved.ExitCode -ne 0) { throw "daemon uninstall of the store in the root the install gave the entry failed with $($upgradedRemoved.ExitCode): $($upgradedRemoved.Error)" }
+            Assert-NoBuildAccounts 'the uninstall of the store in the root the install gave the entry'
+            Assert-RootListsForUsers 'the root the install gave the entry, after the uninstall' $unlistedRoot
 
             # A store whose state directory alone is missing: the install makes
             # it through the store directory's handle.
@@ -4004,7 +4071,7 @@ jobs:
             if ([IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
             if ([IO.Directory]::Exists($linkStore)) { [IO.Directory]::Delete($linkStore) }
             if ([IO.Directory]::Exists($linkAbove)) { [IO.Directory]::Delete($linkAbove) }
-            Remove-Item -LiteralPath $parent, $linkRoot, $freshRoot, $installerRoot, $aboveRoot, $outside, $stateAside, $walkScratch, "$walkScratch-rooted", "$walkScratch-drive", "$walkScratch-subst", $work, $weak, $loose, $open, $crowded, $programFiles, $percent, $bare, $loosened, $configFolder, $secretKeyFile, $scratch -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $parent, $linkRoot, $freshRoot, $installerRoot, $aboveRoot, $outside, $stateAside, $walkScratch, "$walkScratch-rooted", "$walkScratch-drive", "$walkScratch-subst", "$walkScratch-listing", $unlisted, $work, $weak, $loose, $open, $crowded, $programFiles, $percent, $bare, $loosened, $configFolder, $secretKeyFile, $scratch -Recurse -Force -ErrorAction SilentlyContinue
           }
 
       # The account checks remove the accounts, the group and the test
@@ -4170,9 +4237,11 @@ jobs:
       # user modify it.  The store's grants full control to this user,
       # SYSTEM and Administrators and read and execute to Users, as
       # install-nova-nix's does on C:\nix; the parent's, made at the drive
-      # root as C:\nix is without the installer, grants the same less
-      # Users; and a build directory's grants full control to this user
-      # alone, each passed down (OI)(CI).  The test suite reads the lists
+      # root as C:\nix is without the installer, grants the same with
+      # Users' read and execute on the parent itself alone, which lets a
+      # build resolve a path below it; and a build directory's grants full
+      # control to this user alone, each passed down (OI)(CI) but Users'
+      # entry on the parent.  The test suite reads the lists
       # through the API; this reads them as icacls prints them, a build
       # directory's through a builder that runs icacls in it.  The entries
       # must be exactly these, so an inherited one, which icacls marks
@@ -4224,7 +4293,8 @@ jobs:
             'BUILTIN\Administrators:(OI)(CI)(F)'
           )
           $storeEntries = $parentEntries + @('BUILTIN\Users:(OI)(CI)(RX)')
-          Assert-AclEntry 'the parent made for the store' @(icacls $parent) $parentEntries
+          $rootEntries = $parentEntries + @('BUILTIN\Users:(RX)')
+          Assert-AclEntry 'the parent made for the store' @(icacls $parent) $rootEntries
           Assert-AclEntry 'the store' @(icacls $store) $storeEntries
           Assert-AclEntry 'the state directory' @(icacls (Join-Path $store '.nova-nix')) $storeEntries
           Assert-AclEntry 'the build directory' @(Get-Content -LiteralPath $out) @("${user}:(OI)(CI)(F)")

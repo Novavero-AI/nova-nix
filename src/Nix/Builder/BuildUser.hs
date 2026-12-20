@@ -242,7 +242,7 @@ import Nix.Builder.Quarantine (allSetAsideMessage, setSlotAside, slotSetAside)
 import Nix.Daemon.BuildAccounts (Password, comLimitsRefusal, parsePasswordFile, passwordFileName, passwordText, poolName)
 import Nix.Daemon.NetworkRule (networkRuleRefusal)
 import Nix.Logger (logWarning)
-import Nix.Store.Access (DirAccess (ParentAccess), createDirectoryWith, giveSlotDirectory, sidFromText, storeSlotsRefusal)
+import Nix.Store.Access (DirAccess (PoolAccess), createDirectoryWith, giveSlotDirectory, sidFromText, storeSlotsRefusal)
 import Nix.Store.Win32Path (win32FilePath)
 import System.FilePath (takeDirectory, (</>))
 import System.IO.Error (ioeGetErrorString, isAlreadyExistsError, isUserError)
@@ -1106,7 +1106,7 @@ passwordFileIn pool = takeDirectory pool </> passwordFileName
 -- lock file and hold it.  Its parent, the store's state directory, exists.
 createPool :: FilePath -> IO ()
 createPool pool = do
-  created <- try (createDirectoryWith ParentAccess pool)
+  created <- try (createDirectoryWith PoolAccess pool)
   case created of
     Left problem | not (isAlreadyExistsError problem) -> ioError problem
     _ -> pure ()

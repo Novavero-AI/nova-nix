@@ -445,7 +445,7 @@ import Nix.Store
     upstreamManagedRefusal,
     useStoreFileMask,
   )
-import Nix.Store.Access (CheckedFor (..), ConfigFileRead (..), ConfigPlace (..), checkServiceBinary, configFileName, probeStoreWriting, readConfigFileChecked, sameDirectory, sidText)
+import Nix.Store.Access (CheckedFor (..), ConfigFileRead (..), ConfigPlace (..), checkServiceBinary, configFileName, probeStoreWriting, readConfigFileChecked, rootListingGap, sameDirectory, sidText, storeRootListing)
 import Nix.Store.CaseSensitive (processCaseHack)
 import Nix.Store.DB (metaDirName)
 import Nix.Store.Import (SourceAdd, SourceMethod (..), SourceRead (..), readSourceAdd, sourceAddPath)
@@ -2698,6 +2698,9 @@ printAddedPath store added = toStdout (TIO.putStrLn (T.pack (storePathToFilePath
 -- its builtins and every process it starts hold them disabled, and the
 -- sandbox helper enables them for the call that starts a builder alone
 -- ('disableOwnStartPrivileges').
+-- It then says in the event log, and goes on, what the install that registered
+-- it did not give it, which @nova-nix daemon install@ gives
+-- ('reportStaleInstall').
 -- It also stops with 'untrustedConfigStatus', before it parses what the system
 -- @nix.conf@ holds, if that file, a file it includes, or a folder on the way to
 -- one is one an account other than administrators can change, or cannot be
@@ -2726,6 +2729,9 @@ daemonCommand config opts trust socketPathArg = void . withServiceHost serviceNa
     AsService -> verifyOwnExecutable logger *> disableOwnStartPrivileges refuse
   storeDir <- daemonStoreDir "daemon" refuse (const Nothing) opts
   upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (refuse . ("daemon: " <>))
+  case host of
+    InConsole -> pure ()
+    AsService -> reportStaleInstall logger (unStoreDir storeDir)
   socketPath <- maybe (daemonSocketPath >>= either (refuse . ("daemon: " <>)) pure) (socketPathBytes refuse) socketPathArg
   auth <- authSettingsFor config
   bracket (openDaemonStore logger storeDir >>= either (refuse . ("daemon: " <>)) pure) closeStore $ \store -> do
@@ -2766,6 +2772,19 @@ disableOwnStartPrivileges refuse =
   try disableStartPrivileges >>= \case
     Right () -> pure ()
     Left failure -> refuse ("daemon: the privileges that start a process as another account could not be disabled: " <> T.pack (ioFailureMessage failure))
+
+-- | Say in the event log what a service lacks that @nova-nix daemon install@
+-- gives it, and go on: a service whose install did not give it runs, and what
+-- it lacks makes a build fail in ways the install mends, so each message
+-- names what is missing and the command that mends it.
+-- A check that cannot be made is said too, and does not stop the service.
+reportStaleInstall :: Logger -> FilePath -> IO ()
+reportStaleInstall logger store =
+  try (storeRootListing store) >>= \case
+    Left failure -> say ("could not check whether Users can list the root of the store: " <> T.pack (ioFailureMessage failure))
+    Right listing -> mapM_ say (rootListingGap store listing)
+  where
+    say = logTextAt logger LevelError . ("daemon: " <>)
 
 -- | Serve until an interrupt, which SIGINT, SIGTERM and SIGHUP each are
 -- ('interruptOnTermination'), and then return, as upstream's daemon

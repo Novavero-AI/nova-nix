@@ -4305,7 +4305,7 @@ buildChecks fixture checks one two fixedOutputSlots = do
               state = stateDirectory other
               otherPool = BuildUser.userPoolDir state
               users = BuildUser.buildUsersFor BuildUser.CanStartAsAccount otherPool (BS8.pack buildersGroupName)
-          traverse_ (createDirectoryWith ParentAccess) [other, state]
+          traverse_ (createDirectoryWith PoolAccess) [other, state]
           BS.readFile (passwordFilePath (unStoreDir storeDir)) >>= BS.writeFile (passwordFilePath other)
           refused <- BuildUser.withBuildUser testLogger users "/nix/store/z.drv" (const Nothing) (pure . isJust)
           aside <- traverse (slotSetAside otherPool . bareSid) [one, two]
