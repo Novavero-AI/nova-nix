@@ -5,11 +5,13 @@
 # signatures and the content address it carries there, that a key whose
 # second half is not its seed's public key signs the narinfos upstream's
 # copy writes with it, while a key file upstream's copy refuses is refused
-# in its words, and that nova-nix refuses in upstream's words to substitute
+# in its words, that nova-nix refuses in upstream's words to substitute
 # from the cache under a trusted key that does not read, or from a copy
-# whose narinfo has a Sig line that does not read, and that a path made
-# valid on its own from a copy where the NAR of a path it references does
-# not read is refused by both in upstream's words and status, from 2.34.0.
+# whose narinfo has a Sig line that does not read, that a path made valid
+# on its own from a copy where the NAR of a path it references does not
+# read is refused by both in upstream's words and status, from 2.34.0,
+# and that a substitute that fails at one cache and arrives from the next
+# is told of in the lines upstream prints.
 #
 # nova-nix builds a derivation whose output references another's and pushes
 # the two-path closure to a directory, once uncompressed and once with zstd,
@@ -276,8 +278,7 @@ printf '  ok    spliced key: the narinfos upstream writes, byte for byte\n'
 # does not read as a signature is refused by upstream's narinfo parser
 # from 2.34.0 (NarInfo::NarInfo in nar-info.cc), which fails the query of
 # its cache, so with that cache alone and no fallback the substitution
-# fails: upstream says the parser's words alone, and nova-nix names the
-# cache and the path before them, as it does for every query that fails.
+# fails, and both say the parser's words alone.
 # With a cache after it that holds the path, both report the failure and
 # substitute from that cache, as upstream's substitution goal asks its
 # next substituter after a failed query (PathSubstitutionGoal::init in
@@ -331,7 +332,7 @@ if upstreamAtLeast 2.34.0; then
   if novaSubstitute "file://$cache" "$(cat "$scratch/keys/signing-public")" "$scratch/nova-unread-sig" "$scratch/nova-unread-sig.log"; then
     fail "nova-nix substituted $top from a narinfo with a Sig line that does not read" "$scratch/nova-unread-sig.log"
   fi
-  [ "$(cat "$scratch/nova-unread-sig.log")" = "error: file://$cache: push-top: signature is corrupt" ] ||
+  [ "$(cat "$scratch/nova-unread-sig.log")" = "error: signature is corrupt" ] ||
     fail "nova-nix refused a narinfo with a Sig line that does not read otherwise than upstream" "$scratch/nova-unread-sig.log"
   printf "  ok    a Sig line that does not read: the query of its cache fails for both, in upstream's words\n"
 
@@ -384,6 +385,72 @@ if upstreamAtLeast 2.34.0; then
   [ "$novaStatus" -eq 1 ] && [ "$(tail -n1 "$scratch/nova-unread-dep.log" | sed 's/^ *//')" = "$unrealised" ] ||
     fail "nova-nix refused $top, whose reference's NAR does not read, otherwise than upstream (exit $novaStatus)" "$scratch/nova-unread-dep.log"
   printf "  ok    a path whose reference's NAR does not read: refused by both for its references, in upstream's words, exiting 1\n"
+fi
+
+# What both say as they substitute push-top past a copy of the uncompressed
+# cache that fails to deliver it, from the cache after that copy: the line
+# each copy of a path starts with, and between them the failure, as
+# upstream's goal for the path reports what its copy threw before it asks
+# its next substituter: an error at its error level, laid out under the
+# error's lead, or a warning for a NAR the cache no longer holds.
+# Upstream's are its lines from its first copy line through its last
+# ('substitutionLines'): around them its nix-store --realise says what is
+# its own, what it would fetch before its copies and after them that no
+# --add-root was given, which it says of a result it roots nowhere and
+# nix-build --no-out-link, the counterpart of nova-nix's build, does not
+# say.  nova-nix's are its whole stderr less the status line its build
+# says of each derivation it substituted, which upstream has no
+# counterpart of, so a line nova-nix says before the first copy or after
+# the last differs too.  The arguments are the row's label and a command
+# that breaks the copy of the cache it is given.  A gone NAR is a warning
+# from 2.33.0, and an error before; a hash mismatch's hashes are SRI from
+# 2.35.0, and Nix32 before, which nova-nix does not print.
+failsOver() {
+  label=$1
+  shift
+  local cache=$scratch/cache-$label
+  local substituters="file://$cache file://$scratch/cache-none"
+  if ! { cp -R "$scratch/cache-none" "$cache" && chmod -R u+w "$cache" && "$@" "$cache" && chmod -R a-w "$cache"; }; then
+    fail "breaking the copy of the cache for the $label row"
+  fi
+  nix-store --store "$scratch/upstream-$label" \
+    --option substituters "$substituters" \
+    --option trusted-public-keys "$(cat "$scratch/keys/signing-public")" \
+    --option require-sigs true \
+    --realise "/nix/store/$top" >"$scratch/upstream-$label.out" 2>"$scratch/upstream-$label.log" ||
+    fail "upstream did not substitute $top from the cache after the one whose NAR is $label" "$scratch/upstream-$label.log"
+  novaSubstitute "$substituters" "$(cat "$scratch/keys/signing-public")" "$scratch/nova-$label" "$scratch/nova-$label.log" ||
+    fail "nova-nix did not substitute $top from the cache after the one whose NAR is $label" "$scratch/nova-$label.log"
+  substitutionLines <"$scratch/upstream-$label.log" >"$scratch/upstream-$label.lines"
+  [ -s "$scratch/upstream-$label.lines" ] ||
+    fail "upstream said no copy of a path as it substituted $top past the NAR that is $label" "$scratch/upstream-$label.log"
+  sed '/^  \[subst\]  /d' "$scratch/nova-$label.log" >"$scratch/nova-$label.lines"
+  diff "$scratch/upstream-$label.lines" "$scratch/nova-$label.lines" >"$scratch/$label.diff" ||
+    fail "nova-nix said otherwise than upstream as it substituted $top past the NAR that is $label (upstream's lines <, nova-nix's >)" "$scratch/$label.diff"
+  printf "  ok    a NAR that is %s, with a cache after it: both say upstream's lines and substitute from that cache\n" "$label"
+}
+
+# The lines of a log from its first line that starts a copy of a path
+# through its last, which the log is read for on standard input.
+substitutionLines() {
+  awk '{ line[NR] = $0 } /^copying path / { if (!first) first = NR; last = NR } END { for (i = first; first && i <= last; i++) print line[i] }'
+}
+
+# The file of a path's NAR in a cache, as its narinfo names it.
+narFile() {
+  printf '%s/%s' "$1" "$(sed -n 's/^URL: //p' "$1/${2%%-*}.narinfo")"
+}
+# push-top's NAR made push-dep's, which reads and does not hash as
+# push-top's narinfo says.
+mismatched() { cp "$(narFile "$1" "$dep")" "$(narFile "$1" "$top")"; }
+# push-top's NAR taken from the cache.
+gone() { rm "$(narFile "$1" "$top")"; }
+
+if upstreamAtLeast 2.33.0; then
+  failsOver gone gone
+fi
+if upstreamAtLeast 2.35.0; then
+  failsOver mismatched mismatched
 fi
 
 # A secret key whose base64 holds a character outside it is refused by

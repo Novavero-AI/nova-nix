@@ -163,9 +163,11 @@ module Nix.Daemon.Protocol
     Verbosity (..),
     errorVerbosity,
     ActivityId (..),
+    noParentActivity,
     ActivityType (..),
     actBuild,
     actSubstitute,
+    actCopyPath,
     ResultType (..),
     resBuildLogLine,
     resPostBuildLogLine,
@@ -202,7 +204,7 @@ import Nix.Hash (FileIngestionMethod (..), bytesToHexText, digestByLength, hashA
 import Nix.Json (Json (..), expectJson, jsonText, parseJson, renderJson)
 import Nix.Key (Signature, parseSignature, renderSignature, sigBytes, sigKeyName, signatureFromParts)
 import Nix.Refusal (refusalText)
-import Nix.Store.Path (StoreDir (..), StorePath, checkStorePathName, spName, storePathBasename, storePathFromBaseName, storePathNameUpstreamText, storePathToText)
+import Nix.Store.Path (StoreDir (..), StorePath, checkStorePathName, spName, storePathBasename, storePathFromBaseName, storePathFromText, storePathNameUpstreamText, storePathToText)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Hash as Hash
 import Numeric (showHex)
@@ -460,36 +462,11 @@ grammarText = TE.decodeUtf8With (\_ _ -> Just '\0')
 -- path is made canonical, its parent must be the store directory, and its
 -- last component must be a store path's base name.
 getStorePath :: StoreDir -> Decoder StorePath
-getStorePath storeDir = getBytes >>= either malformed pure . parseWireStorePath storeDir . grammarText
+getStorePath storeDir = getBytes >>= either malformed pure . storePathFromText storeDir . grammarText
 
 -- | Write a store path under the store directory.
 putStorePath :: StoreDir -> StorePath -> Builder
 putStorePath storeDir path = putBytes (TE.encodeUtf8 (storePathToText storeDir path))
-
--- | Upstream's @StoreDirConfig::parseStorePath@ (store-dir-config.cc at
--- 2.35.4), whose @canonPath@ is lexical: no link is followed.
-parseWireStorePath :: StoreDir -> Text -> Either Text StorePath
-parseWireStorePath (StoreDir dir) path
-  | T.null path = Left "empty path is not a valid store path"
-  | not ("/" `T.isPrefixOf` path) = Left ("not an absolute path: \"" <> path <> "\"")
-  | Just base <- T.stripPrefix (T.pack dir <> "/") canonical,
-    not (T.any (== '/') base) =
-      storePathFromBaseName base
-  | otherwise = Left ("path \"" <> canonical <> "\" is not in the Nix store")
-  where
-    canonical = canonicalAbsolute path
-
--- | An absolute path with its empty and @.@ components dropped, each @..@
--- taking away the component before it, and no trailing separator, as
--- upstream's @canonPath@ makes one on POSIX.
-canonicalAbsolute :: Text -> Text
-canonicalAbsolute = ("/" <>) . T.intercalate "/" . reverse . foldl' step [] . T.split (== '/')
-  where
-    step kept component = case component of
-      "" -> kept
-      "." -> kept
-      ".." -> drop 1 kept
-      _ -> component : kept
 
 -- | A store path, or 'Nothing' for the empty string.
 getOptionalStorePath :: StoreDir -> Decoder (Maybe StorePath)
@@ -497,7 +474,7 @@ getOptionalStorePath storeDir = getBytes >>= parsed
   where
     parsed bytes
       | BS.null bytes = pure Nothing
-      | otherwise = either malformed (pure . Just) (parseWireStorePath storeDir (grammarText bytes))
+      | otherwise = either malformed (pure . Just) (storePathFromText storeDir (grammarText bytes))
 
 -- | Write a store path, or the empty string for none.
 putOptionalStorePath :: StoreDir -> Maybe StorePath -> Builder
@@ -828,9 +805,9 @@ getDerivedPath storeDir version = getBytes >>= either malformed pure . parse
 parseLegacy :: StoreDir -> ByteString -> Either Text DerivedPath
 parseLegacy storeDir spelled = case BS.break (== bang) spelled of
   (path, rest)
-    | BS.null rest -> DerivedOpaque <$> parseWireStorePath storeDir (grammarText path)
+    | BS.null rest -> DerivedOpaque <$> storePathFromText storeDir (grammarText path)
     | otherwise -> do
-        drv <- parseWireStorePath storeDir (grammarText path)
+        drv <- storePathFromText storeDir (grammarText path)
         case BS.break (== bang) (BS.drop 1 rest) of
           (outputs, more)
             | BS.null more -> DerivedBuilt drv <$> parseOutputsSpec outputs
@@ -857,7 +834,7 @@ parseWithOutputs :: StoreDir -> ByteString -> Either Text DerivedPath
 parseWithOutputs storeDir spelled = do
   let (pathPart, rest) = BS.break (== bang) spelled
       names = filter (not . BS.null) (BS.split comma (BS.drop 1 rest))
-  path <- parseWireStorePath storeDir (grammarText pathPart)
+  path <- storePathFromText storeDir (grammarText pathPart)
   outputs <- traverse outputNameText names
   pure $ case namedOutputs (Set.fromList outputs) of
     Just spec -> DerivedBuilt path spec
@@ -1440,14 +1417,20 @@ errorVerbosity = Verbosity 0
 newtype ActivityId = ActivityId Word64
   deriving (Eq, Show)
 
+-- | What an activity that is part of no other names as its parent.
+noParentActivity :: ActivityId
+noParentActivity = ActivityId 0
+
 -- | What kind of activity one is: upstream's @ActivityType@.
 newtype ActivityType = ActivityType Word32
   deriving (Eq, Show)
 
--- | A derivation's build, and a path's substitution.
-actBuild, actSubstitute :: ActivityType
+-- | A derivation's build, a path's substitution, and a path's copy from
+-- one store into another.
+actBuild, actSubstitute, actCopyPath :: ActivityType
 actBuild = ActivityType 105
 actSubstitute = ActivityType 108
+actCopyPath = ActivityType 100
 
 -- | What kind of result an activity reports: upstream's @ResultType@.
 newtype ResultType = ResultType Word32

@@ -36,9 +36,10 @@
 -- connection's settings give ("Nix.Builder.Settings"), on the defaults
 -- the daemon found for the machine as it started, and its store reports
 -- to the client: each message as a line at its level, and each build,
--- check and substitution as an activity, as upstream's derivation and
--- substitution goals start theirs ('storeActivity'), each line its
--- builder writes a result of it.
+-- check, substitution and copy as an activity, as upstream's derivation
+-- and substitution goals and its copy of a path start theirs
+-- ('storeActivity'), a copy part of the substitution that makes it, and
+-- each line a builder writes a result of its build.
 --
 -- Where the daemon lets only a client it trusts have its builders run, a
 -- client it does not trust is refused a build or a check only where one
@@ -156,7 +157,7 @@ import Nix.Derivation (Derivation, DerivationOutput (..), drvOutputs, readStored
 import Nix.HostPath (hostPathBytes)
 import Nix.Http (exceptionMessage)
 import Nix.Key (RefusedKey (..), keyRefusalReason, refusedKeyTrace, trustedKeys)
-import Nix.Logger (BuildLogDisplay (..), Level (..), Logger (..), logMessage, logWarning)
+import Nix.Logger (BuildLogDisplay (..), Level (..), Logger (..), Started (..), logMessage, logWarning)
 import Nix.Realise (ClosureOutcome (..), EnsureFailure (..), MissingPaths (..), OutputSelection (..), PathEnsured (..), RequestOutcome (..), Wanted (..), ensureFailureMessage, realiseFailureMessage)
 import qualified Nix.Realise as Realise
 import Nix.Store (CollectorLock, LeaseLost (..), SignatureRequirement (..), Store (..), isValid, tryCollectorLock)
@@ -646,25 +647,31 @@ storeSettings daemonConfig settings = (connConfig settings) {ncRequireSigs = ncR
 
 -- | A logger that reports to a client: a message as a line at its level,
 -- and an activity under a number no other activity of the daemon has,
--- each line its builder writes a result of it.  A line outside any
--- activity goes as an info-level line.  A report the client cannot be
--- sent is dropped, as a logger drops a line it cannot deliver and as
--- upstream's daemon stops sending to a client that has gone, so the work
--- for a client that hung up stops for the hangup rather than going on
--- past a failed write.
+-- part of the activity whose logger started it, each line its builder
+-- writes a result of it.  A line outside any activity goes as an
+-- info-level line.  A report the client cannot be sent is dropped, as a
+-- logger drops a line it cannot deliver and as upstream's daemon stops
+-- sending to a client that has gone, so the work for a client that hung
+-- up stops for the hangup rather than going on past a failed write.
 tunnelLogger :: ServedStore -> (LogEvent -> IO ()) -> Logger
 tunnelLogger served send =
   Logger
     { logAt = \level -> report . LogLine (logVerbosity level),
-      logErrorInfo = report . ErrorLine,
+      logErrorInfo = \level -> report . ErrorLine (logVerbosity level),
       logBuildDisplay = OmitsBuildLog,
       logBuildLine = report . LogLine (logVerbosity LevelInfo),
-      logActivity = \start -> do
-        activity <- atomicModifyIORef' (ssNextActivity served) (\next -> (next + 1, Proto.ActivityId next))
-        report (ActivityStarted (storeActivity defaultStoreDir activity start))
-        pure (report . ActivityResult activity Proto.resBuildLogLine . pure . Proto.FieldString, report (ActivityStopped activity))
+      logActivity = startWithin Proto.noParentActivity
     }
   where
+    startWithin parent start = do
+      activity <- atomicModifyIORef' (ssNextActivity served) (\next -> (next + 1, Proto.ActivityId next))
+      report (ActivityStarted (storeActivity defaultStoreDir activity parent start))
+      pure
+        Started
+          { startedLine = report . ActivityResult activity Proto.resBuildLogLine . pure . Proto.FieldString,
+            startedActivity = startWithin activity,
+            startedStop = report (ActivityStopped activity)
+          }
     report event = send event `catch` \(_ :: IOException) -> pure ()
 
 -- ---------------------------------------------------------------------------

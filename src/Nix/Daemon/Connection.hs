@@ -79,7 +79,6 @@ import Nix.Daemon.Protocol
     Verbosity (..),
     Version (..),
     VersionNumber (..),
-    errorVerbosity,
     getClientMagic,
     getClientObsoleteFields,
     getFeatures,
@@ -375,15 +374,16 @@ activitiesSince = VersionNumber 1 20
 
 -- | The message a report goes to the client as, if any.  A line goes if
 -- the client's verbosity reaches its level, with a line feed after it, and
--- an error as it is, as upstream's daemon sends one.
+-- an error's record as it is, as upstream's daemon sends one, if the
+-- client's verbosity reaches its level.
 -- Before 1.20 an activity's start goes as its text, if it has any, with
 -- an ellipsis, a line at the activity's level, and the rest of what an
 -- activity reports does not go at all.
 forwarded :: Version -> Verbosity -> LogEvent -> Maybe StderrMessage
 forwarded version verbosity = \case
   LogLine level line -> logged level line
-  ErrorLine line
-    | heard errorVerbosity verbosity -> Just (StderrNext line)
+  ErrorLine level line
+    | heard level verbosity -> Just (StderrNext line)
     | otherwise -> Nothing
   ActivityStarted activity
     | activities -> Just (StderrStartActivity activity)

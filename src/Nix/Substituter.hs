@@ -117,6 +117,45 @@
 --   over where upstream opens it.
 -- * A query in an HTTP cache's URL is refused, where upstream reads it as
 --   the store's settings.
+-- * A narinfo is read by nova-cache's parser, and its fields then as
+--   upstream's parser reads them, refused in its words
+--   ('validateNarInfoFields').  The two parsers differ, in these ways
+--   among others.  A narinfo nova-cache's parser refuses (a required
+--   field missing, a @FileSize@ or @NarSize@ that is not a number of at
+--   most 20 digits), and one whose hash is not spelled @sha256:@ and
+--   nix-base32 (upstream reads each of its spellings), is refused as
+--   upstream refuses a narinfo its parser cannot read, @NAR info file
+--   \'FILE\' is corrupt: @, with nova-nix's reason where upstream gives
+--   its parser's and the line it stopped at; one past 'maxNarInfoBody',
+--   which upstream reads whatever its size, is refused as exceeding it,
+--   named by its file too.  nova-cache's parser reads some narinfos
+--   upstream's refuses: it skips a line with no colon, takes the last of
+--   a repeated @References@ or @CA@ line, needs no line feed after the
+--   last line, reads a @NarSize@ of 0, drops a carriage return that ends
+--   a line (which upstream keeps in the value, so that a store path or a
+--   hash ending in one is refused), splits @References@ at any white
+--   space (upstream at spaces alone, so that it refuses a reference
+--   holding a tab), and keeps the first character of a value that no
+--   space follows the colon of (upstream drops the character after the
+--   colon, whatever it is).  A @Compression@ or @CA@ that does not read
+--   fails the path once it is fetched, where upstream's parser refuses
+--   the narinfo.  Of several fields that would be refused, the one named
+--   is the first nova-cache's parser refuses, if it refuses one, and
+--   otherwise the first in the order upstream writes them, where upstream
+--   names the first in the file.
+-- * On Windows, the reason a cache's file could not be opened or read is
+--   GHC's description of the failure ("Nix.FileRead"), where upstream
+--   gives the system's message (@Access is denied.@); and a narinfo's
+--   store path is read as upstream reads one on a POSIX host
+--   ('storePathFromText'), where upstream's Windows build normalises the
+--   path by the standard library's lexical rules, does not ask that it be
+--   absolute, and names one that is not in the store with backslashes.
+-- * A substitution says what upstream's says at its default verbosity
+--   (as "Nix.Builder" reports one), and none of its @-v@ or @-vv@ lines:
+--   nova-nix's logger has no level below info, so neither upstream's line
+--   for each download (@downloading \'URL\'@) nor its line for a
+--   substitution that succeeded is said, and a copy's activity reports no
+--   progress.
 -- * The daemon's @QuerySubstitutablePaths@ asks the caches through the
 --   offer a build's query makes ('queryMassQueryWith'), so a path is
 --   substitutable only when a cache's narinfo for it validates and is
@@ -161,6 +200,7 @@ module Nix.Substituter
     queryMassQueryWith,
     queryNextOfferWith,
     fetchSubstituteWith,
+    goneWarning,
 
     -- * Cache configuration
     CacheConfig (..),
@@ -211,8 +251,8 @@ module Nix.Substituter
 where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
-import Control.Exception (Exception, IOException, SomeException, bracket, catch, catches, displayException, onException, throwIO, tryJust)
-import Control.Monad (guard, void, when)
+import Control.Exception (Exception, IOException, SomeException, bracket, catch, catches, displayException, onException, throwIO, try)
+import Control.Monad (mfilter, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.State.Strict (StateT, evalStateT, gets, modify')
 import Data.Bifunctor (bimap, first)
@@ -237,17 +277,19 @@ import Nix.CacheDirectory (CacheInfo (..), CacheOpenFailure (..), MassQuery (..)
 import Nix.Compression (NarCompression (..), parseNarCompression)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), Signature, caAlgo, caDigest, caMethod, parseContentAddress, parseSignature, renderContentAddress)
 import Nix.Fetch.FileUrl (fragmentStart, queryStart)
+import Nix.FileRead (openingFailure, readingFailure)
 import Nix.Hash (FileIngestionMethod (..), ModuloHash, moduloHashFinalize, moduloHashInit, moduloHashUpdate)
+import Nix.Host (currentHost)
 import Nix.Http (AttemptFailure (..), ErrorResponse (..), RetryEffects, TransferError (..), TransferPolicy (..), attemptFailureMessage, catchSync, exceptionMessage, noRetryHint, readBodyCapped, readErrorResponse, responseError, responseFailure, retryTransient, transferFailureHandlers, withTransfer, withUserAgent)
 import Nix.Http.Manager (transferManager)
 import Nix.Http.Timeout (TransferTimeouts)
 import Nix.Key (refusedKeyReport, trustedKeys)
-import Nix.Logger (Level (..), Logger (..), logMessage, logTextAt, logWarning)
+import Nix.Logger (Level (..), Logger (..), logError, logTextAt, logWarning)
 import Nix.Realise (Fallback (..), Offer (..))
 import Nix.Store (AddressedPath (..), ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), SignatureRequirement (..), Store (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, finishNarUnpack, isValid, narHashMismatch, narParseRefusal, narSizeMismatch, newNarUnpackSink, notContentAddressed, sinkNarStream, unpackNarEntry, upstreamManagedRefusal, volumeCaseHack, withPathLock)
 import Nix.Store.DB (PathRegistration (..), RegistrationTime (..), Ultimate (..))
 import qualified Nix.Store.ExecBit as ExecBit
-import Nix.Store.Path (StoreDir, StorePath (spHash, spName), defaultStoreDir, parseStorePathBaseName, storePathHashLen, storePathToFilePath, storePathToText)
+import Nix.Store.Path (StoreDir, StorePath (spHash, spName), defaultStoreDir, storePathFromBaseName, storePathFromText, storePathHashLen, storePathToFilePath, storePathToText)
 import Nix.Store.Tree (clearTree, removeTree)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Bzip2 as Bzip2
@@ -255,7 +297,6 @@ import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
 import qualified NovaCache.NarInfo as NarInfo
 import qualified NovaCache.Signing as Signing
-import qualified NovaCache.Validate as Validate
 import qualified NovaCache.Xz as Xz
 import qualified NovaCache.Zstd as Zstd
 import qualified System.Directory as Dir
@@ -476,20 +517,28 @@ runQueries scope queries = do
 -- ('SubstError') before the lock is taken and before the NAR is asked for
 -- ("Nix.Store.Upstream"): the destination is cleared before unpacking,
 -- and a path upstream registered has no row here.  A NAR the cache no
--- longer holds is 'SubstNotFound', upstream's @SubstituteGone@.  A failure
--- is tagged with the cache's URL, and a synchronous exception is one
--- ('catchSync'), while an asynchronous one propagates: an interrupt
--- mid-download must abort the substitution, never send the path to the
--- next cache and from there to a local build.
+-- longer holds is 'SubstNotFound', upstream's @SubstituteGone@, which
+-- 'goneWarning' words.  A failure is its own message alone, as upstream's
+-- goal reports the error its copy of the path threw, and a synchronous
+-- exception is one ('catchSync'), while an asynchronous one propagates: an
+-- interrupt mid-download must abort the substitution, never send the path
+-- to the next cache and from there to a local build.
 fetchSubstituteWith :: TransferPolicy -> RetryEffects IO -> Store -> Substitute -> (PathRegistration -> IO a) -> IO (SubstResult a)
 fetchSubstituteWith policy effects store (Substitute sp cache narInfo _) =
-  underPathLock store sp $ do
-    result <-
-      streamFromCache (Retrying policy effects) store cache sp narInfo
-        `catchSync` \err -> pure (SubstError ("substitution exception: " <> exceptionMessage err))
-    pure $ case result of
-      SubstError err -> SubstError (ccUrl (openedConfig cache) <> ": " <> err)
-      other -> other
+  underPathLock store sp $
+    streamFromCache (Retrying policy effects) store cache sp narInfo
+      `catchSync` (pure . SubstError . exceptionMessage)
+
+-- | Upstream's warning of a substitute whose NAR the cache no longer holds
+-- ('SubstNotFound'), which its goal passes over as though the cache had
+-- never held the path: the file the narinfo names, and for an HTTP cache
+-- the cache's URL.
+goneWarning :: Substitute -> Text
+goneWarning (Substitute _ cache narInfo _) = "file '" <> NarInfo.niUrl narInfo <> "' does not exist in binary cache" <> named
+  where
+    named = case openedTransport cache of
+      HttpTransport -> " '" <> ccUrl (openedConfig cache) <> "'"
+      DirectoryTransport _ -> ""
 
 -- | Run a substitution of a path under its lock, and hand the
 -- registration of a path that arrived to the action given while the lock
@@ -519,14 +568,14 @@ underPathLock store sp substituteLocked arrived = do
 -- @Priority@ does not read fails the query with 'QueryFailed' whatever the
 -- fallback.  They are asked in priority order, as upstream's substitution
 -- goal asks them, each of those that opened.  One without the path is
--- passed over.  So is one whose narinfo names another path, and the scan
--- says why, and one no trusted key signed, with upstream's warning
--- ('unsignedWarning').  A query that fails, once its retries are spent or
--- on a narinfo that does not validate, is reported and the next cache
--- asked, as upstream logs it and asks its next substituter; when it is the
--- last cache's, it ends the scan with 'QueryFailed' under 'NoFallback', as
--- upstream throws it, and under 'BuildFromSource' the path is not offered
--- ('offerFrom').
+-- passed over, and so is one whose narinfo names another path, which
+-- upstream takes for one without it, neither with a word; one no trusted
+-- key signed is passed over with upstream's warning ('unsignedWarning').
+-- A query that fails, once its retries are spent or on a narinfo that
+-- does not validate, is reported and the next cache asked, as upstream
+-- logs it and asks its next substituter; when it is the last cache's, it
+-- ends the scan with 'QueryFailed' under 'NoFallback', as upstream throws
+-- it, and under 'BuildFromSource' the path is not offered ('offerFrom').
 -- What the scan says, and the warning for a cache passed over, goes to
 -- the logger.
 --
@@ -583,41 +632,39 @@ queryNextOfferWith logger policy effects fallback (Substitute sp _ _ later) = of
 -- is asked, which reports it first, so a later cache may still offer the
 -- path.  The failure still kept when the caches run out, the last cache's,
 -- ends the query under 'NoFallback', as upstream throws it, and under
--- 'BuildFromSource' is reported and the path not offered.  A trust check
--- that cannot be made ends the query whatever the fallback.
+-- 'BuildFromSource' is reported and the path not offered.  A failure is
+-- reported as an error ('logError') and ends a query as its own message,
+-- naming no cache or path its message does not name, as upstream logs and
+-- throws the error its query threw.  A trust check that cannot be made
+-- ends the query whatever the fallback.
 offerFrom :: Logger -> Retrying -> Fallback -> [OpenedCache] -> StorePath -> StateT CacheMemo IO (Offer Substitute)
 offerFrom logger retry fallback caches sp = go Nothing caches
   where
     go kept [] = case kept of
       Nothing -> pure NotOffered
-      Just (cache, failure) -> case fallback of
-        NoFallback -> pure (QueryFailed (ccUrl cache <> ": " <> spName sp <> ": " <> failure))
-        BuildFromSource -> NotOffered <$ liftIO (reportCache logger cache sp failure)
+      Just failure -> case fallback of
+        NoFallback -> pure (QueryFailed failure)
+        BuildFromSource -> NotOffered <$ liftIO (reportFailure failure)
     go kept (opened : rest) = do
-      liftIO (traverse_ (\(cache, failure) -> reportCache logger cache sp failure) kept)
+      liftIO (traverse_ reportFailure kept)
       (errors, answer) <- askCache retry opened sp
       liftIO (traverse_ (logTextAt logger LevelError) errors)
-      let cache = openedConfig opened
-          next = go Nothing rest
-          failed failure = go (Just (cache, failure)) rest
+      let next = go Nothing rest
+          failed failure = go (Just failure) rest
       case answer of
         NarInfoUsable narInfo -> either failed (pure . Offered (Substitute sp opened narInfo rest)) (parseReferences (NarInfo.niReferences narInfo))
         NarInfoAbsent -> next
-        NarInfoPassedOver reason -> liftIO (reportCache logger cache sp reason) >> next
-        NarInfoUnsigned -> liftIO (logWarning logger (unsignedWarning cache sp)) >> next
+        NarInfoPassedOver -> next
+        NarInfoUnsigned -> liftIO (logWarning logger (unsignedWarning (openedConfig opened) sp)) >> next
         NarInfoFailed failure -> failed failure
         NarInfoTrustFailed failure -> pure (QueryFailed failure)
+    reportFailure = logError logger . TE.encodeUtf8
 
 -- | Upstream's warning of a cache's narinfo that no trusted key signed,
 -- the path spelled under the logical store directory.
 unsignedWarning :: CacheConfig -> StorePath -> Text
 unsignedWarning cache sp =
   "ignoring substitute for '" <> storePathToText defaultStoreDir sp <> "' from '" <> ccUrl cache <> "', as it's not signed by any of the keys in 'trusted-public-keys'"
-
--- | Tell the logger what one cache did with a path.
-reportCache :: Logger -> CacheConfig -> StorePath -> Text -> IO ()
-reportCache logger cache sp message =
-  logMessage logger ("  [subst] " <> ccUrl cache <> ": " <> spName sp <> ": " <> message)
 
 -- ---------------------------------------------------------------------------
 -- Opening caches
@@ -789,8 +836,8 @@ data NarInfoAnswer
   | -- | The cache does not hold the path.
     NarInfoAbsent
   | -- | A narinfo naming another path, which upstream reads as the path
-    -- not being in that cache, passed over, and why.
-    NarInfoPassedOver !Text
+    -- not being in that cache, and passes over without a word.
+    NarInfoPassedOver
   | -- | A narinfo no trusted key signed, which upstream warns of and
     -- passes over ('unsignedWarning').
     NarInfoUnsigned
@@ -823,12 +870,12 @@ askCache retry opened sp = do
       case fetched of
         Left failure -> pure ([], NarInfoFailed failure)
         Right held -> do
-          when (isRight (traverse_ validateNarInfoFields held)) $
+          when (isRight (traverse_ (validateNarInfoFields narInfoFile) held)) $
             modify' (\memo -> memo {memoNarInfos = Map.insert url held (memoNarInfos memo)})
           liftIO (heldAnswer held)
   where
     cache = openedConfig opened
-    narInfoFile = spHash sp <> ".narinfo"
+    narInfoFile = narInfoFileName sp
     url = ccUrl cache <> "/" <> narInfoFile
     heldAnswer = maybe (pure ([], NarInfoAbsent)) (\narInfo -> (\required -> judgeNarInfo required sp narInfo) <$> cacheRequirement cache)
 
@@ -837,16 +884,16 @@ askCache retry opened sp = do
 fetchNarInfo :: Retrying -> OpenedCache -> Text -> IO (Either Text (Maybe NarInfo.NarInfo))
 fetchNarInfo retry cache file =
   (first attemptFailureMessage <$> attemptOn retry cache (fetchNarInfoOnce (retryTimeouts retry) cache file))
-    `catchSync` \err -> pure (Left ("query exception: " <> exceptionMessage err))
+    `catchSync` (pure . Left . exceptionMessage)
 
 -- | Whether a served narinfo may be used, decided from the narinfo and
 -- what the cache's settings ask of it ('cacheRequirement'), in upstream's
 -- order, with the lines upstream prints at its error level as it decides.
--- The fields validate first, standing in for upstream's narinfo parser,
--- and above all before 'verifySigs' builds the signed fingerprint from
--- them.  The narinfo must then describe the requested path: a
--- misconfigured or hostile cache could return a validly signed narinfo
--- for a different path under this hash's URL.  Last comes its trust, as
+-- The fields are read first, as upstream's narinfo parser reads them
+-- ('validateNarInfoFields'), and what is judged is the narinfo they are
+-- read into.  It must then describe the requested path: a misconfigured
+-- or hostile cache could return a validly signed narinfo for a different
+-- path under this hash's URL.  Last comes its trust, as
 -- upstream's store decides whether a path it copies in is trusted: under
 -- @require-sigs@ off every narinfo is; otherwise the trusted keys must
 -- read, and then a narinfo whose content address and references make its
@@ -861,26 +908,27 @@ fetchNarInfo retry cache file =
 -- A @CA@ that does not parse is no address here, and fails the path once
 -- it is fetched.
 judgeNarInfo :: Either Text SignatureRequirement -> StorePath -> NarInfo.NarInfo -> ([Text], NarInfoAnswer)
-judgeNarInfo required sp narInfo
-  | Left err <- validateNarInfoFields narInfo = ([], NarInfoFailed err)
-  | not (narInfoMatchesPath sp narInfo) = ([], NarInfoPassedOver ("narinfo names " <> NarInfo.niStorePath narInfo))
-  | otherwise = case required of
-      Left err -> ([], NarInfoTrustFailed err)
-      Right SignaturesNotRequired -> ([], NarInfoUsable narInfo)
-      Right (RequireSignature keys) -> case statedAddress of
-        Just MakesItsPath -> ([], NarInfoUsable narInfo)
-        Just (MakesNoPath refusal) -> ([], NarInfoTrustFailed refusal)
-        Just MakesAnotherPath -> ([notContentAddressed sp], signedBy keys)
-        Nothing -> ([], signedBy keys)
+judgeNarInfo required sp served = either (\err -> ([], NarInfoFailed err)) judged (validateNarInfoFields (narInfoFileName sp) served)
   where
-    statedAddress = do
-      spelled <- NarInfo.niCA narInfo
-      address <- either (const Nothing) Just (parseContentAddress spelled)
-      refs <- either (const Nothing) Just (parseReferences (NarInfo.niReferences narInfo))
-      pure (addressMakesPath sp refs address)
-    signedBy keys
-      | verifySigs keys narInfo = NarInfoUsable narInfo
-      | otherwise = NarInfoUnsigned
+    judged narInfo
+      | not (narInfoMatchesPath sp narInfo) = ([], NarInfoPassedOver)
+      | otherwise = case required of
+          Left err -> ([], NarInfoTrustFailed err)
+          Right SignaturesNotRequired -> ([], NarInfoUsable narInfo)
+          Right (RequireSignature keys) -> case statedAddress of
+            Just MakesItsPath -> ([], NarInfoUsable narInfo)
+            Just (MakesNoPath refusal) -> ([], NarInfoTrustFailed refusal)
+            Just MakesAnotherPath -> ([notContentAddressed sp], signedBy keys)
+            Nothing -> ([], signedBy keys)
+      where
+        statedAddress = do
+          spelled <- NarInfo.niCA narInfo
+          address <- either (const Nothing) Just (parseContentAddress spelled)
+          refs <- either (const Nothing) Just (parseReferences (NarInfo.niReferences narInfo))
+          pure (addressMakesPath sp refs address)
+        signedBy keys
+          | verifySigs keys narInfo = NarInfoUsable narInfo
+          | otherwise = NarInfoUnsigned
 
 -- | What a cache's narinfos are held to, as its settings ask
 -- ('judgeNarInfo'): nothing under @require-sigs@ off, and otherwise a
@@ -895,42 +943,57 @@ cacheRequirement cache = case ccRequireSigs cache of
   AcceptUnsigned -> pure (Right SignaturesNotRequired)
   RequireSigs -> bimap (TE.decodeUtf8Lenient . refusedKeyReport) RequireSignature <$> trustedKeys (map TE.encodeUtf8 (ccPublicKeys cache)) (ccSecretKeyFiles cache)
 
--- | Validate narinfo field syntax before anything consumes the fields -
--- above all before 'verifySigs' builds the signed fingerprint from them.
--- The fingerprint is delimited text (semicolons between fields, commas
--- between references), so each field must have parsed as well-formed
--- before it is spliced in; a malformed narinfo fails here as a plain
--- parse error instead of flowing onward.  The checks are nova-cache's
--- 'Validate.validateNarInfo': store path, references, hash spellings,
--- sizes, and the no-@.drv@ rule; and then the @Sig@ lines, each of which
--- must read as a signature, as upstream's parser reads them
--- ('narInfoSignatures').
-validateNarInfoFields :: NarInfo.NarInfo -> Either Text ()
-validateNarInfoFields narInfo = case Validate.validateNarInfo narInfo of
-  Right _ -> void (narInfoSignatures narInfo)
-  Left errs ->
-    Left ("invalid narinfo: " <> T.intercalate "; " (map renderValidationError errs))
-
--- | One 'Validate.ValidationError' in the register the other
--- substitution errors use.
-renderValidationError :: Validate.ValidationError -> Text
-renderValidationError verr = case verr of
-  Validate.NegativeFileSize n -> "negative FileSize " <> T.pack (show n)
-  Validate.NegativeNarSize n -> "negative NarSize " <> T.pack (show n)
-  Validate.InvalidStorePath raw parseErr -> fieldError "StorePath" raw parseErr
-  Validate.InvalidFileHash raw parseErr -> fieldError "FileHash" raw parseErr
-  Validate.InvalidNarHash raw parseErr -> fieldError "NarHash" raw parseErr
-  Validate.InvalidReference raw parseErr -> fieldError "Reference" raw parseErr
-  Validate.NarHashMismatch expected actual ->
-    "NarHash mismatch: declared " <> expected <> ", computed " <> actual
-  Validate.FileHashMismatch expected actual ->
-    "FileHash mismatch: declared " <> expected <> ", computed " <> actual
-  Validate.SignatureInvalid sig -> "signature failed verification: " <> sig
-  Validate.NoSignatures -> "narinfo has no signatures"
-  Validate.DerivationStorePath path -> "StorePath names a derivation: " <> path
+-- | A narinfo's fields read as upstream's parser reads them, before
+-- anything consumes them: above all before 'verifySigs' builds the signed
+-- fingerprint from them, delimited text (semicolons between fields,
+-- commas between references) that only well-formed fields may be spliced
+-- into.  The fields are read in the order upstream writes them, so the
+-- narinfo of a cache that lays one out as upstream does is refused for
+-- the field upstream's parser stops at.  The store path is read as
+-- upstream reads a full path ('storePathFromText'); each reference, and
+-- the deriver unless it is @unknown-deriver@, as a store path's base name
+-- ('storePathFromBaseName'); and each @Sig@ line as a signature
+-- ('narInfoSignatures'): each is refused in upstream's words, which name
+-- no file.  A store path that names a derivation is read as any other.
+-- A hash must be spelled as nova-cache reads one (@sha256:@ and
+-- nix-base32), and a size must not be negative, or the narinfo is refused
+-- as its file, named as given, being corrupt ('narInfoCorrupt'), with
+-- nova-nix's reason.  The narinfo given back spells its store path as
+-- upstream prints the path it read.
+validateNarInfoFields :: Text -> NarInfo.NarInfo -> Either Text NarInfo.NarInfo
+validateNarInfoFields file narInfo = do
+  path <- storePathFromText defaultStoreDir (NarInfo.niStorePath narInfo)
+  traverse_ (hashField "FileHash") (NarInfo.niFileHash narInfo)
+  traverse_ (sizeField "FileSize") (NarInfo.niFileSize narInfo)
+  hashField "NarHash" (NarInfo.niNarHash narInfo)
+  sizeField "NarSize" (NarInfo.niNarSize narInfo)
+  traverse_ storePathFromBaseName (NarInfo.niReferences narInfo)
+  traverse_ storePathFromBaseName (mfilter (/= unknownDeriverSentinel) (NarInfo.niDeriver narInfo))
+  _ <- narInfoSignatures narInfo
+  pure narInfo {NarInfo.niStorePath = storePathToText defaultStoreDir path}
   where
-    fieldError field raw parseErr =
-      field <> " '" <> raw <> "' does not parse: " <> T.pack parseErr
+    hashField field declared = case Hash.parseNixHash declared of
+      Left err -> Left (narInfoCorrupt file (field <> " '" <> declared <> "' does not parse: " <> T.pack err))
+      Right _ -> Right ()
+    sizeField field declared
+      | declared < 0 = Left (narInfoCorrupt file ("negative " <> field <> " " <> T.pack (show declared)))
+      | otherwise = Right ()
+
+-- | The file a cache holds a path's narinfo in, which upstream names a
+-- narinfo by: the path's hash and @.narinfo@.
+narInfoFileName :: StorePath -> Text
+narInfoFileName sp = spHash sp <> narInfoExtension
+
+-- | What a narinfo's file name ends in.
+narInfoExtension :: Text
+narInfoExtension = ".narinfo"
+
+-- | Upstream's refusal of a narinfo that does not read, named by its file:
+-- @NAR info file \'FILE\' is corrupt: @ and the reason.  The reason is
+-- nova-nix's, where upstream gives its parser's and the line it stopped
+-- at.
+narInfoCorrupt :: Text -> Text -> Text
+narInfoCorrupt file reason = "NAR info file '" <> file <> "' is corrupt: " <> reason
 
 -- | NAR bytes that passed 'verifyNar': they hash to the narinfo's
 -- NarHash and count its NarSize, with the content address the narinfo
@@ -1222,22 +1285,31 @@ data AbsenceRule
 -- 'ForbiddenIsAbsence').  From a directory, it is the file not existing, as
 -- upstream's local binary cache store reads one.  A name the cache cannot
 -- hold ('cacheFilePath'), and any other failure to read the file or to
--- write what it carries, fails, and is never retried ('attemptOn').
+-- write what it carries, fails, and is never retried ('attemptOn'): a
+-- file that cannot be opened, or whose read fails, in upstream's words
+-- ("Nix.FileRead"), and any other failure, a write's among them, in
+-- GHC's.
 readCacheFile :: TransferTimeouts -> OpenedCache -> Text -> (IO BS.ByteString -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure (Maybe a))
 readCacheFile timeouts cache file consume = case openedTransport cache of
   HttpTransport -> readHttpFile timeouts ForbiddenIsAbsence (ccUrl (openedConfig cache)) file consume
   DirectoryTransport dir -> either (pure . Left . FatalFailure) fromFile (cacheFilePath dir file)
   where
     -- Only the open's does-not-exist is the cache lacking the file: one
-    -- raised while the consumer writes is a failure like any other.
+    -- raised while the consumer writes is a failure like any other.  A
+    -- read that fails ends the stream ('StreamAbort'), as a chunk source
+    -- has no channel for a failure.
     fromFile path =
-      bracket (tryJust (guard . isDoesNotExistError) (openBinaryFile path ReadMode)) (traverse_ hClose) (readOpened . either (const Nothing) Just)
-        `catch` readFailure
-    readOpened opened = case opened of
-      Nothing -> pure (Right Nothing)
-      Just fileHandle -> fmap Just <$> consume (BS.hGetSome fileHandle fileReadChunkBytes)
-    readFailure :: IOException -> IO (Either AttemptFailure b)
-    readFailure err = pure (Left (FatalFailure (T.pack (displayException err))))
+      tryAttempt (bracket (tryOpen (openBinaryFile path ReadMode)) (traverse_ hClose) (either (unopened path) (readOpened path)))
+        `catch` otherFailure
+    tryOpen :: IO a -> IO (Either IOException a)
+    tryOpen = try
+    unopened path err
+      | isDoesNotExistError err = pure (Right Nothing)
+      | otherwise = Left . FatalFailure . TE.decodeUtf8Lenient <$> openingFailure currentHost (spelled path) (Dir.doesDirectoryExist path) err
+    readOpened path fileHandle = fmap Just <$> consume (BS.hGetSome fileHandle fileReadChunkBytes `catch` (throwIO . StreamAbort . TE.decodeUtf8Lenient . readingFailure currentHost (spelled path)))
+    spelled = TE.encodeUtf8 . T.pack
+    otherFailure :: IOException -> IO (Either AttemptFailure b)
+    otherFailure err = pure (Left (FatalFailure (T.pack (displayException err))))
 
 -- | Read one file of an HTTP cache, below its URL, the consumer given the
 -- body as a chunk source.  A file the cache does not hold is
@@ -1269,19 +1341,22 @@ readHttpFile timeouts rule base file consume = overHttp `catches` transferFailur
       (Misc, _) -> Left (responseFailure url response)
       (Transient, _) -> Left (responseFailure url response)
 
--- | One narinfo request: @Right Nothing@ when the cache does not hold it
--- ('readCacheFile').  A narinfo that arrived whole and does not parse, or
--- overruns 'maxNarInfoBody', is the cache's bytes and fails at once.
+-- | One narinfo request, of the file given: @Right Nothing@ when the cache
+-- does not hold it ('readCacheFile').  A narinfo that arrived whole and
+-- does not parse is the cache's bytes and fails at once, as the file
+-- being corrupt ('narInfoCorrupt'), and so does one that overruns
+-- 'maxNarInfoBody', named by its file, which upstream reads whatever its
+-- size.
 fetchNarInfoOnce :: TransferTimeouts -> OpenedCache -> Text -> IO (Either AttemptFailure (Maybe NarInfo.NarInfo))
 fetchNarInfoOnce timeouts cache file = readCacheFile timeouts cache file $ \body -> do
   capped <- readBodyCapped maxNarInfoBody body
   pure $ case capped of
     Nothing ->
-      Left (FatalFailure ("narinfo body exceeds " <> T.pack (show maxNarInfoBody) <> " bytes"))
+      Left (FatalFailure ("NAR info file '" <> file <> "' exceeds " <> T.pack (show maxNarInfoBody) <> " bytes"))
     -- Lenient decode: the body is cache-controlled bytes, and a stray
     -- invalid UTF-8 sequence must surface as a narinfo parse error, not
     -- an impure UnicodeException (the push side decodes the same way).
-    Just bytes -> first (\err -> FatalFailure ("narinfo parse error: " <> T.pack err)) (NarInfo.parseNarInfo (TE.decodeUtf8Lenient bytes))
+    Just bytes -> first (FatalFailure . narInfoCorrupt file . T.pack) (NarInfo.parseNarInfo (TE.decodeUtf8Lenient bytes))
 
 -- | Stream one substitution end to end, each attempt under the
 -- substitution's retry policy where the cache is served over HTTP
@@ -1303,19 +1378,17 @@ fetchNarInfoOnce timeouts cache file = readCacheFile timeouts cache file $ \body
 -- written offset when the server accepts ranges and otherwise retries
 -- only a transfer that wrote nothing yet.  A NAR the narinfo named and
 -- the cache does not hold ('readCacheFile') is gone: one request, as
--- upstream's @SubstituteGone@, reported and then a miss the cache scan
--- passes over, because upstream's substitution goal treats a gone
--- substitute like one that never existed rather than as a failure.  A
--- narinfo the cache does not hold is a miss handled earlier in 'askCache'
--- and never reaches here.
+-- upstream's @SubstituteGone@, and then a miss the cache scan passes over
+-- once it is warned of ('goneWarning'), because upstream's substitution
+-- goal treats a gone substitute like one that never existed rather than as
+-- a failure.  A narinfo the cache does not hold is a miss handled earlier
+-- in 'askCache' and never reaches here.
 streamWithRetry :: Retrying -> Store -> OpenedCache -> StorePath -> NarInfo.NarInfo -> IO (SubstResult PathRegistration)
 streamWithRetry retry store cache sp narInfo = do
   outcome <- attemptOn retry cache (streamNarIntoStore (retryTimeouts retry) cache store sp narInfo)
   case outcome of
     Right (Just registration) -> pure (SubstArrived registration)
-    Right Nothing -> do
-      reportCache (stLogger store) (openedConfig cache) sp ("file '" <> NarInfo.niUrl narInfo <> "' does not exist in the binary cache")
-      pure SubstNotFound
+    Right Nothing -> pure SubstNotFound
     Left failure -> pure (SubstError (attemptFailureMessage failure))
 
 -- | Thrown inside the streaming pipeline where a chunk convention has
@@ -1725,14 +1798,13 @@ renderBzip2Error bzip2Err = case bzip2Err of
 
 -- | Parse narinfo references (store path basenames, e.g.
 -- @abc...-glibc-2.40@) into StorePaths.  A malformed token is an error,
+-- in upstream's words for a store path that does not read
+-- ('storePathFromBaseName'), as its narinfo parser reads each reference,
 -- not filtered: silently dropping a reference registers the path with a
 -- hole in its closure, which re-push then publishes as a signed narinfo
 -- missing runtime deps, and GC reads as permission to delete them.
 parseReferences :: [Text] -> Either Text [StorePath]
-parseReferences = traverse parseRef
-  where
-    parseRef ref =
-      maybe (Left ("malformed narinfo reference: " <> ref)) Right (parseStorePathBaseName ref)
+parseReferences = traverse storePathFromBaseName
 
 -- | The sentinel upstream caches emit for a path whose deriver is unknown.
 unknownDeriverSentinel :: Text
@@ -1741,13 +1813,14 @@ unknownDeriverSentinel = "unknown-deriver"
 -- | Parse a narinfo Deriver - a store path basename on the wire, or the
 -- @unknown-deriver@ sentinel - into the full path text the store DB
 -- records (the form "Nix.Push" parses back with 'Nix.Store.Path.parseStorePath').
+-- One that does not read is refused in upstream's words for a store path
+-- that does not read ('storePathFromBaseName'), as its narinfo parser
+-- reads the deriver.
 parseDeriver :: StoreDir -> Maybe Text -> Either Text (Maybe Text)
 parseDeriver _ Nothing = Right Nothing
 parseDeriver storeDir (Just txt)
   | txt == unknownDeriverSentinel = Right Nothing
-  | otherwise = case parseStorePathBaseName txt of
-      Just sp -> Right (Just (T.pack (storePathToFilePath storeDir sp)))
-      Nothing -> Left ("malformed narinfo deriver: " <> txt)
+  | otherwise = Just . T.pack . storePathToFilePath storeDir <$> storePathFromBaseName txt
 
 -- ---------------------------------------------------------------------------
 -- NAR unpacking

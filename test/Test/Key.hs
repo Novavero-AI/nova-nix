@@ -20,7 +20,7 @@ import Nix.Key (ColonBase64Refusal (..), KeyRefusal (..), generateSecretKey, key
 import Nix.Push.Directory (narInfoFingerprint)
 import qualified NovaCache.NarInfo as NarInfo
 import qualified NovaCache.Signing as Signing
-import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
+import System.Directory (createDirectoryIfMissing, createFileLink, getTemporaryDirectory)
 import System.FilePath ((</>))
 import qualified System.Info as SI
 import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, forceRemoveIfExists, runTest, runTestM)
@@ -216,7 +216,18 @@ testKeys = do
           let expected
                 | SI.os == "mingw32" = "opening file \"" <> directory <> "\": " <> reason
                 | otherwise = "read of 65536 bytes: Is a directory"
-          assertEqual "refusal" (Left expected) . fmap (map renderSecretKey) <$> signingKeys [directory]
+          assertEqual "refusal" (Left expected) . fmap (map renderSecretKey) <$> signingKeys [directory],
+        -- Linux opens a process's memory as a file whose read at its start
+        -- fails, as nothing is mapped at address 0; upstream refuses the
+        -- read in its words, which name no file.
+        runTestM "on Linux a file secret-key-files names whose read fails refuses the keys as upstream's read of it fails" $
+          if SI.os /= "linux"
+            then pure Pass
+            else do
+              let link = root </> "unreadable-key"
+              createFileLink "/proc/self/mem" link
+              spelled <- pathBytes link
+              assertEqual "refusal" (Left "read of 65536 bytes: Input/output error") . fmap (map renderSecretKey) <$> signingKeys [spelled]
       ]
   where
     rfcSeed = "833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42"

@@ -43,7 +43,7 @@ import qualified Nix.Daemon.Ops as Ops
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.Hash (sha256Digest)
 import Nix.Host (currentHost)
-import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), EscapeFilter (..), Level (..), Logger (..), handleLogger, plainLogger)
+import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), EscapeFilter (..), Level (..), Logger (..), Started (..), handleLogger, plainLogger)
 import Nix.Store.Path (StoreDir, defaultStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
 import System.Directory (getTemporaryDirectory, removeFile)
@@ -65,13 +65,13 @@ testDaemonClient = do
         (logger, events) <- eventLogger
         relay <- Client.newRelay defaultStoreDir logger
         let building = Building fooPath
-            started = Ops.storeActivity defaultStoreDir (Proto.ActivityId 7) building
+            started = Ops.storeActivity defaultStoreDir (Proto.ActivityId 7) Proto.noParentActivity building
             unknown = Proto.ActivityId 99
         mapM_
           (Client.relayMessage relay)
           [ Proto.StderrNext "warning: x\n",
             Proto.StderrStartActivity started,
-            Proto.StderrStartActivity started {Proto.actId = Proto.ActivityId 8, Proto.actType = Proto.ActivityType 100},
+            Proto.StderrStartActivity started {Proto.actId = Proto.ActivityId 8, Proto.actType = Proto.ActivityType 101},
             Proto.StderrResult (Proto.ActivityId 7) Proto.resBuildLogLine [Proto.FieldString "built a line"],
             Proto.StderrResult unknown Proto.resBuildLogLine [Proto.FieldString "an unknown activity's line"],
             Proto.StderrResult (Proto.ActivityId 7) Proto.resPostBuildLogLine [Proto.FieldString "hooked caf\xE9"],
@@ -103,19 +103,33 @@ testDaemonClient = do
         written <- BS.readFile messagesFile <* removeFile messagesFile
         pure (assertEqual "written" "error: caf\xE9\n" written),
       runTest "a message of the daemon's is what a logger takes of it, and a line is shown without its trailing whitespace and with every byte it holds" $
-        let started = Ops.storeActivity defaultStoreDir (Proto.ActivityId 3) (Substituting fooPath "https://cache.example")
+        let started = Ops.storeActivity defaultStoreDir (Proto.ActivityId 3) Proto.noParentActivity (Substituting fooPath "https://cache.example")
+            copying = Copying fooPath "https://cache.example" "local"
             relayedAs = Client.relayed defaultStoreDir
          in assertEqual "message" (Client.RelayedMessage "caf\xE9") (relayedAs (Proto.StderrNext "caf\xE9 \t\r\n  "))
-              `andThen` assertEqual "start" (Client.RelayedStart 3 (Substituting fooPath "https://cache.example")) (relayedAs (Proto.StderrStartActivity started))
-              `andThen` assertEqual "another kind" Client.RelayedNothing (relayedAs (Proto.StderrStartActivity started {Proto.actType = Proto.ActivityType 100}))
+              `andThen` assertEqual "start" (Client.RelayedStart 3 0 (Substituting fooPath "https://cache.example")) (relayedAs (Proto.StderrStartActivity started))
+              `andThen` assertEqual "start within another" (Client.RelayedStart 4 3 copying) (relayedAs (Proto.StderrStartActivity (Ops.storeActivity defaultStoreDir (Proto.ActivityId 4) (Proto.ActivityId 3) copying)))
+              `andThen` assertEqual "another kind" Client.RelayedNothing (relayedAs (Proto.StderrStartActivity started {Proto.actType = Proto.ActivityType 101}))
               `andThen` assertEqual "result of another kind" Client.RelayedNothing (relayedAs (Proto.StderrResult (Proto.ActivityId 3) (Proto.ResultType 105) [Proto.FieldInt 1]))
               `andThen` assertEqual "result with no line" Client.RelayedNothing (relayedAs (Proto.StderrResult (Proto.ActivityId 3) Proto.resBuildLogLine []))
               `andThen` assertEqual "stop" (Client.RelayedStop 3) (relayedAs (Proto.StderrStopActivity (Proto.ActivityId 3)))
               `andThen` assertEqual "end of the work" Client.RelayedNothing (relayedAs Proto.StderrLast),
+      runTestM "an activity the daemon starts as part of an open one is started as part of that one, and by the logger itself where that one is not open" $ do
+        (logger, events) <- eventLogger
+        relay <- Client.newRelay defaultStoreDir logger
+        let substituting = Substituting fooPath "https://cache.example"
+            copying = Copying fooPath "https://cache.example" "local"
+            start number parent target = Proto.StderrStartActivity (Ops.storeActivity defaultStoreDir (Proto.ActivityId number) (Proto.ActivityId parent) target)
+            stop = Proto.StderrStopActivity . Proto.ActivityId
+        mapM_ (Client.relayMessage relay) [start 1 0 substituting, start 2 1 copying, stop 2, stop 1, start 3 9 copying, stop 3]
+        assertEqual
+          "logged"
+          [LoggedStart substituting, LoggedStartIn substituting copying, LoggedStop copying, LoggedStop substituting, LoggedStart copying, LoggedStop copying]
+          <$> events,
       runTestM "activities a failed operation left open are stopped, latest first, once, and an activity started under a number already open stops the one it replaces" $ do
         (logger, events) <- eventLogger
         relay <- Client.newRelay defaultStoreDir logger
-        let start number target = Proto.StderrStartActivity (Ops.storeActivity defaultStoreDir (Proto.ActivityId number) target)
+        let start number target = Proto.StderrStartActivity (Ops.storeActivity defaultStoreDir (Proto.ActivityId number) Proto.noParentActivity target)
         mapM_ (Client.relayMessage relay) [start 1 (Building fooPath), start 2 (Checking barPath), start 1 (Building missingPath)]
         Client.stopOpenActivities relay
         Client.stopOpenActivities relay
@@ -143,9 +157,9 @@ testDaemonClient = do
                 { logActivity = \_ -> do
                     putMVar inLogger ()
                     uninterruptibleMask_ (takeMVar proceed)
-                    pure (\_ -> pure (), modifyIORef' stops (+ 1))
+                    pure (Started (\_ -> pure ()) (logActivity logger) (modifyIORef' stops (+ 1)))
                 }
-            start = Proto.StderrStartActivity (Ops.storeActivity defaultStoreDir (Proto.ActivityId 1) (Building fooPath))
+            start = Proto.StderrStartActivity (Ops.storeActivity defaultStoreDir (Proto.ActivityId 1) Proto.noParentActivity (Building fooPath))
         relay <- Client.newRelay defaultStoreDir logger
         reader <- async (try (Client.relayMessage relay start))
         takeMVar inLogger
@@ -620,6 +634,9 @@ data Logged
     LoggedBuildLine !BS.ByteString
   | -- | An activity started.
     LoggedStart !ActivityStart
+  | -- | An activity started by the logger of another, as part of it: that
+    -- one, then this one.
+    LoggedStartIn !ActivityStart !ActivityStart
   | -- | A build line given to an activity's sink.
     LoggedActivityLine !ActivityStart !BS.ByteString
   | -- | An activity stopped.
@@ -632,15 +649,16 @@ eventLogger :: IO (Logger, IO [Logged])
 eventLogger = do
   events <- newIORef []
   let record event = modifyIORef' events (event :)
+      startWithin enclosing start = do
+        record (maybe LoggedStart LoggedStartIn enclosing start)
+        pure (Started (record . LoggedActivityLine start) (startWithin (Just start)) (record (LoggedStop start)))
       logger =
         Logger
           { logAt = \level message -> record (LoggedMessage level message),
-            logErrorInfo = record . LoggedMessage LevelError,
+            logErrorInfo = \level -> record . LoggedMessage level,
             logBuildDisplay = PrintsBuildLog,
             logBuildLine = record . LoggedBuildLine,
-            logActivity = \start -> do
-              record (LoggedStart start)
-              pure (record . LoggedActivityLine start, record (LoggedStop start))
+            logActivity = startWithin Nothing
           }
   pure (logger, reverse <$> readIORef events)
 

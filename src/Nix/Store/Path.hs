@@ -55,6 +55,7 @@ module Nix.Store.Path
     parseStorePathPrefix,
     parseStorePathBaseName,
     storePathFromBaseName,
+    storePathFromText,
 
     -- * Name validation
     StorePathNameError (..),
@@ -347,6 +348,28 @@ storePathFromBaseName base
     hashPart = T.take storePathHashLen base
     afterHash = T.drop storePathHashLen base
     name = T.drop 1 afterHash
+
+-- | A store path from a full path's text, as upstream's store reads a
+-- path it is given on a POSIX host: the empty text is refused, and so is
+-- text that is not absolute; the path is then made canonical with no
+-- link followed, its empty and @.@ components dropped and each @..@
+-- taking away the one before it, and must lie directly in the store
+-- directory, or it is refused as not in the store, named as made
+-- canonical; and its last component must be a store path's base name
+-- ('storePathFromBaseName').  Each refusal is upstream's text.  Upstream
+-- on Windows normalises the path by the standard library's lexical rules,
+-- does not ask that it be absolute, and names one that is not in the
+-- store with backslashes; this reads a path as on POSIX on every host.
+storePathFromText :: StoreDir -> Text -> Either Text StorePath
+storePathFromText (StoreDir dir) path
+  | T.null path = Left "empty path is not a valid store path"
+  | not ("/" `T.isPrefixOf` path) = Left ("not an absolute path: \"" <> path <> "\"")
+  | Just base <- T.stripPrefix (T.pack dir <> "/") canonical,
+    not (T.any (== '/') base) =
+      storePathFromBaseName base
+  | otherwise = Left ("path \"" <> canonical <> "\" is not in the Nix store")
+  where
+    canonical = T.pack ('/' : intercalate "/" (collapseNames (namesOf (== '/') (T.unpack path))))
 
 -- | The nix-base32 alphabet, a digit's value its place: @0-9a-z@ without
 -- @e o u t@ (chosen upstream to avoid accidental words).

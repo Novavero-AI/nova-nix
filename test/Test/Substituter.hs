@@ -228,9 +228,7 @@ testSubstituter = do
          in assertEqual "parse-refs" (Right expected) (Subst.parseReferences refs),
       -- parseReferences: a malformed token is a loud error, never dropped
       runTest "parseReferences malformed rejected" $
-        case Subst.parseReferences ["not-a-store-path"] of
-          Left _ -> Pass
-          Right refs -> Fail ("expected rejection, got: " <> T.pack (show refs)),
+        assertEqual "rejected" (Left "'not-a-store-path' is too short to be a valid store path basename") (Subst.parseReferences ["not-a-store-path"]),
       -- parseDeriver: basename becomes the DB's full path text
       runTest "parseDeriver basename" $
         let sp = StorePath "cccccccccccccccccccccccccccccccc" "hello.drv"
@@ -241,9 +239,10 @@ testSubstituter = do
         assertEqual "parse-deriver-unknown" (Right Nothing) (Subst.parseDeriver defaultStoreDir (Just "unknown-deriver")),
       -- parseDeriver: absent stays absent, malformed is an error
       runTest "parseDeriver absent and malformed" $
-        case (Subst.parseDeriver defaultStoreDir Nothing, Subst.parseDeriver defaultStoreDir (Just "bogus")) of
-          (Right Nothing, Left _) -> Pass
-          other -> Fail ("unexpected: " <> T.pack (show other)),
+        assertEqual
+          "absent, malformed"
+          (Right Nothing, Left "'bogus' is too short to be a valid store path basename")
+          (Subst.parseDeriver defaultStoreDir Nothing, Subst.parseDeriver defaultStoreDir (Just "bogus")),
       -- Recorded production narinfos from cache.nixos.org (paths this
       -- codebase did not produce): the parse -> validate -> signature
       -- pipeline against real cache data, the production ed25519
@@ -252,7 +251,7 @@ testSubstituter = do
         case NarInfo.parseNarInfo recordedHelloNarInfo of
           Left err -> Fail ("parse failed: " <> T.pack err)
           Right ni ->
-            case Subst.validateNarInfoFields ni >> signedUnder defaultCacheKeys ni of
+            case Subst.validateNarInfoFields "x.narinfo" ni >> signedUnder defaultCacheKeys ni of
               Left err -> Fail ("validate/verify failed: " <> err)
               Right () -> assertEqual "compression" "xz" (NarInfo.niCompression ni),
       -- References of a path built by Hydra, including the self
@@ -274,7 +273,7 @@ testSubstituter = do
         case NarInfo.parseNarInfo recordedHelloDocNarInfo of
           Left err -> Fail ("parse failed: " <> T.pack err)
           Right ni ->
-            case Subst.validateNarInfoFields ni >> signedUnder defaultCacheKeys ni >> Subst.parseReferences (NarInfo.niReferences ni) of
+            case Subst.validateNarInfoFields "x.narinfo" ni >> signedUnder defaultCacheKeys ni >> Subst.parseReferences (NarInfo.niReferences ni) of
               Right [] -> Pass
               other -> Fail ("expected verified empty references, got: " <> T.pack (show other)),
       -- The fingerprint covers NarSize: altering the signed claim must
@@ -1837,33 +1836,39 @@ testSubstituterRetry = do
                 withBinaryCache (route (const unsignedNarInfo) (const narOk)) $ \base _ ->
                   assertEqual "references" (Realise.Offered base [])
                     <$> queryOffer Realise.NoFallback [(trustingCache base) {Subst.ccRequireSigs = Subst.AcceptUnsigned}] sp,
-              runTestM "a reference query passes over a narinfo for another path" $
-                withBinaryCache (\_ _ -> narInfoOk) $ \base _ ->
-                  assertEqual "references" Realise.NotOffered
-                    <$> queryOffer Realise.NoFallback [trustingCache base] (StorePath (T.replicate 32 "c") "retry"),
+              -- Upstream's query of a narinfo for another path throws that
+              -- the path is not valid, which its goal passes over as a
+              -- cache without the path, saying nothing.
+              runTestM "a reference query passes over a narinfo for another path without a word" $
+                withBinaryCache (\_ _ -> narInfoOk) $ \base _ -> do
+                  logged <- newIORef []
+                  let recording = textLogger (\level message -> atomicModifyIORef' logged (\seen -> (seen ++ [(level, message)], ()))) (const (pure ()))
+                  offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith recording defaultTransferPolicy quietRetry Realise.NoFallback [trustingCache base] (StorePath (T.replicate 32 "c") "retry"))
+                  said <- readIORef logged
+                  pure (assertEqual "not offered, nothing said" (Realise.NotOffered, []) (offerCache offer, said)),
               -- Upstream refuses to register a path whose stated content
               -- address does not make it, whether or not anything vouched
               -- for its narinfo.
               runTestM "under require-sigs off a narinfo whose content address makes another path is refused at registration, in upstream's words" $
-                substitutedAs "misaddressed-unsigned" lenientCache sp (renderedNarInfo (statingAddress (narAddressIn "sha256"))) $ \base result ->
+                substitutedAs "misaddressed-unsigned" lenientCache sp (renderedNarInfo (statingAddress (narAddressIn "sha256"))) $ \_ result ->
                   assertEqual
                     "refused, nothing registered"
-                    (Substituted [(LevelError, claimWarning sp), (LevelInfo, "  [subst] retry: " <> base <> ": " <> claimRefusal sp)] undelivered False False Nothing)
+                    (Substituted [(LevelError, claimWarning sp), (LevelError, "error: " <> claimRefusal sp)] undelivered False False Nothing)
                     result,
               runTestM "under require-sigs off a narinfo whose content address makes no path is refused at registration, in upstream's words" $
-                substitutedAs "no-path-unsigned" lenientCache sp (renderedNarInfo (referencing (statingAddress (narAddressIn "sha1")))) $ \base result ->
+                substitutedAs "no-path-unsigned" lenientCache sp (renderedNarInfo (referencing (statingAddress (narAddressIn "sha1")))) $ \_ result ->
                   assertEqual
                     "refused, nothing registered"
-                    (Substituted [(LevelInfo, "  [subst] retry: " <> base <> ": " <> fixedRefusal)] undelivered False False Nothing)
+                    (Substituted [(LevelError, "error: " <> T.replace "\n" "\n       " fixedRefusal)] undelivered False False Nothing)
                     result,
               runTestM "a signed narinfo whose content address makes another path is warned of at the query and again at registration, then refused" $
                 case signedNarInfoFor (statingAddress (narAddressIn "sha256")) of
                   Left err -> pure (Fail (T.pack err))
                   Right (_, signedText) ->
-                    substitutedAs "misaddressed-signed" trustingCache sp (TE.encodeUtf8 signedText) $ \base result ->
+                    substitutedAs "misaddressed-signed" trustingCache sp (TE.encodeUtf8 signedText) $ \_ result ->
                       assertEqual
                         "refused, nothing registered"
-                        (Substituted [(LevelError, claimWarning sp), (LevelError, claimWarning sp), (LevelInfo, "  [subst] retry: " <> base <> ": " <> claimRefusal sp)] undelivered False False Nothing)
+                        (Substituted [(LevelError, claimWarning sp), (LevelError, claimWarning sp), (LevelError, "error: " <> claimRefusal sp)] undelivered False False Nothing)
                         result,
               runTestM "an unsigned narinfo whose content address makes its path is substituted and registered with that address, though signatures are required" $
                 case addressedPath of
@@ -1904,6 +1909,72 @@ testSubstituterRetry = do
                     offers <- traverse (\fallback -> queryOffer fallback [(trustingCache failing) {Subst.ccPublicKeys = ["not-a-key"]}, trustingCache working] sp) [Realise.NoFallback, Realise.BuildFromSource]
                     seen <- workingRequests
                     pure (assertEqual "stopped" (replicate 2 (Realise.QueryFailed (keyTraceReport " with raw value 'not-a-key'" "key is corrupt")), []) (offers, seen)),
+              -- Upstream's parser refuses a narinfo it cannot read as the
+              -- file being corrupt, naming the file.
+              runTestM "a narinfo that does not parse ends a query as its file being corrupt, named as upstream names it" $
+                withBinaryCache (route (const (Send (httpResponse "200 OK" "not a narinfo\n"))) (const narOk)) $ \base _ -> do
+                  offer <- queryOffer Realise.NoFallback [trustingCache base] sp
+                  pure $ case offer of
+                    Realise.QueryFailed err
+                      | ("NAR info file '" <> hash <> ".narinfo' is corrupt: ") `T.isPrefixOf` err -> Pass
+                    other -> Fail ("expected the narinfo's file named as corrupt, got: " <> T.pack (show other)),
+              runTestM "a narinfo past its ceiling ends a query, naming its file" $
+                withBinaryCache (route (const (Send (httpResponse "200 OK" (BS.replicate (Subst.maxNarInfoBody + 1) 0x61)))) (const narOk)) $ \base _ ->
+                  assertEqual "refused" (Realise.QueryFailed ("NAR info file '" <> hash <> ".narinfo' exceeds " <> T.pack (show Subst.maxNarInfoBody) <> " bytes"))
+                    <$> queryOffer Realise.NoFallback [trustingCache base] sp,
+              -- Upstream's parser reads a narinfo's store path as its store
+              -- reads a full path, and each reference as a store path's base
+              -- name, and refuses one that does not read in the words of
+              -- that refusal alone, which name no file.
+              runTestM "a narinfo whose store path does not read ends a query in upstream's words for the path" $ do
+                let servingPath path = Send (httpResponse "200 OK" (TE.encodeUtf8 (NarInfo.renderNarInfo unsigned {NarInfo.niStorePath = path})))
+                    queried path = withBinaryCache (route (const (servingPath path)) (const narOk)) $ \base _ -> queryOffer Realise.NoFallback [lenientCache base] sp
+                tooShort <- queried "/nix/store/zzz"
+                elsewhere <- queried ("/srv/store/" <> hash <> "-retry")
+                pure $
+                  assertEqual "too short" (Realise.QueryFailed "'zzz' is too short to be a valid store path basename") tooShort
+                    `andThen` assertEqual "not in the store" (Realise.QueryFailed ("path \"/srv/store/" <> hash <> "-retry\" is not in the Nix store")) elsewhere,
+              runTestM "a narinfo with a reference that does not read ends a query in upstream's words for the reference" $
+                withBinaryCache (route (const (Send (httpResponse "200 OK" (TE.encodeUtf8 (NarInfo.renderNarInfo unsigned {NarInfo.niReferences = ["../escape"]}))))) (const narOk)) $ \base _ ->
+                  assertEqual "refused" (Realise.QueryFailed "'../escape' is too short to be a valid store path basename")
+                    <$> queryOffer Realise.NoFallback [lenientCache base] sp,
+              -- Upstream's local binary cache store reads a narinfo whole: a
+              -- file it cannot open is refused with its path and the reason,
+              -- and a directory, which a Unix host opens, as the read of it
+              -- that fails.
+              runTestM "a file:// cache whose narinfo is a directory, or cannot be opened, ends a query in upstream's words" $
+                if SI.os == "mingw32"
+                  then pure Pass
+                  else do
+                    tmpBase <- getTemporaryDirectory
+                    let root = tmpBase </> "nova-nix-test-subst-file-narinfo"
+                        narInfoFile = root </> T.unpack (hash <> ".narinfo")
+                        queried = queryOffer Realise.NoFallback [lenientCache ("file://" <> T.pack root)] sp
+                    bracket_ (forceRemoveIfExists root >> createDirectoryIfMissing True root) (forceRemoveIfExists root) $ do
+                      createDirectoryIfMissing True narInfoFile
+                      directory <- queried
+                      removeDirectoryRecursive narInfoFile
+                      BS.writeFile narInfoFile (TE.encodeUtf8 (NarInfo.renderNarInfo unsigned))
+                      bracket_ (Dir.setPermissions narInfoFile Dir.emptyPermissions) (Dir.setPermissions narInfoFile (Dir.setOwnerReadable True (Dir.setOwnerWritable True Dir.emptyPermissions))) $ do
+                        -- Root reads the file whatever its mode, so there the
+                        -- refusal is not tried.
+                        readable <- try (BS.readFile narInfoFile) :: IO (Either IOException BS.ByteString)
+                        denied <- either (const (Just <$> queried)) (const (pure Nothing)) readable
+                        pure $
+                          assertEqual "directory" (Realise.QueryFailed "read of 65536 bytes: Is a directory") directory
+                            `andThen` maybe Pass (assertEqual "denied" (Realise.QueryFailed ("opening file \"" <> T.pack narInfoFile <> "\": Permission denied"))) denied,
+              -- Linux opens a process's memory as a file whose read at its
+              -- start fails, as nothing is mapped at address 0.
+              runTestM "on Linux a file:// cache whose narinfo's read fails ends a query with upstream's failed read" $
+                if SI.os /= "linux"
+                  then pure Pass
+                  else do
+                    tmpBase <- getTemporaryDirectory
+                    let root = tmpBase </> "nova-nix-test-subst-file-narinfo-read"
+                    bracket_ (forceRemoveIfExists root >> createDirectoryIfMissing True root) (forceRemoveIfExists root) $ do
+                      Dir.createFileLink "/proc/self/mem" (root </> T.unpack (hash <> ".narinfo"))
+                      assertEqual "refused" (Realise.QueryFailed "read of 65536 bytes: Input/output error")
+                        <$> queryOffer Realise.NoFallback [lenientCache ("file://" <> T.pack root)] sp,
               -- Upstream's narinfo parser refuses a Sig line that does not
               -- read as a signature (NarInfo::NarInfo in nar-info.cc at
               -- 2.36.0), which fails the query of that cache, as any failed
@@ -1915,7 +1986,7 @@ testSubstituterRetry = do
                     alone <- queryOffer Realise.NoFallback [trustingCache failing] sp
                     pure $
                       assertEqual "offered by the next" (replicate 2 (Realise.Offered working [])) offers
-                        `andThen` assertEqual "alone" (Realise.QueryFailed (failing <> ": retry: signature is corrupt")) alone,
+                        `andThen` assertEqual "alone" (Realise.QueryFailed "signature is corrupt") alone,
               runTestM "under fallback a narinfo whose content address makes no path stops the build instead of building" $
                 withBinaryCache (route (const (Send (httpResponse "200 OK" (renderedNarInfo (referencing (statingAddress (narAddressIn "sha1"))))))) (const narOk)) $ \base _ -> do
                   (result, substituted, built) <- realiseFrom "no-path-fallback" [trustingCache base] (\config -> config {bcFallback = Realise.BuildFromSource})
@@ -1933,14 +2004,14 @@ testSubstituterRetry = do
                     said <- readIORef logged
                     pure $
                       assertEqual "offered by the next" (Realise.Offered working []) (offerCache offer)
-                        `andThen` assertEqual "reported" [(LevelInfo, "  [subst] " <> failing <> ": retry: " <> unavailableFailure failing)] said,
+                        `andThen` assertEqual "reported" [(LevelError, "error: " <> unavailableFailure failing)] said,
               runTestM "with fallback off the failure of the last cache asked ends a reference query, and one before a cache that lacks the path does not" $
                 withBinaryCache (route (const unavailable) (const narOk)) $ \failing _ ->
                   withBinaryCache (\_ _ -> Send (httpResponse "404 Not Found" "")) $ \lacking _ -> do
                     failingLast <- queryOffer Realise.NoFallback [trustingCache lacking, trustingCache failing] sp
                     failingFirst <- queryOffer Realise.NoFallback [trustingCache failing, trustingCache lacking] sp
                     pure $
-                      assertEqual "last" (Realise.QueryFailed (failing <> ": retry: " <> unavailableFailure failing)) failingLast
+                      assertEqual "last" (Realise.QueryFailed (unavailableFailure failing)) failingLast
                         `andThen` assertEqual "first" Realise.NotOffered failingFirst,
               runTestM "a reference query stops at the first cache that offers the path" $
                 withBinaryCache (route (const narInfoOk) (const narOk)) $ \first _ ->
@@ -2011,7 +2082,7 @@ testSubstituterRetry = do
                   pure
                     ( assertEqual
                         "stopped"
-                        (failedText (base <> ": retry: unable to download '" <> base <> "/" <> hash <> ".narinfo': HTTP error 503") 1, False, False, replicate 5 narInfoPath)
+                        (failedText ("unable to download '" <> base <> "/" <> hash <> ".narinfo': HTTP error 503") 1, False, False, replicate 5 narInfoPath)
                         (result, substituted, built, seen)
                     ),
               runTestM "under fallback a narinfo that fails builds from source instead" $
@@ -2051,12 +2122,12 @@ testSubstituterRetry = do
                 pure $ case outcome of
                   Left (Subst.SubstError _) -> assertEqual "attempts" (replicate 5 narInfoPath, [5000, 10000, 20000, 40000]) (seen, sleeps)
                   other -> Fail ("expected a substitution error, got: " <> T.pack (show other)),
-              runTestM "a NAR download answering 501 stops after one request and names the cache" $ do
+              runTestM "a NAR download answering 501 stops after one request and names the NAR's URL" $ do
                 (base, outcome, seen, sleeps, _) <-
                   substitute "nar-501" (const narInfoOk) (const (Send (httpResponse "501 Not Implemented" "")))
                 pure $ case outcome of
                   Left (Subst.SubstError err)
-                    | (base <> ": ") `T.isPrefixOf` err && "HTTP error 501" `T.isInfixOf` err -> assertEqual "one request" ([narInfoPath, narPath], []) (seen, sleeps)
+                    | ("unable to download '" <> base <> "/") `T.isPrefixOf` err && "HTTP error 501" `T.isInfixOf` err -> assertEqual "one request" ([narInfoPath, narPath], []) (seen, sleeps)
                   other -> Fail ("expected an HTTP 501 substitution error, got: " <> T.pack (show other)),
               -- A failed answer's headers and body reach the retry: a 503's
               -- Retry-After is the floor of a wait drawn up to it and the
@@ -2163,13 +2234,13 @@ testSubstituterRetry = do
               runTestM "a NAR body one byte past its signed ceiling fails after one request" $ do
                 let ceilingBytes = Subst.compressedBodyCeiling (NarInfo.niNarSize unsigned)
                     pastCeiling = BS.take (fromInteger ceilingBytes + 1) (NAR.serialise (NAR.NarRegular False (BS.replicate (fromInteger ceilingBytes) 0x78)))
-                (base, outcome, seen, sleeps, _) <-
+                (_, outcome, seen, sleeps, _) <-
                   substitute "past-ceiling" (const narInfoOk) (const (Send (httpResponse "200 OK" pastCeiling)))
                 pure $
                   assertEqual "body" (fromInteger ceilingBytes + 1) (BS.length pastCeiling)
                     `andThen` assertEqual
                       "stopped"
-                      (Left (Subst.SubstError (base <> ": NAR body exceeds its download ceiling (" <> T.pack (show ceilingBytes) <> " bytes)")), [narInfoPath, narPath], [])
+                      (Left (Subst.SubstError ("NAR body exceeds its download ceiling (" <> T.pack (show ceilingBytes) <> " bytes)")), [narInfoPath, narPath], [])
                       (outcome, seen, sleeps),
               -- Upstream refuses a symlink target that is empty or holds NUL
               -- as a bad archive, and a cache would serve the same bytes
@@ -2182,9 +2253,9 @@ testSubstituterRetry = do
                        in case signedNarInfoFor described of
                             Left err -> pure (Fail (T.pack err))
                             Right (_, linkedText) -> do
-                              (base, outcome, seen, sleeps, _) <-
+                              (_, outcome, seen, sleeps, _) <-
                                 substitute label (const (Send (httpResponse "200 OK" (TE.encodeUtf8 linkedText)))) (const (Send (httpResponse "200 OK" linked)))
-                              pure (assertEqual "stopped" (Left (Subst.SubstError (base <> ": bad archive: NAR contains invalid symlink target")), [narInfoPath, narPath], []) (outcome, seen, sleeps))
+                              pure (assertEqual "stopped" (Left (Subst.SubstError "bad archive: NAR contains invalid symlink target"), [narInfoPath, narPath], []) (outcome, seen, sleeps))
                  in foldr andThen Pass <$> traverse refusedTarget [("empty-link", ""), ("nul-link", "a\NULb")]
             ]
               -- Upstream's NotFound and Forbidden: a binary cache store
@@ -2211,7 +2282,7 @@ testSubstituterRetry = do
                      pure
                        ( assertEqual
                            "failure"
-                           (Left (Subst.SubstError (base <> ": retry: unable to download '" <> base <> "/" <> hash <> ".narinfo': HTTP error " <> T.take 3 status)), [narInfoPath], [])
+                           (Left (Subst.SubstError ("unable to download '" <> base <> "/" <> hash <> ".narinfo': HTTP error " <> T.take 3 status)), [narInfoPath], [])
                            (outcome, seen, sleeps)
                        )
                  | status <- unauthorized
@@ -2222,7 +2293,7 @@ testSubstituterRetry = do
                      pure
                        ( assertEqual
                            "failure"
-                           (Left (Subst.SubstError (base <> ": unable to download '" <> base <> "/nar/retry.nar': HTTP error " <> T.take 3 status)), [narInfoPath, narPath], [])
+                           (Left (Subst.SubstError ("unable to download '" <> base <> "/nar/retry.nar': HTTP error " <> T.take 3 status)), [narInfoPath, narPath], [])
                            (outcome, seen, sleeps)
                        )
                  | status <- unauthorized
@@ -2713,17 +2784,47 @@ testNarInfoValidation = do
   putStrLn "substituter/narinfo-field-validation"
   sequence
     [ runTest "well-formed narinfo passes" $
-        assertEqual "valid" (Right ()) (Subst.validateNarInfoFields sigTestNarInfo),
+        assertEqual "valid" (Right sigTestNarInfo) (Subst.validateNarInfoFields "x.narinfo" sigTestNarInfo),
       runTest "malformed StorePath rejected" $
-        assertLeft "bad store path" (Subst.validateNarInfoFields sigTestNarInfo {NarInfo.niStorePath = "/nix/store/zzz"}),
-      runTest "derivation StorePath rejected" $
-        assertLeft "drv path" (Subst.validateNarInfoFields sigTestNarInfo {NarInfo.niStorePath = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello-1.0.drv"}),
+        assertEqual "bad store path" (Left "'zzz' is too short to be a valid store path basename") (Subst.validateNarInfoFields "x.narinfo" sigTestNarInfo {NarInfo.niStorePath = "/nix/store/zzz"}),
+      -- Upstream's store reads a full path made canonical, with no link
+      -- followed, and prints the path it read as the canonical one.
+      runTest "a StorePath spelled with empty, . or .. components is read as the canonical path" $
+        assertEqual
+          "read"
+          (Right sigTestNarInfo)
+          (Subst.validateNarInfoFields "x.narinfo" sigTestNarInfo {NarInfo.niStorePath = "/nix//store/./x/../aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello-1.0/"}),
+      -- Upstream's parser reads a derivation's path as any other.
+      runTest "derivation StorePath read as any other" $
+        let drvInfo = sigTestNarInfo {NarInfo.niStorePath = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello-1.0.drv"}
+         in assertEqual "drv path" (Right drvInfo) (Subst.validateNarInfoFields "x.narinfo" drvInfo),
       runTest "malformed reference rejected" $
-        assertLeft "bad reference" (Subst.validateNarInfoFields sigTestNarInfo {NarInfo.niReferences = ["../escape"]}),
+        assertEqual "bad reference" (Left "'../escape' is too short to be a valid store path basename") (Subst.validateNarInfoFields "x.narinfo" sigTestNarInfo {NarInfo.niReferences = ["../escape"]}),
+      runTest "a malformed Deriver is rejected, and the unknown-deriver sentinel read as none" $
+        let unknownDeriver = sigTestNarInfo {NarInfo.niDeriver = Just "unknown-deriver"}
+         in assertEqual "bad deriver" (Left "'bogus' is too short to be a valid store path basename") (Subst.validateNarInfoFields "x.narinfo" sigTestNarInfo {NarInfo.niDeriver = Just "bogus"})
+              `andThen` assertEqual "unknown deriver" (Right unknownDeriver) (Subst.validateNarInfoFields "x.narinfo" unknownDeriver),
+      -- Upstream's parser stops at the first field it refuses, and a
+      -- narinfo laid out as upstream lays one out has its store path
+      -- first.
+      runTest "of several fields that do not read, the store path is the one refused" $
+        assertEqual
+          "refused"
+          (Left "'zzz' is too short to be a valid store path basename")
+          (Subst.validateNarInfoFields "x.narinfo" sigTestNarInfo {NarInfo.niStorePath = "/nix/store/zzz", NarInfo.niNarHash = "sha256:nope", NarInfo.niReferences = ["../escape"]}),
       runTest "malformed NarHash rejected" $
-        assertLeft "bad narhash" (Subst.validateNarInfoFields sigTestNarInfo {NarInfo.niNarHash = "sha256:nope"}),
+        assertLeft "bad narhash" (Subst.validateNarInfoFields "x.narinfo" sigTestNarInfo {NarInfo.niNarHash = "sha256:nope"}),
       runTest "negative NarSize rejected" $
-        assertLeft "negative narsize" (Subst.validateNarInfoFields sigTestNarInfo {NarInfo.niNarSize = -1}),
+        assertLeft "negative narsize" (Subst.validateNarInfoFields "x.narinfo" sigTestNarInfo {NarInfo.niNarSize = -1}),
+      -- Upstream refuses a narinfo its parser cannot read as the file
+      -- being corrupt, naming the file.
+      runTest "a narinfo whose hash or size does not read is refused as its file being corrupt, named as the file given" $
+        let corrupt narInfo = case Subst.validateNarInfoFields "x.narinfo" narInfo of
+              Left err
+                | "NAR info file 'x.narinfo' is corrupt: " `T.isPrefixOf` err -> Pass
+                | otherwise -> Fail ("expected the file named as corrupt, got: " <> err)
+              Right _ -> Fail "expected a refusal"
+         in corrupt sigTestNarInfo {NarInfo.niNarSize = -1} `andThen` corrupt sigTestNarInfo {NarInfo.niNarHash = "sha256:nope"},
       -- Upstream's parser reads each Sig line as a signature and refuses
       -- the narinfo on the first that does not read, whatever the others
       -- (NarInfo::NarInfo in nar-info.cc at 2.36.0).
@@ -2733,15 +2834,24 @@ testNarInfoValidation = do
             assertEqual
               "refusals"
               (replicate 3 (Left "signature is corrupt"))
-              (map (\sigs -> Subst.validateNarInfoFields sigTestNarInfo {NarInfo.niSigs = sigs}) [["nosig"], [validSig, "k:"], ["k:=AAAA"]])
+              (map (\sigs -> Subst.validateNarInfoFields "x.narinfo" sigTestNarInfo {NarInfo.niSigs = sigs}) [["nosig"], [validSig, "k:"], ["k:=AAAA"]])
               `andThen` assertEqual "judged" ([], Subst.NarInfoFailed "signature is corrupt") (judge sigTestPath sigTestNarInfo {NarInfo.niSigs = [validSig, ":AAAA"]}),
+      -- Upstream signs and verifies the fingerprint of the path it read,
+      -- spelled as it prints it.
+      runTestM "a signed narinfo whose StorePath is spelled otherwise is verified over the canonical path" $
+        withJudge $ \judge _ validSig ->
+          pure $
+            assertEqual
+              "usable"
+              ([], Subst.NarInfoUsable sigTestNarInfo {NarInfo.niSigs = [validSig]})
+              (judge sigTestPath sigTestNarInfo {NarInfo.niStorePath = "/nix/./store//aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello-1.0", NarInfo.niSigs = [validSig]}),
       runTestM "field validation reports ahead of signature verification" $
         withJudge $ \judge _ validSig ->
-          pure $ case judge sigTestPath sigTestNarInfo {NarInfo.niStorePath = "/nix/store/zzz", NarInfo.niSigs = [validSig]} of
-            ([], Subst.NarInfoFailed err)
-              | "invalid narinfo" `T.isInfixOf` err -> Pass
-              | otherwise -> Fail ("expected the field-validation error, got: " <> err)
-            other -> Fail ("expected a failed query, got: " <> T.pack (show other)),
+          pure $
+            assertEqual
+              "judged"
+              ([], Subst.NarInfoFailed "'zzz' is too short to be a valid store path basename")
+              (judge sigTestPath sigTestNarInfo {NarInfo.niStorePath = "/nix/store/zzz", NarInfo.niSigs = [validSig]}),
       -- Upstream skips a substitute for another path and one no trusted
       -- key signed, and its trust check fails on a trusted key it cannot
       -- parse.
@@ -2757,7 +2867,7 @@ testNarInfoValidation = do
               `andThen` assertEqual "unsigned" ([], Subst.NarInfoUnsigned) (judge sigTestPath sigTestNarInfo)
               `andThen` assertEqual
                 "another path"
-                ([], Subst.NarInfoPassedOver ("narinfo names " <> NarInfo.niStorePath sigTestNarInfo))
+                ([], Subst.NarInfoPassedOver)
                 (judge (StorePath (T.replicate 32 "c") "hello-1.0") signed)
               `andThen` malformedKey,
       -- Upstream counts a path whose content address makes it as signed,
