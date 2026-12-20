@@ -331,10 +331,16 @@ module Nix.Daemon.BuildAccounts
     uninstallPlan,
     groupKeptReason,
     handBackDropped,
+    handBackRemoved,
     uninstallStoreDirectory,
     previewing,
     planPrincipals,
     accountCount,
+    describeStep,
+    describeChange,
+    Described (..),
+    describeRemoval,
+    describeEntries,
 
     -- * Carrying a plan out
     Undoing (..),
@@ -370,7 +376,9 @@ module Nix.Daemon.BuildAccounts
 where
 
 import Control.Exception (IOException, displayException)
+import Control.Monad (when)
 import Control.Monad.Except (ExceptT (..), runExceptT, withExceptT)
+import Control.Monad.State.Strict (State, modify', runState)
 import Data.Bifunctor (first)
 import Data.Bits ((.|.))
 import Data.ByteString (ByteString)
@@ -397,7 +405,7 @@ import qualified System.FilePath.Windows as Windows
 import System.IO.Error (ioeGetErrorString, isUserError)
 #if defined(mingw32_HOST_OS)
 import Control.Exception (bracket, onException, throwIO, try)
-import Control.Monad (filterM, forM, void, when)
+import Control.Monad (filterM, forM, void)
 import Data.Bits ((.&.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Internal as BSI
@@ -1295,6 +1303,18 @@ data StoreHandBack preview = StoreHandBack
 handBackDropped :: StoreHandBack preview -> [DroppedGroup]
 handBackDropped store = [DroppedGroup (T.unpack (poolName pool)) sid | (pool, sid) <- handBackGroups store]
 
+-- | The paths of the entries the hand back of the store removes before it
+-- walks the store: the password file, and what an install that stopped left
+-- at the name of the new one.  A preview of the walk leaves them out, since
+-- the walk does not meet them, and so counts what the walk rewrites.
+handBackRemoved :: StoreHandBack preview -> [FilePath]
+handBackRemoved store = concatMap removedBy (handBackFiles store)
+  where
+    removedBy (DeleteStagedFile file _) = [stagedPath file]
+    removedBy (DeleteStagedEntry file) = [stagedPath file]
+    removedBy (DeletePasswordFile file) = [file]
+    removedBy _ = []
+
 -- | The path of the store's directory that an uninstall hands back, where it
 -- names one.
 uninstallStoreDirectory :: Uninstall preview -> Maybe FilePath
@@ -1755,11 +1775,15 @@ removalRefusal survey
 -- cannot be read, given the directory and the pools whose groups are
 -- nova-nix's, which are the groups it would delete.
 storeUnreadable :: FilePath -> [AccountPool] -> Text
-storeUnreadable dir pools = "the store's directory " <> T.pack dir <> " is not there or cannot be read, so nothing shows whether the store still has entries for the " <> groups <> ", which an uninstall deletes; name the store the service serves, or make an empty directory there if the store is gone, and run uninstall again"
+storeUnreadable dir pools = "the store's directory " <> T.pack dir <> " is not there or cannot be read, so nothing shows whether the store still has entries for the " <> groupsNamed pools <> ", which an uninstall deletes; name the store the service serves, or make an empty directory there if the store is gone, and run uninstall again"
+
+-- | The groups of these pools, named as a message names them: @group nixbld@
+-- for one, @groups nixbld and nixfod@ for more.
+groupsNamed :: [AccountPool] -> Text
+groupsNamed pools = case pools of
+  [_] -> "group " <> names
+  _ -> "groups " <> names
   where
-    groups = case pools of
-      [_] -> "group " <> names
-      _ -> "groups " <> names
     names = T.intercalate " and " (map poolName pools)
 
 -- | The principals the plan's filters of the network rule name, which the
@@ -1813,6 +1837,52 @@ describeAction (DeletePasswordFile file) = "removing the password file " <> T.pa
 describeAction (RestoreConfigFolder folder _) = "putting back the owner and access list the system configuration folder " <> T.pack folder <> " had"
 describeAction (RestoreStoreDirectory dir _ _) = "putting back the owner, access list and label the store's directory " <> T.pack dir <> " had"
 describeAction (HandBackStoreDirectory dir _) = "taking the entries of the build accounts' groups and the label from the store's directory " <> T.pack dir
+
+-- | What a command would do, as messages.
+data Described = Described
+  { -- | What it would change, one change to a message, in the order it makes
+    -- them.
+    describedChanges :: ![Text],
+    -- | What it would say it left or passed over, which are no change, each
+    -- as the message the command gives.
+    describedNotes :: ![Text]
+  }
+  deriving (Eq, Show)
+
+-- | What an uninstall would do, given how many nodes the preview of its hand
+-- back of the store found it would rewrite.  The changes and the notes are
+-- those of the run itself ('runUninstall'), collected without carrying any
+-- out, so the order is the run's own, and a hand back that would rewrite no
+-- node is no change.  A look in a COM limit that holds no descriptor to look
+-- in changes nothing and is passed over, with the words the run gives.
+describeRemoval :: (preview -> Int) -> Uninstall preview -> Described
+describeRemoval nodesOf uninstall = Described (reverse changes) notes
+  where
+    (outcome, changes) = runState (runUninstall record handBack uninstall) []
+    notes = either (const []) passedOverAccounts outcome
+    record change = case change of
+      Take (LeaveComLimit _ _ reason) -> pure (Left reason)
+      _ -> noting (describeChange change) >> pure (Right ())
+    handBack store = do
+      let nodes = nodesOf (handBackPreview store)
+      when (nodes > 0) (noting (describeHandBack store nodes))
+      pure (Right nodes)
+    noting :: Text -> State [Text] ()
+    noting line = modify' (line :)
+
+-- | What the hand back of the store of an uninstall is, in a message, given
+-- how many nodes it rewrites: the store, and the groups whose entries it takes
+-- off them.
+describeHandBack :: StoreHandBack preview -> Int -> Text
+describeHandBack store nodes = "handing back " <> describeEntries nodes <> " of the store " <> T.pack (handBackStore store) <> groups
+  where
+    groups = case map fst (handBackGroups store) of
+      [] -> ""
+      pools -> ", taking the entries of the " <> groupsNamed pools <> " off them"
+
+-- | A count of entries of a store, as a message: @1 entry@, @12 entries@.
+describeEntries :: Int -> Text
+describeEntries count = T.pack (show count) <> if count == 1 then " entry" else " entries"
 
 -- | Whether a failure of a change leaves the uninstall to go on, and what is
 -- said of what was left, to follow the failure.  The look in a COM limit that

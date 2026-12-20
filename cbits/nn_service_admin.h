@@ -87,6 +87,13 @@ unsigned long nn_service_command(const wchar_t *name, wchar_t **command,
 unsigned long nn_service_stop(const wchar_t *name, unsigned long timeout_ms,
                               const char **failed);
 
+/* Whether the service NAME is not stopped, written to *running as 1 or 0: a
+ * service that is starting or stopping is running here, as a stop of it has
+ * something to wait for.  Nothing is changed.  ERROR_SERVICE_DOES_NOT_EXIST
+ * where there is no such service. */
+unsigned long nn_service_admin_running(const wchar_t *name, int *running,
+                                       const char **failed);
+
 /* Delete the service NAME from the Service Control Manager's database,
  * which Windows does once the service has stopped and every handle to it is
  * closed.  A service already marked for deletion is deleted.
@@ -117,6 +124,12 @@ unsigned long nn_event_source_add(const wchar_t *name, const char **failed);
 /* Remove the Event Log source NAME.  A source that is not registered is
  * removed. */
 unsigned long nn_event_source_remove(const wchar_t *name, const char **failed);
+
+/* Whether the Event Log source NAME is registered, written to *present as 1
+ * or 0, so that a caller can tell whether nn_event_source_remove has a source
+ * to remove.  Nothing is changed. */
+unsigned long nn_event_source_present(const wchar_t *name, int *present,
+                                      const char **failed);
 
 #endif
 

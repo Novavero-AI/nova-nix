@@ -117,6 +117,7 @@ import Nix.Daemon.BuildAccounts
   ( AccountPool (OrdinaryPool),
     ConfigPlaces (..),
     DenyTarget (ProgramData),
+    Described (..),
     PoolSizes (..),
     Slot (..),
     defaultFixedOutputSlotCount,
@@ -170,11 +171,15 @@ import Nix.Daemon.ServiceInstall
   ( Installation (..),
     Registration (..),
     Removal (..),
-    installService,
+    carryOutInstall,
+    carryOutUninstall,
+    describeInstall,
+    describeUninstall,
     installSpellingRefusal,
+    planInstall,
+    planUninstall,
     serviceAccount,
     serviceEnvironmentVariable,
-    uninstallService,
   )
 import Nix.Daemon.StoreChoice
   ( StoreChoice (..),
@@ -670,8 +675,8 @@ main = withUtf8Console $ \console -> do
     CmdKeyGenerateSecret keyName -> keyGenerateSecretCommand keyName
     CmdKeyConvertSecretToPublic -> keyConvertSecretToPublicCommand
     CmdDaemon trust socketPath -> daemonCommand config opts trust socketPath
-    CmdDaemonInstall accounts fixedOutput -> daemonInstallCommand accounts fixedOutput opts
-    CmdDaemonUninstall -> daemonUninstallCommand opts
+    CmdDaemonInstall accounts fixedOutput changes -> daemonInstallCommand accounts fixedOutput changes opts
+    CmdDaemonUninstall changes -> daemonUninstallCommand changes opts
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
     CmdVersion -> toStdout (putStrLn versionLine)
@@ -2638,9 +2643,11 @@ shuttingDownLine = "\rshutting down\ESC[K"
 -- The folder is that one whether or not @NIX_CONF_DIR@ names another, which
 -- moves the file the service reads and checks.  A store directory upstream
 -- Nix's database also manages is refused, as the daemon would refuse it when
--- the service starts.
-daemonInstallCommand :: Maybe String -> Maybe String -> CliOpts -> IO ()
-daemonInstallCommand given givenFixedOutput opts = do
+-- the service starts.  With @--dry-run@ the checks run, so that the command
+-- is refused as it would be, and the changes it would make are said and not
+-- made.
+daemonInstallCommand :: Maybe String -> Maybe String -> Changes -> CliOpts -> IO ()
+daemonInstallCommand given givenFixedOutput changes opts = do
   storeDir <- daemonStoreDir "daemon install" failWith (installSpellingRefusal currentHost) opts
   let readCount flag fallback = maybe (pure fallback) (either (failWith . ("daemon install: " <>)) pure . parseSlotCount flag . T.pack)
   ordinary <- readCount "--build-accounts" defaultSlotCount given
@@ -2650,7 +2657,17 @@ daemonInstallCommand given givenFixedOutput opts = do
   self <- getExecutablePath
   configFolder <- platformSystemConfDir >>= either (failWith . ("daemon install: " <>)) OP.decodeFS
   refusals <- serviceConfigRefusals configFolder
-  installation <- serviceOutcome "daemon install" (installService self (unStoreDir storeDir) accounts (Just (ConfigPlaces configFolder refusals)))
+  checked <- serviceOutcome "daemon install" (planInstall self (unStoreDir storeDir) accounts (Just (ConfigPlaces configFolder refusals)))
+  case changes of
+    DryRun -> dryRunReport "install" (describeInstall checked) []
+    MakeChanges -> do
+      installation <- serviceOutcome "daemon install" (carryOutInstall checked)
+      installReport configFolder storeDir installation
+
+-- | What an install says it did, given the system configuration folder it
+-- made and the store it was given.
+installReport :: FilePath -> StoreDir -> Installation -> IO ()
+installReport configFolder storeDir installation =
   toStdout . mapM_ TIO.putStrLn $
     [registered (insRegistration installation) <> " the service " <> serviceName <> ", which runs the daemon for the store " <> T.pack (insStore installation) <> " as " <> serviceAccount <> "."]
       <> madeSentence (insStore installation) (insMade installation)
@@ -2679,6 +2696,21 @@ daemonInstallCommand given givenFixedOutput opts = do
     storeCreate store made
       | any (sameDirectory store) made = ", except that the build accounts' groups can create entries in " <> T.pack store
       | otherwise = ""
+
+-- | What a dry run of a command says, given the command's name, what it would
+-- change, one change to a line, and what it would warn of, each as the command
+-- warns: nothing was changed, and where the command would change nothing, that
+-- it would not.
+dryRunReport :: T.Text -> [T.Text] -> [T.Text] -> IO ()
+dryRunReport command changes warnings = do
+  toStdout . mapM_ TIO.putStrLn $ case changes of
+    [] -> ["Nothing was changed. The " <> command <> " would change nothing."]
+    _ -> ("Nothing was changed. The " <> command <> " would change the machine by:") : map ("  " <>) changes
+  reportWarnings warnings
+
+-- | Say what a command passed over or left, each on a line of stderr.
+reportWarnings :: [T.Text] -> IO ()
+reportWarnings = mapM_ (TIO.hPutStrLn stderr . ("warning: " <>))
 
 -- | Why the service would refuse the system configuration it will read, given
 -- the folder the install makes: the files it includes, and the file itself
@@ -2717,12 +2749,26 @@ serviceConfigRefusals installed = do
 -- volume spells it; @--store@ is the only way to hand back a store whose
 -- service is already gone.  The system configuration folder and its
 -- @nix.conf@ stay as they are, and it says so where the folder is there.
-daemonUninstallCommand :: CliOpts -> IO ()
-daemonUninstallCommand opts = do
+-- With @--dry-run@ the checks run, so that the command is refused as it
+-- would be, and the changes it would make are said and not made.
+daemonUninstallCommand :: Changes -> CliOpts -> IO ()
+daemonUninstallCommand changes opts = do
   given <- case optStore opts of
     Nothing -> pure Nothing
     Just _ -> Just . unStoreDir <$> daemonStoreDir "daemon uninstall" failWith (const Nothing) opts
-  removal <- serviceOutcome "daemon uninstall" (uninstallService given)
+  checked <- serviceOutcome "daemon uninstall" (planUninstall given)
+  case changes of
+    DryRun -> do
+      let described = describeUninstall checked
+      dryRunReport "uninstall" (describedChanges described) (describedNotes described)
+    MakeChanges -> do
+      removal <- serviceOutcome "daemon uninstall" (carryOutUninstall checked)
+      uninstallReport removal
+
+-- | What an uninstall says it did, and what it left: the system configuration
+-- folder, where it is there, and what the removal passed over.
+uninstallReport :: Removal -> IO ()
+uninstallReport removal = do
   folder <- either (const (pure Nothing)) (fmap Just . OP.decodeFS) =<< platformSystemConfDir
   kept <- keptConfig folder
   toStdout . mapM_ TIO.putStrLn $
@@ -2731,7 +2777,7 @@ daemonUninstallCommand opts = do
         Removed nodes accounts _ -> ["Removed the service " <> serviceName <> ".", handedBack nodes] <> [accountsRemoved accounts | accounts /= 0]
     )
       <> kept
-  mapM_ (TIO.hPutStrLn stderr . ("warning: " <>)) (removalLeft removal)
+  reportWarnings (removalLeft removal)
   where
     removalLeft = \case
       NotInstalled _ _ left -> left
