@@ -442,6 +442,7 @@ import Test.Store
     testStoreAccessIO,
     testStoreDB,
     testStoreDelete,
+    testStoreDirSpelling,
     testStoreGC,
     testStoreGCUpstreamManaged,
     testStoreImports,
@@ -552,6 +553,7 @@ runSuite = do
       <$> sequence
         [ testExprTypes,
           testStorePaths,
+          testStoreDirSpelling,
           testDerivation,
           testTrivialBuildIO,
           testBuilderJobIO,
