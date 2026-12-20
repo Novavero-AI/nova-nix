@@ -59,7 +59,7 @@ module Nix.Key
   )
 where
 
-import Control.Exception (try)
+import Control.Exception (bracket, try)
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Crypto.Error (CryptoFailable (..))
 import qualified Crypto.PubKey.Ed25519 as Ed25519
@@ -67,22 +67,22 @@ import Data.Bifunctor (bimap, first)
 import qualified Data.ByteArray as BA
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import Data.Foldable (traverse_)
 import Data.Maybe (catMaybes, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
-import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word8)
-import Foreign.C.Error (eISDIR, errnoToIOError)
-import GHC.IO.Exception (IOErrorType (InappropriateType), IOException (..))
 import Nix.ErrorText (errorPrefix, traceMarker)
+import Nix.FileRead (openingFailure, readingFailure)
 import Nix.Hash (base64ToBytes)
+import Nix.Host (currentHost)
 import Nix.HostPath (hostPathFromBytes)
 import Nix.Logger (indentedUnder)
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Signing as Signing
 import qualified System.Directory.OsPath as OsDir
-import qualified System.Info
+import System.IO (IOMode (ReadMode), hClose, openBinaryFile)
 import qualified System.OsPath as OP
 
 -- ---------------------------------------------------------------------------
@@ -407,27 +407,16 @@ signingKeys :: [ByteString] -> IO (Either ByteString [SecretKey])
 signingKeys = runExceptT . traverse (\spelled -> ExceptT ((>>= first (refusedKeyReport . RefusedKey SpellingHidden) . parseSecretKey) <$> readKeyFile spelled))
 
 -- | The bytes of the file named by the bytes given, read whole, or why
--- not in upstream's words (@readFile@ in file-system.cc and
--- unix\/file-descriptor.cc at 2.36.0), the file named as it is named: the
--- failure to open it, or on Unix for a directory, which upstream opens and
--- then fails to read in the 64 KiB it reads at a time, where GHC refuses
--- to open one as of an inappropriate type.  On Windows a name that is not
--- UTF-8 has no UTF-16 form ('hostPathFromBytes'), so it names no file,
--- and its refusal is nova-nix's own, after upstream's opening words.
+-- not in upstream's words, the file named as it is named: the failure to
+-- open it, or of a read of it, each as "Nix.FileRead" words it, a
+-- directory on a Unix host among the latter.  On Windows a name that is
+-- not UTF-8 has no UTF-16 form ('hostPathFromBytes'), so it names no
+-- file, and its refusal is nova-nix's own, after upstream's opening words.
 readKeyFile :: ByteString -> IO (Either ByteString ByteString)
 readKeyFile spelled = case hostPathFromBytes spelled of
-  Nothing -> pure (Left (opening <> "its name is not valid UTF-8, so it names no Windows file"))
-  Just path ->
-    try (OP.decodeFS path >>= BS.readFile) >>= \case
-      Right bytes -> pure (Right bytes)
-      Left err -> Left <$> refusal path err
-  where
-    opening = "opening file \"" <> spelled <> "\": "
-    refusal path err = do
-      directory <- if ioe_type err == InappropriateType && unixHost then OsDir.doesDirectoryExist path else pure False
-      pure $
-        if directory
-          then "read of 65536 bytes: " <> reason (errnoToIOError "" eISDIR Nothing Nothing)
-          else opening <> reason err
-    reason = TE.encodeUtf8 . T.pack . ioe_description
-    unixHost = System.Info.os /= "mingw32"
+  Nothing -> pure (Left ("opening file \"" <> spelled <> "\": its name is not valid UTF-8, so it names no Windows file"))
+  Just path -> do
+    file <- OP.decodeFS path
+    bracket (try (openBinaryFile file ReadMode)) (traverse_ hClose) $ \case
+      Left err -> Left <$> openingFailure currentHost spelled (OsDir.doesDirectoryExist path) err
+      Right handle -> first (readingFailure currentHost spelled) <$> try (BS.hGetContents handle)

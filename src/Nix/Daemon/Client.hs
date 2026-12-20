@@ -157,7 +157,7 @@ import Nix.Daemon.Protocol
     resPostBuildLogLine,
   )
 import Nix.Daemon.Wire (DecodeError (..), Decoder, Decoding (..), feedInput, getBool, getWord64, putFrame, putFrameEnd, startDecoding)
-import Nix.Logger (ActivityStart, Level (..), Logger (..))
+import Nix.Logger (ActivityStart, Level (..), Logger (..), Started (..))
 import Nix.Store.Path (StoreDir, StorePath)
 
 -- ---------------------------------------------------------------------------
@@ -526,8 +526,8 @@ data Relayed
   = -- | A line the daemon logged, its trailing whitespace taken off.
     RelayedMessage !ByteString
   | -- | The store's activity the daemon started, under the number it gave
-    -- it.
-    RelayedStart !Word64 !ActivityStart
+    -- it, as part of the activity of the second number, 0 for none.
+    RelayedStart !Word64 !Word64 !ActivityStart
   | -- | A line a build's builder wrote, for the activity of that number.
     RelayedLine !Word64 !ByteString
   | -- | A line a post-build hook wrote.
@@ -545,7 +545,7 @@ data Relayed
 relayed :: StoreDir -> StderrMessage -> Relayed
 relayed storeDir = \case
   StderrNext line -> RelayedMessage (BS8.dropWhileEnd isTrailingSpace line)
-  StderrStartActivity activity@Activity {actId = ActivityId number} -> maybe RelayedNothing (RelayedStart number) (activityStart storeDir activity)
+  StderrStartActivity activity@Activity {actId = ActivityId number, actParent = ActivityId parent} -> maybe RelayedNothing (RelayedStart number parent) (activityStart storeDir activity)
   StderrResult (ActivityId number) kind (FieldString line : _)
     | kind == resBuildLogLine -> RelayedLine number line
     | kind == resPostBuildLogLine -> RelayedHookLine line
@@ -554,13 +554,12 @@ relayed storeDir = \case
   where
     isTrailingSpace c = c `elem` [' ', '\n', '\r', '\t']
 
--- | What a logger has of the activities a daemon started: the sink for
--- each one's builder lines and the action that stops it, by the number the
--- daemon gave it, and the logger itself.
+-- | What a logger has of the activities a daemon started: each one as it
+-- started, by the number the daemon gave it, and the logger itself.
 data Relay = Relay
   { relayStoreDir :: !StoreDir,
     relayLogger :: !Logger,
-    relayOpen :: !(IORef (Map Word64 (ByteString -> IO (), IO ())))
+    relayOpen :: !(IORef (Map Word64 Started))
   }
 
 -- | A relay to a logger for the daemon of a store directory, with no
@@ -570,12 +569,14 @@ newRelay storeDir logger = Relay storeDir logger <$> newIORef Map.empty
 
 -- | Give a daemon's message to the logger as the same calls the store
 -- makes for the same work: a line as a message at the error level, as
--- upstream's client reports one, a build's or a substitution's start as an
--- activity of the logger, its builder's lines as that activity's, and its
--- stop as the activity's.  A builder line of an activity that is not open
--- is a build line of the logger, and a post-build hook's line a message
--- after @post-build-hook: @.  An activity started under a number already
--- open stops the one it replaces.
+-- upstream's client reports one, a build's, a substitution's or a copy's
+-- start as an activity, its builder's lines as that activity's, and its
+-- stop as the activity's.  An activity is started as part of the open
+-- activity it is part of, as the store starts it, and by the logger itself
+-- when that one is not open.  A builder line of an activity that
+-- is not open is a build line of the logger, and a post-build hook's line
+-- a message after @post-build-hook: @.  An activity started under a
+-- number already open stops the one it replaces.
 --
 -- An activity is started and kept in one step that asynchronous
 -- exceptions do not interrupt, so one that stops the thread reading the
@@ -585,29 +586,30 @@ newRelay storeDir logger = Relay storeDir logger <$> newIORef Map.empty
 relayMessage :: Relay -> StderrMessage -> IO ()
 relayMessage relay message = case relayed (relayStoreDir relay) message of
   RelayedMessage line -> logAt logger LevelError line
-  RelayedStart number start -> mask_ (logActivity logger start >>= openActivity relay number)
-  RelayedLine number line -> readIORef (relayOpen relay) >>= \held -> maybe (logBuildLine logger line) (\(sink, _) -> sink line) (Map.lookup number held)
+  RelayedStart number parent start -> mask_ (held parent >>= \within -> maybe (logActivity logger) startedActivity within start >>= openActivity relay number)
+  RelayedLine number line -> held number >>= \within -> maybe (logBuildLine logger) startedLine within line
   RelayedHookLine line -> logAt logger LevelInfo ("post-build-hook: " <> line)
   RelayedStop number -> closeActivity relay number
   RelayedNothing -> pure ()
   where
     logger = relayLogger relay
+    held number = Map.lookup number <$> readIORef (relayOpen relay)
 
 -- | Keep an activity under its number, stopping one already open under it.
-openActivity :: Relay -> Word64 -> (ByteString -> IO (), IO ()) -> IO ()
+openActivity :: Relay -> Word64 -> Started -> IO ()
 openActivity relay number activity = do
   replaced <- atomicModifyIORef' (relayOpen relay) (swap . Map.insertLookupWithKey (\_ new _ -> new) number activity)
-  traverse_ snd replaced
+  traverse_ startedStop replaced
 
 -- | Stop the activity open under a number and forget it.
 closeActivity :: Relay -> Word64 -> IO ()
 closeActivity relay number = do
   stopping <- atomicModifyIORef' (relayOpen relay) (\held -> (Map.delete number held, Map.lookup number held))
-  traverse_ snd stopping
+  traverse_ startedStop stopping
 
 -- | Stop every activity still open, latest first, and forget them: the
 -- ones an operation that failed left started.
 stopOpenActivities :: Relay -> IO ()
 stopOpenActivities relay = do
   open <- atomicModifyIORef' (relayOpen relay) (Map.empty,)
-  traverse_ snd (reverse (Map.elems open))
+  traverse_ startedStop (reverse (Map.elems open))

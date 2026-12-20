@@ -90,7 +90,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Foreign.C.String (CWString, withCWString)
 import Foreign.C.Types (CInt (..), CULong (..))
-import Nix.Logger (BuildLogDisplay (..), EscapeFilter (..), Level (..), Logger (..), filterLogLine)
+import Nix.Logger (BuildLogDisplay (..), EscapeFilter (..), Level (..), Logger (..), Started (..), filterLogLine)
 import Nix.Utf16 (takeUtf16)
 import System.Win32.Types (ErrCode, failWith)
 #else
@@ -339,11 +339,13 @@ eventLogLogger :: Logger
 eventLogLogger =
   Logger
     { logAt = \level bytes -> writeEvent (eventLevel level) (eventText bytes),
-      logErrorInfo = writeEvent eventError . eventText,
+      logErrorInfo = \level -> writeEvent (eventLevel level) . eventText,
       logBuildDisplay = OmitsBuildLog,
       logBuildLine = const (pure ()),
-      logActivity = const (pure (const (pure ()), pure ()))
+      logActivity = quietActivity
     }
+  where
+    quietActivity _ = pure Started {startedLine = const (pure ()), startedActivity = quietActivity, startedStop = pure ()}
 
 -- | A message's text as the event log takes it: its escape sequences
 -- dropped, which no reader of the log shows.

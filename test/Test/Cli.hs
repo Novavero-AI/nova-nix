@@ -2748,7 +2748,7 @@ substitutedDescriptors run develop inShell fixture root label serving = do
               (["--substituter", T.unpack base, "--trusted-key", T.unpack (Signing.renderPublicKey publicKey)] <> inShell "ls /dev/fd/")
           pure $ case shown of
             (ExitSuccess, listing, err)
-              | any (\line -> "[subst]" `isInfixOf` line && "develop-tool" `isSuffixOf` line) (lines err) -> Right listing
+              | any (\line -> "copying path '" `isPrefixOf` line && "-develop-tool' from '" `isInfixOf` line) (lines err) -> Right listing
             _ -> Left ("push: " <> T.pack (show pushed) <> "; develop: " <> T.pack (show shown))
 
 -- | The CLI runs with upstream's file-creation mask, 0022, whatever the one

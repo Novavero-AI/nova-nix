@@ -156,7 +156,7 @@ import Data.Functor.Identity (Identity (..))
 import qualified Data.Graph as Graph
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int32, Int64)
-import Data.List (find, inits, isPrefixOf, mapAccumL, nub, partition, sort, stripPrefix)
+import Data.List (find, inits, isPrefixOf, mapAccumL, nub, partition, sort, sortOn, stripPrefix)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
@@ -373,12 +373,15 @@ import Nix.Logger
     EscapeFilter (..),
     Level (..),
     Logger (..),
+    Started (..),
     filterLogLine,
     handleLogger,
+    localStoreUrl,
     logError,
     logMessage,
     logWarning,
     logWarningBytes,
+    logWarningInfo,
     plainLogger,
     withActivity,
   )
@@ -559,6 +562,7 @@ import Test.Harness
     quotedAsCxx,
     runTest,
     runTestM,
+    servedNar,
     servedPaths,
     signedTestNarInfo,
     symlinksAvailable,
@@ -5924,7 +5928,7 @@ testBuildLogIO = withTestShell $ \shell -> do
         let record report = atomicModifyIORef' reports (\earlier -> (report : earlier, ()))
             capturing =
               (textLogger (\_ message -> record (ReportedMessage message)) (record . ReportedLine))
-                { logActivity = \start -> (record . ReportedLine, record ReportedStop) <$ record (ReportedStart start)
+                { logActivity = \start -> Started (record . ReportedLine) (logActivity capturing) (record ReportedStop) <$ record (ReportedStart start)
                 }
             realiseIn store = buildWithDeps (defaultBuildConfig (stDir store)) store nativeDrv testDrvPath
         result <- bracket (openStore capturing (StoreDir tmpStore)) closeStore realiseIn `finally` forceRemoveIfExists tmpStore
@@ -5944,6 +5948,31 @@ testBuildLogIO = withTestShell $ \shell -> do
         hClose messagesHandle
         written <- BS.readFile messagesFile <* Dir.removeFile messagesFile
         pure (assertEqual "written" "warning: careful\nsaid\n" (BS8.filter (/= '\r') written)),
+      -- Upstream's logger writes an activity's text with an ellipsis as it
+      -- starts, a copy's naming the store that is not a local store or a
+      -- daemon named by its scheme alone.
+      runTestM "a handle's logger writes a copy's line as it starts, in upstream's words, and nothing for a substitution's or a build's start or for any stop" $ do
+        (messagesFile, messagesHandle) <- openTempFile tmpBase "nova-nix-test-logger-copy"
+        let logger = handleLogger DropEscapes messagesHandle
+            copied = StorePath (T.replicate 32 "c") "copied"
+            spelled = TE.encodeUtf8 (storePathToText defaultStoreDir copied)
+        withActivity logger (Substituting copied "https://cache.example") $ \substituting ->
+          withActivity substituting (Copying copied "https://cache.example" localStoreUrl) (const (pure ()))
+        withActivity logger (Building testDrvPath) (const (pure ()))
+        withActivity logger (Copying copied "daemon" "ssh://builder") (const (pure ()))
+        withActivity logger (Copying copied "ssh://a" "ssh://b") (const (pure ()))
+        hClose messagesHandle
+        written <- BS.readFile messagesFile <* Dir.removeFile messagesFile
+        pure $
+          assertEqual
+            "written"
+            ( BS8.unlines
+                [ "copying path '" <> spelled <> "' from 'https://cache.example'...",
+                  "copying path '" <> spelled <> "' to 'ssh://builder'...",
+                  "copying path '" <> spelled <> "' from 'ssh://a' to 'ssh://b'..."
+                ]
+            )
+            (BS8.filter (/= '\r') written),
       runTestM "a handle's logger writes an error after upstream's lead, its later lines indented under it" $ do
         (messagesFile, messagesHandle) <- openTempFile tmpBase "nova-nix-test-logger-error"
         let logger = handleLogger DropEscapes messagesHandle
@@ -5974,6 +6003,14 @@ testBuildLogIO = withTestShell $ \shell -> do
         logWarningBytes logger "caf\233 \255"
         reported <- reverse <$> readIORef said
         pure (assertEqual "reported" [(LevelWarn, "warning: careful"), (LevelWarn, "warning: caf\233 \255")] reported),
+      -- Upstream reports a warning it is handed as an error's record as it
+      -- reports an error, under its own lead.
+      runTestM "a warning reported as an error's record is laid out under upstream's lead, at the warning level" $ do
+        said <- newIORef []
+        let logger = plainLogger (\level message -> atomicModifyIORef' said (\earlier -> ((level, message) : earlier, ()))) (const (pure ()))
+        logWarningInfo logger "file 'nar/x.nar' is gone\nfrom the cache\n"
+        reported <- reverse <$> readIORef said
+        pure (assertEqual "reported" [(LevelWarn, "warning: file 'nar/x.nar' is gone\n         from the cache")] reported),
       runTestM "an error's message is laid out under upstream's lead as it is, whatever bytes it holds" $ do
         said <- newIORef []
         let logger = plainLogger (\level message -> atomicModifyIORef' said (\earlier -> ((level, message) : earlier, ()))) (const (pure ()))
@@ -5983,7 +6020,7 @@ testBuildLogIO = withTestShell $ \shell -> do
       runTestM "an activity stops when the action in it throws" $ do
         reports <- newIORef []
         let record report = atomicModifyIORef' reports (\earlier -> (report : earlier, ()))
-            logger = (plainLogger (\_ _ -> pure ()) (const (pure ()))) {logActivity = \start -> (const (pure ()), record ReportedStop) <$ record (ReportedStart start)}
+            logger = (plainLogger (\_ _ -> pure ()) (const (pure ()))) {logActivity = \start -> Started (const (pure ())) (logActivity logger) (record ReportedStop) <$ record (ReportedStart start)}
         thrown <- try (withActivity logger (Checking testDrvPath) (\_ -> ioError (userError "stopped")))
         reported <- reverse <$> readIORef reports
         pure $ case thrown of
@@ -6507,6 +6544,32 @@ data Reported
   | -- | The activity stopped.
     ReportedStop
   deriving (Eq, Show)
+
+-- | What a logger was told, as a test keeps it.
+data Said
+  = -- | A message at a level.
+    SaidMessage !Level !Text
+  | -- | An error's record at a level, laid out as upstream's logger lays
+    -- one out.
+    SaidError !Level !Text
+  | -- | An activity started, by the logger of the one given if any.
+    SaidStart !(Maybe ActivityStart) !ActivityStart
+  | -- | An activity stopped.
+    SaidStop !ActivityStart
+  deriving (Eq, Show)
+
+-- | A logger that keeps what it is told, and what it has kept, in order.
+sayingLogger :: IO (Logger, IO [Said])
+sayingLogger = do
+  said <- newIORef []
+  let keep event = atomicModifyIORef' said (\earlier -> (event : earlier, ()))
+      startWithin enclosing start = Started (const (pure ())) (startWithin (Just start)) (keep (SaidStop start)) <$ keep (SaidStart enclosing start)
+      logger =
+        (textLogger (\level -> keep . SaidMessage level) (const (pure ())))
+          { logErrorInfo = \level -> keep . SaidError level . TE.decodeUtf8Lenient,
+            logActivity = startWithin Nothing
+          }
+  pure (logger, reverse <$> readIORef said)
 
 -- | Whether a report is a message.
 isMessage :: Reported -> Bool
@@ -8792,14 +8855,12 @@ testBuilderAdmissionIO = do
     inFreshStore name body = withTempStore (\store -> pure <$> runTestM name (body store))
     -- The store with a logger that keeps each activity it is told of and
     -- reports each message to the function given.
-    recording store reports onMessage =
-      store
-        { stLogger =
-            (textLogger (\_ message -> onMessage message) (const (pure ())))
-              { logActivity = \start -> (const (pure ()), keep ReportedStop) <$ keep (ReportedStart start)
-              }
-        }
+    recording store reports onMessage = store {stLogger = logger}
       where
+        logger =
+          (textLogger (\_ message -> onMessage message) (const (pure ())))
+            { logActivity = \start -> Started (const (pure ())) (logActivity logger) (keep ReportedStop) <$ keep (ReportedStart start)
+            }
         keep report = atomicModifyIORef' reports (\earlier -> (report : earlier, ()))
     activities = filter (not . isMessage)
     makeValid store = registerPaths (stDB store) [PathRegistration outSP ("sha256:" <> T.replicate 52 "0") 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow]
@@ -11596,6 +11657,37 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
             bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
               bracket (openStore testLogger (StoreDir root)) closeStore (substitute config)
           (,) outcome <$> traverse snd served
+      -- 'substitutedFrom' in a store whose logger keeps what it is told:
+      -- what the substitution returns, what the logger was told, and each
+      -- cache's URL.
+      substitutedSaying :: String -> Text -> [BS.ByteString -> Int -> Reply] -> (BuildConfig -> Store -> IO outcome) -> IO (outcome, [Said], [Text])
+      substitutedSaying label key routes substitute =
+        withCaches routes $ \served -> do
+          (logger, said) <- sayingLogger
+          let root = tmpBase </> ("nova-nix-test-substitute-saying-" ++ label)
+              caches = map (\(base, _) -> Subst.CacheConfig base [key] [] Subst.RequireSigs) served
+              config = (defaultBuildConfig (StoreDir root)) {bcCaches = caches, bcTransferPolicy = defaultTransferPolicy {tpDelayMs = 1, tpRateLimitedDelayMs = 1}}
+          outcome <-
+            bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
+              bracket (openStore logger (StoreDir root)) closeStore (substitute config)
+          (,,) outcome <$> said <*> pure (map fst served)
+      -- What a substitution of a path from a cache says while it runs: its
+      -- activity, the copy's within it, and their stops.
+      attemptAt path base =
+        [ SaidStart Nothing (Substituting path base),
+          SaidStart (Just (Substituting path base)) (Copying path base localStoreUrl),
+          SaidStop (Copying path base localStoreUrl),
+          SaidStop (Substituting path base)
+        ]
+      -- A substitution of dep, trusting the key given, whose first cache
+      -- answers as given and whose second answers as the route given:
+      -- whether it ended complete, and whether what it said is the first
+      -- attempt, the line given for the first cache, and the second attempt.
+      reportedBetween label key holding first line = do
+        (outcome, said, bases) <- substitutedSaying label key [first, const . holding] (\config store -> substituteFromCaches config store [dep])
+        pure $ case bases of
+          [firstBase, nextBase] -> assertEqual "outcome and what was said" (Realise.ClosureComplete, attemptAt dep firstBase ++ [line firstBase] ++ attemptAt dep nextBase) (outcome, said)
+          _ -> Fail "expected two caches"
       -- Substitute paths with their closure: the outcome, then whether each
       -- observed path is valid and the base names of what the store records
       -- it referencing.
@@ -11695,6 +11787,50 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
             pure $
               assertEqual "a path whose reference's NAR fails, then the reference" [unrealised top, unsubstitutable dep] failed
                 `andThen` assertEqual "a path whose reference no cache holds" (unrealised top) lacking,
+          -- Upstream's goal for a path prints the error its copy threw once
+          -- the copy and the substitution have stopped, at the error level,
+          -- laid out under the error's lead, and goes on to its next
+          -- substituter; the copy says where it copies from as it starts.
+          runTestM "a substitute whose NAR fails to download is reported in upstream's words at the error level once its copy stops, and the next cache's copy follows" $ do
+            let failing target _
+                  | target == narRequest dep = Send (httpResponse "501 Not Implemented" "no NARs here")
+                  | otherwise = withDep target
+            reportedBetween "nar-download-failed" key withDep failing $ \base ->
+              SaidMessage LevelError ("error: unable to download '" <> base <> "/nar/dep.nar': HTTP error 501\n\n       response body:\n\n       no NARs here"),
+          runTestM "a substitute whose NAR does not hash as its narinfo says is refused in upstream's words at the error level once its copy stops, and the next cache's copy follows" $ do
+            let tampered = NAR.serialise (NAR.NarRegular False "dex\n")
+                refusing target _
+                  | target == narRequest dep = Send (httpResponse "200 OK" tampered)
+                  | otherwise = withDep target
+                sri bytes = "sha256-" <> B64.encode (sha256Digest bytes)
+            reportedBetween "nar-refused" key withDep refusing $ \_ ->
+              SaidMessage LevelError ("error: hash mismatch importing path '" <> storePathToText defaultStoreDir dep <> "';\n         specified: " <> sri (servedNar dep) <> "\n         got:       " <> sri tampered),
+          runTestM "a substitute whose archive holds a symlink with an empty target is refused in upstream's words at the error level once its copy stops, and the next cache's copy follows" $ do
+            let refusing target _
+                  | target == narRequest dep = Send (httpResponse "200 OK" (NAR.serialise (NAR.NarSymlink "")))
+                  | otherwise = withDep target
+            reportedBetween "nar-bad-symlink" key withDep refusing $ \_ ->
+              SaidMessage LevelError "error: bad archive: NAR contains invalid symlink target",
+          -- Upstream warns of a NAR gone from its cache, as an error's
+          -- record at its warning level, and goes on as though the cache had
+          -- never held the path.
+          runTestM "a substitute whose NAR is gone is warned of in upstream's words once its copy stops, and the next cache's copy follows" $ do
+            let gone target _
+                  | target == narRequest dep = notFound
+                  | otherwise = withDep target
+            reportedBetween "nar-gone-warned" key withDep gone $ \base ->
+              SaidError LevelWarn ("warning: file 'nar/dep.nar' does not exist in binary cache '" <> base <> "'"),
+          -- Upstream says nothing once a substitution succeeds, so the
+          -- copies of a derivation's outputs say no more than where each
+          -- comes from, and the realisation then says the derivation was
+          -- substituted, in its own status line.
+          runTestM "a derivation whose outputs a cache supplies says where each output is copied from, and then its status line" $ do
+            ((result, held), said, bases) <- substitutedSaying "realised-quietly" key [const . bothOutputs] builtMulti
+            pure $
+              assertEqual
+                "result, what out and dev hold, and what was said"
+                ((BuildSuccess multiOut, [Just "multi\n", Just "multi-dev\n"]), sortOn show (SaidMessage LevelInfo "  [subst]  multi" : concat [attemptAt path base | base <- bases, path <- [multiOut, multiDev]]))
+                ((result, held), sortOn show said),
           runTestM "a closure of four paths requests each narinfo once" $ do
             ((outcome, paths), seen) <- substitutedFrom "narinfo-once" key [const . links] (substitutedClosure (take 1 chain) chain)
             pure $

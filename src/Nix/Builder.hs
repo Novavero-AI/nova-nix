@@ -156,7 +156,7 @@ module Nix.Builder
   )
 where
 
-import Control.Exception (IOException, bracket, bracket_, displayException, finally, onException, try, uninterruptibleMask_)
+import Control.Exception (IOException, bracket, bracket_, displayException, finally, onException, toException, try, uninterruptibleMask_)
 import Control.Monad (filterM, guard, unless, when, (<=<))
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
@@ -199,13 +199,14 @@ import Nix.DependencyGraph (DepGraph (..), DepNode (..), TopoResult (..), buildD
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform, currentPlatform, extraPlatforms, fixedOutput, plainMachine, platformToText, readStoredDerivation)
 import Nix.Derivation.StructuredAttrs (decodeStructuredAttrs, renderAttrsJson, renderAttrsShell, stringsAttr, structuredAttrsKey, withOutputPlaceholders)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
+import Nix.ErrorText (errorPrefix)
 import Nix.ExperimentalFeature (FeatureSet, featureEnabled, nixCommandFeature, noFeatures)
 import Nix.Fetch.Archive (Allowance (..), FetchFailure (..), unpackDirectory)
 import Nix.Fetch.Tree (Blob, Tree, withTreeNarSource)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, hashFinalizeBytes, hashInitWithAlgo, hashPlaceholder, hashUpdateChunk, hexToBytes, makeStorePath, sha256Digest)
 import Nix.Http (AttemptFailure (..), RetryEffects, TransferPolicy (..), attemptFailureMessage, catchSync, defaultTransferPolicy, downloadUrlWith, exceptionMessage, ioRetryEffects, retryTransient)
 import Nix.Key (signingKeys)
-import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Logger (logBuildDisplay), logError, logMessage, logWarning, withActivity)
+import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Level (LevelError), Logger (logAt, logBuildDisplay), indentedUnder, localStoreUrl, logError, logMessage, logWarning, logWarningInfo, withActivity)
 import Nix.Push (narHashMatches)
 import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome (..), DifferingRebuild (..), EnsureFailure (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), PathEnsured (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noOutputsMessage, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, refusedBuildMessage, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
 import Nix.ReferenceOrder (ReferenceCycle (..), orderByReferences)
@@ -219,7 +220,7 @@ import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spHash, spName), 
 import Nix.Store.Refusal (StoreRefusal (..))
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
 import Nix.Store.Tree (openKeptTree, removeTree, writeNewFile)
-import Nix.Substituter (CacheConfig (ccUrl), CacheMemo, OpeningScope (..), SubstResult (..), Substitute, fetchSubstituteWith, narStreamFailure, queryMassQueryWith, queryNextOfferWith, queryReferencesWith, runQueries, substituteCache, substitutePath, substituteSizes, withXzAttempt)
+import Nix.Substituter (CacheConfig (ccUrl), CacheMemo, OpeningScope (..), SubstResult (..), Substitute, fetchSubstituteWith, goneWarning, narStreamFailure, queryMassQueryWith, queryNextOfferWith, queryReferencesWith, runQueries, substituteCache, substitutePath, substituteSizes, withXzAttempt)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
@@ -4397,24 +4398,47 @@ logRealised logger status drv =
 -- the tree stays unpacked and unregistered, for the next cache's
 -- substitute or a build to replace.  Upstream's copy of the path fails the
 -- same way when a reference is not valid.
+--
+-- The substitution is an activity, and the copy of the path from the
+-- cache into this store one within it, started unless the path is valid
+-- by then, as upstream's copy bails out before it starts for a path that
+-- is; the command line writes the line the copy starts with
+-- ('Nix.Logger.startLine').  Once both have stopped, a substitute that
+-- failed is reported as upstream reports the error its goal caught, as a
+-- message at the error level that is the error laid out under the
+-- @error: @ lead, and one whose NAR the cache no longer holds is warned
+-- of in upstream's words ('goneWarning') as upstream warns of one, as an
+-- error's record at the warning level ('logWarningInfo'); nothing else is
+-- said of either, and nothing at all of a substitute that arrived, as
+-- upstream says nothing once one has.  The realisation's own status line
+-- for a derivation whose outputs arrived is the realisation's to say.
 substituteOffered :: BuildConfig -> Store -> Substitute -> IO FetchOutcome
 substituteOffered config store substitute = do
   result <-
-    withActivity (stLogger store) (Substituting path (ccUrl (substituteCache substitute))) $ \logger ->
-      fetchSubstituteWith (bcTransferPolicy config) (ioRetryEffects logger) store {stLogger = logger} substitute register
+    withActivity (stLogger store) (Substituting path url) $ \substituting ->
+      isValid store path >>= \case
+        True -> pure SubstAlreadyValid
+        False ->
+          withActivity substituting (Copying path url localStoreUrl) $ \copying ->
+            fetchSubstituteWith (bcTransferPolicy config) (ioRetryEffects copying) store {stLogger = copying} substitute register
   case result of
-    SubstArrived outcome -> pure outcome
+    SubstArrived (Right ()) -> pure Fetched
+    SubstArrived (Left refusal) -> failed refusal
     SubstAlreadyValid -> pure Fetched
-    SubstNotFound -> pure (NotFetched Gone)
-    SubstError err -> NotFetched DeliveryFailed <$ logMessage (stLogger store) ("  [subst] " <> spName path <> ": " <> err)
+    SubstNotFound -> NotFetched Gone <$ logWarningInfo (stLogger store) (TE.encodeUtf8 (goneWarning substitute))
+    SubstError err -> failed err
   where
     path = substitutePath substitute
+    url = ccUrl (substituteCache substitute)
     register row = do
       added <- notYetValid store [row]
       registered <- try (registerPaths (stDB store) [row])
       case registered of
-        Right () -> Fetched <$ optimiseAdded store added
-        Left (e :: IOException) -> NotFetched DeliveryFailed <$ logMessage (stLogger store) ("  [subst] registration refused: " <> T.pack (displayException e))
+        Right () -> Right () <$ optimiseAdded store added
+        Left e -> pure (Left (refusalOf e))
+    refusalOf :: IOException -> Text
+    refusalOf = exceptionMessage . toException
+    failed message = NotFetched DeliveryFailed <$ logAt (stLogger store) LevelError (indentedUnder (TE.encodeUtf8 errorPrefix) (TE.encodeUtf8 message))
 
 -- | Format a derivation name for status output (display-only, so the
 -- byte-string env value decodes lossily).

@@ -67,6 +67,7 @@ import Nix.Builder.Timeout (BuildTimeouts (..))
 import Nix.CacheDirectory (cacheInfoFileName, cacheInfoText, directoryUrl)
 import Nix.Config (ConfigAssignment (..), DefaultUse (..), NixConfig (..), StringSetValue (..), defaultNixConfig, resolveConfig)
 import qualified Nix.Daemon.Auth as Auth
+import qualified Nix.Daemon.Client as Client
 import qualified Nix.Daemon.Connection as Conn
 import qualified Nix.Daemon.Listen as Listen
 import Nix.Daemon.LocalStore (ServedStore, builderAdmission, newServedStore, serveLocal)
@@ -82,7 +83,7 @@ import Nix.Host (Host (..), currentHost)
 import Nix.Http (Jitter (..), TransferPolicy (..), defaultDownloadAttempts, defaultTransferPolicy)
 import Nix.Http.Timeout (TransferTimeouts (..))
 import Nix.Key (generateSecretKey, renderSecretKey, signDetached)
-import Nix.Logger (ActivityStart (..), Logger)
+import Nix.Logger (ActivityStart (..), EscapeFilter (..), Logger, handleLogger)
 import Nix.Push (storePathBasename)
 import qualified Nix.Realise as Realise
 import Nix.Store (Store (..), closeStore, fingerprintNarInfo, isValid, openDaemonStore)
@@ -101,6 +102,7 @@ import qualified NovaCache.Signing as Signing
 import qualified System.Directory as Dir
 import System.Environment (lookupEnv)
 import System.FilePath ((</>))
+import System.IO (hClose, openBinaryTempFile)
 import System.IO.Error (mkIOError, resourceVanishedErrorType)
 import qualified System.Info as SI
 import qualified System.Process as Proc
@@ -142,7 +144,8 @@ genActivityStart =
   QC.oneof
     [ Building <$> genFixturePath ".drv",
       Checking <$> genFixturePath ".drv",
-      Substituting <$> genFixturePath "" <*> (T.pack <$> QC.arbitrary)
+      Substituting <$> genFixturePath "" <*> (T.pack <$> QC.arbitrary),
+      Copying <$> genFixturePath "" <*> (T.pack <$> QC.arbitrary) <*> (T.pack <$> QC.arbitrary)
     ]
 
 -- | Upstream's framing: numbers and their ranges, strings and their
@@ -1327,14 +1330,21 @@ buildBytes =
     <> (le64 stopWord <> le64 7)
 
 -- | What querying 'noisyPath' reports as it works: a line at the info
--- level, one at a level above it, an error, and a build.
+-- level, one at a level above it, an error, a warning reported as an
+-- error's record, and a build.
 noisyEvents :: [Ops.LogEvent]
-noisyEvents = Ops.LogLine (Proto.Verbosity 3) "checking noisy" : Ops.LogLine (Proto.Verbosity 5) "too quiet to hear" : Ops.ErrorLine noisyError : buildEvents
+noisyEvents = Ops.LogLine (Proto.Verbosity 3) "checking noisy" : Ops.LogLine (Proto.Verbosity 5) "too quiet to hear" : Ops.ErrorLine Proto.errorVerbosity noisyError : Ops.ErrorLine (Proto.Verbosity 1) noisyWarning : buildEvents
 
 -- | The error 'noisyEvents' reports, which reaches a client as it is, with
 -- no line feed after it, as upstream's daemon sends an error.
 noisyError :: BS.ByteString
 noisyError = "error: the input failed"
+
+-- | The warning 'noisyEvents' reports as an error's record, which reaches a
+-- client whose verbosity reaches the warning level as it is, with no line
+-- feed after it, as upstream's daemon sends one.
+noisyWarning :: BS.ByteString
+noisyWarning = "warning: the input is gone"
 
 -- | A build's result in the scripts: built once, its output at 'fooPath'.
 builtResult :: Proto.BuildResult
@@ -1590,17 +1600,17 @@ testDaemonServer = do
           Conn.ClientClosed
           (askedOnly ["BuildPaths BuildNormal", "BuildPathsWithResults BuildCheck"]),
       scriptTest "a message and an activity the store reports mid-operation reach the client as upstream's daemon forwards them" $ \fx ->
-        assertSession Proto.Trusted 38 (startingStore fx) [reqPath 1 noisyPath] (msgNext "checking noisy\n" <> msgNext noisyError <> buildBytes <> msgLast <> le64 1) Conn.ClientClosed (const Pass),
+        assertSession Proto.Trusted 38 (startingStore fx) [reqPath 1 noisyPath] (msgNext "checking noisy\n" <> msgNext noisyError <> msgNext noisyWarning <> buildBytes <> msgLast <> le64 1) Conn.ClientClosed (const Pass),
       scriptTest "before 1.20 an activity's start reaches the client as a line, and the rest of what it reports does not" $ \fx ->
         assertSession
           Proto.Trusted
           19
           (startingStore fx)
           [reqPath 1 noisyPath]
-          (msgNext "checking noisy\n" <> msgNext noisyError <> msgNext "building noisy...\n" <> msgLast <> le64 1)
+          (msgNext "checking noisy\n" <> msgNext noisyError <> msgNext noisyWarning <> msgNext "building noisy...\n" <> msgLast <> le64 1)
           Conn.ClientClosed
           (const Pass),
-      scriptTest "a client's verbosity decides which of the store's lines reach it, and an error reaches it at any" $ \fx ->
+      scriptTest "a client's verbosity decides which of the store's lines and warnings reach it, and an error reaches it at any" $ \fx ->
         assertSession
           Proto.Trusted
           38
@@ -1610,6 +1620,7 @@ testDaemonServer = do
               <> msgNext "checking noisy\n"
               <> msgNext "too quiet to hear\n"
               <> msgNext noisyError
+              <> msgNext noisyWarning
               <> buildBytes
               <> (msgLast <> le64 1)
               <> msgLast
@@ -2352,13 +2363,13 @@ testDaemonBuilds = withTestShell $ \shell -> do
             [ Proto.Activity (Proto.ActivityId 7) (Proto.Verbosity 3) Proto.actBuild ("building '" <> spelled builtDrvPath <> "'") [Proto.FieldString (spelled builtDrvPath), Proto.FieldString "", Proto.FieldInt 1, Proto.FieldInt 1] (Proto.ActivityId 0),
               Proto.Activity (Proto.ActivityId 8) (Proto.Verbosity 3) Proto.actBuild ("checking outputs of '" <> spelled builtDrvPath <> "'") [Proto.FieldString (spelled builtDrvPath), Proto.FieldString "", Proto.FieldInt 1, Proto.FieldInt 1] (Proto.ActivityId 0)
             ]
-            [ Ops.storeActivity defaultStoreDir (Proto.ActivityId 7) (Building builtDrvPath),
-              Ops.storeActivity defaultStoreDir (Proto.ActivityId 8) (Checking builtDrvPath)
+            [ Ops.storeActivity defaultStoreDir (Proto.ActivityId 7) Proto.noParentActivity (Building builtDrvPath),
+              Ops.storeActivity defaultStoreDir (Proto.ActivityId 8) Proto.noParentActivity (Checking builtDrvPath)
             ],
         runTestM "the activity a store starts reads back from what the daemon sends of it" $
           codecProperty $
             QC.forAll ((,) <$> genActivityStart <*> QC.arbitrary) $ \(start, number) ->
-              Ops.activityStart defaultStoreDir (Ops.storeActivity defaultStoreDir (Proto.ActivityId number) start) QC.=== Just start,
+              Ops.activityStart defaultStoreDir (Ops.storeActivity defaultStoreDir (Proto.ActivityId number) Proto.noParentActivity start) QC.=== Just start,
         runTest "an upstream daemon's build on a machine, and a repair, read as a build, and an activity of another kind, or that names nothing the store holds, reads as none" $
           let activity text fields kind = Proto.Activity (Proto.ActivityId 3) (Proto.Verbosity 3) kind text fields (Proto.ActivityId 0)
               derivationFields = [Proto.FieldString (spelled builtDrvPath), Proto.FieldString "", Proto.FieldInt 1, Proto.FieldInt 1]
@@ -2367,7 +2378,8 @@ testDaemonBuilds = withTestShell $ \shell -> do
            in assertEqual "on a machine" (Just (Building builtDrvPath)) (startOf (building ("building '" <> spelled builtDrvPath <> "' on 'ssh://builder'") [Proto.FieldString (spelled builtDrvPath), Proto.FieldString "ssh://builder", Proto.FieldInt 1, Proto.FieldInt 1]))
                 `andThen` assertEqual "repair" (Just (Building builtDrvPath)) (startOf (building ("repairing outputs of '" <> spelled builtDrvPath <> "'") derivationFields))
                 `andThen` assertEqual "check" (Just (Checking builtDrvPath)) (startOf (building ("checking outputs of '" <> spelled builtDrvPath <> "'") derivationFields))
-                `andThen` assertEqual "another kind" Nothing (startOf (activity "copying" derivationFields (Proto.ActivityType 100)))
+                `andThen` assertEqual "another kind" Nothing (startOf (activity "downloading" derivationFields (Proto.ActivityType 101)))
+                `andThen` assertEqual "a copy without the store it goes to" Nothing (startOf (activity "copying" [Proto.FieldString (spelled builtPath), Proto.FieldString "https://cache.example"] Proto.actCopyPath))
                 `andThen` assertEqual "no fields" Nothing (startOf (building "building 'x'" []))
                 `andThen` assertEqual "a number first" Nothing (startOf (building "building 'x'" [Proto.FieldInt 1]))
                 `andThen` assertEqual "no store path" Nothing (startOf (building "building 'x'" [Proto.FieldString "/not/a/store/path"]))
@@ -2378,7 +2390,17 @@ testDaemonBuilds = withTestShell $ \shell -> do
           assertEqual
             "activity"
             (Proto.Activity (Proto.ActivityId 9) (Proto.Verbosity 0) Proto.actSubstitute "" [Proto.FieldString (spelled builtPath), Proto.FieldString "https://cache.example"] (Proto.ActivityId 0))
-            (Ops.storeActivity defaultStoreDir (Proto.ActivityId 9) (Substituting builtPath "https://cache.example")),
+            (Ops.storeActivity defaultStoreDir (Proto.ActivityId 9) Proto.noParentActivity (Substituting builtPath "https://cache.example")),
+        -- A store named by its scheme alone, a local store or a daemon, is
+        -- left out of what a copy says, as upstream leaves it out.
+        runTest "a copy is the activity upstream's copy of a path starts, at the info level, part of the activity given, naming the path and both stores and saying where the path comes from or goes to" $
+          let copy from to = Ops.storeActivity defaultStoreDir (Proto.ActivityId 10) (Proto.ActivityId 9) (Copying builtPath from to)
+              expected text from to = Proto.Activity (Proto.ActivityId 10) (Proto.Verbosity 3) Proto.actCopyPath ("copying path '" <> spelled builtPath <> "' " <> text) [Proto.FieldString (spelled builtPath), Proto.FieldString from, Proto.FieldString to] (Proto.ActivityId 9)
+           in assertEqual "from a cache" (expected "from 'https://cache.example'" "https://cache.example" "local") (copy "https://cache.example" "local")
+                `andThen` assertEqual "to a cache" (expected "to 'file:///srv/cache'" "daemon" "file:///srv/cache") (copy "daemon" "file:///srv/cache")
+                `andThen` assertEqual "from a store with settings" (expected "to 'ssh://builder'" "local://" "ssh://builder") (copy "local://" "ssh://builder")
+                `andThen` assertEqual "to a daemon at its scheme" (expected "from 'ssh://builder'" "ssh://builder" "unix://") (copy "ssh://builder" "unix://")
+                `andThen` assertEqual "between two others" (expected "from 'ssh://a' to 'ssh://b'" "ssh://a" "ssh://b") (copy "ssh://a" "ssh://b"),
         runTest "a connection's download-attempts sets how many times each of its downloads is tried, upstream's number when it sets none" $
           let attempts config = tpAttempts (bcTransferPolicy (settingsBuildConfig testDefaults OpeningsPerRun config defaultStoreDir))
            in assertEqual "default" defaultDownloadAttempts (attempts defaultNixConfig)
@@ -2762,7 +2784,7 @@ testDaemonBuilds = withTestShell $ \shell -> do
             let refused = msgError (TE.encodeUtf8 (refusedBuildReport builtDrvPath)) <> msgLast <> le64 0
             pure
               ( assertEqual "ended" Conn.ClientClosed ended
-                  `andThen` assertEqual "the cache's substitute failed first" True ("does not exist in the binary cache" `BS.isInfixOf` reply)
+                  `andThen` assertEqual "the cache's substitute failed first" True ("does not exist in binary cache" `BS.isInfixOf` reply)
                   `andThen` assertEqual "then the build was refused, and the next request answered" refused (BS.drop (BS.length reply - BS.length refused) reply)
                   `andThen` assertEqual "valid" False valid
               ),
@@ -3051,7 +3073,7 @@ testDaemonBuilds = withTestShell $ \shell -> do
                 "refused, then answered"
                 (msgError ("path '" <> pathOnWire missingPath <> "' is required, but there is no substituter that can build it") <> msgLast <> le64 0)
                 reply,
-        runTestM "a path a file:// cache holds is ensured through the daemon, as a substitution activity naming the path and the cache, and is valid after with the cache's NAR hash" $
+        runTestM "a path a file:// cache holds is ensured through the daemon, as a substitution activity naming the path and the cache with the copy from the cache within it, and is valid after with the cache's NAR hash" $
           withServedStore $ \root _ served _ _ -> do
             let cache = root </> "cache"
                 url = directoryUrl cache
@@ -3060,6 +3082,7 @@ testDaemonBuilds = withTestShell $ \shell -> do
               Right publicKey -> do
                 let config = buildableConfig {ncSubstituters = [url], ncTrustedPublicKeys = [publicKey]}
                     substituted = Proto.Activity (Proto.ActivityId 1) (Proto.Verbosity 0) Proto.actSubstitute "" [Proto.FieldString (pathOnWire cachedPath), Proto.FieldString (TE.encodeUtf8 url)] (Proto.ActivityId 0)
+                    copied = Proto.Activity (Proto.ActivityId 2) (Proto.Verbosity 3) Proto.actCopyPath ("copying path '" <> pathOnWire cachedPath <> "' from '" <> TE.encodeUtf8 url <> "'") [Proto.FieldString (pathOnWire cachedPath), Proto.FieldString (TE.encodeUtf8 url), Proto.FieldString "local"] (Proto.ActivityId 1)
                     infoReply = Wire.getBool >>= \found -> if found then Just . Proto.narHashDigest . Proto.upiNarHash <$> Proto.getUnkeyedValidPathInfo defaultStoreDir builtVersion else pure Nothing
                 (transport, written) <- memoryTransport [clientHello 38, reqPath 10 cachedPath, reqPath 26 cachedPath]
                 _ <- serveLocal served (servedConfig config) Proto.Trusted transport
@@ -3067,7 +3090,7 @@ testDaemonBuilds = withTestShell $ \shell -> do
                 pure $
                   assertEqual
                     "substituted, then its info"
-                    (Right (([Proto.StderrStartActivity substituted, Proto.StderrStopActivity (Proto.ActivityId 1)], True), ([], Just (sha256Digest (servedNar cachedPath)))))
+                    (Right (([Proto.StderrStartActivity substituted, Proto.StderrStartActivity copied, Proto.StderrStopActivity (Proto.ActivityId 2), Proto.StderrStopActivity (Proto.ActivityId 1)], True), ([], Just (sha256Digest (servedNar cachedPath)))))
                     (decodeWhole ((,) <$> workThenReply Wire.getBool <*> workThenReply infoReply) reply),
         -- The substitution of a path ends once the substitute for a path
         -- it references fails, in words that name its references, and
@@ -3093,6 +3116,52 @@ testDaemonBuilds = withTestShell $ \shell -> do
                       (Right [Proto.KeyedBuildResult (Proto.DerivedOpaque referrerPath) (Proto.BuildResult (Proto.Failed (Proto.Failure Proto.DependencyFailed message False)) 0 0 0 Nothing Nothing)])
                       (snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) realised)
                     `andThen` assertEqual "valid" [False, False] valid,
+        -- Upstream's daemon sends its client the calls its logger is
+        -- given as its goal substitutes the path: the substitution's
+        -- activity and the copy's within it, both stopped before the goal
+        -- prints the error it caught as a line, and then the next cache's.
+        -- The client writes the copy's line and the error, as the command
+        -- line writes them for the same substitution of its own.
+        runTestM "a substitute whose NAR does not hash as its narinfo says is reported through the daemon as upstream's goal reports it, the next cache's copy after it, and the client writes upstream's lines" $
+          withServedStore $ \root store served _ _ -> do
+            let refusing = root </> "refusing"
+                holding = root </> "holding"
+                refusingUrl = TE.encodeUtf8 (directoryUrl refusing)
+                holdingUrl = TE.encodeUtf8 (directoryUrl holding)
+                path = pathOnWire cachedPath
+                tampered = NAR.serialise (NAR.NarRegular False "cachex\n")
+                sri bytes = "sha256-" <> TE.encodeUtf8 (B64.encode (sha256Digest bytes))
+                failure = "hash mismatch importing path '" <> path <> "';\n         specified: " <> sri (servedNar cachedPath) <> "\n         got:       " <> sri tampered
+                copyLine url = "copying path '" <> path <> "' from '" <> url <> "'"
+                attempt number url =
+                  [ Proto.StderrStartActivity (Proto.Activity (Proto.ActivityId number) (Proto.Verbosity 0) Proto.actSubstitute "" [Proto.FieldString path, Proto.FieldString url] Proto.noParentActivity),
+                    Proto.StderrStartActivity (Proto.Activity (Proto.ActivityId (number + 1)) (Proto.Verbosity 3) Proto.actCopyPath (copyLine url) [Proto.FieldString path, Proto.FieldString url, Proto.FieldString "local"] (Proto.ActivityId number)),
+                    Proto.StderrStopActivity (Proto.ActivityId (number + 1)),
+                    Proto.StderrStopActivity (Proto.ActivityId number)
+                  ]
+            held <- (,) <$> holdInFileCache refusing cachedPath [] <*> holdInFileCache holding cachedPath []
+            case held of
+              (Right publicKey, Right _) -> do
+                BS.writeFile (refusing </> cachedNarFile cachedPath) tampered
+                let config = buildableConfig {ncSubstituters = [directoryUrl refusing, directoryUrl holding], ncTrustedPublicKeys = [publicKey]}
+                (transport, written) <- memoryTransport [clientHello 38, reqPath 10 cachedPath]
+                _ <- serveLocal served (servedConfig config) Proto.Trusted transport
+                reply <- BS.drop (BS.length (serverHello 38 Proto.Trusted)) <$> written
+                valid <- isValid store cachedPath
+                case decodeWhole (messagesThenReply Wire.getBool) reply of
+                  Left err -> pure (Fail ("the reply does not read: " <> err))
+                  Right (messages, answered) -> do
+                    (relayedFile, relayedHandle) <- openBinaryTempFile root "relayed"
+                    relay <- Client.newRelay defaultStoreDir (handleLogger DropEscapes relayedHandle)
+                    traverse_ (Client.relayMessage relay) messages
+                    hClose relayedHandle
+                    relayed <- BS.readFile relayedFile
+                    pure $
+                      assertEqual "sent" (attempt 1 refusingUrl ++ [Proto.StderrNext ("error: " <> failure <> "\n")] ++ attempt 3 holdingUrl) messages
+                        `andThen` assertEqual "answered, and valid" (True, True) (answered, valid)
+                        `andThen` assertEqual "written" (BS8.unlines [copyLine refusingUrl <> "...", "error: " <> failure, copyLine holdingUrl <> "..."]) relayed
+              (Left err, _) -> pure (Fail ("the cache could not be written: " <> T.pack err))
+              (_, Left err) -> pure (Fail ("the cache could not be written: " <> T.pack err)),
         -- Upstream's store reads require-sigs as it opens, before a
         -- client's settings arrive, so the daemon's setting holds a
         -- substitution to a signature whatever a trusted client sets.
@@ -3181,6 +3250,13 @@ testDaemonBuilds = withTestShell $ \shell -> do
     builtStart =
       Proto.StderrStartActivity
         (Proto.Activity (Proto.ActivityId 1) (Proto.Verbosity 3) Proto.actBuild ("building '" <> pathOnWire builtDrvPath <> "'") [Proto.FieldString (pathOnWire builtDrvPath), Proto.FieldString "", Proto.FieldInt 1, Proto.FieldInt 1] (Proto.ActivityId 0))
+    -- Every message the work sent, then the reply.
+    messagesThenReply reply = go []
+      where
+        go seen =
+          Proto.getStderrMessage builtVersion >>= \case
+            Proto.StderrLast -> (,) (reverse seen) <$> reply
+            message -> go (message : seen)
     -- The work's reports other than its lines, then the reply.
     workThenReply reply = go []
       where

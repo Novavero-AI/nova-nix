@@ -1299,7 +1299,7 @@ memoryTests narHash =
       runTestM "a build the daemon fails stops with its message, and with status 1 from protocol 1.26 on, the activities it left open stopped, and one that cannot ask the daemon stops with the reason" $ do
         let building = Building fooPath
             report =
-              [ Ops.ActivityStarted (Ops.storeActivity defaultStoreDir (Proto.ActivityId 1) building),
+              [ Ops.ActivityStarted (Ops.storeActivity defaultStoreDir (Proto.ActivityId 1) Proto.noParentActivity building),
                 Ops.ActivityResult (Proto.ActivityId 1) Proto.resBuildLogLine [Proto.FieldString "the builder says"]
               ]
             failure = (Ops.daemonError "builder for the derivation failed") {Proto.errExitStatus = 104}

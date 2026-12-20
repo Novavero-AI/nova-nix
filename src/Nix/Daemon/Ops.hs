@@ -118,6 +118,7 @@ import Nix.Daemon.Protocol
     Version (..),
     VersionNumber (..),
     actBuild,
+    actCopyPath,
     actSubstitute,
     defaultExitStatus,
     errorVerbosity,
@@ -141,7 +142,7 @@ import Nix.Daemon.Protocol
   )
 import Nix.Daemon.Wire (Decoder, getBool, getBytes, getList, getWord32, getWord64, malformed, putBool, putBytes, putNum)
 import Nix.Host (Host (..))
-import Nix.Logger (ActivityStart (..), Level (..), indentedUnder)
+import Nix.Logger (ActivityStart (..), Level (..), copyingText, indentedUnder)
 import Nix.Store.Path (StoreDir, StorePath, parseStorePath, storePathToText)
 #if defined(mingw32_HOST_OS)
 import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes)
@@ -990,9 +991,10 @@ data LogEvent
   = -- | A message at a level, without its line feed.  The client is sent
     -- it if its verbosity reaches that level.
     LogLine !Verbosity !ByteString
-  | -- | An error, as upstream's daemon sends one: without a line feed
-    -- after it, if the client's verbosity reaches the error level.
-    ErrorLine !ByteString
+  | -- | An error or a warning as upstream's daemon sends one it is handed
+    -- as an error's record: without a line feed after it, if the client's
+    -- verbosity reaches its level.
+    ErrorLine !Verbosity !ByteString
   | -- | An activity started.
     ActivityStarted !Activity
   | -- | An activity stopped.
@@ -1011,20 +1013,23 @@ logVerbosity = \case
   LevelInfo -> Verbosity 3
 
 -- | The activity upstream's daemon sends its client for one of the
--- store's, by its number: a build or a check as upstream's derivation
--- goal starts one, at the info level, naming the derivation, no machine
--- and round 1 of 1, and a substitution as its substitution goal starts
--- one, at the error level with no text, naming the path and the cache.
-storeActivity :: StoreDir -> ActivityId -> ActivityStart -> Activity
-storeActivity storeDir number = \case
+-- store's, by its number and the number of the activity it is part of: a
+-- build or a check as upstream's derivation goal starts one, at the info
+-- level, naming the derivation, no machine and round 1 of 1; a
+-- substitution as its substitution goal starts one, at the error level
+-- with no text, naming the path and the cache; and a copy as upstream's
+-- copy of a path between stores starts one, at the info level, saying
+-- what 'copyingText' says and naming the path and the two stores.
+storeActivity :: StoreDir -> ActivityId -> ActivityId -> ActivityStart -> Activity
+storeActivity storeDir number parent = \case
   Building drv -> derivationActivity buildingVerb drv
   Checking drv -> derivationActivity checkingVerb drv
-  Substituting path cache -> Activity number errorVerbosity actSubstitute BS.empty [FieldString (spelled path), FieldString (TE.encodeUtf8 cache)] noParent
+  Substituting path cache -> Activity number errorVerbosity actSubstitute BS.empty [FieldString (spelled path), FieldString (TE.encodeUtf8 cache)] parent
+  Copying path from to -> Activity number (logVerbosity LevelInfo) actCopyPath (copyingText storeDir path from to) [FieldString (spelled path), FieldString (TE.encodeUtf8 from), FieldString (TE.encodeUtf8 to)] parent
   where
     spelled = TE.encodeUtf8 . storePathToText storeDir
     derivationActivity verb drv =
-      Activity number (logVerbosity LevelInfo) actBuild (verb <> spelled drv <> "'") [FieldString (spelled drv), FieldString BS.empty, FieldInt 1, FieldInt 1] noParent
-    noParent = ActivityId 0
+      Activity number (logVerbosity LevelInfo) actBuild (verb <> spelled drv <> "'") [FieldString (spelled drv), FieldString BS.empty, FieldInt 1, FieldInt 1] parent
 
 -- | What a build's text says before the derivation it names, and what a
 -- check's does.
@@ -1039,18 +1044,24 @@ checkingVerb = "checking outputs of '"
 -- otherwise, so a build on a machine, which says where in its text and
 -- fields, and a repair, whose text says it repairs, read as builds.  A
 -- substitution is an activity of the substitution type whose first two
--- fields name the path and the cache, the cache read as UTF-8.  Any other
--- activity, and one whose fields do not read so, is none.
+-- fields name the path and the cache, and a copy one of the copy type
+-- whose first three name the path, the store it comes from and the one it
+-- goes to, each store read as UTF-8.  Any other activity, and one whose
+-- fields do not read so, is none.
 activityStart :: StoreDir -> Activity -> Maybe ActivityStart
 activityStart storeDir activity = case actFields activity of
   FieldString named : rest
     | actType activity == actBuild -> derivationStart <$> path named
     | actType activity == actSubstitute,
       FieldString cache : _ <- rest ->
-        Substituting <$> path named <*> either (const Nothing) Just (TE.decodeUtf8' cache)
+        Substituting <$> path named <*> utf8 cache
+    | actType activity == actCopyPath,
+      FieldString from : FieldString to : _ <- rest ->
+        Copying <$> path named <*> utf8 from <*> utf8 to
   _ -> Nothing
   where
     path = either (const Nothing) (parseStorePath storeDir) . TE.decodeUtf8'
+    utf8 = either (const Nothing) Just . TE.decodeUtf8'
     derivationStart
       | checkingVerb `BS.isPrefixOf` actText activity = Checking
       | otherwise = Building

@@ -4,11 +4,12 @@
 -- step of a collection, a warning, a line its builder wrote) says it to
 -- the t'Logger' it was given and never writes to standard error itself,
 -- so the program running it decides where each report goes.  A message
--- has a level, and a build or a substitution is an activity
+-- has a level, and a build, a substitution or a copy is an activity
 -- ('withActivity'), so a daemon can pass each on to its client as
 -- upstream's daemon passes on its logger's calls.  'handleLogger'
--- writes them to a handle, a message or a build line filtered for the
--- terminal as upstream's default logger filters one ('filterLogLine').
+-- writes them to a handle, a message, a build line or the line a copy
+-- starts with filtered for the terminal as upstream's default logger
+-- filters one ('filterLogLine').
 -- A message upstream's logger lays out under a lead, as an error is, is
 -- laid out here the same way ('indentedUnder').
 module Nix.Logger
@@ -20,13 +21,18 @@ module Nix.Logger
     logMessage,
     logWarning,
     logWarningBytes,
+    logWarningInfo,
     logError,
     plainLogger,
     handleLogger,
 
     -- * Activities
     ActivityStart (..),
+    Started (..),
     withActivity,
+    startLine,
+    copyingText,
+    localStoreUrl,
 
     -- * Terminal filter
     EscapeFilter (..),
@@ -51,13 +57,14 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
+import Data.Foldable (traverse_)
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word8)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.ErrorText (errorPrefix)
 import Nix.Logger.CharacterWidth (codePointColumns)
-import Nix.Store.Path (StorePath)
+import Nix.Store.Path (StoreDir, StorePath, defaultStoreDir, storePathToText)
 import System.IO (Handle, hIsTerminalDevice)
 
 -- ---------------------------------------------------------------------------
@@ -71,11 +78,12 @@ data Logger = Logger
     -- ('logMessage', 'logWarning').  A message is bytes, as upstream's is,
     -- since it may hold what a builder wrote.
     logAt :: !(Level -> BS.ByteString -> IO ()),
-    -- | An error as upstream's logger reports one, which it hands the
-    -- error's bytes laid out under the lead ('logError') and no line feed
-    -- after it: a logger that writes lines ends it with one, as it ends any
-    -- message, and a daemon sends it to its client as it is.
-    logErrorInfo :: !(BS.ByteString -> IO ()),
+    -- | An error or a warning as upstream's logger reports one, at its
+    -- level, which it hands the bytes laid out under the level's lead
+    -- ('logError', 'logWarningInfo') and no line feed after them: a logger
+    -- that writes lines ends them with one, as it ends any message, and a
+    -- daemon sends them to its client as they are.
+    logErrorInfo :: !(Level -> BS.ByteString -> IO ()),
     -- | Whether this logger prints a builder's lines as they complete.
     logBuildDisplay :: !BuildLogDisplay,
     -- | A line a builder wrote, as the line completed: its bytes,
@@ -84,9 +92,20 @@ data Logger = Logger
     -- deliver rather than throw, since a build is not to fail over its
     -- log.
     logBuildLine :: !(BS.ByteString -> IO ()),
-    -- | Start an activity: where its builder's lines go, and how to stop
-    -- it ('withActivity').
-    logActivity :: !(ActivityStart -> IO (BS.ByteString -> IO (), IO ()))
+    -- | Start an activity ('withActivity'): what is reported within it
+    -- goes as the t'Started' it gives says.
+    logActivity :: !(ActivityStart -> IO Started)
+  }
+
+-- | An activity that has started.
+data Started = Started
+  { -- | Where a line its builder wrote goes.
+    startedLine :: !(BS.ByteString -> IO ()),
+    -- | Start an activity that is part of this one, as upstream's activity
+    -- is the parent of those started while it is the current one.
+    startedActivity :: !(ActivityStart -> IO Started),
+    -- | Stop it.
+    startedStop :: !(IO ())
   }
 
 -- | Whether a logger prints the lines a builder writes.  A failed
@@ -128,37 +147,53 @@ logWarning logger = logWarningBytes logger . TE.encodeUtf8
 
 -- | 'logWarning' of a message that is bytes, as one quoting source is.
 logWarningBytes :: Logger -> BS.ByteString -> IO ()
-logWarningBytes logger = logAt logger LevelWarn . ("warning: " <>)
+logWarningBytes logger = logAt logger LevelWarn . (warningLead <>)
 
 -- | Report an error: the message laid out under upstream's @error: @ lead,
 -- as its logger prints one ('indentedUnder').
 logError :: Logger -> BS.ByteString -> IO ()
-logError logger = logErrorInfo logger . indentedUnder (TE.encodeUtf8 errorPrefix)
+logError logger = logErrorInfo logger LevelError . indentedUnder (TE.encodeUtf8 errorPrefix)
 
--- | A logger over a message sink and a build-line sink, whose activities
--- send their builders' lines to that sink and start and stop with
--- nothing to say.
+-- | Report a warning as upstream's logger reports one it is handed as an
+-- error's record, at its warning level: the message laid out under the
+-- @warning: @ lead, as 'logError' lays out an error.  'logWarning' is
+-- upstream's other warning, a line of text with the lead before it.
+logWarningInfo :: Logger -> BS.ByteString -> IO ()
+logWarningInfo logger = logErrorInfo logger LevelWarn . indentedUnder warningLead
+
+-- | The lead upstream's logger puts before a warning.
+warningLead :: BS.ByteString
+warningLead = "warning: "
+
+-- | A logger over a message sink and a build-line sink, whose activities,
+-- and those that are part of them, send their builders' lines to that
+-- sink and start and stop with nothing to say.
 plainLogger :: (Level -> BS.ByteString -> IO ()) -> (BS.ByteString -> IO ()) -> Logger
 plainLogger message line =
   Logger
     { logAt = message,
-      logErrorInfo = message LevelError,
+      logErrorInfo = message,
       logBuildDisplay = PrintsBuildLog,
       logBuildLine = line,
-      logActivity = const (pure (line, pure ()))
+      logActivity = activity
     }
+  where
+    activity _ = pure Started {startedLine = line, startedActivity = activity, startedStop = pure ()}
 
 -- | A logger writing each message and each build line to a handle, on a
 -- line of its own.  Each is filtered ('filterLogLine') and goes out in one
 -- write, as upstream's default logger writes a message or a line to
 -- standard error, and one the handle fails to take is dropped, as
 -- upstream's logger ignores a failing write, so a reader that went away
--- does not fail the build.  An activity's start and stop write nothing.
--- The command line passes standard error, with the filter
--- 'escapeFilterFor' finds for it.
+-- does not fail the build.  An activity's start writes the line
+-- 'startLine' gives it, if any, as upstream's default logger writes an
+-- activity's text as it starts, and its stop writes nothing.  The command
+-- line passes standard error, with the filter 'escapeFilterFor' finds for
+-- it.
 handleLogger :: EscapeFilter -> Handle -> Logger
-handleLogger escapes handle = plainLogger (const write) write
+handleLogger escapes handle = (plainLogger (const write) write) {logActivity = activity}
   where
+    activity start = Started {startedLine = write, startedActivity = activity, startedStop = pure ()} <$ traverse_ write (startLine start)
     write bytes = BS.hPut handle (BS8.snoc (filterLogLine escapes bytes) '\n') `catch` dropWrite
     dropWrite :: IOException -> IO ()
     dropWrite _ = pure ()
@@ -176,13 +211,62 @@ data ActivityStart
     Checking !StorePath
   | -- | A path substituted from the cache at a URL.
     Substituting !StorePath !Text
+  | -- | A path copied from the store at one URL into the store at
+    -- another, as a substitution copies one from its cache into this
+    -- store ('localStoreUrl'), said as 'copyingText' says it.
+    Copying !StorePath !Text !Text
   deriving (Eq, Show)
 
--- | Run an action as an activity: it reports through the logger it is
--- given, which takes its builder's lines as the activity's, and the
--- activity stops as the action ends, however it ends.
+-- | Run an action as an activity: it reports through the logger given,
+-- which takes its builder's lines as the activity's and starts its
+-- activities as parts of this one, as the activity's t'Started' says, and
+-- the activity stops as the action ends, however it ends.
 withActivity :: Logger -> ActivityStart -> (Logger -> IO a) -> IO a
-withActivity logger start action = bracket (logActivity logger start) snd (\(line, _) -> action logger {logBuildLine = line})
+withActivity logger start action =
+  bracket (logActivity logger start) startedStop $ \started ->
+    action logger {logBuildLine = startedLine started, logActivity = startedActivity started}
+
+-- | The line upstream's default logger writes as an activity starts, for
+-- the activities the command line writes one for: a copy's text with an
+-- ellipsis after it, the path spelled under the logical store
+-- directory.  A substitution has no text.  A build's and a check's text
+-- is not written, as the realisation says once each has ended how it
+-- ended instead ("Nix.Builder").
+startLine :: ActivityStart -> Maybe BS.ByteString
+startLine start = case start of
+  Copying path from to -> Just (copyingText defaultStoreDir path from to <> activityEllipsis)
+  Substituting _ _ -> Nothing
+  Building _ -> Nothing
+  Checking _ -> Nothing
+
+-- | What upstream's logger writes after an activity's text as it starts.
+activityEllipsis :: BS.ByteString
+activityEllipsis = "..."
+
+-- | What a copy of a path from the store at one URL into the store at
+-- another says, as upstream words it: the store it goes to alone where
+-- the one it comes from is a local store or a daemon named by its scheme
+-- alone, else the store it comes from alone where the one it goes to is,
+-- else both, the path spelled under the store directory given.
+copyingText :: StoreDir -> StorePath -> Text -> Text -> BS.ByteString
+copyingText storeDir path from to = TE.encodeUtf8 ("copying path '" <> storePathToText storeDir path <> "' " <> places)
+  where
+    places
+      | from `elem` schemeOnlyStoreUrls = "to '" <> to <> "'"
+      | to `elem` schemeOnlyStoreUrls = "from '" <> from <> "'"
+      | otherwise = "from '" <> from <> "' to '" <> to <> "'"
+
+-- | The URLs upstream names a store by when the store is a local store or
+-- a daemon given by its scheme alone, with no authority: @local@ and
+-- @daemon@, which it keeps for those two opened with no settings of their
+-- own, and @local:\/\/@ and @unix:\/\/@ for them opened with some.
+schemeOnlyStoreUrls :: [Text]
+schemeOnlyStoreUrls = [localStoreUrl, "daemon", "local://", "unix://"]
+
+-- | The URL upstream names its local store by when it is opened with no
+-- settings of its own: the store a substitution copies a path into.
+localStoreUrl :: Text
+localStoreUrl = "local"
 
 -- ---------------------------------------------------------------------------
 -- Terminal filter
