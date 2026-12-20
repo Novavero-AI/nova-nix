@@ -7393,7 +7393,7 @@ testStoreNameSinks = do
           "must be no longer than 211 characters",
       -- fetchurl derives the store name from the URL alone, so a bad
       -- basename fails BEFORE the download: under PureEval a reachable
-      -- download would surface as "runProcess: not available" instead.
+      -- download would surface as "builtins.fetchurl: not available" instead.
       runTest "fetchurl rejects a backslash basename before fetching" $
         failsWith "fetchurl-backslash" "builtins.fetchurl \"http://e/a\\\\b\"" "invalid store path name",
       runTest "fetchurl rejects a dot-segment basename before fetching" $

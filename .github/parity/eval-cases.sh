@@ -3321,6 +3321,19 @@ sleep 1
 touch "$fixture/filters/a.big"
 withNovaStore check "fetchGit runs no filter the repository's configuration names" "($listTree) (builtins.fetchGit \"$fixture/filters\")"
 GIT_INDEX_FILE="$fixture/clean/.git/index.lock" GIT_DIR="$fixture/dirty/.git" withNovaStore check "fetchGit reads the repository it is handed whatever git's variables name" "($listTree) (builtins.fetchGit \"$fixture/clean\")"
+# A commit a ref or a revision names is read alike: upstream reads it from
+# the repository with its git library, which reads none of the variables.
+# The HEAD of a bare repository it fetches with git, which inherits them,
+# under a git directory named on its command line, which none of them
+# overrides (from 2.27.0), its progress shown on standard error with the
+# rest compared (from 2.33.0; earlier releases fetch quietly).
+cleanRev=$(git -C "$fixture/clean" rev-parse HEAD)
+git clone --quiet --bare "$fixture/clean" "$fixture/clean.git"
+GIT_INDEX_FILE="$fixture/clean/.git/index.lock" GIT_DIR="$fixture/dirty/.git" withNovaStore check "fetchGit of a ref reads the repository it is handed whatever git's variables name" "($listTree) (builtins.fetchGit { url = \"$fixture/clean\"; ref = \"HEAD\"; })"
+GIT_INDEX_FILE="$fixture/clean/.git/index.lock" GIT_DIR="$fixture/dirty/.git" withNovaStore check "fetchGit of a revision reads the repository it is handed whatever git's variables name" "($listTree) (builtins.fetchGit { url = \"$fixture/clean\"; rev = \"$cleanRev\"; })"
+if upstreamAtLeast 2.33.0; then
+  GIT_INDEX_FILE="$fixture/clean/.git/index.lock" GIT_DIR="$fixture/dirty/.git" withNovaStore check "fetchGit of a bare repository reads it whatever git's variables name" "($listTree) (builtins.fetchGit \"$fixture/clean.git\")"
+fi
 if command -v ssh-keygen >/dev/null 2>&1; then
   git init --quiet "$fixture/signed"
   printf 'one\n' >"$fixture/signed/a"
