@@ -5114,7 +5114,9 @@ fetchGitInClone args checkedRef remote cloneDir = do
     if shallow
       then pure 0
       else decodeDecimal ctx =<< git ["rev-list", "--count", "HEAD"]
-  lastModifiedText <- git ["show", "-s", "--format=%ct", "HEAD"]
+  -- A signature git would check, and report before the time where
+  -- log.showSignature is set, is no part of it.
+  lastModifiedText <- git ["show", "-s", "--no-show-signature", "--format=%ct", "HEAD"]
   removeGitMetadata ctx cloneDir
   storePath <- copyPathToStore Fetched cloneDir name Set.empty Nothing
   narHash <- narHashOfPath cloneDir
