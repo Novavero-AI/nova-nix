@@ -1,14 +1,14 @@
 name: Caches
 
 # The Actions caches CI and Parity restore, saved from main alone: each
-# OS's Cabal store, the sdist build's store, the macOS GHC installation, the
-# formatter binary and the nixpkgs trees Parity reads.  A cache saved by a
-# pull request's run or a merge group's run is scoped to that ref, so no
-# other run restores it, and it counts against the repository's 10 GB, where
-# GitHub evicts the entries accessed longest ago to make room, main's among
-# them.  This workflow is what saves these caches, each where main lacks
-# it, and those workflows' jobs restore them, so that a run on any ref finds
-# main's.
+# OS's Cabal store, the Linux store with the dependencies' documentation,
+# the sdist build's store, the macOS GHC installation, the formatter binary
+# and the nixpkgs trees Parity reads.  A cache saved by a pull request's run
+# or a merge group's run is scoped to that ref, so no other run restores
+# it, and it counts against the repository's 10 GB, where GitHub evicts the
+# entries accessed longest ago to make room, main's among them.  This
+# workflow is what saves these caches, each where main lacks it, and those
+# workflows' jobs restore them, so that a run on any ref finds main's.
 #
 # Two workflows keep caches apart from these.  Scoreboard restores the
 # nixpkgs trees under the keys this workflow saves them with, and saves
@@ -58,7 +58,8 @@ concurrency:
 # Every job runs on main alone: a run dispatched on another branch would
 # save caches scoped to that branch, which no other run restores.
 jobs:
-  # The store every job on an OS restores, holding the packages nova-nix,
+  # The store the jobs on an OS restore, except Build (ubuntu-latest), which
+  # restores the one cabal-docs-store saves.  It holds the packages nova-nix,
   # its tests and its benchmark build with, and on Linux those
   # nova-cache-server builds with too: E2E (substitute loop) installs the
   # server in this project, so cabal resolves it under cabal.project's
@@ -147,6 +148,64 @@ jobs:
         if: steps.lookup.outputs.cache-hit != 'true' && runner.os == 'Linux'
         shell: bash
         run: cabal install nova-cache -f server --install-method=copy --installdir="$RUNNER_TEMP/server" --overwrite-policy=always
+
+      - name: Save the store
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup.outputs.cabal-store }}
+          key: ${{ steps.lookup.outputs.key }}
+
+  # The store Build (ubuntu-latest) restores in place of the one above: its
+  # units, and the dependencies of the library built with documentation, as
+  # cabal haddock builds them.  A dependency built with documentation is
+  # another unit than the one built without, so the Haddock step finds none
+  # of them in a store of plain units, and builds and downloads each.  cabal
+  # haddock refuses --only-dependencies, so cabal build builds the units, for
+  # the library alone, the one target Haddock documents.
+  cabal-docs-store:
+    name: Cabal store with documentation (ubuntu-latest)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
+        id: setup
+        with:
+          ghc-version: "9.14.1"
+          cabal-version: "latest"
+
+      - name: Plan the build
+        run: cabal build --enable-tests --dry-run
+
+      - name: Look for the plan's store
+        id: lookup
+        uses: ./.github/actions/cabal-store
+        with:
+          path: ${{ steps.setup.outputs.cabal-store }}
+          prefix: cabal-docs-${{ runner.os }}
+          plan-hash: ${{ hashFiles('dist-newstyle/cache/plan.json', 'cabal.project') }}
+          ghc-version: ${{ steps.setup.outputs.ghc-version }}
+          cabal-version: ${{ steps.setup.outputs.cabal-version }}
+          lookup-only: "true"
+
+      - name: Restore the nearest store
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: ./.github/actions/cabal-store
+        with:
+          path: ${{ steps.setup.outputs.cabal-store }}
+          prefix: cabal-docs-${{ runner.os }}
+          plan-hash: ${{ hashFiles('dist-newstyle/cache/plan.json', 'cabal.project') }}
+          ghc-version: ${{ steps.setup.outputs.ghc-version }}
+          cabal-version: ${{ steps.setup.outputs.cabal-version }}
+
+      - name: Build the dependencies
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: |
+          cabal build --enable-tests --only-dependencies
+          cabal build --enable-documentation --only-dependencies nova-nix:lib:nova-nix
 
       - name: Save the store
         if: steps.lookup.outputs.cache-hit != 'true'
