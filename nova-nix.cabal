@@ -556,8 +556,10 @@ executable nova-nix
 -- build slot's account, on the window station of the slot's logon, in a
 -- job, and ends the slot's processes before and after the build, which
 -- takes advapi32's token calls; the sweep that ends them is
--- cbits/nn_sweep.c, which the service runs too.  The runtime it links is
--- never started.
+-- cbits/nn_sweep.c, which the service runs too.  For a container it makes
+-- the window station and desktop the builder runs on, which takes user32,
+-- and checks the builder's token (cbits/nn_container_token.c).  The runtime
+-- it links is never started.
 -- nova-nix finds it beside itself.
 -- ---------------------------------------------------------------------------
 
@@ -575,10 +577,11 @@ executable nova-nix-sandbox
   elif os(darwin)
     c-sources:      sandbox/darwin.c sandbox/posix.c
   elif os(windows)
-    c-sources:      sandbox/windows.c cbits/nn_sweep.c
+    c-sources:      sandbox/windows.c cbits/nn_sweep.c cbits/nn_container_token.c
     include-dirs:   cbits
     extra-libraries:
         advapi32
+        user32
   else
     buildable: False
 
@@ -660,11 +663,12 @@ test-suite nova-nix-test
   -- Windows sandbox tests make, which build elsewhere as stubs and take the
   -- service's privilege list from a header of cbits, and the network calls
   -- those tests try a build account's reach with, which build elsewhere as
-  -- stubs too.  No -std or -pedantic: GHC compiles the C it generates for
-  -- the executable's link with these options too, and the RTS headers it
-  -- includes are not strict C99; the C99-strict CI job compiles these
-  -- sources that way.
-  c-sources:        sandbox/plan.c sandbox/mountinfo.c test/cbits/sandbox_check.c test/cbits/keyring.c test/cbits/process_wait.c test/cbits/close_calls.c test/cbits/connect_syscall.c test/cbits/filter_check.c test/cbits/close_range_refused.c test/cbits/orphans.c test/cbits/nn_test_sandbox_windows.c test/cbits/nn_test_network_windows.c
+  -- stubs too, and the check of a builder's token the sandbox helper makes,
+  -- which the helper builds from the same file.  No -std or -pedantic: GHC
+  -- compiles the C it generates for the executable's link with these
+  -- options too, and the RTS headers it includes are not strict C99; the
+  -- C99-strict CI job compiles these sources that way.
+  c-sources:        sandbox/plan.c sandbox/mountinfo.c test/cbits/sandbox_check.c test/cbits/keyring.c test/cbits/process_wait.c test/cbits/close_calls.c test/cbits/connect_syscall.c test/cbits/filter_check.c test/cbits/close_range_refused.c test/cbits/orphans.c test/cbits/nn_test_sandbox_windows.c test/cbits/nn_test_network_windows.c cbits/nn_container_token.c
   include-dirs:     sandbox cbits
   cc-options:       -Wall -Wextra
 
@@ -709,8 +713,9 @@ test-suite nova-nix-test
   -- advapi32, their passwords through bcrypt, and a test service through
   -- advapi32, connect to WMI through ole32 and oleaut32, read and open
   -- window stations through user32, and try what a build account can reach
-  -- through ws2_32, its echo requests through iphlpapi and its changes to
-  -- the network rule's filters through fwpuclnt;
+  -- through ws2_32, its echo requests through iphlpapi, its changes to
+  -- the network rule's filters through fwpuclnt and its NTLM exchange with
+  -- an account's password through secur32;
   -- elsewhere the store metadata tests read lstat (NodeStatus): a node's
   -- group and other bits, and a symlink's own time.
   if os(windows)
@@ -728,6 +733,7 @@ test-suite nova-nix-test
         ws2_32
         iphlpapi
         fwpuclnt
+        secur32
   else
     build-depends:
         unix              >= 2.8 && < 2.9

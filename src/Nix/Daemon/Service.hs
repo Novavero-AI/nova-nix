@@ -40,9 +40,10 @@
 -- == The wait to stop
 --
 -- A service that is asked to stop waits for every build that is running to
--- end.  'stopWaitSeconds' is how long the Service Control Manager is told to
--- wait for that, and how long an install and an uninstall wait for the
--- service to stop.
+-- end, and for the thread that removes what it moved aside from the store's
+-- leftover directory, which ends beside them.  'stopWaitSeconds' is how long
+-- the Service Control Manager is told to wait for that, and how long an
+-- install and an uninstall wait for the service to stop.
 --
 -- == The event log
 --
@@ -229,14 +230,29 @@ endingOutcome (StopRequested result) = case result of
 
 -- | How long, in seconds, a service that is asked to stop is given to stop:
 -- the time it tells the Service Control Manager to wait, and the time an
--- install and an uninstall wait for it.  It waits for each build that is
--- running, which takes these in turn: the build's helper ends the build and
--- sweeps the slot's processes ('helperEndSeconds'), the build directory is
--- removed, giving up at a node that a process holds open after
+-- install and an uninstall wait for it.  Two things end, beside one another,
+-- once it is asked to, and the longer of their times is the wait.  The
+-- builds that are running wind down ('buildsWindDownSeconds'), and the
+-- thread that removes what the service moved aside from the store's
+-- leftover directory ends ('leftoverEndSeconds').
+stopWaitSeconds :: Int
+stopWaitSeconds = max buildsWindDownSeconds leftoverEndSeconds
+
+-- | How long, in seconds, the builds that are running take to end, one
+-- after another as each takes these in turn: the build's helper ends the
+-- build and sweeps the slot's processes ('helperEndSeconds'), the build
+-- directory is removed, giving up at a node that a process holds open after
 -- 'heldNodeWaitSeconds', and the slot is released ('slotReleaseSeconds',
 -- and the one logon the release makes, 'slotLogonSeconds').
-stopWaitSeconds :: Int
-stopWaitSeconds = fromIntegral helperEndSeconds + heldNodeWaitSeconds + slotReleaseSeconds + slotLogonSeconds
+buildsWindDownSeconds :: Int
+buildsWindDownSeconds = fromIntegral helperEndSeconds + heldNodeWaitSeconds + slotReleaseSeconds + slotLogonSeconds
+
+-- | How long, in seconds, the thread that empties the leftover directory
+-- takes to end once it is asked to: it is ended where it is not in a call
+-- of the system, and a call that waits on a node a process holds open, which
+-- cannot be interrupted, ends within 'heldNodeWaitSeconds'.
+leftoverEndSeconds :: Int
+leftoverEndSeconds = heldNodeWaitSeconds
 
 #if defined(mingw32_HOST_OS)
 -- ---------------------------------------------------------------------------

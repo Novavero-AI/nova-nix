@@ -107,6 +107,8 @@ module Nix.Builder
 
     -- * Build configuration
     BuildConfig (..),
+    SlotHost (..),
+    slotBuildPlacement,
     SubstitutionAccess (..),
     BuilderAdmission (..),
     BuilderRefusal (..),
@@ -183,15 +185,15 @@ import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Word (Word32, Word64)
 import qualified Network.HTTP.Client as HTTP
-import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, removeBuildDir, sandboxedBuildDir, withBuildDir, workDirIn)
-import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), ProcessPrivilege (CanStartAsAccount), SlotEnd (..), buGid, buUid, buildUserSid, buildUserSlot, endSlotLogon, fixedOutputUsers, giveBuildDirToBuildUser, giveToBuildUser, handOverSlot, invokingUserIds, killBuildUser, openStoreToBuildUsers, processPrivilege, quarantineSlot, runAsBuildUser, runAsInvoker, signalDescription, withBuildUser, worldWritableAncestor, worldWritableMessage)
+import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, createBuildsDirectory, removeBuildDir, sandboxedBuildDir, withBuildDir, workDirIn)
+import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), ProcessPrivilege (CanStartAsAccount), SlotEnd (..), buGid, buUid, buildUserContainer, buildUserSid, buildUserSlot, endSlotLogon, fixedOutputUsers, giveBuildDirToBuildUser, giveToBuildUser, handOverSlot, invokingUserIds, killBuildUser, openStoreToBuildUsers, processPrivilege, quarantineSlot, runAsBuildUser, runAsInvoker, signalDescription, withBuildUser, worldWritableAncestor, worldWritableMessage)
 import Nix.Builder.Buildenv (buildenvLabel, builtinBuildenvBuilder, runBuiltinBuildenv)
 import Nix.Builder.Fetchzip (attrIsTrue, builtinFetchzipBuilder, rootFor, rootedTree, unpackFailure)
 import Nix.Builder.Job (awaitBuilderExit, dieOnUnhandledException, endJob, reapJob, withJobEnd)
 import Nix.Builder.Log (BuilderEnd (..), childErrorStatus, defaultLogLines, errorOutput, execFailureOutput, logOutput, messageArgument, openLogPipe, streamBuildLog, withLogTail)
 import Nix.Builder.LogonSession (slotWaitsMessage)
 import Nix.Builder.Protection (NewPrivileges (..), Protections (..), SyscallFilter (..), hostPersonalityFor)
-import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network (..), NetworkNamespace (..), PastaHost (..), PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), SetupStage (..), TunDevice (..), Unavailability (..), WindowsPlan (..), backendFallback, buildNetwork, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, networkNamespace, renderDarwinPlan, renderPlan, renderWindowsPlan, resolvConfPath, rootRefusal, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, slotBuildRefusal, stopsBuilder, unavailableMessage, windowsHelperOutcome)
+import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), ClientTrust (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network (..), NetworkNamespace (..), PastaHost (..), PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), SetupStage (..), SlotContainment (..), TunDevice (..), Unavailability (..), WindowsPlan (..), backendFallback, buildNetwork, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, networkNamespace, renderDarwinPlan, renderPlan, renderWindowsPlan, resolvConfPath, rootRefusal, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, slotBuildRefusal, slotContainment, slotSandboxUse, stopsBuilder, unavailableMessage, windowsHelperOutcome)
 import Nix.Builder.Sandbox.Spawn (HelperRun (..), bytesFilePath, filePathBytes, processIsRoot, profileFilters, resolvedPath, runHelperWith, sandboxAvailability, sealChroot, warnFallback, withChroot)
 import Nix.Builder.Timeout (BuildTimeouts, BuilderExit (..), TimedOut, noTimeouts, timedOutMessage)
 import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, runBuiltinUnpack, unpackLabel)
@@ -220,7 +222,7 @@ import Nix.Store.Optimise (notYetValid, optimiseAdded)
 import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spHash, spName), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathPrefix, storePathToFilePath, storePathToText, unStoreDir)
 import Nix.Store.Refusal (StoreRefusal (..))
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
-import Nix.Store.Tree (openKeptTree, removeTree, writeNewFile)
+import Nix.Store.Tree (clearTree, openKeptTree, removeTree, writeNewFile)
 import Nix.Substituter (CacheConfig (ccUrl), CacheMemo, OpeningScope (..), SubstResult (..), Substitute, fetchSubstituteWith, goneWarning, narStreamFailure, queryMassQueryWith, queryNextOfferWith, queryReferencesWith, runQueries, substituteCache, substitutePath, substituteSizes, withXzAttempt)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
@@ -545,6 +547,9 @@ data BuildConfig = BuildConfig
     -- builder of a derivation whose outputs "Nix.Realise" finds neither
     -- valid nor substitutable ('builderRefusalFor').
     bcBuilderAdmission :: !BuilderAdmission,
+    -- | Whom the builds are for, which decides how @sandbox = relaxed@ reads
+    -- for a build that runs as a Windows build slot ('slotSandboxUse').
+    bcClientTrust :: !ClientTrust,
     -- | Whether the store links the files of each path it adds to the
     -- identical files it holds as the path is added, upstream's
     -- @auto-optimise-store@, which the store a command or a daemon's
@@ -572,6 +577,11 @@ data BuilderAdmission
     -- runs, since it runs in this process whatever the program would run
     -- as.
     ProgramsRefused !BuilderRefusal
+  | -- | A builder that spawns a program runs, as a build slot's account,
+    -- and a builtin that decodes data a client supplies in this process is
+    -- refused, for this reason, before anything is made for it; a builtin
+    -- that decodes nothing a client supplies runs.
+    DecodingRefused !BuilderRefusal
   deriving (Eq, Show)
 
 -- | Why a build is refused, and what to do about it, as the two lines that
@@ -643,6 +653,7 @@ defaultBuildConfig dir =
       bcExperimentalFeatures = noFeatures,
       bcCacheOpenings = OpeningsPerRun,
       bcBuilderAdmission = BuildersAdmitted,
+      bcClientTrust = TrustedClient,
       bcAutoOptimise = LeavesAdded
     }
 
@@ -1147,20 +1158,25 @@ asBuilder :: BuildConfig -> BuildContext -> Derivation -> BuilderRun -> FilePath
 asBuilder config context drv run buildsDir action = case run of
   RunsBuiltin _ -> action AsInvoker
   RunsSpawned _ -> do
-    taken <- withBuildUser (buildLogger context) (usersFor drv) (storePathToText defaultStoreDir (bxDrvPath context)) slotRefusal (maybe (action AsInvoker) asUser)
+    taken <- withBuildUser (buildLogger context) (usersFor drv) (containmentOf run) (storePathToText defaultStoreDir (bxDrvPath context)) slotRefusal (maybe (action AsInvoker) asUser)
     pure (either (Left . stopped) id taken)
   where
     stopped reason = BuildStop reason ordinaryFailureStatus
     usersFor derivation = case buildNetwork derivation of
       HostNetwork -> fixedOutputUsers (bcBuildUsers config)
       PrivateNetwork -> bcBuildUsers config
+    -- A slot's build runs in a container where it was placed in one, which
+    -- only a Windows slot is.
+    containmentOf placed = case placed of
+      RunsSpawned (PlacedInWindowsSandbox _ containment) -> containment
+      _ -> Uncontained
     slotRefusal result = case result of
       Left (SlotUnusable reason) -> Just reason
       _ -> Nothing
     asUser user = runExceptT $ do
       ExceptT (first stopped <$> killBuildUser user)
       liftIO (openStoreToBuildUsers (unStoreDir (bcStoreDir config)) user)
-      liftIO (createDirectoryIfMissing True buildsDir)
+      liftIO (createBuildsDirectory buildsDir)
       writable <- liftIO (worldWritableAncestor buildsDir)
       for_ writable (throwError . stopped . worldWritableMessage)
       ExceptT (action (AsBuildUser user))
@@ -1195,8 +1211,8 @@ data Placement
     -- network.
     PlacedInDarwinSandbox !FilePath !Network
   | -- | As a build slot's account, through this helper's Windows
-    -- backend.
-    PlacedInWindowsSandbox !FilePath
+    -- backend, in a container of its own or in none.
+    PlacedInWindowsSandbox !FilePath !SlotContainment
   deriving (Eq, Show)
 
 -- | Decide how a derivation's builder runs.  Whatever the builder, the
@@ -1370,7 +1386,7 @@ runWorkDir :: BuilderRun -> WorkDir
 runWorkDir run = case run of
   RunsSpawned (PlacedInLinuxSandbox _ _) -> WorksInSandboxedBuildDir
   RunsSpawned (PlacedInDarwinSandbox _ _) -> WorksInBuildDir
-  RunsSpawned (PlacedInWindowsSandbox _) -> WorksInBuildDir
+  RunsSpawned (PlacedInWindowsSandbox _ _) -> WorksInBuildDir
   RunsSpawned PlacedUnsandboxed -> WorksInBuildDir
   RunsBuiltin _ -> WorksInBuildDir
 
@@ -1544,8 +1560,14 @@ runPlannedBuild config context drv run identity buildDir plans kept finish = do
       -- Every scratch path is the build's to use: the ones that are final
       -- paths may hold a tree an interrupted run left behind, and the
       -- fallbacks may hold one an interrupted run failed to discard, as
-      -- the name beside one may hold a fresh copy one left half made.
-      clearScratch = for_ plans $ \p -> removeTree (scratchDir p) *> removeTree (freshCopyPath (scratchDir p))
+      -- the name beside one may hold a fresh copy one left half made.  A
+      -- build account may create an entry at any name in the store's
+      -- directory, with an access list that grants the service nothing, so
+      -- a tree the service cannot remove is moved aside ('clearTree'),
+      -- which the directory's own right to delete what it holds allows,
+      -- and the path is free for this build.
+      clearAway = clearTree (buildLogger context)
+      clearScratch = for_ plans $ \p -> clearAway (scratchDir p) *> clearAway (freshCopyPath (scratchDir p))
   clearScratch
   -- The cleanup contract: outputs are written at their store paths, not
   -- in the build directory, so an interrupt or a throw between the
@@ -1587,7 +1609,7 @@ runPlannedBuild config context drv run identity buildDir plans kept finish = do
                 -- differs, which under 'KeepFailed' is at its @.check@
                 -- path by now.  A Linux sandboxed build's are still in
                 -- its chroot, which goes with them.
-                for_ [p | p <- plans, not (kept p)] (removeTree . scratchDir)
+                for_ [p | p <- plans, not (kept p)] (clearAway . scratchDir)
                 writeIORef committed True
               Left _ -> clearScratch
             pure finished
@@ -1631,11 +1653,16 @@ scratchPathOf config p = storePathToFilePath (bcStoreDir config) (opScratch p)
 --
 -- On Windows a process with build users ('bcBuildUsers'), which is one that
 -- holds the privileges that start a build as another account, runs every
--- spawned builder as a build slot, through the helper's Windows backend:
--- the sandbox is the slot's account, so there is none to fall back from,
--- and what @sandbox@ says decides only what it refuses, as it does
--- elsewhere, a derivation that sets @__noChroot@ under @sandbox = true@
--- among it ('slotPlacement').  A process without build users decides as
+-- spawned builder as a build slot, through the helper's Windows backend,
+-- as upstream's root runs every build as a build user, and the sandbox is a
+-- less privileged AppContainer the slot's build runs in: what @sandbox@
+-- says decides whether it does ('Sandbox.slotContainment'), and what it
+-- refuses, a derivation that sets @__noChroot@ under @sandbox = true@ among
+-- it, as it does elsewhere ('slotPlacement'); @sandbox = relaxed@ reads as
+-- @true@ for a client the daemon does not trust ('slotSandboxUse'), which
+-- 'bcClientTrust' says ('slotBuildPlacement').  A slot is the build user,
+-- whom a build that is not sandboxed still runs as, so there is no
+-- sandbox to fall back from.  A process without build users decides as
 -- the other systems do: one that cannot have a sandbox builds as it always
 -- has, and so does one that can, a process that holds those privileges and
 -- whose configuration sets @build-users-group@ to nothing, as upstream's
@@ -1646,9 +1673,8 @@ scratchPathOf config p = storePathToFilePath (bcStoreDir config) (opScratch p)
 placementFor :: BuilderKind -> BuildConfig -> BuildContext -> Derivation -> IO (Either Text Placement)
 placementFor kind config context drv
   | isWindows,
-    bcBuildUsers config /= NoBuildUsers = case sandboxUse hostSandboxBackend (scMode sandbox) (bxDrvPath context) drv of
-      Left reason -> pure (Left reason)
-      Right _ -> processPrivilege >>= fmap (slotPlacement kind) . helperFor
+    bcBuildUsers config /= NoBuildUsers =
+      slotBuildPlacement (systemSlotHost config) kind config (bxDrvPath context) drv
   | otherwise = case sandboxUse hostSandboxBackend (scMode sandbox) (bxDrvPath context) drv of
       Left reason -> pure (Left reason)
       Right Unsandboxed -> pure (Right PlacedUnsandboxed)
@@ -1676,6 +1702,33 @@ placementFor kind config context drv
           FallBackUnsandboxed -> Right PlacedUnsandboxed <$ warnFallback (buildLogger context) hostSandboxBackend cause
           RefuseUnsandboxed -> pure (Left (unavailableMessage hostSandboxBackend cause))
 
+-- | What placing a builder as a Windows build slot asks of the machine,
+-- which a test answers itself.
+data SlotHost = SlotHost
+  { -- | What the process may do about the accounts builds run as.
+    shPrivilege :: !(IO ProcessPrivilege),
+    -- | Whether the sandbox helper may be run, and works, for a process of
+    -- the privilege given.
+    shHelper :: !(ProcessPrivilege -> IO (Either Unavailability (SandboxBackend, FilePath)))
+  }
+
+-- | The machine this process runs on, with the helper the configuration
+-- names, which a process that can start a build as another account runs
+-- only where the check of the service's own executable passes it
+-- ('trustedAvailability').
+systemSlotHost :: BuildConfig -> SlotHost
+systemSlotHost config = SlotHost processPrivilege (\privilege -> trustedAvailability checkServiceBinary privilege (scHelper (bcSandbox config)))
+
+-- | Where a builder runs as a build slot's account: what @sandbox@ says
+-- decides, for the client the build is for ('slotSandboxUse'), whether the
+-- slot's build runs in a container, and the helper's Windows backend starts
+-- it ('slotPlacement').  'Left' is the refusal.
+slotBuildPlacement :: SlotHost -> BuilderKind -> BuildConfig -> StorePath -> Derivation -> IO (Either Text Placement)
+slotBuildPlacement host kind config drvPath drv =
+  case slotSandboxUse (bcClientTrust config) (Just WindowsBackend) (scMode (bcSandbox config)) drvPath drv of
+    Left reason -> pure (Left reason)
+    Right use -> shPrivilege host >>= fmap (slotPlacement kind (slotContainment use)) . shHelper host
+
 -- | Whether the sandbox helper may be run, and works, for a process of
 -- the given privilege, where the check given decides whether the helper
 -- may be run with the privileges that start a build as another account.  A
@@ -1698,17 +1751,18 @@ trustedAvailability check privilege helper = case (privilege, helper) of
   (CanStartAsAccount, Just path) -> check path >>= either (pure . Left . HelperDistrusted . T.pack) (sandboxAvailability . Just)
   _ -> sandboxAvailability helper
 
--- | Where a builder runs as a build slot's account, given whether the
--- helper that starts it can be run: through the helper's Windows backend,
--- or, where it cannot, refused with the reason ('slotBuildRefusal'), since
--- a build slot never falls back to running as the service.  A builtin
--- runs in this process whatever the placement, and is stopped only by an
--- unavailability that holds for it ('stopsBuilder').
-slotPlacement :: BuilderKind -> Either Unavailability (SandboxBackend, FilePath) -> Either Text Placement
-slotPlacement kind available = case available of
+-- | Where a builder runs as a build slot's account, given what it runs in
+-- besides the slot and whether the helper that starts it can be run:
+-- through the helper's Windows backend, or, where it cannot, refused with
+-- the reason ('slotBuildRefusal'), since a build slot never falls back to
+-- running as the service.  A builtin runs in this process whatever the
+-- placement, and is stopped only by an unavailability that holds for it
+-- ('stopsBuilder').
+slotPlacement :: BuilderKind -> SlotContainment -> Either Unavailability (SandboxBackend, FilePath) -> Either Text Placement
+slotPlacement kind containment available = case available of
   -- The backend is the host's, which on Windows is the one that runs a
   -- slot.
-  Right (_, helper) -> Right (PlacedInWindowsSandbox helper)
+  Right (_, helper) -> Right (PlacedInWindowsSandbox helper containment)
   Left cause
     | stopsBuilder kind cause -> Left (slotBuildRefusal cause)
     | otherwise -> Right PlacedUnsandboxed
@@ -1720,7 +1774,7 @@ runsInChroot :: Placement -> Bool
 runsInChroot placement = case placement of
   PlacedInLinuxSandbox _ _ -> True
   PlacedInDarwinSandbox _ _ -> False
-  PlacedInWindowsSandbox _ -> False
+  PlacedInWindowsSandbox _ _ -> False
   PlacedUnsandboxed -> False
 
 -- | Why a build is refused for the home directory it is told of, given the
@@ -1766,7 +1820,7 @@ runSpawnedBuilder config context drv identity placement buildDir plans continue 
   PlacedUnsandboxed -> unsandboxed
   PlacedInLinuxSandbox helper network -> runSandboxedBuild config context drv identity buildDir plans helper network continue
   PlacedInDarwinSandbox helper network -> runDarwinSandboxedBuild config context drv identity buildDir plans helper network continue
-  PlacedInWindowsSandbox helper -> runWindowsSandboxedBuild config context drv identity buildDir plans helper continue
+  PlacedInWindowsSandbox helper _ -> runWindowsSandboxedBuild config context drv identity buildDir plans helper continue
   where
     -- The builder runs where its directory and outputs are, so it is told
     -- of each where it is on disk.
@@ -2078,6 +2132,7 @@ runWindowsSandboxedBuild config context drv identity buildDir plans helper conti
               windowsPlanToken = token,
               windowsPlanSlot = slot,
               windowsPlanCommandLine = commandLine,
+              windowsPlanContainer = buildUserContainer user,
               windowsPlanMemoryCap = Nothing,
               windowsPlanEnvironment = map TE.encodeUtf8 environment
             }
@@ -4279,7 +4334,9 @@ realiseEffects config store =
 -- A builtin that decodes nothing a client supplies is run: a fetch makes an
 -- output held to the hash its derivation fixes, and a tree of links to what
 -- the closure of the inputs holds is made of what this process reads there.
--- Under 'ProgramsRefused' a program is refused and every builtin is run.
+-- Under 'ProgramsRefused' a program is refused and every builtin is run;
+-- under 'DecodingRefused' a program is run, as a build slot, and only a
+-- builtin that decodes data a client supplies is refused.
 -- A refused check takes no lock and reads nothing, as upstream refuses a
 -- check or a repair, which it only makes locally; a refused build takes the
 -- outputs' locks first ('refusedUnlessFinished'), as upstream's does before
@@ -4291,6 +4348,8 @@ builderRefusalFor config drv = case (bcBuilderAdmission config, builderActionOf 
   (BuildersRefused _, RunsInProcess) -> Nothing
   (ProgramsRefused refusal, SpawnsProgram) -> Just refusal
   (ProgramsRefused _, _) -> Nothing
+  (DecodingRefused refusal, DecodesInProcess) -> Just refusal
+  (DecodingRefused _, _) -> Nothing
   (BuildersAdmitted, _) -> Nothing
 
 -- | A build refused before any builder was run, as the failure of the

@@ -30,14 +30,17 @@
 -- library runs nothing; on macOS (@sandbox\/darwin.c@) the profile,
 -- applied in the builder's process just before its exec.  The helper's
 -- Windows backend (@sandbox\/windows.c@) starts the builder as a build
--- slot's account, whose token it is handed, on the window station of
--- that token's logon, attached to a pseudoconsole, in a job that lets no
--- process break away, and ends the slot's processes before and after the
--- build, as a t'WindowsPlan' says.  A process that holds the
+-- slot's account, whose token it is handed, in the less privileged
+-- AppContainer that token is of where the build is sandboxed, on the window
+-- station of that token's logon, attached to a pseudoconsole, in a job that
+-- lets no process break away, and ends the slot's processes before and
+-- after the build, as a t'WindowsPlan' says.  A process that holds the
 -- privileges that start a process as another account, the service, runs
 -- every builder it spawns as a build slot's account, through it, whatever
--- @sandbox@ says, and a helper that cannot be run fails the build
--- ('slotBuildRefusal'); where its configuration names no build users it
+-- @sandbox@ says, and @sandbox@ says whether the slot's build runs in a
+-- container ('slotContainment'), as it says on Linux whether a build user's
+-- build runs in namespaces; a helper that cannot be run fails the build
+-- ('slotBuildRefusal').  Where its configuration names no build users it
 -- builds as itself, and takes a sandbox to be unavailable
 -- ('NoBuildAccounts').  Any other process on Windows builds where it
 -- always has, and probes the helper only when @sandbox@ asks for a
@@ -94,6 +97,10 @@ module Nix.Builder.Sandbox
     pastaArguments,
     pastaResolvConf,
     resolvConfPath,
+    SlotContainment (..),
+    slotContainment,
+    ClientTrust (..),
+    slotSandboxUse,
     LocalNetworking (..),
     DarwinOptions (..),
     darwinOptions,
@@ -360,7 +367,8 @@ data SandboxBackend
     LinuxBackend
   | -- | A profile macOS's sandbox holds the builder to.
     DarwinBackend
-  | -- | A build slot's account, a job and a pseudoconsole.
+  | -- | A build slot's account, a job and a pseudoconsole, and a less
+    -- privileged AppContainer for a sandboxed build.
     WindowsBackend
   deriving (Eq, Show)
 
@@ -583,6 +591,50 @@ sandboxUse backend mode drvPath drv = case mode of
   where
     noChrootSet = derivationAttrs drvPath drv >>= derivationBoolAttr drvPath noChrootAttr False
     shownDrvPath = storePathToText defaultStoreDir drvPath
+
+-- | What a Windows build that runs as a build slot runs in besides the
+-- slot's account, its token's Low integrity level and its job: the sandbox
+-- on Windows, as namespaces are on Linux.
+data SlotContainment
+  = -- | A less privileged AppContainer of its own, made from the slot's
+    -- logon, which reaches the network only where it is the host's
+    -- ('HostNetwork'), and then as a client alone.
+    Contained !Network
+  | -- | No container: only the slot's account, its token and its job hold
+    -- the build.
+    Uncontained
+  deriving (Eq, Show)
+
+-- | Where a Windows slot's build runs, given upstream's choice of whether it
+-- is sandboxed ('sandboxUse'): a sandboxed build in a container of its own,
+-- on the network it is given, and an unsandboxed one in none, as upstream
+-- runs a build it does not sandbox as its build user alone.
+slotContainment :: SandboxUse -> SlotContainment
+slotContainment use = case use of
+  Sandboxed network -> Contained network
+  Unsandboxed -> Uncontained
+
+-- | Whom a build runs for, as far as @sandbox@ reads differently for one.
+data ClientTrust
+  = -- | A client the daemon trusts, or the user a process builds for itself.
+    TrustedClient
+  | -- | A client the daemon does not trust.
+    UntrustedClient
+  deriving (Eq, Show)
+
+-- | 'sandboxUse' for a build that runs as a Windows build slot, where
+-- @sandbox = relaxed@ reads as @true@ for a client the daemon does not
+-- trust: its fixed-output build runs in a container with the host's
+-- network, as under @true@, and a derivation of it that sets @__noChroot@ is
+-- refused, in upstream's words for @true@.  Upstream's relaxed lets a
+-- derivation take its own build out of the sandbox, which on Windows a
+-- client the daemon does not trust would use to leave the container its
+-- build is held to.  A trusted client, and every other setting, decide as
+-- 'sandboxUse' decides.
+slotSandboxUse :: ClientTrust -> Maybe SandboxBackend -> SandboxMode -> StorePath -> Derivation -> Either Text SandboxUse
+slotSandboxUse trust backend mode = sandboxUse backend $ case (trust, mode) of
+  (UntrustedClient, SandboxRelaxed) -> SandboxEnabled
+  _ -> mode
 
 -- | The attribute a derivation asks to build outside the sandbox with.
 noChrootAttr :: Text
@@ -1533,12 +1585,13 @@ renderDarwinPlan plan =
 
 -- | What the helper does for one build on Windows (@sandbox\/windows.c@):
 -- start the builder as a build slot's account, from the token the
--- process that starts the helper hands it, with its image opened as the
--- slot, on the window station of that token's logon, attached to a
--- pseudoconsole the helper owns, and in a job that lets none of its
--- processes break away and caps each one's memory where the plan names a
--- cap, ending every process of the slot's account before the builder
--- starts and after the build.
+-- process that starts the helper hands it, in the less privileged
+-- AppContainer that token is of where the plan names one, with its image
+-- opened as the token's, on the window station of that token's logon,
+-- attached to a pseudoconsole the helper owns, and in a job that lets none
+-- of its processes break away and caps each one's memory where the plan
+-- names a cap, ending every process of the slot's account before the
+-- builder starts and after the build.
 data WindowsPlan = WindowsPlan
   { -- | The directory the builder starts in.
     windowsPlanBuildDir :: !ByteString,
@@ -1557,6 +1610,11 @@ data WindowsPlan = WindowsPlan
     -- expects unquoted ('Nix.Builder.builderCommandLine').  The helper
     -- takes it as UTF-8 and not empty.
     windowsPlanCommandLine :: !ByteString,
+    -- | The SID of the less privileged AppContainer the token is of, which
+    -- the helper takes in its @S-1-15-2-@ form and starts the builder in;
+    -- none for a token of no container, which the helper refuses to be of
+    -- one.
+    windowsPlanContainer :: !(Maybe Sid),
     -- | The most memory each process of the build may commit, in bytes,
     -- which the helper takes above 0; none puts no limit on a process, as
     -- upstream puts none.
@@ -1568,8 +1626,9 @@ data WindowsPlan = WindowsPlan
   deriving (Eq, Show)
 
 -- | A Windows plan as the helper reads it ('framePlan'): the backend, the
--- build directory, the token's handle, the slot's SID, the command line
--- and the memory cap where there is one, then the builder's environment.
+-- build directory, the token's handle, the slot's SID, the command line,
+-- the container, or @-@ for none, and the memory cap where there is one,
+-- then the builder's environment.
 renderWindowsPlan :: WindowsPlan -> ByteString
 renderWindowsPlan plan =
   framePlan
@@ -1579,10 +1638,16 @@ renderWindowsPlan plan =
           ["token", BS8.pack (show (windowsPlanToken plan))],
           ["slot-sid", TE.encodeUtf8 (sidText (windowsPlanSlot plan))],
           ["command-line", windowsPlanCommandLine plan],
+          ["container", maybe noContainer (TE.encodeUtf8 . sidText) (windowsPlanContainer plan)],
           foldMap (\cap -> ["memory-cap", BS8.pack (show cap)]) (windowsPlanMemoryCap plan)
         ]
         ++ concatMap (\entry -> ["env", entry]) (windowsPlanEnvironment plan)
     )
+
+-- | What a Windows plan names for its container where the builder runs in
+-- none.
+noContainer :: ByteString
+noContainer = "-"
 
 -- | A failed Windows setup step, as 'setupFailureMessage' reports a Linux
 -- one, with the Win32 error code the helper's record carries (the plan's
@@ -1603,10 +1668,14 @@ windowsSetupFailureMessage buildDir program record =
     WindowsStageSlotSid -> win "the sandbox helper cannot read the build account's SID"
     WindowsStageTokenUser -> win "the token the sandbox helper was given is not the build account's"
     WindowsStageTokenIntegrity -> win "the token the sandbox helper was given does not run at the Low integrity level"
+    WindowsStageTokenContainer -> win "the token the sandbox helper was given is not of the container its plan names"
     WindowsStageSweep
       | recordErrno record == 0 -> "the build account had a process running before the build" <> process <> ", which the sandbox helper ended"
       | otherwise -> win "the sandbox helper cannot end the build account's processes"
     WindowsStageProcessList -> win "the sandbox helper cannot list the build account's processes"
+    WindowsStageStation -> win "creating the build's window station"
+    WindowsStageDesktop -> win "creating the build's desktop"
+    WindowsStageStationAccess -> win "closing the build's window station to creating a desktop"
     WindowsStageStdin -> win "opening 'NUL'"
     WindowsStageLog -> win "preparing the pipe the builder writes its log to"
     WindowsStageConsole -> win "creating the builder's console"
@@ -1620,6 +1689,7 @@ windowsSetupFailureMessage buildDir program record =
     WindowsStageRevert -> win "ending the sandbox helper's impersonation of the build account"
     WindowsStageAssign -> win "assigning the builder to the build's job"
     WindowsStageLifeline -> win "starting the sandbox helper's watch on its plan"
+    WindowsStageContainer -> win "the builder's token is not of the less privileged container its plan names"
     WindowsStageResume -> win "starting the builder"
     WindowsStageSurvivors
       | recordErrno record == 0 -> "the build account had a process running after the build" <> process <> ", started outside the build's job, which the sandbox helper ended"
@@ -1867,6 +1937,9 @@ data WindowsStage
     WindowsStageTokenUser
   | -- | The token does not run at the Low integrity level.
     WindowsStageTokenIntegrity
+  | -- | The token is not of the AppContainer the plan names, or is of one
+    -- where the plan names none.
+    WindowsStageTokenContainer
   | -- | Ending the processes running as the slot's account before the
     -- builder starts.  The record's index is the process that could not
     -- be ended, and a sweep that outlasts its wait carries
@@ -1879,6 +1952,13 @@ data WindowsStage
     -- of the slot, which is not set aside: the build fails as it does for
     -- any step that could not be made.
     WindowsStageProcessList
+  | -- | Making the window station of the logon of a container's build.
+    WindowsStageStation
+  | -- | Making the default desktop of that station.
+    WindowsStageDesktop
+  | -- | Taking the right to make a desktop from the station's access list
+    -- once the desktop is made.
+    WindowsStageStationAccess
   | -- | Opening NUL, the builder's standard input.
     WindowsStageStdin
   | -- | Copying the build log for the builder to inherit.
@@ -1901,6 +1981,10 @@ data WindowsStage
     WindowsStageAssign
   | -- | Starting the thread that watches the lifeline.
     WindowsStageLifeline
+  | -- | The builder's own token, read before it runs, is not of the less
+    -- privileged AppContainer the plan names, or cannot be read.  The
+    -- builder is ended.
+    WindowsStageContainer
   | WindowsStageResume
   | -- | Ending the processes running as the slot's account once the build
     -- has ended.  Written for a process that was running, since the
@@ -1921,8 +2005,12 @@ windowsStageName stage = case stage of
   WindowsStageSlotSid -> "slot-sid"
   WindowsStageTokenUser -> "token-user"
   WindowsStageTokenIntegrity -> "token-integrity"
+  WindowsStageTokenContainer -> "token-container"
   WindowsStageSweep -> "sweep"
   WindowsStageProcessList -> "process-list"
+  WindowsStageStation -> "station"
+  WindowsStageDesktop -> "desktop"
+  WindowsStageStationAccess -> "station-access"
   WindowsStageStdin -> "stdin"
   WindowsStageLog -> "log"
   WindowsStageConsole -> "console"
@@ -1936,6 +2024,7 @@ windowsStageName stage = case stage of
   WindowsStageRevert -> "revert"
   WindowsStageAssign -> "assign"
   WindowsStageLifeline -> "lifeline"
+  WindowsStageContainer -> "container"
   WindowsStageResume -> "resume"
   WindowsStageSurvivors -> "survivors"
 

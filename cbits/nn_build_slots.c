@@ -1,9 +1,10 @@
 /* The Windows build slots: see nn_build_slots.h. */
 #ifdef _WIN32
-/* The calls below are Windows 2000's and Vista's, so a toolchain whose
- * default is older is told the version before any header names it. */
+/* The calls and types below are Windows 2000's, Vista's and, for a
+ * container's token, Windows 8's, so a toolchain whose default is older is
+ * told the version before any header names it. */
 #ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0600
+#define _WIN32_WINNT 0x0602
 #endif
 #endif
 
@@ -75,8 +76,21 @@ static const wchar_t *const STANDARD_GROUP_SIDS[] = {
 #define LOCAL_DOMAIN L"."
 
 /* How many SIDs the default DACL of a slot's token names: SYSTEM, the
- * service, the build's logon and OWNER RIGHTS. */
+ * service, the build's logon and OWNER RIGHTS, and the container's own
+ * beside them for a container's token. */
 #define DEFAULT_DACL_GRANTEES 4
+#define CONTAINER_DACL_GRANTEES 5
+
+/* The most capabilities a container is given: the multi-string the caller
+ * passes holds no more. */
+#define CONTAINER_CAPABILITIES_MAX 8
+
+/* CreateAppContainerToken, which kernelbase exports and no import library
+ * names: it makes the token of an AppContainer from a token and makes the
+ * container's directory of named objects. */
+typedef BOOL(WINAPI *nn_create_app_container_token)(HANDLE,
+                                                     PSECURITY_CAPABILITIES,
+                                                     PHANDLE);
 
 /* A token's user: a TOKEN_USER and the SID it points at, which follows it
  * in the buffer and is at most SECURITY_MAX_SID_SIZE bytes, so one call
@@ -176,15 +190,16 @@ static DWORD holds_group(HANDLE token, PSID group, int *found,
 }
 
 /* Give the slot's token LOGGED the default DACL described at
- * nn_slot_logon, given the SIDs of this process's user and of the build's
- * logon. */
+ * nn_slot_logon, given the SIDs of this process's user, of the build's
+ * logon and, for a container's token, of the container, or NULL. */
 static DWORD set_default_dacl(HANDLE logged, PSID own, PSID logon,
-                              const char **failed) {
+                              PSID container, const char **failed) {
   BYTE system_bytes[SECURITY_MAX_SID_SIZE];
   DWORD system_size = sizeof system_bytes;
   BYTE owner_rights_bytes[SECURITY_MAX_SID_SIZE];
   DWORD owner_rights_size = sizeof owner_rights_bytes;
-  struct grant grants[DEFAULT_DACL_GRANTEES];
+  struct grant grants[CONTAINER_DACL_GRANTEES];
+  size_t count = DEFAULT_DACL_GRANTEES;
   TOKEN_DEFAULT_DACL dacl;
   DWORD error = ERROR_SUCCESS;
 
@@ -203,7 +218,12 @@ static DWORD set_default_dacl(HANDLE logged, PSID own, PSID logon,
   grants[2].rights = GENERIC_ALL;
   grants[3].sid = owner_rights_bytes;
   grants[3].rights = READ_CONTROL;
-  dacl.DefaultDacl = grant_rights(grants, DEFAULT_DACL_GRANTEES);
+  if (container != NULL) {
+    grants[4].sid = container;
+    grants[4].rights = GENERIC_ALL;
+    count = CONTAINER_DACL_GRANTEES;
+  }
+  dacl.DefaultDacl = grant_rights(grants, count);
   if (dacl.DefaultDacl == NULL) {
     *failed = "grant_rights";
     return ERROR_NOT_ENOUGH_MEMORY;
@@ -579,13 +599,137 @@ static PSID logon_sid(HANDLE logged, TOKEN_GROUPS **groups, DWORD *error,
   return NULL;
 }
 
+/* Release the SIDs a container's capabilities were read into. */
+static void free_capabilities(SID_AND_ATTRIBUTES *capabilities, DWORD count) {
+  DWORD i;
+
+  for (i = 0; i < count; i++) {
+    LocalFree(capabilities[i].Sid);
+  }
+}
+
+/* Read the capabilities of the multi-string TEXT, each a SID's string form
+ * ended by a NUL, the list ended by another, into CAPABILITIES, enabled,
+ * and their number into *count.  Answers 0, ERROR_INVALID_PARAMETER for
+ * more than CONTAINER_CAPABILITIES_MAX, or the error of a SID that does not
+ * read, with what was read released. */
+static DWORD read_capabilities(const wchar_t *text,
+                               SID_AND_ATTRIBUTES *capabilities, DWORD *count,
+                               const char **failed) {
+  const wchar_t *at;
+
+  *count = 0;
+  for (at = text; *at != L'\0'; at += wcslen(at) + 1) {
+    DWORD error;
+
+    if (*count == CONTAINER_CAPABILITIES_MAX) {
+      free_capabilities(capabilities, *count);
+      *count = 0;
+      *failed = "more capabilities than a container is given";
+      return ERROR_INVALID_PARAMETER;
+    }
+    if (!ConvertStringSidToSidW(at, &capabilities[*count].Sid)) {
+      error = GetLastError();
+      free_capabilities(capabilities, *count);
+      *count = 0;
+      *failed = "ConvertStringSidToSidW";
+      return error;
+    }
+    capabilities[*count].Attributes = SE_GROUP_ENABLED;
+    (*count)++;
+  }
+  return ERROR_SUCCESS;
+}
+
+/* Make the token of the less privileged AppContainer whose SID is CONTAINER
+ * from LOGGED, the logon's token before it is lowered, with the
+ * capabilities of the multi-string CAPABILITIES, and give it the default
+ * DACL of a slot's token with the container beside the grantees, given
+ * this process's user OWN and the logon's SID LOGON: *contained is the
+ * token, not inheritable.  CreateAppContainerToken refuses a token at the
+ * Low integrity level, and a caller that does not answer for the token's
+ * account, as it makes the container's directory of named objects for
+ * that account, so the call is made impersonating LOGGED.  The container
+ * token runs at Low whatever its source's level. */
+static DWORD make_container_token(HANDLE logged, PSID own, PSID logon,
+                                  const wchar_t *container,
+                                  const wchar_t *capabilities,
+                                  HANDLE *contained, const char **failed) {
+  HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
+  nn_create_app_container_token create =
+      kernelbase == NULL ? NULL
+                         : (nn_create_app_container_token)GetProcAddress(
+                               kernelbase, "CreateAppContainerToken");
+  SID_AND_ATTRIBUTES granted[CONTAINER_CAPABILITIES_MAX];
+  SECURITY_CAPABILITIES security;
+  PSID package = NULL;
+  DWORD count = 0;
+  DWORD error = ERROR_SUCCESS;
+  BOOL made;
+  BOOL reverted;
+
+  *contained = NULL;
+  if (create == NULL) {
+    *failed = "CreateAppContainerToken";
+    return ERROR_PROC_NOT_FOUND;
+  }
+  if (!ConvertStringSidToSidW(container, &package)) {
+    *failed = "ConvertStringSidToSidW";
+    return GetLastError();
+  }
+  error = read_capabilities(capabilities, granted, &count, failed);
+  if (error != ERROR_SUCCESS) {
+    LocalFree(package);
+    return error;
+  }
+  security.AppContainerSid = package;
+  security.Capabilities = count > 0 ? granted : NULL;
+  security.CapabilityCount = count;
+  security.Reserved = 0;
+  if (!ImpersonateLoggedOnUser(logged)) {
+    *failed = "ImpersonateLoggedOnUser";
+    error = GetLastError();
+  } else {
+    made = create(logged, &security, contained);
+    if (!made) {
+      error = GetLastError();
+      *failed = "CreateAppContainerToken";
+      *contained = NULL;
+    }
+    reverted = RevertToSelf();
+    /* A thread that cannot stop answering for the slot would go on to act
+     * as it in the next call it is handed, so the process ends. */
+    NN_ASSERT(reverted, "RevertToSelf failed after impersonating a slot");
+  }
+  free_capabilities(granted, count);
+  if (error == ERROR_SUCCESS) {
+    error = set_default_dacl(*contained, own, logon, package, failed);
+  }
+  if (error == ERROR_SUCCESS &&
+      !SetHandleInformation(*contained, HANDLE_FLAG_INHERIT, 0)) {
+    *failed = "SetHandleInformation";
+    error = GetLastError();
+  }
+  LocalFree(package);
+  if (error != ERROR_SUCCESS && *contained != NULL) {
+    CloseHandle(*contained);
+    *contained = NULL;
+  }
+  return error;
+}
+
 /* Make LOGGED the token nn_slot_logon answers: refuse an account that
- * may not be a slot's, given the build accounts' group BUILDERS, give the
+ * may not be a slot's, given the build accounts' group BUILDERS, make the
+ * container's token in *contained where CONTAINER is not NULL, give the
  * token its default DACL and make it not inheritable, and write the
  * account's SID to *sid, the logon's to *logon and its session to
- * *session. */
-static DWORD prepare_token(HANDLE logged, PSID builders, wchar_t **sid,
-                           wchar_t **logon, uint64_t *session, wchar_t **why,
+ * *session.  A failure may leave a container's token in *contained, for
+ * the caller to close. */
+static DWORD prepare_token(HANDLE logged, PSID builders,
+                           const wchar_t *container,
+                           const wchar_t *capabilities, wchar_t **sid,
+                           wchar_t **logon, uint64_t *session,
+                           HANDLE *contained, wchar_t **why,
                            const char **failed) {
   union token_user own;
   union token_user slot;
@@ -615,21 +759,27 @@ static DWORD prepare_token(HANDLE logged, PSID builders, wchar_t **sid,
   if (error != ERROR_SUCCESS) {
     return error;
   }
-  error = lower_integrity(logged, failed);
+  logon_group = logon_sid(logged, &groups, &error, failed);
+  if (logon_group == NULL) {
+    return error;
+  }
+  if (container != NULL) {
+    error = make_container_token(logged, own.user.User.Sid, logon_group,
+                                 container, capabilities, contained, failed);
+  }
+  if (error == ERROR_SUCCESS) {
+    error = lower_integrity(logged, failed);
+  }
   if (error == ERROR_SUCCESS) {
     error = check_low(logged, failed);
   }
   if (error == ERROR_SUCCESS) {
     error = logon_session(logged, session, failed);
   }
-  if (error != ERROR_SUCCESS) {
-    return error;
+  if (error == ERROR_SUCCESS) {
+    error = set_default_dacl(logged, own.user.User.Sid, logon_group, NULL,
+                             failed);
   }
-  logon_group = logon_sid(logged, &groups, &error, failed);
-  if (logon_group == NULL) {
-    return error;
-  }
-  error = set_default_dacl(logged, own.user.User.Sid, logon_group, failed);
   if (error == ERROR_SUCCESS && !SetHandleInformation(logged,
                                                       HANDLE_FLAG_INHERIT, 0)) {
     *failed = "SetHandleInformation";
@@ -657,10 +807,12 @@ static DWORD prepare_token(HANDLE logged, PSID builders, wchar_t **sid,
 }
 
 uint32_t nn_slot_logon(const wchar_t *name, const wchar_t *password,
-                       const wchar_t *group, wchar_t **sid, wchar_t **logon,
-                       uint64_t *session, void **token, wchar_t **why,
-                       const char **failed) {
+                       const wchar_t *group, const wchar_t *container,
+                       const wchar_t *capabilities, wchar_t **sid,
+                       wchar_t **logon, uint64_t *session, void **token,
+                       void **contained, wchar_t **why, const char **failed) {
   HANDLE logged = NULL;
+  HANDLE made = NULL;
   PSID builders = NULL;
   DWORD error;
 
@@ -668,8 +820,13 @@ uint32_t nn_slot_logon(const wchar_t *name, const wchar_t *password,
   *logon = NULL;
   *session = 0;
   *token = NULL;
+  *contained = NULL;
   *why = NULL;
   *failed = NULL;
+  if (container != NULL && capabilities == NULL) {
+    *failed = "a container with no list of capabilities";
+    return ERROR_INVALID_PARAMETER;
+  }
   if (!ConvertStringSidToSidW(group, &builders)) {
     *failed = "ConvertStringSidToSidW";
     return GetLastError();
@@ -681,13 +838,18 @@ uint32_t nn_slot_logon(const wchar_t *name, const wchar_t *password,
     LocalFree(builders);
     return error;
   }
-  error = prepare_token(logged, builders, sid, logon, session, why, failed);
+  error = prepare_token(logged, builders, container, capabilities, sid, logon,
+                        session, &made, why, failed);
   LocalFree(builders);
   if (error != ERROR_SUCCESS) {
+    if (made != NULL) {
+      CloseHandle(made);
+    }
     CloseHandle(logged);
     return error;
   }
   *token = logged;
+  *contained = made;
   return ERROR_SUCCESS;
 }
 
@@ -1130,16 +1292,20 @@ uint32_t nn_slot_members(const wchar_t *group, wchar_t **names,
 #else /* !_WIN32 */
 
 uint32_t nn_slot_logon(const wchar_t *name, const wchar_t *password,
-                       const wchar_t *group, wchar_t **sid, wchar_t **logon,
-                       uint64_t *session, void **token, wchar_t **why,
-                       const char **failed) {
+                       const wchar_t *group, const wchar_t *container,
+                       const wchar_t *capabilities, wchar_t **sid,
+                       wchar_t **logon, uint64_t *session, void **token,
+                       void **contained, wchar_t **why, const char **failed) {
   (void)name;
   (void)password;
   (void)group;
+  (void)container;
+  (void)capabilities;
   *sid = NULL;
   *logon = NULL;
   *session = 0;
   *token = NULL;
+  *contained = NULL;
   *why = NULL;
   *failed = NULL;
   return NN_SLOT_NOT_ON_WINDOWS;

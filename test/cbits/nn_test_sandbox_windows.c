@@ -10,10 +10,11 @@
  * answers 0 or the Win32 error code of the call that failed.  An
  * unsandboxed builder's test (test/Test/Builder.hs) reads the limits of
  * the job it runs in here too, and the build accounts' tests
- * (test/Test/BuildAccounts.hs) make accounts and directories with it, and
- * the scratch registry key their COM limit checks read and write.  The
- * suite compiles this file on every OS; off Windows each call answers
- * NOT_ON_WINDOWS, and the tests never make one there.
+ * (test/Test/BuildAccounts.hs) make accounts and directories with it.  In a
+ * builder that runs in a container: the container its token is of, the
+ * window station and desktop it runs on, and the logons, named objects and
+ * COM it may reach.  The suite compiles this file on every OS; off Windows
+ * each call answers NOT_ON_WINDOWS, and the tests never make one there.
  */
 
 #include <stddef.h>
@@ -40,7 +41,10 @@
 #include <sddl.h>
 #include <wbemcli.h>
 #include <winternl.h>
+#define SECURITY_WIN32
+#include <security.h>
 
+#include "nn_container_token.h"
 #include "nn_service_admin.h"
 #include "nn_winfs.h"
 
@@ -1088,26 +1092,86 @@ static size_t collect_descendants(HANDLE snapshot, DWORD *pids)
     return count;
 }
 
-/* The state of the privilege named NAME in the token TOKEN: 0 when the
- * token lacks it, 1 when it holds it disabled, 2 when it holds it enabled,
- * and -1 when that cannot be told. */
-static int privilege_state(HANDLE token, const WCHAR *name)
+/* The state of the privilege whose LUID is WANTED in the token TOKEN: 0
+ * when the token lacks it, 1 when it holds it disabled, 2 when it holds it
+ * enabled, and -1 when that cannot be told. */
+static int luid_state(HANDLE token, LUID wanted)
 {
     union {
         TOKEN_PRIVILEGES privileges;
         BYTE bytes[4096];
     } held;
     DWORD size = 0;
-    LUID wanted;
     DWORD i;
-    if (!LookupPrivilegeValueW(NULL, name, &wanted)
-        || !GetTokenInformation(token, TokenPrivileges, &held, sizeof held, &size))
+    if (!GetTokenInformation(token, TokenPrivileges, &held, sizeof held, &size))
         return -1;
     for (i = 0; i < held.privileges.PrivilegeCount; i++) {
         const LUID_AND_ATTRIBUTES *entry = &held.privileges.Privileges[i];
         if (entry->Luid.LowPart == wanted.LowPart && entry->Luid.HighPart == wanted.HighPart)
             return (entry->Attributes & SE_PRIVILEGE_ENABLED) != 0 ? 2 : 1;
     }
+    return 0;
+}
+
+/* The state of the privilege named NAME in the token TOKEN, as luid_state
+ * gives it, and -1 where the name cannot be looked up. */
+static int privilege_state(HANDLE token, const WCHAR *name)
+{
+    LUID wanted;
+    if (!LookupPrivilegeValueW(NULL, name, &wanted))
+        return -1;
+    return luid_state(token, wanted);
+}
+
+/* A LUID as one number, its high part above its low part, and back. */
+static unsigned long long luid_number(LUID luid)
+{
+    return ((unsigned long long)(DWORD)luid.HighPart << 32) | luid.LowPart;
+}
+
+static LUID number_luid(unsigned long long number)
+{
+    LUID luid;
+    luid.LowPart = (DWORD)(number & 0xFFFFFFFFu);
+    luid.HighPart = (LONG)(DWORD)(number >> 32);
+    return luid;
+}
+
+/* The LUIDs of the two privileges that start a process as another account,
+ * looked up by name, as numbers (luid_number): *ASSIGN and *QUOTA.  A build
+ * is given them, so that it finds the two in its own token without looking
+ * a name up (nova_test_own_privileges).  Answers 0, or the Win32 error of
+ * the lookup. */
+unsigned long nova_test_start_privilege_luids(unsigned long long *assign, unsigned long long *quota)
+{
+    LUID found[START_PRIVILEGE_COUNT];
+    size_t i;
+    for (i = 0; i < START_PRIVILEGE_COUNT; i++)
+        if (!LookupPrivilegeValueW(NULL, start_privileges[i], &found[i]))
+            return GetLastError();
+    *assign = luid_number(found[0]);
+    *quota = luid_number(found[1]);
+    return 0;
+}
+
+/* What this process's own token holds of the privileges whose LUIDs are
+ * ASSIGN_LUID and QUOTA_LUID (nova_test_start_privilege_luids): *ASSIGN and
+ * *QUOTA get the state luid_state gives, -1 where the token cannot be read.
+ * It opens the token through the process's own handle and looks no name
+ * up, so what it answers in a less privileged container does not depend on
+ * what the container may open by ID or ask of LSA.  Answers 0, or the
+ * Win32 error that kept the token from being opened. */
+unsigned long nova_test_own_privileges(unsigned long long assign_luid, unsigned long long quota_luid, int *assign,
+                                       int *quota)
+{
+    HANDLE token;
+    *assign = -1;
+    *quota = -1;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return GetLastError();
+    *assign = luid_state(token, number_luid(assign_luid));
+    *quota = luid_state(token, number_luid(quota_luid));
+    CloseHandle(token);
     return 0;
 }
 
@@ -1556,33 +1620,62 @@ unsigned long nova_test_logon_id(unsigned long *high, unsigned long *low)
     return error;
 }
 
-/* Open the window station NAME with whatever access its DACL grants this
- * process, and close it: a refusal says it grants none. */
-unsigned long nova_test_open_station(const wchar_t *name)
+/* Open the window station NAME for ACCESS, and close it: a refusal says the
+ * station's DACL grants this process none of it. */
+unsigned long nova_test_open_station(const wchar_t *name, unsigned long access)
 {
-    HWINSTA station = OpenWindowStationW(name, FALSE, MAXIMUM_ALLOWED);
+    HWINSTA station = OpenWindowStationW(name, FALSE, access);
     if (station == NULL)
         return GetLastError();
     CloseWindowStation(station);
     return 0;
 }
 
+/* The name of the desktop nova_test_create_desktop makes. */
+#define TEST_DESKTOP_NAME L"nova-nix-test-desktop"
+
+/* Make a desktop on this process's window station, and close it: a refusal
+ * says the station's DACL grants this process no right to make one. */
+unsigned long nova_test_create_desktop(void)
+{
+    HDESK desktop = CreateDesktopW(TEST_DESKTOP_NAME, NULL, NULL, 0, GENERIC_ALL, NULL);
+    if (desktop == NULL)
+        return GetLastError();
+    CloseDesktop(desktop);
+    return 0;
+}
+
+/* The DACL of OBJECT, a window station or a desktop, as a descriptor for
+ * LocalFree.  The handle must hold the right to read it. */
+static unsigned long user_object_dacl(HANDLE object, PSECURITY_DESCRIPTOR *descriptor)
+{
+    SECURITY_INFORMATION wanted = DACL_SECURITY_INFORMATION;
+    DWORD needed = 0;
+    *descriptor = NULL;
+    GetUserObjectSecurity(object, &wanted, NULL, 0, &needed);
+    if (needed == 0)
+        return GetLastError();
+    *descriptor = LocalAlloc(LMEM_FIXED, needed);
+    if (*descriptor == NULL)
+        return GetLastError();
+    if (!GetUserObjectSecurity(object, &wanted, *descriptor, needed, &needed)) {
+        unsigned long error = GetLastError();
+        LocalFree(*descriptor);
+        *descriptor = NULL;
+        return error;
+    }
+    return 0;
+}
+
 /* The DACL of STATION, a window station, in SDDL, for LocalFree. */
 static unsigned long station_sddl(HWINSTA station, wchar_t **sddl)
 {
-    SECURITY_INFORMATION wanted = DACL_SECURITY_INFORMATION;
     PSECURITY_DESCRIPTOR descriptor;
-    DWORD needed = 0;
-    unsigned long error = 0;
-    GetUserObjectSecurity(station, &wanted, NULL, 0, &needed);
-    if (needed == 0)
-        return GetLastError();
-    descriptor = LocalAlloc(LMEM_FIXED, needed);
-    if (descriptor == NULL)
-        return GetLastError();
-    if (!GetUserObjectSecurity(station, &wanted, descriptor, needed, &needed)
-        || !ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1, DACL_SECURITY_INFORMATION,
-                                                                 sddl, NULL))
+    unsigned long error = user_object_dacl(station, &descriptor);
+    if (error != 0)
+        return error;
+    if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1, DACL_SECURITY_INFORMATION,
+                                                             sddl, NULL))
         error = GetLastError();
     LocalFree(descriptor);
     return error;
@@ -2855,6 +2948,28 @@ static unsigned long rename_plain_once(const wchar_t *path, const wchar_t *direc
     return error;
 }
 
+/* Rename the file at PATH to NAME in the directory at DIRECTORY, opened to
+ * add a file, through the handle a move opens a node with where the node's
+ * list grants the service nothing but the right to delete it, which is for
+ * that right alone and is not made for synchronous I/O: 0, or the error. */
+unsigned long nova_test_node_move_deleting(const wchar_t *path, const wchar_t *directory, const wchar_t *name)
+{
+    void *node = NULL;
+    void *parent = NULL;
+    const char *failed = NULL;
+    unsigned long error = nn_node_open_to_move(path, &node, &failed);
+
+    if (error != 0)
+        return error;
+    error = nn_node_open_access(directory, FILE_ADD_FILE | SYNCHRONIZE, &parent, &failed);
+    if (error == 0) {
+        error = nn_node_rename(node, parent, name, &failed);
+        CloseHandle(parent);
+    }
+    CloseHandle(node);
+    return error;
+}
+
 /* Rename the file as rename_plain_once does, again where a scanner that
  * holds the file, or the one it replaces, leaves it open for another. */
 unsigned long nova_test_node_rename_plain(const wchar_t *path, const wchar_t *directory, const wchar_t *name)
@@ -2995,7 +3110,739 @@ unsigned long nova_test_label_entries(const wchar_t *path, unsigned long *entrie
     return 0;
 }
 
+
+/* ------------------------------------------------------------------------
+ * The container a build runs in
+ * ------------------------------------------------------------------------ */
+
+/* Append TEXT to the CAPACITY characters at OUT, where *USED are taken:
+ * 0, or ERROR_INSUFFICIENT_BUFFER with nothing appended. */
+static unsigned long append_text(wchar_t *out, unsigned long capacity, size_t *used, const wchar_t *text)
+{
+    size_t length = wcslen(text);
+    if (*used + length + 1 > capacity)
+        return ERROR_INSUFFICIENT_BUFFER;
+    memcpy(out + *used, text, (length + 1) * sizeof *out);
+    *used += length;
+    return 0;
+}
+
+/* Append SEPARATOR and the string form of SID to the CAPACITY characters
+ * at OUT, where *USED are taken. */
+static unsigned long append_sid(wchar_t *out, unsigned long capacity, size_t *used, const wchar_t *separator, PSID sid)
+{
+    wchar_t *text = NULL;
+    unsigned long error;
+    if (!ConvertSidToStringSidW(sid, &text))
+        return GetLastError();
+    error = append_text(out, capacity, used, separator);
+    if (error == 0)
+        error = append_text(out, capacity, used, text);
+    LocalFree(text);
+    return error;
+}
+
+/* Append, each after a space, the SID of each capability TOKEN holds, in
+ * its order, to the CAPACITY characters at OUT, where *USED are taken. */
+static unsigned long append_capabilities(HANDLE token, wchar_t *out, unsigned long capacity, size_t *used)
+{
+    TOKEN_GROUPS *capabilities;
+    DWORD size = 0;
+    unsigned long error = 0;
+    DWORD i;
+    /* Asked of no buffer, the call fails and answers the size it needs. */
+    if (!GetTokenInformation(token, TokenCapabilities, NULL, 0, &size) && GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+        return GetLastError();
+    capabilities = malloc(size > 0 ? size : 1);
+    if (capabilities == NULL)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    if (!GetTokenInformation(token, TokenCapabilities, capabilities, size, &size))
+        error = GetLastError();
+    for (i = 0; error == 0 && i < capabilities->GroupCount; i++)
+        error = append_sid(out, capacity, used, L" ", capabilities->Groups[i].Sid);
+    free(capabilities);
+    return error;
+}
+
+/* What this process's token says of the AppContainer it is in, in the
+ * CAPACITY characters at TEXT: "none" where it is in none, and otherwise
+ * the container's SID and then the SID of each capability the token holds,
+ * in its order, each after a space. */
+unsigned long nova_test_container_report(wchar_t *text, unsigned long capacity)
+{
+    HANDLE token = NULL;
+    DWORD contained = 0;
+    DWORD size = 0;
+    union {
+        TOKEN_APPCONTAINER_INFORMATION information;
+        BYTE bytes[sizeof(TOKEN_APPCONTAINER_INFORMATION) + SECURITY_MAX_SID_SIZE];
+    } container;
+    size_t used = 0;
+    unsigned long error = 0;
+    if (capacity == 0)
+        return ERROR_INSUFFICIENT_BUFFER;
+    text[0] = L'\0';
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return GetLastError();
+    if (!GetTokenInformation(token, TokenIsAppContainer, &contained, sizeof contained, &size))
+        error = GetLastError();
+    else if (contained == 0)
+        error = append_text(text, capacity, &used, L"none");
+    else if (!GetTokenInformation(token, TokenAppContainerSid, &container, sizeof container, &size))
+        error = GetLastError();
+    else if (container.information.TokenAppContainer == NULL)
+        error = ERROR_INVALID_DATA;
+    else
+        error = append_sid(text, capacity, &used, L"", container.information.TokenAppContainer);
+    if (error == 0 && contained != 0)
+        error = append_capabilities(token, text, capacity, &used);
+    CloseHandle(token);
+    return error;
+}
+
+/* Look up the name of the account this process's token is of, by its SID:
+ * 0 where the system gave one, or the Win32 error that refused it. */
+unsigned long nova_test_account_name(void)
+{
+    HANDLE token = NULL;
+    union {
+        TOKEN_USER user;
+        BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    } buffer;
+    WCHAR name[256];
+    WCHAR domain[256];
+    DWORD name_chars = sizeof name / sizeof name[0];
+    DWORD domain_chars = sizeof domain / sizeof domain[0];
+    DWORD size = 0;
+    SID_NAME_USE use;
+    unsigned long error = 0;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return GetLastError();
+    if (!GetTokenInformation(token, TokenUser, &buffer, sizeof buffer, &size))
+        error = GetLastError();
+    else if (!LookupAccountSidW(NULL, buffer.user.User.Sid, name, &name_chars, domain, &domain_chars, &use))
+        error = GetLastError();
+    CloseHandle(token);
+    return error;
+}
+
+/* What nn_token_container (cbits/nn_container_token.h) says of this
+ * process's token for the container whose SID is the text CONTAINER: the
+ * enumerator's value in *VERDICT, 0 for a token of that less privileged
+ * container and then each refusal in the order the header lists them.
+ * Answers 0, or the Win32 error that kept the question from being asked,
+ * which a token that could not be read is not. */
+unsigned long nova_test_container_verdict(const wchar_t *container, unsigned long *verdict)
+{
+    HANDLE token = NULL;
+    PSID sid = NULL;
+    DWORD error = 0;
+    *verdict = 0;
+    if (!ConvertStringSidToSidW(container, &sid))
+        return GetLastError();
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        error = GetLastError();
+        LocalFree(sid);
+        return error;
+    }
+    *verdict = (unsigned long)nn_token_container(token, sid, &error);
+    CloseHandle(token);
+    LocalFree(sid);
+    return *verdict == NN_CONTAINER_UNREAD ? error : 0;
+}
+
+/* What is wrong with the buffer nova_test_attributes_verdict makes, besides
+ * the VERSION, FLAGS and VALUE it is given, in the order the Haskell side
+ * numbers them: nothing, the array of attributes pointing outside the buffer,
+ * the attribute's name pointing outside it, the attribute's values pointing
+ * outside it, a count of no attributes, and a buffer too small to hold the
+ * header. */
+enum attribute_fault {
+    FAULT_NONE = 0,
+    FAULT_ARRAY_OUTSIDE,
+    FAULT_NAME_OUTSIDE,
+    FAULT_VALUES_OUTSIDE,
+    FAULT_NO_ATTRIBUTES,
+    FAULT_TRUNCATED
+};
+
+/* What nn_attributes_less_privileged (cbits/nn_container_token.h) makes of a
+ * buffer laid out as GetTokenInformation lays out a token's security
+ * attributes, holding the one attribute that marks a less privileged
+ * container with the VERSION, FLAGS and first VALUE given and the FAULT
+ * (an enum attribute_fault) in it: *READ is 1 where the buffer was read, and
+ * *LESS_PRIVILEGED is what it found.  Answers 0. */
+unsigned long nova_test_attributes_verdict(unsigned long version, unsigned long flags, unsigned long long value,
+                                           int fault, int *read, int *less_privileged)
+{
+    struct {
+        struct nn_security_attributes header;
+        struct nn_security_attribute attribute;
+        WCHAR name[sizeof NN_LESS_PRIVILEGED_ATTRIBUTE / sizeof(WCHAR)];
+        ULONG64 value;
+    } buffer;
+    /* The first byte past the buffer, which no entry of a buffer of that
+     * size can lie at. */
+    void *outside = (BYTE *)&buffer + sizeof buffer;
+    size_t size = fault == FAULT_TRUNCATED ? sizeof(struct nn_security_attributes) - 1 : sizeof buffer;
+    memset(&buffer, 0, sizeof buffer);
+    memcpy(buffer.name, NN_LESS_PRIVILEGED_ATTRIBUTE, sizeof buffer.name);
+    buffer.header.version = (USHORT)version;
+    buffer.header.count = fault == FAULT_NO_ATTRIBUTES ? 0 : 1;
+    buffer.header.attributes = fault == FAULT_ARRAY_OUTSIDE ? outside : &buffer.attribute;
+    buffer.attribute.name.length = (USHORT)(sizeof buffer.name - sizeof(WCHAR));
+    buffer.attribute.name.capacity = (USHORT)sizeof buffer.name;
+    buffer.attribute.name.buffer = fault == FAULT_NAME_OUTSIDE ? outside : buffer.name;
+    buffer.attribute.type = NN_ATTRIBUTE_TYPE_UINT64;
+    buffer.attribute.flags = (ULONG)flags;
+    buffer.attribute.count = 1;
+    buffer.attribute.values = fault == FAULT_VALUES_OUTSIDE ? outside : &buffer.value;
+    buffer.value = value;
+    *read = nn_attributes_less_privileged(&buffer, size, less_privileged);
+    return 0;
+}
+
+/* The attribute that gives a process an AppContainer's security
+ * capabilities, the one that takes the package group every AppContainer
+ * holds from it, and the value that does so, for toolchains whose headers
+ * lack them. */
+#ifndef PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES
+#define PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES 0x00020009
+#endif
+#ifndef PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY
+#define PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY 0x0002000F
+#endif
+#ifndef PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT
+#define PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT 0x01
+#endif
+
+/* The profile an AppContainer needs to start a process in it, and the SID of
+ * one that has no profile: the exports of userenv.dll that make, remove and
+ * derive them. */
+typedef HRESULT(WINAPI *create_container_profile)(PCWSTR, PCWSTR, PCWSTR, PSID_AND_ATTRIBUTES, DWORD, PSID *);
+typedef HRESULT(WINAPI *delete_container_profile)(PCWSTR);
+typedef HRESULT(WINAPI *derive_container_sid)(PCWSTR, PSID *);
+
+struct container_calls {
+    HMODULE library;
+    create_container_profile create;
+    delete_container_profile remove;
+    derive_container_sid derive;
+};
+
+/* Load the calls, for release_container_calls: 0, or the error. */
+static unsigned long load_container_calls(struct container_calls *calls)
+{
+    unsigned long error;
+    calls->library = LoadLibraryExW(L"userenv.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (calls->library == NULL)
+        return GetLastError();
+    calls->create = (create_container_profile)(void (*)(void))GetProcAddress(calls->library, "CreateAppContainerProfile");
+    calls->remove = (delete_container_profile)(void (*)(void))GetProcAddress(calls->library, "DeleteAppContainerProfile");
+    calls->derive =
+        (derive_container_sid)(void (*)(void))GetProcAddress(calls->library, "DeriveAppContainerSidFromAppContainerName");
+    if (calls->create != NULL && calls->remove != NULL && calls->derive != NULL)
+        return 0;
+    error = GetLastError();
+    FreeLibrary(calls->library);
+    return error;
+}
+
+/* The SID of the capability that lets an AppContainer connect to the
+ * internet.  The container the check starts holds it, as a build's holds
+ * capabilities. */
+#define INTERNET_CLIENT_SID L"S-1-15-3-1"
+
+/* Start the command interpreter suspended in the AppContainer named NAME,
+ * opted out of ALL APPLICATION PACKAGES where LESS_PRIVILEGED is not 0, as
+ * the sandbox helper starts a builder, and say what nn_token_container
+ * answers of its token for that container, in *OWN, and for the container
+ * named OTHER_NAME, in *OTHER.  The process is ended.  A process of a
+ * container with no profile is not started, so the container has one while
+ * the process exists.  Answers 0, or the Win32 error that kept a question
+ * from being asked. */
+unsigned long nova_test_started_container_verdicts(const wchar_t *name, const wchar_t *other_name, int less_privileged,
+                                                   unsigned long *own, unsigned long *other)
+{
+    struct container_calls calls;
+    PSID container = NULL;
+    PSID another = NULL;
+    PSID internet = NULL;
+    SID_AND_ATTRIBUTES capability;
+    SECURITY_CAPABILITIES capabilities;
+    STARTUPINFOEXW startup;
+    PROCESS_INFORMATION child;
+    SIZE_T size = 0;
+    DWORD attributes = less_privileged ? 2 : 1;
+    DWORD opt_out = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
+    wchar_t directory[MAX_PATH];
+    wchar_t command[MAX_PATH + 16];
+    HANDLE token = NULL;
+    DWORD detail = 0;
+    HRESULT made;
+    int profiled = 0;
+    int started = 0;
+    unsigned long error = load_container_calls(&calls);
+    *own = 0;
+    *other = 0;
+    if (error != 0)
+        return error;
+    made = calls.create(name, name, name, NULL, 0, &container);
+    if (made == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS))
+        made = calls.derive(name, &container);
+    if (FAILED(made)) {
+        error = (unsigned long)made;
+    } else {
+        profiled = 1;
+        made = calls.derive(other_name, &another);
+        if (FAILED(made))
+            error = (unsigned long)made;
+    }
+    if (error == 0 && !ConvertStringSidToSidW(INTERNET_CLIENT_SID, &internet))
+        error = GetLastError();
+    if (error == 0 && GetSystemDirectoryW(directory, MAX_PATH) == 0)
+        error = GetLastError();
+    if (error == 0 && swprintf(command, sizeof command / sizeof command[0], L"\"%ls\\cmd.exe\"", directory) < 0)
+        error = ERROR_INSUFFICIENT_BUFFER;
+    capability.Sid = internet;
+    capability.Attributes = SE_GROUP_ENABLED;
+    memset(&capabilities, 0, sizeof capabilities);
+    capabilities.AppContainerSid = container;
+    capabilities.Capabilities = &capability;
+    capabilities.CapabilityCount = 1;
+    memset(&startup, 0, sizeof startup);
+    startup.StartupInfo.cb = sizeof startup;
+    if (error == 0) {
+        InitializeProcThreadAttributeList(NULL, attributes, 0, &size);
+        startup.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(size);
+        if (startup.lpAttributeList == NULL) {
+            error = ERROR_NOT_ENOUGH_MEMORY;
+        } else if (!InitializeProcThreadAttributeList(startup.lpAttributeList, attributes, 0, &size)) {
+            error = GetLastError();
+            free(startup.lpAttributeList);
+            startup.lpAttributeList = NULL;
+        } else if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                                              &capabilities, sizeof capabilities, NULL, NULL)) {
+            error = GetLastError();
+        } else if (less_privileged
+                   && !UpdateProcThreadAttribute(startup.lpAttributeList, 0,
+                                                 PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, &opt_out,
+                                                 sizeof opt_out, NULL, NULL)) {
+            error = GetLastError();
+        }
+    }
+    if (error == 0) {
+        if (!CreateProcessW(NULL, command, NULL, NULL, FALSE,
+                            CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, NULL, directory,
+                            &startup.StartupInfo, &child))
+            error = GetLastError();
+        else
+            started = 1;
+    }
+    if (started) {
+        if (!OpenProcessToken(child.hProcess, TOKEN_QUERY, &token)) {
+            error = GetLastError();
+        } else {
+            *own = (unsigned long)nn_token_container(token, container, &detail);
+            if (*own == NN_CONTAINER_UNREAD)
+                error = detail;
+            *other = (unsigned long)nn_token_container(token, another, &detail);
+            if (*other == NN_CONTAINER_UNREAD && error == 0)
+                error = detail;
+            CloseHandle(token);
+        }
+        TerminateProcess(child.hProcess, 1);
+        CloseHandle(child.hThread);
+        CloseHandle(child.hProcess);
+    }
+    if (startup.lpAttributeList != NULL) {
+        DeleteProcThreadAttributeList(startup.lpAttributeList);
+        free(startup.lpAttributeList);
+    }
+    if (profiled)
+        (void)calls.remove(name);
+    if (internet != NULL)
+        LocalFree(internet);
+    if (another != NULL)
+        FreeSid(another);
+    if (container != NULL)
+        FreeSid(container);
+    FreeLibrary(calls.library);
+    return error;
+}
+
+/* Append to the CAPACITY characters at TEXT, where *USED are taken, the
+ * entry of an access list that ACE is, after a space: "A:", the rights in
+ * hex, a colon and the entry's SID for an allow entry, the word LOGON, USER
+ * or CONTAINER where the SID is the one of that name and its string form
+ * where it is another; "T" and the type for an entry of any other kind. */
+static unsigned long append_entry(wchar_t *text, unsigned long capacity, size_t *used, const ACE_HEADER *ace,
+                                  PSID logon, PSID user, PSID container)
+{
+    const ACCESS_ALLOWED_ACE *allow = (const ACCESS_ALLOWED_ACE *)ace;
+    PSID sid = (PSID)&allow->SidStart;
+    wchar_t prefix[32];
+    unsigned long error;
+    int wrote;
+    if (ace->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+        wrote = swprintf(prefix, sizeof prefix / sizeof prefix[0], L" T%u", (unsigned)ace->AceType);
+        return wrote < 0 ? ERROR_INSUFFICIENT_BUFFER : append_text(text, capacity, used, prefix);
+    }
+    wrote = swprintf(prefix, sizeof prefix / sizeof prefix[0], L" A:%lx:", (unsigned long)allow->Mask);
+    if (wrote < 0)
+        return ERROR_INSUFFICIENT_BUFFER;
+    error = append_text(text, capacity, used, prefix);
+    if (error != 0)
+        return error;
+    if (EqualSid(sid, logon))
+        return append_text(text, capacity, used, L"LOGON");
+    if (EqualSid(sid, user))
+        return append_text(text, capacity, used, L"USER");
+    if (container != NULL && EqualSid(sid, container))
+        return append_text(text, capacity, used, L"CONTAINER");
+    return append_sid(text, capacity, used, L"", sid);
+}
+
+/* The entries of the access list of this process's window station, for 0,
+ * or of its thread's desktop, for anything else, as append_entry writes
+ * them, in the CAPACITY characters at TEXT, read through the handle the
+ * process was given, which holds the right to read it.  "NULL" says the
+ * list is absent, which grants every account everything. */
+unsigned long nova_test_user_object_entries(int which, wchar_t *text, unsigned long capacity)
+{
+    PSECURITY_DESCRIPTOR descriptor;
+    HANDLE token = NULL;
+    union {
+        TOKEN_GROUPS groups;
+        BYTE bytes[sizeof(TOKEN_GROUPS) + SECURITY_MAX_SID_SIZE];
+    } logon;
+    union {
+        TOKEN_USER user;
+        BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    } user;
+    union {
+        TOKEN_APPCONTAINER_INFORMATION information;
+        BYTE bytes[sizeof(TOKEN_APPCONTAINER_INFORMATION) + SECURITY_MAX_SID_SIZE];
+    } container;
+    PSID container_sid = NULL;
+    BOOL present = FALSE;
+    BOOL defaulted = FALSE;
+    ACL *acl = NULL;
+    DWORD size = 0;
+    DWORD contained = 0;
+    size_t used = 0;
+    unsigned long error;
+    WORD i;
+    if (capacity == 0)
+        return ERROR_INSUFFICIENT_BUFFER;
+    text[0] = L'\0';
+    error = user_object_dacl(user_object(which), &descriptor);
+    if (error != 0)
+        return error;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        error = GetLastError();
+    } else if (!GetTokenInformation(token, TokenLogonSid, &logon, sizeof logon, &size) || logon.groups.GroupCount != 1
+               || !GetTokenInformation(token, TokenUser, &user, sizeof user, &size)
+               || !GetTokenInformation(token, TokenIsAppContainer, &contained, sizeof contained, &size)) {
+        error = GetLastError();
+    } else if (contained != 0 && !GetTokenInformation(token, TokenAppContainerSid, &container, sizeof container, &size)) {
+        error = GetLastError();
+    } else if (!GetSecurityDescriptorDacl(descriptor, &present, &acl, &defaulted)) {
+        error = GetLastError();
+    } else if (!present || acl == NULL) {
+        error = append_text(text, capacity, &used, L"NULL");
+    } else {
+        if (contained != 0)
+            container_sid = container.information.TokenAppContainer;
+        for (i = 0; i < acl->AceCount && error == 0; i++) {
+            ACE_HEADER *ace = NULL;
+            if (!GetAce(acl, i, (void **)&ace))
+                error = GetLastError();
+            else
+                error = append_entry(text, capacity, &used, ace, logon.groups.Groups[0].Sid, user.user.User.Sid,
+                                     container_sid);
+        }
+    }
+    if (token != NULL)
+        CloseHandle(token);
+    LocalFree(descriptor);
+    return error;
+}
+
+/* The passwords the attempts below give, which are no account's. */
+#define WRONG_PASSWORD L"nova-nix-not-the-password-0"
+#define OTHER_WRONG_PASSWORD L"nova-nix-not-the-password-1"
+
+/* How many messages an NTLM exchange passes at most, and the room each
+ * message is given. */
+#define NTLM_ROUNDS 3
+#define NTLM_MESSAGE_BYTES 12288
+
+/* One side of an NTLM exchange: its credentials, its context once it has
+ * one, and the buffer of the message it sends. */
+struct ntlm_side {
+    CredHandle credentials;
+    CtxtHandle context;
+    int has_context;
+    BYTE *message;
+};
+
+/* Give the password WRONG_PASSWORD for the local account NAME through
+ * NTLM, as a network logon's authentication does, with this process as
+ * both the client and the server: the status the exchange ended with,
+ * SEC_E_LOGON_DENIED for a password the account was checked against. */
+static unsigned long ntlm_attempt(const wchar_t *name)
+{
+    SEC_WINNT_AUTH_IDENTITY_W identity;
+    struct ntlm_side client;
+    struct ntlm_side server;
+    TimeStamp expiry;
+    SECURITY_STATUS status;
+    SECURITY_STATUS client_status = SEC_I_CONTINUE_NEEDED;
+    unsigned long answered = 0;
+    ULONG attributes = 0;
+    int round;
+    memset(&client, 0, sizeof client);
+    memset(&server, 0, sizeof server);
+    memset(&identity, 0, sizeof identity);
+    identity.User = (unsigned short *)name;
+    identity.UserLength = (unsigned long)wcslen(name);
+    identity.Domain = (unsigned short *)L".";
+    identity.DomainLength = 1;
+    identity.Password = (unsigned short *)WRONG_PASSWORD;
+    identity.PasswordLength = (unsigned long)wcslen(WRONG_PASSWORD);
+    identity.Flags = SEC_WINNT_AUTH_IDENTITY_UNICODE;
+    status = AcquireCredentialsHandleW(NULL, (wchar_t *)L"NTLM", SECPKG_CRED_OUTBOUND, NULL, &identity, NULL, NULL,
+                                       &client.credentials, &expiry);
+    if (status != SEC_E_OK)
+        return (unsigned long)status;
+    status = AcquireCredentialsHandleW(NULL, (wchar_t *)L"NTLM", SECPKG_CRED_INBOUND, NULL, NULL, NULL, NULL,
+                                       &server.credentials, &expiry);
+    if (status != SEC_E_OK) {
+        FreeCredentialsHandle(&client.credentials);
+        return (unsigned long)status;
+    }
+    client.message = malloc(NTLM_MESSAGE_BYTES);
+    server.message = malloc(NTLM_MESSAGE_BYTES);
+    status = client.message == NULL || server.message == NULL ? SEC_E_INSUFFICIENT_MEMORY : SEC_I_CONTINUE_NEEDED;
+    for (round = 0; round < NTLM_ROUNDS && status == SEC_I_CONTINUE_NEEDED; round++) {
+        SecBuffer client_in;
+        SecBuffer client_out;
+        SecBuffer server_in;
+        SecBuffer server_out;
+        SecBufferDesc client_in_desc;
+        SecBufferDesc client_out_desc;
+        SecBufferDesc server_in_desc;
+        SecBufferDesc server_out_desc;
+        client_in.BufferType = SECBUFFER_TOKEN;
+        client_in.cbBuffer = answered;
+        client_in.pvBuffer = server.message;
+        client_out.BufferType = SECBUFFER_TOKEN;
+        client_out.cbBuffer = NTLM_MESSAGE_BYTES;
+        client_out.pvBuffer = client.message;
+        client_in_desc.ulVersion = SECBUFFER_VERSION;
+        client_in_desc.cBuffers = 1;
+        client_in_desc.pBuffers = &client_in;
+        client_out_desc.ulVersion = SECBUFFER_VERSION;
+        client_out_desc.cBuffers = 1;
+        client_out_desc.pBuffers = &client_out;
+        if (client_status != SEC_I_CONTINUE_NEEDED)
+            break;
+        client_status = InitializeSecurityContextW(&client.credentials, client.has_context ? &client.context : NULL,
+                                                   (wchar_t *)L"", ISC_REQ_CONNECTION, 0, SECURITY_NATIVE_DREP,
+                                                   round > 0 ? &client_in_desc : NULL, 0, &client.context,
+                                                   &client_out_desc, &attributes, &expiry);
+        if (client_status != SEC_E_OK && client_status != SEC_I_CONTINUE_NEEDED) {
+            status = client_status;
+            break;
+        }
+        client.has_context = 1;
+        server_in.BufferType = SECBUFFER_TOKEN;
+        server_in.cbBuffer = client_out.cbBuffer;
+        server_in.pvBuffer = client.message;
+        server_out.BufferType = SECBUFFER_TOKEN;
+        server_out.cbBuffer = NTLM_MESSAGE_BYTES;
+        server_out.pvBuffer = server.message;
+        server_in_desc.ulVersion = SECBUFFER_VERSION;
+        server_in_desc.cBuffers = 1;
+        server_in_desc.pBuffers = &server_in;
+        server_out_desc.ulVersion = SECBUFFER_VERSION;
+        server_out_desc.cBuffers = 1;
+        server_out_desc.pBuffers = &server_out;
+        status = AcceptSecurityContext(&server.credentials, server.has_context ? &server.context : NULL,
+                                       &server_in_desc, ASC_REQ_CONNECTION, SECURITY_NATIVE_DREP, &server.context,
+                                       &server_out_desc, &attributes, &expiry);
+        if (status == SEC_E_OK || status == SEC_I_CONTINUE_NEEDED)
+            server.has_context = 1;
+        answered = server_out.cbBuffer;
+    }
+    if (client.has_context)
+        DeleteSecurityContext(&client.context);
+    if (server.has_context)
+        DeleteSecurityContext(&server.context);
+    free(client.message);
+    free(server.message);
+    FreeCredentialsHandle(&client.credentials);
+    FreeCredentialsHandle(&server.credentials);
+    return (unsigned long)status;
+}
+
+/* Give a wrong password for the local account NAME in each way a process
+ * of another account has, each of which counts against the account's
+ * lockout threshold where it reaches the check of the password: a batch
+ * logon, a network logon, the Secondary Logon service, a change of the
+ * password and an NTLM exchange.  CODES, five of them, gets what each
+ * answered, in that order: a Win32 error for the first three, a
+ * NET_API_STATUS and a SECURITY_STATUS. */
+unsigned long nova_test_lockout(const wchar_t *name, unsigned long *codes)
+{
+    HANDLE token = NULL;
+    STARTUPINFOW startup;
+    PROCESS_INFORMATION process;
+    WCHAR command[] = L"cmd.exe /c exit 0";
+    if (LogonUserW(name, L".", WRONG_PASSWORD, LOGON32_LOGON_BATCH, LOGON32_PROVIDER_DEFAULT, &token)) {
+        codes[0] = 0;
+        CloseHandle(token);
+    } else {
+        codes[0] = GetLastError();
+    }
+    if (LogonUserW(name, L".", WRONG_PASSWORD, LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, &token)) {
+        codes[1] = 0;
+        CloseHandle(token);
+    } else {
+        codes[1] = GetLastError();
+    }
+    memset(&startup, 0, sizeof startup);
+    startup.cb = sizeof startup;
+    if (CreateProcessWithLogonW(name, L".", WRONG_PASSWORD, 0, NULL, command, CREATE_NO_WINDOW, NULL, NULL, &startup,
+                                &process)) {
+        codes[2] = 0;
+        TerminateProcess(process.hProcess, 1);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    } else {
+        codes[2] = GetLastError();
+    }
+    codes[3] = NetUserChangePassword(NULL, name, WRONG_PASSWORD, OTHER_WRONG_PASSWORD);
+    codes[4] = ntlm_attempt(name);
+    return 0;
+}
+
+/* Make the event NAME in the namespace of named objects this process opens,
+ * and keep its handle in *EVENT for the caller to close. */
+unsigned long nova_test_event_make(const wchar_t *name, void **event)
+{
+    *event = CreateEventW(NULL, TRUE, FALSE, name);
+    return *event == NULL ? GetLastError() : 0;
+}
+
+/* Make a manual-reset event NAME that has no access list, which grants
+ * every account and every container all access, and keep its handle in
+ * *EVENT: 0, or the error that kept it from being made. */
+unsigned long nova_test_event_make_open(const wchar_t *name, void **event)
+{
+    SECURITY_DESCRIPTOR descriptor;
+    SECURITY_ATTRIBUTES attributes;
+    *event = NULL;
+    if (!InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION)
+        || !SetSecurityDescriptorDacl(&descriptor, TRUE, NULL, FALSE))
+        return GetLastError();
+    attributes.nLength = sizeof attributes;
+    attributes.lpSecurityDescriptor = &descriptor;
+    attributes.bInheritHandle = FALSE;
+    *event = CreateEventW(&attributes, TRUE, FALSE, name);
+    return *event == NULL ? GetLastError() : 0;
+}
+
+/* Open the event NAME in the namespace of named objects this process opens,
+ * and close it again: 0, or the error that kept it from opening. */
+unsigned long nova_test_event_open(const wchar_t *name)
+{
+    HANDLE event = OpenEventW(SYNCHRONIZE, FALSE, name);
+    if (event == NULL)
+        return GetLastError();
+    CloseHandle(event);
+    return 0;
+}
+
 #else
+
+unsigned long nova_test_container_report(wchar_t *text, unsigned long capacity)
+{
+    if (capacity > 0)
+        text[0] = L'\0';
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_account_name(void)
+{
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_attributes_verdict(unsigned long version, unsigned long flags, unsigned long long value,
+                                           int fault, int *read, int *less_privileged)
+{
+    (void)version;
+    (void)flags;
+    (void)value;
+    (void)fault;
+    *read = 0;
+    *less_privileged = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_container_verdict(const wchar_t *container, unsigned long *verdict)
+{
+    (void)container;
+    *verdict = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_started_container_verdicts(const wchar_t *name, const wchar_t *other_name, int less_privileged,
+                                                   unsigned long *own, unsigned long *other)
+{
+    (void)name;
+    (void)other_name;
+    (void)less_privileged;
+    *own = 0;
+    *other = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_user_object_entries(int which, wchar_t *text, unsigned long capacity)
+{
+    (void)which;
+    if (capacity > 0)
+        text[0] = L'\0';
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_lockout(const wchar_t *name, unsigned long *codes)
+{
+    (void)name;
+    (void)codes;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_event_make(const wchar_t *name, void **event)
+{
+    (void)name;
+    *event = NULL;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_event_make_open(const wchar_t *name, void **event)
+{
+    (void)name;
+    *event = NULL;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_event_open(const wchar_t *name)
+{
+    (void)name;
+    return NOT_ON_WINDOWS;
+}
 
 unsigned long nova_test_secondary_logon(const wchar_t *command, unsigned long *pid)
 {
@@ -3360,9 +4207,15 @@ unsigned long nova_test_logon_id(unsigned long *high, unsigned long *low)
     return NOT_ON_WINDOWS;
 }
 
-unsigned long nova_test_open_station(const wchar_t *name)
+unsigned long nova_test_open_station(const wchar_t *name, unsigned long access)
 {
     (void)name;
+    (void)access;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_create_desktop(void)
+{
     return NOT_ON_WINDOWS;
 }
 
@@ -3404,6 +4257,23 @@ unsigned long nova_test_set_own_privilege(const wchar_t *name, int enabled)
 {
     (void)name;
     (void)enabled;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_start_privilege_luids(unsigned long long *assign, unsigned long long *quota)
+{
+    *assign = 0;
+    *quota = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_own_privileges(unsigned long long assign_luid, unsigned long long quota_luid, int *assign,
+                                       int *quota)
+{
+    (void)assign_luid;
+    (void)quota_luid;
+    *assign = -1;
+    *quota = -1;
     return NOT_ON_WINDOWS;
 }
 
@@ -3614,6 +4484,14 @@ unsigned long nova_test_node_delete_plain(const wchar_t *path, unsigned long acc
 {
     (void)path;
     (void)access;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_node_move_deleting(const wchar_t *path, const wchar_t *directory, const wchar_t *name)
+{
+    (void)path;
+    (void)directory;
+    (void)name;
     return NOT_ON_WINDOWS;
 }
 

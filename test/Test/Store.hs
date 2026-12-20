@@ -83,7 +83,8 @@ import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
 import Nix.ReferenceOrder (ReferenceCycle (..))
 import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), LockPlacement (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), UnusedLinks (..), acquirePathLock, addOutLinkRoot, addToStore, argumentRefusal, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockPlacement, lockedPathOf, locksDirName, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, narParseRefusal, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referenceCycleMessage, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, signRegistration, specificStillAliveMessage, stillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unnamedReferrerMessage, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
-import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, buildersGrantMessage, configFileDistrust, configNodeRefusals, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, inspectConfigEntry, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
+import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), HandoverLayout (..), ListingEdit (..), ListingWay (..), SlotIdentity (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, addContainerListing, appContainerSid, buildersGrantMessage, capabilitySid, changeContainerListing, configFileDistrust, configNodeRefusals, containerListedAbove, containerListedInside, containerListing, containerListingChanges, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, entryInherited, handoverLayout, inspectConfigEntry, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, removeContainerListing, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeCapability, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
+import qualified Nix.Store.Access as Access (sidText)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
 import Nix.Store.EntryName (NameRules (..), checkEntryName, checkLinkTarget)
@@ -2962,10 +2963,11 @@ testStoreAccessIO = do
       intendedEntries user access = case access of
         StoreAccess -> trustedEntries user <> [sddlEntry "0x1200a9" "S-1-5-32-545"]
         StateAccess -> trustedEntries user <> [sddlEntry "0x1200a9" "S-1-5-32-545"]
+        BuildsAccess -> trustedEntries user <> [sddlEntry "0x1200a9" "S-1-5-32-545"]
         RootAccess -> trustedEntries user <> [["A", "", "0x1200a9", "", "", "S-1-5-32-545"]]
         PoolAccess -> trustedEntries user
         OwnerAccess -> [sddlEntry "0x1f01ff" user]
-      everyAccess = [StoreAccess, StateAccess, RootAccess, PoolAccess, OwnerAccess]
+      everyAccess = [StoreAccess, StateAccess, BuildsAccess, RootAccess, PoolAccess, OwnerAccess]
       -- Every access renders the accepted SID as the trustee of exactly
       -- the entries it intends, and nothing else.
       rendersIntended user sid =
@@ -2995,6 +2997,8 @@ testStoreAccessIO = do
       -- FILE_ALL_ACCESS, and FILE_GENERIC_READ | FILE_GENERIC_EXECUTE.
       fullControl = 0x1F01FF
       readAndExecute = 0x1200A9
+      -- INHERITED_ACE, which an entry carries that it took from its parent.
+      inheritedAceFlag = 0x10 :: Word8
       localSystem = "S-1-5-18"
       -- OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, without
       -- INHERITED_ACE: passed down to what is made below, and not taken
@@ -3270,15 +3274,20 @@ testStoreAccessIO = do
           (sddlFor localSystem StoreAccess),
       runTest "a build directory's DACL is protected, with full control for the user alone, passed down" $
         assertEqual "SDDL" "D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)" (sddlFor someUser OwnerAccess),
-      runTest "a slot's build directory's DACL is protected, with full control for the service and the build's logon session and read control for OWNER RIGHTS, passed down, with the Low label passed down, and names no owner" $
-        assertEqual
-          "SDDL"
-          (Just "D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;OICI;0x1f01ff;;;S-1-5-5-0-1201)(A;OICI;0x20000;;;S-1-3-4)S:(ML;OICI;NW;;;LW)")
-          (slotDirSddl <$> sidFromText someUser <*> sidFromText "S-1-5-5-0-1201")
-          `andThen` assertEqual
-            "as SYSTEM"
-            (Just "D:P(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-5-0-1201)(A;OICI;0x20000;;;S-1-3-4)S:(ML;OICI;NW;;;LW)")
-            (slotDirSddl <$> sidFromText localSystem <*> sidFromText "S-1-5-5-0-1201"),
+      runTest "a slot's build directory's DACL is protected, with full control for the service, the build's logon session and its container where it has one, and read control for OWNER RIGHTS, passed down, with the Low label passed down, and names no owner" $
+        let slot container = SlotIdentity <$> sidFromText "S-1-5-21-1-2-3-1100" <*> sidFromText "S-1-5-5-0-1201" <*> traverse sidFromText container
+         in assertEqual
+              "SDDL"
+              (Just "D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;OICI;0x1f01ff;;;S-1-5-5-0-1201)(A;OICI;0x20000;;;S-1-3-4)S:(ML;OICI;NW;;;LW)")
+              (slotDirSddl <$> sidFromText someUser <*> slot Nothing)
+              `andThen` assertEqual
+                "as SYSTEM"
+                (Just "D:P(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-5-0-1201)(A;OICI;0x20000;;;S-1-3-4)S:(ML;OICI;NW;;;LW)")
+                (slotDirSddl <$> sidFromText localSystem <*> slot Nothing)
+              `andThen` assertEqual
+                "in a container"
+                (Just "D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;OICI;0x1f01ff;;;S-1-5-5-0-1201)(A;OICI;0x1f01ff;;;S-1-15-2-1-2-3-4-5-6-7)(A;OICI;0x20000;;;S-1-3-4)S:(ML;OICI;NW;;;LW)")
+                (slotDirSddl <$> sidFromText someUser <*> slot (Just "S-1-15-2-1-2-3-4-5-6-7")),
       runTest "a lock file's DACL is protected, with full control for the user, SYSTEM and Administrators alone, passing nothing down, and names SYSTEM once when nova-nix runs as SYSTEM" $
         assertEqual "SDDL" (Just "D:P(A;;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)") (trustedFileSddl <$> sidFromText someUser)
           `andThen` assertEqual "as SYSTEM" (Just "D:P(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)") (trustedFileSddl <$> sidFromText localSystem),
@@ -3297,19 +3306,19 @@ testStoreAccessIO = do
         let entries flags = [AllowEntry flags fullControl sid | Just sid <- map sidFromText [localSystem, administrators]] <> [AllowEntry flags readAndExecute sid | Just sid <- [sidFromText users]]
             ownerRightsEntry = [AllowEntry 0xB readAndExecute sid | Just sid <- [sidFromText "S-1-3-4"]]
          in assertEqual "the folder" (DirSecurity (sidFromText administrators) (Just (entries passedDown <> ownerRightsEntry))) systemConfigFolderSecurity,
-      runTest "with the build accounts' groups, a store directory's entries apply to it alone, and each group may only create entries in it" $
+      runTest "with the build accounts' groups, a store directory's entries apply to it alone, each group and the capability of the builds' containers may create entries in it and nothing else, and the capability may list it" $
         withBuilders $ \accounts ->
           assertEqual
             "SDDL"
-            "D:P(A;;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)(A;;0x1200a9;;;S-1-5-32-545)(A;;0x1000a6;;;S-1-5-21-1-2-3-1100)(A;;0x1000a6;;;S-1-5-21-1-2-3-1101)S:(ML;;NW;;;LW)"
+            "D:P(A;;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)(A;;0x1200a9;;;S-1-5-32-545)(A;;0x1000a6;;;S-1-5-21-1-2-3-1100)(A;;0x1000a6;;;S-1-5-21-1-2-3-1101)(A;;0x1000a6;;;S-1-15-3-1024-3078285395-60709427-1723996929-106848047-3045348684-3465852029-1662368167-1827777910)(A;;0x100081;;;S-1-15-3-1024-3078285395-60709427-1723996929-106848047-3045348684-3465852029-1662368167-1827777910)S:(ML;;NW;;;LW)"
             (accessSddl accounts StoreAccess),
       runTest "the Low label is on a store's directory alone, and only where there is a build accounts' group, and on no other directory" $
         withBuilders $ \accounts ->
           let labelled = T.isInfixOf "S:(ML;;NW;;;LW)"
-           in assertEqual "with the group" [True, False, False, False, False] [labelled (accessSddl accounts access) | access <- everyAccess]
+           in assertEqual "with the group" [True, False, False, False, False, False] [labelled (accessSddl accounts access) | access <- everyAccess]
                 `andThen` assertEqual
                   "without it"
-                  [False, False, False, False, False]
+                  [False, False, False, False, False, False]
                   [labelled (accessSddl accounts {saBuilders = []} access) | access <- everyAccess],
       -- A user's own store on a machine that has the group, because the
       -- service is installed, is as a single-user store's always is: no
@@ -3342,7 +3351,83 @@ testStoreAccessIO = do
         $ \accounts ->
           assertEqual "SDDL" (sddlFor someUser StoreAccess) (accessSddl accounts StateAccess)
             `andThen` assertEqual "SDDL" (sddlFor someUser StoreAccess) (sddlFor someUser StateAccess),
-      runTest "a registered path is the service's, with a protected DACL for the service, SYSTEM and Administrators, read and execute for Users and the build accounts' group, and read-control for its owner, passed down from a directory alone, and an empty system access list that takes any label away" $
+      runTest "the directory that holds the build directories is a state directory that, where there are build accounts' groups, the capability of the builds' containers may also list, itself alone" $
+        withBuilders $ \accounts ->
+          assertEqual "with the groups" (accessSddl accounts StateAccess <> "(A;;0x100081;;;" <> Access.sidText storeCapability <> ")") (accessSddl accounts BuildsAccess)
+            `andThen` assertEqual "without them" (accessSddl accounts StateAccess) (accessSddl accounts {saBuilders = []} BuildsAccess)
+            `andThen` assertEqual "the right is to list and read the attributes of the directory, and to wait on it" (0x1 .|. 0x80 .|. 0x100000) containerListing,
+      runTest "the directories that hold the right to list are the volume's root and each directory above the store's root, and inside it the root where it is not the store's directory, and the state directory" $
+        let listed store = (\layout -> (containerListedAbove layout, containerListedInside layout (hlStore layout <> "\\.nova-nix"))) <$> handoverLayout store
+         in assertEqual "the default store" (Just (["C:\\"], ["C:\\nix", "C:\\nix\\store\\.nova-nix"])) (listed "C:\\nix\\store")
+              `andThen` assertEqual "a store in a drive's root, which is its own root" (Just (["D:\\"], ["D:\\store\\.nova-nix"])) (listed "D:\\store")
+              `andThen` assertEqual "a store deeper than that" (Just (["E:\\", "E:\\a", "E:\\a\\b"], ["E:\\a\\b\\nix", "E:\\a\\b\\nix\\store\\.nova-nix"])) (listed "E:\\a\\b\\nix\\store"),
+      -- A descriptor with no owner, as the system writes one a list is
+      -- put back with, whose list is protected or not.
+      runTestM "the right to list is given to the builds' containers as one entry after the entries a list holds of its own and before the ones it inherited, once, and taken off again, which leaves the list as it was" $
+        let listedDescriptor protected entries =
+              let bytes = descriptorOf Nothing (Just (Just (aclOf entries)))
+               in if protected then setByte 3 (fromMaybe 0 (BS.indexMaybe bytes 3) .|. 0x10) bytes else bytes
+            listing = AllowEntry 0 0x100081 storeCapability
+            protectedIn bytes = maybe False (\control -> control .&. 0x10 /= 0) (BS.indexMaybe bytes 3)
+         in property $
+              QC.forAll ((,) <$> QC.resize 6 (QC.listOf genEntry) <*> QC.arbitrary) $ \(specs, protected) -> case traverse encodedEntry specs of
+                Nothing -> QC.counterexample "an entry is not encodable" False
+                Just encoded ->
+                  let before = listedDescriptor protected (map fst encoded)
+                      (explicit, inherited) = break (entryInherited . snd) encoded
+                   in case addContainerListing before of
+                        Right (ListingWritten after) ->
+                          QC.conjoin
+                            [ QC.counterexample "the entries" (parseSecurityDescriptor after QC.=== Just (DirSecurity Nothing (Just (map snd explicit <> [listing] <> map snd inherited)))),
+                              QC.counterexample "the protection" (protectedIn after QC.=== protected),
+                              QC.counterexample "giving it again" (addContainerListing after QC.=== Right ListingKept),
+                              QC.counterexample "taking it off" (removeContainerListing after QC.=== Right (ListingWritten before)),
+                              QC.counterexample "taking off what is not there" (removeContainerListing before QC.=== Right ListingKept)
+                            ]
+                        other -> QC.counterexample (show other) False,
+      runTest "an entry that lets the builds' containers list the directory is the right already given, and one that does not is not" $
+        fromMaybe (Fail "not a SID") $ do
+          capability <- sidBytes (Access.sidText storeCapability)
+          other <- sidBytes users
+          let entry flags mask sid = common 0x0 flags mask sid BS.empty
+              written entries = descriptorOf Nothing (Just (Just (aclOf entries)))
+              given entries = addContainerListing (written entries)
+              listing = entry 0x0 0x100081 capability
+              kept entries = Right ListingKept == given entries
+          pure $
+            assertEqual "the capability's own, applying to the directory" True (kept [entry 0x0 0x100081 capability])
+              `andThen` assertEqual "more than that, passed down too" True (kept [entry 0x3 0x1200A9 capability])
+              `andThen` assertEqual "less: no right to wait on it" False (kept [entry 0x0 0x81 capability])
+              `andThen` assertEqual "another account's" False (kept [entry 0x0 0x1200A9 other])
+              `andThen` assertEqual "an entry that only what the directory holds takes does not count, and the entry is added after it" (Right (ListingWritten (written [entry 0xB 0x1200A9 capability, listing]))) (given [entry 0xB 0x1200A9 capability])
+              `andThen` assertEqual "an inherited entry comes after it, as Windows orders a list" (Right (ListingWritten (written [entry 0x0 0x1200A9 other, listing, entry 0x10 0x1200A9 other, entry 0x1A 0x1200A9 capability]))) (given [entry 0x0 0x1200A9 other, entry 0x10 0x1200A9 other, entry 0x1A 0x1200A9 capability]),
+      runTest "taking the right to list off removes the entry that gives exactly that and no other of the capability's, and no entry of another account" $
+        fromMaybe (Fail "not a SID") $ do
+          capability <- sidBytes (Access.sidText storeCapability)
+          other <- sidBytes users
+          let entry flags mask sid = common 0x0 flags mask sid BS.empty
+              written entries = descriptorOf Nothing (Just (Just (aclOf entries)))
+              listing = entry 0x0 0x100081 capability
+              others = [entry 0x0 0x1200A9 other, entry 0x3 0x1200A9 capability, entry 0x0 0x1000A6 capability]
+          pure $
+            assertEqual "with the others around it" (Right (ListingWritten (written others))) (removeContainerListing (written (take 2 others <> [listing] <> drop 2 others)))
+              `andThen` assertEqual "twice over" (Right (ListingWritten (written others))) (removeContainerListing (written (listing : others <> [listing])))
+              `andThen` assertEqual "none" (Right ListingKept) (removeContainerListing (written others)),
+      runTest "the right to list is not given in a list that is none, which an entry would turn from a list that lets every account in into one that lets only the accounts it names, and not in bytes that are no descriptor" $
+        let refused = either (const True) (const False)
+         in assertEqual "no list" True (refused (addContainerListing (descriptorOf Nothing Nothing)))
+              `andThen` assertEqual "a null list" True (refused (addContainerListing (descriptorOf Nothing (Just Nothing))))
+              `andThen` assertEqual "and not taken off one" True (refused (removeContainerListing (descriptorOf Nothing Nothing)))
+              `andThen` assertEqual "no bytes" True (refused (addContainerListing BS.empty))
+              `andThen` assertEqual "a header alone" True (refused (addContainerListing (BS.take 12 fixture))),
+      runTestM "whatever bytes it is given, the right to list is given or refused and never fails" $
+        property $
+          QC.forAll (BS.pack <$> QC.resize 120 (QC.listOf QC.arbitrary)) $ \bytes ->
+            QC.conjoin
+              [ QC.property (either (const True) (const True) (addContainerListing bytes)),
+                QC.property (either (const True) (const True) (removeContainerListing bytes))
+              ],
+      runTest "a registered path is the service's, with a protected DACL for the service, SYSTEM and Administrators, read and execute for Users, the build accounts' group and the capability of the builds' containers, and read-control for its owner, passed down from a directory alone, and an empty system access list that takes any label away" $
         withBuilders $ \accounts ->
           assertEqual
             "single user"
@@ -3350,11 +3435,11 @@ testStoreAccessIO = do
             (validPathSddl accounts {saBuilders = []} ValidDirectory)
             `andThen` assertEqual
               "build accounts"
-              "O:S-1-5-21-1-2-3-1001D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)(A;OICI;0x1200a9;;;S-1-5-32-545)(A;OICI;0x1200a9;;;S-1-5-21-1-2-3-1100)(A;OICI;0x1200a9;;;S-1-5-21-1-2-3-1101)(A;OICI;0x20000;;;S-1-3-4)S:"
+              "O:S-1-5-21-1-2-3-1001D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1f01ff;;;S-1-5-32-544)(A;OICI;0x1200a9;;;S-1-5-32-545)(A;OICI;0x1200a9;;;S-1-5-21-1-2-3-1100)(A;OICI;0x1200a9;;;S-1-5-21-1-2-3-1101)(A;OICI;0x1200a9;;;S-1-15-3-1024-3078285395-60709427-1723996929-106848047-3045348684-3465852029-1662368167-1827777910)(A;OICI;0x20000;;;S-1-3-4)S:"
               (validPathSddl accounts ValidDirectory)
             `andThen` assertEqual
               "a file or a link, with no inheritance flags"
-              "O:S-1-5-21-1-2-3-1001D:P(A;;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)(A;;0x1200a9;;;S-1-5-32-545)(A;;0x1200a9;;;S-1-5-21-1-2-3-1100)(A;;0x1200a9;;;S-1-5-21-1-2-3-1101)(A;;0x20000;;;S-1-3-4)S:"
+              "O:S-1-5-21-1-2-3-1001D:P(A;;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)(A;;0x1200a9;;;S-1-5-32-545)(A;;0x1200a9;;;S-1-5-21-1-2-3-1100)(A;;0x1200a9;;;S-1-5-21-1-2-3-1101)(A;;0x1200a9;;;S-1-15-3-1024-3078285395-60709427-1723996929-106848047-3045348684-3465852029-1662368167-1827777910)(A;;0x20000;;;S-1-3-4)S:"
               (validPathSddl accounts ValidLeaf)
             `andThen` maybe
               (Fail "SYSTEM is not a SID")
@@ -3463,6 +3548,69 @@ testStoreAccessIO = do
           pure $
             assertEqual "protected before the open" (Just False) (daclProtected <$> before)
               `andThen` assertEqual "the DACL after the open" before after,
+      -- The right to list a directory goes into the list the directory
+      -- has, in place: the entries it had, in their order and with their
+      -- flags, are what is left when it is taken off again.
+      onWindows "the right to list is given to a directory in place, as one entry after the entries it holds itself and before those it inherits, once, and taken off again, which leaves its list as it was, one that inherits its list and one that is protected" $ \_ ->
+        fresh "listing" $ do
+          let inherited = scratch "listing" </> "inherited"
+              closed = scratch "listing" </> "closed"
+              listing = DaclEntry 0 0 0x100081 (Just (Access.sidText storeCapability))
+              inheritedEntry entry = deFlags entry .&. inheritedAceFlag /= 0
+              withListing reading =
+                let (itsOwn, inheritedFromAbove) = break inheritedEntry (daclEntries reading)
+                 in reading {daclEntries = itsOwn <> [listing] <> inheritedFromAbove}
+              through dir = do
+                before <- entryDacl dir
+                found <- containerListingChanges GivingListing [dir]
+                given <- changeContainerListing GivingListing [dir]
+                after <- entryDacl dir
+                foundAgain <- containerListingChanges GivingListing [dir]
+                givenAgain <- changeContainerListing GivingListing [dir]
+                kept <- entryDacl dir
+                heldFound <- containerListingChanges TakingListingOff [dir]
+                taken <- changeContainerListing TakingListingOff [dir]
+                restored <- entryDacl dir
+                pure $
+                  assertEqual (T.pack dir <> ": the directory is found to lack it") (Right [dir]) found
+                    `andThen` assertEqual (T.pack dir <> ": giving it") (Right ()) given
+                    `andThen` assertEqual (T.pack dir <> ": the list after, with the entry after the entries it holds itself and before those it inherits") (fmap withListing before) after
+                    `andThen` assertEqual (T.pack dir <> ": the directory is found to have it") (Right []) foundAgain
+                    `andThen` assertEqual (T.pack dir <> ": giving it again") (Right ()) givenAgain
+                    `andThen` assertEqual (T.pack dir <> ": giving it again changes nothing") after kept
+                    `andThen` assertEqual (T.pack dir <> ": it is found to be there to take off") (Right [dir]) heldFound
+                    `andThen` assertEqual (T.pack dir <> ": taking it off") (Right ()) taken
+                    `andThen` assertEqual (T.pack dir <> ": the list as it was") before restored
+          createDirectoryIfMissing True inherited
+          createDirectoryWith RootAccess closed
+          first <- through inherited
+          second <- through closed
+          pure (first `andThen` second),
+      onWindows "the right to list is refused for a node that is no directory and for a link, not given where an install made the directory and it is gone, and counts for nothing where a directory is not there" $ \_ ->
+        fresh "listing-refused" $ do
+          let file = scratch "listing-refused" </> "file"
+              target = scratch "listing-refused" </> "target"
+              link = scratch "listing-refused" </> "link"
+              missing = scratch "listing-refused" </> "missing"
+              refusedNaming path = either (path `isInfixOf`) (const False)
+          createDirectoryIfMissing True target
+          BS.writeFile file "not a directory"
+          targetBefore <- entryDacl target
+          onFile <- changeContainerListing GivingListing [file]
+          onLink <- withJunction link target (changeContainerListing GivingListing [link])
+          foundMissing <- containerListingChanges GivingListing [missing]
+          givingMissing <- changeContainerListing GivingListing [missing]
+          takingMissing <- changeContainerListing TakingListingOff [missing]
+          foundTaking <- containerListingChanges TakingListingOff [missing]
+          targetAfter <- entryDacl target
+          pure $
+            assertEqual "a file" True (refusedNaming file onFile)
+              `andThen` assertEqual "a link" True (refusedNaming link onLink)
+              `andThen` assertEqual "the directory a link leads to is as it was" targetBefore targetAfter
+              `andThen` assertEqual "a directory that is not there is not among those to change" (Right []) foundMissing
+              `andThen` assertEqual "and where an install made it, its being gone is a failure naming it" True (refusedNaming missing givingMissing)
+              `andThen` assertEqual "taking it off a directory that is not there is no change" (Right ()) takingMissing
+              `andThen` assertEqual "and none is found to take it off" (Right []) foundTaking,
       runTest "the directories down to a store are those below its volume root, outermost first, the store's made with StoreAccess and its parents with RootAccess" $
         assertEqual "the default store" [("C:\\nix", RootAccess), ("C:\\nix\\store", StoreAccess)] (storeDirectories "C:\\nix\\store")
           `andThen` assertEqual
@@ -3705,22 +3853,29 @@ testStoreAccessIO = do
             assertEqual "the group's entry is what a single-user store is refused for" (Just (WritableBy group)) (securityDistrust (singleUser user) StoreAccess security)
               `andThen` assertEqual "where the store has build accounts it is trusted" Nothing (securityDistrust (StoreAccounts user [group]) StoreAccess security)
               `andThen` assertEqual "the message names the entry and the command that removes it, and keeps the directory" True (all (`isInfixOf` message) ["nixfod", groupText, "icacls \"C:\\nix\\store\" /remove:g *" <> groupText] && not ("aside" `isInfixOf` message)),
-      runTest "a store's directory lacks the build accounts' group's create grant where no entry that applies to the directory gives it the right to add files and subdirectories, and the Low label where it has none" $
+      runTest "a store's directory lacks the build accounts' group's create grant, and the containers', where no entry that applies to the directory gives it the right to add files and subdirectories, and the Low label where it has none" $
         fromMaybe (Fail "not a SID") $
           do
             group <- sidFromText buildersGroup
             other <- sidFromText someUser
             let lacking entries = storeLacks group (DirSecurity (Just other) entries)
-                grant flags rights = Just [AllowEntry 0 0x1F01FF other, AllowEntry flags rights group]
+                containers = AllowEntry 0 0x1200A6 storeCapability
+                grant flags rights = Just [AllowEntry 0 0x1F01FF other, AllowEntry flags rights group, containers]
                 handed = grant 0 0x1200A6
             pure $
               assertEqual "a store handed to the service lacks nothing" [] (lacking handed True)
                 `andThen` assertEqual "no label" [LacksLowLabel] (lacking handed False)
-                `andThen` assertEqual "no entry for the group" [LacksCreateGrant] (lacking (Just [AllowEntry 0 0x1F01FF other]) True)
-                `andThen` assertEqual "no DACL" [LacksCreateGrant, LacksLowLabel] (lacking Nothing False)
+                `andThen` assertEqual "no entry for the group" [LacksCreateGrant] (lacking (Just [AllowEntry 0 0x1F01FF other, containers]) True)
+                `andThen` assertEqual "no entry for the containers, as an install of an earlier release leaves it" [LacksContainerGrant] (lacking (Just [AllowEntry 0 0x1F01FF other, AllowEntry 0 0x1200A6 group]) True)
+                `andThen` assertEqual "no DACL" [LacksCreateGrant, LacksContainerGrant, LacksLowLabel] (lacking Nothing False)
                 `andThen` assertEqual "an entry that applies only to what the directory holds" [LacksCreateGrant] (lacking (grant 0x8 0x1200A6) True)
                 `andThen` assertEqual "an entry without the right to add a subdirectory" [LacksCreateGrant] (lacking (grant 0 0x2) True)
-                `andThen` assertEqual "an entry for another account" [LacksCreateGrant] (lacking (Just [AllowEntry 0 0x1200A6 other]) True),
+                `andThen` assertEqual "an entry for another account" [LacksCreateGrant] (lacking (Just [AllowEntry 0 0x1200A6 other, containers]) True),
+      runTest "the SIDs Windows derives for a capability's name and an AppContainer's name are its own: registryRead's and lpacCom's as Windows gives them, and an AppContainer's as Windows gave one in a measurement" $
+        assertEqual "registryRead" (sidFromText "S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681") (Just (capabilitySid "registryRead"))
+          `andThen` assertEqual "lpacCom" (sidFromText "S-1-15-3-1024-2405443489-874036122-4286035555-1823921565-1746547431-2453885448-3625952902-991631256") (Just (capabilitySid "lpacCom"))
+          `andThen` assertEqual "a capability's name in any case" (capabilitySid "registryRead") (capabilitySid "REGISTRYREAD")
+          `andThen` assertEqual "an AppContainer" (sidFromText "S-1-15-2-1116071899-836887948-1837292738-980598596-36666752-2741392614-3270908462") (Just (appContainerSid "lpx-00b2bfb4000022b8")),
       runTest
         "the refusal of a build in a store that lacks what a service is handed names the store and each thing it lacks"
         $ let message = storeSlotsMessage "C:\\nix\\store" [LacksCreateGrant, LacksLowLabel]

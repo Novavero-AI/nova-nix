@@ -31,6 +31,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), Member (..), ProcessPrivilege (..), UserDatabase (..), acquireBuildUser, buildUsersFor, changeNotifyPrivilege, checkLogonSid, classifyPrivileges, defaultBuildUsersGroup, fixedOutputUsers, peerInBuildUsersGroup, poolMembers, privilegesBeyondChangeNotify, skippingPassedOver, userPoolDir, waitingForBuildUserMessage, withBuildUser, worldWritableMessage)
 import Nix.Builder.Quarantine (quarantineFileName, slotSetAside)
+import Nix.Builder.Sandbox (SlotContainment (Uncontained))
 import Nix.Daemon.BuildAccounts (AccountPool (..), Slot (..), parseSlotName)
 import Nix.Store.Access (Sid, sidFromText, sidText)
 import qualified System.Directory as Dir
@@ -413,7 +414,7 @@ testBuildUsersUnprivilegedIO = do
               _ -> pure (Fail "the tests' SIDs do not read as SIDs"),
           runTestM "a process that is not root takes no build user, and makes no pool, whatever privilege it named" $ do
             removePathForcibly scratch
-            taken <- withBuildUser testLogger (buildUsersFor RunsAsRoot pool "nixbld") "/nix/store/x.drv" (const Nothing) (\_ -> pure ())
+            taken <- withBuildUser testLogger (buildUsersFor RunsAsRoot pool "nixbld") Uncontained "/nix/store/x.drv" (const Nothing) (\_ -> pure ())
             made <- doesDirectoryExist pool
             pure $ case taken of
               Left message ->

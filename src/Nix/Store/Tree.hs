@@ -32,6 +32,8 @@ module Nix.Store.Tree
     clearTreeCounting,
     clearTreeTo,
     moveTree,
+    emptyLeftover,
+    emptyLeftoverWith,
     occupied,
     ownedTree,
     placeFile,
@@ -52,13 +54,18 @@ import System.FilePath (takeFileName, (</>))
 
 #if defined(mingw32_HOST_OS)
 
+import Control.Exception (SomeAsyncException (..), SomeException, fromException, try)
 import Data.Bits ((.|.))
+import Data.Foldable (traverse_)
+import qualified Data.Text.Encoding as TE
+import Nix.Logger (logError)
 import Nix.Store.Access (ValidNode (..), daclProtected, withValidPathDescriptors)
 import Nix.Store.DB (metaDirName)
 import Nix.Store.Node (accessReadAttributes, accessReadControl, accessWriteDac, accessWriteOwner, nodeSecurity, setNodeSecurity)
 import Nix.Store.NodeTree (Held (..), Refused (..), keepsNodeFile, moveNodeTree, nodeThere, ownedNodeTree, removeNodeTree, removeNodeTreeCounting, replaceNodeFile, walkNodeTreeFrom, writeNodeFile)
 import Nix.Store.TreeWalk (Facts (..), Order (EntriesFirst), TreeKind (..))
 import System.FilePath (takeDirectory)
+import System.IO.Error (isDoesNotExistError)
 
 #else
 
@@ -153,6 +160,26 @@ clearingTo logger origin asideDirectory path removal moved = removal `catch` set
 -- failure is an 'IOException'.
 moveTree :: FilePath -> FilePath -> IO ()
 
+-- | Remove what 'clearTree' moved aside in the store directory given, each
+-- entry of its leftover directory through 'removeTree'.  An entry whose
+-- removal fails, one a build closed to the service or another process holds
+-- open, stays where it is, and a warning names it and says why; a leftover
+-- directory that cannot be listed stays as it is, and a warning names the
+-- directory.  A failure that is no I\/O failure is a defect, which an error
+-- names; it ends the removal of its entry and no other, and one that ends
+-- the call is an error too, so that nothing but an asynchronous exception,
+-- which an interrupt of the thread that runs this is, leaves it.  Nothing is
+-- moved aside elsewhere than on Windows, so there nothing is done.  Each
+-- removal that meets a held node waits for it at most
+-- 'Nix.Store.TreeWalk.heldNodeWaitSeconds', so the call is for a thread of
+-- its own.
+emptyLeftover :: Logger -> FilePath -> IO ()
+emptyLeftover = emptyLeftoverWith removeTree
+
+-- | 'emptyLeftover' with the removal of each entry given, the path of the
+-- entry being what it is called with.
+emptyLeftoverWith :: (FilePath -> IO ()) -> Logger -> FilePath -> IO ()
+
 -- | Whether anything is at the path.  On Windows a link there counts, as
 -- the node it is, whether or not it leads anywhere, and a node the service
 -- cannot open is there; elsewhere it is 'Dir.doesPathExist', which reads a
@@ -219,7 +246,32 @@ clearTreeCounting logger path = clearingTo logger "" (leftoverDirectory path) pa
 -- | The directory 'leftoverDirName' in the state directory of the store
 -- directory the path is in, which only the service can write.
 leftoverDirectory :: FilePath -> FilePath
-leftoverDirectory path = takeDirectory path </> metaDirName </> leftoverDirName
+leftoverDirectory = leftoverIn . takeDirectory
+
+-- | The leftover directory of the store directory given.
+leftoverIn :: FilePath -> FilePath
+leftoverIn storeDir = storeDir </> metaDirName </> leftoverDirName
+
+emptyLeftoverWith removal logger storeDir =
+  defective "emptying the leftover directory" $
+    try (Dir.listDirectory aside) >>= either unlisted (traverse_ (remove . (aside </>)))
+  where
+    aside = leftoverIn storeDir
+    unlisted (failure :: IOException)
+      | isDoesNotExistError failure = pure ()
+      | otherwise = logWarning logger ("cannot list the leftover directory '" <> T.pack aside <> "' (" <> T.pack (displayException failure) <> "); what it holds stays there")
+    remove entry =
+      defective ("removing '" <> T.pack entry <> "' from the leftover directory") $
+        removal entry `catch` \(failure :: IOException) ->
+          logWarning logger ("cannot remove '" <> T.pack entry <> "' from the leftover directory (" <> T.pack (displayException failure) <> "); it stays there")
+    -- A failure of the action that is no I/O failure and no asynchronous
+    -- exception is a defect: it is said as an error naming what the call was
+    -- doing, and the call goes on from there.  An asynchronous exception is
+    -- an interrupt of the thread, which must reach it.
+    defective doing action =
+      action `catch` \(failure :: SomeException) -> case fromException failure of
+        Just (SomeAsyncException _) -> throwIO failure
+        Nothing -> logError logger (TE.encodeUtf8 (doing <> " failed: " <> T.pack (displayException failure)))
 
 -- | The name of the directory in the state directory that holds what
 -- 'clearTree' moves aside.
@@ -263,6 +315,8 @@ openKeptTree root = withValidPathDescriptors $ \descriptorFor ->
 #else
 
 removeTree = void . removePosixTree
+
+emptyLeftoverWith _ _ _ = pure ()
 
 removeTreeCounting = removePosixTree
 

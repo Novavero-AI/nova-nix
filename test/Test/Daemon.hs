@@ -49,7 +49,7 @@ import Data.Int (Int64)
 import Data.List (isPrefixOf, isSuffixOf, sort)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -58,10 +58,10 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word32, Word64, Word8)
 import qualified Database.SQLite.Simple as SQL
 import Foreign.C.Types (CInt (..))
-import Nix.Builder (BuildConfig (..), BuilderAdmission (..), BuilderRefusal (..))
+import Nix.Builder (BuildConfig (..), BuilderAdmission (..), BuilderRefusal (..), builderRefusalFor, defaultBuildConfig)
 import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), ProcessPrivilege (..), buildUsersFor, defaultBuildUsersGroup)
 import Nix.Builder.Protection (NewPrivileges (..), SyscallFilter (..))
-import Nix.Builder.Sandbox (SandboxConfig (..), SandboxMode (..))
+import Nix.Builder.Sandbox (ClientTrust (..), SandboxConfig (..), SandboxMode (..))
 import Nix.Builder.Settings (MachineDefaults (..), UserPool (..), settingsBuildConfig)
 import Nix.Builder.Timeout (BuildTimeouts (..))
 import Nix.CacheDirectory (cacheInfoFileName, cacheInfoText, directoryUrl)
@@ -70,7 +70,7 @@ import qualified Nix.Daemon.Auth as Auth
 import qualified Nix.Daemon.Client as Client
 import qualified Nix.Daemon.Connection as Conn
 import qualified Nix.Daemon.Listen as Listen
-import Nix.Daemon.LocalStore (ServedStore, builderAdmission, newServedStore, serveLocal)
+import Nix.Daemon.LocalStore (ServedStore, builderAdmission, clientTrust, newServedStore, serveLocal)
 import qualified Nix.Daemon.Ops as Ops
 import qualified Nix.Daemon.Protocol as Proto
 import qualified Nix.Daemon.Wire as Wire
@@ -2856,9 +2856,9 @@ testDaemonBuilds = withTestShell $ \shell -> do
               link = "SeCreateSymbolicLinkPrivilege"
               others = ["SeImpersonatePrivilege", "SeDebugPrivilege", "SeBackupPrivilege", "SeRestorePrivilege", "SeTakeOwnershipPrivilege", "SeLoadDriverPrivilege", "SeTcbPrivilege", "SeCreateTokenPrivilege"]
            in allFailures
-                ( [ assertEqual ("holding both, the group " <> T.pack (show group)) Ops.OnlyTrustedRunInSlots (accountOf [notify, assign, quota] group)
-                      `andThen` assertEqual ("holding both and another, the group " <> T.pack (show group)) Ops.OnlyTrustedRunInSlots (accountOf [quota, "SeImpersonatePrivilege", assign, notify] group)
-                      `andThen` assertEqual ("holding both and the privilege that creates a symbolic link, as the registration an install makes leaves it, the group " <> T.pack (show group)) Ops.OnlyTrustedRunInSlots (accountOf [notify, assign, quota, link] group)
+                ( [ assertEqual ("holding both, the group " <> T.pack (show group)) Ops.RunsInSlots (accountOf [notify, assign, quota] group)
+                      `andThen` assertEqual ("holding both and another, the group " <> T.pack (show group)) Ops.RunsInSlots (accountOf [quota, "SeImpersonatePrivilege", assign, notify] group)
+                      `andThen` assertEqual ("holding both and the privilege that creates a symbolic link, as the registration an install makes leaves it, the group " <> T.pack (show group)) Ops.RunsInSlots (accountOf [notify, assign, quota, link] group)
                       `andThen` assertEqual ("holding the privilege that creates a symbolic link and neither that starts a build, the group " <> T.pack (show group)) (Ops.NoProgramsRun [link]) (accountOf [notify, link] group)
                       `andThen` assertEqual ("holding the first alone, the group " <> T.pack (show group)) (Ops.NoProgramsRun [assign]) (accountOf [notify, assign] group)
                       `andThen` assertEqual ("holding the second alone and another, the group " <> T.pack (show group)) (Ops.NoProgramsRun [quota, "SeDebugPrivilege"]) (accountOf [notify, quota, "SeDebugPrivilege"] group)
@@ -2877,16 +2877,25 @@ testDaemonBuilds = withTestShell $ \shell -> do
         -- service that builds only as build accounts has a program run: the
         -- daemon's configuration names the group, since a client's setting of
         -- it is never applied on Windows.
-        runTest "a service that builds only in build slots has a program run for a client it trusts where the connection's settings name build users, and none where they name none, and refuses a client it does not trust either way" $
+        runTest "a service that builds only in build slots has a program run for any client it admits where the connection's settings name build users, refusing a client it does not trust only a builtin that decodes what it supplies, and none where they name none" $
           let slots = buildUsersFor CanStartAsAccount "pool" "nixbld"
-              admitted users trust = builderAdmission Ops.OnlyTrustedRunInSlots trust users
+              admitted users trust = builderAdmission Ops.RunsInSlots trust users
               reasonOf admission = case admission of
                 ProgramsRefused refusal -> Just (brReason refusal)
                 _ -> Nothing
+              program = mkTestBuildDrv "sh" builtPath "echo built > $out"
+              unpacking = builtinDerivation "sh" "builtin:unpack" []
+              fetching = builtinDerivation "sh" "builtin:fetchurl" []
+              refusalOf admission = builderRefusalFor (defaultBuildConfig defaultStoreDir) {bcBuilderAdmission = admission}
            in assertEqual "build users named, a client it trusts" BuildersAdmitted (admitted slots Proto.Trusted)
                 `andThen` assertEqual "no build users, a client it trusts, the setting is named" (Just True) (("'build-users-group'" `T.isInfixOf`) <$> reasonOf (admitted NoBuildUsers Proto.Trusted))
-                `andThen` assertEqual "build users named, a client it does not trust" (builderAdmission Ops.OnlyTrustedRunBuilders Proto.NotTrusted slots) (admitted slots Proto.NotTrusted)
+                `andThen` assertEqual "build users named, a client it does not trust: a program runs" Nothing (refusalOf (admitted slots Proto.NotTrusted) program)
+                `andThen` assertEqual "build users named, a client it does not trust: a builtin that decodes nothing it supplies runs" Nothing (refusalOf (admitted slots Proto.NotTrusted) fetching)
+                `andThen` assertEqual "build users named, a client it does not trust: a builtin that unpacks what it supplies is refused" True (isJust (refusalOf (admitted slots Proto.NotTrusted) unpacking))
                 `andThen` assertEqual "no build users, a client it does not trust" (builderAdmission Ops.OnlyTrustedRunBuilders Proto.NotTrusted NoBuildUsers) (admitted NoBuildUsers Proto.NotTrusted),
+        runTest "a client the daemon trusts is a trusted client of the sandbox, and one it does not trust is not" $
+          assertEqual "trusted" TrustedClient (clientTrust Proto.Trusted)
+            `andThen` assertEqual "not trusted" UntrustedClient (clientTrust Proto.NotTrusted),
         runTestM "a service that must not run a program as its own account refuses a client it trusts a build that would run a program, in words that name how to put that right, and runs a builtin that decodes nothing a client supplies, and refuses a client it does not trust as a daemon does that lets only a trusted client have builders run" $ do
           let serving account trust drv check = withBuildableFor trust account buildableConfig drv $ \store serve -> do
                 (_, reply) <- serve [buildRequest 46 normalMode]
@@ -2914,7 +2923,7 @@ testDaemonBuilds = withTestShell $ \shell -> do
               accounts =
                 [ (Ops.NoProgramsRun [], ["nova-nix daemon install", "the daemon's administrator"], ["build-users-group", "SeChangeNotifyPrivilege"]),
                   (Ops.NoProgramsRun ["SeImpersonatePrivilege", "SeDebugPrivilege"], ["nova-nix daemon install", "the daemon's administrator", "holds SeImpersonatePrivilege, SeDebugPrivilege besides SeChangeNotifyPrivilege"], ["build-users-group"]),
-                  (Ops.OnlyTrustedRunInSlots, ["builds only as build accounts", "'build-users-group'", "the daemon's administrator"], [])
+                  (Ops.RunsInSlots, ["builds only as build accounts", "'build-users-group'", "the daemon's administrator"], [])
                 ]
           results <-
             traverse

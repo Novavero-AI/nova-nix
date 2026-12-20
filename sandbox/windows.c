@@ -24,6 +24,17 @@
  * one console host it starts is the pseudoconsole's, which serves the
  * builder, and it starts with both disabled.
  *
+ * A plan that names a container hands the helper a token of that less
+ * privileged AppContainer, which the service made from the slot's logon:
+ * the helper checks that the token is of an AppContainer whose SID is the
+ * plan's, and starts the builder opted out of ALL APPLICATION PACKAGES,
+ * which is what makes the container a less privileged one, so that only
+ * what grants the container's own SID, one of its capabilities or ALL
+ * RESTRICTED APPLICATION PACKAGES lets the build in, on top of what the
+ * slot's account may.  A plan that names none takes a token of no
+ * AppContainer, which the helper checks too, so that a build never runs in
+ * a container it was not planned in, or outside one it was.
+ *
  * The helper holds those privileges, so once it runs it loads libraries
  * only from System32 and its own folder (backend_init), and it starts in its
  * own folder, not in the build directory the slot owns.  The libraries it
@@ -35,31 +46,47 @@
  * names.
  *
  * The builder starts with an empty window station and desktop name, which
- * puts it on the window station Windows makes for its token's logon
- * session and that station's default desktop: a station of that logon
- * alone.  The helper makes none, since a service running as a virtual
- * account may not name a window station, and the service's own is not the
- * slot's to open.
+ * puts it on the window station Windows makes for its token's logon session
+ * and that station's default desktop.  A process that loads user32 or gdi32
+ * connects to its window station, and Windows checks each connection but
+ * the one that makes the station against the access lists of the station
+ * and of the desktop.  The lists it makes grant the logon's account and
+ * Administrators and never a container, so in a container every process of
+ * the build but the one that makes the station would end with 0xC0000142
+ * when it loaded either library.  For a container the helper therefore
+ * makes the station and its default desktop itself, before the builder
+ * starts and before it starts any thread, impersonating the container's
+ * token, whose logon the station is named for.  The lists grant the logon
+ * and the container the rights a connection takes and nothing else, and
+ * are labelled Low.  Once the desktop is made the helper takes the right to
+ * make a desktop from the logon's and the container's entries, so that no
+ * process of the build can make one, and it holds both objects until after
+ * the build.  Windows gives the owner of an object the right to read and
+ * change its list unless the list has an OWNER RIGHTS entry, so the desktop's
+ * list and the list the station ends with grant OWNER RIGHTS the right to
+ * read the list and no other.  The list the station is made with has no such
+ * entry: the helper's own handle to the station is made with the right to
+ * change the list, which it takes from that ownership, and narrowing the
+ * list needs it.  A build in no container takes the station Windows makes,
+ * which its account may connect to.
  *
  * CreateProcessAsUserW opens the builder's image with the access of the
  * thread that calls it, not of the token it starts the builder with.  So
- * the helper calls it impersonating the slot, and reverts after, so that
- * a derivation cannot have the slot run an image only the service may
- * read.  The service holds no SeImpersonatePrivilege: Windows lets a
- * process impersonate a token that a logon it made itself gave, in the
- * logon session it runs in, and where it does not the build fails at the
- * step "impersonate".
+ * the helper calls it impersonating the token it was given, the slot's or
+ * its container's, and reverts after, so that a derivation cannot have the
+ * build run an image only the service may read.  The service holds no
+ * SeImpersonatePrivilege: Windows lets a process impersonate a token that a
+ * logon it made itself gave, in the logon session it runs in, and where it
+ * does not the build fails at the step "impersonate".
  *
- * A process started with a console of its own, as libiberty starts gcc's
- * subprograms when gcc has none, fails to start under a build account's
- * token, where one sharing a console its parent owns starts.  So the
- * builder is attached to a pseudoconsole the helper owns, which what it
- * starts shares.  The pseudoconsole's output is the console's screen as
- * terminal sequences, not the build log, so a thread of the helper's
- * reads it and drops it, which also keeps the console from waiting on a
- * full pipe.  The build log is the builder's standard output and
- * standard error, the helper's own standard error, as on Linux, and its
- * standard input is NUL; those two handles are all it inherits.
+ * The builder is attached to a pseudoconsole the helper owns, which what it
+ * starts shares unless it asks for a console of its own.  The
+ * pseudoconsole's output is the console's screen as terminal sequences, not
+ * the build log, so a thread of the helper's reads it and drops it, which
+ * also keeps the console from waiting on a full pipe.  The build log is the
+ * builder's standard output and standard error, the helper's own standard
+ * error, as on Linux, and its standard input is NUL; those two handles are
+ * all it inherits.
  *
  * The builder starts suspended, is assigned to the build's job and is
  * then resumed, so no process it starts runs outside the job.  The job
@@ -128,9 +155,11 @@
 #include <wchar.h>
 
 #include <windows.h>
+#include <aclapi.h>
 #include <sddl.h>
 
 #include "backend.h"
+#include "nn_container_token.h"
 #include "nn_sweep.h"
 #include "plan.h"
 
@@ -149,8 +178,10 @@
 #define DRAIN_READ_BYTES 4096
 
 /* The attributes the builder starts with: its handle list and its
- * pseudoconsole. */
+ * pseudoconsole, and, in a container, the opt-out of ALL APPLICATION
+ * PACKAGES. */
 #define START_ATTRIBUTE_COUNT 2
+#define CONTAINED_ATTRIBUTE_COUNT 3
 
 /* How long a sweep of the slot's processes may take, in all, to end those
  * it finds and come to a listing that finds none still running. */
@@ -158,6 +189,35 @@
 
 /* The Win32 error a sweep that outlasts its wait is reported with. */
 #define SWEEP_TIMEOUT_ERROR ERROR_TIMEOUT
+
+/* The name of the desktop a container's build runs on, the one a process
+ * started with an empty desktop name is put on. */
+#define DEFAULT_DESKTOP_NAME L"Default"
+
+/* The rights a window station and a desktop grant for a connection: the set
+ * with which the processes tried start, programs that load user32 and
+ * shell32 and the command interpreter.  Which right each of them is needed
+ * for has not been tried one by one.  The station's: READ_CONTROL reads
+ * its access list, WINSTA_READATTRIBUTES its attributes,
+ * WINSTA_ACCESSCLIPBOARD the clipboard and WINSTA_ACCESSGLOBALATOMS its
+ * atom table.  The desktop's: READ_CONTROL reads its access list,
+ * DESKTOP_READOBJECTS reads what is on it, DESKTOP_CREATEWINDOW and
+ * DESKTOP_CREATEMENU make windows and menus, DESKTOP_ENUMERATE lists its
+ * windows and DESKTOP_WRITEOBJECTS changes what is on it. */
+#define STATION_CONNECT_RIGHTS \
+    (READ_CONTROL | WINSTA_READATTRIBUTES | WINSTA_ACCESSCLIPBOARD | WINSTA_ACCESSGLOBALATOMS)
+#define DESKTOP_CONNECT_RIGHTS                                                                        \
+    (READ_CONTROL | DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU | DESKTOP_ENUMERATE \
+     | DESKTOP_WRITEOBJECTS)
+
+/* The station's rights while the desktop is made: the connection's and
+ * WINSTA_CREATEDESKTOP, which the container's token needs to make the
+ * desktop and which the helper takes away once it has. */
+#define STATION_MAKING_RIGHTS (STATION_CONNECT_RIGHTS | WINSTA_CREATEDESKTOP)
+
+/* The rights the helper's own handle to the station is made with: all of
+ * the station's, and the right to change its access list. */
+#define STATION_HELD_RIGHTS (WINSTA_ALL_ACCESS | READ_CONTROL | WRITE_DAC)
 
 /* The memory cap is a SIZE_T in the job's limits; on every Windows this
  * backend builds for, a SIZE_T holds any cap a plan names. */
@@ -358,10 +418,51 @@ static int runs_at_low(HANDLE token)
     return parts != 0 && *GetSidSubAuthority(label.label.Label.Sid, parts - 1) == SECURITY_MANDATORY_LOW_RID;
 }
 
+/* The SID of the container the plan names, for the caller to release with
+ * LocalFree.  A plan that names none has no SID to answer, which no caller
+ * asks. */
+static PSID planned_container_sid(const struct plan *plan)
+{
+    PSID container = NULL;
+    WCHAR *text = widened(plan->container_sid, "token-container", NO_INDEX);
+    if (!ConvertStringSidToSidW(text, &container))
+        status_fail("token-container", (int)GetLastError(), NO_INDEX);
+    free(text);
+    return container;
+}
+
+/* Whether TOKEN is of the AppContainer the plan names, or of none where
+ * it names none.  An AppContainer's token runs at Low by construction, so
+ * the integrity check holds for it too. */
+static int of_planned_container(HANDLE token, const struct plan *plan)
+{
+    DWORD contained = 0;
+    DWORD size = 0;
+    union {
+        TOKEN_APPCONTAINER_INFORMATION information;
+        BYTE bytes[sizeof(TOKEN_APPCONTAINER_INFORMATION) + SECURITY_MAX_SID_SIZE];
+    } container;
+    PSID planned;
+    int same;
+    if (!GetTokenInformation(token, TokenIsAppContainer, &contained, sizeof contained, &size))
+        status_fail("token", (int)GetLastError(), NO_INDEX);
+    if (plan->container_sid == NULL)
+        return contained == 0;
+    if (contained == 0)
+        return 0;
+    if (!GetTokenInformation(token, TokenAppContainerSid, &container, sizeof container, &size))
+        status_fail("token", (int)GetLastError(), NO_INDEX);
+    planned = planned_container_sid(plan);
+    same = container.information.TokenAppContainer != NULL && EqualSid(container.information.TokenAppContainer, planned);
+    LocalFree(planned);
+    return same;
+}
+
 /* The slot's token the plan names, kept from every process this one
  * starts but the builder, once it is known to be a primary token whose
- * user is the plan's slot and that runs at the Low integrity level, whose
- * SID goes in *SLOT for the caller to release with LocalFree. */
+ * user is the plan's slot, that runs at the Low integrity level and that is
+ * of the plan's container or of none as the plan says, whose SID goes in
+ * *SLOT for the caller to release with LocalFree. */
 static HANDLE slot_token(const struct plan *plan, PSID *slot)
 {
     HANDLE token = (HANDLE)(ULONG_PTR)plan->token_handle;
@@ -385,7 +486,222 @@ static HANDLE slot_token(const struct plan *plan, PSID *slot)
         status_fail("token-user", 0, NO_INDEX);
     if (!runs_at_low(token))
         status_fail("token-integrity", 0, NO_INDEX);
+    if (!of_planned_container(token, plan))
+        status_fail("token-container", 0, NO_INDEX);
     return token;
+}
+
+/* ------------------------------------------------------------------------
+ * The window station and desktop of a container
+ * ------------------------------------------------------------------------ */
+
+/* The window station and desktop the helper makes for a container's build
+ * and holds from before the builder starts until after the build. */
+struct window_objects {
+    HWINSTA station;
+    HDESK desktop;
+};
+
+/* The entries of the access list of a window object: the logon's, the
+ * container's and OWNER RIGHTS'. */
+#define WINDOW_ACL_ENTRIES 3
+
+/* The rights the entry for OWNER RIGHTS grants: the owner of a window object
+ * may read its access list and not change it.  Without the entry an owner
+ * holds both, whatever the list grants.  A list's entry is given as a
+ * pointer to its rights, and a list that has none as NULL, since an entry
+ * that grants nothing is one too: it takes the owner's implicit rights and
+ * gives none back. */
+static const DWORD owner_rights_granted = READ_CONTROL;
+
+/* An access list of WINDOW_ACL_ENTRIES allow entries, and the room the
+ * largest SIDs take. */
+union window_acl {
+    ACL acl;
+    BYTE bytes[sizeof(ACL) + WINDOW_ACL_ENTRIES * (sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE)];
+};
+
+/* An access list of one entry, the mandatory label's. */
+union label_acl {
+    ACL acl;
+    BYTE bytes[sizeof(ACL) + sizeof(SYSTEM_MANDATORY_LABEL_ACE) + SECURITY_MAX_SID_SIZE];
+};
+
+/* The security a window object is made with: its descriptor and the two
+ * lists and the label's SID that the descriptor points at, which stay
+ * where they are for as long as the descriptor is used. */
+struct window_security {
+    SECURITY_DESCRIPTOR descriptor;
+    union window_acl dacl;
+    union label_acl sacl;
+    BYTE label[SECURITY_MAX_SID_SIZE];
+};
+
+/* A token's logon SID: a TOKEN_GROUPS of the one group, and the SID it
+ * points at, which follows it in the buffer. */
+union logon_sid {
+    TOKEN_GROUPS groups;
+    BYTE bytes[sizeof(TOKEN_GROUPS) + SECURITY_MAX_SID_SIZE];
+};
+
+/* Fill ACL with an allow entry of RIGHTS for each of LOGON and CONTAINER,
+ * and, where OWNER_GRANTED is not NULL, one of *OWNER_GRANTED for OWNER
+ * RIGHTS.  Answers 0, or the Win32 error of the call that failed. */
+static DWORD fill_window_acl(union window_acl *acl, PSID logon, PSID container, DWORD rights,
+                             const DWORD *owner_granted)
+{
+    BYTE owner_rights[SECURITY_MAX_SID_SIZE];
+    DWORD owner_rights_size = sizeof owner_rights;
+    if (!InitializeAcl(&acl->acl, sizeof *acl, ACL_REVISION)
+        || !AddAccessAllowedAce(&acl->acl, ACL_REVISION, rights, logon)
+        || !AddAccessAllowedAce(&acl->acl, ACL_REVISION, rights, container))
+        return GetLastError();
+    if (owner_granted == NULL)
+        return 0;
+    if (!CreateWellKnownSid(WinCreatorOwnerRightsSid, NULL, owner_rights, &owner_rights_size)
+        || !AddAccessAllowedAce(&acl->acl, ACL_REVISION, *owner_granted, owner_rights))
+        return GetLastError();
+    return 0;
+}
+
+/* Fill SECURITY with the descriptor of a window object: a list that grants
+ * RIGHTS to the logon and to the container, *OWNER_GRANTED to OWNER RIGHTS
+ * unless that is NULL, and nothing to any other, and the Low integrity level
+ * with no write up.  Answers 0, or the Win32 error of the call that
+ * failed. */
+static DWORD fill_window_security(struct window_security *security, PSID logon, PSID container, DWORD rights,
+                                  const DWORD *owner_granted)
+{
+    DWORD label_size = sizeof security->label;
+    DWORD error = fill_window_acl(&security->dacl, logon, container, rights, owner_granted);
+    if (error != 0)
+        return error;
+    if (!CreateWellKnownSid(WinLowLabelSid, NULL, security->label, &label_size)
+        || !InitializeAcl(&security->sacl.acl, sizeof security->sacl, ACL_REVISION)
+        || !AddMandatoryAce(&security->sacl.acl, ACL_REVISION, 0, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, security->label)
+        || !InitializeSecurityDescriptor(&security->descriptor, SECURITY_DESCRIPTOR_REVISION)
+        || !SetSecurityDescriptorDacl(&security->descriptor, TRUE, &security->dacl.acl, FALSE)
+        || !SetSecurityDescriptorSacl(&security->descriptor, TRUE, &security->sacl.acl, FALSE))
+        return GetLastError();
+    return 0;
+}
+
+/* Close what HELD holds, the desktop before the station it is on. */
+static void close_window_objects(struct window_objects *held)
+{
+    if (held->desktop != NULL)
+        CloseDesktop(held->desktop);
+    if (held->station != NULL)
+        CloseWindowStation(held->station);
+    held->desktop = NULL;
+    held->station = NULL;
+}
+
+static void fail_window_objects(struct window_objects *held, const char *stage, DWORD error) NO_RETURN;
+
+/* Close what HELD holds, then fail the process at STAGE with ERROR. */
+static void fail_window_objects(struct window_objects *held, const char *stage, DWORD error)
+{
+    close_window_objects(held);
+    status_fail(stage, (int)error, NO_INDEX);
+}
+
+/* Make the default desktop of STATION with ATTRIBUTES, which is made on the
+ * window station of the process that makes it, so the process is moved to
+ * STATION for the call and back.  Answers the desktop, or NULL with the
+ * Win32 error of the call that failed in *ERROR. */
+static HDESK make_desktop(HWINSTA station, SECURITY_ATTRIBUTES *attributes, DWORD *error)
+{
+    HWINSTA previous = GetProcessWindowStation();
+    HDESK desktop;
+    *error = 0;
+    if (previous == NULL || !SetProcessWindowStation(station)) {
+        *error = GetLastError();
+        return NULL;
+    }
+    desktop = CreateDesktopW(DEFAULT_DESKTOP_NAME, NULL, NULL, 0, GENERIC_ALL, attributes);
+    if (desktop == NULL)
+        *error = GetLastError();
+    if (!SetProcessWindowStation(previous) && desktop != NULL) {
+        *error = GetLastError();
+        CloseDesktop(desktop);
+        return NULL;
+    }
+    return desktop;
+}
+
+/* Make the window station of TOKEN's logon and its default desktop, for a
+ * build in the container whose SID is CONTAINER and whose token TOKEN is:
+ * the station and then the desktop, each with a list that grants the logon
+ * and the container the rights a connection takes and nothing else.  The
+ * thread impersonates the token while it makes them, since a window station
+ * made with no name takes its caller's logon's name, and only a container's
+ * token may make a desktop on a station that grants the container the right
+ * to.  That right, which the station grants while the desktop is made, is
+ * taken from the logon's and the container's entries once it is: no process
+ * of the build can make a desktop.  The list the station is narrowed to and
+ * the desktop's list also grant OWNER RIGHTS the right to read the list; the
+ * list the station is made with does not, since the helper's handle to the
+ * station is made with the right to change the list, which it holds through
+ * ownership, and the narrowing needs it.  CWF_CREATE_ONLY fails the call
+ * where a station of that name exists, which for a logon the service has
+ * just made means that another process made it, and a build on a station
+ * another made is not on one the lists above describe.  A step that fails
+ * closes what is made and fails the process, as every step before the
+ * builder starts does, at the stage that names it.  The station and the
+ * desktop are left in *MADE, for close_window_objects. */
+static void make_window_objects(HANDLE token, PSID container, struct window_objects *made)
+{
+    union logon_sid logon;
+    struct window_security station_security;
+    struct window_security desktop_security;
+    union window_acl narrowed;
+    SECURITY_ATTRIBUTES station_attributes;
+    SECURITY_ATTRIBUTES desktop_attributes;
+    DWORD size = 0;
+    DWORD error;
+    DWORD station_error = 0;
+    DWORD desktop_error = 0;
+
+    made->station = NULL;
+    made->desktop = NULL;
+    if (!GetTokenInformation(token, TokenLogonSid, &logon, sizeof logon, &size))
+        fail_window_objects(made, "station", GetLastError());
+    if (logon.groups.GroupCount != 1)
+        fail_window_objects(made, "station", ERROR_NO_SUCH_LOGON_SESSION);
+    if ((error = fill_window_security(&station_security, logon.groups.Groups[0].Sid, container, STATION_MAKING_RIGHTS,
+                                      NULL))
+            != 0
+        || (error = fill_window_security(&desktop_security, logon.groups.Groups[0].Sid, container,
+                                         DESKTOP_CONNECT_RIGHTS, &owner_rights_granted))
+               != 0
+        || (error = fill_window_acl(&narrowed, logon.groups.Groups[0].Sid, container, STATION_CONNECT_RIGHTS,
+                                    &owner_rights_granted))
+               != 0)
+        fail_window_objects(made, "station", error);
+    station_attributes.nLength = sizeof station_attributes;
+    station_attributes.lpSecurityDescriptor = &station_security.descriptor;
+    station_attributes.bInheritHandle = FALSE;
+    desktop_attributes = station_attributes;
+    desktop_attributes.lpSecurityDescriptor = &desktop_security.descriptor;
+
+    if (!ImpersonateLoggedOnUser(token))
+        fail_window_objects(made, "station", GetLastError());
+    made->station = CreateWindowStationW(NULL, CWF_CREATE_ONLY, STATION_HELD_RIGHTS, &station_attributes);
+    if (made->station == NULL)
+        station_error = GetLastError();
+    else
+        made->desktop = make_desktop(made->station, &desktop_attributes, &desktop_error);
+    if (!RevertToSelf())
+        fail_window_objects(made, "revert", GetLastError());
+    if (made->station == NULL)
+        fail_window_objects(made, "station", station_error);
+    if (made->desktop == NULL)
+        fail_window_objects(made, "desktop", desktop_error);
+    error = SetSecurityInfo(made->station, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &narrowed.acl,
+                            NULL);
+    if (error != ERROR_SUCCESS)
+        fail_window_objects(made, "station-access", error);
 }
 
 /* ------------------------------------------------------------------------
@@ -606,24 +922,32 @@ static DWORD wait_for_build(HANDLE job, HANDLE port, const struct plan *plan)
  * The run
  * ------------------------------------------------------------------------ */
 
-/* The attributes the builder starts with: the handles it inherits, which
- * must stay where they are until the list is deleted, and the
- * pseudoconsole it attaches to. */
-static LPPROC_THREAD_ATTRIBUTE_LIST start_attributes(HANDLE *inherited, size_t count, HPCON console)
+/* The attributes the builder starts with: the handles it inherits, the
+ * pseudoconsole it attaches to, and, where the plan names a container, the
+ * policy that opts it out of ALL APPLICATION PACKAGES.  The list points at
+ * the handles and the policy, which must stay where they are until it is
+ * deleted. */
+static LPPROC_THREAD_ATTRIBUTE_LIST start_attributes(HANDLE *inherited, size_t count, HPCON console,
+                                                     const struct plan *plan, DWORD *packages_policy)
 {
+    DWORD attributes = plan->container_sid != NULL ? CONTAINED_ATTRIBUTE_COUNT : START_ATTRIBUTE_COUNT;
     SIZE_T size = 0;
     LPPROC_THREAD_ATTRIBUTE_LIST list;
     /* Asked of no list, the call fails, answering the size a list takes. */
-    InitializeProcThreadAttributeList(NULL, START_ATTRIBUTE_COUNT, 0, &size);
+    InitializeProcThreadAttributeList(NULL, attributes, 0, &size);
     list = malloc(size);
     if (list == NULL)
         status_fail("attributes", ERROR_NOT_ENOUGH_MEMORY, NO_INDEX);
-    if (!InitializeProcThreadAttributeList(list, START_ATTRIBUTE_COUNT, 0, &size))
+    if (!InitializeProcThreadAttributeList(list, attributes, 0, &size))
         status_fail("attributes", (int)GetLastError(), NO_INDEX);
     if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, count * sizeof *inherited,
                                    NULL, NULL)
         || !UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, console, sizeof console, NULL,
                                       NULL))
+        status_fail("attributes", (int)GetLastError(), NO_INDEX);
+    if (plan->container_sid != NULL
+        && !UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+                                      packages_policy, sizeof *packages_policy, NULL, NULL))
         status_fail("attributes", (int)GetLastError(), NO_INDEX);
     return list;
 }
@@ -645,9 +969,10 @@ static void builder_handles(HANDLE *nul, HANDLE *log)
         status_fail("log", (int)GetLastError(), NO_INDEX);
 }
 
-/* Start the builder suspended, as SLOT's TOKEN, impersonating the slot
+/* Start the builder suspended, as SLOT's TOKEN, impersonating the token
  * for the call so that the builder's image is opened with the slot's
- * access, and revert after it, on every path.  The start privileges are
+ * access, and in a container with the container's too, and revert after
+ * it, on every path.  The start privileges are
  * enabled in this process's token before the impersonation and disabled
  * after the revert.  A start that fails, or a revert or a disabling that
  * does, fails this process. */
@@ -685,14 +1010,65 @@ static PROCESS_INFORMATION start_builder(HANDLE token, WCHAR *command, WCHAR *en
     return process;
 }
 
+/* Why a builder's token is refused, for the build log. */
+static const char *container_refusal(enum nn_container_verdict verdict)
+{
+    switch (verdict) {
+    case NN_CONTAINER_NONE:
+        return "is of no AppContainer";
+    case NN_CONTAINER_NOT_LESS_PRIVILEGED:
+        return "is of an AppContainer that is not a less privileged one";
+    case NN_CONTAINER_OTHER:
+        return "is of another AppContainer than the plan's";
+    case NN_CONTAINER_UNREAD:
+        return "cannot be read";
+    case NN_CONTAINER_PLANNED:
+        break;
+    }
+    return "is the plan's";
+}
+
+/* Refuse the builder PROCESS, which is started and suspended, unless the
+ * token it runs with is of the less privileged AppContainer whose SID is
+ * CONTAINER, the plan's.  The helper checks the token it hands the start,
+ * but a builder's container is what the system made of that token and of the
+ * start's attributes, which is what the build runs in; one that is not the
+ * plan's, or whose token cannot be read, is ended, and waited for, and the
+ * process fails at "container". */
+static void check_builder_container(const PROCESS_INFORMATION *process, PSID container)
+{
+    HANDLE token = NULL;
+    DWORD error = 0;
+    enum nn_container_verdict verdict;
+    if (OpenProcessToken(process->hProcess, TOKEN_QUERY, &token)) {
+        verdict = nn_token_container(token, container, &error);
+        CloseHandle(token);
+    } else {
+        error = GetLastError();
+        verdict = NN_CONTAINER_UNREAD;
+    }
+    if (verdict == NN_CONTAINER_PLANNED)
+        return;
+    fprintf(stderr, "nova-nix-sandbox: the builder's token %s", container_refusal(verdict));
+    if (verdict == NN_CONTAINER_UNREAD)
+        fprintf(stderr, ": Win32 error %lu", (unsigned long)error);
+    fputc('\n', stderr);
+    if (TerminateProcess(process->hProcess, ENDED_BUILD_EXIT_CODE))
+        WaitForSingleObject(process->hProcess, INFINITE);
+    status_fail("container", (int)error, NO_INDEX);
+}
+
 int backend_run(const struct plan *plan, char **argv)
 {
     PSID slot = NULL;
+    PSID container = NULL;
     HANDLE token;
+    struct window_objects objects;
     struct console console;
     HANDLE job = NULL;
     HANDLE port = NULL;
     HANDLE inherited[2];
+    DWORD packages_policy = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
     WCHAR *environment;
     WCHAR *build_dir;
     WCHAR *command;
@@ -717,13 +1093,23 @@ int backend_run(const struct plan *plan, char **argv)
         status_fail("privileges", (int)error, NO_INDEX);
     token = slot_token(plan, &slot);
     sweep_before_build(slot);
+    /* Before the pseudoconsole's thread starts, so that no other code of
+     * this process touches window stations while its own is switched, which
+     * make_desktop undoes before the builder starts. */
+    objects.station = NULL;
+    objects.desktop = NULL;
+    if (plan->container_sid != NULL) {
+        container = planned_container_sid(plan);
+        make_window_objects(token, container, &objects);
+    }
     make_console(&console);
     make_job(plan, &job, &port);
     builder_handles(&inherited[0], &inherited[1]);
     environment = environment_block(plan);
     build_dir = widened(plan->build_dir, "build-dir", NO_INDEX);
     command = widened(plan->command_line, "command-line", NO_INDEX);
-    attributes = start_attributes(inherited, sizeof inherited / sizeof inherited[0], console.console);
+    attributes = start_attributes(inherited, sizeof inherited / sizeof inherited[0], console.console, plan,
+                                  &packages_policy);
 
     memset(&startup, 0, sizeof startup);
     startup.StartupInfo.cb = sizeof startup;
@@ -745,6 +1131,8 @@ int backend_run(const struct plan *plan, char **argv)
     if (watcher == NULL)
         status_fail("lifeline", (int)GetLastError(), NO_INDEX);
     CloseHandle(watcher);
+    if (container != NULL)
+        check_builder_container(&process, container);
     if (ResumeThread(process.hThread) == (DWORD)-1)
         status_fail("resume", (int)GetLastError(), NO_INDEX);
 
@@ -776,7 +1164,9 @@ int backend_run(const struct plan *plan, char **argv)
     CloseHandle(process.hProcess);
     if (!sweep_after_build(slot))
         status = EXIT_FAILURE;
+    close_window_objects(&objects);
     close_console(&console);
+    LocalFree(container);
     LocalFree(slot);
     return status;
 }

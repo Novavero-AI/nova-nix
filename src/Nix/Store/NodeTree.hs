@@ -112,6 +112,7 @@ import Nix.Store.Node
     withEntryNode,
     withNewFile,
     withNodeAtAs,
+    withNodeToMove,
     withReopenedNode,
     writeNodeBytes,
   )
@@ -506,10 +507,13 @@ removeNodeTreeCounting root = do
 -- file moved over a file and a directory over an empty directory replace
 -- it, and a directory moved over a file, or any tree over a directory with
 -- an entry, fails.  The rename waits for the holder of an oplock on any
--- node of the tree, at most 'Nix.Store.TreeWalk.heldNodeWaitSeconds'.
+-- node of the tree, at most 'Nix.Store.TreeWalk.heldNodeWaitSeconds', where
+-- the root's own access list lets the caller open it for synchronous I/O; a
+-- root whose list grants the caller nothing is moved through its
+-- directory's right to delete what it holds ('withNodeToMove').
 moveNodeTree :: FilePath -> FilePath -> FilePath -> IO ()
 moveNodeTree path directory name =
-  withNodeAtAs accessDelete path $ \node ->
+  withNodeToMove path $ \node ->
     withNodeAtAs accessReadAttributes directory $ \parent ->
       renameNode path node parent name
 

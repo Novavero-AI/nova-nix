@@ -59,7 +59,7 @@ where
 
 import Control.Concurrent (newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Concurrent.Async (cancel, poll, wait, waitCatch, withAsync)
-import Control.Exception (IOException, SomeException, bracket, bracket_, finally, mask_, try)
+import Control.Exception (AsyncException (ThreadKilled), ErrorCall (..), IOException, SomeException, bracket, bracket_, finally, mask_, onException, throwIO, try)
 import Control.Monad (filterM, join, unless, void, when, (<=<))
 import Data.Bits (complement, (.&.))
 import qualified Data.ByteString as BS
@@ -81,7 +81,7 @@ import Foreign.C.Error (Errno (..), eINVAL)
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, withCString, withCWString)
 import Foreign.C.Types (CInt (..), CULLong (..), CULong (..))
 import Foreign.Marshal.Alloc (alloca)
-import Foreign.Marshal.Array (allocaArray)
+import Foreign.Marshal.Array (allocaArray, peekArray)
 import Foreign.Ptr (Ptr, nullPtr, ptrToWordPtr)
 import Foreign.Storable (peek, poke)
 import GHC.Clock (getMonotonicTime)
@@ -107,16 +107,16 @@ import qualified Nix.Daemon.Protocol as Proto
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (OtherPlatform))
 import qualified Nix.Hash as Hash
 import Nix.Logger (Level (..), Logger, plainLogger)
-import Nix.Store (Store (..), canonicalizeMetadata, closeStore, createStagingDirectory, openStore, replaceWithPrivateCopy, rewriteStoreHashes)
-import Nix.Store.Access (DirAccess (..), Sid, SlotIdentity (..), createDirectoryWith, createStoreDirectory, fixedOutputGroupName, handBackStoreDirectory, readStoreDirectory, resetStoreDirectory, sidFromText, sidText, storeDirectorySecurity, storeSlotsRefusal)
+import Nix.Store (Store (..), canonicalizeMetadata, closeStore, createStagingDirectory, isValid, openStore, replaceWithPrivateCopy, rewriteStoreHashes)
+import Nix.Store.Access (DirAccess (..), Sid, SlotIdentity (..), appContainerSid, createDirectoryWith, createStoreDirectory, fixedOutputGroupName, handBackStoreDirectory, internetClientCapability, readStoreDirectory, registryReadCapability, resetStoreDirectory, sidFromText, sidText, storeCapability, storeDirectorySecurity, storeSlotsRefusal, withWalkPrivileges)
 import Nix.Store.CaseSensitive (processCaseHack, trySetCaseSensitiveDir, volumeCaseHack)
-import Nix.Store.DB (PathInfo (..), queryPathInfo)
+import Nix.Store.DB (PathInfo (..), metaDirName, queryPathInfo)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (OutputOwner (..), canonicalizeOutput, ownedByAnother, writableByOthers)
 import Nix.Store.Path (StoreDir (..), defaultStoreDir, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
-import Nix.Store.Tree (clearTreeTo, openKeptTree, placeFile, removeTree, writeNewFile)
-import Nix.Store.TreeWalk (heldNodeWaitSeconds, heldOpenStatus, isHeldOpenError)
+import Nix.Store.Tree (clearTree, clearTreeTo, emptyLeftover, emptyLeftoverWith, openKeptTree, placeFile, removeTree, writeNewFile)
+import Nix.Store.TreeWalk (heldNodeWaitSeconds, heldOpenError, heldOpenStatus, isHeldOpenError)
 import Nix.Substituter (OpeningScope (..))
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as CHash
@@ -131,7 +131,7 @@ import qualified System.Info as SI
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (processWaitMicros, sandboxHelperVar, startWaitMicros, waitUntil, waitUntilWithin)
-import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, giveSlotsBack, mkTestBuildDrv, runTest, runTestM, testDrvPath, testLogger)
+import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, giveSlotsBack, mkTestBuildDrv, runTest, runTestM, testDrvPath, testLogger, textLogger)
 import Text.Read (readMaybe)
 
 -- ---------------------------------------------------------------------------
@@ -179,6 +179,40 @@ foreign import ccall unsafe "nova_test_ole_plant"
 
 foreign import ccall unsafe "nova_test_ole_unplant"
   c_ole_unplant :: CWString -> IO CULong
+
+foreign import ccall unsafe "nova_test_container_report"
+  c_container_report :: CWString -> CULong -> IO CULong
+
+-- Safe, as looking up an account's name may ask a domain controller.
+foreign import ccall safe "nova_test_account_name"
+  c_account_name :: IO CULong
+
+foreign import ccall unsafe "nova_test_container_verdict"
+  c_container_verdict :: CWString -> Ptr CULong -> IO CULong
+
+-- Safe, as it makes and removes a container's profile and starts a process.
+foreign import ccall safe "nova_test_started_container_verdicts"
+  c_started_container_verdicts :: CWString -> CWString -> CInt -> Ptr CULong -> Ptr CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_attributes_verdict"
+  c_attributes_verdict :: CULong -> CULong -> CULLong -> CInt -> Ptr CInt -> Ptr CInt -> IO CULong
+
+foreign import ccall unsafe "nova_test_user_object_entries"
+  c_user_object_entries :: CInt -> CWString -> CULong -> IO CULong
+
+-- Safe, as the logons, the password change and the NTLM exchange ask the
+-- system's services.
+foreign import ccall safe "nova_test_lockout"
+  c_lockout :: CWString -> Ptr CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_event_make"
+  c_event_make :: CWString -> Ptr (Ptr ()) -> IO CULong
+
+foreign import ccall unsafe "nova_test_event_make_open"
+  c_event_make_open :: CWString -> Ptr (Ptr ()) -> IO CULong
+
+foreign import ccall unsafe "nova_test_event_open"
+  c_event_open :: CWString -> IO CULong
 
 foreign import ccall unsafe "nova_test_logon_medium"
   c_logon_medium :: CWString -> CWString -> Ptr (Ptr ()) -> IO CULong
@@ -274,7 +308,7 @@ foreign import ccall safe "nova_test_service_dispatch"
 
 -- The production calls a service makes for a slot (cbits/nn_build_slots.c).
 foreign import ccall unsafe "nn_slot_logon"
-  c_slot_logon :: CWString -> CWString -> CWString -> Ptr CWString -> Ptr CWString -> Ptr Word64 -> Ptr (Ptr ()) -> Ptr CWString -> Ptr CString -> IO Word32
+  c_slot_logon :: CWString -> CWString -> CWString -> CWString -> CWString -> Ptr CWString -> Ptr CWString -> Ptr Word64 -> Ptr (Ptr ()) -> Ptr (Ptr ()) -> Ptr CWString -> Ptr CString -> IO Word32
 
 foreign import ccall unsafe "nn_slot_lock_open"
   c_slot_lock_open :: CWString -> Ptr (Ptr ()) -> Ptr CString -> IO Word32
@@ -331,7 +365,10 @@ foreign import ccall unsafe "nova_test_logon_id"
   c_logon_id :: Ptr CULong -> Ptr CULong -> IO CULong
 
 foreign import ccall unsafe "nova_test_open_station"
-  c_open_station :: CWString -> IO CULong
+  c_open_station :: CWString -> CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_create_desktop"
+  c_create_desktop :: IO CULong
 
 foreign import ccall unsafe "nova_test_station_dacl"
   c_station_dacl :: CWString -> Ptr CWString -> IO CULong
@@ -344,6 +381,12 @@ foreign import ccall unsafe "nova_test_own_privilege_state"
 
 foreign import ccall unsafe "nova_test_set_own_privilege"
   c_set_own_privilege :: CWString -> CInt -> IO CULong
+
+foreign import ccall unsafe "nova_test_start_privilege_luids"
+  c_start_privilege_luids :: Ptr CULLong -> Ptr CULLong -> IO CULong
+
+foreign import ccall unsafe "nova_test_own_privileges"
+  c_own_privileges :: CULLong -> CULLong -> Ptr CInt -> Ptr CInt -> IO CULong
 
 foreign import ccall unsafe "nova_test_account_processes"
   c_account_processes :: CWString -> CWString -> CULong -> Ptr CULong -> IO CULong
@@ -457,6 +500,10 @@ foreign import ccall unsafe "nova_test_label_entries"
 foreign import ccall unsafe "nova_test_node_delete_plain"
   c_node_delete_plain :: CWString -> CULong -> IO CULong
 
+-- Safe, as the call waits on the holder of an oplock.
+foreign import ccall safe "nova_test_node_move_deleting"
+  c_node_move_deleting :: CWString -> CWString -> CWString -> IO CULong
+
 foreign import ccall unsafe "nova_test_node_rename_plain"
   c_node_rename_plain :: CWString -> CWString -> CWString -> IO CULong
 
@@ -485,6 +532,11 @@ genericRead, genericWrite :: CULong
 genericRead = 0x80000000
 genericWrite = 0x40000000
 
+-- | @MAXIMUM_ALLOWED@ (winnt.h): the access an object's list grants the
+-- caller, whatever it is.
+maximumAllowed :: CULong
+maximumAllowed = 0x02000000
+
 -- | The rights to a process that make a new process in it or copy a handle
 -- into it (@PROCESS_CREATE_PROCESS@ and @PROCESS_DUP_HANDLE@, winnt.h), which
 -- either would let a build act as the process it opens.
@@ -500,9 +552,10 @@ lowIntegrityRid, readControlMask :: Int
 lowIntegrityRid = 4096
 readControlMask = 0x20000
 
--- | @CREATE_BREAKAWAY_FROM_JOB@ (winbase.h).
-breakawayFromJob :: CULong
+-- | @CREATE_BREAKAWAY_FROM_JOB@ and @CREATE_NEW_CONSOLE@ (winbase.h).
+breakawayFromJob, createNewConsole :: CULong
 breakawayFromJob = 0x01000000
+createNewConsole = 0x10
 
 -- | @ERROR_ACCESS_DENIED@ (winerror.h).
 accessDenied :: CULong
@@ -601,7 +654,7 @@ unprivilegedChecksAs :: FilePath -> Sid -> IO [Bool]
 unprivilegedChecksAs helper system = do
   scratch <- Dir.getTemporaryDirectory
   let command = ["cmd.exe"]
-      plan = Sandbox.WindowsPlan (pathBytes scratch) unreachedToken system (commandLineOf command) Nothing []
+      plan = Sandbox.WindowsPlan (pathBytes scratch) unreachedToken system (commandLineOf command) Nothing Nothing []
       runPlan rendered = fst <$> capturingBuildLog (\logger -> Spawn.runHelper logger noTimeouts helper rendered scratch command)
   sequence
     [ runTestM "without the privileges that start a build as another account, the probe fails at enabling them, as a run does" $ do
@@ -612,8 +665,67 @@ unprivilegedChecksAs helper system = do
             `andThen` assertEqual "run" (ExitFailure 1, Right (Just (Sandbox.StatusRecord Sandbox.WindowsStagePrivileges notAllAssigned Nothing))) (Spawn.hrExit run, windowsRecord (Spawn.hrStatus run)),
       runTestM "a plan the helper refuses is reported as the plan's" $ do
         run <- runPlan (Sandbox.renderWindowsPlan plan {Sandbox.windowsPlanMemoryCap = Just 0})
-        pure (assertEqual "run" (ExitFailure 1, Right (Just (Sandbox.StatusRecord Sandbox.WindowsStagePlan einval Nothing))) (Spawn.hrExit run, windowsRecord (Spawn.hrStatus run)))
+        pure (assertEqual "run" (ExitFailure 1, Right (Just (Sandbox.StatusRecord Sandbox.WindowsStagePlan einval Nothing))) (Spawn.hrExit run, windowsRecord (Spawn.hrStatus run))),
+      -- The check of a builder's token reads the list of security attributes
+      -- a token gives, which no test can make a token give: buffers laid out
+      -- as that list is stand in for it.  Only the first layout is read, a
+      -- buffer whose array of attributes leads outside it is not read, and
+      -- an attribute that is disabled, whose first value is 0, or whose name
+      -- or values lead outside the buffer is not the one that marks a less
+      -- privileged container.
+      runTestM "the check of a builder's token reads a token's security attributes of the first layout only, and reads an attribute that is disabled, whose first value is 0, or whose name or values lead outside the buffer as no mark of a less privileged container" $ do
+        let verdictFor version flags value fault = alloca $ \readOut -> alloca $ \markedOut -> do
+              answered <- c_attributes_verdict version flags value (fromIntegral (fromEnum fault)) readOut markedOut
+              (,,) answered <$> peek readOut <*> peek markedOut
+            intact = verdictFor attributesFirstVersion 0 1
+        enabled <- intact NoFault
+        later <- verdictFor (attributesFirstVersion + 1) 0 1 NoFault
+        unversioned <- verdictFor 0 0 1 NoFault
+        disabled <- verdictFor attributesFirstVersion attributeDisabled 1 NoFault
+        zeroValue <- verdictFor attributesFirstVersion 0 0 NoFault
+        arrayOutside <- intact ArrayOutside
+        nameOutside <- intact NameOutside
+        valuesOutside <- intact ValuesOutside
+        noAttributes <- intact NoAttributes
+        truncated <- intact Truncated
+        pure $
+          assertEqual "the first layout, enabled and set: read, and the mark" (0, 1, 1) enabled
+            `andThen` assertEqual "a later layout: not read" (0, 0, 0) later
+            `andThen` assertEqual "no version: not read" (0, 0, 0) unversioned
+            `andThen` assertEqual "disabled: read, and no mark" (0, 1, 0) disabled
+            `andThen` assertEqual "a first value of 0: read, and no mark" (0, 1, 0) zeroValue
+            `andThen` assertEqual "the array of attributes outside the buffer: not read" (0, 0, 0) arrayOutside
+            `andThen` assertEqual "the attribute's name outside the buffer: read, and no mark" (0, 1, 0) nameOutside
+            `andThen` assertEqual "the attribute's values outside the buffer: read, and no mark" (0, 1, 0) valuesOutside
+            `andThen` assertEqual "a count of no attributes: read, and no mark" (0, 1, 0) noAttributes
+            `andThen` assertEqual "a buffer too small for the header: not read" (0, 0, 0) truncated
     ]
+
+-- | What is wrong with a buffer laid out as a token's security attributes,
+-- which 'c_attributes_verdict' makes, in the order @enum attribute_fault@ of
+-- test\/cbits\/nn_test_sandbox_windows.c numbers them.
+data AttributeFault
+  = -- | Nothing.
+    NoFault
+  | -- | The array of attributes leads outside the buffer.
+    ArrayOutside
+  | -- | The attribute's name leads outside the buffer.
+    NameOutside
+  | -- | The attribute's values lead outside the buffer.
+    ValuesOutside
+  | -- | The count of attributes is 0.
+    NoAttributes
+  | -- | The buffer is smaller than the header.
+    Truncated
+  deriving (Enum)
+
+-- | The version of the layout of a token's security attributes that the
+-- check of a builder's token reads, and the flag that marks an attribute
+-- disabled (@CLAIM_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1@ and
+-- @CLAIM_SECURITY_ATTRIBUTE_DISABLED@).
+attributesFirstVersion, attributeDisabled :: CULong
+attributesFirstVersion = 1
+attributeDisabled = 0x10
 
 -- | What the helper wrote on its status channel, read with the Windows
 -- stages' names.
@@ -805,8 +917,9 @@ windowsSandboxInstall args = case args of
                                                       BS.writeFile (checksConfig root) (TE.encodeUtf8 (T.pack (show (ServiceChecks root helper distrusted bash gcc victim one two administrator privileged clockSetter grouped groupName emptyGroup noSlotsGroup links fixedOne fixedTwo port port6 share unpooled systemOrdinary systemFixedOutput))))
                                                       group <- groupSidNamed buildersGroupName
                                                       storeResets <- storeDirectoryChecks tag
+                                                      walked <- walkPrivilegeChecks
                                                       served <- withComLimitsSettable serviceSid (withAsync (answerRequests root group serviceSid) (const (runChecks service (checksLog root))))
-                                                      pure (if and storeResets then served else ExitFailure 1)
+                                                      pure (if and (storeResets <> walked) then served else ExitFailure 1)
         exitWith code
   _ -> do
     putStrLn ("usage: " <> windowsSandboxInstallFlag <> " PARENT HELPER DISTRUSTED-HELPER BASH GCC SID PROFILE TEMP APPDATA PID USER-ONLY-FILE PROFILE-FILE")
@@ -1128,7 +1241,11 @@ data Slot = Slot
   { slotAccount :: !SlotAccount,
     slotSid :: !Sid,
     slotLogon :: !Sid,
+    -- | The token the helper is handed: the logon's, or its container's.
     slotToken :: !(Ptr ()),
+    -- | The SID of the container the slot's builds run in, where they run
+    -- in one.
+    slotContainer :: !(Maybe Sid),
     slotBuildDir :: !FilePath
   }
 
@@ -1163,7 +1280,7 @@ data LoggedOn = LoggedOn
 
 -- | The owner of the output a slot's build wrote, as the service names it.
 slotOwner :: Slot -> OutputOwner
-slotOwner slot = OwnedBySlot (SlotIdentity (slotSid slot) (slotLogon slot))
+slotOwner slot = OwnedBySlot (SlotIdentity (slotSid slot) (slotLogon slot) (slotContainer slot))
 
 -- | What every check runs with: the helper, the suite's copy every slot
 -- may run as the builder, the directory the runs lay out, the service's
@@ -1198,17 +1315,23 @@ mebibyte = 1024 * 1024
 -- control too, passing all three down, and Users read and execute on it
 -- alone, so the slots reach their directories and the tools but not what
 -- the checks are given; the tools grant the service full control and
--- Users read and execute, passing both down; and a slot's build directory
+-- Users and the capability every build's container holds read and execute,
+-- passing them down; and a slot's build directory
 -- grants the service and the slot's logon session full control and OWNER
 -- RIGHTS read control, passing each down, and carries the Low mandatory
 -- label, passed down too, which a process of Low integrity needs to write
 -- there, as the service's own does.
 rootSddl, toolsSddl :: Sid -> Text
 rootSddl service = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText service <> ")(A;;0x1200a9;;;BU)"
-toolsSddl service = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText service <> ")(A;OICI;0x1200a9;;;BU)"
+toolsSddl service = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText service <> ")(A;OICI;0x1200a9;;;BU)(A;OICI;0x1200a9;;;" <> sidText storeCapability <> ")"
 
 slotSddl :: Sid -> Sid -> Text
 slotSddl service logon = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText service <> ")(A;OICI;FA;;;" <> sidText logon <> ")(A;OICI;0x20000;;;OW)S:(ML;OICI;NW;;;LW)"
+
+-- | 'slotSddl' for a build in a container, which the container is granted
+-- too.
+containedSlotSddl :: Sid -> Sid -> Sid -> Text
+containedSlotSddl service logon container = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText service <> ")(A;OICI;FA;;;" <> sidText logon <> ")(A;OICI;FA;;;" <> sidText container <> ")(A;OICI;0x20000;;;OW)S:(ML;OICI;NW;;;LW)"
 
 -- | The DACL of a directory that the service and the accounts given have
 -- full control of, passing it down, with the Low mandatory label, passed
@@ -1248,6 +1371,7 @@ accountChecks checks = do
               storeAccountChecks fixture [builders, fixedOutput] one two,
               slotChecks fixture checks one two,
               withSlotIn fixedOutputGroupName fixture (scFixedOutputOne checks) (networkChecks fixture checks one),
+              containerChecks fixture checks one,
               withSlot fixture (scSystemOrdinary checks) $ \ordinary ->
                 withSlotIn fixedOutputGroupName fixture (scSystemFixedOutput checks) (systemChecks fixture checks ordinary)
             ]
@@ -1314,7 +1438,27 @@ withSlotIn group fixture account use =
   withLogonIn group account $ \made -> do
     let buildDir = fxRoot fixture </> T.unpack (saName account)
     makeDirectory buildDir (slotSddl (fxService fixture) (loggedLogon made))
-    use (Slot account (loggedAccount made) (loggedLogon made) (loggedToken made) buildDir)
+    use (Slot account (loggedAccount made) (loggedLogon made) (loggedToken made) Nothing buildDir)
+
+-- | Run an action with a slot of the pool whose group is named logged on
+-- as the service logs one on for a build in a container: with a container
+-- of its own, holding the capabilities the network given has the service
+-- give one, and a build directory of its own that grants the container
+-- too.  Both tokens are closed after it.
+withContainedSlotIn :: String -> Fixture -> Sandbox.Network -> SlotAccount -> (Slot -> IO a) -> IO a
+withContainedSlotIn group fixture network account use = do
+  pid <- Proc.getCurrentPid
+  run <- nextRun fixture
+  -- A number no other container of this run, or of another run at once,
+  -- is named for.
+  let number = fromIntegral pid * containerNumberSpan + fromIntegral run
+      container = appContainerSid (BuildUser.containerName number)
+  bracket (logOnContained group account container (BuildUser.containerCapabilities network)) closeBoth $ \(made, contained) -> do
+    let buildDir = fxRoot fixture </> (T.unpack (saName account) <> "-contained-" <> show number)
+    makeDirectory buildDir (containedSlotSddl (fxService fixture) (loggedLogon made) container)
+    use (Slot account (loggedAccount made) (loggedLogon made) contained (Just container) buildDir)
+  where
+    closeBoth (made, contained) = void (c_close_handle contained) *> void (c_close_handle (loggedToken made))
 
 -- | Run an action with a slot's account logged on as the service logs it
 -- on for a build, given what the logon made, whose token is closed after
@@ -1329,13 +1473,42 @@ withLogonIn group account = bracket (logOnIn group account) (void . c_close_hand
 logOn :: SlotAccount -> IO LoggedOn
 logOn = logOnIn buildersGroupName
 
+-- | How many containers a run of the checks names apart from another
+-- run's: the run's numbers are below it.
+containerNumberSpan :: Word64
+containerNumberSpan = 1000000
+
+-- | Log a slot's account on with a container, as the service does for a
+-- build in one, given the container's SID and its capabilities: the logon
+-- and the container's token.
+logOnContained :: String -> SlotAccount -> Sid -> [Sid] -> IO (LoggedOn, Ptr ())
+logOnContained group account container capabilities =
+  withCWString (T.unpack (saName account)) $ \wideName -> withCWString (T.unpack (saPassword account)) $ \widePassword -> withGroupSid group $ \wideGroup ->
+    withCWString (T.unpack (sidText container)) $ \wideContainer -> withCWString (concatMap ((<> "\0") . T.unpack . sidText) capabilities) $ \wideCapabilities ->
+      alloca $ \sidOut -> alloca $ \logonOut -> alloca $ \sessionOut -> alloca $ \tokenOut -> alloca $ \containedOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
+        poke whyOut nullPtr
+        poke failedOut nullPtr
+        code <- c_slot_logon wideName widePassword wideGroup wideContainer wideCapabilities sidOut logonOut sessionOut tokenOut containedOut whyOut failedOut
+        unless (code == 0) $ do
+          failed <- peek failedOut
+          named <- if failed == nullPtr then pure "nn_slot_logon" else peekCString failed
+          ioError (userError (named <> " with a container for " <> T.unpack (saName account) <> " failed with Win32 error " <> show code))
+        sidString <- takeWide =<< peek sidOut
+        logonString <- takeWide =<< peek logonOut
+        session <- peek sessionOut
+        token <- peek tokenOut
+        contained <- peek containedOut
+        case (sidFromText sidString, sidFromText logonString) of
+          (Just sid, Just logon) -> pure (LoggedOn sid logon session token, contained)
+          _ -> c_close_handle contained *> c_close_handle token *> ioError (userError ("not a SID: " <> T.unpack sidString <> " or " <> T.unpack logonString))
+
 logOnIn :: String -> SlotAccount -> IO LoggedOn
 logOnIn group account =
   withCWString (T.unpack (saName account)) $ \wideName -> withCWString (T.unpack (saPassword account)) $ \widePassword -> withGroupSid group $ \wideGroup ->
-    alloca $ \sidOut -> alloca $ \logonOut -> alloca $ \sessionOut -> alloca $ \tokenOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
+    alloca $ \sidOut -> alloca $ \logonOut -> alloca $ \sessionOut -> alloca $ \tokenOut -> alloca $ \containedOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
       poke whyOut nullPtr
       poke failedOut nullPtr
-      code <- c_slot_logon wideName widePassword wideGroup sidOut logonOut sessionOut tokenOut whyOut failedOut
+      code <- c_slot_logon wideName widePassword wideGroup nullPtr nullPtr sidOut logonOut sessionOut tokenOut containedOut whyOut failedOut
       unless (code == 0) $ do
         failed <- peek failedOut
         named <- if failed == nullPtr then pure "nn_slot_logon" else peekCString failed
@@ -1373,6 +1546,7 @@ planFor fixture slot command token =
       Sandbox.windowsPlanToken = token,
       Sandbox.windowsPlanSlot = slotSid slot,
       Sandbox.windowsPlanCommandLine = commandLineOf command,
+      Sandbox.windowsPlanContainer = slotContainer slot,
       Sandbox.windowsPlanMemoryCap = Nothing,
       Sandbox.windowsPlanEnvironment = environmentWith fixture slot [system32 fixture]
     }
@@ -1607,8 +1781,15 @@ describeOplock held = granted <> broke
 boundHolds :: FilePath -> HeldCall -> Bool
 boundHolds file call = case heldCallOutcome call of
   Just (Right ()) -> True
+  _ -> failedHeldOpen file call
+
+-- | Whether a call made while an oplock was held on the file failed because
+-- the file is held open, naming it, after the wait the service allows and
+-- within the margin past it: the call did not succeed.
+failedHeldOpen :: FilePath -> HeldCall -> Bool
+failedHeldOpen file call = case heldCallOutcome call of
   Just (Left failure) -> isHeldOpenError failure && ioeGetFileName failure == Just file && waitedWithinBound (heldCallSeconds call)
-  Nothing -> False
+  _ -> False
 
 -- | The paths a check of a call on a held file uses: the tree, the file in
 -- it and the release.
@@ -1621,6 +1802,17 @@ data HeldPaths = HeldPaths
 -- | What a call on a held file does to it: it removes the tree the file is
 -- in, or it changes the file and leaves it.
 data HeldKind = RemovesTree | ChangesFile
+
+-- | What a call made while an oplock is held on a file must come to.
+data HeldExpectation
+  = -- | It ends within the bound: it succeeds, or it fails because the file
+    -- is held open, naming it, after the wait the service allows
+    -- ('boundHolds').
+    BoundedCall
+  | -- | The oplock breaks, and the call fails because the file is held open,
+    -- naming it, after the wait the service allows: it does not succeed
+    -- ('failedHeldOpen').
+    HeldOpenCall
 
 -- | What the file a check holds an oplock on holds, which a call may read.
 heldContent :: BS.ByteString
@@ -1641,6 +1833,13 @@ removing = try . removeTree
 masked :: IO (Either IOException ()) -> IO (Either IOException ())
 masked call = withAsync (mask_ call) (fmap (either (\(failure :: SomeException) -> Left (userError (show failure))) id) . waitCatch)
 
+-- | Move the file of the paths given aside, within its tree, through the
+-- handle a move opens a node with for the right to delete alone.
+movingAside :: HeldPaths -> IO (Either IOException ())
+movingAside paths = do
+  code <- withCWString (pathsFile paths) $ \from -> withCWString (pathsTree paths) $ \directory -> withCWString "moved" (c_node_move_deleting from directory)
+  pure (if code == 0 then Right () else Left (if code == fromIntegral heldOpenStatus then heldOpenError (pathsFile paths) else userError ("moving the file aside answered " <> show code)))
+
 -- | Whether the file is where a call on it leaves it: a removal that
 -- succeeded took it, and any other call left it.
 fileWhereLeft :: HeldKind -> HeldCall -> Bool
@@ -1651,9 +1850,9 @@ fileWhereLeft kind call = case kind of
 -- | The checks of one call the service makes on a file while an oplock is
 -- held on it: the holder takes the oplock, the call is made with the wait
 -- the service allows and the margin ('timedCall'), and what came of the
--- oplock and of the call is printed and checked ('boundHolds').
-heldCallChecks :: Fixture -> OplockHolder -> HeldPaths -> BS.ByteString -> HeldKind -> Text -> (HeldPaths -> IO (Either IOException ())) -> IO TestResult
-heldCallChecks fixture holder paths content kind label call = do
+-- oplock and of the call is printed and checked as the expectation says.
+heldCallChecks :: Fixture -> OplockHolder -> HeldPaths -> BS.ByteString -> HeldKind -> HeldExpectation -> Text -> (HeldPaths -> IO (Either IOException ())) -> IO TestResult
+heldCallChecks fixture holder paths content kind expectation label call = do
   let file = pathsFile paths
   held <- holdingOplock fixture holder (pathsTree paths) file content (pathsRelease paths) (timedCall file (call paths))
   let observed = oplockedResult held
@@ -1664,10 +1863,20 @@ heldCallChecks fixture holder paths content kind label call = do
     assertEqual ("the steps that made the tree and the file, " <> T.pack (show (oplockedSteps held))) True (all (== Just 0) (oplockedSteps held))
       `andThen` assertEqual "the holder asked for the oplock" True (oplockedRequested held)
       `andThen` assertEqual ("the oplock was granted: " <> said) (Just ["0"]) (oplockedGranted held)
-      `andThen` assertEqual ("the call ended in time, and succeeded or failed because the file is held open, naming it: " <> said) True (boundHolds file observed)
+      `andThen` heldExpectation expectation file held said
       `andThen` assertEqual ("the file is where the call left it: " <> said) True (fileWhereLeft kind observed)
       `andThen` assertEqual "the holder held the oplock to the end" (Just 0) (oplockedHolder held)
       `andThen` assertEqual "the tree is removed once the holder has let go" (Right ()) (either (\(failure :: IOException) -> Left (T.pack (show failure))) Right after)
+
+-- | The check that a call made while an oplock was held on the file came to
+-- what the expectation says, given what came of the oplock and of the call
+-- and the words that say it.
+heldExpectation :: HeldExpectation -> FilePath -> Oplocked HeldCall -> Text -> TestResult
+heldExpectation expectation file held said = case expectation of
+  BoundedCall -> assertEqual ("the call ended in time, and succeeded or failed because the file is held open, naming it: " <> said) True (boundHolds file (oplockedResult held))
+  HeldOpenCall ->
+    assertEqual ("the oplock broke: " <> said) True (isJust (oplockedBroke held))
+      `andThen` assertEqual ("the call failed because the file is held open, naming it, after the wait the service allows: " <> said) True (failedHeldOpen file (oplockedResult held))
 
 -- | Whether a call that waited on a held file took the wait the service
 -- allows each call, and no longer than 'oplockMarginMicros' past it.  The
@@ -1752,12 +1961,15 @@ accountCheckList fixture checks one two =
             `andThen` ranAs ExitSuccess over
             `andThen` assertEqual "past the cap, refused" True (maybe False (/= 0) (attempt over))
             `andThen` assertEqual "the helper's line" True (limitLine `BS.isInfixOf` runLog over),
-      runTestM "a process a build starts shares its console, and none breaks away from the build's job" $ do
+      runTestM "a process a build starts shares its console, none breaks away from the build's job, and one that asks for a console of its own starts" $ do
         shared <- runBuilder fixture one id ["spawn", "0"]
         breaking <- runBuilder fixture one id ["spawn", show breakawayFromJob]
+        owning <- runBuilder fixture one id ["spawn", show createNewConsole]
         pure $
           ranAs ExitSuccess shared
             `andThen` assertEqual "sharing the console" (Just "0 0") (logged "spawn" shared)
+            `andThen` ranAs ExitSuccess owning
+            `andThen` assertEqual ("a console of its own, in the log " <> TE.decodeUtf8Lenient (runLog owning)) (Just "0 0") (logged "spawn" owning)
             `andThen` ranAs ExitSuccess breaking
             `andThen` assertEqual "breaking away" (Just (BS8.pack (show accessDenied))) (BS8.takeWhile (/= ' ') <$> logged "spawn" breaking),
       runTestM "a crash ends its build at once with the crash's code" $ do
@@ -2415,6 +2627,21 @@ data NamedOutput
     -- serves it and what its own token holds of the two privileges that
     -- start a process as another account.
     ConsoleHostOutput
+  | -- | The derivation built under sandbox = true, whose builder writes its
+    -- account and the container it runs in.
+    ContainedOutput
+  | -- | The same, built for a client the daemon does not trust.
+    UntrustedOutput
+  | -- | The derivation whose build plants a tree at 'PlantedOutput' and
+    -- fails, registering nothing.
+    PlantingOutput
+  | -- | The derivation whose output path a build of another derivation
+    -- planted a tree at, which its own build moves aside.
+    PlantedOutput
+  | -- | The fixed-output derivation whose builder writes its payload only
+    -- where it runs in a container that holds @internetClient@ and
+    -- connects.
+    ContainedFixedOutput
   | -- | The derivation whose build ends while a process of its own logon
     -- session that the service cannot open holds the output open for
     -- writing, so that the output is registered from a copy.
@@ -2975,6 +3202,81 @@ storeDirectoryChecks tag = do
             `andThen` assertEqual "the layout it is left with" handedLayout againLayout
       ]
 
+-- | The privileges a walk of a store enables.
+walkPrivilegeNames :: [Text]
+walkPrivilegeNames = ["SeBackupPrivilege", "SeRestorePrivilege"]
+
+-- | What a token holds of a privilege.
+data PrivilegeState = PrivilegeLacking | PrivilegeDisabled | PrivilegeEnabled | PrivilegeUnread
+  deriving (Eq, Show)
+
+-- | The state of each of the walk's privileges in this process's token, as
+-- 'ownPrivilegeState' reads it.
+walkPrivilegeStates :: IO [PrivilegeState]
+walkPrivilegeStates = traverse (fmap stateOf . ownPrivilegeState . T.unpack) walkPrivilegeNames
+  where
+    stateOf :: CInt -> PrivilegeState
+    stateOf code = case code of
+      0 -> PrivilegeLacking
+      1 -> PrivilegeDisabled
+      2 -> PrivilegeEnabled
+      _ -> PrivilegeUnread
+
+-- | Run the action with each of the walk's privileges in this process's
+-- token as given, and put each as it was found after it, however it ends,
+-- and when the first is set and the second cannot be, the first too.  A
+-- privilege the token does not hold fails the call.
+withPrivilegeStates :: [PrivilegeState] -> IO a -> IO a
+withPrivilegeStates wanted action = do
+  found <- walkPrivilegeStates
+  bracket_ (setStates wanted `onException` setStates found) (setStates found) action
+  where
+    setStates = traverse_ set . zip walkPrivilegeNames
+    set (name, state) = withCWString (T.unpack name) $ \wide ->
+      succeeded ("setting " <> T.unpack name) =<< c_set_own_privilege wide (if state == PrivilegeEnabled then 1 else 0)
+
+-- | The checks of what a walk of a store does to the privileges it enables
+-- ('withWalkPrivileges'): both are enabled while the action runs, and the
+-- token has them as it had them after the action returns and after it
+-- fails, the action's own failure being what the caller gets.  The token
+-- has them disabled when the walk starts, whatever the process's own were.
+-- A process whose token does not hold both cannot show this, and the checks
+-- say so.
+walkPrivilegeChecks :: IO [Bool]
+walkPrivilegeChecks = do
+  putStrLn "store/walk-privileges"
+  found <- walkPrivilegeStates
+  if PrivilegeLacking `elem` found || PrivilegeUnread `elem` found
+    then [] <$ putStrLn ("  SKIP  this token holds the walk's privileges as " <> show found <> ", so what a walk does to them cannot be checked")
+    else withPrivilegeStates [PrivilegeDisabled, PrivilegeDisabled] $ do
+      insideReturned <- newIORef []
+      returned <- try (withWalkPrivileges (walkPrivilegeStates >>= writeIORef insideReturned))
+      afterReturned <- walkPrivilegeStates
+      insideFailed <- newIORef []
+      failed <- try (withWalkPrivileges (walkPrivilegeStates >>= writeIORef insideFailed >> ioError (userError walkActionFailure) :: IO ()))
+      afterFailed <- walkPrivilegeStates
+      enabledReturned <- readIORef insideReturned
+      enabledFailed <- readIORef insideFailed
+      let shown = either (\(failure :: IOException) -> Left (T.pack (show failure))) Right
+          disabled = [PrivilegeDisabled, PrivilegeDisabled]
+          enabled = [PrivilegeEnabled, PrivilegeEnabled]
+      sequence
+        [ runTestM "a walk's privileges are enabled while its action runs and are disabled again once it returns"
+            $ pure
+            $ assertEqual "the action returned" (Right ()) (shown returned)
+              `andThen` assertEqual "inside the walk" enabled enabledReturned
+              `andThen` assertEqual "after it" disabled afterReturned,
+          runTestM "a walk's privileges are enabled while its action runs and are disabled again once it fails, and its failure is the action's"
+            $ pure
+            $ assertEqual "the walk's failure" (Left (T.pack (show (userError walkActionFailure)))) (shown failed)
+              `andThen` assertEqual "inside the walk" enabled enabledFailed
+              `andThen` assertEqual "after it" disabled afterFailed
+        ]
+
+-- | What the action of a walk that fails fails with.
+walkActionFailure :: String
+walkActionFailure = "the action of the walk fails"
+
 -- ---------------------------------------------------------------------------
 -- The store, as build accounts meet it
 -- ---------------------------------------------------------------------------
@@ -3016,6 +3318,27 @@ storeAccountChecks fixture groups one two = do
       unremovable = store </> "unremovable"
       unremovableInner = unremovable </> "inner"
       leftoverDirectory = store </> "aside"
+      -- The stores of the checks of emptying the leftover directory: one
+      -- the slot may make entries in, one whose leftover directory cannot be
+      -- listed, one that has none and one whose removals fail as no I/O
+      -- failure does.
+      leftoverStore = base </> "leftover-store"
+      -- The store of the check of the directory that holds the build
+      -- directories.
+      buildsStore = base </> "builds-store"
+      unlistedStore = base </> "leftover-unlisted-store"
+      absentStore = base </> "leftover-absent-store"
+      defectStore = base </> "leftover-defect-store"
+      recordingLogger = do
+        said <- newIORef []
+        pure (said, textLogger (\level message -> atomicModifyIORef' said (\earlier -> (earlier <> [(level, message)], ()))) (const (pure ())))
+      -- A file a build planted at a path and closed to the service, which a
+      -- slot holds an oplock on, and where the holder says it has it and
+      -- is told to let go.
+      heldRoot = store </> "held-root"
+      heldRootSupport = store </> "held-root-support"
+      heldRootMarker = heldRootSupport </> "held"
+      heldRootRelease = base </> "held-root-release"
       streamed = store </> "streamed"
       streamedFile = streamed </> "file"
       -- A check of a call on a held file has a tree of its own in the store
@@ -3046,9 +3369,17 @@ storeAccountChecks fixture groups one two = do
           allowing flags fileAllAccess localSystemSid,
           allowing flags fileAllAccess administratorsSid,
           allowing flags readAndExecute usersSid,
-          allowing flags readControl ownerRightsSid
+          allowing flags readControl ownerRightsSid,
+          allowing flags readAndExecute (sidText storeCapability)
         ]
           <> [allowing flags readAndExecute (sidText group) | group <- groups]
+      -- What the state directory grants, as 'accessSddl' writes it.
+      stateEntries flags =
+        [ allowing flags fileAllAccess service,
+          allowing flags fileAllAccess localSystemSid,
+          allowing flags fileAllAccess administratorsSid,
+          allowing flags readAndExecute usersSid
+        ]
       carries label protected expected path = do
         dacl <- try (DirDacl.entryDacl path)
         pure $ case dacl of
@@ -3090,7 +3421,7 @@ storeAccountChecks fixture groups one two = do
       allRefused = foldr (andThen . refusedAttempt) Pass
   results <-
     sequence
-      [ runTestM "where the machine has the build accounts' groups, a store's directory grants its entries to itself alone, and each group the right to create entries alone" $ do
+      [ runTestM "where the machine has the build accounts' groups, a store's directory grants its entries to itself alone, each group and the capability of the builds' containers the right to create entries, and the capability the right to list it" $ do
           createStoreDirectory store
           carries
             "the store's DACL"
@@ -3098,11 +3429,22 @@ storeAccountChecks fixture groups one two = do
             ( [ allowing itself fileAllAccess service,
                 allowing itself fileAllAccess localSystemSid,
                 allowing itself fileAllAccess administratorsSid,
-                allowing itself readAndExecute usersSid
+                allowing itself readAndExecute usersSid,
+                allowing itself createOnly (sidText storeCapability)
               ]
                 <> [allowing itself createOnly (sidText group) | group <- groups]
+                <> [allowing itself listOnly (sidText storeCapability)]
             )
             store,
+        runTestM "the directory that holds the build directories is the state directory's, with the capability of the builds' containers given the right to list it, itself alone" $ do
+          let state = stateDirectory buildsStore
+              builds = state </> BuildDir.buildsDirName
+          createStoreDirectory buildsStore
+          createDirectoryWith StateAccess state
+          createDirectoryWith BuildsAccess builds
+          stateAfter <- carries "the state directory, which has no right of the kind" True (stateEntries passedDown) state
+          buildsAfter <- carries "the directory that holds the build directories" True (stateEntries passedDown <> [allowing itself listOnly (sidText storeCapability)]) builds
+          pure (stateAfter `andThen` buildsAfter),
         -- The entry of the slot's pool's group is the only one that lets a
         -- slot create in the store's directory, so a slot making its output
         -- there is the group entry standing for the account's.
@@ -3362,6 +3704,79 @@ storeAccountChecks fixture groups one two = do
               `andThen` assertEqual "clearing it" (Right ()) (either (\(failure :: IOException) -> Left (T.pack (show failure))) Right cleared)
               `andThen` assertEqual "nothing is at the path" False there
               `andThen` assertEqual "the tree is kept aside under its name" [True] (map (T.isPrefixOf "unremovable.leftover." . T.pack) moved),
+        -- The store is the check's own, so that the leftover directory holds
+        -- what this check puts there and nothing another check left.
+        runTestM "the leftover directory is emptied: a tree moved aside that the service can remove goes, and one it cannot stays, named in a warning" $ do
+          let kept = leftoverStore </> "kept-by-slot"
+              keptInner = kept </> "inner"
+              leftover = leftoverStore </> metaDirName </> "leftover"
+              removable = leftover </> "removable"
+          createStoreDirectory leftoverStore
+          createDirectoryWith StateAccess (leftoverStore </> metaDirName)
+          steps <- traverse (runBuilder fixture one id) [["mkdir", kept], ["mkdir", keptInner], ["create", keptInner </> "file"], ["lock", keptInner]]
+          -- What the service moves aside as it clears a path, closed to it.
+          cleared <- try (clearTree testLogger kept)
+          Dir.createDirectoryIfMissing True (removable </> "inner")
+          BS.writeFile (removable </> "inner" </> "file") "removable"
+          (said, logger) <- recordingLogger
+          emptyLeftover logger leftoverStore
+          warnings <- readIORef said
+          removableThere <- Dir.doesPathExist removable
+          remaining <- Dir.listDirectory leftover
+          -- What the slot closed is the slot's to remove.
+          traverse_ (\entry -> runBuilder fixture one id ["remove-tree", leftover </> entry]) remaining
+          pure $
+            assertEqual "the build's steps" (replicate 4 (Just 0)) (map attempt steps)
+              `andThen` assertEqual "moving the tree aside" (Right ()) (either (\(failure :: IOException) -> Left (T.pack (show failure))) Right cleared)
+              `andThen` assertEqual "what the service can remove goes" False removableThere
+              `andThen` assertEqual "what it cannot remove stays, under its name" [True] (map (T.isPrefixOf "kept-by-slot.leftover." . T.pack) remaining)
+              `andThen` assertEqual "one warning, naming the tree that stays" [(LevelWarn, True)] (map (\(level, message) -> (level, any (\entry -> T.isInfixOf (T.pack (leftover </> entry)) message) remaining)) warnings),
+        -- A leftover directory that cannot be listed is a warning that names
+        -- it, not a failure that stops the service: one whose list grants
+        -- the service nothing is there.
+        runTestM "a leftover directory that cannot be listed is named in a warning, and the call returns" $ do
+          let state = unlistedStore </> metaDirName
+              leftover = state </> "leftover"
+          Dir.createDirectoryIfMissing True state
+          makeDirectory leftover "D:P(A;;FA;;;SY)"
+          (said, logger) <- recordingLogger
+          emptied <- try (emptyLeftover logger unlistedStore)
+          warnings <- readIORef said
+          setSddl leftover "D:P(A;;FA;;;OW)"
+          Dir.removeDirectory leftover
+          pure $
+            assertEqual "the call" (Right ()) (either (\(failure :: IOException) -> Left (T.pack (show failure))) Right emptied)
+              `andThen` assertEqual "one warning, naming the directory" [(LevelWarn, True)] (map (fmap (T.isInfixOf (T.pack leftover))) warnings),
+        runTestM "a store with no leftover directory is emptied with no warning" $ do
+          (said, logger) <- recordingLogger
+          emptied <- try (emptyLeftover logger absentStore)
+          warnings <- readIORef said
+          pure $
+            assertEqual "the call" (Right ()) (either (\(failure :: IOException) -> Left (T.pack (show failure))) Right emptied)
+              `andThen` assertEqual "no warning" [] warnings,
+        -- A removal that fails as no I/O failure does is a defect, which an
+        -- error names, and the entries after it are removed; an interrupt of
+        -- the thread that empties the directory is not one, and ends the call.
+        runTestM "a removal in the leftover directory that fails with no I/O failure is named in an error and the entries after it are still removed, and an interrupt of the thread ends the call" $ do
+          let leftover = defectStore </> metaDirName </> "leftover"
+              defective = leftover </> "a-defective"
+              removable = leftover </> "b-removable"
+              removal entry
+                | entry == defective = throwIO (ErrorCall "the removal broke")
+                | otherwise = removeTree entry
+          traverse_ (Dir.createDirectoryIfMissing True) [defective, removable </> "inner"]
+          (said, logger) <- recordingLogger
+          emptied <- try (emptyLeftoverWith removal logger defectStore)
+          errors <- readIORef said
+          removableThere <- Dir.doesPathExist removable
+          defectiveThere <- Dir.doesPathExist defective
+          interrupted <- try (emptyLeftoverWith (const (throwIO ThreadKilled)) logger defectStore)
+          pure $
+            assertEqual "the call" (Right ()) (either (\(failure :: SomeException) -> Left (T.pack (show failure))) Right emptied)
+              `andThen` assertEqual "one error, naming the entry" [(LevelError, True)] (map (\(level, message) -> (level, T.isInfixOf (T.pack defective) message && T.isInfixOf "the removal broke" message)) errors)
+              `andThen` assertEqual "the entry after it goes" False removableThere
+              `andThen` assertEqual "the entry that failed stays" True defectiveThere
+              `andThen` assertEqual "an interrupt" (Left ThreadKilled) (either (\(failure :: AsyncException) -> Left failure) Right interrupted),
         runTestM "registering an output removes the alternate data streams and the extended attributes a build wrote to its nodes, a directory's included, and keeps a file's executable stream with the bytes of a marker and no others" $ do
           steps <-
             traverse
@@ -3428,23 +3843,59 @@ storeAccountChecks fixture groups one two = do
         -- relies on: no call ends later than the wait it allows and the margin
         -- past it, and one that waited that long failed, naming the file.
         runTestM "removing a tree whose file a slot holds an oplock on ends within the wait the service allows, and fails naming the file only where it waited" $
-          heldCallChecks fixture (HeldBySlot one) (heldPathsFor "removal") heldContent RemovesTree "removing a tree, held by a slot" (removing . pathsTree),
+          heldCallChecks fixture (HeldBySlot one) (heldPathsFor "removal") heldContent RemovesTree BoundedCall "removing a tree, held by a slot" (removing . pathsTree),
         -- The bound does not depend on the caller: a removal made with
         -- asynchronous exceptions masked, as the cleanups of a build are,
         -- ends as one that is not masked does, where a bound that is an
         -- exception thrown to the caller would never come.
         runTestM "removing a tree whose file a slot holds an oplock on, with exceptions masked, ends as it does unmasked" $
-          heldCallChecks fixture (HeldBySlot one) (heldPathsFor "masked") heldContent RemovesTree "removing a tree with exceptions masked, held by a slot" (masked . removing . pathsTree),
+          heldCallChecks fixture (HeldBySlot one) (heldPathsFor "masked") heldContent RemovesTree BoundedCall "removing a tree with exceptions masked, held by a slot" (masked . removing . pathsTree),
         runTestM "removing a tree whose file the service's own account holds an oplock on ends within the wait the service allows, and fails naming the file only where it waited" $
-          heldCallChecks fixture HeldByService (heldPathsFor "service") heldContent RemovesTree "removing a tree, held by the service's account" (removing . pathsTree),
+          heldCallChecks fixture HeldByService (heldPathsFor "service") heldContent RemovesTree BoundedCall "removing a tree, held by the service's account" (removing . pathsTree),
         -- Making a file canonical is what the service does to a .drv that
         -- already exists and that any local account may read, so an account
         -- that holds an oplock on it must not hold the service up either.
         runTestM "making a file canonical while a slot holds an oplock on it ends within the wait the service allows, and fails naming the file only where it waited" $
-          heldCallChecks fixture (HeldBySlot one) (heldPathsFor "metadata") heldContent ChangesFile "making a file canonical, held by a slot" (try . canonicalizeMetadata . pathsFile),
+          heldCallChecks fixture (HeldBySlot one) (heldPathsFor "metadata") heldContent ChangesFile BoundedCall "making a file canonical, held by a slot" (try . canonicalizeMetadata . pathsFile),
         -- Rewriting a store hash reads the file and writes it back.
         runTestM "rewriting a store hash in a file a slot holds an oplock on ends within the wait the service allows, and fails naming the file only where it waited" $
-          heldCallChecks fixture (HeldBySlot one) (heldPathsFor "rewrite") (TE.encodeUtf8 heldOldHash) ChangesFile "rewriting a store hash, held by a slot" (try . rewriteStoreHashes [(heldOldHash, heldNewHash)] . pathsTree),
+          heldCallChecks fixture (HeldBySlot one) (heldPathsFor "rewrite") (TE.encodeUtf8 heldOldHash) ChangesFile BoundedCall "rewriting a store hash, held by a slot" (try . rewriteStoreHashes [(heldOldHash, heldNewHash)] . pathsTree),
+        -- The handle a move of a tree a build closed to the service opens is
+        -- not made for synchronous I/O.  This check holds the service's own
+        -- account to an oplock it never acknowledges the break of and moves
+        -- the file through that handle: the oplock breaks, and the move
+        -- fails after the wait the service allows, naming the file.
+        runTestM "moving a file aside through the handle opened for the right to delete alone, which the service's own account holds an oplock on and never acknowledges the break of, breaks the oplock and fails after the wait the service allows, naming the file" $
+          heldCallChecks fixture HeldByService (heldPathsFor "move") heldContent RemovesTree HeldOpenCall "moving a file aside through the handle opened to delete it alone, held by the service's account" movingAside,
+        -- A tree a build closed to the service is moved aside through a
+        -- handle opened for the right to delete alone, the one the store
+        -- directory's own right to delete what it holds allows, which has no
+        -- other access to wait on.  The rename on it ends as a call on
+        -- another handle does where the build holds an oplock on the root
+        -- and never acknowledges the break.
+        runTestM "moving aside a file a slot closed to the service, which the slot holds an oplock on and never acknowledges the break of, ends within the wait the service allows, and fails naming the file only where it waited" $ do
+          steps <- traverse (runBuilder fixture one id) [["mkdir", heldRootSupport], ["create", heldRoot], ["lock", heldRoot]]
+          held <- withAsync (runBuilder fixture one id ["oplock", heldRoot, heldRootMarker, heldRootRelease, show oplockHoldMicros]) $ \holding -> do
+            requested <- waitUntil (Dir.doesFileExist heldRootMarker)
+            oplockWords <- readWords heldRootMarker
+            observed <- timedCall heldRoot (try (clearTreeTo testLogger "" leftoverDirectory heldRoot))
+            BS.writeFile heldRootRelease ""
+            holder <- wait holding
+            pure (requested, oplockWords, observed, logged "broken" holder)
+          let (requested, oplockWords, observed, broke) = held
+              said = "the call " <> describeCall heldRoot observed <> maybe ", and the oplock did not break while the holder had it" (\report -> ", and the oplock broke " <> TE.decodeUtf8Lenient report) broke
+          putStrLn ("  NOTE  moving aside a file closed to the service, held by a slot: " <> T.unpack said)
+          -- What the slot closed is the slot's to remove, wherever it is.
+          moved <- Dir.doesDirectoryExist leftoverDirectory >>= \there -> if there then Dir.listDirectory leftoverDirectory else pure []
+          traverse_ (\entry -> runBuilder fixture one id ["remove-tree", leftoverDirectory </> entry]) moved
+          _ <- runBuilder fixture one id ["remove-tree", heldRoot]
+          _ <- runBuilder fixture one id ["remove-tree", heldRootSupport]
+          pure $
+            assertEqual "the build's steps" (replicate 3 (Just 0)) (map attempt steps)
+              `andThen` assertEqual "the holder asked for the oplock" True requested
+              `andThen` assertEqual ("the oplock was granted: " <> said) (Just ["0"]) oplockWords
+              `andThen` assertEqual ("the call ended in time, and succeeded or failed because the file is held open, naming it: " <> said) True (boundHolds heldRoot observed)
+              `andThen` assertEqual ("the file is where the call left it: " <> said) True (fileWhereLeft RemovesTree observed),
         runTestM "the status and the seconds the C layer cancels a call that waits on another process with are the ones the Haskell side maps and says" $ do
           (code, status, seconds) <- alloca $ \statusOut -> alloca $ \secondsOut -> do
             answered <- c_held_limits statusOut secondsOut
@@ -3476,8 +3927,8 @@ logonOutcome = logonOutcomeIn buildersGroupName
 logonOutcomeIn :: String -> SlotAccount -> IO (Word32, Text)
 logonOutcomeIn group account =
   withCWString (T.unpack (saName account)) $ \wideName -> withCWString (T.unpack (saPassword account)) $ \widePassword -> withGroupSid group $ \wideGroup ->
-    alloca $ \sidOut -> alloca $ \logonOut -> alloca $ \sessionOut -> alloca $ \tokenOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
-      code <- c_slot_logon wideName widePassword wideGroup sidOut logonOut sessionOut tokenOut whyOut failedOut
+    alloca $ \sidOut -> alloca $ \logonOut -> alloca $ \sessionOut -> alloca $ \tokenOut -> alloca $ \containedOut -> alloca $ \whyOut -> alloca $ \failedOut -> do
+      code <- c_slot_logon wideName widePassword wideGroup nullPtr nullPtr sidOut logonOut sessionOut tokenOut containedOut whyOut failedOut
       when (code == 0) $ do
         void (takeWide =<< peek sidOut)
         void (takeWide =<< peek logonOut)
@@ -3612,6 +4063,268 @@ slotChecks fixture checks one two =
         pure (assertEqual "the step that failed" (ExitFailure 1, Right (Just Sandbox.WindowsStageToken)) (runExit named, fmap (fmap Sandbox.recordStage) (windowsRecord (runStatus named))))
     ]
 
+-- | What a build in a container, as a build the sandbox holds runs, may not
+-- reach, beside a slot's build in no container for the checks that need
+-- one: the account it runs as and the container and capabilities its token
+-- holds; a file that grants ALL APPLICATION PACKAGES alone, which only a
+-- container that is not less privileged reaches, and which a process the
+-- build starts is refused too; the network, which a build of the fixed-output
+-- pool, whose network the rule leaves open, is refused in a container
+-- without @internetClient@ and reaches as a client in one with it; a password
+-- of any account; the namespace of named objects of the session; COM; @NUL@
+-- by name; and a folder that lets Users create in it and carries the Low
+-- label, which only the container refuses.
+containerChecks :: Fixture -> ServiceChecks -> Slot -> IO [Bool]
+containerChecks fixture checks one = do
+  putStrLn "builder/sandbox-windows-container"
+  withContainedSlotIn buildersGroupName fixture Sandbox.PrivateNetwork (scSlotTwo checks) $ \contained ->
+    withContainedSlotIn fixedOutputGroupName fixture Sandbox.HostNetwork (scFixedOutputTwo checks) $ \fetching ->
+      withContainedSlotIn fixedOutputGroupName fixture Sandbox.PrivateNetwork (scFixedOutputTwo checks) $ \offline ->
+        sequence
+          [ runTestM "a build in a container runs as its slot's account in a less privileged AppContainer of its own, which holds registryRead and nova-nix's store capability and, for a fixed-output build alone, internetClient" $ do
+              ran <- runBuilder fixture contained id ["container"]
+              identity <- runBuilder fixture contained id ["identity"]
+              fetched <- runBuilder fixture fetching id ["container"]
+              let reportOf run = case maybe [] (T.words . TE.decodeUtf8Lenient) (logged "container" run) of
+                    container : capabilities -> Just (container, Set.fromList capabilities)
+                    [] -> Nothing
+                  expected slot capabilities = (\container -> (sidText container, Set.fromList (map sidText capabilities))) <$> slotContainer slot
+              pure $
+                ranAs ExitSuccess ran
+                  `andThen` assertEqual "the container and its capabilities" (expected contained [registryReadCapability, storeCapability]) (reportOf ran)
+                  `andThen` assertEqual "a fixed-output build's" (expected fetching [registryReadCapability, storeCapability, internetClientCapability]) (reportOf fetched)
+                  `andThen` assertEqual "the account" (Just (sidText (slotSid contained))) (TE.decodeUtf8Lenient <$> logged "user" identity),
+            runTestM "the container is a less privileged one: a file that grants ALL APPLICATION PACKAGES and not ALL RESTRICTED APPLICATION PACKAGES is refused it, and one that grants the second is not" $ do
+              (allPackages, restricted) <- packageFiles contained "packages"
+              refused <- runBuilder fixture contained id ["open", allPackages]
+              opened <- runBuilder fixture contained id ["open", restricted]
+              pure (assertEqual "ALL APPLICATION PACKAGES alone" (Just accessDenied) (attempt refused) `andThen` assertEqual "ALL RESTRICTED APPLICATION PACKAGES" (Just 0) (attempt opened)),
+            -- The fixed-output pool's network is one the rule leaves open, so
+            -- what is refused a build of that pool is refused by its container.
+            runTestM "a build of the fixed-output pool in a container without internetClient has no socket, which only its container refuses: it cannot connect to a public address or to a listener on the loopback address, listen on its own, or resolve a name" $ do
+              public <- runBuilder fixture offline id ["net-tcp", publicIPv4, httpsPort]
+              connected <- runBuilder fixture offline id ["net-tcp", loopbackAddress, show (scListenerPort checks)]
+              listened <- runBuilder fixture offline id ["net-own", familyArgument IPv4]
+              resolved <- runBuilder fixture offline id ["net-resolve", resolvedName]
+              pure (unreached "the connection to a public address" public `andThen` unreached "the connection to the loopback address" connected `andThen` unreached "the listener" listened `andThen` unreached "the name" resolved),
+            runTestM "a fixed-output build in a container, which holds internetClient, connects to a public address and resolves a name as a client, and does not reach a listener on the loopback address" $ do
+              public <- runBuilder fixture fetching id ["net-tcp", publicIPv4, httpsPort]
+              resolved <- runBuilder fixture fetching id ["net-resolve", resolvedName]
+              loopback <- runBuilder fixture fetching id ["net-tcp", loopbackAddress, show (scListenerPort checks)]
+              let reached label run = ranAs ExitSuccess run `andThen` assertEqual (label <> " is made, in the log " <> TE.decodeUtf8Lenient (runLog run)) (Just "0") (logged "result" run)
+              pure (reached "the connection to a public address" public `andThen` reached "the name" resolved `andThen` unreached "the connection to the loopback address" loopback),
+            -- A build's tools start processes of their own, as the command
+            -- interpreter is started here, and what it reads shows where it
+            -- runs: a file granted to its account and ALL APPLICATION PACKAGES
+            -- alone is refused only in a less privileged container, and one
+            -- granted to its account and the build's container alone is read
+            -- in that container or in none.  The files are in the build
+            -- directory, which grants the container, since the interpreter's
+            -- type lists the directory a file is in.  A program GHC built
+            -- loads user32, which connects it to the build's window station,
+            -- and it starts as the interpreter does.
+            runTestM "a process a build in a container starts is in the same less privileged container: the command interpreter it starts is refused a file granted to its account and ALL APPLICATION PACKAGES alone, and reads one granted to ALL RESTRICTED APPLICATION PACKAGES and one granted to its account and the build's container alone, and a program GHC built, which loads user32, starts and runs" $ do
+              let grantedTo name grantee = do
+                    let path = slotBuildDir contained </> name
+                    BS.writeFile path "granted"
+                    setSddl path ("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" <> sidText (fxService fixture) <> ")(A;;0x1200a9;;;" <> sidText (slotSid contained) <> ")(A;;0x1200a9;;;" <> grantee <> ")")
+                    pure path
+                  typed file = runBuilder fixture contained id ["child-type", system32 fixture </> "cmd.exe", file]
+                  exited run = case runExit run of
+                    ExitSuccess -> 0
+                    ExitFailure code -> code
+              allPackages <- grantedTo "all-packages" allApplicationPackages
+              restricted <- grantedTo "all-restricted-packages" allRestrictedPackages
+              own <- grantedTo "container-only" (maybe "" sidText (slotContainer contained))
+              refused <- typed allPackages
+              opened <- typed restricted
+              ownOpened <- typed own
+              ghcChild <- runBuilder fixture contained id ["child", fxBuilder fixture, "container"]
+              -- The interpreter's type ends with 0 where it read the file and 1
+              -- where it could not.
+              pure $
+                assertEqual ("the file granted to ALL APPLICATION PACKAGES is refused, in the log " <> TE.decodeUtf8Lenient (runLog refused)) 1 (exited refused)
+                  `andThen` assertEqual ("the file granted to ALL RESTRICTED APPLICATION PACKAGES is read, in the log " <> TE.decodeUtf8Lenient (runLog opened)) 0 (exited opened)
+                  `andThen` assertEqual ("the file granted to the build's container is read, in the log " <> TE.decodeUtf8Lenient (runLog ownOpened)) 0 (exited ownOpened)
+                  `andThen` assertEqual ("the program GHC built ends with 0, in the log " <> TE.decodeUtf8Lenient (runLog ghcChild)) 0 (exited ghcChild),
+            -- The station and the desktop the helper makes for the build are
+            -- the ones the builder is on, and what a process of the build
+            -- that loads user32 connects to.  Any entry a list holds that
+            -- is not one of these, the slot's account, Administrators or
+            -- the service among them, is spelt out as the SID it has, as
+            -- OWNER RIGHTS' is: the right to read the list and no other.
+            runTestM "a build in a container runs on a window station and a desktop whose access lists hold its logon and its container, with the rights of a connection and for the station none to make a desktop, and OWNER RIGHTS, with the right to read the list alone" $ do
+              run <- runBuilder fixture contained id ["window-objects"]
+              let entriesOf name = sort (maybe [] (T.words . TE.decodeUtf8Lenient) (logged name run))
+              pure $
+                ranAs ExitSuccess run
+                  `andThen` assertEqual "the station's entries" ["A:20000:S-1-3-4", "A:20026:CONTAINER", "A:20026:LOGON"] (entriesOf "station-entries")
+                  `andThen` assertEqual "the desktop's entries" ["A:20000:S-1-3-4", "A:200c7:CONTAINER", "A:200c7:LOGON"] (entriesOf "desktop-entries"),
+            -- The list of the station leaves out the right to make a desktop,
+            -- which a build that could change the list could give itself.  A
+            -- container cannot open its station by name for any right, the
+            -- right to read the list included; which entries the list holds
+            -- is what the check above shows.
+            runTestM "a build in a container cannot make a desktop on its window station, and cannot open that station by its name even for the right to read its access list" $ do
+              made <- runBuilder fixture contained id ["create-desktop"]
+              opened <- runBuilder fixture contained id ["open-own-station", show readControl]
+              pure $
+                assertEqual ("making a desktop, in the log " <> TE.decodeUtf8Lenient (runLog made)) (Just accessDenied) (attempt made)
+                  `andThen` assertEqual ("opening the station for READ_CONTROL, in the log " <> TE.decodeUtf8Lenient (runLog opened)) (Just accessDenied) (attempt opened),
+            runTestM "a process a build in a container starts with a console of its own starts" $ do
+              run <- runBuilder fixture contained id ["spawn", show createNewConsole, fxBuilder fixture]
+              pure (ranAs ExitSuccess run `andThen` assertEqual ("the process, in the log " <> TE.decodeUtf8Lenient (runLog run)) (Just "0 0") (logged "spawn" run)),
+            -- What the helper checks of its builder's token before the builder
+            -- runs is the same question, asked of the tokens here: only a
+            -- token of the less privileged container whose SID is given is
+            -- the plan's, and a token of no container, of another slot's
+            -- container, or one that cannot be read is refused.
+            runTestM "the check of a builder's token passes a token of the less privileged container the plan names, and refuses a token of no container and one of another container" $ do
+              let containerOf slot = maybe "" sidText (slotContainer slot)
+                  verdictIn slot named = runBuilder fixture slot id ["container-verdict", T.unpack named]
+              planned <- verdictIn contained (containerOf contained)
+              other <- verdictIn contained (containerOf fetching)
+              uncontained <- verdictIn one (containerOf contained)
+              suite <- alloca $ \verdictOut -> withCWString (T.unpack (containerOf contained)) $ \wide -> do
+                answered <- c_container_verdict wide verdictOut
+                (,) answered <$> peek verdictOut
+              pure $
+                ranAs ExitSuccess planned
+                  `andThen` assertEqual "its own container" (Just (verdictText verdictPlanned)) (logged "verdict" planned)
+                  `andThen` ranAs ExitSuccess other
+                  `andThen` assertEqual "another slot's container" (Just (verdictText verdictOther)) (logged "verdict" other)
+                  `andThen` ranAs ExitSuccess uncontained
+                  `andThen` assertEqual "a builder in no container" (Just (verdictText verdictNone)) (logged "verdict" uncontained)
+                  `andThen` assertEqual "the suite's own token" (0, verdictNone) suite,
+            -- The same question, asked of the tokens of processes started
+            -- suspended in a container as the helper starts a builder, one
+            -- opted out of ALL APPLICATION PACKAGES and one not: the plain
+            -- container is the token a helper that left the opt-out off
+            -- would start the builder with.
+            runTestM "the check of a builder's token passes the token of a less privileged container started suspended, for its own SID, and refuses it for another's and refuses a plain AppContainer's for either" $ do
+              let verdictsOf lessPrivileged = alloca $ \ownOut -> alloca $ \otherOut ->
+                    withCWString "nova-nix-token-check" $ \named -> withCWString "nova-nix-token-check-other" $ \other -> do
+                      answered <- c_started_container_verdicts named other lessPrivileged ownOut otherOut
+                      (,,) answered <$> peek ownOut <*> peek otherOut
+              lessPrivileged <- verdictsOf 1
+              plain <- verdictsOf 0
+              pure $
+                assertEqual "a less privileged container: the call, its own SID, another SID" (0, verdictPlanned, verdictOther) lessPrivileged
+                  `andThen` assertEqual "a plain AppContainer: the call, its own SID, another SID" (0, verdictNotLessPrivileged, verdictNotLessPrivileged) plain,
+            runTestM "a build in a container tries no password of any account: a batch logon, a network logon, the Secondary Logon service, a change of the password and an NTLM exchange are each refused before the password is checked, so none counts against the account's lockout threshold" $ do
+              run <- runBuilder fixture contained id ["lockout", T.unpack (saName (slotAccount one))]
+              let codes = maybe [] (mapMaybe (readMaybe . T.unpack) . T.words . TE.decodeUtf8Lenient) (logged "lockout" run) :: [Word32]
+              putStrLn ("  NOTE  what each try of a password from a container was answered: " <> show codes)
+              pure $
+                ranAs ExitSuccess run
+                  `andThen` assertEqual "an answer for each" lockoutAttempts (length codes)
+                  `andThen` assertEqual ("the answers that say the password was checked, of " <> T.pack (show codes)) [] (filter (`elem` passwordChecked) codes),
+            runTestM "a named object a build in a container makes is in the container's own namespace: the service cannot open it in the session's, where it opens one a build in no container makes" $ do
+              containedOpen <- heldEventOpen contained
+              plainOpen <- heldEventOpen one
+              pure (assertEqual "in a container" (Right errorFileNotFound) containedOpen `andThen` assertEqual "in no container" (Right 0) plainOpen),
+            -- The event is made outside any container, in the namespace every
+            -- slot's build shares, with no access list, so what keeps a
+            -- container from it is its own directory of named objects and
+            -- not the event's list.
+            runTestM "a build in a container cannot open a named object made outside any container with no access list, where a build in no container can" $ do
+              number <- nextRun fixture
+              let name = "Global\\nova-nix-event-open-" <> show number
+              (made, event) <- alloca $ \eventOut -> (,) <$> withCWString name (`c_event_make_open` eventOut) <*> peek eventOut
+              (fromContainer, fromSlot) <-
+                ((,) <$> runBuilder fixture contained id ["event-open", name] <*> runBuilder fixture one id ["event-open", name])
+                  `finally` when (made == 0) (void (c_close_handle event))
+              putStrLn ("  NOTE  a named object made outside any container, with no access list, opened from a container: " <> show (attempt fromContainer) <> ", from a slot in none: " <> show (attempt fromSlot))
+              pure $
+                assertEqual "the event is made" 0 made
+                  `andThen` assertEqual "in no container" (Just 0) (attempt fromSlot)
+                  `andThen` assertEqual "in a container, it is refused as access denied" (Just accessDenied) (attempt fromContainer),
+            runTestM "a build in a container is refused COM, so it cannot ask WMI, or any other COM server, for anything" $ do
+              run <- runBuilder fixture contained id ["com"]
+              pure (ranAs ExitSuccess run `andThen` assertEqual "the answer" (Just comAccessDenied) (TE.decodeUtf8Lenient <$> logged "result" run)),
+            runTestM "a build in a container cannot look up the name of its own account, where a build in no container can" $ do
+              fromContainer <- runBuilder fixture contained id ["account-name"]
+              fromSlot <- runBuilder fixture one id ["account-name"]
+              pure (assertEqual "in a container" (Just accessDenied) (attempt fromContainer) `andThen` assertEqual "in no container" (Just 0) (attempt fromSlot)),
+            runTestM "a build in a container cannot open NUL by name, which grants no container anything, where a build in no container can" $ do
+              named <- runBuilder fixture contained id ["open", "NUL"]
+              plain <- runBuilder fixture one id ["open", "NUL"]
+              pure (assertEqual "in a container" (Just accessDenied) (attempt named) `andThen` assertEqual "in no container" (Just 0) (attempt plain)),
+            runTestM "a build in a container cannot create in a folder that lets Users create in it and carries the Low label, where a build in no container can, so the container, and not the Low integrity level, refuses it" $ do
+              number <- nextRun fixture
+              let open = fxRoot fixture </> ("users-create-" <> show number)
+              makeDirectory open ("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" <> sidText (fxService fixture) <> ")(A;;0x1200af;;;BU)")
+              labelled <- labelledLow open
+              fromContainer <- runBuilder fixture contained id ["mkdir", open </> "from-container"]
+              fromSlot <- runBuilder fixture one id ["mkdir", open </> "from-slot"]
+              pure $
+                assertEqual "the Low label" 0 labelled
+                  `andThen` assertEqual "in a container" (Just accessDenied) (attempt fromContainer)
+                  `andThen` assertEqual "in no container" (Just 0) (attempt fromSlot)
+          ]
+  where
+    -- Whether an attempt to reach the network failed, as its log says.
+    unreached label run = ranAs ExitSuccess run `andThen` assertEqual (label <> " is not made, in the log " <> TE.decodeUtf8Lenient (runLog run)) True (logged "result" run /= Just "0")
+    -- Two files in a directory of the slot given, each readable to its
+    -- account and to one group of containers alone: ALL APPLICATION
+    -- PACKAGES, which a less privileged container does not hold, and ALL
+    -- RESTRICTED APPLICATION PACKAGES, which every container holds.
+    packageFiles slot name = do
+      dir <- accountDirectory fixture slot name
+      let grantedTo grantee = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;" <> sidText (slotSid slot) <> ")(A;;0x1200a9;;;" <> grantee <> ")"
+          allPackages = dir </> "all-packages"
+          restricted = dir </> "all-restricted-packages"
+      traverse_ (\(path, grantee) -> BS.writeFile path "granted" *> setSddl path (grantedTo grantee)) [(allPackages, allApplicationPackages), (restricted, allRestrictedPackages)]
+      pure (allPackages, restricted)
+    -- Whether the service can open, in the session's namespace, an event a
+    -- build of the slot given made as @Local\@ and a name and holds.
+    heldEventOpen slot = do
+      number <- nextRun fixture
+      let name = "Local\\nova-nix-event-" <> show number
+          held = slotBuildDir slot </> ("event-held-" <> show number)
+          release = slotBuildDir slot </> ("event-release-" <> show number)
+      withAsync (runBuilder fixture slot id ["event-hold", name, held, release]) $ \build -> do
+        appeared <- waitUntilWithin startWaitMicros (Dir.doesFileExist held)
+        made <- if appeared then BS.readFile held else pure "never made"
+        opened <- withCWString name c_event_open
+        BS.writeFile release ""
+        void (waitCatch build)
+        pure (if made == "0" then Right opened else Left (TE.decodeUtf8Lenient made))
+
+-- | The answers to a try of a password that say it was checked against the
+-- account, and so counts against its lockout threshold where it was wrong:
+-- success, the wrong password a logon reports (@ERROR_LOGON_FAILURE@) and
+-- a change reports (@ERROR_INVALID_PASSWORD@, @NERR_BadPassword@), and the
+-- logon NTLM denies (@SEC_E_LOGON_DENIED@).
+passwordChecked :: [Word32]
+passwordChecked = [0, 1326, 86, 2203, 0x8009030C]
+
+-- | What 'c_container_verdict' answers (@enum nn_container_verdict@ in
+-- cbits/nn_container_token.h): a token of the less privileged container
+-- asked for, a token of no container, a token of a container that is not a
+-- less privileged one, and a token of another container.
+verdictPlanned, verdictNone, verdictNotLessPrivileged, verdictOther :: CULong
+verdictPlanned = 0
+verdictNone = 1
+verdictNotLessPrivileged = 2
+verdictOther = 3
+
+-- | A verdict as a builder logs it.
+verdictText :: CULong -> BS.ByteString
+verdictText = BS8.pack . show
+
+-- | The groups an AppContainer's token may be granted access by: ALL
+-- APPLICATION PACKAGES, which a less privileged container does not hold,
+-- and ALL RESTRICTED APPLICATION PACKAGES, which every container holds.
+allApplicationPackages, allRestrictedPackages :: Text
+allApplicationPackages = "S-1-15-2-1"
+allRestrictedPackages = "S-1-15-2-2"
+
+-- | @ERROR_FILE_NOT_FOUND@ (winerror.h): what opening a named object no
+-- namespace of the caller holds answers.
+errorFileNotFound :: CULong
+errorFileNotFound = 2
+
 -- | Builds through "Nix.Builder" as the service does them, with the
 -- configuration the settings give a process that can start a build as
 -- another account: in a store of its own, with the build accounts' group
@@ -3673,6 +4386,27 @@ buildChecks fixture checks one two fixedOutputSlots = do
           Builder.BuildFailure message _ -> "failed, " <> bytesText message
           Builder.BuildSuccess _ -> "succeeded"
         slotSids = map (sidText . bareSid) [one, two]
+        -- A build that must have run as one of the two slots, in a container
+        -- of its own that holds the capabilities of a build that is not
+        -- fixed-output, and whose output is registered.
+        containedBuild label config path = do
+          result <- built config (derivationRunning ["make-output-contained"] path)
+          case result of
+            Builder.BuildFailure message _ -> pure (Fail (label <> ": the build failed: " <> bytesText message))
+            Builder.BuildSuccess _ -> do
+              written <- T.lines . TE.decodeUtf8Lenient <$> BS.readFile (onDisk path)
+              registered <- isValid store path
+              builds <- try (DirDacl.entryDacl (stateDirectory (unStoreDir storeDir) </> BuildDir.buildsDirName))
+              let listing = either (\(_ :: IOException) -> []) (maybe [] (filter (\entry -> DirDacl.deSid entry == Just (sidText storeCapability)) . DirDacl.daclEntries)) builds
+              pure $ case written of
+                [user, report]
+                  | container : capabilities <- T.words report ->
+                      assertEqual (label <> ": the account it ran as is a slot's") True (user `elem` slotSids)
+                        `andThen` assertEqual (label <> ": the container, " <> container) True ("S-1-15-2-" `T.isPrefixOf` container)
+                        `andThen` assertEqual (label <> ": its capabilities") (Set.fromList (map sidText [registryReadCapability, storeCapability])) (Set.fromList capabilities)
+                        `andThen` assertEqual (label <> ": the output is registered") True registered
+                        `andThen` assertEqual (label <> ": the directory that holds the build directories lets the capability list it, itself alone") [DirDacl.DaclEntry 0 0 0x100081 (Just (sidText storeCapability))] listing
+                _ -> Fail (label <> ": the output reads " <> T.pack (show written))
         slotsFree = and <$> traverse (waitUntil . lockFree . (pool </>) . T.unpack) slotSids
         passwordEntry account = (,) <$> parseSlotName (saName account) <*> passwordFromText (saPassword account)
         -- A build that must have run as one of the two slots, and given it back.
@@ -3732,7 +4466,7 @@ buildChecks fixture checks one two fixedOutputSlots = do
         slotHolder = (Proc.proc (system32 fixture </> "findstr.exe") ["x"]) {Proc.std_in = Proc.CreatePipe, Proc.std_out = Proc.NoStream, Proc.std_err = Proc.NoStream}
         endSlotHolder (_, _, _, process) = Proc.terminateProcess process *> void (Proc.waitForProcess process)
         -- Take a slot, as a build does, and answer its account's SID.
-        takingASlot users = BuildUser.withBuildUser testLogger users "/nix/store/x.drv" (const Nothing) (pure . (BuildUser.buildUserSid =<<))
+        takingASlot users = BuildUser.withBuildUser testLogger users Sandbox.Uncontained "/nix/store/x.drv" (const Nothing) (pure . (BuildUser.buildUserSid =<<))
         -- How long a check waits to show that no slot is taken: a build that
         -- finds every slot taken or passed over looks again after the poll
         -- interval, so this covers its first look and its second.
@@ -3780,7 +4514,8 @@ buildChecks fixture checks one two fixedOutputSlots = do
           BuildUser.disableServicePrivileges
           linkBefore <- ownPrivilegeState linkPrivilege
           before <- ownPrivileges
-          (during, ownDuring, ownAfter, seenAfter, listedAfter, result) <- gatedBuild (withHelper (sandboxSetting Sandbox.SandboxRelaxed)) path ["console-host-output"] $ \build go -> do
+          (assignLuid, quotaLuid) <- startPrivilegeLuids
+          (during, ownDuring, ownAfter, seenAfter, listedAfter, result) <- gatedBuild (withHelper (sandboxSetting Sandbox.SandboxRelaxed)) path ["console-host-output", show assignLuid, show quotaLuid] $ \build go -> do
             listed <- descendantPrivileges
             ownDuring <- ownPrivileges
             go
@@ -3834,13 +4569,15 @@ buildChecks fixture checks one two fixedOutputSlots = do
         slotCheck "a build whose sandbox helper cannot be found is refused with the reason, and not run as the service" $ do
           let path = output 'd'
           refusedWith "no helper" (configured Nothing id) path (derivation path) ["builds run as a build account, which needs the sandbox helper"],
-        slotCheck "a derivation that sets __noChroot is refused under sandbox = true, and runs as a slot under relaxed as every build does" $ do
+        slotCheck "a derivation that sets __noChroot is refused under sandbox = true, and runs as a slot under relaxed as every build does, except for a client the daemon does not trust, for whom relaxed reads as true" $ do
           let noChroot path = let drv = derivation path in drv {drvEnv = Map.insert "__noChroot" "1" (drvEnv drv)}
               enabled = output 'f'
               relaxed = output 'g'
+              untrustedRelaxed = (withHelper (sandboxSetting Sandbox.SandboxRelaxed)) {Builder.bcClientTrust = Sandbox.UntrustedClient}
           refused <- refusedWith "sandbox = true" (withHelper (sandboxSetting Sandbox.SandboxEnabled)) enabled (noChroot enabled) ["__noChroot"]
           allowed <- asSlot "sandbox = relaxed" (withHelper (sandboxSetting Sandbox.SandboxRelaxed)) relaxed (noChroot relaxed)
-          pure (refused `andThen` allowed),
+          refusedUntrusted <- refusedWith "sandbox = relaxed, a client it does not trust" untrustedRelaxed enabled (noChroot enabled) ["__noChroot", "'sandbox' is 'true'"]
+          pure (refused `andThen` allowed `andThen` refusedUntrusted),
         slotCheck "a group of build accounts that is missing, has no members or has none that is a build account refuses the build, naming the privileges that make this process build as one and the way out, which is not a build as the service's own account" $ do
           let missing = output 'h'
               empty = output 'i'
@@ -3884,11 +4621,49 @@ buildChecks fixture checks one two fixedOutputSlots = do
               namesTheSetting text = all (`T.isInfixOf` text) ["builds only as build accounts", "'build-users-group'", "the daemon's administrator"] && not ("build-users-group =" `T.isInfixOf` text)
           allowed <- asSlot "the group named" named slotPath (derivation slotPath)
           pure $
-            assertEqual "the service's token holds both privileges, so it builds only in slots" Ops.OnlyTrustedRunInSlots account
+            assertEqual "the service's token holds both privileges, so it builds only in slots" Ops.RunsInSlots account
               `andThen` assertEqual ("a program is refused where the group is set to nothing, naming the setting, which read " <> T.pack (show refusal)) True (maybe False namesTheSetting refusal)
               `andThen` assertEqual "a builtin is not refused where the group is set to nothing" Nothing (refusalOf nothing builtin)
               `andThen` assertEqual "a program is not refused where the group is named" Nothing (refusalOf named program)
               `andThen` allowed,
+        -- The container is the sandbox: under sandbox = true a build runs as
+        -- a slot in a container of its own, and a client the daemon does not
+        -- trust has its program built so too.
+        slotCheck "a build under sandbox = true runs as a slot in a less privileged AppContainer of its own, holding the capabilities of a build that is not fixed-output, and its output is registered" $
+          containedBuild "sandbox = true" (withHelper (sandboxSetting Sandbox.SandboxEnabled)) (namedOutput ContainedOutput),
+        -- A build account may create an entry at any name in the store's
+        -- directory and give it an access list that grants the service
+        -- nothing, at its creation, which no right it holds is needed for.
+        slotCheck "a tree a build plants at another derivation's output path, with an access list that grants the service nothing, is moved aside when that derivation is built, and that build succeeds and registers its output" $ do
+          let victim = namedOutput PlantedOutput
+              state = stateDirectory (unStoreDir storeDir)
+              asideOf name = (takeFileName (onDisk victim) <> ".leftover.") `isPrefixOf` name
+              listedIn dir = either (\(_ :: IOException) -> []) id <$> try (Dir.listDirectory dir)
+          planting <- built (withHelper (sandboxSetting Sandbox.SandboxEnabled)) (derivationRunning ["plant-closed", onDisk victim, T.unpack (sidText storeCapability)] (namedOutput PlantingOutput))
+          -- The service cannot open the node to ask after it, so its name is
+          -- looked for in the store's directory.
+          planted <- elem (takeFileName (onDisk victim)) <$> listedIn (unStoreDir storeDir)
+          closed <- either (\(_ :: IOException) -> True) (const False) <$> try (Dir.listDirectory (onDisk victim))
+          result <- built (withHelper (sandboxSetting Sandbox.SandboxEnabled)) (derivation victim)
+          registered <- isValid store victim
+          stateEntries <- listedIn state
+          moved <- or <$> traverse (fmap (any asideOf) . listedIn . (state </>)) stateEntries
+          pure $
+            assertEqual ("the planting build failed, which " <> describeBuild planting) True (case planting of Builder.BuildFailure _ _ -> True; Builder.BuildSuccess _ -> False)
+              `andThen` assertEqual "a tree is at the other output's path" True planted
+              `andThen` assertEqual "the service cannot list it" True closed
+              `andThen` assertEqual ("the build of that derivation succeeded, which " <> describeBuild result) True (case result of Builder.BuildSuccess _ -> True; Builder.BuildFailure _ _ -> False)
+              `andThen` assertEqual "its output is registered" True registered
+              `andThen` assertEqual "the planted tree is in the state directory, moved aside" True moved,
+        slotCheck "a daemon that is a service builds a program for a client it does not trust as a slot in a container, under sandbox = true, and refuses that client a builtin that unpacks what it supplies" $ do
+          account <- (`Ops.serviceBuilderAccount` Nothing) <$> BuildUser.heldPrivileges
+          let untrusted config = config {Builder.bcBuilderAdmission = LocalStore.builderAdmission account Proto.NotTrusted (Builder.bcBuildUsers config)}
+              settings = untrusted (withHelper (sandboxSetting Sandbox.SandboxEnabled))
+              unpacking = (mkTestBuildDrv "" (output 'q') "") {drvBuilder = "builtin:unpack", drvArgs = [], drvPlatform = OtherPlatform "builtin", drvEnv = Map.empty}
+          program <- containedBuild "a client it does not trust" settings (namedOutput UntrustedOutput)
+          pure $
+            program
+              `andThen` assertEqual "a builtin that unpacks what the client supplies is refused" True (isJust (Builder.builderRefusalFor settings unpacking)),
         slotCheck "an account in the group that is no build slot's, holding no password, is never taken for one: with both slots taken the build waits, and runs as a slot once one is free" $ do
           said <- newIORef []
           let path = output 'm'
@@ -3928,7 +4703,7 @@ buildChecks fixture checks one two fixedOutputSlots = do
         slotCheck "a logon for an account other than the one the slot's lock was taken for is refused, naming the mismatch" $ do
           group <- buildersGroupSid
           let member = BuildUser.Member {BuildUser.memberAccount = TE.encodeUtf8 (saName (scSlotOne checks)), BuildUser.memberUid = bareSid two, BuildUser.memberGid = group, BuildUser.memberGroups = []}
-          result <- BuildUser.logOn (passwordFilePath (unStoreDir storeDir)) member
+          result <- BuildUser.logOn (passwordFilePath (unStoreDir storeDir)) Sandbox.Uncontained member
           case result of
             Left reason -> pure (assertEqual ("the refusal, " <> reason) True ("renamed or made again" `T.isInfixOf` reason))
             Right made -> do
@@ -3983,7 +4758,11 @@ buildChecks fixture checks one two fixedOutputSlots = do
               opened after = case after of
                 [Right onDir, Right onFile] -> all (\named -> Set.member usersSid named && not (any (`Set.member` named) slotSids)) [onDir, onFile]
                 _ -> False
-              keeping = withHelper (\config -> config {ncKeepFailed = True})
+              -- A build in a container is refused a junction to a directory
+              -- outside its build directory, whatever that directory grants
+              -- the container's capabilities, so the build that plants one
+              -- runs as a slot in no container, as under sandbox = false.
+              keeping = withHelper (sandboxSetting Sandbox.SandboxDisabled . \config -> config {ncKeepFailed = True})
               endedWith outcome = case outcome of
                 Nothing -> "not within the wait"
                 Just (Builder.BuildFailure message _) -> "failed, " <> bytesText message
@@ -4179,7 +4958,7 @@ buildChecks fixture checks one two fixedOutputSlots = do
                 BS.writeFile release ""
                 ended <- waitUntil ((== 0) <$> c_process_running (fromIntegral holder))
                 pure (requested, kept, aside, ended)
-          taken <- BuildUser.withBuildUser logger (Builder.bcBuildUsers settings) "held-build-directory" (const Nothing) (traverse building) `finally` (void (giveSlotsBack pool) *> Dir.removePathForcibly dir)
+          taken <- BuildUser.withBuildUser logger (Builder.bcBuildUsers settings) Sandbox.Uncontained "held-build-directory" (const Nothing) (traverse building) `finally` (void (giveSlotsBack pool) *> Dir.removePathForcibly dir)
           warnings <- reverse <$> readIORef said
           let warned = any (\(level, message) -> level == LevelWarn && all (`BS.isInfixOf` message) ["cannot remove the build directory", "did not let go"]) warnings
           pure $
@@ -4195,7 +4974,7 @@ buildChecks fixture checks one two fixedOutputSlots = do
                 ended <- BuildUser.endSlotLogon user
                 pure (handed, ended)
               taking :: (Maybe Handle -> Proc.ProcessHandle -> IO ()) -> IO (Either Text (Either Text Word32, Either Text BuildUser.SlotEnd))
-              taking finish = fmap join (BuildUser.withBuildUser testLogger slotUsers "/nix/store/x.drv" (const Nothing) (maybe (pure (Left "no slot was taken")) (fmap Right . (`holding` finish))))
+              taking finish = fmap join (BuildUser.withBuildUser testLogger slotUsers Sandbox.Uncontained "/nix/store/x.drv" (const Nothing) (maybe (pure (Left "no slot was taken")) (fmap Right . (`holding` finish))))
               waitedFor kept = case kept of
                 Right (_, Right (BuildUser.SlotWaits session)) -> Just session
                 _ -> Nothing
@@ -4278,7 +5057,10 @@ buildChecks fixture checks one two fixedOutputSlots = do
               proceed = shared </> "proceed"
               ended = shared </> "ended"
               service = T.unpack (sidText (fxService fixture))
-              settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
+              -- The builder and the process it starts write to a directory
+              -- that no container is granted, so the build runs as a slot
+              -- in no container, as under sandbox = false.
+              settings = withHelper (sandboxSetting Sandbox.SandboxDisabled)
               writer = unwords (map quoted (builderCommand (fxBuilder fixture) ["hold-writing", service, onDisk path, marker, proceed, ended]))
               -- What the registered output holds and whether its archive
               -- hashes to what the store recorded for it.
@@ -4702,7 +5484,7 @@ buildChecks fixture checks one two fixedOutputSlots = do
               closeExtras = traverse_ (void . c_close_handle . loggedToken) <=< readIORef
           outcome <- bracket (newIORef []) closeExtras $ \extras ->
             bracket (Proc.createProcess holder) endHolder $ \handles ->
-              try (BuildUser.withBuildUser testLogger users "/nix/store/y.drv" (const Nothing) (traverse_ (acting extras handles)))
+              try (BuildUser.withBuildUser testLogger users Sandbox.Uncontained "/nix/store/y.drv" (const Nothing) (traverse_ (acting extras handles)))
           aside <- slotsAside
           given <- slotsFree
           cleared <- giveSlotsBack pool
@@ -4722,7 +5504,7 @@ buildChecks fixture checks one two fixedOutputSlots = do
               users = BuildUser.buildUsersFor BuildUser.CanStartAsAccount otherPool (BS8.pack buildersGroupName)
           traverse_ (createDirectoryWith PoolAccess) [other, state]
           BS.readFile (passwordFilePath (unStoreDir storeDir)) >>= BS.writeFile (passwordFilePath other)
-          refused <- BuildUser.withBuildUser testLogger users "/nix/store/z.drv" (const Nothing) (pure . isJust)
+          refused <- BuildUser.withBuildUser testLogger users Sandbox.Uncontained "/nix/store/z.drv" (const Nothing) (pure . isJust)
           aside <- traverse (slotSetAside otherPool . bareSid) [one, two]
           pure $ case refused of
             Left reason ->
@@ -4742,7 +5524,7 @@ buildChecks fixture checks one two fixedOutputSlots = do
           createDirectoryWith StateAccess state
           labelled <- withCWString other c_label_children_only
           BS.readFile (passwordFilePath (unStoreDir storeDir)) >>= BS.writeFile (passwordFilePath other)
-          refused <- BuildUser.withBuildUser testLogger users "/nix/store/y.drv" (const Nothing) (pure . isJust)
+          refused <- BuildUser.withBuildUser testLogger users Sandbox.Uncontained "/nix/store/y.drv" (const Nothing) (pure . isJust)
           aside <- traverse (slotSetAside otherPool . bareSid) [one, two]
           pure $ case refused of
             Left reason ->
@@ -4754,7 +5536,7 @@ buildChecks fixture checks one two fixedOutputSlots = do
         -- slots of the fixed-output pool are the accounts of the group nixfod.
         slotCheck "the build user taken for a fixed-output derivation is an account of the group nixfod, and for any other derivation an account of nixbld" $ do
           let users = BuildUser.buildUsersFor BuildUser.CanStartAsAccount pool (BS8.pack buildersGroupName)
-              taking pooled name = BuildUser.withBuildUser testLogger pooled name (const Nothing) (pure . (>>= BuildUser.buildUserSid))
+              taking pooled name = BuildUser.withBuildUser testLogger pooled Sandbox.Uncontained name (const Nothing) (pure . (>>= BuildUser.buildUserSid))
               isOneOf slots taken = case taken of
                 Right (Just sid) -> sid `elem` map bareSid slots
                 _ -> False
@@ -4786,6 +5568,21 @@ buildChecks fixture checks one two fixedOutputSlots = do
             assertEqual ("the build of the fixed-output derivation " <> describeBuild fixedResult) True (case fixedResult of Builder.BuildSuccess _ -> True; _ -> False)
               `andThen` assertEqual "its output made" True fixedMade
               `andThen` assertEqual ("the build of the derivation that is not fixed-output " <> describeBuild ordinaryResult <> ", whose output was " <> T.pack (show ordinaryOutput)) (Just (refusedOutput (Just blockedByRule))) ordinaryOutput
+              `andThen` assertEqual "each slot's lock free again" True given,
+        -- The fixed-output build above runs in a container as well, but its
+        -- builder would write the payload whether it did or not.  This one
+        -- writes it only where its token is of a container that holds
+        -- internetClient and the connection is made, and the output's hash is
+        -- the payload's, so the build succeeds only where both held.
+        slotCheck "a fixed-output build through the builder runs in a container that holds internetClient and reaches the network, which only the output it hashes to shows" $ do
+          let settings = withHelper (sandboxSetting Sandbox.SandboxEnabled)
+              path = namedOutput ContainedFixedOutput
+          result <- built settings (fixedOutputRunning ["net-fetch-contained", publicIPv4, httpsPort, fetchedPayload] path fetchedPayload)
+          made <- Dir.doesPathExist (onDisk path)
+          given <- slotsFree
+          pure $
+            assertEqual ("the build " <> describeBuild result) True (case result of Builder.BuildSuccess _ -> True; Builder.BuildFailure _ _ -> False)
+              `andThen` assertEqual "its output made" True made
               `andThen` assertEqual "each slot's lock free again" True given,
         -- The service reads the filtering engine as itself, which only the
         -- administrator's run may change.
@@ -4866,11 +5663,14 @@ treeNodes path = do
 
 -- | The rights a node's DACL grants (winnt.h): @FILE_ALL_ACCESS@,
 -- @FILE_GENERIC_READ | FILE_GENERIC_EXECUTE@, the build accounts' group's
--- create-only grant on the store's directory, and @READ_CONTROL@.
-fileAllAccess, readAndExecute, createOnly, readControl :: Word32
+-- create-only grant on the store's directory, the capability of the builds'
+-- containers' right to list a directory (@FILE_LIST_DIRECTORY |
+-- FILE_READ_ATTRIBUTES | SYNCHRONIZE@), and @READ_CONTROL@.
+fileAllAccess, readAndExecute, createOnly, listOnly, readControl :: Word32
 fileAllAccess = 0x1F01FF
 readAndExecute = 0x1200A9
 createOnly = 0x1000A6
+listOnly = 0x100081
 readControl = 0x20000
 
 -- | The rights a build could change a node through (winnt.h):
@@ -5089,6 +5889,25 @@ ownPrivileges = do
   own <- Proc.getCurrentPid
   processPrivileges (fromIntegral own) unchecked
 
+-- | The LUIDs of the two privileges, each as one number, which a build is
+-- given to find them in its own token by ('heldPrivileges').
+startPrivilegeLuids :: IO (CULLong, CULLong)
+startPrivilegeLuids = alloca $ \assignOut -> alloca $ \quotaOut -> do
+  succeeded "looking up the privileges' LUIDs" =<< c_start_privilege_luids assignOut quotaOut
+  (,) <$> peek assignOut <*> peek quotaOut
+
+-- | What this process's own token holds of the privileges whose LUIDs are
+-- given, as 'processPrivileges' gives it, read without opening the process
+-- by its ID or looking a name up, which a build in a less privileged
+-- container may not be able to do: the Win32 error where the token cannot
+-- be opened.
+heldPrivileges :: CULLong -> CULLong -> IO (Either CULong (CInt, CInt))
+heldPrivileges assignLuid quotaLuid = alloca $ \assignOut -> alloca $ \quotaOut -> do
+  code <- c_own_privileges assignLuid quotaLuid assignOut quotaOut
+  if code /= 0
+    then pure (Left code)
+    else Right <$> ((,) <$> peek assignOut <*> peek quotaOut)
+
 -- | @ERROR_NOT_FOUND@ (winerror.h), which @nova_test_process_privileges@
 -- answers for a process that does not run.
 errorNotFound :: CULong
@@ -5294,6 +6113,36 @@ windowsSandboxBuilder operation = case operation of
     code <- logonCode (SlotAccount (T.pack name) (T.pack password))
     logLine ("result", T.pack (show code))
   ["directory"] -> Dir.getCurrentDirectory >>= \directory -> logLine ("directory", T.pack directory)
+  ["container"] -> containerReport >>= \report -> logLine ("container", report)
+  ["make-output-contained"] -> outputPath $ \path -> do
+    user <- wideResult c_token_user
+    report <- containerReport
+    BS.writeFile path (TE.encodeUtf8 (user <> "\n" <> report))
+  -- 'make-output-contained' with a third line: what opening each of the two
+  -- files given for reading answered, 0 or the Win32 error, a file that
+  -- grants ALL APPLICATION PACKAGES and one that grants ALL RESTRICTED
+  -- APPLICATION PACKAGES, which CI's install check makes.
+  ["make-output-contained", allPackages, restricted] -> outputPath $ \path -> do
+    user <- wideResult c_token_user
+    report <- containerReport
+    codes <- traverse (\file -> withCWString file (`c_open` genericRead)) [allPackages, restricted]
+    BS.writeFile path (TE.encodeUtf8 (T.intercalate "\n" [user, report, T.unwords (map (T.pack . show) codes)]))
+  ["lockout", name] -> do
+    codes <- withCWString name $ \wide -> allocaArray lockoutAttempts $ \codesOut -> do
+      c_lockout wide codesOut >>= checked
+      peekArray lockoutAttempts codesOut
+    logLine ("lockout", T.unwords (map (T.pack . show) codes))
+  ["event-hold", name, held, release] -> alloca $ \eventOut -> do
+    code <- withCWString name (`c_event_make` eventOut)
+    writeWhole held (BS8.pack (show code))
+    when (code == 0) $ do
+      released <- waitUntilWithin startWaitMicros (Dir.doesFileExist release)
+      peek eventOut >>= void . c_close_handle
+      unless released exitFailure
+  -- Opens the event of the given name, as a name in the namespace this
+  -- builder opens, and says what that answered.
+  ["event-open", name] -> withCWString name c_event_open >>= \code -> logLine ("result", T.pack (show code))
+  ["com"] -> c_wbem_connect >>= \hresult -> logLine ("result", hresultText hresult)
   ["make-output"] -> do
     user <- wideResult c_token_user
     target <- lookupEnv "out"
@@ -5305,17 +6154,35 @@ windowsSandboxBuilder operation = case operation of
     console <- c_console
     logonStation <- logonStationName
     traverse_ logLine [("user", user), ("station", station), ("desktop", desktop), ("console", T.pack (show console)), ("logon-station", logonStation)]
-  ["console-host-output"] -> outputPath $ \path -> do
-    host <- alloca $ \hostOut -> do
-      code <- c_console_host hostOut
-      checked code
-      peek hostOut
-    privileges <- ownPrivileges
-    let (assign, quota) = fromMaybe (-1, -1) privileges
-    BS.writeFile path (BS8.pack (unwords [show host, show assign, show quota]))
+  -- The entries of the access lists of the window station and the desktop
+  -- this builder runs on, as 'c_user_object_entries' writes them.
+  ["window-objects"] -> do
+    station <- userObjectEntries 0
+    desktop <- userObjectEntries 1
+    traverse_ logLine [("station-entries", station), ("desktop-entries", desktop)]
+  ["account-name"] -> c_account_name >>= \code -> logLine ("result", T.pack (show code))
+  -- What the check of a token says of this builder's, for the container
+  -- whose SID is given.
+  ["container-verdict", container] -> do
+    verdict <- alloca $ \verdictOut -> withCWString container $ \wide -> do
+      answered <- c_container_verdict wide verdictOut
+      verdict <- peek verdictOut
+      pure (if answered == 0 then T.pack (show verdict) else "error-" <> T.pack (show answered))
+    logLine ("verdict", verdict)
+  ["console-host-output", assignText, quotaText]
+    | Just assignLuid <- readMaybe assignText,
+      Just quotaLuid <- readMaybe quotaText ->
+        outputPath $ \path -> do
+          host <- alloca $ \hostOut -> do
+            code <- c_console_host hostOut
+            checked code
+            peek hostOut
+          privileges <- heldPrivileges assignLuid quotaLuid
+          (assign, quota) <- either (\code -> logLine ("own-privileges", T.pack (show code)) *> exitFailure) pure privileges
+          BS.writeFile path (BS8.pack (unwords [show host, show assign, show quota]))
   ["station-hold", held, release] -> do
     station <- userObjectName 0
-    own <- withCWString (T.unpack station) c_open_station
+    own <- withCWString (T.unpack station) (`c_open_station` maximumAllowed)
     dacl <- withCWString (T.unpack station) (wideResult . c_station_dacl)
     writeWhole held (BS8.unlines [field "name" station, field "open" (T.pack (show own)), field "dacl" dacl])
     released <- waitUntilWithin startWaitMicros (Dir.doesFileExist release)
@@ -5324,15 +6191,22 @@ windowsSandboxBuilder operation = case operation of
     writeWhole held ""
     void (waitUntilWithin startWaitMicros (Dir.doesFileExist release))
     exitWith (ExitFailure failedBuildExitCode)
-  ["open-station", name] -> attemptOn name c_open_station
+  ["open-station", name] -> attemptOn name (`c_open_station` maximumAllowed)
+  -- Opens this build's own window station by its name, for the access
+  -- given, and says what that answered.
+  ["open-own-station", accessText] | Just access <- readMaybe accessText -> do
+    station <- userObjectName 0
+    attemptOn (T.unpack station) (`c_open_station` access)
+  -- Makes a desktop on this build's window station, and says what that
+  -- answered.
+  ["create-desktop"] -> c_create_desktop >>= \code -> logLine ("result", T.pack (show code))
   ["commit", mebibytesText] | Just mebibytes <- readMaybe mebibytesText -> do
     code <- c_commit (fromIntegral (mebibytes * mebibyte))
     logLine ("result", T.pack (show code))
-  ["spawn", flagsText] | Just flags <- readMaybe flagsText -> do
-    self <- getExecutablePath
-    (code, process) <- start (quoted self <> " " <> windowsSandboxBuilderFlag <> " console") flags
-    exitCode <- if code == 0 then waitFor process else pure 0
-    logLine ("spawn", T.pack (show code <> " " <> show exitCode))
+  ["spawn", flagsText] | Just flags <- readMaybe flagsText -> getExecutablePath >>= spawning flags
+  -- The same for the program given, which a builder in a container names,
+  -- since it cannot ask for its own path.
+  ["spawn", flagsText, program] | Just flags <- readMaybe flagsText -> spawning flags program
   ["console"] -> do
     code <- c_console
     exitWith (if code == 0 then ExitSuccess else ExitFailure (fromIntegral code))
@@ -5341,6 +6215,22 @@ windowsSandboxBuilder operation = case operation of
   ["open-for", accessText, path] | Just access <- readMaybe accessText -> attemptOn path (`c_open` access)
   ["create", path] -> attemptOn path c_create
   ["mkdir", path] -> attemptOn path c_mkdir
+  -- A directory at the path, which may be another derivation's output, with
+  -- a protected access list that grants the build's own account, as OWNER
+  -- RIGHTS, and the capability every build's container holds, and nothing
+  -- to the service, and a file in it, after which the build fails.
+  ["plant-closed", path, capability] -> do
+    makeDirectory path ("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;" <> T.pack capability <> ")")
+    BS.writeFile (path </> "planted") "planted"
+    exitFailure
+  -- The program given run as this builder with the operation that follows,
+  -- as a process the build starts, which inherits its token and its console
+  -- and no handle, and its exit code passed on.  The program's path is given,
+  -- since GHC's path of the running executable fails in an AppContainer.
+  ("child" : program : rest) -> startChild (unwords (map quoted (program : windowsSandboxBuilderFlag : rest)))
+  -- The command interpreter given made to type the file given, as a process
+  -- the build starts, and its exit code passed on: 0 where it read the file.
+  ["child-type", interpreter, file] -> startChild (quoted interpreter <> " /c type " <> quoted file)
   ["lock", path] -> attemptOn path c_lock
   ["open-to", path, service, other] -> openedTo path service other >>= \code -> logLine ("result", T.pack (show code))
   ["junction", link, target] -> plantedJunction link target >>= \code -> logLine ("result", T.pack (show code))
@@ -5527,10 +6417,27 @@ windowsSandboxBuilder operation = case operation of
   ["net-fetch", host, port, payload] -> outputPath $ \path -> do
     outcome <- reaching c_net_tcp host port
     BS.writeFile path (if outcome == Just 0 then BS8.pack payload else refusedOutput outcome)
+  -- The same, and the payload only where this builder's token is also of a
+  -- container that holds internetClient.
+  ["net-fetch-contained", host, port, payload] -> outputPath $ \path -> do
+    report <- containerReport
+    outcome <- reaching c_net_tcp host port
+    let holdsInternet = case T.words report of
+          container : capabilities -> "S-1-15-2-" `T.isPrefixOf` container && sidText internetClientCapability `elem` capabilities
+          [] -> False
+    BS.writeFile path (if outcome == Just 0 && holdsInternet then BS8.pack payload else refusedOutput outcome)
   _ -> do
     BS8.hPutStr stderr ("unknown builder operation: " <> BS8.pack (show operation) <> "\n")
     exitFailure
   where
+    spawning flags program = do
+      (code, process) <- start (quoted program <> " " <> windowsSandboxBuilderFlag <> " console") flags
+      exitCode <- if code == 0 then waitFor process else pure 0
+      logLine ("spawn", T.pack (show code <> " " <> show exitCode))
+    startChild line = do
+      (code, process) <- start line 0
+      exitCode <- if code == 0 then waitFor process else pure code
+      exitWith (if exitCode == 0 then ExitSuccess else ExitFailure (fromIntegral exitCode))
     attemptOn path call = withCWString path call >>= \code -> logLine ("result", T.pack (show code))
     outputPath action = lookupEnv "out" >>= maybe exitFailure action
     -- What an attempt to reach the network at an address came to, as 'reached'
@@ -5586,6 +6493,23 @@ reportBreak held granted seen signal = do
       let hex number = "0x" <> showHex number ""
       logLine ("broken", T.pack (showFFloat (Just 1) elapsed "" <> " seconds after it was granted, status " <> hex status <> ", level " <> hex original <> " broken to " <> hex level <> ", flags " <> hex flags))
 
+-- | What this process's token says of the AppContainer it is in
+-- ('c_container_report'), or the error that kept it from being read.
+containerReport :: IO Text
+containerReport =
+  allocaArray containerReportChars $ \buffer -> do
+    code <- c_container_report buffer (fromIntegral containerReportChars)
+    if code == 0 then T.pack <$> peekCWString buffer else pure ("error-" <> T.pack (show code))
+
+-- | The room the report of a container is given, in characters: a
+-- container's SID and a few capabilities', each under 200.
+containerReportChars :: Int
+containerReportChars = 2048
+
+-- | How many ways a build tries a wrong password ('c_lockout').
+lockoutAttempts :: Int
+lockoutAttempts = 5
+
 -- | Write a line of a name and a value to the build log.
 logLine :: (BS.ByteString, Text) -> IO ()
 logLine (name, value) = BS8.hPutStr stdout (name <> " " <> TE.encodeUtf8 value <> "\n")
@@ -5597,6 +6521,19 @@ userObjectName which =
   allocaArray objectNameChars $ \name -> do
     code <- c_user_object_name which name (fromIntegral objectNameChars)
     if code == 0 then T.pack <$> peekCWString name else pure ("error " <> T.pack (show code))
+
+-- | The entries of the access list of this process's window station, for 0,
+-- or of its thread's desktop, as 'c_user_object_entries' writes them, or
+-- the error that kept them from being read.
+userObjectEntries :: CInt -> IO Text
+userObjectEntries which =
+  allocaArray objectEntriesChars $ \entries -> do
+    code <- c_user_object_entries which entries (fromIntegral objectEntriesChars)
+    if code == 0 then T.pack <$> peekCWString entries else pure ("error " <> T.pack (show code))
+
+-- | The room the entries of an access list are given, in characters.
+objectEntriesChars :: Int
+objectEntriesChars = 2048
 
 -- | The name of the window station Windows makes for this process's
 -- logon: @Service-0x@, the logon's ID's high and low parts in hex, and a

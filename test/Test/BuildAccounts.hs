@@ -193,6 +193,7 @@ import Nix.Store.Access
     passwordFileSddl,
     sidFromText,
     sidText,
+    storeCapability,
     storeDirectorySecurity,
     systemConfigFolderSecurity,
   )
@@ -1480,14 +1481,20 @@ planTests =
         `andThen` assertEqual "a pool's group that is not nova-nix's is left, and the other pool is removed" (Right (uninstallOf [(OrdinaryPool, [])])) (uninstalling (onPool FixedOutputPool (\surveyed -> surveyed {psGroup = Group foreignSid "made by hand"}) (installedPools [(OrdinaryPool, [])])))
         `andThen` assertEqual "an uninstall on a domain controller removes the password file, takes nothing of either pool, and hands the store back for no group" (Right (uninstallNamed [DeletePasswordFile storedPasswordFile] [] [])) (uninstalling (installedBothSurvey [1] [1]) {svDomain = DomainController})
         `andThen` assertEqual "and does nothing where no store is named" (Right (uninstallKept [] [])) (uninstallPlan (installedBothSurvey [1] [1]) {svDomain = DomainController}),
-    runTest "an uninstall hands the store's directory back after the file, where it has exactly what an install gives it for the groups that are nova-nix's, and hands the store back, taking those groups' entries off its nodes, before any pool's removal" $
+    runTest "an uninstall hands the store's directory back after the file, where it has exactly what an install gives it for the groups that are nova-nix's, with or without the entry of the builds' containers' capability, and hands the store back, taking those groups' entries off its nodes, before any pool's removal" $
       let bothGroups = [groupSid, fixedOutputGroupSid]
           both = installedBothSurvey [1] [1]
           removals = poolRemovals OrdinaryPool [1] <> poolRemovals FixedOutputPool [1]
           handingBack first groups = Right (Uninstall serviceRevoked removals (GroupsDeleted (StoreHandBack storeDirectory [DeletePasswordFile storedPasswordFile] first groups ())))
           bothHandedBack first = handingBack first [(OrdinaryPool, groupSid), (FixedOutputPool, fixedOutputGroupSid)]
           directoryAs found = uninstallPlan (withStore found both)
+          withoutCapability (DirSecurity owner dacl) = DirSecurity owner (filter (not . capabilityEntry) <$> dacl)
+          capabilityEntry entry = case entry of
+            AllowEntry _ _ sid -> sid == storeCapability
+            _ -> False
        in assertEqual "both groups' entries, the owner and the label" (bothHandedBack [HandBackStoreDirectory storeDirectory bothGroups]) (directoryAs (Just bothGroupsStore))
+            `andThen` assertEqual "those without the capability's entry, as a store handed over without that grant has them" (bothHandedBack [HandBackStoreDirectory storeDirectory bothGroups]) (directoryAs (Just (withoutCapability (fst bothGroupsStore), True)))
+            `andThen` assertEqual "the capability's entry is there to take" True (withoutCapability (fst bothGroupsStore) /= fst bothGroupsStore)
             `andThen` assertEqual "the ordinary pool alone, whose entry the store has" (Right (Uninstall serviceRevoked (poolRemovals OrdinaryPool [1]) (GroupsDeleted (StoreHandBack storeDirectory [DeletePasswordFile storedPasswordFile] [HandBackStoreDirectory storeDirectory [groupSid]] [(OrdinaryPool, groupSid)] ())))) (uninstallPlan (withStore (Just nixbldOnlyStore) (installedPools [(OrdinaryPool, [1])])))
             `andThen` assertEqual "nixbld's entries alone where both groups are there: the directory is left to the walk, which takes both groups' entries off" (bothHandedBack []) (directoryAs (Just nixbldOnlyStore))
             `andThen` assertEqual "no label" (bothHandedBack []) (directoryAs (Just (fst bothGroupsStore, False)))

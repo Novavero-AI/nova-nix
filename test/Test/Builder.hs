@@ -225,6 +225,7 @@ import Nix.Builder
     DerivationKind (..),
     EnvironmentShape (..),
     Placement (..),
+    SlotHost (..),
     StatusReading (..),
     attrsDelivery,
     buildDerivation,
@@ -256,6 +257,7 @@ import Nix.Builder
     runRealising,
     scrubAmbient,
     setAsideForHeldNode,
+    slotBuildPlacement,
     slotPlacement,
     spawnFor,
     stopReported,
@@ -1264,6 +1266,33 @@ testSandboxPure = do
                 ("false, __noChroot", Sandbox.SandboxDisabled, noChroot plain, Right Sandbox.Unsandboxed)
               ]
          in foldr andThen Pass [assertEqual label expected (Sandbox.sandboxUse (Just Sandbox.LinuxBackend) mode sandboxDrvPath drv) | (label, mode, drv, expected) <- cases],
+      -- Upstream's relaxed lets a derivation take its own build out of the
+      -- sandbox, which a client the daemon does not trust would use to leave
+      -- the container its Windows slot's build is held to.
+      runTestM "a builder placed as a Windows build slot is placed in a container, or in none, as sandbox says for the client the build is for: relaxed reads as true for a client the daemon does not trust, so that its fixed-output build runs in a container on the host's network and a derivation of it that sets __noChroot is refused" $ do
+        let plain = mkTestBuildDrv "/bin/sh" sandboxOutPath ""
+            fixed = mkFixedOutputDrv "/bin/sh" sandboxOutPath "" "sha256" (T.replicate 64 "0")
+            noChroot drv = drv {drvEnv = Map.insert "__noChroot" "1" (drvEnv drv)}
+            refusal = Left "derivation '/nix/store/dddddddddddddddddddddddddddddddd-x.drv' has '__noChroot' set, but that's not allowed when 'sandbox' is 'true'"
+            host = SlotHost (pure CanStartAsAccount) (\_ -> pure (Right (Sandbox.WindowsBackend, "helper.exe")))
+            placed trust mode drv =
+              let config = (defaultBuildConfig defaultStoreDir) {bcSandbox = Sandbox.defaultSandboxConfig {Sandbox.scMode = mode}, bcClientTrust = trust}
+               in slotBuildPlacement host Sandbox.ProgramBuilder config sandboxDrvPath drv
+            contained network = Right (PlacedInWindowsSandbox "helper.exe" (Sandbox.Contained network))
+            uncontained = Right (PlacedInWindowsSandbox "helper.exe" Sandbox.Uncontained)
+            cases =
+              [ ("relaxed, input-addressed, trusted", Sandbox.TrustedClient, Sandbox.SandboxRelaxed, plain, contained Sandbox.PrivateNetwork),
+                ("relaxed, input-addressed, not trusted", Sandbox.UntrustedClient, Sandbox.SandboxRelaxed, plain, contained Sandbox.PrivateNetwork),
+                ("relaxed, fixed-output, trusted", Sandbox.TrustedClient, Sandbox.SandboxRelaxed, fixed, uncontained),
+                ("relaxed, fixed-output, not trusted", Sandbox.UntrustedClient, Sandbox.SandboxRelaxed, fixed, contained Sandbox.HostNetwork),
+                ("relaxed, __noChroot, trusted", Sandbox.TrustedClient, Sandbox.SandboxRelaxed, noChroot plain, uncontained),
+                ("relaxed, __noChroot, not trusted", Sandbox.UntrustedClient, Sandbox.SandboxRelaxed, noChroot plain, refusal),
+                ("true, __noChroot, not trusted", Sandbox.UntrustedClient, Sandbox.SandboxEnabled, noChroot plain, refusal),
+                ("false, __noChroot, not trusted", Sandbox.UntrustedClient, Sandbox.SandboxDisabled, noChroot plain, uncontained),
+                ("false, fixed-output, not trusted", Sandbox.UntrustedClient, Sandbox.SandboxDisabled, fixed, uncontained)
+              ]
+        results <- traverse (\(label, trust, mode, drv, expected) -> assertEqual label expected <$> placed trust mode drv) cases
+        pure (foldr andThen Pass results),
       runTest "__noChroot among structured attributes is a JSON Boolean, and anything else is upstream's error" $
         let structured json = (mkTestBuildDrv "/bin/sh" sandboxOutPath "") {drvEnv = Map.fromList [("__json", json)]}
          in assertEqual "true" (Right Sandbox.Unsandboxed) (Sandbox.sandboxUse (Just Sandbox.LinuxBackend) Sandbox.SandboxRelaxed sandboxDrvPath (structured "{\"__noChroot\":true}"))
@@ -1762,31 +1791,36 @@ testSandboxPure = do
               `andThen` assertEqual "a Linux stage" (Sandbox.SetupIncomplete "the sandbox helper wrote a status that cannot be read: 'hostname 1 -1\n'") (outcome (Right ()) (ExitFailure 1) "hostname 1 -1\n")
               `andThen` assertEqual "builder" (Sandbox.BuilderRan (ExitFailure 3)) (outcome (Right ()) (ExitFailure 3) "")
               `andThen` assertEqual "a program that cannot be executed is not a setup that failed" (Sandbox.ProgramNotExecuted 13) (outcome (Right ()) (ExitFailure 1) "exec 13 -1\n"),
-      runTest "a Windows plan renders as the helper reads it: the backend, the build directory, the token, the slot, the command line and the memory cap where there is one, then entries" $
+      runTest "a Windows plan renders as the helper reads it: the backend, the build directory, the token, the slot, the command line, the container and the memory cap where there is one, then entries" $
         case Access.sidFromText "S-1-5-21-1-2-3-1001" of
           Nothing -> Fail "the slot's SID does not read as one"
           Just slot ->
-            let plan cap = Sandbox.WindowsPlan "C:\\b" 404 slot "\"C:\\x.exe\" \"a b\"" cap ["PATH=C:\\Windows"]
+            let plan cap = Sandbox.WindowsPlan "C:\\b" 404 slot "\"C:\\x.exe\" \"a b\"" Nothing cap ["PATH=C:\\Windows"]
+                contained = (plan Nothing) {Sandbox.windowsPlanContainer = Access.sidFromText "S-1-15-2-1-2-3-4-5-6-7"}
                 framed body = "nova-nix-sandbox-plan 8\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body
                 prefix =
                   [ "7:backend\NUL7:windows\NUL9:build-dir\NUL4:C:\\b\NUL",
                     "5:token\NUL3:404\NUL8:slot-sid\NUL19:S-1-5-21-1-2-3-1001\NUL",
                     "12:command-line\NUL16:\"C:\\x.exe\" \"a b\"\NUL"
                   ]
+                none = "9:container\NUL1:-\NUL"
                 environment = "3:env\NUL15:PATH=C:\\Windows\NUL"
-             in assertEqual "capped" (framed (BS.concat (prefix ++ ["10:memory-cap\NUL9:268435456\NUL", environment]))) (Sandbox.renderWindowsPlan (plan (Just 268435456)))
-                  `andThen` assertEqual "uncapped, which names no limit" (framed (BS.concat (prefix ++ [environment]))) (Sandbox.renderWindowsPlan (plan Nothing)),
+             in assertEqual "capped" (framed (BS.concat (prefix ++ [none, "10:memory-cap\NUL9:268435456\NUL", environment]))) (Sandbox.renderWindowsPlan (plan (Just 268435456)))
+                  `andThen` assertEqual "uncapped, which names no limit" (framed (BS.concat (prefix ++ [none, environment]))) (Sandbox.renderWindowsPlan (plan Nothing))
+                  `andThen` assertEqual "in a container, named by its SID" (framed (BS.concat (prefix ++ ["9:container\NUL22:S-1-15-2-1-2-3-4-5-6-7\NUL", environment]))) (Sandbox.renderWindowsPlan contained),
       runTest "a build slot's builder goes through the helper that passed its probe, and where the helper cannot be run a program is refused and never run as the service" $
         let helper = "C:\\nova\\nova-nix-sandbox.exe"
             probed = Right (Sandbox.WindowsBackend, helper)
             missing = Left Sandbox.HelperNotFound
             cannotEnable = Left (Sandbox.ProbeFailed (Sandbox.StatusRecord Sandbox.ProbePrivileges 1300 Nothing))
-         in assertEqual "a program" (Right (PlacedInWindowsSandbox helper)) (slotPlacement Sandbox.ProgramBuilder probed)
-              `andThen` assertEqual "a builtin" (Right (PlacedInWindowsSandbox helper)) (slotPlacement Sandbox.BuiltinBuilder probed)
-              `andThen` assertEqual "a program, no helper" (Left (Sandbox.slotBuildRefusal Sandbox.HelperNotFound)) (slotPlacement Sandbox.ProgramBuilder missing)
-              `andThen` assertEqual "a builtin never runs through the helper it lacks" (Right PlacedUnsandboxed) (slotPlacement Sandbox.BuiltinBuilder missing)
-              `andThen` assertEqual "a program, the privileges not enabled" (Left (Sandbox.slotBuildRefusal (Sandbox.ProbeFailed (Sandbox.StatusRecord Sandbox.ProbePrivileges 1300 Nothing)))) (slotPlacement Sandbox.ProgramBuilder cannotEnable)
-              `andThen` assertEqual "a builtin, the privileges not enabled, which holds for the system" (Left (Sandbox.slotBuildRefusal (Sandbox.ProbeFailed (Sandbox.StatusRecord Sandbox.ProbePrivileges 1300 Nothing)))) (slotPlacement Sandbox.BuiltinBuilder cannotEnable),
+            contained = Sandbox.Contained Sandbox.PrivateNetwork
+         in assertEqual "a program" (Right (PlacedInWindowsSandbox helper contained)) (slotPlacement Sandbox.ProgramBuilder contained probed)
+              `andThen` assertEqual "a program in no container" (Right (PlacedInWindowsSandbox helper Sandbox.Uncontained)) (slotPlacement Sandbox.ProgramBuilder Sandbox.Uncontained probed)
+              `andThen` assertEqual "a builtin" (Right (PlacedInWindowsSandbox helper contained)) (slotPlacement Sandbox.BuiltinBuilder contained probed)
+              `andThen` assertEqual "a program, no helper" (Left (Sandbox.slotBuildRefusal Sandbox.HelperNotFound)) (slotPlacement Sandbox.ProgramBuilder contained missing)
+              `andThen` assertEqual "a builtin never runs through the helper it lacks" (Right PlacedUnsandboxed) (slotPlacement Sandbox.BuiltinBuilder contained missing)
+              `andThen` assertEqual "a program, the privileges not enabled" (Left (Sandbox.slotBuildRefusal (Sandbox.ProbeFailed (Sandbox.StatusRecord Sandbox.ProbePrivileges 1300 Nothing)))) (slotPlacement Sandbox.ProgramBuilder contained cannotEnable)
+              `andThen` assertEqual "a builtin, the privileges not enabled, which holds for the system" (Left (Sandbox.slotBuildRefusal (Sandbox.ProbeFailed (Sandbox.StatusRecord Sandbox.ProbePrivileges 1300 Nothing)))) (slotPlacement Sandbox.BuiltinBuilder contained cannotEnable),
       runTest "a sandbox with no build account to run a build in is unavailable, in words that name the setting and the way to build without one, and a helper that is not trusted says why" $
         let windows = Just Sandbox.WindowsBackend
             untrusted = Sandbox.HelperDistrusted "C:\\x\\helper.exe is owned by someone"
@@ -1833,7 +1867,7 @@ testSandboxPure = do
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       runTestM "the helper's parser takes a Windows plan's keys once and in order, then entries, and nothing else" $ do
         let framed = BS.concat . map planToken
-            uncapped = ["backend", "windows", "build-dir", "C:\\b", "token", "404", "slot-sid", "S-1-5-18", "command-line", "x.exe"]
+            uncapped = ["backend", "windows", "build-dir", "C:\\b", "token", "404", "slot-sid", "S-1-5-18", "command-line", "x.exe", "container", "-"]
             singletons = uncapped ++ ["memory-cap", "1"]
             whole = singletons ++ ["env", "a=b"]
             withValue key value = go singletons
@@ -1843,16 +1877,17 @@ testSandboxPure = do
                   | otherwise = name : old : go rest
                 go other = other
             refusals =
-              [ take 8 singletons,
-                take 9 singletons,
+              [ take 10 singletons,
+                take 11 singletons,
                 uncapped ++ ["memory-cap"],
                 singletons ++ ["bind", "/t", "/s", "r"],
                 singletons ++ ["param", "_A", "1"],
                 singletons ++ ["env", "a=b", "memory-cap", "1"],
                 singletons ++ ["memory-cap", "1"],
                 uncapped ++ ["env", "a=b", "memory-cap", "1"],
-                ["backend", "windows", "token", "404", "build-dir", "C:\\b", "slot-sid", "S-1-5-18", "command-line", "x.exe", "memory-cap", "1"],
-                ["backend", "windows", "build-dir", "C:\\b", "token", "404", "slot-sid", "S-1-5-18", "memory-cap", "1", "command-line", "x.exe"],
+                ["backend", "windows", "token", "404", "build-dir", "C:\\b", "slot-sid", "S-1-5-18", "command-line", "x.exe", "container", "-", "memory-cap", "1"],
+                ["backend", "windows", "build-dir", "C:\\b", "token", "404", "slot-sid", "S-1-5-18", "memory-cap", "1", "command-line", "x.exe", "container", "-"],
+                ["backend", "windows", "build-dir", "C:\\b", "token", "404", "slot-sid", "S-1-5-18", "command-line", "x.exe", "memory-cap", "1"],
                 singletons ++ ["desktop", "s\\d"],
                 withValue "command-line" "",
                 withValue "build-dir" "b",
@@ -1860,9 +1895,11 @@ testSandboxPure = do
                 withValue "token" "0",
                 withValue "token" "2147483648",
                 withValue "slot-sid" "SY",
+                withValue "container" "S-1-5-18",
+                withValue "container" "",
                 withValue "memory-cap" "0"
               ]
-            acceptances = [whole, uncapped, uncapped ++ ["env", "a=b"], withValue "build-dir" "\\\\server\\share", withValue "build-dir" "c:/b"]
+            acceptances = [whole, uncapped, uncapped ++ ["env", "a=b"], withValue "build-dir" "\\\\server\\share", withValue "build-dir" "c:/b", withValue "container" "S-1-15-2-1-2-3"]
         accepted <- traverse (helperPlanEcho . framed) acceptances
         refused <- traverse (helperPlanEcho . framed) refusals
         pure $
@@ -2079,6 +2116,7 @@ genWindowsPlan =
     <*> QC.frequency [(12, QC.choose (1, handleValueMax)), (1, QC.elements [0, handleValueMax + 1, maxBound])]
     <*> QC.suchThatMap genSidText Access.sidFromText
     <*> QC.frequency [(12, usable), (1, genPlanBytes)]
+    <*> QC.frequency [(6, pure Nothing), (6, Just <$> QC.suchThatMap genContainerText Access.sidFromText), (1, Just <$> QC.suchThatMap genSidText Access.sidFromText)]
     <*> QC.frequency [(8, Just <$> QC.choose (1, maxBound)), (6, pure Nothing), (1, pure (Just 0))]
     <*> few (QC.frequency [(12, usable), (1, genPlanBytes)])
   where
@@ -2088,6 +2126,9 @@ genWindowsPlan =
       subauthorities <- QC.choose (1, 15) >>= \count -> QC.vectorOf count (QC.choose (0, 4294967295 :: Integer))
       authority <- QC.elements [1, 5 :: Integer]
       pure (T.intercalate "-" ("S-1" : map (T.pack . show) (authority : subauthorities)))
+    genContainerText = do
+      subauthorities <- QC.vectorOf 7 (QC.choose (0, 4294967295 :: Integer))
+      pure (T.intercalate "-" ("S-1-15-2" : map (T.pack . show) subauthorities))
 
 -- | The largest value of a handle the helper takes, the largest an int
 -- holds.
@@ -2096,7 +2137,8 @@ handleValueMax = idMax
 
 -- | Whether the helper can use a Windows plan: no field holds a NUL, its
 -- build directory is absolute, its token a value a handle has, its command
--- line is not empty, and its memory cap, where it has one, is above 0.
+-- line is not empty, its container, where it names one, is an
+-- AppContainer's SID, and its memory cap, where it has one, is above 0.
 windowsPlanUsable :: Sandbox.WindowsPlan -> Bool
 windowsPlanUsable plan =
   all (BS.notElem 0) (Sandbox.windowsPlanBuildDir plan : Sandbox.windowsPlanCommandLine plan : Sandbox.windowsPlanEnvironment plan)
@@ -2104,6 +2146,7 @@ windowsPlanUsable plan =
     && Sandbox.windowsPlanToken plan >= 1
     && Sandbox.windowsPlanToken plan <= handleValueMax
     && not (BS.null (Sandbox.windowsPlanCommandLine plan))
+    && maybe True (("S-1-15-2-" `T.isPrefixOf`) . Access.sidText) (Sandbox.windowsPlanContainer plan)
     && maybe True (> 0) (Sandbox.windowsPlanMemoryCap plan)
   where
     windowsAbsolute path = case BS8.unpack (BS.take 3 path) of

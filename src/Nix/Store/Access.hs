@@ -103,11 +103,15 @@
 -- ('resetStoreDirectory'), so a store made before a group, or before the
 -- label, has the layout of one made after, and which @nova-nix daemon
 -- uninstall@ takes those entries and the label off again, where it still has
--- what the install gave it ('handBackStoreDirectory').  The uninstall's hand
--- back of the store then takes the entries of the groups off every node under
--- the root, the store's directory and the registered paths among them, which
--- hold entries for the groups too ('handoverEntries'), before it deletes the
--- groups, so that no node names a group that is gone.  It refuses, before it
+-- what the install gave it ('handBackStoreDirectory').  The install's
+-- handover of the store gives each node of a path in it the entry of the
+-- builds' containers' capability a registered path has, so that a build in
+-- a container reads a path registered before the install
+-- ('handoverEntries').  The uninstall's hand back of the store then takes
+-- the entries of the groups and of that capability off every node under the
+-- root, the store's directory and the registered paths among them, which hold
+-- entries for the groups too, before it deletes the groups, so that no node
+-- names a group that is gone.  It refuses, before it
 -- changes a node, one that has an entry that is no plain allow entry and may
 -- name a group, and a store whose directory is a link or not a directory,
 -- which a walk of the root does not enter.
@@ -247,6 +251,26 @@
 -- and TrustedInstaller can change it, and it and each directory on the way
 -- to it readable and runnable by the service or a group its token holds
 -- ('checkServiceBinary').
+--
+-- == The way to a build in a container
+--
+-- A build in a container finds a path by listing the directory that holds
+-- each part of it, as the C runtime's @stat@ and POSIX shells do, so the
+-- capability every container holds ('storeCapability') may list each
+-- directory on the way to the build: the volume's root, each directory above
+-- the store's root, the root, the store's directory, the state directory and
+-- the directory that holds the build directories.  Each is given an entry of
+-- the capability's own that applies to the directory itself
+-- ('containerListingEntry') and grants no right that changes it.  The store's
+-- directory and the directory of builds have it from 'accessSddl'.  The
+-- install gives it to the others in place ('changeContainerListing'): the
+-- directory is opened without following a link, its DACL is read, the entry
+-- goes after the ones it has, and the DACL is written back through the handle
+-- as the kernel stores it, with nothing passed to what the directory holds
+-- ('addContainerListing').  The uninstall takes the exact entry back off the
+-- volume's root and the directories above the root
+-- ('removeContainerListing'), so that each has the list it had, and the hand
+-- back of the store takes the capability's entries off what is under the root.
 --
 -- == The system configuration
 --
@@ -392,8 +416,11 @@ module Nix.Store.Access
     -- * Handing a store to the service
     HandoverDirection (..),
     DroppedGroup (..),
+    CapabilityChange (..),
     Handover (..),
     handoverFor,
+    NodePlace (..),
+    inStorePath,
     handoverUserRefusal,
     handoverEntries,
     rootHandoverResult,
@@ -435,6 +462,7 @@ module Nix.Store.Access
     checkHandoverGivingBack,
     checkHandoverAfterRemoving,
     handStore,
+    withWalkPrivileges,
     linkedInside,
     sameDirectory,
 
@@ -489,11 +517,25 @@ module Nix.Store.Access
     SavedStore,
     noSavedStore,
     storeDirectorySecurity,
+    installedStoreDirectory,
     readStoreDirectory,
     resetStoreDirectory,
     restoreStoreDirectory,
     handBackStoreDirectory,
     systemConfigFolderSecurity,
+
+    -- * The list access of a build's container
+    containerListing,
+    containerListingEntry,
+    ListingEdit (..),
+    addContainerListing,
+    removeContainerListing,
+    daclDescriptor,
+    containerListedAbove,
+    containerListedInside,
+    ListingWay (..),
+    containerListingChanges,
+    changeContainerListing,
 
     -- * The Windows access control list
     Sid,
@@ -524,15 +566,20 @@ module Nix.Store.Access
     anonymousSid,
     serviceSid,
     novaNixServiceSid,
+    capabilitySid,
+    appContainerSid,
+    registryReadCapability,
+    internetClientCapability,
+    storeCapability,
     trustedInstallerSid,
   )
 where
 
 import Control.Applicative ((<|>))
 import Control.Exception (IOException, try, tryJust)
-import Control.Monad (guard)
+import Control.Monad (guard, when)
 import qualified Crypto.Hash as CH
-import Data.Bits (complement, shiftL, shiftR, (.&.), (.|.))
+import Data.Bits (complement, shiftL, shiftR, toIntegralSized, (.&.), (.|.))
 import qualified Data.ByteArray as BA
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -540,7 +587,7 @@ import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isHexDigit, toLower)
 import Data.List (elemIndex, find, intercalate, nub, stripPrefix)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isNothing, listToMaybe, mapMaybe, maybeToList)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -549,6 +596,7 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Read as TR
 import Data.Word (Word16, Word32, Word64, Word8)
 import Foreign.Ptr (Ptr)
+import Nix.Store.Path (parseStorePathBaseName)
 import Numeric (showHex)
 import System.FilePath ((</>))
 import qualified System.FilePath.Windows as Windows
@@ -559,16 +607,15 @@ import System.Random (randomIO)
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (bracket, displayException, finally)
-import Control.Monad (filterM, foldM, forM_, unless, void, when)
+import Control.Monad (filterM, foldM, forM_, unless, void)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
-import Data.Bits (toIntegralSized)
 import Control.Monad.IO.Class (liftIO)
 import Data.Either (fromRight)
 import Data.Foldable (for_, traverse_)
 import qualified Data.ByteString.Unsafe as BSU
 import Data.List (isSuffixOf, nubBy, partition)
 import Data.List.NonEmpty (NonEmpty (..))
-import Data.Maybe (catMaybes, isJust)
+import Data.Maybe (catMaybes)
 import Data.Void (absurd)
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, withCWString)
 import Foreign.C.Types (CInt (..), CULong (..))
@@ -663,6 +710,13 @@ data DirAccess
     PoolAccess
   | -- | The user nova-nix runs as alone: a build directory.
     OwnerAccess
+  | -- | What 'StateAccess' is, and on Windows, where the machine has the
+    -- build accounts' groups, listable by the capability the container of
+    -- every build holds ('storeCapability') as well, on the directory itself
+    -- alone: the directory that holds the build directories.  A build in a
+    -- container resolves the path of its directory by listing each directory
+    -- on the way to it.
+    BuildsAccess
   deriving (Eq, Show)
 
 -- | The accounts a store's directories and registered paths name on
@@ -697,16 +751,20 @@ isServiceAccount sid = case T.stripPrefix serviceSidPrefix (sidText sid) of
   Just subauthorities -> length (T.splitOn "-" subauthorities) == serviceSidSubAuthorities
   Nothing -> False
 
--- | The two SIDs that name a build slot's build on Windows.  The slot's
+-- | The SIDs that name a build slot's build on Windows.  The slot's
 -- account owns what the build makes.  The build's logon session is what a
 -- process of the build holds as a group, and what grants a right over the
 -- build's files: another logon of the same account, which the system
--- gives no other session's SID, is not let in by it.
+-- gives no other session's SID, is not let in by it.  A build in a
+-- container is let in only where its container is granted too.
 data SlotIdentity = SlotIdentity
   { -- | The slot's account.
     siAccount :: !Sid,
     -- | The SID of the logon session the build's token belongs to.
-    siLogon :: !Sid
+    siLogon :: !Sid,
+    -- | The SID of the less privileged AppContainer the build runs in, one
+    -- of its own, where it runs in one.
+    siContainer :: !(Maybe Sid)
   }
   deriving (Eq, Show)
 
@@ -719,7 +777,8 @@ data SlotIdentity = SlotIdentity
 -- answers to the name, a symlink included, which is not followed.  Its
 -- parent must exist.  On POSIX its mode is 0777 for 'StoreAccess',
 -- 'StateAccess', 'RootAccess' and 'PoolAccess' and 0700 for 'OwnerAccess', each
--- narrowed by the umask; on Windows it is created with the protected DACL
+-- narrowed by the umask, and the mode of 'StateAccess' for 'BuildsAccess'; on
+-- Windows it is created with the protected DACL
 -- 'accessSddl' describes for the t'StoreAccounts' of this machine.
 createDirectoryWith :: DirAccess -> FilePath -> IO ()
 #if defined(mingw32_HOST_OS)
@@ -732,20 +791,22 @@ createDirectoryWith access path = Posix.createDirectory path $ case access of
   StateAccess -> accessModes
   RootAccess -> accessModes
   PoolAccess -> accessModes
+  BuildsAccess -> accessModes
   OwnerAccess -> ownerModes
 #endif
 
--- | Give a build directory, already made and empty, to the logon session
--- whose SID is given, on Windows: the protected DACL 'slotDirSddl'
--- describes replaces its list and the mandatory label it describes is
--- added, set on the directory itself and not on a link in its place, which
--- is not followed, and its owner stays the service.  On POSIX it does
--- nothing: a build user's directory is given by owner and group.
-giveSlotDirectory :: Sid -> FilePath -> IO ()
+-- | Give a build directory, already made and empty, to the build of the
+-- slot given, on Windows: the protected DACL 'slotDirSddl' describes for
+-- the build's logon session and its container replaces its list and the
+-- mandatory label it describes is added, set on the directory itself and
+-- not on a link in its place, which is not followed, and its owner stays
+-- the service.  On POSIX it does nothing: a build user's directory is given
+-- by owner and group.
+giveSlotDirectory :: SlotIdentity -> FilePath -> IO ()
 #if defined(mingw32_HOST_OS)
-giveSlotDirectory logon path = do
+giveSlotDirectory slot path = do
   service <- tokenUserSid
-  withSddlDescriptor (slotDirSddl service logon) (`setEntrySecurity` path)
+  withSddlDescriptor (slotDirSddl service slot) (`setEntrySecurity` path)
 #else
 giveSlotDirectory _ _ = pure ()
 #endif
@@ -1406,8 +1467,9 @@ data Distrust
 -- when it can: install-nova-nix's rule, which the module header gives,
 -- with the service in the user's place.  One grant to another account
 -- is trusted, on the store's directory alone: the build accounts'
--- group's, to create entries in it and nothing more, applying to the
--- directory itself and passed to nothing it holds, as 'accessSddl'
+-- group's, and the capability's of the containers builds run in
+-- ('storeCapability'), to create entries in it and nothing more, applying
+-- to the directory itself and passed to nothing it holds, as 'accessSddl'
 -- writes it.  Of the entries that fail the rule, the first is named.
 securityDistrust :: StoreAccounts -> DirAccess -> DirSecurity -> Maybe Distrust
 securityDistrust accounts access (DirSecurity owner dacl)
@@ -1417,7 +1479,7 @@ securityDistrust accounts access (DirSecurity owner dacl)
     trusted sid = sid `elem` [saService accounts, localSystemSid, administratorsSid]
     buildersCreating flags rights sid =
       access == StoreAccess
-        && sid `elem` saBuilders accounts
+        && (sid `elem` saBuilders accounts || (sid == storeCapability && not (null (saBuilders accounts))))
         && rights .&. complement createOnly == 0
         && flags .&. passingDown == 0
 
@@ -1426,7 +1488,8 @@ securityDistrust accounts access (DirSecurity owner dacl)
 -- account owns it, and its DACL grants a right that changes it (writing,
 -- appending, deleting, changing its DACL or its owner, in an entry that
 -- applies to it or that it passes down) to no account but the build's
--- logon session, the service, SYSTEM and Administrators.  The slot's
+-- logon session, its container where it ran in one, the service, SYSTEM
+-- and Administrators.  The slot's
 -- account is not among them: a process of the account that is not of the
 -- build holds none of the others, and an entry that grants it a right
 -- would let it change what the build made after the build ended.  A node
@@ -1458,7 +1521,7 @@ slotOutputDistrust accounts slot (DirSecurity owner dacl)
         | any limitsOwner entries -> Nothing
         | otherwise -> Just OwnerNotLimited
   where
-    trusted sid = sid `elem` [siLogon slot, saService accounts, localSystemSid, administratorsSid, creatorOwnerSid]
+    trusted sid = sid `elem` ([siLogon slot, saService accounts, localSystemSid, administratorsSid, creatorOwnerSid] <> maybeToList (siContainer slot))
     limitsOwner entry = case entry of
       AllowEntry flags rights sid -> sid == ownerRightsSid && flags .&. inheritOnlyAce == 0 && rights == readControl
       _ -> False
@@ -1544,6 +1607,10 @@ data StoreLacks
     -- it holds gives the build accounts' group the right to add files and
     -- subdirectories, so a build cannot create its output there.
     LacksCreateGrant
+  | -- | No such entry gives the capability of the containers builds run in
+    -- ('storeCapability') that right, so a build in a container cannot
+    -- create its output there.
+    LacksContainerGrant
   | -- | The directory does not have the Low mandatory label, so a build of
     -- Low integrity cannot create entries in it, whatever its access list
     -- says.
@@ -1556,10 +1623,11 @@ data StoreLacks
 -- the service as 'accessSddl' writes it.
 storeLacks :: Sid -> DirSecurity -> Bool -> [StoreLacks]
 storeLacks group (DirSecurity _ dacl) labelledLow =
-  [LacksCreateGrant | not (maybe False (any creates) dacl)] <> [LacksLowLabel | not labelledLow]
+  [LacksCreateGrant | not (grants group)] <> [LacksContainerGrant | not (grants storeCapability)] <> [LacksLowLabel | not labelledLow]
   where
-    creates entry = case entry of
-      AllowEntry flags rights sid -> sid == group && rights .&. addEntries == addEntries && flags .&. inheritOnlyAce == 0
+    grants grantee = maybe False (any (creates grantee)) dacl
+    creates grantee entry = case entry of
+      AllowEntry flags rights sid -> sid == grantee && rights .&. addEntries == addEntries && flags .&. inheritOnlyAce == 0
       _ -> False
 
 -- | @FILE_ADD_FILE@ and @FILE_ADD_SUBDIRECTORY@ (winnt.h): adding a file to
@@ -1575,6 +1643,7 @@ storeSlotsMessage store lacks =
   "the store in " <> T.pack store <> " was not handed to a service by 'nova-nix daemon install', so it cannot be built in as build accounts: it " <> T.intercalate " and " (map lacking lacks) <> "; a store another account keeps by itself, as one that SYSTEM, LocalService or NetworkService keeps, has none of that"
   where
     lacking LacksCreateGrant = "gives the build accounts' group no right to create files and directories in it"
+    lacking LacksContainerGrant = "gives the containers builds run in no right to create files and directories in it"
     lacking LacksLowLabel = "does not have the Low mandatory label that lets a build of Low integrity create entries in it"
 
 -- | What is wrong with a directory or file that 'Distrust' says, to
@@ -1706,7 +1775,6 @@ sidBytes (Sid text) = BS.pack (sidRevision : fromIntegral (length subauthorities
     hexDigits = "0123456789abcdef" :: String
     hexBase = 16
     decimalBase = 10
-    bitsPerByte = 8
     authorityByteCount = sidHeaderSize - 2
 
 -- | The entries of the ACL the bytes start with: its header gives its
@@ -1714,20 +1782,24 @@ sidBytes (Sid text) = BS.pack (sidRevision : fromIntegral (length subauthorities
 -- it, each led by its type and, at its byte 2, its own size.  An entry
 -- that runs past the ACL, or an ACL past the bytes, is not one.
 aclEntriesIn :: ByteString -> Maybe [AclEntry]
-aclEntriesIn bytes = do
+aclEntriesIn bytes = aclEntryBytes bytes >>= traverse entryIn
+
+-- | The entries of the ACL the bytes start with, each as the bytes it is
+-- stored in, in their order ('aclEntriesIn' says what an ACL is).
+aclEntryBytes :: ByteString -> Maybe [ByteString]
+aclEntryBytes bytes = do
   size <- fromIntegral <$> word16At 2 bytes
   count <- fromIntegral <$> word16At 4 bytes
   guard (size >= aclHeaderSize && BS.length bytes >= size)
   entriesIn count (BS.drop aclHeaderSize (BS.take size bytes))
   where
-    entriesIn :: Int -> ByteString -> Maybe [AclEntry]
+    entriesIn :: Int -> ByteString -> Maybe [ByteString]
     entriesIn count rest
       | count <= 0 = Just []
       | otherwise = do
           size <- fromIntegral <$> word16At 2 rest
           guard (size >= aceHeaderSize && BS.length rest >= size)
-          entry <- entryIn (BS.take size rest)
-          (entry :) <$> entriesIn (count - 1) (BS.drop size rest)
+          (BS.take size rest :) <$> entriesIn (count - 1) (BS.drop size rest)
 
 -- | An entry of a DACL, given its bytes: one of a type winnt.h lays out
 -- has its access mask after its header and a SID after that, where its
@@ -1893,6 +1965,20 @@ data DroppedGroup = DroppedGroup
   }
   deriving (Eq, Show)
 
+-- | What a handover does with the entry that lets the builds' containers
+-- read a path of the store, which grants read and execute to the
+-- capability every build's container holds ('storeCapability').
+data CapabilityChange
+  = -- | Each node of a path in the store that has no such entry is given
+    -- it, as a path the service registers has it ('validPathSddl'), so
+    -- that a build in a container reads a path registered before the
+    -- service kept the store.
+    CapabilityGiven
+  | -- | The entry is taken off every node, so that a store handed back
+    -- carries none.
+    CapabilityTakenOff
+  deriving (Eq, Show)
+
 -- | The accounts one hand over of a store is between: the one that
 -- keeps it, the one that is to, and who owns the nodes the first owned.
 data Handover = Handover
@@ -1905,9 +1991,39 @@ data Handover = Handover
     hoOwner :: !Sid,
     -- | The groups whose entries the handover takes off every node it
     -- carries over, since they are then deleted.
-    hoDropped :: ![DroppedGroup]
+    hoDropped :: ![DroppedGroup],
+    -- | What it does with the entry of the builds' containers' capability.
+    hoCapability :: !CapabilityChange
   }
   deriving (Eq, Show)
+
+-- | Where a node a handover rewrites stands under the store's root.
+data NodePlace
+  = -- | In one of the paths of the store, as a directory or as a file or a
+    -- link.
+    InStorePath !ValidNode
+  | -- | Anywhere else: the root, the store's directory, its state
+    -- directory and what that holds.
+    OutsideStorePaths
+  deriving (Eq, Show)
+
+-- | Whether the node at the path is in one of the paths of the store whose
+-- handover has the layout given: an entry of the store's directory whose
+-- name is a store path's, or a node under one.  Names compare without
+-- regard to case, as Windows compares them.  A handover opens no
+-- database, so a path is told by its name, and an entry whose name is a
+-- store path's and that is not registered is taken as one: the entry of the
+-- containers' capability it is given lets a build's container read only
+-- what the build's account may.
+inStorePath :: HandoverLayout -> FilePath -> Bool
+inStorePath layout path = case below (Windows.splitDirectories (hlStore layout)) (Windows.splitDirectories path) of
+  Just (entry : _) -> isJust (parseStorePathBaseName (T.pack entry))
+  _ -> False
+  where
+    below [] rest = Just rest
+    below (dir : dirs) (part : parts)
+      | map toLower dir == map toLower part = below dirs parts
+    below _ _ = Nothing
 
 -- | The hand over a direction is, for the user nova-nix runs as.  To the
 -- service, the user's nodes become Administrators', which a token that
@@ -1916,10 +2032,13 @@ data Handover = Handover
 -- privilege may assign.  Back, the service's nodes become the user's, who
 -- may always assign themselves.  A node another account owns keeps its
 -- owner either way.  Back, the entries of the groups named are dropped as
--- well.
+-- well.  To the service, each node of a path in the store is given the
+-- entry of the builds' containers' capability, whether or not the machine
+-- has the build accounts' groups yet, since an install makes them; back,
+-- that entry is taken off every node.
 handoverFor :: HandoverDirection -> Sid -> Handover
-handoverFor ToService user = Handover {hoFrom = user, hoTo = novaNixServiceSid, hoOwner = administratorsSid, hoDropped = []}
-handoverFor (FromService groups) user = Handover {hoFrom = novaNixServiceSid, hoTo = user, hoOwner = user, hoDropped = groups}
+handoverFor ToService user = Handover {hoFrom = user, hoTo = novaNixServiceSid, hoOwner = administratorsSid, hoDropped = [], hoCapability = CapabilityGiven}
+handoverFor (FromService groups) user = Handover {hoFrom = novaNixServiceSid, hoTo = user, hoOwner = user, hoDropped = groups, hoCapability = CapabilityTakenOff}
 
 -- | Why a handover is refused to the account that runs it, or 'Nothing'
 -- for one it is made for: SYSTEM, Administrators and the service are
@@ -1931,48 +2050,75 @@ handoverUserRefusal user
   | user `elem` trustedSids novaNixServiceSid = Just ("this runs as " <> T.unpack (sidText user) <> ", an account every store already trusts, whose entries a handover would replace; run it as the user whose store it is")
   | otherwise = Nothing
 
--- | The entries a DACL holds once the account that is replaced is the
--- one that replaces it and the entries of the groups that are dropped are
--- gone, in their order, an entry that then repeats an earlier one dropped,
--- and none of them marked inherited, since the DACL they are written in is
--- protected.  'Nothing' when one of them is not a plain allow entry: a
--- deny, audit, alarm, compound, object, callback or unknown entry is not
--- carried over, since its type and conditions are not kept.
-handoverEntries :: Handover -> [AclEntry] -> Maybe [AclEntry]
-handoverEntries handover = fmap (nub . map replaced . filter (not . dropped)) . traverse allowed
+-- | The entries a DACL of a node at the place given holds once the account
+-- that is replaced is the one that replaces it, the entries of the groups
+-- that are dropped are gone, and the entry of the builds' containers'
+-- capability is given or taken off as the handover says ('CapabilityChange'),
+-- in their order, a given entry last, an entry that then repeats an earlier
+-- one dropped, and none of them marked inherited, since the DACL they are
+-- written in is protected.  'Nothing' when one of them is not a plain allow
+-- entry: a deny, audit, alarm, compound, object, callback or unknown entry is
+-- not carried over, since its type and conditions are not kept.
+handoverEntries :: Handover -> NodePlace -> [AclEntry] -> Maybe [AclEntry]
+handoverEntries handover place = fmap (withCapability . nub . map replaced . filter (not . dropped)) . traverse allowed
   where
     allowed entry = case entry of
       AllowEntry flags rights sid -> Just (AllowEntry (flags .&. complement inheritedAce) rights sid)
       _ -> Nothing
     dropped entry = case entry of
-      AllowEntry _ _ sid -> sid `elem` map droppedSid (hoDropped handover)
+      AllowEntry _ _ sid -> sid `elem` map droppedSid (hoDropped handover) || (hoCapability handover == CapabilityTakenOff && sid == storeCapability)
       _ -> False
     replaced entry = case entry of
       AllowEntry flags rights sid
         | sid == hoFrom handover -> AllowEntry flags rights (hoTo handover)
       _ -> entry
+    withCapability entries = entries <> [grantEntry (Grant (validInheritance node) readAndExecute storeCapability) | node <- maybeToList (capabilityGiven handover place entries)]
 
--- | The owner and DACL a node is to have once the accounts are handed
--- over, or 'Nothing' when it names neither as its owner or in its DACL,
--- and no entry of it may name a group that is dropped, so there is nothing
--- to change.  It is the DACL of the node with the first account in place of
+-- | The kind of node a handover gives the entry of the builds' containers'
+-- capability, where it gives one at the place given, with these entries,
+-- that entry: a node of a path in the store that has no plain allow entry
+-- for it, on a handover that gives it.
+capabilityGiven :: Handover -> NodePlace -> [AclEntry] -> Maybe ValidNode
+capabilityGiven handover place entries = case (hoCapability handover, place) of
+  (CapabilityGiven, InStorePath node) | not (any grantsCapability entries) -> Just node
+  _ -> Nothing
+
+-- | Whether a handover takes the entry of the builds' containers'
+-- capability off a node with these entries: one that has a plain allow entry
+-- for it, on a handover that takes it off.
+takesCapability :: Handover -> [AclEntry] -> Bool
+takesCapability handover entries = hoCapability handover == CapabilityTakenOff && any grantsCapability entries
+
+-- | Whether an entry is a plain allow entry for the builds' containers'
+-- capability.
+grantsCapability :: AclEntry -> Bool
+grantsCapability entry = case entry of
+  AllowEntry _ _ sid -> sid == storeCapability
+  _ -> False
+
+-- | The owner and DACL a node at the place given is to have once the
+-- accounts are handed over, or 'Nothing' when it names neither as its owner
+-- or in its DACL, no entry of it may name a group that is dropped, and the
+-- entry of the builds' containers' capability is neither given to it nor
+-- taken off it, so there is nothing to change.  It is the DACL of the node with the first account in place of
 -- the second and without the entries of the groups that are dropped, and
 -- its owner only where that is the first account ('hoOwner').  A reason, to
 -- follow the node's path, where the node cannot be carried over: it has no
 -- DACL, or an entry that 'handoverEntries' does not carry, which is the
 -- group's where the entry may name a group that is dropped, since the group
 -- is deleted and the entry is not carried to name nothing.
-handoverResult :: Handover -> DirSecurity -> Either String (Maybe DirSecurity)
-handoverResult handover (DirSecurity owner dacl)
-  | not (ownsNode || namesAccount) = Right Nothing
+handoverResult :: Handover -> NodePlace -> DirSecurity -> Either String (Maybe DirSecurity)
+handoverResult handover place (DirSecurity owner dacl)
+  | not (ownsNode || namesAccount || capabilityChanges) = Right Nothing
   | otherwise = case dacl of
       Nothing -> Left noDaclNode
-      Just entries -> case handoverEntries handover entries of
+      Just entries -> case handoverEntries handover place entries of
         Just carried -> Right (Just (DirSecurity newOwner (Just carried)))
         Nothing -> Left (maybe uncarriableNode (groupEntryNode (hoDropped handover)) (listToMaybe (groupEntriesOf handover entries)))
   where
     ownsNode = owner == Just (hoFrom handover)
     namesAccount = maybe False (any names) dacl
+    capabilityChanges = maybe False (\entries -> isJust (capabilityGiven handover place entries) || takesCapability handover entries) dacl
     names entry = namesFrom entry || namesDropped handover entry
     namesFrom entry = case entry of
       AllowEntry _ _ sid -> sid == hoFrom handover
@@ -1995,13 +2141,13 @@ groupEntriesOf handover = filter (\entry -> namesDropped handover entry && not (
       AllowEntry {} -> True
       _ -> False
 
--- | The security descriptor, in SDDL, a node is to have once the accounts
--- are handed over ('handoverResult'), or 'Nothing' when there is nothing
--- to change: its DACL, protected, and its owner only where that changes.
--- A reason, to follow the node's path, where the node cannot be carried
--- over.
-handoverSddl :: Handover -> DirSecurity -> Either String (Maybe Text)
-handoverSddl handover security = handoverResult handover security >>= traverse (resultSddl security)
+-- | The security descriptor, in SDDL, a node at the place given is to have
+-- once the accounts are handed over ('handoverResult'), or 'Nothing' when
+-- there is nothing to change: its DACL, protected, and its owner only where
+-- that changes.  A reason, to follow the node's path, where the node cannot
+-- be carried over.
+handoverSddl :: Handover -> NodePlace -> DirSecurity -> Either String (Maybe Text)
+handoverSddl handover place security = handoverResult handover place security >>= traverse (resultSddl security)
 
 -- | What a handover leaves on the store's root: what 'handoverResult' says
 -- of any node and, where no entry of the root lets Users list it, the entry
@@ -2015,12 +2161,12 @@ handoverSddl handover security = handoverResult handover security >>= traverse (
 -- neither account.
 rootHandoverResult :: Handover -> DirSecurity -> Either String (Maybe DirSecurity)
 rootHandoverResult handover security = do
-  swapped <- handoverResult handover security
+  swapped <- handoverResult handover OutsideStorePaths security
   let carried = fromMaybe security swapped
   case dsDacl carried of
     Just entries
       | not (listsDirectory entries) -> do
-          kept <- maybe (Left uncarriableNode) Right (handoverEntries handover entries)
+          kept <- maybe (Left uncarriableNode) Right (handoverEntries handover OutsideStorePaths entries)
           Right (Just carried {dsDacl = Just (kept <> [grantEntry rootListing])})
     _ -> Right swapped
 
@@ -2591,6 +2737,16 @@ data GiveBack = GiveBack
   }
   deriving (Eq, Show)
 
+-- | Run the action with SeBackupPrivilege and SeRestorePrivilege enabled on
+-- the process token, put back as they were found however it ends.  A
+-- privilege the account does not hold is left as it is.  The action is the
+-- only one of this process that opens nodes: the privileges are the
+-- process's, and the install and the uninstall that walk a store run on one
+-- thread.  Where they cannot be put back the process is left with them
+-- enabled, which is said as an error once the action has ended.  On POSIX
+-- the action alone.
+withWalkPrivileges :: IO a -> IO a
+
 -- | The path with each directory of it that exists spelled as its volume
 -- spells it ('spelledAs'): a short 8.3 name, as @NIX-ST~1@ is for
 -- @nix-store@, becomes the long name it stands for, and a name takes the case
@@ -2950,8 +3106,18 @@ data Below
 -- made names the service, so the walk leaves it as it is.  A node is opened
 -- once and everything is done through its handle; a directory's entries are
 -- opened by the file IDs it lists them with and by no name.
+--
+-- A build can close a tree to every account, the administrator who installs
+-- among them, with an access list that grants the build's own account
+-- alone.  The walk runs with the backup and restore privileges enabled
+-- ('withWalkPrivileges'), which every open of a node is made to use, so that
+-- such a tree is opened, read and handed over like any other; every refusal
+-- the walk makes (a link, a file with a name outside the root, a node the
+-- handover cannot carry) is made of the node once it is open, so it holds
+-- for a node opened that way as for any other.  Where the account holds
+-- neither privilege the walk goes on as its rights allow.
 walkStore :: Env -> Below -> ExceptT String IO (Walk, [FilePath])
-walkStore env below = ExceptT . withNodeAt root $ \node -> runExceptT $ do
+walkStore env below = ExceptT . withWalkPrivileges . withNodeAt root $ \node -> runExceptT $ do
   info <- liftIO (nodeInfo root node)
   case nodeKind (niAttributes info) of
     LeafNode -> throwError (root <> " is not a directory, or is a link, which a handover does not follow")
@@ -2968,6 +3134,24 @@ walkStore env below = ExceptT . withNodeAt root $ \node -> runExceptT $ do
   where
     layout = envLayout env
     root = hlRoot layout
+
+withWalkPrivileges = bracket enable restore . const
+  where
+    enable = alloca $ \heldOut -> do
+      failUnlessSuccess "nn_walk_privileges_enable" (c_nn_walk_privileges_enable heldOut)
+      peek heldOut
+    restore held = alloca $ \failedOut -> do
+      code <- c_nn_walk_privileges_restore held failedOut
+      when (code /= 0) $ do
+        call <- failedCall "AdjustTokenPrivileges" failedOut
+        ioError . userError $
+          "the backup and restore privileges could not be put back as they were found (" <> call <> " failed with Win32 error " <> show code <> "), and stay enabled in this process"
+
+foreign import ccall unsafe "nn_winfs.h nn_walk_privileges_enable"
+  c_nn_walk_privileges_enable :: Ptr (Ptr ()) -> IO ErrCode
+
+foreign import ccall unsafe "nn_winfs.h nn_walk_privileges_restore"
+  c_nn_walk_privileges_restore :: Ptr () -> Ptr CString -> IO ErrCode
 
 -- | On a pass that writes, refuse the directory at the path, whose node has
 -- the information given, unless its whole file reference number is the one
@@ -3241,19 +3425,23 @@ visit env path node = do
     LeafNode -> do
       forM_ (linkedStoreRefusal env path) throwError
       linked <- linkedNames env path node info
-      own <- handoverNode env path node
+      own <- handoverNode env path (placeOf ValidLeaf) node
       pure (linked <> nodesWalk own)
     DirectoryNode -> do
       vetStoreOwner env path node
       listed <- liftIO (nodeChildren path node)
       (children, given) <- givingBack env path node (withoutRemovedFirst env path listed)
       vetRoot env path children
-      refuseGroupEntries env path node
+      refuseGroupEntries env path (placeOf ValidDirectory) node
       holdChildren env path children
       visited <- traverse (visitChild env path node) children
       confirmGone path node [child | Vanished child <- visited]
-      own <- handoverNode env path node
+      own <- handoverNode env path (placeOf ValidDirectory) node
       pure (mconcat [walked | Visited walked <- visited] <> nodesWalk own <> directoryWalk (niId info) <> heldWalk env path info <> givenBackWalk given)
+  where
+    placeOf kind
+      | inStorePath (envLayout env) path = InStorePath kind
+      | otherwise = OutsideStorePaths
 
 -- | Refuse a directory that a hand back of the store drops groups from, as
 -- 'handoverNode' would refuse it, before the entries it holds are visited.
@@ -3265,10 +3453,10 @@ visit env path node = do
 -- (a node moved in, or a parent changed without passing the change down),
 -- which its message says how to remove.  A hand over that drops no group
 -- refuses a node only once what it holds is handed over.
-refuseGroupEntries :: Env -> FilePath -> Node -> ExceptT String IO ()
-refuseGroupEntries env path node = unless (null (hoDropped (envHandover env))) $ do
+refuseGroupEntries :: Env -> FilePath -> NodePlace -> Node -> ExceptT String IO ()
+refuseGroupEntries env path place node = unless (null (hoDropped (envHandover env))) $ do
   security <- nodeDescriptor path node
-  either (refuseNode path) (const (pure ())) (handoverResult (envHandover env) security)
+  either (refuseNode path) (const (pure ())) (handoverResult (envHandover env) place security)
 
 -- | The owner and access list of the node at the path, which is open as
 -- given.
@@ -3383,16 +3571,17 @@ confirmGone parent parentNode vanished = do
 entryGone :: [ErrCode]
 entryGone = [errorFileNotFound, errorInvalidParameter]
 
--- | Hand over the one node at the path, open as given: 1 where it names
--- the first account and was, or on a preview would be, rewritten, 0
--- where it did not.  A node that cannot be carried over ('handoverResult')
+-- | Hand over the one node at the path, at the place given and open as
+-- given: 1 where it names the first account, or is given or loses the entry
+-- of the builds' containers' capability, and was, or on a preview would be,
+-- rewritten, 0 where it did not.  A node that cannot be carried over ('handoverResult')
 -- is refused, naming it, and so is one the service would refuse as the
 -- handover leaves it, where the preview is of a handover to the service
 -- and the node is one of the directories the service checks.
-handoverNode :: Env -> FilePath -> Node -> ExceptT String IO Int
-handoverNode env path node = do
+handoverNode :: Env -> FilePath -> NodePlace -> Node -> ExceptT String IO Int
+handoverNode env path place node = do
   security <- nodeDescriptor path node
-  changed <- either (refuseNode path) pure (nodeResult env path security)
+  changed <- either (refuseNode path) pure (nodeResult env path place security)
   forM_ (watchedAccess env path) $ \access ->
     forM_ (securityDistrust (envAccounts env) access (fromMaybe security changed)) (throwError . serviceRefusal access path)
   case (envPass env, changed) of
@@ -3402,16 +3591,16 @@ handoverNode env path node = do
     _ -> pure ()
   pure (maybe 0 (const 1) changed)
 
--- | The owner and DACL the node at the path is to have once handed over, or
--- 'Nothing' where there is nothing to change: 'handoverResult', and for the
--- root of a store a handover to the service, which the installer's account
--- marks ('envInstaller'), makes, 'rootHandoverResult'.  A root that is the
--- store's directory is a store's directory, which has an entry for Users as
--- 'StoreAccess' grants it.
-nodeResult :: Env -> FilePath -> DirSecurity -> Either String (Maybe DirSecurity)
-nodeResult env path security
+-- | The owner and DACL the node at the path, at the place given, is to have
+-- once handed over, or 'Nothing' where there is nothing to change:
+-- 'handoverResult', and for the root of a store a handover to the service,
+-- which the installer's account marks ('envInstaller'), makes,
+-- 'rootHandoverResult'.  A root that is the store's directory is a store's
+-- directory, which has an entry for Users as 'StoreAccess' grants it.
+nodeResult :: Env -> FilePath -> NodePlace -> DirSecurity -> Either String (Maybe DirSecurity)
+nodeResult env path place security
   | isJust (envInstaller env), hlRoot layout /= hlStore layout, sameDirectory path (hlRoot layout) = rootHandoverResult (envHandover env) security
-  | otherwise = handoverResult (envHandover env) security
+  | otherwise = handoverResult (envHandover env) place security
   where
     layout = envLayout env
 
@@ -3469,6 +3658,8 @@ checkHandoverGivingBack _ = checkHandover ToService
 checkHandoverAfterRemoving direction _ = checkHandover direction
 
 handStore _ _ _ = pure (Right (Handed 0 []))
+
+withWalkPrivileges = id
 
 #endif
 
@@ -4386,6 +4577,19 @@ noSavedStore = SavedStore noSavedSecurity False
 storeDirectorySecurity :: [Sid] -> DirSecurity
 storeDirectorySecurity builders = DirSecurity (Just administratorsSid) (Just (map grantEntry (accessGrants (storeAccountsFor novaNixServiceSid builders) StoreAccess)))
 
+-- | Whether a store's directory has the owner and DACL an install gives it
+-- for these build accounts' groups ('storeDirectorySecurity'), or those
+-- without the entry of the builds' containers' capability, as a store
+-- handed to a service that lacks that grant has them: the service refuses
+-- to build in such a store ('storeLacks'), and an uninstall hands its
+-- directory back as it does the other, so that no entry for a deleted group
+-- and no Low label is left on it.
+installedStoreDirectory :: [Sid] -> DirSecurity -> Bool
+installedStoreDirectory builders found = found `elem` [given, withoutCapability given]
+  where
+    given = storeDirectorySecurity builders
+    withoutCapability (DirSecurity owner dacl) = DirSecurity owner (filter (not . grantsCapability) <$> dacl)
+
 -- | What a store's directory has now: its owner and DACL as Windows reads
 -- them back and whether it carries the Low mandatory label, or 'Nothing'
 -- where there is no such directory or it cannot be read.  On POSIX it is
@@ -4412,12 +4616,14 @@ resetStoreDirectory :: FilePath -> [Sid] -> IO SavedStore
 restoreStoreDirectory :: FilePath -> [Sid] -> SavedStore -> IO ()
 
 -- | Take from a store's directory the entries of the build accounts' groups
--- with these SIDs and the Low label, which 'resetStoreDirectory' gave it for
--- them, so that it is the directory of a store that names no group: the
--- owner Administrators and the entries of the service, SYSTEM,
--- Administrators and Users.  A directory that no longer has what
--- 'resetStoreDirectory' gave it for these groups is left as it is, and the
--- failure says it has changed.  Nothing is passed on to what the directory
+-- with these SIDs, the entry of the builds' containers' capability and the
+-- Low label, which 'resetStoreDirectory' gave it for them, so that it is
+-- the directory of a store that names no group: the owner Administrators
+-- and the entries of the service, SYSTEM, Administrators and Users.  A
+-- directory with what 'resetStoreDirectory' gave it for these groups, or
+-- that without the capability's entry ('installedStoreDirectory'), is
+-- handed back, and one with anything else is left as it is, and the failure
+-- says it has changed.  Nothing is passed on to what the directory
 -- holds.  On POSIX it does nothing.
 handBackStoreDirectory :: FilePath -> [Sid] -> IO ()
 
@@ -4711,13 +4917,64 @@ handBackStoreDirectory dir builders = whereGiven dir builders "it is not handed 
   withSddlDescriptor (storeDirectorySddl []) (setNodeSecurity dir handle)
   nodeCall dir "nn_node_clear_label" (c_nn_node_clear_label raw)
 
+containerListingChanges way dirs = runExceptT (concat <$> traverse changing dirs)
+  where
+    changing dir = ExceptT (fmap (\changes -> [dir | changes]) <$> listingOnDirectory way ListingPreview dir)
+
+changeContainerListing way dirs = runExceptT (traverse_ (\dir -> ExceptT (fmap (const ()) <$> listingOnDirectory way ListingApply dir)) dirs)
+
+-- | Whether a pass over a directory writes its change or only finds it.
+data ListingPass
+  = -- | It writes nothing.
+    ListingPreview
+  | -- | It writes the change.
+    ListingApply
+  deriving (Eq, Show)
+
+-- | Change the list of the directory at the path as the way given says and
+-- the pass given allows, and answer whether the list changes, or why it
+-- cannot be: the directory is opened once, for the rights to read its
+-- attributes and its list and to change the list, and what is read is what
+-- is written, with the flags of the list and every entry of it as they were.  A directory that is not
+-- there does not change, except that one an install gave the entry to as it
+-- looked is a failure of the install.
+listingOnDirectory :: ListingWay -> ListingPass -> FilePath -> IO (Either String Bool)
+listingOnDirectory way pass dir = do
+  opened <- try (withNodeAtAs (accessReadAttributes .|. accessReadControl .|. writeDac) dir through)
+  pure $ case opened of
+    Right outcome -> outcome
+    Left failure
+      | isDoesNotExistError failure -> notThere
+      | otherwise -> Left (dir <> ": " <> displayException (failure :: IOException))
+  where
+    notThere
+      | way == GivingListing && pass == ListingApply = Left (dir <> " is not there, though it was when the install looked")
+      | otherwise = Right False
+    edit = case way of
+      GivingListing -> addContainerListing
+      TakingListingOff -> removeContainerListing
+    through handle@(Node raw) = do
+      info <- nodeInfo dir handle
+      case nodeKind (niAttributes info) of
+        LeafNode -> pure (Left (dir <> " is a link, or not a directory, so the containers of a build cannot be given the right to list it"))
+        DirectoryNode -> do
+          descriptor <- nodeSecurity dir handle
+          case edit descriptor of
+            Left reason -> pure (Left (dir <> " " <> reason))
+            Right ListingKept -> pure (Right False)
+            Right (ListingWritten written) -> do
+              when (pass == ListingApply) (putBackSecurity dir raw written)
+              pure (Right True)
+
 -- | Run an action on the store's directory, open without following a link,
 -- where it still has the owner and access list 'resetStoreDirectory' gave
--- it for these groups, and fail, saying what is not done, where it has not.
+-- it for these groups, with or without the entry of the builds' containers'
+-- capability ('installedStoreDirectory'), and fail, saying what is not done,
+-- where it has not.
 whereGiven :: FilePath -> [Sid] -> String -> (Node -> IO ()) -> IO ()
 whereGiven dir builders notDone use = withNodeAt dir $ \handle -> do
   now <- parseSecurityDescriptor <$> nodeSecurity dir handle
-  if now == Just (storeDirectorySecurity builders)
+  if maybe False (installedStoreDirectory builders) now
     then use handle
     else ioError (userError (dir <> " no longer has the owner and access list the install gave it, so " <> notDone))
 
@@ -4749,7 +5006,205 @@ restoreStoreDirectory _ _ _ = pure ()
 
 handBackStoreDirectory _ _ = pure ()
 
+containerListingChanges _ _ = pure (Right [])
+
+changeContainerListing _ _ = pure (Right ())
+
 #endif
+
+-- ---------------------------------------------------------------------------
+-- The list access of a build's container
+-- ---------------------------------------------------------------------------
+
+-- | The rights the capability every build's container holds
+-- ('storeCapability') is given on each directory on the way to the
+-- directory a build runs in, which are to list it and nothing else:
+-- @FILE_LIST_DIRECTORY@, @FILE_READ_ATTRIBUTES@ and @SYNCHRONIZE@ (winnt.h).
+-- The programs of a build look up each part of a path by listing the
+-- directory that holds it, and a container that may not list that directory
+-- fails the lookup, and the program with it.  A container holds the
+-- capability and not the group of all containers, which a less privileged
+-- container is not in, so what the account's own entries grant is not
+-- enough.
+containerListing :: Word32
+containerListing = 0x1 .|. 0x80 .|. 0x100000
+
+-- | The entry that gives the capability 'containerListing': an allow entry
+-- that applies to the directory itself and is passed to nothing it holds,
+-- as an entry of its own beside any other the capability has there.
+containerListingEntry :: AclEntry
+containerListingEntry = grantEntry containerListingGrant
+
+-- | 'containerListingEntry' as a grant.
+containerListingGrant :: Grant
+containerListingGrant = Grant ItselfAlone containerListing storeCapability
+
+-- | 'containerListingEntry' as the bytes an ACL holds it as: an
+-- @ACCESS_ALLOWED_ACE@ (winnt.h) with no flag set, which is its header, its
+-- access mask and the capability's SID.  The capability's SID is a few
+-- dozen bytes, so the size fits the entry's 16-bit field.
+containerListingBytes :: ByteString
+containerListingBytes = BS.concat [BS.pack [accessAllowedType, 0], littleEndian16 (fromIntegral size), littleEndian32 containerListing, account]
+  where
+    account = sidBytes storeCapability
+    size = aceHeaderSize + accessMaskBytes + BS.length account
+
+-- | The size of the access mask of an entry (winnt.h's @ACCESS_MASK@).
+accessMaskBytes :: Int
+accessMaskBytes = 4
+
+-- | A 16-bit and a 32-bit number as the bytes a descriptor holds it as, the
+-- least significant first.
+littleEndian16 :: Word16 -> ByteString
+littleEndian16 value = BS.pack [fromIntegral (value `shiftR` shiftBits) | shiftBits <- [0, bitsPerByte]]
+
+littleEndian32 :: Word32 -> ByteString
+littleEndian32 value = BS.pack [fromIntegral (value `shiftR` shiftBits) | shiftBits <- [0, bitsPerByte, 2 * bitsPerByte, 3 * bitsPerByte]]
+
+-- | Bits in a byte.
+bitsPerByte :: Int
+bitsPerByte = 8
+
+-- | Whether an entry lets the containers list the directory it is on: an
+-- allow entry for the capability that grants 'containerListing' and applies
+-- to the directory itself, which an entry that only what the directory
+-- holds inherits does not.
+listsForContainers :: AclEntry -> Bool
+listsForContainers entry = case entry of
+  AllowEntry flags rights sid -> sid == storeCapability && rights .&. containerListing == containerListing && flags .&. inheritOnlyAce == 0
+  _ -> False
+
+-- | What the list of a directory is changed to by giving the containers
+-- list access ('addContainerListing') or taking it off
+-- ('removeContainerListing').
+data ListingEdit
+  = -- | Nothing: the list is as it is asked to be.
+    ListingKept
+  | -- | The security descriptor to write to it, as bytes: a descriptor of
+    -- the list alone, which leaves the owner as it is, with every entry
+    -- the list held as it was, and the list protected where it was.
+    ListingWritten !ByteString
+  deriving (Eq, Show)
+
+-- | Give the containers list access on a directory whose security
+-- descriptor is given in the self-relative form the kernel reads it in: the
+-- entry 'containerListingEntry' describes is put after the entries the
+-- list holds of its own and before the ones it inherited, as Windows orders
+-- a list, none of which changes, where no entry of the list already lets
+-- the containers list the directory.  A reason, to follow the directory's
+-- path, where the bytes are no descriptor, or the directory has no list,
+-- which a new entry would turn from a list that lets every account in into
+-- one that lets only the accounts it names.
+addContainerListing :: ByteString -> Either String ListingEdit
+addContainerListing = editDacl $ \entries ->
+  if any (maybe False listsForContainers . entryIn) entries
+    then Nothing
+    else
+      let (explicit, inherited) = break (maybe False entryInherited . entryIn) entries
+       in Just (explicit <> [containerListingBytes] <> inherited)
+
+-- | Take the access 'addContainerListing' gives off a directory whose
+-- security descriptor is given: every entry that is exactly
+-- 'containerListingEntry', and no other, so that an entry for the
+-- capability that something else made, and every entry of an account, stay
+-- where they are.  A reason as 'addContainerListing' gives one.
+removeContainerListing :: ByteString -> Either String ListingEdit
+removeContainerListing = editDacl $ \entries ->
+  if containerListingBytes `elem` entries
+    then Just (filter (/= containerListingBytes) entries)
+    else Nothing
+
+-- | Change the entries of the list of a self-relative security descriptor,
+-- which are given as the bytes they are stored in, with the function given,
+-- or 'Nothing' for no change.  The descriptor written has the list alone and
+-- the control flags that say it is protected or inherited, so that it puts
+-- the list back as it was with the change.
+editDacl :: ([ByteString] -> Maybe [ByteString]) -> ByteString -> Either String ListingEdit
+editDacl change descriptor = do
+  revision <- maybe (Left unreadableNode) Right (byteAt 0 descriptor)
+  control <- maybe (Left unreadableNode) Right (word16At 2 descriptor)
+  offset <- maybe (Left unreadableNode) Right (word32At 16 descriptor)
+  when (revision /= descriptorRevision || control .&. selfRelative == 0) (Left unreadableNode)
+  when (control .&. daclPresent == 0 || offset == 0) (Left noDaclNode)
+  let acl = BS.drop (fromIntegral offset) descriptor
+  aclRevision <- maybe (Left unreadableNode) Right (byteAt 0 acl)
+  entries <- maybe (Left unreadableNode) Right (aclEntryBytes acl)
+  case change entries of
+    Nothing -> Right ListingKept
+    Just changed -> ListingWritten <$> maybe (Left listTooLong) Right (daclDescriptor (control .&. daclKept) aclRevision changed)
+  where
+    daclKept = daclProtectedFlag .|. daclAutoInherited
+
+-- | What a list that would not fit an ACL, whose size is a 16-bit number, is,
+-- as a refusal says it.
+listTooLong :: String
+listTooLong = "has an access list too long for one more entry"
+
+-- | @SE_DACL_AUTO_INHERITED@ (winnt.h): the list holds entries it took
+-- from the directory above.
+daclAutoInherited :: Word16
+daclAutoInherited = 0x400
+
+-- | A self-relative security descriptor that holds an ACL of the revision
+-- and entries given and nothing else, with the control flags given beside
+-- the two that say it is self-relative and has a list, or 'Nothing' where
+-- the entries are too many or too long for an ACL.
+daclDescriptor :: Word16 -> Word8 -> [ByteString] -> Maybe ByteString
+daclDescriptor control revision entries = do
+  aclSize <- toIntegralSized (aclHeaderSize + sum (map BS.length entries))
+  count <- toIntegralSized (length entries)
+  let acl = BS.concat ([BS.pack [revision, 0], littleEndian16 aclSize, littleEndian16 count, littleEndian16 0] <> entries)
+  pure (BS.concat [BS.pack [descriptorRevision, 0], littleEndian16 (selfRelative .|. daclPresent .|. control), BS.replicate (3 * descriptorOffsetBytes) 0, littleEndian32 descriptorHeaderSize, acl])
+
+-- | The size of a self-relative descriptor's header, which holds the offsets
+-- of its owner, group, system access list and DACL, and of one offset.
+descriptorHeaderSize :: Word32
+descriptorHeaderSize = 20
+
+descriptorOffsetBytes :: Int
+descriptorOffsetBytes = 4
+
+-- | The directories above a store's root that hold the entry that lets the
+-- containers list them, from the root of the store's volume down to the
+-- directory that holds the root, outermost first.  Each is there before an
+-- install and is changed in place, nothing else of it, and an uninstall
+-- takes the entry off it again.
+containerListedAbove :: HandoverLayout -> [FilePath]
+containerListedAbove layout = Windows.takeDrive (hlRoot layout) : hlAbove layout
+
+-- | The directories of a store that hold the entry that lets the containers
+-- list them, which the install gives where it hands the store over: the
+-- root, where it is not the store's directory, whose list 'accessSddl' gives
+-- it, and the state directory.  The hand back of the store takes the entry
+-- off each of them with every other node's.
+containerListedInside :: HandoverLayout -> FilePath -> [FilePath]
+containerListedInside layout state = [hlRoot layout | hlRoot layout /= hlStore layout] <> [state]
+
+-- | Whether the entry is given or taken off.
+data ListingWay
+  = -- | Given where no entry of the list lets the containers list.
+    GivingListing
+  | -- | Taken off where the list holds 'containerListingEntry'.
+    TakingListingOff
+  deriving (Eq, Show)
+
+-- | The directories among those given, in their order, whose list the way
+-- given would change, or why one cannot be changed: nothing is written.
+-- Each directory is opened without following a link, for the right to read
+-- and the right to change its list, so that a directory whose list the
+-- process may not change is refused before the install changes anything.  A
+-- directory that is not there has no list to change and is not among them.  A
+-- link, or a node that is no directory, and a list nova-nix cannot read or
+-- that is no list, are refused, naming the directory.  On POSIX nothing is
+-- changed.
+containerListingChanges :: ListingWay -> [FilePath] -> IO (Either String [FilePath])
+
+-- | Give the containers list access on each directory given, or take it off,
+-- where the list says so ('containerListingChanges'), each directory opened
+-- once and its list read and written through that handle, no entry of it
+-- changing but the one.  It stops at the first it cannot change, naming it,
+-- and the ones before stay changed.  On POSIX it does nothing.
+changeContainerListing :: ListingWay -> [FilePath] -> IO (Either String ())
 
 -- ---------------------------------------------------------------------------
 -- Win32 numbers
@@ -4860,8 +5315,13 @@ wideHighDigits = 4
 -- accounts have no build accounts' group, so a single-user store is as it
 -- always was.  Where they have one, each of those entries applies to the
 -- store's directory alone, so what a build makes there takes its token's
--- own default DACL rather than one passed down, and the group gets the
--- right to create files and directories there and nothing else.  The
+-- own default DACL rather than one passed down, and the group, and the
+-- capability the container of every build holds ('storeCapability'), each
+-- get the right to create files and directories there and nothing else, and
+-- the capability the right to list the directory ('containerListing') in an
+-- entry of its own, which the check of a store's directory
+-- ('securityDistrust') lets through as it does any entry that grants no right
+-- that changes the directory.  The
 -- directory itself, and nothing it holds, has the Low mandatory label
 -- (@S:(ML;;NW;;;LW)@), which lets a process of Low integrity create
 -- entries in it that the DACL lets it create.
@@ -4869,8 +5329,10 @@ wideHighDigits = 4
 -- passed down, and read and execute to Users on the directory itself alone
 -- (no inheritance flags), which lists it and passes nothing to what it
 -- holds.  'PoolAccess' grants the service, SYSTEM and Administrators what
--- 'RootAccess' does and nothing to Users, and 'OwnerAccess' grants full
--- control to the service alone.
+-- 'RootAccess' does and nothing to Users, 'OwnerAccess' grants full
+-- control to the service alone, and 'BuildsAccess' grants what 'StateAccess'
+-- does and, where there are build accounts' groups, the right to list the
+-- directory to the capability the container of every build holds.
 accessSddl :: StoreAccounts -> DirAccess -> Text
 accessSddl accounts access = protectedDacl <> foldMap grantSddl (accessGrants accounts access) <> label
   where
@@ -4885,7 +5347,10 @@ accessSddl accounts access = protectedDacl <> foldMap grantSddl (accessGrants ac
 -- Users and the build accounts' group where there is one, and read
 -- access to its own DACL alone to its owner (@OWNER RIGHTS@), which
 -- takes the place of the rights an owner otherwise has whatever the DACL
--- says.  A directory's entries are inherited below (@OICI@), and a file's
+-- says.  Where there is a group, read and execute go to the capability the
+-- container of every build holds too ('storeCapability'), since a build in
+-- a container reads a path only where both its account and its container
+-- are granted.  A directory's entries are inherited below (@OICI@), and a file's
 -- or a link's carry no inheritance flags, which Windows would not keep on
 -- them.  A build account that made a node, and owns it where the service
 -- has not taken it, can then change nothing of it.  The descriptor ends
@@ -4904,19 +5369,26 @@ validPathGrants accounts node =
   map (Grant inheritance fileAllAccess) (trustedAccounts accounts)
     <> [Grant inheritance readAndExecute usersSid]
     <> [Grant inheritance readAndExecute builders | builders <- saBuilders accounts]
+    <> [Grant inheritance readAndExecute storeCapability | not (null (saBuilders accounts))]
     <> [Grant inheritance readControl ownerRightsSid]
   where
-    inheritance = case node of
-      ValidDirectory -> PassedDown
-      ValidLeaf -> ItselfAlone
+    inheritance = validInheritance node
+
+-- | How a registered path's node passes its entries on: a directory's to
+-- what it holds, and a file's or a link's not at all.
+validInheritance :: ValidNode -> Inheritance
+validInheritance node = case node of
+  ValidDirectory -> PassedDown
+  ValidLeaf -> ItselfAlone
 
 -- | The security descriptor, in SDDL, that a build directory is given when
--- a slot is to build in it, for the account nova-nix runs as and the SID
--- of the build's logon session: a protected DACL (@D:P@) that grants full
--- control to the service and then to the logon session, and read control
--- alone to OWNER RIGHTS, each inherited by what is made below (@OICI@), and
--- nothing to anyone else, SYSTEM, Administrators and the slot's account
--- included, and the Low mandatory label, which the directory and what is
+-- a slot is to build in it, for the account nova-nix runs as and the
+-- slot's build: a protected DACL (@D:P@) that grants full control to the
+-- service, then to the build's logon session and then to its container
+-- where it runs in one, and read control alone to OWNER RIGHTS, each
+-- inherited by what is made below (@OICI@), and nothing to anyone else,
+-- SYSTEM, Administrators and the slot's account included, and the Low
+-- mandatory label, which the directory and what is
 -- made below it carry ('lowLabelPassedDown'), which a process of Low
 -- integrity needs to write there.  What the build makes is owned by the
 -- slot's account, whose owner's right to rewrite an access list holds
@@ -4924,10 +5396,13 @@ validPathGrants accounts node =
 -- another logon of the account from changing the lists of what the build
 -- makes while it runs, and from reading it.  The directory names no owner,
 -- which stays the service's.
-slotDirSddl :: Sid -> Sid -> Text
-slotDirSddl service logon = protectedDacl <> foldMap grantSddl grants <> lowLabelPassedDown
+slotDirSddl :: Sid -> SlotIdentity -> Text
+slotDirSddl service slot = protectedDacl <> foldMap grantSddl grants <> lowLabelPassedDown
   where
-    grants = [Grant PassedDown fileAllAccess service, Grant PassedDown fileAllAccess logon, Grant PassedDown readControl ownerRightsSid]
+    grants =
+      [Grant PassedDown fileAllAccess service, Grant PassedDown fileAllAccess (siLogon slot)]
+        <> [Grant PassedDown fileAllAccess container | container <- maybeToList (siContainer slot)]
+        <> [Grant PassedDown readControl ownerRightsSid]
 
 -- | The security descriptor, in SDDL, that a file 'createTrustedFile'
 -- makes is created with on Windows, for the account nova-nix runs as: a
@@ -5013,8 +5488,9 @@ accessGrants :: StoreAccounts -> DirAccess -> [Grant]
 accessGrants accounts access = case access of
   StoreAccess
     | null (saBuilders accounts) -> stateGrants
-    | otherwise -> map (Grant ItselfAlone fileAllAccess) trusted <> [Grant ItselfAlone readAndExecute usersSid] <> map (Grant ItselfAlone createOnly) (saBuilders accounts)
+    | otherwise -> map (Grant ItselfAlone fileAllAccess) trusted <> [Grant ItselfAlone readAndExecute usersSid] <> map (Grant ItselfAlone createOnly) (saBuilders accounts <> [storeCapability]) <> [containerListingGrant]
   StateAccess -> stateGrants
+  BuildsAccess -> stateGrants <> [containerListingGrant | not (null (saBuilders accounts))]
   RootAccess -> map (Grant PassedDown fileAllAccess) trusted <> [rootListing]
   PoolAccess -> map (Grant PassedDown fileAllAccess) trusted
   OwnerAccess -> [Grant PassedDown fileAllAccess (saService accounts)]
@@ -5133,8 +5609,6 @@ serviceSid name = Sid (serviceSidPrefix <> T.intercalate "-" (map (T.pack . show
 -- | An unsigned integer from its bytes, the least significant first.
 littleEndian :: ByteString -> Word32
 littleEndian = BS.foldr' (\byte acc -> acc `shiftL` bitsPerByte .|. fromIntegral byte) 0
-  where
-    bitsPerByte = 8
 
 -- | What a service's SID starts with, and how many subauthorities follow.
 serviceSidPrefix :: Text
@@ -5148,6 +5622,67 @@ subauthorityBytes = 4
 -- the daemon is to run as will run as.
 novaNixServiceSid :: Sid
 novaNixServiceSid = serviceSid "nova-nix"
+
+-- | The SID Windows derives for a capability of this name, as
+-- @DeriveCapabilitySidsFromName@ answers it: @S-1-15-3-1024-@ and eight
+-- subauthorities, the SHA-256 digest of the name in upper case as UTF-16,
+-- four bytes each, the least significant first.
+capabilitySid :: Text -> Sid
+capabilitySid name = Sid (capabilitySidPrefix <> subauthoritiesText capabilitySubAuthorities (T.toUpper name))
+
+-- | The SID Windows derives for an AppContainer of this name, as
+-- @DeriveAppContainerSidFromAppContainerName@ answers it for a name in
+-- lower case, which is the case nova-nix gives the names of its containers:
+-- @S-1-15-2-@ and seven subauthorities, the first 28 bytes of the SHA-256
+-- digest of the name as UTF-16, four bytes each, the least significant
+-- first.
+appContainerSid :: Text -> Sid
+appContainerSid name = Sid (appContainerSidPrefix <> subauthoritiesText appContainerSubAuthorities name)
+
+-- | The first subauthorities of the SHA-256 digest of a name as UTF-16, as
+-- text, each four bytes, the least significant first.
+subauthoritiesText :: Int -> Text -> Text
+subauthoritiesText count name = T.intercalate "-" (map (T.pack . show) subauthorities)
+  where
+    digest = BA.convert (CH.hash (TE.encodeUtf16LE name) :: CH.Digest CH.SHA256) :: ByteString
+    subauthorities = [littleEndian (BS.take subauthorityBytes (BS.drop (index * subauthorityBytes) digest)) | index <- [0 .. count - 1]]
+
+-- | What a capability's SID derived from its name starts with, and how many
+-- subauthorities follow.
+capabilitySidPrefix :: Text
+capabilitySidPrefix = "S-1-15-3-1024-"
+
+capabilitySubAuthorities :: Int
+capabilitySubAuthorities = 8
+
+-- | What an AppContainer's SID starts with, and how many subauthorities
+-- follow.
+appContainerSidPrefix :: Text
+appContainerSidPrefix = "S-1-15-2-"
+
+appContainerSubAuthorities :: Int
+appContainerSubAuthorities = 7
+
+-- | The capability @registryRead@, which a process in a less privileged
+-- AppContainer needs to start a child process or a 32-bit image.
+registryReadCapability :: Sid
+registryReadCapability = capabilitySid "registryRead"
+
+-- | The capability @internetClient@, @SECURITY_CAPABILITY_INTERNET_CLIENT@
+-- (winnt.h), which lets a process in an AppContainer make outbound
+-- connections and resolve names; a container without it has no socket at
+-- all.
+internetClientCapability :: Sid
+internetClientCapability = Sid "S-1-15-3-1"
+
+-- | nova-nix's own capability, @novaNixStore@, which the container of every
+-- build holds and which a store the service keeps grants the right to read
+-- its paths and to create entries in its directory: an access check of an
+-- AppContainer's token passes only where both the account and the
+-- container are granted, and a less privileged container has no other
+-- grant there.
+storeCapability :: Sid
+storeCapability = capabilitySid "novaNixStore"
 
 -- | The name of the local group of the build accounts that run a build
 -- that is not fixed-output, as upstream names its Linux build users'
