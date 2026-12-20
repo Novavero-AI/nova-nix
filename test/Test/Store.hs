@@ -5,6 +5,7 @@
 -- collection and the metadata and access of what it holds.
 module Test.Store
   ( testStorePaths,
+    testStoreDirSpelling,
     testSerialiseIfReadableIO,
     testExecBit,
     testPathLocks,
@@ -48,7 +49,7 @@ import Data.Char (isDigit, toUpper)
 import Data.Either (fromLeft, isLeft, isRight)
 import Data.Foldable (traverse_)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (isInfixOf, isPrefixOf, nub, sort)
+import Data.List (isInfixOf, isPrefixOf, isSubsequenceOf, nub, sort)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
@@ -68,10 +69,11 @@ import Nix.Daemon.BuildAccounts (Step (..), makeSystemConfig, splitPlan, undoCon
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), currentPlatform, drvFileATerm, drvFileDerivation, drvFilePath, inputAddressed, toATerm)
 import Nix.Eval (NixValue (..))
-import Nix.Eval.CanonPath (canonPath, canonPathValue)
+import Nix.Eval.CanonPath (canonPath, canonPathValue, canonPathValueOn)
 import Nix.Eval.IO (EvalState (..), sourceCopies)
 import Nix.Hash (FileIngestionMethod (..), compressHash, makeFixedOutputPath, makeTextPath, sha256Digest)
 import qualified Nix.Hash as Hash
+import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (asciiPath, hostPathBytes, hostPathFromBytes)
 import Nix.Http (defaultFetchRetryPolicy, ioRetryEffects)
 import Nix.Key (parseSecretKey, renderSignature)
@@ -88,7 +90,7 @@ import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Import (addTextToStore, importNar, replacePath)
 import Nix.Store.Metadata (MetadataChange (..), NodeKind (..), NodeMetadata (..), Ownership (..), canonicalPermissions, executablePermissions, metadataChanges, readOnlyPermissions, storeModificationTime)
 import Nix.Store.Ops (Derivers (..), EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore, withOpenedOnFirstUse)
-import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode (..), badStorePathText, defaultStoreDir, defaultStoreDirText, isCanonicalStoreText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, qualifyPathText, storePathBasename, storePathHashLen, storePathToFilePath, storePathToText, storeTextToFilePath, windowsStoreDir)
+import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode (..), badStorePathText, canonicalStoreDirOn, defaultStoreDir, defaultStoreDirText, isCanonicalStoreText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, qualifyPathText, storePathBasename, storePathHashLen, storePathToFilePath, storePathToText, storeTextToFilePath, windowsStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Refusal (StoreRefusal (..), refusalReport, refusedWhile, untracedRefusal)
 import Nix.Store.Size (renderSize)
@@ -115,7 +117,7 @@ import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (deepTreeSpareDescriptors)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertEvalErrorIO, bytesText, cannotCheckMessage, canonicalAs, checkNamed, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, testWithShell, textLogger, walkWatchdogMicros, withTempStore, withTestShell)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertEvalErrorIO, bytesText, cannotCheckMessage, canonicalAs, checkNamed, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, testWithShell, textLogger, walkWatchdogMicros, withTempStore, withTestShell)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 import UserResources (limitOpenDescriptors)
@@ -307,6 +309,190 @@ testStorePaths = do
     genOutsideStore = ((\segments -> "/" <> T.intercalate "/" segments) <$> genSegments) `QC.suchThat` (not . isCanonicalStoreText)
     -- What follows @/nix/store@ in store text.
     genStoreTail = QC.oneof [pure "", (\sep segments -> sep <> T.intercalate "/" segments) <$> QC.elements ["/", "\\"] <*> genSegments]
+
+-- ---------------------------------------------------------------------------
+-- Tests: the store directory's spelling
+-- ---------------------------------------------------------------------------
+
+-- | The spelling a store directory is keyed by ('canonicalStoreDirOn'),
+-- under each host's rules on whatever host the suite runs on.
+testStoreDirSpelling :: IO [Bool]
+testStoreDirSpelling = do
+  putStrLn "store/dir-spelling"
+  sequence
+    [ runTest "a Windows drive is the root, and the names after it collapse" $
+        spelled
+          WindowsHost
+          [ ("C:\\nix\\store", "C:\\nix\\store"),
+            ("C:\\nix\\store\\", "C:\\nix\\store"),
+            ("c:\\nix\\store", "c:\\nix\\store"),
+            ("C:\\nix\\.\\a\\..\\store", "C:\\nix\\store"),
+            ("C:\\", "C:\\"),
+            ("C:\\nix\\..", "C:\\")
+          ],
+      runTest "a Windows share is the root, and the names after it collapse" $
+        spelled
+          WindowsHost
+          [ ("\\\\host\\share\\nix\\store", "\\\\host\\share\\nix\\store"),
+            ("\\\\host\\share\\nix\\store\\", "\\\\host\\share\\nix\\store"),
+            ("\\\\host\\share\\nix\\.\\a\\..\\store", "\\\\host\\share\\nix\\store"),
+            ("\\\\host\\share", "\\\\host\\share\\"),
+            ("\\\\host\\share\\", "\\\\host\\share\\")
+          ],
+      runTest "a Windows verbatim drive is the root, and the names after it collapse" $
+        spelled
+          WindowsHost
+          [ ("\\\\?\\C:\\nix\\store", "\\\\?\\C:\\nix\\store"),
+            ("\\\\?\\C:\\nix\\.\\a\\..\\store\\", "\\\\?\\C:\\nix\\store"),
+            ("\\\\?\\C:\\", "\\\\?\\C:\\"),
+            ("\\\\?\\c:\\nix", "\\\\?\\c:\\nix")
+          ],
+      runTest "a Windows verbatim share is the root, and the names after it collapse" $
+        spelled
+          WindowsHost
+          [ ("\\\\?\\UNC\\host\\share\\nix\\store", "\\\\?\\UNC\\host\\share\\nix\\store"),
+            ("\\\\?\\UNC\\host\\share\\nix\\.\\a\\..\\store\\", "\\\\?\\UNC\\host\\share\\nix\\store"),
+            ("\\\\?\\UNC\\host\\share", "\\\\?\\UNC\\host\\share\\"),
+            ("\\\\?\\unc\\host\\share\\nix", "\\\\?\\unc\\host\\share\\nix")
+          ],
+      runTest "a Windows device or volume name behind a prefix is the root" $
+        spelled
+          WindowsHost
+          [ ("\\\\.\\C:\\nix\\..\\..\\x", "\\\\.\\C:\\x"),
+            ("\\\\?\\Volume{1}\\nix\\store\\", "\\\\?\\Volume{1}\\nix\\store"),
+            ("\\\\?\\C:", "\\\\?\\C:\\")
+          ],
+      runTest "a Windows root with names missing ends where the path does" $
+        spelled
+          WindowsHost
+          [ ("\\\\host", "\\\\host"),
+            ("\\\\host\\", "\\\\host"),
+            ("\\\\", "\\\\"),
+            ("\\\\?\\UNC\\host", "\\\\?\\UNC\\host")
+          ],
+      runTest "a .. on Windows stops at the root, whatever the root" $
+        spelled
+          WindowsHost
+          [ ("C:\\..\\..\\nix", "C:\\nix"),
+            ("\\\\host\\share\\..\\..\\nix", "\\\\host\\share\\nix"),
+            ("\\\\host\\share\\nix\\..\\..", "\\\\host\\share\\"),
+            ("\\\\?\\C:\\nix\\..\\..\\..\\store", "\\\\?\\C:\\store"),
+            ("\\\\?\\UNC\\host\\share\\..\\nix", "\\\\?\\UNC\\host\\share\\nix")
+          ],
+      runTest "repeated separators and forward slashes are single backslashes on Windows, in the root too" $
+        spelled
+          WindowsHost
+          [ ("C:\\\\nix\\\\\\store", "C:\\nix\\store"),
+            ("C:/nix//store/", "C:\\nix\\store"),
+            ("C:\\nix/store", "C:\\nix\\store"),
+            ("C://nix", "C:\\nix"),
+            ("//host/share/nix//store", "\\\\host\\share\\nix\\store"),
+            ("\\\\host\\\\share\\\\nix", "\\\\host\\share\\nix"),
+            ("\\\\?\\UNC\\host\\\\share\\nix", "\\\\?\\UNC\\host\\share\\nix")
+          ],
+      runTest "a rooted Windows path with no drive keeps its root" $
+        spelled WindowsHost [("\\nix\\store", "\\nix\\store"), ("/nix//store/", "\\nix\\store"), ("\\", "\\")],
+      runTest "a POSIX path has one root, however many separators lead it, and the names after it collapse" $
+        spelled
+          PosixHost
+          [ ("/nix/store", "/nix/store"),
+            ("/nix/store/", "/nix/store"),
+            ("//nix//store", "/nix/store"),
+            ("///", "/"),
+            ("/nix/./a/../store", "/nix/store"),
+            ("/../..", "/"),
+            ("//host/share/nix/store", "/host/share/nix/store")
+          ],
+      runTest "on POSIX a backslash and a drive are names" $
+        spelled
+          PosixHost
+          [ ("/nix\\store\\..", "/nix\\store\\.."),
+            ("/C:/nix/..", "/C:"),
+            ("/\\\\host\\share\\..\\x", "/\\\\host\\share\\..\\x"),
+            ("//?/C:/nix", "/?/C:/nix")
+          ],
+      runTest "a path with no root collapses as a relative one whose leading .. drop" $
+        spelled PosixHost [("a/../../b", "b")] `andThen` spelled WindowsHost [("a\\..\\..\\b", "b")],
+      -- The edge: the directory is made absolute by the system, then
+      -- spelled by the host's rules.
+      runTestM "a store directory is keyed by the spelling of the host it is opened on, a share and a verbatim path among them on Windows" $ do
+        let cases = case currentHost of
+              WindowsHost ->
+                [ ("\\\\host\\share\\nix\\..\\store\\", "\\\\host\\share\\store"),
+                  ("\\\\?\\C:\\nix\\.\\store\\", "\\\\?\\C:\\nix\\store"),
+                  ("\\\\?\\UNC\\host\\share\\nix\\store", "\\\\?\\UNC\\host\\share\\nix\\store"),
+                  ("C:/nix//store/", "C:\\nix\\store")
+                ]
+              PosixHost -> [("/nix//store/../s/", "/nix/s"), ("//nix/./store", "/nix/store")]
+        spellings <- traverse (fmap unStoreDir . canonicalStoreDir . StoreDir . fst) cases
+        pure (assertEqual "spellings" (map snd cases) spellings),
+      runTestM "a Windows root is kept, however its separators are spelled, and the names after it have none above it" $
+        property $
+          QC.forAll genWindowsRooted $ \(root, given, names) ->
+            let (start, after) = splitAt (length root) (spelling WindowsHost given)
+                keptNames = if null after then [] else map T.unpack (T.splitOn "\\" (T.pack after))
+             in start QC.=== root
+                  QC..&&. QC.counterexample ("the names after the root: " <> show keptNames) (all (`notElem` ["", ".", ".."]) keptNames)
+                  QC..&&. QC.counterexample ("a forward slash after the root: " <> after) ('/' `notElem` after)
+                  QC..&&. QC.counterexample ("names not among those given: " <> show keptNames) (keptNames `isSubsequenceOf` names),
+      runTestM "a POSIX path is spelled as the text collapse spells it" $
+        property $
+          QC.forAll genPosixRooted $ \given ->
+            spelling PosixHost given QC.=== T.unpack (canonPathValueOn PosixHost (T.pack given)),
+      runTestM "a path on a Windows drive is spelled as the text collapse spells it, with backslashes" $
+        property $
+          QC.forAll genDriveRooted $ \given ->
+            spelling WindowsHost given QC.=== map backslashed (T.unpack (canonPathValueOn WindowsHost (T.pack given))),
+      runTestM "the spelling of an absolute path is its own spelling, on both hosts" $
+        property $
+          QC.forAll (QC.oneof [(,) PosixHost <$> genPosixRooted, (,) WindowsHost <$> genWindowsAbsolute, (\(_, given, _) -> (WindowsHost, given)) <$> genWindowsRooted]) $ \(host, given) ->
+            spelling host (spelling host given) QC.=== spelling host given
+    ]
+  where
+    spelling host given = unStoreDir (canonicalStoreDirOn host (StoreDir given))
+    spelled host cases =
+      allFailures [assertEqual (T.pack (show given)) expected (spelling host given) | (given, expected) <- cases]
+    property :: (QC.Testable prop) => prop -> IO TestResult
+    property prop = do
+      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
+      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+    backslashed c = if c == '/' then '\\' else c
+    -- What stands between two names, or two parts of a root, where
+    -- Windows reads either separator, once or repeated.
+    genSeparator = QC.elements ["\\", "/", "\\\\", "//"]
+    -- A root as a path spells it, and the spelling it is kept in.
+    genRoot = do
+      (first, second, third) <- (,,) <$> genSeparator <*> genSeparator <*> genSeparator
+      QC.elements
+        [ ("C:" <> first, "C:\\"),
+          ("d:" <> first, "d:\\"),
+          ("\\\\host" <> first <> "share" <> second, "\\\\host\\share\\"),
+          ("//host" <> first <> "share" <> second, "\\\\host\\share\\"),
+          ("\\\\?\\C:" <> first, "\\\\?\\C:\\"),
+          ("\\\\.\\C:" <> first, "\\\\.\\C:\\"),
+          ("\\\\?\\Volume{1}" <> first, "\\\\?\\Volume{1}\\"),
+          ("\\\\?\\UNC" <> first <> "host" <> second <> "share" <> third, "\\\\?\\UNC\\host\\share\\"),
+          (take 1 first, "\\")
+        ]
+    -- A root, the path it leads, and the names it holds after the root,
+    -- among them the ones that climb and the ones that look like a root.
+    genWindowsRooted = do
+      (spelledRoot, root) <- genRoot
+      names <- QC.listOf (QC.elements ["a", "nix", ".", "..", "C:", "?", "UNC"])
+      separators <- QC.vectorOf (length names) genSeparator
+      pure (root, spelledRoot <> concat (zipWith (<>) names separators), names)
+    genPosixRooted = ("/" <>) . concat <$> QC.listOf (QC.elements ["/", "//", ".", "..", "a", "b", "\\", "C:", "x y", "?"])
+    genDriveRooted = do
+      drive <- QC.elements ["C:", "d:"]
+      separator <- QC.elements ["\\", "/"]
+      rest <- concat <$> QC.listOf (QC.elements ["\\", "/", "\\\\", ".", "..", "a", "b", "C:", "D:", "x y", "?"])
+      pure (drive <> separator <> rest)
+    -- Text that opens as an absolute Windows path does, and goes on with
+    -- the pieces of every root and every name.
+    genWindowsAbsolute = do
+      opening <- QC.elements ["\\", "/", "\\\\", "//", "\\\\\\", "C:", "C:\\", "d:/"]
+      rest <- concat <$> QC.listOf (QC.elements ["\\", "/", "\\\\", "//", ".", "..", "a", "C:", "d:", "?", "UNC", "host", "share"])
+      pure (opening <> rest)
 
 -- | Upstream's @compressHash@ loop (hash.cc), one byte at a time.
 compressHashModel :: Int -> [Word8] -> [Word8]

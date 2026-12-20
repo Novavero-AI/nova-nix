@@ -40,7 +40,10 @@
 -- @..@.  Symlinks are left unresolved, as upstream's @absPath@ leaves
 -- them on a @--store@ path: a store that has always been opened through
 -- a symlinked spelling has its rows keyed by that spelling, and
--- resolving it would make every one of them foreign.
+-- resolving it would make every one of them foreign.  A Windows path
+-- keeps its root as spelled, its drive, its share or its verbatim
+-- prefix, so a store on a UNC share is not read as one on the current
+-- drive, and a @..@ stops at the root ('canonicalStoreDirOn').
 module Nix.Store.Handle
   ( -- * Handle
     Store (..),
@@ -71,12 +74,12 @@ import Control.Exception (Exception (..), IOException, SomeException, bracket, b
 import Data.Foldable (traverse_)
 import Data.Text (Text)
 import qualified Data.Text as T
-import Nix.Eval.CanonPath (canonPath)
+import Nix.Host (currentHost)
 import Nix.Logger (Logger)
 import Nix.Store.CaseSensitive (CaseSensitivity, probeCaseSensitivity)
 import Nix.Store.DB (StoreDB, closeStoreDB, createStoreDirectories, metaDirName, openStoreDB)
 import Nix.Store.Lock (LockMode (..), PathLock, acquireLockFileWith, releasePathLock, tryAcquireLockFileWith, withLockFileWith)
-import Nix.Store.Path (StoreDir (..))
+import Nix.Store.Path (StoreDir (..), canonicalStoreDirOn)
 import System.Directory (makeAbsolute)
 import System.FilePath ((</>))
 
@@ -128,10 +131,11 @@ daemonLockFilePath dir = unStoreDir dir </> metaDirName </> daemonLockFileName
 
 -- | The spelling a store directory is keyed by: absolute, with @.@ and
 -- @..@ collapsed, separators normalised and no trailing separator,
--- symlinks unresolved.  That is upstream's @absPath@ of a @--store@
--- path; the module header says why symlinks stay.
+-- symlinks unresolved, and a Windows path's root kept as spelled
+-- ('canonicalStoreDirOn').  On POSIX that is upstream's @absPath@ of a
+-- @--store@ path; the module header says why symlinks stay.
 canonicalStoreDir :: StoreDir -> IO StoreDir
-canonicalStoreDir (StoreDir dir) = StoreDir . T.unpack . canonPath . T.pack <$> makeAbsolute dir
+canonicalStoreDir (StoreDir dir) = canonicalStoreDirOn currentHost . StoreDir <$> makeAbsolute dir
 
 -- | Open a Nix store at the given directory, keyed by its canonical
 -- spelling.  Creates the store directory and database if they don't

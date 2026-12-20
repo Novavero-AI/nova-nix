@@ -37,6 +37,7 @@ module Nix.Store.Path
     defaultStoreDirText,
     platformStoreDir,
     windowsStoreDir,
+    canonicalStoreDirOn,
 
     -- * Store paths
     StorePath (spHash, spName),
@@ -74,15 +75,18 @@ module Nix.Store.Path
 where
 
 import qualified Data.ByteString as BS
-import Data.Char (chr, isAscii, isAsciiLower, isAsciiUpper, isDigit, ord)
-import Data.List (elemIndex)
+import Data.Char (chr, isAscii, isAsciiLower, isAsciiUpper, isDigit, ord, toUpper)
+import Data.List (elemIndex, intercalate)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Word (Word8)
+import Nix.Host (Host (..))
 import Nix.Store.Path.Internal (StorePath (..))
 import System.FilePath (isPathSeparator, (</>))
+import qualified System.FilePath.Posix as Posix
+import qualified System.FilePath.Windows as Windows
 import qualified System.Info
 
 -- | The base directory of the Nix store.
@@ -110,6 +114,83 @@ platformStoreDir = case System.Info.os of
 -- | Default store directory on Windows: @C:\\nix\\store@.
 windowsStoreDir :: StoreDir
 windowsStoreDir = StoreDir "C:\\nix\\store"
+
+-- | The spelling a store directory is keyed by, given the directory as an
+-- absolute path, under a host's path rules, which are an argument so that
+-- both hosts' are computed, and tested, on any host.  The path's root is
+-- kept as spelled, its separators written as the host writes them, and
+-- only the names after it collapse: repeated and trailing separators go,
+-- @.@ goes, and @..@ takes off the name before it, or nothing at the
+-- root, so no path climbs above its root.  Symlinks are not read.
+--
+-- The root of a 'PosixHost' path is @\/@, however many separators lead it.
+-- The root of a 'WindowsHost' path is its volume: a drive (@C:\\@), a
+-- share (@\\\\server\\share\\@), or a volume behind the verbatim or the
+-- device prefix (@\\\\?\\C:\\@, @\\\\.\\C:\\@, @\\\\?\\UNC\\server\\share\\@).  A
+-- path with no root collapses as a relative path whose leading @..@ drop.
+canonicalStoreDirOn :: Host -> StoreDir -> StoreDir
+canonicalStoreDirOn host (StoreDir path) = StoreDir (root <> intercalate [separator] (collapseNames names))
+  where
+    (root, names) = case host of
+      PosixHost -> splitPosixRoot path
+      WindowsHost -> splitWindowsRoot path
+    separator = case host of
+      PosixHost -> Posix.pathSeparator
+      WindowsHost -> Windows.pathSeparator
+
+-- | The root of an absolute POSIX path, @\/@ however many separators lead
+-- it, and the names after it.
+splitPosixRoot :: FilePath -> (FilePath, [FilePath])
+splitPosixRoot path = (take 1 leading, namesOf Posix.isPathSeparator below)
+  where
+    (leading, below) = span Posix.isPathSeparator path
+
+-- | The root of an absolute Windows path and the names after it.  A drive
+-- is a letter and a colon, then a backslash where a separator follows.  Two
+-- or more separators open a share, @\\\\server\\share\\@, or a volume behind
+-- the verbatim prefix @?@ or the device prefix @.@, whose volume is a name
+-- of its own (@C:@, @Volume{...}@) and, behind @?@, may be @UNC@ and the
+-- server and share it takes.  A root that has not all its names, such as
+-- @\\\\server@, ends where its path does.  A path that begins with one
+-- separator is rooted at that separator, and any other has no root.
+splitWindowsRoot :: FilePath -> (FilePath, [FilePath])
+splitWindowsRoot path = case path of
+  letter : ':' : afterDrive
+    | isAsciiLetter letter -> ([letter, ':'] <> [Windows.pathSeparator | startsWithSeparator afterDrive], namesOf Windows.isPathSeparator afterDrive)
+  _
+    | (_ : _ : _, afterOpening) <- span Windows.isPathSeparator path -> shareRoot (namesOf Windows.isPathSeparator afterOpening)
+    | startsWithSeparator path -> ([Windows.pathSeparator], namesOf Windows.isPathSeparator path)
+    | otherwise -> ("", namesOf Windows.isPathSeparator path)
+  where
+    startsWithSeparator = any Windows.isPathSeparator . take 1
+
+-- | The root, and the names after it, of the names that follow the two
+-- separators opening a share, a verbatim path or a device path.
+shareRoot :: [FilePath] -> (FilePath, [FilePath])
+shareRoot names = case names of
+  prefix : unc : server : share : below | prefix == "?", map toUpper unc == "UNC" -> (complete [prefix, unc, server, share], below)
+  prefix : volume : below | prefix `elem` ["?", "."] -> (complete [prefix, volume], below)
+  server : share : below -> (complete [server, share], below)
+  _ -> (opening <> intercalate [Windows.pathSeparator] names, [])
+  where
+    opening = replicate 2 Windows.pathSeparator
+    complete parts = opening <> intercalate [Windows.pathSeparator] parts <> [Windows.pathSeparator]
+
+-- | The names of a path, none empty, in order, given what separates them.
+namesOf :: (Char -> Bool) -> FilePath -> [FilePath]
+namesOf isSeparator path = case break isSeparator (dropWhile isSeparator path) of
+  ([], _) -> []
+  (name, rest) -> name : namesOf isSeparator rest
+
+-- | A path's names with @.@ dropped and each @..@ taking off the name
+-- before it, or nothing where none is left.
+collapseNames :: [FilePath] -> [FilePath]
+collapseNames = reverse . foldl' step []
+  where
+    step kept name = case name of
+      "." -> kept
+      ".." -> drop 1 kept
+      _ -> name : kept
 
 -- | Convert a t'StorePath' to a full filesystem path under a t'StoreDir'.
 storePathToFilePath :: StoreDir -> StorePath -> FilePath
