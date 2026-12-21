@@ -75,14 +75,14 @@ jobs:
         # defaults to, and the newest of both.  Bump a row deliberately,
         # independently of changes to the evaluator, so that a red row
         # means nova-nix changed.  The derivation-show rows are the 2.34.9
-        # and 2.36.0 ones, whose Nix prints the derivation JSON of format
+        # and 2.36.1 ones, whose Nix prints the derivation JSON of format
         # version 4; the 2.24.9 row's prints the format before it.  The
-        # develop row is the 2.36.0 one: its Nix stores get-env.sh as the
+        # develop row is the 2.36.1 one: its Nix stores get-env.sh as the
         # file's own bytes, as nova-nix does.  2.34.9 stores the same file
         # after a newline, so its capture is another derivation, at other
         # output paths, and bash numbers the script's lines one higher;
         # 2.24.9's get-env.sh is another file.  The package-set row is the
-        # 2.36.0 one too: the package set holds its graph and its fetchurl
+        # 2.36.1 one too: the package set holds its graph and its fetchurl
         # to that Nix.
         include:
           - channel: "24.11"
@@ -98,7 +98,7 @@ jobs:
             develop: false
             package-set: false
           - channel: unstable
-            nix: "2.36.0"
+            nix: "2.36.1"
             rev: 619c39f6eac5d1ed6b8f073a9414baf7034b2356
             derivation-show: true
             develop: true
