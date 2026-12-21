@@ -152,10 +152,19 @@
 --   the directory and the registered paths among them, before the groups
 --   are deleted.
 --
--- * Two privileges for the account the service runs as,
---   @SeAssignPrimaryTokenPrivilege@ and @SeIncreaseQuotaPrivilege@
---   ('ServicePrivilege'), which start a process as another account and so
---   let the service run each build as a build account.  They are granted to
+-- * Three privileges for the account the service runs as,
+--   @SeAssignPrimaryTokenPrivilege@, @SeIncreaseQuotaPrivilege@ and
+--   @SeCreateSymbolicLinkPrivilege@ ('ServicePrivilege').  The first two
+--   start a process as another account and so let the service run each
+--   build as a build account ('startPrivileges'); the third lets the
+--   service create a symbolic link, which it does wherever it writes a link
+--   into the store: for a path it substitutes or imports that holds one, for
+--   a fixed output it copies, for a link of an output whose target it
+--   rewrites, and for the output of @builtin:buildenv@.  A service account
+--   without it is refused.  The service's token holds the third disabled,
+--   which is enough: @CreateSymbolicLinkW@ enables a privilege its caller's
+--   token holds for the length of the call, so no code of the service runs
+--   with it enabled.  No build account holds it.  They are granted to
 --   the account's SID (@novaNixServiceSid@ of "Nix.Store.Access"), which is
 --   computed from the service's name, so the grant needs no service to be
 --   registered, and only those of them the account lacks.  They are the last
@@ -288,6 +297,10 @@ module Nix.Daemon.BuildAccounts
     rightName,
     ServicePrivilege (..),
     allServicePrivileges,
+    PrivilegePurpose (..),
+    privilegePurpose,
+    startPrivileges,
+    symbolicLinkGap,
     servicePrivilegeName,
     DenyTarget (..),
     allDenyTargets,
@@ -732,7 +745,7 @@ rightName DenyServiceLogon = "SeDenyServiceLogonRight"
 
 -- | A privilege the account the service runs as is granted: one of the two
 -- that start a process as another account, which a service that builds as
--- a build account holds.
+-- a build account holds, or the one that creates a symbolic link.
 data ServicePrivilege
   = -- | @SeAssignPrimaryTokenPrivilege@, to start a process under another
     -- account's token.
@@ -740,18 +753,59 @@ data ServicePrivilege
   | -- | @SeIncreaseQuotaPrivilege@, which starting a process under another
     -- account's token takes too.
     IncreaseQuota
+  | -- | @SeCreateSymbolicLinkPrivilege@, which Windows asks of a process
+    -- that creates a symbolic link, so the service holds it, disabled, to
+    -- put a link into the store wherever it writes one.  It is no privilege
+    -- that starts a build.
+    CreateSymbolicLink
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 -- | Every privilege the service's account is granted, in the order an
--- install grants them.
+-- install grants them.  A service that starts builds as build accounts
+-- holds the 'startPrivileges' among them.
 allServicePrivileges :: [ServicePrivilege]
 allServicePrivileges = [minBound .. maxBound]
+
+-- | What the service's account holds a privilege for.
+data PrivilegePurpose
+  = -- | Starting a process as another account, which takes both such
+    -- privileges ('Nix.Builder.BuildUser.classifyPrivileges').
+    StartsProcesses
+  | -- | Creating a symbolic link, which the service does to store a path
+    -- that holds one.
+    CreatesLinks
+  deriving (Eq, Show)
+
+-- | What the service's account holds the privilege for.
+privilegePurpose :: ServicePrivilege -> PrivilegePurpose
+privilegePurpose AssignPrimaryToken = StartsProcesses
+privilegePurpose IncreaseQuota = StartsProcesses
+privilegePurpose CreateSymbolicLink = CreatesLinks
+
+-- | The privileges that start a process as another account, which a token
+-- must hold both of for the service to run a build as a build account: the
+-- 'allServicePrivileges' whose purpose is 'StartsProcesses'.
+startPrivileges :: [ServicePrivilege]
+startPrivileges = filter ((== StartsProcesses) . privilegePurpose) allServicePrivileges
+
+-- | What a running service says where its token lacks the privilege that
+-- creates a symbolic link, given the names of the privileges the token holds,
+-- or 'Nothing' where it holds it.  A service whose install neither granted
+-- it nor registered the service with it lacks it, and @nova-nix daemon
+-- install@ does both.
+symbolicLinkGap :: [Text] -> Maybe Text
+symbolicLinkGap held
+  | name `elem` held = Nothing
+  | otherwise = Just ("the service's token lacks " <> name <> ", so it cannot store a path that holds a symbolic link; run nova-nix daemon install again, which grants the account the privilege and registers the service with it")
+  where
+    name = servicePrivilegeName CreateSymbolicLink
 
 -- | The name Windows gives a privilege, as the Local Security Policy spells
 -- it.
 servicePrivilegeName :: ServicePrivilege -> Text
 servicePrivilegeName AssignPrimaryToken = "SeAssignPrimaryTokenPrivilege"
 servicePrivilegeName IncreaseQuota = "SeIncreaseQuotaPrivilege"
+servicePrivilegeName CreateSymbolicLink = "SeCreateSymbolicLinkPrivilege"
 
 -- | A directory that every account may create in, and in which the group
 -- is denied creating.
@@ -2546,6 +2600,7 @@ rightMask = foldr ((.|.) . rightBit) 0
 privilegeBit :: ServicePrivilege -> CULong
 privilegeBit AssignPrimaryToken = 0x20
 privilegeBit IncreaseQuota = 0x40
+privilegeBit CreateSymbolicLink = 0x80
 
 privilegeMask :: [ServicePrivilege] -> CULong
 privilegeMask = foldr ((.|.) . privilegeBit) 0

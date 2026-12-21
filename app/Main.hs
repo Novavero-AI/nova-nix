@@ -65,7 +65,7 @@ import Nix.Builder
     stopReported,
     substituteFromCaches,
   )
-import Nix.Builder.BuildUser (buildUsersRefusal, disableStartPrivileges, fixedOutputUsers, heldPrivileges)
+import Nix.Builder.BuildUser (buildUsersRefusal, disableServicePrivileges, fixedOutputUsers, heldPrivileges)
 import Nix.Builder.Buildenv (Activity (..))
 import Nix.Builder.Protection (adoptPersonality, hostPersonalityFor)
 import Nix.Builder.Sandbox (renderSandboxMode)
@@ -131,6 +131,7 @@ import Nix.Daemon.BuildAccounts
     passwordFilePath,
     poolName,
     slotName,
+    symbolicLinkGap,
   )
 import Nix.Daemon.ClientStore
   ( Collector (..),
@@ -2694,10 +2695,10 @@ printAddedPath store added = toStdout (TIO.putStrLn (T.pack (storePathToFilePath
 -- reported as running once it listens, stops when it is asked to, and
 -- says what it says, its refusals included, in the Application event log.
 -- Once that is checked it disables, in its own token, the two privileges that
--- start a process as another account, and stops if it cannot: the service,
--- its builtins and every process it starts hold them disabled, and the
--- sandbox helper enables them for the call that starts a builder alone
--- ('disableOwnStartPrivileges').
+-- start a process as another account and the one that creates a symbolic
+-- link, and stops if it cannot: the service, its builtins and every process it
+-- starts hold them disabled, and the sandbox helper enables the first two for
+-- the call that starts a builder alone ('disableOwnServicePrivileges').
 -- It then says in the event log, and goes on, what the install that registered
 -- it did not give it, which @nova-nix daemon install@ gives
 -- ('reportStaleInstall').
@@ -2726,12 +2727,9 @@ daemonCommand config opts trust socketPathArg = void . withServiceHost serviceNa
       refuse = refuseDaemon host logger
   case host of
     InConsole -> pure ()
-    AsService -> verifyOwnExecutable logger *> disableOwnStartPrivileges refuse
+    AsService -> verifyOwnExecutable logger *> disableOwnServicePrivileges refuse
   storeDir <- daemonStoreDir "daemon" refuse (const Nothing) opts
   upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (refuse . ("daemon: " <>))
-  case host of
-    InConsole -> pure ()
-    AsService -> reportStaleInstall logger (unStoreDir storeDir)
   socketPath <- maybe (daemonSocketPath >>= either (refuse . ("daemon: " <>)) pure) (socketPathBytes refuse) socketPathArg
   auth <- authSettingsFor config
   bracket (openDaemonStore logger storeDir >>= either (refuse . ("daemon: " <>)) pure) closeStore $ \store -> do
@@ -2740,7 +2738,10 @@ daemonCommand config opts trust socketPathArg = void . withServiceHost serviceNa
     forM_ [users, fixedOutputUsers users] (buildUsersRefusal >=> mapM_ (logWarning logger . ("daemon: " <>)))
     builderAccount <- case host of
       InConsole -> pure (builderAccountFor currentHost)
-      AsService -> (`serviceBuilderAccount` ncBuildUsersGroup config) <$> heldPrivileges
+      AsService -> do
+        held <- heldPrivileges
+        reportStaleInstall logger (unStoreDir storeDir) held
+        pure (serviceBuilderAccount held (ncBuildUsersGroup config))
     serving <- myThreadId
     served <- newServedStore serving defaults store
     let server =
@@ -2760,26 +2761,27 @@ daemonCommand config opts trust socketPathArg = void . withServiceHost serviceNa
       SocketFailure message -> "error: " <> message
       PipeFailure message -> "daemon: " <> message
 
--- | Disable the privileges that start a process as another account in this
+-- | Disable the privileges the service's account is granted in this
 -- process's token, which the service holds: they stay held, so what the
 -- service may do about the accounts builds run as is as it was, and none of
--- its code runs with either enabled.  Where the token cannot be changed the
--- service stops with the reason, since one that holds them enabled would
--- start every process it starts, a console host among them, with them
--- enabled.
-disableOwnStartPrivileges :: (T.Text -> IO ()) -> IO ()
-disableOwnStartPrivileges refuse =
-  try disableStartPrivileges >>= \case
+-- its code runs with one enabled until a call that needs it enables it.
+-- Where the token cannot be changed the service stops with the reason, since
+-- one that holds them enabled would start every process it starts, a console
+-- host among them, with them enabled.
+disableOwnServicePrivileges :: (T.Text -> IO ()) -> IO ()
+disableOwnServicePrivileges refuse =
+  try disableServicePrivileges >>= \case
     Right () -> pure ()
-    Left failure -> refuse ("daemon: the privileges that start a process as another account could not be disabled: " <> T.pack (ioFailureMessage failure))
+    Left failure -> refuse ("daemon: the privileges that start a process as another account and create a symbolic link could not be disabled: " <> T.pack (ioFailureMessage failure))
 
 -- | Say in the event log what a service lacks that @nova-nix daemon install@
 -- gives it, and go on: a service whose install did not give it runs, and what
 -- it lacks makes a build fail in ways the install mends, so each message
 -- names what is missing and the command that mends it.
 -- A check that cannot be made is said too, and does not stop the service.
-reportStaleInstall :: Logger -> FilePath -> IO ()
-reportStaleInstall logger store =
+reportStaleInstall :: Logger -> FilePath -> [T.Text] -> IO ()
+reportStaleInstall logger store held = do
+  mapM_ say (symbolicLinkGap held)
   try (storeRootListing store) >>= \case
     Left failure -> say ("could not check whether Users can list the root of the store: " <> T.pack (ioFailureMessage failure))
     Right listing -> mapM_ say (rootListingGap store listing)

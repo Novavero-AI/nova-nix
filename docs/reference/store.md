@@ -86,7 +86,8 @@ nova-nix did not make, and a machine whose Base Filtering Engine is not
 running, are refused before anything changes. The install grants the
 service's account the two privileges that start a process as another account,
 so the service runs each build as one of these accounts, a fixed-output build
-as one of `nixfod`
+as one of `nixfod`, and the one that creates a symbolic link, so the service
+can store a path that holds one
 ([The Windows sandbox](../architecture/windows-sandbox.md#the-build-accounts-the-install-makes)).
 The install also gives the store directory the owner, the access list and the
 label of a store the service keeps, which name the build accounts' groups,

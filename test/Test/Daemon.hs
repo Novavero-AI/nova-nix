@@ -2853,10 +2853,13 @@ testDaemonBuilds = withTestShell $ \shell -> do
               notify = "SeChangeNotifyPrivilege"
               assign = "SeAssignPrimaryTokenPrivilege"
               quota = "SeIncreaseQuotaPrivilege"
+              link = "SeCreateSymbolicLinkPrivilege"
               others = ["SeImpersonatePrivilege", "SeDebugPrivilege", "SeBackupPrivilege", "SeRestorePrivilege", "SeTakeOwnershipPrivilege", "SeLoadDriverPrivilege", "SeTcbPrivilege", "SeCreateTokenPrivilege"]
            in allFailures
                 ( [ assertEqual ("holding both, the group " <> T.pack (show group)) Ops.OnlyTrustedRunInSlots (accountOf [notify, assign, quota] group)
                       `andThen` assertEqual ("holding both and another, the group " <> T.pack (show group)) Ops.OnlyTrustedRunInSlots (accountOf [quota, "SeImpersonatePrivilege", assign, notify] group)
+                      `andThen` assertEqual ("holding both and the privilege that creates a symbolic link, as the registration an install makes leaves it, the group " <> T.pack (show group)) Ops.OnlyTrustedRunInSlots (accountOf [notify, assign, quota, link] group)
+                      `andThen` assertEqual ("holding the privilege that creates a symbolic link and neither that starts a build, the group " <> T.pack (show group)) (Ops.NoProgramsRun [link]) (accountOf [notify, link] group)
                       `andThen` assertEqual ("holding the first alone, the group " <> T.pack (show group)) (Ops.NoProgramsRun [assign]) (accountOf [notify, assign] group)
                       `andThen` assertEqual ("holding the second alone and another, the group " <> T.pack (show group)) (Ops.NoProgramsRun [quota, "SeDebugPrivilege"]) (accountOf [notify, quota, "SeDebugPrivilege"] group)
                   | group <- groups

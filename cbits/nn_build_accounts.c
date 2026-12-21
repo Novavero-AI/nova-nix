@@ -82,6 +82,7 @@ static const struct right RIGHTS[] = {
     {NN_BUILD_RIGHT_DENY_SERVICE, L"SeDenyServiceLogonRight"},
     {NN_BUILD_PRIVILEGE_ASSIGN_PRIMARY_TOKEN, L"SeAssignPrimaryTokenPrivilege"},
     {NN_BUILD_PRIVILEGE_INCREASE_QUOTA, L"SeIncreaseQuotaPrivilege"},
+    {NN_BUILD_PRIVILEGE_CREATE_SYMBOLIC_LINK, L"SeCreateSymbolicLinkPrivilege"},
 };
 #define RIGHT_COUNT (sizeof RIGHTS / sizeof RIGHTS[0])
 

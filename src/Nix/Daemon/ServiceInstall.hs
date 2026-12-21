@@ -114,16 +114,17 @@
 -- Then the build accounts are made ("Nix.Daemon.BuildAccounts" says what each
 -- is), and last of them the service's account is granted the two privileges
 -- that start a process as another account, which the service needs to run
--- each build as one of them; a failure after they are made undoes them as
--- far as it can, and says what it could not.  The store stays handed over to
--- the service where a later step fails, which a failure says, and
--- @nova-nix daemon uninstall --store@ hands it back.
+-- each build as one of them, and the one that creates a symbolic link, which
+-- it needs to store a path that holds one; a failure after they are made
+-- undoes them as far as it can, and says what it could not.  The store stays
+-- handed over to the service where a later step fails, which a failure says,
+-- and @nova-nix daemon uninstall --store@ hands it back.
 --
 -- Last, the service is registered under 'serviceName': a service with a
 -- process of its own that starts at boot, runs
 -- @nova-nix daemon --store DIR@ as the virtual account, has its SID in its
 -- token, and is started again when it fails.  Its token keeps
--- SeChangeNotifyPrivilege and the two privileges its account was granted,
+-- SeChangeNotifyPrivilege and the three privileges its account was granted,
 -- and no other privilege.  Registering last means a failure before it leaves
 -- no service, and a run again carries on from the nodes already handed over.
 -- An install over a service already there updates it, so that moving or
@@ -160,7 +161,7 @@
 -- uninstall again, or to start the service, which is left stopped.  A staged
 -- link or directory holds no password, and one that cannot be removed is
 -- left in the store, and said.  Then every right the policy holds for the
--- service's account is taken, the two privileges its install granted among
+-- service's account is taken, the privileges its install granted among
 -- them, whether or not the service is still there, since the account goes
 -- with the service.  Then the store is handed back: in the store's root and
 -- every node in it, the service is replaced by the user who runs the

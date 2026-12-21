@@ -476,12 +476,27 @@ how a store is handed back once its service is gone; nothing then records
 which store it served, so `--store` is taken as given, and another store that
 exists is handed back in its place.
 
-The service's token keeps SeChangeNotifyPrivilege, SeAssignPrimaryTokenPrivilege
-and SeIncreaseQuotaPrivilege and no other privilege, the last two granted to
-its account by the install; the service disables those two in its own token
-as it starts, and the sandbox helper enables them for the call that starts a
-builder alone. The daemon reads a client's identity from the pipe and acts as
-no client.
+The service's token keeps SeChangeNotifyPrivilege, SeAssignPrimaryTokenPrivilege,
+SeIncreaseQuotaPrivilege and SeCreateSymbolicLinkPrivilege and no other
+privilege, the last three granted to its account by the install; the service
+disables the two that start a process as another account and the one that
+creates a symbolic link in its own token as it starts, and the sandbox helper
+enables the first two for the call that starts a builder alone.
+SeCreateSymbolicLinkPrivilege lets the service create a symbolic link, which it
+does wherever it writes a link into the store: for a path it substitutes or
+imports that holds one, for a fixed output it copies, for a link of an output
+whose target it rewrites, and for the output of `builtin:buildenv`. It is held
+disabled, which is enough, since `CreateSymbolicLinkW` enables a privilege its
+caller's token holds for the length of the call. Where Group Policy defines
+the right to create symbolic links, to replace a process level token or to
+adjust memory quotas for a process, each refresh of the policy replaces the
+account's local grant of that right with the policy's list, and the service
+does not start (error 1297) unless that list names `NT SERVICE\nova-nix`. A
+service whose token lacks SeCreateSymbolicLinkPrivilege, as one an earlier
+release registered does, says so in the event log each time it starts, naming
+`nova-nix daemon install`, and runs on; it fails to store a path that holds a
+symbolic link until the install runs again. The daemon reads a client's
+identity from the pipe and acts as no client.
 
 A build through the daemon runs each program as a build slot. The service
 `daemon install` registers holds the privileges that start a process as

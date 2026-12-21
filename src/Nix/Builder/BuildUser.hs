@@ -143,7 +143,7 @@ module Nix.Builder.BuildUser
     ProcessPrivilege (..),
     processPrivilege,
     heldPrivileges,
-    disableStartPrivileges,
+    disableServicePrivileges,
     classifyPrivileges,
     changeNotifyPrivilege,
     privilegesBeyondChangeNotify,
@@ -212,7 +212,7 @@ import Data.Word (Word32)
 import Foreign.Ptr (Ptr, nullPtr)
 import Nix.Builder.LogonSession (LogonSession (..))
 import Nix.Builder.Timeout (BuildTimeouts, BuilderExit (..))
-import Nix.Daemon.BuildAccounts (AccountPool (..), Slot (..), allServicePrivileges, parseSlotName, servicePrivilegeName)
+import Nix.Daemon.BuildAccounts (AccountPool (..), Slot (..), parseSlotName, servicePrivilegeName, startPrivileges)
 import Nix.Logger (Logger, logMessage)
 import Nix.Store.Access (Sid, SlotIdentity (..), sidText)
 import qualified System.Process as Proc
@@ -356,20 +356,22 @@ heldPrivileges = alloca $ \namesOut -> alloca $ \failedOut -> do
 heldPrivileges = pure []
 #endif
 
--- | Disable the privileges that start a process as another account,
--- @SeAssignPrimaryTokenPrivilege@ and @SeIncreaseQuotaPrivilege@, in this
+-- | Disable the privileges the service's account is granted
+-- ('Nix.Daemon.BuildAccounts.allServicePrivileges'), the two that start a
+-- process as another account, @SeAssignPrimaryTokenPrivilege@ and
+-- @SeIncreaseQuotaPrivilege@, and @SeCreateSymbolicLinkPrivilege@, in this
 -- process's own token, which holds them still: the process and every
 -- process it starts afterwards have them disabled, until one enables them
 -- in its own token for a call that needs them.  A privilege the token lacks
 -- is left as it is.  A failure to change the token throws.  Does nothing
 -- off Windows.
-disableStartPrivileges :: IO ()
+disableServicePrivileges :: IO ()
 #if defined(mingw32_HOST_OS)
-disableStartPrivileges = alloca $ \failedOut -> do
-  code <- c_nn_slot_disable_start_privileges failedOut
+disableServicePrivileges = alloca $ \failedOut -> do
+  code <- c_nn_slot_disable_service_privileges failedOut
   when (code /= 0) (failure failedOut code)
 #else
-disableStartPrivileges = pure ()
+disableServicePrivileges = pure ()
 #endif
 
 -- | What a Windows token that holds the privileges named may do about the
@@ -377,11 +379,11 @@ disableStartPrivileges = pure ()
 -- holds both privileges that do, and holds one of them when it holds one.
 classifyPrivileges :: [Text] -> ProcessPrivilege
 classifyPrivileges held
-  | all (`elem` held) startPrivileges = CanStartAsAccount
-  | any (`elem` held) startPrivileges = HoldsOneStartPrivilege
+  | all (`elem` held) startNames = CanStartAsAccount
+  | any (`elem` held) startNames = HoldsOneStartPrivilege
   | otherwise = RunsUnprivileged
   where
-    startPrivileges = servicePrivilegeName <$> allServicePrivileges
+    startNames = servicePrivilegeName <$> startPrivileges
 
 -- | The one privilege the registration an earlier release made for the
 -- service keeps, and which every account's token holds: bypass traverse
@@ -1691,8 +1693,8 @@ callName failedOut = fromMaybe "nn_build_slots" <$> (maybePeek peekCString =<< p
 foreign import ccall safe "nn_build_slots.h nn_slot_privileges"
   c_nn_slot_privileges :: Ptr CWString -> Ptr CString -> IO ErrCode
 
-foreign import ccall safe "nn_build_slots.h nn_slot_disable_start_privileges"
-  c_nn_slot_disable_start_privileges :: Ptr CString -> IO ErrCode
+foreign import ccall safe "nn_build_slots.h nn_slot_disable_service_privileges"
+  c_nn_slot_disable_service_privileges :: Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_build_slots.h nn_slot_members"
   c_nn_slot_members :: CWString -> Ptr CWString -> Ptr CString -> IO ErrCode

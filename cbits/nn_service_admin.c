@@ -158,8 +158,8 @@ struct optional_step {
  * alone.  The daemon reads a client's identity from the pipe without acting
  * as the client, which needs none of the default privileges.  The list can
  * only take privileges from a token, so the account must hold the two that
- * start a process as another account by the policy as well, which the
- * install grants it. */
+ * start a process as another account and the one that creates a symbolic
+ * link by the policy as well, which the install grants it. */
 static unsigned long configure_service(SC_HANDLE service,
                                        const wchar_t *description,
                                        const char **failed) {
@@ -170,7 +170,7 @@ static unsigned long configure_service(SC_HANDLE service,
   SERVICE_DELAYED_AUTO_START_INFO delayed = {TRUE};
   SERVICE_SID_INFO sid_info = {SERVICE_SID_TYPE_UNRESTRICTED};
   SERVICE_REQUIRED_PRIVILEGES_INFOW privileges = {
-      (LPWSTR)NN_SERVICE_SLOT_PRIVILEGES};
+      (LPWSTR)NN_SERVICE_PRIVILEGES};
   SERVICE_FAILURE_ACTIONSW failures = {FAILURE_RESET_SECONDS, NULL, NULL,
                                        sizeof restarts / sizeof restarts[0],
                                        restarts};

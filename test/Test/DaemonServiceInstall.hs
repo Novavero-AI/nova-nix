@@ -148,7 +148,7 @@ pureTests =
       withNoHandover $ \none ->
         let stopped = ["stopping the service nova-nix"]
             registering verb = [verb <> " the service nova-nix to run \"C:\\Program Files\\nova-nix\\nova-nix.exe\" daemon --store C:\\nix\\store as NT SERVICE\\nova-nix", "registering the Event Log source nova-nix"]
-            accounts = ["making the group nixbld", "granting the service's account the privileges SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege"]
+            accounts = ["making the group nixbld", "granting the service's account the privileges SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege, SeCreateSymbolicLinkPrivilege"]
             installPlanFor registered state = InstallPlan "C:\\Program Files\\nova-nix\\nova-nix.exe" "C:\\nix\\store" registered state none
             somePlan = Plan Map.empty [MakeConfigFolder "C:\\ProgramData\\nix"] [MakeGroup OrdinaryPool, GrantServicePrivileges allServicePrivileges]
             configuring = ["making the system configuration folder C:\\ProgramData\\nix"]

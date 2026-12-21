@@ -128,6 +128,7 @@ import Nix.Daemon.BuildAccounts
     stagedEntryOf,
     stateWalk,
     stepUndo,
+    symbolicLinkGap,
     unSlotCount,
     uninstallPlan,
     uninstallStoreDirectory,
@@ -1692,23 +1693,32 @@ planTests =
     runTest "an uninstall on a domain controller removes the password file and nothing else, and hands the store back for no group" $
       assertEqual "the file" (Right (uninstallNamed [DeletePasswordFile storedPasswordFile] [] [])) (uninstalling (installedSurvey [1, 2]) {svDomain = DomainController})
         `andThen` assertEqual "and nothing where no store is named" (Right (uninstallKept [] [])) (uninstallPlan (installedSurvey [1, 2]) {svDomain = DomainController}),
-    runTest "an install grants the service's account the privileges it lacks, in one step after the password file is replaced and no other step follows, and none where it holds both" $
+    runTest "an install grants the service's account the privileges it lacks, in one step after the password file is replaced and no other step follows, and none where it holds all" $
       let plan = installPlan passwordFile (passwordsFor 1)
           grantsOf = fmap (\steps -> [privileges | GrantServicePrivileges privileges <- steps])
           withHeld held = withServiceRights held 0
        in assertEqual "none held, on a machine with none of it" (Right [allServicePrivileges]) (grantsOf (plan emptySurvey))
             `andThen` assertEqual "the grant is the last step, after the replacement" [ReplacePasswordFile passwordFile Nothing, GrantServicePrivileges allServicePrivileges] (drop (length (freshSteps 1) - 2) (freshSteps 1))
-            `andThen` assertEqual "one held, the other is granted" (Right [[IncreaseQuota]]) (grantsOf (plan (withHeld [AssignPrimaryToken] emptySurvey)))
-            `andThen` assertEqual "the other held, the first is granted" (Right [[AssignPrimaryToken]]) (grantsOf (plan (withHeld [IncreaseQuota] emptySurvey)))
-            `andThen` assertEqual "both held, there is no step" (Right []) (grantsOf (plan (withHeld allServicePrivileges emptySurvey)))
+            `andThen` assertEqual "one held, the others are granted" (Right [[IncreaseQuota, CreateSymbolicLink]]) (grantsOf (plan (withHeld [AssignPrimaryToken] emptySurvey)))
+            `andThen` assertEqual "another held, the others are granted" (Right [[AssignPrimaryToken, CreateSymbolicLink]]) (grantsOf (plan (withHeld [IncreaseQuota] emptySurvey)))
+            `andThen` assertEqual "the two that start a process held, the one that creates a link is granted alone" (Right [[CreateSymbolicLink]]) (grantsOf (plan (withHeld [AssignPrimaryToken, IncreaseQuota] emptySurvey)))
+            `andThen` assertEqual "all held, there is no step" (Right []) (grantsOf (plan (withHeld allServicePrivileges emptySurvey)))
             `andThen` assertEqual "a re-run on a machine an install finished grants nothing" (Right []) (grantsOf (plan (installedSurvey [1])))
-            `andThen` assertEqual "each privilege has the name Windows gives it" ["SeAssignPrimaryTokenPrivilege", "SeIncreaseQuotaPrivilege"] (map servicePrivilegeName allServicePrivileges),
+            `andThen` assertEqual "each privilege has the name Windows gives it" ["SeAssignPrimaryTokenPrivilege", "SeIncreaseQuotaPrivilege", "SeCreateSymbolicLinkPrivilege"] (map servicePrivilegeName allServicePrivileges),
+    runTest "a service says that its token lacks the privilege that creates a symbolic link, naming it and the command that grants it, and says nothing where the token holds it" $
+      let others = ["SeChangeNotifyPrivilege", "SeAssignPrimaryTokenPrivilege", "SeIncreaseQuotaPrivilege"]
+          gap = symbolicLinkGap others
+       in assertEqual "held among others" Nothing (symbolicLinkGap ("SeCreateSymbolicLinkPrivilege" : others))
+            `andThen` assertEqual "held alone" Nothing (symbolicLinkGap ["SeCreateSymbolicLinkPrivilege"])
+            `andThen` assertEqual "a token without the privilege is said to lack it, naming it and what to run" (Just True) (T.isInfixOf "the service's token lacks SeCreateSymbolicLinkPrivilege, so it cannot store a path that holds a symbolic link; run nova-nix daemon install again" <$> gap)
+            `andThen` assertEqual "a token with no privilege lacks it too" True (isJust (symbolicLinkGap [])),
     runTest "an uninstall takes every right of the service's account where the policy holds any for it, by its SID, a right that is not one of the privileges too, and none where it holds none, or the machine is a domain controller" $
       let serviceOf = fmap uninstallServiceRights . uninstalling
           holding held = withServiceRights held 0
-       in assertEqual "both held" (Right serviceRevoked) (serviceOf (installedSurvey [1]))
+       in assertEqual "all held" (Right serviceRevoked) (serviceOf (installedSurvey [1]))
             `andThen` assertEqual "one held" (Right serviceRevoked) (serviceOf (holding [IncreaseQuota] emptySurvey))
             `andThen` assertEqual "the other held" (Right serviceRevoked) (serviceOf (holding [AssignPrimaryToken] emptySurvey))
+            `andThen` assertEqual "the one that creates a link alone" (Right serviceRevoked) (serviceOf (holding [CreateSymbolicLink] emptySurvey))
             `andThen` assertEqual "where a service has gone and left only the rights" (Right serviceRevoked) (serviceOf (holding allServicePrivileges emptySurvey))
             `andThen` assertEqual "a right of another kind alone" (Right serviceRevoked) (serviceOf (withServiceRights [] 1 emptySurvey))
             `andThen` assertEqual "a privilege and a right of another kind" (Right serviceRevoked) (serviceOf (withServiceRights [IncreaseQuota] 1 emptySurvey))
@@ -1797,14 +1807,14 @@ planTests =
                     QC..&&. QC.counterexample "a line shows a password" (not (any (\line -> any (`T.isInfixOf` line) passwords) described)),
     runTest "the steps of an install of a machine with none of it are described by what they change" $
       let described = map describeStep (freshSteps 1)
-       in assertEqual "the group, the account, the password file and the service's privileges" True (all (`elem` described) ["making the group nixbld", "making the account nixbld1", "replacing the password file " <> T.pack passwordFile, "granting the service's account the privileges SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege"]),
+       in assertEqual "the group, the account, the password file and the service's privileges" True (all (`elem` described) ["making the group nixbld", "making the account nixbld1", "replacing the password file " <> T.pack passwordFile, "granting the service's account the privileges SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege, SeCreateSymbolicLinkPrivilege"]),
     runTest "the grant of the service's privileges is undone by taking back only what the run granted, and a grant that changed nothing is not undone" $
       let grant = GrantServicePrivileges allServicePrivileges
-       in assertEqual "both granted" [Reverse (RevokeServicePrivileges allServicePrivileges)] (undoStep Nothing Granted (GrantServicePrivileges allServicePrivileges))
+       in assertEqual "all granted" [Reverse (RevokeServicePrivileges allServicePrivileges)] (undoStep Nothing Granted (GrantServicePrivileges allServicePrivileges))
             `andThen` assertEqual "one granted" [Reverse (RevokeServicePrivileges [IncreaseQuota])] (undoStep Nothing Granted (GrantServicePrivileges [IncreaseQuota]))
             `andThen` assertEqual "a grant that failed" [] (undoStep Nothing Unchanged (GrantServicePrivileges allServicePrivileges))
-            `andThen` assertEqual "a grant that fails says what it was granting, and undoes the steps before it" (Left "granting the service's account the privileges SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege: it broke; the changes made to the build accounts were undone") (fst (runWith Nothing (failingAt grant Unchanged) (const False) (freshSteps 1)))
-            `andThen` assertEqual "a grant whose undo fails says what it was taking back" (Left "granting the service's account the privileges SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege: it broke; the changes made to the build accounts were undone except that taking the privileges SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege from the service's account: it broke") (fst (runWith Nothing (failingAt grant Granted) (== RevokeServicePrivileges allServicePrivileges) (freshSteps 1))),
+            `andThen` assertEqual "a grant that fails says what it was granting, and undoes the steps before it" (Left "granting the service's account the privileges SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege, SeCreateSymbolicLinkPrivilege: it broke; the changes made to the build accounts were undone") (fst (runWith Nothing (failingAt grant Unchanged) (const False) (freshSteps 1)))
+            `andThen` assertEqual "a grant whose undo fails says what it was taking back" (Left "granting the service's account the privileges SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege, SeCreateSymbolicLinkPrivilege: it broke; the changes made to the build accounts were undone except that taking the privileges SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege, SeCreateSymbolicLinkPrivilege from the service's account: it broke") (fst (runWith Nothing (failingAt grant Granted) (== RevokeServicePrivileges allServicePrivileges) (freshSteps 1))),
     runTest "each step knows what undoes it, from what it did" $
       assertEqual "the group" [ReverseGroup OrdinaryPool groupSid] (undoStep Nothing (Touched groupSid) (MakeGroup OrdinaryPool))
         `andThen` assertEqual "a group that was taken is not deleted" [] (undoStep Nothing Unchanged (MakeGroup OrdinaryPool))

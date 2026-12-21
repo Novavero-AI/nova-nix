@@ -51,9 +51,10 @@
 /* The privileges the test service's token keeps and its account is
  * granted, the multi-string nn_service_admin.h gives a service that starts
  * builds as another account.  SERVICE_PRIVILEGE_MAX is the room for the
- * names it lists. */
-static const WCHAR service_privileges[] = NN_SERVICE_SLOT_PRIVILEGES;
-#define SERVICE_PRIVILEGE_MAX 4
+ * names it lists: a name takes at least a character and its NUL, so the
+ * list's length in units holds every name, however many it names. */
+static const WCHAR service_privileges[] = NN_SERVICE_PRIVILEGES;
+#define SERVICE_PRIVILEGE_MAX (sizeof service_privileges / sizeof service_privileges[0])
 
 /* The two of those that starting a process as another account takes,
  * which a process enables in its token first. */
@@ -372,8 +373,7 @@ unsigned long nova_test_service_install(const wchar_t *name, const wchar_t *comm
         policy = NULL;
         goto done;
     }
-    for (privilege = service_privileges; *privilege != L'\0' && right_count < SERVICE_PRIVILEGE_MAX;
-         privilege += wcslen(privilege) + 1)
+    for (privilege = service_privileges; *privilege != L'\0'; privilege += wcslen(privilege) + 1)
         rights[right_count++] = lsa_string(privilege);
     if ((error = LsaNtStatusToWinError(LsaAddAccountRights(policy, sid_bytes, rights, (ULONG)right_count))) != 0) {
         *failed = "LsaAddAccountRights";
@@ -1112,6 +1112,44 @@ unsigned long nova_test_process_privileges(unsigned long pid, unsigned long long
     }
     CloseHandle(process);
     return error;
+}
+
+/* Enable the privilege named NAME in this process's own token where
+ * ENABLED is not 0, and disable it where it is 0.  Answers 0, or the Win32
+ * error of the step that failed, ERROR_NOT_ALL_ASSIGNED for a privilege the
+ * token lacks. */
+unsigned long nova_test_set_own_privilege(const wchar_t *name, int enabled)
+{
+    HANDLE self = NULL;
+    TOKEN_PRIVILEGES wanted;
+    unsigned long error = 0;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &self))
+        return GetLastError();
+    wanted.PrivilegeCount = 1;
+    wanted.Privileges[0].Attributes = enabled != 0 ? SE_PRIVILEGE_ENABLED : 0;
+    if (!LookupPrivilegeValueW(NULL, name, &wanted.Privileges[0].Luid)
+        || !AdjustTokenPrivileges(self, FALSE, &wanted, 0, NULL, NULL))
+        error = GetLastError();
+    /* The call succeeds for a privilege the token does not hold, and says
+     * so in the thread's last error alone. */
+    else if (GetLastError() != ERROR_SUCCESS)
+        error = GetLastError();
+    CloseHandle(self);
+    return error;
+}
+
+/* The state of the privilege named NAME in this process's own token, as
+ * privilege_state gives it: 0 where the token lacks it, 1 where it holds it
+ * disabled, 2 where it holds it enabled and -1 where that cannot be told. */
+int nova_test_own_privilege_state(const wchar_t *name)
+{
+    HANDLE token = NULL;
+    int state;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return -1;
+    state = privilege_state(token, name);
+    CloseHandle(token);
+    return state;
 }
 
 /* What the processes descended from this one that run as this process's
@@ -3245,6 +3283,19 @@ unsigned long nova_test_process_privileges(unsigned long pid, unsigned long long
     (void)created;
     *assign = -1;
     *quota = -1;
+    return NOT_ON_WINDOWS;
+}
+
+int nova_test_own_privilege_state(const wchar_t *name)
+{
+    (void)name;
+    return -1;
+}
+
+unsigned long nova_test_set_own_privilege(const wchar_t *name, int enabled)
+{
+    (void)name;
+    (void)enabled;
     return NOT_ON_WINDOWS;
 }
 

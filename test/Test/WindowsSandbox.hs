@@ -321,6 +321,12 @@ foreign import ccall unsafe "nova_test_station_dacl"
 foreign import ccall unsafe "nova_test_process_privileges"
   c_process_privileges :: CULong -> Ptr CULLong -> Ptr CInt -> Ptr CInt -> IO CULong
 
+foreign import ccall unsafe "nova_test_own_privilege_state"
+  c_own_privilege_state :: CWString -> IO CInt
+
+foreign import ccall unsafe "nova_test_set_own_privilege"
+  c_set_own_privilege :: CWString -> CInt -> IO CULong
+
 foreign import ccall unsafe "nova_test_account_processes"
   c_account_processes :: CWString -> CWString -> CULong -> Ptr CULong -> IO CULong
 
@@ -1079,7 +1085,7 @@ windowsSandboxAccounts args = case args of
           redirectOutput logHandle
           -- The daemon's first act as a service, which the checks are run
           -- under.
-          BuildUser.disableStartPrivileges
+          BuildUser.disableServicePrivileges
           results <- accountChecks checks
           let passed = length (filter id results)
           putStrLn (windowsSandboxAccountsFlag <> ": " <> show passed <> "/" <> show (length results) <> " passed")
@@ -3710,6 +3716,12 @@ buildChecks fixture checks one two fixedOutputSlots = do
         slotCheck "while a build runs and after it, no process the service started holds a privilege that starts a process as another account enabled, the helper has no console host of its own and the builder's is the pseudoconsole's" $ do
           let path = namedOutput ConsoleHostOutput
               helperName = takeFileName (fxHelper fixture)
+          -- The privilege that creates a symbolic link, enabled by hand and
+          -- then disabled by the step the service takes as it starts.
+          enableOwnPrivilege linkPrivilege
+          linkEnabled <- ownPrivilegeState linkPrivilege
+          BuildUser.disableServicePrivileges
+          linkBefore <- ownPrivilegeState linkPrivilege
           before <- ownPrivileges
           (during, ownDuring, ownAfter, seenAfter, listedAfter, result) <- gatedBuild (withHelper (sandboxSetting Sandbox.SandboxRelaxed)) path ["console-host-output"] $ \build go -> do
             listed <- descendantPrivileges
@@ -3734,6 +3746,8 @@ buildChecks fixture checks one two fixedOutputSlots = do
             (Builder.BuildFailure message _, _) -> Fail ("the build failed: " <> bytesText message)
             (Builder.BuildSuccess _, [builderHost, builderAssign, builderQuota]) ->
               assertEqual "the service's own privileges before the build" (Just (1, 1)) before
+                `andThen` assertEqual "the privilege that creates a symbolic link is held enabled once it is enabled" 2 linkEnabled
+                `andThen` assertEqual "the service's own step disables the privilege that creates a symbolic link, which stays held" 1 linkBefore
                 `andThen` assertEqual "the service's own privileges while the build runs" (Just (1, 1)) ownDuring
                 `andThen` assertEqual ("one helper runs, which holds both disabled, and the listing read " <> during) True (length helpers == 1 && all holdsBothDisabled helpers)
                 `andThen` assertEqual ("the helper's only console host is the builder's, and the listing read " <> during) [builderHost] (map entryId hosts)
@@ -4613,6 +4627,22 @@ processPrivileges pid created = alloca $ \createdOut -> alloca $ \assignOut -> a
     else do
       succeeded "reading a process's privileges" code
       Just <$> ((,) <$> peek assignOut <*> peek quotaOut)
+
+-- | The privilege that creates a symbolic link, which the service's token
+-- holds.
+linkPrivilege :: String
+linkPrivilege = "SeCreateSymbolicLinkPrivilege"
+
+-- | What this process's own token holds of the privilege with the name, as
+-- @nova_test_own_privilege_state@ reads it: 0 where the token lacks it, 1
+-- where it holds it disabled and 2 where it holds it enabled.
+ownPrivilegeState :: String -> IO CInt
+ownPrivilegeState = (`withCWString` c_own_privilege_state)
+
+-- | Enable this process's own privilege of the name, as
+-- @nova_test_set_own_privilege@ does.
+enableOwnPrivilege :: String -> IO ()
+enableOwnPrivilege name = succeeded "enabling a privilege of the service's token" =<< withCWString name (`c_set_own_privilege` 1)
 
 -- | The creation time that 'processPrivileges' does not check, which no
 -- process has.

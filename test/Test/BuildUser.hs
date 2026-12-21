@@ -109,11 +109,14 @@ testBuildUsersPure = do
           `andThen` assertEqual "the second alone, among others" HoldsOneStartPrivilege (classifyPrivileges ["SeDebugPrivilege", increaseQuota])
           `andThen` assertEqual "neither, one privilege" RunsUnprivileged (classifyPrivileges [changeNotifyPrivilege])
           `andThen` assertEqual "neither, others" RunsUnprivileged (classifyPrivileges [changeNotifyPrivilege, "SeImpersonatePrivilege", "SeTcbPrivilege"])
-          `andThen` assertEqual "no privilege" RunsUnprivileged (classifyPrivileges []),
+          `andThen` assertEqual "no privilege" RunsUnprivileged (classifyPrivileges [])
+          `andThen` assertEqual "both, with the one that creates a symbolic link, which the install grants beside them" CanStartAsAccount (classifyPrivileges [changeNotifyPrivilege, assignPrimaryToken, increaseQuota, createSymbolicLink])
+          `andThen` assertEqual "one of the two and the one that creates a link is no more than the one" HoldsOneStartPrivilege (classifyPrivileges [increaseQuota, createSymbolicLink])
+          `andThen` assertEqual "the one that creates a link alone starts nothing" RunsUnprivileged (classifyPrivileges [changeNotifyPrivilege, createSymbolicLink]),
       runTestM "a token's class is set by how many of the two privileges that start a process as another account it holds, in any order and with any others, and the privileges beyond SeChangeNotifyPrivilege are the ones held but it" $ do
         result <-
           QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll (QC.listOf (QC.elements (changeNotifyPrivilege : assignPrimaryToken : increaseQuota : otherPrivileges))) $ \privileges ->
+            QC.forAll (QC.listOf (QC.elements (changeNotifyPrivilege : assignPrimaryToken : increaseQuota : createSymbolicLink : otherPrivileges))) $ \privileges ->
               let startsHeld = length (filter (`elem` privileges) [assignPrimaryToken, increaseQuota])
                   expected = case startsHeld of
                     2 -> CanStartAsAccount
@@ -273,6 +276,11 @@ supported = System.Info.os `elem` ["linux", "darwin", "mingw32"]
 assignPrimaryToken, increaseQuota :: T.Text
 assignPrimaryToken = "SeAssignPrimaryTokenPrivilege"
 increaseQuota = "SeIncreaseQuotaPrivilege"
+
+-- | The privilege that creates a symbolic link, which the service holds
+-- and which starts nothing.
+createSymbolicLink :: T.Text
+createSymbolicLink = "SeCreateSymbolicLinkPrivilege"
 
 -- | Privileges a hand-edited registration of the service could add, that
 -- do not start a process as another account.

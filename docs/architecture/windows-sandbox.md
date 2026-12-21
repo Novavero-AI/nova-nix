@@ -163,8 +163,9 @@ a privilege a standard user does not (one that raises a logon's integrity
 level and one that does not), an account in a group of its own, and a
 test service running as its virtual account, which runs the helper from a
 copy under Program Files that only administrators can change, and whose
-token keeps the two privileges and `SeChangeNotifyPrivilege` and no other
-(`NN_SERVICE_SLOT_PRIVILEGES` in [`cbits/nn_service_admin.h`][admin]), and
+token keeps the two privileges that start a process as another account,
+`SeCreateSymbolicLinkPrivilege` and `SeChangeNotifyPrivilege` and no other
+(`NN_SERVICE_PRIVILEGES` in [`cbits/nn_service_admin.h`][admin]), and
 starts the service, whose checks log each slot on as the service does, hand its token
 to the helper by duplication and run the helper over the plans
 [`renderWindowsPlan`][sandbox-hs] writes, with the test suite itself as
@@ -190,15 +191,16 @@ its own folder (`SetDefaultDllDirectories`), and it ends with a record that
 names the step where that fails. The builder starts in the build directory
 the plan names.
 
-The service holds `SeAssignPrimaryTokenPrivilege` and
-`SeIncreaseQuotaPrivilege` disabled: once it has checked its own executable
-it disables both in its own token, and it stops if it cannot. They stay held,
-so what the service may do about the accounts builds run as is as it was, and
-the service, its builtins and every process it starts have them disabled,
-the helper's probe included, which enables them to show it can and disables
-them again. The helper starts with them disabled and disables them again
-before the steps below, enables them for the call that starts the builder
-alone and disables them after it. The service starts the helper with no
+The service holds `SeAssignPrimaryTokenPrivilege`,
+`SeIncreaseQuotaPrivilege` and `SeCreateSymbolicLinkPrivilege` disabled: once
+it has checked its own executable it disables them in its own token, and it
+stops if it cannot. They stay held, so what the service may do about the
+accounts builds run as is as it was, and the service, its builtins and every
+process it starts have them disabled, the helper's probe included, which
+enables the two that start a process as another account to show it can and
+disables them again. The helper starts with them disabled and disables those
+two again before the steps below, enables them for the call that starts the
+builder alone and disables them after it. The service starts the helper with no
 console, since its standard streams are pipes, so no console host starts with
 it.
 
@@ -459,8 +461,9 @@ builder as a slot of that group, through the helper's Windows backend,
 whatever `sandbox` says, since what a build runs as is the account. SYSTEM,
 LocalService, NetworkService and a service running as one of them are such
 processes, as is the service `nova-nix daemon install` registers, whose
-account the install grants both and whose token keeps them, and CI's test
-service, which is granted both. A derivation that sets `__noChroot` is
+account the install grants the two privileges that start a process as another
+account and whose token keeps them, and CI's test service, which is granted
+them. A derivation that sets `__noChroot` is
 refused under `sandbox = true`, as upstream refuses it, and under `relaxed`
 runs as a slot like every other, for a build that asks to be outside the
 sandbox is still not to run as the service.
@@ -480,10 +483,10 @@ from upstream). A group that does not exist, has no members or has none that
 is a build account fails the build, naming the privileges and `nova-nix
 daemon install`, which makes the accounts.
 
-A daemon that runs as a service and holds both privileges builds a program
-only as a slot, where upstream's daemon, as root with the setting empty,
-builds as root. The service's own account holds the store and both
-privileges, and its token is at the integrity level of the service, so a
+A daemon that runs as a service and holds the two privileges that start a
+process as another account builds a program only as a slot, where upstream's
+daemon, as root with the setting empty, builds as root. The service's own
+account holds the store and those privileges, and its token is at the integrity level of the service, so a
 builder that ran as that account could open the service's process or
 duplicate its token and reach `SeAssignPrimaryTokenPrivilege`, which starts
 a process as any account. So where the service's own configuration sets
@@ -497,27 +500,36 @@ other. The refusal offers no build as the service's own account.
 A service that holds `SeAssignPrimaryTokenPrivilege` can start a process
 under any token it can obtain, so a compromised service can reach SYSTEM by
 known local techniques. Upstream's daemon runs as root and has the same
-reach. A builtin runs inside the service process, which holds both
-privileges, for every client it serves, one it does not trust included, so
-a flaw in the code of a builtin that decodes what a client supplies would
-run with them. Running a builtin as a slot, as upstream runs one as a build
+reach. A builtin runs inside the service process, which holds those two
+privileges and the one that creates a symbolic link, for every client it
+serves, one it does not trust included, so a flaw in the code of a builtin
+that decodes what a client supplies would run with them. Running a builtin as a slot, as upstream runs one as a build
 user, is the planned remedy.
 
 Windows starts a service only while its account holds each privilege the
 service's registration names as required. The registration the install
-makes names both beside `SeChangeNotifyPrivilege`, so a service whose
-account has had one taken back does not start at all: the Service Control
+makes names the three privileges its account is granted beside
+`SeChangeNotifyPrivilege`, so a service whose account has had one taken back
+does not start at all: the Service Control
 Manager reports error 1297 and the event log shows it. That is the state
 `nova-nix daemon uninstall` leaves a service in where it fails after it took
 the privileges back, and the one an install's undo leaves where it fails
 after it registered the service. Running `nova-nix daemon uninstall` again
 removes the service, and `nova-nix daemon install` restores it.
 
+Group Policy that defines the right to create symbolic links, to replace a
+process level token or to adjust memory quotas for a process replaces the
+account's local grant of that right with the policy's list at each refresh,
+so the service then fails to start with the same error, 1297, unless that
+list names `NT SERVICE\nova-nix`. Where the policy defines any of the three,
+add the service's account to it.
+
 A registration an earlier release made names `SeChangeNotifyPrivilege`
-alone, and a list edited by hand can leave out both privileges, name one, or
-name others, such as `SeImpersonatePrivilege` or `SeDebugPrivilege`. Each
+alone, and a list edited by hand can leave out the two privileges that start a
+process as another account, name one, or name others, such as
+`SeImpersonatePrivilege` or `SeDebugPrivilege`. Each
 starts, and the rule follows what the service's token holds, whatever its
-account holds in the policy. A token that holds both privileges builds a
+account holds in the policy. A token that holds the two privileges builds a
 program only as a slot, whatever else it holds. A token that holds nothing
 besides `SeChangeNotifyPrivilege`, which is what an earlier release's
 registration leaves, has nothing a builder of the service's own account could
@@ -542,7 +554,7 @@ TrustedInstaller and has an access list, no other account is granted a
 right that changes it, and the service or a group its token holds may read
 and run it. A helper that fails the check is not probed or run, and the
 build fails with the reason. A builtin runs in the process itself and takes
-no slot. A process that does not hold both privileges builds as the user,
+no slot. A process that does not hold the two privileges builds as the user,
 after the warning `sandbox = true` gives or the refusal
 `sandbox-fallback = false` makes; there the helper is probed too, and the
 warning and the refusal name the missing privileges, not an unsupported
@@ -1127,18 +1139,28 @@ slot](#who-builds-as-a-slot)). An install makes:
   before its accounts, in one transaction, with the principals the socket
   driver allows, which the install reads and prints, and each object's
   access list lets the service read it.
-- **Two privileges for the service's account**, `SeAssignPrimaryTokenPrivilege`
-  and `SeIncreaseQuotaPrivilege`, set in the local security policy for the
-  account's SID, which Windows computes from the service's name, so the
-  grant needs no service to be registered. The service is registered with
-  both and `SeChangeNotifyPrivilege` as its required privileges, a list that
-  can only take privileges from a token, so the grant is what puts them
-  there. Only the privileges the account lacks are granted. They are the last
+- **Three privileges for the service's account**,
+  `SeAssignPrimaryTokenPrivilege`, `SeIncreaseQuotaPrivilege` and
+  `SeCreateSymbolicLinkPrivilege`, set in the
+  local security policy for the account's SID, which Windows computes from
+  the service's name, so the grant needs no service to be registered. The
+  first two start a process as another account. The third lets the service
+  create a symbolic link, which it does wherever it writes a link into the
+  store: to store a path it substitutes or imports that holds one, to copy a
+  fixed output, to rewrite the target of a link an output holds, and for the
+  output of `builtin:buildenv`. The service holds it disabled, which is
+  enough, since `CreateSymbolicLinkW` enables a privilege its caller's token
+  holds for the length of the call, so no code of the service runs with it
+  enabled. No slot's token has it, since a slot's logon is refused where its
+  token holds a privilege a standard user's does not. The service is registered with all three and `SeChangeNotifyPrivilege` as its
+  required privileges, a list that can only take privileges from a token, so
+  the grant is what puts them there. Only the privileges the account lacks
+  are granted. They are the last
   change an install makes to the build accounts, after every part that
   confines a slot, so that the account never holds them while one is missing,
   and the service's registration and its Event Log source follow. An undo takes
   back only what the install granted. Where it takes the grant back and the
-  service stays registered with both privileges required, the service does not
+  service stays registered with the privileges required, the service does not
   start (error 1297) until `nova-nix daemon install` gives them back or
   `nova-nix daemon uninstall` removes it.
 
@@ -1350,16 +1372,19 @@ Rejected:
 
 ## What is open
 
-The install grants the service's account both privileges, so a shipped
-install builds as a slot, and the gaps below are open in it:
+The install grants the service's account the privileges that start a process
+as another account, so a shipped install builds as a slot, and the gaps below
+are open in it:
 
-- **A builtin runs inside the service process, which holds both
-  privileges.** A fetch that is not unpacked and `builtin:buildenv` run there
+- **A builtin runs inside the service process, which holds the two
+  privileges that start a process as another account and the one that creates
+  a symbolic link.** A fetch that is not unpacked and `builtin:buildenv` run there
   for every client the service serves, one it does not trust included, and so
   do `builtin:unpack`, `builtin:fetchzip` and a fetch that unpacks, which
   decode what a client supplies, for a client it trusts. A flaw in one of them
-  would run with `SeAssignPrimaryTokenPrivilege` and `SeIncreaseQuotaPrivilege`.
-  Running a builtin as a slot is the planned remedy.
+  would run with `SeAssignPrimaryTokenPrivilege` and `SeIncreaseQuotaPrivilege`,
+  and with `SeCreateSymbolicLinkPrivilege`, which creates a link wherever the
+  service may write. Running a builtin as a slot is the planned remedy.
 
 - **The console host of a build runs as the service.** `conhost.exe`
   starts as the account that owns the console, the helper's, which is the
