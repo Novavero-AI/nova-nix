@@ -1230,7 +1230,7 @@ jobs:
           $stagedFile = "$passwordFile.new"
           $keptFile = Join-Path $outside 'kept.txt'
           $groupRights = @('SeBatchLogonRight', 'SeDenyInteractiveLogonRight', 'SeDenyNetworkLogonRight', 'SeDenyRemoteInteractiveLogonRight', 'SeDenyServiceLogonRight')
-          $servicePrivileges = @('SeAssignPrimaryTokenPrivilege', 'SeIncreaseQuotaPrivilege')
+          $servicePrivileges = @('SeAssignPrimaryTokenPrivilege', 'SeIncreaseQuotaPrivilege', 'SeCreateSymbolicLinkPrivilege')
           $fileGenericRead = 1179785
           $passwordPattern = '^Aa1![A-Za-z0-9_-]{43}$'
           # FILE_ADD_FILE (2) and FILE_ADD_SUBDIRECTORY (4), the rights to create
@@ -1503,9 +1503,9 @@ jobs:
             }
             throw "nova-nix printed $Printed, which names no $Name in the store"
           }
-          # Who holds each of the group's rights and each of the two privileges
-          # that start a process as another account, as the local security policy
-          # exports them: a SID with a star before it, or a name.
+          # Who holds each of the group's rights and each of the privileges the
+          # service's account is granted, as the local security policy exports
+          # them: a SID with a star before it, or a name.
           function Get-RightHolders {
             $export = Join-Path $env:RUNNER_TEMP 'user-rights.inf'
             Remove-Item -LiteralPath $export -ErrorAction SilentlyContinue
@@ -1969,7 +1969,7 @@ jobs:
 
           # What the build accounts leave of the machine, as one text to compare:
           # the groups, the accounts named like them, the password file, who holds
-          # the groups' rights, which of the two privileges the service's account
+          # the groups' rights, which of its privileges the service's account
           # holds, the access lists of the four directories and the COM limits.
           function Get-BuildState {
             $groups = @($pools | ForEach-Object { $group = Get-LocalGroup -Name $_.Group -ErrorAction SilentlyContinue; "group: $($group.Name) $($group.Description)" })
@@ -2034,8 +2034,9 @@ jobs:
           }
 
           # The service's account, which its SID names whether or not the service
-          # is registered, holds both privileges that start a process as another
-          # account, or holds neither.
+          # is registered, holds the three privileges an install grants it (the
+          # two that start a process as another account and the one that creates
+          # a symbolic link), or holds none of them.
           function Assert-ServicePrivileges([string]$Label, [bool]$Held) {
             $holders = Get-RightHolders
             foreach ($privilege in $servicePrivileges) {
@@ -3264,9 +3265,9 @@ jobs:
             Assert-SlotsGivenBack 'the builds through the service'
 
             # The install again over what a case below changed, which gives
-            # the account the privileges back and registers the service as
-            # this release does, then the start of the service and a build
-            # that runs as a build slot.
+            # the account the privileges back and registers the service with
+            # all three, then the start of the service and a build that runs
+            # as a build slot.
             $restoredBuilds = 0
             function Install-Again([string]$Label) {
               $again = Invoke-Native $installed @('daemon', 'install', '--store', $store, '--build-accounts', "$fewerAccounts", '--fixed-output-accounts', "$fewerFixedOutputAccounts")
@@ -3365,21 +3366,34 @@ jobs:
             Assert-BuiltinRuns 'a service whose configuration sets build-users-group to nothing'
             Set-ServiceConfig $serviceConfig
 
-            # A registration an earlier release made names SeChangeNotifyPrivilege
-            # alone, so a service that starts from it holds neither privilege
-            # that starts a build as a build account, though its account
-            # still holds them in the policy.  It runs no program for a user
-            # it trusts, says to run the install, and runs a builtin.
+            # A registration that names SeChangeNotifyPrivilege alone, so a
+            # service that starts from it holds none of the privileges its
+            # account is granted, though its account still holds them in the
+            # policy.  It runs no program for a user it trusts, says to run
+            # the install, and runs a builtin, and it says in the event log,
+            # as it starts, that its token lacks the privilege that creates a
+            # symbolic link and what grants it.  A service registered with all
+            # three says nothing of the kind, before the case and after the
+            # install that restores it.
+            function Get-LinkPrivilegeEvents {
+              return @(Get-EventLog -LogName Application -Source $serviceName -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'the service''s token lacks SeCreateSymbolicLinkPrivilege' })
+            }
+            $linkEventsBefore = (Get-LinkPrivilegeEvents).Count
             sc.exe stop $serviceName | Out-Null
             Wait-ServiceStatus 'Stopped'
             sc.exe privs $serviceName SeChangeNotifyPrivilege | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "sc privs failed with $LASTEXITCODE" }
             sc.exe start $serviceName | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "sc start with the privileges of an earlier release failed with $LASTEXITCODE" }
+            if ($LASTEXITCODE -ne 0) { throw "sc start with SeChangeNotifyPrivilege alone failed with $LASTEXITCODE" }
             Wait-ServiceStatus 'Running'
-            Assert-ProgramRefused 'a service of an earlier release' 'lacks a privilege that starts a build as a build account(?s:.*)nova-nix daemon install'
-            Assert-BuiltinRuns 'a service of an earlier release'
-            Install-Again 'a registration of an earlier release'
+            $linkEventsStale = @(Get-LinkPrivilegeEvents)
+            if ($linkEventsStale.Count -ne $linkEventsBefore + 1) { throw "a service registered with SeChangeNotifyPrivilege alone wrote $($linkEventsStale.Count - $linkEventsBefore) entries that say its token lacks SeCreateSymbolicLinkPrivilege, not 1" }
+            Assert-Match 'the entry says what grants the privilege' $linkEventsStale[0].Message 'so it cannot store a path that holds a symbolic link; run nova-nix daemon install again, which grants the account the privilege and registers the service with it'
+            Assert-ProgramRefused 'a service registered with SeChangeNotifyPrivilege alone' 'lacks a privilege that starts a build as a build account(?s:.*)nova-nix daemon install'
+            Assert-BuiltinRuns 'a service registered with SeChangeNotifyPrivilege alone'
+            Install-Again 'a registration of SeChangeNotifyPrivilege alone'
+            if ((Get-LinkPrivilegeEvents).Count -ne $linkEventsStale.Count) { throw 'a service registered with all three privileges says its token lacks SeCreateSymbolicLinkPrivilege' }
+            "ok    a service registered with SeChangeNotifyPrivilege alone says its token lacks SeCreateSymbolicLinkPrivilege, and one registered with all three does not"
 
             # A list edited by hand to name one of the two privileges leaves
             # the service holding that one, which a builder of the service's
@@ -3412,33 +3426,36 @@ jobs:
             Set-ServiceConfig $serviceConfig
             Install-Again 'a list that names another privilege'
 
-            # A privilege taken from the account by hand, under the registration
-            # this release makes, which names both: Windows refuses to start a
-            # service whose account lacks a privilege its list names, with
-            # error 1297, and the install gives it back.
+            # A privilege taken from the account by hand, under a registration
+            # that names all three: Windows refuses to start a service whose
+            # account lacks a privilege its list names, with error 1297, and
+            # the install gives it back.  One of the two
+            # that start a process as another account and the one that creates
+            # a symbolic link are each taken.
             $incompatibleError = 1297
-            sc.exe stop $serviceName | Out-Null
-            Wait-ServiceStatus 'Stopped'
-            $policy = Join-Path $env:RUNNER_TEMP 'service-rights.inf'
-            $database = Join-Path $env:RUNNER_TEMP 'service-rights.sdb'
-            secedit /export /cfg $policy /areas USER_RIGHTS | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw 'could not read the user rights' }
-            $lines = @(Get-Content -LiteralPath $policy)
-            $taken = $servicePrivileges[0]
-            $holdersLine = @($lines | Where-Object { $_ -match "^$taken\s*=" })
-            if ($holdersLine.Count -eq 0) { throw "no account holds $taken, so the service's account does not" }
-            $others = @(($holdersLine[0] -replace '^[^=]*=\s*', '') -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and @($serviceSid, $account) -notcontains $_.TrimStart('*') })
-            $lines = $lines -replace "^$taken\s*=.*$", "$taken = $($others -join ',')"
-            Set-Content -LiteralPath $policy -Value $lines -Encoding Unicode
-            secedit /configure /db $database /cfg $policy /areas USER_RIGHTS | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "could not take $taken from the service's account" }
-            $holdersNow = Get-RightHolders
-            if ($holdersNow[$taken] -contains $serviceSid -or $holdersNow[$taken] -contains $account) { throw "the service's account still holds $taken" }
-            sc.exe start $serviceName | Out-Null
-            if ($LASTEXITCODE -ne $incompatibleError) { throw "sc start of a service whose account lacks $taken exited $LASTEXITCODE, not $incompatibleError" }
-            if ((Get-Service -Name $serviceName).Status -ne 'Stopped') { throw "the service is $((Get-Service -Name $serviceName).Status) though its account lacks $taken" }
-            "ok    a service whose account lacks $taken does not start, error $incompatibleError"
-            Install-Again 'a privilege taken by hand'
+            foreach ($taken in @($servicePrivileges[0], $servicePrivileges[-1])) {
+              sc.exe stop $serviceName | Out-Null
+              Wait-ServiceStatus 'Stopped'
+              $policy = Join-Path $env:RUNNER_TEMP 'service-rights.inf'
+              $database = Join-Path $env:RUNNER_TEMP 'service-rights.sdb'
+              secedit /export /cfg $policy /areas USER_RIGHTS | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw 'could not read the user rights' }
+              $lines = @(Get-Content -LiteralPath $policy)
+              $holdersLine = @($lines | Where-Object { $_ -match "^$taken\s*=" })
+              if ($holdersLine.Count -eq 0) { throw "no account holds $taken, so the service's account does not" }
+              $others = @(($holdersLine[0] -replace '^[^=]*=\s*', '') -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and @($serviceSid, $account) -notcontains $_.TrimStart('*') })
+              $lines = $lines -replace "^$taken\s*=.*$", "$taken = $($others -join ',')"
+              Set-Content -LiteralPath $policy -Value $lines -Encoding Unicode
+              secedit /configure /db $database /cfg $policy /areas USER_RIGHTS | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "could not take $taken from the service's account" }
+              $holdersNow = Get-RightHolders
+              if ($holdersNow[$taken] -contains $serviceSid -or $holdersNow[$taken] -contains $account) { throw "the service's account still holds $taken" }
+              sc.exe start $serviceName | Out-Null
+              if ($LASTEXITCODE -ne $incompatibleError) { throw "sc start of a service whose account lacks $taken exited $LASTEXITCODE, not $incompatibleError" }
+              if ((Get-Service -Name $serviceName).Status -ne 'Stopped') { throw "the service is $((Get-Service -Name $serviceName).Status) though its account lacks $taken" }
+              "ok    a service whose account lacks $taken does not start, error $incompatibleError"
+              Install-Again "a privilege taken by hand, $taken"
+            }
 
             # The service owns what it made for them.
             $paths = @(Get-Content -LiteralPath (Join-Path $work 'out\paths.txt')) + @($builtPath, $directoryPath)

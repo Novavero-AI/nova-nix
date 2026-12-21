@@ -35,15 +35,19 @@ unsigned long nn_service_admin_elevated(int *elevated, const char **failed);
  * accounts (Nix.Builder.BuildUser) keeps, as a multi-string: each name ends
  * with a NUL and the list with another, the one the literal's own
  * terminator makes.  They are the one every service keeps, which lets a
- * process reach a file below a directory it cannot list, and the two that
- * start a process as another account.  It names no SeImpersonatePrivilege,
- * which a service holds unless its required privileges leave it out.  The
- * install registers the service with all three, and the Windows sandbox
- * tests (test/cbits/nn_test_sandbox_windows.c) register theirs with the
- * same, so that what they show of a build slot's start is shown under
- * exactly the privileges the installed service has. */
-#define NN_SERVICE_SLOT_PRIVILEGES \
-  L"SeChangeNotifyPrivilege\0SeAssignPrimaryTokenPrivilege\0SeIncreaseQuotaPrivilege\0"
+ * process reach a file below a directory it cannot list, the two that start
+ * a process as another account, and the one that creates a symbolic link,
+ * which the service needs to store a path that holds a symbolic link.  The
+ * service holds that privilege disabled, and no build account's token has
+ * it.  The list names no SeImpersonatePrivilege, which a service holds
+ * unless its required privileges leave it out.  The install registers the
+ * service with all four, and the Windows sandbox tests
+ * (test/cbits/nn_test_sandbox_windows.c) register theirs with the same, so
+ * that what they show of a build slot's start is shown under exactly the
+ * privileges the installed service has. */
+#define NN_SERVICE_PRIVILEGES                                                \
+  L"SeChangeNotifyPrivilege\0SeAssignPrimaryTokenPrivilege\0"                \
+  L"SeIncreaseQuotaPrivilege\0SeCreateSymbolicLinkPrivilege\0"
 
 /* The service's name in a registry key, as the Event Log source's is, and
  * in the Service Control Manager's database, is at most this many UTF-16
@@ -56,7 +60,7 @@ unsigned long nn_service_admin_elevated(int *elevated, const char **failed);
  * the account ACCOUNT, which has no password because it is a virtual
  * account, and has the display name DISPLAY_NAME and the description
  * DESCRIPTION.  Its security identifier is in its token whatever the
- * account, its token keeps the privileges NN_SERVICE_SLOT_PRIVILEGES names
+ * account, its token keeps the privileges NN_SERVICE_PRIVILEGES names
  * and no other, and a service that fails, or stops with an error, is
  * started again after a delay that grows over its first failures, the last
  * of which the Service Control Manager repeats for each failure after them,

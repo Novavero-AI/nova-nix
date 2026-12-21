@@ -28,12 +28,15 @@
  * 1, as the sandbox helper ends the processes of a build. */
 #define SWEEP_EXIT_CODE 1
 
-/* The privileges that start a process as another account, which winnt.h
- * spells narrow without UNICODE. */
-static const wchar_t *const START_PRIVILEGES[] = {
-    L"SeAssignPrimaryTokenPrivilege", L"SeIncreaseQuotaPrivilege"};
-#define START_PRIVILEGE_COUNT                                                  \
-  (sizeof START_PRIVILEGES / sizeof START_PRIVILEGES[0])
+/* The privileges the service's account is granted besides the one every
+ * token holds, which the service holds disabled: the two that start a
+ * process as another account, and the one that creates a symbolic link.
+ * winnt.h spells them narrow without UNICODE. */
+static const wchar_t *const SERVICE_PRIVILEGES[] = {
+    L"SeAssignPrimaryTokenPrivilege", L"SeIncreaseQuotaPrivilege",
+    L"SeCreateSymbolicLinkPrivilege"};
+#define SERVICE_PRIVILEGE_COUNT                                                \
+  (sizeof SERVICE_PRIVILEGES / sizeof SERVICE_PRIVILEGES[0])
 
 /* The privileges a standard user's token holds, which a slot's may hold
  * and no others: an account that was given more by hand could act outside
@@ -778,7 +781,7 @@ uint32_t nn_slot_privileges(wchar_t **names, const char **failed) {
   return ERROR_SUCCESS;
 }
 
-uint32_t nn_slot_disable_start_privileges(const char **failed) {
+uint32_t nn_slot_disable_service_privileges(const char **failed) {
   HANDLE self = NULL;
   DWORD error = ERROR_SUCCESS;
   size_t wanted;
@@ -788,13 +791,13 @@ uint32_t nn_slot_disable_start_privileges(const char **failed) {
     *failed = "OpenProcessToken";
     return GetLastError();
   }
-  for (wanted = 0; wanted < START_PRIVILEGE_COUNT && error == ERROR_SUCCESS;
+  for (wanted = 0; wanted < SERVICE_PRIVILEGE_COUNT && error == ERROR_SUCCESS;
        wanted++) {
     TOKEN_PRIVILEGES change;
 
     change.PrivilegeCount = 1;
     change.Privileges[0].Attributes = 0;
-    if (!LookupPrivilegeValueW(NULL, START_PRIVILEGES[wanted],
+    if (!LookupPrivilegeValueW(NULL, SERVICE_PRIVILEGES[wanted],
                                &change.Privileges[0].Luid)) {
       *failed = "LookupPrivilegeValueW";
       error = GetLastError();

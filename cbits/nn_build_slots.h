@@ -141,12 +141,13 @@ uint32_t nn_slot_end_processes(const wchar_t *account, uint32_t wait_seconds,
 uint32_t nn_slot_privileges(wchar_t **names, const char **failed);
 
 /* Disable SeAssignPrimaryTokenPrivilege and SeIncreaseQuotaPrivilege, the
- * privileges that start a process as another account, in this process's own
- * token, where the token holds them: they stay held, and a process this one
- * starts afterwards has them disabled too.  A privilege the token does not
- * hold is left as it is.  Answers 0, or the Win32 error of the step that
- * failed, with *failed naming it. */
-uint32_t nn_slot_disable_start_privileges(const char **failed);
+ * privileges that start a process as another account, and
+ * SeCreateSymbolicLinkPrivilege, in this process's own token, where the token
+ * holds them: they stay held, and a process this one starts afterwards has
+ * them disabled too.  A privilege the token does not hold is left as it is.
+ * Answers 0, or the Win32 error of the step that failed, with *failed naming
+ * it. */
+uint32_t nn_slot_disable_service_privileges(const char **failed);
 
 /* The names of the accounts that are members of the local group GROUP, in
  * the order Windows lists them, without any domain, as a multi-string:

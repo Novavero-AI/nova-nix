@@ -63,12 +63,12 @@ unsigned long nn_build_random(unsigned char *bytes, unsigned long length,
 #define NN_BUILD_NAME_USER 1
 #define NN_BUILD_NAME_GROUP 2
 
-/* The rights the build accounts' group is granted, and the two privileges
- * the service's account is granted, as the bits of the masks the
+/* The rights the build accounts' group is granted, and the privileges the
+ * service's account is granted, as the bits of the masks the
  * nn_build_rights_ calls take: a batch logon, which a slot's logon is, the
  * denial of the four kinds of logon that reach a desktop, the network or the
- * Service Control Manager, and the two privileges that start a process as
- * another account. */
+ * Service Control Manager, the two privileges that start a process as
+ * another account, and the one that creates a symbolic link. */
 #define NN_BUILD_RIGHT_BATCH 0x1UL
 #define NN_BUILD_RIGHT_DENY_INTERACTIVE 0x2UL
 #define NN_BUILD_RIGHT_DENY_NETWORK 0x4UL
@@ -76,6 +76,7 @@ unsigned long nn_build_random(unsigned char *bytes, unsigned long length,
 #define NN_BUILD_RIGHT_DENY_SERVICE 0x10UL
 #define NN_BUILD_PRIVILEGE_ASSIGN_PRIMARY_TOKEN 0x20UL
 #define NN_BUILD_PRIVILEGE_INCREASE_QUOTA 0x40UL
+#define NN_BUILD_PRIVILEGE_CREATE_SYMBOLIC_LINK 0x80UL
 
 /* The directories the group is denied creating a file or a subdirectory in
  * (mask 6, at the top level of each and inherited by nothing below), as
