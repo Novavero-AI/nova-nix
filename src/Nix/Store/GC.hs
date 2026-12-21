@@ -242,7 +242,7 @@ import Nix.Hash (sha256Digest)
 import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes)
 import Nix.Logger (Logger, logMessage, logWarning)
 import Nix.ReferenceOrder (ReferenceCycle (..), orderByReferences)
-import Nix.Store.DB (UnregisterResult (..), isValidPath, linksDirName, metaDirName, queryAllReferences, queryAllValidPaths, unregisterPathRow, unregisterPathRows)
+import Nix.Store.DB (UnregisterResult (..), isValidPath, linksDirName, metaDirName, queryAllReferences, queryAllValidPaths, referenceCycleMessage, unregisterPathRow, unregisterPathRows)
 import Nix.Store.Handle (CollectorLock, Store (..), heldStore, withCollectionDomain, withCollectorLock)
 import Nix.Store.Lock (LockPlacement (..), lockFilePathOf, lockPlacement, lockedPathOf, prepareLockDirectory, removeLockFileOf, removeUnguardedLocks, withLockFile)
 import Nix.Store.Optimise (deleteUnusedLinks)
@@ -377,13 +377,6 @@ unnamedReferrerMessage path referenced referrer =
 specificStillAliveMessage :: Text -> Text
 specificStillAliveMessage path =
   stillAliveSentence path <> " To find out why, use: nix-store --query --roots and nix-store --query --referrers"
-
--- | Upstream's refusal of paths a delete of named paths would delete
--- together that reference one another in a cycle, which have no order to
--- be deleted in, given the reference that closes it: the path reached
--- again and the path whose reference reached it.
-referenceCycleMessage :: Text -> Text -> Text
-referenceCycleMessage path referrer = "cycle detected in the references of '" <> path <> "' from '" <> referrer <> "'"
 
 -- | Upstream's progress line before a delete of named paths.
 deletingSpecifiedMessage :: Text
