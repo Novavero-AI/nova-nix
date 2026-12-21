@@ -3,10 +3,10 @@
 In the Windows sandbox a build runs as a local account of its own, a build
 slot's, with a token at the Low integrity level, in a job none of its
 processes can break away from, with every process of that account ended
-before and after it and the logon sessions of that account checked to have
-ended with it, against a store whose access lists let it add new paths and change no valid
-one. This page says how that sandbox works, why it is built that way, and
-which of it is built.
+before and after it and the logon sessions of that account checked for a
+process of it that outlived the build, against a store whose access lists
+let it add new paths and change no valid one. This page says how that
+sandbox works, why it is built that way, and which of it is built.
 
 The sandbox helper's Windows backend ([`sandbox/windows.c`]) is built, and
 a `nova-nix` process that holds the two privileges that start a process as
@@ -52,7 +52,7 @@ What it may not reach, and what keeps it out:
 | read, add to or delete another build's outputs while they are built | the default access list of each build's token, which grants no other slot and no other logon of the slot's own account ([A build's new entries](#a-builds-new-entries)) |
 | write an object labelled above Low, whatever its access list grants the account: a file or a registry key of the system's or the user's, or a process of the service, which it may open for reading alone | the Low integrity level of its token ([The logon and the handover](#the-logon-and-the-handover)) |
 | have a process started for its account outside its job, through WMI, DCOM, the Task Scheduler or Secondary Logon | WMI, Secondary Logon and a Task Scheduler task of the account's own principal: the Low integrity level, and for WMI the machine's COM limits, which deny the group, as a second layer; DCOM is shown refused with the group denied, and a task with no password is shown refused, and not why. BITS is not tried ([Starting a process outside the job](#starting-a-process-outside-the-job)) |
-| leave a logon session of its account, or a copy of its token, behind | the checks that the build's logon session ended and that the account has no other, which fail the build, and set the slot aside for another session of the account and leave it in the pool for the build's own ([A slot set aside](#a-slot-set-aside)) |
+| leave a process of its account, a logon session of its own, or a copy of its token held by one, behind | the checks of the account's logon sessions after the build, which fail the build and set the slot aside for another session of the account or a process of it that the service can open; a build's own session that the system still lists with no such process leaves the slot waiting for Windows to end it, and registers the outputs from a copy no process of the account has open ([A slot set aside](#a-slot-set-aside)) |
 | reach the user's TEMP, profile or APPDATA, a file only the user may read, the user's registry hive or the user's processes | running as an account that is not the user |
 | open another build's window station | each logon having a station of its own ([The slot's logon](#the-slots-logon-and-its-window-station)) |
 | leave a process running once it ends | the job, and the sweep of the slot's processes, within its limit ([The sweep](#the-sweep)) |
@@ -362,9 +362,10 @@ service, as the list of every process the slot starts does while it keeps
 the default the service gives the slot's token. A process it cannot open
 or whose token it cannot query it passes over as another account's, so a
 process of the build that gives itself a list granting the service
-nothing is not found, and not ended: the logon session it holds is, once the
-build ended, and the build then fails and sets the slot aside ([The logon and
-the handover](#the-logon-and-the-handover)). Windows' listing of processes by
+nothing is not found, and not ended. The logon session it holds is listed
+once the build ended, which keeps the slot out of use and has the outputs
+registered from a copy ([A slot set aside](#a-slot-set-aside)). Windows'
+listing of processes by
 session, `WTSEnumerateProcessesExW`, named no account for a process a
 restricted token stood in for, one its caller could not open, in the
 measurement made; a process of a slot's own account whose list grants the
@@ -437,12 +438,16 @@ refusal each is said to give above and that the slot has no process running
 afterward. A process started anyway is ended by the sweep and sets the slot
 aside ([A slot set aside](#a-slot-set-aside)), and one that
 holds a logon session of its own is found by the checks of the account's
-sessions ([The logon and the handover](#the-logon-and-the-handover)), as is
-one whose access list grants the service nothing, which the sweep does not
-see: a check starts such a process as the slot's account while a build runs,
-and requires the build to fail naming a logon session and the slot to be set
-aside, and another starts a process the sweep may query and not end the same
-way and requires the build to fail for it and the slot to be set aside. A
+sessions ([The logon and the handover](#the-logon-and-the-handover)). One
+whose access list grants the service nothing, which the sweep does not see,
+holds the logon session it runs in. A check starts such a process in a
+session of its own, as the slot's account, while a build runs, and requires
+the build to fail naming a logon session and the slot to be set aside.
+Another starts one in the build's own session, outside the job, with a write
+handle to an output, and requires the build to stand with its slot waiting
+and the registered output not to change when the process writes through the
+handle after the build. A third starts a process the sweep may query and not
+end, and requires the build to fail for it and the slot to be set aside. A
 launcher no check tries, BITS among them, and a call that reaches the Task
 Scheduler's or another service's interface without the tools the four name,
 is not shown to be stopped by anything: what finds a process it starts is the
@@ -486,10 +491,10 @@ daemon install`, which makes the accounts.
 A daemon that runs as a service and holds the two privileges that start a
 process as another account builds a program only as a slot, where upstream's
 daemon, as root with the setting empty, builds as root. The service's own
-account holds the store and those privileges, and its token is at the integrity level of the service, so a
-builder that ran as that account could open the service's process or
-duplicate its token and reach `SeAssignPrimaryTokenPrivilege`, which starts
-a process as any account. So where the service's own configuration sets
+account holds the store and those privileges, and its token is at the
+integrity level of the service, so a builder that ran as that account could
+open the service's process or duplicate its token and reach
+`SeAssignPrimaryTokenPrivilege`, which starts a process as any account. So where the service's own configuration sets
 `build-users-group` to nothing, the service runs no program for any client,
 one it trusts included, and the refusal says the service builds only as
 build accounts and names the setting. A client it trusts has every builtin
@@ -503,8 +508,8 @@ known local techniques. Upstream's daemon runs as root and has the same
 reach. A builtin runs inside the service process, which holds those two
 privileges and the one that creates a symbolic link, for every client it
 serves, one it does not trust included, so a flaw in the code of a builtin
-that decodes what a client supplies would run with them. Running a builtin as a slot, as upstream runs one as a build
-user, is the planned remedy.
+that decodes what a client supplies would run with them. Running a builtin
+as a slot, as upstream runs one as a build user, is the planned remedy.
 
 Windows starts a service only while its account holds each privilege the
 service's registration names as required. The registration the install
@@ -609,20 +614,105 @@ finding every slot set aside fails at once, saying so, and does not wait.
 A slot is set aside too when the system lists another logon session of the
 slot's account once its account is logged on and before the build starts,
 when the build is made again in the next free slot, and when a second logon
-of the account, made once the build ended and its own session is gone,
-lists a session other than its own ([The logon and the
+of the account, made once the build ended, lists a session other than the
+build's own and its own ([The logon and the
 handover](#the-logon-and-the-handover)): a process of the account that was
 started in a logon of its own, or a copy of the build's token, outlived the
-build. The build fails, saying which, and no output is registered. A build
-whose own logon session the system still lists after the wait fails the
-same way, but its slot stays in the pool: the session may only be slow to
-end, and the next build to take the slot finds it among the account's other
-sessions and sets the slot aside if it is still there. Setting a slot aside
-ends every process of its account that the service can open for ending, and
-the file's reason says which it could not end. The checks after the build
-run on every way out of it, a build whose action threw included: an
-exception registers no output, and the slot is set aside as it is where the
-build returned.
+build. The build fails, saying which, and no output is registered. So is a
+slot whose build's own session the system still lists after the wait while
+the service's sweep finds a process of the account running, or cannot end
+one or list them: the build fails the same way.
+
+A build's own session the system still lists after the wait, with no process
+of the account that the service can open running, does not fail the build.
+Something holds the session that the service does not find: Windows keeps
+the session of a large build for minutes after its last process has ended,
+and a process of the build that gave itself an access list granting the
+service nothing, and left the job, holds it for as long as it runs. The
+build stands, and says in its log that its slot waits for the session,
+naming it. The service writes a file named for the account's SID and ending
+in `.waiting` in the pool, which holds the session's identifier, the time
+the wait began and when the machine had started by then, so that every
+process that takes slots, and the service after a restart, finds it. The
+pool passes over a slot that waits, as it passes over a taken slot, and does
+not set it aside: a build takes another slot, or waits for one, as it does
+while every slot is taken. Once the lock of a slot is held, and before its account is
+logged on, the pool asks the system whether the session is still listed.
+Where it is not, or the machine has started since the file was written,
+since identifiers start again after a restart and one that is listed is
+another session's, the file is removed and the slot is free, and the checks
+before a build apply to it as to any slot.
+Where it is still listed thirty minutes after the build ended, three times
+the ten minutes for which Windows keeps the session of a large build,
+something holds it that does not let go, and the slot is set aside, for a
+reason that names the session, and the file is removed. The install leaves
+these files where it removes the ones that set a slot aside, since the
+session they wait for is the system's to end. A file the service cannot read
+fails the build that took the slot, saying why. Setting a slot aside ends
+every process of its account that the service can open for ending, and the
+file's reason says which it could not end. The checks after the build run on
+every way out of it, a build whose action threw included: an exception
+registers no output, and the slot is set aside as it is where the build
+returned.
+
+What holds the session is not found, so a process the sweep could not open
+can have held a handle to an output since before the build ended, and a
+handle is checked when it is opened and not at each write. Such a process
+can also change the tree while it is read: it can make a junction of an
+empty directory it holds open, or put one where it renamed a directory
+from, and a read of the tree by its paths then reaches whatever the
+junction names, which the service may read and the slot may not. A build
+whose session the system still lists therefore registers each output from a
+copy, made as soon as the output has been checked and made canonical, which
+reads no file, and before anything reads the output. The copy is read
+through handles, as [a tree a slot controls](#a-tree-a-slot-controls) is: the
+output's root is opened once, as the node it is, each node below it is
+opened by its name relative to the handle of the directory that lists it,
+as itself and never followed, and what a node is, a file, a directory or a
+link, is read from the node that was opened. The copy then judges that node
+on the same handle, before anything is read from it: the service must own
+it, and its access list must be the protected one that making the output
+canonical gave a node of its kind, which names no account of a build. A
+node that is not so was made, or had its list changed, after the output was
+made canonical, by a process that held a node of it open; the copy fails,
+naming the node, and nothing is registered. An entry that has gone when the
+copy opens it is passed over, as one the build's own process removed. A
+directory that was made a junction after it was listed is, when the copy
+opens it, a node of its own made after the output was canonical, so it fails
+the copy in that way, and its handle never reaches anything the junction
+names. A directory is made in the copy with the case sensitivity of the
+directory it copies, read through its handle, as an unpacked archive's
+directory is made, so that names that differ in case alone stay two; a
+file's bytes are read through its own handle into a new file, and its
+executable stream, if it has one, is made on the new file; a link is copied
+as a link, its target read from its reparse data through its handle, and the
+link is made once the copy lies where it stays, as the links of an unpacked
+archive are, as a link to a directory where the link node says it is one and
+as a link to a file where it does not, whether or not its target is there,
+so that a junction in the output is a link in the copy and nothing it names
+is in the copy. A reparse point that is no link has no target, and fails the
+copy, naming it. Every node of the copy is made inside a directory of the
+store that only the service can create in or open, with the access list
+that directory passes down, which names no account but the service, so the
+copy's files are new ones, no process of the slot has a handle to any of
+them, and no account of a build may change a node of the copy, in that
+directory or after the copy is moved. The original is then removed through
+handles, and the copy is moved to the output's name through handles, which
+never merges the copy into a node a slot made there in between: a file
+replaces a file and a directory an empty directory, and a directory over a
+file, or either over a directory with an entry, fails the move, so that what
+is registered is the copy, and a build whose output name a slot made such a
+node at fails and registers nothing. The metadata walk, the rewrite of the
+output's store paths, the scan for references and the hash that registers it
+all read the copy, which no process of the slot can reach. A process that
+turns a directory of the output into a junction while it is copied makes the
+build fail, naming the junction, and nothing is registered. The
+build says in its log that the output is registered from a copy. A build
+whose session is gone registers the output where it was written. A process
+that hides from the sweep is not ended: it runs as the slot's account, with
+what a live build has, until it ends of itself. The slot takes no build
+until the session the process holds ends, and is set aside at the limit if
+it does not.
 
 A user allowed to build sets every slot aside only by getting a process
 started for each slot's account outside its job, which [the COM limits and
@@ -637,9 +727,11 @@ on the account and no confinement of it: a process of the slot that opened
 a node of an output before the service made the node canonical keeps the
 access it was given then, since access is checked when a node is opened and
 not at each write, so what keeps a slot's integrity across builds and after
-the output is registered is that no process of the account outlives the
-build ([Starting a process outside the
-job](#starting-a-process-outside-the-job)).
+the output is registered is that no process of the account that the service
+can open outlives the build ([Starting a process outside the
+job](#starting-a-process-outside-the-job)), and that a process it cannot
+open leaves the session listed, so that the slot takes no build while it
+runs and the output it held a node of is registered from a copy.
 
 ### The logon and the handover
 
@@ -707,31 +799,35 @@ A token that was never handed to the helper has nothing to check, since only
 the service held it: its release closes the token and asks nothing. After
 the helper that was given the token exits, the service logs the account on a
 second time, as a batch logon with no profile and the same password, while
-it still holds the build's token, and asks that logon whether the build's own
-session is the account's. It then closes the build's token and waits for the
-build's session to end, which it did within 59 ms of the last process and
-handle that held the token in a measurement. A session still listed after
-five seconds is held by a process of the account or a copy of the token, or
-is slow to end: the build fails naming the session, registers no output, and
-the service ends every process of the account that it can, but the slot
-stays in the pool, for the next build to take it and set it aside if the
-session is still there. Where the build's session is gone, the second logon
-asks for a session of the account other than its own, so that a session made
-after the first question and before the token closed is found too. One found
-means a process the build started in a logon of its own, or a copy of the
-token held by a process of another account, outlived the build: the build
-fails naming the session, registers no output and sets the slot aside. The
-second logon is then closed and its session waited for. Each question is
-asked again for up to five seconds before it fails, so the checks take at
-most 25 seconds, the sweep of the account's processes included, and the
-second logon. The questions are skipped where the helper already reported
-processes that remained or refused the slot, which would hold the session as
-well. They run when the slot is given back, on every way out of the build, an
-exception included, with asynchronous exceptions masked and each wait
-bounded, so a build that threw sets its slot aside as one that returned
-does, and registers nothing. The service then removes the build directory,
-or keeps it, and releases the lock last. A helper that ends before it is
-given them takes none with it, and the build fails with the reason.
+it still holds the build's token, and asks that logon whether the build's
+own session is the account's. It then closes the build's token and waits for
+the build's session to end, which it did within 59 ms of the last process
+and handle that held the token in a measurement. A session still listed
+after five seconds is held by something, and the service sweeps the
+processes of the account that it can end to tell what. A process of the
+account found running, one it cannot end, or a listing it cannot make is a
+process the build started outside its job: the build fails naming the
+session, registers no output and sets the slot aside. Where the sweep finds
+none, the build stands, its slot waits for the session, and its outputs are
+registered from a copy ([A slot set aside](#a-slot-set-aside)). Where the
+build's session is gone, or waited for, the second logon asks for a session
+of the account other than the build's own and its own, so that a session
+made after the first question and before the token closed is found too. One
+found means a process the build started in a logon of its own, or a copy of
+the token held by a process of another account, outlived the build: the
+build fails naming the session, registers no output and sets the slot
+aside. The second logon is then closed and its session waited for. Each
+question is asked again for up to five seconds before it fails, so the
+checks take at most 25 seconds, the sweep of the account's processes
+included, and the second logon. The questions are skipped where the helper
+already reported processes that remained or refused the slot, which would
+hold the session as well. They run when the slot is given back, on every way
+out of the build, an exception included, with asynchronous exceptions masked
+and each wait bounded, so a build that threw sets its slot aside as one that
+returned does, and registers nothing. The service then removes the build
+directory, or keeps it, and releases the lock last. A helper that ends
+before it is given them takes none with it, and the build fails with the
+reason.
 
 A build that ends early, an interrupt included, ends the helper through
 its lifeline: the service closes it, which the helper answers by ending
@@ -836,7 +932,7 @@ least.
 A node is deleted with POSIX semantics, and where the volume does not
 support them, with the plain disposition after clearing the read-only
 attribute through the handle.
-Five things use that walk
+Six things use that walk
 ([`src/Nix/Store/TreeWalk.hs`](../../src/Nix/Store/TreeWalk.hs) holds the
 walk and
 [`src/Nix/Store/NodeTree.hs`](../../src/Nix/Store/NodeTree.hs) its Windows
@@ -864,6 +960,12 @@ drivers):
   the names of its entries; a symbolic link's target is read and, where it
   changes, replaced by path, which the creation of a link cannot avoid,
   after the output is canonical and so no longer the slot's to change.
+- **Copying an output** that a process of the slot may hold a node of
+  ([A slot set aside](#a-slot-set-aside)): each node is judged on its
+  handle, a directory is made in the copy with the case sensitivity of the
+  one it copies, a file's bytes are read through its handle into a new file
+  with its executable stream if it has one, and a link is copied as a link
+  of its kind, its target read through its handle.
 - **Opening a kept build directory**, above.
 - **Telling whether a tree at a store path is the service's own**, where
   nothing has registered the path. A slot can create an entry in the store
@@ -1146,12 +1248,14 @@ slot](#who-builds-as-a-slot)). An install makes:
   the service's name, so the grant needs no service to be registered. The
   first two start a process as another account. The third lets the service
   create a symbolic link, which it does wherever it writes a link into the
-  store: to store a path it substitutes or imports that holds one, to copy a
-  fixed output, to rewrite the target of a link an output holds, and for the
+  store: to store a path it substitutes or imports that holds one, to copy an
+  output, to rewrite the target of a link an output holds, and for the
   output of `builtin:buildenv`. The service holds it disabled, which is
   enough, since `CreateSymbolicLinkW` enables a privilege its caller's token
   holds for the length of the call, so no code of the service runs with it
-  enabled. No slot's token has it, since a slot's logon is refused where its
+  enabled; the sandbox accounts step copies a tree that holds links, with
+  the privilege held disabled in the process that copies it, and finds the
+  links made. No slot's token has it, since a slot's logon is refused where its
   token holds a privilege a standard user's does not. The service is registered with all three and `SeChangeNotifyPrivilege` as its
   required privileges, a list that can only take privileges from a token, so
   the grant is what puts them there. Only the privileges the account lacks
@@ -1378,13 +1482,14 @@ are open in it:
 
 - **A builtin runs inside the service process, which holds the two
   privileges that start a process as another account and the one that creates
-  a symbolic link.** A fetch that is not unpacked and `builtin:buildenv` run there
-  for every client the service serves, one it does not trust included, and so
-  do `builtin:unpack`, `builtin:fetchzip` and a fetch that unpacks, which
-  decode what a client supplies, for a client it trusts. A flaw in one of them
-  would run with `SeAssignPrimaryTokenPrivilege` and `SeIncreaseQuotaPrivilege`,
-  and with `SeCreateSymbolicLinkPrivilege`, which creates a link wherever the
-  service may write. Running a builtin as a slot is the planned remedy.
+  a symbolic link.** A fetch that is not unpacked and `builtin:buildenv` run
+  there for every client the service serves, one it does not trust
+  included, and so do `builtin:unpack`, `builtin:fetchzip` and a fetch that
+  unpacks, which decode what a client supplies, for a client it trusts. A
+  flaw in one of them would run with `SeAssignPrimaryTokenPrivilege` and
+  `SeIncreaseQuotaPrivilege`, and with `SeCreateSymbolicLinkPrivilege`, which
+  creates a link wherever the service may write. Running a builtin as a slot
+  is the planned remedy.
 
 - **The console host of a build runs as the service.** `conhost.exe`
   starts as the account that owns the console, the helper's, which is the
@@ -1453,12 +1558,16 @@ are open in it:
 - **The sweep passes over a process it cannot open or whose token it cannot
   query.** A process of the build that gives itself an access list granting
   the service nothing is not ended ([The sweep](#the-sweep)): the logon
-  session it holds fails the build and sets the slot aside, and the process
-  runs until it ends of itself. A sweep that counted such a process as of
-  unknown account would set every slot aside wherever the helper cannot
-  query the token of a process of another account, which has not been
-  measured on a machine's stock processes; until it is, the sweep passes
-  such a process over.
+  session it holds is listed once the build ended, so the slot waits for it
+  and takes no build, and is set aside at the limit, and the process runs
+  until it ends of itself, as the slot's account with what a live build has.
+  The outputs of the build it outlived are registered from a copy it holds no
+  handle to, which is read through handles ([A slot set
+  aside](#a-slot-set-aside)). A sweep that
+  counted such a process as of unknown account would set every slot aside
+  wherever the helper cannot query the token of a process of another
+  account, which has not been measured on a machine's stock processes; until
+  it is, the sweep passes such a process over.
 - **Whose a logon session is, as the system tells it, is shown for the
   batch logons the service makes.** The system tells a session's account
   only to a thread that answers for the account, so the check that a build

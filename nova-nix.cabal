@@ -157,6 +157,7 @@ library
     Nix.Builder.Sandbox
     Nix.Builder.Sandbox.Spawn
     Nix.Builder.Settings
+    Nix.Builder.SlotWait
     Nix.Builder.Timeout
     Nix.Builder.Unpack
     Nix.CacheDirectory
@@ -629,6 +630,7 @@ test-suite nova-nix-test
     Test.Push
     Test.Realise
     Test.SearchPath
+    Test.SlotWait
     Test.Store
     Test.StoreChoice
     Test.Substituter

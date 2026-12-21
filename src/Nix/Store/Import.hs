@@ -100,8 +100,7 @@ import Nix.ExperimentalFeature (gitHashingFeature, noFeatures)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, fixedOutputReferences, hashAlgoRefusal, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, makeFixedOutputPathWithReferences, makeTextPath, sha256Algo, sha256Digest)
 import Nix.Logger (Level (..), logTextAt)
 import Nix.Refusal (Refusal (..), refusalText)
-import Nix.Store (AddressedPath (..), ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), RegistrationTime (..), SignatureRequirement (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, closeNarUnpack, endNar, feedNar, fingerprintNarInfo, isValid, moveNarUnpack, moveOutput, narParseRefusal, newNarUnpackSink, notContentAddressed, registerPath, registrationFor, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
-import Nix.Store.Access (NamePrefix (..), createPrivateDirectory)
+import Nix.Store (AddressedPath (..), ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), RegistrationTime (..), SignatureRequirement (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, closeNarUnpack, createStagingDirectory, endNar, feedNar, fingerprintNarInfo, isValid, moveNarUnpack, moveOutput, narParseRefusal, newNarUnpackSink, notContentAddressed, registerPath, registrationFor, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
 import Nix.Store.Exclusive (openNewBinaryFile)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Optimise (notYetValid, optimiseAdded, registerAdded)
@@ -491,15 +490,10 @@ narOfPath caseHack path = ExecBit.withNarSource caseHack path (absorb Hash.hashI
 -- path's, so a collection sweeps one a stopped process left.
 newtype Staging = Staging FilePath
 
--- | The prefix of a staging directory's name: upstream's for the
--- directories its store stages a path in.
-stagingPrefix :: NamePrefix
-stagingPrefix = NamePrefix "tmp-"
-
 -- | Make a staging directory in the store, open to the user nova-nix
 -- runs as alone, under a name nothing else has.
 createStaging :: StoreDir -> IO Staging
-createStaging dir = Staging <$> createPrivateDirectory (unStoreDir dir) stagingPrefix
+createStaging dir = Staging <$> createStagingDirectory dir
 
 -- | Where in a staging directory the contents are written.
 stagedTree :: Staging -> FilePath

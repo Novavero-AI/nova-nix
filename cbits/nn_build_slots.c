@@ -848,6 +848,8 @@ uint32_t nn_slot_session_present(uint64_t session, int *present,
   return ERROR_SUCCESS;
 }
 
+uint64_t nn_slot_uptime_milliseconds(void) { return GetTickCount64(); }
+
 /* Check that the impersonation this thread is under lets it act as the
  * account it impersonates and not only name it.  A process that may not
  * impersonate gets a token that identifies the account, which the system
@@ -900,20 +902,21 @@ static DWORD session_is_of(PLUID session, PSID account, int *of,
 }
 
 /* Look through the sessions SESSIONS lists, COUNT of them, for one other
- * than OWN that answers, to the impersonation this thread is under, with
- * the SID ACCOUNT.  A session of another account is refused to the
+ * than OWN and ALSO that answers, to the impersonation this thread is under,
+ * with the SID ACCOUNT.  A session of another account is refused to the
  * impersonation, and one that ended since the listing is gone: neither is
  * an answer. */
 static DWORD find_other_logon(PLUID sessions, ULONG count, uint64_t own,
-                              PSID account, int *found, uint64_t *other,
-                              const char **failed) {
+                              uint64_t also, PSID account, int *found,
+                              uint64_t *other, const char **failed) {
   ULONG i;
 
   for (i = 0; i < count && !*found; i++) {
     int of;
     DWORD error;
+    uint64_t id = luid_value(&sessions[i]);
 
-    if (luid_value(&sessions[i]) == own) {
+    if (id == own || id == also) {
       continue;
     }
     error = session_is_of(&sessions[i], account, &of, failed);
@@ -926,15 +929,15 @@ static DWORD find_other_logon(PLUID sessions, ULONG count, uint64_t own,
     }
     if (of) {
       *found = 1;
-      *other = luid_value(&sessions[i]);
+      *other = id;
     }
   }
   return ERROR_SUCCESS;
 }
 
-uint32_t nn_slot_other_logon(void *token, uint64_t own, const wchar_t *account,
-                             int *found, uint64_t *other,
-                             const char **failed) {
+uint32_t nn_slot_other_logon(void *token, uint64_t own, uint64_t also,
+                             const wchar_t *account, int *found,
+                             uint64_t *other, const char **failed) {
   ULONG count = 0;
   PLUID sessions = NULL;
   PSID slot = NULL;
@@ -961,7 +964,8 @@ uint32_t nn_slot_other_logon(void *token, uint64_t own, const wchar_t *account,
   } else {
     error = check_impersonating(failed);
     if (error == ERROR_SUCCESS) {
-      error = find_other_logon(sessions, count, own, slot, found, other, failed);
+      error = find_other_logon(sessions, count, own, also, slot, found, other,
+                               failed);
     }
     reverted = RevertToSelf();
     /* A thread that cannot stop answering for the slot would go on to act

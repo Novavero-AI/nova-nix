@@ -57,7 +57,7 @@ module Test.WindowsSandbox
   )
 where
 
-import Control.Concurrent (threadDelay)
+import Control.Concurrent (newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Concurrent.Async (cancel, poll, wait, waitCatch, withAsync)
 import Control.Exception (IOException, SomeException, bracket, bracket_, finally, mask_, try)
 import Control.Monad (filterM, join, unless, void, when, (<=<))
@@ -65,17 +65,17 @@ import Data.Bits (complement, (.&.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Char (chr, isDigit, ord, toLower)
-import Data.Either (isLeft)
-import Data.Foldable (traverse_)
+import Data.Either (isLeft, isRight)
+import Data.Foldable (for_, traverse_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (find, intercalate, isPrefixOf, sort, stripPrefix)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Data.Word (Word32, Word64)
+import Data.Word (Word32, Word64, Word8)
 import qualified DirDacl
 import Foreign.C.Error (Errno (..), eINVAL)
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, withCString, withCWString)
@@ -94,6 +94,7 @@ import Nix.Builder.Quarantine (quarantineFileName, slotSetAside)
 import qualified Nix.Builder.Sandbox as Sandbox
 import qualified Nix.Builder.Sandbox.Spawn as Spawn
 import Nix.Builder.Settings (MachineDefaults (..), UserPool (..), settingsBuildConfig)
+import qualified Nix.Builder.SlotWait as SlotWait
 import Nix.Builder.Timeout (BuildTimeouts (..), TimedOut (..), noTimeouts)
 import Nix.Config (NixConfig (..), defaultNixConfig)
 import Nix.Daemon.BuildAccounts (AccountPool (..), addLimitEntry, parseSlotName, passwordFilePath, passwordFromText, removeLimitEntry, renderPasswordFile, slotName, stateDirectory)
@@ -106,9 +107,10 @@ import qualified Nix.Daemon.Protocol as Proto
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (OtherPlatform))
 import qualified Nix.Hash as Hash
 import Nix.Logger (Level (..), Logger, plainLogger)
-import Nix.Store (Store (..), canonicalizeMetadata, closeStore, openStore, rewriteStoreHashes)
+import Nix.Store (Store (..), canonicalizeMetadata, closeStore, createStagingDirectory, openStore, replaceWithPrivateCopy, rewriteStoreHashes)
 import Nix.Store.Access (DirAccess (..), Sid, SlotIdentity (..), createDirectoryWith, createStoreDirectory, fixedOutputGroupName, handBackStoreDirectory, readStoreDirectory, resetStoreDirectory, sidFromText, sidText, storeDirectorySecurity, storeSlotsRefusal)
-import Nix.Store.CaseSensitive (processCaseHack)
+import Nix.Store.CaseSensitive (processCaseHack, trySetCaseSensitiveDir, volumeCaseHack)
+import Nix.Store.DB (PathInfo (..), queryPathInfo)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (OutputOwner (..), canonicalizeOutput, ownedByAnother, writableByOthers)
 import Nix.Store.Path (StoreDir (..), defaultStoreDir, storePathToFilePath, storePathToText)
@@ -117,6 +119,7 @@ import Nix.Store.Tree (clearTreeTo, openKeptTree, placeFile, removeTree, writeNe
 import Nix.Store.TreeWalk (heldNodeWaitSeconds, heldOpenStatus, isHeldOpenError)
 import Nix.Substituter (OpeningScope (..))
 import qualified NovaCache.Base64 as B64
+import qualified NovaCache.Hash as CHash
 import Numeric (showFFloat, showHex)
 import qualified System.Directory as Dir
 import System.Environment (getExecutablePath, lookupEnv, setEnv)
@@ -299,6 +302,21 @@ foreign import ccall unsafe "nova_test_label_children_only"
 
 foreign import ccall unsafe "nova_test_start_as"
   c_start_as :: Ptr () -> CWString -> Ptr CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_start_as_process_of"
+  c_start_as_process_of :: CULong -> CWString -> Ptr CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_open_for_writing"
+  c_open_for_writing :: CWString -> Ptr (Ptr ()) -> IO CULong
+
+foreign import ccall unsafe "nova_test_write_through"
+  c_write_through :: Ptr () -> CString -> CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_reparse_tag"
+  c_reparse_tag :: CWString -> Ptr CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_node_attributes"
+  c_node_attributes :: CWString -> Ptr CULong -> IO CULong
 
 foreign import ccall unsafe "nova_test_process_running"
   c_process_running :: CULong -> IO CInt
@@ -1500,14 +1518,25 @@ runHolder fixture holder operation = case holder of
 -- action blocked for ever.
 holdingOplock :: Fixture -> OplockHolder -> FilePath -> FilePath -> BS.ByteString -> FilePath -> IO a -> IO (Oplocked a)
 holdingOplock fixture holder tree file content release action = do
-  let marker = tree </> "held"
   steps <- case holder of
     HeldBySlot slot -> traverse (runBuilder fixture slot id) ([["mkdir", tree], ["create", file]] <> [["stream", file, BS8.unpack content] | not (BS.null content)])
     HeldByService -> do
       Dir.createDirectory tree
       BS.writeFile file content
       pure []
-  withAsync (runHolder fixture holder ["oplock", file, marker, release, show oplockHoldMicros]) $ \holding -> do
+  held <- oplockedOn fixture holder file (tree </> "held") release Nothing action
+  pure held {oplockedSteps = map attempt steps}
+
+-- | Have the holder take an oplock on a file that is there and keep it
+-- while the action runs, as 'holdingOplock' does, the marker the holder
+-- writes once it has asked being the path given.  Where a signal is given,
+-- the holder writes that file once the oplock breaks, so that the action
+-- can wait for a call that conflicts with it to have been made.  A slot
+-- holder writes where its account may, which is the tree it made and not
+-- the folder of the check.
+oplockedOn :: Fixture -> OplockHolder -> FilePath -> FilePath -> FilePath -> Maybe FilePath -> IO a -> IO (Oplocked a)
+oplockedOn fixture holder file marker release signal action =
+  withAsync (runHolder fixture holder (["oplock", file, marker, release, show oplockHoldMicros] <> maybe [] pure signal)) $ \holding -> do
     requested <- waitUntil (Dir.doesFileExist marker)
     granted <- readWords marker
     result <- action
@@ -1515,13 +1544,18 @@ holdingOplock fixture holder tree file content release action = do
     held <- wait holding
     pure
       Oplocked
-        { oplockedSteps = map attempt steps,
+        { oplockedSteps = [],
           oplockedRequested = requested,
           oplockedGranted = granted,
           oplockedResult = result,
           oplockedHolder = attempt held,
           oplockedBroke = logged "broken" held
         }
+
+-- | What a check that waits for an oplock to break appends to the name of
+-- its release for the file the holder writes when it does.
+brokenSuffix :: String
+brokenSuffix = ".broken"
 
 -- | What a call made while an oplock was held on a file came to: how it
 -- ended, where it ended within the wait the service allows and the margin
@@ -2381,6 +2415,13 @@ data NamedOutput
     -- serves it and what its own token holds of the two privileges that
     -- start a process as another account.
     ConsoleHostOutput
+  | -- | The derivation whose build ends while a process of its own logon
+    -- session that the service cannot open holds the output open for
+    -- writing, so that the output is registered from a copy.
+    PrivateCopyOutput
+  | -- | The derivation whose build ends with its logon session, so that
+    -- the output is registered where it was written.
+    InPlaceOutput
   deriving (Eq, Show, Enum, Bounded)
 
 -- | The length of the hash part of a store path.
@@ -3625,7 +3666,8 @@ buildChecks fixture checks one two fixedOutputSlots = do
           (derivationRunning operation path)
             { drvOutputs = [DerivationOutput {doName = "out", doPath = path, doHashAlgo = "sha256", doHash = maybe "" Hash.bytesToHexText (Hash.rawHashWithAlgo "sha256" (BS8.pack payload))}]
             }
-        built config drv = Builder.buildDerivation config store drv testDrvPath
+        built = builtIn store
+        builtIn inStore config drv = Builder.buildDerivation config inStore drv testDrvPath
         -- How a build ended, in words, with the reason where it failed.
         describeBuild result = case result of
           Builder.BuildFailure message _ -> "failed, " <> bytesText message
@@ -3658,11 +3700,14 @@ buildChecks fixture checks one two fixedOutputSlots = do
         -- A build whose builder, once it runs, waits to be told to carry out
         -- the operation: the action given is handed the build and the action
         -- that tells the builder to go on.
-        gatedBuild config path operation use = do
+        gatedBuild = gatedBuildIn store
+        -- 'gatedBuild' in the store given, which a check that reads the
+        -- build's log opens with a logger of its own.
+        gatedBuildIn inStore config path operation use = do
           let dir = BuildDir.buildDirFor storeDir path
               started = dir </> "started"
               go = dir </> "go"
-          withAsync (built config (derivationRunning (["gated", started, go] <> operation) path)) $ \build -> do
+          withAsync (builtIn inStore config (derivationRunning (["gated", started, go] <> operation) path)) $ \build -> do
             running <- waitUntil (Dir.doesFileExist started)
             unless running (ioError (userError "the builder did not start"))
             use build (BS.writeFile go "")
@@ -3680,6 +3725,18 @@ buildChecks fixture checks one two fixedOutputSlots = do
         slotsAside = do
           aside <- filterM (slotSetAside pool . bareSid) [one, two]
           traverse (\slot -> (,) (bareSid slot) . TE.decodeUtf8Lenient <$> BS.readFile (pool </> quarantineFileName (bareSid slot))) aside
+        -- Whom a build runs as, for a check that takes a slot itself.
+        slotUsers = BuildUser.buildUsersFor BuildUser.CanStartAsAccount pool (BS8.pack buildersGroupName)
+        -- A process of another account that waits for its input, to be given a
+        -- copy of a slot's token, and its end.
+        slotHolder = (Proc.proc (system32 fixture </> "findstr.exe") ["x"]) {Proc.std_in = Proc.CreatePipe, Proc.std_out = Proc.NoStream, Proc.std_err = Proc.NoStream}
+        endSlotHolder (_, _, _, process) = Proc.terminateProcess process *> void (Proc.waitForProcess process)
+        -- Take a slot, as a build does, and answer its account's SID.
+        takingASlot users = BuildUser.withBuildUser testLogger users "/nix/store/x.drv" (const Nothing) (pure . (BuildUser.buildUserSid =<<))
+        -- How long a check waits to show that no slot is taken: a build that
+        -- finds every slot taken or passed over looks again after the poll
+        -- interval, so this covers its first look and its second.
+        passedOverWaitMicros = BuildUser.pollIntervalMicros + BuildUser.pollIntervalMicros `div` 2
         -- The slots a running build holds, which are the slots whose lock is
         -- taken.
         slotsTaken = filterM (fmap not . lockFree . (pool </>) . T.unpack . sidText . bareSid) [one, two]
@@ -4128,32 +4185,373 @@ buildChecks fixture checks one two fixedOutputSlots = do
           pure $
             assertEqual "a build user was taken, and the build directory held a file the other process held the oplock on, was left, and set the slot aside, and the process ended" (Right (Just (True, True, True, True))) taken
               `andThen` assertEqual "the warning" True warned,
-        slotCheck "a slot's logon session ends when the last copy of its token is closed, and the service's wait for it fails, naming the session, while a process of another account holds a copy, which leaves the slot in the pool" $ do
-          let users = BuildUser.buildUsersFor BuildUser.CanStartAsAccount pool (BS8.pack buildersGroupName)
-              -- A process that waits for its input, to be given the slot.
-              holder = (Proc.proc (system32 fixture </> "findstr.exe") ["x"]) {Proc.std_in = Proc.CreatePipe, Proc.std_out = Proc.NoStream, Proc.std_err = Proc.NoStream}
-              endHolder (_, _, _, process) = Proc.terminateProcess process *> void (Proc.waitForProcess process)
-              -- Give the slot to the holder, let the holder end or not as
+        slotCheck "a slot's logon session ends when the last copy of its token is closed, and while a process of another account holds a copy the build stands and the slot waits for the session, which is recorded in the pool and does not set the slot aside" $ do
+          let -- Give the slot to the holder, let the holder end or not as
               -- the function given says, and end the slot's logon.
-              holding :: BuildUser.BuildUser -> (Maybe Handle -> Proc.ProcessHandle -> IO ()) -> IO (Either Text Word32, Either Text ())
-              holding user finish = bracket (Proc.createProcess holder) endHolder $ \(input, _, _, process) -> do
+              holding :: BuildUser.BuildUser -> (Maybe Handle -> Proc.ProcessHandle -> IO ()) -> IO (Either Text Word32, Either Text BuildUser.SlotEnd)
+              holding user finish = bracket (Proc.createProcess slotHolder) endSlotHolder $ \(input, _, _, process) -> do
                 handed <- BuildUser.handOverSlot user process
                 () <- finish input process
                 ended <- BuildUser.endSlotLogon user
                 pure (handed, ended)
-              taking :: (Maybe Handle -> Proc.ProcessHandle -> IO ()) -> IO (Either Text (Either Text Word32, Either Text ()))
-              taking finish = fmap join (BuildUser.withBuildUser testLogger users "/nix/store/x.drv" (const Nothing) (maybe (pure (Left "no slot was taken")) (fmap Right . (`holding` finish))))
+              taking :: (Maybe Handle -> Proc.ProcessHandle -> IO ()) -> IO (Either Text (Either Text Word32, Either Text BuildUser.SlotEnd))
+              taking finish = fmap join (BuildUser.withBuildUser testLogger slotUsers "/nix/store/x.drv" (const Nothing) (maybe (pure (Left "no slot was taken")) (fmap Right . (`holding` finish))))
+              waitedFor kept = case kept of
+                Right (_, Right (BuildUser.SlotWaits session)) -> Just session
+                _ -> Nothing
           gone <- taking (\input process -> traverse_ hClose input *> void (Proc.waitForProcess process))
           kept <- taking (\_ _ -> pure ())
           given <- slotsFree
           aside <- slotsAside
+          records <- traverse (SlotWait.readWait pool . bareSid) [one, two]
           cleared <- giveSlotsBack pool
           pure $
-            assertEqual "the copy's holder ended: the token was handed over, and the logon ended" True (case gone of Right (Right _, Right ()) -> True; _ -> False)
-              `andThen` assertEqual ("the copy's holder ran: the token was handed over, and the logon did not end, naming its session, " <> T.pack (show kept)) True (case kept of Right (Right _, Left reason) -> all (`T.isInfixOf` reason) ["logon session", "was still listed"]; _ -> False)
+            assertEqual "the copy's holder ended: the token was handed over, and the logon ended" True (case gone of Right (Right _, Right BuildUser.SlotEnded) -> True; _ -> False)
+              `andThen` assertEqual ("the copy's holder ran: the token was handed over, the logon did not end, and the build stands with its slot waiting for the session, " <> T.pack (show kept)) True (isJust (waitedFor kept))
+              `andThen` assertEqual ("the one slot that waits has its session recorded, and the other has no record, " <> T.pack (show records)) (maybeToList (waitedFor kept)) [SlotWait.waitSession record | Right (Just record) <- records]
               `andThen` assertEqual "each slot's lock free again" True given
-              `andThen` assertEqual ("no slot is set aside: the session may only be slow to end, which the next build's check of the account's sessions settles, and it read " <> T.pack (show aside)) [] (map fst aside)
+              `andThen` assertEqual ("no slot is set aside, and it read " <> T.pack (show aside)) [] (map fst aside)
               `andThen` assertEqual "giving the slots back" (Right ()) cleared,
+        -- A slot that waits for a session is passed over as a taken slot is:
+        -- with the other slot's lock held, the build waits for a free slot and
+        -- takes none, and the waiting slot is not set aside.  The session is a
+        -- logon of the slot's account that the check holds open, so that it
+        -- is listed until the check closes its token; once it is gone the
+        -- slot is taken again and its record is gone.
+        slotCheck "a slot that waits for a logon session is passed over and not set aside while the system lists the session, and is taken again, its record removed, once the session ends" $
+          withLockHeld two $ do
+            SlotWait.Moment now boot <- BuildUser.currentMoment
+            (record, written, whileListed, asideWhileListed, stillRecorded) <- withLogon (bareAccount one) $ \held -> do
+              let waiting = SlotWait.SlotWait (LogonSession (loggedSession held)) now boot
+              made <- SlotWait.recordWait pool (bareSid one) waiting
+              taken <- timeout passedOverWaitMicros (takingASlot slotUsers)
+              aside <- slotsAside
+              found <- SlotWait.readWait pool (bareSid one)
+              pure (waiting, made, taken, aside, found)
+            afterwards <- timeout startWaitMicros (takingASlot slotUsers)
+            afterRecord <- SlotWait.readWait pool (bareSid one)
+            cleared <- giveSlotsBack pool
+            pure $
+              assertEqual "the wait is recorded" (Right ()) written
+                `andThen` assertEqual "while the session is listed no slot is taken: the waiting slot is passed over, and the other is held" Nothing whileListed
+                `andThen` assertEqual ("and no slot is set aside, " <> T.pack (show asideWhileListed)) [] (map fst asideWhileListed)
+                `andThen` assertEqual "and the record stays" (Right (Just record)) stillRecorded
+                `andThen` assertEqual "once the session ended the waiting slot is taken" (Just (Right (Just (bareSid one)))) afterwards
+                `andThen` assertEqual "and its record is removed" (Right Nothing) afterRecord
+                `andThen` assertEqual "giving the slots back" (Right ()) cleared,
+        -- A session still listed past the limit sets the slot aside, with a
+        -- reason that names the session: the record says the wait began at
+        -- the start of the clock, on the machine that is running.
+        slotCheck "a slot that waits for a logon session the system still lists past the limit is set aside, for a reason that names the session, and its record is removed" $
+          withLockHeld two $ do
+            SlotWait.Moment _ boot <- BuildUser.currentMoment
+            (written, taken, aside, afterRecord, session) <- withLogon (bareAccount one) $ \held -> do
+              let session = LogonSession (loggedSession held)
+              made <- SlotWait.recordWait pool (bareSid one) (SlotWait.SlotWait session 0 boot)
+              outcome <- timeout passedOverWaitMicros (takingASlot slotUsers)
+              marked <- slotsAside
+              remaining <- SlotWait.readWait pool (bareSid one)
+              pure (made, outcome, marked, remaining, session)
+            cleared <- giveSlotsBack pool
+            pure $
+              assertEqual "the wait is recorded" (Right ()) written
+                `andThen` assertEqual "no slot is taken: the waiting slot was set aside and the other is held" Nothing taken
+                `andThen` assertEqual ("the slot is set aside, naming the session, which read " <> T.pack (show aside)) True (case aside of [(sid, reason)] -> sid == bareSid one && sessionText session `T.isInfixOf` reason; _ -> False)
+                `andThen` assertEqual "its record is removed" (Right Nothing) afterRecord
+                `andThen` assertEqual "giving the slots back" (Right ()) cleared,
+        -- The build's own logon session is kept listed by a process of it that
+        -- the service cannot open: started outside the build's job with a copy
+        -- of the builder's token, it opens the output for writing (sharing it
+        -- for reading, writing and deletion), shuts the service out of its own
+        -- access list, and waits to be told that the build is over, then
+        -- writes through the handle it kept.  The sweep finds nothing to end,
+        -- so the build stands with its slot waiting for the session, and the
+        -- output is registered from a copy that the process holds no handle
+        -- to: the process's write reaches neither what is registered nor
+        -- what was recorded of it.
+        slotCheck "a build whose own logon session stays listed for a process the service cannot open, which holds the output open for writing, stands with its slot waiting, and registers the output from a copy that the process's write after the build does not reach" $ do
+          let path = namedOutput PrivateCopyOutput
+              shared = base </> "private-copy"
+              pidFile = shared </> "builder.pid"
+              builderRelease = shared </> "builder.release"
+              marker = shared </> "writer"
+              proceed = shared </> "proceed"
+              ended = shared </> "ended"
+              service = T.unpack (sidText (fxService fixture))
+              settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
+              writer = unwords (map quoted (builderCommand (fxBuilder fixture) ["hold-writing", service, onDisk path, marker, proceed, ended]))
+              -- What the registered output holds and whether its archive
+              -- hashes to what the store recorded for it.
+              registered = do
+                content <- BS.readFile (onDisk path)
+                actual <- CHash.formatNixHash <$> ExecBit.narHashOfPath (volumeCaseHack (stCaseSensitivity store)) (onDisk path)
+                recorded <- fmap piNarHash <$> queryPathInfo (stDB store) path
+                pure (content, Just actual == recorded)
+          makeDirectory shared (accountsSddl (fxService fixture) [bareSid one, bareSid two])
+          said <- newIORef []
+          let capturing = store {stLogger = capturingLogger said}
+          withLockHeld two $ do
+            (steps, result) <- gatedBuildIn capturing settings path ["make-output-noting", pidFile, builderRelease] $ \build go -> do
+              go
+              noting <- waitUntil (isJust <$> readPid pidFile)
+              builderPid <- readPid pidFile
+              hidden <- traverse (`startAsProcessOf` writer) builderPid
+              opened <- waitUntil (Dir.doesFileExist marker)
+              BS.writeFile builderRelease ""
+              (,) (noting, isJust hidden, opened) <$> wait build
+            before <- registered
+            waitRecord <- SlotWait.readWait pool (bareSid one)
+            asideWhileWaiting <- slotsAside
+            -- The wait is made to have run past its limit while the process
+            -- holds on, which sets the slot aside, and does not end the
+            -- process the service cannot open.
+            limitReached <- case waitRecord of
+              Right (Just record) -> do
+                void (SlotWait.recordWait pool (bareSid one) record {SlotWait.waitSince = 0})
+                taken <- timeout passedOverWaitMicros (takingASlot slotUsers)
+                marked <- slotsAside
+                holding <- not <$> Dir.doesFileExist ended
+                pure (Just (taken, marked, holding))
+              _ -> pure Nothing
+            BS.writeFile proceed ""
+            wrote <- waitUntilWithin startWaitMicros (Dir.doesFileExist ended)
+            written <- readWords ended
+            after <- registered
+            messages <- reverse <$> readIORef said
+            cleared <- giveSlotsBack pool
+            pure $
+              assertEqual "the build, the process that held the output and the file that told the build's pid" (True, True, True) steps
+                `andThen` assertEqual ("the build stood, " <> describeBuild result) True (case result of Builder.BuildSuccess _ -> True; _ -> False)
+                `andThen` assertEqual ("the slot waited for the session, which the pool recorded, and was not set aside, " <> T.pack (show (waitRecord, asideWhileWaiting))) True (case (waitRecord, asideWhileWaiting) of (Right (Just record), []) -> SlotWait.waitSession record /= LogonSession 0; _ -> False)
+                `andThen` assertEqual "the build said that the output was registered from a copy" True (any ("is registered from a copy" `BS.isInfixOf`) messages)
+                `andThen` assertEqual "the registered output holds what the build wrote and hashes to what was recorded" (heldOutputPayload, True) before
+                `andThen` assertEqual ("past the limit the slot is set aside, naming the session, and the process the service cannot open is not ended, " <> T.pack (show limitReached)) True (case (limitReached, waitRecord) of (Just (Nothing, [(sid, reason)], True), Right (Just record)) -> sid == bareSid one && sessionText (SlotWait.waitSession record) `T.isInfixOf` reason; _ -> False)
+                `andThen` assertEqual "the process wrote through the handle it held, after the build" (True, Just ["0"]) (wrote, written)
+                `andThen` assertEqual "the registered output still holds what the build wrote and still hashes to what was recorded" (heldOutputPayload, True) after
+                `andThen` assertEqual "giving the slots back" (Right ()) cleared,
+        -- The copy is made through the handles of the tree's nodes, so a
+        -- junction in the tree is copied as a link to where it led and
+        -- nothing it leads to is in the copy, and every node of the copy is
+        -- made with the access list the staging directory passes down, which
+        -- is the service's alone: it names no build account, so none may
+        -- change a node of the copy while it is in staging or after it is
+        -- moved to the output's name.
+        slotCheck "a private copy holds a junction in the tree as a link and nothing it leads to, keeps each file's bytes and executable mark, and has no entry for any account but the service in the access list of any node, as a node made in the staging directory has" $
+          do
+            let tree = unStoreDir storeDir </> "private-copy-tree"
+                lure = base </> "private-copy-lure"
+                nested = tree </> "sub"
+                junction = nested </> "junction"
+                plain = tree </> "plain"
+                executable = tree </> "executable"
+                inner = nested </> "inner"
+                contents = [(plain, "plain bytes"), (executable, "executable bytes"), (inner, "inner bytes")]
+                -- What each entry of a node's list grants and to whom, as its
+                -- type, rights and SID.  The flags are left out: the entry of
+                -- the root, which is renamed to its name, reads as explicit
+                -- where every other node's reads as inherited.
+                listOf node = fmap (fmap (fmap (map (\entry -> (DirDacl.deType entry, DirDacl.deMask entry, DirDacl.deSid entry)) . DirDacl.daclEntries))) (try (DirDacl.entryDacl node)) :: IO (Either IOException (Maybe [(Word8, Word32, Maybe Text)]))
+                stagingNames = filter ("tmp-" `isPrefixOf`) <$> Dir.listDirectory (unStoreDir storeDir)
+            Dir.createDirectoryIfMissing True lure
+            BS.writeFile (lure </> lureFileName) "a file the junction leads to"
+            Dir.createDirectoryIfMissing True nested
+            traverse_ (uncurry BS.writeFile) contents
+            ExecBit.markExecutable executable
+            made <- plantedJunction junction lure
+            -- An output is canonical before it is copied, which the copy
+            -- requires of each node it reads.
+            canonicalizeMetadata tree
+            targetBefore <- try (Dir.getSymbolicLinkTarget junction) :: IO (Either IOException FilePath)
+            stagingBefore <- stagingNames
+            copied <- replaceWithPrivateCopy store tree
+            stagingAfter <- stagingNames
+            top <- Dir.listDirectory tree
+            inside <- Dir.listDirectory nested
+            junctionTag <- reparseTag junction
+            targetAfter <- try (Dir.getSymbolicLinkTarget junction) :: IO (Either IOException FilePath)
+            bytes <- traverse (BS.readFile . fst) contents
+            marks <- traverse ExecBit.isExecutable [plain, executable, inner]
+            lists <- traverse listOf [tree, plain, executable, nested, inner]
+            -- What a file and a directory made in a staging directory carry.
+            (fileList, directoryList) <- bracket (createStagingDirectory storeDir) removeTree $ \staging -> do
+              BS.writeFile (staging </> "file") ""
+              Dir.createDirectory (staging </> "directory")
+              (,) <$> listOf (staging </> "file") <*> listOf (staging </> "directory")
+            let service = sidText (fxService fixture)
+                named = [sid | Right (Just granted) <- lists, (_, _, sid) <- granted]
+            pure $
+              assertEqual "the junction was made" 0 made
+                `andThen` assertEqual "the tree was copied" (Right ()) copied
+                `andThen` assertEqual "the tree holds the entries it held, the junction among them and nothing of what it leads to" (["executable", "plain", "sub"], ["inner", "junction"]) (sort top, sort inside)
+                `andThen` assertEqual "the junction is a link now, a symbolic link, to where it led" (symbolicLinkTag, targetBefore) (junctionTag, targetAfter)
+                `andThen` assertEqual "each file holds its bytes" (map snd contents) bytes
+                `andThen` assertEqual "the executable keeps its mark and no other file has one" [False, True, False] marks
+                `andThen` assertEqual "no staging directory is left" stagingBefore stagingAfter
+                `andThen` assertEqual ("every node's list has the service's entries alone, " <> T.pack (show lists)) True (not (null named) && all (== Just service) named)
+                `andThen` assertEqual "each node's list is the list of a node made in the staging directory: a file's and a directory's" [directoryList, fileList, fileList, directoryList, fileList] lists,
+        -- The copy reads the original through the handle of each node it
+        -- judges, never by a path.  The service holds a file of the tree
+        -- while the copy waits on it, and a directory the copy has yet to
+        -- enter is swapped for a junction to a directory of another tree.
+        -- A copy that opened the directory by its path would be led through
+        -- the junction to what the service may read; the copy opens it as
+        -- the node it is, finds a node that is not as the build left it,
+        -- and fails, naming it, with nothing taken and nothing left.
+        slotCheck "a private copy that waits on a file of the tree and finds a directory it has yet to enter swapped for a junction is refused, naming the junction, and takes nothing of what the junction leads to" $
+          do
+            let tree = unStoreDir storeDir </> "private-copy-swap"
+                lure = base </> "private-copy-swap-lure"
+                heldDirectory = tree </> "a-held"
+                heldFile = heldDirectory </> "file"
+                swapped = tree </> "z-swapped"
+                marker = base </> "private-copy-swap-held"
+                release = base </> "private-copy-swap-release"
+                storeNames = Dir.listDirectory (unStoreDir storeDir)
+            Dir.createDirectoryIfMissing True lure
+            BS.writeFile (lure </> lureFileName) "a file the junction leads to"
+            Dir.createDirectoryIfMissing True heldDirectory
+            Dir.createDirectory swapped
+            BS.writeFile heldFile "held bytes"
+            BS.writeFile (swapped </> "inner") "inner bytes"
+            canonicalizeMetadata tree
+            namesBefore <- sort <$> storeNames
+            copyMayStart <- newEmptyMVar
+            (held, copied) <- withAsync (takeMVar copyMayStart *> replaceWithPrivateCopy store tree) $ \copying -> do
+              held <- oplockedOn fixture HeldByService heldFile marker release (Just (release <> brokenSuffix)) $ do
+                putMVar copyMayStart ()
+                -- The copy opens the file, which breaks the oplock, and
+                -- waits on the holder to read it.
+                waiting <- waitUntil (Dir.doesFileExist (release <> brokenSuffix))
+                removal <- try (removeTree swapped) :: IO (Either IOException ())
+                made <- plantedJunction swapped lure
+                pure (waiting, removal, made)
+              (,) held <$> wait copying
+            namesAfter <- sort <$> storeNames
+            treeKept <- Dir.doesDirectoryExist tree
+            lureKept <- BS.readFile (lure </> lureFileName)
+            junctionTag <- reparseTag swapped
+            removeTree tree
+            Dir.removeDirectoryRecursive lure
+            let (waiting, removal, made) = oplockedResult held
+            pure $
+              assertEqual ("the oplock was granted, " <> describeOplock held) (Just ["0"]) (oplockedGranted held)
+                `andThen` assertEqual "the copy was waiting on the held file when the directory was swapped" True waiting
+                `andThen` assertEqual "the directory was removed and the junction made in its place" (Right (), 0) (removal, made)
+                `andThen` assertEqual "the holder held the oplock to the end" (Just 0) (oplockedHolder held)
+                `andThen` ( case copied of
+                              Left message -> assertEqual ("the copy failed naming the junction, which read " <> message) True (T.pack swapped `T.isInfixOf` message)
+                              Right () -> Fail "the copy of a tree whose directory was swapped for a junction succeeded"
+                          )
+                `andThen` assertEqual "the original tree is where it was, the junction in it" (True, True) (treeKept, junctionTag /= 0)
+                `andThen` assertEqual "nothing was added to the store and no staging directory is left" namesBefore namesAfter
+                `andThen` assertEqual "what the junction leads to is as it was" "a file the junction leads to" lureKept,
+        -- A node made in the tree after it was made canonical is not as the
+        -- build left it, whoever made it, and the copy fails naming it.  One
+        -- is made by the service, which owns it where it is made but gives
+        -- it the list its directory passes down, and one by the account of a
+        -- slot, which owns it.
+        slotCheck "a private copy of a tree with a node made in it after the tree was made canonical, by the service or by a slot's account, is refused, naming the node, and takes nothing" $
+          do
+            let byService = unStoreDir storeDir </> "private-copy-late-service"
+                bySlot = unStoreDir storeDir </> "private-copy-late-slot"
+                shared = base </> "private-copy-late-shared"
+                slotMade = shared </> "slot-made"
+                lateNode = "late"
+                storeNames = Dir.listDirectory (unStoreDir storeDir)
+                copyLeaving tree = do
+                  before <- sort <$> storeNames
+                  copied <- replaceWithPrivateCopy store tree
+                  after <- sort <$> storeNames
+                  pure (copied, before == after)
+            for_ [byService, bySlot] $ \tree -> do
+              Dir.createDirectory tree
+              BS.writeFile (tree </> "file") "a file the tree held"
+              canonicalizeMetadata tree
+            BS.writeFile (byService </> lateNode) "made after"
+            makeDirectory shared (accountsSddl (fxService fixture) [bareSid one])
+            void (startAsBare one (unwords (map quoted (builderCommand (fxBuilder fixture) ["create", slotMade]))))
+            -- The file is moved into the tree as it was made, so that it
+            -- keeps the slot's account as its owner, once the process that
+            -- made it has let go of it.
+            moved <- waitUntil (isRight <$> (try (Dir.renameFile slotMade (bySlot </> lateNode)) :: IO (Either IOException ())))
+            (serviceCopied, serviceUnchanged) <- copyLeaving byService
+            (slotCopied, slotUnchanged) <- copyLeaving bySlot
+            serviceKept <- Dir.doesFileExist (byService </> "file")
+            slotKept <- Dir.doesFileExist (bySlot </> "file")
+            pure $
+              assertEqual "the slot's file was moved into the tree" True moved
+                `andThen` ( case serviceCopied of
+                              Left message -> assertEqual ("the copy failed naming the service's node, which read " <> message) True (T.pack (byService </> lateNode) `T.isInfixOf` message)
+                              Right () -> Fail "the copy of a tree with a node the service made in it after it was made canonical succeeded"
+                          )
+                `andThen` ( case slotCopied of
+                              Left message ->
+                                assertEqual ("the copy failed naming the slot's node, which read " <> message) True (T.pack (bySlot </> lateNode) `T.isInfixOf` message)
+                                  `andThen` assertEqual ("it names the slot's account as its owner, which read " <> message) True (sidText (bareSid one) `T.isInfixOf` message)
+                              Right () -> Fail "the copy of a tree with a node a slot's account made in it after it was made canonical succeeded"
+                          )
+                `andThen` assertEqual "neither copy left anything in the store" (True, True) (serviceUnchanged, slotUnchanged)
+                `andThen` assertEqual "each tree is where it was" (True, True) (serviceKept, slotKept),
+        -- A directory the copy makes is as case sensitive as the one it
+        -- copies, as an unpacked archive's is, so that names that differ in
+        -- case only stay two; a directory that folds names stays one that
+        -- does.  A link the copy makes is of the kind the link it copies is,
+        -- a directory's or a file's, whether or not its target is there,
+        -- and is made with the privilege that creates a link held disabled
+        -- by the service, as a service holds it: the system turns it on for
+        -- the call that makes the link.
+        slotCheck "a private copy makes a directory case sensitive where the directory it copies is, and each link of the kind of the link it copies, a dangling one included, with the privilege to create a link held disabled" $
+          do
+            let tree = unStoreDir storeDir </> "private-copy-kinds"
+                sensitive = tree </> "sensitive"
+                folding = tree </> "folding"
+                real = tree </> "real"
+                plainFile = tree </> "plain-file"
+                links = [(tree </> "directory-link", "real", True), (tree </> "file-link", "plain-file", False), (tree </> "dangling-directory-link", "absent", True)]
+                names = ["Name", "name"]
+            Dir.createDirectory tree
+            Dir.createDirectory sensitive
+            flagged <- trySetCaseSensitiveDir sensitive
+            Dir.createDirectory folding
+            Dir.createDirectory real
+            BS.writeFile plainFile "plain bytes"
+            BS.writeFile (folding </> "file") "folding bytes"
+            -- The service holds the privilege disabled, as its own step
+            -- leaves it, and the links are made all the same.
+            enableOwnPrivilege linkPrivilege
+            BuildUser.disableServicePrivileges
+            heldBefore <- ownPrivilegeState linkPrivilege
+            when flagged $ traverse_ (\name -> BS.writeFile (sensitive </> name) (BS8.pack name)) names
+            for_ links $ \(link, target, towardsDirectory) -> (if towardsDirectory then Dir.createDirectoryLink else Dir.createFileLink) target link
+            canonicalizeMetadata tree
+            copied <- replaceWithPrivateCopy store tree
+            heldAfter <- ownPrivilegeState linkPrivilege
+            copiedNames <- sort <$> Dir.listDirectory sensitive
+            contents <- traverse (BS.readFile . (sensitive </>)) names
+            foldedRead <- Dir.doesFileExist (folding </> "FILE")
+            copiedLinks <- traverse (\(link, _, _) -> (,,) <$> reparseTag link <*> listedAsDirectory link <*> Dir.getSymbolicLinkTarget link) links
+            let expected = [(symbolicLinkTag, towardsDirectory, target) | (_, target, towardsDirectory) <- links]
+            pure $
+              assertEqual "the volume lets a directory be made case sensitive" True flagged
+                `andThen` assertEqual "the service holds the privilege to create a link, disabled, before the links are made" 1 heldBefore
+                `andThen` assertEqual "the tree was copied" (Right ()) copied
+                `andThen` assertEqual "the service holds it disabled after the links are copied" 1 heldAfter
+                `andThen` assertEqual "the case sensitive directory holds both names, and each holds its bytes" (names, map BS8.pack names) (copiedNames, contents)
+                `andThen` assertEqual "the directory that folds names still does" True foldedRead
+                `andThen` assertEqual "each link is a symbolic link of its kind to the target it had" expected copiedLinks,
+        slotCheck "a build whose logon session ended with it registers its output where the builder wrote it, and says nothing of a copy" $ do
+          let path = namedOutput InPlaceOutput
+              settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
+          said <- newIORef []
+          let capturing = store {stLogger = capturingLogger said}
+          result <- builtIn capturing settings (derivationRunning ["make-output"] path)
+          messages <- readIORef said
+          aside <- slotsAside
+          waitRecords <- traverse (SlotWait.readWait pool . bareSid) [one, two]
+          pure $
+            assertEqual ("the build succeeded, " <> describeBuild result) True (case result of Builder.BuildSuccess _ -> True; _ -> False)
+              `andThen` assertEqual "no copy was said" False (any ("registered from a copy" `BS.isInfixOf`) messages)
+              `andThen` assertEqual "no slot waits and none is set aside" ([], [Right Nothing, Right Nothing]) (map fst aside, waitRecords),
         slotCheck "a build whose slot's account has another logon session once the build ended fails, naming the session, registers nothing, and sets the slot aside" $ do
           let path = output 'e'
               settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
@@ -4569,6 +4967,37 @@ setAsideReasons pool slots = do
         then (\reason -> [sidText slot <> " is set aside: " <> TE.decodeUtf8Lenient reason]) <$> BS.readFile file
         else pure []
 
+-- | Start a command line in the logon session of the process with the ID
+-- given, outside any job, with a copy of that process's token, as a
+-- process the build itself left running would be: its process ID.
+startAsProcessOf :: CULong -> String -> IO CULong
+startAsProcessOf pid command =
+  withCWString command $ \wide -> alloca $ \pidOut -> do
+    succeeded "starting a process in a build's logon session" =<< c_start_as_process_of pid wide pidOut
+    peek pidOut
+
+-- | The process ID a file holds, once it appears whole.
+readPid :: FilePath -> IO (Maybe CULong)
+readPid path = do
+  written <- readWords path
+  pure $ case written of
+    Just [word] -> readMaybe (BS8.unpack word)
+    _ -> Nothing
+
+-- | A logger that keeps each message it is given.
+capturingLogger :: IORef [BS.ByteString] -> Logger
+capturingLogger said = plainLogger (\_ message -> atomicModifyIORef' said (\earlier -> (message : earlier, ()))) (const (pure ()))
+
+-- | What a builder writes as an output it leaves open to a process that
+-- outlives it.
+heldOutputPayload :: BS.ByteString
+heldOutputPayload = "built"
+
+-- | What that process writes through its handle once the build has ended:
+-- other bytes than the output holds.
+tamperedPayload :: BS.ByteString
+tamperedPayload = "tampered"
+
 -- | Start a command line as the account whose token is given, outside
 -- any job, as a process a build left running is: its process ID.
 startAs :: Ptr () -> String -> IO CULong
@@ -4913,6 +5342,24 @@ windowsSandboxBuilder operation = case operation of
   ["open-to", path, service, other] -> openedTo path service other >>= \code -> logLine ("result", T.pack (show code))
   ["junction", link, target] -> plantedJunction link target >>= \code -> logLine ("result", T.pack (show code))
   ["hard-link", link, target] -> plantedHardLink link target >>= \code -> logLine ("result", T.pack (show code))
+  ["make-output-noting", pidFile, release] -> outputPath $ \path -> do
+    BS.writeFile path heldOutputPayload
+    own <- Proc.getCurrentPid
+    writeWhole pidFile (BS8.pack (show own))
+    released <- waitUntilWithin startWaitMicros (Dir.doesFileExist release)
+    unless released exitFailure
+  ["hold-writing", service, target, marker, proceed, ended] -> do
+    held <- alloca $ \heldOut -> do
+      opened <- withCWString target (`c_open_for_writing` heldOut)
+      checked opened
+      peek heldOut
+    withCWString service (`c_restrict_process` noRights) >>= checked
+    own <- Proc.getCurrentPid
+    writeWhole marker (BS8.pack (show own))
+    told <- waitUntilWithin startWaitMicros (Dir.doesFileExist proceed)
+    unless told exitFailure
+    written <- BS.useAsCStringLen tamperedPayload (\(bytes, count) -> c_write_through held bytes (fromIntegral count))
+    writeWhole ended (BS8.pack (show written))
   ["make-output-open", service, other] -> outputPath $ \path -> do
     BS.writeFile path "built"
     openedTo path service other >>= checked
@@ -4962,17 +5409,8 @@ windowsSandboxBuilder operation = case operation of
     logLine ("result", either (\(failure :: IOException) -> T.pack (show failure)) (const "0") written)
   ["extended-attribute", path, name, value] ->
     withCString name $ \cName -> withCString value $ \cValue -> attemptOn path (\wide -> c_set_extended_attribute wide cName cValue)
-  ["oplock", path, marker, release, holdText] | Just holdMicros <- readMaybe holdText -> do
-    (code, held) <- withCWString path $ \wide -> alloca $ \heldOut -> do
-      requested <- c_oplock_request wide heldOut
-      (,) requested <$> peek heldOut
-    writeWhole marker (BS8.pack (show code))
-    granted <- getMonotonicTime
-    when (code == 0) $ do
-      seen <- newIORef False
-      void (waitUntilWithin holdMicros (reportBreak held granted seen *> Dir.doesFileExist release))
-      c_oplock_release held
-    logLine ("result", T.pack (show code))
+  ["oplock", path, marker, release, holdText] | Just holdMicros <- readMaybe holdText -> holdOplock path marker release holdMicros Nothing
+  ["oplock", path, marker, release, holdText, signal] | Just holdMicros <- readMaybe holdText -> holdOplock path marker release holdMicros (Just signal)
   ["list", wildcard] -> attemptOn wildcard c_list
   ["key", path] -> attemptOn path c_open_key
   ["process", pidText] | Just pid <- readMaybe pidText -> c_open_process pid >>= \code -> logLine ("result", T.pack (show code))
@@ -5107,17 +5545,36 @@ windowsSandboxBuilder operation = case operation of
     -- that it stays one word.
     field name value = name <> " " <> TE.encodeUtf8 (T.replace " " "-" value)
 
+-- | Take an oplock on the file at the path and keep it, acknowledging no
+-- break, until the release file is there or the microseconds given are up.
+-- The marker is written once the request has been answered, with the answer,
+-- 0 where the oplock was granted, which the log says too.
+holdOplock :: FilePath -> FilePath -> FilePath -> Int -> Maybe FilePath -> IO ()
+holdOplock path marker release holdMicros signal = do
+  (code, held) <- withCWString path $ \wide -> alloca $ \heldOut -> do
+    requested <- c_oplock_request wide heldOut
+    (,) requested <$> peek heldOut
+  writeWhole marker (BS8.pack (show code))
+  granted <- getMonotonicTime
+  when (code == 0) $ do
+    seen <- newIORef False
+    void (waitUntilWithin holdMicros (reportBreak held granted seen signal *> Dir.doesFileExist release))
+    c_oplock_release held
+  logLine ("result", T.pack (show code))
+
 -- | Say in the build log, once, that the oplock the holder has been granted
 -- at the time given broke, as the system reports it: how long after it was
 -- granted, the status its request completed with, the level it had and the
--- level it was broken to.  The holder acknowledges no break.
-reportBreak :: Ptr () -> Double -> IORef Bool -> IO ()
-reportBreak held granted seen = do
+-- level it was broken to, and write the signal file, empty, where there is
+-- one.  The holder acknowledges no break.
+reportBreak :: Ptr () -> Double -> IORef Bool -> Maybe FilePath -> IO ()
+reportBreak held granted seen signal = do
   already <- readIORef seen
   unless already $ alloca $ \statusOut -> alloca $ \originalOut -> alloca $ \levelOut -> alloca $ \flagsOut -> do
     broken <- c_oplock_broken held statusOut originalOut levelOut flagsOut
     when (broken == 1) $ do
       writeIORef seen True
+      traverse_ (`BS.writeFile` "") signal
       elapsed <- subtract granted <$> getMonotonicTime
       status <- peek statusOut
       original <- peek originalOut
@@ -5194,6 +5651,41 @@ describeProgress path = do
 queryRight, noRights :: CULong
 queryRight = 0x1000
 noRights = 0
+
+-- | The tag of the reparse point a node is, as the system lists it
+-- without following it, and 0 for a node that is none.
+reparseTag :: FilePath -> IO CULong
+reparseTag path =
+  withCWString path $ \wide -> alloca $ \tagOut -> do
+    code <- c_reparse_tag wide tagOut
+    succeeded ("reading the reparse tag of " <> path) code
+    peek tagOut
+
+-- | @IO_REPARSE_TAG_SYMLINK@ (winnt.h): the tag of a symbolic link.
+symbolicLinkTag :: CULong
+symbolicLinkTag = 0xA000000C
+
+-- | The attributes the system lists for the node at the path, as
+-- @FindFirstFileW@ reads them, which never follow a link.
+nodeAttributes :: FilePath -> IO CULong
+nodeAttributes path =
+  withCWString path $ \wide -> alloca $ \attributesOut -> do
+    code <- c_node_attributes wide attributesOut
+    succeeded ("reading the attributes of " <> path) code
+    peek attributesOut
+
+-- | @FILE_ATTRIBUTE_DIRECTORY@ (winnt.h): set on a directory, and on a
+-- symbolic link made to be one to a directory.
+directoryAttribute :: CULong
+directoryAttribute = 0x10
+
+-- | Whether the node at the path is listed with the directory attribute.
+listedAsDirectory :: FilePath -> IO Bool
+listedAsDirectory path = (\attributes -> attributes .&. directoryAttribute /= 0) <$> nodeAttributes path
+
+-- | The name of the file the private copy check's lure holds.
+lureFileName :: FilePath
+lureFileName = "lure-file"
 
 -- | How long a process of a slot's account, whose access list grants the
 -- service nothing, holds on: past the wait the service gives a logon

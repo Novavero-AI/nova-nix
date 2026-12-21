@@ -29,7 +29,7 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
-import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), Member (..), ProcessPrivilege (..), UserDatabase (..), acquireBuildUser, buildUsersFor, changeNotifyPrivilege, checkLogonSid, classifyPrivileges, defaultBuildUsersGroup, fixedOutputUsers, peerInBuildUsersGroup, poolMembers, privilegesBeyondChangeNotify, skippingSetAside, userPoolDir, waitingForBuildUserMessage, withBuildUser, worldWritableMessage)
+import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), Member (..), ProcessPrivilege (..), UserDatabase (..), acquireBuildUser, buildUsersFor, changeNotifyPrivilege, checkLogonSid, classifyPrivileges, defaultBuildUsersGroup, fixedOutputUsers, peerInBuildUsersGroup, poolMembers, privilegesBeyondChangeNotify, skippingPassedOver, userPoolDir, waitingForBuildUserMessage, withBuildUser, worldWritableMessage)
 import Nix.Builder.Quarantine (quarantineFileName, slotSetAside)
 import Nix.Daemon.BuildAccounts (AccountPool (..), Slot (..), parseSlotName)
 import Nix.Store.Access (Sid, sidFromText, sidText)
@@ -210,20 +210,23 @@ testBuildUsersPure = do
                   `andThen` assertEqual "the service's own account" (Left "the Nix user should not be a member of 'nixbld'") own
                   `andThen` assertEqual "its lock given back" (Set.singleton (sidText first)) heldOwn
           _ -> Fail "the tests' SIDs do not read as SIDs",
-      runTest "a slot that is set aside once its lock is held is let go and the next is taken, so a slot set aside between the choice and the lock is not used, and one that is not set aside is taken as before" $
+      runTest "a slot that is passed over once its lock is held, set aside or waiting for a session, is let go and the next is taken, so a slot set aside between the choice and the lock is not used, and one that is not passed over is taken as before; a check that cannot answer fails the choice with its reason, and lets its lock go" $
         case traverse sidFromText ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002", "S-1-5-21-1-2-3-1200"] of
           Just [first, second, builders] ->
             let group = (builders, [("nixbld1", first), ("nixbld2", second)])
-                choose setAside = runState (acquireBuildUser (skippingSetAside (pure . (`elem` setAside)) (sidDatabase group)) [] "nixbld") Set.empty
+                choose passedOver = runState (acquireBuildUser (skippingPassedOver (pure . Right . (`elem` passedOver)) (sidDatabase group)) [] "nixbld") Set.empty
                 (skipped, heldSkipped) = choose [first]
                 (none, heldNone) = choose [first, second]
                 (plain, heldPlain) = choose []
+                (unanswered, heldUnanswered) = runState (acquireBuildUser (skippingPassedOver (const (pure (Left "the system would not say"))) (sidDatabase group)) [] "nixbld") Set.empty
              in assertEqual "the first is passed over" (Right (Just (Member "nixbld2" second builders [], sidText second))) skipped
                   `andThen` assertEqual "its lock is given back, and the next is held" (Set.singleton (sidText second)) heldSkipped
-                  `andThen` assertEqual "every slot set aside leaves none" (Right Nothing) none
+                  `andThen` assertEqual "every slot passed over leaves none" (Right Nothing) none
                   `andThen` assertEqual "no lock is kept" Set.empty heldNone
-                  `andThen` assertEqual "none set aside, the first is taken" (Right (Just (Member "nixbld1" first builders [], sidText first))) plain
+                  `andThen` assertEqual "none passed over, the first is taken" (Right (Just (Member "nixbld1" first builders [], sidText first))) plain
                   `andThen` assertEqual "and held" (Set.singleton (sidText first)) heldPlain
+                  `andThen` assertEqual "a check that cannot answer fails the choice" (Left "the system would not say") unanswered
+                  `andThen` assertEqual "and its lock is given back" Set.empty heldUnanswered
           _ -> Fail "the tests' SIDs do not read as SIDs",
       runTest "only the members of the group that are build accounts the password file holds a password for are slots, in the group's order" $
         let members = ["Administrator", "nixbld1", "nixbld01", "nixbld2", "nixbld7", "NIXBLD3", "nixbld", "nixbld2x", "nixbld\255"]

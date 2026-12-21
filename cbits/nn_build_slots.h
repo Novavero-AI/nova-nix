@@ -98,9 +98,16 @@ uint32_t nn_slot_duplicate_into(void *process, void *source, void **copy,
 uint32_t nn_slot_session_present(uint64_t session, int *present,
                                  const char **failed);
 
+/* How long the machine has run since it started, in milliseconds, the time
+ * it slept included.  A session's identifier is unique only until the
+ * machine restarts, so a caller that kept one from before tells it from a
+ * later session of the same identifier by when the machine started. */
+uint64_t nn_slot_uptime_milliseconds(void);
+
 /* Whether the account with the SID ACCOUNT, in the string form, is logged
  * on in a session other than OWN, the session of the primary token TOKEN,
- * which is the account's: *found is 1 or 0, and *other the first such
+ * which is the account's, and ALSO, a second session to leave out, which a
+ * caller with none gives as OWN: *found is 1 or 0, and *other the first such
  * session's identifier.  The sessions are asked of the system while this
  * thread answers for the account, and a session whose user the system will
  * not tell to that impersonation, which it is taken to refuse for every
@@ -108,9 +115,9 @@ uint32_t nn_slot_session_present(uint64_t session, int *present,
  * of none is worth only as much as that: nn_slot_session_of asks the same of
  * a session known to be the account's, to show at run time that the system
  * does tell it. */
-uint32_t nn_slot_other_logon(void *token, uint64_t own, const wchar_t *account,
-                             int *found, uint64_t *other,
-                             const char **failed);
+uint32_t nn_slot_other_logon(void *token, uint64_t own, uint64_t also,
+                             const wchar_t *account, int *found,
+                             uint64_t *other, const char **failed);
 
 /* Whether the logon session SESSION is the account's, the account with the
  * SID ACCOUNT in the string form, as the system tells it to a thread that

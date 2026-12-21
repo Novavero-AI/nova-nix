@@ -2858,6 +2858,85 @@ unsigned long nn_node_write(void *node, const void *bytes,
   return set_end_of_file_held(node, failed);
 }
 
+/* Write the LENGTH bytes at FROM at the position of the handle, a chunk at a
+ * time, each bounded. */
+static unsigned long write_chunks(void *node, const unsigned char *from,
+                                  DWORD length, const char **failed) {
+  DWORD done = 0;
+
+  while (done < length) {
+    DWORD written = 0;
+    struct held_wait wait;
+    unsigned long error = held_wait_begin(&wait, failed);
+    BOOL done_now;
+
+    if (error != ERROR_SUCCESS) {
+      return error;
+    }
+    done_now = WriteFile(node, from + done, length - done, &written, NULL);
+    error = done_now ? ERROR_SUCCESS : GetLastError();
+    error = held_error(held_wait_end(&wait), error);
+    if (error != ERROR_SUCCESS) {
+      *failed = "WriteFile";
+      return error;
+    }
+    /* A write that succeeds and takes nothing would repeat for ever. */
+    if (written == 0) {
+      *failed = "WriteFile";
+      return ERROR_WRITE_FAULT;
+    }
+    done += written;
+  }
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_node_copy_data(void *source, void *destination,
+                                const char **failed) {
+  unsigned char *chunk;
+  LARGE_INTEGER start;
+  unsigned long error = ERROR_SUCCESS;
+  int more = 1;
+
+  *failed = NULL;
+  start.QuadPart = 0;
+  if (!SetFilePointerEx(source, start, NULL, FILE_BEGIN)) {
+    *failed = "SetFilePointerEx";
+    return GetLastError();
+  }
+  if (!SetFilePointerEx(destination, start, NULL, FILE_BEGIN)) {
+    *failed = "SetFilePointerEx";
+    return GetLastError();
+  }
+  chunk = LocalAlloc(LMEM_FIXED, NODE_IO_CHUNK_BYTES);
+  if (chunk == NULL) {
+    *failed = "LocalAlloc";
+    return GetLastError();
+  }
+  while (more && error == ERROR_SUCCESS) {
+    DWORD read_now = 0;
+    struct held_wait wait;
+    BOOL done_now;
+
+    error = held_wait_begin(&wait, failed);
+    if (error != ERROR_SUCCESS) {
+      break;
+    }
+    done_now = ReadFile(source, chunk, NODE_IO_CHUNK_BYTES, &read_now, NULL);
+    error = done_now ? ERROR_SUCCESS : GetLastError();
+    error = held_error(held_wait_end(&wait), error);
+    if (error != ERROR_SUCCESS) {
+      *failed = "ReadFile";
+      break;
+    }
+    more = read_now != 0;
+    if (more) {
+      error = write_chunks(destination, chunk, read_now, failed);
+    }
+  }
+  LocalFree(chunk);
+  return error;
+}
+
 unsigned long nn_node_set_read_only(void *node, int read_only,
                                     const char **failed) {
   BY_HANDLE_FILE_INFORMATION information;
@@ -2974,6 +3053,118 @@ unsigned long nn_node_is_link(void *node, int *link, const char **failed) {
   *link = (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
           IsReparseTagNameSurrogate(tag.ReparseTag);
   return ERROR_SUCCESS;
+}
+
+/* The layout of the reparse data of a symbolic link and of a junction, which
+ * ntifs.h gives and the headers this builds with lack, as the system writes
+ * it: a 32-bit tag, the 16-bit length of the data after the first eight
+ * bytes, 16 reserved bits, and then the offset and the length in bytes of the
+ * substitute name and of the printed name, 16 bits each, into the path
+ * buffer that follows.  A symbolic link has 32 bits of flags between the
+ * lengths and the path buffer, which a junction does not.  The values are
+ * fixed ABI. */
+#define REPARSE_TAG_OFFSET 0
+#define REPARSE_DATA_LENGTH_OFFSET 4
+#define REPARSE_HEADER_BYTES 8
+#define REPARSE_SUBSTITUTE_OFFSET_OFFSET 8
+#define REPARSE_SUBSTITUTE_LENGTH_OFFSET 10
+#define SYMLINK_PATH_BUFFER_OFFSET 20
+#define MOUNT_POINT_PATH_BUFFER_OFFSET 16
+
+/* The prefix the system puts on the substitute name of an absolute target. */
+#define REPARSE_NT_PREFIX L"\\??\\"
+#define REPARSE_NT_PREFIX_CHARS 4
+
+/* The substitute name in the USED bytes of reparse data at DATA, without the
+ * prefix of an NT path, in a new buffer *TARGET of *CHARS characters and a
+ * NUL, for LocalFree. */
+static unsigned long link_target(const BYTE *data, size_t used,
+                                 wchar_t **target, unsigned long *chars,
+                                 const char **failed) {
+  ULONG tag = 0;
+  USHORT data_length = 0;
+  USHORT name_offset = 0;
+  USHORT name_length = 0;
+  size_t path_offset;
+  size_t whole;
+  size_t available;
+  size_t skip = 0;
+  size_t name_chars;
+  const BYTE *name;
+  wchar_t *copied;
+
+  *failed = "FSCTL_GET_REPARSE_POINT";
+  if (used < REPARSE_HEADER_BYTES) {
+    return ERROR_INVALID_REPARSE_DATA;
+  }
+  memcpy(&tag, data + REPARSE_TAG_OFFSET, sizeof tag);
+  if (tag == IO_REPARSE_TAG_SYMLINK) {
+    path_offset = SYMLINK_PATH_BUFFER_OFFSET;
+  } else if (tag == IO_REPARSE_TAG_MOUNT_POINT) {
+    path_offset = MOUNT_POINT_PATH_BUFFER_OFFSET;
+  } else {
+    return ERROR_REPARSE_TAG_INVALID;
+  }
+  memcpy(&data_length, data + REPARSE_DATA_LENGTH_OFFSET, sizeof data_length);
+  whole = (size_t)data_length + REPARSE_HEADER_BYTES;
+  if (whole > used || whole < path_offset) {
+    return ERROR_INVALID_REPARSE_DATA;
+  }
+  memcpy(&name_offset, data + REPARSE_SUBSTITUTE_OFFSET_OFFSET,
+         sizeof name_offset);
+  memcpy(&name_length, data + REPARSE_SUBSTITUTE_LENGTH_OFFSET,
+         sizeof name_length);
+  available = whole - path_offset;
+  if (name_length % sizeof(WCHAR) != 0 || name_offset > available ||
+      name_length > available - name_offset) {
+    return ERROR_INVALID_REPARSE_DATA;
+  }
+  name = data + path_offset + name_offset;
+  name_chars = name_length / sizeof(WCHAR);
+  if (name_chars >= REPARSE_NT_PREFIX_CHARS &&
+      memcmp(name, REPARSE_NT_PREFIX,
+             REPARSE_NT_PREFIX_CHARS * sizeof(WCHAR)) == 0) {
+    skip = REPARSE_NT_PREFIX_CHARS;
+  }
+  copied = LocalAlloc(LMEM_FIXED, (name_chars - skip + 1) * sizeof(WCHAR));
+  if (copied == NULL) {
+    *failed = "LocalAlloc";
+    return GetLastError();
+  }
+  memcpy(copied, name + skip * sizeof(WCHAR),
+         (name_chars - skip) * sizeof(WCHAR));
+  copied[name_chars - skip] = L'\0';
+  *target = copied;
+  *chars = (unsigned long)(name_chars - skip);
+  *failed = NULL;
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_node_reparse_target(void *node, wchar_t **target,
+                                     unsigned long *chars,
+                                     const char **failed) {
+  BYTE *buffer;
+  DWORD returned = 0;
+  unsigned long error;
+
+  *target = NULL;
+  *chars = 0;
+  *failed = NULL;
+  buffer = LocalAlloc(LMEM_FIXED, MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
+  if (buffer == NULL) {
+    *failed = "LocalAlloc";
+    return GetLastError();
+  }
+  if (!DeviceIoControl(node, FSCTL_GET_REPARSE_POINT, NULL, 0, buffer,
+                       MAXIMUM_REPARSE_DATA_BUFFER_SIZE, &returned, NULL)) {
+    error = GetLastError();
+    *failed = "DeviceIoControl(FSCTL_GET_REPARSE_POINT)";
+    LocalFree(buffer);
+    return error;
+  }
+  error = link_target(buffer, returned, target, chars, failed);
+  LocalFree(buffer);
+  return error;
 }
 
 /* Whether the NTSTATUS says the buffer was too small for the answer. */
@@ -3842,6 +4033,142 @@ unsigned long nn_node_strip(void *node, const wchar_t *keep,
     *failed = NULL;
   }
   return error;
+}
+
+/* Open the named stream of data called NAME of the file the node is,
+ * relative to the node and by no path, for ACCESS as DISPOSITION says
+ * (FILE_OPEN or FILE_CREATE), into *OPENED.  The name is looked up without
+ * regard to case, as a stream's is by a path. */
+static unsigned long open_named_stream(void *node, const wchar_t *name,
+                                       ACCESS_MASK access, ULONG disposition,
+                                       HANDLE *opened, const char **failed) {
+  static const WCHAR data_suffix[] = L":" STREAM_DATA_TYPE;
+  size_t chars = wcslen(name);
+  size_t suffix = sizeof data_suffix / sizeof(WCHAR) - 1;
+  size_t total;
+  WCHAR *full;
+  UNICODE_STRING stream;
+  unsigned long error;
+
+  /* The length of a name an object's name can hold, in bytes, is 16 bits. */
+  if (chars == 0 || chars > (USHRT_MAX / sizeof(WCHAR)) - suffix - 1) {
+    *failed = "NtCreateFile";
+    return ERROR_INVALID_NAME;
+  }
+  total = 1 + chars + suffix;
+  full = LocalAlloc(LMEM_FIXED, total * sizeof(WCHAR));
+  if (full == NULL) {
+    *failed = "LocalAlloc";
+    return GetLastError();
+  }
+  full[0] = L':';
+  memcpy(full + 1, name, chars * sizeof(WCHAR));
+  memcpy(full + 1 + chars, data_suffix, suffix * sizeof(WCHAR));
+  stream.Buffer = full;
+  stream.Length = (USHORT)(total * sizeof(WCHAR));
+  stream.MaximumLength = stream.Length;
+  error = open_object(node, &stream, OBJ_CASE_INSENSITIVE, access, NULL,
+                      disposition, NODE_OPEN_OPTIONS | FILE_NON_DIRECTORY_FILE,
+                      opened, failed);
+  LocalFree(full);
+  return error;
+}
+
+unsigned long nn_node_has_stream(void *node, const wchar_t *name,
+                                 int *present, const char **failed) {
+  HANDLE opened = NULL;
+  unsigned long error;
+
+  *present = 0;
+  *failed = NULL;
+  error = open_named_stream(node, name, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                            FILE_OPEN, &opened, failed);
+  if (error == ERROR_SUCCESS) {
+    CloseHandle(opened);
+    *present = 1;
+    return ERROR_SUCCESS;
+  }
+  if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+    *failed = NULL;
+    return ERROR_SUCCESS;
+  }
+  return error;
+}
+
+unsigned long nn_node_make_stream(void *node, const wchar_t *name,
+                                  const void *content,
+                                  unsigned long long length,
+                                  const char **failed) {
+  HANDLE opened = NULL;
+  unsigned long error;
+
+  *failed = NULL;
+  error = open_named_stream(node, name, FILE_WRITE_DATA | SYNCHRONIZE,
+                            FILE_CREATE, &opened, failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  error = nn_node_write(opened, content, length, failed);
+  CloseHandle(opened);
+  return error;
+}
+
+unsigned long nn_node_case_sensitive(void *node, int *sensitive,
+                                     const char **failed) {
+  nn_nt_query_information_file query =
+      (nn_nt_query_information_file)ntdll_export("NtQueryInformationFile");
+  nn_file_case_sensitive_info information;
+  IO_STATUS_BLOCK iosb;
+  NTSTATUS status;
+  unsigned long error;
+
+  *sensitive = 0;
+  *failed = NULL;
+  if (query == NULL) {
+    *failed = "NtQueryInformationFile";
+    return ERROR_PROC_NOT_FOUND;
+  }
+  memset(&iosb, 0, sizeof iosb);
+  memset(&information, 0, sizeof information);
+  status = query(node, &iosb, &information, sizeof information,
+                 NN_FILE_CASE_SENSITIVE_INFORMATION);
+  if (status < 0) {
+    error = dos_error(status);
+    /* A volume or a Windows that keeps no such flag has no directory that is
+     * case sensitive. */
+    if (error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_FUNCTION ||
+        error == ERROR_INVALID_PARAMETER) {
+      return ERROR_SUCCESS;
+    }
+    *failed = "NtQueryInformationFile(FileCaseSensitiveInformation)";
+    return error;
+  }
+  *sensitive = (information.flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR) != 0;
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_node_set_case_sensitive(void *node, int sensitive,
+                                         const char **failed) {
+  nn_nt_set_information_file set_information_file =
+      (nn_nt_set_information_file)ntdll_export("NtSetInformationFile");
+  nn_file_case_sensitive_info information;
+  IO_STATUS_BLOCK iosb;
+  NTSTATUS status;
+
+  *failed = NULL;
+  if (set_information_file == NULL) {
+    *failed = "NtSetInformationFile";
+    return ERROR_PROC_NOT_FOUND;
+  }
+  memset(&iosb, 0, sizeof iosb);
+  information.flags = sensitive ? FILE_CS_FLAG_CASE_SENSITIVE_DIR : 0;
+  status = set_information_file(node, &iosb, &information, sizeof information,
+                                NN_FILE_CASE_SENSITIVE_INFORMATION);
+  if (status < 0) {
+    *failed = "NtSetInformationFile(FileCaseSensitiveInformation)";
+    return dos_error(status);
+  }
+  return ERROR_SUCCESS;
 }
 
 /* The final name of the file or directory the handle is open to, as the

@@ -64,7 +64,8 @@
 -- a password for, are slots ('poolMembers').  A fixed-output build takes
 -- its slot from the pool of the group @nixfod@ and any other build from
 -- the pool of @build-users-group@, so that neither waits on the other
--- ('fixedOutputUsers').
+-- ('fixedOutputUsers').  A slot that waits for the logon session of its last
+-- build to end is passed over, as a taken one is ("Nix.Builder.SlotWait").
 --
 -- The slot's account is then logged on as a batch job with the password
 -- the install wrote to the password file.  The password is read at each
@@ -95,13 +96,13 @@
 -- account on a second time, asks that logon whether the build's own session
 -- is the account's, closes the build's token and asks whether the build's
 -- session ended, and asks the second logon whether the account has any
--- session but its own ('endSlotLogon'), before anything the build wrote is
--- registered and before the build directory is removed or kept, and its own
--- handle on the lock last.  A token that was never handed over is closed
--- and nothing is asked: only the service held it.  The same questions are
--- asked, and the slot set aside for what they find, where the build did not
--- end in the ordinary way: a build the service stopped, one whose lease was
--- lost, one that threw.
+-- session but the build's and its own ('endSlotLogon'), before anything the
+-- build wrote is registered and before the build directory is removed or
+-- kept, and its own handle on the lock last.  A token that was never handed
+-- over is closed and nothing is asked: only the service held it.  The same
+-- questions are asked, and the slot set aside for what they find, where the
+-- build did not end in the ordinary way: a build the service stopped, one
+-- whose lease was lost, one that threw.
 --
 -- == A slot set aside
 --
@@ -114,13 +115,25 @@
 -- the build, or before a build started in it, which goes on to the next free
 -- slot.  Setting a slot aside ends every process of its account that the
 -- service can end, and says which it could not.  A build whose own logon
--- session the system still lists after the build ended fails and leaves the
--- slot in the pool: the next build to take it finds that session among the
--- account's other sessions, and sets the slot aside if it is still listed.
--- A logon that fails because the account is locked out skips the slot for
--- that build, says so in the log and sets nothing aside; a build can lock
--- its own account out, by logging on as it with a wrong password, where the
--- machine's policy locks an account out.
+-- session the system still lists after the build ended, with a process of
+-- the account that the service can open running, fails and sets the slot
+-- aside.  With none the build stands and the slot waits for the session
+-- ('SlotWaits'): the build's outputs are registered from a copy no process
+-- of the account has open, since a process the service cannot open, which a
+-- process of the account makes itself by rewriting its own access list, would
+-- keep the session listed as well, and the pool passes over the slot, as over
+-- a slot that is taken, until the system no longer lists the session.  A
+-- process that hides from the sweep is not ended: it runs as the slot's
+-- account with what a build that is running has, and the slot stays out of
+-- use for as long as it keeps the session.  The slot is set aside if the
+-- session is still listed
+-- 'Nix.Builder.LogonSession.lingeringSessionLimitSeconds' after the build
+-- ended ("Nix.Builder.SlotWait"), and the processes of the account that the
+-- service can open are ended as setting a slot aside does.  A logon that
+-- fails because the account is locked out skips the slot for that build, says
+-- so in the log and sets nothing aside; a build can lock its own account out,
+-- by logging on as it with a wrong password, where the machine's policy locks
+-- an account out.
 --
 -- == The processes
 --
@@ -169,7 +182,7 @@ module Nix.Builder.BuildUser
     Member (..),
     UserDatabase (..),
     acquireBuildUser,
-    skippingSetAside,
+    skippingPassedOver,
     withBuildUser,
     waitingForBuildUserMessage,
     pollIntervalMicros,
@@ -178,9 +191,11 @@ module Nix.Builder.BuildUser
     SlotToken (..),
     SlotLogon (..),
     SlotLock (..),
+    SlotEnd (..),
     logOn,
     handOverSlot,
     endSlotLogon,
+    currentMoment,
     duplicateToken,
     duplicateLock,
     checkLogonSid,
@@ -211,6 +226,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Foreign.Ptr (Ptr, nullPtr)
 import Nix.Builder.LogonSession (LogonSession (..))
+import Nix.Builder.SlotWait (Moment (..))
 import Nix.Builder.Timeout (BuildTimeouts, BuilderExit (..))
 import Nix.Daemon.BuildAccounts (AccountPool (..), Slot (..), parseSlotName, servicePrivilegeName, startPrivileges)
 import Nix.Logger (Logger, logMessage)
@@ -236,9 +252,12 @@ import Foreign.Marshal.Array (advancePtr, lengthArray0)
 import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (ptrToWordPtr)
 import Foreign.Storable (peek)
-import Nix.Builder.LogonSession (awaitAbsent, logonSessionEndSeconds, processSweepSeconds, sessionPollMicros, sessionText)
+import Data.Int (Int64)
+import Data.Time.Clock.POSIX (getPOSIXTime)
+import Nix.Builder.LogonSession (Ending (..), Findings (..), Sessions (..), awaitAbsent, decideEnding, logonSessionEndSeconds, processSweepSeconds, sessionPollMicros, sessionText)
 import Nix.Builder.Protection (Protections)
 import Nix.Builder.Quarantine (allSetAsideMessage, setSlotAside, slotSetAside)
+import Nix.Builder.SlotWait (SlotWait (..), Standing (..), recordWait, settleWait, waitNotRecordedMessage, waitedTooLongMessage)
 import Nix.Daemon.BuildAccounts (Password, comLimitsRefusal, parsePasswordFile, passwordFileName, passwordText, poolName)
 import Nix.Daemon.NetworkRule (networkRuleRefusal)
 import Nix.Logger (logWarning)
@@ -256,6 +275,7 @@ import Control.Exception (IOException, bracket, displayException, finally, mask,
 import Control.Monad (unless, void)
 import Data.Bits (complement, (.&.))
 import Data.List (dropWhileEnd, find)
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import Foreign.C.Error (Errno (..), eINVAL, ePERM)
 import Foreign.C.String (CString, peekCString)
 import Foreign.C.Types (CInt (..), CUInt (..))
@@ -534,6 +554,17 @@ data SlotLogon = SlotLogon
 -- helper is given a copy of ('duplicateLock').
 newtype SlotLock = SlotLock (Ptr ())
 
+-- | What the end of a slot's logon left of its logon session ('endSlotLogon').
+data SlotEnd
+  = -- | Nothing: the build's session ended, or was never shared.
+    SlotEnded
+  | -- | The system still lists the build's own session and no process of the
+    -- account that the service can open runs, so the build stands, its
+    -- outputs are registered from a copy, and the slot waits for the session
+    -- to end ("Nix.Builder.SlotWait"), which the build says in its log.
+    SlotWaits !LogonSession
+  deriving (Eq, Show)
+
 -- | A member a build holds and runs as.  Only 'withBuildUser' makes one,
 -- for a process that runs as root with build users ('buildUsersFor'), its
 -- lock held and its uid neither root's nor this process's, so a build
@@ -575,22 +606,27 @@ data BuildUser = BuildUser
 data LogonEnding
   = -- | The checks found nothing, or there was nothing to check.
     LogonEnded
+  | -- | The build stands and its slot waits for this session, which is
+    -- recorded in the pool.
+    LogonWaits !LogonSession
   | -- | The build fails and the slot stays in the pool, for this reason:
-    -- the system could not be asked, or the build's own session was still
-    -- listed after the wait, which another build's check of the account's
-    -- sessions settles.
+    -- the system could not be asked, or the second logon's own session was
+    -- still listed after the wait, which another build's check of the
+    -- account's sessions settles.
     LogonUnsure !Text
-  | -- | The build fails and the slot is to be set aside, for this reason:
-    -- another session of the account was found.
+  | -- | The build fails and the slot is to be set aside, for this reason: a
+    -- process of the account outlived the build, or another session of the
+    -- account was found.
     LogonFound !Text
   | -- | The slot was set aside, for this reason.
     LogonAside !Text
 
 -- | What a build's logon came to, as 'endSlotLogon' answers it: 'Right' for
--- one that ended with nothing found.
-endingResult :: LogonEnding -> Either Text ()
+-- one that ended with nothing found, or whose build stands.
+endingResult :: LogonEnding -> Either Text SlotEnd
 endingResult ending = case ending of
-  LogonEnded -> Right ()
+  LogonEnded -> Right SlotEnded
+  LogonWaits session -> Right (SlotWaits session)
   LogonUnsure reason -> Left reason
   LogonFound reason -> Left reason
   LogonAside reason -> Left reason
@@ -665,18 +701,22 @@ data UserDatabase m ident lock = UserDatabase
     udRelease :: lock -> m ()
   }
 
--- | A database in which a member that is set aside, by the check given of
--- its id, is taken by no one: a member whose lock is held and which is set
--- aside is let go and counted as taken, so the choice goes on to the next.
--- A slot is listed as available before its lock is taken, and another
--- build can set it aside in between.
-skippingSetAside :: (Monad m) => (ident -> m Bool) -> UserDatabase m ident lock -> UserDatabase m ident lock
-skippingSetAside setAside database = database {udTryLock = tryLock}
+-- | A database in which a member that is to be passed over, by the check
+-- given of its id once its lock is held, is taken by no one: a member whose
+-- lock is held and which is passed over is let go and counted as taken, so
+-- the choice goes on to the next.  A member is passed over where it is set
+-- aside, which another build can do between the listing of the members and
+-- the lock, or waits for a logon session to end ("Nix.Builder.SlotWait").  A
+-- check that cannot answer fails the choice with its reason, and the lock is
+-- let go too.
+skippingPassedOver :: (Monad m) => (ident -> m (Either Text Bool)) -> UserDatabase m ident lock -> UserDatabase m ident lock
+skippingPassedOver passedOver database = database {udTryLock = tryLock}
   where
     tryLock ident = udTryLock database ident >>= either (pure . Left) (maybe (pure (Right Nothing)) (checked ident))
-    checked ident lock = setAside ident >>= keepUnlessAside lock
-    keepUnlessAside lock aside
-      | aside = Right Nothing <$ udRelease database lock
+    checked ident lock = passedOver ident >>= either (unanswered lock) (keepUnlessPassedOver lock)
+    unanswered lock reason = Left reason <$ udRelease database lock
+    keepUnlessPassedOver lock skip
+      | skip = Right Nothing <$ udRelease database lock
       | otherwise = pure (Right (Just lock))
 
 -- | The first member of the build users' group whose lock is free, with
@@ -783,12 +823,13 @@ pollIntervalMicros = 5 * 1000000
 -- not keep the group from asking COM to start a server, or, for a build
 -- that is not fixed-output, the filters that keep the group off the
 -- network are not in place, or the store was not handed to the service
--- ('buildUsersRefusal'), which fails the build and leaves the slot.  A slot whose account is locked out is passed over
--- for this build alone, and the build fails when every slot is.  However
--- the action ends, returned or threw, the logon's sessions are checked and
--- the slot is set aside if another session of the account was found
--- ('endSlotLogon'), with asynchronous exceptions masked.  POSIX has no
--- slots to refuse.
+-- ('buildUsersRefusal'), which fails the build and leaves the slot.  A slot
+-- whose account is locked out is passed over for this build alone, and the
+-- build fails when every slot is.  However the action ends, returned or
+-- threw, the logon's sessions are checked and the slot is set aside if a
+-- process or another session of the account was found, or made to wait for
+-- the build's own session where no process holds it ('endSlotLogon'), with
+-- asynchronous exceptions masked.  POSIX has no slots to refuse.
 withBuildUser :: Logger -> BuildUsers -> Text -> (a -> Maybe Text) -> (Maybe BuildUser -> IO a) -> IO (Either Text a)
 
 -- | Kill every process of a build user, as upstream kills them before and
@@ -847,27 +888,43 @@ handOverSlot :: BuildUser -> Proc.ProcessHandle -> IO (Either Text Word32)
 -- before the build's token is closed, and that logon must be told the
 -- build's own session is the account's, as the check of the others depends
 -- on it; the build's token is closed and its session is to end; and the
--- second logon is to find no session of the account but its own, and is
--- closed and its session waited for too.  A session the system still lists
--- after a wait is held by something the build's job did not hold: a process
--- the build started through a service, in a logon of its own, or a copy of
--- a token.  Either keeps the access it had, so 'Left' names the session, for
--- the caller to fail the build, which is to do so before it registers
--- anything; it is also why the system could not be asked.  Only another
--- session of the account sets the slot aside, when the slot is released: the
--- build's own session still listed, or a system that could not be asked,
--- leaves the slot where it is for the next build's check of the account's
--- sessions, and the processes of the account that can be ended are ended.  A
--- token never handed over is closed and nothing is asked, since only the
--- service held it.  The checks run once: a later call, and the release of
--- the slot when 'withBuildUser' ends, which runs them if the build did not,
--- answer what the first found.  A slot set aside ('quarantineSlot') is the
--- answer too, with no wait.  They are uninterruptible, and bounded by
+-- second logon is to find no session of the account but the build's and its
+-- own, and is closed and its session waited for too.  A session the system
+-- still lists after a wait is held by something the build's job did not
+-- hold.  Where the processes of the account that can be ended are swept and
+-- one is found, or cannot be ended or listed, it is a process the build
+-- started outside its job: 'Left' names the session, for the caller to fail
+-- the build, which is to do so before it registers anything, and the slot is
+-- set aside when it is released.  Where none is found the build's own
+-- session is held by something the service did not find, which is a
+-- process it cannot open or Windows itself, which keeps a session for
+-- minutes after a large build: the answer is 'SlotWaits', the build stands,
+-- its outputs are registered from a copy, and the slot waits for the
+-- session, which is recorded in the pool ("Nix.Builder.SlotWait") before this
+-- answers, so the pool passes over the slot until the system no longer lists
+-- it.  Another session of the account sets the slot aside, as does a process
+-- of it, when the slot is released; a system that could not be asked, or a
+-- second logon whose own session is still listed, fails the build and leaves
+-- the slot in the pool for the next build's check of the account's
+-- sessions.  A token never
+-- handed over is closed and nothing is asked, since only the service held
+-- it.  The checks run once: a later call, and the release of the slot when
+-- 'withBuildUser' ends, which runs them if the build did not, answer what
+-- the first found.  A slot set aside ('quarantineSlot') is the answer too,
+-- with no wait.  They are uninterruptible, and bounded by
 -- 'Nix.Builder.LogonSession.logonSessionEndSeconds' for each session asked
 -- about.  The token's handle is closed at most once, here or when
 -- 'withBuildUser' ends, whichever is first.  Windows only: POSIX has no
 -- sessions and succeeds.
-endSlotLogon :: BuildUser -> IO (Either Text ())
+endSlotLogon :: BuildUser -> IO (Either Text SlotEnd)
+
+-- | The system's clock now and when the machine started by it, which is the
+-- clock less how long the machine has run.  An identifier of a logon session
+-- is unique only until the machine restarts, so a wait recorded before it
+-- started names another session's identifier by now
+-- ('Nix.Builder.SlotWait.judgeWait').  Windows only: POSIX has no sessions
+-- and no wait, and answers the time now as when the machine started.
+currentMoment :: IO Moment
 
 -- | Duplicate a slot's token into a process this one started, not
 -- inheritable, and answer its value there, which is meaningless here.
@@ -962,8 +1019,10 @@ withBuildUser logger users drvPath refusal action = case users of
 -- outlives the call however it ends: once the action has ended, returned
 -- or thrown, the slot is released ('releaseSlot') with the exceptions
 -- masked again.  A slot found set aside once its lock is held is passed
--- over ('skippingSetAside'), and so is one whose account has another logon
--- session than the build's, which is set aside, and one the action's
+-- over ('skippingPassedOver'), and so is one that waits for the logon
+-- session of its last build to end, which is not set aside until the session
+-- has outlasted its limit ('slotPassedOver'), one whose account has another
+-- logon session than the build's, which is set aside, and one the action's
 -- result says was refused ('withBuildUser'); one whose account is locked
 -- out is passed over for this call alone.
 takeSlot :: Logger -> AccountPool -> ByteString -> FilePath -> Text -> (a -> Maybe Text) -> (Maybe BuildUser -> IO a) -> IO (Either Text a)
@@ -975,7 +1034,7 @@ takeSlot logger accounts group pool drvPath refusal action = do
   where
     passwordFile = passwordFileIn pool
     attempt own announced lockedOut = mask $ \restore -> do
-      found <- try (acquireBuildUser (skippingSetAside (slotSetAside pool) (slotDatabase accounts pool passwordFile lockedOut)) [own] group)
+      found <- try (acquireBuildUser (skippingPassedOver (slotPassedOver logger pool) (slotDatabase accounts pool passwordFile lockedOut)) [own] group)
       case found of
         Left (problem :: IOException) -> pure (Left (withWayOut (slotFailure problem)))
         Right (Left reason) -> pure (Left (withWayOut reason))
@@ -1032,6 +1091,25 @@ takeSlot logger accounts group pool drvPath refusal action = do
     namingPool reason = case accounts of
       FixedOutputPool | reason == groupMissingMessage group -> fixedOutputGroupMissingMessage group
       _ -> reason
+
+-- | Whether the slot of the account with the SID given is to be passed over
+-- once its lock is held: it is set aside, or it waits for the logon session
+-- of its last build to end, which 'settleWait' finds, given the pool's
+-- directory.  A wait that has outlasted its limit sets the slot aside there
+-- ('quarantineAccount'), which is said in the log.  'Left' is why the slot
+-- cannot be told, which fails the choice, as a build that cannot be told
+-- whether its slot is shared fails.
+slotPassedOver :: Logger -> FilePath -> Sid -> IO (Either Text Bool)
+slotPassedOver logger pool account = slotSetAside pool account >>= passedOver
+  where
+    passedOver aside
+      | aside = pure (Right True)
+      | otherwise = settled
+    settled = settleWait pool account sessionListed (quarantineAccount pool account) currentMoment >>= traverse passes
+    passes standing = case standing of
+      NotWaiting -> pure False
+      WaitingFor _ -> pure True
+      SetAsideFor session -> True <$ logWarning logger (waitedTooLongMessage account session)
 
 -- | What taking a slot and running in it came to.
 data SlotTry a
@@ -1281,11 +1359,16 @@ recordedEnding user = uninterruptibleMask_ $ do
 -- logon is asked whether the build's own session is the account's, which
 -- the question about other sessions depends on and which fails the check
 -- where the system does not say so.  The build's token is then closed and
--- its session waited for; where it is gone the second logon is asked for
--- any session of the account but its own, closed, and its session waited
--- for as well.  A session of the account that a process starts after the
--- build's token is closed is found by the second logon, which asks after
--- the build's session is gone.
+-- its session waited for.  Where it is still listed, the processes of the
+-- account that the service can open are swept: one found fails the build,
+-- and where none is, the build goes on to the question about other
+-- sessions with its own session still listed.  That is asked of the
+-- second logon, for any session of the account besides the build's and the
+-- second logon's own, and the second logon is then closed and its session
+-- waited for.  A session of the account that a process starts after the
+-- build's token is closed is found by the second logon, which asks after the
+-- build's session is gone or found held by no process.  What the answers say
+-- is for 'decideEnding' to say ('settledEnding').
 logonEnding :: BuildUser -> IO LogonEnding
 logonEnding user = do
   handed <- readIORef (slotHandedOver user)
@@ -1295,38 +1378,78 @@ logonEnding user = do
 checkedEnding :: BuildUser -> IO LogonEnding
 checkedEnding user = do
   logged <- logOn (passwordFileIn (slotPool user)) (slotMember user)
-  case logged of
-    Left reason -> unsure (secondLogonFailedMessage reason)
+  ending <- case logged of
+    Left reason -> pure (Unanswered (secondLogonFailedMessage reason))
     Right second -> withClosableToken (logonToken second) (checkedBy second)
+  closeSlotToken user
+  settledEnding user ending
   where
     account = memberUid (slotMember user)
+    build = slotSession user
     pause = threadDelay sessionPollMicros
-    unsure reason = LogonUnsure reason <$ closeSlotToken user
-    checkedBy :: SlotLogon -> IO () -> IO LogonEnding
+    checkedBy :: SlotLogon -> IO () -> IO Ending
     checkedBy second closeSecond = do
-      sees <- sessionOf (logonToken second) (slotSession user) account
+      sees <- sessionOf (logonToken second) build account
       case sees of
-        Left reason -> unsure (sessionLookupFailedMessage reason)
-        Right False -> unsure sessionNotToldMessage
+        Left reason -> pure (Unanswered (sessionLookupFailedMessage reason))
+        Right False -> pure (Unanswered sessionNotToldMessage)
         Right True -> do
           closeSlotToken user
-          remains <- awaitAbsent (sessionListed (slotSession user)) pause
-          case remains of
-            Left reason -> pure (LogonUnsure reason)
-            Right (Just session) -> do
-              swept <- endSlotProcesses account
-              pure (LogonUnsure (sessionRemainsMessage account session <> maybe "" ("; " <>) swept))
-            Right Nothing -> do
-              others <- awaitAbsent (otherLogonIn account (logonToken second) (logonSession second)) pause
-              closeSecond
-              lingers <- awaitAbsent (sessionListed (logonSession second)) pause
-              pure (secondOutcome others lingers)
-    secondOutcome others lingers = case (others, lingers) of
-      (Left reason, _) -> LogonUnsure reason
-      (Right (Just other), _) -> LogonFound (otherLogonAfterMessage account other)
-      (_, Left reason) -> LogonUnsure reason
-      (_, Right (Just session)) -> LogonUnsure (sessionRemainsMessage account session)
-      (Right Nothing, Right Nothing) -> LogonEnded
+          remains <- awaitAbsent (sessionListed build) pause
+          decideEnding <$> findings second closeSecond remains
+    findings :: SlotLogon -> IO () -> Either Text (Maybe LogonSession) -> IO Findings
+    findings second closeSecond remains = case remains of
+      Left reason -> pure (BuildUnanswered reason)
+      Right Nothing -> BuildChecked <$> sessionsBesides second closeSecond Nothing
+      Right (Just session) -> do
+        Swept ended unended <- endSlotProcesses account
+        case (unended, ended) of
+          (Just reason, _) -> pure (BuildHeld session reason)
+          (Nothing, 0) -> BuildChecked <$> sessionsBesides second closeSecond (Just session)
+          (Nothing, _) -> pure (BuildHeld session (processesEndedMessage ended))
+    sessionsBesides :: SlotLogon -> IO () -> Maybe LogonSession -> IO Sessions
+    sessionsBesides second closeSecond remaining = do
+      others <- awaitAbsent (otherLogonIn account (logonToken second) (logonSession second) build) pause
+      closeSecond
+      lingers <- awaitAbsent (sessionListed (logonSession second)) pause
+      pure (Sessions remaining others lingers)
+
+-- | What the checks after a build came to, as the slot's logon ends: a slot
+-- whose build stands and whose session remains is recorded as waiting for it,
+-- in the pool, and a build is not trusted where that cannot be.
+settledEnding :: BuildUser -> Ending -> IO LogonEnding
+settledEnding user ending = case ending of
+  NothingLeft -> pure LogonEnded
+  BuildSessionRemains session -> do
+    listed <- sessionListed session
+    case listed of
+      Left reason -> pure (LogonUnsure (sessionLookupFailedMessage reason))
+      -- The session ended since the last asking: nothing holds it.
+      Right Nothing -> pure LogonEnded
+      Right (Just _) -> do
+        Moment since boot <- currentMoment
+        recorded <- recordWait (slotPool user) account (SlotWait session since boot)
+        pure (either (LogonUnsure . waitNotRecordedMessage account session) (const (LogonWaits session)) recorded)
+  Unanswered reason -> pure (LogonUnsure reason)
+  HeldByProcess session reason -> pure (LogonFound (sessionHeldMessage account session reason))
+  AnotherSession session -> pure (LogonFound (otherLogonAfterMessage account session))
+  SecondRemains session -> pure (LogonUnsure (secondSessionRemainsMessage account session))
+  where
+    account = memberUid (slotMember user)
+
+-- | The system's clock, in whole seconds since 1970, which a slot's wait is
+-- measured by since it must mean the same after a restart of the service.
+secondsNow :: IO Int64
+secondsNow = floor <$> getPOSIXTime
+
+currentMoment = do
+  now <- secondsNow
+  uptimeMilliseconds <- c_nn_slot_uptime_milliseconds
+  -- A thousandth of a 'Word64' fits an 'Int64'.
+  let uptimeSeconds = fromIntegral (uptimeMilliseconds `div` millisecondsPerSecond)
+  pure (Moment now (now - uptimeSeconds))
+  where
+    millisecondsPerSecond = 1000
 
 -- | Run an action given a way to close a token it holds, which closes it
 -- once however many times it is called, and once more after the action if
@@ -1361,12 +1484,12 @@ slotUserOf member logon lock pool = do
   ended <- newIORef Nothing
   pure (BuildUser member held (logonSid logon) (logonSession logon) lock pool handed ended)
 
--- | What a build fails with when a logon session of its account outlives the
--- build, given the account's SID and the session: the build's own, or the
--- second logon's that asked about the others.  The slot stays in the pool.
-sessionRemainsMessage :: Sid -> LogonSession -> Text
-sessionRemainsMessage account session =
-  "the logon session " <> sessionText session <> " of the build account " <> sidText account <> " was still listed " <> secondsWaited <> " after the build ended, so a process of the account or a copy of its token outlived the build; the slot stays in the pool, and the next build to take it sets it aside if the session is still listed"
+-- | What a slot is set aside for when a process of its account outlived the
+-- build and holds the build's own logon session, given the account's SID, the
+-- session and what the sweep found of the processes.
+sessionHeldMessage :: Sid -> LogonSession -> Text -> Text
+sessionHeldMessage account session found =
+  "the logon session " <> sessionText session <> " of the build account " <> sidText account <> " was still listed " <> secondsWaited <> " after the build ended, and a process of the account outlived the build: " <> found
 
 -- | What a slot is set aside for when its account has another logon
 -- session than the build's before the build starts, given the account's
@@ -1375,12 +1498,20 @@ otherLogonBeforeMessage :: Sid -> LogonSession -> Text
 otherLogonBeforeMessage account session =
   "the build account " <> sidText account <> " has the logon session " <> sessionText session <> " besides the build's before a build started in it, which the system still listed " <> secondsWaited <> " after the build account was logged on, so a process of the account outlived an earlier build or a restart of the service"
 
--- | What a build fails with when, the build's own session gone, the account
--- has a session besides the second logon's that asked, given the account's
--- SID and that session.  The slot is set aside.
+-- | What a build fails with when the account has a session besides the
+-- build's own and the second logon's that asked, given the account's SID and
+-- that session.  The slot is set aside.
 otherLogonAfterMessage :: Sid -> LogonSession -> Text
 otherLogonAfterMessage account session =
-  "the build account " <> sidText account <> " has the logon session " <> sessionText session <> " after the build's own ended, which the system still listed " <> secondsWaited <> " after, so a process that was started in a logon of its own, or a copy of that logon's token, outlived the build"
+  "the build account " <> sidText account <> " has the logon session " <> sessionText session <> " besides the build's own after the build ended, which the system still listed " <> secondsWaited <> " after, so a process that was started in a logon of its own, or a copy of that logon's token, outlived the build"
+
+-- | What a build fails with when the second logon's own session is still
+-- listed after its token was closed, given the account's SID and the
+-- session.  The slot stays in the pool, and the next build to take it finds
+-- the session among the account's other sessions.
+secondSessionRemainsMessage :: Sid -> LogonSession -> Text
+secondSessionRemainsMessage account session =
+  "the logon session " <> sessionText session <> " that asked about the sessions of the build account " <> sidText account <> " was still listed " <> secondsWaited <> " after its token was closed, so a copy of the token is held; the slot stays in the pool, and the next build to take it sets it aside if the session is still listed"
 
 -- | What a build fails with when the account cannot be logged on a second
 -- time to ask about its sessions, given why.
@@ -1422,7 +1553,7 @@ otherLogon user = do
   held <- readIORef (slotToken user)
   case held of
     Nothing -> pure (Left "the slot's logon has ended")
-    Just token -> otherLogonIn (memberUid (slotMember user)) token (slotSession user)
+    Just token -> otherLogonIn (memberUid (slotMember user)) token (slotSession user) (slotSession user)
 
 -- | Whether the logon session given is the account's, as the system tells it
 -- to a thread that impersonates the token given: the question about the
@@ -1437,19 +1568,30 @@ sessionOf (SlotToken handle) (LogonSession session) account = withCWString (T.un
       then Right . (/= 0) <$> peek ofOut
       else Left <$> failureReason failedOut code
 
+-- | What ending the processes of an account came to: how many it found
+-- running and ended, and why it could not end or list the rest, where it
+-- could not.
+data Swept = Swept !Word64 !(Maybe Text)
+
 -- | End every process of the account with the SID given that this process
 -- may end ('Nix.Builder.LogonSession.processSweepSeconds' at most), and say
--- which it could not, or 'Nothing' where it ended each that it found.
-endSlotProcesses :: Sid -> IO (Maybe Text)
+-- how many it ended and which it could not.
+endSlotProcesses :: Sid -> IO Swept
 endSlotProcesses account = withCWString (T.unpack (sidText account)) $ \cAccount ->
   alloca $ \endedOut -> alloca $ \pidOut -> alloca $ \failedOut -> do
     code <- c_nn_slot_end_processes cAccount (fromIntegral processSweepSeconds) endedOut pidOut failedOut
+    ended <- peek endedOut
     if code == 0
-      then pure Nothing
+      then pure (Swept ended Nothing)
       else do
         pid <- peek pidOut
         reason <- failureReason failedOut code
-        pure (Just (unendedMessage pid reason))
+        pure (Swept ended (Just (unendedMessage pid reason)))
+
+-- | What is said of the processes of a slot's account that were running and
+-- were ended, given how many.
+processesEndedMessage :: Word64 -> Text
+processesEndedMessage ended = "the service found " <> T.pack (show ended) <> " processes of the account running, and ended them"
 
 -- | What is said of the processes of a slot's account that could not all be
 -- ended, given the process that was the one, where one was, and why.
@@ -1459,11 +1601,12 @@ unendedMessage pid reason = "the processes of the build account could not all be
     which = if pid == 0 then "" else " (process " <> T.pack (show pid) <> ")"
 
 -- | 'otherLogon' for the logon whose token and session are given, for the
--- account with the SID given.
-otherLogonIn :: Sid -> SlotToken -> LogonSession -> IO (Either Text (Maybe LogonSession))
-otherLogonIn account (SlotToken handle) (LogonSession own) = withCWString (T.unpack (sidText account)) $ \cAccount ->
+-- account with the SID given, and besides a second session that is left out
+-- too, which a caller with none gives as the first.
+otherLogonIn :: Sid -> SlotToken -> LogonSession -> LogonSession -> IO (Either Text (Maybe LogonSession))
+otherLogonIn account (SlotToken handle) (LogonSession own) (LogonSession also) = withCWString (T.unpack (sidText account)) $ \cAccount ->
   alloca $ \foundOut -> alloca $ \otherOut -> alloca $ \failedOut -> do
-    code <- c_nn_slot_other_logon handle own cAccount foundOut otherOut failedOut
+    code <- c_nn_slot_other_logon handle own also cAccount foundOut otherOut failedOut
     if code == 0
       then do
         found <- peek foundOut
@@ -1580,11 +1723,29 @@ buildUsersRefusal users = case users of
       Right looked -> maybe (pure Nothing) (slotRefusal accounts (poolStoreDirectory pool) . fst) looked
 
 quarantineSlot user reason = uninterruptibleMask_ $ do
-  swept <- endSlotProcesses (memberUid (slotMember user))
-  let kept = maybe reason (\unended -> reason <> "; " <> unended) swept
-  written <- setSlotAside (slotPool user) (memberUid (slotMember user)) kept
+  kept <- endingProcesses account reason
+  written <- setSlotAside (slotPool user) account kept
   atomicModifyIORef' (slotEnded user) (const (Just (LogonAside kept), ()))
   pure written
+  where
+    account = memberUid (slotMember user)
+
+-- | Set the slot of the account with the SID given aside, in the pool's
+-- directory given, as 'quarantineSlot' does for a slot a build holds, which
+-- this is for one that is not held: every process of the account that this
+-- process may end is ended first, and the reason kept says which could not
+-- be.
+quarantineAccount :: FilePath -> Sid -> Text -> IO (Either Text ())
+quarantineAccount pool account reason = uninterruptibleMask_ (endingProcesses account reason >>= setSlotAside pool account)
+
+-- | End every process of the account with the SID given that this process
+-- may end ('endSlotProcesses'), and give the reason a slot is set aside
+-- for, with why the processes that could not be ended could not, if some
+-- could not.
+endingProcesses :: Sid -> Text -> IO Text
+endingProcesses account reason = do
+  Swept _ unended <- endSlotProcesses account
+  pure (maybe reason (\unfinished -> reason <> "; " <> unfinished) unended)
 
 handOverSlot user child = do
   held <- readIORef (slotToken user)
@@ -1708,8 +1869,11 @@ foreign import ccall safe "nn_build_slots.h nn_slot_logon"
 foreign import ccall safe "nn_build_slots.h nn_slot_session_present"
   c_nn_slot_session_present :: Word64 -> Ptr CInt -> Ptr CString -> IO ErrCode
 
+foreign import ccall unsafe "nn_build_slots.h nn_slot_uptime_milliseconds"
+  c_nn_slot_uptime_milliseconds :: IO Word64
+
 foreign import ccall safe "nn_build_slots.h nn_slot_other_logon"
-  c_nn_slot_other_logon :: Ptr () -> Word64 -> CWString -> Ptr CInt -> Ptr Word64 -> Ptr CString -> IO ErrCode
+  c_nn_slot_other_logon :: Ptr () -> Word64 -> Word64 -> CWString -> Ptr CInt -> Ptr Word64 -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_build_slots.h nn_slot_session_of"
   c_nn_slot_session_of :: Ptr () -> Word64 -> CWString -> Ptr CInt -> Ptr CString -> IO ErrCode
@@ -1834,7 +1998,9 @@ logOn _ _ = pure (Left unsupported)
 
 handOverSlot _ _ = pure (Left unsupported)
 
-endSlotLogon _ = pure (Right ())
+endSlotLogon _ = pure (Right SlotEnded)
+
+currentMoment = (\now -> Moment now now) . floor <$> getPOSIXTime
 
 duplicateToken _ _ = pure (Left unsupported)
 

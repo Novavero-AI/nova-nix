@@ -445,6 +445,7 @@ import Test.Push
   )
 import Test.Realise (testDepGraph, testRealise)
 import Test.SearchPath (testSearchPath, testSearchPathCLI, testSearchPathIO)
+import Test.SlotWait (testSlotWait)
 import Test.Store
   ( deepStagingChild,
     deepStagingChildFlag,
@@ -885,6 +886,7 @@ runSuite = do
           testBuildAccounts,
           testComLimit,
           testLogonSession,
+          testSlotWait,
           testDaemonBuilds,
           testDaemonAdds,
           testDaemonClient,

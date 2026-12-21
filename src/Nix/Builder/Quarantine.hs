@@ -17,26 +17,36 @@
 -- free slot.  The file's text says why.  While every slot is set aside a
 -- build fails with a message that says so, and does not wait.  A process
 -- the sweep cannot open is not one it can tell is the account's, and so is
--- not one a slot is set aside for.  The install gives the slots back as its
+-- not one a slot is set aside for by the sweep; the session it keeps listed
+-- is what holds its slot out of use, as below.  The install gives the slots
+-- back as its
 -- handover walks the pool's directory (@handStore@ of "Nix.Store.Access",
 -- given the plan of @checkHandoverGivingBack@), and so does removing a file by
 -- hand.
 --
 -- A slot is also set aside for its logon sessions
--- ("Nix.Builder.LogonSession"): when, once a build ended and its own session
--- is gone, the account is logged on once more and has a session besides that
+-- ("Nix.Builder.LogonSession"): when, once a build ended, the account is
+-- logged on once more and has a session besides the build's own and that
 -- logon's, which says that a process the build started in a logon of its own,
--- or a copy of a token, outlived the build; and when the account has a
--- session besides the one it was just logged on for, before a build started
--- in it, which says that a process outlived an earlier build or a restart of
--- the service, and the build goes on to the next free slot.  A build's own
--- session still listed some seconds after it ended fails the build and
--- leaves the slot in the pool, for the second of these checks to settle in
--- the next build that takes it.  The sessions are
--- asked about on every path a build can end by, a build that threw or was
--- stopped included, and a build that fails for them fails before anything it
--- wrote is registered, so the access a lingering process kept is not the
--- access to a registered output.
+-- or a copy of a token, outlived the build; when the build's own session is
+-- still listed some seconds after it ended and a process of the account that
+-- the service can open is running; and when the account has a session
+-- besides the one it was just logged on for, before a build started in it,
+-- which says that a process outlived an earlier build or a restart of the
+-- service, and the build goes on to the next free slot.  A build's own
+-- session still listed some seconds after it ended, with no such process,
+-- sets nothing aside at once: the build stands, its outputs are registered
+-- from a copy no process of the account has open, and the slot waits for the
+-- session ("Nix.Builder.SlotWait"), which sets the slot aside only if the
+-- system still lists it long after, and then ends the processes of the
+-- account that the service can open.  A process that hides from the sweep,
+-- by shutting the service out of its own access list, is not found and not
+-- ended: it keeps its session listed, so the slot takes no build until the
+-- session ends and is set aside at the limit.  The sessions are asked about
+-- on every path a build can end by, a build that threw or was stopped
+-- included, and a build that fails for them fails before anything it wrote
+-- is registered, so the access a lingering process kept is not the access to
+-- a registered output.
 --
 -- Setting a slot aside is the check that finds what a build left, and not
 -- what keeps a build from leaving anything.  A build's processes can start

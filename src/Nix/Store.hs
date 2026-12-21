@@ -68,6 +68,8 @@ module Nix.Store
     materializeEvalStoreWrites,
     replaceWithCopy,
     freshCopyPath,
+    replaceWithPrivateCopy,
+    createStagingDirectory,
     rewriteBytes,
     rewriteStoreHashes,
     scanReferences,
@@ -138,7 +140,7 @@ module Nix.Store
   )
 where
 
-import Control.Exception (IOException, bracket, catch, onException, throwIO, try, tryJust)
+import Control.Exception (IOException, bracket, catch, displayException, onException, throwIO, try, tryJust)
 import Control.Monad (foldM, guard, unless, when)
 import Data.Bool (bool)
 import qualified Data.ByteString as BS
@@ -162,6 +164,7 @@ import Nix.Hash (FileIngestionMethod (..), fixedOutputReferences, makeFixedOutpu
 import Nix.HostPath (asciiPath)
 import Nix.Key (SecretKey, addSignatures)
 import Nix.Logger (Level (..), Logger, logTextAt)
+import Nix.Store.Access (NamePrefix (..), createPrivateDirectory)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), pathCaseHack, trySetCaseSensitiveDir, volumeCaseHack)
 import Nix.Store.DB
 import Nix.Store.EntryName (checkEntryName, entryNamePath, hostNameRules, linkTargetPath, shownBytes)
@@ -174,7 +177,7 @@ import Nix.Store.Metadata (canonicalizeMetadata)
 import Nix.Store.Optimise (registerAdded)
 import Nix.Store.Path
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode, createSymlinkOfKind)
-import Nix.Store.Tree (clearTree, occupied, ownedTree, placeFile, removeTree)
+import Nix.Store.Tree (clearTree, moveTree, occupied, ownedTree, placeFile, removeTree)
 import Nix.Store.Upstream
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
@@ -207,7 +210,8 @@ import System.Posix.IO (OpenFileFlags (..), OpenMode (..), closeFd, defaultFileF
 import qualified System.Posix.IO.ByteString as PosixBytes
 import System.Posix.Types (Fd)
 #else
-import Nix.Store.NodeTree (rewriteNodeFile, rewriteNodeTree)
+import Nix.Store.NodeTree (CopiedLink (..), copyNodeTree, rewriteNodeFile, rewriteNodeTree)
+import Nix.Store.Symlink (createSymlinkAs)
 #endif
 
 -- | Give the process upstream's file-creation mask, 0022, as every
@@ -559,6 +563,82 @@ replaceWithCopy path = do
 -- | Where 'replaceWithCopy' copies a node, upstream's name beside it.
 freshCopyPath :: FilePath -> FilePath
 freshCopyPath path = path <> ".tmp"
+
+-- | Make a directory in the store to write what is to be moved to a path
+-- in, open to the user nova-nix runs as alone, under a name nothing else
+-- has.  The name is upstream's prefix for the directories its store stages
+-- a path in and a random number, and is no store path's, so a collection
+-- sweeps one a stopped process left.
+createStagingDirectory :: StoreDir -> IO FilePath
+createStagingDirectory dir = createPrivateDirectory (unStoreDir dir) (NamePrefix "tmp-")
+
+-- | Replace the tree at the path with a copy that no process that held a
+-- node of it open can reach, for a build whose account may still have a
+-- process the service did not find.  The copy is made in a staging
+-- directory ('createStagingDirectory') that no build account can create in
+-- or open, every node of it new and made with the access list the staging
+-- directory passes down, which grants no build account anything, so nothing
+-- a process holds names a node of the copy and nothing a build account may
+-- do reaches one.  The original is then removed, and the copy moved to its
+-- name and its links made there, each of the kind of the link it copies and
+-- with no look at where it leads.  A node of a build account made at the
+-- path in between is never merged into the copy: the move replaces a file
+-- by a file and an empty directory by a directory, and fails for any other
+-- node it was measured against
+-- ('Nix.Store.Tree.moveTree'), which fails the build, so what is registered
+-- is the copy or nothing.  The staging directory is removed however this
+-- ends.
+--
+-- On Windows the original is read through the handles of its nodes
+-- (@Nix.Store.NodeTree.copyNodeTree@) and by no path past its root: each
+-- node is opened as itself relative to the directory that lists it, so a
+-- process that holds a directory of the tree open cannot make a junction of
+-- it, or put one where it was, to lead the copy through to what the service
+-- may read and the build account may not.  Each node is judged through the
+-- handle it is read through, and a node the service does not own, or whose
+-- access list is not the one a registered path's node is given, fails the
+-- copy, naming it: it was made, or its list was changed, after the output
+-- was made canonical.  A file's bytes are read through its own handle and
+-- its executable mark is read from its own stream, a directory is made with
+-- the case sensitivity of the one it copies, and a link is copied as a link
+-- of the kind the link node says, its target read through its handle.  On
+-- POSIX a build's processes all end with it
+-- (@Nix.Builder.BuildUser.endSlotLogon@ answers that they did), so no build
+-- asks for a copy and nothing holds the tree open; the tree is copied by
+-- path ('copyPathInto'), which only a test runs.
+--
+-- 'Left' is why the tree could not be copied or replaced: what was removed
+-- of it stays removed.
+replaceWithPrivateCopy :: Store -> FilePath -> IO (Either Text ())
+replaceWithPrivateCopy store path = replacing `catch` refusal
+  where
+    refusal :: IOException -> IO (Either Text ())
+    refusal failure = pure (Left (T.pack (displayException failure)))
+    -- The name of the copy in its staging directory.
+    copyName = "x"
+    replacing = bracket (createStagingDirectory (stDir store)) removeTree copiedAt
+#if defined(mingw32_HOST_OS)
+    copiedAt staging = do
+      links <- copyNodeTree path staging copyName
+      removeTree path
+      -- A root that is a link leaves nothing in the staging directory to
+      -- move.
+      unless (any (null . copiedLinkBelow) links) (moveTree (staging </> copyName) path)
+      root <- OP.encodeFS path
+      makeLinks root links
+    makeLinks _ [] = pure (Right ())
+    makeLinks root (link : rest) = makeLink root link >>= either (pure . Left) (const (makeLinks root rest))
+    makeLink root (CopiedLink below kind target) = do
+      names <- traverse OP.encodeFS below
+      createSymlinkAs kind (placedUnder root (foldl' entryPlace UnpackRoot names)) =<< OP.encodeFS target
+#else
+    copiedAt staging = do
+      let copy = staging </> copyName
+      copyPathInto path copy
+      removeTree path
+      moveTree copy path
+      pure (Right ())
+#endif
 
 -- | Point a symlink somewhere else.  'removeTree' removes a file link or a
 -- directory link alike, which differ on Windows.

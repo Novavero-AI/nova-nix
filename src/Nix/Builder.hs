@@ -184,11 +184,12 @@ import Data.Text.Encoding.Error (lenientDecode)
 import Data.Word (Word32, Word64)
 import qualified Network.HTTP.Client as HTTP
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, removeBuildDir, sandboxedBuildDir, withBuildDir, workDirIn)
-import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), ProcessPrivilege (CanStartAsAccount), buGid, buUid, buildUserSid, buildUserSlot, endSlotLogon, fixedOutputUsers, giveBuildDirToBuildUser, giveToBuildUser, handOverSlot, invokingUserIds, killBuildUser, openStoreToBuildUsers, processPrivilege, quarantineSlot, runAsBuildUser, runAsInvoker, signalDescription, withBuildUser, worldWritableAncestor, worldWritableMessage)
+import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), ProcessPrivilege (CanStartAsAccount), SlotEnd (..), buGid, buUid, buildUserSid, buildUserSlot, endSlotLogon, fixedOutputUsers, giveBuildDirToBuildUser, giveToBuildUser, handOverSlot, invokingUserIds, killBuildUser, openStoreToBuildUsers, processPrivilege, quarantineSlot, runAsBuildUser, runAsInvoker, signalDescription, withBuildUser, worldWritableAncestor, worldWritableMessage)
 import Nix.Builder.Buildenv (buildenvLabel, builtinBuildenvBuilder, runBuiltinBuildenv)
 import Nix.Builder.Fetchzip (attrIsTrue, builtinFetchzipBuilder, rootFor, rootedTree, unpackFailure)
 import Nix.Builder.Job (awaitBuilderExit, dieOnUnhandledException, endJob, reapJob, withJobEnd)
 import Nix.Builder.Log (BuilderEnd (..), childErrorStatus, defaultLogLines, errorOutput, execFailureOutput, logOutput, messageArgument, openLogPipe, streamBuildLog, withLogTail)
+import Nix.Builder.LogonSession (slotWaitsMessage)
 import Nix.Builder.Protection (NewPrivileges (..), Protections (..), SyscallFilter (..), hostPersonalityFor)
 import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network (..), NetworkNamespace (..), PastaHost (..), PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), SetupStage (..), TunDevice (..), Unavailability (..), WindowsPlan (..), backendFallback, buildNetwork, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, networkNamespace, renderDarwinPlan, renderPlan, renderWindowsPlan, resolvConfPath, rootRefusal, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, slotBuildRefusal, stopsBuilder, unavailableMessage, windowsHelperOutcome)
 import Nix.Builder.Sandbox.Spawn (HelperRun (..), bytesFilePath, filePathBytes, processIsRoot, profileFilters, resolvedPath, runHelperWith, sandboxAvailability, sealChroot, warnFallback, withChroot)
@@ -210,8 +211,8 @@ import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Level (LevelError),
 import Nix.Push (narHashMatches)
 import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome (..), DifferingRebuild (..), EnsureFailure (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), PathEnsured (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noOutputsMessage, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, refusedBuildMessage, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
 import Nix.ReferenceOrder (ReferenceCycle (..), orderByReferences)
-import Nix.Store (ArchiveEnd (..), AutoOptimise (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), RegistrationTime (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, narParseRefusal, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, signRegistration, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
-import Nix.Store.Access (checkServiceBinary)
+import Nix.Store (ArchiveEnd (..), AutoOptimise (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), RegistrationTime (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, narParseRefusal, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, replaceWithCopy, replaceWithPrivateCopy, rewriteBytes, rewriteStoreHashes, scanReferences, signRegistration, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
+import Nix.Store.Access (Sid, checkServiceBinary)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Inputs (newInputClosure)
 import Nix.Store.Metadata (OutputOwner (..), canonicalizeOutput, isPlainFile, ownedByAnother, writableByOthers)
@@ -991,13 +992,30 @@ type Commit = IO () -> IO ()
 -- at that path in the chroot, where it stays until it is registered;
 -- whether the builder left an output writable by its group or anyone else
 -- ('writableByOthers'), read for a Linux sandboxed build before the
--- chroot's seal changes the mode ('sealChroot'); and whom every node of an
--- output must belong to, the user the builder ran as.
+-- chroot's seal changes the mode ('sealChroot'); whom every node of an
+-- output must belong to, the user the builder ran as; and whether the
+-- outputs are read where they are or from a copy ('OutputReading').
 data Written = Written
   { writtenPath :: OutputPlan -> FilePath,
     writtenOpen :: OutputPlan -> IO Bool,
-    writtenOwner :: !OutputOwner
+    writtenOwner :: !OutputOwner,
+    writtenReading :: !OutputReading
   }
+
+-- | How the outputs a builder wrote are read once it has ended.
+data OutputReading
+  = -- | Where the builder wrote them: no process that held a node of one
+    -- open can still be running.
+    ReadInPlace
+  | -- | From a copy of each, made as soon as the output has been checked
+    -- and made canonical, which reads no file, and before anything else
+    -- reads it ('replaceWithPrivateCopy'), for a build whose account has a
+    -- logon session the system still lists and may therefore still have a
+    -- process the service did not find, which may hold a node of an output
+    -- open and write through it after it is registered, or change what a
+    -- read by a path of the output reaches.
+    ReadFromCopy
+  deriving (Eq, Show)
 
 -- | Whom a build's builder runs as.
 data BuilderIdentity
@@ -1571,7 +1589,7 @@ runPlannedBuild config context drv run identity buildDir plans kept finish = do
                 writeIORef committed True
               Left _ -> clearScratch
             pure finished
-      inStore = Written scratchDir (writableByOthers OwnedByInvoker . scratchDir) OwnedByInvoker
+      inStore = Written scratchDir (writableByOthers OwnedByInvoker . scratchDir) OwnedByInvoker ReadInPlace
   ( do
       -- 5. Run the builder.  A builtin builder runs in this process and
       --    writes the outputs where they are on disk; a spawned one runs
@@ -1757,7 +1775,7 @@ runSpawnedBuilder config context drv identity placement buildDir plans continue 
         writeBuilderFiles identity invocation
         protections <- protectionsFor config drv
         ran <- endingBuildUser identity (runBuilderAs (buildLogger context) (bcTimeouts config) protections identity invocation)
-        traverse (\() -> continue (Written (scratchPathOf config) (writableByOthers (outputOwnerOf identity) . scratchPathOf config) (outputOwnerOf identity))) ran
+        traverse (\() -> continue (Written (scratchPathOf config) (writableByOthers (outputOwnerOf identity) . scratchPathOf config) (outputOwnerOf identity) ReadInPlace)) ran
 
 -- | What a derivation's builder is held to on this machine besides its
 -- sandbox.
@@ -1885,7 +1903,7 @@ runSandboxedBuild config context drv identity outerBuildDir plans helper network
                     sealed <- sealChroot root (unStoreDir (bcStoreDir config))
                     case sealed of
                       Left reason -> pure (Left (BuilderSandboxFailed reason))
-                      Right open -> Right <$> continue (Written (\p -> root <> scratchPathOf config p) (pure . (`Set.member` open) . takeFileName . scratchPathOf config) (outputOwnerOf identity))
+                      Right open -> Right <$> continue (Written (\p -> root <> scratchPathOf config p) (pure . (`Set.member` open) . takeFileName . scratchPathOf config) (outputOwnerOf identity) ReadInPlace)
       pure (either (Left . BuilderSandboxFailed) id chrooted)
   where
     sandbox = bcSandbox config
@@ -2016,10 +2034,12 @@ runDarwinSandboxedBuild config context drv identity buildDir plans helper networ
       plan = DarwinPlan realBuild profile buildUser (darwinParameters realBuild tmpDir (doLocalNetworking options)) (map TE.encodeUtf8 environment)
   liftIO (writeBuilderFiles identity invocation)
   ExceptT (endingBuildUser identity (runSandboxedBuilder (buildLogger context) (bcTimeouts config) helper (renderDarwinPlan plan) (helperOutcome DarwinStageExec darwinStageName . darwinSetupFailureMessage plan) invocation))
-  liftIO (continue (Written (scratchPathOf config) (writableByOthers (outputOwnerOf identity) . scratchPathOf config) (outputOwnerOf identity)))
+  liftIO (continue (Written (scratchPathOf config) (writableByOthers (outputOwnerOf identity) . scratchPathOf config) (outputOwnerOf identity) ReadInPlace))
 
 -- | Run a builder as a build slot's account through the helper's Windows
--- backend, then @continue@ with each output where the builder wrote it.
+-- backend, then @continue@ with each output, read where the builder wrote
+-- it or, where the slot waits for its session, from a copy
+-- ('OutputReading').
 -- The builder works in the build directory, which was given to the slot
 -- ('giveBuildDirToBuildUser'), and its environment is an unsandboxed
 -- Windows builder's, its temporary directories the build directory.  Its
@@ -2030,12 +2050,15 @@ runDarwinSandboxedBuild config context drv identity buildDir plans helper networ
 -- build with its reason ('windowsHelperOutcome'), a program that cannot be
 -- executed included.  Once the helper has ended the slot's logon is ended
 -- ('endSlotLogon'), before anything the builder wrote is registered: a
--- build whose logon session outlives it, because a process of the account
--- or a copy of its token outlived the build, fails, and so does one whose
--- account has another logon session.  A slot with another session is set
--- aside when it is released, which also does so for a build that did not
--- get so far, because it threw or was stopped ('withBuildUser'); one whose
--- own session lingers stays in the pool.
+-- build whose logon session is held by a process of the account that
+-- outlived the build fails, and so does one whose account has another logon
+-- session.  A slot with a process or another session is set aside when it
+-- is released, which also does so for a build that did not get so far,
+-- because it threw or was stopped ('withBuildUser').  A build whose own
+-- session is still listed with no process of the account that the service
+-- can open running stands, says so in its log, registers each output from a
+-- copy no process of the account has open ('ReadFromCopy'), and its slot
+-- waits for the session.
 runWindowsSandboxedBuild :: BuildConfig -> BuildContext -> Derivation -> BuilderIdentity -> FilePath -> [OutputPlan] -> FilePath -> (Written -> IO r) -> IO (Either BuilderFailure r)
 runWindowsSandboxedBuild config context drv identity buildDir plans helper continue = runExceptT $ do
   user <- maybe (throwError (BuilderSandboxFailed noSlotMessage)) pure (buildUserOf identity)
@@ -2059,9 +2082,10 @@ runWindowsSandboxedBuild config context drv identity buildDir plans helper conti
   liftIO (writeBuilderFiles identity invocation)
   ran <- liftIO (endingBuildUser identity (runSandboxedBuilderWith (buildLogger context) (bcTimeouts config) helper planFor (windowsHelperOutcome buildBytes) invocation))
   ended <- liftIO (endLogonAfter user ran)
+  liftIO (sayWhenSlotWaits (buildLogger context) slot ended)
   liftIO (setAsideIfProcessesRemain (buildLogger context) user ran)
   liftEither (withLogonEnd ran ended)
-  liftIO (continue (Written (scratchPathOf config) (writableByOthers (outputOwnerOf identity) . scratchPathOf config) (outputOwnerOf identity)))
+  liftIO (continue (Written (scratchPathOf config) (writableByOthers (outputOwnerOf identity) . scratchPathOf config) (outputOwnerOf identity) (readingAfter ended)))
   where
     noSlotMessage = "a build in the Windows sandbox needs a build slot, and none was taken"
 
@@ -2081,17 +2105,35 @@ setAsideIfProcessesRemain logger user ran = case ran of
 -- slot for them: they hold the logon's session, so a wait for it would
 -- end the same way, and the slot is set aside for them.  The token is
 -- closed when the slot is released either way.
-endLogonAfter :: BuildUser -> Either BuilderFailure a -> IO (Either Text ())
+endLogonAfter :: BuildUser -> Either BuilderFailure a -> IO (Either Text SlotEnd)
 endLogonAfter user ran = case ran of
-  Left (BuilderNotEnded _) -> pure (Right ())
-  Left (BuilderSlotRefused _) -> pure (Right ())
+  Left (BuilderNotEnded _) -> pure (Right SlotEnded)
+  Left (BuilderSlotRefused _) -> pure (Right SlotEnded)
   _ -> endSlotLogon user
 
+-- | Say in the build's log that the slot waits for a logon session, given
+-- the slot's account, where the logon ended so ('SlotWaits'): the build
+-- stands, and the pool passes over the slot until Windows ends the session.
+sayWhenSlotWaits :: Logger -> Sid -> Either Text SlotEnd -> IO ()
+sayWhenSlotWaits logger account ended = case ended of
+  Right (SlotWaits session) -> logMessage logger (slotWaitsMessage account session)
+  _ -> pure ()
+
+-- | How a build's outputs are read given whether its slot's logon ended: from
+-- a copy where the system still lists its session ('SlotWaits'), since a
+-- process of the account that the service could not open, and so did not
+-- find, may hold an output open, and where it is gone as the builder left
+-- them.
+readingAfter :: Either Text SlotEnd -> OutputReading
+readingAfter ended = case ended of
+  Right (SlotWaits _) -> ReadFromCopy
+  _ -> ReadInPlace
+
 -- | The builder step's outcome given whether the slot's logon ended
--- ('endSlotLogon'): a build that ran to the end whose logon session
--- remains fails, as one whose processes remain does, and one that failed
--- already fails as it did.
-withLogonEnd :: Either BuilderFailure a -> Either Text () -> Either BuilderFailure a
+-- ('endSlotLogon'): a build that ran to the end whose logon session was
+-- held by a process of the account fails, as one whose processes remain
+-- does, and one that failed already fails as it did.
+withLogonEnd :: Either BuilderFailure a -> Either Text SlotEnd -> Either BuilderFailure a
 withLogonEnd ran ended = case (ran, ended) of
   (Right _, Left reason) -> Left (BuilderNotEnded reason)
   _ -> ran
@@ -3531,7 +3573,7 @@ compareOutputs failedBuilds keyFiles store drv drvPath registrations inputPaths 
     rebuilt plan = do
       outDir <- writtenOutput (writtenPath written plan)
       open <- liftIO (writtenOpen written plan)
-      scanned <- preparedOutput scan (opOutput plan) outDir open (writtenOwner written)
+      scanned <- preparedOutput store (writtenReading written) scan (opOutput plan) outDir open (writtenOwner written)
       pure (opName plan, (scanned, Map.lookup (opName plan) registrations))
 
 -- | Order scanned outputs so that each follows the siblings it references
@@ -3640,7 +3682,7 @@ scanOutput store scan written plan = do
       then pure AlreadyRegistered
       else do
         open <- liftIO (writtenOpen written plan)
-        NeedsRegistering <$> preparedOutput scan (opOutput plan) outDir open (writtenOwner written)
+        NeedsRegistering <$> preparedOutput store (writtenReading written) scan (opOutput plan) outDir open (writtenOwner written)
   pure (opName plan, scanned)
 
 -- | An output the builder wrote, made ready where it is to be placed or
@@ -3652,32 +3694,55 @@ scanOutput store scan written plan = do
 -- nothing in it is setuid or writable by another user, before it is read or
 -- changed; a fixed output is replaced with
 -- a fresh copy of itself, made canonical again, so a descriptor the builder
--- passed out names an inode that is not registered; a fixed output under a
--- flat hash that is not a regular file its owner may not execute is
+-- passed out names an inode that is not registered; so is every output of a
+-- build whose account may still have a process that holds one open
+-- ('ReadFromCopy'), by a copy no build account can reach, which is read
+-- through the handles of the output's nodes; a fixed output
+-- under a flat hash that is not a regular file its owner may not execute is
 -- refused ('flatOutputRefusal'), as upstream refuses one before it hashes
--- the output or signs it (@newInfoFromCA@ in @registerOutputs@,
--- derivation-builder-impl.cc at 2.36.0); and its hashes are rewritten and
+-- the output or signs it; and its hashes are rewritten and
 -- its references scanned ('scanBuilt').  Whether others could
 -- write the output is read from what the builder left, before a Linux
 -- sandboxed build's seal changed its mode.  Its chroot is closed to
 -- other users before this ('Nix.Builder.Sandbox.Spawn.sealChroot'); a process
 -- of the same user can still change an output while it is read.
-preparedOutput :: OutputScan -> DerivationOutput -> FilePath -> Bool -> OutputOwner -> ExceptT Text IO BuiltOutput
-preparedOutput scan output outDir open owner = do
+preparedOutput :: Store -> OutputReading -> OutputScan -> DerivationOutput -> FilePath -> Bool -> OutputOwner -> ExceptT Text IO BuiltOutput
+preparedOutput store reading scan output outDir open owner = do
   foreignRoot <- liftIO (ownedByAnother owner outDir)
   when (open || foreignRoot) (throwError ("suspicious ownership or permission on '" <> T.pack outDir <> "' for output '" <> doName output <> "'; rejecting this build output"))
   othersNode <- liftIO (canonicalizeOutput owner outDir)
   for_ othersNode (\node -> throwError ("invalid ownership on file '" <> T.pack node <> "'"))
-  -- The copy is made canonical in its turn, and it is the copy that is
-  -- read: its inodes are new, so no descriptor another user holds
-  -- reaches what is scanned, hashed and moved into the store.
-  unless (T.null (doHashAlgo output)) (liftIO (replaceWithCopy outDir *> canonicalizeMetadata outDir))
+  -- The checks above read no file: they judge each node's owner and
+  -- access list through its handle, which they can only do while the nodes
+  -- are the build's, since the copy is the service's own.  The copy is made
+  -- next, through handles, and nothing below reads the output but the copy:
+  -- its metadata is made canonical, and it is the copy that is checked for a
+  -- flat file, rewritten, scanned for references, hashed and moved into the
+  -- store.  Its nodes are new, so no descriptor another user holds reaches
+  -- them, and none is a node a build account may write.
+  case reading of
+    ReadFromCopy -> do
+      copied <- liftIO (replaceWithPrivateCopy store outDir)
+      either (throwError . privateCopyRefusal output) pure copied
+      liftIO (logMessage (stLogger store) (privateCopyMessage output) *> canonicalizeMetadata outDir)
+    ReadInPlace -> unless (T.null (doHashAlgo output)) (liftIO (replaceWithCopy outDir *> canonicalizeMetadata outDir))
   when (flatFixed output) $ do
     plain <- liftIO (isPlainFile outDir)
     unless plain (throwError (flatOutputRefusal outDir))
   liftIO (scanBuilt scan output outDir)
   where
     flatFixed out = not (T.null (doHashAlgo out)) && not (fst (splitHashMode (doHashAlgo out)))
+
+-- | What the build's log says of an output registered from a copy no
+-- process of the build account can have open ('ReadFromCopy').
+privateCopyMessage :: DerivationOutput -> Text
+privateCopyMessage output = "the output '" <> doName output <> "' is registered from a copy, which no process of the build account has open"
+
+-- | Why a build fails when an output cannot be replaced with a copy no
+-- process of the build account can have open ('ReadFromCopy'), given the
+-- output and why.
+privateCopyRefusal :: DerivationOutput -> Text -> Text
+privateCopyRefusal output reason = "cannot replace the output '" <> doName output <> "' with a copy no process of the build account has open: " <> reason
 
 -- | Rewrite scratch hashes in an output the builder wrote, then scan it
 -- for references to the input closure and this derivation's outputs.

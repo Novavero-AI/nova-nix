@@ -894,6 +894,60 @@ unsigned long nova_test_start_as(void *token, const wchar_t *command, unsigned l
     return error;
 }
 
+/* Start COMMAND as a process of the logon session the process PID is in,
+ * outside that process's job, as one it started with a copy of its own
+ * token would be: the primary token of PID is duplicated and the command
+ * started with the copy.  *STARTED gets the new process's ID. */
+unsigned long nova_test_start_as_process_of(unsigned long pid, const wchar_t *command, unsigned long *started)
+{
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    HANDLE token = NULL;
+    HANDLE primary = NULL;
+    unsigned long error = 0;
+
+    *started = 0;
+    if (process == NULL)
+        return GetLastError();
+    if (!OpenProcessToken(process, TOKEN_DUPLICATE | TOKEN_QUERY, &token))
+        error = GetLastError();
+    else if (!DuplicateTokenEx(token, MAXIMUM_ALLOWED, NULL, SecurityImpersonation, TokenPrimary, &primary))
+        error = GetLastError();
+    else
+        error = nova_test_start_as(primary, command, started);
+    if (primary != NULL)
+        CloseHandle(primary);
+    if (token != NULL)
+        CloseHandle(token);
+    CloseHandle(process);
+    return error;
+}
+
+/* Open the file PATH for writing, sharing it for reading, writing and
+ * deletion, and keep the handle open until this process ends: *HELD gets
+ * it.  The write handle a process keeps to a file it was handed. */
+unsigned long nova_test_open_for_writing(const wchar_t *path, void **held)
+{
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    *held = NULL;
+    if (file == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    *held = file;
+    return 0;
+}
+
+/* Write the LENGTH bytes at BYTES at the start of the file the handle HELD
+ * is open on. */
+unsigned long nova_test_write_through(void *held, const char *bytes, unsigned long length)
+{
+    DWORD written = 0;
+    if (SetFilePointer((HANDLE)held, 0, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER && GetLastError() != NO_ERROR)
+        return GetLastError();
+    if (!WriteFile((HANDLE)held, bytes, length, &written, NULL))
+        return GetLastError();
+    return written == length ? 0 : ERROR_WRITE_FAULT;
+}
+
 /* What this process may do to each process running as the account whose
  * SID's string SID_TEXT is: entries of its program's name and what opening
  * it to end it and to wait on it answer, NAME:TERMINATE:SYNCHRONIZE, each
@@ -2720,6 +2774,37 @@ unsigned long nova_test_junction(const wchar_t *link, const wchar_t *target)
     return error;
 }
 
+/* The tag of the reparse point the node at PATH is, as the system lists it
+ * without following it, into *TAG, and 0 for a node that is none. */
+unsigned long nova_test_reparse_tag(const wchar_t *path, unsigned long *tag)
+{
+    WIN32_FIND_DATAW found;
+    HANDLE listing = FindFirstFileW(path, &found);
+
+    *tag = 0;
+    if (listing == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    FindClose(listing);
+    if ((found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        *tag = found.dwReserved0;
+    return 0;
+}
+
+/* The attributes the system lists for the node at PATH without following
+ * it, into *ATTRIBUTES. */
+unsigned long nova_test_node_attributes(const wchar_t *path, unsigned long *attributes)
+{
+    WIN32_FIND_DATAW found;
+    HANDLE listing = FindFirstFileW(path, &found);
+
+    *attributes = 0;
+    if (listing == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    FindClose(listing);
+    *attributes = found.dwFileAttributes;
+    return 0;
+}
+
 /* Delete the node at PATH, a file or a directory, which nn_node_open_access
  * opens for ACCESS, by nn_node_delete_plain. */
 static unsigned long delete_plain_once(const wchar_t *path, unsigned long access)
@@ -3185,6 +3270,29 @@ unsigned long nova_test_start_as(void *token, const wchar_t *command, unsigned l
     return NOT_ON_WINDOWS;
 }
 
+unsigned long nova_test_start_as_process_of(unsigned long pid, const wchar_t *command, unsigned long *started)
+{
+    (void)pid;
+    (void)command;
+    *started = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_open_for_writing(const wchar_t *path, void **held)
+{
+    (void)path;
+    *held = NULL;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_write_through(void *held, const char *bytes, unsigned long length)
+{
+    (void)held;
+    (void)bytes;
+    (void)length;
+    return NOT_ON_WINDOWS;
+}
+
 unsigned long nova_test_directory_with_sddl(const wchar_t *path, const wchar_t *sddl)
 {
     (void)path;
@@ -3485,6 +3593,20 @@ unsigned long nova_test_junction(const wchar_t *link, const wchar_t *target)
 {
     (void)link;
     (void)target;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_reparse_tag(const wchar_t *path, unsigned long *tag)
+{
+    (void)path;
+    *tag = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_node_attributes(const wchar_t *path, unsigned long *attributes)
+{
+    (void)path;
+    *attributes = 0;
     return NOT_ON_WINDOWS;
 }
 
