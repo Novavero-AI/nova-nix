@@ -67,9 +67,13 @@ module Nix.Store.Node
     nodeBytes,
     nodeContents,
     isLinkNode,
+    nodeLinkTarget,
+    nodeHasStream,
+    nodeCaseSensitivity,
 
     -- * Changing a node
     setNodeSecurity,
+    setNodeCaseSensitivity,
     ReadOnlyAttribute (..),
     setNodeReadOnly,
     setNodeWriteTime,
@@ -81,6 +85,8 @@ module Nix.Store.Node
     linkNode,
     KeptStream (..),
     stripNode,
+    nodeMakeStream,
+    copyNodeData,
 
     -- * Errors and rights
     NodeFailure,
@@ -125,6 +131,7 @@ import Foreign.Marshal.Array (peekArray)
 import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (Ptr, castPtr, nullPtr, plusPtr)
 import Foreign.Storable (peek, peekByteOff)
+import Nix.Store.CaseSensitive (CaseSensitivity (..))
 import Nix.Store.TreeWalk (attributeDirectory, heldOpenOfStatus, posixSemanticsUnsupported)
 import Nix.Store.Win32Path (win32FilePath)
 import System.IO.Error (ioeSetFileName, modifyIOError)
@@ -271,6 +278,24 @@ foreign import ccall safe "nn_winfs.h nn_node_read_into"
 
 foreign import ccall safe "nn_winfs.h nn_node_write"
   c_nn_node_write :: HANDLE -> Ptr () -> CULLong -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_winfs.h nn_node_copy_data"
+  c_nn_node_copy_data :: HANDLE -> HANDLE -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_winfs.h nn_node_reparse_target"
+  c_nn_node_reparse_target :: HANDLE -> Ptr (Ptr CWchar) -> Ptr CULong -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_winfs.h nn_node_has_stream"
+  c_nn_node_has_stream :: HANDLE -> CWString -> Ptr CInt -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_winfs.h nn_node_make_stream"
+  c_nn_node_make_stream :: HANDLE -> CWString -> Ptr () -> CULLong -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_winfs.h nn_node_case_sensitive"
+  c_nn_node_case_sensitive :: HANDLE -> Ptr CInt -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_winfs.h nn_node_set_case_sensitive"
+  c_nn_node_set_case_sensitive :: HANDLE -> CInt -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_winfs.h nn_node_set_read_only"
   c_nn_node_set_read_only :: HANDLE -> CInt -> Ptr CString -> IO ErrCode
@@ -648,6 +673,38 @@ isLinkNode path (Node handle) = alloca $ \linkOut -> do
   nodeCall path "nn_node_is_link" (c_nn_node_is_link handle linkOut)
   (/= 0) <$> peek linkOut
 
+-- | Where the link a node is leads, as the link says it, read from the
+-- node's reparse data through its handle: the substitute name of a
+-- symbolic link or of a junction, without the NT path prefix the system
+-- gives an absolute target.  A node that is another kind of reparse point
+-- has no target and fails, naming the node.
+nodeLinkTarget :: FilePath -> Node -> IO FilePath
+nodeLinkTarget path (Node handle) = alloca $ \targetOut -> alloca $ \charsOut -> do
+  nodeCall path "nn_node_reparse_target" (c_nn_node_reparse_target handle targetOut charsOut)
+  bracket (peek targetOut) (void . localFree) $ \target -> do
+    chars <- peek charsOut
+    peekCWStringLen (target, fromIntegral chars)
+
+-- | Whether the file a node is has the named stream of data given (the
+-- name alone, with no colon), found through the node's handle.  A file
+-- with no such stream has none; a failure to look is a failure, naming
+-- the node, and no answer.
+nodeHasStream :: FilePath -> Node -> String -> IO Bool
+nodeHasStream path (Node handle) stream =
+  withCWString stream $ \cStream -> alloca $ \presentOut -> do
+    nodeCall path "nn_node_has_stream" (c_nn_node_has_stream handle cStream presentOut)
+    (/= 0) <$> peek presentOut
+
+-- | Whether the directory a node is holds names that differ in case only as
+-- distinct entries, which NTFS keeps as a flag of each directory
+-- ('Nix.Store.CaseSensitive.trySetCaseSensitiveDir' sets it).  A volume or a
+-- Windows that keeps no such flag has no directory that does.  The node is
+-- opened with 'accessReadAttributes'.
+nodeCaseSensitivity :: FilePath -> Node -> IO CaseSensitivity
+nodeCaseSensitivity path (Node handle) = alloca $ \sensitiveOut -> do
+  nodeCall path "nn_node_case_sensitive" (c_nn_node_case_sensitive handle sensitiveOut)
+  (\flag -> if flag /= 0 then CaseSensitive else CaseInsensitive) <$> peek sensitiveOut
+
 -- ---------------------------------------------------------------------------
 -- Changing a node
 -- ---------------------------------------------------------------------------
@@ -666,6 +723,17 @@ isLinkNode path (Node handle) = alloca $ \linkOut -> do
 setNodeSecurity :: FilePath -> Node -> Ptr () -> IO ()
 setNodeSecurity path (Node handle) descriptor =
   nodeCall path "nn_node_set_security" (c_nn_node_set_security handle descriptor)
+
+-- | Make the directory a node is one that holds names that differ in case
+-- only as distinct entries, or not, which NTFS allows of a directory with
+-- no entry in it.  The node is opened with 'accessWriteAttributes'.
+setNodeCaseSensitivity :: FilePath -> Node -> CaseSensitivity -> IO ()
+setNodeCaseSensitivity path (Node handle) sensitivity =
+  nodeCall path "nn_node_set_case_sensitive" (c_nn_node_set_case_sensitive handle flag)
+  where
+    flag = case sensitivity of
+      CaseSensitive -> 1
+      CaseInsensitive -> 0
 
 -- | What is done to a node's read-only attribute.
 data ReadOnlyAttribute
@@ -834,6 +902,28 @@ stripNode path (Node handle) kept = case kept of
         strip cStream (castPtr buffer) (fromIntegral size)
   where
     strip cKept content size = nodeCall path "nn_node_strip" (c_nn_node_strip handle cKept content size)
+
+-- | Make the file a node is, which has no stream of the name, hold the
+-- stream given: a named stream of data of those bytes, made through the
+-- node's handle.  The node is opened with 'accessWriteData'.
+nodeMakeStream :: FilePath -> Node -> KeptStream -> IO ()
+nodeMakeStream path (Node handle) (KeptStream stream bytes) =
+  withCWString stream $ \cStream ->
+    BSU.unsafeUseAsCStringLen bytes $ \(buffer, size) ->
+      nodeCall path "nn_node_make_stream" (c_nn_node_make_stream handle cStream (castPtr buffer) (fromIntegral size))
+
+-- | Copy the data of the file the first node is, from its start, to the
+-- new, empty file the second node is, a chunk at a time, so that the file
+-- is not held whole.  The first node is opened to read in order
+-- ('accessReadData' with 'accessSynchronize'), the second to write in order
+-- ('accessWriteData' with 'accessSynchronize').  Each chunk read or written
+-- waits for another process that holds the node open at most
+-- 'Nix.Store.TreeWalk.heldNodeWaitSeconds', and a copy that is cut off
+-- leaves the chunks before it.  The path names the file copied from in a
+-- failure.
+copyNodeData :: FilePath -> Node -> Node -> IO ()
+copyNodeData path (Node source) (Node destination) =
+  nodeCall path "nn_node_copy_data" (c_nn_node_copy_data source destination)
 
 -- ---------------------------------------------------------------------------
 -- Errors and rights

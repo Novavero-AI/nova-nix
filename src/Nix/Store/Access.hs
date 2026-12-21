@@ -366,6 +366,7 @@ module Nix.Store.Access
     DirSecurity (..),
     AclEntry (..),
     Distrust (..),
+    distrustWhy,
     parseSecurityDescriptor,
     daclProtected,
     securityDistrust,
@@ -384,6 +385,9 @@ module Nix.Store.Access
     withValidPathDescriptors,
     slotOutputJudge,
     ownedNodeJudge,
+    canonicalNodeJudge,
+    canonicalNodeDistrust,
+    canonicalDistrust,
 
     -- * Handing a store to the service
     HandoverDirection (..),
@@ -794,6 +798,15 @@ slotOutputJudge :: IO (SlotIdentity -> DirSecurity -> Maybe Distrust)
 slotOutputJudge = slotOutputDistrust <$> storeAccounts
 #else
 slotOutputJudge = pure (\_ _ -> Nothing)
+#endif
+
+-- | 'canonicalNodeDistrust' for the accounts of this machine's store, which
+-- are read once.  POSIX has no descriptors, and finds nothing wrong.
+canonicalNodeJudge :: IO (ValidNode -> ByteString -> Maybe Distrust)
+#if defined(mingw32_HOST_OS)
+canonicalNodeJudge = canonicalNodeDistrust <$> storeAccounts
+#else
+canonicalNodeJudge = pure (\_ _ -> Nothing)
 #endif
 
 -- | 'ownedNodeDistrust' for the accounts of this machine's store, which are
@@ -1383,6 +1396,9 @@ data Distrust
     -- alone, so its owner holds the right to rewrite its access list
     -- ('slotOutputDistrust').
     OwnerNotLimited
+  | -- | The DACL of a node is not protected, or is not the list a
+    -- registered path's node of its kind is given ('canonicalNodeDistrust').
+    NotValidPathList
   deriving (Eq, Show)
 
 -- | Why a directory with the owner and DACL given, of the access given,
@@ -1446,6 +1462,27 @@ slotOutputDistrust accounts slot (DirSecurity owner dacl)
     limitsOwner entry = case entry of
       AllowEntry flags rights sid -> sid == ownerRightsSid && flags .&. inheritOnlyAce == 0 && rights == readControl
       _ -> False
+
+-- | Why a node that 'Nix.Store.Metadata.canonicalizeOutput' made canonical
+-- is not as it left it, given the node's kind and its security descriptor
+-- as bytes, or 'Nothing' when it is: the service owns it, and its DACL is
+-- protected and holds the entries 'validPathSddl' gives a node of that kind,
+-- in that order, and no others.  A build account that held a node open from
+-- the build can still change it where it was granted the right to, so a
+-- node that was made canonical is read again before anything is taken from
+-- it, and a node made or changed since fails here.
+canonicalNodeDistrust :: StoreAccounts -> ValidNode -> ByteString -> Maybe Distrust
+canonicalNodeDistrust accounts node descriptor = case parseSecurityDescriptor descriptor of
+  Nothing -> Just UnreadableDescriptor
+  Just security -> canonicalDistrust accounts node (daclProtected descriptor) security
+
+-- | 'canonicalNodeDistrust' of the owner and DACL a descriptor holds, given
+-- whether its DACL is protected ('daclProtected').
+canonicalDistrust :: StoreAccounts -> ValidNode -> Bool -> DirSecurity -> Maybe Distrust
+canonicalDistrust accounts node protected (DirSecurity owner dacl)
+  | owner /= Just (saService accounts) = Just (OwnedBy owner)
+  | not protected || dacl /= Just (map grantEntry (validPathGrants accounts node)) = Just NotValidPathList
+  | otherwise = Nothing
 
 -- | Why a node of a tree at a store path that no registration vouches for
 -- cannot be taken as the service's own, or 'Nothing' when it can: the
@@ -1555,6 +1592,7 @@ distrustWhy trusted reason = case reason of
   OwnerUnverified owner why -> "belongs to " <> T.unpack (sidText owner) <> ", and whether that account is a member of Administrators could not be found out (" <> why <> "), so it is not known to be " <> trusted
   GranteeUnverified sid rights why -> "lets " <> T.unpack (sidText sid) <> " change it, granting " <> intercalate ", " (namedRights changeRightNames rights) <> ", and whether that account is a member of Administrators could not be found out (" <> why <> "), so it is not known to be " <> trusted
   OwnerNotLimited -> "leaves its owner the right to change its access list, as no entry for OWNER RIGHTS that applies to it grants read control alone"
+  NotValidPathList -> "has an access list that is not the protected one a registered path's node is given"
 
 -- | The rights that let an account change a directory, install-nova-nix's
 -- write rights (winnt.h).  The generic two are among them because an
@@ -4857,16 +4895,20 @@ accessSddl accounts access = protectedDacl <> foldMap grantSddl (accessGrants ac
 -- node is readable by Users and still labelled.
 validPathSddl :: StoreAccounts -> ValidNode -> Text
 validPathSddl accounts node =
-  "O:" <> sidText (saService accounts) <> protectedDacl <> foldMap grantSddl grants <> noLabel
+  "O:" <> sidText (saService accounts) <> protectedDacl <> foldMap grantSddl (validPathGrants accounts node) <> noLabel
+
+-- | The grants of the DACL of a node of a registered path of the kind given
+-- ('validPathSddl'), in the order the DACL holds them.
+validPathGrants :: StoreAccounts -> ValidNode -> [Grant]
+validPathGrants accounts node =
+  map (Grant inheritance fileAllAccess) (trustedAccounts accounts)
+    <> [Grant inheritance readAndExecute usersSid]
+    <> [Grant inheritance readAndExecute builders | builders <- saBuilders accounts]
+    <> [Grant inheritance readControl ownerRightsSid]
   where
     inheritance = case node of
       ValidDirectory -> PassedDown
       ValidLeaf -> ItselfAlone
-    grants =
-      map (Grant inheritance fileAllAccess) (trustedAccounts accounts)
-        <> [Grant inheritance readAndExecute usersSid]
-        <> [Grant inheritance readAndExecute builders | builders <- saBuilders accounts]
-        <> [Grant inheritance readControl ownerRightsSid]
 
 -- | The security descriptor, in SDDL, that a build directory is given when
 -- a slot is to build in it, for the account nova-nix runs as and the SID

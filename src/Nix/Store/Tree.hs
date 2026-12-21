@@ -31,6 +31,7 @@ module Nix.Store.Tree
     clearTree,
     clearTreeCounting,
     clearTreeTo,
+    moveTree,
     occupied,
     ownedTree,
     placeFile,
@@ -128,7 +129,7 @@ clearingTo logger origin asideDirectory path removal moved = removal `catch` set
       | otherwise = do
           Dir.createDirectoryIfMissing True asideDirectory
           aside <- freeName (1 :: Int)
-          moveTreeTo path aside `catch` \(_ :: IOException) -> throwIO failure
+          moveTree path aside `catch` \(_ :: IOException) -> throwIO failure
           logWarning logger ("cannot remove '" <> T.pack path <> "'" <> origin <> " (" <> T.pack (displayException failure) <> "); it is now '" <> T.pack aside <> "'")
           pure moved
     freeName number = do
@@ -139,6 +140,18 @@ clearingTo logger origin asideDirectory path removal moved = removal `catch` set
       there <- Dir.doesPathExist candidate
       linked <- Dir.pathIsSymbolicLink candidate `catch` \(_ :: IOException) -> pure False
       pure (there || linked)
+
+-- | Move the tree at the path to the path given, on the same volume.  On
+-- Windows it is one rename of the tree's root through
+-- handles, which never follows a link and waits for the holder of an oplock
+-- on a node of the tree only as long as a node call does
+-- ('Nix.Store.TreeWalk.heldNodeWaitSeconds').  Elsewhere it is the rename
+-- of the @directory@ package.  A node at the path is never merged into the
+-- tree: a file moved over a file and a directory over an empty directory
+-- replace it, and a directory moved over a file, or any tree over a
+-- directory with an entry, fails and leaves the node as it was.  The
+-- failure is an 'IOException'.
+moveTree :: FilePath -> FilePath -> IO ()
 
 -- | Whether anything is at the path.  On Windows a link there counts, as
 -- the node it is, whether or not it leads anywhere, and a node the service
@@ -217,12 +230,7 @@ occupied = nodeThere
 
 ownedTree = ownedNodeTree
 
--- | Move the tree at the path to the path given, which nothing is at, by
--- one rename of its root through handles, which waits for the holder of an
--- oplock on a node of it only as long as a node call does
--- ('Nix.Store.TreeWalk.heldNodeWaitSeconds').
-moveTreeTo :: FilePath -> FilePath -> IO ()
-moveTreeTo path aside = moveNodeTree path (takeDirectory aside) (takeFileName aside)
+moveTree path destination = moveNodeTree path (takeDirectory destination) (takeFileName destination)
 
 placeFile logger path bytes = do
   kept <- keepsNodeFile path bytes
@@ -266,9 +274,7 @@ occupied = Dir.doesPathExist
 
 ownedTree _ = pure True
 
--- | Move the tree at the path to the path given, which nothing is at.
-moveTreeTo :: FilePath -> FilePath -> IO ()
-moveTreeTo = Dir.renamePath
+moveTree = Dir.renamePath
 
 placeFile logger path bytes = do
   existing <- Exception.try (BS.readFile path)

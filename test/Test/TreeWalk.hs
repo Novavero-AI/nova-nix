@@ -20,7 +20,7 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
-import Nix.Store.Access (AclEntry (..), DirSecurity (..), Distrust (..), SlotIdentity (..), StoreAccounts (..), administratorsSid, localSystemSid, novaNixServiceSid, sidFromText, slotOutputDistrust)
+import Nix.Store.Access (AclEntry (..), DirSecurity (..), Distrust (..), SlotIdentity (..), StoreAccounts (..), ValidNode (..), administratorsSid, canonicalDistrust, localSystemSid, novaNixServiceSid, sidFromText, slotOutputDistrust)
 import Nix.Store.TreeWalk (Entry (..), Facts (..), Order (..), TreeKind (..), TreeOps (..), attributeDirectory, attributeReparsePoint, heldNodeWaitSeconds, heldOpenError, heldOpenOfStatus, heldOpenStatus, isHeldOpenError, kindOfAttributes, posixSemanticsUnsupported, walkTree)
 import Numeric (readHex)
 import System.Directory (listDirectory)
@@ -291,6 +291,41 @@ testTreeWalkPure = do
                     [ assertEqual (T.pack name) (Just (WritableBy users)) (judged owned (Just (trustedEntries ++ [grant rights users])))
                     | (name, rights) <- changingRights
                     ]
+          _ -> Fail "the tests' SIDs do not read as SIDs",
+      runTest "a node made canonical is taken as it was left only while the service owns it and its protected list is exactly the valid path's, so a list that an account which held the node open from the build has changed since is refused" $
+        case traverse sidFromText [slotText, otherText, usersText, ownerRightsText] of
+          Just [slot, group, users, ownerRights] ->
+            let builders = StoreAccounts novaNixServiceSid [group]
+                alone = StoreAccounts novaNixServiceSid []
+                judged accounts kind protected owner entries = canonicalDistrust accounts kind protected (DirSecurity owner entries)
+                service = Just novaNixServiceSid
+                trusted flags = [AllowEntry flags fullControl account | account <- [novaNixServiceSid, localSystemSid, administratorsSid]]
+                listing flags = [AllowEntry flags readAndExecute users, AllowEntry flags readAndExecute group, AllowEntry flags readControl ownerRights]
+                directory = trusted 0x3 ++ listing 0x3
+                leaf = trusted 0 ++ listing 0
+                judgedDirectory = judged builders ValidDirectory True service
+                judgedLeaf = judged builders ValidLeaf True service
+                passedDown entry = case entry of
+                  AllowEntry _ rights sid -> AllowEntry 0x3 rights sid
+                  unchanged -> unchanged
+                wider entry
+                  | entry == AllowEntry 0 readAndExecute users = AllowEntry 0 (readAndExecute .|. 0x2) users
+                  | otherwise = entry
+             in assertEqual "a directory as it is left" Nothing (judgedDirectory (Just directory))
+                  `andThen` assertEqual "a file or a link as it is left" Nothing (judgedLeaf (Just leaf))
+                  `andThen` assertEqual "a machine with no build group has none in the list" Nothing (judged alone ValidLeaf True service (Just (trusted 0 ++ [AllowEntry 0 readAndExecute users, AllowEntry 0 readControl ownerRights])))
+                  `andThen` assertEqual "the list of a file is no directory's" (Just NotValidPathList) (judgedDirectory (Just leaf))
+                  `andThen` assertEqual "nor a directory's a file's" (Just NotValidPathList) (judgedLeaf (Just directory))
+                  `andThen` assertEqual "an entry added for an account" (Just NotValidPathList) (judgedDirectory (Just (directory ++ [AllowEntry 0x3 fullControl slot])))
+                  `andThen` assertEqual "an entry put first" (Just NotValidPathList) (judgedLeaf (Just (AllowEntry 0 0x2 slot : leaf)))
+                  `andThen` assertEqual "an entry taken away" (Just NotValidPathList) (judgedLeaf (Just (take (length leaf - 1) leaf)))
+                  `andThen` assertEqual "an entry that grants more" (Just NotValidPathList) (judgedLeaf (Just (map wider leaf)))
+                  `andThen` assertEqual "a deny entry" (Just NotValidPathList) (judgedLeaf (Just (OtherEntry 0 slot : leaf)))
+                  `andThen` assertEqual "a list of a file that passes its entries down" (Just NotValidPathList) (judgedLeaf (Just (map passedDown leaf)))
+                  `andThen` assertEqual "a list that is not protected, whatever it holds" (Just NotValidPathList) (judged builders ValidLeaf False service (Just leaf))
+                  `andThen` assertEqual "no list" (Just NotValidPathList) (judgedLeaf Nothing)
+                  `andThen` assertEqual "a slot's account that owns it, whatever it holds" (Just (OwnedBy (Just slot))) (judged builders ValidLeaf True (Just slot) (Just leaf))
+                  `andThen` assertEqual "no owner" (Just (OwnedBy Nothing)) (judged builders ValidLeaf True Nothing (Just leaf))
           _ -> Fail "the tests' SIDs do not read as SIDs",
       runTestM "an access list is trusted exactly when no account it grants a right that changes the node to is outside the build's logon, the service, SYSTEM and Administrators, and an entry for OWNER RIGHTS that applies to the node grants read control alone" $
         case traverse sidFromText [slotText, logonText, otherText, usersText, ownerRightsText] of

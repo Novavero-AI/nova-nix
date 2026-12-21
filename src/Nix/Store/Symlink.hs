@@ -17,8 +17,10 @@ module Nix.Store.Symlink
     classifyWalkNode,
 
     -- * Creation
+    LinkKind (..),
     createSymlinkOfKind,
     createSymlinkProbing,
+    createSymlinkAs,
 
     -- * Removal
     unlinkIfExists,
@@ -93,11 +95,25 @@ createSymlinkOfKind = createSymlinkProbing OsDir.doesDirectoryExist
 createSymlinkProbing :: (OsPath -> IO Bool) -> OsPath -> OsPath -> IO (Either Text ())
 createSymlinkProbing isDirectory linkPath target = do
   targetIsDir <- isDirectory (takeDirectory linkPath </> target)
-  result <-
-    try $
-      if targetIsDir
-        then OsDir.createDirectoryLink target linkPath
-        else OsDir.createFileLink target linkPath
+  createSymlinkAs (if targetIsDir then DirectoryLink else FileLink) linkPath target
+
+-- | The Windows kind of a symbolic link, which the system asks for when a
+-- link is made: one to a file, or one to a directory.  POSIX has one kind,
+-- and both are that link there.
+data LinkKind = FileLink | DirectoryLink
+  deriving (Eq, Show)
+
+-- | Create one symlink of the kind given, with no look at its target.  A
+-- caller that copies a link whose target a build chose makes it of the kind
+-- of the link it copies, since a look at the target with the service's
+-- rights would tell the build whether the service sees a directory at a path
+-- the build could not read.  A failure is worded as 'createSymlinkProbing'
+-- words it.
+createSymlinkAs :: LinkKind -> OsPath -> OsPath -> IO (Either Text ())
+createSymlinkAs kind linkPath target = do
+  result <- try $ case kind of
+    DirectoryLink -> OsDir.createDirectoryLink target linkPath
+    FileLink -> OsDir.createFileLink target linkPath
   case result of
     Right () -> pure (Right ())
     Left (e :: IOException) -> do

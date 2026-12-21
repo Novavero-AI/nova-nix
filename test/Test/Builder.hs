@@ -426,6 +426,7 @@ import Nix.Store
     registrationFor,
     releasePathLock,
     replaceWithCopy,
+    replaceWithPrivateCopy,
     rewriteRegularFile,
     storeEntryName,
     tryAcquirePathLock,
@@ -465,6 +466,7 @@ import Nix.Store.Inputs
     resolveWith,
   )
 import Nix.Store.Ops (StoreOps (..), StoreQueries (..), withLocalStore)
+import Nix.Store.Optimise (fileNames)
 import Nix.Store.Path
   ( StoreDir (..),
     StorePath,
@@ -475,7 +477,7 @@ import Nix.Store.Path
   )
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Refusal (StoreRefusal (..), untracedRefusal)
-import Nix.Store.Tree (removeTreeCounting)
+import Nix.Store.Tree (moveTree, removeTreeCounting)
 import qualified Nix.Substituter as Subst
 import NodeStatus (NodeStatus (..), nodeStatus)
 import qualified NovaCache.Base64 as B64
@@ -12994,6 +12996,130 @@ testBuilder = withTestShell $ \shell -> do
               assertEqual "failed" True (isLeft copied)
                 `andThen` assertEqual "the copy left" False leftCopy
                 `andThen` assertEqual "the original" "b" kept,
+      -- The copy is made of new files with the tree's own bytes, executable
+      -- marks and links, so the archive is the same, a file has another
+      -- identity, an executable and a link are as they were, and the
+      -- staging directory the copy was made in is gone.
+      runTestM "a tree replaced with a private copy keeps its archive, is made of new files, keeps its executable and its link, and leaves no staging directory" $ do
+        tmpBase <- getTemporaryDirectory
+        let tmpStore = tmpBase </> "nova-nix-test-private-copy"
+            onWindows = SI.os == "mingw32"
+        forceRemoveIfExists tmpStore
+        store <- openStore testLogger (StoreDir tmpStore)
+        let caseHack = volumeCaseHack (stCaseSensitivity store)
+            tree = tmpStore </> "private-copy-tree"
+            single = tmpStore </> "private-copy-file"
+            hashOf = ExecBit.narHashOfPath caseHack
+        createDirectoryIfMissing True (tree </> "sub")
+        BS.writeFile (tree </> "a") "a"
+        BS.writeFile (tree </> "sub" </> "b") "b"
+        BS.writeFile single "single"
+        unless onWindows $ do
+          Dir.createFileLink "a" (tree </> "link")
+          Proc.callProcess "chmod" ["0755", tree </> "a"]
+        -- A copy is made of what a build's output is when it is registered,
+        -- every node of it canonical, which on Windows the copy requires.
+        when onWindows (canonicalizeMetadata tree *> canonicalizeMetadata single)
+        treeBefore <- hashOf tree
+        singleBefore <- hashOf single
+        identityBefore <- fst <$> fileNames (tree </> "a")
+        singleIdentityBefore <- fst <$> fileNames single
+        copiedTree <- replaceWithPrivateCopy store tree
+        copiedSingle <- replaceWithPrivateCopy store single
+        treeAfter <- hashOf tree
+        singleAfter <- hashOf single
+        identityAfter <- fst <$> fileNames (tree </> "a")
+        singleIdentityAfter <- fst <$> fileNames single
+        names <- Dir.listDirectory tmpStore
+        closeStore store
+        forceRemoveIfExists tmpStore
+        pure $
+          assertEqual "the tree and the file were replaced" (Right (), Right ()) (copiedTree, copiedSingle)
+            `andThen` assertEqual "the tree's archive" treeBefore treeAfter
+            `andThen` assertEqual "the file's archive" singleBefore singleAfter
+            `andThen` assertEqual "the tree's file is another file" True (identityBefore /= identityAfter)
+            `andThen` assertEqual "the single file is another file" True (singleIdentityBefore /= singleIdentityAfter)
+            `andThen` assertEqual "no staging directory is left" [] (filter ("tmp-" `isPrefixOf`) names),
+      -- The copy is moved to the output's name after the original was
+      -- removed, where a build account may have made a node in the
+      -- meantime.  The move never merges into it: a file is replaced by a
+      -- file, an empty directory by a directory, and a directory with an
+      -- entry is left as it is.
+      runTestM "a tree moved to a name that another process made a node at is never merged into it: a directory with an entry is left as it is, and a file or an empty directory is replaced" $ do
+        tmpBase <- getTemporaryDirectory
+        let tmpStore = tmpBase </> "nova-nix-test-move-tree"
+            plantedEntry = "planted-entry"
+            -- What a move left at the name: nothing, a file and what it
+            -- holds, or a directory and the names it holds.
+            observed :: FilePath -> IO (Maybe (Either BS.ByteString [FilePath]))
+            observed path = do
+              there <- Dir.doesPathExist path
+              isDir <- Dir.doesDirectoryExist path
+              if not there
+                then pure Nothing
+                else
+                  if isDir
+                    then Just . Right . sort <$> Dir.listDirectory path
+                    else Just . Left <$> BS.readFile path
+            attempt :: String -> (FilePath -> IO ()) -> (FilePath -> IO ()) -> IO (String, (Bool, Maybe (Either BS.ByteString [FilePath])))
+            attempt name makeSource makePlanted = do
+              let source = tmpStore </> (name <> "-source")
+                  planted = tmpStore </> (name <> "-planted")
+              makeSource source
+              makePlanted planted
+              moved <- try (moveTree source planted) :: IO (Either IOException ())
+              (,) name . (,) (isRight moved) <$> observed planted
+            directory :: [FilePath] -> FilePath -> IO ()
+            directory contents path = do
+              createDirectoryIfMissing True path
+              traverse_ (\entry -> BS.writeFile (path </> entry) "entry") contents
+            file :: BS.ByteString -> FilePath -> IO ()
+            file bytes path = BS.writeFile path bytes
+        forceRemoveIfExists tmpStore
+        createDirectoryIfMissing True tmpStore
+        outcomes <-
+          sequence
+            [ attempt "a directory onto a directory with an entry" (directory ["moved"]) (directory [plantedEntry]),
+              attempt "a directory onto an empty directory" (directory ["moved"]) (directory []),
+              attempt "a directory onto a file" (directory ["moved"]) (file "planted"),
+              attempt "a file onto a file" (file "moved") (file "planted"),
+              attempt "a file onto a directory with an entry" (file "moved") (directory [plantedEntry])
+            ]
+        forceRemoveIfExists tmpStore
+        pure $
+          assertEqual
+            "what each move did and what is at the name after"
+            [ ("a directory onto a directory with an entry", (False, Just (Right [plantedEntry]))),
+              ("a directory onto an empty directory", (True, Just (Right ["moved"]))),
+              ("a directory onto a file", (False, Just (Left "planted"))),
+              ("a file onto a file", (True, Just (Left "moved"))),
+              ("a file onto a directory with an entry", (False, Just (Right [plantedEntry])))
+            ]
+            outcomes,
+      runTestM "a tree that cannot be read is left as it is by a private copy, which fails and leaves no staging directory" $
+        if SI.os == "mingw32"
+          then pure Pass
+          else do
+            tmpBase <- getTemporaryDirectory
+            let tmpStore = tmpBase </> "nova-nix-test-private-copy-fails"
+            forceRemoveIfExists tmpStore
+            store <- openStore testLogger (StoreDir tmpStore)
+            let tree = tmpStore </> "private-copy-fails"
+            createDirectoryIfMissing True tree
+            BS.writeFile (tree </> "a") "a"
+            BS.writeFile (tree </> "b") "b"
+            -- A file that cannot be read fails the copy after it has begun.
+            Proc.callProcess "chmod" ["0000", tree </> "b"]
+            copied <- replaceWithPrivateCopy store tree
+            names <- Dir.listDirectory tmpStore
+            Proc.callProcess "chmod" ["0644", tree </> "b"]
+            kept <- BS.readFile (tree </> "b")
+            closeStore store
+            forceRemoveIfExists tmpStore
+            pure $
+              assertEqual "failed" True (isLeft copied)
+                `andThen` assertEqual "the original" "b" kept
+                `andThen` assertEqual "no staging directory is left" [] (filter ("tmp-" `isPrefixOf`) names),
       -- A fixed output's path comes from its content alone, which a
       -- reference would leave incomplete.  Its hash is held first, so an
       -- output that has the wrong hash and a reference is refused for its

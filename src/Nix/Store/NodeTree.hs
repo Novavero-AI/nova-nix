@@ -44,6 +44,11 @@ module Nix.Store.NodeTree
     ownedNodeTree,
     keepsNodeFile,
 
+    -- * Copying a tree
+    CopiedLink (..),
+    copyNodeTree,
+    validNodeFor,
+
     -- * Changing a tree
     removeNodeTree,
     removeNodeTreeCounting,
@@ -63,10 +68,10 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Foldable (for_, traverse_)
 import Data.IORef (modifyIORef', newIORef, readIORef)
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Word (Word32, Word64)
 import Foreign.Ptr (nullPtr)
-import Nix.Store.Access (DirSecurity, Distrust, errorFileNotFound, errorPathNotFound, ownedNodeJudge, parseSecurityDescriptor)
+import Nix.Store.Access (DirSecurity, Distrust, ValidNode (..), canonicalNodeJudge, distrustWhy, errorFileNotFound, errorPathNotFound, ownedNodeJudge, parseSecurityDescriptor)
 import Nix.Store.ExecBit (execStreamContent, execStreamName)
 import Nix.Store.Node
   ( Child (..),
@@ -83,19 +88,26 @@ import Nix.Store.Node
     accessWriteAttributes,
     accessWriteData,
     closeNode,
+    copyNodeData,
     deleteNode,
     errorAccessDenied,
     errorAlreadyExists,
     failNode,
     nodeBytes,
+    nodeCaseSensitivity,
     nodeChildren,
+    nodeHasStream,
     nodeInfo,
+    nodeLinkTarget,
+    nodeMakeStream,
     nodeSecurity,
     nodeSize,
     openNodeAs,
     renameNode,
+    setNodeCaseSensitivity,
     setNodeReadOnly,
     stripNode,
+    withCreatedDirectory,
     withCreatedNode,
     withEntryNode,
     withNewFile,
@@ -103,10 +115,11 @@ import Nix.Store.Node
     withReopenedNode,
     writeNodeBytes,
   )
-import Nix.Store.TreeWalk (Entry (..), Facts (..), Order (..), TreeKind (..), TreeOps (..), freesBytes, kindOfAttributes, walkTree)
+import Nix.Store.Symlink (LinkKind (..))
+import Nix.Store.TreeWalk (Entry (..), Facts (..), Order (..), TreeKind (..), TreeOps (..), attributeDirectory, freesBytes, kindOfAttributes, walkTree)
 import Numeric (showHex)
 import System.FilePath (takeDirectory, takeFileName, (</>))
-import System.IO.Error (isDoesNotExistError, isPermissionError)
+import System.IO.Error (doesNotExistErrorType, ioeSetErrorString, isDoesNotExistError, isPermissionError, mkIOError, permissionErrorType)
 import System.Random (randomIO)
 
 -- | An open node of a walk, with the path it is named by in a failure and
@@ -293,6 +306,154 @@ keepsNodeFile path bytes = do
       | otherwise -> throwIO failure
 
 -- ---------------------------------------------------------------------------
+-- Copying a tree
+-- ---------------------------------------------------------------------------
+
+-- | A link in a tree 'copyNodeTree' copied, which the copy leaves for its
+-- caller to make: where it lies, as the names from the root of the copy to
+-- it (none for the root itself), its kind, which is the link node's own
+-- mark of a link to a directory, and where it leads, as the link says it.
+data CopiedLink = CopiedLink
+  { copiedLinkBelow :: ![FilePath],
+    copiedLinkKind :: !LinkKind,
+    copiedLinkTarget :: !FilePath
+  }
+  deriving (Eq, Show)
+
+-- | What a copy opens each node of the tree it reads for: to read a file's
+-- data in order and to list a directory, to read its owner and access list,
+-- which it judges before it reads anything of the node, with the rights to
+-- wait on the handle and to read its attributes ('walkRights'), which the
+-- look at every node needs.  A link's target and a file's streams are read
+-- through the handle, which asks for nothing more.
+copyAccess :: Word32
+copyAccess = accessReadData .|. accessReadControl .|. walkRights
+
+-- | Copy the tree at the first path into a new entry called @name@ of the
+-- directory at the third path, which is to be a directory the service
+-- controls and is opened as itself, and say which links the tree holds.
+-- The tree is read the way a walk reads it ('walkNodeTree'): its root is
+-- opened once, as the node it is and never followed, and every node below
+-- it by its name relative to the handle of the directory that lists it, as
+-- the node it is and never followed, so what a node is, a file, a directory
+-- or a link, is read from the node that was opened and not from a name that
+-- something else may have changed since.  Nothing is read by a path past
+-- the root, which is how a build account that holds a node of the tree open
+-- cannot lead the copy anywhere else by making a junction of a directory or
+-- by putting one where a directory was.
+--
+-- Each node is judged through the handle it is read through, before
+-- anything of it is read: the service must own it, and its access list must
+-- be the protected one @Nix.Store.Metadata.canonicalizeOutput@ gives every
+-- node of an output ('canonicalNodeJudge'), which a node made since by a
+-- process that held a node open from the build does not have: the owner of
+-- a node made in a directory a build account may create in is that account,
+-- and a list that an account with the right to change one rewrote is not
+-- the valid path's.  A node that is not as it was left fails the copy,
+-- naming it.  No file is refused for having another name: a file of the
+-- output may have more than one, and the copy writes each name as a file of
+-- its own, as an archive of it does.
+--
+-- A directory is made in the copy with the case sensitivity of the one it
+-- copies, which is a flag of each NTFS directory that a build may have set,
+-- and a file is made there with the bytes of the file read through its own
+-- handle and its executable mark, the stream 'execStreamName', if the file
+-- has one.  Every node of the copy is made relative to the handle of the
+-- directory it is made in, with the access list that directory passes down,
+-- so that no node of the copy is given to anyone the directory it was made
+-- in does not give it to.  A link is not made: its target is read through
+-- its handle, and it is answered with its kind, a link to a directory or to
+-- a file as the link node's own attributes say, for the caller to make once
+-- the tree lies where it stays.  A root that is a link is no entry of the
+-- directory, and is answered as the link with no names below the root.  Of
+-- a tree with a link made of another kind of reparse point, which leads
+-- nowhere, the copy fails naming the node.  A file or a directory that is
+-- not there once it has been listed is passed over, as a walk passes it
+-- over; any other failure fails the copy, naming the node, and what was
+-- copied stays for the caller to remove.
+copyNodeTree :: FilePath -> FilePath -> FilePath -> IO [CopiedLink]
+copyNodeTree source directory name = do
+  judge <- canonicalNodeJudge
+  bracket (openRoot copyAccess source) (traverse_ closeNode) $
+    maybe (ioError (mkIOError doesNotExistErrorType "copying a tree" Nothing (Just source))) $ \root ->
+      withNodeAtAs accessReadAttributes directory $ \into ->
+        copyEntry judge (nodeOps RefusalFails copyAccess) (Destination directory into) [] name (Held source root 0)
+
+-- | The directory of a copy that a node is made in, as the path it is named
+-- by in a failure and the open node.
+data Destination = Destination !FilePath !Node
+
+-- | The kind of descriptor a node of an output is given when it is made
+-- canonical: a directory's, which passes its entries down, and a file's or
+-- a link's, which do not.
+validNodeFor :: TreeKind -> ValidNode
+validNodeFor kind = case kind of
+  TreeDirectory -> ValidDirectory
+  TreeFile -> ValidLeaf
+  TreeLink -> ValidLeaf
+
+-- | Fail, naming the node, unless the node held is as it was left when it
+-- was made canonical, by the judge given ('canonicalNodeJudge'): its owner
+-- and access list are read through its handle.
+requireCanonical :: (ValidNode -> ByteString -> Maybe Distrust) -> Facts -> Held -> IO ()
+requireCanonical judge facts (Held path node _) = do
+  descriptor <- nodeSecurity path node
+  for_ (judge (validNodeFor (factKind facts)) descriptor) $ \reason ->
+    ioError (ioeSetErrorString (mkIOError permissionErrorType "copying a tree" Nothing (Just path)) (distrustWhy "the service" reason <> ", so it is not as the build left it"))
+
+-- | Copy the node held, which is an entry called @name@ of its directory
+-- of the source, into the destination, the names from the root to it given
+-- last first, after it is judged ('requireCanonical').
+copyEntry :: (ValidNode -> ByteString -> Maybe Distrust) -> TreeOps IO Held [CopiedLink] -> Destination -> [FilePath] -> FilePath -> Held -> IO [CopiedLink]
+copyEntry judge ops destination@(Destination intoPath into) namesBack name held = do
+  facts <- opsFacts ops held
+  requireCanonical judge facts held
+  case factKind facts of
+    TreeLink -> do
+      info <- nodeInfo (heldPath held) (heldNode held)
+      target <- nodeLinkTarget (heldPath held) (heldNode held)
+      pure [CopiedLink (reverse namesBack) (linkKindOf (niAttributes info)) target]
+    TreeFile -> [] <$ copyFile destination name held
+    TreeDirectory -> do
+      made <- withCreatedDirectory into name nullPtr (accessReadAttributes .|. accessWriteAttributes) $ \directory -> do
+        carryCaseSensitivity held madePath directory
+        entries <- opsEntries ops held
+        concat <$> traverse (copyChild (Destination madePath directory)) entries
+      either (failNode madePath) pure made
+  where
+    madePath = intoPath </> name
+    copyChild inside entry =
+      fromMaybe [] <$> opsEnter ops held entry (fmap Just . copyEntry judge ops inside (entryName entry : namesBack) (entryName entry))
+
+-- | The kind a copy of a link is made of, from the attributes of the link
+-- node: a link to a directory carries the directory attribute, which is what
+-- the system made it a link to a directory by.  The target is never looked
+-- at.
+linkKindOf :: Word32 -> LinkKind
+linkKindOf attributes
+  | attributes .&. attributeDirectory /= 0 = DirectoryLink
+  | otherwise = FileLink
+
+-- | Give the directory just made in the copy the case sensitivity of the
+-- directory held, read through its handle, so that the names it holds that
+-- differ in case only can be made in the copy as they are in the source.
+-- The flag is set on an empty directory, which the new one is.
+carryCaseSensitivity :: Held -> FilePath -> Node -> IO ()
+carryCaseSensitivity (Held path node _) madePath directory = do
+  wanted <- nodeCaseSensitivity path node
+  made <- nodeCaseSensitivity madePath directory
+  when (made /= wanted) (setNodeCaseSensitivity madePath directory wanted)
+
+-- | Make the file held in the destination, called @name@ there, holding the
+-- bytes it holds and the executable mark it has.
+copyFile :: Destination -> FilePath -> Held -> IO ()
+copyFile (Destination intoPath into) name (Held path node _) = do
+  executable <- nodeHasStream path node execStreamName
+  withNewFile intoPath into name nullPtr (accessWriteData .|. accessSynchronize) $ \file -> do
+    copyNodeData path node file
+    when executable (nodeMakeStream (intoPath </> name) file (KeptStream execStreamName execStreamContent))
+
+-- ---------------------------------------------------------------------------
 -- Changing a tree
 -- ---------------------------------------------------------------------------
 
@@ -341,9 +502,11 @@ removeNodeTreeCounting root = do
 -- at the second path, which is on its volume, by one rename of the tree's
 -- root through the handles of the root and of the directory, each opened as
 -- itself, so a link at the root is moved as the link and nothing below the
--- root is opened.  An entry of that name is replaced where it is a file.
--- The rename waits for the holder of an oplock on any node of the tree, at
--- most 'Nix.Store.TreeWalk.heldNodeWaitSeconds'.
+-- root is opened.  An entry of that name is never merged into the tree: a
+-- file moved over a file and a directory over an empty directory replace
+-- it, and a directory moved over a file, or any tree over a directory with
+-- an entry, fails.  The rename waits for the holder of an oplock on any
+-- node of the tree, at most 'Nix.Store.TreeWalk.heldNodeWaitSeconds'.
 moveNodeTree :: FilePath -> FilePath -> FilePath -> IO ()
 moveNodeTree path directory name =
   withNodeAtAs accessDelete path $ \node ->

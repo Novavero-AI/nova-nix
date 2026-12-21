@@ -178,6 +178,7 @@ import GHC.IO.Encoding (getFileSystemEncoding)
 import HttpFixture (Reply (..), httpResponse)
 import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), buildDerivation, checkDerivation, defaultBuildConfig, exitText, hostStatusReading)
 import Nix.Builder.Quarantine (quarantineSuffix)
+import Nix.Builder.SlotWait (waitSuffix)
 import Nix.Builtins (builtinEnv, rootScopeNames)
 import qualified Nix.Daemon.Protocol as Proto
 import qualified Nix.DependencyGraph as DepGraph
@@ -919,10 +920,11 @@ removeIfExists path = do
   exists <- doesDirectoryExist path
   when exists (removeDirectoryRecursive path)
 
--- | Give back every slot set aside in a pool's directory, by its path, so
--- that a test starts with the build accounts taken again: remove each entry
--- whose name ends 'quarantineSuffix'.  A pool that does not exist has none.
--- 'Left' is why an entry could not be removed.
+-- | Give back every slot set aside or waiting for a logon session in a pool's
+-- directory, by its path, so that a test starts with the build accounts taken
+-- again: remove each entry whose name ends 'quarantineSuffix' or 'waitSuffix'.
+-- A pool that does not exist has none.  'Left' is why an entry could not be
+-- removed.
 giveSlotsBack :: FilePath -> IO (Either Text ())
 giveSlotsBack pool = do
   cleared <- try (Dir.doesDirectoryExist pool >>= \present -> when present clearAll)
@@ -930,7 +932,7 @@ giveSlotsBack pool = do
   where
     clearAll = do
       names <- Dir.listDirectory pool
-      mapM_ (removeTree . (pool </>)) (filter (quarantineSuffix `isSuffixOf`) names)
+      mapM_ (removeTree . (pool </>)) (filter (\name -> any (`isSuffixOf` name) [quarantineSuffix, waitSuffix]) names)
     unremoved :: IOException -> Text
     unremoved problem = "giving back the build accounts set aside in \"" <> T.pack pool <> "\": " <> T.strip (T.pack (displayException problem))
 

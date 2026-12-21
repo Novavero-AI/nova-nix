@@ -484,7 +484,7 @@ creates a symbolic link in its own token as it starts, and the sandbox helper
 enables the first two for the call that starts a builder alone.
 SeCreateSymbolicLinkPrivilege lets the service create a symbolic link, which it
 does wherever it writes a link into the store: for a path it substitutes or
-imports that holds one, for a fixed output it copies, for a link of an output
+imports that holds one, for an output it copies, for a link of an output
 whose target it rewrites, and for the output of `builtin:buildenv`. It is held
 disabled, which is enough, since `CreateSymbolicLinkW` enables a privilege its
 caller's token holds for the length of the call. Where Group Policy defines

@@ -98,7 +98,7 @@ import Control.Monad (void)
 import Data.Bits (testBit, (.|.))
 import Data.Word (Word64)
 import Foreign.Ptr (Ptr)
-import Nix.Store.Access (DirSecurity, Distrust (..), ValidNode (..), parseSecurityDescriptor, slotOutputJudge, withValidPathDescriptors)
+import Nix.Store.Access (DirSecurity, Distrust (..), ValidNode, parseSecurityDescriptor, slotOutputJudge, withValidPathDescriptors)
 import Nix.Store.Node
   ( Node,
     accessReadAttributes,
@@ -115,7 +115,7 @@ import Nix.Store.Node
     setNodeWriteTime,
     withNodeAtAs,
   )
-import Nix.Store.NodeTree (Held (..), stripNodeExtras, walkNodeTree)
+import Nix.Store.NodeTree (Held (..), stripNodeExtras, validNodeFor, walkNodeTree)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
 import Nix.Store.TreeWalk (Facts (..), Order (..), TreeKind (..))
 import Nix.Store.Win32Path (fileFlagOpenReparsePoint, win32FilePath)
@@ -447,12 +447,12 @@ canonicalAccess = accessReadControl .|. accessWriteDac .|. accessWriteOwner .|. 
 -- label, and a path in the store has none.
 canonicalizeHeld :: (ValidNode -> Ptr ()) -> Facts -> Held -> IO ()
 canonicalizeHeld descriptorFor facts held@(Held path node _) = stripNodeExtras facts held *> case factKind facts of
-  TreeLink -> setTime *> secured ValidLeaf
-  TreeDirectory -> setTime *> setNodeReadOnly path node SetReadOnly *> secured ValidDirectory
-  TreeFile -> setTime *> setNodeReadOnly path node SetReadOnly *> secured ValidLeaf
+  TreeLink -> setTime *> secured
+  TreeDirectory -> setTime *> setNodeReadOnly path node SetReadOnly *> secured
+  TreeFile -> setTime *> setNodeReadOnly path node SetReadOnly *> secured
   where
     setTime = setNodeWriteTime path node storeTicks
-    secured kind = setNodeSecurity path node (descriptorFor kind)
+    secured = setNodeSecurity path node (descriptorFor (validNodeFor (factKind facts)))
 
 -- | 'storeModificationTime' as the ticks of a Windows file time.
 storeTicks :: Word64

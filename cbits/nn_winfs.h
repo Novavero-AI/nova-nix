@@ -361,7 +361,8 @@ unsigned long nn_account_is_administrator(const wchar_t *sid, int *member,
  * for the open: a call on the handle that conflicts with the oplock, such
  * as a deletion (nn_node_delete, nn_node_delete_plain), a rename
  * (nn_node_rename, nn_node_rename_plain), a link (nn_node_link), a read
- * (nn_node_read_into), a write (nn_node_write), the deletion of a stream
+ * (nn_node_read_into), a write (nn_node_write), a copy of a file's data
+ * (nn_node_copy_data), the deletion of a stream
  * (nn_node_strip) or the setting of a security descriptor
  * (nn_node_set_security), may wait for the holder
  * to acknowledge the break, and the system sets no limit to that wait.
@@ -591,6 +592,63 @@ unsigned long nn_node_info(void *node, unsigned long *attributes,
  * cloud file's placeholder or a deduplicated file among them, is the file
  * itself. */
 unsigned long nn_node_is_link(void *node, int *link, const char **failed);
+
+/* Where the link the node is leads, as the link says it, to *target for the
+ * caller to release with LocalFree, *chars wide characters long and ended by
+ * a NUL besides: the substitute name of a symbolic link or a junction, with
+ * the NT path prefix (a backslash, two question marks and a backslash) that
+ * the system gives an absolute target taken off, read from the node's
+ * reparse data through the handle, so no path is followed.  A
+ * reparse point of another tag has no target: it is
+ * ERROR_REPARSE_TAG_INVALID, and data that does not hold the names it says
+ * is ERROR_INVALID_REPARSE_DATA.  The node was opened as itself, a link not
+ * followed, with FILE_READ_ATTRIBUTES. */
+unsigned long nn_node_reparse_target(void *node, wchar_t **target,
+                                     unsigned long *chars,
+                                     const char **failed);
+
+/* Whether the file the node is has a named stream of data called name (the
+ * name alone, no colon, compared without regard to case), to *present as
+ * one or zero: the stream is opened relative to the node, and an open that
+ * finds no such stream is no failure.  Any other failure is returned, since
+ * an answer that was not given must not be taken for "no stream".  The node
+ * was opened with FILE_READ_ATTRIBUTES. */
+unsigned long nn_node_has_stream(void *node, const wchar_t *name,
+                                 int *present, const char **failed);
+
+/* Make a named stream of data called name on the file the node is, which has
+ * none of that name, hold exactly the length bytes at content, through a
+ * stream opened relative to the node, as the node's stream the kept one of
+ * nn_node_strip is.  A stream that is there is ERROR_ALREADY_EXISTS.  The
+ * node was opened with FILE_WRITE_DATA. */
+unsigned long nn_node_make_stream(void *node, const wchar_t *name,
+                                  const void *content,
+                                  unsigned long long length,
+                                  const char **failed);
+
+/* Whether the directory the node is is case sensitive, NTFS's per-directory
+ * flag, to *sensitive as one or zero: a directory that is holds names that
+ * differ in case only as distinct entries.  A volume or a Windows that keeps
+ * no such flag answers zero.  *failed is NULL where the answer is 0.  The
+ * node was opened with FILE_READ_ATTRIBUTES. */
+unsigned long nn_node_case_sensitive(void *node, int *sensitive,
+                                     const char **failed);
+
+/* Make the directory the node is case sensitive where sensitive is not zero,
+ * and case insensitive where it is zero, which NTFS allows only of a
+ * directory with no entry.  The node was opened with FILE_WRITE_ATTRIBUTES. */
+unsigned long nn_node_set_case_sensitive(void *node, int sensitive,
+                                         const char **failed);
+
+/* Copy the whole of the data of the file the source node is, from its start,
+ * into the file the destination node is, from its start, a chunk at a time,
+ * so that nothing of the file is held whole.  The destination is a new,
+ * empty file: it ends where the copy does.  The source was opened to read in
+ * order (FILE_READ_DATA and SYNCHRONIZE) and the destination to write in
+ * order (FILE_WRITE_DATA and SYNCHRONIZE).  Each read and each write is
+ * bounded as nn_node_read_into and nn_node_write are. */
+unsigned long nn_node_copy_data(void *source, void *destination,
+                                const char **failed);
 
 /* The file IDs of the directories that hold a name of the file the node
  * is, one for each name, as an array of *count 64-bit IDs written to

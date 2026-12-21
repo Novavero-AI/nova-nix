@@ -159,7 +159,7 @@
 --   build as a build account ('startPrivileges'); the third lets the
 --   service create a symbolic link, which it does wherever it writes a link
 --   into the store: for a path it substitutes or imports that holds one, for
---   a fixed output it copies, for a link of an output whose target it
+--   an output it copies, for a link of an output whose target it
 --   rewrites, and for the output of @builtin:buildenv@.  A service account
 --   without it is refused.  The service's token holds the third disabled,
 --   which is enough: @CreateSymbolicLinkW@ enables a privilege its caller's
