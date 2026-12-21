@@ -5050,14 +5050,15 @@ fetchGitUncached args checkedRef = do
       | otherwise -> fetchWorkTree args path
 
 -- | A commit fetched into a scratch clone and copied out to the store.
--- The clone is removed on success once the tree is copied out, and by
+-- The clone is removed once, when the fetch has succeeded, or by
 -- 'onEvalError' when any step throws: a failing fetch must not leave the
--- clone behind.
+-- clone behind.  A clone that cannot be removed is reported and left
+-- ('discardScratchDir'), as upstream reports a temporary it cannot remove.
 fetchGitCommit :: (MonadEval m) => FetchGitArgs -> Maybe Text -> GitRemote -> m FetchCache
 fetchGitCommit args checkedRef remote = do
   cloneDir <- createScratchDir "nova-nix-fetchgit-"
-  fetchGitInClone args checkedRef remote cloneDir
-    `onEvalError` removeScratchDir cloneDir
+  (fetchGitInClone args checkedRef remote cloneDir <* discardScratchDir cloneDir)
+    `onEvalError` discardScratchDir cloneDir
 
 -- | Every step of a commit's fetch that can throw, run under
 -- 'fetchGitCommit'\'s scratch-dir cleanup.
@@ -5137,7 +5138,6 @@ fetchGitInClone args checkedRef remote cloneDir = do
   removeGitMetadata ctx cloneDir
   storePath <- copyPathToStore Fetched cloneDir name Set.empty Nothing
   narHash <- narHashOfPath cloneDir
-  removeScratchDir cloneDir
   let fields =
         FetchCache
           { fcStorePath = storePath,

@@ -1755,6 +1755,11 @@ class (MonadCData m) => MonadEval m where
   -- | Recursively remove a directory 'createScratchDir' created.
   removeScratchDir :: Text -> m ()
 
+  -- | Remove a directory 'createScratchDir' created once the fetch is done
+  -- with it, as 'removeScratchDir' does, but report a failure to remove it
+  -- as an error that is ignored, so the fetch's outcome stands.
+  discardScratchDir :: Text -> m ()
+
   -- | Write a file below a directory 'createScratchDir' created, at the
   -- path given by its components as the bytes that name them, with the
   -- directories above it that are not there.  A path that names no file
@@ -2206,6 +2211,7 @@ instance MonadEval PureEval where
   foldProgramOutput _ _ _ = throwEvalError "foldProgramOutput: not available in pure evaluation"
   createScratchDir _ = throwEvalError "createScratchDir: not available in pure evaluation"
   removeScratchDir _ = pure ()
+  discardScratchDir _ = pure ()
   copyPathToStore _ _ _ _ _ = throwEvalError "builtins.path: not available in pure evaluation"
   narHashOfPath _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
   isBareGitRepository _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"

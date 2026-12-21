@@ -1687,6 +1687,10 @@ instance MonadEval EvalIO where
 
   removeScratchDir dir = wrapIO (removeTree (T.unpack dir))
 
+  discardScratchDir dir = do
+    logger <- EvalIO (asks esLogger)
+    wrapIO (removeTemporary logger (T.unpack dir))
+
   writeScratchFile root path bytes = do
     accessPath root
     resolved <- evalStoreTextPath root
