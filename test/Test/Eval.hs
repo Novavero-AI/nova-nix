@@ -513,6 +513,7 @@ import qualified Nix.Hash as Hash
 import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (asciiPath, hostPathBytes, hostPathFromBytes)
 import Nix.Http (TransferPolicy (..), defaultTransferPolicy)
+import Nix.Logger (EscapeFilter (..), Level (..), filterLogLine)
 import Nix.Parser (Parse (..), parseNix, parseNixWithScope, parsedExpr, startupNames)
 import qualified Nix.Profile.Manifest as Manifest
 import Nix.Realise (BuildFault (..), ordinaryFailureStatus)
@@ -659,6 +660,7 @@ import Test.Harness
     unexpectedOps,
     upstreamBaseEnvNames,
     walkWatchdogMicros,
+    whileUnreadable,
     withEnvVar,
     withGlobals,
     withTestShell,
@@ -12144,6 +12146,29 @@ testFetchGitClones = do
             assertEqual "a git directory" expected withDir
               `andThen` assertEqual "an index file" expected withIndex
               `andThen` assertEqual "the other repository" before after,
+        -- A clone in a temporary directory its owner may not read cannot
+        -- be removed, as its removal opens that directory: the failure is
+        -- reported as upstream reports a temporary it cannot remove, and
+        -- the fetch answers the commit.
+        runTestM "fetchGit answers a commit when its clone cannot be removed, the failure to remove reported as ignored" $ do
+          dir <- scenario "unremoved" [("a.txt", "one\n")]
+          tip <- fixtureGit dir ["rev-parse", "HEAD"]
+          said <- newIORef []
+          let temporary = scenarios </> "unremoved-temporary"
+              logger = textLogger (\level message -> modifyIORef' said ((level, message) :)) (const (pure ()))
+              fetch = "(builtins.fetchGit { url = \"" <> nixEscape dir <> "\"; rev = \"" <> tip <> "\"; }).rev"
+          createDirectoryIfMissing True temporary
+          st <- newEvalStateWith logger unrestrictedPolicy [] (testSessionStore storeDir) storeDir tmpBase
+          fetched <- withEnvVar "TMPDIR" temporary (whileUnreadable temporary (evalNixIOIn st tmpBase fetch))
+          errors <- filter ((== LevelError) . fst) <$> readIORef said
+          case fetched of
+            Nothing -> Pass <$ putStrLn "  SKIP  this process reads a directory its owner may not"
+            Just (Right (VStr rev _))
+              | bytesText rev == tip,
+                [(LevelError, message)] <- errors,
+                "error (ignored): " `BS.isPrefixOf` filterLogLine DropEscapes (TE.encodeUtf8 message) ->
+                  pure Pass
+            Just other -> pure (Fail (T.pack (show (void other, errors)))),
         -- No program the configuration names runs as git reads the
         -- clone's index, as upstream's git library, which reads the
         -- commit where it is, runs none: a file system monitor, which git
@@ -16665,6 +16690,7 @@ instance MonadEval StubStoreEval where
   foldProgramOutput _ _ _ = throwEvalError "foldProgramOutput: not available in the stub evaluator"
   createScratchDir _ = throwEvalError "createScratchDir: not available in the stub evaluator"
   removeScratchDir _ = pure ()
+  discardScratchDir _ = pure ()
   copyPathToStore _ _ _ _ _ = throwEvalError "builtins.path: not available in the stub evaluator"
   narHashOfPath _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
   isBareGitRepository _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"

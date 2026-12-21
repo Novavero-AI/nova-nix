@@ -3741,16 +3741,26 @@ echo "== a temporary a fetch cannot remove =="
 # TMPDIR.  Upstream downloads a zip a .zip URL names to a temporary file
 # there, reports the failure to remove it
 # as an error it ignores, and goes on; nova-nix unpacks the zip in a
-# scratch directory there and must do the same.  The zip's URL is one no
-# other row fetches, so neither side answers it from what it remembers.
-# Root reads the directory all the same, so nothing is compared under it.
-# The directory is readable again, and gone, after the section.
+# scratch directory there and must do the same.  Upstream reads a commit
+# of a repository on this machine where it is, with no temporary, and
+# prints no such line, so the row of fetchGit, whose clone nova-nix cannot
+# remove there, compares the value alone.  The zip's URL and the
+# repository are ones no other row fetches, so neither side answers them
+# from what it remembers.  Root reads the directory all the same, so
+# nothing is compared under it.  The directory is readable again, and
+# gone, after the section.
 if [ "$(id -u)" -ne 0 ]; then
   unreadable="$fixture/unreadable"
   mkdir "$unreadable"
   cp "$zips/plain.zip" "$zips/unremoved.zip"
+  git init --quiet "$fixture/clone-repo"
+  printf 'in a clone\n' >"$fixture/clone-repo/f"
+  git -C "$fixture/clone-repo" add f
+  git -C "$fixture/clone-repo" -c user.name=parity -c user.email=parity@localhost commit --quiet -m f
+  cloneRev=$(git -C "$fixture/clone-repo" rev-parse HEAD)
   chmod u-r "$unreadable"
   TMPDIR="$unreadable" withNovaStore checkIgnoredOnce "a zip whose temporary cannot be removed" "$(zipOf unremoved.zip)"
+  TMPDIR="$unreadable" withNovaStore checkValue "a commit fetchGit clones where the clone cannot be removed" "(builtins.fetchGit { url = \"$fixture/clone-repo\"; rev = \"$cloneRev\"; }).outPath"
   chmod u+r "$unreadable"
   chmod -R u+w "$unreadable"
   rm -rf "$unreadable"
