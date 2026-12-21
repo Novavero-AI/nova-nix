@@ -17,6 +17,7 @@ module Test.Cli
     testEnsurePathCLI,
     testCheckCLI,
     testDevelopCLI,
+    testPrintDevEnvCleanupCLI,
     testBuildUmaskCLI,
     testBuildFileLimitCLI,
     testTerminationCLI,
@@ -127,7 +128,7 @@ import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (startWaitMicros, waitUntil, waitUntilWithin)
 import Test.DaemonStore (plantPath, rootPath, withRefusingDaemon)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, exitedReason, fetchedStorePath, fileUrlAt, fileUrlOf, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe, urlPathOf, withDerivationFixtures, withTestShell)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, exitedReason, fetchedStorePath, fileUrlAt, fileUrlOf, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe, urlPathOf, whileUnreadable, withDerivationFixtures, withTestShell)
 import qualified Test.QuickCheck as QC
 import Test.SearchPath (hostEntries)
 import Text.Read (readMaybe)
@@ -2750,6 +2751,47 @@ substitutedDescriptors run develop inShell fixture root label serving = do
             (ExitSuccess, listing, err)
               | any (\line -> "copying path '" `isPrefixOf` line && "-develop-tool' from '" `isInfixOf` line) (lines err) -> Right listing
             _ -> Left ("push: " <> T.pack (show pushed) <> "; develop: " <> T.pack (show shown))
+
+-- | @print-dev-env@ reports a temporary directory it cannot remove as an
+-- ignored error, and still prints the script and exits 0, as upstream does.
+-- The TMPDIR is unreadable, so the removal fails.  POSIX only, and skipped
+-- where this process reads it anyway, as root does.
+testPrintDevEnvCleanupCLI :: IO [Bool]
+testPrintDevEnvCleanupCLI = do
+  putStrLn "cli/print-dev-env-cleanup"
+  if SI.os == "mingw32"
+    then [] <$ putStrLn "  SKIP  POSIX only"
+    else do
+      tmpBase <- getTemporaryDirectory
+      let root = tmpBase </> "nova-nix-test-cli-print-dev-env-cleanup"
+          bash = root </> "bin" </> "bash"
+          temp = root </> "tmp"
+          expression = "derivation { name = \"cleanup\"; system = builtins.currentSystem; builder = " <> T.unpack (nixQuotedPath bash) <> "; }"
+      ambient <- isolatedStoreEnvironment root
+      binary <- builtExecutable
+      dataDir <- Dir.makeAbsolute "data"
+      let env = ("TMPDIR", temp) : ("NIX_DATA_DIR", dataDir) : filter ((`notElem` ["TMPDIR", "NIX_DATA_DIR"]) . fst) ambient
+          run = Proc.readCreateProcessWithExitCode (Proc.proc binary ["print-dev-env", "--store", root </> "store", "--no-sandbox", "--expr", expression]) {Proc.env = Just env} ""
+      bracket_
+        (forceRemoveIfExists root >> mapM_ (createDirectoryIfMissing True) [takeDirectory bash, temp])
+        (forceRemoveIfExists root)
+        ( do
+            writeFile bash "#!/bin/sh\nprintf '{\"bashFunctions\":{},\"variables\":{\"outputs\":{\"type\":\"exported\",\"value\":\"out\"},\"out\":{\"type\":\"exported\",\"value\":\"%s\"}}}' \"$out\" > \"$out\"\n"
+            Dir.getPermissions bash >>= Dir.setPermissions bash . Dir.setOwnerExecutable True
+            printed <- run
+            unremoved <- whileUnreadable temp run
+            sequence
+              [ runTestM "print-dev-env reports a temporary directory it cannot remove as an ignored error, and prints the script" $
+                  case (printed, unremoved) of
+                    (_, Nothing) -> Pass <$ putStrLn "  SKIP  this process reads a directory its owner may not"
+                    ((ExitSuccess, script, _), Just (ExitSuccess, out, err))
+                      | out == script,
+                        [line] <- filter ("error" `isPrefixOf`) (lines err),
+                        "error (ignored): " `isPrefixOf` line ->
+                          pure Pass
+                    _ -> pure (Fail (T.pack (show (printed, unremoved))))
+              ]
+        )
 
 -- | The CLI runs with upstream's file-creation mask, 0022, whatever the one
 -- it was started with, so a builder it runs does too.  POSIX only: Windows
