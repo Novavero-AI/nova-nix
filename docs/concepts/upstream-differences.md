@@ -120,6 +120,20 @@ daemon runs, but `nova-nix daemon` holds the store's `daemon.lock` while it
 runs, and a `store gc` or `store delete` that opens the store directly beside it
 is refused, in words that say to run it with `--store daemon`.
 
+`store delete` deletes the paths it names as `nix-store --delete` does, and
+takes names that upstream's does not: an entry of the store whose name is no
+store path's, such as the debris an interrupted operation leaves, is deleted
+too, where the store holds one of that name. It takes names and not links, so
+a link to a store path, such as `result`, is not followed to the path, as
+upstream's is: name the path the link points to. It refuses a path a root
+keeps, or that a path not named references, with upstream's sentence,
+`Cannot delete path 'PATH' since it is still alive.`, and then says why in its
+own words: for a path a root keeps it names `nova-nix store gc --print-roots`,
+and for one a path not named references it names that path. Upstream names
+`nix-store --query --roots` and `nix-store --query --referrers` instead, which
+nova-nix does not have. Through `nova-nix daemon` the refusal is upstream's,
+whole, as its client may be upstream's.
+
 A collection through `nova-nix daemon` waits for the writes in flight to end and
 holds new writes while it runs, where upstream's collector runs beside them. So
 does a request for a path's NAR or a derivation's outputs, which holds a store

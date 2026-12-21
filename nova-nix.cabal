@@ -133,6 +133,7 @@ library
     Nix.Store.Size
     Nix.Store.Upstream
     Nix.DependencyGraph
+    Nix.ReferenceOrder
     Nix.Derivation
     Nix.Derivation.Json
     Nix.Derivation.Options

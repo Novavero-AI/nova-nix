@@ -4,7 +4,9 @@
 # and compare the line each ends with on stdout,
 # `N store paths deleted, SIZE freed`: the paths each deleted and the space
 # it freed.  Then delete named paths with nova-nix's `store delete` and
-# upstream's `nix-store --delete`, and compare that line too.
+# upstream's `nix-store --delete`, and compare that line, the outcome, the
+# line each says for each path it deletes and the sentence each refuses a
+# path left alive with.
 #
 # Most rows add their files to both stores as source paths: `nix-store
 # --add` upstream, a strict evaluation of builtins.path with
@@ -28,12 +30,22 @@
 # the derivation it registered, so its collection must count both, as
 # upstream's does.
 #
-# A delete names the same paths to both, in the order upstream deletes
-# them, which is the order of their names: upstream's in full and
-# nova-nix's by base name.  Both must end with the same line and the same
-# outcome, and say the same `deleting '...'` line for each path they
-# delete, and from 2.35.0, the first release that says it,
-# `deleting specified paths...` before them.  Upstream prints the summary
+# A delete names the same paths to both, in the order the row gives them:
+# upstream's in full and nova-nix's by base name.  Upstream deletes the
+# paths it is named as a set: in the order of their names, a path named
+# twice once, each with the named paths that reference it, the referrers
+# first, and a path that is not there as any other, which frees nothing; a
+# path a root keeps, or that a path not named references, ends the delete
+# with its refusal.  So rows name paths out of that order, twice, before
+# the paths that reference them and not in the store.  Both must end with
+# the same line and the same outcome, and
+# say the same `deleting '...'` line for each path they delete, in the same
+# order, and from 2.35.0, the first release that says it,
+# `deleting specified paths...` before them.  A delete refused for a path
+# left alive must refuse the same path with the same sentence, up to
+# `since it is still alive.`; the hint after it names the commands each
+# tool has to find out why, upstream's `nix-store --query` and nova-nix's
+# `store gc --print-roots`.  Upstream prints the summary
 # however its delete ends, so a delete refused for a path a root keeps ends
 # with it too, counting what was deleted before the refusal; a root is a
 # regular file named for the path in the roots directory of each, which
@@ -82,6 +94,7 @@ sudo -n true 2>/dev/null || {
 # sudo resets PATH, so root is given each tool by its path.
 nixStore=$(command -v nix-store)
 nixBuild=$(command -v nix-build)
+nixInstantiate=$(command -v nix-instantiate)
 
 # Root owns upstream's store, so root makes and removes the scratch tree.
 # Upstream's sandbox makes its mounts as the build's account, which must be
@@ -162,14 +175,39 @@ failBoth() {
   [ $? -eq 100 ] || fail "nova-nix failing a build in its builder" "$logs/build.log"
 }
 
-# Keep, under the name given, the path of the lock file a failed build of
-# the derivation whose builder runs the script given leaves beside its
-# output, which upstream's evaluator names without writing to a store.
-keepLockOfFailed() {
+# Keep, under the name given, the path of the output of the derivation
+# whose builder runs the script given, with the suffix given: for a build
+# of it that failed, the lock file it leaves beside the output with
+# `.lock`, and for a derivation no row builds, a path in neither store
+# with none.  Upstream's evaluator names the output without writing to a
+# store.
+keepOutputOf() {
   local output
   output=$(nix-instantiate --eval -E "($(failingDerivation "$2")).outPath" 2>"$logs/eval.log" | tr -d '"')
   [ -n "$output" ] || fail "upstream naming the output of a failing derivation" "$logs/eval.log"
-  printf '%s.lock\n' "$output" >"$logs/path-$1"
+  printf '%s%s\n' "$output" "$3" >"$logs/path-$1"
+}
+
+# Add to both stores a file of the name given that references the path of
+# the fixture's file of the second name, with builtins.toFile and that
+# file's path in its text, and keep its path, which both must make the
+# same.
+addReferrerBoth() {
+  local name=$1 expr upstreamPath novaPath
+  expr="builtins.toFile \"$name\" \"\${/. + \"$fixture/$2\"}\""
+  upstreamPath=$(upstream "$nixInstantiate" --eval --read-write-mode -E "$expr" 2>"$logs/add.log" | tr -d '"')
+  [ -n "$upstreamPath" ] || fail "upstream adding $name" "$logs/add.log"
+  novaPath=$("$novaBin" eval --strict --read-write-mode --store "$novaStore" --expr "$expr" 2>"$logs/add.log" | tr -d '"')
+  [ "$novaPath" = "$upstreamPath" ] || fail "nova-nix adding $name as $upstreamPath, not $novaPath" "$logs/add.log"
+  printf '%s\n' "$upstreamPath" >"$logs/path-$name"
+}
+
+# The names given, in the order of the paths kept under them, on one line.
+inPathOrder() {
+  local name
+  for name in "$@"; do
+    printf '%s %s\n' "$(cat "$logs/path-$name")" "$name"
+  done | LC_ALL=C sort | cut -d ' ' -f 2 | paste -sd ' ' -
 }
 
 # The one line of a collection's stdout, or nothing where it printed
@@ -239,18 +277,27 @@ deletingLines() {
   fi
 }
 
+# The sentence a delete's stderr refuses a path left alive with, up to
+# `since it is still alive.`, without any colour, or nothing where it
+# refuses none.
+refusalIn() {
+  sed 's/\x1b\[[0-9;]*m//g' "$1" | grep -o "Cannot delete path '[^']*' since it is still alive\."
+}
+
 # Delete the paths kept under the names given from both stores, and compare
-# the line each ends with and the lines each says for the paths it deletes,
-# for a row with the label and the outcome given.
+# the line each ends with, the lines each says for the paths it deletes and
+# the sentence each refuses a path left alive with, for a row with the label
+# and the outcome given; a refused row must refuse one.
 deleteBoth() {
   checked=$((checked + 1))
   local label=$1 outcome=$2
   shift 2
   local upstreamPaths=() novaNames=() name path
-  while read -r path; do
+  for name in "$@"; do
+    path=$(cat "$logs/path-$name")
     upstreamPaths+=("$path")
     novaNames+=("${path##*/}")
-  done < <(for name in "$@"; do cat "$logs/path-$name"; done | LC_ALL=C sort)
+  done
   upstream "$nixStore" --delete "${upstreamPaths[@]}" >"$logs/upstream.out" 2>"$logs/upstream.err"
   local upstreamStatus=$?
   "$novaBin" store delete --store "$novaStore" "${novaNames[@]}" >"$logs/nova.out" 2>"$logs/nova.err"
@@ -260,8 +307,12 @@ deleteBoth() {
   novaLine=$(onlyLine "$logs/nova.out")
   deletingLines "$logs/upstream.err" >"$logs/upstream.said"
   deletingLines "$logs/nova.err" >"$logs/nova.said"
+  local upstreamRefusal novaRefusal
+  upstreamRefusal=$(refusalIn "$logs/upstream.err")
+  novaRefusal=$(refusalIn "$logs/nova.err")
   if endedAs "$outcome" "$upstreamStatus" && endedAs "$outcome" "$novaStatus" && [ -n "$upstreamLine" ] &&
-    [ "$upstreamLine" = "$novaLine" ] && cmp -s "$logs/upstream.said" "$logs/nova.said"; then
+    [ "$upstreamLine" = "$novaLine" ] && cmp -s "$logs/upstream.said" "$logs/nova.said" &&
+    { [ "$outcome" = deleted ] || [ -n "$upstreamRefusal" ]; } && [ "$upstreamRefusal" = "$novaRefusal" ]; then
     printf '  ok    %s\n' "$label"
   else
     failures=$((failures + 1))
@@ -299,8 +350,23 @@ if upstreamAtLeast 2.33.0; then
   rootBoth parity-delete-rooted
   deleteBoth "a path a root keeps" refused parity-delete-rooted
   failBoth "exit 1"
-  keepLockOfFailed parity-delete-failed-lock "exit 1"
+  keepOutputOf parity-delete-failed-lock "exit 1" .lock
   deleteBoth "the lock file a failed build left" deleted parity-delete-failed-lock
+  addBoth parity-delete-order-one 1024
+  addBoth parity-delete-order-two 1024
+  read -r first second < <(inPathOrder parity-delete-order-one parity-delete-order-two)
+  rootBoth "$first"
+  deleteBoth "two paths named out of path order, the first in path order rooted" refused "$second" "$first"
+  addBoth parity-delete-twice 1024
+  deleteBoth "a path named twice" deleted parity-delete-twice parity-delete-twice
+  addBoth parity-delete-dep 1024
+  addReferrerBoth parity-delete-user parity-delete-dep
+  deleteBoth "a path named before the path that references it" deleted parity-delete-dep parity-delete-user
+  addBoth parity-delete-held 1024
+  addReferrerBoth parity-delete-holder parity-delete-held
+  deleteBoth "a path that a path not named references" refused parity-delete-held
+  keepOutputOf parity-delete-absent "exit 2" ""
+  deleteBoth "a path that is not in the store" deleted parity-delete-absent
   echo
 fi
 

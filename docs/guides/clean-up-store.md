@@ -144,8 +144,8 @@ make the path collectable again.
 
 ## Delete one path
 
-`store delete` takes store paths, in full or as base names, and deletes each in
-the order given:
+`store delete` takes store paths, in full or as base names, and deletes them as
+`nix-store --delete` does:
 
 ```sh
 nova-nix store delete HASH-hello
@@ -163,13 +163,30 @@ so does not clean up `.links`. A store refused before anything is deleted, one
 that upstream Nix's database also manages or one a daemon serves, prints no
 such line.
 
-A path a root keeps is refused with `Cannot delete path`, which names
-`nova-nix store gc --print-roots` as the way to find the root. A path another
-valid path references is refused with `is referenced by:` and the referrers.
-The first refusal stops the command, so name a path before the paths it
-references: when the app references the library,
-`nova-nix store delete HASH-app HASH-lib` deletes both, and the order
-`HASH-lib HASH-app` is refused.
+The paths are taken as a set, in the order of their names whatever order you
+give them in, and a path named twice is deleted once. Each is deleted with the
+paths you named that reference it, those first, so when the app references the
+library, `nova-nix store delete HASH-lib HASH-app` deletes both, in either
+order. A path a root keeps, or that a path you did not name references, is
+refused with upstream's sentence,
+`Cannot delete path 'PATH' since it is still alive.` After it comes, for a
+path a root keeps, `nova-nix store gc --print-roots` as the way to find the
+root, and for one a path you did not name references, that path:
+`It is referenced by 'PATH', which is not named.` Paths that would be deleted
+together and reference one another in a cycle, which only an imported or old
+store's registrations can hold, are refused in upstream's words,
+`cycle detected in the references of 'PATH' from 'PATH'`, before any of them is
+deleted. A refusal ends the command there: what it deleted before stays
+deleted, and it deletes nothing more.
+
+A store path with nothing in the store is deleted too, as upstream deletes it:
+it gets its `deleting` line and counts, freeing nothing. A name that is no
+store path's is deleted only where the store holds an entry of that name, the
+debris an interrupted operation can leave; otherwise it is refused before
+anything is deleted, with no summary, as upstream refuses it. Where several
+arguments name no store entry, the first you gave is the one refused. A link
+to a store path, such as `result`, is not followed to the path: name the path
+the link points to.
 
 The next build or download of a deleted path makes it again.
 
@@ -193,9 +210,9 @@ counts what the daemon answers, which is nothing when the daemon refuses a
 path, even where it deleted the paths before that one, as upstream's client
 counts. The daemon refuses a path a root keeps, or that a path you did not
 name references, in upstream's words,
-`Cannot delete path 'PATH' since it is still alive`. A path and the paths that
-reference it, named together, delete together in any order. The daemon deletes
-store paths, so a name that is none is refused.
+`Cannot delete path 'PATH' since it is still alive`, and takes the paths as a
+set, as `store delete` does without a daemon. The daemon deletes store paths,
+so a name that is none is refused.
 
 The daemon keeps the temporary roots of every connection to it: the
 derivations and outputs its builds and substitutions were asked for, which keeps

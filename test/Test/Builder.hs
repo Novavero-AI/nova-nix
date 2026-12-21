@@ -221,7 +221,6 @@ import Nix.Builder
     DerivationKind (..),
     EnvironmentShape (..),
     Placement (..),
-    ReferenceCycle (..),
     StatusReading (..),
     attrsDelivery,
     buildDerivation,
@@ -246,7 +245,6 @@ import Nix.Builder
     homelessShelter,
     hostEnvironment,
     hostStatusReading,
-    orderByReferences,
     readDrvFromStore,
     realiseEffects,
     rewriteEnv,
@@ -400,6 +398,7 @@ import Nix.Profile.Tree
 import Nix.Push (PushCompression (..), mkNarInfo, preparePath, storePathBasename)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
+import Nix.ReferenceOrder (ReferenceCycle (..), orderByReferences)
 import Nix.Store
   ( DeleteOutcome (..),
     Store (..),
@@ -10099,7 +10098,7 @@ testBuildCheckIO = withTestShell $ \shell -> do
               script = "stem=${dev%-check-own-dev}; front=${stem%????????????????}; printf '%s\\n%s\\n' \"$front\" \"${stem#\"$front\"}\" > $out; echo dev > $dev"
               drv = twoOutputs "check-own" ("out", outSP) ("dev", devSP) script
           built <- buildDerivation config store drv drvSP
-          deleted <- either (pure . Left) (\name -> deleteStorePaths store [name] (\_ _ -> pure ()) (const (pure ()))) (storeEntryName (spHash devSP <> "-" <> spName devSP))
+          deleted <- deleteStorePaths store [storeEntryName (spHash devSP <> "-" <> spName devSP)] (\_ _ -> pure ()) (const (pure ()))
           Dir.createDirectoryIfMissing True devPath
           BS.writeFile (devPath </> "left") "by an earlier run"
           checked <- checkNamed config store drv drvSP ("out" :| [])
