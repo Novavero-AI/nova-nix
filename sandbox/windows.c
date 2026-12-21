@@ -69,18 +69,19 @@
  * unhandled exception at once, and grants no breakaway, so no process in
  * it can break away from it.  It nests in any job the helper is in, the
  * process library's among them.  The helper waits until the job holds no
- * process, as nova-nix waits for an unsandboxed build's job, and exits
- * with the builder's exit code.  Standard input, past the plan, is the
- * lifeline: a thread of the helper's reads it, and when it ends
- * terminates the job, after which the helper sweeps the slot's processes
- * and exits as it does when the build ends by itself.
+ * process and each process of it the helper could open has exited, much as
+ * nova-nix waits for an unsandboxed build's job, and exits with the
+ * builder's exit code.  Standard input, past the plan, is the lifeline: a
+ * thread of the helper's reads it, and when it ends terminates the job,
+ * after which the helper sweeps the slot's processes and exits as it does
+ * when the build ends by itself.
  *
  * A build can still have a process started for it outside the job, as
  * WMI's Win32_Process.Create starts one, which then outlives the build,
  * holding what it copied from the build, the build log among them.  So,
  * as upstream ends every process of its build user before a build and
  * after it, the helper ends every process running as the slot's account
- * before the builder starts and once the job holds no process.  A listing
+ * before the builder starts and once the build's wait has ended.  A listing
  * of the processes misses one started after it, so the helper lists them
  * again until a listing finds none of the slot's still running.  It can
  * end a process whose DACL grants it, as the DACL of every process the
@@ -89,7 +90,7 @@
  * nothing is beyond the reach of any account without
  * SeDebugPrivilege, the helper's included.  A process of the slot's
  * account that is running when no build of it is, found before the build or
- * once the job held no process, was started outside the job.  The sweep
+ * once the build's wait has ended, was started outside the job.  The sweep
  * ends it and reports it on the status channel, before the build with no
  * builder started and after it with the build failed, and the service sets
  * the slot aside.  A sweep that cannot end a process or come to a listing
@@ -122,6 +123,7 @@
 #define NTDDI_VERSION 0x0A000006
 
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -151,6 +153,10 @@
 /* The attributes the builder starts with: its handle list and its
  * pseudoconsole. */
 #define START_ATTRIBUTE_COUNT 2
+
+/* How many handles of the build's processes the helper first has room
+ * for. */
+#define HELD_FIRST_ROOM 16
 
 /* How long a sweep of the slot's processes may take, in all, to end those
  * it finds and come to a listing that finds none still running. */
@@ -186,6 +192,23 @@ struct console {
     HANDLE input;
     HANDLE output;
     HANDLE drain;
+};
+
+/* A process of the build the helper holds a handle of, to wait on, and its
+ * ID, by which the job's messages name it. */
+struct held_process {
+    DWORD pid;
+    HANDLE handle;
+};
+
+/* The build's processes the helper holds: a process leaves its job's count
+ * of processes as its exit begins, and its handle is signalled only once
+ * that exit is done, each handle it held closed and its memory given
+ * back. */
+struct held_processes {
+    struct held_process *processes;
+    size_t count;
+    size_t room;
 };
 
 /* The window station and desktop name the builder starts with: an empty
@@ -533,7 +556,9 @@ static void close_console(struct console *made)
  * ------------------------------------------------------------------------ */
 
 /* Make the build's job and the completion port it reports on, with the
- * plan's memory cap on each process where it names one. */
+ * plan's memory cap on each process where it names one.  The port is
+ * attached before any process joins the job, so that the job's messages of
+ * each process of the build go to it, where the system delivers them. */
 static void make_job(const struct plan *plan, HANDLE *job, HANDLE *port)
 {
     JOBOBJECT_ASSOCIATE_COMPLETION_PORT association;
@@ -574,32 +599,119 @@ static DWORD WINAPI watch_lifeline(LPVOID parameter)
     return 0;
 }
 
-/* Wait until the job holds no process, saying in the build log of each
- * process the plan's memory cap stopped, where it has one, that it did.
- * The port's messages wake
- * the wait, ACTIVE_PROCESS_ZERO among them, but the job's own count of
- * its processes says whether the build is over: a job a process of the
- * build makes nests in the build's, and its messages can reach the
- * build's port too.  Answers 0, or the Win32 error of a wait that
- * failed. */
+/* Let go of each process HELD holds that has exited. */
+static void let_go_of_exited(struct held_processes *held)
+{
+    size_t kept = 0;
+    size_t i;
+    for (i = 0; i < held->count; i++) {
+        if (WaitForSingleObject(held->processes[i].handle, 0) == WAIT_OBJECT_0)
+            CloseHandle(held->processes[i].handle);
+        else
+            held->processes[kept++] = held->processes[i];
+    }
+    held->count = kept;
+}
+
+/* Hold a handle of the process PID names in HELD, where it is not held
+ * already, opens and is one of JOB's: an ID whose process has gone may name
+ * another by now, but not while a handle of it is held.  That
+ * IsProcessInJob answers TRUE for a process of the job however far its exit
+ * has gone is assumed, not documented.  A process this one may not open, or
+ * finds no room for, is left to the job's count.  A full room first lets go
+ * of the processes that have exited, and doubles only where half of it is
+ * still held, so what the helper holds grows with the processes running or
+ * exiting at once, not with every one the build has started. */
+static void hold_process(struct held_processes *held, HANDLE job, DWORD pid)
+{
+    HANDLE process;
+    BOOL in_job = FALSE;
+    size_t i;
+    for (i = 0; i < held->count; i++)
+        if (held->processes[i].pid == pid)
+            return;
+    process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (process == NULL)
+        return;
+    if (!IsProcessInJob(process, job, &in_job) || !in_job) {
+        CloseHandle(process);
+        return;
+    }
+    if (held->count == held->room) {
+        let_go_of_exited(held);
+        if (held->count >= held->room / 2) {
+            struct held_process *grown = NULL;
+            size_t room = held->room == 0 ? HELD_FIRST_ROOM : held->room * 2;
+            if (held->room <= SIZE_MAX / 2 / sizeof *grown)
+                grown = realloc(held->processes, room * sizeof *grown);
+            if (grown != NULL) {
+                held->processes = grown;
+                held->room = room;
+            }
+        }
+        if (held->count == held->room) {
+            CloseHandle(process);
+            return;
+        }
+    }
+    held->processes[held->count].pid = pid;
+    held->processes[held->count].handle = process;
+    held->count++;
+}
+
+/* Wait until the job holds no process and each process of it the helper
+ * holds has exited, saying in the build log of each process the plan's
+ * memory cap stopped, where it has one, that it did.  The port's messages
+ * name each process as it joins the job and as it begins to exit, and the
+ * helper holds a handle of each it can open; the system does not assure
+ * their delivery.  They wake the wait, ACTIVE_PROCESS_ZERO among them, but
+ * the job's own count of its processes says when each has begun to exit: a
+ * job a process of the build makes nests in the build's, and its messages
+ * can reach the build's port too.  The messages already sent are then
+ * taken without waiting, as one may name a process not yet held, and the
+ * wait ends once each held handle is signalled.  Answers 0, or the Win32
+ * error of a wait that failed. */
 static DWORD wait_for_build(HANDLE job, HANDLE port, const struct plan *plan)
 {
+    struct held_processes held = {NULL, 0, 0};
+    DWORD wait_ms = INFINITE;
+    DWORD error = 0;
+    size_t i;
     for (;;) {
         JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting;
         DWORD message = 0;
         ULONG_PTR key = 0;
         LPOVERLAPPED detail = NULL;
-        if (!GetQueuedCompletionStatus(port, &message, &key, &detail, INFINITE))
-            return GetLastError();
+        if (!GetQueuedCompletionStatus(port, &message, &key, &detail, wait_ms)) {
+            error = GetLastError();
+            if (wait_ms == 0 && detail == NULL && error == WAIT_TIMEOUT)
+                error = 0;
+            break;
+        }
         /* The message's detail is the process's ID. */
+        if (message == JOB_OBJECT_MSG_NEW_PROCESS || message == JOB_OBJECT_MSG_EXIT_PROCESS
+            || message == JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS)
+            hold_process(&held, job, (DWORD)(ULONG_PTR)detail);
         if (key == (ULONG_PTR)job && message == JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT)
             fprintf(stderr, "nova-nix-sandbox: process %lu of the build reached its memory limit of %llu bytes\n",
                     (unsigned long)(ULONG_PTR)detail, plan->memory_cap);
-        if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &accounting, sizeof accounting, NULL))
-            return GetLastError();
-        if (accounting.ActiveProcesses == 0)
-            return 0;
+        if (wait_ms == INFINITE) {
+            if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &accounting, sizeof accounting,
+                                           NULL)) {
+                error = GetLastError();
+                break;
+            }
+            if (accounting.ActiveProcesses == 0)
+                wait_ms = 0;
+        }
     }
+    for (i = 0; i < held.count; i++) {
+        if (error == 0 && WaitForSingleObject(held.processes[i].handle, INFINITE) == WAIT_FAILED)
+            error = GetLastError();
+        CloseHandle(held.processes[i].handle);
+    }
+    free(held.processes);
+    return error;
 }
 
 /* ------------------------------------------------------------------------
@@ -760,6 +872,10 @@ int backend_run(const struct plan *plan, char **argv)
 
     error = wait_for_build(job, port, plan);
     CloseHandle(port);
+    /* The builder's own handle, held since it started, is waited on too,
+     * whatever came of its messages, so the exit code read is its last. */
+    if (error == 0 && WaitForSingleObject(process.hProcess, INFINITE) == WAIT_FAILED)
+        error = GetLastError();
     if (error != 0) {
         TerminateJobObject(job, ENDED_BUILD_EXIT_CODE);
         fprintf(stderr, "nova-nix-sandbox: cannot wait for the build's processes: Win32 error %lu\n",

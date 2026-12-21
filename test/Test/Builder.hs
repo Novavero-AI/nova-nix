@@ -43,6 +43,8 @@ module Test.Builder
     heldHandlesChild,
     heldHandlesParentFlag,
     heldHandlesParent,
+    watchProcess,
+    c_process_exited,
     testBuilderStartIO,
     sessionChildFlag,
     sessionChild,

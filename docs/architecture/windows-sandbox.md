@@ -227,9 +227,10 @@ line, a memory cap where the plan names one and the builder's environment
    privileges again.
 6. It puts the builder in the job, starts the thread that watches the
    lifeline, and resumes the builder.
-7. It waits until the job holds no process, ends every process running as
-   the slot again, closes the pseudoconsole, and exits with the builder's
-   exit code.
+7. It waits until the job holds no process and each process of it the
+   helper could open has exited ([The job](#the-job)), ends every process
+   running as the slot again, closes the pseudoconsole, and exits with the
+   builder's exit code.
 
 A step that fails before the builder runs writes one record on the status
 channel, the helper's standard output, which no process of the build
@@ -291,10 +292,19 @@ The build's job is made with:
   with the exception's code.
 - **No breakaway.** No process in the job can start one that breaks away
   from it.
-- **A completion port.** The helper waits on it until the job holds no
-  process. A job a process of the build makes nests in the build's, and
-  its messages can reach the same port, so the helper reads the job's
-  count of its processes rather than trusting a message.
+- **A completion port.** Its messages name each process as it joins the
+  job and as it begins to exit, and the helper holds a handle of each
+  process it can open, besides the builder's own. A process leaves the
+  job's count of its processes as it begins to exit, and its handle is
+  signalled only once it has closed every handle it held, so the helper
+  waits on the port until the count is 0 and then until each handle it
+  holds is signalled. The system does not assure the messages' delivery,
+  and a process can deny the service the right to open it, so a process
+  the helper holds no handle of is waited for by the count alone ([What is
+  open](#what-is-open)). A job a process of the build makes nests in the
+  build's, and its messages can reach the same port, so the helper reads
+  the job's count rather than trusting a message that says the job is
+  empty.
 
 The builder starts suspended and runs only once it is in the job, so
 nothing it starts is ever outside it. The job nests in any job the helper
@@ -326,9 +336,10 @@ drain's end only after.
 A build can have a process started for it outside its job: a service the
 build asks starts it, as WMI's `Win32_Process.Create` does, so it is in no
 job of the build and outlives the build. So the helper ends every process
-running as the slot's account before the builder starts and once the job
-holds no process, as upstream ends every process of its build user before
-and after a build ([Build users](store-and-builds.md#build-users)).
+running as the slot's account before the builder starts and once its wait
+for the build's processes has ended, as upstream ends every process of its
+build user before and after a build
+([Build users](store-and-builds.md#build-users)).
 DCOM, the Task Scheduler (a task for the account that runs with no
 password, an S4U task), Secondary Logon and BITS are other ways to have a
 process started for an account, and what is shown to keep a slot from them
@@ -340,7 +351,7 @@ to ten seconds in all. It asks for the right to end a process and the
 right to wait on it apart, since a process's access list can grant one and
 not the other, and leaves a process it may end but not wait on to the next
 listing. A process of the slot's account found running when no build of
-it is, before the builder starts or once the job holds none, was started
+it is, before the builder starts or once the wait has ended, was started
 outside the job, so the sweep ends it and reports it, and reports one it
 could not end as well: the helper writes the record `sweep` before the
 build, with no builder started, and `survivors` after it, which fails the
@@ -1434,6 +1445,18 @@ install builds as a slot, and the gaps below are open in it:
   query the token of a process of another account, which has not been
   measured on a machine's stock processes; until it is, the sweep passes
   such a process over.
+- **The helper waits by its job's count alone for a process it holds no
+  handle of.** It cannot open a process whose access list withholds
+  `SYNCHRONIZE` or `PROCESS_QUERY_LIMITED_INFORMATION` from the service,
+  which a build can start a process with, or give a process of its own
+  before the helper takes its message, and it does not learn of a process
+  none of whose messages the system delivers. It waits for such a process
+  only until the process has left the job's count, which it does as its
+  exit begins, so what the process holds open, a file it opened to be
+  deleted on close among them, can be released after the helper reports
+  the build ended. The sweep passes over a process it cannot open, and may
+  find one whose messages were lost still exiting, and take it for a
+  process started outside the job, which fails the build.
 - **Whose a logon session is, as the system tells it, is shown for the
   batch logons the service makes.** The system tells a session's account
   only to a thread that answers for the account, so the check that a build

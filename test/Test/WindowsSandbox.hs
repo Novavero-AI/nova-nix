@@ -65,7 +65,7 @@ import Data.Bits (complement, (.&.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Char (chr, isDigit, ord, toLower)
-import Data.Either (isLeft)
+import Data.Either (isLeft, isRight)
 import Data.Foldable (traverse_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (find, intercalate, isPrefixOf, sort, stripPrefix)
@@ -127,7 +127,7 @@ import System.IO.Error (ioeGetFileName)
 import qualified System.Info as SI
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Builder (processWaitMicros, sandboxHelperVar, startWaitMicros, waitUntil, waitUntilWithin)
+import Test.Builder (c_process_exited, heldHandlesChildFlag, processWaitMicros, sandboxHelperVar, startWaitMicros, waitUntil, waitUntilWithin, watchProcess)
 import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, giveSlotsBack, mkTestBuildDrv, runTest, runTestM, testDrvPath, testLogger)
 import Text.Read (readMaybe)
 
@@ -1745,6 +1745,37 @@ accountCheckList fixture checks one two =
                   `andThen` assertEqual "the helper's run" (Just (ExitSuccess, "")) (fmap (\run -> (runExit run, runStatus run)) finished)
                   `andThen` assertEqual "what the process it left wrote" "lingered\n" left
             Nothing -> pure (Fail ("the builder wrote no process IDs, started " <> T.pack (show started))),
+      -- A process leaves its job's count of processes as its exit begins,
+      -- and its handle is signalled only once it has closed every handle
+      -- it held and given back its memory: the one the builder ends holds
+      -- millions of handles and a gibibyte written, so its exit goes on for
+      -- hundreds of milliseconds after the count is 0.
+      runTestM "the helper exits only once each process of its build has exited, however long its exit takes" $ do
+        let go = slotBuildDir one </> "end-holding"
+            pids = slotBuildDir one </> "holding-pids"
+        withAsync (runBuilder fixture one id ["end-holding", pids, go]) $ \build -> do
+          started <- waitUntilWithin startWaitMicros (Dir.doesFileExist pids)
+          written <- readPids pids
+          case written of
+            -- The check's own handle of the process says it has exited
+            -- whatever has become of its ID.
+            Just (_, holding) -> bracket (watchProcess (fromIntegral holding)) (traverse_ c_close_handle) $ \watched -> do
+              BS.writeFile go ""
+              finished <- timeout startWaitMicros (wait build)
+              exited <- traverse c_process_exited watched
+              pure $
+                assertEqual "the process the builder started, opened" True (isRight watched)
+                  `andThen` assertEqual "the process the builder ended, exited as the helper's run returned" (Right 1) exited
+                  `andThen` maybe (Fail "the helper's run had not returned within the wait") (ranAs ExitSuccess) finished
+            Nothing -> pure (Fail ("the builder wrote no process IDs, started " <> T.pack (show started))),
+      -- A build may run a program it has just made and then make it again or
+      -- remove it, as autoconf's checks do, so no handle the helper holds of
+      -- a process that has exited may keep the program it ran in use.
+      runTestM "a program a build ran can be replaced and then deleted once it has exited" $ do
+        run <- runBuilder fixture one id ["run-copy", slotBuildDir one </> "conftest.exe"]
+        pure $
+          ranAs ExitSuccess run
+            `andThen` assertEqual "the runs' exit codes, and whether the copy was replaced and then deleted" (Just "0 True 0 True") (logged "result" run),
       runTestM "the lifeline's end, or the helper's, ends every process of the build" $ do
         lifeline <- heldBuild fixture one (\planIn _ -> hClose planIn)
         terminated <- heldBuild fixture one (\_ process -> Proc.terminateProcess process)
@@ -5005,6 +5036,42 @@ windowsSandboxBuilder operation = case operation of
   ["linger", release, out] -> do
     released <- waitUntilWithin startWaitMicros (Dir.doesFileExist release)
     when released (BS.writeFile out "lingered\n")
+  -- Start a process that holds millions of handles and a gibibyte written,
+  -- and once told to, end it and exit, leaving it to its exit.  It inherits
+  -- the build log, which it closes early in the rundown of its handles,
+  -- before most of the millions it holds and its memory, so the log ends
+  -- long before its handle is signalled.  Only its standard output is
+  -- redirected: the process library starts a process none of whose
+  -- standard handles is its parent's with a console of its own, which fails
+  -- at once under a build account.
+  ["end-holding", pids, go] -> do
+    self <- getExecutablePath
+    (_, fromHolder, _, holder) <- Proc.createProcess (Proc.proc self [heldHandlesChildFlag]) {Proc.std_out = Proc.CreatePipe}
+    ready <- traverse BS8.hGetLine fromHolder
+    holding <- Proc.getPid holder
+    released <- case (ready, holding) of
+      (Just "ready", Just pid) -> writePids pids (fromIntegral pid) *> waitUntilWithin startWaitMicros (Dir.doesFileExist go)
+      _ -> pure False
+    Proc.terminateProcess holder
+    unless released exitFailure
+  -- Copy this program, run the copy to its end, copy it again over itself,
+  -- run it again and delete it, as a build does that links a program, runs
+  -- it, and links it again or removes it.  The console host holds a handle
+  -- of a process on its console until the process has gone from it, which
+  -- is not ordered against the end of a wait for the process, so each
+  -- change is tried again for a while.
+  ["run-copy", copy] -> do
+    self <- getExecutablePath
+    let run = do
+          (code, started) <- start (unwords (map quoted (builderCommand copy ["console"]))) 0
+          if code == 0 then waitFor started else pure code
+        changed change = waitUntilWithin processWaitMicros (isRight <$> (try change :: IO (Either IOException ())))
+    Dir.copyFile self copy
+    first <- run
+    replaced <- changed (Dir.copyFile self copy)
+    second <- run
+    removed <- changed (Dir.removeFile copy)
+    logLine ("result", T.pack (unwords [show first, show replaced, show second, show removed]))
   ["wait"] -> threadDelay startWaitMicros
   ["net-tcp", host, port] -> void (reaching c_net_tcp host port)
   ["net-udp", host, port] -> void (reaching c_net_udp host port)
