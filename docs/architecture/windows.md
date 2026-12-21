@@ -129,6 +129,10 @@ drive's letter that `/` or `\` follows. That colon stays in its entry, so
 `nixpkgs=C:\src\nixpkgs` is one entry. Upstream, and nova-nix on Linux and
 macOS, cut it there.
 
+An entry also keeps the whitespace inside it, so `C:\Program Files\x` is one
+entry. Upstream, and nova-nix on Linux and macOS, cut every entry at
+whitespace.
+
 A builder gets its derivation's strings with `/nix/store/` rewritten to the
 store's directory, so it sees an input as `C:\nix\store/<hash>-<name>`, a
 backslash and then a slash. The paths of its own outputs, in `$out` and in the

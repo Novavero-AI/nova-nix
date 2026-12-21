@@ -48,7 +48,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Foreign.Ptr (castPtr)
-import Nix.Config (trimConfigSpace)
+import Nix.Config (configTokens, trimConfigSpace)
 import Nix.Eval (Env (..), NixValue (..), Thunk (..), attrSetFromMap, attrSetLookup, currentSystemStr, evaluated, listedBuiltins, readThunkValue, sessionNames)
 import Nix.Eval.AllocSite (EnvSite (EnvRoot), SetSite (SetRoot))
 import Nix.Eval.Builtin (Builtin, builtinIndex, builtinName, builtinNamed)
@@ -60,7 +60,7 @@ import Nix.Eval.CanonPath (isDriveOn)
 import Nix.Eval.SourcePos (derivationWrapperOrigin)
 import Nix.Eval.Types (AttrSet (..), EvalPolicy (..), cheapThunk, clistFromThunks, mkStr, mkStrBytes, newScopeEnv)
 import Nix.Expr.Resolve (impureOnlyGlobalNames, staticGlobalNames)
-import Nix.Host (Host, currentHost)
+import Nix.Host (Host (..), currentHost)
 import Nix.Parser (Parse (..), SourceOrigin (..), parseNixWithScope, parsedExpr)
 import Nix.Store.Path (defaultStoreDirText)
 
@@ -465,22 +465,26 @@ isNixPathDownload path =
 -- splits after the host exactly as it does upstream.  Every other colon
 -- separates: @/foo:/bar@ is two entries.
 --
--- Each entry is then trimmed of the whitespace around it, and an entry
--- with nothing left is dropped.  Upstream joins the entries with spaces
--- and cuts that at whitespace to fill the @nix-path@ setting, so
--- @builtins.nixPath@ never shows an empty entry or whitespace around one:
--- @a::b@ is @a@ and @b@, @::x@ is @x@, @a:@ is @a@, @a=\/x @ is @a=\/x@,
--- and a @NIX_PATH@ of one space gives no entry.  That cut also splits an
--- entry at a space inside it, which is not reproduced here: a Windows
--- path may contain one, the same reason the drive rule above diverges.
+-- Upstream then joins the entries with spaces and cuts that at
+-- whitespace to fill the @nix-path@ setting, so no entry it takes from
+-- @NIX_PATH@ is empty or holds whitespace.  On POSIX each entry
+-- is cut so here ('configTokens'): @a::b@ is @a@ and @b@, @::x@ is @x@,
+-- @a:@ is @a@, @a=\/x @ is @a=\/x@, a @NIX_PATH@ of one space gives no
+-- entry, and @a=\/x y@ is @a=\/x@ and @y@.  On Windows an entry is only
+-- trimmed of the whitespace around it, and dropped when nothing is left,
+-- because a Windows path may contain a space, the same reason the drive
+-- rule above diverges: @C:\\Program Files\\x@ is one entry.
 --
 -- The split works on bytes, as upstream's does.  Every delimiter is
 -- ASCII, and no byte of a multibyte UTF-8 sequence is, so a UTF-8 entry
 -- splits exactly where its text would and any other byte passes through
 -- unchanged.
 splitNixPath :: Host -> ByteString -> [ByteString]
-splitNixPath host = filter (not . BS.null) . map trimConfigSpace . go
+splitNixPath host = cut . go
   where
+    cut = case host of
+      PosixHost -> concatMap configTokens
+      WindowsHost -> filter (not . BS.null) . map trimConfigSpace
     go remaining
       | BS.null remaining = []
       | otherwise =

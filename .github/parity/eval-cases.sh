@@ -4211,6 +4211,7 @@ withConfig "nix-path = c=$fixture/sub${newline}extra-nix-path = d=$fixture" with
 NIX_PATH="n=$fixture/sub" withConfig "nix-path = c=$fixture${newline}extra-nix-path = d=$fixture" withHome "$emptyHome" checkPath "a NIX_PATH replaces nix.conf's nix-path and extra-nix-path" "$paths"
 NIX_PATH="" withConfig "nix-path = c=$fixture" withHome "$emptyHome" checkPath "an empty NIX_PATH replaces nix.conf's nix-path with no entry" "$paths"
 NIX_PATH=" " withHome "$emptyHome" checkPath "a NIX_PATH of whitespace gives no entry" "$paths"
+NIX_PATH="n=$fixture/sub $fixture" withHome "$emptyHome" checkPath "a NIX_PATH entry is cut at whitespace inside it" "$paths"
 NIX_PATH="n=$fixture/sub" withHome "$emptyHome" checkPath "--nix-path replaces NIX_PATH's entries, and is cut at whitespace" "$paths" --nix-path "a=$fixture/sub b=$fixture"
 # Upstream keeps a colon in a NIX_PATH entry only after a pseudo-URL's
 # scheme or flake:, so on Linux an entry spelled like a drive's path is cut
