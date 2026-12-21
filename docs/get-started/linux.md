@@ -103,6 +103,6 @@ $ rm result
 - [Configuration](../reference/configuration.md): the `nix.conf` settings
   nova-nix reads.
 - [nova-nix and upstream Nix](../concepts/upstream-differences.md): what
-  nova-nix matches, and what it does not do yet.
+  nova-nix matches and where it differs.
 - [install-nova-nix](https://github.com/Novavero-AI/install-nova-nix#readme):
   other versions, upgrades, and installing in GitHub Actions.
