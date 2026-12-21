@@ -71,10 +71,11 @@ void nn_service_work_ended(void);
  * time: the value of Windows' ERROR_TIMEOUT. */
 #define NN_SERVICE_JOIN_TIMEOUT 1460UL
 
-/* Report the service as stopped, with CODE as its service-specific exit
- * code, or with the exit code 0 where CODE is 0, and wait for the
- * dispatcher to return, which closes the connection to the Service Control
- * Manager.  A request to stop is reported as pending first, by the thread
+/* Report the service as stopped, with WIN32_CODE as its exit code and
+ * SPECIFIC_CODE as its service-specific exit code, which Windows reads only
+ * where the exit code is ERROR_SERVICE_SPECIFIC_ERROR (1066), and wait for
+ * the dispatcher to return, which closes the connection to the Service
+ * Control Manager.  A request to stop is reported as pending first, by the thread
  * that reports the service stopped, so the report that the service has
  * stopped is the one report after it and comes once.  The Service Control
  * Manager may end the process once the service is reported stopped, so
@@ -83,7 +84,8 @@ void nn_service_work_ended(void);
  * stopped where that failed, or the code of the step that failed:
  * NN_SERVICE_JOIN_TIMEOUT where the dispatcher did not return in time, in
  * which case what it uses is left open. */
-unsigned long nn_service_stopped(unsigned long code);
+unsigned long nn_service_stopped(unsigned long win32_code,
+                                 unsigned long specific_code);
 
 /* The levels nn_service_log reports a message at, as the event log's
  * information, warning and error types. */

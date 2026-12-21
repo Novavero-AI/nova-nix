@@ -147,6 +147,7 @@ library
     Nix.Builder.BuildUser
     Nix.Builder.Buildenv
     Nix.Builder.Cores
+    Nix.Builder.Devices
     Nix.Builder.Fetchzip
     Nix.Builder.Job
     Nix.Builder.Log
@@ -170,7 +171,6 @@ library
     Nix.Daemon.BuildAccounts
     Nix.Daemon.Client
     Nix.Daemon.ClientStore
-    Nix.Daemon.ComLimit
     Nix.Daemon.Connection
     Nix.Daemon.Dial
     Nix.Daemon.Gate
@@ -364,7 +364,10 @@ library
   -- Windows builds, makes the filtering platform's calls of fwpuclnt, which
   -- add, find and remove the filters that keep the build accounts off the
   -- network (Nix.Daemon.NetworkRule), and reads who may open the socket
-  -- driver through the native interface.
+  -- driver through the native interface.  cbits/nn_devices.c, which only
+  -- Windows builds as well, reads and changes the access lists of two
+  -- devices through the native interface and the kernel object calls of
+  -- advapi32 (Nix.Builder.Devices).
   if os(windows)
     build-depends:
         Win32             >= 2.12 && < 2.15
@@ -382,6 +385,7 @@ library
         secur32
         shell32
     c-sources:
+        cbits/nn_devices.c
         cbits/nn_network_rule.c
   else
     build-depends:
@@ -605,7 +609,6 @@ test-suite nova-nix-test
     Test.CData
     Test.CharacterWidth
     Test.Ci
-    Test.ComLimit
     Test.Cli
     Test.Daemon
     Test.DaemonClient
@@ -615,6 +618,7 @@ test-suite nova-nix-test
     Test.DaemonStore
     Test.Derivation
     Test.DerivationShow
+    Test.Devices
     Test.Eval
     Test.EvalOutput
     Test.Exceptions

@@ -757,19 +757,13 @@ jobs:
       # process, a file only it may read and a file in its profile, both of
       # which the step makes and removes.  The checks' directory is made in
       # the runner's temporary directory, outside the runner user's profile,
-      # which the service and the slots cannot enter.  The service may not
-      # change the machine's COM limits, which the checks of the launchers
-      # and of the logon sessions a build leaves do as the install does, so
-      # the run grants it the right to set values in their key for the checks
-      # and puts the key's access list back entry for entry after them, and
-      # gives a limit the machine holds no value for one, which it deletes
-      # after them.  The checks run builds in a less privileged AppContainer
-      # of their own as well, as builds under sandbox = true run, and through
-      # the library for a client the daemon trusts and for one it does not.
-      # The check that compiles and runs a C program under a slot's token
-      # runs MSYS2's bash with the runner's MinGW gcc, the paths of which the
-      # step names; MSYS2's runtime does not start in a container, so that
-      # build runs in none.
+      # which the service and the slots cannot enter.  The checks run builds
+      # in a less privileged AppContainer of their own as well, as builds
+      # under sandbox = true run, and through the library for a client the
+      # daemon trusts and for one it does not.  The check that compiles and
+      # runs a C program under a slot's token runs MSYS2's bash with the
+      # runner's MinGW gcc, the paths of which the step names; MSYS2's
+      # runtime does not start in a container, so that build runs in none.
       - name: The sandbox helper runs builds as build accounts, checked as a service (Windows)
         if: runner.os == 'Windows'
         timeout-minutes: 30
@@ -1031,14 +1025,26 @@ jobs:
       # arguments with their double quotes dropped, so expressions go in
       # files.  Last, an install onto the platform's own store, which it
       # makes, leaves C:\nix granting Users read and execute on itself
-      # alone and the service's account holding SeCreateSymbolicLinkPrivilege,
-      # which the uninstall takes back; and a standard user the service
-      # trusts builds GNU Hello for Windows from the locked package set
-      # through it, the service substituting the stdenv and its toolchain from
-      # the public cache and building Hello in the build accounts, with
-      # Developer Mode turned off for the build, since it lets a process make
-      # a symbolic link without that privilege and GitHub's Windows images
-      # turn it on.
+      # alone, the service's account holding SeCreateSymbolicLinkPrivilege
+      # and the service nova-nix-devices registered, which the service
+      # starts to give a build's container the access to NUL and the mount
+      # point manager; the step checks how it is registered, that both
+      # devices grant a container their rights once the service runs
+      # (through one entry for the capability where Windows grants the group
+      # of containers neither, as Windows Server does), and that the
+      # uninstall takes all of it back and leaves no entry on a device.  A
+      # standard user then builds GNU Hello for Windows from the locked
+      # package set through the service in a container, once as a user the
+      # service trusts and once as one it does not, the service substituting
+      # the stdenv and its toolchain from the public cache and building
+      # Hello in the build accounts, with Developer Mode turned off for the
+      # build, since it lets a process make a symbolic link without that
+      # privilege and GitHub's Windows images turn it on.  Every install
+      # gives the drive's root one entry, the right of a build's container
+      # to list it, which the uninstall takes off, so the step reads the
+      # root's list before it and after each uninstall.  The step ran in
+      # under ten minutes on the test machine, so its 35 minute timeout
+      # leaves room for a slower runner.
       - name: The installed service takes the store, serves a standard user, and the uninstall gives the store back (Windows)
         if: runner.os == 'Windows'
         timeout-minutes: 35
@@ -1052,8 +1058,10 @@ jobs:
           # reports as the result of a task that has not run yet and of one
           # that is running, and the rights an access list entry holds as
           # Windows reports them: FILE_ALL_ACCESS, the entries' full
-          # control, and read and execute with the rights to read the
-          # entry and synchronize; and, of a service that stopped, the Win32
+          # control, read and execute with the rights to read the
+          # entry and synchronize, the capability's rights to create
+          # entries in a directory, and its right to list it (list, read
+          # attributes and synchronize); and, of a service that stopped, the Win32
           # error that says its own code is the reason
           # (ERROR_SERVICE_SPECIFIC_ERROR) and the codes the daemon stops
           # with when its executable cannot be trusted and when the system
@@ -1072,6 +1080,7 @@ jobs:
           $fullControl = 2032127
           $readAndExecute = 1179817
           $createOnly = 1048742
+          $listOnly = 1048705
           $serviceSpecificError = 1066
           $untrustedExecutableStatus = 3
           $untrustedConfigStatus = 4
@@ -1103,9 +1112,6 @@ jobs:
           # the call that opens an entry and to the one that renames a file:
           # six names, each to both.
           $walkInvalidNames = 12
-          # The key below HKLM that the COM limit read and write checks make, so
-          # that they never change the machine's own key.
-          $comKeyScratch = "SOFTWARE\nova-nix-ci-com-$PID"
           $work = Join-Path $env:SystemDrive "$id-user"
           # The binary cache the service substitutes from, its file:// URL
           # (a slash before the drive and a slash for each separator), the
@@ -1157,9 +1163,12 @@ jobs:
           $platformRoot = Join-Path $env:SystemDrive 'nix'
           $platformStore = Join-Path $platformRoot 'store'
           $packagesScratch = Join-Path $env:SystemDrive "$id-packages"
-          # The standard user's build of Hello: how long it may take, how many
-          # lines of its log are shown, and the Git for Windows bash that
-          # fetches the package set.
+          # The standard user's builds of Hello: how long each may take, how
+          # many lines of its log are shown, and the Git for Windows bash that
+          # fetches the package set.  On a virtual machine of the test setup the
+          # first build took 137 seconds, with the stdenv substituted, and the
+          # second 63, so ten minutes leaves room for a slower runner and a
+          # slower cache.
           $helloTimeout = [TimeSpan]::FromMinutes(10)
           $helloLogShown = 40
           $bash = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'
@@ -1283,22 +1292,15 @@ jobs:
           # FILE_ADD_FILE (2) and FILE_ADD_SUBDIRECTORY (4), the rights to create
           # a file in a directory and a directory in it.
           $createRights = 6
-          # The machine's two COM limits (src/Nix/Daemon/ComLimit.hs): the values
-          # that hold them, as binary security descriptors, the rights the entry
-          # that denies the group holds in each (0x1F in the launch limit, 0x07
-          # in the access limit), and where Group Policy sets the same names,
-          # which COM reads in place of these.  An install puts its entry in the
-          # list a value holds and writes no value of its own, so a runner that
-          # holds none has one planted: the SDDL here, as a machine that had set
-          # the limit would hold it.
+          # The machine's two COM limits, the values that hold them as binary
+          # security descriptors, which an install and an uninstall leave as
+          # they find them: a build's container holds no COM capability, which
+          # Windows' own limits refuse.
           $oleSubKey = 'SOFTWARE\Microsoft\Ole'
-          $policySubKey = 'SOFTWARE\Policies\Microsoft\Windows NT\DCOM'
-          $policyKey = "HKLM:\$policySubKey"
           $comLimits = @(
-            [pscustomobject]@{ Name = 'MachineLaunchRestriction'; Right = 0x1F; Default = 'O:BAG:BAD:(A;;0x1f;;;BA)(A;;0xb;;;WD)' },
-            [pscustomobject]@{ Name = 'MachineAccessRestriction'; Right = 0x07; Default = 'O:BAG:BAD:(A;;0x7;;;WD)(A;;0x3;;;AN)' }
+            [pscustomobject]@{ Name = 'MachineLaunchRestriction' },
+            [pscustomobject]@{ Name = 'MachineAccessRestriction' }
           )
-          $guestsSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-546')
           $denials = @(
             [pscustomobject]@{ Path = [IO.Path]::GetPathRoot($env:SystemRoot); Right = $createRights },
             [pscustomobject]@{ Path = $env:ProgramData; Right = $createRights },
@@ -1382,7 +1384,84 @@ jobs:
           $registryReadCapability = 'S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681'
           $allPackagesSid = 'S-1-15-2-1'
           $restrictedPackagesSid = 'S-1-15-2-2'
-          $builderGrants = @($pools | ForEach-Object { New-Grant "$env:COMPUTERNAME\$($_.Group)" $createOnly }) + @((New-Grant $storeCapability $createOnly))
+          # The service that gives a build's container the access to NUL and
+          # the mount point manager (src/Nix/Builder/Devices.hs), the list
+          # that says who may start it, and the rights its entry gives on each
+          # device: the lists of Windows Server 2025 grant a container
+          # neither, and those of Windows 11 build 26300 grant ALL
+          # RESTRICTED APPLICATION PACKAGES both.
+          $devicesName = 'nova-nix-devices'
+          $devicesList = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;AU)(A;;LCRP;;;$serviceSid)"
+          $deviceRights = [ordered]@{ '\\.\NUL' = 0x1201bf; '\\.\MountPointManager' = 0x1200a0 }
+          $deviceNames = @{ '\\.\NUL' = '\Device\Null'; '\\.\MountPointManager' = '\Device\MountPointManager' }
+          function Get-DeviceRules([string]$Device) {
+            return @(([System.Security.AccessControl.FileSecurity]::new($Device, 'Access')).GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))
+          }
+          # The rights the allow entries that name one of the holders give
+          # together, and the entries that name one holder.
+          function Get-DeviceGrant([string]$Device, [string[]]$Holders) {
+            $rights = 0
+            foreach ($rule in (Get-DeviceRules $Device)) {
+              if ($rule.AccessControlType -eq 'Allow' -and $Holders -contains $rule.IdentityReference.Value) { $rights = $rights -bor [int]$rule.FileSystemRights }
+            }
+            return $rights
+          }
+          function Get-DeviceEntries([string]$Device, [string]$Holder) {
+            return @(Get-DeviceRules $Device | Where-Object { $_.IdentityReference.Value -eq $Holder }).Count
+          }
+          # A device's access list as SDDL, which holds its control flags
+          # and its entries in order.
+          function Get-DeviceSddl([string]$Device) {
+            return ([System.Security.AccessControl.FileSecurity]::new($Device, 'Access')).GetSecurityDescriptorSddlForm('Access')
+          }
+          # Each device grants a container the rights its entry holds: through
+          # one entry for the capability where ALL RESTRICTED APPLICATION
+          # PACKAGES is granted less, and through none where Windows grants
+          # the group them.
+          function Assert-DevicesGranted([string]$Label) {
+            foreach ($device in $deviceRights.Keys) {
+              $wanted = $deviceRights[$device]
+              $given = Get-DeviceGrant $device @($restrictedPackagesSid, $storeCapability)
+              if (($given -band $wanted) -ne $wanted) { throw ('{0}: {1} grants a container {2:x}, not {3:x}' -f $Label, $device, $given, $wanted) }
+              $viaGroup = ((Get-DeviceGrant $device @($restrictedPackagesSid)) -band $wanted) -eq $wanted
+              $entries = Get-DeviceEntries $device $storeCapability
+              if ($viaGroup -and $entries -ne 0) { throw "${Label}: $device grants ALL RESTRICTED APPLICATION PACKAGES its rights and holds $entries entries for the capability as well" }
+              if (-not $viaGroup -and $entries -ne 1) { throw "${Label}: $device holds $entries entries for the capability, not one" }
+              $through = 'one entry for the capability'
+              if ($viaGroup) { $through = 'ALL RESTRICTED APPLICATION PACKAGES' }
+              'ok    {0}: {1} grants a container {2:x}, through {3}' -f $Label, $device, $wanted, $through
+            }
+          }
+          # The devices are granted once the service has started the devices
+          # service, which stops with the exit code 0 when it has made the
+          # grants, so a wait for the grants is a wait for it.
+          function Wait-DevicesGranted([string]$Label) {
+            $deadline = (Get-Date) + $statusTimeout
+            do {
+              $granted = $true
+              foreach ($device in $deviceRights.Keys) {
+                $wanted = $deviceRights[$device]
+                if (((Get-DeviceGrant $device @($restrictedPackagesSid, $storeCapability)) -band $wanted) -ne $wanted) { $granted = $false }
+              }
+              if (-not $granted) { Start-Sleep -Seconds $pollSeconds }
+            } until ($granted -or (Get-Date) -ge $deadline)
+            Assert-DevicesGranted $Label
+            $ran = Get-CimInstance -ClassName Win32_Service -Filter "Name = '$devicesName'"
+            if ($ran.State -ne 'Stopped' -or $ran.ExitCode -ne 0) { throw "${Label}: $devicesName is $($ran.State) with the exit code $($ran.ExitCode), not stopped with 0" }
+          }
+          function Assert-DevicesTaken([string]$Label) {
+            foreach ($device in $deviceRights.Keys) {
+              if ((Get-DeviceEntries $device $storeCapability) -ne 0) { throw "${Label}: $device still holds an entry for the capability" }
+            }
+            "ok    ${Label}: neither device holds an entry for the capability"
+          }
+          # Get-Acl shows the two entries the capability has on the store's
+          # directory, which sit side by side, to create entries and to list
+          # it, as one entry with both rights.
+          $builderGrants = @($pools | ForEach-Object { New-Grant "$env:COMPUTERNAME\$($_.Group)" $createOnly }) + @(New-Grant $storeCapability ($createOnly -bor $listOnly))
+          # What a directory on the way to a build has once the install has
+          # given the capability the right to list it, in an entry of its own.
+          $listGrant = New-Grant $storeCapability $listOnly
           $configGrants = @((New-Grant $administrators $fullControl), (New-Grant $system $fullControl), (New-Grant $users $readAndExecute), (New-Grant $ownerRights $readAndExecute))
           function Assert-Grants([string]$Label, [string]$Path, [string[]]$Expected) {
             $found = (Get-Grants $Path) -join ', '
@@ -1400,6 +1479,49 @@ jobs:
             $labelled = (icacls.exe $Directory) -join "`n"
             if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
             Assert-Match "$Label, the store's directory carries the Low label" $labelled 'Mandatory Label\\Low Mandatory Level:\(NW\)'
+          }
+          # What a build of the suite as the builder wrote: the account it ran
+          # as, one of nixbld's, the container it ran in and that container's
+          # capabilities, and what opening each of the two files answered,
+          # which is access denied (5) for the first and success for the
+          # second in a less privileged container alone.
+          function Assert-ContainerReport([string]$Label, [string]$Built) {
+            $report = @(Get-Content -LiteralPath $Built)
+            if ($report.Count -ne 3) { throw "$Built holds $($report.Count) lines, not the account, the container and the two opens: $($report -join ' | ')" }
+            $builders = @(Get-LocalGroupMember -Name 'nixbld' | ForEach-Object { $_.SID.Value })
+            if ($builders -notcontains $report[0]) { throw "$Label ran as $($report[0]), which is no account of nixbld" }
+            $contained = @($report[1] -split ' ')
+            if ($contained[0] -notlike 'S-1-15-2-*') { throw "$Label ran in no container: $($report[1])" }
+            $capabilities = @($contained | Select-Object -Skip 1 | Sort-Object)
+            $expectedCapabilities = @($registryReadCapability, $storeCapability | Sort-Object)
+            if (($capabilities -join ' ') -ne ($expectedCapabilities -join ' ')) { throw "$Label's container holds $($capabilities -join ', '), not $($expectedCapabilities -join ', ')" }
+            if ($report[2] -ne '5 0') { throw "$Label opened the two files with $($report[2]), not 5 0, so its container is not a less privileged one" }
+            "ok    $Label ran as $($report[0]), an account of nixbld, in the less privileged container $($contained[0]), holding registryRead and nova-nix's store capability"
+          }
+          # The drive's root, the first directory on the way to any store, which
+          # an install gives one entry and the uninstall takes off again, so
+          # that its list is as it was.  Its list is read as SDDL, which is
+          # the same string for the same list.
+          $driveRoot = "$env:SystemDrive\"
+          $driveRootListing = "(A;;0x100081;;;$storeCapability)"
+          $driveRootBefore = (Get-Acl -LiteralPath $driveRoot).Sddl
+          function Assert-DriveRootListed([string]$Label) {
+            $found = (Get-Acl -LiteralPath $driveRoot).Sddl
+            $given = ([regex]::Matches($found, [regex]::Escape($driveRootListing))).Count
+            if ($given -ne 1) { throw "$Label left $driveRoot holding $given entries that let the containers list it, not one: $found" }
+            # The entries that deny each group of build accounts creating in
+            # the root are the install's as well, and the checks of the
+            # denials read them.
+            Read-PoolSids
+            $others = $found.Replace($driveRootListing, '')
+            foreach ($pool in $pools) { $others = $others.Replace("(D;;DCLC;;;$($pool.Sid))", '') }
+            if ($others -cne $driveRootBefore) { throw "$Label changed $driveRoot beyond the entries of the groups' denials and one that lets the containers list it: it was $driveRootBefore and is $found" }
+            "ok    $Label gave $driveRoot the entry that lets the containers list it, and changed nothing else of its list but the denials"
+          }
+          function Assert-DriveRootRestored([string]$Label) {
+            $found = (Get-Acl -LiteralPath $driveRoot).Sddl
+            if ($found -cne $driveRootBefore) { throw "$Label left $driveRoot with the list $found, not the list it had before the install, $driveRootBefore" }
+            "ok    $Label left $driveRoot with the list it had before the install"
           }
           function Assert-Owner([string]$Label, [string]$Path, [string]$Expected) {
             $owner = (Get-Acl -LiteralPath $Path).Owner
@@ -1537,6 +1659,7 @@ jobs:
           function Assert-Unchanged([string]$Label, [string]$Snapshot) {
             if ((Get-Snapshot) -ne $Snapshot) { throw "$Label changed an access list" }
             if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) { throw "$Label registered the service" }
+            if (Get-Service -Name $devicesName -ErrorAction SilentlyContinue) { throw "$Label registered the service $devicesName" }
             "ok    $Label changed no access list, made no build account and registered no service"
           }
           # What a dry run must leave as it is: what Get-Snapshot reads, the
@@ -1572,7 +1695,11 @@ jobs:
             $registered = Get-CimInstance -ClassName Win32_Service -Filter "Name = '$serviceName'"
             $running = 'no service'
             if ($registered) { $running = '{0} {1} {2} {3}' -f $registered.State, $registered.ProcessId, $registered.PathName, $registered.StartName }
-            return (@((Get-Snapshot), ($names -join "`n"), "password file: $passwords", "hidden accounts: $($hiddenAccounts -join ',')", (Get-RuleText), $running, "Event Log source: $(Test-Path -LiteralPath $sourceKey)", "fresh root: $(Test-Path -LiteralPath $freshRoot)")) -join "`n"
+            $helper = Get-CimInstance -ClassName Win32_Service -Filter "Name = '$devicesName'"
+            $helped = 'no devices service'
+            if ($helper) { $helped = '{0} {1} {2}' -f $helper.State, $helper.PathName, $helper.StartName }
+            $entries = @($deviceRights.Keys | ForEach-Object { '{0}={1}' -f $_, (Get-DeviceEntries $_ $storeCapability) }) -join ','
+            return (@((Get-Snapshot), ($names -join "`n"), "password file: $passwords", "hidden accounts: $($hiddenAccounts -join ',')", (Get-RuleText), $running, $helped, "device entries: $entries", "Event Log source: $(Test-Path -LiteralPath $sourceKey)", "fresh root: $(Test-Path -LiteralPath $freshRoot)")) -join "`n"
           }
           # The command run again with --dry-run: it is refused in the
           # command's own words, with its exit code, and changes nothing.
@@ -1613,15 +1740,15 @@ jobs:
             return $holders
           }
 
-          # The key that holds the COM limits, open for writing in the 64-bit
-          # view an install reads.  The values are read, removed and written
-          # through the registry API below and never through the provider's
-          # cmdlets, so that every step meets the value by the path and in the
-          # view the install does.  The caller disposes the key.
+          # The key that holds the COM limits, open for reading in the 64-bit
+          # view an uninstall reads.  The values are read through the registry
+          # API below and never through the provider's cmdlets, so that the
+          # step meets each value by the path and in the view the uninstall
+          # does.  The caller disposes the key.
           function Open-OleKey {
             $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
             try {
-              $key = $hive.OpenSubKey($oleSubKey, $true)
+              $key = $hive.OpenSubKey($oleSubKey, $false)
               if ($null -eq $key) { throw "HKLM\$oleSubKey does not open in the 64-bit view" }
               return $key
             } finally {
@@ -1641,24 +1768,6 @@ jobs:
             if ($value -isnot [byte[]]) { throw "$($Limit.Name) in HKLM\$oleSubKey is not a binary value" }
             # The comma keeps the array whole through the function's output.
             return , $value
-          }
-          # Take a COM limit's value away, which is a failure where it is not there.
-          function Remove-ComLimit($Limit) {
-            $key = Open-OleKey
-            try {
-              $key.DeleteValue($Limit.Name)
-            } finally {
-              $key.Dispose()
-            }
-          }
-          # Write the bytes as a COM limit's value.
-          function Write-ComBytes($Limit, [byte[]]$Bytes) {
-            $key = Open-OleKey
-            try {
-              $key.SetValue($Limit.Name, $Bytes, [Microsoft.Win32.RegistryValueKind]::Binary)
-            } finally {
-              $key.Dispose()
-            }
           }
           # What the registry holds for the COM limits, as one text to compare:
           # each value's owner, group, audit entries and control flags, and its
@@ -1708,18 +1817,6 @@ jobs:
             if ($run.Count -gt 0) { $order.Add('allowed: ' + (($run | Sort-Object) -join ', ')) }
             return @($order)
           }
-          # Write a COM limit's value from a descriptor.
-          function Set-ComLimit($Limit, $Descriptor) {
-            $bytes = New-Object byte[] $Descriptor.BinaryLength
-            $Descriptor.GetBinaryForm($bytes, 0)
-            Write-ComBytes $Limit $bytes
-          }
-          # The descriptor a COM limit holds now.
-          function Get-ComDescriptor($Limit) {
-            $bytes = Get-ComBytes $Limit
-            if ($null -eq $bytes) { throw "$($Limit.Name) is absent from HKLM\$oleSubKey" }
-            return New-Object System.Security.AccessControl.RawSecurityDescriptor($bytes, 0)
-          }
           # An entry as one text, to compare lists of them: its type,
           # account, rights and flags, which say all of a plain allow, deny
           # or audit entry, and the bytes of any other entry, whose object
@@ -1733,35 +1830,13 @@ jobs:
             }
             return $text
           }
-          # An entry that denies each group each right of a COM limit is at the
-          # head of its list, once, the last pool's first as the install puts
-          # each ahead of the others, and the entries after them are those the
-          # list held before, in the order that decides access
-          # (Get-AccessOrder).
-          function Assert-ComDenials([string]$Label, $Before) {
-            foreach ($limit in $comLimits) {
-              $entries = @((Get-ComDescriptor $limit).DiscretionaryAcl | ForEach-Object { Format-ComEntry $_ })
-              $denies = @(for ($index = $pools.Count - 1; $index -ge 0; $index--) { '{0} {1} {2} {3}' -f 'AccessDenied', $pools[$index].Sid, $limit.Right, 'None' })
-              $head = @($entries | Select-Object -First $denies.Count)
-              if (($head -join '; ') -ne ($denies -join '; ')) { throw "$Label did not put the entries that deny the groups first in $($limit.Name): $($entries -join '; ')" }
-              foreach ($pool in $pools) {
-                if (@($entries | Where-Object { $_ -like "* $($pool.Sid) *" }).Count -ne 1) { throw "$Label put more than one entry for $($pool.Group) in $($limit.Name): $($entries -join '; ')" }
-              }
-              $kept = @($entries | Select-Object -Skip $denies.Count)
-              $held = @($Before[$limit.Name])
-              if (((Get-AccessOrder $kept) -join '; ') -ne ((Get-AccessOrder $held) -join '; ')) { throw "$Label changed the other entries of $($limit.Name): they were $($held -join '; ') and are $($kept -join '; ')" }
-            }
-            "ok    $Label put one entry that denies each group first in each COM limit, and kept the entries that were there"
-          }
-          # The entries each limit holds now, as text, by name.
-          function Get-ComEntries {
-            $held = @{}
-            foreach ($limit in $comLimits) {
-              $held[$limit.Name] = @((Get-ComDescriptor $limit).DiscretionaryAcl | ForEach-Object { Format-ComEntry $_ })
-            }
-            return $held
-          }
 
+          # The COM limits are as they were before the installs.
+          function Assert-ComUnchanged([string]$Label) {
+            $comNow = Get-ComLimits
+            if ($comNow -ne $comExpected) { throw "$Label changed the COM limits; before:`n$comExpected`nnow:`n$comNow" }
+            "ok    $Label left both COM limits as they were"
+          }
           # Whether a name is one of the build accounts' names: a group's name
           # and a number.
           function Test-BuildAccountName([string]$Name) {
@@ -2363,6 +2438,14 @@ jobs:
             if ($comAfter -ne $comExpected) { throw "$Label left the COM limits changed; before:`n$comExpected`nafter:`n$comAfter" }
             Assert-NoNetworkRule $Label
             $denialsAfter = Get-Sddls ($denials | ForEach-Object { $_.Path })
+            # An uninstall that names no store does not know which directories
+            # the install gave the containers the right to list, and leaves it
+            # on the drive's root, which the uninstall that names the store
+            # takes off.
+            if ($StoreNotNamed) {
+              Assert-DriveRootListed $Label
+              $denialsAfter = $denialsAfter.Replace($driveRootListing, '')
+            }
             if ($denialsAfter -ne $denialsBefore) { throw "$Label left the access lists of the four directories changed; before:`n$denialsBefore`nafter:`n$denialsAfter" }
             if ((Get-Sddls $beneath) -ne $beneathBefore) { throw "$Label left the access lists below the four directories changed" }
             $removed = if ($StoreNotNamed) { 'the accounts, the entries that hide them, the groups'' rights and their entries, kept the groups with no member and the password file' } else { 'the groups, the accounts, the entries that hide them, the password file, the groups'' rights and their entries' }
@@ -2484,10 +2567,7 @@ jobs:
             $denialsBefore = Get-Sddls @($denials | ForEach-Object { $_.Path })
             $daclFlagsBefore = @($denials | ForEach-Object { Get-DaclFlags $_.Path })
             $beneathBefore = Get-Sddls $beneath
-            $comOriginal = @{}
-            foreach ($limit in $comLimits) {
-              $comOriginal[$limit.Name] = Get-ComBytes $limit
-            }
+            $comExpected = Get-ComLimits
 
             # Installs that are refused, each before anything changes.
             $refused = Invoke-Native (Join-Path $weak 'nova-nix.exe') @('daemon', 'install', '--store', $store)
@@ -2525,17 +2605,6 @@ jobs:
             Assert-DryRunRefused 'the install over a file with a name outside the store' $installed @('daemon', 'install', '--store', $store) $refused
             Remove-Item -LiteralPath $outsideLink
 
-            # A runner that holds no value for a COM limit has one planted, as
-            # a machine that had set the limit would hold it, so that the
-            # installs below have a list to put the entry in.  The cleanup
-            # takes it away again.
-            foreach ($limit in $comLimits) {
-              if ($null -eq $comOriginal[$limit.Name]) {
-                Set-ComLimit $limit (New-Object System.Security.AccessControl.RawSecurityDescriptor($limit.Default))
-              }
-            }
-            $comExpected = Get-ComLimits
-            $comEntriesBefore = Get-ComEntries
             # A tree a build closed to every account: a directory and a file in
             # it, whose protected lists grant a SID that is no account of this
             # machine, so that no open of either, to read or to list, is
@@ -2883,26 +2952,6 @@ jobs:
               Remove-Item -LiteralPath $confDir -Recurse -Force
             }
 
-            # Group Policy's value of a COM limit, which COM reads in place of
-            # the one an install changes, is refused whatever its type, and
-            # nothing is changed: the install says which limit, and goes
-            # through once the policy is gone.
-            $policyKeyExisted = Test-Path -LiteralPath $policyKey
-            try {
-              foreach ($limit in $comLimits) {
-                if (-not (Test-Path -LiteralPath $policyKey)) { New-Item -Path $policyKey -Force | Out-Null }
-                Set-ItemProperty -LiteralPath $policyKey -Name $limit.Name -Value $limit.Default -Type String
-                $snapshot = Get-Snapshot
-                $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store)
-                Assert-Refused "an install where Group Policy sets $($limit.Name)" $refused ("Group Policy sets $($limit.Name) in ")
-                Assert-Unchanged "the install where Group Policy sets $($limit.Name)" $snapshot
-                Remove-ItemProperty -LiteralPath $policyKey -Name $limit.Name
-              }
-            } finally {
-              foreach ($limit in $comLimits) { Remove-ItemProperty -LiteralPath $policyKey -Name $limit.Name -ErrorAction SilentlyContinue }
-              if (-not $policyKeyExisted) { Remove-Item -LiteralPath $policyKey -ErrorAction SilentlyContinue }
-            }
-
             # The walk down to the state directory, read without the install's
             # check of the handover in front of it, does not open through a
             # junction in the place of the store directory or of the state
@@ -3008,33 +3057,6 @@ jobs:
               if (Test-Path -LiteralPath $left) { throw "the walk of the build accounts left $left" }
             }
 
-            # The calls that read and write a COM limit's value, run on a key
-            # made for the check and never on the machine's own, for each
-            # limit: a value that is not there and is no policy value, a key
-            # that is not there, a value of another type, the bytes of a
-            # descriptor, bytes that are no descriptor, two descriptors whose
-            # parts lie past the bytes given, which the check of each part
-            # against the bytes refuses, and a write to a key that is not
-            # there.
-            $comKeyRun = Invoke-Native $suite @('--build-accounts-com-key', $comKeyScratch)
-            if ($comKeyRun.ExitCode -ne 0) { throw "the checks of the COM limits in a key of their own exited $($comKeyRun.ExitCode)" }
-            $comKeyChecks = @(
-              'a value that is not there reads as absent and is no policy value',
-              'a key that is not there reads as absent and holds no policy value',
-              'a value of another type is told by its type and counts as set by policy',
-              'the bytes of a security descriptor are written and read back as they were',
-              'bytes that are no security descriptor are refused and leave the value as it was',
-              'a descriptor whose parts lie past the bytes given is refused by the check within them and leaves the value as it was',
-              'a descriptor whose length fits the bytes given and whose group runs past them is refused by the check within them and leaves the value as it was',
-              'a write to a key that is not there fails and does not make the key'
-            )
-            foreach ($limit in $comLimits) {
-              foreach ($result in $comKeyChecks) {
-                Assert-Match "the checks of the COM limits in a key of their own, $($limit.Name): $result" $comKeyRun.Output ('(?m)^--build-accounts-com-key: ok ' + [regex]::Escape("$($limit.Name): $result") + '\r?$')
-              }
-            }
-            if (Test-Path -LiteralPath "HKLM:\$comKeyScratch") { throw 'the checks of the COM limits in a key of their own left the key' }
-
             # A symbolic link at the name the new password file is written
             # under, as an install that stopped may have left, is deleted as
             # itself, and what it leads to is never written.
@@ -3056,6 +3078,7 @@ jobs:
               Assert-Match "the dry run of the install says it would make the group $($pool.Group)" $dry.Output ('(?m)^  making the group ' + [regex]::Escape($pool.Group) + '\r?$')
             }
             Assert-Match 'the dry run of the install says it would register the service' $dry.Output ('(?m)^  registering the service ' + $serviceName + ' to run ')
+            Assert-Match 'the dry run of the install says it would register the service that grants the devices' $dry.Output ('(?m)^  registering the service ' + $devicesName + ' to run "' + [regex]::Escape($installed) + '" daemon grant-devices as LocalSystem\r?$')
             if ((Get-Machine) -cne $beforeDry) { throw 'the dry run of the install changed the machine' }
             if ((Get-Item -LiteralPath $stagedFile -Force).LinkType -cne 'SymbolicLink') { throw 'the dry run of the install took the link away from the name of the new password file' }
             $dryFresh = Invoke-Native $installed @('daemon', 'install', '--store', $freshStore, '--dry-run')
@@ -3096,6 +3119,39 @@ jobs:
             $translated = ([System.Security.Principal.NTAccount]$account).Translate([System.Security.Principal.SecurityIdentifier]).Value
             if ($translated -ne $serviceSid) { throw "Windows maps $account to $translated, not $serviceSid" }
 
+            # The service that gives a build's container the access to the
+            # two devices: started on demand, as SYSTEM, running the same
+            # executable, with SeChangeNotifyPrivilege alone, and started
+            # by the service's own account and by administrators and no one
+            # else who is not given the right.
+            $helperService = Get-CimInstance -ClassName Win32_Service -Filter "Name = '$devicesName'"
+            if (-not $helperService) { throw "the install registered no service $devicesName" }
+            if ($helperService.StartMode -ne 'Manual') { throw "$devicesName starts $($helperService.StartMode), not on demand" }
+            if ($helperService.StartName -ne 'LocalSystem') { throw "$devicesName runs as $($helperService.StartName), not LocalSystem" }
+            if ($helperService.ServiceType -ne 'Own Process') { throw "$devicesName is of type $($helperService.ServiceType)" }
+            if ($helperService.State -ne 'Stopped') { throw "$devicesName is $($helperService.State) before anything started it" }
+            $helperCommand = '"{0}" daemon grant-devices' -f $installed
+            if ($helperService.PathName -ne $helperCommand) { throw "$devicesName runs $($helperService.PathName), not $helperCommand" }
+            $helperPrivileges = (sc.exe qprivs $devicesName) -join "`n"
+            $helperKept = @([regex]::Matches($helperPrivileges, 'Se\w+Privilege') | ForEach-Object { $_.Value } | Sort-Object)
+            if (($helperKept -join ',') -ne 'SeChangeNotifyPrivilege') { throw "$devicesName keeps $($helperKept -join ', '), not SeChangeNotifyPrivilege alone; sc said: $helperPrivileges" }
+            Assert-Match "$devicesName has a description" ((sc.exe qdescription $devicesName) -join "`n") 'nova-nix'
+            # The access list alone: the Service Control Manager adds an audit
+            # list of its own to a service it makes.
+            $helperList = [regex]::Match(((sc.exe sdshow $devicesName) -join '').Trim(), '^D:.*?(?=S:|$)').Value
+            if ($helperList -cne $devicesList) { throw "$devicesName has the access list $helperList, not $devicesList" }
+            "ok    $devicesName starts on demand as LocalSystem, runs $helperCommand with SeChangeNotifyPrivilege alone, and lets the service's account start it"
+            # The command the service runs does nothing where the Service
+            # Control Manager did not start it: run in this console, by an
+            # administrator, who may change the lists, it fails and leaves
+            # each device's access list as it was.
+            $listsBefore = @($deviceRights.Keys | ForEach-Object { Get-DeviceSddl $_ }) -join "`n"
+            $inConsole = Invoke-Native $installed @('daemon', 'grant-devices')
+            if ($inConsole.ExitCode -eq 0) { throw 'daemon grant-devices run in a console exited 0' }
+            Assert-Match 'daemon grant-devices run in a console says the service runs it' $inConsole.Error ('this is run by the service ' + $devicesName)
+            if ((@($deviceRights.Keys | ForEach-Object { Get-DeviceSddl $_ }) -join "`n") -cne $listsBefore) { throw 'daemon grant-devices run in a console changed an access list' }
+            "ok    daemon grant-devices run in a console fails and leaves each device's access list as it was"
+
             # The Event Log source.
             $sourceItem = Get-Item -LiteralPath $sourceKey
             $messageFile = $sourceItem.GetValue('EventMessageFile', $null, 'DoNotExpandEnvironmentNames')
@@ -3108,8 +3164,9 @@ jobs:
             # What the store's access lists grant now.
             $trusted = @((New-Grant $administrators $fullControl), (New-Grant $system $fullControl), (New-Grant $account $fullControl))
             Assert-StoreDirectory 'the install' $trusted
-            Assert-Grants 'the state directory' $state ($trusted + @((New-Grant $users $readAndExecute)))
-            Assert-Grants 'the parent made for the store' $parent ($trusted + @((New-Grant $users $readAndExecute)))
+            Assert-Grants 'the state directory' $state ($trusted + @((New-Grant $users $readAndExecute), $listGrant))
+            Assert-Grants 'the parent made for the store' $parent ($trusted + @((New-Grant $users $readAndExecute), $listGrant))
+            Assert-DriveRootListed 'the install'
             if ((Get-Allowed $seededPath) -contains $runner) { throw "$seededPath still names $runner" }
             if ((Get-Allowed $seededPath) -notcontains $account) { throw "$seededPath does not name $account" }
             if ((Get-Allowed $seededPath) -notcontains $storeCapability) { throw "$seededPath does not grant the capability every build's container holds, so a build in a container cannot read it" }
@@ -3134,7 +3191,7 @@ jobs:
             Assert-ServicePrivileges 'the install' $true
             Assert-Denials 'the install' $true
             Assert-DenialProtection 'the install'
-            Assert-ComDenials 'the install' $comEntriesBefore
+            Assert-ComUnchanged 'the install'
             Assert-NetworkRule 'the install'
             $ruleInstalled = Get-RuleText
             if ((Get-Sddls $beneath) -ne $beneathBefore) { throw 'the install changed the access lists below the four directories' }
@@ -3199,7 +3256,7 @@ jobs:
             Assert-ServicePrivileges 'the second install' $true
             Assert-Denials 'the second install' $true
             Assert-DenialProtection 'the second install'
-            Assert-ComDenials 'the second install' $comEntriesBefore
+            Assert-ComUnchanged 'the second install'
             Assert-NetworkRule 'the second install'
             Assert-StoreDirectory 'the second install' $trusted
             if ((Get-RuleText) -ne $ruleInstalled) { throw 'the second install changed the network rule' }
@@ -3265,11 +3322,10 @@ jobs:
             "ok    the cache holds $cachedBase, signed by $cacheKeyName, in a list that names $account"
 
             # The daemon's environment, which the service reads when it starts:
-            # the cache as its one substituter, the key that signed it, and
-            # sandbox = true, which a build in a container takes.  A
-            # variable's value holds the line feed that separates the
+            # the cache as its one substituter, and the key that signed it.  A
+            # variable's value holds the line feed that separates the two
             # settings.
-            $serviceConfig = "substituters = $cacheUrl`ntrusted-public-keys = $publicKey`nsandbox = true"
+            $serviceConfig = "substituters = $cacheUrl`ntrusted-public-keys = $publicKey"
             Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName" -Name Environment -Type MultiString -Value @("NIX_CONFIG=$serviceConfig")
             # What a build's removal moves aside is in the store's leftover
             # directory, which the daemon empties once it runs: a tree the
@@ -3290,6 +3346,7 @@ jobs:
             }
             if (Test-Path -LiteralPath $leftoverEntry) { throw "the service did not remove $leftoverEntry from the store's leftover directory within $($statusTimeout.TotalSeconds) seconds" }
             'ok    the service removed a tree in the store''s leftover directory once it ran'
+            Wait-DevicesGranted 'the service after it started'
 
             # The standard user and what it does through the pipe.
             New-Item -ItemType Directory -Path (Join-Path $work 'out') -Force | Out-Null
@@ -3465,23 +3522,7 @@ jobs:
             }
             if ((Get-Content -LiteralPath $exitFile).Trim() -ne '0') { throw 'the standard user failed a check, above' }
 
-            # What the standard user's build wrote: the account it ran as,
-            # one of nixbld's, the container it ran in and that container's
-            # capabilities, and what opening each of the two files answered,
-            # which is access denied (5) for the first and success for the
-            # second in a less privileged container alone.
-            $userBuilt = @(Get-Content -LiteralPath (Join-Path $work 'out\paths.txt'))[2]
-            $report = @(Get-Content -LiteralPath $userBuilt)
-            if ($report.Count -ne 3) { throw "$userBuilt holds $($report.Count) lines, not the account, the container and the two opens: $($report -join ' | ')" }
-            $builders = @(Get-LocalGroupMember -Name 'nixbld' | ForEach-Object { $_.SID.Value })
-            if ($builders -notcontains $report[0]) { throw "the standard user's build ran as $($report[0]), which is no account of nixbld" }
-            $contained = @($report[1] -split ' ')
-            if ($contained[0] -notlike 'S-1-15-2-*') { throw "the standard user's build ran in no container: $($report[1])" }
-            $capabilities = @($contained | Select-Object -Skip 1 | Sort-Object)
-            $expectedCapabilities = @($registryReadCapability, $storeCapability | Sort-Object)
-            if (($capabilities -join ' ') -ne ($expectedCapabilities -join ' ')) { throw "the standard user's build's container holds $($capabilities -join ', '), not $($expectedCapabilities -join ', ')" }
-            if ($report[2] -ne '5 0') { throw "the standard user's build opened the two files with $($report[2]), not 5 0, so its container is not a less privileged one" }
-            "ok    the standard user's build ran as $($report[0]), an account of nixbld, in the less privileged container $($contained[0]), holding registryRead and nova-nix's store capability"
+            Assert-ContainerReport "the standard user's build" (@(Get-Content -LiteralPath (Join-Path $work 'out\paths.txt'))[2])
 
             # A build by a trusted user, which the daemon runs.  The
             # runner's administrator is one, as the default of
@@ -3804,6 +3845,12 @@ jobs:
             Wait-ServiceGone 'the uninstall'
             if (Test-Path -LiteralPath $sourceKey) { throw "the Event Log source is still registered at $sourceKey" }
             'ok    the service and its Event Log source are gone'
+            $devicesDeadline = (Get-Date) + $statusTimeout
+            while ((Get-Service -Name $devicesName -ErrorAction SilentlyContinue) -and (Get-Date) -lt $devicesDeadline) {
+              Start-Sleep -Seconds $pollSeconds
+            }
+            if (Get-Service -Name $devicesName -ErrorAction SilentlyContinue) { throw "$devicesName is still a service after the uninstall" }
+            Assert-DevicesTaken 'the uninstall'
             Assert-Match 'the uninstall says how many build accounts it removed' $removed.Output "(?m)^Removed $($fewerAccounts + $fewerFixedOutputAccounts) build accounts\."
             Assert-NoBuildAccounts 'the uninstall'
             Assert-ServicePrivileges 'the uninstall' $false
@@ -3815,6 +3862,7 @@ jobs:
             $handedBack = @((New-Grant $runner $fullControl), (New-Grant $administrators $fullControl), (New-Grant $system $fullControl))
             Assert-Grants 'the store' $store ($handedBack + @((New-Grant $users $readAndExecute)))
             Assert-Grants 'the parent made for the store' $parent ($handedBack + @((New-Grant $users $readAndExecute)))
+            Assert-DriveRootRestored 'the uninstall'
             foreach ($path in $paths + @($seededPath)) {
               if ((Get-Allowed $path) -contains $account) { throw "$path still names the service" }
               if ((Get-Allowed $path) -notcontains $runner) { throw "$path does not name $runner again" }
@@ -3845,17 +3893,6 @@ jobs:
             # An uninstall that names the store, which hands it back where
             # the service is already gone, and is refused for another store
             # than the service's.
-            # An entry that denies another group each right of a COM limit,
-            # first in its list, is the machine's, not the install's: the
-            # install puts its own before it, and the uninstall takes only its
-            # own out, which leaves each value as it was planted.
-            foreach ($limit in $comLimits) {
-              $plant = Get-ComDescriptor $limit
-              $plant.DiscretionaryAcl.InsertAce(0, (New-Object System.Security.AccessControl.CommonAce([System.Security.AccessControl.AceFlags]::None, [System.Security.AccessControl.AceQualifier]::AccessDenied, $limit.Right, $guestsSid, $false, $null)))
-              Set-ComLimit $limit $plant
-            }
-            $comExpected = Get-ComLimits
-            $comEntriesBefore = Get-ComEntries
             $installedAgain = Invoke-Native $installed @('daemon', 'install', '--store', $store)
             if ($installedAgain.ExitCode -ne 0) { throw "the daemon install after the uninstall failed with $($installedAgain.ExitCode)" }
             Assert-Match 'the install after an uninstall registers the service' $installedAgain.Output '^Registered the service nova-nix'
@@ -3867,44 +3904,9 @@ jobs:
             Assert-ServicePrivileges 'the install after an uninstall' $true
             Assert-Denials 'the install after an uninstall' $true
             Assert-DenialProtection 'the install after an uninstall'
-            Assert-ComDenials 'the install after an uninstall' $comEntriesBefore
+            Assert-ComUnchanged 'the install after an uninstall'
             Assert-NetworkRule 'the install after an uninstall'
 
-            # Entries for the nixbld group that the install did not write, put in
-            # front of the entries of both groups, which are then no longer in
-            # effect: a denial of the rights to execute and to execute remotely
-            # (0x5), and an allowance of all of them.  The denial's mask is of
-            # the new format, as the install's own entries are: a mask of 1 is
-            # of the old format, which cannot be mixed with the new, and an
-            # install refuses a value that holds it.  Another install puts the
-            # entry of each group first again, keeps the two and changes no
-            # other.  Each value is put back byte for byte afterwards, so that
-            # the uninstall below finds what the install after the uninstall
-            # left.
-            $groupSidObject = New-Object System.Security.Principal.SecurityIdentifier($pools[0].Sid)
-            $installedBytes = @{}
-            foreach ($limit in $comLimits) {
-              $installedBytes[$limit.Name] = Get-ComBytes $limit
-              $plant = Get-ComDescriptor $limit
-              $plant.DiscretionaryAcl.InsertAce(0, (New-Object System.Security.AccessControl.CommonAce([System.Security.AccessControl.AceFlags]::None, [System.Security.AccessControl.AceQualifier]::AccessAllowed, $limit.Right, $groupSidObject, $false, $null)))
-              $plant.DiscretionaryAcl.InsertAce(0, (New-Object System.Security.AccessControl.CommonAce([System.Security.AccessControl.AceFlags]::None, [System.Security.AccessControl.AceQualifier]::AccessDenied, 0x5, $groupSidObject, $false, $null)))
-              Set-ComLimit $limit $plant
-            }
-            $plantedEntries = Get-ComEntries
-            $repeated = Invoke-Native $installed @('daemon', 'install', '--store', $store)
-            if ($repeated.ExitCode -ne 0) { throw "the daemon install over entries for the group that are not its own failed with $($repeated.ExitCode)" }
-            foreach ($limit in $comLimits) {
-              $held = @($plantedEntries[$limit.Name])
-              $denies = '{0} {1} {2} {3}' -f 'AccessDenied', $pools[0].Sid, $limit.Right, 'None'
-              $fixedDenies = '{0} {1} {2} {3}' -f 'AccessDenied', $pools[1].Sid, $limit.Right, 'None'
-              $want = @($fixedDenies, $denies) + @($held[0], $held[1]) + @($held | Select-Object -Skip 4)
-              $entries = @((Get-ComDescriptor $limit).DiscretionaryAcl | ForEach-Object { Format-ComEntry $_ })
-              if (((Get-AccessOrder $entries) -join '; ') -ne ((Get-AccessOrder $want) -join '; ')) { throw "an install over entries for $($pools[0].Group) that are not its own left $($limit.Name) as $($entries -join '; '), not $($want -join '; ') in the order that decides access" }
-            }
-            "ok    an install over entries for $($pools[0].Group) that are not its own put the entry of each group first and changed no other"
-            foreach ($limit in $comLimits) {
-              Write-ComBytes $limit $installedBytes[$limit.Name]
-            }
             $elsewhere = Invoke-Native $installed @('daemon', 'uninstall', '--store', $other)
             Assert-Refused 'an uninstall for another store' $elsewhere ('installed for the store ' + [regex]::Escape($store))
             Assert-DryRunRefused 'the uninstall for another store' $installed @('daemon', 'uninstall', '--store', $other) $elsewhere
@@ -3915,7 +3917,7 @@ jobs:
             # count of what it hands back leaves out the file an install that
             # stopped staged beside the password file, which the uninstall
             # removes first and its hand back does not meet.
-            foreach ($stopped in @(@(@('daemon', 'install', '--store', $store, '--dry-run'), ('(?m)^  updating the service ' + $serviceName + ' to run ')), @(@('daemon', 'uninstall', '--dry-run'), ('(?m)^  deleting the service ' + $serviceName + '\r?$')))) {
+            foreach ($stopped in @(@(@('daemon', 'install', '--store', $store, '--dry-run'), ('(?m)^  updating the service ' + $serviceName + ' to run ')), @(@('daemon', 'install', '--store', $store, '--dry-run'), ('(?m)^  updating the service ' + $devicesName + ' to run ')), @(@('daemon', 'uninstall', '--dry-run'), ('(?m)^  deleting the service ' + $serviceName + '\r?$')), @(@('daemon', 'uninstall', '--dry-run'), ('(?m)^  deleting the service ' + $devicesName + '\r?$')))) {
               $stoppedArguments = $stopped[0]
               $beforeDry = Get-Machine
               $dry = Invoke-Native $installed $stoppedArguments
@@ -3950,6 +3952,7 @@ jobs:
             Assert-Match 'the dry run of the install over the running service says nothing was changed' $dry.Output '(?m)^Nothing was changed\. The install would change the machine by:\r?$'
             Assert-Match 'the dry run of the install over the running service says it would stop the service' $dry.Output ('(?m)^  stopping the service ' + $serviceName + '\r?$')
             Assert-Match 'the dry run of the install over the running service says it would update the service' $dry.Output ('(?m)^  updating the service ' + $serviceName + ' to run ')
+            Assert-Match 'the dry run of the install over the running service says it would update the service that grants the devices' $dry.Output ('(?m)^  updating the service ' + $devicesName + ' to run ')
             if ((Get-Machine) -cne $beforeDry) { throw 'the dry run of the install over the running service changed the machine' }
             Wait-ServiceStatus 'Running'
             if ((Get-CimInstance -ClassName Win32_Service -Filter "Name = '$serviceName'").ProcessId -ne $processBefore) { throw 'the dry run of the install over the running service restarted the service' }
@@ -3965,6 +3968,15 @@ jobs:
                 Assert-Match "the dry run of the uninstall says it would remove the group $($pool.Group)" $dry.Output ('(?m)^  removing the group ' + [regex]::Escape($pool.Group) + '\r?$')
               }
               Assert-Match 'the dry run of the uninstall says it would delete the service' $dry.Output ('(?m)^  deleting the service ' + $serviceName + '\r?$')
+              Assert-Match 'the dry run of the uninstall says it would delete the service that grants the devices' $dry.Output ('(?m)^  deleting the service ' + $devicesName + '\r?$')
+              foreach ($device in $deviceRights.Keys) {
+                $line = '(?m)^  taking the entry for nova-nix''s store capability off the access list of ' + [regex]::Escape($deviceNames[$device]) + '\r?$'
+                if ((Get-DeviceEntries $device $storeCapability) -ne 0) {
+                  Assert-Match "the dry run of the uninstall says it would take the entry off $device" $dry.Output $line
+                } elseif ($dry.Output -match $line) {
+                  throw "the dry run of the uninstall would take an entry off $device, which holds none"
+                }
+              }
               Assert-Match 'the dry run of the uninstall says it would remove the Event Log source' $dry.Output ('(?m)^  removing the Event Log source ' + $serviceName + '\r?$')
               if ((Get-Machine) -cne $beforeDry) { throw "$($arguments -join ' ') changed the machine" }
               Wait-ServiceStatus 'Running'
@@ -4049,6 +4061,7 @@ jobs:
             Assert-Match 'an uninstall that names no store says how many build accounts it removed' $unnamed.Output "(?m)^Removed $($defaultAccounts + $defaultFixedOutputAccounts) build accounts\."
             if ($unnamed.Output -match 'handed back') { throw "an uninstall that names no store handed something back: $($unnamed.Output)" }
             Assert-Match 'an uninstall that names no store says the password file is left' $unnamed.Error '(?s)warning: no store is named.*is left in place.*uninstall --store DIR removes it'
+            Assert-Match 'an uninstall that names no store says the right to list the drive''s root is left' $unnamed.Error '(?s)warning: no store is named, so the right the install gave the containers builds run in to list the drive''s root.*is left in place.*uninstall --store DIR takes it off'
             foreach ($pool in $pools) {
               Assert-Match "an uninstall that names no store says the group $($pool.Group) is kept, and the command that removes it" $unnamed.Error ('keeping the group ' + $pool.Group + ': no store is named[^\r\n]*nova-nix daemon uninstall --store DIR hands the store back, takes those entries off, and removes the group')
             }
@@ -4181,10 +4194,10 @@ jobs:
             Assert-Match 'the install says what it made and who can change it' $freshInstall.Output ('(?m)^Made ' + [regex]::Escape($freshRoot) + ', ' + [regex]::Escape($freshStore) + ' and ' + [regex]::Escape($freshState) + ' for the service\. Only the service, SYSTEM and Administrators can change them, except that the build accounts'' groups can create entries in ' + [regex]::Escape($freshStore) + '\.\r?$')
             Assert-Match 'the install has nothing in the store to hand over' $freshInstall.Output '(?m)^0 entries of the store'
             Read-PoolSids
-            Assert-Grants 'the root the install made' $freshRoot ($trusted + @((New-Grant $users $readAndExecute)))
+            Assert-Grants 'the root the install made' $freshRoot ($trusted + @((New-Grant $users $readAndExecute), $listGrant))
             Assert-Owner 'the root the install made' $freshRoot $administrators
             Assert-StoreDirectory 'the install onto a store that does not exist' $trusted $freshStore
-            Assert-Grants 'the state directory the install made' $freshState ($trusted + @((New-Grant $users $readAndExecute)))
+            Assert-Grants 'the state directory the install made' $freshState ($trusted + @((New-Grant $users $readAndExecute), $listGrant))
             Assert-Owner 'the state directory the install made' $freshState $administrators
             Assert-BuildAccounts 'the install onto a store that does not exist' $fewerCounts
             $freshPasswordFile = Join-Path $freshState 'build-account-passwords'
@@ -4243,9 +4256,9 @@ jobs:
             if ($inRoot.ExitCode -ne 0) { throw "the daemon install onto a store in an existing root failed with $($inRoot.ExitCode): $($inRoot.Error)" }
             Assert-Match 'the install says it made the store and the state directory, and not the root' $inRoot.Output ('(?m)^Made ' + [regex]::Escape($installerStore) + ' and ' + [regex]::Escape($installerState) + ' for the service\. Only the service, SYSTEM and Administrators can change them, except that the build accounts'' groups can create entries in ' + [regex]::Escape($installerStore) + '\.\r?$')
             Read-PoolSids
-            Assert-Grants 'the root that was there' $installerRoot ($trusted + @((New-Grant $users $readAndExecute)))
+            Assert-Grants 'the root that was there' $installerRoot ($trusted + @((New-Grant $users $readAndExecute), $listGrant))
             Assert-StoreDirectory 'the install in a root that was there' $trusted $installerStore
-            Assert-Grants 'the state directory made in a root that was there' $installerState ($trusted + @((New-Grant $users $readAndExecute)))
+            Assert-Grants 'the state directory made in a root that was there' $installerState ($trusted + @((New-Grant $users $readAndExecute), $listGrant))
             $inRootForms = [ordered]@{ 'the state directory' = Get-MadeForm $installerState }
             foreach ($form in $inRootForms.Keys) {
               if ($inRootForms[$form] -cne $handedForms[$form]) { throw "$form made in a root that was there has the owner and list $($inRootForms[$form]), not $($handedForms[$form]), which a handover left" }
@@ -4264,7 +4277,8 @@ jobs:
             # root the entry, on the root itself alone, and says it rewrote
             # that one entry.  The root names neither the account that runs
             # this nor the service, and an administrator owns it, so the entry
-            # is the only change.
+            # and the one that lets a build's container list the root are the
+            # only changes.
             icacls $unlisted /grant '*S-1-5-32-545:(RX)' | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
             Assert-Grants 'the root before the install' $unlistedRoot @((New-Grant $administrators $fullControl), (New-Grant $system $fullControl))
@@ -4277,7 +4291,7 @@ jobs:
             Assert-Match 'the install makes the store and the state directory, and not the root' $upgraded.Output ('(?m)^Made ' + [regex]::Escape($unlistedStore) + ' and ')
             Assert-Match 'the install says it rewrote the root alone' $upgraded.Output '(?m)^1 entries of the store were handed to the service\.\r?$'
             Assert-RootListsForUsers 'the root the install gave the entry' $unlistedRoot
-            Assert-Grants 'the root, after the install' $unlistedRoot @((New-Grant $administrators $fullControl), (New-Grant $system $fullControl), (New-Grant $users $readAndExecute))
+            Assert-Grants 'the root, after the install' $unlistedRoot @((New-Grant $administrators $fullControl), (New-Grant $system $fullControl), (New-Grant $users $readAndExecute), $listGrant)
             $upgradedRemoved = Invoke-Native $installed @('daemon', 'uninstall', '--store', $unlistedStore)
             if ($upgradedRemoved.ExitCode -ne 0) { throw "daemon uninstall of the store in the root the install gave the entry failed with $($upgradedRemoved.ExitCode): $($upgradedRemoved.Error)" }
             Assert-NoBuildAccounts 'the uninstall of the store in the root the install gave the entry'
@@ -4290,7 +4304,7 @@ jobs:
             if ($stateOnly.ExitCode -ne 0) { throw "the daemon install onto a store whose state directory is missing failed with $($stateOnly.ExitCode): $($stateOnly.Error)" }
             Assert-Match 'the install says it made the state directory alone' $stateOnly.Output ('(?m)^Made ' + [regex]::Escape($installerState) + ' for the service\. Only the service, SYSTEM and Administrators can change it\.\r?$')
             Read-PoolSids
-            Assert-Grants 'the state directory made in a store that was there' $installerState ($trusted + @((New-Grant $users $readAndExecute)))
+            Assert-Grants 'the state directory made in a store that was there' $installerState ($trusted + @((New-Grant $users $readAndExecute), $listGrant))
             if ((Get-MadeForm $installerState) -cne $handedForms['the state directory']) { throw 'the state directory made in a store that was there does not have the owner and list a handover leaves' }
             $stateOnlyRemoved = Invoke-Native $installed @('daemon', 'uninstall', '--store', $installerStore)
             if ($stateOnlyRemoved.ExitCode -ne 0) { throw "daemon uninstall of the store whose state directory the install made failed with $($stateOnlyRemoved.ExitCode)" }
@@ -4386,13 +4400,15 @@ jobs:
             if ($platformInstall.ExitCode -ne 0) { throw "the daemon install onto the platform store failed with $($platformInstall.ExitCode): $($platformInstall.Error)" }
             Assert-Match 'the install onto the platform store makes the root, the store and the state directory' $platformInstall.Output ('(?m)^Made ' + [regex]::Escape($platformRoot) + ', ' + [regex]::Escape($platformStore) + ' and ')
             Read-PoolSids
-            Assert-Grants 'the root of the platform store' $platformRoot ($trusted + @((New-Grant $users $readAndExecute)))
+            Assert-Grants 'the root of the platform store' $platformRoot ($trusted + @((New-Grant $users $readAndExecute), $listGrant))
             Assert-RootListsForUsers 'the root of the platform store' $platformRoot
+            Assert-DriveRootListed 'the install onto the platform store'
             Assert-ServicePrivileges 'the install onto the platform store' $true
             Assert-Match 'the service is registered with the privilege that creates a symbolic link' ((sc.exe qprivs $serviceName) -join "`n") 'SeCreateSymbolicLinkPrivilege'
 
             # The cache the service substitutes from, and the user it builds for.
             Set-ServiceConfig "substituters = $env:CACHE_URL`ntrusted-public-keys = $env:CACHE_PUBLIC_KEY`ntrusted-users = @S-1-5-32-544 $userName"
+            Wait-DevicesGranted 'the service started for the user it trusts'
             Set-Content -LiteralPath (Join-Path $work 'hello.ps1') -Value @'
           param([string]$Exe, [string]$Packages, [string]$DataDir, [string]$Out)
           $ErrorActionPreference = 'Stop'
@@ -4463,12 +4479,87 @@ jobs:
             if ($greeting -ne 'Hello, world!') { throw "hello.exe printed $greeting" }
             "ok    $helloPath\bin\hello.exe prints $greeting"
 
+            # The directories on the way to a build let the capability of the
+            # containers list them, the directory that holds the build
+            # directories among them, which the first build made with the
+            # entry in the list it made it with.  A user the service does not
+            # trust has its builds run in a container as well, and cannot ask
+            # for none: a build of the suite as the builder reports the account
+            # and the container it ran in, and Hello, whose derivation differs
+            # by the attribute, is built again with the stdenv already in the
+            # store.
+            $platformState = Join-Path $platformStore '.nova-nix'
+            $platformBuilds = Join-Path $platformState 'builds'
+            Assert-StoreDirectory 'the install onto the platform store' $trusted $platformStore
+            Assert-Grants 'the state directory of the platform store' $platformState ($trusted + @((New-Grant $users $readAndExecute), $listGrant))
+            Assert-Grants 'the directory that holds the build directories' $platformBuilds ($trusted + @((New-Grant $users $readAndExecute), $listGrant))
+            Set-ServiceConfig "substituters = $env:CACHE_URL`ntrusted-public-keys = $env:CACHE_PUBLIC_KEY`ntrusted-users = @S-1-5-32-544"
+            Wait-DevicesGranted 'the service started for the user it does not trust'
+            [IO.File]::WriteAllText((Join-Path $packages 'ci-hello-untrusted.nix'), '(import ./tests/ladder/stdenv.nix).hello.overrideAttrs (_: { novaNixCi = "untrusted-user"; })')
+            Set-Content -LiteralPath (Join-Path $work 'untrusted.ps1') -Value @'
+          param([string]$Exe, [string]$Directory, [string]$Expression, [string]$DataDir, [string]$Out)
+          $ErrorActionPreference = 'Stop'
+          $env:NIX_DATA_DIR = $DataDir
+          $code = 1
+          $began = Get-Date
+          try {
+            Set-Location -LiteralPath $Directory
+            $process = Start-Process -FilePath $Exe -ArgumentList @('build', '--store', 'daemon', '--no-out-link', $Expression) -NoNewWindow -Wait -PassThru `
+              -RedirectStandardOutput (Join-Path $Out 'build.out') -RedirectStandardError (Join-Path $Out 'build.err')
+            $code = $process.ExitCode
+          } catch {
+            Add-Content -LiteralPath (Join-Path $Out 'build.err') -Value ($_ | Out-String)
+          } finally {
+            Set-Content -LiteralPath (Join-Path $Out 'build.seconds') -Value ([int]((Get-Date) - $began).TotalSeconds)
+            Set-Content -LiteralPath (Join-Path $Out 'build.exit') -Value $code
+          }
+          '@
+            # A build by the standard user, which the service does not trust,
+            # as a task of its own account: what it printed and logged, and
+            # the lines of the log that name a derivation it built.
+            function Invoke-UntrustedBuild([string]$Name, [string]$Directory, [string]$Expression) {
+              $buildOut = Join-Path $work "untrusted-$Name"
+              New-Item -ItemType Directory -Path $buildOut | Out-Null
+              $buildArguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Exe "{1}" -Directory "{2}" -Expression "{3}" -DataDir "{4}" -Out "{5}"' -f (Join-Path $work 'untrusted.ps1'), $installed, $Directory, $Expression, $dataCopy, $buildOut
+              [void](Register-ScheduledTask -TaskName $userName -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $buildArguments) -User $userName -Password $password -RunLevel Limited -Force)
+              Start-ScheduledTask -TaskName $userName
+              $buildExit = Join-Path $buildOut 'build.exit'
+              $buildDeadline = (Get-Date) + $helloTimeout
+              while (-not (Test-Path -LiteralPath $buildExit) -and (Get-Date) -lt $buildDeadline) {
+                Start-Sleep -Seconds $pollSeconds
+              }
+              foreach ($stream in 'build.out', 'build.err') {
+                $shown = Join-Path $buildOut $stream
+                if (Test-Path -LiteralPath $shown) { Write-Host "$Expression, ${stream}, its last $helloLogShown lines:"; Get-Content -LiteralPath $shown | Select-Object -Last $helloLogShown | Out-Host } else { Write-Host "$Expression, $stream was not written" }
+              }
+              if (-not (Test-Path -LiteralPath $buildExit)) { throw "the build of $Expression by the standard user, which the service does not trust, did not finish in $($helloTimeout.TotalMinutes) minutes" }
+              if ((Get-Content -LiteralPath $buildExit).Trim() -ne '0') { throw "the build of $Expression by the standard user, which the service does not trust, exited $((Get-Content -LiteralPath $buildExit).Trim()), above" }
+              Write-Host "ok    the build of $Expression through the service by a user it does not trust took $((Get-Content -LiteralPath (Join-Path $buildOut 'build.seconds')).Trim()) seconds"
+              return [pscustomobject]@{
+                Built = @(Get-Content -LiteralPath (Join-Path $buildOut 'build.err') | Where-Object { $_ -match '^\s*\[build\]' })
+                Printed = (Get-Content -LiteralPath (Join-Path $buildOut 'build.out') | Select-Object -Last 1).Trim()
+              }
+            }
+            $reported = Invoke-UntrustedBuild 'report' $work 'build.nix'
+            Assert-ContainerReport 'the build by a user the service does not trust' (Get-StorePath $reported.Printed 'user-built' $platformStore)
+            $untrusted = Invoke-UntrustedBuild 'hello' $packages 'ci-hello-untrusted.nix'
+            if ($untrusted.Built.Count -ne 1 -or $untrusted.Built[0] -notmatch '\bhello\b') { throw "the service built $($untrusted.Built.Count) derivations for a user it does not trust, not Hello alone: $($untrusted.Built -join '; ')" }
+            if ($untrusted.Printed -notmatch ('^' + [regex]::Escape($platformStore) + '\\[0-9a-df-np-sv-z]{32}-hello$') -or $untrusted.Printed -eq $helloPath) { throw "the build of Hello by a user the service does not trust printed $($untrusted.Printed), which is no hello of its own in $platformStore" }
+            $untrustedGreeting = (& (Join-Path $untrusted.Printed 'bin\hello.exe') | Out-String).Trim()
+            if ($untrustedGreeting -ne 'Hello, world!') { throw "hello.exe, built for a user the service does not trust, printed $untrustedGreeting" }
+            "ok    $($untrusted.Printed)\bin\hello.exe, built for a user the service does not trust, prints $untrustedGreeting"
+
             $platformRemoved = Invoke-Native $installed @('daemon', 'uninstall')
             if ($platformRemoved.ExitCode -ne 0) { throw "daemon uninstall of the platform store failed with $($platformRemoved.ExitCode): $($platformRemoved.Error)" }
             Wait-ServiceGone 'the uninstall of the platform store'
             Assert-NoBuildAccounts 'the uninstall of the platform store'
             Assert-ServicePrivileges 'the uninstall of the platform store' $false
             Assert-Grants 'the root of the platform store after the uninstall' $platformRoot ($handedBack + @((New-Grant $users $readAndExecute)))
+            Assert-DevicesTaken 'the uninstall of the platform store'
+            foreach ($directory in @($platformRoot, $platformStore, $platformState, $platformBuilds)) {
+              if ((Get-Allowed $directory) -contains $storeCapability) { throw "$directory still grants the capability every build's container holds, after the uninstall" }
+            }
+            Assert-DriveRootRestored 'the uninstall of the platform store'
             Remove-Tree $platformRoot
             Remove-Tree $packagesScratch
           } catch {
@@ -4485,18 +4576,20 @@ jobs:
             Unregister-ScheduledTask -TaskName $userName -Confirm:$false -ErrorAction SilentlyContinue
             $leftoverUser = Get-LocalUser -Name $userName -ErrorAction SilentlyContinue
             if ($leftoverUser) { Remove-LocalUser -SID $leftoverUser.SID }
-            if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
-              sc.exe stop $serviceName | Out-Null
-              try {
-                (Get-Service -Name $serviceName).WaitForStatus('Stopped', $statusTimeout)
-              } catch {
-                # A service stuck stopping is deleted once its process has
-                # ended.
-                $stuck = (Get-CimInstance -ClassName Win32_Service -Filter "Name = '$serviceName'").ProcessId
-                "$serviceName did not stop; ending its process $stuck"
-                if ($stuck) { Stop-Process -Id $stuck -Force -ErrorAction SilentlyContinue }
+            foreach ($left in @($serviceName, $devicesName)) {
+              if (Get-Service -Name $left -ErrorAction SilentlyContinue) {
+                sc.exe stop $left | Out-Null
+                try {
+                  (Get-Service -Name $left).WaitForStatus('Stopped', $statusTimeout)
+                } catch {
+                  # A service stuck stopping is deleted once its process has
+                  # ended.
+                  $stuck = (Get-CimInstance -ClassName Win32_Service -Filter "Name = '$left'").ProcessId
+                  "$left did not stop; ending its process $stuck"
+                  if ($stuck) { Stop-Process -Id $stuck -Force -ErrorAction SilentlyContinue }
+                }
+                sc.exe delete $left | Out-Null
               }
-              sc.exe delete $serviceName | Out-Null
             }
             # The build accounts are taken away by an uninstall where the checks
             # ended before theirs did, which hands back the platform's store
@@ -4535,6 +4628,7 @@ jobs:
                 }
               }
             }
+            Remove-Item -LiteralPath $sourceKey -ErrorAction SilentlyContinue
             # No list lets this process open the tree a build closed to every
             # account, so it is removed with the backup and restore
             # privileges on, and is not asked first whether it exists.
@@ -4564,10 +4658,8 @@ jobs:
       # daemon as a service and install it remove their own; this removes
       # any a run that ended early left, by the name prefixes the checks
       # give them (test/Test/WindowsSandbox.hs, which the daemon pipe's
-      # checks use too), nova-nix-ci- for the daemon's test service,
-      # nova-nix-ci-com- for the registry key below HKLM\SOFTWARE that the
-      # COM limit checks make, the installed service's own name and the
-      # Event Log source it registers, nnuser for the standard user the
+      # checks use too), nova-nix-ci- for the daemon's test service, the
+      # installed service's own name and the Event Log source it registers, nnuser for the standard user the
       # install check runs a task as, the directories under Program Files
       # the service, sandbox helper and install checks make, nixbld and
       # nixfod for the build accounts the install makes and the entries that
@@ -4622,10 +4714,6 @@ jobs:
             Where-Object { $_.Name -like 'nova-nix-install-*' -or $_.Name -like 'nova-nix-ci-*' }) | ForEach-Object {
             "removing the leftover directory $($_.FullName)"
             Remove-Item -LiteralPath $_.FullName -Recurse -Force
-          }
-          @(Get-Item -Path 'HKLM:\SOFTWARE\nova-nix-ci-com-*' -ErrorAction SilentlyContinue) | ForEach-Object {
-            "removing the leftover registry key $($_.Name)"
-            Remove-Item -LiteralPath $_.PSPath -Recurse -Force
           }
           # The runner has no nixbld or nixfod group of its own, so one here is
           # the checks'.

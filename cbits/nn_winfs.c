@@ -3641,7 +3641,17 @@ unsigned long nn_node_restore_security(void *node, void *descriptor,
   }
   /* The kernel call stores the DACL as given, inherited entries included,
    * and only the protection flag it is told says whether the list takes
-   * entries from the parent, so the node has the list it was read with. */
+   * entries from the parent, so the node has the list it was read with.
+   * The system keeps the flag that the list's entries were inherited on a
+   * set only where the descriptor also carries SE_DACL_AUTO_INHERIT_REQ,
+   * and clears it otherwise, so the request goes with the flag; it changes
+   * no entry of the list. */
+  if ((control & SE_DACL_AUTO_INHERITED) != 0 &&
+      !SetSecurityDescriptorControl(descriptor, SE_DACL_AUTO_INHERIT_REQ,
+                                    SE_DACL_AUTO_INHERIT_REQ)) {
+    *failed = "SetSecurityDescriptorControl";
+    return GetLastError();
+  }
   information = DACL_SECURITY_INFORMATION;
   if (owner != NULL) {
     information |= OWNER_SECURITY_INFORMATION;

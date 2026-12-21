@@ -263,7 +263,7 @@ import Nix.Builder.Protection (Protections)
 import Nix.Builder.Quarantine (allSetAsideMessage, setSlotAside, slotSetAside)
 import Nix.Builder.Sandbox (Network (..), SlotContainment (..))
 import Nix.Builder.SlotWait (SlotWait (..), Standing (..), recordWait, settleWait, waitNotRecordedMessage, waitedTooLongMessage)
-import Nix.Daemon.BuildAccounts (Password, comLimitsRefusal, parsePasswordFile, passwordFileName, passwordText, poolName)
+import Nix.Daemon.BuildAccounts (Password, parsePasswordFile, passwordFileName, passwordText, poolName)
 import Nix.Daemon.NetworkRule (networkRuleRefusal)
 import Nix.Logger (logWarning)
 import Nix.Store.Access (DirAccess (PoolAccess), appContainerSid, createDirectoryWith, giveSlotDirectory, sidFromText, storeSlotsRefusal)
@@ -872,19 +872,18 @@ pollIntervalMicros = 5 * 1000000
 -- process running does not fail every build; where the slot cannot be set
 -- aside the result is the build's.  The same is done for a slot whose
 -- account has another logon session than the build's when the build is
--- about to start.  A slot is also refused where the machine's COM limits do
--- not keep the group from asking COM to start a server, or, for a build
--- that is not fixed-output, the filters that keep the group off the
--- network are not in place, or the store was not handed to the service
--- ('buildUsersRefusal'), which fails the build and leaves the slot.  The
--- slot's account is logged on with a container of the build's own where the
--- build runs in one ('SlotContainment').  A slot whose account is locked out
--- is passed over for this build alone, and the build fails when every slot
--- is.  However the action ends, returned or threw, the logon's sessions are
--- checked and the slot is set aside if a process or another session of the
--- account was found, or made to wait for the build's own session where no
--- process holds it ('endSlotLogon'), with asynchronous exceptions masked.
--- POSIX has no slots to refuse.
+-- about to start.  A slot is also refused where, for a build that is not
+-- fixed-output, the filters that keep the group off the network are not in
+-- place, or the store was not handed to the service ('buildUsersRefusal'),
+-- which fails the build and leaves the slot.  The slot's account is logged
+-- on with a container of the build's own where the build runs in one
+-- ('SlotContainment').  A slot whose account is locked out is passed over
+-- for this build alone, and the build fails when every slot is.  However
+-- the action ends, returned or threw, the logon's sessions are checked and
+-- the slot is set aside if a process or another session of the account was
+-- found, or made to wait for the build's own session where no process holds
+-- it ('endSlotLogon'), with asynchronous exceptions masked.  POSIX has no
+-- slots to refuse.
 withBuildUser :: Logger -> BuildUsers -> SlotContainment -> Text -> (a -> Maybe Text) -> (Maybe BuildUser -> IO a) -> IO (Either Text a)
 
 -- | Kill every process of a build user, as upstream kills them before and
@@ -897,17 +896,14 @@ withBuildUser :: Logger -> BuildUsers -> SlotContainment -> Text -> (a -> Maybe 
 killBuildUser :: BuildUser -> IO (Either Text ())
 
 -- | Why a build cannot run as a build account, or 'Nothing' where builds are
--- not run as build accounts or they can: the machine's COM limits do not
--- keep the build accounts' group from asking COM to start a server
--- ('Nix.Daemon.BuildAccounts.comLimitsRefusal'), the filters that keep the
--- group of the builds that are not fixed-output off the network are not in
--- place ('Nix.Daemon.NetworkRule.networkRuleRefusal'), or the store's
--- directory lacks what the install gives it for the group and the builds'
--- containers ('Nix.Store.Access.storeSlotsRefusal').  It is what a daemon
--- says as it starts, which 'withBuildUser' enforces by refusing a build as
--- a slot, each time one is to be logged on.  The group's lookup that fails
--- is a refusal that says so.  POSIX has no COM limits and no slots, and
--- refuses nothing.
+-- not run as build accounts or they can: the filters that keep the group of
+-- the builds that are not fixed-output off the network are not in place
+-- ('Nix.Daemon.NetworkRule.networkRuleRefusal'), or the store's directory
+-- lacks what the install gives it for the group and the builds' containers
+-- ('Nix.Store.Access.storeSlotsRefusal').  It is what a daemon says as it
+-- starts, which 'withBuildUser' enforces by refusing a build as a slot, each
+-- time one is to be logged on.  The group's lookup that fails is a refusal
+-- that says so.  POSIX has no slots, and refuses nothing.
 buildUsersRefusal :: BuildUsers -> IO (Maybe Text)
 
 -- | Give a file or directory nova-nix made for a build to its build user,
@@ -1183,17 +1179,15 @@ data SlotTry a
     SlotLockedOut
 
 -- | Why a build is refused as a build account of the pool and of the group
--- with the SID given, whatever the slot: the machine's COM limits do not
--- deny the group, the pool is the one that runs the builds that are not
--- fixed-output and the filters that keep its group off the network are not
--- in place ('networkRuleRefusal'), or the directory of the store given was
--- not handed to the service.  Each is asked about in that order, and only
--- until one refuses.
+-- with the SID given, whatever the slot: the pool is the one that runs the
+-- builds that are not fixed-output and the filters that keep its group off
+-- the network are not in place ('networkRuleRefusal'), or the directory of
+-- the store given was not handed to the service.  Each is asked about in
+-- that order, and only until one refuses.
 slotRefusal :: AccountPool -> FilePath -> Sid -> IO (Maybe Text)
 slotRefusal accounts store group =
   firstRefusal
-    [ comLimitsRefusal group,
-      networkRefusal accounts group,
+    [ networkRefusal accounts group,
       storeSlotsRefusal group store
     ]
 

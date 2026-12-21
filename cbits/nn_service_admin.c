@@ -13,6 +13,7 @@
 
 #include <string.h>
 #include <windows.h>
+#include <sddl.h>
 
 /* How long, in milliseconds, the Service Control Manager waits before it
  * starts a failed service again: after the first failure, after the second,
@@ -29,6 +30,23 @@
  * changing its configuration, and starting it, which the restart actions
  * ask of the handle that sets them. */
 #define INSTALL_ACCESS (SERVICE_CHANGE_CONFIG | SERVICE_START)
+
+/* The rights the handle of the devices service is opened with when it is
+ * installed: changing its configuration, and replacing its access list,
+ * which a service that is installed again has set before. */
+#define DEVICES_INSTALL_ACCESS (SERVICE_CHANGE_CONFIG | WRITE_DAC)
+
+/* The account the devices service runs as, which has no password, and the
+ * one privilege its token keeps: the right to be told of changes to files
+ * and directories, which every token's access check of a path needs.  The
+ * rights to change the devices' access lists come from the devices' own
+ * entries for the account. */
+#define DEVICES_ACCOUNT L"LocalSystem"
+#define DEVICES_PRIVILEGES L"SeChangeNotifyPrivilege\0"
+
+/* How often, in milliseconds, a service that runs is asked whether it has
+ * stopped: the Service Control Manager has no handle to wait on. */
+#define RUN_POLL_MS 100
 
 /* The largest a service's configuration, QUERY_SERVICE_CONFIGW and the
  * strings it points into, can be, as QueryServiceConfig documents. */
@@ -248,6 +266,92 @@ unsigned long nn_service_install(const wchar_t *name,
   return error;
 }
 
+/* Set what the devices service has beside its start: its description, the
+ * privileges its token keeps and its access list, which grants the
+ * accounts the SDDL ACCESS_LIST names the rights it gives.  A failure
+ * names its call in *FAILED. */
+static unsigned long configure_devices_service(SC_HANDLE service,
+                                               const wchar_t *description,
+                                               const wchar_t *access_list,
+                                               const char **failed) {
+  SERVICE_DESCRIPTIONW described = {(LPWSTR)description};
+  SERVICE_REQUIRED_PRIVILEGES_INFOW privileges = {(LPWSTR)DEVICES_PRIVILEGES};
+  struct optional_step steps[] = {
+      {SERVICE_CONFIG_DESCRIPTION, &described,
+       "ChangeServiceConfig2W(description)"},
+      {SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, &privileges,
+       "ChangeServiceConfig2W(required privileges)"}};
+  PSECURITY_DESCRIPTOR descriptor = NULL;
+  unsigned long error = ERROR_SUCCESS;
+  size_t i;
+
+  for (i = 0; i < sizeof steps / sizeof steps[0]; i++) {
+    if (!ChangeServiceConfig2W(service, steps[i].level, steps[i].info)) {
+      *failed = steps[i].call;
+      return GetLastError();
+    }
+  }
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          access_list, SDDL_REVISION_1, &descriptor, NULL)) {
+    *failed = "ConvertStringSecurityDescriptorToSecurityDescriptorW";
+    return GetLastError();
+  }
+  if (!SetServiceObjectSecurity(service, DACL_SECURITY_INFORMATION,
+                                descriptor)) {
+    *failed = "SetServiceObjectSecurity";
+    error = GetLastError();
+  }
+  LocalFree(descriptor);
+  return error;
+}
+
+unsigned long nn_service_install_devices(const wchar_t *name,
+                                         const wchar_t *display_name,
+                                         const wchar_t *description,
+                                         const wchar_t *command,
+                                         const wchar_t *access_list,
+                                         int *created, const char **failed) {
+  SC_HANDLE manager = NULL;
+  SC_HANDLE service = NULL;
+  unsigned long error;
+
+  *created = 0;
+  *failed = NULL;
+  error = open_manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE,
+                       &manager, failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  service = CreateServiceW(manager, name, display_name, DEVICES_INSTALL_ACCESS,
+                           SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START,
+                           SERVICE_ERROR_NORMAL, command, NULL, NULL, NULL,
+                           NULL, NULL);
+  if (service != NULL) {
+    *created = 1;
+  } else if (GetLastError() == ERROR_SERVICE_EXISTS) {
+    service = OpenServiceW(manager, name, DEVICES_INSTALL_ACCESS);
+    if (service == NULL) {
+      *failed = "OpenServiceW";
+      error = GetLastError();
+    } else if (!ChangeServiceConfigW(service, SERVICE_WIN32_OWN_PROCESS,
+                                     SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+                                     command, NULL, NULL, NULL,
+                                     DEVICES_ACCOUNT, NULL, display_name)) {
+      *failed = "ChangeServiceConfigW";
+      error = GetLastError();
+    }
+  } else {
+    *failed = "CreateServiceW";
+    error = GetLastError();
+  }
+  if (error == ERROR_SUCCESS) {
+    error = configure_devices_service(service, description, access_list,
+                                      failed);
+  }
+  close_service(manager, service);
+  return error;
+}
+
 unsigned long nn_service_command(const wchar_t *name, wchar_t **command,
                                  const char **failed) {
   SC_HANDLE manager = NULL;
@@ -323,6 +427,48 @@ unsigned long nn_service_stop(const wchar_t *name, unsigned long timeout_ms,
       } else {
         Sleep(STOP_POLL_MS);
       }
+    }
+  }
+  close_service(manager, service);
+  return error;
+}
+
+unsigned long nn_service_run(const wchar_t *name, unsigned long timeout_ms,
+                             unsigned long *win32_code,
+                             unsigned long *specific_code,
+                             const char **failed) {
+  SC_HANDLE manager = NULL;
+  SC_HANDLE service = NULL;
+  SERVICE_STATUS status;
+  ULONGLONG deadline;
+  int stopped = 0;
+  unsigned long error;
+
+  *win32_code = 0;
+  *specific_code = 0;
+  *failed = NULL;
+  error = open_service(name, SERVICE_START | SERVICE_QUERY_STATUS, &manager,
+                       &service, failed);
+  deadline = GetTickCount64() + timeout_ms;
+  /* A service that is running already, as another start of it made it, is
+   * waited for as one this started. */
+  if (error == ERROR_SUCCESS && !StartServiceW(service, 0, NULL) &&
+      GetLastError() != ERROR_SERVICE_ALREADY_RUNNING) {
+    *failed = "StartServiceW";
+    error = GetLastError();
+  }
+  while (error == ERROR_SUCCESS && !stopped) {
+    if (!QueryServiceStatus(service, &status)) {
+      *failed = "QueryServiceStatus";
+      error = GetLastError();
+    } else if (status.dwCurrentState == SERVICE_STOPPED) {
+      *win32_code = status.dwWin32ExitCode;
+      *specific_code = status.dwServiceSpecificExitCode;
+      stopped = 1;
+    } else if (GetTickCount64() >= deadline) {
+      error = ERROR_TIMEOUT;
+    } else {
+      Sleep(RUN_POLL_MS);
     }
   }
   close_service(manager, service);

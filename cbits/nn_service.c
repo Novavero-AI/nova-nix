@@ -333,12 +333,13 @@ int nn_service_wait_stop(void) {
 
 void nn_service_work_ended(void) { set_event(work_ended); }
 
-unsigned long nn_service_stopped(unsigned long code) {
+unsigned long nn_service_stopped(unsigned long win32_code,
+                                 unsigned long specific_code) {
   DWORD waited;
   DWORD report;
 
-  exit_win32 = code == 0 ? NO_ERROR : ERROR_SERVICE_SPECIFIC_ERROR;
-  exit_specific = (DWORD)code;
+  exit_win32 = (DWORD)win32_code;
+  exit_specific = (DWORD)specific_code;
   if (!SetEvent(released)) {
     return GetLastError();
   }

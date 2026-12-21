@@ -25,11 +25,12 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import Data.Word (Word32, Word64, Word8)
 import Nix.Builder.BuildUser (ProcessPrivilege (..))
+import Nix.Builder.Devices (Device (..))
 import Nix.Builder.Settings (helperBeside, helperCandidates)
 import Nix.Cli.Args (CliOpts (..), Command (..), parseArgs)
 import Nix.Daemon.BuildAccounts (AccountPool (..), Action (..), Described (..), GroupsEnd (..), Plan (..), Step (..), StoreHandBack (..), Uninstall (..), allServicePrivileges, defaultPoolSizes, groupKeptReason)
 import Nix.Daemon.Listen (TrustOverride (..))
-import Nix.Daemon.ServiceInstall (carryOutInstall, carryOutUninstall, checkServiceHelper, commandLineRefusal, describeInstall, describeUninstall, installService, installSpellingRefusal, installedStore, planInstall, planUninstall, quoteArgument, sameDirectory, serviceAccount, serviceCommandLine, splitCommandLine, uninstallService)
+import Nix.Daemon.ServiceInstall (carryOutInstall, carryOutUninstall, checkServiceHelper, commandLineRefusal, describeInstall, describeUninstall, devicesAccessList, devicesAccount, devicesCommandLine, installService, installSpellingRefusal, installedStore, planInstall, planUninstall, quoteArgument, sameDirectory, serviceAccount, serviceCommandLine, splitCommandLine, uninstallService)
 import Nix.Daemon.ServiceInstall.Internal (EventSource (..), InstallPlan (..), ServiceState (..), UninstallPlan (..))
 import Nix.Host (Host (..))
 import Nix.Profile.Generation (Changes (..))
@@ -84,6 +85,10 @@ pureTests =
     runTest "the service's command line names the executable quoted, the daemon and the store" $
       assertEqual "plain" "\"C:\\nix\\bin\\nova-nix.exe\" daemon --store C:\\nix\\store" (serviceCommandLine "C:\\nix\\bin\\nova-nix.exe" "C:\\nix\\store")
         `andThen` assertEqual "spaces" "\"C:\\Program Files\\nova-nix\\nova-nix.exe\" daemon --store \"D:\\my store\"" (serviceCommandLine "C:\\Program Files\\nova-nix\\nova-nix.exe" "D:\\my store"),
+    runTest "the devices service runs the same executable, quoted as the service's is, with the command and no other argument, as LocalSystem, and its access list names the nova-nix service's SID last" $
+      assertEqual "the command line" "\"C:\\Program Files\\nova-nix\\nova-nix.exe\" daemon grant-devices" (devicesCommandLine "C:\\Program Files\\nova-nix\\nova-nix.exe")
+        `andThen` assertEqual "the account" "LocalSystem" devicesAccount
+        `andThen` assertEqual "the access list" "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;AU)(A;;LCRP;;;S-1-5-80-3559003300-525236055-3252912499-3879747958-1619201019)" (devicesAccessList novaNixServiceSid),
     runTest "the store a command line serves is the one after --store of a command line that runs the daemon" $
       assertEqual "installed" (Just "C:\\nix\\store") (installedStore "\"C:\\nix\\bin\\nova-nix.exe\" daemon --store C:\\nix\\store")
         `andThen` assertEqual "quoted" (Just "D:\\my store") (installedStore "\"C:\\a b\\nova-nix.exe\" daemon --store \"D:\\my store\"")
@@ -147,17 +152,19 @@ pureTests =
     runTestM "an install's dry run says each change in the order the install makes it: the system configuration, the stop of the service, the build accounts, and the registration" $
       withNoHandover $ \none ->
         let stopped = ["stopping the service nova-nix"]
-            registering verb = [verb <> " the service nova-nix to run \"C:\\Program Files\\nova-nix\\nova-nix.exe\" daemon --store C:\\nix\\store as NT SERVICE\\nova-nix", "registering the Event Log source nova-nix"]
+            registering devicesVerb verb = [devicesVerb <> " the service nova-nix-devices to run \"C:\\Program Files\\nova-nix\\nova-nix.exe\" daemon grant-devices as LocalSystem", verb <> " the service nova-nix to run \"C:\\Program Files\\nova-nix\\nova-nix.exe\" daemon --store C:\\nix\\store as NT SERVICE\\nova-nix", "registering the Event Log source nova-nix"]
             accounts = ["making the group nixbld", "granting the service's account the privileges SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege, SeCreateSymbolicLinkPrivilege"]
-            installPlanFor registered state = InstallPlan "C:\\Program Files\\nova-nix\\nova-nix.exe" "C:\\nix\\store" registered state none
+            installPlanFor registered state steps = InstallPlan "C:\\Program Files\\nova-nix\\nova-nix.exe" "C:\\nix\\store" registered state none [] steps registered
             somePlan = Plan Map.empty [MakeConfigFolder "C:\\ProgramData\\nix"] [MakeGroup OrdinaryPool, GrantServicePrivileges allServicePrivileges]
             configuring = ["making the system configuration folder C:\\ProgramData\\nix"]
             handoverLines = filter (\line -> any (`T.isPrefixOf` line) ["handing ", "making the directory ", "removing the file "])
-         in assertEqual "a first install of a store that is whole" (configuring <> accounts <> registering "registering") (describeInstall (installPlanFor Nothing ServiceNotRunning somePlan))
-              `andThen` assertEqual "an install over a service that is running stops it, after the configuration, and updates it" (configuring <> stopped <> accounts <> registering "updating") (describeInstall (installPlanFor (Just "old command line") ServiceRunning somePlan))
-              `andThen` assertEqual "an install over a service that is stopped updates it and stops nothing" (configuring <> accounts <> registering "updating") (describeInstall (installPlanFor (Just "old command line") ServiceNotRunning somePlan))
-              `andThen` assertEqual "no configuration to make, and no account to make" (registering "registering") (describeInstall (installPlanFor Nothing ServiceNotRunning (Plan Map.empty [] [])))
-              `andThen` assertEqual "a handover that rewrites no node, makes no directory and gives nothing back is no change" [] (handoverLines (describeInstall (installPlanFor Nothing ServiceNotRunning somePlan))),
+         in assertEqual "a first install of a store that is whole" (configuring <> accounts <> registering "registering" "registering") (describeInstall (installPlanFor Nothing ServiceNotRunning somePlan))
+              `andThen` assertEqual "an install over a service that is running stops it, after the configuration, and updates it and the devices service" (configuring <> stopped <> accounts <> registering "updating" "updating") (describeInstall (installPlanFor (Just "old command line") ServiceRunning somePlan))
+              `andThen` assertEqual "an install over a service that is stopped updates it and stops nothing" (configuring <> accounts <> registering "updating" "updating") (describeInstall (installPlanFor (Just "old command line") ServiceNotRunning somePlan))
+              `andThen` assertEqual "an install over a devices service alone registers the service and updates the devices service, which comes first" (registering "updating" "registering") (describeInstall ((installPlanFor Nothing ServiceNotRunning (Plan Map.empty [] [])) {ipDevices = Just "old command line"}))
+              `andThen` assertEqual "no configuration to make, and no account to make" (registering "registering" "registering") (describeInstall (installPlanFor Nothing ServiceNotRunning (Plan Map.empty [] [])))
+              `andThen` assertEqual "a handover that rewrites no node, makes no directory and gives nothing back is no change" [] (handoverLines (describeInstall (installPlanFor Nothing ServiceNotRunning somePlan)))
+              `andThen` assertEqual "the right to list a directory on the way to the store is given after the store is handed over and before the build accounts are made" (configuring <> ["giving the containers builds run in the right to list C:\\", "giving the containers builds run in the right to list C:\\nix"] <> accounts <> registering "registering" "registering") (describeInstall ((installPlanFor Nothing ServiceNotRunning somePlan) {ipListing = ["C:\\", "C:\\nix"]})),
     runTestM "an uninstall's dry run says each change in the order the uninstall makes it, around the build accounts' removal: the stop of the service, the removal, and the deletion of the service and its source, and says what it leaves as notes" $
       withNoHandover $ \none ->
         let target = "C:\\nix\\store"
@@ -166,15 +173,22 @@ pureTests =
             kept = Uninstall [] [RevokeAllRights OrdinaryPool administratorsSid] (GroupsKept [(OrdinaryPool, administratorsSid)])
             bare = Uninstall [] [] (GroupsKept [])
             service = Just "the service's command line"
-            described registered state store source removal = let said = describeUninstall (UninstallPlan registered state store source removal) in (describedChanges said, describedNotes said)
+            described = describedWith Nothing []
+            listingNote = ["no store is named, so the right the install gave the containers builds run in to list the drive's root and the directories above the store's root is left in place if there is one; nova-nix daemon uninstall --store DIR takes it off"]
+            describedWith devices entries registered state store source removal = let said = describeUninstall (UninstallPlan registered state store source removal [] devices entries) in (describedChanges said, describedNotes said)
          in assertEqual "a service that is running and its store: the hand back of a store with no node to rewrite is no change" (["stopping the service nova-nix"] <> removing <> ["deleting the service nova-nix", "removing the Event Log source nova-nix"], []) (described service ServiceRunning (Just target) SourceRegistered named)
               `andThen` assertEqual "a service that is stopped is deleted and not stopped" (removing <> ["deleting the service nova-nix", "removing the Event Log source nova-nix"], []) (described service ServiceNotRunning (Just target) SourceRegistered named)
+              `andThen` assertEqual "the devices service is deleted after the service, and the entry for the capability is taken off the list of each device that holds one, before the source is removed" (["stopping the service nova-nix"] <> removing <> ["deleting the service nova-nix", "deleting the service nova-nix-devices", "taking the entry for nova-nix's store capability off the access list of \\Device\\Null", "taking the entry for nova-nix's store capability off the access list of \\Device\\MountPointManager", "removing the Event Log source nova-nix"], []) (describedWith (Just "the devices command line") [NullDevice, MountPointManager] service ServiceRunning (Just target) SourceRegistered named)
+              `andThen` assertEqual "a list that holds no entry is not named, and a devices service that is gone is not deleted" (removing <> ["taking the entry for nova-nix's store capability off the access list of \\Device\\MountPointManager"], []) (describedWith Nothing [MountPointManager] Nothing ServiceNotRunning (Just target) SourceAbsent named)
+              `andThen` assertEqual "the right to list a directory above the store's root is taken off while the service that names the store is still there, before it is deleted" (removing <> ["taking the right to list C:\\ off the containers builds run in", "deleting the service nova-nix", "removing the Event Log source nova-nix"], []) (let said = describeUninstall (UninstallPlan service ServiceNotRunning (Just target) SourceRegistered named ["C:\\"] Nothing []) in (describedChanges said, describedNotes said))
               `andThen` assertEqual "a store whose service is gone" (removing <> ["removing the Event Log source nova-nix"], []) (described Nothing ServiceNotRunning (Just target) SourceRegistered named)
               `andThen` assertEqual "a source that is not registered is not removed" (removing, []) (described Nothing ServiceNotRunning (Just target) SourceAbsent named)
               `andThen` assertEqual "no store named: the group it keeps is a note, and no change" ["taking every right from the group nixbld", "removing the Event Log source nova-nix"] (fst (described Nothing ServiceNotRunning Nothing SourceRegistered kept))
               `andThen` assertEqual "and the group is kept for the reason the run gives, then the password file it leaves is said" True (let notes = snd (described Nothing ServiceNotRunning Nothing SourceRegistered kept) in take 1 notes == ["keeping the group nixbld: " <> groupKeptReason] && any (T.isInfixOf "is left in place if there is one") (drop 1 notes))
-              `andThen` assertEqual "no account to remove, no file to leave" (["removing the Event Log source nova-nix"], []) (described Nothing ServiceNotRunning Nothing SourceRegistered bare)
-              `andThen` assertEqual "nothing installed, nothing to remove: no change" ([], []) (described Nothing ServiceNotRunning Nothing SourceAbsent bare),
+              `andThen` assertEqual "and the right to list the directories on the way to the store, which it does not know, is left too, and said" True (any (T.isInfixOf "the right the install gave the containers builds run in to list the drive's root") (snd (described Nothing ServiceNotRunning Nothing SourceRegistered kept)))
+              `andThen` assertEqual "no account to remove, no file to leave, and the right to list, which the run cannot take off for want of a store, said, as it is after an uninstall that stopped once the service was deleted" (["removing the Event Log source nova-nix"], listingNote) (described Nothing ServiceNotRunning Nothing SourceRegistered bare)
+              `andThen` assertEqual "nothing installed, nothing to remove: no change, and the right to list said" ([], listingNote) (described Nothing ServiceNotRunning Nothing SourceAbsent bare)
+              `andThen` assertEqual "a run that names the store has nothing of the right to list to say" ([], []) (described Nothing ServiceNotRunning (Just target) SourceAbsent bare),
     runTest "a command line with a percent sign in a path is refused, as Windows expands those in a service's command line" $
       assertEqual "plain" Nothing (commandLineRefusal "C:\\Program Files\\nova-nix\\nova-nix.exe" "C:\\nix\\store")
         `andThen` assertEqual "in the executable" True (isJust (commandLineRefusal "C:\\100%\\nova-nix.exe" "C:\\nix\\store"))
@@ -1151,8 +1165,8 @@ refusalTests
           planned <- planInstall "/usr/bin/nova-nix" "/nix/store" defaultPoolSizes Nothing
           unplanned <- planUninstall Nothing
           found <- noStoreHandover
-          carried <- either (const (pure Nothing)) (\handover -> Just <$> carryOutInstall (InstallPlan "/usr/bin/nova-nix" "/nix/store" Nothing ServiceNotRunning handover (Plan Map.empty [] []))) found
-          uncarried <- carryOutUninstall (UninstallPlan Nothing ServiceNotRunning Nothing SourceAbsent (Uninstall [] [] (GroupsKept [])))
+          carried <- either (const (pure Nothing)) (\handover -> Just <$> carryOutInstall (InstallPlan "/usr/bin/nova-nix" "/nix/store" Nothing ServiceNotRunning handover [] (Plan Map.empty [] []) Nothing)) found
+          uncarried <- carryOutUninstall (UninstallPlan Nothing ServiceNotRunning Nothing SourceAbsent (Uninstall [] [] (GroupsKept [])) [] Nothing [])
           pure $
             assertEqual "the install's checks" (refusalOf installed) (refusalOf planned)
               `andThen` assertEqual "the uninstall's checks" (refusalOf removed) (refusalOf unplanned)

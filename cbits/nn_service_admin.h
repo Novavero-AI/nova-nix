@@ -1,10 +1,11 @@
 /* Administering the daemon's Windows service (Nix.Daemon.ServiceInstall):
  * registering and removing the service with the Service Control Manager,
  * and the Event Log source its messages are written under.  The process
- * that calls these is an administrator's, elevated, and each call is one
- * step of an install or an uninstall that the Haskell side orders, so that
- * a step that fails leaves a state the next run of either carries on
- * from.
+ * that calls these is an administrator's, elevated, but for nn_service_run,
+ * which the daemon calls to start the service that gives a build's
+ * container its devices.  Each call but that one is a step of an install
+ * or an uninstall that the Haskell side orders, so that a step that fails
+ * leaves a state the next run of either carries on from.
  *
  * The cabal c-sources entry is unconditional and the C99 strict job lints
  * every C file under cbits on Linux, so every other platform compiles a
@@ -75,6 +76,34 @@ unsigned long nn_service_install(const wchar_t *name,
                                  const wchar_t *command,
                                  const wchar_t *account, int *created,
                                  const char **failed);
+
+/* Register the service NAME that gives a build's container the access to
+ * the devices (Nix.Builder.Devices), or where one of that name exists,
+ * change it to what this registers.  It is a service of a process of its
+ * own that starts only when it is asked to, runs COMMAND as LocalSystem, and
+ * has the display name DISPLAY_NAME and the description DESCRIPTION.  Its
+ * token keeps the privilege to be told of changes to files and no other,
+ * and its access list is the SDDL string ACCESS_LIST, which says who may
+ * start it and read its status.  *created is 1 where the service was made
+ * and 0 where it existed.  The service is not started. */
+unsigned long nn_service_install_devices(const wchar_t *name,
+                                         const wchar_t *display_name,
+                                         const wchar_t *description,
+                                         const wchar_t *command,
+                                         const wchar_t *access_list,
+                                         int *created, const char **failed);
+
+/* Start the service NAME and wait, for at most TIMEOUT_MS milliseconds,
+ * until it has stopped, then write the exit code it reported to
+ * *WIN32_CODE and its service-specific exit code to *SPECIFIC_CODE.  A
+ * service that is running already is waited for.  The process needs only the
+ * right to start the service and to read its status, which is all the
+ * daemon's account holds on the devices service.  ERROR_TIMEOUT for one that
+ * has not stopped within the time, with *failed NULL. */
+unsigned long nn_service_run(const wchar_t *name, unsigned long timeout_ms,
+                             unsigned long *win32_code,
+                             unsigned long *specific_code,
+                             const char **failed);
 
 /* The command line the service NAME is registered with, written to
  * *command for the caller to release with LocalFree.

@@ -45,6 +45,7 @@
 #include <security.h>
 
 #include "nn_container_token.h"
+#include "nn_devices.h"
 #include "nn_service_admin.h"
 #include "nn_winfs.h"
 
@@ -1865,81 +1866,6 @@ unsigned long nova_test_open_key(const wchar_t *path)
     return 0;
 }
 
-/* The keys below are scratch keys of the COM limit checks, each beneath
- * HKEY_LOCAL_MACHINE in the 64-bit registry view the build accounts read the
- * limits in, so that a check meets a key where the product does. */
-
-/* Say in *EXISTS whether the key PATH is there. */
-unsigned long nova_test_key_exists(const wchar_t *path, int *exists)
-{
-    HKEY key = NULL;
-    LONG status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
-
-    *exists = 0;
-    if (status == ERROR_SUCCESS) {
-        *exists = 1;
-        RegCloseKey(key);
-        return 0;
-    }
-    return status == ERROR_FILE_NOT_FOUND ? 0 : (unsigned long)status;
-}
-
-/* Make the key PATH.  It succeeds only where the call made PATH new: a key
- * that is there already (the root itself, where PATH is empty) is
- * ERROR_ALREADY_EXISTS and is left as it is, so that nova_test_key_delete is
- * only ever given a key this made.  Keys above PATH that are missing are made
- * as well and are not deleted, so the caller gives a key whose parent is
- * there. */
-unsigned long nova_test_key_make(const wchar_t *path)
-{
-    HKEY key = NULL;
-    DWORD disposition = 0;
-    LONG status = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, NULL, REG_OPTION_NON_VOLATILE,
-                                  KEY_CREATE_SUB_KEY | KEY_WOW64_64KEY, NULL, &key, &disposition);
-
-    if (status != ERROR_SUCCESS)
-        return (unsigned long)status;
-    RegCloseKey(key);
-    return disposition == REG_CREATED_NEW_KEY ? 0 : ERROR_ALREADY_EXISTS;
-}
-
-/* Set the value NAME of the key PATH, which is there, to a text: a value
- * whose type is not binary. */
-unsigned long nova_test_key_plant_text(const wchar_t *path, const wchar_t *name)
-{
-    static const wchar_t text[] = L"not a security descriptor";
-    HKEY key = NULL;
-    LONG status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &key);
-
-    if (status != ERROR_SUCCESS)
-        return (unsigned long)status;
-    status = RegSetValueExW(key, name, 0, REG_SZ, (const BYTE *)text, (DWORD)sizeof text);
-    RegCloseKey(key);
-    return (unsigned long)status;
-}
-
-/* Delete the key PATH with every subkey and value under it, whatever it
- * holds, so a caller gives only a key nova_test_key_make made.  A key that is
- * not there is deleted already. */
-unsigned long nova_test_key_delete(const wchar_t *path)
-{
-    HKEY key = NULL;
-    LONG status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0,
-                                DELETE | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, &key);
-
-    if (status == ERROR_FILE_NOT_FOUND)
-        return 0;
-    if (status != ERROR_SUCCESS)
-        return (unsigned long)status;
-    /* Deleting the tree leaves the key itself, which is deleted next. */
-    status = RegDeleteTreeW(key, NULL);
-    RegCloseKey(key);
-    if (status != ERROR_SUCCESS)
-        return (unsigned long)status;
-    status = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, path, KEY_WOW64_64KEY, 0);
-    return status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND ? 0 : (unsigned long)status;
-}
-
 /* Open the process PID to read its memory. */
 unsigned long nova_test_open_process(unsigned long pid)
 {
@@ -2303,252 +2229,6 @@ unsigned long nova_test_restrict_process(const wchar_t *service, unsigned long s
                                 NULL);
     LocalFree(service_sid);
     return error;
-}
-
-/* The key, beneath HKEY_LOCAL_MACHINE, that holds the COM limits. */
-#define OLE_KEY_PATH L"SOFTWARE\\Microsoft\\Ole"
-
-/* The control flags of a key's access list that nova_test_ole_grant and
- * nova_test_ole_restore keep: that it is protected from inheritance, and
- * that automatic inheritance made it. */
-#define OLE_KEPT_CONTROL (SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED)
-
-/* Write LIST as the access list of KEY, with the control flags of CONTROL
- * that OLE_KEPT_CONTROL names.  A write marks the list as made by automatic
- * inheritance only where it asks for automatic inheritance too, so a list
- * that was marked is written with SE_DACL_AUTO_INHERIT_REQ as well.  The
- * error, or 0. */
-static unsigned long write_key_list(HKEY key, PACL list, SECURITY_DESCRIPTOR_CONTROL control)
-{
-    SECURITY_DESCRIPTOR written;
-    SECURITY_DESCRIPTOR_CONTROL kept = control & OLE_KEPT_CONTROL;
-    SECURITY_DESCRIPTOR_CONTROL asked = (kept & SE_DACL_AUTO_INHERITED) ? SE_DACL_AUTO_INHERIT_REQ : 0;
-    LONG status;
-
-    if (!InitializeSecurityDescriptor(&written, SECURITY_DESCRIPTOR_REVISION)
-        || !SetSecurityDescriptorDacl(&written, TRUE, list, FALSE)
-        || !SetSecurityDescriptorControl(&written, OLE_KEPT_CONTROL | SE_DACL_AUTO_INHERIT_REQ,
-                                         (SECURITY_DESCRIPTOR_CONTROL)(kept | asked)))
-        return GetLastError();
-    status = RegSetKeySecurity(key, DACL_SECURITY_INFORMATION, &written);
-    return status == ERROR_SUCCESS ? 0 : (unsigned long)status;
-}
-
-/* Give the account whose SID is the string SID the right to set values in
- * the key that holds the machine's COM limits, as the test service needs to
- * add and remove the entry that denies the build accounts' group.  *SAVED
- * gets the key's access list as it was, which nova_test_ole_restore puts
- * back, entry for entry, and frees.  The key's own entries and the control
- * flags OLE_KEPT_CONTROL names are kept. */
-unsigned long nova_test_ole_grant(const wchar_t *sid_text, void **saved)
-{
-    HKEY key = NULL;
-    DWORD length = 0;
-    SECURITY_DESCRIPTOR *original = NULL;
-    SECURITY_DESCRIPTOR_CONTROL control = 0;
-    DWORD revision = 0;
-    PACL current = NULL;
-    PACL wider = NULL;
-    PSID grantee = NULL;
-    BOOL present = FALSE;
-    BOOL defaulted = FALSE;
-    EXPLICIT_ACCESSW access;
-    LONG status;
-    unsigned long error = 0;
-
-    *saved = NULL;
-    status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, OLE_KEY_PATH, 0, READ_CONTROL | WRITE_DAC, &key);
-    if (status != ERROR_SUCCESS)
-        return (unsigned long)status;
-    status = RegGetKeySecurity(key, DACL_SECURITY_INFORMATION, NULL, &length);
-    if (status != ERROR_INSUFFICIENT_BUFFER) {
-        error = status == ERROR_SUCCESS ? ERROR_INVALID_DATA : (unsigned long)status;
-        goto done;
-    }
-    original = malloc(length);
-    if (original == NULL) {
-        error = ERROR_NOT_ENOUGH_MEMORY;
-        goto done;
-    }
-    status = RegGetKeySecurity(key, DACL_SECURITY_INFORMATION, original, &length);
-    if (status != ERROR_SUCCESS) {
-        error = (unsigned long)status;
-        goto done;
-    }
-    if (!GetSecurityDescriptorDacl(original, &present, &current, &defaulted)
-        || !GetSecurityDescriptorControl(original, &control, &revision) || !ConvertStringSidToSidW(sid_text, &grantee)) {
-        error = GetLastError();
-        goto done;
-    }
-    if (!present || current == NULL) {
-        error = ERROR_INVALID_DATA;
-        goto done;
-    }
-    memset(&access, 0, sizeof access);
-    access.grfAccessPermissions = KEY_SET_VALUE;
-    access.grfAccessMode = GRANT_ACCESS;
-    access.grfInheritance = NO_INHERITANCE;
-    access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-    access.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
-    access.Trustee.ptstrName = (LPWSTR)grantee;
-    error = SetEntriesInAclW(1, &access, current, &wider);
-    if (error != ERROR_SUCCESS)
-        goto done;
-    error = write_key_list(key, wider, control);
-    if (error != 0)
-        goto done;
-    *saved = original;
-    original = NULL;
-done:
-    free(original);
-    if (wider != NULL)
-        LocalFree(wider);
-    if (grantee != NULL)
-        LocalFree(grantee);
-    RegCloseKey(key);
-    return error;
-}
-
-/* The index of the first entry at which two access lists differ, or -1 where
- * they hold the same entries in the same order, each byte for byte, and are
- * of one revision.  A list that is longer than the other differs at the
- * index of its first entry past the other's. */
-static long first_acl_difference(PACL first, PACL second)
-{
-    WORD i;
-
-    if (first == NULL || second == NULL)
-        return first == second ? -1 : 0;
-    if (first->AclRevision != second->AclRevision)
-        return 0;
-    for (i = 0; i < first->AceCount && i < second->AceCount; i++) {
-        void *one = NULL;
-        void *two = NULL;
-        WORD size;
-
-        if (!GetAce(first, i, &one) || !GetAce(second, i, &two))
-            return i;
-        size = ((ACE_HEADER *)one)->AceSize;
-        if (size != ((ACE_HEADER *)two)->AceSize || memcmp(one, two, size) != 0)
-            return i;
-    }
-    return first->AceCount == second->AceCount ? -1 : (long)i;
-}
-
-/* Put back the access list nova_test_ole_grant saved, and free it, then read
- * the key's access list again: ERROR_INVALID_DATA where its entries are not
- * the saved ones, byte for byte, or the flags OLE_KEPT_CONTROL names are
- * not the saved list's.  DETAIL, which holds DETAIL_CHARS characters, says
- * what the two reads were: their control flags, the number of entries in
- * each and the first entry that differs. */
-unsigned long nova_test_ole_restore(void *saved, wchar_t *detail, unsigned long detail_chars)
-{
-    SECURITY_DESCRIPTOR *original = saved;
-    SECURITY_DESCRIPTOR *now = NULL;
-    SECURITY_DESCRIPTOR_CONTROL control_original = 0;
-    SECURITY_DESCRIPTOR_CONTROL control_now = 0;
-    PACL list_original = NULL;
-    PACL list_now = NULL;
-    BOOL present = FALSE;
-    BOOL defaulted = FALSE;
-    DWORD revision = 0;
-    HKEY key = NULL;
-    DWORD length = 0;
-    LONG status;
-    long difference;
-    unsigned long error = 0;
-
-    if (detail_chars > 0)
-        detail[0] = L'\0';
-    status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, OLE_KEY_PATH, 0, READ_CONTROL | WRITE_DAC, &key);
-    if (status != ERROR_SUCCESS) {
-        free(original);
-        return (unsigned long)status;
-    }
-    if (!GetSecurityDescriptorControl(original, &control_original, &revision)
-        || !GetSecurityDescriptorDacl(original, &present, &list_original, &defaulted))
-        error = GetLastError();
-    if (error == 0)
-        error = write_key_list(key, list_original, control_original);
-    if (error == 0) {
-        status = RegGetKeySecurity(key, DACL_SECURITY_INFORMATION, NULL, &length);
-        if (status != ERROR_INSUFFICIENT_BUFFER)
-            error = status == ERROR_SUCCESS ? ERROR_INVALID_DATA : (unsigned long)status;
-    }
-    if (error == 0) {
-        now = malloc(length);
-        if (now == NULL)
-            error = ERROR_NOT_ENOUGH_MEMORY;
-    }
-    if (error == 0) {
-        status = RegGetKeySecurity(key, DACL_SECURITY_INFORMATION, now, &length);
-        if (status != ERROR_SUCCESS)
-            error = (unsigned long)status;
-    }
-    if (error == 0
-        && (!GetSecurityDescriptorControl(now, &control_now, &revision)
-            || !GetSecurityDescriptorDacl(now, &present, &list_now, &defaulted)))
-        error = GetLastError();
-    if (error == 0) {
-        difference = first_acl_difference(list_original, list_now);
-        if (difference >= 0 || (control_original & OLE_KEPT_CONTROL) != (control_now & OLE_KEPT_CONTROL))
-            error = ERROR_INVALID_DATA;
-        if (detail_chars > 0)
-            swprintf(detail, detail_chars, L"control flags 0x%lx before and 0x%lx after, %u entries before and %u after, first difference at entry %ld",
-                     (unsigned long)control_original, (unsigned long)control_now,
-                     list_original == NULL ? 0U : (unsigned)list_original->AceCount,
-                     list_now == NULL ? 0U : (unsigned)list_now->AceCount, difference);
-    }
-    free(now);
-    free(original);
-    RegCloseKey(key);
-    return error;
-}
-
-/* Write the value NAME of the COM limits' key as the binary form of the
- * security descriptor the SDDL text gives, where the key holds no value of
- * that name, and say with *PLANTED whether it did. */
-unsigned long nova_test_ole_plant(const wchar_t *name, const wchar_t *sddl, int *planted)
-{
-    HKEY key = NULL;
-    PSECURITY_DESCRIPTOR descriptor = NULL;
-    ULONG length = 0;
-    LONG status;
-    unsigned long error = 0;
-
-    *planted = 0;
-    status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, OLE_KEY_PATH, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
-    if (status != ERROR_SUCCESS)
-        return (unsigned long)status;
-    status = RegQueryValueExW(key, name, NULL, NULL, NULL, NULL);
-    if (status == ERROR_FILE_NOT_FOUND) {
-        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &descriptor, &length))
-            error = GetLastError();
-        else {
-            status = RegSetValueExW(key, name, 0, REG_BINARY, (const BYTE *)descriptor, length);
-            if (status == ERROR_SUCCESS)
-                *planted = 1;
-            else
-                error = (unsigned long)status;
-            LocalFree(descriptor);
-        }
-    } else if (status != ERROR_SUCCESS)
-        error = (unsigned long)status;
-    RegCloseKey(key);
-    return error;
-}
-
-/* Delete the value NAME of the COM limits' key; one already gone is no
- * failure. */
-unsigned long nova_test_ole_unplant(const wchar_t *name)
-{
-    HKEY key = NULL;
-    LONG status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, OLE_KEY_PATH, 0, KEY_SET_VALUE, &key);
-    if (status != ERROR_SUCCESS)
-        return (unsigned long)status;
-    status = RegDeleteValueW(key, name);
-    RegCloseKey(key);
-    return status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND ? 0 : (unsigned long)status;
 }
 
 /* Log the account NAME on as a batch logon and leave its token as the
@@ -3765,6 +3445,206 @@ unsigned long nova_test_event_open(const wchar_t *name)
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* The devices a container opens (Nix.Builder.Devices)                 */
+/* ------------------------------------------------------------------ */
+
+/* The most a write to NUL by nova_test_null_device is asked to take, and the
+ * room a read from it has. */
+#define NULL_DEVICE_BUFFER 4096UL
+
+/* Open NUL by its name for reading and writing, read from it, and write
+ * COUNT bytes to it: the error of the open or of the write, or 0, with how
+ * many bytes the read gave and the error it answered, which is 0 where the
+ * device reports the end of its input as an empty read, and how many bytes
+ * the write took. */
+unsigned long nova_test_null_device(unsigned long count, unsigned long *read_bytes, unsigned long *read_error,
+                                    unsigned long *written)
+{
+    unsigned char buffer[NULL_DEVICE_BUFFER] = {0};
+    DWORD done = 0;
+    unsigned long error = 0;
+    HANDLE handle;
+
+    *read_bytes = 0;
+    *read_error = 0;
+    *written = 0;
+    if (count > NULL_DEVICE_BUFFER)
+        return ERROR_INVALID_PARAMETER;
+    handle = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    if (!ReadFile(handle, buffer, NULL_DEVICE_BUFFER, &done, NULL))
+        *read_error = GetLastError();
+    *read_bytes = done;
+    done = 0;
+    if (!WriteFile(handle, buffer, (DWORD)count, &done, NULL))
+        error = GetLastError();
+    *written = done;
+    CloseHandle(handle);
+    return error;
+}
+
+/* The name with its drive letter that the system gives the file at PATH,
+ * which GetFinalPathNameByHandleW answers for the volume's DOS name by asking
+ * the mount point manager, written to OUT. */
+unsigned long nova_test_final_path(const wchar_t *path, wchar_t *out, unsigned long capacity)
+{
+    HANDLE handle = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    DWORD length;
+
+    if (handle == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    length = GetFinalPathNameByHandleW(handle, out, capacity, VOLUME_NAME_DOS);
+    CloseHandle(handle);
+    if (length == 0)
+        return GetLastError();
+    return length >= capacity ? ERROR_INSUFFICIENT_BUFFER : 0;
+}
+
+/* The DOS name each device of the table is opened by here, for the calls
+ * that keep and restore a device's access list: the table's own calls open
+ * the NT name. */
+static const wchar_t *const device_dos_names[NN_DEVICE_COUNT] = {
+    L"\\\\.\\NUL", L"\\\\.\\MountPointManager"};
+
+/* The device of the table as an open handle for ACCESS, or an invalid
+ * handle. */
+static HANDLE open_listed_device(unsigned device, DWORD access)
+{
+    if (device >= NN_DEVICE_COUNT) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
+    return CreateFileW(device_dos_names[device], access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       NULL, OPEN_EXISTING, 0, NULL);
+}
+
+/* The mask and the NT name the table gives a device, the name written to
+ * NAME as a wide string of CAPACITY characters. */
+unsigned long nova_test_devices_table(unsigned device, unsigned long *mask, wchar_t *name, unsigned long capacity)
+{
+    const wchar_t *listed = nn_devices_name(device);
+    size_t length;
+
+    *mask = nn_devices_mask(device);
+    if (listed == NULL)
+        return ERROR_INVALID_PARAMETER;
+    length = wcslen(listed);
+    if (length >= capacity)
+        return ERROR_INSUFFICIENT_BUFFER;
+    memcpy(name, listed, (length + 1) * sizeof(wchar_t));
+    return 0;
+}
+
+/* The NT name the DOS device NAME is a link to, written to TARGET. */
+unsigned long nova_test_dos_target(const wchar_t *name, wchar_t *target, unsigned long capacity)
+{
+    return QueryDosDeviceW(name, target, capacity) == 0 ? GetLastError() : 0;
+}
+
+/* The bytes of the SID the capability derives to, written to BYTES, and
+ * how many they are. */
+unsigned long nova_test_devices_capability(unsigned char *bytes, unsigned long capacity, unsigned long *length)
+{
+    void *sid = NULL;
+    unsigned long error = nn_devices_capability(&sid);
+
+    *length = 0;
+    if (error != 0)
+        return error;
+    *length = GetLengthSid(sid);
+    if (*length > capacity)
+        error = ERROR_INSUFFICIENT_BUFFER;
+    else
+        memcpy(bytes, sid, *length);
+    LocalFree(sid);
+    return error;
+}
+
+/* The decision whether the access list of SIZE bytes at ACL, a null one
+ * where SIZE is 0, grants a container every right of MASK. */
+unsigned long nova_test_devices_decision(const unsigned char *acl, unsigned long size, unsigned long mask, int *grants)
+{
+    void *capability = NULL;
+    unsigned char *copy = NULL;
+    unsigned long error = nn_devices_capability(&capability);
+
+    *grants = 0;
+    if (error != 0)
+        return error;
+    if (size > 0) {
+        /* A copy of exactly the bytes, so that a read past them is a read
+         * past an allocation. */
+        copy = malloc(size);
+        if (copy == NULL) {
+            LocalFree(capability);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        memcpy(copy, acl, size);
+    }
+    error = nn_devices_acl_grants(copy, capability, mask, grants);
+    free(copy);
+    LocalFree(capability);
+    return error;
+}
+
+/* The access list of the device, as the self-relative descriptor that holds
+ * it alone, written to BUFFER, and how many bytes it takes. */
+unsigned long nova_test_devices_save(unsigned device, unsigned char *buffer, unsigned long size, unsigned long *needed)
+{
+    HANDLE handle = open_listed_device(device, READ_CONTROL);
+    DWORD length = 0;
+    unsigned long error = 0;
+
+    *needed = 0;
+    if (handle == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    if (!GetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, buffer, size, &length))
+        error = GetLastError();
+    *needed = length;
+    CloseHandle(handle);
+    return error;
+}
+
+/* Give the device the access list the self-relative descriptor holds, as it
+ * was saved. */
+unsigned long nova_test_devices_restore(unsigned device, const unsigned char *descriptor)
+{
+    HANDLE handle = open_listed_device(device, WRITE_DAC);
+    unsigned long error = 0;
+
+    if (handle == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    if (!SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, (PSECURITY_DESCRIPTOR)descriptor))
+        error = GetLastError();
+    CloseHandle(handle);
+    return error;
+}
+
+/* Give the device the access list the SDDL string describes. */
+unsigned long nova_test_devices_apply(unsigned device, const wchar_t *sddl)
+{
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    unsigned long error = 0;
+    HANDLE handle;
+
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &descriptor, NULL))
+        return GetLastError();
+    handle = open_listed_device(device, WRITE_DAC);
+    if (handle == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+    } else {
+        if (!SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, descriptor))
+            error = GetLastError();
+        CloseHandle(handle);
+    }
+    LocalFree(descriptor);
+    return error;
+}
+
 #else
 
 unsigned long nova_test_container_report(wchar_t *text, unsigned long capacity)
@@ -3949,35 +3829,6 @@ unsigned long nova_test_restrict_process(const wchar_t *service, unsigned long s
 {
     (void)service;
     (void)service_rights;
-    return NOT_ON_WINDOWS;
-}
-
-unsigned long nova_test_ole_grant(const wchar_t *sid_text, void **saved)
-{
-    (void)sid_text;
-    *saved = NULL;
-    return NOT_ON_WINDOWS;
-}
-
-unsigned long nova_test_ole_restore(void *saved, wchar_t *detail, unsigned long detail_chars)
-{
-    (void)saved;
-    if (detail_chars > 0)
-        detail[0] = L'\0';
-    return NOT_ON_WINDOWS;
-}
-
-unsigned long nova_test_ole_plant(const wchar_t *name, const wchar_t *sddl, int *planted)
-{
-    (void)name;
-    (void)sddl;
-    *planted = 0;
-    return NOT_ON_WINDOWS;
-}
-
-unsigned long nova_test_ole_unplant(const wchar_t *name)
-{
-    (void)name;
     return NOT_ON_WINDOWS;
 }
 
@@ -4372,32 +4223,6 @@ unsigned long nova_test_open_key(const wchar_t *path)
     return NOT_ON_WINDOWS;
 }
 
-unsigned long nova_test_key_exists(const wchar_t *path, int *exists)
-{
-    (void)path;
-    *exists = 0;
-    return NOT_ON_WINDOWS;
-}
-
-unsigned long nova_test_key_make(const wchar_t *path)
-{
-    (void)path;
-    return NOT_ON_WINDOWS;
-}
-
-unsigned long nova_test_key_plant_text(const wchar_t *path, const wchar_t *name)
-{
-    (void)path;
-    (void)name;
-    return NOT_ON_WINDOWS;
-}
-
-unsigned long nova_test_key_delete(const wchar_t *path)
-{
-    (void)path;
-    return NOT_ON_WINDOWS;
-}
-
 unsigned long nova_test_open_process(unsigned long pid)
 {
     (void)pid;
@@ -4529,6 +4354,81 @@ unsigned long nova_test_held_limits(unsigned long *status, unsigned long *second
 {
     *status = 0;
     *seconds = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_devices_table(unsigned device, unsigned long *mask, wchar_t *name, unsigned long capacity)
+{
+    (void)device;
+    (void)name;
+    (void)capacity;
+    *mask = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_dos_target(const wchar_t *name, wchar_t *target, unsigned long capacity)
+{
+    (void)name;
+    (void)target;
+    (void)capacity;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_devices_capability(unsigned char *bytes, unsigned long capacity, unsigned long *length)
+{
+    (void)bytes;
+    (void)capacity;
+    *length = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_devices_decision(const unsigned char *acl, unsigned long size, unsigned long mask, int *grants)
+{
+    (void)acl;
+    (void)size;
+    (void)mask;
+    *grants = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_devices_save(unsigned device, unsigned char *buffer, unsigned long size, unsigned long *needed)
+{
+    (void)device;
+    (void)buffer;
+    (void)size;
+    *needed = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_devices_restore(unsigned device, const unsigned char *descriptor)
+{
+    (void)device;
+    (void)descriptor;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_devices_apply(unsigned device, const wchar_t *sddl)
+{
+    (void)device;
+    (void)sddl;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_null_device(unsigned long count, unsigned long *read_bytes, unsigned long *read_error,
+                                    unsigned long *written)
+{
+    (void)count;
+    *read_bytes = 0;
+    *read_error = 0;
+    *written = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_final_path(const wchar_t *path, wchar_t *out, unsigned long capacity)
+{
+    (void)path;
+    (void)out;
+    (void)capacity;
     return NOT_ON_WINDOWS;
 }
 

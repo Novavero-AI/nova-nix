@@ -729,8 +729,9 @@ unsigned long nn_node_set_security(void *node, void *descriptor,
 
 /* Give the node, through its handle, the owner and the DACL of the security
  * descriptor given, which one read from a node returned and which is length
- * bytes, and keep the DACL protected or not as that descriptor says, so that
- * the node has the owner and list it was read with.  A descriptor that is
+ * bytes, and keep the DACL protected or not, and its entries inherited or
+ * not, as that descriptor says, so that the node has the owner and list it
+ * was read with.  A descriptor that is
  * not a whole self-relative one of that length is ERROR_INVALID_SECURITY_DESCR.
  * SeRestorePrivilege, which lets a process give a node an owner it could not
  * assign itself, is enabled on the process token for this one call and put

@@ -188,6 +188,7 @@ import qualified Network.HTTP.Client as HTTP
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, createBuildsDirectory, removeBuildDir, sandboxedBuildDir, withBuildDir, workDirIn)
 import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), ProcessPrivilege (CanStartAsAccount), SlotEnd (..), buGid, buUid, buildUserContainer, buildUserSid, buildUserSlot, endSlotLogon, fixedOutputUsers, giveBuildDirToBuildUser, giveToBuildUser, handOverSlot, invokingUserIds, killBuildUser, openStoreToBuildUsers, processPrivilege, quarantineSlot, runAsBuildUser, runAsInvoker, signalDescription, withBuildUser, worldWritableAncestor, worldWritableMessage)
 import Nix.Builder.Buildenv (buildenvLabel, builtinBuildenvBuilder, runBuiltinBuildenv)
+import Nix.Builder.Devices (ensureDevices)
 import Nix.Builder.Fetchzip (attrIsTrue, builtinFetchzipBuilder, rootFor, rootedTree, unpackFailure)
 import Nix.Builder.Job (awaitBuilderExit, dieOnUnhandledException, endJob, reapJob, withJobEnd)
 import Nix.Builder.Log (BuilderEnd (..), childErrorStatus, defaultLogLines, errorOutput, execFailureOutput, logOutput, messageArgument, openLogPipe, streamBuildLog, withLogTail)
@@ -1669,7 +1670,10 @@ scratchPathOf config p = storePathToFilePath (bcStoreDir config) (opScratch p)
 -- root builds as itself with the setting empty.  Where @sandbox@ asks for
 -- a sandbox, that process has none to give, since the sandbox is a build
 -- account: it is unavailable ('NoBuildAccounts'), without the helper being
--- checked or run, and falls back, or refuses, as @sandbox-fallback@ says.
+-- checked or run, and falls back, or refuses, as @sandbox-fallback@ says.  A
+-- program that is to run in a container is refused where the container
+-- cannot open the null device and the mount point manager, which the service
+-- @nova-nix-devices@ gives it the access to ('ensureDevices').
 placementFor :: BuilderKind -> BuildConfig -> BuildContext -> Derivation -> IO (Either Text Placement)
 placementFor kind config context drv
   | isWindows,
@@ -1709,7 +1713,10 @@ data SlotHost = SlotHost
     shPrivilege :: !(IO ProcessPrivilege),
     -- | Whether the sandbox helper may be run, and works, for a process of
     -- the privilege given.
-    shHelper :: !(ProcessPrivilege -> IO (Either Unavailability (SandboxBackend, FilePath)))
+    shHelper :: !(ProcessPrivilege -> IO (Either Unavailability (SandboxBackend, FilePath))),
+    -- | Whether the container of a build can open the devices it needs
+    -- ('ensureDevices'), run before each build that is to run in one.
+    shDevices :: !(IO (Either Text ()))
   }
 
 -- | The machine this process runs on, with the helper the configuration
@@ -1717,17 +1724,23 @@ data SlotHost = SlotHost
 -- only where the check of the service's own executable passes it
 -- ('trustedAvailability').
 systemSlotHost :: BuildConfig -> SlotHost
-systemSlotHost config = SlotHost processPrivilege (\privilege -> trustedAvailability checkServiceBinary privilege (scHelper (bcSandbox config)))
+systemSlotHost config = SlotHost processPrivilege (\privilege -> trustedAvailability checkServiceBinary privilege (scHelper (bcSandbox config))) ensureDevices
 
 -- | Where a builder runs as a build slot's account: what @sandbox@ says
 -- decides, for the client the build is for ('slotSandboxUse'), whether the
 -- slot's build runs in a container, and the helper's Windows backend starts
--- it ('slotPlacement').  'Left' is the refusal.
+-- it ('slotPlacement').  A program that is to run in a container opens the
+-- devices a container needs the access to, and is refused where it cannot;
+-- a builtin never runs in one.  'Left' is the refusal.
 slotBuildPlacement :: SlotHost -> BuilderKind -> BuildConfig -> StorePath -> Derivation -> IO (Either Text Placement)
 slotBuildPlacement host kind config drvPath drv =
   case slotSandboxUse (bcClientTrust config) (Just WindowsBackend) (scMode (bcSandbox config)) drvPath drv of
     Left reason -> pure (Left reason)
-    Right use -> shPrivilege host >>= fmap (slotPlacement kind (slotContainment use)) . shHelper host
+    Right use -> shPrivilege host >>= fmap (slotPlacement kind (slotContainment use)) . shHelper host >>= withDevices
+  where
+    withDevices placed = case (kind, placed) of
+      (ProgramBuilder, Right (PlacedInWindowsSandbox _ (Contained _))) -> either Left (const placed) <$> shDevices host
+      _ -> pure placed
 
 -- | Whether the sandbox helper may be run, and works, for a process of
 -- the given privilege, where the check given decides whether the helper

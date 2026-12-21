@@ -1274,7 +1274,7 @@ testSandboxPure = do
             fixed = mkFixedOutputDrv "/bin/sh" sandboxOutPath "" "sha256" (T.replicate 64 "0")
             noChroot drv = drv {drvEnv = Map.insert "__noChroot" "1" (drvEnv drv)}
             refusal = Left "derivation '/nix/store/dddddddddddddddddddddddddddddddd-x.drv' has '__noChroot' set, but that's not allowed when 'sandbox' is 'true'"
-            host = SlotHost (pure CanStartAsAccount) (\_ -> pure (Right (Sandbox.WindowsBackend, "helper.exe")))
+            host = SlotHost (pure CanStartAsAccount) (\_ -> pure (Right (Sandbox.WindowsBackend, "helper.exe"))) (pure (Right ()))
             placed trust mode drv =
               let config = (defaultBuildConfig defaultStoreDir) {bcSandbox = Sandbox.defaultSandboxConfig {Sandbox.scMode = mode}, bcClientTrust = trust}
                in slotBuildPlacement host Sandbox.ProgramBuilder config sandboxDrvPath drv
@@ -1293,6 +1293,28 @@ testSandboxPure = do
               ]
         results <- traverse (\(label, trust, mode, drv, expected) -> assertEqual label expected <$> placed trust mode drv) cases
         pure (foldr andThen Pass results),
+      -- A container that cannot open the null device and the mount point
+      -- manager fails a build in ways that do not name them, so the check of
+      -- the devices comes before each program that is to run in one.
+      runTestM "a program placed as a Windows build slot in a container is placed only where the container's devices can be opened, which is asked before each such build, and a builtin and a build in no container ask nothing" $ do
+        let plain = mkTestBuildDrv "/bin/sh" sandboxOutPath ""
+            lacking = Left "the devices lack the access"
+            placedWith answer kind mode = do
+              asked <- newIORef (0 :: Int)
+              let host = SlotHost (pure CanStartAsAccount) (\_ -> pure (Right (Sandbox.WindowsBackend, "helper.exe"))) (atomicModifyIORef' asked (\count -> (count + 1, answer)))
+                  config = (defaultBuildConfig defaultStoreDir) {bcSandbox = Sandbox.defaultSandboxConfig {Sandbox.scMode = mode}}
+              placement <- slotBuildPlacement host kind config sandboxDrvPath plain
+              (,) placement <$> readIORef asked
+            contained = Right (PlacedInWindowsSandbox "helper.exe" (Sandbox.Contained Sandbox.PrivateNetwork))
+        program <- placedWith (Right ()) Sandbox.ProgramBuilder Sandbox.SandboxEnabled
+        refused <- placedWith lacking Sandbox.ProgramBuilder Sandbox.SandboxEnabled
+        builtin <- placedWith lacking Sandbox.BuiltinBuilder Sandbox.SandboxEnabled
+        uncontained <- placedWith lacking Sandbox.ProgramBuilder Sandbox.SandboxDisabled
+        pure $
+          assertEqual "a program in a container, the devices open: placed, the devices asked once" (contained, 1) program
+            `andThen` assertEqual "a program in a container, the devices lacking: refused, the devices asked once" (lacking, 1) refused
+            `andThen` assertEqual "a builtin: placed in the container its program would run in, the devices never asked" (contained, 0) builtin
+            `andThen` assertEqual "a program in no container: placed, the devices never asked" (Right (PlacedInWindowsSandbox "helper.exe" Sandbox.Uncontained), 0) uncontained,
       runTest "__noChroot among structured attributes is a JSON Boolean, and anything else is upstream's error" $
         let structured json = (mkTestBuildDrv "/bin/sh" sandboxOutPath "") {drvEnv = Map.fromList [("__json", json)]}
          in assertEqual "true" (Right Sandbox.Unsandboxed) (Sandbox.sandboxUse (Just Sandbox.LinuxBackend) Sandbox.SandboxRelaxed sandboxDrvPath (structured "{\"__noChroot\":true}"))

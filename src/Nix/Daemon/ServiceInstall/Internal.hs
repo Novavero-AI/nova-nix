@@ -19,6 +19,7 @@ module Nix.Daemon.ServiceInstall.Internal
   )
 where
 
+import Nix.Builder.Devices (Device)
 import Nix.Daemon.BuildAccounts (Plan, Uninstall)
 import Nix.Store.Access (HandoverPlan)
 
@@ -39,8 +40,15 @@ data InstallPlan = InstallPlan
     -- nodes it rewrites, the directories it makes and the entries it gives
     -- back.
     ipHandover :: !HandoverPlan,
+    -- | The directories whose access lists the install gives the containers
+    -- builds run in the right to list: those of the way to the store that
+    -- lack it, and the ones the install makes.
+    ipListing :: ![FilePath],
     -- | The steps of the system configuration and of the build accounts.
-    ipAccounts :: !Plan
+    ipAccounts :: !Plan,
+    -- | The command line the devices service is registered with, where it
+    -- is.
+    ipDevices :: !(Maybe String)
   }
   deriving (Eq, Show)
 
@@ -58,7 +66,16 @@ data UninstallPlan = UninstallPlan
     upSource :: !EventSource,
     -- | What the uninstall changes of the build accounts and the store, with
     -- the preview of the hand back that holds it.
-    upRemoval :: !(Uninstall HandoverPlan)
+    upRemoval :: !(Uninstall HandoverPlan),
+    -- | The directories above the store's root that hold the entry that lets
+    -- the containers builds run in list them, which the uninstall takes off.
+    upListed :: ![FilePath],
+    -- | The command line the devices service is registered with, where it
+    -- is.
+    upDevices :: !(Maybe String),
+    -- | The devices whose access lists hold an entry for nova-nix's store
+    -- capability, which the uninstall takes off.
+    upDeviceEntries :: ![Device]
   }
   deriving (Eq, Show)
 

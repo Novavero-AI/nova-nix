@@ -70,6 +70,7 @@ import Nix.Builder
   )
 import Nix.Builder.BuildUser (buildUsersRefusal, disableServicePrivileges, fixedOutputUsers, heldPrivileges)
 import Nix.Builder.Buildenv (Activity (..))
+import Nix.Builder.Devices (DeviceFailure (..), DevicesRun (..), devicesServiceName, exitText, grantDevices, runDevicesService)
 import Nix.Builder.Protection (adoptPersonality, hostPersonalityFor)
 import Nix.Builder.Sandbox (renderSandboxMode)
 import Nix.Builder.Sandbox.Spawn (filePathBytes)
@@ -170,7 +171,8 @@ import Nix.Daemon.Protocol
     latestVersionNumber,
   )
 import Nix.Daemon.Service
-  ( ServiceHost (..),
+  ( ServiceFailure (..),
+    ServiceHost (..),
     hostLogger,
     reportRunning,
     serviceName,
@@ -635,8 +637,24 @@ corepkgsDirBytes dataDir =
 -- Main
 -- ---------------------------------------------------------------------------
 
+-- | Run the command line.  The command the service @nova-nix-devices@ runs,
+-- @daemon grant-devices@, is run before anything else is: it reads no
+-- configuration, no file and no registry value, and of the environment only
+-- @GHCRTS@, which the Haskell runtime reads for every command, and the
+-- console, the signal handlers and the file mask are no part of it, since
+-- the service runs as SYSTEM and gives the devices access to what runs as a
+-- build.  The command line is read by 'parseArgs' alone, which reads
+-- nothing.  Any other command runs as 'runCommand' says.
 main :: IO ()
-main = withUtf8Console $ \console -> do
+main = do
+  args <- getArgs
+  case parseArgs args of
+    Right opts | CmdDaemonGrantDevices <- optCommand opts -> grantDevicesCommand
+    _ -> runCommand
+
+-- | Run every command but the one 'main' runs first.
+runCommand :: IO ()
+runCommand = withUtf8Console $ \console -> do
   useStoreFileMask
   raiseFileLimit
   interruptOnTermination
@@ -697,6 +715,7 @@ main = withUtf8Console $ \console -> do
     CmdDaemon trust socketPath -> daemonCommand config opts trust socketPath
     CmdDaemonInstall accounts fixedOutput changes -> daemonInstallCommand accounts fixedOutput changes opts
     CmdDaemonUninstall changes -> daemonUninstallCommand changes opts
+    CmdDaemonGrantDevices -> grantDevicesCommand
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
     CmdVersion -> toStdout (putStrLn versionLine)
@@ -2767,12 +2786,40 @@ daemonCommand config opts trust socketPathArg = void . withServiceHost serviceNa
               scBuilderAccount = builderAccount
             }
     listener <- openListener socketPath >>= either (refuse . listenRefusal) pure
-    (reportRunning host >> servingUntilInterrupted (serveBesideCleanup (emptyLeftover logger (unStoreDir (stDir store))) (serveListener logger (DaemonOptions trust auth (serveLocal served server)) listener)) `catch` \lost -> refuse ("daemon: " <> T.pack (displayException (lost :: LeaseLost)))) `finally` closeListener listener
+    (reportRunning host >> startDevicesService host logger >> servingUntilInterrupted (serveBesideCleanup (emptyLeftover logger (unStoreDir (stDir store))) (serveListener logger (DaemonOptions trust auth (serveLocal served server)) listener)) `catch` \lost -> refuse ("daemon: " <> T.pack (displayException (lost :: LeaseLost)))) `finally` closeListener listener
   where
     socketPathBytes refuse arg = argumentBytes arg >>= maybe (refuse ("daemon: the socket path '" <> T.pack arg <> "' has no spelling as bytes")) pure
     listenRefusal = \case
       SocketFailure message -> "error: " <> message
       PipeFailure message -> "daemon: " <> message
+
+-- | Start the service that gives a build's container the access to the
+-- devices, as the service starts, and wait for it to stop, so that a build
+-- in a container finds the access in place.  What it came to is said where
+-- it was not a success, and the daemon serves whatever it came to: a build
+-- in a container looks again before it starts, and is refused, saying why,
+-- where the access is not there ('Nix.Builder.Devices.ensureDevices').  A
+-- daemon run in a console has no such service to start.
+startDevicesService :: ServiceHost -> Logger -> IO ()
+startDevicesService InConsole _ = pure ()
+startDevicesService AsService logger = do
+  ran <- runDevicesService
+  case ran of
+    DevicesRan 0 _ -> pure ()
+    DevicesRan win32 specific -> notice ("exited with code " <> exitText win32 specific)
+    DevicesNotRun cause -> notice ("could not be run: " <> cause)
+  where
+    notice what = logWarning logger ("daemon: the service " <> devicesServiceName <> ", which gives a build's container the access to the devices, " <> what <> "; a build in a container is refused until it succeeds; nova-nix daemon install registers it")
+
+-- | What the service @nova-nix-devices@ runs: give nova-nix's store
+-- capability the access to the devices ('grantDevices').  The service
+-- stops with the Win32 error of the step that failed as its exit code, and
+-- the step as its service-specific exit code.  Run outside the Service
+-- Control Manager it says so and does nothing.
+grantDevicesCommand :: IO ()
+grantDevicesCommand = void . withServiceHost devicesServiceName $ \case
+  InConsole -> hPutStrLn stderr ("daemon grant-devices: this is run by the service " <> T.unpack devicesServiceName <> ", which nova-nix daemon install registers, and does nothing otherwise") >> exitFailure
+  AsService -> grantDevices >>= either (\(DeviceFailure win32 step) -> throwIO (ServiceFailure win32 step)) pure
 
 -- | Serve, and beside the serving run the cleanup, each on a thread of its
 -- own, while the thread that calls this waits for the serving.  A stop of
@@ -2853,7 +2900,9 @@ shuttingDownLine = "\rshutting down\ESC[K"
 -- configuration folder, @nix@ in the ProgramData folder Windows names, one
 -- only administrators can change, refusing where that folder cannot be found,
 -- hand the store to the service, and make the build accounts, as many as
--- @--build-accounts@ and @--fixed-output-accounts@ say.
+-- @--build-accounts@ and @--fixed-output-accounts@ say.  A second service,
+-- which the first starts to give a build's container the access to two
+-- devices, is registered with it.
 -- The folder is that one whether or not @NIX_CONF_DIR@ names another, which
 -- moves the file the service reads and checks.  A store directory upstream
 -- Nix's database also manages is refused, as the daemon would refuse it when
@@ -2883,7 +2932,9 @@ daemonInstallCommand given givenFixedOutput changes opts = do
 installReport :: FilePath -> StoreDir -> Installation -> IO ()
 installReport configFolder storeDir installation =
   toStdout . mapM_ TIO.putStrLn $
-    [registered (insRegistration installation) <> " the service " <> serviceName <> ", which runs the daemon for the store " <> T.pack (insStore installation) <> " as " <> serviceAccount <> "."]
+    [ registered (insRegistration installation) <> " the service " <> serviceName <> ", which runs the daemon for the store " <> T.pack (insStore installation) <> " as " <> serviceAccount <> ".",
+      registered (insDevices installation) <> " the service " <> devicesServiceName <> ", which the service " <> serviceName <> " starts to give a build's container the access to NUL and the mount point manager."
+    ]
       <> madeSentence (insStore installation) (insMade installation)
       <> [ T.pack (show (insNodes installation)) <> " entries of the store were handed to the service.",
            "Set up the build accounts " <> T.intercalate " and " [accountRange pool made <> " in the group " <> poolName pool | (pool, made) <- Map.toAscList (insAccounts installation)] <> "; their passwords are in " <> T.pack (passwordFilePath (unStoreDir storeDir)) <> "."
@@ -2957,8 +3008,10 @@ serviceConfigRefusals installed = do
       Config.CheckedRefused _ -> Config.CheckedUnread Config.ConfigFileUnreadable
       _ -> checked
 
--- | Remove the service and the build accounts 'daemonInstallCommand' makes,
--- handing its store back to the user who runs this.  The store is the one
+-- | Remove the service, the service that grants a build's container the
+-- access to two devices, the entries it made on them, and the build accounts
+-- 'daemonInstallCommand' makes, handing its store back to the user who runs
+-- this.  The store is the one
 -- the service is installed for, or the one @--store@ names, spelled as its
 -- volume spells it; @--store@ is the only way to hand back a store whose
 -- service is already gone.  The system configuration folder and its

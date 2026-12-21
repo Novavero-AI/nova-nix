@@ -249,6 +249,10 @@ data Command
     -- serves or, with @--store@, the one that flag names.  With @--dry-run@
     -- it makes the checks and changes nothing.
     CmdDaemonUninstall !Changes
+  | -- | @daemon grant-devices@: what the Windows service @nova-nix-devices@
+    -- runs, which gives a build's container the access to the null device
+    -- and the mount point manager.  It takes no other argument.
+    CmdDaemonGrantDevices
   | -- | No command given.  Usage on stderr, non-zero: a bare invocation
     -- is a usage error, and a caller testing the exit status must see one.
     CmdUsage
@@ -292,6 +296,7 @@ storeFlagOf CmdKeyConvertSecretToPublic = ValueFlag
 storeFlagOf (CmdDaemon {}) = ValueFlag
 storeFlagOf (CmdDaemonInstall {}) = ValueFlag
 storeFlagOf (CmdDaemonUninstall {}) = ValueFlag
+storeFlagOf CmdDaemonGrantDevices = ValueFlag
 storeFlagOf CmdUsage = ValueFlag
 storeFlagOf CmdHelp = ValueFlag
 storeFlagOf CmdVersion = ValueFlag
@@ -1129,6 +1134,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     -- a first argument that is not one is a flag of the daemon itself.
     goDaemonWord opts ("install" : rest) = goDaemonInstall opts Nothing Nothing MakeChanges rest
     goDaemonWord opts ("uninstall" : rest) = goDaemonUninstall opts MakeChanges rest
+    goDaemonWord opts ("grant-devices" : rest) = goDaemonGrantDevices opts rest
     goDaemonWord opts args = goDaemon opts DefaultTrust Nothing args
     -- The install takes the store and how many build accounts to make of
     -- each kind, as the text it was given: the counts are not read here, so
@@ -1151,6 +1157,10 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goDaemonUninstall _ _ [flag]
       | flag `elem` valueFlags = Left (flag ++ " requires a value")
     goDaemonUninstall _ _ (arg : _) = Left ("unknown daemon uninstall argument: " ++ arg)
+    -- The grant of the devices takes no argument.
+    goDaemonGrantDevices opts [] = Right opts {optCommand = CmdDaemonGrantDevices}
+    goDaemonGrantDevices opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goDaemonGrantDevices _ (arg : _) = Left ("unknown daemon grant-devices argument: " ++ arg)
     -- Sub-parser for daemon: a later trust flag replaces an earlier one, as
     -- upstream's handlers assign it.
     goDaemon opts trust socketPath [] = Right opts {optCommand = CmdDaemon trust socketPath}

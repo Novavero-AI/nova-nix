@@ -71,6 +71,8 @@ module Nix.Daemon.Service
     Ending (..),
     endingOutcome,
     serviceExitCode,
+    ServiceFailure (..),
+    serviceExitCodes,
   )
 where
 
@@ -84,7 +86,7 @@ import System.Exit (ExitCode (..))
 #if defined(mingw32_HOST_OS)
 import Control.Concurrent (forkIO, killThread)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (AsyncException (ThreadKilled), SomeException, displayException, fromException, mask, onException, throwIO, try)
+import Control.Exception (AsyncException (ThreadKilled), Exception, SomeException, displayException, fromException, mask, onException, throwIO, try)
 import Control.Monad (unless)
 import qualified Data.ByteString as BS
 import qualified Data.Text as T
@@ -95,7 +97,7 @@ import Nix.Logger (BuildLogDisplay (..), EscapeFilter (..), Level (..), Logger (
 import Nix.Utf16 (takeUtf16)
 import System.Win32.Types (ErrCode, failWith)
 #else
-import Control.Exception (AsyncException (ThreadKilled), SomeException, fromException)
+import Control.Exception (AsyncException (ThreadKilled), Exception, SomeException, fromException)
 import Nix.Logger (Logger)
 #endif
 
@@ -204,6 +206,32 @@ serviceExitCode failure = case fromException failure of
 failureExitCode :: Word32
 failureExitCode = 1
 
+-- | An exception that ends a service with the exit codes it names, as a
+-- service reports them to the Service Control Manager: the exit code
+-- itself, a Win32 error, and the service-specific exit code, which Windows
+-- reads only where the exit code is @ERROR_SERVICE_SPECIFIC_ERROR@.  A
+-- service whose work failed at a step of a call to Windows says that call's
+-- error as its exit code, and names the step in the second.
+data ServiceFailure = ServiceFailure !Word32 !Word32
+  deriving (Eq, Show)
+
+instance Exception ServiceFailure
+
+-- | The exit code and the service-specific exit code a service that ended
+-- with the exception reports: those a t'ServiceFailure' names, 0 and 0 for
+-- an end that is no failure, and otherwise @ERROR_SERVICE_SPECIFIC_ERROR@
+-- with 'serviceExitCode'.
+serviceExitCodes :: SomeException -> (Word32, Word32)
+serviceExitCodes failure = case (fromException failure, serviceExitCode failure) of
+  (Just (ServiceFailure win32 specific), _) -> (win32, specific)
+  (Nothing, 0) -> (0, 0)
+  (Nothing, code) -> (errorServiceSpecific, code)
+
+-- | @ERROR_SERVICE_SPECIFIC_ERROR@ (winerror.h): the exit code that says the
+-- service-specific exit code holds the error.
+errorServiceSpecific :: Word32
+errorServiceSpecific = 1066
+
 -- | How a service's work ended, and what it came to: on its own, or after
 -- the request to stop that cancelled it, where it may have come to its
 -- result before the cancellation reached it.
@@ -265,12 +293,12 @@ leftoverEndSeconds = heldNodeWaitSeconds
 -- stopped.
 runAsService :: IO a -> IO (Maybe a)
 runAsService work = do
-  ending <- serveUntilStopped work `onException` stopService failureExitCode
+  ending <- serveUntilStopped work `onException` stopService (errorServiceSpecific, failureExitCode)
   case endingOutcome ending of
-    Right result -> result <$ stopService 0
+    Right result -> result <$ stopService (0, 0)
     Left failure -> do
       logFailure failure
-      stopService (serviceExitCode failure)
+      stopService (serviceExitCodes failure)
       throwIO failure
 
 -- | Run the work on a thread of its own and wait, in the one call that the
@@ -300,14 +328,15 @@ serveUntilStopped work = mask $ \restore -> do
 attempt :: IO a -> IO (Either SomeException a)
 attempt = try
 
--- | Report the service stopped with a service-specific code, 0 meaning it
--- ended as it was meant to.  A report the Service Control Manager does not
--- take, and a connection to it that does not end in time, are thrown in
--- their own words.  Nothing is written to the event log after the report,
--- since the Service Control Manager may end the process once it has it.
-stopService :: Word32 -> IO ()
-stopService code = do
-  reported <- c_service_stopped (fromIntegral code)
+-- | Report the service stopped with an exit code and a service-specific exit
+-- code, both 0 meaning it ended as it was meant to.  A report the Service
+-- Control Manager does not take, and a connection to it that does not end in
+-- time, are thrown in their own words.  Nothing is written to the event log
+-- after the report, since the Service Control Manager may end the process
+-- once it has it.
+stopService :: (Word32, Word32) -> IO ()
+stopService (win32, specific) = do
+  reported <- c_service_stopped (fromIntegral win32) (fromIntegral specific)
   unless (reported == 0) (stopFailure reported)
 
 -- | Throw what @nn_service_stopped@ answered where it did not report the
@@ -412,7 +441,7 @@ foreign import ccall unsafe "nn_service.h nn_service_work_ended"
   c_service_work_ended :: IO ()
 
 foreign import ccall safe "nn_service.h nn_service_stopped"
-  c_service_stopped :: CULong -> IO ErrCode
+  c_service_stopped :: CULong -> CULong -> IO ErrCode
 
 foreign import ccall safe "nn_service.h nn_service_log"
   c_service_log :: CInt -> CWString -> IO ()
