@@ -5006,8 +5006,9 @@ foreign import ccall unsafe "nova_test_job_limits"
 -- | The flag that makes the test binary a builder that makes @$out@ and
 -- starts a process of its own in its job, which holds none of the build
 -- log, then ends at once, or with 'lingerWriting' after it writes a line
--- a tenth of a second for half a minute; or, with 'lingerVerb' after it,
--- that process.
+-- a tenth of a second for half a minute, or with 'lingerInheriting'
+-- starts it inheriting the handles it may; or, with 'lingerVerb' after
+-- it, that process.
 lingeringChildFlag :: String
 lingeringChildFlag = "--lingering-child"
 
@@ -5018,6 +5019,12 @@ lingerVerb = "linger"
 -- | The word that has the lingering child write before it ends.
 lingerWriting :: String
 lingerWriting = "writing"
+
+-- | The word that has the lingering child start its process with every
+-- handle it may inherit, once it has made its own standard output and
+-- error ones that it may not.
+lingerInheriting :: String
+lingerInheriting = "inheriting"
 
 -- | How long the process the lingering child starts waits before it
 -- writes its marker, in seconds: 'lingerTimeout' and as long again, for
@@ -5039,22 +5046,25 @@ lingeringChild = \case
     threadDelay (lingerMarkerSeconds * 1000000)
     BS.writeFile marker "late"
     threadDelay (60 * 1000000)
-  idFile : marker : writes -> do
+  idFile : marker : variant -> do
     out <- lookupEnv "out"
     self <- getExecutablePath
     maybe exitFailure (`BS.writeFile` "built") out
     -- Started with handles to inherit, a process would inherit this one's
-    -- of the build log: its standard handles and the copies of the pipe's
-    -- ends it inherited from nova-nix, which holds them inheritable.  This
-    -- one inherits the null device alone, so the build log ends as this
-    -- process does, which the build's success shows.
+    -- standard handles, the build log.  This one inherits the null device
+    -- alone, or every handle it may but those, so the build log ends as
+    -- this process does, which the build's success shows, as long as
+    -- nova-nix's own ends of the log are no handles this one inherited.
     let quoted argument = "\"" <> argument <> "\""
+        start
+          | variant == [lingerInheriting] = c_start_inheriting
+          | otherwise = c_start_holding_nothing
     lingering <- withCWString (unwords (map quoted [self, lingeringChildFlag, lingerVerb, marker])) $ \command ->
       alloca $ \pidOut -> do
-        code <- c_start_holding_nothing command pidOut
+        code <- start command pidOut
         if code == 0 then Just <$> peek pidOut else pure Nothing
     maybe exitFailure (BS.writeFile idFile . BS8.pack . show) lingering
-    when (writes == [lingerWriting]) $
+    when (variant == [lingerWriting]) $
       replicateM_ 300 (BS8.putStrLn "tick" *> hFlush stdout *> threadDelay 100000)
   _ -> exitFailure
 
@@ -5063,6 +5073,13 @@ lingeringChild = \case
 -- the Win32 error of the call that failed ("nn_test_sandbox_windows.c").
 foreign import ccall unsafe "nova_test_start_holding_nothing"
   c_start_holding_nothing :: CWString -> Ptr CULong -> IO CULong
+
+-- | Start a command line as a process that inherits every handle of this
+-- process's it may, this process's standard output and error made ones it
+-- may not first, its standard handles the null device, writing its id: 0,
+-- or the Win32 error of the call that failed ("nn_test_sandbox_windows.c").
+foreign import ccall unsafe "nova_test_start_inheriting"
+  c_start_inheriting :: CWString -> Ptr CULong -> IO CULong
 
 -- | Whether the process with the id given runs: 1 when it does, 0 when it
 -- has ended or no process has the id, -1 when it cannot be told
@@ -5209,6 +5226,11 @@ testBuilderJobIO = do
           -- and the build is no worse for them.
           runTestM "a builder that leaves a process in its job holding none of its log builds, and the process is ended by the time the build returns" $
             lingered store 'l' [] (BuildSuccess (lingeredOut 'l')),
+          -- A builder inherits no end of its log but its standard output
+          -- and error, as upstream's does, so a process it starts with its
+          -- handles inherited, those two left out, holds none of the log.
+          runTestM "a builder that leaves a process in its job inheriting every handle of its own but its standard ones builds, and the process is ended by the time the build returns" $
+            lingered store 'i' [lingerInheriting] (BuildSuccess (lingeredOut 'i')),
           -- Ending a job only starts its processes' end, and a build that
           -- returned before they had ended would take its outputs and its
           -- build directory away from under them.
@@ -5239,7 +5261,7 @@ testBuilderJobIO = do
     lingeredOut letter = StorePath (T.replicate 31 "j" <> T.singleton letter) "builder-job"
     -- A build of the lingering child under 'lingerTimeout', in a scratch
     -- directory of its own, with the result it is to have.
-    lingered store letter writes expected = do
+    lingered store letter variant expected = do
       tmpBase <- getTemporaryDirectory
       let scratch = tmpBase </> "nova-nix-test-builder-job"
           idFile = scratch </> "id"
@@ -5255,7 +5277,7 @@ testBuilderJobIO = do
                   drvInputSrcs = [],
                   drvPlatform = currentPlatform,
                   drvBuilder = self,
-                  drvArgs = [BS8.pack lingeringChildFlag, idBytes, markerBytes] <> map BS8.pack writes,
+                  drvArgs = [BS8.pack lingeringChildFlag, idBytes, markerBytes] <> map BS8.pack variant,
                   drvEnv = Map.empty
                 }
         begun <- getMonotonicTime

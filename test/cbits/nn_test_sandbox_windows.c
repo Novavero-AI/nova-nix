@@ -1482,6 +1482,57 @@ unsigned long nova_test_start_holding_nothing(const wchar_t *command, unsigned l
     return error;
 }
 
+/* Start the command line COMMAND as a process that inherits every handle
+ * of this process's that it may, once this process's standard output and
+ * error are made handles it may not, and *PID its ID.  Its standard
+ * handles are the null device, opened for it; it has no console.  A
+ * process started in a job joins the job.  Answers 0, or the Win32 error
+ * of the call that failed. */
+unsigned long nova_test_start_inheriting(const wchar_t *command, unsigned long *pid)
+{
+    SECURITY_ATTRIBUTES inheritable;
+    STARTUPINFOW startup;
+    PROCESS_INFORMATION started;
+    size_t length = wcslen(command) + 1;
+    WCHAR *line;
+    HANDLE null_device;
+    unsigned long error = 0;
+
+    *pid = 0;
+    if (!SetHandleInformation(GetStdHandle(STD_OUTPUT_HANDLE), HANDLE_FLAG_INHERIT, 0)
+        || !SetHandleInformation(GetStdHandle(STD_ERROR_HANDLE), HANDLE_FLAG_INHERIT, 0))
+        return GetLastError();
+    memset(&inheritable, 0, sizeof inheritable);
+    inheritable.nLength = sizeof inheritable;
+    inheritable.bInheritHandle = TRUE;
+    null_device = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable,
+                              OPEN_EXISTING, 0, NULL);
+    if (null_device == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    memset(&startup, 0, sizeof startup);
+    startup.cb = sizeof startup;
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = null_device;
+    startup.hStdOutput = null_device;
+    startup.hStdError = null_device;
+    line = malloc(length * sizeof *line);
+    if (line == NULL) {
+        error = ERROR_NOT_ENOUGH_MEMORY;
+    } else {
+        memcpy(line, command, length * sizeof *line);
+        if (CreateProcessW(NULL, line, NULL, NULL, TRUE, DETACHED_PROCESS, NULL, NULL, &startup, &started)) {
+            CloseHandle(started.hThread);
+            CloseHandle(started.hProcess);
+            *pid = started.dwProcessId;
+        } else {
+            error = GetLastError();
+        }
+    }
+    free(line);
+    CloseHandle(null_device);
+    return error;
+}
+
 /* Have this process hold COUNT more handles, each a copy of one of an
  * event, which it never closes, so that its exit, which closes every
  * handle it holds before its handle is signalled, takes long; *HELD is how
@@ -3999,6 +4050,13 @@ unsigned long nova_test_directory_with_sddl(const wchar_t *path, const wchar_t *
 }
 
 unsigned long nova_test_start_holding_nothing(const wchar_t *command, unsigned long *pid)
+{
+    (void)command;
+    *pid = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_start_inheriting(const wchar_t *command, unsigned long *pid)
 {
     (void)command;
     *pid = 0;
