@@ -1,8 +1,9 @@
 -- | The order of nodes that reference one another, as upstream orders
 -- store paths and a build's outputs: a depth-first walk that lists each
 -- node after every node it references, or that names the reference that
--- closes a cycle among them.  A build orders its outputs with it, and a
--- delete of named paths orders a path with the paths that reference it.
+-- closes a cycle among them.  A build orders its outputs with it, a delete
+-- of named paths orders a path with the paths that reference it, and a
+-- registration of several paths refuses a cycle among them.
 module Nix.ReferenceOrder
   ( ReferenceCycle (..),
     orderByReferences,

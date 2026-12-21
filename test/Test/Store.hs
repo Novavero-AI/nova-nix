@@ -1819,6 +1819,30 @@ testPathInfo = withTestShell $ \shell -> do
                 not valid ->
                   Pass
             other -> Fail ("expected the refusal, got: " <> T.pack (show (other, valid))),
+      -- Upstream walks the batch in path order, not in the order given, to
+      -- find the reference that closes the cycle.
+      runTestM "a batch whose references form a cycle is refused in upstream's words, and nothing is registered" $ do
+        let one = at "a" "cycle-one"
+            two = at "b" "cycle-two"
+            apart = at "c" "apart"
+        inFreshStore $ \db -> do
+          outcome <- try (registerPaths db [registration two [one], registration apart [], registration one [two]])
+          valid <- traverse (isValidPath db) [one, two, apart]
+          pure $ case outcome of
+            Left (err :: IOException) ->
+              assertEqual "the refusal" (referenceCycleMessage (storePathToText defaultStoreDir one) (storePathToText defaultStoreDir two)) (T.pack (ioeGetErrorString err))
+                `andThen` assertEqual "valid" [False, False, False] valid
+            Right () -> Fail "expected the cycle to be refused",
+      runTestM "a batch with a cycle and a reference that is not valid is refused for the reference, as upstream checks the cycle last" $ do
+        let one = at "a" "cycle-one"
+            two = at "b" "cycle-two"
+            ghost = at "g" "ghost"
+        inFreshStore $ \db -> do
+          outcome <- try (registerPaths db [registration one [two], registration two [one, ghost]])
+          pure $ case outcome of
+            Left (err :: IOException) ->
+              assertEqual "the refusal" ("path '" <> T.unpack (storePathToText defaultStoreDir ghost) <> "' is not valid") (ioeGetErrorString err)
+            Right () -> Fail "expected the reference to be refused",
       runTestM "a derivation already registered is not read again, as upstream reads only the derivations it adds" $ do
         let drvPath = at "y" "again.drv"
             out = at "z" "again-out"
@@ -2312,7 +2336,8 @@ testStoreImports = withTestShell $ \shell -> do
           let one = at "p" "cycle-one"
               two = at "q" "cycle-two"
           for_ [one, two] (createDirectoryIfMissing True . storePathToFilePath dir)
-          registerPaths (stDB store) [registration one [two], registration two [one]]
+          registerPaths (stDB store) [registration one [], registration two [one]]
+          registerPath (stDB store) (registration one [two])
           refused <- deletingNamed store (pure Set.empty) (Set.fromList [one, two]) Nothing
           left <- mapM (\sp -> (,) <$> isValid store sp <*> onDisk sp) [one, two]
           pure $
@@ -5121,11 +5146,12 @@ testStoreDelete = do
             assertEqual "the refusal" (Left (unnamedReferrerMessage (logicalOf base) (logicalOf middle) (logicalOf outside))) outcome
               `andThen` assertEqual "valid" [True, True, True] standing,
         -- Paths a path would be deleted with that reference one another in
-        -- a cycle have no order to be deleted in, which only rows
-        -- registered together, as an import or an old store's may be, can
-        -- make: upstream refuses them in its words, naming the reference
-        -- that closes the cycle, before it deletes any of them, after the
-        -- paths before them in path order are deleted.
+        -- a cycle have no order to be deleted in, which only a path
+        -- registered again with a reference to a path that references it,
+        -- or an old store's rows, can make: upstream refuses them in its
+        -- words, naming the reference that closes the cycle, before it
+        -- deletes any of them, after the paths before them in path order
+        -- are deleted.
         runTestM "a reference cycle among the paths named is refused in upstream's words, after the paths before it and before any path of it" $ do
           let before = StorePath (T.replicate 32 "6") "del-cycle-before"
               one = StorePath (T.replicate 32 "7") "del-cycle-one"
@@ -5133,9 +5159,10 @@ testStoreDelete = do
           registerPaths
             (stDB store)
             [ PathRegistration before "sha256:cb" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow,
-              PathRegistration one "sha256:c1" 1 Nothing [two] NotUltimate Set.empty Nothing RegisteredNow,
+              PathRegistration one "sha256:c1" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow,
               PathRegistration two "sha256:c2" 1 Nothing [one] NotUltimate Set.empty Nothing RegisteredNow
             ]
+          registerPath (stDB store) (PathRegistration one "sha256:c1" 1 Nothing [two] NotUltimate Set.empty Nothing RegisteredNow)
           ended <- newIORef []
           outcome <-
             deleteStorePaths store (map storeEntryName [basenameOf two, basenameOf one, basenameOf before]) (\_ _ -> pure ()) (modifyIORef' ended . (:))
@@ -5852,18 +5879,18 @@ testStoreGC = do
               if gcrDeleted results == [pathFile top, pathFile dep] && null remaining && depGone
                 then Pass
                 else Fail ("closure survived: " <> T.pack (show (results, remaining, depGone))),
-          -- Cross-output references run both ways between the outputs of
-          -- one derivation, and no order of one-row deletes gets through
-          -- that; the batch delete does.
+          -- A dead cycle, which only a path registered again can close, has
+          -- no order of one-row deletes; the batch delete gets through it.
           runTestM "a dead reference cycle is swept" $ do
             let out = StorePath (T.replicate 32 "d") "gc-cycle-out"
                 dev = StorePath (T.replicate 32 "e") "gc-cycle-dev"
             mapM_ (uncurry plant) [(out, "o"), (dev, "d")]
             registerPaths
               (stDB store)
-              [ PathRegistration out "sha256:x" 1 Nothing [dev] NotUltimate Set.empty Nothing RegisteredNow,
+              [ PathRegistration out "sha256:x" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow,
                 PathRegistration dev "sha256:y" 1 Nothing [out] NotUltimate Set.empty Nothing RegisteredNow
               ]
+            registerPath (stDB store) (PathRegistration out "sha256:x" 1 Nothing [dev] NotUltimate Set.empty Nothing RegisteredNow)
             results <- collect
             remaining <- queryAllValidPaths (stDB store)
             pure (assertEqual "swept, each after the one that references it" ([pathFile dev, pathFile out], []) (gcrDeleted results, remaining)),
@@ -5876,9 +5903,10 @@ testStoreGC = do
             mapM_ (uncurry plant) [(out, "o"), (dev, "d")]
             registerPaths
               (stDB store)
-              [ PathRegistration out "sha256:x" 1 Nothing [dev] NotUltimate Set.empty Nothing RegisteredNow,
+              [ PathRegistration out "sha256:x" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow,
                 PathRegistration dev "sha256:y" 1 Nothing [out] NotUltimate Set.empty Nothing RegisteredNow
               ]
+            registerPath (stDB store) (PathRegistration out "sha256:x" 1 Nothing [dev] NotUltimate Set.empty Nothing RegisteredNow)
             limited <- collectingUpTo store (pure Set.empty) (Just 0)
             standing <- (,) <$> queryAllValidPaths (stDB store) <*> traverse (Dir.doesPathExist . pathFile) [dev, out]
             rest <- collect

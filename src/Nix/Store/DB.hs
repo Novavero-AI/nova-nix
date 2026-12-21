@@ -69,6 +69,7 @@ module Nix.Store.DB
     -- * Registration
     registerPath,
     registerPaths,
+    referenceCycleMessage,
     isValidPath,
     queryReferences,
     queryAllReferences,
@@ -99,6 +100,7 @@ import Data.Foldable (for_, traverse_)
 import Data.IORef (newIORef)
 import Data.Int (Int64)
 import Data.List (sortOn)
+import qualified Data.Map.Strict as Map
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -123,6 +125,7 @@ import qualified Database.SQLite3 as SQLite3
 import Nix.Daemon.Protocol (ContentAddress, Signature, parseContentAddress, parseSignature, renderContentAddress, renderSignature)
 import Nix.Derivation (DerivationOutput (..), drvExtension, drvOutputs, fromATerm, readStoredDerivation)
 import Nix.ExperimentalFeature (noFeatures)
+import Nix.ReferenceOrder (ReferenceCycle (..), orderByReferences)
 import Nix.Store.Access (checkStateDirectory, createStateDirectory)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, spName, storePathHashLen, storePathToFilePath, storePathToText)
 import System.FilePath (isAbsolute, takeDirectory, takeFileName, (</>))
@@ -539,12 +542,29 @@ registerPath db reg = registerPaths db [reg]
 -- unregistered references the one named is the one upstream names.  The
 -- sort is stable, so of two registrations of one path in a batch the
 -- later's edges still win.
+--
+-- A cycle among the batch's references refuses the whole batch too, with
+-- 'referenceCycleMessage'.  The cycle is looked for last, as upstream
+-- does, and only within the batch, so a cycle closed through a path
+-- registered before it is not refused.
 registerPaths :: StoreDB -> [PathRegistration] -> IO ()
 registerPaths db regs = withTransaction (sdbConn db) $ do
   unregistered <- filterM (fmap not . isValidPath db) (Set.toAscList (Set.fromList (filter isDerivation (map prPath regs))))
   mapM_ (insertPathRow db) regs
   mapM_ (insertPathRefs db) (sortOn prPath regs)
   mapM_ (registerDerivationOutputs db) unregistered
+  case orderByReferences (Set.fromList . prReferences) (Map.fromList [(prPath reg, reg) | reg <- regs]) of
+    Left (ReferenceCycle node referrer) -> throwIO (userError (T.unpack (referenceCycleMessage (logical node) (logical referrer))))
+    Right _ -> pure ()
+  where
+    logical = storePathToText defaultStoreDir
+
+-- | Upstream's refusal of paths that reference one another in a cycle where
+-- they need an order, to be registered together or deleted together, given
+-- the reference that closes it: the path reached again and the path whose
+-- reference reached it.
+referenceCycleMessage :: Text -> Text -> Text
+referenceCycleMessage path referrer = "cycle detected in the references of '" <> path <> "' from '" <> referrer <> "'"
 
 -- | Whether a store path names a derivation, by its name, as upstream
 -- tells one.
