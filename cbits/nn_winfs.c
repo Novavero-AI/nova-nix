@@ -521,85 +521,414 @@ unsigned long nn_job_die_on_unhandled_exception(void *job, const char **failed) 
   return ERROR_SUCCESS;
 }
 
-unsigned long nn_job_watch(void *job, void **watched, void **port,
-                           const char **failed) {
-  HANDLE self = GetCurrentProcess();
-  JOBOBJECT_ASSOCIATE_COMPLETION_PORT association;
-  unsigned long error;
+/* The message that wakes a drain or a wait on an end's port and says
+ * nothing of the job, a number no message of a job's has. */
+#define NN_JOB_END_WAKE 0
 
-  *watched = NULL;
-  *port = NULL;
+/* A process of a job an end has learned of: its ID, by which the job's
+ * messages name it, and the end's handle of it. */
+struct nn_job_process {
+  DWORD pid;
+  HANDLE handle;
+};
+
+struct nn_job_end {
+  /* Held over every use of what follows but the port, which the drain and
+   * the wait both take messages from. */
+  CRITICAL_SECTION lock;
+  HANDLE job;
+  /* NULL where one could not be attached. */
+  HANDLE port;
+  /* Each process learned whose handle has not been seen signalled. */
+  struct nn_job_process *processes;
+  size_t count;
+  size_t capacity;
+  /* How many processes held have the end look at each one's handle, and
+   * let go of those that have exited: twice as many as it held after it
+   * last looked, so looking costs each process learned a constant share. */
+  size_t prune_at;
+  /* Set once the job has been ended: a process learned from then on is
+   * one a process of the job started as the job was being ended, and the
+   * job is ended again. */
+  int ended;
+  /* The first failure to watch the job, which the end goes on without. */
+  unsigned long error;
+  const char *failed;
+};
+
+static void job_end_keep_failure(struct nn_job_end *end, unsigned long error,
+                                 const char *failed) {
+  if (end->error == ERROR_SUCCESS) {
+    end->error = error;
+    end->failed = failed;
+  }
+}
+
+/* Let go of each process held whose handle is signalled, which has exited.
+ * The lock is held. */
+static void job_end_prune(struct nn_job_end *end) {
+  size_t i = 0;
+
+  while (i < end->count) {
+    if (WaitForSingleObject(end->processes[i].handle, 0) == WAIT_OBJECT_0) {
+      CloseHandle(end->processes[i].handle);
+      end->processes[i] = end->processes[end->count - 1];
+      end->count--;
+    } else {
+      i++;
+    }
+  }
+  end->prune_at = end->count > SIZE_MAX / 2 ? SIZE_MAX : end->count * 2;
+  if (end->prune_at < 64) {
+    end->prune_at = 64;
+  }
+}
+
+/* Hold a handle of the process the ID given names, to wait on, where it is
+ * a process of the end's job not already held: an ID whose process has
+ * gone, or names another process by now, is passed over, as is a process
+ * this one may not open, which the job's count alone then waits for.  A
+ * process held cannot share its ID with another, since a held handle keeps
+ * its process, and with it the ID, from being released.  That
+ * IsProcessInJob answers TRUE for a process of the job however far its
+ * exit has gone is an assumption, not documented: no call removes a
+ * process from its job, whether it may break away is settled as it is
+ * created, and in the Windows Research Kernel a process keeps its job until
+ * it is deleted.  Were it to answer FALSE for one mid-exit, that process
+ * would be left to the job's count.  The lock is held. */
+static void job_end_learn(struct nn_job_end *end, DWORD pid) {
+  HANDLE process;
+  BOOL in_job = FALSE;
+  size_t i;
+
+  for (i = 0; i < end->count; i++) {
+    if (end->processes[i].pid == pid) {
+      return;
+    }
+  }
+  process =
+      OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (process == NULL) {
+    return;
+  }
+  if (!IsProcessInJob(process, end->job, &in_job) || !in_job) {
+    CloseHandle(process);
+    return;
+  }
+  if (end->count == end->capacity) {
+    size_t capacity;
+    struct nn_job_process *grown;
+    if (end->capacity > SIZE_MAX / 2 / sizeof *grown) {
+      CloseHandle(process);
+      job_end_keep_failure(end, ERROR_NOT_ENOUGH_MEMORY, "realloc");
+      return;
+    }
+    capacity = end->capacity == 0 ? 16 : end->capacity * 2;
+    grown = realloc(end->processes, capacity * sizeof *grown);
+    if (grown == NULL) {
+      CloseHandle(process);
+      job_end_keep_failure(end, ERROR_NOT_ENOUGH_MEMORY, "realloc");
+      return;
+    }
+    end->processes = grown;
+    end->capacity = capacity;
+  }
+  end->processes[end->count].pid = pid;
+  end->processes[end->count].handle = process;
+  end->count++;
+  if (end->ended) {
+    TerminateJobObject(end->job, 1);
+  }
+  if (end->count >= end->prune_at) {
+    job_end_prune(end);
+  }
+}
+
+/* Learn each process in the job's list.  The lock is held. */
+static void job_end_learn_listed(struct nn_job_end *end) {
+  DWORD room = 64;
+  JOBOBJECT_BASIC_PROCESS_ID_LIST *list = NULL;
+  DWORD i;
+
+  for (;;) {
+    size_t size;
+    JOBOBJECT_BASIC_PROCESS_ID_LIST *grown;
+    unsigned long error;
+    if ((size_t)room - 1 >
+        (SIZE_MAX - sizeof *list) / sizeof list->ProcessIdList[0]) {
+      free(list);
+      job_end_keep_failure(end, ERROR_NOT_ENOUGH_MEMORY, "realloc");
+      return;
+    }
+    size = sizeof *list + ((size_t)room - 1) * sizeof list->ProcessIdList[0];
+    if (size > MAXDWORD) {
+      free(list);
+      job_end_keep_failure(end, ERROR_NOT_ENOUGH_MEMORY, "realloc");
+      return;
+    }
+    grown = realloc(list, size);
+    if (grown == NULL) {
+      free(list);
+      job_end_keep_failure(end, ERROR_NOT_ENOUGH_MEMORY, "realloc");
+      return;
+    }
+    list = grown;
+    if (QueryInformationJobObject(end->job, JobObjectBasicProcessIdList, list,
+                                  (DWORD)size, NULL)) {
+      break;
+    }
+    error = GetLastError();
+    if (error != ERROR_MORE_DATA) {
+      free(list);
+      job_end_keep_failure(end, error, "QueryInformationJobObject");
+      return;
+    }
+    if (list->NumberOfAssignedProcesses > room) {
+      room = list->NumberOfAssignedProcesses;
+    } else if (room <= MAXDWORD / 2) {
+      room *= 2;
+    } else {
+      free(list);
+      job_end_keep_failure(end, ERROR_NOT_ENOUGH_MEMORY, "realloc");
+      return;
+    }
+  }
+  for (i = 0; i < list->NumberOfProcessIdsInList; i++) {
+    job_end_learn(end, (DWORD)list->ProcessIdList[i]);
+  }
+  free(list);
+}
+
+/* Take what a message of the job's says: a process the job starts is in
+ * JOB_OBJECT_MSG_NEW_PROCESS, and one that has begun to exit in
+ * JOB_OBJECT_MSG_EXIT_PROCESS or JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS, each
+ * with its ID as the message's detail.  An exiting process is learned too:
+ * one the end has not held is otherwise unknown once it has left the list.
+ * Messages of a job a process of the build makes, which nests in this one,
+ * can reach this port too, its processes being this one's.  The lock is
+ * held. */
+static void job_end_note(struct nn_job_end *end, DWORD message,
+                         LPOVERLAPPED detail) {
+  switch (message) {
+  case JOB_OBJECT_MSG_NEW_PROCESS:
+  case JOB_OBJECT_MSG_EXIT_PROCESS:
+  case JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS:
+    job_end_learn(end, (DWORD)(ULONG_PTR)detail);
+    break;
+  default:
+    break;
+  }
+}
+
+unsigned long nn_job_end_open(void *job, struct nn_job_end **end,
+                              const char **failed) {
+  HANDLE self = GetCurrentProcess();
+  struct nn_job_end *made;
+  JOBOBJECT_ASSOCIATE_COMPLETION_PORT association;
+  HANDLE port;
+
+  *end = NULL;
   *failed = NULL;
-  /* A handle of the watch's own, so the job outlives the wait whoever
-   * closes the handle given. */
-  if (!DuplicateHandle(self, job, self, watched, 0, FALSE,
+  made = calloc(1, sizeof *made);
+  if (made == NULL) {
+    *failed = "calloc";
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  /* A handle of the end's own, so the job outlives the end whoever closes
+   * the handle given. */
+  if (!DuplicateHandle(self, job, self, &made->job, 0, FALSE,
                        DUPLICATE_SAME_ACCESS)) {
+    unsigned long error = GetLastError();
+    free(made);
     *failed = "DuplicateHandle";
-    return GetLastError();
-  }
-  *port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
-  if (*port == NULL) {
-    *failed = "CreateIoCompletionPort";
-    error = GetLastError();
-    CloseHandle(*watched);
-    *watched = NULL;
     return error;
   }
-  association.CompletionKey = *watched;
-  association.CompletionPort = *port;
-  if (!SetInformationJobObject(*watched,
-                               JobObjectAssociateCompletionPortInformation,
-                               &association, sizeof association)) {
-    *failed = "SetInformationJobObject";
-    error = GetLastError();
-    nn_job_unwatch(*watched, *port);
-    *watched = NULL;
-    *port = NULL;
-    return error;
+  InitializeCriticalSection(&made->lock);
+  /* The port is attached now, while the job is young, so the messages of
+   * each process it starts reach it; attaching it has the job send
+   * JOB_OBJECT_MSG_NEW_PROCESS for each process it already holds.  A job
+   * takes one port, and the process library attaches none.  Without one
+   * the end still learns from the job's list as it ends the job, and waits
+   * on the job's count. */
+  port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+  if (port == NULL) {
+    job_end_keep_failure(made, GetLastError(), "CreateIoCompletionPort");
+  } else {
+    association.CompletionKey = made->job;
+    association.CompletionPort = port;
+    if (SetInformationJobObject(made->job,
+                                JobObjectAssociateCompletionPortInformation,
+                                &association, sizeof association)) {
+      made->port = port;
+    } else {
+      job_end_keep_failure(made, GetLastError(), "SetInformationJobObject");
+      CloseHandle(port);
+    }
   }
+  /* The delivery of a job's messages is not assured, and the list is the
+   * backstop for those that do not come. */
+  EnterCriticalSection(&made->lock);
+  job_end_learn_listed(made);
+  LeaveCriticalSection(&made->lock);
+  *end = made;
   return ERROR_SUCCESS;
 }
 
-unsigned long nn_job_await_empty(void *job, void *port,
-                                 unsigned long timeout_ms, int *empty,
-                                 const char **failed) {
+unsigned long nn_job_end_drain(struct nn_job_end *end, unsigned long timeout_ms,
+                               int *woken, const char **failed) {
+  DWORD message = 0;
+  ULONG_PTR key = 0;
+  LPOVERLAPPED detail = NULL;
+  unsigned long error;
+
+  *woken = 0;
+  *failed = NULL;
+  if (end->port == NULL) {
+    return ERROR_INVALID_HANDLE;
+  }
+  if (GetQueuedCompletionStatus(end->port, &message, &key, &detail,
+                                (DWORD)timeout_ms)) {
+    if (message == NN_JOB_END_WAKE) {
+      *woken = 1;
+      return ERROR_SUCCESS;
+    }
+    EnterCriticalSection(&end->lock);
+    job_end_note(end, message, detail);
+    LeaveCriticalSection(&end->lock);
+    return ERROR_SUCCESS;
+  }
+  error = GetLastError();
+  EnterCriticalSection(&end->lock);
+  if (detail == NULL && error == WAIT_TIMEOUT) {
+    job_end_prune(end);
+    error = ERROR_SUCCESS;
+  } else {
+    job_end_keep_failure(end, error, "GetQueuedCompletionStatus");
+    *failed = "GetQueuedCompletionStatus";
+  }
+  LeaveCriticalSection(&end->lock);
+  return error;
+}
+
+void nn_job_end_terminate(struct nn_job_end *end) {
+  EnterCriticalSection(&end->lock);
+  /* The list is read before the job is ended: a process whose exit has
+   * begun is no longer listed, and its ID would be known only from a
+   * message.  A job whose processes have all exited may refuse to be
+   * terminated, which is no failure. */
+  job_end_learn_listed(end);
+  end->ended = 1;
+  TerminateJobObject(end->job, 1);
+  LeaveCriticalSection(&end->lock);
+}
+
+void nn_job_end_wake(struct nn_job_end *end) {
+  if (end->port != NULL) {
+    PostQueuedCompletionStatus(end->port, NN_JOB_END_WAKE, 0, NULL);
+  }
+}
+
+unsigned long nn_job_end_await(struct nn_job_end *end, unsigned long timeout_ms,
+                               int *ended, const char **failed) {
   JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting;
   DWORD message = 0;
   ULONG_PTR key = 0;
   LPOVERLAPPED detail = NULL;
+  unsigned long error;
+  size_t i;
 
-  *empty = 0;
+  *ended = 0;
   *failed = NULL;
-  /* The job's own count of its processes says whether it holds any: the
-   * port's messages, ACTIVE_PROCESS_ZERO among them, only wake the wait,
-   * since a job a process of the build makes nests in this one and its
-   * messages can reach this port too.  The count is read before each
-   * wait, and the port was the job's before the first, so a job that
-   * empties between the two still wakes the wait. */
-  if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
+  /* The messages already sent are taken first. */
+  while (end->port != NULL) {
+    detail = NULL;
+    if (!GetQueuedCompletionStatus(end->port, &message, &key, &detail, 0)) {
+      error = GetLastError();
+      if (detail == NULL && error == WAIT_TIMEOUT) {
+        break;
+      }
+      *failed = "GetQueuedCompletionStatus";
+      return error;
+    }
+    EnterCriticalSection(&end->lock);
+    job_end_note(end, message, detail);
+    LeaveCriticalSection(&end->lock);
+  }
+  if (!QueryInformationJobObject(end->job, JobObjectBasicAccountingInformation,
                                  &accounting, sizeof accounting, NULL)) {
     *failed = "QueryInformationJobObject";
     return GetLastError();
   }
-  if (accounting.ActiveProcesses == 0) {
-    *empty = 1;
-    return ERROR_SUCCESS;
+  if (accounting.ActiveProcesses != 0) {
+    /* A message of the job's, the one it sends as it empties among them,
+     * or the time, ends the wait.  Without a port, which the end could not
+     * attach and reports, the time alone does, the count being looked at
+     * again after it. */
+    if (end->port == NULL) {
+      Sleep((DWORD)timeout_ms);
+      return ERROR_SUCCESS;
+    }
+    detail = NULL;
+    if (GetQueuedCompletionStatus(end->port, &message, &key, &detail,
+                                  (DWORD)timeout_ms)) {
+      EnterCriticalSection(&end->lock);
+      job_end_note(end, message, detail);
+      LeaveCriticalSection(&end->lock);
+      return ERROR_SUCCESS;
+    }
+    error = GetLastError();
+    if (detail == NULL && error == WAIT_TIMEOUT) {
+      return ERROR_SUCCESS;
+    }
+    *failed = "GetQueuedCompletionStatus";
+    return error;
   }
-  if (!GetQueuedCompletionStatus(port, &message, &key, &detail,
-                                 (DWORD)timeout_ms)) {
-    unsigned long error = GetLastError();
-    /* No message within the time is no failure: the caller looks again. */
-    if (detail != NULL || error != WAIT_TIMEOUT) {
-      *failed = "GetQueuedCompletionStatus";
+  /* The job's count is 0: each process has begun to exit, and has exited
+   * once its handle is signalled. */
+  EnterCriticalSection(&end->lock);
+  for (i = 0; i < end->count; i++) {
+    DWORD waited = WaitForSingleObject(end->processes[i].handle,
+                                       (DWORD)timeout_ms);
+    if (waited == WAIT_TIMEOUT) {
+      LeaveCriticalSection(&end->lock);
+      return ERROR_SUCCESS;
+    }
+    if (waited != WAIT_OBJECT_0) {
+      error = GetLastError();
+      LeaveCriticalSection(&end->lock);
+      *failed = "WaitForSingleObject";
       return error;
     }
   }
+  job_end_prune(end);
+  LeaveCriticalSection(&end->lock);
+  *ended = 1;
   return ERROR_SUCCESS;
 }
 
-void nn_job_unwatch(void *watched, void *port) {
-  CloseHandle(port);
-  CloseHandle(watched);
+unsigned long nn_job_end_failure(struct nn_job_end *end, const char **failed) {
+  unsigned long error;
+
+  EnterCriticalSection(&end->lock);
+  error = end->error;
+  *failed = end->failed;
+  LeaveCriticalSection(&end->lock);
+  return error;
+}
+
+void nn_job_end_close(struct nn_job_end *end) {
+  size_t i;
+
+  for (i = 0; i < end->count; i++) {
+    CloseHandle(end->processes[i].handle);
+  }
+  free(end->processes);
+  if (end->port != NULL) {
+    CloseHandle(end->port);
+  }
+  CloseHandle(end->job);
+  DeleteCriticalSection(&end->lock);
+  free(end);
 }
 
 unsigned long nn_process_watch(void *process, void **watched,

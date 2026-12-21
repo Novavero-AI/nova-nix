@@ -1325,6 +1325,73 @@ unsigned long nova_test_start_holding_nothing(const wchar_t *command, unsigned l
     return error;
 }
 
+/* Have this process hold COUNT more handles, each a copy of one of an
+ * event, which it never closes, so that its exit, which closes every
+ * handle it holds before its handle is signalled, takes long; *HELD is how
+ * many it holds.  Answers 0, or the Win32 error of the call that failed
+ * before every copy was made. */
+unsigned long nova_test_hold_handles(unsigned long count, unsigned long *held)
+{
+    HANDLE self = GetCurrentProcess();
+    HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    unsigned long i;
+    *held = 0;
+    if (event == NULL)
+        return GetLastError();
+    for (i = 0; i < count; i++) {
+        HANDLE copy;
+        if (!DuplicateHandle(self, event, self, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS))
+            return GetLastError();
+        *held = i + 1;
+    }
+    return 0;
+}
+
+/* Open the process PID to wait on, for nova_test_process_exited and
+ * nova_test_close_handle; the handle keeps the ID from naming another
+ * process until it is closed.  Answers 0 or the Win32 error of the call
+ * that failed. */
+unsigned long nova_test_process_watch(unsigned long pid, void **process)
+{
+    HANDLE opened = OpenProcess(SYNCHRONIZE, FALSE, pid);
+
+    *process = NULL;
+    if (opened == NULL)
+        return GetLastError();
+    *process = opened;
+    return 0;
+}
+
+/* Have this process commit BYTES of memory, writing each page of it, which
+ * it never frees, so that its exit, which takes its address space down
+ * before its handle is signalled, takes long.  Answers 0, or the Win32
+ * error of the call that failed. */
+unsigned long nova_test_hold_memory(size_t bytes)
+{
+    SYSTEM_INFO system;
+    unsigned char *memory;
+    size_t at;
+
+    GetSystemInfo(&system);
+    memory = VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (memory == NULL)
+        return GetLastError();
+    for (at = 0; at < bytes; at += system.dwPageSize)
+        memory[at] = 1;
+    return 0;
+}
+
+/* Whether the process a handle names has exited, which is when its handle
+ * is signalled: 1 when it has, 0 when it has not, and -1 when it cannot be
+ * told. */
+int nova_test_process_exited(void *process)
+{
+    DWORD waited = WaitForSingleObject(process, 0);
+    if (waited == WAIT_OBJECT_0)
+        return 1;
+    return waited == WAIT_TIMEOUT ? 0 : -1;
+}
+
 /* Whether the process PID is running: 1 when it is, 0 when it has ended
  * or no process has the ID, and -1 when it cannot be told. */
 int nova_test_process_running(unsigned long pid)
@@ -3092,6 +3159,32 @@ unsigned long nova_test_start_holding_nothing(const wchar_t *command, unsigned l
     (void)command;
     *pid = 0;
     return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_hold_handles(unsigned long count, unsigned long *held)
+{
+    (void)count;
+    *held = 0;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_process_watch(unsigned long pid, void **process)
+{
+    (void)pid;
+    *process = NULL;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_hold_memory(size_t bytes)
+{
+    (void)bytes;
+    return NOT_ON_WINDOWS;
+}
+
+int nova_test_process_exited(void *process)
+{
+    (void)process;
+    return -1;
 }
 
 int nova_test_process_running(unsigned long pid)

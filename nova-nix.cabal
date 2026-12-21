@@ -148,6 +148,7 @@ library
     Nix.Builder.Buildenv
     Nix.Builder.Cores
     Nix.Builder.Fetchzip
+    Nix.Builder.Job
     Nix.Builder.Log
     Nix.Builder.LogMessage
     Nix.Builder.LogonSession
@@ -236,7 +237,6 @@ library
 
   autogen-modules:  Paths_nova_nix
   other-modules:
-    Nix.Builder.Job
     Nix.Eval.Arena
     Nix.Store.Exclusive
     Paths_nova_nix

@@ -118,26 +118,68 @@ unsigned long nn_entry_set_owner_dacl(const wchar_t *path, void *descriptor,
  * *failed naming that call (a static string). */
 unsigned long nn_job_die_on_unhandled_exception(void *job, const char **failed);
 
-/* Watch the job whose handle is given: *watched is a handle of the job of
- * the watch's own and *port a completion port the job reports to, both
- * for nn_job_unwatch.  A job reports to one port at most, and the process
- * library gives its jobs none.  Returns 0, or the Win32 error code of the
- * call that failed, with *failed naming that call (a static string). */
-unsigned long nn_job_watch(void *job, void **watched, void **port,
-                           const char **failed);
+/* The end of a job: its own handle of the job, the completion port the
+ * job reports to, and a handle of each process of the job the end has
+ * learned of and not yet seen exit, which it waits on.  A process leaves
+ * the job's count of its active processes, and the job's list of them,
+ * while its exit is under way, before its handle is signalled, which
+ * Windows does only once the process has closed every handle it held.
+ * The end learns each process from the port's messages, which name each
+ * process the job starts and each that begins to exit, and from the job's
+ * list as it is made and as it ends the job, the backstop for messages
+ * Windows does not assure the delivery of.  Its calls may be made from two
+ * threads at once, one draining it and one ending it. */
+struct nn_job_end;
 
-/* Wait up to timeout_ms milliseconds for the job a watch is on to hold no
- * process, as the sandbox helper waits for its build's job
- * (sandbox/windows.c): *empty is 1 once it holds none, and 0 when a
- * message of the job's, or the time, ended the wait first.  Returns 0, or
- * the Win32 error code of the call that failed, with *failed naming that
- * call (a static string). */
-unsigned long nn_job_await_empty(void *job, void *port,
-                                 unsigned long timeout_ms, int *empty,
-                                 const char **failed);
+/* Make the end of the job whose handle is given, for nn_job_end_close,
+ * with its port attached and its list read.  A failure to attach the port
+ * or to read the list is kept for nn_job_end_failure, and the end goes on
+ * without.  Returns 0, or the Win32 error code of the call that failed,
+ * with *failed naming that call (a static string). */
+unsigned long nn_job_end_open(void *job, struct nn_job_end **end,
+                              const char **failed);
 
-/* Close a watch's handle of its job and its completion port. */
-void nn_job_unwatch(void *watched, void *port);
+/* Take one message of the job's, waiting up to timeout_ms milliseconds for
+ * it, or, where none comes, let go of each process held that has exited.
+ * *woken is 1 where the message taken is nn_job_end_wake's, which ends the
+ * draining, and 0 otherwise.  Returns 0, or the Win32 error code of the
+ * call that failed, with *failed naming that call (a static string), a
+ * failure the end keeps for nn_job_end_failure, which ends the draining
+ * too.  An end with no port answers ERROR_INVALID_HANDLE with *failed
+ * NULL. */
+unsigned long nn_job_end_drain(struct nn_job_end *end, unsigned long timeout_ms,
+                               int *woken, const char **failed);
+
+/* End the job: learn each process in its list, then terminate it, as the
+ * process library's terminateProcess does, with exit code 1.  The job is
+ * terminated whatever the learning came to; a failure of it is kept for
+ * nn_job_end_failure.  A process learned from then on is one a process of
+ * the job started as it was being ended, and the job is terminated again.
+ * A job whose processes have all exited may refuse to be terminated, which
+ * is no failure. */
+void nn_job_end_terminate(struct nn_job_end *end);
+
+/* Wake a drain or a wait on the end's port with a message that says
+ * nothing of the job: a drain that takes it says so, and stops; a wait
+ * passes over it. */
+void nn_job_end_wake(struct nn_job_end *end);
+
+/* Wait up to timeout_ms milliseconds for the job an end has terminated to
+ * be over: *ended is 1 once its count of active processes is 0 and every
+ * process the end learned of has exited, and 0 when a message of the
+ * job's, or the time, ended the wait first.  Returns 0, or the Win32 error
+ * code of the call that failed, with *failed naming that call (a static
+ * string). */
+unsigned long nn_job_end_await(struct nn_job_end *end, unsigned long timeout_ms,
+                               int *ended, const char **failed);
+
+/* The first failure to watch the job the end went on without, 0 where
+ * there was none, with *failed naming the call that failed (a static
+ * string). */
+unsigned long nn_job_end_failure(struct nn_job_end *end, const char **failed);
+
+/* Close an end's handles and free it, once no call on it is under way. */
+void nn_job_end_close(struct nn_job_end *end);
 
 /* Watch the process whose handle is given: *watched is a handle of the
  * process of the watch's own, for nn_process_unwatch.  Returns 0, or the

@@ -196,8 +196,11 @@ silence is looked at again. On Windows outside the sandbox both limits hold
 until the builder's own process has exited, which can be after its log
 has ended; then its job is ended, so a process the builder left running
 ends, as upstream ends a build's leftover processes, and the build goes
-on only once the job holds no process, however it ended. A builtin, which
-runs in nova-nix's own process, is not held to either limit.
+on only once every process of the job has exited, however it ended: a
+process leaves the job's count of its processes as it begins to exit,
+before its handle is signalled, which Windows does only once the process
+has closed every handle it held. A builtin, which runs in nova-nix's own
+process, is not held to either limit.
 
 When the builder exits, each output is scanned for references by the
 32-character hash of each path it may refer to, which finds a reference
