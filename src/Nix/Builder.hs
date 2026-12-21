@@ -1004,16 +1004,18 @@ data Written = Written
 
 -- | How the outputs a builder wrote are read once it has ended.
 data OutputReading
-  = -- | Where the builder wrote them: no process that held a node of one
-    -- open can still be running.
+  = -- | Where the builder wrote them, for a build that is not a Windows
+    -- slot's: its builder ran as the user that runs nova-nix or as a POSIX
+    -- build user, and the processes of that account ended with the build,
+    -- so none that held a node of an output open can still be running.
     ReadInPlace
   | -- | From a copy of each, made as soon as the output has been checked
     -- and made canonical, which reads no file, and before anything else
-    -- reads it ('replaceWithPrivateCopy'), for a build whose account has a
-    -- logon session the system still lists and may therefore still have a
-    -- process the service did not find, which may hold a node of an output
-    -- open and write through it after it is registered, or change what a
-    -- read by a path of the output reaches.
+    -- reads it ('replaceWithPrivateCopy'), for every build in a Windows
+    -- slot.  What the service ends is the processes of the slot's account,
+    -- and a process of another account may hold a node of an output open
+    -- and write through it after it is registered, or change what a read by
+    -- a path of the output reaches.
     ReadFromCopy
   deriving (Eq, Show)
 
@@ -2037,9 +2039,8 @@ runDarwinSandboxedBuild config context drv identity buildDir plans helper networ
   liftIO (continue (Written (scratchPathOf config) (writableByOthers (outputOwnerOf identity) . scratchPathOf config) (outputOwnerOf identity) ReadInPlace))
 
 -- | Run a builder as a build slot's account through the helper's Windows
--- backend, then @continue@ with each output, read where the builder wrote
--- it or, where the slot waits for its session, from a copy
--- ('OutputReading').
+-- backend, then @continue@ with each output, read from a copy
+-- ('ReadFromCopy').
 -- The builder works in the build directory, which was given to the slot
 -- ('giveBuildDirToBuildUser'), and its environment is an unsandboxed
 -- Windows builder's, its temporary directories the build directory.  Its
@@ -2056,9 +2057,11 @@ runDarwinSandboxedBuild config context drv identity buildDir plans helper networ
 -- is released, which also does so for a build that did not get so far,
 -- because it threw or was stopped ('withBuildUser').  A build whose own
 -- session is still listed with no process of the account that the service
--- can open running stands, says so in its log, registers each output from a
--- copy no process of the account has open ('ReadFromCopy'), and its slot
--- waits for the session.
+-- can open running stands, says so in its log, and its slot waits for the
+-- session.  Each output of a build that stands is registered from a copy no
+-- process has open ('ReadFromCopy'), however its slot's session ended, since
+-- the sweep of the account's processes does not reach a process of another
+-- account that may hold the output open.
 runWindowsSandboxedBuild :: BuildConfig -> BuildContext -> Derivation -> BuilderIdentity -> FilePath -> [OutputPlan] -> FilePath -> (Written -> IO r) -> IO (Either BuilderFailure r)
 runWindowsSandboxedBuild config context drv identity buildDir plans helper continue = runExceptT $ do
   user <- maybe (throwError (BuilderSandboxFailed noSlotMessage)) pure (buildUserOf identity)
@@ -2085,7 +2088,7 @@ runWindowsSandboxedBuild config context drv identity buildDir plans helper conti
   liftIO (sayWhenSlotWaits (buildLogger context) slot ended)
   liftIO (setAsideIfProcessesRemain (buildLogger context) user ran)
   liftEither (withLogonEnd ran ended)
-  liftIO (continue (Written (scratchPathOf config) (writableByOthers (outputOwnerOf identity) . scratchPathOf config) (outputOwnerOf identity) (readingAfter ended)))
+  liftIO (continue (Written (scratchPathOf config) (writableByOthers (outputOwnerOf identity) . scratchPathOf config) (outputOwnerOf identity) ReadFromCopy))
   where
     noSlotMessage = "a build in the Windows sandbox needs a build slot, and none was taken"
 
@@ -2118,16 +2121,6 @@ sayWhenSlotWaits :: Logger -> Sid -> Either Text SlotEnd -> IO ()
 sayWhenSlotWaits logger account ended = case ended of
   Right (SlotWaits session) -> logMessage logger (slotWaitsMessage account session)
   _ -> pure ()
-
--- | How a build's outputs are read given whether its slot's logon ended: from
--- a copy where the system still lists its session ('SlotWaits'), since a
--- process of the account that the service could not open, and so did not
--- find, may hold an output open, and where it is gone as the builder left
--- them.
-readingAfter :: Either Text SlotEnd -> OutputReading
-readingAfter ended = case ended of
-  Right (SlotWaits _) -> ReadFromCopy
-  _ -> ReadInPlace
 
 -- | The builder step's outcome given whether the slot's logon ended
 -- ('endSlotLogon'): a build that ran to the end whose logon session was
@@ -3692,12 +3685,12 @@ scanOutput store scan written plan = do
 -- holding a node a user other than the builder's owns, which the walk that
 -- makes it canonical finds ('canonicalizeOutput'); it is made canonical, so
 -- nothing in it is setuid or writable by another user, before it is read or
--- changed; a fixed output is replaced with
--- a fresh copy of itself, made canonical again, so a descriptor the builder
--- passed out names an inode that is not registered; so is every output of a
--- build whose account may still have a process that holds one open
--- ('ReadFromCopy'), by a copy no build account can reach, which is read
--- through the handles of the output's nodes; a fixed output
+-- changed; every output of a build in a Windows slot is replaced by a copy
+-- no process has open ('ReadFromCopy'), which is read through the handles of
+-- the output's nodes, since a process of another account may hold the
+-- original open; any other fixed output is replaced with a fresh copy of
+-- itself by its path, made canonical again, so a descriptor the builder
+-- passed out names an inode that is not registered; a fixed output
 -- under a flat hash that is not a regular file its owner may not execute is
 -- refused ('flatOutputRefusal'), as upstream refuses one before it hashes
 -- the output or signs it; and its hashes are rewritten and
@@ -3715,7 +3708,9 @@ preparedOutput store reading scan output outDir open owner = do
   -- The checks above read no file: they judge each node's owner and
   -- access list through its handle, which they can only do while the nodes
   -- are the build's, since the copy is the service's own.  The copy is made
-  -- next, through handles, and nothing below reads the output but the copy:
+  -- next, through handles, and judges each node again on its handle, so a
+  -- node made or changed since fails it.  Nothing below reads the output but
+  -- the copy:
   -- its metadata is made canonical, and it is the copy that is checked for a
   -- flat file, rewritten, scanned for references, hashed and moved into the
   -- store.  Its nodes are new, so no descriptor another user holds reaches
@@ -3734,15 +3729,14 @@ preparedOutput store reading scan output outDir open owner = do
     flatFixed out = not (T.null (doHashAlgo out)) && not (fst (splitHashMode (doHashAlgo out)))
 
 -- | What the build's log says of an output registered from a copy no
--- process of the build account can have open ('ReadFromCopy').
+-- process can have open ('ReadFromCopy').
 privateCopyMessage :: DerivationOutput -> Text
-privateCopyMessage output = "the output '" <> doName output <> "' is registered from a copy, which no process of the build account has open"
+privateCopyMessage output = "the output '" <> doName output <> "' is registered from a copy, which no process has open"
 
 -- | Why a build fails when an output cannot be replaced with a copy no
--- process of the build account can have open ('ReadFromCopy'), given the
--- output and why.
+-- process can have open ('ReadFromCopy'), given the output and why.
 privateCopyRefusal :: DerivationOutput -> Text -> Text
-privateCopyRefusal output reason = "cannot replace the output '" <> doName output <> "' with a copy no process of the build account has open: " <> reason
+privateCopyRefusal output reason = "cannot replace the output '" <> doName output <> "' with a copy no process has open: " <> reason
 
 -- | Rewrite scratch hashes in an output the builder wrote, then scan it
 -- for references to the input closure and this derivation's outputs.

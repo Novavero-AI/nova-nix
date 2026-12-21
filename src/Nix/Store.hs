@@ -573,18 +573,18 @@ createStagingDirectory :: StoreDir -> IO FilePath
 createStagingDirectory dir = createPrivateDirectory (unStoreDir dir) (NamePrefix "tmp-")
 
 -- | Replace the tree at the path with a copy that no process that held a
--- node of it open can reach, for a build whose account may still have a
--- process the service did not find.  The copy is made in a staging
--- directory ('createStagingDirectory') that no build account can create in
--- or open, every node of it new and made with the access list the staging
--- directory passes down, which grants no build account anything, so nothing
--- a process holds names a node of the copy and nothing a build account may
--- do reaches one.  The original is then removed, and the copy moved to its
--- name and its links made there, each of the kind of the link it copies and
--- with no look at where it leads.  A node of a build account made at the
--- path in between is never merged into the copy: the move replaces a file
--- by a file and an empty directory by a directory, and fails for any other
--- node it was measured against
+-- node of it open can reach, for a build in a Windows slot, since a process
+-- of another account may hold a node of it open.  The copy is made in a
+-- staging directory ('createStagingDirectory') that no build account can
+-- create in or open, every node of it new and made with the access list the
+-- staging directory passes down, which grants no build account anything, so
+-- nothing a process holds names a node of the copy and nothing a build
+-- account may do reaches one.  The original is then removed, and the copy
+-- moved to its name and its links made there, each of the kind of the link
+-- it copies and with no look at where it leads.  A node of a build account
+-- made at the path in between is never merged into the copy: the move
+-- replaces a file by a file and an empty directory by a directory, and
+-- fails for any other node it was measured against
 -- ('Nix.Store.Tree.moveTree'), which fails the build, so what is registered
 -- is the copy or nothing.  The staging directory is removed however this
 -- ends.

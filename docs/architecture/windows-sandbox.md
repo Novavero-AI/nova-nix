@@ -363,9 +363,8 @@ the default the service gives the slot's token. A process it cannot open
 or whose token it cannot query it passes over as another account's, so a
 process of the build that gives itself a list granting the service
 nothing is not found, and not ended. The logon session it holds is listed
-once the build ended, which keeps the slot out of use and has the outputs
-registered from a copy ([A slot set aside](#a-slot-set-aside)). Windows'
-listing of processes by
+once the build ended, which keeps the slot out of use ([A slot set
+aside](#a-slot-set-aside)). Windows' listing of processes by
 session, `WTSEnumerateProcessesExW`, named no account for a process a
 restricted token stood in for, one its caller could not open, in the
 measurement made; a process of a slot's own account whose list grants the
@@ -657,14 +656,17 @@ returned.
 
 What holds the session is not found, so a process the sweep could not open
 can have held a handle to an output since before the build ended, and a
-handle is checked when it is opened and not at each write. Such a process
-can also change the tree while it is read: it can make a junction of an
-empty directory it holds open, or put one where it renamed a directory
-from, and a read of the tree by its paths then reaches whatever the
-junction names, which the service may read and the slot may not. A build
-whose session the system still lists therefore registers each output from a
-copy, made as soon as the output has been checked and made canonical, which
-reads no file, and before anything reads the output. The copy is read
+handle is checked when it is opened and not at each write. A process of
+another account can hold one just the same: the sweep ends the processes of
+the slot's account alone, and a session that has gone says nothing of a
+process of any other. Such a process can also change the tree while it is
+read: it can make a junction of an empty directory it holds open, or put one
+where it renamed a directory from, and a read of the tree by its paths then
+reaches whatever the junction names, which the service may read and the
+slot may not. A build in a slot therefore registers each output from a
+copy, whatever became of its session, made as soon as the output has been
+checked and made canonical, which reads no file, and before anything reads
+the output. The copy is read
 through handles, as [a tree a slot controls](#a-tree-a-slot-controls) is: the
 output's root is opened once, as the node it is, each node below it is
 opened by its name relative to the handle of the directory that lists it,
@@ -707,8 +709,10 @@ output's store paths, the scan for references and the hash that registers it
 all read the copy, which no process of the slot can reach. A process that
 turns a directory of the output into a junction while it is copied makes the
 build fail, naming the junction, and nothing is registered. The
-build says in its log that the output is registered from a copy. A build
-whose session is gone registers the output where it was written. A process
+build says in its log that the output is registered from a copy. A fixed
+output of a build that is not in a slot is still replaced by a copy of
+itself made by its path, as upstream replaces it; the output of a build in a
+slot is replaced by this copy and takes no second one. A process
 that hides from the sweep is not ended: it runs as the slot's account, with
 what a live build has, until it ends of itself. The slot takes no build
 until the session the process holds ends, and is set aside at the limit if
@@ -808,8 +812,8 @@ processes of the account that it can end to tell what. A process of the
 account found running, one it cannot end, or a listing it cannot make is a
 process the build started outside its job: the build fails naming the
 session, registers no output and sets the slot aside. Where the sweep finds
-none, the build stands, its slot waits for the session, and its outputs are
-registered from a copy ([A slot set aside](#a-slot-set-aside)). Where the
+none, the build stands and its slot waits for the session ([A slot set
+aside](#a-slot-set-aside)). Where the
 build's session is gone, or waited for, the second logon asks for a session
 of the account other than the build's own and its own, so that a session
 made after the first question and before the token closed is found too. One
@@ -960,12 +964,12 @@ drivers):
   the names of its entries; a symbolic link's target is read and, where it
   changes, replaced by path, which the creation of a link cannot avoid,
   after the output is canonical and so no longer the slot's to change.
-- **Copying an output** that a process of the slot may hold a node of
-  ([A slot set aside](#a-slot-set-aside)): each node is judged on its
-  handle, a directory is made in the copy with the case sensitivity of the
-  one it copies, a file's bytes are read through its handle into a new file
-  with its executable stream if it has one, and a link is copied as a link
-  of its kind, its target read through its handle.
+- **Copying an output** of a build in a slot, which a process of another
+  account may hold a node of ([A slot set aside](#a-slot-set-aside)): each
+  node is judged on its handle, a directory is made in the copy with the
+  case sensitivity of the one it copies, a file's bytes are read through its
+  handle into a new file with its executable stream if it has one, and a
+  link is copied as a link of its kind, its target read through its handle.
 - **Opening a kept build directory**, above.
 - **Telling whether a tree at a store path is the service's own**, where
   nothing has registered the path. A slot can create an entry in the store

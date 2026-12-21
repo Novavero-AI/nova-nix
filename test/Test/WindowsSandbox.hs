@@ -2419,9 +2419,9 @@ data NamedOutput
     -- session that the service cannot open holds the output open for
     -- writing, so that the output is registered from a copy.
     PrivateCopyOutput
-  | -- | The derivation whose build ends with its logon session, so that
-    -- the output is registered where it was written.
-    InPlaceOutput
+  | -- | The derivation whose build ends with its logon session, so that no
+    -- slot waits, and whose output is registered from a copy all the same.
+    EndedSessionOutput
   deriving (Eq, Show, Enum, Bounded)
 
 -- | The length of the hash part of a store path.
@@ -4539,8 +4539,11 @@ buildChecks fixture checks one two fixedOutputSlots = do
                 `andThen` assertEqual "the case sensitive directory holds both names, and each holds its bytes" (names, map BS8.pack names) (copiedNames, contents)
                 `andThen` assertEqual "the directory that folds names still does" True foldedRead
                 `andThen` assertEqual "each link is a symbolic link of its kind to the target it had" expected copiedLinks,
-        slotCheck "a build whose logon session ended with it registers its output where the builder wrote it, and says nothing of a copy" $ do
-          let path = namedOutput InPlaceOutput
+        -- The sweep of the slot's account does not reach a process of another
+        -- account, so a build's output is registered from a copy whether or
+        -- not its session is still listed.
+        slotCheck "a build whose logon session ended with it registers its output from a copy as well, and no slot waits" $ do
+          let path = namedOutput EndedSessionOutput
               settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
           said <- newIORef []
           let capturing = store {stLogger = capturingLogger said}
@@ -4550,7 +4553,7 @@ buildChecks fixture checks one two fixedOutputSlots = do
           waitRecords <- traverse (SlotWait.readWait pool . bareSid) [one, two]
           pure $
             assertEqual ("the build succeeded, " <> describeBuild result) True (case result of Builder.BuildSuccess _ -> True; _ -> False)
-              `andThen` assertEqual "no copy was said" False (any ("registered from a copy" `BS.isInfixOf`) messages)
+              `andThen` assertEqual "the build said that the output was registered from a copy" True (any ("is registered from a copy" `BS.isInfixOf`) messages)
               `andThen` assertEqual "no slot waits and none is set aside" ([], [Right Nothing, Right Nothing]) (map fst aside, waitRecords),
         slotCheck "a build whose slot's account has another logon session once the build ended fails, naming the session, registers nothing, and sets the slot aside" $ do
           let path = output 'e'
