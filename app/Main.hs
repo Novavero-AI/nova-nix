@@ -477,7 +477,7 @@ import Nix.Store.Path
     storePathToText,
   )
 import Nix.Store.Refusal (StoreRefusal (..), refusalReport)
-import Nix.Store.Tree (emptyLeftover, removeTree)
+import Nix.Store.Tree (emptyLeftover, removeTemporary, removeTree)
 import Nix.Substituter (OpeningScope (..), newCacheOpenings)
 import Nix.Trust (fixedOutputInputs, renderTrustReport, trustReport, trustReportJson)
 import Nix.Trust.Fetch (FixedOutputStore (..), fetchAndScan)
@@ -2239,14 +2239,14 @@ developCommand console config opts store openings dataDir target attrPath args =
   program <- either failError pure (shellProgramFor currentHost spawn (commandStoreDir store) (drvBuilder captured))
   personality <- either failError hostPersonalityFor (environmentSystem environment)
   cwd <- getCurrentDirectory >>= filePathBytes
-  status <- bracket (makeTemporaryDirectory developHost developDirectoryPrefix) removeAfterShell $ \attrsDir -> do
+  status <- bracket (makeTemporaryDirectory developHost developDirectoryPrefix) removeHostTemporary $ \attrsDir -> do
     script <- either failError pure (environmentScript (ScriptDirectories cwd attrsDir) environment)
     mode <- either failError pure (shellModeFor command phase (promptFor config))
     caller <- processEnvironment developHost
     shellEnv <- either failError pure (shellEnvironment (nameMatchingFor currentHost) program changes (TE.encodeUtf8 (storePathToText (commandStoreDir store) gcroot)) caller)
     writeScriptFiles script
     when (null (scriptFiles script)) (removeHostPath attrsDir)
-    bracket (createRcfile developHost (\path -> renderRcfile (Shell path mode program (rcfileRemovalFor currentHost)) script)) removeAfterShell $ \rcfile -> do
+    bracket (createRcfile developHost (\path -> renderRcfile (Shell path mode program (rcfileRemovalFor currentHost)) script)) removeHostTemporary $ \rcfile -> do
       adoptPersonality personality `catch` (failError . personalityFailure)
       started <- withStartingCodePage console (try (runShell developHost program (shellArguments mode rcfile) shellEnv))
       either (failWith . execFailure program) pure started
@@ -2266,13 +2266,14 @@ shellSpawn host config opts openings storeDir captured = case host of
   PosixHost -> pure SpawnNative
   WindowsHost -> (`execWrapperFor` captured) <$> buildConfigFor config opts openings storeDir
 
--- | Remove a temporary file or directory once the shell has ended, as
--- upstream's @AutoDelete@ removes it, reporting a failure to remove as
--- upstream's destructor does (@error (ignored): @ and the failure) rather
--- than letting it replace the shell's status.  A path already gone, as the
--- files' directory is when it held none, is passed over.
-removeAfterShell :: BS.ByteString -> IO ()
-removeAfterShell path = handle (\failure -> printError ("error (ignored): " <> TE.encodeUtf8 (T.pack (ioFailureMessage failure)))) (removeHostPath path)
+-- | Remove a temporary file or directory once the command is done with it,
+-- a failure to remove it reported and ignored ('removeTemporary').  A path
+-- already gone, as the files' directory is when it held none, is passed
+-- over.
+removeHostTemporary :: BS.ByteString -> IO ()
+removeHostTemporary path = do
+  logger <- cliLogger
+  bytesHostPath path >>= OP.decodeFS >>= removeTemporary logger
 
 -- | Print the script that sets the build environment of the target's
 -- derivation, or with @--json@ the environment, as @nix print-dev-env@
@@ -2288,7 +2289,7 @@ printDevEnvCommand config opts store openings dataDir target attrPath format lay
     DevEnvJson -> printJson layout (buildEnvironmentJson environment)
     DevEnvScript -> do
       cwd <- getCurrentDirectory >>= filePathBytes
-      bracket (makeTemporaryDirectory developHost printDirectoryPrefix) removeHostPath $ \attrsDir -> do
+      bracket (makeTemporaryDirectory developHost printDirectoryPrefix) removeHostTemporary $ \attrsDir -> do
         script <- either failError pure (environmentScript (ScriptDirectories cwd attrsDir) environment)
         writeScriptFiles script
         toStdout (BS.putStr (scriptText script <> "\n"))
