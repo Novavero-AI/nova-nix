@@ -377,7 +377,7 @@ import Nix.Store.Ops
   )
 import qualified Nix.Store.Path as SP
 import Nix.Store.Refusal (StoreRefusal)
-import Nix.Store.Tree (clearTree, ownedTree, placeFile, removeTree)
+import Nix.Store.Tree (clearTree, ownedTree, placeFile, removeTemporary, removeTree)
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
@@ -3475,11 +3475,12 @@ zipDownloadName :: FilePath
 zipDownloadName = "download.zip"
 
 -- | Run an action with a scratch directory of its own ('newScratchDirectory'),
--- removed however the action ends ('removeTree').
+-- removed however the action ends, a failure to remove it reported and
+-- ignored ('removeTemporary') so the action's outcome stands.
 withScratchDirectory :: Text -> (FilePath -> EvalIO a) -> EvalIO a
 withScratchDirectory prefix use = EvalIO $ do
   st <- ask
-  liftIO (bracket (newScratchDirectory prefix) removeTree (\dir -> let EvalIO action = use dir in runReaderT action st))
+  liftIO (bracket (newScratchDirectory prefix) (removeTemporary (esLogger st)) (\dir -> let EvalIO action = use dir in runReaderT action st))
 
 -- | How a copy reads its source: through the evaluation's access checks,
 -- the root's symlinks followed, as a path value's copy does; or from the

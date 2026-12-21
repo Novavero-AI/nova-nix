@@ -31,19 +31,23 @@ import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Unsafe as BSU
 import Data.Char (toLower)
 import Data.Either (fromRight)
-import Data.IORef (atomicModifyIORef', newIORef)
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
 import Data.List (isPrefixOf)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Foreign.Ptr (minusPtr)
 import Nix.Compression.Stream (Compression (Bzip2, Uncompressed), compressionOf)
+import Nix.Eval (unrestrictedPolicy)
 import Nix.Eval.CanonPath (canonPathValue)
+import Nix.Eval.IO (newEvalStateWith)
 import Nix.Fetch.Archive (Allowance (..), ArchiveEntry (..), ArchiveNode (..), ArchiveSink, FetchFailure (..), Opening (..), Unpacking (..), drainFile, emptySink, finishSink, limitedSink, readArchive, sinkEntry, sinkRemainingBytes, unpackArchive, unpackDirectory)
 import Nix.Fetch.Tar (TarFailure (..), TarStep (..), tarReader)
 import Nix.Fetch.Tree (Blob (..), NarPiece (..), Tree (..), blobFile, dereferenceSingleton, narPieces)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
+import Nix.Logger (EscapeFilter (..), Level (..), filterLogLine)
 import Nix.Store.CaseSensitive (probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Path (StoreDir (..), storePathToFilePath)
@@ -54,7 +58,7 @@ import Numeric (showOct)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import System.FilePath ((</>))
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, evalNixIOStore, fetchedStorePath, fileUrlOf, forceRemoveIfExists, runTest, runTestM)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, evalNixIOIn, evalNixIOStore, fetchedStorePath, fileUrlOf, forceRemoveIfExists, runTest, runTestM, testSessionStore, textLogger, whileUnreadable, withEnvVar)
 import qualified Test.QuickCheck as QC
 import Test.Zip (deflated, directoryMember, gitArchive, stored, withMode, zipOf)
 
@@ -681,6 +685,27 @@ testFetchTarballIO = do
           andThen <$> fetchedAs gitFiles "git.zip" <*> fetchedAs gitFiles "Shout.ZIP",
         runTestM "a zip at a URL that does not end in .zip is read as a stream, which has no modes to read" $
           fetchedAs gitStream "git",
+        -- A scratch directory in a temporary directory its owner may not
+        -- read cannot be removed, as its removal opens that directory: the
+        -- failure is reported as upstream reports a temporary it cannot
+        -- remove, and the fetch answers the archive's path.
+        runTestM "a tarball whose scratch directory cannot be removed is fetched all the same, the failure to remove reported as ignored" $ do
+          said <- newIORef []
+          let temporary = root </> "unreadable-temporary"
+              recording = textLogger (\level message -> modifyIORef' said ((level, message) :)) (const (pure ()))
+          createDirectoryIfMissing True temporary
+          st <- newEvalStateWith recording unrestrictedPolicy [] (testSessionStore storeDir) storeDir root
+          fetched <- withEnvVar "TMPDIR" temporary (whileUnreadable temporary (evalNixIOIn st root (fetchOf (root </> "two.tar.gz"))))
+          errors <- filter ((== LevelError) . fst) <$> readIORef said
+          case fetched of
+            Nothing -> Pass <$ putStrLn "  SKIP  this process reads a directory its owner may not"
+            Just (Right val)
+              | Just path <- fetchedStorePath val,
+                Just path == expectedPath twoTops,
+                [(LevelError, message)] <- errors,
+                "error (ignored): " `BS.isPrefixOf` filterLogLine DropEscapes (TE.encodeUtf8 message) ->
+                  pure Pass
+            Just other -> pure (Fail (T.pack (show (fetchedStorePath <$> other, errors)))),
         runTestM "a tarball whose files write past the byte allowance, or whose entries pass the entry allowance, is refused at the entry" $ do
           bytes <- unpackedWithin (Allowed 5 100) "three.tar.gz"
           entries <- unpackedWithin (Allowed 1000 2) "three.tar.gz"
