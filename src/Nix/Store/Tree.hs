@@ -28,6 +28,7 @@
 module Nix.Store.Tree
   ( removeTree,
     removeTreeCounting,
+    removeTemporary,
     clearTree,
     clearTreeCounting,
     clearTreeTo,
@@ -47,10 +48,11 @@ import Control.Monad (unless, void)
 import Data.ByteString (ByteString)
 import Data.Text (Text)
 import qualified Data.Text as T
-import Nix.Logger (Logger, logWarning)
+import Nix.Logger (Level (..), Logger, ansiNormal, ansiRed, logTextAt, logWarning)
 import Nix.Store.TreeWalk (isHeldOpenError)
 import qualified System.Directory as Dir
 import System.FilePath (takeFileName, (</>))
+import System.IO.Error (ioeGetErrorString, isUserError)
 
 #if defined(mingw32_HOST_OS)
 
@@ -98,6 +100,20 @@ removeTree :: FilePath -> IO ()
 -- so a link a build account planted is never entered or measured, and a
 -- link counts for nothing; a tree that is not there is 0 bytes.
 removeTreeCounting :: FilePath -> IO Integer
+
+-- | Remove a temporary tree the process is done with ('removeTree'), and
+-- report a failure to remove it as upstream reports one, @error (ignored): @
+-- in red where the reader shows colour, then the failure, at its error
+-- level, rather than let it replace the outcome of what used the tree.
+-- Only an 'IOException' is caught, so an interrupt during the removal
+-- still stops the process.
+removeTemporary :: Logger -> FilePath -> IO ()
+removeTemporary logger path = removeTree path `catch` (logTextAt logger LevelError . (ignoredLead <>) . T.pack . failureText)
+  where
+    ignoredLead = ansiRed <> "error (ignored):" <> ansiNormal <> " "
+    failureText failure
+      | isUserError failure = ioeGetErrorString failure
+      | otherwise = displayException failure
 
 -- | Clear the path of what is there ('removeTree'), or where a node of it
 -- cannot be removed, move the tree aside to the first free name of the

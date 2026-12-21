@@ -77,7 +77,7 @@ import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (asciiPath, hostPathBytes, hostPathFromBytes)
 import Nix.Http (defaultTransferPolicy, ioRetryEffects)
 import Nix.Key (parseSecretKey, renderSignature)
-import Nix.Logger (BuildLogDisplay (..), Level (..), Logger (logBuildDisplay), plainLogger)
+import Nix.Logger (BuildLogDisplay (..), EscapeFilter (..), Level (..), Logger (logBuildDisplay), filterLogLine, plainLogger)
 import Nix.Push (computeClosure)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
@@ -119,7 +119,7 @@ import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (deepTreeSpareDescriptors)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertEvalErrorIO, bytesText, cannotCheckMessage, canonicalAs, checkNamed, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, testWithShell, textLogger, walkWatchdogMicros, withTempStore, withTestShell)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertEvalErrorIO, bytesText, cannotCheckMessage, canonicalAs, checkNamed, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, testWithShell, textLogger, walkWatchdogMicros, whileUnreadable, withTempStore, withTestShell)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 import UserResources (limitOpenDescriptors)
@@ -2015,6 +2015,15 @@ testStoreImports = withTestShell $ \shell -> do
         createDirectoryIfMissing True (storePathToFilePath dir sp)
         registerPath (stDB store) (registration sp refs)
       onDisk sp = Dir.doesPathExist (storePathToFilePath dir sp)
+      -- The store reporting to a record of its messages, and the record.
+      recording store = do
+        said <- newIORef []
+        pure (store {stLogger = textLogger (\level message -> modifyIORef' said ((level, message) :)) (const (pure ()))}, reverse <$> readIORef said)
+      -- One message, upstream's report of a temporary it cannot remove, as
+      -- a reader with no colour sees it.
+      ignoredOnce reported = case reported of
+        [(LevelError, message)] -> "error (ignored): " `BS.isPrefixOf` filterLogLine DropEscapes (TE.encodeUtf8 message)
+        _ -> False
   linked <- symlinksAvailable
   sequence
     [ -- Upstream's daemon reads an imported NAR to its root node's close
@@ -2043,6 +2052,77 @@ testStoreImports = withTestShell $ \shell -> do
                 valid <- isValid store sp
                 pure (assertEqual "outcome" (Left (untracedRefusal "bad archive: NAR contains invalid symlink target")) outcome `andThen` assertEqual "written, valid" (False, False) (written, valid))
           foldr andThen Pass <$> traverse refusedTarget [("d", ""), ("e", "a\NULb")],
+      -- A staging directory in a store directory its owner may not read
+      -- cannot be removed, as its removal opens that directory: the failure
+      -- is reported as upstream reports a temporary it cannot remove, and
+      -- the import is refused as it is where the directory can be removed.
+      runTestM "a NAR refused while its staging directory cannot be removed is refused as it is otherwise, the failure to remove reported as ignored" $
+        inStore $ \store -> do
+          (recorded, reports) <- recording store
+          let sp = at "f" "unremoved"
+              nar = narOf "contents"
+              claim = (claimFor sp nar) {prNarSize = BS.length nar + 1}
+          removed <- importWith store SignaturesNotRequired claim nar
+          unremoved <- whileUnreadable (unStoreDir dir) (try (importWith recorded SignaturesNotRequired claim nar))
+          reported <- reports
+          case unremoved of
+            Nothing -> Pass <$ putStrLn "  SKIP  this process reads a directory its owner may not"
+            Just (Right outcome)
+              | isLeft outcome,
+                outcome == removed,
+                ignoredOnce reported ->
+                  pure Pass
+            Just (other :: Either IOException (Either StoreRefusal ())) -> pure (Fail (T.pack (show (removed, other, reported)))),
+      -- An import that fails once its NAR is staged, as one into a store
+      -- directory its owner may not read fails clearing its path, gives
+      -- the staging directory up at each step the failure passes through:
+      -- the failure to remove it is reported once, as upstream reports it.
+      -- The NAR's tree is still in the staging directory, so the failure is
+      -- the clearing's, before the tree's move, and not a removal's after.
+      runTestM "a NAR import that fails while its staging directory cannot be removed fails with its own failure, the failure to remove reported once" $
+        inStore $ \store -> do
+          (recorded, reports) <- recording store
+          let sp = at "g" "unclearable"
+              nar = narOf "contents"
+          failed <- whileUnreadable (unStoreDir dir) (try (importWith recorded SignaturesNotRequired (claimFor sp nar) nar))
+          reported <- reports
+          unmoved <- filterM (\name -> Dir.doesPathExist (unStoreDir dir </> name </> "x")) . filter ("tmp-" `isPrefixOf`) =<< Dir.listDirectory (unStoreDir dir)
+          case failed of
+            Nothing -> Pass <$ putStrLn "  SKIP  this process reads a directory its owner may not"
+            Just (Left (_ :: IOException)) | ignoredOnce reported, not (null unmoved) -> pure Pass
+            Just other -> pure (Fail (T.pack (show (other, reported, unmoved)))),
+      -- Once a NAR checks out its staging directory is removed before the
+      -- path is registered, and one that cannot be removed fails the
+      -- import with the path not valid, as upstream's does, and the tree
+      -- moved there cleared, as a write of a path that fails is cleared
+      -- here; the cleanup then reports the failure as ignored once.  An immutable
+      -- directory planted in the staging directory as the NAR is read keeps
+      -- it there; only macOS lets an owner make one.
+      runTestM "a NAR import whose staging directory cannot be removed once the NAR checks out fails, its path not registered" $
+        if SI.os /= "darwin"
+          then Pass <$ putStrLn "  SKIP  macOS only"
+          else inStore $ \store -> do
+            (recorded, reports) <- recording store
+            let sp = at "h" "unremovable"
+                nar = narOf "contents"
+                pinned = (</> "pinned") . (unStoreDir dir </>)
+                staged = filter ("tmp-" `isPrefixOf`) <$> Dir.listDirectory (unStoreDir dir)
+                unpin = staged >>= traverse_ (\name -> Proc.callProcess "chflags" ["nouchg", pinned name])
+            pulls <- chunkReader [nar]
+            let pinning = do
+                  staged >>= traverse_ (\name -> Dir.createDirectory (pinned name) >> Proc.callProcess "chflags" ["uchg", pinned name])
+                  pulls
+            failed <- try (importNar recorded SignaturesNotRequired (claimFor sp nar) pinning) `finally` unpin
+            valid <- isValid store sp
+            there <- onDisk sp
+            reported <- reports
+            pure $ case failed of
+              Left (_ :: IOException)
+                | not valid,
+                  not there,
+                  ignoredOnce reported ->
+                    Pass
+              other -> Fail (T.pack (show (other, valid, there, reported))),
       runTestM "an unsigned NAR of an input-addressed path is refused, and nothing is written" $
         inStore $ \store -> do
           let sp = at "a" "unsigned"

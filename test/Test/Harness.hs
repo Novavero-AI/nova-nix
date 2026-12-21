@@ -87,6 +87,7 @@ module Test.Harness
     withTempStore,
     deleteNamed,
     forceRemoveIfExists,
+    whileUnreadable,
     withStalledFifo,
     tarPathOrDie,
     tarDir,
@@ -1019,6 +1020,19 @@ restoreWritable path = do
     when isFile $ do
       perms <- getPermissions path
       Dir.setPermissions path (Dir.setOwnerWritable True perms)
+
+-- | Run an action while a directory is one its owner may not read, so the
+-- removal of a node in it fails opening it, or answer 'Nothing' where this
+-- process reads it all the same: as root, and on Windows, whose owner has
+-- no read bit to take away.
+whileUnreadable :: FilePath -> IO a -> IO (Maybe a)
+whileUnreadable dir action = do
+  permissions <- getPermissions dir
+  bracket_ (Dir.setPermissions dir (Dir.setOwnerReadable False permissions)) (Dir.setPermissions dir permissions) $ do
+    listed <- try (Dir.listDirectory dir)
+    case listed of
+      Right _ -> pure Nothing
+      Left (_ :: IOException) -> Just <$> action
 
 -- | A test archive's entry path.  The paths the tests pass are short
 -- literals, so encoding one cannot fail; 'error' marks a setup bug, not a
