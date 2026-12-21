@@ -243,7 +243,7 @@ pathExists store sp = doesPathExist (storePathToFilePath (stDir store) sp)
 -- does not check the name as a store path name.  Lock files are refused
 -- too, but not here: names like @flake.lock@ are legal store-path names,
 -- so telling a lock file from a store object needs the registration
--- rows, and that decision lives in 'deleteStorePathRaw'.
+-- rows, and that decision lives in the delete ('deleteStorePaths').
 resolveDeleteTarget :: StoreDir -> Text -> Either Text StoreEntryName
 resolveDeleteTarget storeDir raw = storeEntryName basename >>= underThisStore
   where

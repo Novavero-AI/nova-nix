@@ -429,6 +429,7 @@ import Nix.Store
     LeaseLost,
     Store (..),
     UpstreamHazard (..),
+    argumentRefusal,
     canonicalStoreDir,
     closeStore,
     collectGarbage,
@@ -2466,17 +2467,24 @@ pushFromSource push pushArgs source =
               <> " already cached"
 
 -- | Delete store paths: registration rows and on-disk trees.  Every
--- argument is resolved before anything is touched; one
--- 'deleteStorePaths' call then deletes the paths in argument order
--- under one collector lock and one live set, with upstream's progress
--- lines on stderr, and the first failure stops the run, so a reference
--- chain deletes leaf-first in one invocation.
+-- argument is resolved to the store entry it names, or why it names none,
+-- and the first argument in the order given that names none is refused,
+-- as upstream refuses the first argument that names no store path before
+-- it deletes anything.  One 'deleteStorePaths' call deletes the paths as
+-- upstream deletes the paths it is named, as a set, each with the named
+-- paths that reference it, under one collector lock and one live set, with
+-- upstream's progress lines on stderr, and the first refusal or failure
+-- stops the run.  An argument refused by its text alone is refused before
+-- the store is opened ('argumentRefusal'), unless an argument before it is
+-- a name that is no store path's, which is refused where the store holds
+-- nothing of it, and only the store, under the collector lock, can say
+-- whether it does: the delete makes the first refusal in order then.
 --
 -- Through a daemon the paths are named to its collector in one request,
--- as upstream's @store delete@ names them, and the daemon deletes each
--- with the paths that reference it, which must be among those named.
--- The daemon deletes store paths only, so an argument that names an
--- entry that is none is refused.
+-- as upstream's @store delete@ names them, and the daemon deletes them the
+-- same way.  The daemon deletes store paths only, so an argument that
+-- names an entry that is none is refused, the first argument in order
+-- that names no store path, either way, before the daemon is asked.
 --
 -- Once the delete has started, the command ends with upstream's summary
 -- line on stdout, how many paths it deleted and the space it freed, however
@@ -2496,14 +2504,15 @@ pushFromSource push pushArgs source =
 -- daemon's answer.
 storeDeleteCommand :: NixConfig -> CliOpts -> CommandStore -> [String] -> IO ()
 storeDeleteCommand config opts store rawPaths = do
-  targets <- either (failWith . prefixed) pure (traverse (resolveDeleteTarget (commandStoreDir store) . T.pack) rawPaths)
+  let arguments = map (resolveDeleteTarget (commandStoreDir store) . T.pack) rawPaths
   logger <- cliLogger
   case store of
-    LocalCommandStore dir ->
-      bracket (openStore logger dir) closeStore (\opened -> deleteStorePaths opened targets (\_ _ -> pure ()) (summarise . gcSummaryLine))
+    LocalCommandStore dir -> do
+      traverse_ (failWith . prefixed) (argumentRefusal arguments)
+      bracket (openStore logger dir) closeStore (\opened -> deleteStorePaths opened arguments (\_ _ -> pure ()) (summarise . gcSummaryLine))
         >>= either (failWith . prefixed) pure
     DaemonCommandStore address dir assigned storeSetting -> do
-      paths <- either (failWith . prefixed) pure (traverse daemonPath targets)
+      paths <- either (failWith . prefixed) pure (traverse (>>= daemonPath) arguments)
       -- Interrupts are masked but while the daemon is asked, so one
       -- cannot come between its answer and the summary.
       outcome <- mask $ \restore -> do

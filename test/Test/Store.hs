@@ -46,7 +46,7 @@ import Control.Monad.IO.Class (liftIO)
 import Data.Bits (complement, popCount, shiftR, xor, (.&.), (.|.))
 import qualified Data.ByteString as BS
 import Data.Char (isDigit, toUpper)
-import Data.Either (fromLeft, isLeft, isRight)
+import Data.Either (fromLeft, fromRight, isLeft, isRight)
 import Data.Foldable (for_, traverse_)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, isPrefixOf, isSubsequenceOf, nub, sort)
@@ -81,7 +81,8 @@ import Nix.Logger (BuildLogDisplay (..), Level (..), Logger (logBuildDisplay), p
 import Nix.Push (computeClosure)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
-import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), LockPlacement (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), UnusedLinks (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockPlacement, lockedPathOf, locksDirName, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, narParseRefusal, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, signRegistration, specificStillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
+import Nix.ReferenceOrder (ReferenceCycle (..))
+import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), LockPlacement (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), UnusedLinks (..), acquirePathLock, addOutLinkRoot, addToStore, argumentRefusal, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockPlacement, lockedPathOf, locksDirName, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, narParseRefusal, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referenceCycleMessage, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, signRegistration, specificStillAliveMessage, stillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unnamedReferrerMessage, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
 import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, buildersGrantMessage, configFileDistrust, configNodeRefusals, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, inspectConfigEntry, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
@@ -2303,6 +2304,19 @@ testStoreImports = withTestShell $ \shell -> do
             assertEqual "referenced" (refusal referent) (gcrDeleted <$> referenced)
               `andThen` assertEqual "an extra root" (refusal kept) (gcrDeleted <$> extra)
               `andThen` assertEqual "still valid" [True, True, True] stillThere,
+      -- The daemon refuses a cycle among the paths named as upstream's
+      -- does, in its words, before it deletes any of them.
+      runTestM "a reference cycle among the paths named is refused in upstream's words, and none of them is deleted" $
+        inStore $ \store -> do
+          let one = at "p" "cycle-one"
+              two = at "q" "cycle-two"
+          for_ [one, two] (createDirectoryIfMissing True . storePathToFilePath dir)
+          registerPaths (stDB store) [registration one [two], registration two [one]]
+          refused <- deletingNamed store (pure Set.empty) (Set.fromList [one, two]) Nothing
+          left <- mapM (\sp -> (,) <$> isValid store sp <*> onDisk sp) [one, two]
+          pure $
+            assertEqual "refused" (Left (referenceCycleMessage (storePathToText defaultStoreDir one) (storePathToText defaultStoreDir two))) (gcrDeleted <$> refused)
+              `andThen` assertEqual "left" [(True, True), (True, True)] left,
       runTestM "the collector keeps what the extra roots given reference" $
         inStore $ \store -> do
           let top = at "l" "extra-top"
@@ -2474,11 +2488,22 @@ testStoreImports = withTestShell $ \shell -> do
             ordered edges =
               let paths = Set.fromList (concat [[a, b] | (a, b) <- edges])
                   references = Map.fromListWith (<>) [(a, [b]) | (a, b) <- edges]
-                  order = referrersFirst references paths
+                  order = fromRight [] (referrersFirst references paths)
                   position path = length (takeWhile (/= path) order)
                in sort order == Set.toAscList paths && and [position a < position b | (a, b) <- edges, a /= b]
         result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll genEdges ordered)
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      -- A cycle has no such order: the reference that closes it is
+      -- reported, as upstream's walk finds it, and a self-reference is
+      -- none.
+      runTest "referrersFirst reports the reference that closes a cycle, as upstream's walk finds it" $
+        assertEqual
+          "cycles"
+          [Left (ReferenceCycle "a" "b"), Left (ReferenceCycle "b" "c"), Right ["s"]]
+          [ referrersFirst (Map.fromList [("a", ["b"]), ("b", ["a"])]) (Set.fromList ["a", "b"]),
+            referrersFirst (Map.fromList [("a", ["b"]), ("b", ["c"]), ("c", ["b"])]) (Set.fromList ["a", "b", "c"]),
+            referrersFirst (Map.fromList [("s", ["s"])]) (Set.singleton "s")
+          ],
       runTestM "deletionOrder removes each dead path after the dead paths that reference it, and takes every path once" $ do
         -- Edges from a higher number to a lower one, so the graph is
         -- acyclic; a path is dead unless it is a multiple of five.
@@ -2506,7 +2531,7 @@ testStoreImports = withTestShell $ \shell -> do
               second <- openDaemonStore testLogger dir
               traverse_ closeStore second
               collected <- collectGarbage direct Set.empty
-              deleted <- either (pure . Left) (\entry -> deleteStorePaths direct [entry] (\_ _ -> pure ()) (const (pure ()))) besideEntry
+              deleted <- deleteStorePaths direct [besideEntry] (\_ _ -> pure ()) (const (pure ()))
               standing <- (,) <$> isValid daemon beside <*> onDisk beside
               pure (fromLeft "a second daemon opened" second, collected, deleted, standing)
         outcome <-
@@ -4681,6 +4706,7 @@ testStoreDelete = do
   withTempStore $ \store -> do
     let sd = stDir store
         basenameOf sp = spHash sp <> "-" <> spName sp
+        logicalOf sp = defaultStoreDirText <> "/" <> basenameOf sp
         dep = StorePath (T.replicate 32 "a") "del-dep"
         user = StorePath (T.replicate 32 "b") "del-user"
         quickCheckPasses property = do
@@ -4695,7 +4721,12 @@ testStoreDelete = do
         genEntryText =
           T.pack <$> QC.resize 12 (QC.listOf (QC.frequency [(6, QC.elements "az09-+_?=~ .\233"), (1, QC.elements "./\\:\NUL")]))
     sequence
-      [ runTestM "referenced path is refused with its referrers listed" $ do
+      [ -- A path is deleted with the paths that reference it only where
+        -- they are named with it, so one another path references is
+        -- refused alone, as upstream refuses it, with its sentence, under
+        -- the store directory every store path is computed under, and the
+        -- path that stands in the way.
+        runTestM "a path another path references is refused as still alive, naming that path, and stays" $ do
           registerPaths
             (stDB store)
             [ PathRegistration dep "sha256:d" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow,
@@ -4703,14 +4734,9 @@ testStoreDelete = do
             ]
           outcome <- deleteNamed store (basenameOf dep)
           stillValid <- isValid store dep
-          pure $ case outcome of
-            Left err
-              | "referenced by" `T.isInfixOf` err,
-                T.pack (storePathToFilePath sd user) `T.isInfixOf` err,
-                stillValid ->
-                  Pass
-              | otherwise -> Fail ("wrong refusal: " <> err)
-            Right removed -> Fail ("deleted a referenced path: " <> T.pack (show removed)),
+          pure $
+            assertEqual "the refusal" (Left (unnamedReferrerMessage (logicalOf dep) (logicalOf dep) (logicalOf user))) outcome
+              `andThen` assertEqual "valid" True stillValid,
         runTestM "a reference chain deletes leaf-first" $ do
           userGone <- deleteNamed store (basenameOf user)
           depGone <- deleteNamed store (basenameOf dep)
@@ -4721,25 +4747,31 @@ testStoreDelete = do
               | not depValid && not userValid -> Pass
               | otherwise -> Fail "rows survived deletion"
             other -> Fail ("chain deletion failed: " <> T.pack (show other)),
-        -- One call deletes in the order given under one live set: a
-        -- referrer named first clears the way for the path it references,
-        -- each deletion is reported before the next begins, with the bytes
-        -- its tree held, and the first entry that cannot be deleted ends
-        -- the call with the entries after it untouched.  The referrer's
-        -- hash sorts after its reference's, so a call that reordered its
-        -- arguments would fail on the reference.  The lines said are
-        -- upstream's for a delete of named paths: the roots, the delete,
-        -- and each path deleted, under the store directory every store
-        -- path is computed under.  The delete ends by giving what it
-        -- counted, as upstream's ends with its summary of it, the refusal
-        -- included, once the collector lock is released, as upstream's
-        -- collector lets go of its lock before its summary is printed.
-        runTestM "a batch delete reports each deletion in argument order with the bytes it freed, says upstream's lines, stops at the first failure, and ends with what it counted" $ do
-          let batchDep = StorePath (T.replicate 32 "l") "del-batch-dep"
+        -- One call deletes the names as upstream deletes the paths it is
+        -- named, under one live set: as a set, in path order whatever order
+        -- they are given in, each with the named paths that reference it,
+        -- the referrers first, and a path that a path not named references
+        -- ends the call with the refusal of a path left alive, the paths
+        -- after it in path order untouched, the one named first among them.
+        -- A store path with neither row nor tree is deleted, freeing
+        -- nothing, as upstream deletes a path that is not there, and a name
+        -- given twice once.
+        -- Each deletion is reported before the next begins, with the bytes
+        -- its tree held.  The lines said are upstream's for a delete of
+        -- named paths: the roots, the delete, and each path deleted, under
+        -- the store directory every store path is computed under.  The
+        -- delete ends by giving what it counted, as upstream's ends with
+        -- its summary of it, the refusal included, once the collector lock
+        -- is released, as upstream's collector lets go of its lock before
+        -- its summary is printed.
+        runTestM "a batch delete deletes the names as a set in path order, each with the named paths that reference it, reports and says each deletion, stops at the refusal of a path left alive, and ends with what it counted" $ do
+          let missing = T.replicate 32 "k" <> "-del-batch-missing"
+              batchDep = StorePath (T.replicate 32 "l") "del-batch-dep"
               batchUser = StorePath (T.replicate 32 "m") "del-batch-user"
+              refused = StorePath (T.replicate 32 "n") "del-batch-refused"
+              unnamed = StorePath (T.replicate 32 "o") "del-batch-unnamed"
               batchAfter = StorePath (T.replicate 32 "p") "del-batch-after"
-              missing = T.replicate 32 "n" <> "-del-batch-missing"
-              batchPaths = [batchUser, batchDep, batchAfter]
+              batchPaths = [batchDep, batchUser, refused, unnamed, batchAfter]
               plant sp = do
                 createDirectoryIfMissing True (storePathToFilePath sd sp)
                 TIO.writeFile (storePathToFilePath sd sp </> "data.txt") "batch"
@@ -4748,6 +4780,8 @@ testStoreDelete = do
             (stDB store)
             [ PathRegistration batchDep "sha256:bd" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow,
               PathRegistration batchUser "sha256:bu" 1 Nothing [batchDep] NotUltimate Set.empty Nothing RegisteredNow,
+              PathRegistration refused "sha256:br" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow,
+              PathRegistration unnamed "sha256:bn" 1 Nothing [refused] NotUltimate Set.empty Nothing RegisteredNow,
               PathRegistration batchAfter "sha256:ba" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow
             ]
           reports <- newIORef []
@@ -4759,36 +4793,51 @@ testStoreDelete = do
                 traverse_ FileLock.unlockFile probe
                 modifyIORef' ended ((results, isJust probe) :)
               report name removed = do
-                stillValid <- mapM (isValid store) batchPaths
+                stillValid <- mapM (isValid store) [batchDep, batchUser]
                 modifyIORef' reports ((storeEntryNameText name, removed, stillValid) :)
           (result, said) <-
-            either
-              (\refusal -> pure (Left refusal, []))
-              (\names -> withLogged store (\logging -> deleteStorePaths logging names report ending))
-              (traverse storeEntryName [basenameOf batchUser, basenameOf batchDep, missing, basenameOf batchAfter])
+            withLogged store (\logging -> deleteStorePaths logging (map storeEntryName [basenameOf batchAfter, basenameOf batchDep, basenameOf refused, missing, basenameOf batchUser, basenameOf batchDep]) report ending)
           reported <- reverse <$> readIORef reports
           endedWith <- readIORef ended
-          afterKept <- (&&) <$> isValid store batchAfter <*> Dir.doesPathExist (storePathToFilePath sd batchAfter </> "data.txt")
-          let expected =
-                [ (basenameOf batchUser, DeleteOutcome True True 5, [False, True, True]),
-                  (basenameOf batchDep, DeleteOutcome True True 5, [False, False, True])
+          standing <- traverse (isValid store) batchPaths
+          afterKept <- Dir.doesPathExist (storePathToFilePath sd batchAfter </> "data.txt")
+          pure $
+            assertEqual "the refusal" (Left (unnamedReferrerMessage (logicalOf refused) (logicalOf refused) (logicalOf unnamed))) result
+              `andThen` assertEqual
+                "what was reported, and the rows standing as each was"
+                [ (missing, DeleteOutcome False False 0, [True, True]),
+                  (basenameOf batchUser, DeleteOutcome True True 5, [True, False]),
+                  (basenameOf batchDep, DeleteOutcome True True 5, [False, False])
                 ]
-              expectedSaid =
-                [ "finding garbage collector roots...",
-                  "deleting specified paths...",
-                  "deleting '" <> defaultStoreDirText <> "/" <> basenameOf batchUser <> "'",
-                  "deleting '" <> defaultStoreDirText <> "/" <> basenameOf batchDep <> "'"
-                ]
-          pure $ case result of
-            Left err
-              | missing `T.isPrefixOf` err,
-                "not in this store" `T.isInfixOf` err,
-                reported == expected,
-                said == expectedSaid,
-                endedWith == [(GcResults (map (storePathToFilePath sd) [batchUser, batchDep]) 10, True)],
-                afterKept ->
-                  Pass
-            other -> Fail ("wrong batch: " <> T.pack (show (other, reported, said, endedWith, afterKept))),
+                reported
+              `andThen` assertEqual
+                "upstream's lines"
+                ( [ "finding garbage collector roots...",
+                    "deleting specified paths..."
+                  ]
+                    <> ["deleting '" <> defaultStoreDirText <> "/" <> name <> "'" | name <- [missing, basenameOf batchUser, basenameOf batchDep]]
+                )
+                said
+              `andThen` assertEqual "what it counted" [(GcResults (map ((unStoreDir sd </>) . T.unpack) [missing, basenameOf batchUser, basenameOf batchDep]) 10, True)] endedWith
+              `andThen` assertEqual "valid" [False, False, True, True, True] standing
+              `andThen` assertEqual "the path named first, after the refusal in path order, untouched" True afterKept,
+        -- A name given twice is one path to delete, as upstream's set of
+        -- paths holds it once: it is deleted, reported and counted once.
+        runTestM "a name given twice is deleted, reported and counted once" $ do
+          let twice = StorePath (T.replicate 32 "j") "del-twice"
+          registerPath (stDB store) (PathRegistration twice "sha256:t" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
+          createDirectoryIfMissing True (storePathToFilePath sd twice)
+          TIO.writeFile (storePathToFilePath sd twice </> "data.txt") "twice"
+          reports <- newIORef []
+          ended <- newIORef []
+          outcome <-
+            deleteStorePaths store (map storeEntryName [basenameOf twice, basenameOf twice]) (\name removed -> modifyIORef' reports ((storeEntryNameText name, removed) :)) (modifyIORef' ended . (:))
+          reported <- readIORef reports
+          endedWith <- readIORef ended
+          pure $
+            assertEqual "deleted" (Right ()) outcome
+              `andThen` assertEqual "reported once" [(basenameOf twice, DeleteOutcome True True 5)] reported
+              `andThen` assertEqual "counted once" [GcResults [storePathToFilePath sd twice] 5] endedWith,
         -- Upstream prints its summary from a guard around its collector's
         -- call, so a delete an exception ends still gives what it counted,
         -- the entry the exception came after counted with its bytes, before
@@ -4808,11 +4857,7 @@ testStoreDelete = do
           ended <- newIORef []
           outcome <-
             try
-              ( either
-                  (throwIO . userError . T.unpack)
-                  (\names -> deleteStorePaths store names (\_ _ -> throwIO (userError "the report fails")) (modifyIORef' ended . (:)))
-                  (traverse storeEntryName [basenameOf thrown, basenameOf untouched])
-              )
+              (deleteStorePaths store (map storeEntryName [basenameOf thrown, basenameOf untouched]) (\_ _ -> throwIO (userError "the report fails")) (modifyIORef' ended . (:)))
           endedWith <- readIORef ended
           standing <- traverse (isValid store) [thrown, untouched]
           locksLeft <- traverse (Dir.doesPathExist . pathLockFilePath sd) [thrown, untouched]
@@ -4844,10 +4889,7 @@ testStoreDelete = do
               ended <- newIORef []
               outcome <-
                 try . withFileHeldOpen heldFile $
-                  either
-                    (pure . Left)
-                    (\names -> deleteStorePaths store names (\_ _ -> pure ()) (modifyIORef' ended . (:)))
-                    (traverse storeEntryName [basenameOf freed, basenameOf held])
+                  deleteStorePaths store (map storeEntryName [basenameOf freed, basenameOf held]) (\_ _ -> pure ()) (modifyIORef' ended . (:))
               endedWith <- readIORef ended
               standing <- traverse (isValid store) [freed, held]
               void (deleteNamed store (basenameOf held))
@@ -4896,11 +4938,112 @@ testStoreDelete = do
           registerPath (stDB store) (PathRegistration selfp "sha256:f" 1 Nothing [selfp] NotUltimate Set.empty Nothing RegisteredNow)
           outcome <- deleteNamed store (basenameOf selfp)
           pure (assertEqual "self delete" (Right (DeleteOutcome True False 0)) outcome),
-        runTestM "a target with neither row nor tree is an error" $ do
-          outcome <- deleteNamed store (T.replicate 32 "9" <> "-del-nothing")
-          pure $ case outcome of
-            Left err | "not in this store" `T.isInfixOf` err -> Pass
-            other -> Fail ("expected not-in-store, got: " <> T.pack (show other)),
+        -- A path not named that references a path through a named one is
+        -- named with the named path it references.
+        runTestM "a path a path not named references through a named path is refused naming both, and nothing is deleted" $ do
+          let base = StorePath (T.replicate 32 "3") "del-through-base"
+              middle = StorePath (T.replicate 32 "4") "del-through-middle"
+              outside = StorePath (T.replicate 32 "5") "del-through-outside"
+          registerPaths
+            (stDB store)
+            [ PathRegistration base "sha256:tb" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow,
+              PathRegistration middle "sha256:tm" 1 Nothing [base] NotUltimate Set.empty Nothing RegisteredNow,
+              PathRegistration outside "sha256:to" 1 Nothing [middle] NotUltimate Set.empty Nothing RegisteredNow
+            ]
+          outcome <-
+            deleteStorePaths store (map storeEntryName [basenameOf middle, basenameOf base]) (\_ _ -> pure ()) (const (pure ()))
+          standing <- traverse (isValid store) [base, middle, outside]
+          pure $
+            assertEqual "the refusal" (Left (unnamedReferrerMessage (logicalOf base) (logicalOf middle) (logicalOf outside))) outcome
+              `andThen` assertEqual "valid" [True, True, True] standing,
+        -- Paths a path would be deleted with that reference one another in
+        -- a cycle have no order to be deleted in, which only rows
+        -- registered together, as an import or an old store's may be, can
+        -- make: upstream refuses them in its words, naming the reference
+        -- that closes the cycle, before it deletes any of them, after the
+        -- paths before them in path order are deleted.
+        runTestM "a reference cycle among the paths named is refused in upstream's words, after the paths before it and before any path of it" $ do
+          let before = StorePath (T.replicate 32 "6") "del-cycle-before"
+              one = StorePath (T.replicate 32 "7") "del-cycle-one"
+              two = StorePath (T.replicate 32 "8") "del-cycle-two"
+          registerPaths
+            (stDB store)
+            [ PathRegistration before "sha256:cb" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow,
+              PathRegistration one "sha256:c1" 1 Nothing [two] NotUltimate Set.empty Nothing RegisteredNow,
+              PathRegistration two "sha256:c2" 1 Nothing [one] NotUltimate Set.empty Nothing RegisteredNow
+            ]
+          ended <- newIORef []
+          outcome <-
+            deleteStorePaths store (map storeEntryName [basenameOf two, basenameOf one, basenameOf before]) (\_ _ -> pure ()) (modifyIORef' ended . (:))
+          endedWith <- readIORef ended
+          standing <- traverse (isValid store) [before, one, two]
+          pure $
+            assertEqual "the refusal" (Left (referenceCycleMessage (logicalOf one) (logicalOf two))) outcome
+              `andThen` assertEqual "what it counted" [GcResults [storePathToFilePath sd before] 0] endedWith
+              `andThen` assertEqual "valid" [False, True, True] standing,
+        -- Upstream refuses an argument that names no store path before it
+        -- collects anything, so a name that is no store path's with nothing
+        -- in the store refuses the delete before it starts, wherever it
+        -- falls in path order: nothing is deleted, no line is said and
+        -- nothing is counted, as upstream prints no summary then.
+        runTestM "a name that is no store path's with nothing in the store refuses the delete before it starts, before or after the other names in path order" $ do
+          let early = StorePath (T.replicate 32 "0") "del-junk-early"
+              late = StorePath (T.replicate 32 "z") "del-junk-late"
+          for_ [early, late] $ \sp ->
+            registerPath (stDB store) (PathRegistration sp "sha256:j" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
+          attempts <-
+            traverse
+              ( \sp -> do
+                  ended <- newIORef []
+                  (outcome, said) <-
+                    withLogged store (\logging -> deleteStorePaths logging (map storeEntryName [basenameOf sp, "result"]) (\_ _ -> pure ()) (modifyIORef' ended . (:)))
+                  (,,) outcome said <$> readIORef ended
+              )
+              [early, late]
+          standing <- traverse (isValid store) [early, late]
+          let refused = (Left "result: not in this store (no registration row, no tree on disk)", [], [])
+          pure $
+            assertEqual "refused before it starts" [refused, refused] attempts
+              `andThen` assertEqual "valid" [True, True] standing,
+        -- Upstream refuses the first argument that names no store path, so
+        -- a delete refuses the first argument in the order given that
+        -- names no store entry, whether its text refuses it or the store,
+        -- which holds nothing of a name that is no store path's, before
+        -- the delete starts.
+        runTestM "the first argument in the order given that names no store entry is refused, its text or the store refusing it, before the delete starts" $ do
+          let looked = storeEntryName "result"
+              unnamed = storeEntryName "a/b"
+          attempts <-
+            traverse
+              ( \arguments -> do
+                  ended <- newIORef []
+                  (outcome, said) <- withLogged store (\logging -> deleteStorePaths logging arguments (\_ _ -> pure ()) (modifyIORef' ended . (:)))
+                  (,,) outcome said <$> readIORef ended
+              )
+              [[looked, unnamed], [unnamed, looked]]
+          pure $
+            assertEqual
+              "refused"
+              [ (Left "result: not in this store (no registration row, no tree on disk)", [], []),
+                (Left (fromLeft "" unnamed), [], [])
+              ]
+              attempts
+              `andThen` assertEqual "refused by its text alone, without looking at the store" (Just (fromLeft "" unnamed)) (argumentRefusal [unnamed, looked]),
+        -- Upstream deletes a path that is not there as it deletes any
+        -- other, with its line, and counts it, freeing nothing.
+        runTestM "a store path with neither row nor tree is deleted, freeing nothing" $ do
+          let nothing = T.replicate 32 "9" <> "-del-nothing"
+          (outcome, said) <- withLogged store (`deleteNamed` nothing)
+          pure $
+            assertEqual "deleted" (Right (DeleteOutcome False False 0)) outcome
+              `andThen` assertEqual "its line" True (("deleting '" <> defaultStoreDirText <> "/" <> nothing <> "'") `elem` said),
+        -- A name that is no store path's is deleted only as the debris it
+        -- names, which upstream does not take at all, so with nothing of it
+        -- in the store, as for a link's name such as @result@, it is
+        -- refused.
+        runTestM "a name that is no store path's, with neither row nor tree, is refused" $ do
+          outcome <- deleteNamed store "result"
+          pure (assertEqual "refused" (Left "result: not in this store (no registration row, no tree on disk)") outcome),
         runTestM "a legacy row the validator rejects deletes by raw text" $ do
           let legacyBase = T.replicate 32 "g" <> "-old~marker"
               treePath = unStoreDir sd </> T.unpack legacyBase
@@ -4974,7 +5117,7 @@ testStoreDelete = do
                   T.replicate 32 "q" <> "-del\NULname"
                 ]
               deleteOne escapeStore form =
-                either (pure . Left) (\name -> deleteStorePaths escapeStore [name] (\_ _ -> pure ()) (const (pure ()))) (storeEntryName form)
+                deleteStorePaths escapeStore [storeEntryName form] (\_ _ -> pure ()) (const (pure ()))
               -- A delete's refusal, or what it did instead, so every form
               -- runs and the listings below see all that reached the disk.
               refusalOf delete = do
@@ -5450,14 +5593,15 @@ testStoreGC = do
               if results == GcResults [pathFile orphan] 12 && validity == [True, True, False] && orphanGone && topKept
                 then Pass
                 else Fail ("wrong sweep: " <> T.pack (show (results, validity, orphanGone, topKept))),
-          runTestM "delete refuses the rooted path with upstream's words" $ do
+          -- Upstream's sentence names the path under the store directory
+          -- every store path is computed under, wherever the store keeps
+          -- its files, and the hint names this tool's command.
+          runTestM "delete refuses the rooted path with upstream's sentence and this tool's hint" $ do
             outcome <- deleteNamed store (basenameOf top)
             stillValid <- isValid store top
-            pure $ case outcome of
-              Left err
-                | ("Cannot delete path '" <> pathText top <> "' since it is still alive") `T.isInfixOf` err, stillValid -> Pass
-                | otherwise -> Fail ("wrong refusal: " <> err)
-              Right removed -> Fail ("deleted a rooted path: " <> T.pack (show removed)),
+            pure $
+              assertEqual "the refusal" (Left (stillAliveMessage (defaultStoreDirText <> "/" <> basenameOf top))) outcome
+                `andThen` assertEqual "valid" True stillValid,
           runTestM "delete refuses a path the root reaches through references" $ do
             outcome <- deleteNamed store (basenameOf dep)
             pure $ case outcome of

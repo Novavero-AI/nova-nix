@@ -1041,7 +1041,7 @@ testClosedStdoutCLI = do
   let store = root </> "store"
       doomed = [T.unpack (T.replicate 32 letter) <> "-doomed" | letter <- ["a", "b"]]
       spare = T.unpack (T.replicate 32 "c") <> "-spare"
-      absent = T.unpack (T.replicate 32 "d") <> "-absent"
+      rooted = StorePath (T.replicate 32 "d") "rooted"
       isolatedEnv =
         ("NIX_CONFIG", noCachesConfig)
           : ("XDG_CONFIG_HOME", root </> "config")
@@ -1080,7 +1080,9 @@ testClosedStdoutCLI = do
       quiet label args =
         runTestM ("CLI " <> label <> " into a closed pipe exits 0 and reports nothing") $
           assertEqual "status and stderr" (ExitSuccess, []) <$> runClosed args
-      planted = mapM_ (\name -> BS.writeFile (store </> name) "doomed\n") (spare : doomed)
+      planted = do
+        mapM_ (\name -> BS.writeFile (store </> name) "doomed\n") (spare : doomed)
+        bracket (openStore testLogger (StoreDir store)) closeStore (\opened -> plantPath opened rooted [] >> rootPath opened rooted)
   bracket_
     (forceRemoveIfExists root >> createDirectoryIfMissing True store >> planted)
     (forceRemoveIfExists root)
@@ -1102,10 +1104,10 @@ testClosedStdoutCLI = do
         -- stream failed, so a summary that cannot be written leaves the
         -- delete's own outcome: its refusal, reported, and its status.
         runTestM "CLI store delete whose summary cannot be written ends as its delete does: refused with the refusal reported, or done with status 0" $ do
-          (refusedCode, refusedErr) <- runUnwritable ["store", "delete", "--store", store, absent]
+          (refusedCode, refusedErr) <- runUnwritable ["store", "delete", "--store", store, T.unpack (storePathBasename rooted)]
           (deletedCode, _) <- runUnwritable ["store", "delete", "--store", store, spare]
           spareLeft <- Dir.doesPathExist (store </> spare)
-          let refusal = "store delete: " <> BS8.pack absent <> ": not in this store"
+          let refusal = "store delete: Cannot delete path '/nix/store/" <> TE.encodeUtf8 (storePathBasename rooted) <> "' since it is still alive"
           pure $
             assertEqual "the refusal" (ExitFailure 1, True) (refusedCode, any (refusal `BS.isPrefixOf`) refusedErr)
               `andThen` assertEqual "the delete" (ExitSuccess, False) (deletedCode, spareLeft)
@@ -7159,6 +7161,9 @@ testStoreChoiceCLI = withTestShell $ \shell -> do
     (forceRemoveIfExists root)
     ( sequence $
         [ refused "store delete of a name that is no store path through the daemon is refused before the daemon is asked" ["store", "delete", "--store", "daemon", "gone"] "store delete: gone: not a store path name, and the daemon deletes store paths only",
+          -- Upstream refuses the first argument that names no store path,
+          -- so a name before a path outside the store is the one refused.
+          refused "store delete through the daemon refuses the first argument in order that names no store path" ["store", "delete", "--store", "daemon", "gone", "/elsewhere/x"] "store delete: gone: not a store path name, and the daemon deletes store paths only",
           refused
             "--exec-wrapper through the daemon is refused, saying why"
             ["build", "--store", "daemon", "--exec-wrapper", T.unpack (platformToText currentPlatform) <> "=" <> T.unpack shell, "--no-out-link", "--expr", "1"]
@@ -7434,6 +7439,56 @@ testStoreChoiceCLI = withTestShell $ \shell -> do
                          "the path deleted before the refusal is said, and the refusal after it, with no links cleanup, as upstream's refusal ends its collection"
                          (True, True, True, False)
                          (said before `isInfixOf` refusedErr, "store delete: Cannot delete path '" `isInfixOf` refusedErr, (baseName kept <> "' since it is still alive") `isInfixOf` refusedErr, "deleting unused links..." `isInfixOf` refusedErr)
+                     ],
+               -- Upstream deletes the paths it is named as a set: in path
+               -- order whatever order they are named in, each with the named
+               -- paths that reference it, the referrers first, a path named
+               -- twice once, and one that is not there as any other, freeing
+               -- nothing.  So a refusal in path order comes before a path
+               -- named ahead of it, which stays.  A path that a path not
+               -- named references is refused naming that path, and a name
+               -- that is no store path's with nothing in the store refuses
+               -- the delete before it starts, with no summary, as the first
+               -- argument in order that names no store entry, whether the
+               -- store or its text refuses it.
+               runTestM "store delete deletes the paths it names as upstream's set of them: in path order, each with the named paths that reference it, a path named twice once, and one not in the store freeing nothing" $ do
+                 let dir = StoreDir (root </> "set" </> "store")
+                     dep = StorePath (T.replicate 32 "a") "set-dep"
+                     user = StorePath (T.replicate 32 "b") "set-user"
+                     absent = StorePath (T.replicate 32 "c") "set-absent"
+                     rooted = StorePath (T.replicate 32 "d") "set-rooted"
+                     later = StorePath (T.replicate 32 "f") "set-later"
+                     held = StorePath (T.replicate 32 "g") "set-held"
+                     holder = StorePath (T.replicate 32 "h") "set-holder"
+                     baseName = T.unpack . storePathBasename
+                     deleting = run quiet [] . (["store", "delete", "--store", unStoreDir dir] ++) . map baseName
+                     said = ("deleting '/nix/store/" <>) . (<> "'") . baseName
+                 bracket (openStore testLogger dir) closeStore $ \store -> do
+                   plantPath store dep []
+                   plantPath store user [dep]
+                   traverse_ (\path -> plantPath store path []) [rooted, later, held]
+                   plantPath store holder [held]
+                   rootPath store rooted
+                 (setCode, setOut, setErr) <- deleting [user, dep, absent, dep]
+                 (refusedCode, refusedOut, refusedErr) <- deleting [later, rooted]
+                 laterLeft <- Dir.doesPathExist (storePathToFilePath dir later)
+                 (_, _, heldErr) <- deleting [held]
+                 (junkCode, junkOut, junkErr) <- run quiet [] ["store", "delete", "--store", unStoreDir dir, baseName later, "result"]
+                 (_, _, firstErr) <- run quiet [] ["store", "delete", "--store", unStoreDir dir, "result", "/elsewhere/x"]
+                 (_, _, secondErr) <- run quiet [] ["store", "delete", "--store", unStoreDir dir, "/elsewhere/x", "result"]
+                 laterKept <- Dir.doesPathExist (storePathToFilePath dir later)
+                 pure $
+                   allFailures
+                     [ assertEqual "all deleted, each counted once" (ExitSuccess, "3 store paths deleted, 0.0 KiB freed\n") (setCode, setOut),
+                       assertEqual "each said once, the referrer before the path it references" [said user, said dep, said absent] (filter ("deleting '" `isPrefixOf`) (lines setErr)),
+                       assertEqual "refused at the first in path order" (ExitFailure 1, "0 store paths deleted, 0.0 KiB freed\n", True) (refusedCode, refusedOut, (baseName rooted <> "' since it is still alive") `isInfixOf` refusedErr),
+                       assertEqual "the path named first, after it in path order, left" True laterLeft,
+                       assertEqual "the path not named that stands in the way" True (("It is referenced by '/nix/store/" <> baseName holder <> "', which is not named.") `isInfixOf` heldErr),
+                       assertEqual "refused before it starts, with no summary" (ExitFailure 1, "", True, True) (junkCode, junkOut, "store delete: result: not in this store" `isInfixOf` junkErr, laterKept),
+                       assertEqual
+                         "the first argument in order that names no store entry, the store or its text refusing it"
+                         (True, False, True, False)
+                         ("result: not in this store" `isInfixOf` firstErr, "/elsewhere/x" `isInfixOf` firstErr, "/elsewhere/x: not a path under this store" `isInfixOf` secondErr, "result" `isInfixOf` secondErr)
                      ],
                -- A node the delete cannot remove ends it with the removal's
                -- failure, and upstream's guard prints the summary first,

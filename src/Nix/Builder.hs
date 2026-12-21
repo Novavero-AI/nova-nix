@@ -140,8 +140,6 @@ module Nix.Builder
     trustedAvailability,
     builderActionOf,
     builderRefusalFor,
-    ReferenceCycle (..),
-    orderByReferences,
     rewriteEnv,
     rewritePlaceholders,
     scrubAmbient,
@@ -159,7 +157,7 @@ module Nix.Builder
 where
 
 import Control.Exception (IOException, bracket, bracket_, displayException, finally, onException, try, uninterruptibleMask_)
-import Control.Monad (filterM, foldM, guard, unless, void, when, (<=<))
+import Control.Monad (filterM, guard, unless, void, when, (<=<))
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.State.Strict (StateT)
@@ -210,6 +208,7 @@ import Nix.Key (signingKeys)
 import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Logger (logBuildDisplay), logError, logMessage, logWarning, withActivity)
 import Nix.Push (narHashMatches)
 import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome (..), DifferingRebuild (..), EnsureFailure (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), PathEnsured (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noOutputsMessage, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, refusedBuildMessage, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
+import Nix.ReferenceOrder (ReferenceCycle (..), orderByReferences)
 import Nix.Store (ArchiveEnd (..), AutoOptimise (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), RegistrationTime (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, narParseRefusal, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, signRegistration, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
 import Nix.Store.Access (checkServiceBinary)
 import qualified Nix.Store.ExecBit as ExecBit
@@ -3814,57 +3813,6 @@ fixedOutputAddress out
     ingestion
       | recursive = NarIngestion
       | otherwise = FlatIngestion
-
--- | A reference cycle, named by the reference that closes it: the node
--- reached again while it is still on the walk's path, and the node whose
--- reference reached it.
-data ReferenceCycle k = ReferenceCycle
-  { cycleNode :: !k,
-    cycleReferrer :: !k
-  }
-  deriving (Eq, Show)
-
--- | Where the walk in 'orderByReferences' is: the nodes it has entered,
--- and the ones it has finished, the last finished first.
-data Walk k v = Walk
-  { walkEntered :: !(Set k),
-    walkFinished :: ![(k, v)]
-  }
-
--- | Order nodes so that each follows every node it references, or report
--- a cycle among them: upstream's @topoSort@ (src/libutil/topo-sort.hh at
--- 2.24.9) with the reversal its @registerOutputs@ applies to the result
--- (local-derivation-goal.cc at 2.24.9, derivation-builder-impl.cc at
--- 2.36.0).
---
--- The walk is upstream's depth-first one, so the order and the cycle it
--- reports are upstream's too: it starts from each node in ascending
--- order, follows each node's references in ascending order, ignores a
--- self-reference and a reference to a node not in the map, and lists a
--- node once everything it references is listed.  The first reference that
--- leads back to a node still on the path is the cycle reported.
-orderByReferences :: (Ord k) => (v -> Set k) -> Map k v -> Either (ReferenceCycle k) [(k, v)]
-orderByReferences references nodes =
-  reverse . walkFinished <$> foldM (visit Set.empty) (Walk Set.empty []) (Map.toAscList nodes)
-  where
-    visit onPath walk node@(key, value)
-      | Set.member key (walkEntered walk) = Right walk
-      | otherwise = do
-          let referenced =
-                [ (child, childValue)
-                | child <- Set.toAscList (references value),
-                  child /= key,
-                  Just childValue <- [Map.lookup child nodes]
-                ]
-          finished <-
-            foldM
-              (follow (Set.insert key onPath) key)
-              walk {walkEntered = Set.insert key (walkEntered walk)}
-              referenced
-          pure finished {walkFinished = node : walkFinished finished}
-    follow onPath referrer walk child@(key, _)
-      | Set.member key onPath = Left (ReferenceCycle key referrer)
-      | otherwise = visit onPath walk child
 
 -- | Re-check a placed fixed-output output against its declared hash.
 -- A fixed-output derivation declares both its store path and, via the
