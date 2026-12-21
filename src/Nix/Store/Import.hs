@@ -84,6 +84,7 @@ import Control.Monad.State.Strict (StateT, evalStateT, gets, modify')
 import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import Data.Foldable (for_, traverse_)
+import Data.IORef (IORef, atomicModifyIORef', atomicWriteIORef, newIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
@@ -98,7 +99,7 @@ import Nix.Derivation (Derivation (..), DerivationOutput (..), DerivationType (.
 import Nix.Eval.SourceError (openingFileMessage)
 import Nix.ExperimentalFeature (gitHashingFeature, noFeatures)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, fixedOutputReferences, hashAlgoRefusal, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, makeFixedOutputPathWithReferences, makeTextPath, sha256Algo, sha256Digest)
-import Nix.Logger (Level (..), logTextAt)
+import Nix.Logger (Level (..), Logger, logTextAt)
 import Nix.Refusal (Refusal (..), refusalText)
 import Nix.Store (AddressedPath (..), ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), RegistrationTime (..), SignatureRequirement (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, closeNarUnpack, createStagingDirectory, endNar, feedNar, fingerprintNarInfo, isValid, moveNarUnpack, moveOutput, narParseRefusal, newNarUnpackSink, notContentAddressed, registerPath, registrationFor, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
 import Nix.Store.Exclusive (openNewBinaryFile)
@@ -106,7 +107,7 @@ import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Optimise (notYetValid, optimiseAdded, registerAdded)
 import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, storePathToFilePath, storePathToText)
 import Nix.Store.Refusal (StoreRefusal, refusedWhile, untracedRefusal)
-import Nix.Store.Tree (clearTree, removeTree, writeNewFile)
+import Nix.Store.Tree (clearTree, removeTemporary, removeTree, writeNewFile)
 import Nix.Substituter (checkContentAddress)
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
@@ -166,9 +167,20 @@ data NarImportStart
   | -- | Its NAR is to be read.
     NarImportBegun !NarImport
 
--- | A NAR being imported: the path admitted, the staging directory its
--- tree is unpacked in, and the archive read so far.
-data NarImport = NarImport !AdmittedNar !Staging !NarUnpackSink !NarFeed
+-- | A NAR being imported: the path admitted, when its staging directory
+-- is removed, the staging directory its tree is unpacked in, and the
+-- archive read so far.
+data NarImport = NarImport !AdmittedNar !StagingRemoval !Staging !NarUnpackSink !NarFeed
+
+-- | When an import whose NAR has checked out removes its staging
+-- directory.
+data StagingRemoval
+  = -- | Before the path is registered, a failure to remove it failing the
+    -- import, as upstream removes the directory of a NAR it is handed.
+    RemovedBeforeRegistering
+  | -- | Once the path is registered, a failure reported and ignored, as
+    -- upstream removes the directory of what it adds from the file system.
+    RemovedInCleanup
 
 -- | Begin importing an admitted path.  One already valid is left as it is.
 -- For another, a staging directory is made in the store, where the NAR is
@@ -178,14 +190,18 @@ data NarImport = NarImport !AdmittedNar !Staging !NarUnpackSink !NarFeed
 -- ('abandonNarImport'), so a caller begins it with asynchronous
 -- exceptions masked, as 'importNar' does.
 beginNarImport :: AdmittedNar -> IO NarImportStart
-beginNarImport admitted@(AdmittedNar store claim _) = do
+beginNarImport = beginNarImportWith RemovedBeforeRegistering
+
+-- | 'beginNarImport', with when the staging directory is removed.
+beginNarImportWith :: StagingRemoval -> AdmittedNar -> IO NarImportStart
+beginNarImportWith removal admitted@(AdmittedNar store claim _) = do
   valid <- isValid store (prPath claim)
   if valid
     then pure NarAlreadyValid
     else do
       staging <- createStaging (stDir store)
-      sink <- newNarUnpackSink (stCaseSensitivity store) (stagedTree staging) `onException` removeStaging staging
-      pure (NarImportBegun (NarImport admitted staging sink (startNarFeed AtRootClose)))
+      sink <- newNarUnpackSink (stCaseSensitivity store) (stagedTree staging) `onException` removeStaging (stLogger store) staging
+      pure (NarImportBegun (NarImport admitted removal staging sink (startNarFeed AtRootClose)))
 
 -- | What feeding an import a chunk comes to.
 data NarImportStep
@@ -203,33 +219,33 @@ data NarImportStep
 -- ends ('settleNar'), or is refused, the staging directory is gone; an
 -- exception removes it too.
 feedNarImport :: NarImport -> BS.ByteString -> IO (Either StoreRefusal NarImportStep)
-feedNarImport begun@(NarImport admitted staging sink feed) chunk =
+feedNarImport begun@(NarImport admitted@(AdmittedNar store _ _) removal staging sink feed) chunk =
   stepped `onException` abandonNarImport begun
   where
     stepped =
       feedNar sink feed chunk >>= \case
-        Left failure -> Left (untracedRefusal (streamFailure failure)) <$ removeStaging staging
-        Right (NarGoesOn next) -> pure (Right (NarImportGoesOn (NarImport admitted staging sink next)))
-        Right (NarEnded digest size _) -> (NarImported <$) <$> (settleNar admitted staging sink digest size `finally` removeStaging staging)
+        Left failure -> Left (untracedRefusal (streamFailure failure)) <$ removeStaging (stLogger store) staging
+        Right (NarGoesOn next) -> pure (Right (NarImportGoesOn (NarImport admitted removal staging sink next)))
+        Right (NarEnded digest size _) -> (NarImported <$) <$> (settleNar admitted removal staging sink digest size `finally` removeStaging (stLogger store) staging)
 
 -- | Tell an import that its NAR's bytes ended: an archive that had not
 -- ended by then is refused as the truncated archive it is.  The staging
 -- directory is gone after, however it ends.
 endNarImport :: NarImport -> IO (Either StoreRefusal ())
-endNarImport begun@(NarImport admitted staging sink feed) =
+endNarImport begun@(NarImport admitted@(AdmittedNar store _ _) removal staging sink feed) =
   ended `onException` abandonNarImport begun
   where
     ended =
       endNar sink feed >>= \case
-        Left failure -> Left (untracedRefusal (streamFailure failure)) <$ removeStaging staging
-        Right (digest, size) -> settleNar admitted staging sink digest size `finally` removeStaging staging
+        Left failure -> Left (untracedRefusal (streamFailure failure)) <$ removeStaging (stLogger store) staging
+        Right (digest, size) -> settleNar admitted removal staging sink digest size `finally` removeStaging (stLogger store) staging
 
 -- | Give up an import, removing what it unpacked.  It releases what the
 -- import held from its beginning, the same at every step, and never
 -- touches the path itself, so it may be called on the import as it began,
 -- and after the import has ended.
 abandonNarImport :: NarImport -> IO ()
-abandonNarImport (NarImport _ staging sink _) = abortNarUnpack sink >> removeStaging staging
+abandonNarImport (NarImport (AdmittedNar store _ _) _ staging sink _) = abortNarUnpack sink >> removeStaging (stLogger store) staging
 
 -- | Make a path valid from its archive, read and unpacked in a staging
 -- directory: the archive's hash and size, over the bytes read to its root
@@ -238,9 +254,11 @@ abandonNarImport (NarImport _ staging sink _) = abortNarUnpack sink >> removeSta
 -- links it records made there, its metadata made canonical, and the tree
 -- as it lies there held to the hash, the tree to the address it states,
 -- the address to the path, and a derivation to its outputs.  A refusal
--- removes the tree.  What passes is registered as the claim states it.
-settleNar :: AdmittedNar -> Staging -> NarUnpackSink -> Hash.NixHash -> Int -> IO (Either StoreRefusal ())
-settleNar (AdmittedNar store claim narHash) staging sink digest size = runExceptT $ do
+-- removes the tree.  What passes is registered as the claim states it,
+-- its staging directory, empty by then, removed first where the import
+-- removes it before registering ('removeStagingOrThrow').
+settleNar :: AdmittedNar -> StagingRemoval -> Staging -> NarUnpackSink -> Hash.NixHash -> Int -> IO (Either StoreRefusal ())
+settleNar (AdmittedNar store claim narHash) removal staging sink digest size = runExceptT $ do
   heldToClaim digest
   links <- untraced (ExceptT (closeNarUnpack sink))
   ExceptT $ placeStaged store sp staging (Just links) $ \dest -> do
@@ -248,6 +266,9 @@ settleNar (AdmittedNar store claim narHash) staging sink digest size = runExcept
     onDisk <- liftIO (ExecBit.narHashOfPath caseHack dest)
     heldToClaim onDisk
     for_ (prContentAddress claim) (untraced . ExceptT . checkContentAddress caseHack defaultStoreDir sp dest)
+    case removal of
+      RemovedBeforeRegistering -> liftIO (removeStagingOrThrow staging)
+      RemovedInCleanup -> pure ()
     ExceptT (registrable store claim)
     untraced (ExceptT (registered store claim))
   where
@@ -264,10 +285,14 @@ settleNar (AdmittedNar store claim narHash) staging sink digest size = runExcept
 -- the last chunk past it gives a source that ends where they begin.  The
 -- import is given up on an exception from its beginning on.
 importNar :: Store -> SignatureRequirement -> PathRegistration -> IO BS.ByteString -> IO (Either StoreRefusal ())
-importNar store requirement claim source = runExceptT $ do
+importNar = importNarWith RemovedBeforeRegistering
+
+-- | 'importNar', with when the staging directory is removed.
+importNarWith :: StagingRemoval -> Store -> SignatureRequirement -> PathRegistration -> IO BS.ByteString -> IO (Either StoreRefusal ())
+importNarWith removal store requirement claim source = runExceptT $ do
   admitted <- ExceptT (admitNar store requirement claim)
   ExceptT $ mask $ \restore ->
-    beginNarImport admitted >>= \case
+    beginNarImportWith removal admitted >>= \case
       NarAlreadyValid -> pure (Right ())
       NarImportBegun begun -> restore (pumped begun) `onException` abandonNarImport begun
   where
@@ -339,7 +364,7 @@ beginDumpAdd store name method algo refs = runExceptT . untraced $ do
   traverse_ throwError refusal
   liftIO $ do
     staging <- createStaging (stDir store)
-    reading <- startReading staging `onException` removeStaging staging
+    reading <- startReading staging `onException` removeStaging (stLogger store) staging
     pure (DumpAdd store name method algo refs staging reading hashing)
   where
     startReading staging = case method of
@@ -373,7 +398,7 @@ feedDumpAdd add chunk
     taken = case daReading add of
       ReadingArchive sink feed ->
         feedNar sink feed chunk >>= \case
-          Left failure -> Left (untracedRefusal (streamFailure failure)) <$ removeStaging (daStaging add)
+          Left failure -> Left (untracedRefusal (streamFailure failure)) <$ removeStaging (stLogger (daStore add)) (daStaging add)
           Right (NarGoesOn next) -> pure (Right (ReadingArchive sink next))
           Right (NarEnded digest _ after)
             | BS.null after -> pure (Right (ArchiveRead sink digest))
@@ -442,7 +467,7 @@ addressedPath name method algo refs digest = case method of
 -- after, however it ends.
 placeDump :: EndedDump -> IO (Either StoreRefusal ())
 placeDump (EndedDump add sp address archive) =
-  placeStaged store sp (daStaging add) ((\(ReadArchive _ links) -> links) <$> archive) settle `finally` removeStaging (daStaging add)
+  placeStaged store sp (daStaging add) ((\(ReadArchive _ links) -> links) <$> archive) settle `finally` removeStaging (stLogger store) (daStaging add)
   where
     store = daStore add
     settle dest = do
@@ -459,7 +484,7 @@ placeDump (EndedDump add sp address archive) =
 -- what the add held from its beginning, the same at every step, so it may
 -- be called on the add as it began, and after the add has ended.
 abandonDumpAdd :: DumpAdd -> IO ()
-abandonDumpAdd add = closeReading (daReading add) >> removeStaging (daStaging add)
+abandonDumpAdd add = closeReading (daReading add) >> removeStaging (stLogger (daStore add)) (daStaging add)
   where
     closeReading = \case
       ReadingArchive sink _ -> abortNarUnpack sink
@@ -487,21 +512,43 @@ narOfPath caseHack path = ExecBit.withNarSource caseHack path (absorb Hash.hashI
 -- they are moved to the path ('stagedTree'), so a path is never seen
 -- half written and what a refusal leaves is not at a store path.  Its
 -- name, upstream's prefix for its own and a random number, is no store
--- path's, so a collection sweeps one a stopped process left.
-newtype Staging = Staging FilePath
+-- path's, so a collection sweeps one a stopped process left.  It holds
+-- whether it is still to be removed, which one removal alone takes, so a
+-- failure to remove it is reported once however many of the steps it
+-- passes through give it up.
+data Staging = Staging !FilePath !(IORef Bool)
 
 -- | Make a staging directory in the store, open to the user nova-nix
 -- runs as alone, under a name nothing else has.
 createStaging :: StoreDir -> IO Staging
-createStaging dir = Staging <$> createStagingDirectory dir
+createStaging dir = Staging <$> createStagingDirectory dir <*> newIORef True
 
 -- | Where in a staging directory the contents are written.
 stagedTree :: Staging -> FilePath
-stagedTree (Staging dir) = dir </> "x"
+stagedTree (Staging dir _) = dir </> "x"
 
--- | Remove a staging directory and what is left in it ('removeTree').
-removeStaging :: Staging -> IO ()
-removeStaging (Staging dir) = removeTree dir
+-- | Remove a staging directory and what is left in it, unless a removal
+-- has taken it already, a failure to remove it reported and ignored
+-- ('removeTemporary'), so a refusal or a failure keeps its own words and a
+-- dump's path made valid is the outcome.
+removeStaging :: Logger -> Staging -> IO ()
+removeStaging logger (Staging dir due) = takingStaging due (removeTemporary logger dir)
+
+-- | Remove a staging directory whose contents have gone to their path,
+-- unless a removal has taken it already.  A failure to remove it is the
+-- caller's, as upstream fails an import whose staging directory it cannot
+-- remove before it registers the path, and leaves the directory to
+-- 'removeStaging', which reports it as upstream's cleanup does.
+removeStagingOrThrow :: Staging -> IO ()
+removeStagingOrThrow (Staging dir due) = takingStaging due (removeTree dir)
+
+-- | Run a removal of a staging directory unless one has taken it already,
+-- and leave the directory to the next where this one throws or is
+-- interrupted, at any moment from its taking it on.
+takingStaging :: IORef Bool -> IO () -> IO ()
+takingStaging due removal = mask $ \restore -> do
+  taken <- atomicModifyIORef' due (False,)
+  when taken (restore removal `onException` atomicWriteIORef due True)
 
 -- | Move staged contents to their path and register them there, under the
 -- path's lock: a path valid by then is left as it is, and otherwise the
@@ -870,15 +917,16 @@ walkRefused walk = join <$> tryJust ownRefusal (first accessFailure <$> try walk
 -- object not read again, and otherwise the object's NAR is imported as
 -- one a store is handed ('importNar'), held to the hash and size the read
 -- found and its tree to the content address, which makes the path, so no
--- signature is asked for.  An object that can no longer be read, or that
--- has come to hold an entry the walk refuses, is refused in the walk's
--- words ('withSourceAddNar').  A store upstream Nix's database may also
--- manage is refused ("Nix.Store.Upstream").
+-- signature is asked for, and its staging directory removed once the path
+-- is registered, as upstream's add removes its own.  An object that can no
+-- longer be read, or that has come to hold an entry the walk refuses, is
+-- refused in the walk's words ('withSourceAddNar').  A store upstream
+-- Nix's database may also manage is refused ("Nix.Store.Upstream").
 importSourceAdd :: Store -> SourceAdd -> IO (Either StoreRefusal ())
 importSourceAdd store add =
   isValid store (saPath add) >>= \case
     True -> pure (Right ())
-    False -> either (Left . untracedRefusal) id <$> withSourceAddNar add (importNar store SignaturesNotRequired claim)
+    False -> either (Left . untracedRefusal) id <$> withSourceAddNar add (importNarWith RemovedInCleanup store SignaturesNotRequired claim)
   where
     claim = PathRegistration (saPath add) (Hash.formatNixHash (Hash.NixHash (narHashDigest (saNarHash add)))) (saNarSize add) Nothing [] NotUltimate Set.empty (Just (saAddress add)) RegisteredNow
 
