@@ -60,19 +60,19 @@ import Nix.Builder.LogMessage (BuilderLine (..), classifyBuilderLine)
 import Nix.Builder.Sandbox (errnoDescription)
 import Nix.Builder.Timeout (BuildTimeouts, Silence (..), TimedOut, Watch (..), releasedSilence, watchBuilder)
 import Nix.Logger (Logger (..), ansiMagenta, ansiNormal, ansiRed, indentedUnder)
+import System.IO (Handle, hClose, hReady)
 import System.IO.Error (isEOFError)
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 
 #if defined(mingw32_HOST_OS)
 
-import System.IO (Handle, hReady)
+import System.Win32.Types (BOOL, DWORD, HANDLE, failIfFalse_, withHandleToHANDLE)
 
 #else
 
 import GHC.IO.FD (fdFD)
 import GHC.IO.Handle.FD (handleToFd)
-import System.IO (Handle, hClose, hReady)
 import System.Posix.IO (FdOption (CloseOnExec), setFdOption)
 import System.Posix.Types (Fd (..))
 
@@ -201,32 +201,43 @@ leftOfCursor (PendingLine before _ _) = BS.concat (reverse before)
 -- colours its output only on a terminal block-buffers and stays plain
 -- here.
 --
--- On POSIX both ends are close-on-exec, so the builder holds the pipe
--- only as its standard output and standard error, as upstream's child
--- does after @closeMostFDs@: a daemon that closes those lets the build
--- finish.  A process another thread spawned between the pipe's creation
--- and the flags being set would still inherit it; nova-nix runs one
--- build at a time.  On Windows the ends stay inheritable, so a process
--- spawned while the pipe is open inherits them.  With one build at a
--- time that is the builder's own tree, which the job object the build
--- runs in already holds it open for until the tree exits.
+-- Neither end is inherited by a program this process starts
+-- ('closeOnExec'), so the builder holds the pipe only as its standard
+-- output and standard error, as upstream's child holds it once it closes
+-- every other descriptor: a daemon that closes those lets the build finish.  A
+-- process another thread spawned between the pipe's creation and the
+-- flags being set would still inherit it; nova-nix runs one build at a
+-- time.
 openLogPipe :: IO (Handle, Handle)
-
-#if defined(mingw32_HOST_OS)
-
-openLogPipe = Proc.createPipe
-
-#else
-
 openLogPipe = do
   ends@(readEnd, writeEnd) <- Proc.createPipe
   (closeOnExec readEnd *> closeOnExec writeEnd)
     `onException` (hClose readEnd *> hClose writeEnd)
   pure ends
-  where
-    closeOnExec end = do
-      fd <- handleToFd end
-      setFdOption (Fd (fdFD fd)) CloseOnExec True
+
+-- | Keep a handle from the programs this process starts; one given it as a
+-- standard stream still gets a copy made for its start.
+closeOnExec :: Handle -> IO ()
+
+#if defined(mingw32_HOST_OS)
+
+closeOnExec end = withHandleToHANDLE end $ \handle ->
+  failIfFalse_ "SetHandleInformation" (c_SetHandleInformation handle handleFlagInherit 0)
+
+-- | @HANDLE_FLAG_INHERIT@, the flag of a handle a program started with
+-- its handles inherited has.
+handleFlagInherit :: DWORD
+handleFlagInherit = 1
+
+-- | Set the flags of a handle that the mask names to the values given.
+foreign import ccall unsafe "windows.h SetHandleInformation"
+  c_SetHandleInformation :: HANDLE -> DWORD -> DWORD -> IO BOOL
+
+#else
+
+closeOnExec end = do
+  fd <- handleToFd end
+  setFdOption (Fd (fdFD fd)) CloseOnExec True
 
 #endif
 
