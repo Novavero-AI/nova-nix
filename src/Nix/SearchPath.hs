@@ -24,9 +24,10 @@
 --
 -- The entries are bytes, as upstream's are: a setting's value is cut
 -- into entries at whitespace ('Nix.Config.configTokens'), and @NIX_PATH@
--- is cut at its colons ('Nix.Builtins.splitNixPath').  'lookupPathEntries'
--- assembles them from their sources and the evaluation's policy and does
--- nothing else; reading the sources is the caller's.
+-- at its colons and, on POSIX, at whitespace ('Nix.Builtins.splitNixPath').
+-- 'lookupPathEntries' assembles them from their sources and the
+-- evaluation's policy and does nothing else; reading the sources is the
+-- caller's.
 module Nix.SearchPath
   ( -- * The lookup path
     LookupPathSources (..),

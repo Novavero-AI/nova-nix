@@ -15004,11 +15004,16 @@ testPhase4 = do
         assertEqual "flake" [Just "nixpkgs", Just "", Nothing, Nothing] (map nixPathFlakeRef ["flake:nixpkgs", "flake:", "channel:x", "/flake:x"]),
       runTest "splitNixPath drops a trailing empty entry" $
         assertEqual "split-trail" ["a"] (splitNixPath PosixHost "a:"),
-      runTest "splitNixPath drops an entry of nothing but whitespace, trims the whitespace around the rest, and keeps a space inside one" $
+      runTest "splitNixPath drops an entry of nothing but whitespace and trims the whitespace around the rest" $
         assertEqual "split-blank" [] (splitNixPath PosixHost " ")
-          `andThen` assertEqual "split-blanks" ["a", "b c"] (splitNixPath PosixHost "a: \t\n:b c")
+          `andThen` assertEqual "split-blanks" ["a", "b"] (splitNixPath PosixHost "a: \t\n:b")
           `andThen` assertEqual "split-padded" ["a=/x", "y"] (splitNixPath PosixHost "a=/x : \ty ")
-          `andThen` assertEqual "split-padded-one" ["a=/x"] (splitNixPath PosixHost "a=/x "),
+          `andThen` assertEqual "split-padded-one" ["a=/x"] (splitNixPath PosixHost "a=/x ")
+          `andThen` assertEqual "split-blanks-windows" ["a", "b"] (splitNixPath WindowsHost "a: \t\n:b "),
+      runTest "on POSIX splitNixPath cuts an entry at whitespace inside it, and on Windows keeps it whole" $
+        assertEqual "split-inner-posix" ["a=/x", "y", "b", "c", "d", "u=https://h/d", "e"] (splitNixPath PosixHost "a=/x y:b\tc\rd:u=https://h/d e")
+          `andThen` assertEqual "split-inner-colons-first" ["b=x", "https", "//h/y", "z"] (splitNixPath PosixHost "b=x https://h/y:z")
+          `andThen` assertEqual "split-inner-windows" ["a=C:\\Program Files\\x", "b"] (splitNixPath WindowsHost "a=C:\\Program Files\\x:b"),
       runTestM "splitNixPath long entry splits in linear time" $ do
         let entry = TE.encodeUtf8 (T.replicate 2000000 "p")
             split = splitNixPath PosixHost ("first:" <> entry) == ["first", entry]

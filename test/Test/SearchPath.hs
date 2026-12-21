@@ -128,8 +128,9 @@ testSearchPath = do
       runTestM "a Windows lookup path is the Posix one of NIX_PATH's entries as Windows cuts them, with the nova-pkgs entry last where the policy has defaults" . checked $
         QC.forAll ((,) <$> genSources <*> genPolicy) $ \(sources, policy) ->
           -- The hosts cut NIX_PATH differently, Windows keeping a drive's
-          -- colon, so the Posix side is given the entries Windows cuts it
-          -- into, as configured ones a NIX_PATH would replace.
+          -- colon and the whitespace inside an entry, so the Posix side is
+          -- given the entries Windows cuts it into, as configured ones a
+          -- NIX_PATH would replace.
           let windowsCut variable = sources {lpConfigured = splitNixPath WindowsHost variable, lpVariable = Nothing}
               posixSources = maybe sources windowsCut (lpVariable sources)
            in lookupPathEntries WindowsHost policy sources QC.=== lookupPathEntries PosixHost policy posixSources ++ [novaPkgsEntry | usesDefaultEntries policy],

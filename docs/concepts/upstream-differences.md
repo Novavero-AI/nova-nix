@@ -255,7 +255,8 @@ checked](../architecture/windows.md#how-windows-is-checked)).
   lookup path ends with an entry for it.
 - `NIX_PATH` keeps a drive's colon in its entry, so `nixpkgs=C:\src\nixpkgs`
   is one entry, where upstream cuts every colon that does not follow a URL's
-  scheme or `flake:`.
+  scheme or `flake:`. An entry keeps the whitespace inside it too, where
+  upstream cuts every entry at whitespace.
 - `nix.conf` is `%ProgramData%\nix\nix.conf` and `%APPDATA%\nix\nix.conf`, and
   the daemon listens on the named pipe `\\.\pipe\nova-nix-daemon`.
 
