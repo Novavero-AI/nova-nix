@@ -38,6 +38,10 @@ import Test.Builder
     deepTreeChildFlag,
     environmentChild,
     environmentChildFlag,
+    heldHandlesChild,
+    heldHandlesChildFlag,
+    heldHandlesParent,
+    heldHandlesParentFlag,
     lingeringChild,
     lingeringChildFlag,
     sandboxBuildChild,
@@ -524,6 +528,8 @@ main = do
     [flag] | flag == arenaCycleChildFlag -> arenaCycleChild
     [flag] | flag == builderJobChildFlag -> builderJobChild
     flag : rest | flag == lingeringChildFlag -> lingeringChild rest
+    [flag] | flag == heldHandlesChildFlag -> heldHandlesChild
+    [flag] | flag == heldHandlesParentFlag -> heldHandlesParent
     [flag] | flag == sessionChildFlag -> sessionChild
     [flag, record] | flag == environmentChildFlag -> environmentChild record
     [flag] | flag == idleProgramFlag -> idleProgram

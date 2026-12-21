@@ -39,6 +39,10 @@ module Test.Builder
     builderJobChild,
     lingeringChildFlag,
     lingeringChild,
+    heldHandlesChildFlag,
+    heldHandlesChild,
+    heldHandlesParentFlag,
+    heldHandlesParent,
     testBuilderStartIO,
     sessionChildFlag,
     sessionChild,
@@ -281,6 +285,7 @@ import Nix.Builder.Buildenv
     runBuiltinBuildenv,
   )
 import qualified Nix.Builder.Cores as Cores
+import Nix.Builder.Job (reapJob, withJobEnd)
 import Nix.Builder.Log
   ( emptyPendingLine,
     endBuildLog,
@@ -4994,6 +4999,80 @@ foreign import ccall unsafe "nova_test_start_holding_nothing"
 foreign import ccall unsafe "nova_test_process_running"
   c_job_process_running :: CULong -> IO CInt
 
+-- | A handle of the process with the id given, to wait on, or the Win32
+-- error of opening it ("nn_test_sandbox_windows.c").
+watchProcess :: CULong -> IO (Either CULong (Ptr ()))
+watchProcess pid = alloca $ \processOut -> do
+  code <- c_process_watch pid processOut
+  if code == 0 then Right <$> peek processOut else pure (Left code)
+
+foreign import ccall unsafe "nova_test_process_watch"
+  c_process_watch :: CULong -> Ptr (Ptr ()) -> IO CULong
+
+-- | Whether the process a handle names has exited: 1 when it has, 0 when
+-- it has not, -1 when it cannot be told ("nn_test_sandbox_windows.c").
+foreign import ccall unsafe "nova_test_process_exited"
+  c_process_exited :: Ptr () -> IO CInt
+
+foreign import ccall unsafe "nova_test_close_handle"
+  c_close_test_handle :: Ptr () -> IO CULong
+
+-- | The flag that makes the test binary hold 'heldHandleCount' handles and
+-- 'heldMemoryBytes' of memory, then say @ready@ on its standard output and
+-- wait a minute.
+heldHandlesChildFlag :: String
+heldHandlesChildFlag = "--held-handles-child"
+
+-- | How many handles the child 'heldHandlesChildFlag' names holds: enough
+-- that closing them as it exits takes it hundreds of milliseconds, and well
+-- short of the sixteen million a process may hold.
+heldHandleCount :: CULong
+heldHandleCount = 4000000
+
+-- | How much memory the child 'heldHandlesChildFlag' names commits and
+-- writes each page of: enough that taking its address space down as it
+-- exits takes it hundreds of milliseconds too, and within what a CI runner
+-- holds.
+heldMemoryBytes :: CSize
+heldMemoryBytes = 1024 * 1024 * 1024
+
+-- | Hold 'heldHandleCount' handles and 'heldMemoryBytes' of memory, say
+-- @ready@, and wait to be ended.
+heldHandlesChild :: IO ()
+heldHandlesChild = do
+  handles <- alloca $ \heldOut -> c_hold_handles heldHandleCount heldOut
+  memory <- c_hold_memory heldMemoryBytes
+  unless (handles == 0 && memory == 0) exitFailure
+  BS8.putStrLn "ready" *> hFlush stdout
+  threadDelay (60 * 1000000)
+
+-- | The flag that makes the test binary start 'heldHandlesChildFlag''s
+-- process, in its own job as any process it starts is, wait until it
+-- holds its handles, write its id on its standard output, and exit.
+heldHandlesParentFlag :: String
+heldHandlesParentFlag = "--held-handles-parent"
+
+-- | Start the process that holds handles, and leave it once it does.
+heldHandlesParent :: IO ()
+heldHandlesParent = do
+  self <- getExecutablePath
+  (_, fromChild, _, child) <- Proc.createProcess (Proc.proc self [heldHandlesChildFlag]) {Proc.std_out = Proc.CreatePipe}
+  ready <- traverse BS8.hGetLine fromChild
+  unless (ready == Just "ready") exitFailure
+  Proc.getPid child >>= maybe exitFailure (\pid -> BS8.putStrLn (BS8.pack (show pid)) *> hFlush stdout)
+
+-- | Have this process hold more handles, each a copy of one of an event,
+-- writing how many it holds: 0, or the Win32 error of the call that failed
+-- ("nn_test_sandbox_windows.c").
+foreign import ccall safe "nova_test_hold_handles"
+  c_hold_handles :: CULong -> Ptr CULong -> IO CULong
+
+-- | Have this process commit memory, writing each page, which it never
+-- frees: 0, or the Win32 error of the call that failed
+-- ("nn_test_sandbox_windows.c").
+foreign import ccall safe "nova_test_hold_memory"
+  c_hold_memory :: CSize -> IO CULong
+
 -- | Start ls on @\/dev\/fd@ as a builder whose kernel refuses close_range,
 -- writing its listing to the file named, from a child of this process
 -- that holds descriptors past its soft limit on open files: 1 once ls has
@@ -5063,7 +5142,27 @@ testBuilderJobIO = do
           -- returned before they had ended would take its outputs and its
           -- build directory away from under them.
           runTestM "a builder stopped for timeout while it writes is not taken for stopped until its job has no process left" $
-            lingered store 'w' [lingerWriting] (failedText ("timed out after " <> T.pack (show lingerTimeout) <> " seconds") 101)
+            lingered store 'w' [lingerWriting] (failedText ("timed out after " <> T.pack (show lingerTimeout) <> " seconds") 101),
+          -- A process leaves its job's count of processes while its exit
+          -- is under way, and closes the handles it holds and gives back
+          -- its memory before its own handle is signalled: the one the
+          -- job's first process leaves holds millions of handles and a
+          -- gibibyte written, so its exit goes on for hundreds of
+          -- milliseconds whichever of those comes after the count is 0,
+          -- while the first process's own handle, which the process
+          -- library's wait ends on, was signalled long before.
+          runTestM "the end of a builder's job returns only once each process of the job has exited, however long its exit takes" $ do
+            program <- getExecutablePath
+            Proc.withCreateProcess (Proc.proc program [heldHandlesParentFlag]) {Proc.std_out = Proc.CreatePipe, Proc.use_process_jobs = True} $ \_ fromParent _ parent -> do
+              named <- traverse BS8.hGetLine fromParent
+              -- The test's own handle of the process left, opened before
+              -- the end, says it has exited, whatever has become of its ID.
+              bracket (traverse (watchProcess . fromInteger) (named >>= readMaybe . BS8.unpack)) (traverse_ (traverse_ c_close_test_handle)) $ \watched -> do
+                _ <- withJobEnd parent reapJob
+                exited <- traverse (traverse c_process_exited) watched
+                pure $
+                  assertEqual "the process the first one left, opened" True (maybe False isRight watched)
+                    `andThen` assertEqual "the process the first one left, exited as the end returned" (Just (Right 1)) exited
         ]
   where
     lingeredOut letter = StorePath (T.replicate 31 "j" <> T.singleton letter) "builder-job"

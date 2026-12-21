@@ -157,7 +157,7 @@ module Nix.Builder
 where
 
 import Control.Exception (IOException, bracket, bracket_, displayException, finally, onException, try, uninterruptibleMask_)
-import Control.Monad (filterM, guard, unless, void, when, (<=<))
+import Control.Monad (filterM, guard, unless, when, (<=<))
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.State.Strict (StateT)
@@ -187,7 +187,7 @@ import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), 
 import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), ProcessPrivilege (CanStartAsAccount), buGid, buUid, buildUserSid, buildUserSlot, endSlotLogon, fixedOutputUsers, giveBuildDirToBuildUser, giveToBuildUser, handOverSlot, invokingUserIds, killBuildUser, openStoreToBuildUsers, processPrivilege, quarantineSlot, runAsBuildUser, runAsInvoker, signalDescription, withBuildUser, worldWritableAncestor, worldWritableMessage)
 import Nix.Builder.Buildenv (buildenvLabel, builtinBuildenvBuilder, runBuiltinBuildenv)
 import Nix.Builder.Fetchzip (attrIsTrue, builtinFetchzipBuilder, rootFor, rootedTree, unpackFailure)
-import Nix.Builder.Job (awaitBuilderExit, dieOnUnhandledException, reapJob)
+import Nix.Builder.Job (awaitBuilderExit, dieOnUnhandledException, endJob, reapJob, withJobEnd)
 import Nix.Builder.Log (BuilderEnd (..), childErrorStatus, defaultLogLines, errorOutput, execFailureOutput, logOutput, messageArgument, openLogPipe, streamBuildLog, withLogTail)
 import Nix.Builder.Protection (NewPrivileges (..), Protections (..), SyscallFilter (..), hostPersonalityFor)
 import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network (..), NetworkNamespace (..), PastaHost (..), PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), SetupStage (..), TunDevice (..), Unavailability (..), WindowsPlan (..), backendFallback, buildNetwork, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, networkNamespace, renderDarwinPlan, renderPlan, renderWindowsPlan, resolvConfPath, rootRefusal, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, slotBuildRefusal, stopsBuilder, unavailableMessage, windowsHelperOutcome)
@@ -2847,14 +2847,23 @@ runBuilder logger limits invocation = do
         -- exited, a wait the limits hold too; then its job is ended, so
         -- whatever it left running ends, as 'runAsInvoker' kills the
         -- builder's process group once its log has ended, and the build
-        -- unwinds only once the job holds no process, however it ended:
-        -- ending a job only starts its processes' end.
-        ( do
-            logged <- streamBuildLog limits (Proc.terminateProcess process) (AwaitedBy (awaitBuilderExit process)) fromBuilder logger
-            exitCode <- reapJob process
-            pure (either BuilderTimedOut (const (BuilderExited exitCode)) logged)
+        -- unwinds only once every process of the job has exited, however
+        -- it ended: ending a job only starts its processes' end.  A limit
+        -- ends the job through the same end, which learns the job's
+        -- processes before it ends them.  A build that unwinds for an
+        -- exception waits for them too, but a second exception, as a
+        -- second interrupt, ends that wait: a process whose exit is held
+        -- up, by a write to a file system that no longer answers, would
+        -- otherwise hold the interrupted build for as long, and it has
+        -- been ended all the same.  What the end itself failed at does not
+        -- take the place of the exception the build unwinds for.
+        withJobEnd process $ \job ->
+          ( do
+              logged <- streamBuildLog limits (endJob job) (AwaitedBy (awaitBuilderExit process)) fromBuilder logger
+              exitCode <- reapJob job
+              pure (either BuilderTimedOut (const (BuilderExited exitCode)) logged)
           )
-          `onException` uninterruptibleMask_ (Proc.terminateProcess process *> void (reapJob process))
+            `onException` (try (reapJob job) :: IO (Either IOException ExitCode))
   pure (limitedExit ended)
 
 -- | A builder's string as exec takes it, a C string: its text up to the
