@@ -28,15 +28,16 @@ fi
 # path in one output is the same absolute path in the other.
 # nova-nix's store under it holds read-only trees, so the cleanup makes it
 # writable before removing it, and a directory a section left unsearchable
-# searchable first.  What checkValue's evaluators print on stderr is kept
-# apart, outside the tree.  A section that runs a nova-nix daemon names its
-# process in daemonPid while it runs, and one that runs a server in
-# serverPid, so each stops with the script.
+# searchable and one it left unreadable readable first.  What checkValue's
+# evaluators print on stderr is kept apart, outside the tree.  A section
+# that runs a nova-nix daemon names its process in daemonPid while it
+# runs, and one that runs a server in serverPid, so each stops with the
+# script.
 fixture=$(mktemp -d)
 streams=$(mktemp -d)
 daemonPid=""
 serverPid=""
-trap '[ -z "$daemonPid" ] || kill "$daemonPid" 2>/dev/null; [ -z "$serverPid" ] || kill "$serverPid" 2>/dev/null; chmod u+x "$fixture/locked" 2>/dev/null; chmod -R u+w "$fixture" 2>/dev/null; rm -rf "$fixture" "$streams"' EXIT
+trap '[ -z "$daemonPid" ] || kill "$daemonPid" 2>/dev/null; [ -z "$serverPid" ] || kill "$serverPid" 2>/dev/null; chmod u+x "$fixture/locked" 2>/dev/null; chmod u+r "$fixture/unreadable" 2>/dev/null; chmod -R u+w "$fixture" 2>/dev/null; rm -rf "$fixture" "$streams"' EXIT
 mkdir -p "$fixture/sub"
 printf 'outer\n' >"$fixture/data.txt"
 printf 'inner\n' >"$fixture/sub/data.txt"
@@ -172,6 +173,31 @@ checkValue() {
     printf '          upstream stderr  %s\n' "$(cat "$streams/upstream")"
     printf '          nova-nix stderr  %s\n' "$(cat "$streams/nova")"
   }
+}
+
+# checkValue for a row where each evaluator must also print one line that
+# starts `error (ignored): `, as upstream reports a temporary it cannot
+# remove; what follows on that line is not compared.
+checkIgnoredOnce() {
+  label=$1
+  expr=$2
+  checked=$((checked + 1))
+  upstream=$(cd "$fixture" && nix-instantiate --eval -I "nix=$repoRoot/data/nix" -E "$expr" 2>"$streams/upstream")
+  upstreamStatus=$?
+  nova=$(cd "$fixture" && "$novaBin" eval ${novaStore:+--store "$novaStore"} -I "nix=$repoRoot/data/nix" --expr "$expr" 2>"$streams/nova")
+  novaStatus=$?
+  if [ "$upstreamStatus" -eq 0 ] && [ "$novaStatus" -eq 0 ] && [ "$upstream" = "$nova" ] &&
+    [ "$(grep -c '^error (ignored): ' "$streams/upstream")" = 1 ] && [ "$(grep -c '^error (ignored): ' "$streams/nova")" = 1 ]; then
+    printf '  ok    %s\n' "$label"
+  else
+    failures=$((failures + 1))
+    printf '  DIFF  %s\n' "$label"
+    printf '          expression  %s\n' "$expr"
+    printf '          upstream    (exit %s) %s\n' "$upstreamStatus" "$upstream"
+    printf '          nova-nix    (exit %s) %s\n' "$novaStatus" "$nova"
+    printf '          upstream stderr  %s\n' "$(cat "$streams/upstream")"
+    printf '          nova-nix stderr  %s\n' "$(cat "$streams/nova")"
+  fi
 }
 
 # The bytes both evaluators write on stdout for an expression, compared
@@ -3706,6 +3732,28 @@ fi
 if upstreamAtLeast 2.36.0; then
   withNovaStore checkValue "entries bzip2 and xz compress, whose sizes follow their data" "$(zipOf trailing.zip.gz)"
   withNovaStore checkValue "an entry zstd compresses, whose sizes follow its data" "$(zipOf trailing-zstd.zip.gz)"
+fi
+echo
+
+echo "== a temporary a fetch cannot remove =="
+# With TMPDIR a directory the evaluator may make a directory in but not
+# read, a temporary made there cannot be removed, as its removal opens
+# TMPDIR.  Upstream downloads a zip a .zip URL names to a temporary file
+# there, reports the failure to remove it
+# as an error it ignores, and goes on; nova-nix unpacks the zip in a
+# scratch directory there and must do the same.  The zip's URL is one no
+# other row fetches, so neither side answers it from what it remembers.
+# Root reads the directory all the same, so nothing is compared under it.
+# The directory is readable again, and gone, after the section.
+if [ "$(id -u)" -ne 0 ]; then
+  unreadable="$fixture/unreadable"
+  mkdir "$unreadable"
+  cp "$zips/plain.zip" "$zips/unremoved.zip"
+  chmod u-r "$unreadable"
+  TMPDIR="$unreadable" withNovaStore checkIgnoredOnce "a zip whose temporary cannot be removed" "$(zipOf unremoved.zip)"
+  chmod u+r "$unreadable"
+  chmod -R u+w "$unreadable"
+  rm -rf "$unreadable"
 fi
 echo
 
