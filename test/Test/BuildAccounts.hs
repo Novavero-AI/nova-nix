@@ -13,21 +13,16 @@
 -- that crosses a junction, offers the calls of that walk names that are
 -- no one name of a directory, makes directories by name, and hands a store
 -- to the service where a name it is to make is taken or a directory it finds
--- is another account's ('buildAccountsWalk'), and reads and writes
--- the COM limits' values in a key of its own, never the machine's
--- ('buildAccountsComKey').
+-- is another account's ('buildAccountsWalk').
 module Test.BuildAccounts
   ( testBuildAccounts,
     buildAccountsLogonFlag,
     buildAccountsLogon,
     buildAccountsWalkFlag,
     buildAccountsWalk,
-    buildAccountsComKeyFlag,
-    buildAccountsComKey,
   )
 where
 
-import Control.Monad (foldM)
 import Control.Monad.State.Strict (State, execState, get, modify', runState)
 import qualified Data.ByteString as BS
 import Data.Either (fromLeft, fromRight, isLeft, isRight)
@@ -134,18 +129,6 @@ import Nix.Daemon.BuildAccounts
     uninstallStoreDirectory,
     windowsBuildRefusal,
   )
-import Nix.Daemon.ComLimit
-  ( ComLimit (..),
-    EntryPlace (..),
-    LimitValue (..),
-    Removal (..),
-    allComLimits,
-    denyEffective,
-    limitPlace,
-    oleKeyName,
-    policyKeyName,
-    undeny,
-  )
 import Nix.Daemon.NetworkRule
   ( ContainerFault (..),
     FilterRole (..),
@@ -201,7 +184,6 @@ import System.Exit (exitFailure)
 import System.FilePath ((</>))
 import System.IO.Error (doesNotExistErrorType, mkIOError)
 import qualified System.Info as Info
-import Test.ComLimit (bareLimit, limitBytesGen, shadowedLimit)
 import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 #if defined(mingw32_HOST_OS)
@@ -211,14 +193,12 @@ import Data.Bits ((.|.))
 import Data.Char (toLower)
 import Data.List (isInfixOf)
 import qualified Nix.Daemon.BuildAccounts as Accounts
-import Nix.Daemon.ComLimit (MachineKey (..), limitValueName)
 import DirDacl (Dacl, entryDacl, entryOwner, processUserSid)
 import Nix.Daemon.ServiceInstall (describeInstall)
 import Nix.Daemon.ServiceInstall.Internal (InstallPlan (..), ServiceState (..))
 import Nix.Store.Access (DirAccess (..), GiveBack (..), Given (..), GivenKind (..), Handed (..), HandoverDirection (..), HandoverPlan, RootListing (..), checkHandover, checkHandoverAfterRemoving, checkHandoverGivingBack, daclProtected, handStore, longStorePath, madeDirectorySddl, parseSecurityDescriptor, planGivenBack, planMaking, planNodes, storeRootListing)
 import Nix.Builder.BuildUser (userPoolDir)
 import Nix.Builder.Quarantine (quarantineSuffix)
-import Test.ComLimit (descriptorHeaderBytes, overreachingLimit)
 import Foreign.C.String (CString, CWString, withCWString)
 import Foreign.C.Types (CInt (..), CULong (..))
 import Foreign.Marshal.Alloc (alloca, allocaBytes)
@@ -643,8 +623,6 @@ emptySurvey =
     { svDomain = NotDomainController,
       svPools = Map.empty,
       svFaults = Map.empty,
-      svComLimits = Map.fromList [(limit, LimitBytes (bareLimit limit)) | limit <- allComLimits],
-      svComPolicy = Set.empty,
       svFile = FileAbsent,
       svStaged = Nothing,
       svConfig = ConfigUnplaced,
@@ -674,8 +652,6 @@ installedPools pools =
     { svDomain = NotDomainController,
       svPools = Map.fromList [(pool, installedPool pool numbers) | (pool, numbers) <- pools],
       svFaults = Map.empty,
-      svComLimits = Map.fromList [(limit, LimitBytes (installedLimitFor (map fst pools) limit)) | limit <- allComLimits],
-      svComPolicy = Set.empty,
       svFile = FilePresent (Right (concat [oldEntriesIn pool numbers | (pool, numbers) <- pools])),
       svStaged = Nothing,
       svConfig = ConfigUnplaced,
@@ -731,31 +707,6 @@ withDenied denied = onPool OrdinaryPool (\surveyed -> surveyed {psDenied = Map.f
 withoutOurs :: AccountPool -> Survey -> Survey
 withoutOurs pool = onPool pool (\surveyed -> noPool {psAccounts = Map.filter (not . isOwnAccount) (psAccounts surveyed)})
 
--- | The value a COM limit has where an install wrote it on a machine whose
--- limit was 'bareLimit': that value with the entry that denies the group
--- ahead of the entries that allow.
-installedLimit :: ComLimit -> BS.ByteString
-installedLimit = installedLimitFor [OrdinaryPool]
-
--- | The same where an install wrote it for each of these pools' groups.
-installedLimitFor :: [AccountPool] -> ComLimit -> BS.ByteString
-installedLimitFor pools limit = foldl' put (bareLimit limit) pools
-  where
-    put value pool = fromRight value (denyEffective limit (groupSidOf pool) (LimitBytes value))
-
--- | What the registry holds for a COM limit in a survey.
-limitOf :: ComLimit -> Survey -> LimitValue
-limitOf limit = Map.findWithDefault LimitAbsent limit . svComLimits
-
--- | A survey with a COM limit holding a value; an absent one is not
--- named.
-withLimit :: ComLimit -> LimitValue -> Survey -> Survey
-withLimit limit value survey = survey {svComLimits = update (svComLimits survey)}
-  where
-    update = case value of
-      LimitAbsent -> Map.delete limit
-      _ -> Map.insert limit value
-
 -- | Whether the state is a file that is there and holds no password file.
 unreadableFile :: Either Text FileState -> Bool
 unreadableFile state = case state of
@@ -810,7 +761,6 @@ freshPoolSteps :: AccountPool -> Int -> [Step]
 freshPoolSteps pool count =
   [MakeGroup pool, GrantRights pool allRights]
     <> [AddDeny pool target Nothing | target <- allDenyTargets]
-    <> [AddComDeny pool limit EntryMissing | limit <- allComLimits]
     <> [AddNetworkRule wholeAddition | pool == OrdinaryPool]
     <> [MakeAccount slot (newPasswordOf slot) | number <- [1 .. count], let slot = Slot pool number]
 
@@ -839,13 +789,12 @@ resetSteps :: Int -> [Step]
 resetSteps count = [stageStep count] <> map resetStep [1 .. count] <> [replaceOver [1 .. count]]
 
 -- | The actions that remove a pool where an install finished it with
--- accounts of these numbers: its entries, its COM entries, its accounts, for
--- the ordinary pool the network rule, and its rights.  Its group is deleted
+-- accounts of these numbers: its entries, its accounts, for the ordinary pool
+-- the network rule, and its rights.  Its group is deleted
 -- or kept by what the uninstall does to the groups.
 poolRemovals :: AccountPool -> [Int] -> [Action]
 poolRemovals pool numbers =
   map (RemoveDeny pool sid) allDenyTargets
-    <> map (RemoveComDeny pool sid) allComLimits
     <> [DeleteAccount slot (accountSidOf slot) | number <- numbers, let slot = Slot pool number]
     <> [networkRemoval | pool == OrdinaryPool]
     <> [RevokeAllRights pool sid]
@@ -1121,8 +1070,7 @@ planTests =
        in assertEqual "both pools" (Right steps) (installPlan passwordFile (passwordsForPools pools) emptySurvey)
             `andThen` assertEqual "the accounts made in each" (Map.fromList pools) (accountCount steps)
             `andThen` assertEqual "the one file holds every account" [["nixbld1", "nixbld2", "nixfod1"]] [[slotName slot | (slot, _) <- entries] | StagePasswordFile _ entries <- steps]
-            `andThen` assertEqual "each pool has a group of its own" [OrdinaryPool, FixedOutputPool] [pool | MakeGroup pool <- steps]
-            `andThen` assertEqual "and entries of its own, in each COM limit" [(OrdinaryPool, LaunchLimit), (OrdinaryPool, AccessLimit), (FixedOutputPool, LaunchLimit), (FixedOutputPool, AccessLimit)] [(pool, limit) | AddComDeny pool limit _ <- steps],
+            `andThen` assertEqual "each pool has a group of its own" [OrdinaryPool, FixedOutputPool] [pool | MakeGroup pool <- steps],
     runTest "an install of both pools over a machine with both sets each pool's passwords again, drops what is above its count, and makes what it lacks, and leaves the other pool's accounts alone" $
       let pools = [(OrdinaryPool, 1), (FixedOutputPool, 2)]
           fixedTwo = fixedOutputSlot 2
@@ -1162,34 +1110,6 @@ planTests =
     runTest "an install grants only the rights the group lacks, and denies only the directories that have no entry" $
       let partial = withDenied [(DriveRoot, DenyEffective), (WindowsTemp, DenyEffective)] (withRights [BatchLogon] (installedSurvey [1]))
        in assertEqual "the rest" (Right [stageStep 1, GrantRights OrdinaryPool [DenyInteractiveLogon, DenyNetworkLogon, DenyRemoteInteractiveLogon, DenyServiceLogon], AddDeny OrdinaryPool ProgramData Nothing, AddDeny OrdinaryPool PublicFolder Nothing, resetStep 1, replaceOver [1]]) (installPlan passwordFile (passwordsFor 1) partial),
-    runTest "an install denies the group in each COM limit that does not have the entry in effect, and says where the limit had it" $
-      let limitsAre launch access = (installedSurvey [1]) {svComLimits = Map.fromList [(LaunchLimit, launch), (AccessLimit, access)]}
-          bare limit = LimitBytes (bareLimit limit)
-          later limit = LimitBytes (shadowedLimit limit groupSid)
-          comSteps survey = [step | step@(AddComDeny {}) <- fromRight [] (installPlan passwordFile (passwordsFor 1) survey)]
-          missing = [AddComDeny OrdinaryPool LaunchLimit EntryMissing, AddComDeny OrdinaryPool AccessLimit EntryMissing]
-          -- Both limits hold the entry of the group an install made before.
-          oldEntries = svComLimits (installedSurvey [1])
-          gone = emptySurvey {svComLimits = oldEntries}
-          remade = withGroup (Group foreignSid groupComment) emptySurvey {svComLimits = oldEntries}
-       in assertEqual "values without the entry" missing (comSteps (limitsAre (bare LaunchLimit) (bare AccessLimit)))
-            `andThen` assertEqual "the entry after an entry that allows" [AddComDeny OrdinaryPool LaunchLimit EntryShadowed] (comSteps (limitsAre (later LaunchLimit) (LimitBytes (installedLimit AccessLimit))))
-            `andThen` assertEqual "the entry in effect in both" [] (comSteps (installedSurvey [1]))
-            `andThen` assertEqual "an entry on the SID of a group that is gone is not the group's" missing (comSteps gone)
-            `andThen` assertEqual "an entry on the SID a group had before it was made again is not the group's" missing (comSteps remade),
-    runTest "an install is refused where Group Policy sets a COM limit, a limit is absent or a limit cannot take the entry, and plans nothing" $
-      let refusals survey = refusalsOf (installPlan passwordFile (passwordsFor 1) survey)
-          policy = emptySurvey {svComPolicy = Set.fromList [AccessLimit]}
-          other = emptySurvey {svComLimits = Map.fromList [(LaunchLimit, LimitOtherType 1)]}
-          garbage = emptySurvey {svComLimits = Map.fromList [(AccessLimit, LimitBytes BS.empty)]}
-          absent = withLimit LaunchLimit LimitAbsent emptySurvey
-       in assertEqual "the policy, named" True (mentions ("Group Policy sets MachineAccessRestriction in " <> policyKeyName) (refusals policy))
-            `andThen` assertEqual "the policy's way out is to remove it, and no entry by hand stands in for it" True (mentions "remove the policy setting" (refusals policy) && not (mentions "by hand" (refusals policy)))
-            `andThen` assertEqual "only the limit it sets" False (mentions "MachineLaunchRestriction" (refusals policy))
-            `andThen` assertEqual "another type" True (mentions ("MachineLaunchRestriction in " <> oleKeyName <> " is not a binary value") (refusals other))
-            `andThen` assertEqual "bytes that are no descriptor" True (mentions "MachineAccessRestriction in " (refusals garbage) && mentions "is shorter than a security descriptor's header" (refusals garbage))
-            `andThen` assertEqual "a value that is absent, named" True (mentions ("MachineLaunchRestriction in " <> oleKeyName <> " is absent") (refusals absent))
-            `andThen` assertEqual "nothing is planned" [True, True, True, True] (map (isLeft . installPlan passwordFile (passwordsFor 1)) [policy, other, garbage, absent]),
     runTest "a group that nova-nix did not make is refused, naming the comment that marks its own" $
       let refusals = refusalsOf (installPlan passwordFile (passwordsFor 2) (withGroup (Group foreignSid "made by hand") emptySurvey))
        in assertEqual "one" 1 (length refusals)
@@ -1293,8 +1213,7 @@ planTests =
                     QC.=== withoutOurs
                       OrdinaryPool
                       survey
-                        { svComLimits = Map.mapWithKey (withoutEntries [groupSid]) (svComLimits survey),
-                          svFile = FileAbsent,
+                        { svFile = FileAbsent,
                           svStaged = Nothing,
                           svNetwork = Right emptyRule,
                           svService = Set.empty,
@@ -1323,8 +1242,7 @@ planTests =
                       ( withoutOurs
                           OrdinaryPool
                           survey
-                            { svComLimits = Map.mapWithKey (withoutEntries [groupSid, fixedOutputGroupSid]) (svComLimits survey),
-                              svFile = FileAbsent,
+                            { svFile = FileAbsent,
                               svStaged = Nothing,
                               svNetwork = Right emptyRule,
                               svService = Set.empty,
@@ -1467,7 +1385,7 @@ planTests =
             `andThen` assertEqual "a reason given twice is said once" 1 (length (refusalsFor (serving ["the same", "the same"])))
             `andThen` assertEqual "none are none" [] (refusalsFor (serving [])),
     runTest "an uninstall removes the file, hands the store back, and removes the entries, the accounts that are nova-nix's, the network rule and every right of the group, and then the group, each by the SID the survey found, in that order" $
-      assertEqual "all of it" (Right (revoked (uninstallNamed [DeletePasswordFile storedPasswordFile] (map (RemoveDeny OrdinaryPool groupSid) allDenyTargets <> map (RemoveComDeny OrdinaryPool groupSid) allComLimits <> [DeleteAccount (ordinarySlot 1) (accountSid 1), DeleteAccount (ordinarySlot 2) (accountSid 2), networkRemoval, RevokeAllRights OrdinaryPool groupSid]) [OrdinaryPool]))) (uninstalling (installedSurvey [1, 2]))
+      assertEqual "all of it" (Right (revoked (uninstallNamed [DeletePasswordFile storedPasswordFile] (map (RemoveDeny OrdinaryPool groupSid) allDenyTargets <> [DeleteAccount (ordinarySlot 1) (accountSid 1), DeleteAccount (ordinarySlot 2) (accountSid 2), networkRemoval, RevokeAllRights OrdinaryPool groupSid]) [OrdinaryPool]))) (uninstalling (installedSurvey [1, 2]))
         `andThen` assertEqual "a machine with none of it, whose store is handed back" (Right (uninstallNamed [] [] [])) (uninstalling emptySurvey)
         `andThen` assertEqual "no store is named, so no file and no hand back, and the group is kept" (Right (revoked (uninstallKept (poolRemovals OrdinaryPool [1]) [OrdinaryPool]))) (uninstallPlan (installedSurvey [1]))
         `andThen` assertEqual "a directory in the file's place is no file of ours" (Right (uninstallNamed [] [RevokeAllRights OrdinaryPool groupSid] [OrdinaryPool])) (uninstalling ((withGroup ownGroup emptySurvey) {svFile = FileBlocked FileIsDirectory}))
@@ -1475,7 +1393,7 @@ planTests =
         `andThen` assertEqual "a file that cannot be opened is tried" (Right (uninstallNamed [DeletePasswordFile storedPasswordFile] [RevokeAllRights OrdinaryPool groupSid] [OrdinaryPool])) (uninstalling ((withGroup ownGroup emptySurvey) {svFile = FileBlocked (FileNotOpenable 5)}))
         `andThen` assertEqual "the rights are all of the group's, whichever of ours it holds, since a right of another's would be left on a deleted SID" (Right (uninstallNamed [] [RevokeAllRights OrdinaryPool groupSid] [OrdinaryPool])) (uninstalling (withRights [BatchLogon] (withGroup ownGroup emptySurvey)))
         `andThen` assertEqual "even where it holds none of ours" (Right (uninstallNamed [] [RevokeAllRights OrdinaryPool groupSid] [OrdinaryPool])) (uninstalling (withGroup ownGroup emptySurvey)),
-    runTest "an uninstall of both pools removes the file, hands the store back for both groups, then removes each pool's entries, COM entries, accounts and rights, the ordinary pool's first, and deletes both groups, each by the SID the survey found" $
+    runTest "an uninstall of both pools removes the file, hands the store back for both groups, then removes each pool's entries, accounts and rights, the ordinary pool's first, and deletes both groups, each by the SID the survey found" $
       assertEqual "both" (Right (uninstallOf [(OrdinaryPool, [1, 2]), (FixedOutputPool, [1])])) (uninstalling (installedBothSurvey [1, 2] [1]))
         `andThen` assertEqual "where only the fixed-output pool is installed" (Right (uninstallOf [(FixedOutputPool, [1])])) (uninstalling (installedPools [(FixedOutputPool, [1])]))
         `andThen` assertEqual "a pool's group that is not nova-nix's is left, and the other pool is removed" (Right (uninstallOf [(OrdinaryPool, [])])) (uninstalling (onPool FixedOutputPool (\surveyed -> surveyed {psGroup = Group foreignSid "made by hand"}) (installedPools [(OrdinaryPool, [])])))
@@ -1522,11 +1440,7 @@ planTests =
     runTest "what an uninstall says of a group it keeps is the group and why, with the command that takes the entries off and removes it, after what else it passed over" $
       let performed = Identity . const (Right ())
           said = runIdentity (runUninstall performed (const (Identity (Right 0))) (uninstallKept [] allPools))
-          reason = "it holds no descriptor"
-          lookingIn = LeaveComLimit OrdinaryPool LaunchLimit reason
-          withLeftLimit = runIdentity (runUninstall (\change -> Identity (if change == Take lookingIn then Left "in use" else Right ())) (const (Identity (Right 0))) (uninstallKept [lookingIn] [OrdinaryPool]))
        in assertEqual "a group each, in the order of the pools" (Right (AccountsRemoval 0 0 ["keeping the group nixbld: " <> groupKeptReason, "keeping the group nixfod: " <> groupKeptReason])) said
-            `andThen` assertEqual "after a COM limit it could not look in" (Right (AccountsRemoval 0 0 ["looking in MachineLaunchRestriction for the entry that denies the group nixbld: in use", "keeping the group nixbld: " <> groupKeptReason])) withLeftLimit
             `andThen` assertEqual "no store is named" True (T.isInfixOf "no store is named, so the store's directory and the paths registered in it may still have entries for the group" groupKeptReason)
             `andThen` assertEqual "the command that names the store" True (T.isInfixOf "nova-nix daemon uninstall --store DIR hands the store back, takes those entries off, and removes the group" groupKeptReason),
     runTest "an uninstall carries its parts out in order: the files, the store, the pools, and the groups last, and a failure stops it where it is, with the hand back's failure naming the store, and a file that cannot be removed stops it before the store is touched" $
@@ -1649,20 +1563,6 @@ planTests =
             `andThen` assertEqual "the directory once the groups are gone" (Right (StoreAt storeDirectory (Just (storeDirectorySecurity [], False)))) layout
             `andThen` assertEqual "no entry names a group" (Right []) (fmap (\after -> [sid | StoreAt _ (Just found) <- [after], sid <- namedBy found, sid `elem` [groupSid, fixedOutputGroupSid]]) layout)
             `andThen` assertEqual "the next install gives it the layout again" (Right [ResetStoreDirectory storeDirectory]) (fmap (\after -> storeResets (fromRight [] (installPlanFor emptySurvey {svStore = after}))) layout),
-    runTest "an uninstall takes the entry from each COM limit that has it, wherever it is, and from no limit that has none or is another's, and says a limit that holds no descriptor is left" $
-      let survey limits = withGroup ownGroup emptySurvey {svComLimits = Map.fromList limits}
-          later limit = LimitBytes (shadowedLimit limit groupSid)
-          removals limits = fmap uninstallPools (uninstalling (survey limits))
-          unreadableIn limit = fromLeft "" (limitPlace limit (Just groupSid) (LimitBytes BS.empty)) <> "; an entry that denies the group may be in it"
-          unreadable = unreadableIn LaunchLimit
-          unreadableBoth = (installedBothSurvey [] []) {svComLimits = Map.fromList [(limit, LimitBytes BS.empty) | limit <- allComLimits]}
-       in assertEqual "in effect, and after an entry that allows" (Right [RemoveComDeny OrdinaryPool groupSid LaunchLimit, RemoveComDeny OrdinaryPool groupSid AccessLimit, RevokeAllRights OrdinaryPool groupSid]) (removals [(LaunchLimit, LimitBytes (installedLimit LaunchLimit)), (AccessLimit, later AccessLimit)])
-            `andThen` assertEqual "no entry, another type, no descriptor" (Right [RevokeAllRights OrdinaryPool groupSid]) (removals [(LaunchLimit, LimitBytes (bareLimit LaunchLimit)), (AccessLimit, LimitOtherType 1)])
-            `andThen` assertEqual "bytes that are no descriptor may hold the entry, so the limit is left and said to be" (Right [LeaveComLimit OrdinaryPool LaunchLimit unreadable, RevokeAllRights OrdinaryPool groupSid]) (removals [(LaunchLimit, LimitBytes BS.empty)])
-            `andThen` assertEqual "and so is each other limit that holds such bytes, beside one that has the entry" (Right [RemoveComDeny OrdinaryPool groupSid LaunchLimit, LeaveComLimit OrdinaryPool AccessLimit (unreadableIn AccessLimit), RevokeAllRights OrdinaryPool groupSid]) (removals [(LaunchLimit, LimitBytes (installedLimit LaunchLimit)), (AccessLimit, LimitBytes BS.empty)])
-            `andThen` assertEqual "each pool's group is looked for in each such limit, the ordinary pool's first" [(pool, limit) | pool <- [OrdinaryPool, FixedOutputPool], limit <- allComLimits] [(pool, limit) | LeaveComLimit pool limit _ <- plannedPools (uninstallPlan unreadableBoth)]
-            `andThen` assertEqual "a group that is not nova-nix's has no entry of ours" (Right (uninstallNamed [] [] [])) (uninstalling (withGroup (Group foreignSid "made by hand") (survey [(LaunchLimit, LimitBytes (installedLimit LaunchLimit))])))
-            `andThen` assertEqual "a policy that sets one does not stand in the way" (Right [RemoveComDeny OrdinaryPool groupSid LaunchLimit, RevokeAllRights OrdinaryPool groupSid]) (fmap uninstallPools (uninstalling (survey [(LaunchLimit, LimitBytes (installedLimit LaunchLimit))]) {svComPolicy = Set.fromList [LaunchLimit]})),
     runTest "an uninstall removes the new password file an install that stopped left, by the identity it was found with, and only where the store is known" $
       let stale = (installedSurvey [1]) {svStaged = Just (StagedFile stagedIdentity)}
        in assertEqual "first" (Right [DeleteStagedFile storedPasswordFile stagedIdentity, DeletePasswordFile storedPasswordFile]) (fmap (maybe [] handBackFiles . storeOf) (uninstalling stale))
@@ -1768,13 +1668,6 @@ planTests =
           handBackOf files = StoreHandBack storeDirectory files [] [] ()
        in assertEqual "a staged file, a staged link or directory, and the password file" [staged, staged, storedPasswordFile] (handBackRemoved (handBackOf [DeleteStagedFile storedPasswordFile stagedIdentity, DeleteStagedEntry storedPasswordFile, DeletePasswordFile storedPasswordFile]))
             `andThen` assertEqual "a hand back that removes none" [] (handBackRemoved (handBackOf [])),
-    runTest "a look in a COM limit that holds no descriptor to look in is no change, and the note is what the run says of it" $
-      let reason = "the limit holds no descriptor; an entry that denies the group may be in it"
-          looking = Take (LeaveComLimit OrdinaryPool LaunchLimit reason)
-          limited = Uninstall [] [RevokeAllRights OrdinaryPool groupSid, LeaveComLimit OrdinaryPool LaunchLimit reason] (GroupsKept [])
-          described = describeRemoval (const 0) limited
-       in assertEqual "the right is taken, and the look is no change" [describeChange (Take (RevokeAllRights OrdinaryPool groupSid))] (describedChanges described)
-            `andThen` assertEqual "the note is the change and why, as the run says it" [describeChange looking <> ": " <> reason] (describedNotes described),
     runTestM "what an uninstall is described as doing is what the run does, in its order, the hand back of the store after the files, the service's rights and the store's directory, and a group is kept as often as it is described as kept" $
       property $
         QC.forAll ((,) <$> storeDirectoryGen <*> QC.sublistOf allPools) $ \(store, pools) ->
@@ -1839,8 +1732,8 @@ planTests =
           onlyOrdinary = Map.fromList [(OrdinaryPool, groupSid)]
           fixedTwo = fixedOutputSlot 2
        in assertEqual "the fixed-output group's rights" [Reverse (RevokeRights FixedOutputPool fixedOutputGroupSid [BatchLogon])] (stepUndo both Unchanged (GrantRights FixedOutputPool [BatchLogon]))
-            `andThen` assertEqual "the ordinary group is not the fixed-output pool's" [] (stepUndo onlyOrdinary Unchanged (GrantRights FixedOutputPool [BatchLogon]) <> stepUndo onlyOrdinary Denied (AddDeny FixedOutputPool ProgramData Nothing) <> stepUndo onlyOrdinary Denied (AddComDeny FixedOutputPool LaunchLimit EntryMissing))
-            `andThen` assertEqual "its entries" [Reverse (RemoveDeny FixedOutputPool fixedOutputGroupSid ProgramData), Reverse (RemoveComDeny FixedOutputPool fixedOutputGroupSid LaunchLimit)] (stepUndo both Denied (AddDeny FixedOutputPool ProgramData Nothing) <> stepUndo both Denied (AddComDeny FixedOutputPool LaunchLimit EntryMissing))
+            `andThen` assertEqual "the ordinary group is not the fixed-output pool's" [] (stepUndo onlyOrdinary Unchanged (GrantRights FixedOutputPool [BatchLogon]) <> stepUndo onlyOrdinary Denied (AddDeny FixedOutputPool ProgramData Nothing))
+            `andThen` assertEqual "its entries" [Reverse (RemoveDeny FixedOutputPool fixedOutputGroupSid ProgramData)] (stepUndo both Denied (AddDeny FixedOutputPool ProgramData Nothing))
             `andThen` assertEqual "the group it made" [ReverseGroup FixedOutputPool fixedOutputGroupSid] (stepUndo Map.empty (Touched fixedOutputGroupSid) (MakeGroup FixedOutputPool))
             `andThen` assertEqual "an account of the pool" [Reverse (DeleteAccount fixedTwo (accountSidOf fixedTwo))] (stepUndo onlyOrdinary (Touched (accountSidOf fixedTwo)) (MakeAccount fixedTwo (newPasswordOf fixedTwo))),
     runTest "an entry that denies the group is removed by the undo only where this run wrote it" $
@@ -1850,25 +1743,6 @@ planTests =
             `andThen` assertEqual "the list had it in effect" [] (undoOf (Just DenyEffective) Denied)
             `andThen` assertEqual "the step failed, and wrote nothing" [] (undoOf Nothing Unchanged)
             `andThen` assertEqual "the step failed over an entry the list had" [] (undoOf (Just DenyShadowed) Unchanged),
-    runTest "an entry in a COM limit is removed by the undo only where this run wrote it, and a step that fails says what it was doing" $
-      let undoOf before effect = undoStep (Just groupSid) effect (AddComDeny OrdinaryPool LaunchLimit before)
-          steps = [MakeGroup OrdinaryPool, AddComDeny OrdinaryPool LaunchLimit EntryMissing, MakeAccount (ordinarySlot 1) (passwordOf 1)]
-          (result, trace) = runWith Nothing (failingAt (AddComDeny OrdinaryPool LaunchLimit EntryMissing) Unchanged) (const False) steps
-       in assertEqual "written beside the others' entries" [Reverse (RemoveComDeny OrdinaryPool groupSid LaunchLimit)] (undoOf EntryMissing Denied)
-            `andThen` assertEqual "the limit had it after an entry that allows, and the run put it first" [] (undoOf EntryShadowed Denied)
-            `andThen` assertEqual "the limit had it in effect" [] (undoOf EntryEffective Denied)
-            `andThen` assertEqual "the step failed, and wrote nothing" [] (undoOf EntryMissing Unchanged)
-            `andThen` assertEqual "no group, no entry to take away" [] (undoStep Nothing Denied (AddComDeny OrdinaryPool LaunchLimit EntryMissing))
-            `andThen` assertEqual "what it says" (Left "denying the group nixbld every right that MachineLaunchRestriction limits: it broke; the changes made to the build accounts were undone") result
-            `andThen` assertEqual "only the group is undone" (map stepped (take 2 steps) <> [deletedGroup OrdinaryPool groupSid]) trace,
-    runTest "a group is not deleted after the removal of its entry from a COM limit failed, and is said to be left in place" $
-      let steps = freshSteps 1
-          failing = MakeAccount (ordinarySlot 1) (passwordOf 1)
-          entry = RemoveComDeny OrdinaryPool groupSid LaunchLimit
-          (result, trace) = runWith Nothing (failingAt failing Unchanged) (== entry) steps
-          reason = "removing the entry that denies the group nixbld in MachineLaunchRestriction"
-       in assertEqual "what it says" True (T.isInfixOf ("the group nixbld (S-1-5-21-1-2-3-999) was left in place, because " <> reason <> " failed: it broke") (fromLeft "" result))
-            `andThen` assertEqual "it is not deleted, and the other undos are taken" (False, True) (deletedGroup OrdinaryPool groupSid `elem` trace, acted (RemoveComDeny OrdinaryPool groupSid AccessLimit) `elem` trace),
     runTest "a password set again is given back where the file held it, and otherwise kept in the file, and kept there too where it cannot be given back" $
       let known = resetStep 3
           unknown = ResetAccount passwordFile (ordinarySlot 3) (accountSid 3) (passwordOf 3) Nothing
@@ -1892,7 +1766,6 @@ planTests =
       RevokeRights {} -> True
       RevokeAllRights _ _ -> True
       RemoveDeny {} -> True
-      RemoveComDeny {} -> True
       RemoveNetworkRule (Just _) _ -> True
       _ -> False
 
@@ -1935,15 +1808,13 @@ installedGenOf pools = do
   file <- QC.elements [FileAbsent, FilePresent (Right (concat [oldEntriesIn pool numbers | (pool, numbers) <- held]))]
   staged <- QC.elements [Nothing, Just (StagedFile stagedIdentity), Just StagedLinkOrDirectory]
   survey <- foreignGen
-  let ours = [groupSidOf pool | (pool, found) <- zip pools surveyed, psGroup found /= Vacant]
-      ordinaryOurs = or [psGroup found /= Vacant | (OrdinaryPool, found) <- zip pools surveyed]
-  limits <- traverse (\limit -> (,) limit <$> installedLimitGen ours limit) allComLimits
+  let ordinaryOurs = or [psGroup found /= Vacant | (OrdinaryPool, found) <- zip pools surveyed]
   network <- if ordinaryOurs then networkGen else pure emptyRule
   privileges <- QC.sublistOf allServicePrivileges
   granted <- QC.choose (0, otherServiceRights)
   let withPool acc (pool, found) = onPool pool (\others -> found {psAccounts = psAccounts others <> psAccounts found}) acc
       withPools = foldl' withPool survey (zip pools surveyed)
-  pure (withServiceRights privileges granted withPools {svComLimits = Map.fromList limits, svFile = file, svStaged = staged, svNetwork = Right network})
+  pure (withServiceRights privileges granted withPools {svFile = file, svStaged = staged, svNetwork = Right network})
 
 -- | What the engine may hold of the rule where the ordinary pool's group is
 -- nova-nix's and nothing refuses an install: the provider, the sub-layer and
@@ -2000,47 +1871,15 @@ configGen = do
   file <- QC.elements [ConfigAbsent, handMadeFile localSystemSid, administratorFile, exactFile]
   pure (withConfig folder (if folder == ConfigAbsent then ConfigAbsent else file))
 
--- | What a COM limit holds on a machine an install may have been finished
--- on: a value of another's and, for each of nova-nix's groups that is
--- there, that group's entry that denies it ahead of the entries that
--- allow, or none.  Where one group is there, its entry may also be after
--- an entry that allows.
-installedLimitGen :: [Sid] -> ComLimit -> QC.Gen LimitValue
-installedLimitGen ours limit = do
-  base <- plainLimitGen
-  foldM put base ours
-  where
-    shapes = case ours of
-      [_] -> [Bare, Effective, Shadowed]
-      _ -> [Bare, Effective]
-    put value sid = do
-      shape <- QC.elements shapes
-      pure $ case shape of
-        Bare -> value
-        Effective -> either (const value) LimitBytes (denyEffective limit sid value)
-        -- The group's entry after an entry that allows, which leaves it
-        -- without effect.
-        Shadowed -> LimitBytes (shadowedLimit limit sid)
-
--- | How a value holds the entry that denies the group.
-data LimitShape = Bare | Effective | Shadowed
-  deriving (Eq, Show)
-
--- | The value of another's.
-plainLimitGen :: QC.Gen LimitValue
-plainLimitGen = LimitBytes <$> limitBytesGen
-
 -- | A machine with accounts and groups that are other people's, all of
--- them numbered above 'accountRange', and none of what an install makes,
--- whose COM limits hold values of another's.
+-- them numbered above 'accountRange', and none of what an install makes.
 foreignGen :: QC.Gen Survey
 foreignGen = do
   numbers <- QC.sublistOf [accountRange + 1 .. accountRange + foreignRange]
   occupants <- traverse (\number -> (,) number <$> QC.elements [Account (accountSid number) "made by hand", Group (accountSid number) "made by hand"]) numbers
-  limits <- traverse (\limit -> (,) limit <$> plainLimitGen) allComLimits
   privileges <- QC.sublistOf allServicePrivileges
   granted <- QC.choose (0, otherServiceRights)
-  pure (withServiceRights privileges granted (withAccounts occupants emptySurvey) {svComLimits = Map.fromList limits})
+  pure (withServiceRights privileges granted (withAccounts occupants emptySurvey))
 
 -- | A machine with accounts, within the counts the properties use, that
 -- are nova-nix's, someone else's or groups.
@@ -2213,15 +2052,6 @@ applySteps steps survey = foldl' (flip (applyStep staged)) survey steps
   where
     staged = concat [entries | StagePasswordFile _ entries <- steps]
 
--- | A COM limit's value as it is once the entries that deny these groups
--- are taken out, where it holds them.
-withoutEntries :: [Sid] -> ComLimit -> LimitValue -> LimitValue
-withoutEntries sids limit value = foldl' without value sids
-  where
-    without held sid = case undeny limit sid held of
-      Right (ReplaceValue bytes) -> LimitBytes bytes
-      _ -> held
-
 -- | What a step does to a survey of the machine, given the entries the
 -- new password file holds.
 applyStep :: [(Slot, Password)] -> Step -> Survey -> Survey
@@ -2230,7 +2060,6 @@ applyStep staged step survey = case step of
   MakeGroup pool -> onPool pool (\surveyed -> surveyed {psGroup = ownGroupOf pool}) survey
   GrantRights pool rights -> onPool pool (\surveyed -> surveyed {psRights = psRights surveyed <> Set.fromList rights}) survey
   AddDeny pool target _ -> onPool pool (\surveyed -> surveyed {psDenied = Map.insert target DenyEffective (psDenied surveyed)}) survey
-  AddComDeny pool limit _ -> either (const survey) (\bytes -> withLimit limit (LimitBytes bytes) survey) (denyEffective limit (groupSidOf pool) (limitOf limit survey))
   AddNetworkRule _ -> survey {svNetwork = completeRule groupSid driverPrincipals <$ svNetwork survey}
   MakeAccount slot _ -> withAccount slot
   ResetAccount _ slot _ _ _ -> withAccount slot
@@ -2252,10 +2081,6 @@ applyAction action survey = case action of
   RevokeServicePrivileges privileges -> survey {svService = svService survey `Set.difference` Set.fromList privileges, svServiceRights = svServiceRights survey - Set.size (svService survey `Set.intersection` Set.fromList privileges)}
   RevokeServiceRights -> survey {svService = Set.empty, svServiceRights = 0}
   RemoveDeny pool _ target -> onPool pool (\surveyed -> surveyed {psDenied = Map.delete target (psDenied surveyed)}) survey
-  RemoveComDeny _ sid limit -> case undeny limit sid (limitOf limit survey) of
-    Right (ReplaceValue bytes) -> withLimit limit (LimitBytes bytes) survey
-    _ -> survey
-  LeaveComLimit {} -> survey
   RemoveNetworkRule _ parts -> survey {svNetwork = withoutParts parts <$> svNetwork survey}
   DeleteAccount (Slot pool number) sid -> onPool pool (\surveyed -> surveyed {psAccounts = Map.update (\occupant -> if occupantSid occupant == Just sid then Nothing else Just occupant) number (psAccounts surveyed)}) survey
   RestorePassword {} -> survey
@@ -2329,7 +2154,6 @@ effectOf step = case step of
   GrantServicePrivileges _ -> Granted
   GrantRights _ _ -> Unchanged
   AddDeny {} -> Denied
-  AddComDeny {} -> Denied
   AddNetworkRule addition -> RuleMade (raMissing addition)
   MakeConfigFolder _ -> ConfigMade
   ProtectConfigFolder _ -> ConfigProtected oldFolderSecurity
@@ -2412,7 +2236,6 @@ performStep behaviour progress step = do
     needsGroup taken = case taken of
       GrantRights pool _ -> Just pool
       AddDeny pool _ _ -> Just pool
-      AddComDeny pool _ _ -> Just pool
       AddNetworkRule _ -> Just OrdinaryPool
       MakeAccount (Slot pool _) _ -> Just pool
       _ -> Nothing
@@ -2503,7 +2326,6 @@ runTests =
               acted
               ( [DeleteAccount slot (accountSidOf slot) | number <- reverse numbers, let slot = Slot pool number]
                   <> [networkRemoval | pool == OrdinaryPool]
-                  <> map (RemoveComDeny pool (groupSidOf pool)) (reverse allComLimits)
                   <> map (RemoveDeny pool (groupSidOf pool)) (reverse allDenyTargets)
                   <> [RevokeRights pool (groupSidOf pool) allRights]
               )
@@ -2589,7 +2411,7 @@ runTests =
           taken = map stepped (takeWhile (/= failing) steps <> [failing])
           entry = RemoveDeny OrdinaryPool groupSid ProgramData
           rights = RevokeRights OrdinaryPool groupSid allRights
-          undone = [networkRemoval, RemoveComDeny OrdinaryPool groupSid AccessLimit, RemoveComDeny OrdinaryPool groupSid LaunchLimit, RemoveDeny OrdinaryPool groupSid WindowsTemp, RemoveDeny OrdinaryPool groupSid PublicFolder, entry, RemoveDeny OrdinaryPool groupSid DriveRoot, rights, DeleteStagedFile passwordFile stagedIdentity]
+          undone = [networkRemoval, RemoveDeny OrdinaryPool groupSid WindowsTemp, RemoveDeny OrdinaryPool groupSid PublicFolder, entry, RemoveDeny OrdinaryPool groupSid DriveRoot, rights, DeleteStagedFile passwordFile stagedIdentity]
           entryReason = "removing the entry that denies the group nixbld creating in the ProgramData folder"
           rightsReason = "taking the rights SeBatchLogonRight, SeDenyInteractiveLogonRight, SeDenyNetworkLogonRight, SeDenyRemoteInteractiveLogonRight, SeDenyServiceLogonRight from the group nixbld"
           leftInPlace reason = "the group nixbld (S-1-5-21-1-2-3-999) was left in place, because " <> reason <> " failed: it broke"
@@ -2613,14 +2435,6 @@ runTests =
        in assertEqual "what it says" (Left "removing the account nixbld1: it broke") result
             `andThen` assertEqual "what it did" (map acted (take 2 actions)) trace
             `andThen` assertEqual "all of them, where none fails" (Right [], map acted actions) (runState (runningActions (performChange (const False)) actions) []),
-    runTest "a COM limit that holds no descriptor to look in is said, and the rest is removed" $
-      let reason = "it holds no descriptor"
-          actions = [LeaveComLimit OrdinaryPool LaunchLimit reason, RevokeAllRights OrdinaryPool groupSid]
-          (result, trace) = runState (runningActions (performChange (== LeaveComLimit OrdinaryPool LaunchLimit reason)) actions) []
-          (both, _) = runState (runningActions (performChange (const True)) actions) []
-       in assertEqual "what it says" (Right ["looking in MachineLaunchRestriction for the entry that denies the group nixbld: it broke"]) result
-            `andThen` assertEqual "all of them taken" (map acted actions) trace
-            `andThen` assertEqual "a failure after it says both" (Left "looking in MachineLaunchRestriction for the entry that denies the group nixbld: it broke; taking every right from the group nixbld: it broke") both,
     runTest "a failure says what the run undid" $
       assertEqual "all of it" "x; the changes made to the build accounts were undone" (rolledBack UndoingAccounts "x" [])
         `andThen` assertEqual "some of it" "x; the changes made to the build accounts were undone except that a; b" (rolledBack UndoingAccounts "x" ["a", "b"])
@@ -2648,11 +2462,11 @@ networkTests =
   [ runTest "an install adds the network rule for the ordinary pool's group after its entries and before its accounts, once, with the principals the socket driver allows, and none for the fixed-output pool" $
       let steps = fromRight [] (installPlan passwordFile (passwordsForPools [(OrdinaryPool, 1), (FixedOutputPool, 1)]) emptySurvey)
           pairs = zip steps (drop 1 steps)
-          isOrdinaryComDeny step = case step of
-            AddComDeny OrdinaryPool _ _ -> True
+          isOrdinaryDeny step = case step of
+            AddDeny OrdinaryPool _ _ -> True
             _ -> False
        in assertEqual "once, whole" [AddNetworkRule wholeAddition] [step | step@(AddNetworkRule _) <- steps]
-            `andThen` assertEqual "after the last entry of the group" [True] [isOrdinaryComDeny before | (before, AddNetworkRule _) <- pairs]
+            `andThen` assertEqual "after the last entry of the group" [True] [isOrdinaryDeny before | (before, AddNetworkRule _) <- pairs]
             `andThen` assertEqual "before the first account" [MakeAccount (ordinarySlot 1) (newPasswordOf (ordinarySlot 1))] [after | (AddNetworkRule _, after) <- pairs]
             `andThen` assertEqual "none without the ordinary pool" [] [step | step@(AddNetworkRule _) <- fromRight [] (installPlan passwordFile (passwordsForPools [(FixedOutputPool, 1)]) emptySurvey)]
             `andThen` assertEqual "the principals are the plan's" driverPrincipals (planPrincipals (Plan Map.empty [] steps)),
@@ -3404,7 +3218,7 @@ rootedChecks root = do
 -- | The install of the store at the path, with no executable of its own and no
 -- build accounts, over the handover plan given, as 'describeInstall' says it.
 installOf :: FilePath -> HandoverPlan -> InstallPlan
-installOf store plan = InstallPlan "C:\\nova-nix\\nova-nix.exe" store Nothing ServiceNotRunning plan (Plan Map.empty [] [])
+installOf store plan = InstallPlan "C:\\nova-nix\\nova-nix.exe" store Nothing ServiceNotRunning plan [] (Plan Map.empty [] []) Nothing
 
 -- | A store whose root and store directory are there and whose state
 -- directory is not: the handover makes the state directory through the store
@@ -3947,169 +3761,4 @@ foreign import ccall unsafe "CloseHandle"
   c_close_handle :: Ptr () -> IO CInt
 #else
 buildAccountsWalk _ = exitFailure
-#endif
-
--- ---------------------------------------------------------------------------
--- The COM limits in a key
--- ---------------------------------------------------------------------------
-
--- | The flag CI's step runs the suite with to run 'buildAccountsComKey'.
-buildAccountsComKeyFlag :: String
-buildAccountsComKeyFlag = "--build-accounts-com-key"
-
--- | Make the key below @HKEY_LOCAL_MACHINE@ that the argument names, which
--- must not exist, and read and write each COM limit's value in it with the
--- calls an install reads and writes the machine's own with, so that the
--- machine's values are never touched.  For each limit:
---
---   * a value that is not there reads as absent, and no policy sets it;
---   * a key that is not there reads as absent and holds no policy value;
---   * a value of another type is told by its type, and counts as set by
---     policy, which takes a value of any type;
---   * the bytes of a security descriptor are written, and read back as
---     they were;
---   * bytes that are no security descriptor are refused, and the value is
---     read back as it was;
---   * bytes that cut a descriptor short, so that its parts lie past them,
---     are refused likewise;
---   * a write to a key that is not there fails and does not make the key.
---
--- It prints a line for each check, and exits with status 0 only when every
--- one held.  The key is deleted afterwards, with everything under it.
-buildAccountsComKey :: [String] -> IO ()
-#if defined(mingw32_HOST_OS)
-buildAccountsComKey args = case args of
-  [scratch] -> do
-    let key = MachineKey (T.pack scratch)
-    existing <- keyExists key
-    when existing (putStrLn (buildAccountsComKeyFlag <> ": " <> scratch <> " exists already") >> exitFailure)
-    checks <- bracket_ (makeKey key) (deleteKey key) (comKeyChecks key)
-    mapM_ (\(label, held) -> putStrLn (buildAccountsComKeyFlag <> ": " <> (if held then "ok " else "FAILED ") <> label)) checks
-    unless (all snd checks) exitFailure
-  _ -> putStrLn (buildAccountsComKeyFlag <> ": expected the path of the key to make") >> exitFailure
-
--- | The name of the key below the scratch key that is never made.
-missingKeyName :: Text
-missingKeyName = "absent"
-
--- | @REG_SZ@ (winnt.h), the registry type of a text value.
-registryText :: Word32
-registryText = 1
-
--- | Bytes that are no security descriptor: fewer than a descriptor's header
--- holds, and as many as it holds of a revision that no descriptor has.
-notDescriptors :: [BS.ByteString]
-notDescriptors = [BS.pack [1, 2, 3], BS.replicate descriptorHeaderBytes 0xFF]
-
--- | How many bytes of a descriptor's list 'cutDescriptor' keeps: too few
--- for the list's own header.
-keptListBytes :: Int
-keptListBytes = 4
-
--- | A limit's descriptor cut to its header and the start of its list, so
--- that the list the header's offset leads to lies past the bytes.
-cutDescriptor :: ComLimit -> BS.ByteString
-cutDescriptor limit = BS.take (descriptorHeaderBytes + keptListBytes) (bareLimit limit)
-
--- | The call a refusal names when it is the check of each part against the
--- bytes given, which is the only check that reads none past them: one that
--- follows the header's offsets refuses some such bytes too, by reading
--- past them first.
-boundedCheck :: String
-boundedCheck = "RtlValidRelativeSecurityDescriptor"
-
--- | The key below a key, which no check makes.
-missingKeyBelow :: MachineKey -> MachineKey
-missingKeyBelow (MachineKey path) = MachineKey (path <> "\\" <> missingKeyName)
-
--- | What each limit's checks found in the key, as the checks the mode
--- prints, each labelled with the name of the limit's value.
-comKeyChecks :: MachineKey -> IO [(String, Bool)]
-comKeyChecks key = concat <$> traverse (limitKeyChecks key) allComLimits
-
--- | The checks of one limit, which run in this order: each leaves the value
--- as the next expects to find it.
-limitKeyChecks :: MachineKey -> ComLimit -> IO [(String, Bool)]
-limitKeyChecks key limit = do
-  let missing = missingKeyBelow key
-      descriptor = bareLimit limit
-  noValue <- Accounts.readLimit key limit
-  noValuePolicy <- Accounts.limitPolicySet key limit
-  noKey <- Accounts.readLimit missing limit
-  noKeyPolicy <- Accounts.limitPolicySet missing limit
-  plantText key limit
-  text <- Accounts.readLimit key limit
-  textPolicy <- Accounts.limitPolicySet key limit
-  Accounts.writeLimit key limit descriptor
-  written <- Accounts.readLimit key limit
-  refused <- traverse (refuses key limit) notDescriptors
-  kept <- Accounts.readLimit key limit
-  cut <- refusalOf key limit (cutDescriptor limit)
-  keptCut <- Accounts.readLimit key limit
-  overreaching <- refusalOf key limit (overreachingLimit limit)
-  keptOverreaching <- Accounts.readLimit key limit
-  keyWrite <- try (Accounts.writeLimit missing limit descriptor) :: IO (Either IOException ())
-  keyMade <- keyExists missing
-  pure
-    [ (named "a value that is not there reads as absent and is no policy value", noValue == LimitAbsent && not noValuePolicy),
-      (named "a key that is not there reads as absent and holds no policy value", noKey == LimitAbsent && not noKeyPolicy),
-      (named "a value of another type is told by its type and counts as set by policy", text == LimitOtherType registryText && textPolicy),
-      (named "the bytes of a security descriptor are written and read back as they were", written == LimitBytes descriptor),
-      (named "bytes that are no security descriptor are refused and leave the value as it was", and refused && kept == written),
-      (named "a descriptor whose parts lie past the bytes given is refused by the check within them and leaves the value as it was", boundedRefusal cut && keptCut == written),
-      (named "a descriptor whose length fits the bytes given and whose group runs past them is refused by the check within them and leaves the value as it was", boundedRefusal overreaching && keptOverreaching == written),
-      (named "a write to a key that is not there fails and does not make the key", isLeft keyWrite && not keyMade)
-    ]
-  where
-    named what = T.unpack (limitValueName limit) <> ": " <> what
-    boundedRefusal = maybe False (boundedCheck `isInfixOf`)
-
--- | Whether writing the bytes as the limit's value in the key is refused.
-refuses :: MachineKey -> ComLimit -> BS.ByteString -> IO Bool
-refuses key limit bytes = isJust <$> refusalOf key limit bytes
-
--- | Why writing the bytes as the limit's value in the key is refused, as
--- the failure says it, or 'Nothing' where the write is made.
-refusalOf :: MachineKey -> ComLimit -> BS.ByteString -> IO (Maybe String)
-refusalOf key limit bytes = either (Just . show) (const Nothing) <$> (try (Accounts.writeLimit key limit bytes) :: IO (Either IOException ()))
-
--- | Run a call to the registry that answers a Win32 error code, and throw
--- its failure.
-checkedKey :: String -> MachineKey -> (CWString -> IO CULong) -> IO ()
-checkedKey what (MachineKey path) call = withCWString (T.unpack path) $ \wide -> do
-  code <- call wide
-  when (code /= 0) (ioError (userError (what <> " " <> T.unpack path <> " failed, error " <> show code)))
-
--- | Whether the key is there.
-keyExists :: MachineKey -> IO Bool
-keyExists key = alloca $ \existsOut -> do
-  checkedKey "looking for" key (\wide -> c_key_exists wide existsOut)
-  (/= 0) <$> peek existsOut
-
--- | Make the key, which must not be there.
-makeKey :: MachineKey -> IO ()
-makeKey key = checkedKey "making" key c_key_make
-
--- | Delete the key and everything under it.
-deleteKey :: MachineKey -> IO ()
-deleteKey key = checkedKey "deleting" key c_key_delete
-
--- | Give the key a value of a limit's name that holds a text.
-plantText :: MachineKey -> ComLimit -> IO ()
-plantText key limit = withCWString (T.unpack (limitValueName limit)) $ \name ->
-  checkedKey "planting a text in" key (\wide -> c_key_plant_text wide name)
-
-foreign import ccall unsafe "nova_test_key_exists"
-  c_key_exists :: CWString -> Ptr CInt -> IO CULong
-
-foreign import ccall unsafe "nova_test_key_make"
-  c_key_make :: CWString -> IO CULong
-
-foreign import ccall unsafe "nova_test_key_plant_text"
-  c_key_plant_text :: CWString -> CWString -> IO CULong
-
-foreign import ccall unsafe "nova_test_key_delete"
-  c_key_delete :: CWString -> IO CULong
-#else
-buildAccountsComKey _ = exitFailure
 #endif

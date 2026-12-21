@@ -292,7 +292,9 @@ configToCaches config
 -- ---------------------------------------------------------------------------
 
 -- | How builds are sandboxed: the settings, with upstream's defaults
--- where one is unset.  @sandbox@ is on by default on Linux alone.
+-- where one is unset.  @sandbox@ is on by default on Linux, and on Windows
+-- for a process that can start a build as another account
+-- ('platformSandboxMode').
 -- @sandbox-paths@ keeps a release archive's bundled shell, and macOS's
 -- system paths ('darwinSandboxPaths'), unless a plain assignment replaces
 -- it, as upstream's default names the shell a package was built with and
@@ -302,7 +304,7 @@ configToCaches config
 sandboxConfig :: MachineDefaults -> NixConfig -> SandboxConfig
 sandboxConfig defaults config =
   SandboxConfig
-    { scMode = fromMaybe platformSandboxMode (ncSandbox config),
+    { scMode = fromMaybe (platformSandboxMode (mdPrivilege defaults)) (ncSandbox config),
       scFallback = if ncSandboxFallback config then FallBackUnsandboxed else RefuseUnsandboxed,
       scPaths = parseSandboxPaths (withDefault (Set.union (mdSandboxShell defaults) platformSandboxPaths) (ncSandboxPaths config)),
       scBuildDir = ncSandboxBuildDir config,
@@ -315,10 +317,17 @@ sandboxConfig defaults config =
       scHelper = mdSandboxHelper defaults
     }
 
--- | Upstream's default for @sandbox@ on this platform.
-platformSandboxMode :: SandboxMode
-platformSandboxMode
+-- | The default for @sandbox@ on this platform, given what the process may
+-- do about the accounts builds run as: upstream's, on Linux, where every
+-- process has the sandbox, and on Windows for a process that can start a
+-- build as another account, whose builds run as build slots in a container
+-- ("Nix.Builder.Sandbox"), as upstream's Linux root's run as build users
+-- in namespaces.  Any other Windows process has no sandbox to give, so the
+-- setting is off for it, as it is on macOS, where upstream turns it off.
+platformSandboxMode :: ProcessPrivilege -> SandboxMode
+platformSandboxMode privilege
   | System.Info.os == "linux" = SandboxEnabled
+  | System.Info.os == "mingw32", privilege == CanStartAsAccount = SandboxEnabled
   | otherwise = SandboxDisabled
 
 -- | The @sandbox-paths@ default beside a sandbox shell: on macOS the

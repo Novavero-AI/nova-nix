@@ -80,7 +80,7 @@ import qualified DirDacl
 import Foreign.C.Error (Errno (..), eINVAL)
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, withCString, withCWString)
 import Foreign.C.Types (CInt (..), CULLong (..), CULong (..))
-import Foreign.Marshal.Alloc (alloca)
+import Foreign.Marshal.Alloc (alloca, allocaBytes)
 import Foreign.Marshal.Array (allocaArray, peekArray)
 import Foreign.Ptr (Ptr, nullPtr, ptrToWordPtr)
 import Foreign.Storable (peek, poke)
@@ -97,9 +97,8 @@ import Nix.Builder.Settings (MachineDefaults (..), UserPool (..), settingsBuildC
 import qualified Nix.Builder.SlotWait as SlotWait
 import Nix.Builder.Timeout (BuildTimeouts (..), TimedOut (..), noTimeouts)
 import Nix.Config (NixConfig (..), defaultNixConfig)
-import Nix.Daemon.BuildAccounts (AccountPool (..), addLimitEntry, parseSlotName, passwordFilePath, passwordFromText, removeLimitEntry, renderPasswordFile, slotName, stateDirectory)
+import Nix.Daemon.BuildAccounts (AccountPool (..), parseSlotName, passwordFilePath, passwordFromText, renderPasswordFile, slotName, stateDirectory)
 import qualified Nix.Daemon.BuildAccounts as Accounts (Slot (..))
-import Nix.Daemon.ComLimit (ComLimit (..), allComLimits, limitValueName)
 import qualified Nix.Daemon.LocalStore as LocalStore
 import Nix.Daemon.NetworkRule (addRule, afdPrincipals, emptyRule, networkRuleRefusal, presentParts, removeRule, ruleAddition, surveyRule)
 import qualified Nix.Daemon.Ops as Ops
@@ -131,6 +130,7 @@ import qualified System.Info as SI
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (processWaitMicros, sandboxHelperVar, startWaitMicros, waitUntil, waitUntilWithin)
+import Test.Devices (testDevicesElevatedIO, withDeviceAccess)
 import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, giveSlotsBack, mkTestBuildDrv, runTest, runTestM, testDrvPath, testLogger, textLogger)
 import Text.Read (readMaybe)
 
@@ -164,21 +164,6 @@ foreign import ccall unsafe "nova_test_open_to"
 
 foreign import ccall unsafe "nova_test_restrict_process"
   c_restrict_process :: CWString -> CULong -> IO CULong
-
-foreign import ccall unsafe "nova_test_ole_grant"
-  c_ole_grant :: CWString -> Ptr (Ptr ()) -> IO CULong
-
--- The access list put back, and a description of what the two reads of the
--- key's access list were, written to a buffer of the number of characters
--- given.
-foreign import ccall unsafe "nova_test_ole_restore"
-  c_ole_restore :: Ptr () -> CWString -> CULong -> IO CULong
-
-foreign import ccall unsafe "nova_test_ole_plant"
-  c_ole_plant :: CWString -> CWString -> Ptr CInt -> IO CULong
-
-foreign import ccall unsafe "nova_test_ole_unplant"
-  c_ole_unplant :: CWString -> IO CULong
 
 foreign import ccall unsafe "nova_test_container_report"
   c_container_report :: CWString -> CULong -> IO CULong
@@ -430,6 +415,12 @@ foreign import ccall unsafe "nova_test_crash"
 
 foreign import ccall unsafe "nova_test_open"
   c_open :: CWString -> CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_null_device"
+  c_null_device :: CULong -> Ptr CULong -> Ptr CULong -> Ptr CULong -> IO CULong
+
+foreign import ccall unsafe "nova_test_final_path"
+  c_final_path :: CWString -> CWString -> CULong -> IO CULong
 
 foreign import ccall unsafe "nova_test_create"
   c_create :: CWString -> IO CULong
@@ -918,51 +909,16 @@ windowsSandboxInstall args = case args of
                                                       group <- groupSidNamed buildersGroupName
                                                       storeResets <- storeDirectoryChecks tag
                                                       walked <- walkPrivilegeChecks
-                                                      served <- withComLimitsSettable serviceSid (withAsync (answerRequests root group serviceSid) (const (runChecks service (checksLog root))))
-                                                      pure (if and (storeResets <> walked) then served else ExitFailure 1)
+                                                      devicesChanged <- testDevicesElevatedIO
+                                                      -- The access a container needs to the devices is given the
+                                                      -- way the service nova-nix-devices gives it, since nothing
+                                                      -- registers that service here, and the lists are put back.
+                                                      served <- withDeviceAccess (withAsync (answerRequests root group serviceSid) (const (runChecks service (checksLog root))))
+                                                      pure (if and (storeResets <> walked <> devicesChanged) then served else ExitFailure 1)
         exitWith code
   _ -> do
     putStrLn ("usage: " <> windowsSandboxInstallFlag <> " PARENT HELPER DISTRUSTED-HELPER BASH GCC SID PROFILE TEMP APPDATA PID USER-ONLY-FILE PROFILE-FILE")
     exitFailure
-
--- | Run an action with the test service able to change the machine's COM
--- limits, which only an administrator may: the service is granted the
--- right to set values in the key that holds them, and a limit the key
--- holds no value for is given one ('plantedLimit'), since nova-nix writes
--- none of its own.  The planted values are deleted and the key's access
--- list is put back, entry for entry, after the action however it ends.
-withComLimitsSettable :: Sid -> IO a -> IO a
-withComLimitsSettable service action =
-  bracket grant restore (\_ -> foldr withPlanted action allComLimits)
-  where
-    grant = withCWString (T.unpack (sidText service)) $ \wide -> alloca $ \savedOut -> do
-      succeeded "granting the test service the right to set the COM limits" =<< c_ole_grant wide savedOut
-      peek savedOut
-    restore saved = allocaArray restoreDetailChars $ \detail -> do
-      code <- c_ole_restore saved detail (fromIntegral restoreDetailChars)
-      said <- peekCWString detail
-      putStrLn ("  NOTE  the COM limits' key's access list, read before and after it was put back: " <> said)
-      succeeded "putting back the access list of the COM limits' key" code
-    withPlanted limit use = bracket (plant limit) (traverse_ unplant) (const use)
-    plant limit =
-      withCWString (T.unpack (limitValueName limit)) $ \name -> withCWString (T.unpack (plantedLimit limit)) $ \sddl -> alloca $ \plantedOut -> do
-        succeeded ("planting " <> T.unpack (limitValueName limit)) =<< c_ole_plant name sddl plantedOut
-        planted <- peek plantedOut
-        pure [limit | planted /= 0]
-    unplant limit = withCWString (T.unpack (limitValueName limit)) (succeeded ("deleting the planted " <> T.unpack (limitValueName limit)) <=< c_ole_unplant)
-
--- | The number of characters the description of the COM limits' key's access
--- list after it is put back is given room for.
-restoreDetailChars :: Int
-restoreDetailChars = 256
-
--- | The value a COM limit is planted with where the machine holds none, as
--- the SDDL of a descriptor: what the machine's limit grants everyone, and
--- administrators, as a machine that had set the limit would hold.
-plantedLimit :: ComLimit -> Text
-plantedLimit limit = case limit of
-  LaunchLimit -> "O:BAG:BAD:(A;;0x1f;;;BA)(A;;0xb;;;WD)"
-  AccessLimit -> "O:BAG:BAD:(A;;0x7;;;WD)(A;;0x3;;;AN)"
 
 -- | Run an action with a slot's account made for it, with the batch
 -- logon right and a member of the build accounts' group, and removed
@@ -1381,10 +1337,7 @@ accountChecks checks = do
   bareOne <- bareOf (scSlotOne checks)
   bareTwo <- bareOf (scSlotTwo checks)
   fixedOutputBare <- traverse (bareOfIn fixedOutputGroupName) [scFixedOutputOne checks, scFixedOutputTwo checks]
-  -- Builds run with the group denied in the machine's COM limits, as the
-  -- install leaves them, and a check lifts the denial for the launcher it
-  -- tries once its build runs.
-  (held <>) <$> withComDenied (buildChecks fixture checks bareOne bareTwo fixedOutputBare)
+  (held <>) <$> buildChecks fixture checks bareOne bareTwo fixedOutputBare
 
 -- | Windows' directory where the environment does not say.
 defaultSystemRoot :: FilePath
@@ -2232,41 +2185,29 @@ accountCheckList fixture checks one two =
           let inSecondDir plan = plan {Sandbox.windowsPlanBuildDir = pathBytes secondDir}
           other <- runBuilderHanding fixture one (duplicating (loggedToken second)) inSecondDir ["open-for", show (0x40000 :: Word32), made]
           pure (ranAs ExitSuccess own `andThen` assertEqual "its own" (Just 0) (attempt own) `andThen` refusedAttempt ("another logon's change of the access list", other)),
-      -- WMI and DCOM start a process through COM, whose machine limits
-      -- refuse the group once it is denied there.  WMI refuses a slot's
-      -- token, which is at the Low integrity level, itself, with nothing
-      -- denied in the limits, by the access denied its namespace security
-      -- answers; the limits are a second layer, which the checks at the
-      -- Medium integrity level below show.  DCOM is shown refused with the
-      -- entry in and not shown accepted without it: its session is a network
-      -- logon, which the group's denied network logon right refuses too where
-      -- the install made the accounts, and these checks' accounts hold no
-      -- such right.
-      launcherRefused "WMI, with nothing denied in the machine's COM limits, which the Low integrity level refuses by WMI's own access denied" id "wmi" refusedByWmi,
-      launcherRefused "WMI, with the build accounts' group denied in the machine's COM limits" withComDenied "wmi" refusedAccess,
-      launcherRefused "WMI over DCOM, with the build accounts' group denied in the machine's COM limits" withComDenied "dcom" refusedAccess,
-      -- The others are refused with nothing denied there: the limits are
-      -- not what stops them.  Each is refused with the error that says why.
-      launcherRefused "the Task Scheduler, with nothing denied in the machine's COM limits, which are not what stops it" id "tasks" refusedTask,
-      launcherRefused "the Task Scheduler for its own account with no password, with nothing denied in the machine's COM limits, which are not what stops it" id "tasks-s4u" refusedTask,
-      launcherRefused "the Secondary Logon service, with nothing denied in the machine's COM limits, which are not what stops it" id "seclogon" refusedCode,
+      -- A slot's build in no container, as a build under sandbox = false
+      -- or a derivation relaxed with __noChroot runs, is held by its token's
+      -- Low integrity level alone: WMI refuses the token itself, by the
+      -- access denied its namespace security answers, and the Task
+      -- Scheduler and the Secondary Logon service refuse it, each with the
+      -- error that says why.  A build in a container is refused COM
+      -- altogether ('containerChecks').
+      launcherRefused "WMI, which the Low integrity level refuses by WMI's own access denied" "wmi" refusedByWmi,
+      launcherRefused "the Task Scheduler" "tasks" refusedTask,
+      launcherRefused "the Task Scheduler for its own account with no password" "tasks-s4u" refusedTask,
+      launcherRefused "the Secondary Logon service" "seclogon" refusedCode,
       -- A process of the account at the Medium integrity level, as a
       -- plain logon makes it and the slot's lowered token is not, shows
       -- what the Low token adds: the Secondary Logon service starts one,
       -- and the Task Scheduler takes a task of the account, each of which
       -- the Low token is refused.  The task is one with no stored
       -- credentials, and the check says what it registered.  WMI starts a
-      -- process for the same process with nothing denied in the COM limits.
-      -- The same process connects to WMI through COM alone, with no host
-      -- between, with nothing denied there and is refused it with the group
-      -- denied, which shows the limits' entry is what refuses it: through
-      -- PowerShell the refusal cannot be seen, since at this level
-      -- PowerShell exits before it runs its script once the entry is in.
-      launcherAtMedium "the Secondary Logon service starts a process" id "seclogon" (maybe False startedProcess),
-      launcherAtMedium "the Task Scheduler takes a task for the account, which it refuses the Low token" id "tasks" (maybe False startedProcess),
-      launcherAtMedium "WMI starts a process, with nothing denied in the machine's COM limits" id "wmi" (maybe False startedProcess),
-      launcherAtMedium "COM connects to WMI, with nothing denied in the machine's COM limits" id "wbem" (maybe False connectedToWmi),
-      launcherAtMedium "COM refuses the connection to WMI, with the build accounts' group denied in the machine's COM limits" withComDenied "wbem" (maybe False refusedByCom),
+      -- process for the same process, and the process connects to WMI
+      -- through COM alone, with no host between.
+      launcherAtMedium "the Secondary Logon service starts a process" "seclogon" (maybe False startedProcess),
+      launcherAtMedium "the Task Scheduler takes a task for the account, which it refuses the Low token" "tasks" (maybe False startedProcess),
+      launcherAtMedium "WMI starts a process" "wmi" (maybe False startedProcess),
+      launcherAtMedium "COM connects to WMI" "wbem" (maybe False connectedToWmi),
       runTest "the error records PowerShell writes as CLIXML read as the words they hold, and any other error as it is" $
         assertEqual "CLIXML" clixmlWords (errorWords clixmlSample)
           `andThen` assertEqual "text" "ERROR: Access is denied." (errorWords "ERROR: Access is denied.\r\n")
@@ -2281,27 +2222,23 @@ accountCheckList fixture checks one two =
       let launched = Launched . TE.decodeUtf8Lenient <$> logged "launch" run <*> pure (maybe "" TE.decodeUtf8Lenient (logged "launch-error" run)) <*> pure ""
       pure (run, launched, left)
     -- A build that tries a launcher is refused, in the way the predicate
-    -- says, and no process of the slot's account is left, within the
-    -- machine's COM limits as the action given leaves them.
-    launcherRefused title limits name refusal =
-      runTestM ("a build cannot start a process as its account outside its job through " <> title) $
-        limits $ do
-          (run, launched, left) <- tryLauncher name
-          pure $
-            ranAs ExitSuccess run
-              `andThen` assertEqual ("the launcher's answer, which is its refusal, in the log " <> TE.decodeUtf8Lenient (runLog run)) True (maybe False refusal launched)
-              `andThen` assertEqual "the processes of the account left" "" left
+    -- says, and no process of the slot's account is left.
+    launcherRefused title name refusal =
+      runTestM ("a build in no container cannot start a process as its account outside its job through " <> title) $ do
+        (run, launched, left) <- tryLauncher name
+        pure $
+          ranAs ExitSuccess run
+            `andThen` assertEqual ("the launcher's answer, which is its refusal, in the log " <> TE.decodeUtf8Lenient (runLog run)) True (maybe False refusal launched)
+            `andThen` assertEqual "the processes of the account left" "" left
     -- What a launcher answers a process of the slot's account at the Medium
-    -- integrity level, within the machine's COM limits as the action given
-    -- leaves them.
-    launcherAtMedium title limits name expected =
-      runTestM ("at the Medium integrity level, " <> title) $
-        limits $ do
-          answered <- launchAtMedium fixture one name
-          left <- waitUntilWithin (2 * launchedPauseMicros) ((== "") <$> accountProcesses (slotSid one))
-          pure $
-            assertEqual ("the launcher's answer " <> T.pack (show answered)) True (expected answered)
-              `andThen` assertEqual "no process of the account is left once the one the launcher started has ended" True left
+    -- integrity level.
+    launcherAtMedium title name expected =
+      runTestM ("at the Medium integrity level, " <> title) $ do
+        answered <- launchAtMedium fixture one name
+        left <- waitUntilWithin (2 * launchedPauseMicros) ((== "") <$> accountProcesses (slotSid one))
+        pure $
+          assertEqual ("the launcher's answer " <> T.pack (show answered)) True (expected answered)
+            `andThen` assertEqual "no process of the account is left once the one the launcher started has ended" True left
     underPowerShell plan = plan {Sandbox.windowsPlanEnvironment = powerShellEnvironment fixture one}
     -- The name of a file a build tries to make where it may not.
     buildMade = "nova-nix-sandbox-build"
@@ -2344,16 +2281,6 @@ refusedByWmi launched = not (startedProcess launched) && saysAny [wbemAccessDeni
 connectedToWmi :: Launched -> Bool
 connectedToWmi launched = launchedAnswer launched == launchStarted
 
--- | Whether COM refused the connection to WMI for want of access: the
--- answer is the HRESULT of an access denied.
-refusedByCom :: Launched -> Bool
-refusedByCom launched = launchedAnswer launched `elem` [comAccessDenied, rpcAccessDenied]
-
--- | Whether a launcher did not start the process, and said it was for want
--- of access: its error carries the words or the code of an access denied.
-refusedAccess :: Launched -> Bool
-refusedAccess launched = not (startedProcess launched) && saysAny accessDeniedMarkers (launchedError launched)
-
 -- | Whether the Task Scheduler took no task, and said it was for want of
 -- access or because it found no folder of tasks to put it in, which is
 -- how it answers a caller at the Low integrity level.
@@ -2374,13 +2301,10 @@ saysAny markers text = any (`T.isInfixOf` T.toLower text) markers
 wbemAccessDenied :: Text
 wbemAccessDenied = "0x80041003"
 
--- | The HRESULTs of @E_ACCESSDENIED@, which COM answers a client whose
--- activation of a server the machine's launch limit refuses, and of
--- @RPC_E_ACCESS_DENIED@, which it answers a call the access limit refuses.
--- Lower case.
-comAccessDenied, rpcAccessDenied :: Text
+-- | The HRESULT of @E_ACCESSDENIED@, which COM answers a caller it refuses,
+-- a less privileged container among them.  Lower case.
+comAccessDenied :: Text
 comAccessDenied = "0x80070005"
-rpcAccessDenied = "0x80010005"
 
 -- | What an access denied reads as in the error a PowerShell or a command
 -- line tool writes: its words, the HRESULT of @E_ACCESSDENIED@ and the one
@@ -2513,28 +2437,6 @@ profileEnvironment fixture slot path =
         "APPDATA=" <> slotBuildDir slot,
         "LOCALAPPDATA=" <> slotBuildDir slot
       ]
-
--- | Run an action with both pools' groups denied in the machine's COM
--- limits, as the install denies them, and the limits put back after it
--- however it ends.
-withComDenied :: IO a -> IO a
-withComDenied action = do
-  groups <- traverse groupSidNamed [buildersGroupName, fixedOutputGroupName]
-  bracket_
-    (sequence_ [addLimitEntry limit group | group <- groups, limit <- allComLimits])
-    (sequence_ [removeLimitEntry limit group | group <- groups, limit <- allComLimits])
-    action
-
--- | Run an action with the entry that denies the build accounts' group
--- taken out of the machine's COM limits, as a machine that has not had the
--- install has them, and put back after it however it ends.
-withComAllowed :: IO a -> IO a
-withComAllowed action = do
-  group <- buildersGroupSid
-  bracket_
-    (traverse_ (`removeLimitEntry` group) allComLimits)
-    (traverse_ (`addLimitEntry` group) allComLimits)
-    action
 
 -- ---------------------------------------------------------------------------
 -- The network rule
@@ -4071,9 +3973,11 @@ slotChecks fixture checks one two =
 -- build starts is refused too; the network, which a build of the fixed-output
 -- pool, whose network the rule leaves open, is refused in a container
 -- without @internetClient@ and reaches as a client in one with it; a password
--- of any account; the namespace of named objects of the session; COM; @NUL@
--- by name; and a folder that lets Users create in it and carries the Low
--- label, which only the container refuses.
+-- of any account; the namespace of named objects of the session; COM; and a
+-- folder that lets Users create in it and carries the Low label, which only
+-- the container refuses; and what it is given, which the grant of the
+-- devices makes: @NUL@ by name, a path's DOS name, and a GHC program's path
+-- of its own executable.
 containerChecks :: Fixture -> ServiceChecks -> Slot -> IO [Bool]
 containerChecks fixture checks one = do
   putStrLn "builder/sandbox-windows-container"
@@ -4139,7 +4043,7 @@ containerChecks fixture checks one = do
               refused <- typed allPackages
               opened <- typed restricted
               ownOpened <- typed own
-              ghcChild <- runBuilder fixture contained id ["child", fxBuilder fixture, "container"]
+              ghcChild <- runBuilder fixture contained id ["child", "container"]
               -- The interpreter's type ends with 0 where it read the file and 1
               -- where it could not.
               pure $
@@ -4172,7 +4076,7 @@ containerChecks fixture checks one = do
                 assertEqual ("making a desktop, in the log " <> TE.decodeUtf8Lenient (runLog made)) (Just accessDenied) (attempt made)
                   `andThen` assertEqual ("opening the station for READ_CONTROL, in the log " <> TE.decodeUtf8Lenient (runLog opened)) (Just accessDenied) (attempt opened),
             runTestM "a process a build in a container starts with a console of its own starts" $ do
-              run <- runBuilder fixture contained id ["spawn", show createNewConsole, fxBuilder fixture]
+              run <- runBuilder fixture contained id ["spawn", show createNewConsole]
               pure (ranAs ExitSuccess run `andThen` assertEqual ("the process, in the log " <> TE.decodeUtf8Lenient (runLog run)) (Just "0 0") (logged "spawn" run)),
             -- What the helper checks of its builder's token before the builder
             -- runs is the same question, asked of the tokens here: only a
@@ -4246,10 +4150,36 @@ containerChecks fixture checks one = do
               fromContainer <- runBuilder fixture contained id ["account-name"]
               fromSlot <- runBuilder fixture one id ["account-name"]
               pure (assertEqual "in a container" (Just accessDenied) (attempt fromContainer) `andThen` assertEqual "in no container" (Just 0) (attempt fromSlot)),
-            runTestM "a build in a container cannot open NUL by name, which grants no container anything, where a build in no container can" $ do
-              named <- runBuilder fixture contained id ["open", "NUL"]
-              plain <- runBuilder fixture one id ["open", "NUL"]
-              pure (assertEqual "in a container" (Just accessDenied) (attempt named) `andThen` assertEqual "in no container" (Just 0) (attempt plain)),
+            -- The devices a container opens are given it by the grant the
+            -- administrator's run makes, as the service @nova-nix-devices@
+            -- does ('withDeviceAccess'), so a tool that opens NUL, asks for a
+            -- path's drive letter or a GHC program's path of its own
+            -- executable works there.
+            runTestM "a build in a container opens NUL by name for reading and writing, reads the end of its input and writes all it writes, as a build in no container does" $ do
+              fromContainer <- runBuilder fixture contained id ["null-device", show nullWriteBytes]
+              fromSlot <- runBuilder fixture one id ["null-device", show nullWriteBytes]
+              let expected = Just (BS8.pack (unwords ["0", "0", "0", show nullWriteBytes]))
+              pure $
+                ranAs ExitSuccess fromContainer
+                  `andThen` assertEqual "in a container: the open, the bytes read, the read's error, the bytes written" expected (logged "null-device" fromContainer)
+                  `andThen` assertEqual "in no container" expected (logged "null-device" fromSlot),
+            runTestM "a build in a container is given the name with a drive letter that GetFinalPathNameByHandleW answers for a path, which the mount point manager gives it, as the suite is" $ do
+              fromContainer <- runBuilder fixture contained id ["final-path", slotBuildDir contained]
+              (suiteCode, suiteName) <- finalPathOf (slotBuildDir contained)
+              pure $
+                assertEqual "the suite's own call" 0 suiteCode
+                  `andThen` ranAs ExitSuccess fromContainer
+                  `andThen` assertEqual "the call in a container" (Just "0") (logged "final-path" fromContainer)
+                  `andThen` assertEqual "the name" (TE.encodeUtf8 <$> suiteName) (logged "name" fromContainer)
+                  `andThen` assertEqual "the name leads with the prefix of a DOS name" True (maybe False (dosNamePrefix `T.isPrefixOf`) suiteName),
+            runTestM "a program GHC built finds the path of its own executable in a container, as it does in none" $ do
+              fromContainer <- runBuilder fixture contained id ["executable-path"]
+              fromSlot <- runBuilder fixture one id ["executable-path"]
+              let fileName = fmap (takeFileName . BS8.unpack) . logged "executable"
+              pure $
+                ranAs ExitSuccess fromContainer
+                  `andThen` assertEqual "in a container, the executable's name" (Just (takeFileName (fxBuilder fixture))) (fileName fromContainer)
+                  `andThen` assertEqual "in no container" (logged "executable" fromSlot) (logged "executable" fromContainer),
             runTestM "a build in a container cannot create in a folder that lets Users create in it and carries the Low label, where a build in no container can, so the container, and not the Low integrity level, refuses it" $ do
               number <- nextRun fixture
               let open = fxRoot fixture </> ("users-create-" <> show number)
@@ -4626,9 +4556,10 @@ buildChecks fixture checks one two fixedOutputSlots = do
               `andThen` assertEqual "a builtin is not refused where the group is set to nothing" Nothing (refusalOf nothing builtin)
               `andThen` assertEqual "a program is not refused where the group is named" Nothing (refusalOf named program)
               `andThen` allowed,
-        -- The container is the sandbox: under sandbox = true a build runs as
-        -- a slot in a container of its own, and a client the daemon does not
-        -- trust has its program built so too.
+        -- The container is the sandbox: under sandbox = true, which is the
+        -- setting's default for this process, a build runs as a slot in a
+        -- container of its own, and a client the daemon does not trust has
+        -- its program built so too.
         slotCheck "a build under sandbox = true runs as a slot in a less privileged AppContainer of its own, holding the capabilities of a build that is not fixed-output, and its output is registered" $
           containedBuild "sandbox = true" (withHelper (sandboxSetting Sandbox.SandboxEnabled)) (namedOutput ContainedOutput),
         -- A build account may create an entry at any name in the store's
@@ -4639,12 +4570,12 @@ buildChecks fixture checks one two fixedOutputSlots = do
               state = stateDirectory (unStoreDir storeDir)
               asideOf name = (takeFileName (onDisk victim) <> ".leftover.") `isPrefixOf` name
               listedIn dir = either (\(_ :: IOException) -> []) id <$> try (Dir.listDirectory dir)
-          planting <- built (withHelper (sandboxSetting Sandbox.SandboxEnabled)) (derivationRunning ["plant-closed", onDisk victim, T.unpack (sidText storeCapability)] (namedOutput PlantingOutput))
+          planting <- built (withHelper id) (derivationRunning ["plant-closed", onDisk victim, T.unpack (sidText storeCapability)] (namedOutput PlantingOutput))
           -- The service cannot open the node to ask after it, so its name is
           -- looked for in the store's directory.
           planted <- elem (takeFileName (onDisk victim)) <$> listedIn (unStoreDir storeDir)
           closed <- either (\(_ :: IOException) -> True) (const False) <$> try (Dir.listDirectory (onDisk victim))
-          result <- built (withHelper (sandboxSetting Sandbox.SandboxEnabled)) (derivation victim)
+          result <- built (withHelper id) (derivation victim)
           registered <- isValid store victim
           stateEntries <- listedIn state
           moved <- or <$> traverse (fmap (any asideOf) . listedIn . (state </>)) stateEntries
@@ -4655,14 +4586,15 @@ buildChecks fixture checks one two fixedOutputSlots = do
               `andThen` assertEqual ("the build of that derivation succeeded, which " <> describeBuild result) True (case result of Builder.BuildSuccess _ -> True; Builder.BuildFailure _ _ -> False)
               `andThen` assertEqual "its output is registered" True registered
               `andThen` assertEqual "the planted tree is in the state directory, moved aside" True moved,
-        slotCheck "a daemon that is a service builds a program for a client it does not trust as a slot in a container, under sandbox = true, and refuses that client a builtin that unpacks what it supplies" $ do
+        slotCheck "a daemon that is a service builds a program for a client it does not trust as a slot in a container, under the setting's default, and refuses that client a builtin that unpacks what it supplies" $ do
           account <- (`Ops.serviceBuilderAccount` Nothing) <$> BuildUser.heldPrivileges
           let untrusted config = config {Builder.bcBuilderAdmission = LocalStore.builderAdmission account Proto.NotTrusted (Builder.bcBuildUsers config)}
-              settings = untrusted (withHelper (sandboxSetting Sandbox.SandboxEnabled))
+              settings = untrusted (withHelper id)
               unpacking = (mkTestBuildDrv "" (output 'q') "") {drvBuilder = "builtin:unpack", drvArgs = [], drvPlatform = OtherPlatform "builtin", drvEnv = Map.empty}
           program <- containedBuild "a client it does not trust" settings (namedOutput UntrustedOutput)
           pure $
-            program
+            assertEqual "the setting's default" Sandbox.SandboxEnabled (Sandbox.scMode (Builder.bcSandbox settings))
+              `andThen` program
               `andThen` assertEqual "a builtin that unpacks what the client supplies is refused" True (isJust (Builder.builderRefusalFor settings unpacking)),
         slotCheck "an account in the group that is no build slot's, holding no password, is never taken for one: with both slots taken the build waits, and runs as a slot once one is free" $ do
           said <- newIORef []
@@ -5448,21 +5380,6 @@ buildChecks fixture checks one two fixedOutputSlots = do
               `andThen` assertEqual "the build succeeded, as the other slot" (Just (sidText (bareSid spared))) user
               `andThen` assertEqual ("the slot with the logon is the one set aside, naming the session, which read " <> T.pack (show aside)) True (case aside of [(sid, reason)] -> sid == bareSid taken && sessionText (LogonSession session) `T.isInfixOf` reason; _ -> False)
               `andThen` assertEqual "giving the slots back" (Right ()) cleared,
-        -- The service reads the machine's COM limits before it logs a slot on.
-        slotCheck "a build is refused, naming the COM limits, where they do not deny the build accounts' group, and takes no slot" $ do
-          let path = output '1'
-              settings = withHelper (sandboxSetting Sandbox.SandboxRelaxed)
-          refused <- withComAllowed (built settings (derivation path))
-          made <- Dir.doesPathExist (onDisk path)
-          aside <- slotsAside
-          given <- slotsFree
-          pure $ case refused of
-            Builder.BuildFailure message _ ->
-              assertEqual ("the reason, " <> bytesText message) True (all (`T.isInfixOf` bytesText message) ["COM limits", "holds no entry that denies the group"])
-                `andThen` assertEqual "its output made" False made
-                `andThen` assertEqual ("no slot is set aside, which read " <> T.pack (show aside)) [] (map fst aside)
-                `andThen` assertEqual "each slot's lock free again" True given
-            Builder.BuildSuccess _ -> Fail "a build ran as a slot with the group not denied in the machine's COM limits",
         -- The logon's end is checked and the slot set aside on the way out of
         -- a build whose action threw as on the way out of one that returned.
         slotCheck "a slot whose account has another logon session because the build's action made one and threw is set aside as one whose action returned is, and the exception goes on" $ do
@@ -6204,14 +6121,26 @@ windowsSandboxBuilder operation = case operation of
     code <- c_commit (fromIntegral (mebibytes * mebibyte))
     logLine ("result", T.pack (show code))
   ["spawn", flagsText] | Just flags <- readMaybe flagsText -> getExecutablePath >>= spawning flags
-  -- The same for the program given, which a builder in a container names,
-  -- since it cannot ask for its own path.
-  ["spawn", flagsText, program] | Just flags <- readMaybe flagsText -> spawning flags program
   ["console"] -> do
     code <- c_console
     exitWith (if code == 0 then ExitSuccess else ExitFailure (fromIntegral code))
   ["crash"] -> c_crash
   ["open", path] -> attemptOn path (`c_open` genericRead)
+  -- What opening NUL by its name, reading from it and writing the number of
+  -- bytes given to it comes to.
+  ["null-device", countText] | Just count <- readMaybe countText -> alloca $ \readOut -> alloca $ \readErrorOut -> alloca $ \writtenOut -> do
+    code <- c_null_device count readOut readErrorOut writtenOut
+    values <- traverse peek [readOut, readErrorOut, writtenOut]
+    logLine ("null-device", T.unwords (map (T.pack . show) (code : values)))
+  -- The name with its drive letter that the system gives the file at the
+  -- path, as the mount point manager gives it.
+  ["final-path", path] -> do
+    (code, name) <- finalPathOf path
+    logLine ("final-path", T.pack (show code))
+    traverse_ (\text -> logLine ("name", text)) name
+  -- The path of this builder's own executable, as GHC's @getExecutablePath@
+  -- answers it.
+  ["executable-path"] -> getExecutablePath >>= \path -> logLine ("executable", T.pack path)
   ["open-for", accessText, path] | Just access <- readMaybe accessText -> attemptOn path (`c_open` access)
   ["create", path] -> attemptOn path c_create
   ["mkdir", path] -> attemptOn path c_mkdir
@@ -6223,11 +6152,10 @@ windowsSandboxBuilder operation = case operation of
     makeDirectory path ("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;" <> T.pack capability <> ")")
     BS.writeFile (path </> "planted") "planted"
     exitFailure
-  -- The program given run as this builder with the operation that follows,
-  -- as a process the build starts, which inherits its token and its console
-  -- and no handle, and its exit code passed on.  The program's path is given,
-  -- since GHC's path of the running executable fails in an AppContainer.
-  ("child" : program : rest) -> startChild (unwords (map quoted (program : windowsSandboxBuilderFlag : rest)))
+  -- This builder run again with the operation that follows, as a process the
+  -- build starts, which inherits its token and its console and no handle, and
+  -- its exit code passed on.
+  ("child" : rest) -> getExecutablePath >>= \program -> startChild (unwords (map quoted (program : windowsSandboxBuilderFlag : rest)))
   -- The command interpreter given made to type the file given, as a process
   -- the build starts, and its exit code passed on: 0 where it read the file.
   ["child-type", interpreter, file] -> startChild (quoted interpreter <> " /c type " <> quoted file)
@@ -6840,6 +6768,29 @@ wideResult call =
   alloca $ \out -> do
     code <- call out
     if code == 0 then takeWide =<< peek out else pure ("error " <> T.pack (show code))
+
+-- | The name with its drive letter the system gives the file at the path
+-- (@GetFinalPathNameByHandleW@, which asks the mount point manager), and the
+-- Win32 error that kept it from being given.
+finalPathOf :: FilePath -> IO (CULong, Maybe Text)
+finalPathOf path = withCWString path $ \wide -> allocaBytes (finalPathCharacters * wideCharacterBytes) $ \out -> do
+  code <- c_final_path wide out (fromIntegral finalPathCharacters)
+  name <- if code == 0 then Just . T.pack <$> peekCWString out else pure Nothing
+  pure (code, name)
+
+-- | The room for a path's name, in characters, and the bytes a character
+-- takes.
+finalPathCharacters, wideCharacterBytes :: Int
+finalPathCharacters = 1024
+wideCharacterBytes = 2
+
+-- | How many bytes a build writes to NUL, and the prefix that leads the name
+-- of a path as a DOS name.
+nullWriteBytes :: CULong
+nullWriteBytes = 1000
+
+dosNamePrefix :: Text
+dosNamePrefix = "\\\\?\\"
 
 -- | Start a command line with CreateProcessW's flags, inheriting no
 -- handle: the call's error, and the process, for 'waitFor'.

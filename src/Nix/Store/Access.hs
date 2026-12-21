@@ -570,7 +570,9 @@ module Nix.Store.Access
     appContainerSid,
     registryReadCapability,
     internetClientCapability,
+    storeCapabilityName,
     storeCapability,
+    allRestrictedPackages,
     trustedInstallerSid,
   )
 where
@@ -5682,7 +5684,20 @@ internetClientCapability = Sid "S-1-15-3-1"
 -- container are granted, and a less privileged container has no other
 -- grant there.
 storeCapability :: Sid
-storeCapability = capabilitySid "novaNixStore"
+storeCapability = capabilitySid storeCapabilityName
+
+-- | The name 'storeCapability' is derived from, which the C that gives the
+-- capability access to the devices derives the same SID from
+-- (@cbits\/nn_devices.h@).
+storeCapabilityName :: Text
+storeCapabilityName = "novaNixStore"
+
+-- | The group ALL RESTRICTED APPLICATION PACKAGES (@S-1-15-2-2@), which the
+-- token of a less privileged AppContainer holds, and which the lists of
+-- Windows 11 build 26300 grant the access to the null device and the mount
+-- point manager that the container of a build needs.
+allRestrictedPackages :: Sid
+allRestrictedPackages = Sid "S-1-15-2-2"
 
 -- | The name of the local group of the build accounts that run a build
 -- that is not fixed-output, as upstream names its Linux build users'

@@ -86,10 +86,11 @@
 --   that asks.  A read over SMB from the loopback address is refused to a
 --   build of either pool, which a check asserts; the rule is not what
 --   refuses it, and a read from another machine is not tried.
--- * The COM limits that "Nix.Daemon.BuildAccounts" sets are the mechanism
---   for WMI alone, and the Background Intelligent Transfer Service and the
---   Task Scheduler are shown to refuse a process for a build, and not why,
---   so what they could carry for it is not known.
+-- * WMI, the Background Intelligent Transfer Service and the Task Scheduler
+--   are reached through COM, which Windows' own limits refuse a build in a
+--   container; a build in none is shown refused WMI and the Task Scheduler
+--   by its Low integrity level, and BITS is not tried, so what BITS could
+--   carry for it is not known.
 --
 -- Nor does the rule separate a build from another: a fixed-output build
 -- that runs at the same time as one that is not can carry data for it,

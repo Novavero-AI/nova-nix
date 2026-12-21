@@ -109,15 +109,6 @@
 --   ('makeSystemConfig').  An uninstall leaves the folder and the file, which
 --   are the machine's settings.
 --
--- * One entry for each group in each of the machine's two COM limits, the
---   launch limit and the access limit, that denies the group every COM right
---   the limit knows ("Nix.Daemon.ComLimit").  COM checks both before a server's own
---   access list, so a process of a build account cannot ask WMI to start a
---   process outside the build's job.  Each entry is put ahead of every entry
---   that allows, and every other byte of the value is kept.  A value that is
---   absent, and a value Group Policy sets, which COM reads in place of this
---   one, an install refuses.
---
 -- * The rule that keeps the group @nixbld@ off the network
 --   ("Nix.Daemon.NetworkRule"): a provider and a sub-layer of the
 --   Windows Filtering Platform, and twelve persistent filters in it, a permit
@@ -228,14 +219,14 @@
 -- file's name, a file, a link or a directory, each as itself, then the file,
 -- then hands the store back where one is named, which takes the entries of
 -- the groups off every node of it, and then removes, for each pool in turn,
--- the entries, the COM entries, the accounts, for the ordinary pool the
--- network rule, and the rights, and last the groups, each already gone being
+-- the entries, the accounts, for the ordinary pool the network rule, and the
+-- rights, and last the groups, each already gone being
 -- no failure, so that a run again carries on from where one stopped.  A file
 -- that cannot be removed stops the run before the store is handed back, since
 -- the hand back would put the user who runs the uninstall in the file's
--- access list, and the accounts are removed only after it.  Only a COM limit
--- with no descriptor to look in, and a link or directory at the new password
--- file's name, which holds no password, are reported and passed over.
+-- access list, and the accounts are removed only after it.  Only a link or
+-- directory at the new password file's name, which holds no password, is
+-- reported and passed over.
 -- A group is deleted only where a store is named, which the run has handed
 -- back before it removes anything of a pool ('GroupsEnd'), so that no node
 -- names a group that is gone.  Where no store is named the group stays, with
@@ -365,15 +356,9 @@ module Nix.Daemon.BuildAccounts
     rolledBack,
 
     -- * On the machine
-    addLimitEntry,
-    removeLimitEntry,
     minimumWindowsBuild,
     windowsBuildRefusal,
-    comLimitsRefusal,
     passwordFileState,
-    readLimit,
-    writeLimit,
-    limitPolicySet,
     Made,
     madeAccounts,
     checkBuildAccounts,
@@ -408,7 +393,6 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32, Word64)
-import Nix.Daemon.ComLimit (ComLimit (..), EntryPlace (..), LimitValue (..), MachineKey (..), allComLimits, limitPlace, limitValueName, oleKeyName, policyKeyName)
 import Nix.Daemon.NetworkRule (RuleAddition (..), RuleParts, RuleSurvey, isNoAddition, isNoParts, presentParts, ruleAddition, ruleRefusals)
 import Nix.Store.Access (ConfigEntry (..), ConfigFound (..), ConfigNode (..), DirSecurity, DroppedGroup (..), HandoverLayout (..), HandoverPlan, SavedSecurity, SavedStore, Sid, StoreMaking (..), administratorsSid, buildersGroupName, configFileName, configNodePath, configNodeRefusals, fileAddFile, fileAddSubdirectory, fixedOutputGroupName, handoverLayout, installedStoreDirectory, sidText, storeDirectorySecurity, systemConfigFolderSecurity, unopenedRefusal)
 import Nix.Store.DB (metaDirName)
@@ -418,7 +402,7 @@ import qualified System.FilePath.Windows as Windows
 import System.IO.Error (ioeGetErrorString, isUserError)
 #if defined(mingw32_HOST_OS)
 import Control.Exception (bracket, onException, throwIO, try)
-import Control.Monad (filterM, forM, void)
+import Control.Monad (forM, void)
 import Data.Bits ((.&.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Internal as BSI
@@ -432,7 +416,6 @@ import Foreign.Marshal.Array (advancePtr, allocaArray, lengthArray0, peekArray, 
 import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
-import Nix.Daemon.ComLimit (Removal (..), denyEffective, limitsRefusal, oleKey, policyKey, undeny)
 import Nix.Daemon.NetworkRule (addRule, afdPrincipals, removeRule, surveyRule)
 import Nix.Store.Access (Handed (..), HandoverDirection (..), configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, handBackStoreDirectory, handStore, inspectConfigEntry, novaNixServiceSid, passwordFileSddl, protectConfigFolder, readStoreDirectory, resetStoreDirectory, restoreConfigFolder, restoreStoreDirectory, sidFromText)
 import Nix.Store.TreeWalk (heldOpenOfStatus)
@@ -1032,12 +1015,6 @@ data Survey = Survey
     svPools :: !(Map AccountPool PoolSurvey),
     -- | The directories that cannot have the entries that deny the groups.
     svFaults :: !(Map DenyTarget DirectoryFault),
-    -- | What the registry holds for each COM limit; one not named is
-    -- absent, which an install refuses.
-    svComLimits :: !(Map ComLimit LimitValue),
-    -- | The COM limits that Group Policy sets, which COM reads in place of
-    -- the registry's own.
-    svComPolicy :: !(Set ComLimit),
     -- | What is at the place the password file goes.
     svFile :: !FileState,
     -- | What an install that stopped left at the name the new password file
@@ -1169,11 +1146,6 @@ data Step
     -- had behind an entry that does not deny is put first and is not the
     -- install's to take away again.
     AddDeny !AccountPool !DenyTarget !(Maybe DenyPlace)
-  | -- | Deny the pool's group every right of a COM limit, by an entry that has
-    -- effect, where the limit had the entry at this place.  An entry the
-    -- limit had behind an entry that allows is put first and is not the
-    -- install's to take away again.
-    AddComDeny !AccountPool !ComLimit !EntryPlace
   | -- | Add to the filtering engine the parts of the network rule it lacks,
     -- and replace the filters whose principals are stale, for the group of
     -- the ordinary pool, with the principals the socket driver's access list
@@ -1223,15 +1195,6 @@ data Action
   | -- | Take away the entry that denies the group of the pool with this SID
     -- creating in a directory.
     RemoveDeny !AccountPool !Sid !DenyTarget
-  | -- | Take away the entry that denies the group of the pool with this SID
-    -- in a COM limit.
-    RemoveComDeny !AccountPool !Sid !ComLimit
-  | -- | Leave a COM limit as it is, for this reason, which says what is
-    -- left: its value is bytes that are no descriptor to edit, so the entry
-    -- that denies the group of the pool, if it has one, cannot be found and
-    -- is not taken away.  It is performed as the failure with the reason,
-    -- which an uninstall passes over and says at its end.
-    LeaveComLimit !AccountPool !ComLimit !Text
   | -- | Remove these parts of the network rule from the filtering engine,
     -- which block the group of the ordinary pool with this SID, where it is
     -- there.
@@ -1300,9 +1263,8 @@ data Uninstall preview = Uninstall
     -- leaves to be run again.
     uninstallServiceRights :: ![Action],
     -- | What is taken of the pools, each pool's in the order of 'allPools':
-    -- the entries that deny its group, its entries in the COM limits, its
-    -- accounts, for the ordinary pool the network rule, and every right of
-    -- its group.  Its group is not among them: 'uninstallGroups' says what
+    -- the entries that deny its group, its accounts, for the ordinary pool
+    -- the network rule, and every right of its group.  Its group is not among them: 'uninstallGroups' says what
     -- is done to that.
     uninstallPools :: ![Action],
     -- | What is done to the groups of the pools that are nova-nix's.
@@ -1413,8 +1375,7 @@ data Effect
   | -- | The new password file was written, and has this identity.
     Staged !FileIdentity
   | -- | The entry that denies the group was put first in a directory's
-    -- list or a COM limit: written where there was none, or moved from where
-    -- it was.
+    -- list: written where there was none, or moved from where it was.
     Denied
   | -- | These parts of the network rule were added to the filtering engine,
     -- where it had none of them.
@@ -1474,8 +1435,6 @@ installRefusals file passwords survey =
     <> concat [maybeToList (groupRefusal pool (psGroup surveyed)) | pool <- pooled passwords, let surveyed = poolSurvey pool survey]
     <> [refusal | pool <- pooled passwords, (number, occupant) <- Map.toAscList (psAccounts (poolSurvey pool survey)), Map.member (Slot pool number) passwords, refusal <- maybeToList (accountRefusal (Slot pool number) occupant)]
     <> [directoryRefusal target fault | (target, fault) <- Map.toAscList (svFaults survey)]
-    <> [policyRefusal limit | limit <- allComLimits, limit `Set.member` svComPolicy survey]
-    <> [reason | limit <- allComLimits, Left reason <- [limitPlace limit Nothing (limitValueOf limit survey)]]
     <> fileRefusal file (svMaking survey) (svFile survey)
     <> configRefusals (svConfig survey)
     <> concat [networkRefusals survey | OrdinaryPool `elem` pooled passwords]
@@ -1524,16 +1483,6 @@ directoryRefusal :: DenyTarget -> DirectoryFault -> Text
 directoryRefusal target fault = case fault of
   DirectoryMissing -> denyTargetName target <> " does not exist, and the build accounts are denied creating in it"
   NotADirectory -> denyTargetName target <> " is a file or a link and no directory, and the build accounts are denied creating in it"
-
--- | What the registry holds for a COM limit, as a survey found it.
-limitValueOf :: ComLimit -> Survey -> LimitValue
-limitValueOf limit = Map.findWithDefault LimitAbsent limit . svComLimits
-
--- | Why a COM limit that Group Policy sets is refused: COM reads the
--- policy's value in place of the one an install changes, so an entry put
--- there would deny the groups nothing.
-policyRefusal :: ComLimit -> Text
-policyRefusal limit = "Group Policy sets " <> limitValueName limit <> " in " <> policyKeyName <> ", which COM reads in place of the one in " <> oleKeyName <> " that the build accounts' groups are to be denied in; remove the policy setting"
 
 -- | Why the password file cannot go where it goes, given its path, what the
 -- install makes of the store and what is there, or nothing where it can.  A
@@ -1632,7 +1581,6 @@ installSteps file passwords survey =
       [MakeGroup pool | psGroup surveyed == Vacant]
         <> [GrantRights pool missingRights | not (null missingRights)]
         <> [AddDeny pool target before | target <- allDenyTargets, let before = Map.lookup target (psDenied surveyed), before /= Just DenyEffective]
-        <> [AddComDeny pool limit place | limit <- allComLimits, Right place <- [limitPlace limit (ourGroup (psGroup surveyed)) (limitValueOf limit survey)], place /= EntryEffective]
         <> [AddNetworkRule addition | pool == OrdinaryPool, Right rule <- [svNetwork survey], Right principals <- [svPrincipals survey], let addition = ruleAddition principals rule, not (isNoAddition addition)]
         <> [accountStep slot password | (slot@(Slot owner _), password) <- Map.toAscList passwords, owner == pool]
         <> [DropAccount (Slot pool number) sid | (number, occupant) <- Map.toAscList (psAccounts surveyed), Slot pool number `Map.notMember` passwords, Just sid <- [ourAccount occupant]]
@@ -1690,9 +1638,6 @@ stepUndo groups effect step = case step of
   AddDeny pool target before -> case (effect, before) of
     (Denied, Nothing) -> [Reverse (RemoveDeny pool sid target) | sid <- groupOf pool]
     _ -> []
-  AddComDeny pool limit before -> case (effect, before) of
-    (Denied, EntryMissing) -> [Reverse (RemoveComDeny pool sid limit) | sid <- groupOf pool]
-    _ -> []
   AddNetworkRule _ -> [Reverse (RemoveNetworkRule (Map.lookup OrdinaryPool groups) made) | RuleMade made <- [effect], not (isNoParts made)]
   MakeAccount slot _ -> [Reverse (DeleteAccount slot sid) | Touched sid <- [effect]]
   ResetAccount file slot sid password previous -> case (effect, previous) of
@@ -1720,18 +1665,15 @@ keptPassword file slot = "the password of the account " <> slotName slot <> " wa
 -- | The uninstall of what is there, or why it is refused:
 -- what an install that stopped left at the name of the new password file,
 -- the file, every right of the service's account, the hand back of the
--- store, and for each pool the entries, the
--- COM entries, the accounts that are nova-nix's, every right of the group,
+-- store, and for each pool the entries, the accounts that are nova-nix's,
+-- every right of the group,
 -- and the group, if it is nova-nix's, deleted or kept, each by the SID it
 -- has, and a staged file by the identity it was found to have.  The store is
 -- known where the survey names its directory, which is also where the
 -- password file is.  Every part of the network rule the engine holds under
 -- the rule's keys goes after the ordinary pool's accounts and before its
--- rights, so that no account of the group is left without the rule.  An
--- entry in a COM limit goes where the limit has one that denies the group
--- exactly as an install writes it, and where the limit holds bytes that are
--- no descriptor to edit, which may hold one, the limit is left and said to
--- be.  The group's rights are all taken, those of others too, as the last
+-- rights, so that no account of the group is left without the rule.  The
+-- group's rights are all taken, those of others too, as the last
 -- of the pool's actions, since the group is then deleted, or is kept with
 -- none, and a right left on a deleted group's SID would have no group to name
 -- it.  The files go first, so that no hand back of the store walks over
@@ -1785,19 +1727,12 @@ planned survey
     stagedRemoval path StagedLinkOrDirectory = DeleteStagedEntry path
     poolRemoval pool =
       [RemoveDeny pool sid target | sid <- groupSids, target <- allDenyTargets, target `Map.member` psDenied surveyed]
-        <> concat [comActions pool sid limit | sid <- groupSids, limit <- allComLimits]
         <> [DeleteAccount (Slot pool number) sid | (number, occupant) <- Map.toAscList (psAccounts surveyed), sid <- maybeToList (ourAccount occupant)]
         <> [RemoveNetworkRule (ourGroup (psGroup surveyed)) parts | pool == OrdinaryPool, Right rule <- [svNetwork survey], let parts = presentParts rule, not (isNoParts parts)]
         <> [RevokeAllRights pool sid | sid <- groupSids]
       where
         surveyed = poolSurvey pool survey
         groupSids = maybeToList (ourGroup (psGroup surveyed))
-    comActions pool sid limit = case (limitPlace limit (Just sid) value, value) of
-      (Right place, _) | place `elem` [EntryEffective, EntryShadowed] -> [RemoveComDeny pool sid limit]
-      (Left reason, LimitBytes _) -> [LeaveComLimit pool limit (reason <> "; an entry that denies the group may be in it")]
-      _ -> []
-      where
-        value = limitValueOf limit survey
     removable state = case state of
       FilePresent _ -> True
       FileUnread -> True
@@ -1861,7 +1796,6 @@ describeStep (ResetStoreDirectory dir) = "giving the store's directory " <> T.pa
 describeStep (MakeGroup pool) = "making the group " <> poolName pool
 describeStep (GrantRights pool rights) = "granting the group " <> poolName pool <> " the rights " <> T.intercalate ", " (map rightName rights)
 describeStep (AddDeny pool target _) = "denying the group " <> poolName pool <> " creating in " <> denyTargetName target
-describeStep (AddComDeny pool limit _) = "denying the group " <> poolName pool <> " every right that " <> limitValueName limit <> " limits"
 describeStep (AddNetworkRule _) = "adding the filters that keep the group " <> poolName OrdinaryPool <> " off the network"
 describeStep (MakeAccount slot _) = "making the account " <> slotName slot
 describeStep (ResetAccount _ slot _ _ _) = "setting the password of the account " <> slotName slot
@@ -1881,8 +1815,6 @@ describeAction (RevokeAllRights pool _) = "taking every right from the group " <
 describeAction (RevokeServicePrivileges privileges) = "taking the privileges " <> T.intercalate ", " (map servicePrivilegeName privileges) <> " from the service's account"
 describeAction RevokeServiceRights = "taking every right from the service's account"
 describeAction (RemoveDeny pool _ target) = "removing the entry that denies the group " <> poolName pool <> " creating in " <> denyTargetName target
-describeAction (RemoveComDeny pool _ limit) = "removing the entry that denies the group " <> poolName pool <> " in " <> limitValueName limit
-describeAction (LeaveComLimit pool limit _) = "looking in " <> limitValueName limit <> " for the entry that denies the group " <> poolName pool
 describeAction (RemoveNetworkRule _ _) = "removing the filters that keep the group " <> poolName OrdinaryPool <> " off the network"
 describeAction (DeleteAccount slot _) = "removing the account " <> slotName slot
 describeAction (RestorePassword slot _ _) = "giving the account " <> slotName slot <> " the password it had"
@@ -1910,16 +1842,13 @@ data Described = Described
 -- back of the store found it would rewrite.  The changes and the notes are
 -- those of the run itself ('runUninstall'), collected without carrying any
 -- out, so the order is the run's own, and a hand back that would rewrite no
--- node is no change.  A look in a COM limit that holds no descriptor to look
--- in changes nothing and is passed over, with the words the run gives.
+-- node is no change.
 describeRemoval :: (preview -> Int) -> Uninstall preview -> Described
 describeRemoval nodesOf uninstall = Described (reverse changes) notes
   where
     (outcome, changes) = runState (runUninstall record handBack uninstall) []
     notes = either (const []) passedOverAccounts outcome
-    record change = case change of
-      Take (LeaveComLimit _ _ reason) -> pure (Left reason)
-      _ -> noting (describeChange change) >> pure (Right ())
+    record change = Right () <$ noting (describeChange change)
     handBack store = do
       let nodes = nodesOf (handBackPreview store)
       when (nodes > 0) (noting (describeHandBack store nodes))
@@ -1942,15 +1871,13 @@ describeEntries :: Int -> Text
 describeEntries count = T.pack (show count) <> if count == 1 then " entry" else " entries"
 
 -- | Whether a failure of a change leaves the uninstall to go on, and what is
--- said of what was left, to follow the failure.  The look in a COM limit that
--- holds no descriptor does, since no run again could find the entry there,
--- and so does the removal of a link or a directory at the name of the new
--- password file, which holds no password and which the hand back walks as
--- any other node of the store.  Every other change removes what the next one
--- needs found, and the removal of a password file or a staged file stops the
--- run before the store is handed back.
+-- said of what was left, to follow the failure.  The removal of a link or a
+-- directory at the name of the new password file does, which holds no
+-- password and which the hand back walks as any other node of the store.
+-- Every other change removes what the next one needs found, and the removal
+-- of a password file or a staged file stops the run before the store is
+-- handed back.
 passedOver :: Change -> Maybe Text
-passedOver (Take (LeaveComLimit {})) = Just ""
 passedOver (Take (DeleteStagedEntry _)) = Just leftToRemove
 passedOver _ = Nothing
 
@@ -2056,8 +1983,6 @@ namedGroup (Take action) = case action of
   RevokeServicePrivileges _ -> Nothing
   RevokeServiceRights -> Nothing
   RemoveDeny _ sid _ -> Just sid
-  RemoveComDeny _ sid _ -> Just sid
-  LeaveComLimit {} -> Nothing
   RemoveNetworkRule sid _ -> sid
   DeleteAccount _ _ -> Nothing
   RestorePassword {} -> Nothing
@@ -2224,9 +2149,9 @@ data AccountsRemoval = AccountsRemoval
     -- | How many nodes of the store it rewrote handing it back, none where
     -- it handed none back.
     handedBackNodes :: !Int,
-    -- | What it passed over, each as a message: a COM limit whose value is no
-    -- descriptor to edit, which may hold the entry that denies the group, and
-    -- a group it kept, with the reason and what to do to remove it.
+    -- | What it passed over, each as a message: a link or directory at the
+    -- new password file's name that could not be removed, and a group it
+    -- kept, with the reason and what to do to remove it.
     passedOverAccounts :: ![Text]
   }
   deriving (Eq, Show)
@@ -2263,15 +2188,6 @@ passwordFileState :: FilePath -> IO FileState
 -- its own, which is made here and never leaves the steps.  A failure of a
 -- call to Windows is thrown as the error it is.
 checkBuildAccounts :: PoolSizes -> FilePath -> StoreMaking -> Maybe ConfigPlaces -> IO (Either Text Plan)
-
--- | Why the build accounts' group with the SID given is not kept from
--- asking COM to start a server by the machine's COM limits, or 'Nothing'
--- where it is: the entry that denies it has effect in both limits and Group
--- Policy sets neither, as an install leaves them
--- ('Nix.Daemon.ComLimit.limitsRefusal').  The registry is read now, each
--- time, and a registry that cannot be read is a refusal that says so.  POSIX
--- has no COM limits, and refuses nothing.
-comLimitsRefusal :: Sid -> IO (Maybe Text)
 
 -- | Take the steps of an install that make the system configuration folder,
 -- which an install takes before it stops the service and hands the store
@@ -2310,40 +2226,8 @@ planRemoval :: Maybe FilePath -> IO (Either Text (Uninstall ()))
 -- calls, each failure of a call to Windows being the failure of its step.
 removeBuildAccounts :: Uninstall HandoverPlan -> IO (Either UninstallStop AccountsRemoval)
 
--- | What the registry holds for a COM limit in a key of the local machine:
--- a key or a value that is not there is 'LimitAbsent', and a value that is
--- not binary is told by its type, which the limit's refusal names.  A
--- registry that cannot be read is thrown as the error it is.  The key the
--- machine's limits are in is 'Nix.Daemon.ComLimit.oleKey'.  Windows only:
--- POSIX throws.
-readLimit :: MachineKey -> ComLimit -> IO LimitValue
-
--- | Write a COM limit's value in a key of the local machine, as a binary
--- value.  The bytes are checked to be a security descriptor before anything
--- is changed, and one that is not is refused.  A key that is not there is
--- an error, and is never made.  Windows only: POSIX throws.
-writeLimit :: MachineKey -> ComLimit -> ByteString -> IO ()
-
--- | Whether a key of the local machine holds a value of a COM limit's name,
--- of any type, as Group Policy sets one in
--- 'Nix.Daemon.ComLimit.policyKey'.  A key that is not there holds none.
--- Windows only: POSIX throws.
-limitPolicySet :: MachineKey -> ComLimit -> IO Bool
-
 -- | The path of a directory the group is denied creating in.
 denyDirectory :: DenyTarget -> IO FilePath
-
--- | Put the entry that denies the group with the SID every right ahead of
--- every entry that allows in a COM limit, which the value the registry
--- holds now is changed to carry.  A limit with no value is refused, as the
--- install refuses it.  The registry is written as the install does, and
--- 'removeLimitEntry' undoes it.  Windows only: POSIX throws.
-addLimitEntry :: ComLimit -> Sid -> IO ()
-
--- | Take the entry that denies the group with the SID out of a COM limit,
--- writing the value without it; a limit with no value, or none of the
--- entry, is left as it is.  Windows only: POSIX throws.
-removeLimitEntry :: ComLimit -> Sid -> IO ()
 
 #if defined(mingw32_HOST_OS)
 
@@ -2425,8 +2309,7 @@ windowsBuild = alloca $ \buildOut -> do
 -- | Look at what an install or an uninstall depends on: whether the machine
 -- is a domain controller, for each pool the group, the accounts of the
 -- numbers given and every other that is named like one, the group's rights
--- and the directories, then the COM limits and the policy that sets them,
--- and the password file, read or not as the inspection says, and the file
+-- and the directories, and the password file, read or not as the inspection says, and the file
 -- staged beside it, where the store is known, and the system configuration
 -- where its places are given.  The survey records what an install is to make
 -- of the store, as given.  The network rule's access lists are checked
@@ -2444,8 +2327,6 @@ surveyMachine inspection making ruleReader slots file store configPlaces = do
     held <- heldRights group
     denied <- forM allDenyTargets $ \target -> (,) target <$> denyState (groupSid group) target
     pure (pool, PoolSurvey group (Map.fromList [(number, occupant) | (number, occupant) <- occupied, occupant /= Vacant]) held (Map.fromList [(target, place) | (target, Right (Just place)) <- denied]), denied)
-  limits <- forM allComLimits $ \limit -> (,) limit <$> readLimit oleKey limit
-  policy <- filterM (limitPolicySet policyKey) allComLimits
   fileState <- maybe (pure StateMissing) (fileStateBy inspection) file
   staged <- maybe (pure Nothing) stagedEntry file
   config <- maybe (pure ConfigUnplaced) systemConfigOf configPlaces
@@ -2458,8 +2339,6 @@ surveyMachine inspection making ruleReader slots file store configPlaces = do
       { svDomain = domain,
         svPools = Map.fromList [(pool, surveyed) | (pool, surveyed, _) <- pools],
         svFaults = Map.fromList [(target, fault) | (_, _, denied) <- pools, (target, Left fault) <- denied],
-        svComLimits = Map.fromList [(limit, value) | (limit, value) <- limits, value /= LimitAbsent],
-        svComPolicy = Set.fromList policy,
         svFile = fileState,
         svStaged = staged,
         svConfig = config,
@@ -2781,9 +2660,6 @@ performStep progress step = case step of
   AddDeny pool target _ -> acting pool $ \sid -> do
     added <- attempt (editDeny c_deny_add sid target)
     pure (either (const Unchanged) (const Denied) added, void added)
-  AddComDeny pool limit _ -> acting pool $ \sid -> do
-    added <- attempt (addLimitEntry limit sid)
-    pure (either (const Unchanged) (const Denied) added, void added)
   AddNetworkRule addition -> acting OrdinaryPool $ \sid -> do
     added <- attempt (addRule sid addition novaNixServiceSid)
     pure (either (const Unchanged) RuleMade added, void added)
@@ -2819,8 +2695,6 @@ performAction action = case action of
   RevokeServicePrivileges privileges -> revokeMask novaNixServiceSid (privilegeMask privileges)
   RevokeServiceRights -> revokeAllRights novaNixServiceSid
   RemoveDeny _ sid target -> editDeny c_deny_remove sid target
-  RemoveComDeny _ sid limit -> removeLimitEntry limit sid
-  LeaveComLimit _ _ reason -> ioError (userError (T.unpack reason))
   RemoveNetworkRule _ parts -> removeRule parts
   DeleteAccount slot sid -> removeAccount slot sid
   RestorePassword slot sid password -> verifyAccount slot sid Nothing >> setPassword slot password
@@ -2892,67 +2766,6 @@ editDeny call sid target = do
   path <- denyDirectory target
   withCWString path $ \cPath -> withSid sid $ \cSid ->
     checked (call cPath cSid (fromIntegral denyMask))
-
--- | Run an action with the path of a key as the wide string the calls to
--- the registry take.
-withKeyPath :: MachineKey -> (CWString -> IO a) -> IO a
-withKeyPath (MachineKey path) = withCWString (T.unpack path)
-
-readLimit key limit =
-  withKeyPath key $ \keyPath -> withCWString (T.unpack (limitValueName limit)) $ \name -> alloca $ \statusOut -> alloca $ \typeOut -> alloca $ \bytesOut -> alloca $ \lengthOut -> do
-    checked (c_com_read keyPath name statusOut typeOut bytesOut lengthOut)
-    status <- peek statusOut
-    kind <- peek typeOut
-    bytes <- takeBytes bytesOut lengthOut
-    pure (limitValueFrom status (fromIntegral kind) bytes)
-
--- | The value a limit has, given the status @nn_build_com_read@ answered,
--- the registry type of a value that is not binary, and the bytes of one
--- that is.
-limitValueFrom :: CInt -> Word32 -> ByteString -> LimitValue
-limitValueFrom status kind bytes
-  | status == comAbsent = LimitAbsent
-  | status == comBinary = LimitBytes bytes
-  | otherwise = LimitOtherType kind
-
--- | The statuses of @nn_build_com_read@ (@NN_BUILD_COM_ABSENT@,
--- @NN_BUILD_COM_BINARY@ and @NN_BUILD_COM_OTHER@): no value, a binary one,
--- and one of another registry type.
-comAbsent, comBinary :: CInt
-comAbsent = 0
-comBinary = 1
-
-limitPolicySet key limit =
-  withKeyPath key $ \keyPath -> withCWString (T.unpack (limitValueName limit)) $ \name -> alloca $ \presentOut -> do
-    checked (c_com_policy keyPath name presentOut)
-    (/= 0) <$> peek presentOut
-
-comLimitsRefusal group = do
-  surveyed <- try ((,) <$> forM allComLimits (\limit -> (,) limit <$> readLimit oleKey limit) <*> filterM (limitPolicySet policyKey) allComLimits)
-  pure $ case surveyed of
-    Left problem -> Just ("the machine's COM limits could not be read: " <> T.strip (T.pack (displayException (problem :: IOException))))
-    Right (limits, policy) -> limitsRefusal group (\limit -> Map.findWithDefault LimitAbsent limit (Map.fromList limits)) (`elem` policy)
-
--- | Change a COM limit: what the registry holds now is given to the
--- function, which answers the bytes to write.  The value is read again for
--- each change, so that one made since the machine was looked at is kept.
-changeLimit :: ComLimit -> (LimitValue -> Either Text ByteString) -> IO ()
-changeLimit limit change = do
-  current <- readLimit oleKey limit
-  either (ioError . userError . T.unpack) (writeLimit oleKey limit) (change current)
-
-writeLimit key limit bytes =
-  withKeyPath key $ \keyPath -> withCWString (T.unpack (limitValueName limit)) $ \name -> BS.useAsCStringLen bytes $ \(held, size) ->
-    checked (c_com_write keyPath name (castPtr held) (fromIntegral size))
-
-addLimitEntry limit sid = changeLimit limit (denyEffective limit sid)
-
-removeLimitEntry limit sid = do
-  current <- readLimit oleKey limit
-  case undeny limit sid current of
-    Left reason -> ioError (userError (T.unpack reason))
-    Right NothingToRemove -> pure ()
-    Right (ReplaceValue bytes) -> writeLimit oleKey limit bytes
 
 -- | Make an account with a password, and its SID, in no group yet.
 makeAccount :: Slot -> Password -> IO Sid
@@ -3143,14 +2956,6 @@ foreign import ccall safe "nn_build_accounts.h nn_build_deny_add"
 foreign import ccall safe "nn_build_accounts.h nn_build_deny_remove"
   c_deny_remove :: CWString -> CWString -> CULong -> Ptr CString -> IO ErrCode
 
-foreign import ccall safe "nn_build_accounts.h nn_build_com_read"
-  c_com_read :: CWString -> CWString -> Ptr CInt -> Ptr CULong -> Ptr (Ptr Word8) -> Ptr CULong -> Ptr CString -> IO ErrCode
-
-foreign import ccall safe "nn_build_accounts.h nn_build_com_write"
-  c_com_write :: CWString -> CWString -> Ptr Word8 -> CULong -> Ptr CString -> IO ErrCode
-
-foreign import ccall safe "nn_build_accounts.h nn_build_com_policy"
-  c_com_policy :: CWString -> CWString -> Ptr CInt -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_build_accounts.h nn_build_file_state"
   c_file_state :: CWString -> CWString -> CWString -> CInt -> Ptr CInt -> Ptr CULong -> Ptr (Ptr Word8) -> Ptr CULong -> Ptr CWString -> Ptr Word64 -> Ptr CString -> IO ErrCode
@@ -3171,7 +2976,6 @@ foreign import capi unsafe "nn_build_accounts.h value NN_BUILD_NOT_STAGED_FILE"
 
 passwordFileState _ = ioError (userError (T.unpack notWindows))
 
-comLimitsRefusal _ = pure Nothing
 
 checkBuildAccounts _ _ _ _ = pure (Left notWindows)
 
@@ -3187,17 +2991,9 @@ planRemoval _ = pure (Right (Uninstall [] [] (GroupsKept [])))
 
 removeBuildAccounts _ = pure (Left (UninstallStop HandBackNotBegun notWindows))
 
-readLimit _ _ = ioError (userError (T.unpack notWindows))
-
-writeLimit _ _ _ = ioError (userError (T.unpack notWindows))
-
-limitPolicySet _ _ = ioError (userError (T.unpack notWindows))
 
 denyDirectory _ = ioError (userError (T.unpack notWindows))
 
-addLimitEntry _ _ = ioError (userError (T.unpack notWindows))
-
-removeLimitEntry _ _ = ioError (userError (T.unpack notWindows))
 
 -- | Why a system with no Windows accounts refuses.
 notWindows :: Text

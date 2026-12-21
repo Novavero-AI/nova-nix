@@ -56,10 +56,10 @@
 -- integrity level, which WMI, the Secondary Logon service and a Task
 -- Scheduler task of the account's own principal each refuse, and which
 -- cannot write the store or open the service's processes for more than
--- reading.  The install denies the build accounts' group the right to log
--- on as a service and the launch and access rights of COM
--- ("Nix.Daemon.ComLimit"), which refuse the group's accounts WMI whatever
--- their integrity level.  No check tries BITS.  A raw RPC call to a
+-- reading.  A sandboxed build runs in a less privileged AppContainer that
+-- holds no COM capability, which Windows' own COM limits refuse WMI and
+-- every other COM server, and the install denies the build accounts' group
+-- the right to log on as a service.  No check tries BITS.  A raw RPC call to a
 -- launcher none of these refuses is not stopped, and what it starts is
 -- found by the check.  A user allowed to build who finds a route that
 -- stays open can set every slot aside, and builds then fail until the

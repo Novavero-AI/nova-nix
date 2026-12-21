@@ -135,9 +135,15 @@
 -- The Event Log source the service writes under is registered with a
 -- message file that gives each message as it is written, so that the
 -- event viewer shows it with no note that the source has no description.
--- The registration and the source are two steps, and a failure of the
--- second deletes a service the first made.  A failure after a service was
--- stopped says the service is left stopped.  The service is not started.
+-- Before the service, the service that gives a build's container its devices
+-- ("Nix.Builder.Devices") is registered under 'devicesServiceName': a service
+-- with a process of its own that starts only when it is asked to, runs
+-- @nova-nix daemon grant-devices@ as SYSTEM, has SeChangeNotifyPrivilege in
+-- its token and no other privilege, and lets the service start it and read its
+-- status and no more ('devicesAccessList').  The two registrations and the
+-- source are three steps, and a failure of one deletes a service the steps
+-- before it made.  A failure after a service was stopped says the service is
+-- left stopped.  The services are not started.
 --
 -- == Uninstall
 --
@@ -175,8 +181,7 @@
 -- is removed and in what order).  Where no store is known no file is looked
 -- for, which is said, and the groups stay, since the store may still name
 -- them, which is said too, and a later run that names the store hands it back
--- and removes them.  A COM limit whose value holds no descriptor to look in is
--- left as it is, and said.  Any other failure stops the uninstall.  Where the
+-- and removes them.  Any other failure stops the uninstall.  Where the
 -- hand back had begun, it says the store may have been handed back, in whole
 -- or in part, so that the service is not started again, and to run the
 -- uninstall again, which finishes it from any point.  Before that, where a
@@ -186,8 +191,10 @@
 -- says the service is left stopped and may not start until the command is run
 -- again.  The system configuration folder and its @nix.conf@ are left as
 -- they are: they hold the machine's settings, and a later install finds them
--- protected.  Last, the service is deleted and the Event Log source is
--- removed.  A run of either command after one that stopped carries on from
+-- protected.  Then the service is deleted, the devices service is stopped and
+-- deleted, and the entries it gave nova-nix's store capability on the access
+-- lists of the devices are taken off, each only where there is one: a list
+-- that holds none is left as it is.  Last, the Event Log source is removed.  A run of either command after one that stopped carries on from
 -- where it stopped: a service already gone, a store already handed back,
 -- build accounts already removed and a source already removed are not
 -- failures.
@@ -197,6 +204,11 @@ module Nix.Daemon.ServiceInstall
     serviceDisplayName,
     serviceDescription,
     serviceCommandLine,
+    devicesDisplayName,
+    devicesDescription,
+    devicesAccount,
+    devicesCommandLine,
+    devicesAccessList,
     commandLineRefusal,
     checkServiceHelper,
     installedStore,
@@ -231,12 +243,13 @@ import Data.Map.Strict (Map)
 import Data.Maybe (isJust, isNothing, maybeToList)
 import Data.Text (Text)
 import qualified Data.Text as T
+import Nix.Builder.Devices (deviceNtName, devicesServiceName)
 import Nix.Builder.Settings (helperBeside)
 import Nix.Daemon.BuildAccounts (AccountPool, ConfigPlaces, Described (..), Plan (..), PoolSizes, Uninstall (..), describeEntries, describeRemoval, describeStep, passwordFileName, stateDirectory)
 import Nix.Daemon.Service (serviceName)
 import Nix.Daemon.ServiceInstall.Internal (EventSource (..), InstallPlan (..), ServiceState (..), UninstallPlan (..))
 import Nix.Host (Host (..))
-import Nix.Store.Access (Given (..), GivenKind (..), Sid, checkServiceBinary, handoverLayout, madeDirectories, planGivenBack, planMaking, planNodes, sameDirectory, storeSpellingRefusal)
+import Nix.Store.Access (Given (..), GivenKind (..), HandoverPlan, Sid, checkServiceBinary, handoverLayout, madeDirectories, planGivenBack, planMaking, planNodes, sameDirectory, sidText, storeSpellingRefusal)
 import System.Directory (doesFileExist)
 import System.FilePath (takeDirectory, takeFileName)
 #if defined(mingw32_HOST_OS)
@@ -251,11 +264,14 @@ import Foreign.Marshal.Alloc (alloca)
 import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
+import Nix.Builder.BuildDir (buildsDirName)
 import Nix.Builder.BuildUser (userPoolDir)
+import Nix.Builder.Devices (Device, DeviceFailure (..), allDevices, exitText, holdsCapabilityEntry, readDeviceAccess, revokeDevices)
 import Nix.Builder.Quarantine (quarantineSuffix)
 import Nix.Daemon.BuildAccounts (AccountsRemoval (..), HandBackStage (..), Made, StoreHandBack (handBackStore), UninstallStop (..), checkBuildAccounts, failureText, handBackDropped, handBackRemoved, madeAccounts, makeBuildAccounts, makeSystemConfig, planPrincipals, planRemoval, previewing, removeBuildAccounts, undoConfigMade, undoMade, uninstallStoreDirectory)
 import Nix.Daemon.Service (stopWaitSeconds)
-import Nix.Store.Access (GiveBack (..), Handed (..), HandoverDirection (..), HandoverPlan, checkHandoverAfterRemoving, checkHandoverGivingBack, handStore, longStorePath)
+import Nix.Store.Access (DirSecurity, GiveBack (..), Handed (..), HandoverDirection (..), ListingWay (..), changeContainerListing, checkHandoverAfterRemoving, checkHandoverGivingBack, containerListedAbove, containerListedInside, containerListingChanges, handStore, longStorePath, novaNixServiceSid)
+import System.FilePath ((</>))
 import System.Win32.Types (ErrCode, failWith, localFree)
 #endif
 
@@ -288,6 +304,35 @@ serviceCommandLine executable store =
   unwords (('"' : executable <> "\"") : map quoteArgument daemonArguments)
   where
     daemonArguments = ["daemon", "--store", store]
+
+-- | The name the devices service is listed under.
+devicesDisplayName :: Text
+devicesDisplayName = "nova-nix devices"
+
+-- | What the devices service says it is.
+devicesDescription :: Text
+devicesDescription = "Gives the builds of nova-nix the access to NUL and to the mount point manager that Windows 11 gives containers, when the nova-nix service asks."
+
+-- | The account the devices service runs as: SYSTEM, whose entry on each
+-- device's access list is what lets the service change it.
+devicesAccount :: Text
+devicesAccount = "LocalSystem"
+
+-- | The command line the devices service is registered with, given the path
+-- of the nova-nix executable: the executable, always quoted as
+-- 'serviceCommandLine' quotes it, and the command that does what the service
+-- is for.
+devicesCommandLine :: FilePath -> String
+devicesCommandLine executable = unwords (('"' : executable <> "\"") : ["daemon", "grant-devices"])
+
+-- | The access list of the devices service, as an SDDL string, given the
+-- SID of the nova-nix service: SYSTEM may read, start and stop it,
+-- administrators may change it, every authenticated account may read its
+-- configuration, status and access list, interrogate it and send it the
+-- user-defined control (which it refuses, as it handles none), and the
+-- nova-nix service may start it and read its status and nothing else.
+devicesAccessList :: Sid -> Text
+devicesAccessList service = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;AU)(A;;LCRP;;;" <> sidText service <> ")"
 
 -- | Why a service cannot be registered for the executable and the store
 -- given, or 'Nothing' where it can.  The Service Control Manager replaces
@@ -441,6 +486,8 @@ data Registration
 data Installation = Installation
   { -- | What it did to the service.
     insRegistration :: !Registration,
+    -- | What it did to the devices service.
+    insDevices :: !Registration,
     -- | The directory of the store the service is registered for, with each
     -- directory of its path that exists spelled as its volume spells it.
     insStore :: !FilePath,
@@ -473,6 +520,11 @@ installSpellingRefusal host path = case host of
 notWindows :: Text
 notWindows = "the daemon runs as a service on Windows only"
 
+-- | The directories of the store at the path that an install with the
+-- handover given makes, outermost first.
+madeByInstall :: FilePath -> HandoverPlan -> [FilePath]
+madeByInstall store found = [directory | layout <- maybeToList (handoverLayout store), (directory, _) <- madeDirectories layout (stateDirectory store) (planMaking found)]
+
 -- | Make the checks of an install, given what 'installService' is given, and
 -- change nothing: the machine, the store and @%ProgramData%\\nix@ are as they
 -- were.  The reasons for a refusal are those of 'installService'.  The
@@ -489,8 +541,10 @@ carryOutInstall :: InstallPlan -> IO (Either Text Installation)
 -- install makes them: the system configuration, the stop of a service that is
 -- there, the directories of the store it makes, the files that set a build
 -- account aside, which it removes as it hands over the entries, the entries
--- it hands over, the build accounts, and the registration of the service and
--- of its Event Log source.  A handover that rewrites no node is no change.
+-- it hands over, the right to list each directory on the way to the store
+-- that the containers builds run in do not have yet, the build accounts, and
+-- the registration of the devices service, of the service and of its Event
+-- Log source.  A handover that rewrites no node is no change.
 describeInstall :: InstallPlan -> [Text]
 describeInstall plan =
   map describeStep (planConfig accounts)
@@ -498,17 +552,20 @@ describeInstall plan =
     <> map (("making the directory " <>) . T.pack) made
     <> map removing (planGivenBack found)
     <> [handingLine | nodes > 0]
+    <> map listing (ipListing plan)
     <> map describeStep (planSteps accounts)
-    <> [registration, "registering the Event Log source " <> serviceName]
+    <> [devicesRegistration, registration, "registering the Event Log source " <> serviceName]
   where
     accounts = ipAccounts plan
     found = ipHandover plan
     nodes = planNodes found
-    made = [directory | layout <- maybeToList (handoverLayout (ipStore plan)), (directory, _) <- madeDirectories layout (stateDirectory (ipStore plan)) (planMaking found)]
+    made = madeByInstall (ipStore plan) found
     removing (Given file kind) = "removing the " <> givenWord kind <> " " <> T.pack file <> ", which sets a build account aside"
     handingLine = "handing " <> describeEntries nodes <> " of the store " <> T.pack (ipStore plan) <> " to the service"
+    listing directory = "giving the containers builds run in the right to list " <> T.pack directory
     registration = verb <> " the service " <> serviceName <> " to run " <> T.pack (serviceCommandLine (ipExecutable plan) (ipStore plan)) <> " as " <> serviceAccount
     verb = maybe "registering" (const "updating") (ipRegistered plan)
+    devicesRegistration = maybe "registering" (const "updating") (ipDevices plan) <> " the service " <> devicesServiceName <> " to run " <> T.pack (devicesCommandLine (ipExecutable plan)) <> " as " <> devicesAccount
 
 -- | What an entry that a give-back removes is called in a message.
 givenWord :: GivenKind -> Text
@@ -574,31 +631,53 @@ carryOutUninstall :: UninstallPlan -> IO (Either Text Removal)
 
 -- | What an uninstall would change, each change as a message, in the order the
 -- uninstall makes them: the stop of a service that is running, the build
--- accounts and the store, and the deletion of the service and of its Event Log
--- source where each is there; and what it would say it left, each as the
--- message the uninstall gives, which are no change.
+-- accounts and the store, the right to list the directories above the
+-- store's root that the install gave the containers builds run in, the
+-- deletion of the service and of the devices service where each is there,
+-- the entries each device's access list holds for nova-nix's store
+-- capability, and the removal of the Event Log source where it is there; and
+-- what it would say it left, each as the message the uninstall gives, which
+-- are no change.
 describeUninstall :: UninstallPlan -> Described
-describeUninstall plan = Described changes (describedNotes removing <> passwordFileNote (upTarget plan) (upRemoval plan))
+describeUninstall plan = Described changes (describedNotes removing <> unnamedStoreNotes (upTarget plan) (upRemoval plan))
   where
     registered = isJust (upRegistered plan)
     removing = describeRemoval planNodes (upRemoval plan)
     changes =
       [stoppingService | upState plan == ServiceRunning]
         <> describedChanges removing
+        <> map takingListingOff (upListed plan)
         <> ["deleting the service " <> serviceName | registered]
+        <> ["deleting the service " <> devicesServiceName | isJust (upDevices plan)]
+        <> map takingOff (upDeviceEntries plan)
         <> ["removing the Event Log source " <> serviceName | upSource plan == SourceRegistered]
+    takingOff device = "taking the entry for nova-nix's store capability off the access list of " <> deviceNtName device
+    takingListingOff directory = "taking the right to list " <> T.pack directory <> " off the containers builds run in"
 
--- | What an uninstall says of the file of the build accounts' passwords where
--- it names no store and has accounts to remove: the file is in the state
--- directory of a store it does not know, and is left there.
-passwordFileNote :: Maybe FilePath -> Uninstall preview -> [Text]
-passwordFileNote target removal = [passwordFileLeft | isNothing target, not (null (uninstallPools removal))]
+-- | What an uninstall says it leaves where it names no store: the right to
+-- list the directories on the way to that store, which the install gave the
+-- containers builds run in, whatever there is to remove, since a run after
+-- one that stopped past the deletion of the service, or after the service
+-- was deleted by hand, has nothing that names the store; and, where it has
+-- accounts to remove, the file of their passwords, which is in the state
+-- directory of the store it does not know.
+unnamedStoreNotes :: Maybe FilePath -> Uninstall preview -> [Text]
+unnamedStoreNotes target removal = [passwordFileLeft | unnamed, not (null (uninstallPools removal))] <> [listingLeft | unnamed]
+  where
+    unnamed = isNothing target
 
 -- | What an uninstall says where no store is named and none could be read
 -- from a service: the file of the build accounts' passwords is in the
 -- state directory of a store it does not know, and is left there.
 passwordFileLeft :: Text
 passwordFileLeft = "no store is named, so the file of the build accounts' passwords, " <> T.pack passwordFileName <> " in the store's state directory, is left in place if there is one; nova-nix daemon uninstall --store DIR removes it"
+
+-- | What an uninstall says where no store is named and none could be read
+-- from a service: the right the install gave the containers builds run in to
+-- list the drive's root and the directories above the store's root is left on
+-- them.
+listingLeft :: Text
+listingLeft = "no store is named, so the right the install gave the containers builds run in to list the drive's root and the directories above the store's root is left in place if there is one; nova-nix daemon uninstall --store DIR takes it off"
 
 -- | Remove the service and the build accounts (the module header says what
 -- that does), handing back the store given (spelled as its volume spells it,
@@ -612,9 +691,8 @@ passwordFileLeft = "no store is named, so the file of the build accounts' passwo
 -- could not be removed, which says the service is left stopped and to close what holds the
 -- file, or a build account that could not be removed, which says the store
 -- may have been handed back and to run the uninstall again, or where no store
--- is named that the service is left stopped.  A COM limit that holds no
--- descriptor to look in, a group of the build accounts that is kept because
--- no store is named to take its entries off, and a password file that was not
+-- is named that the service is left stopped.  A group of the build accounts
+-- that is kept because no store is named to take its entries off, and a password file that was not
 -- looked for for want of a store, do not stop it: what it left is in the
 -- result.  A failure of a call to Windows is thrown as the error it is.
 uninstallService :: Maybe FilePath -> IO (Either Text Removal)
@@ -629,13 +707,34 @@ planInstall executable given accounts configPlaces = runExceptT $ do
   path <- either (throwError . T.pack) pure verdict
   forM_ (commandLineRefusal path store) throwError
   ExceptT (checkServiceHelper path)
-  existing <- liftIO installedCommand
+  existing <- liftIO (commandOf serviceName)
   forM_ (existing >>= installedStore) $ \other ->
     unless (sameDirectory other store) (throwError (installedElsewhere other))
   state <- liftIO serviceState
   found <- handover (checkHandoverGivingBack (setAsideFiles store) (stateDirectory store))
+  changed <- listingChanges GivingListing (installListed store)
+  let listing = filter (\directory -> directory `elem` changed || directory `elem` madeByInstall store found) (installListed store)
   accountPlan <- ExceptT (checkBuildAccounts accounts store (planMaking found) configPlaces)
-  pure (InstallPlan path store existing state found accountPlan)
+  devices <- liftIO (commandOf devicesServiceName)
+  pure (InstallPlan path store existing state found listing accountPlan devices)
+
+-- | The directories an install of the store given gives the containers builds
+-- run in the right to list, outermost first: each one on the way from the
+-- volume's root to the store's root, the root where it is not the store's
+-- directory, the state directory and the directory that holds the build
+-- directories, which a build makes where it is not there and which has the
+-- right then.  The store's directory has it in the list the install gives it
+-- with the build accounts' groups.
+installListed :: FilePath -> [FilePath]
+installListed store = maybe [] (\layout -> containerListedAbove layout <> containerListedInside layout state <> [state </> buildsDirName]) (handoverLayout store)
+  where
+    state = stateDirectory store
+
+-- | The directories an uninstall of the store given takes that right off
+-- itself: those above the store's root, which the hand back of the store
+-- does not reach.  What is in the root goes with the hand back.
+uninstallListed :: FilePath -> [FilePath]
+uninstallListed = maybe [] containerListedAbove . handoverLayout
 
 -- | The entries an install gives back as it hands the store over: the files
 -- that set a build account aside, in the build accounts' directory of the
@@ -643,21 +742,22 @@ planInstall executable given accounts configPlaces = runExceptT $ do
 setAsideFiles :: FilePath -> GiveBack
 setAsideFiles store = GiveBack (userPoolDir (stateDirectory store)) quarantineSuffix
 
-carryOutInstall (InstallPlan path store existing _ found accountPlan) = runExceptT $ do
+carryOutInstall (InstallPlan path store existing _ found listing accountPlan _) = runExceptT $ do
   configMade <- ExceptT (makeSystemConfig accountPlan)
   undoingConfig configMade $ do
-    when (isJust existing) (ExceptT stopService)
+    when (isJust existing) (ExceptT (stopServiceNamed serviceName))
     leavingStopped (stopOf existing) $ do
       handed <- handing (handStore found ToService (stateDirectory store))
       keepingHandover store (handedMade handed) $ do
+        changingListing GivingListing listing
         made <- ExceptT (makeBuildAccounts accountPlan)
-        registration <- ExceptT (registerAndSource made (serviceCommandLine path store))
-        pure (Installation registration store (handedNodes handed) (handedMade handed) (madeAccounts made) (planPrincipals accountPlan))
+        (registration, devices) <- ExceptT (registerAndSource made (devicesCommandLine path) (serviceCommandLine path store))
+        pure (Installation registration devices store (handedNodes handed) (handedMade handed) (madeAccounts made) (planPrincipals accountPlan))
 
 planUninstall given = runExceptT $ do
   requireElevated
   named <- traverse spelledByVolume given
-  existing <- liftIO installedCommand
+  existing <- liftIO (commandOf serviceName)
   let registered = existing >>= installedStore
   target <- case (named, registered) of
     (Just wanted, Just other)
@@ -668,14 +768,31 @@ planUninstall given = runExceptT $ do
   previewed <- previewing previewHandBack removals
   state <- liftIO serviceState
   source <- liftIO eventSourceRegistration
-  pure (UninstallPlan existing state target source previewed)
+  devices <- liftIO (commandOf devicesServiceName)
+  entries <- liftIO (holdingEntries <$> traverse (\device -> fmap ((,) device) <$> readDeviceAccess device) allDevices)
+  listed <- listingChanges TakingListingOff (maybe [] uninstallListed target)
+  pure (UninstallPlan existing state target source previewed listed devices entries)
 
-carryOutUninstall (UninstallPlan existing _ target _ previewed) = runExceptT $ do
-  when (isJust existing) (ExceptT stopService)
+-- | The devices whose access lists are read and hold an entry for nova-nix's
+-- store capability.  A list that could not be read is no reason to refuse
+-- the uninstall: the run takes the entries off every device it can, and
+-- says what it could not ('takeDevicesAccessOff').
+holdingEntries :: [Either Text (Device, DirSecurity)] -> [Device]
+holdingEntries lists = [device | Right (device, security) <- lists, holdsCapabilityEntry security]
+
+carryOutUninstall (UninstallPlan existing _ target _ previewed listed devices _) = runExceptT $ do
+  when (isJust existing) (ExceptT (stopServiceNamed serviceName))
   AccountsRemoval accounts nodes passedOver <- leavingUninstalled (uninstallStoreDirectory previewed) (stopOf existing) (removeBuildAccounts previewed)
-  when (isJust existing) (liftIO deleteService)
+  -- The right to list the way to the store comes off while the service is
+  -- still registered, since its command line is what names the store: an
+  -- uninstall that stops after the service is deleted finds no store to take
+  -- the right off, and a run again leaves it.
+  withExceptT (<> uninstallAdvice target (stopOf existing) (Just HandBackBegun)) (changingListing TakingListingOff listed)
+  when (isJust existing) (liftIO (deleteServiceNamed serviceName))
+  when (isJust devices) (ExceptT (stopServiceNamed devicesServiceName) >> liftIO (deleteServiceNamed devicesServiceName))
+  devicesLeft <- liftIO takeDevicesAccessOff
   liftIO removeEventSource
-  let left = passedOver <> passwordFileNote target previewed
+  let left = passedOver <> devicesLeft <> unnamedStoreNotes target previewed
   pure (if isJust existing then Removed nodes accounts left else NotInstalled nodes accounts left)
 
 -- | The preview of the hand back an uninstall makes of its store: every node
@@ -684,6 +801,16 @@ carryOutUninstall (UninstallPlan existing _ target _ previewed) = runExceptT $ d
 -- off, checked to be ones a hand back can carry.  Nothing is written.
 previewHandBack :: StoreHandBack () -> ExceptT Text IO HandoverPlan
 previewHandBack store = handover (checkHandoverAfterRemoving (FromService (handBackDropped store)) (handBackRemoved store) (stateDirectory (handBackStore store)))
+
+-- | The directories the way given would change the list of, as a check of an
+-- install or an uninstall, a refusal as the text of one.
+listingChanges :: ListingWay -> [FilePath] -> ExceptT Text IO [FilePath]
+listingChanges way = withExceptT T.pack . ExceptT . containerListingChanges way
+
+-- | The change of the lists of the directories given, as a step of an
+-- install or an uninstall, a refusal as the text of one.
+changingListing :: ListingWay -> [FilePath] -> ExceptT Text IO ()
+changingListing way = withExceptT T.pack . ExceptT . changeContainerListing way
 
 -- | The rest of an install, which follows the making of the system
 -- configuration folder: a failure of it, a refusal or an error thrown,
@@ -815,32 +942,40 @@ serviceLeftToStart = "; the service " <> serviceName <> " is left stopped, and s
 serviceLeftStopped :: Text
 serviceLeftStopped = "; the service " <> serviceName <> " is left stopped, and may not start until the command is run again: nova-nix daemon install restores it, and nova-nix daemon uninstall removes it"
 
--- | Register the service and then its Event Log source, as two steps: a
--- failure of either undoes the build accounts made, and a failure of the
--- source deletes a service the registration made, and says that one the
--- registration changed was not put back.
-registerAndSource :: Made -> String -> IO (Either Text Registration)
-registerAndSource made command = do
-  registered <- tryIO (registerService command)
-  case registered of
+-- | Register the devices service, the service and then the service's Event
+-- Log source, as three steps: a failure of one undoes the steps before it
+-- and the build accounts made, and says what a registration that changed a
+-- service that was there did not put back.
+registerAndSource :: Made -> String -> String -> IO (Either Text (Registration, Registration))
+registerAndSource made devicesCommand command = do
+  devices <- tryIO (registerDevices devicesCommand)
+  case devices of
     Left problem -> abandon problem []
-    Right registration -> do
-      sourced <- tryIO addEventSource
-      case sourced of
-        Right () -> pure (Right registration)
-        Left problem -> undoRegistration registration >>= abandon problem
+    Right devicesRegistration -> do
+      registered <- tryIO (registerService command)
+      case registered of
+        Left problem -> undoRegistration devicesServiceName devicesRegistration >>= abandon problem
+        Right registration -> do
+          sourced <- tryIO addEventSource
+          case sourced of
+            Right () -> pure (Right (registration, devicesRegistration))
+            Left problem -> do
+              undoneService <- undoRegistration serviceName registration
+              undoneDevices <- undoRegistration devicesServiceName devicesRegistration
+              abandon problem (undoneService <> undoneDevices)
   where
     abandon :: IOException -> [Text] -> IO (Either Text a)
     abandon problem leftovers = Left <$> undoMade made (failureText problem) leftovers
 
--- | Undo a registration where the Event Log source could not be made, and
--- say what could not be undone.  A service made by this install is
--- deleted; one that existed is changed, and what it was is not kept.
-undoRegistration :: Registration -> IO [Text]
-undoRegistration Registered = do
-  deleted <- tryIO deleteService
-  pure (either (\problem -> ["deleting the service " <> serviceName <> ": " <> failureText problem]) (const []) deleted)
-undoRegistration Updated = pure ["the service " <> serviceName <> " was changed, and the registration it had is not kept"]
+-- | Undo the registration of the service of the name given where a later
+-- step failed, and say what could not be undone.  A service made by this
+-- install is deleted; one that existed is changed, and what it was is not
+-- kept.
+undoRegistration :: Text -> Registration -> IO [Text]
+undoRegistration serviceNamed Registered = do
+  deleted <- tryIO (deleteServiceNamed serviceNamed)
+  pure (either (\problem -> ["deleting the service " <> serviceNamed <> ": " <> failureText problem]) (const []) deleted)
+undoRegistration serviceNamed Updated = pure ["the service " <> serviceNamed <> " was changed, and the registration it had is not kept"]
 
 -- | Fail unless the process is elevated.
 requireElevated :: ExceptT Text IO ()
@@ -893,9 +1028,13 @@ checked call = alloca $ \failedOut -> do
   code <- call failedOut
   when (code /= 0) (failure failedOut code)
 
+-- | Run an action given a service's name, as Windows takes one.
+withNamed :: Text -> (CWString -> IO a) -> IO a
+withNamed serviceNamed = withCWString (T.unpack serviceNamed)
+
 -- | Run an action given the service's name, as Windows takes one.
 withServiceName :: (CWString -> IO a) -> IO a
-withServiceName = withCWString (T.unpack serviceName)
+withServiceName = withNamed serviceName
 
 -- | Whether this process is elevated.
 isElevated :: IO Bool
@@ -912,11 +1051,11 @@ serviceEnvironmentVariable variable =
       then pure Nothing
       else Just . T.pack <$> bracket (pure value) (void . localFree) peekCWString
 
--- | The command line the service is registered with, or 'Nothing' where
--- there is no such service.
-installedCommand :: IO (Maybe String)
-installedCommand =
-  withServiceName $ \name -> alloca $ \commandOut -> alloca $ \failedOut -> do
+-- | The command line the service of the name given is registered with, or
+-- 'Nothing' where there is no such service.
+commandOf :: Text -> IO (Maybe String)
+commandOf serviceNamed =
+  withNamed serviceNamed $ \name -> alloca $ \commandOut -> alloca $ \failedOut -> do
     code <- c_command name commandOut failedOut
     case code of
       0 -> Just <$> bracket (peek commandOut) (void . localFree) peekCWString
@@ -937,31 +1076,56 @@ registerService command =
               created <- peek createdOut
               pure (if created /= 0 then Registered else Updated)
 
--- | Stop the service, waiting at most 'stopWaitSeconds'; it is stopped
--- already, or there is none, when this answers a success.
-stopService :: IO (Either Text ())
-stopService =
-  withServiceName $ \name -> alloca $ \failedOut -> do
+-- | Stop the service of the name given, waiting at most 'stopWaitSeconds';
+-- it is stopped already, or there is none, when this answers a success.
+stopServiceNamed :: Text -> IO (Either Text ())
+stopServiceNamed serviceNamed =
+  withNamed serviceNamed $ \name -> alloca $ \failedOut -> do
     code <- c_stop name (fromIntegral (stopWaitSeconds * millisecondsPerSecond)) failedOut
     case code of
       0 -> pure (Right ())
       _
         | code == errorServiceDoesNotExist -> pure (Right ())
-        | code == errorTimeout -> pure (Left (stoppingTimedOut stopWaitSeconds))
+        | code == errorTimeout -> pure (Left (stoppingTimedOut serviceNamed stopWaitSeconds))
         | otherwise -> failure failedOut code
 
--- | Why an install or an uninstall stopped when the service did not stop
--- in time, given how many seconds it waited.
-stoppingTimedOut :: Int -> Text
-stoppingTimedOut seconds =
-  "the service " <> serviceName <> " did not stop within " <> T.pack (show seconds) <> " seconds, and is left as it is"
+-- | Why an install or an uninstall stopped when the service of the name given
+-- did not stop in time, given how many seconds it waited.
+stoppingTimedOut :: Text -> Int -> Text
+stoppingTimedOut serviceNamed seconds =
+  "the service " <> serviceNamed <> " did not stop within " <> T.pack (show seconds) <> " seconds, and is left as it is"
 
--- | Delete the service, which is no failure where it is already gone.
-deleteService :: IO ()
-deleteService =
-  withServiceName $ \name -> alloca $ \failedOut -> do
+-- | Delete the service of the name given, which is no failure where it is
+-- already gone.
+deleteServiceNamed :: Text -> IO ()
+deleteServiceNamed serviceNamed =
+  withNamed serviceNamed $ \name -> alloca $ \failedOut -> do
     code <- c_delete name failedOut
     unless (code == 0 || code == errorServiceDoesNotExist) (failure failedOut code)
+
+-- | Register the devices service for the command line, or change the one
+-- registered.
+registerDevices :: String -> IO Registration
+registerDevices command =
+  withNamed devicesServiceName $ \name ->
+    withCWString (T.unpack devicesDisplayName) $ \display ->
+      withCWString (T.unpack devicesDescription) $ \description ->
+        withCWString command $ \cCommand ->
+          withCWString (T.unpack (devicesAccessList novaNixServiceSid)) $ \accessList ->
+            alloca $ \createdOut -> do
+              checked (c_install_devices name display description cCommand accessList createdOut)
+              created <- peek createdOut
+              pure (if created /= 0 then Registered else Updated)
+
+-- | Take the entries for nova-nix's store capability off the devices' access
+-- lists, whether or not the plan saw any, and say what could not be taken
+-- off: a list that cannot be read or changed keeps its entry, if it holds
+-- one, until the machine restarts and builds the lists again, and the
+-- devices after it are done.
+takeDevicesAccessOff :: IO [Text]
+takeDevicesAccessOff = either (\(DeviceFailure win32 step) -> [devicesLeft win32 step]) (const []) <$> revokeDevices
+  where
+    devicesLeft win32 step = "an entry for nova-nix's store capability may stay on the access list of a device, which Windows builds again when the machine restarts (error " <> exitText win32 step <> ")"
 
 -- | Register the Event Log source the service writes under.
 addEventSource :: IO ()
@@ -1000,6 +1164,9 @@ foreign import ccall unsafe "nn_service_admin.h nn_service_admin_elevated"
 
 foreign import ccall safe "nn_service_admin.h nn_service_install"
   c_install :: CWString -> CWString -> CWString -> CWString -> CWString -> Ptr CInt -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_service_admin.h nn_service_install_devices"
+  c_install_devices :: CWString -> CWString -> CWString -> CWString -> CWString -> Ptr CInt -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_service_admin.h nn_service_command"
   c_command :: CWString -> Ptr CWString -> Ptr CString -> IO ErrCode

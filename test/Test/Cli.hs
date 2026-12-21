@@ -4988,6 +4988,7 @@ cliOperands name flagName = case name of
   Ref.DaemonCommand -> []
   Ref.DaemonInstallCommand -> []
   Ref.DaemonUninstallCommand -> []
+  Ref.DaemonGrantDevicesCommand -> []
   where
     expression = concat [["--expr", "1"] | flagName /= Ref.ExprFlag]
 
@@ -5018,6 +5019,7 @@ cliSelects name parsed = case (name, parsed) of
   (Ref.DaemonCommand, Cli.CmdDaemon {}) -> True
   (Ref.DaemonInstallCommand, Cli.CmdDaemonInstall {}) -> True
   (Ref.DaemonUninstallCommand, Cli.CmdDaemonUninstall {}) -> True
+  (Ref.DaemonGrantDevicesCommand, Cli.CmdDaemonGrantDevices) -> True
   _ -> False
 
 -- | One word read back as a POSIX shell reads it, for what
