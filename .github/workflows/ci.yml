@@ -1025,10 +1025,19 @@ jobs:
       # since the setting of an untrusted client replaces the service's for
       # its connection.  Windows PowerShell passes a native program's
       # arguments with their double quotes dropped, so expressions go in
-      # files.
+      # files.  Last, an install onto the platform's own store, which it
+      # makes, leaves C:\nix granting Users read and execute on itself
+      # alone and the service's account holding SeCreateSymbolicLinkPrivilege,
+      # which the uninstall takes back; and a standard user the service
+      # trusts builds GNU Hello for Windows from the locked package set
+      # through it, the service substituting the stdenv and its toolchain from
+      # the public cache and building Hello in the build accounts, with
+      # Developer Mode turned off for the build, since it lets a process make
+      # a symbolic link without that privilege and GitHub's Windows images
+      # turn it on.
       - name: The installed service takes the store, serves a standard user, and the uninstall gives the store back (Windows)
         if: runner.os == 'Windows'
-        timeout-minutes: 25
+        timeout-minutes: 35
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -1131,6 +1140,29 @@ jobs:
           # A short 8.3 name the installer's store is given, which no name of
           # the volume's own is.
           $shortStoreName = 'NVSTOR~1'
+          # The platform's own store, which an install makes where no store is
+          # named, the store a package set's outputs name, and a store of its
+          # own that the package set is fetched into before the install.
+          $platformRoot = Join-Path $env:SystemDrive 'nix'
+          $platformStore = Join-Path $platformRoot 'store'
+          $packagesScratch = Join-Path $env:SystemDrive "$id-packages"
+          # The standard user's build of Hello: how long it may take, how many
+          # lines of its log are shown, and the Git for Windows bash that
+          # fetches the package set.
+          $helloTimeout = [TimeSpan]::FromMinutes(10)
+          $helloLogShown = 40
+          $bash = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'
+          # The value that lets a process make a symbolic link without
+          # SeCreateSymbolicLinkPrivilege (Developer Mode), and what the step
+          # did to the machine for the build of Hello: whether the platform's
+          # store was installed, and whether the value was changed, which the
+          # cleanup undoes alone.
+          $developerModeKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
+          $developerModeName = 'AllowDevelopmentWithoutDevLicense'
+          $platformInstalled = $false
+          $developerModeChanged = $false
+          $developerModeKeyMade = $false
+          $developerModeWas = $null
           $aboveRoot = Join-Path $env:SystemDrive "$id-above"
           $aboveStore = Join-Path $aboveRoot 'root\store'
           $linkAbove = Join-Path $env:SystemDrive "$id-above-link"
@@ -1440,6 +1472,13 @@ jobs:
               throw "$Label does not grant $users read and execute on itself alone: $($listing | Out-String)"
             }
             "ok    $Label lets Users read and execute on itself and passes that to nothing it holds"
+          }
+          # A tree removed with the links in it as links: rmdir /s deletes a
+          # directory link itself and does not enter what it leads to.
+          function Remove-Tree([string]$Path) {
+            if (-not (Test-Path -LiteralPath $Path)) { return }
+            cmd.exe /c "rmdir /s /q `"$Path`"" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "rmdir /s /q $Path exited $LASTEXITCODE" }
           }
           function Get-Snapshot {
             return (Get-Sddls @($parent, $store, $state, $seededPath)) + "`n" + (Get-Outside) + "`n" + (Get-BuildState) + "`n" + (Get-ConfigState)
@@ -4038,6 +4077,165 @@ jobs:
             if ($byShortNameRemoved.ExitCode -ne 0) { throw "daemon uninstall of a store named by its short name failed with $($byShortNameRemoved.ExitCode): $($byShortNameRemoved.Error)" }
             Assert-NoBuildAccounts 'the uninstall of a store named by its short name'
             'ok    a store named by a short 8.3 name is registered, kept and handed back as the store its long name names'
+
+            # A real package built through the installed service by a
+            # standard user it trusts: GNU Hello for Windows from the package
+            # set the lock names, in the platform's own store, C:\nix\store,
+            # which the toolchain's outputs name in the programs they hold.
+            # The install makes the store, and nothing is put in it before: the
+            # service substitutes the stdenv and its toolchain from the public
+            # cache, busybox's applet links among them, which it makes, with
+            # Developer Mode off, only while its token holds
+            # SeCreateSymbolicLinkPrivilege, and builds Hello, whose
+            # derivation the extra attribute puts in no cache and which the
+            # package set builds rather than substitutes.  Its
+            # configure script and make resolve paths below the store through
+            # the C runtime, which finds a directory for stat by listing its
+            # parent, so they pass only where Users can list C:\nix.  The
+            # package set is fetched into a store of its own that no build
+            # touches.
+            if (Test-Path -LiteralPath $platformRoot) { throw "$platformRoot is there before the install that makes it" }
+            $packages = Join-Path $work 'nova-pkgs'
+            $dataCopy = Join-Path $work 'data'
+            $helloOut = Join-Path $work 'hello'
+            Copy-Item -LiteralPath (Join-Path (Get-Location) 'data') -Destination $dataCopy -Recurse
+            $env:NIX_DATA_DIR = $dataCopy
+            & $bash .github/nova-pkgs/fetch.sh $exe (Join-Path $packagesScratch 'store') $packages
+            if ($LASTEXITCODE -ne 0) { throw "fetching the locked package set exited $LASTEXITCODE" }
+            [IO.File]::WriteAllText((Join-Path $packages 'ci-hello.nix'), '(import ./tests/ladder/stdenv.nix).hello.overrideAttrs (_: { novaNixCi = "root-listing"; })')
+            Remove-Item -LiteralPath Env:\NIX_DATA_DIR
+
+            # Developer Mode off for the install and the build, and what it was
+            # back afterwards, whatever ends the step.
+            $developerModeKeyMade = -not (Test-Path -LiteralPath $developerModeKey)
+            $developerModeWas = (Get-ItemProperty -LiteralPath $developerModeKey -Name $developerModeName -ErrorAction SilentlyContinue).$developerModeName
+            $developerModeChanged = $true
+            if ($developerModeKeyMade) { New-Item -Path $developerModeKey -Force | Out-Null }
+            Set-ItemProperty -LiteralPath $developerModeKey -Name $developerModeName -Value 0 -Type DWord
+
+            # With Developer Mode off a standard user cannot make a symbolic
+            # link even where the call asks for one without the privilege, so
+            # the build of Hello below stores the links the stdenv holds only
+            # through the privilege the service's account is granted.  The
+            # call fails with ERROR_PRIVILEGE_NOT_HELD where the value took
+            # effect.
+            New-Item -ItemType Directory -Path $helloOut | Out-Null
+            Set-Content -LiteralPath (Join-Path $work 'link-probe.ps1') -Value @'
+          param([string]$Link, [string]$Target, [string]$Out)
+          $code = -1
+          try {
+            Add-Type -Namespace Probe -Name Native -MemberDefinition '[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern byte CreateSymbolicLinkW(string link, string target, uint flags);'
+            # SYMBOLIC_LINK_FLAG_DIRECTORY and SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE.
+            $made = [Probe.Native]::CreateSymbolicLinkW($Link, $Target, 3)
+            $code = if ($made -ne 0) { 0 } else { [Runtime.InteropServices.Marshal]::GetLastWin32Error() }
+          } finally {
+            Set-Content -LiteralPath $Out -Value $code
+          }
+          '@
+            $errorPrivilegeNotHeld = 1314
+            $linkProbeResult = Join-Path $helloOut 'link-probe.txt'
+            $linkProbeArguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Link "{1}" -Target "{2}" -Out "{3}"' -f (Join-Path $work 'link-probe.ps1'), (Join-Path $helloOut 'probe-link'), $helloOut, $linkProbeResult
+            [void](Register-ScheduledTask -TaskName $userName -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $linkProbeArguments) -User $userName -Password $password -RunLevel Limited -Force)
+            Start-ScheduledTask -TaskName $userName
+            $linkProbeBy = (Get-Date) + $taskStartTimeout
+            while (-not (Test-Path -LiteralPath $linkProbeResult) -and (Get-Date) -lt $linkProbeBy) {
+              Start-Sleep -Seconds $pollSeconds
+            }
+            if (-not (Test-Path -LiteralPath $linkProbeResult)) { throw "the standard user's attempt to make a symbolic link did not finish within $($taskStartTimeout.TotalSeconds) seconds" }
+            $linkProbe = (Get-Content -LiteralPath $linkProbeResult).Trim()
+            if ($linkProbe -ne "$errorPrivilegeNotHeld") { throw "a standard user's attempt to make a symbolic link ended with $linkProbe, not $errorPrivilegeNotHeld (ERROR_PRIVILEGE_NOT_HELD), so Developer Mode is not off" }
+            "ok    a standard user cannot make a symbolic link, so the links of the build of Hello are stored through the service's privilege"
+
+            $platformInstalled = $true
+            $platformInstall = Invoke-Native $installed @('daemon', 'install', '--build-accounts', "$fewerAccounts", '--fixed-output-accounts', "$fewerFixedOutputAccounts")
+            if ($platformInstall.ExitCode -ne 0) { throw "the daemon install onto the platform store failed with $($platformInstall.ExitCode): $($platformInstall.Error)" }
+            Assert-Match 'the install onto the platform store makes the root, the store and the state directory' $platformInstall.Output ('(?m)^Made ' + [regex]::Escape($platformRoot) + ', ' + [regex]::Escape($platformStore) + ' and ')
+            Read-PoolSids
+            Assert-Grants 'the root of the platform store' $platformRoot ($trusted + @((New-Grant $users $readAndExecute)))
+            Assert-RootListsForUsers 'the root of the platform store' $platformRoot
+            Assert-ServicePrivileges 'the install onto the platform store' $true
+            Assert-Match 'the service is registered with the privilege that creates a symbolic link' ((sc.exe qprivs $serviceName) -join "`n") 'SeCreateSymbolicLinkPrivilege'
+
+            # The cache the service substitutes from, and the user it builds for.
+            Set-ServiceConfig "substituters = $env:CACHE_URL`ntrusted-public-keys = $env:CACHE_PUBLIC_KEY`ntrusted-users = @S-1-5-32-544 $userName"
+            Set-Content -LiteralPath (Join-Path $work 'hello.ps1') -Value @'
+          param([string]$Exe, [string]$Packages, [string]$DataDir, [string]$Out)
+          $ErrorActionPreference = 'Stop'
+          $env:NIX_DATA_DIR = $DataDir
+          $code = 1
+          $began = Get-Date
+          try {
+            Set-Location -LiteralPath $Packages
+            $process = Start-Process -FilePath $Exe -ArgumentList @('build', '--store', 'daemon', '--no-out-link', 'ci-hello.nix') -NoNewWindow -Wait -PassThru `
+              -RedirectStandardOutput (Join-Path $Out 'hello.out') -RedirectStandardError (Join-Path $Out 'hello.err')
+            $code = $process.ExitCode
+          } catch {
+            Add-Content -LiteralPath (Join-Path $Out 'hello.err') -Value ($_ | Out-String)
+          } finally {
+            Set-Content -LiteralPath (Join-Path $Out 'hello.seconds') -Value ([int]((Get-Date) - $began).TotalSeconds)
+            Set-Content -LiteralPath (Join-Path $Out 'hello.exit') -Value $code
+          }
+          '@
+            $helloArguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Exe "{1}" -Packages "{2}" -DataDir "{3}" -Out "{4}"' -f (Join-Path $work 'hello.ps1'), $installed, $packages, $dataCopy, $helloOut
+            [void](Register-ScheduledTask -TaskName $userName -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $helloArguments) -User $userName -Password $password -RunLevel Limited -Force)
+            $helloLastRun = (Get-ScheduledTaskInfo -TaskName $userName).LastRunTime
+            Start-ScheduledTask -TaskName $userName
+            # A task that does not start in time, as when its logon is
+            # refused, or that ends without writing its exit file, fails here
+            # and not at the timeout.
+            $helloStartBy = (Get-Date) + $taskStartTimeout
+            while ((Get-ScheduledTaskInfo -TaskName $userName).LastRunTime -eq $helloLastRun -and (Get-Date) -lt $helloStartBy) {
+              Start-Sleep -Seconds $pollSeconds
+            }
+            $helloStarted = (Get-ScheduledTaskInfo -TaskName $userName).LastRunTime -ne $helloLastRun
+            $helloExit = Join-Path $helloOut 'hello.exit'
+            $helloDeadline = (Get-Date) + $helloTimeout
+            while ($helloStarted -and -not (Test-Path -LiteralPath $helloExit) -and (Get-Date) -lt $helloDeadline) {
+              $helloResult = (Get-ScheduledTaskInfo -TaskName $userName).LastTaskResult
+              if ((Get-ScheduledTask -TaskName $userName).State -ne 'Running' -and @($taskNotRun, $taskRunning) -notcontains $helloResult) { break }
+              Start-Sleep -Seconds $pollSeconds
+            }
+            $helloLog = Join-Path $helloOut 'hello.err'
+            foreach ($helloStream in 'hello.out', 'hello.err') {
+              $helloFile = Join-Path $helloOut $helloStream
+              if (Test-Path -LiteralPath $helloFile) { "$helloStream, its last $helloLogShown lines:"; Get-Content -LiteralPath $helloFile | Select-Object -Last $helloLogShown } else { "$helloStream was not written" }
+            }
+            if (-not (Test-Path -LiteralPath $helloExit)) {
+              $helloInfo = Get-ScheduledTaskInfo -TaskName $userName
+              if (-not $helloStarted) { throw "the task that builds Hello did not start within $($taskStartTimeout.TotalSeconds) seconds (last result $($helloInfo.LastTaskResult))" }
+              throw "the build of Hello by the standard user did not finish in $($helloTimeout.TotalMinutes) minutes (last result $($helloInfo.LastTaskResult))"
+            }
+            if ((Get-Content -LiteralPath $helloExit).Trim() -ne '0') { throw "the build of Hello by the standard user exited $((Get-Content -LiteralPath $helloExit).Trim()), above" }
+            $helloSeconds = (Get-Content -LiteralPath (Join-Path $helloOut 'hello.seconds')).Trim()
+            "ok    the build of Hello through the service by a standard user took $helloSeconds seconds"
+
+            # Hello was built here and nothing else was: the stdenv, which
+            # holds the toolchain and busybox's applets, came from the cache,
+            # and its applets are the symbolic links the service created.
+            $helloLines = @(Get-Content -LiteralPath $helloLog)
+            $helloLines | Where-Object { $_ -match '^\s*\[[a-z]+\]' }
+            $helloBuilt = @($helloLines | Where-Object { $_ -match '^\s*\[build\]' })
+            if ($helloBuilt.Count -ne 1 -or $helloBuilt[0] -notmatch '\bhello\b') { throw "the service built $($helloBuilt.Count) derivations, not Hello alone: $($helloBuilt -join '; ')" }
+            if (@($helloLines | Where-Object { $_ -match '^\s*\[subst\]\s+stdenv-windows\b' }).Count -eq 0) { throw 'the service did not substitute the stdenv' }
+            $applets = @(Get-ChildItem -LiteralPath $platformStore -Directory -Filter '*-busybox-*-applets')
+            if ($applets.Count -ne 1) { throw "the store holds $($applets.Count) busybox applet directories, not the one the stdenv names" }
+            $appletLink = Get-Item -LiteralPath (Join-Path $applets[0].FullName 'bin\install.exe')
+            if ($appletLink.LinkType -ne 'SymbolicLink') { throw "$($appletLink.FullName) is not a symbolic link: $($appletLink.LinkType)" }
+            'ok    Hello was built through the service, the stdenv was substituted, with its busybox applets as the symbolic links they are, and nothing else was built'
+            $helloPath = (Get-Content -LiteralPath (Join-Path $helloOut 'hello.out') | Select-Object -Last 1).Trim()
+            if ($helloPath -notmatch ('^' + [regex]::Escape($platformStore) + '\\[0-9a-df-np-sv-z]{32}-hello$')) { throw "the build of Hello printed $helloPath, which is no hello in $platformStore" }
+            $greeting = (& (Join-Path $helloPath 'bin\hello.exe') | Out-String).Trim()
+            if ($greeting -ne 'Hello, world!') { throw "hello.exe printed $greeting" }
+            "ok    $helloPath\bin\hello.exe prints $greeting"
+
+            $platformRemoved = Invoke-Native $installed @('daemon', 'uninstall')
+            if ($platformRemoved.ExitCode -ne 0) { throw "daemon uninstall of the platform store failed with $($platformRemoved.ExitCode): $($platformRemoved.Error)" }
+            Wait-ServiceGone 'the uninstall of the platform store'
+            Assert-NoBuildAccounts 'the uninstall of the platform store'
+            Assert-ServicePrivileges 'the uninstall of the platform store' $false
+            Assert-Grants 'the root of the platform store after the uninstall' $platformRoot ($handedBack + @((New-Grant $users $readAndExecute)))
+            Remove-Tree $platformRoot
+            Remove-Tree $packagesScratch
           } catch {
             # The service's state and what it logged, for a failure that
             # leaves no other trace of the service.
@@ -4046,6 +4244,9 @@ jobs:
               Format-List TimeGenerated, EntryType, Message
             throw
           } finally {
+            # A build of Hello that timed out is still running, as its user,
+            # in the directories removed below, until the task is stopped.
+            Stop-ScheduledTask -TaskName $userName -ErrorAction SilentlyContinue
             Unregister-ScheduledTask -TaskName $userName -Confirm:$false -ErrorAction SilentlyContinue
             $leftoverUser = Get-LocalUser -Name $userName -ErrorAction SilentlyContinue
             if ($leftoverUser) { Remove-LocalUser -SID $leftoverUser.SID }
@@ -4063,12 +4264,28 @@ jobs:
               sc.exe delete $serviceName | Out-Null
             }
             # The build accounts are taken away by an uninstall where the checks
-            # ended before theirs did.
+            # ended before theirs did, which hands back the platform's store
+            # where this step installed it, and the step's own otherwise.
             if ((Test-Path -LiteralPath $installed) -and (Get-LocalGroup -Name 'nixbld', 'nixfod' -ErrorAction SilentlyContinue)) {
+              $leftStore = if ($platformInstalled) { $platformStore } else { $store }
               try {
-                Invoke-Native $installed @('daemon', 'uninstall', '--store', $store) | Out-Null
+                Invoke-Native $installed @('daemon', 'uninstall', '--store', $leftStore) | Out-Null
               } catch {
                 "removing the build accounts failed: $($_.Exception.Message)"
+              }
+            }
+            # Developer Mode as the runner had it.
+            if ($developerModeChanged) {
+              try {
+                if ($developerModeKeyMade) {
+                  Remove-Item -LiteralPath $developerModeKey -Recurse
+                } elseif ($null -eq $developerModeWas) {
+                  Remove-ItemProperty -LiteralPath $developerModeKey -Name $developerModeName -ErrorAction SilentlyContinue
+                } else {
+                  Set-ItemProperty -LiteralPath $developerModeKey -Name $developerModeName -Value $developerModeWas -Type DWord
+                }
+              } catch {
+                "restoring $developerModeName failed: $($_.Exception.Message)"
               }
             }
             Remove-Item -LiteralPath $sourceKey -ErrorAction SilentlyContinue
@@ -4088,7 +4305,17 @@ jobs:
             if ([IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
             if ([IO.Directory]::Exists($linkStore)) { [IO.Directory]::Delete($linkStore) }
             if ([IO.Directory]::Exists($linkAbove)) { [IO.Directory]::Delete($linkAbove) }
-            Remove-Item -LiteralPath $parent, $linkRoot, $freshRoot, $installerRoot, $aboveRoot, $outside, $stateAside, $walkScratch, "$walkScratch-rooted", "$walkScratch-drive", "$walkScratch-subst", "$walkScratch-listing", $unlisted, $work, $weak, $loose, $open, $crowded, $programFiles, $percent, $bare, $loosened, $configFolder, $secretKeyFile, $scratch -Recurse -Force -ErrorAction SilentlyContinue
+            # The work directory, the package set's scratch and the platform's
+            # root, which this step made only where it installed the store,
+            # hold links that stay links.
+            foreach ($tree in @($work, $packagesScratch) + @(if ($platformInstalled) { $platformRoot })) {
+              try {
+                Remove-Tree $tree
+              } catch {
+                "removing $tree failed: $($_.Exception.Message)"
+              }
+            }
+            Remove-Item -LiteralPath $parent, $linkRoot, $freshRoot, $installerRoot, $aboveRoot, $outside, $stateAside, $walkScratch, "$walkScratch-rooted", "$walkScratch-drive", "$walkScratch-subst", "$walkScratch-listing", $unlisted, $weak, $loose, $open, $crowded, $programFiles, $percent, $bare, $loosened, $configFolder, $secretKeyFile, $scratch -Recurse -Force -ErrorAction SilentlyContinue
           }
 
       # The account checks remove the accounts, the group and the test
