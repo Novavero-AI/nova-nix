@@ -35,7 +35,9 @@ held to it in five places:
   the errors and warnings it shares.
 
 Upstream's releases do not always agree. Where they differ, nova-nix follows
-the newest of the releases the parity jobs pin, in behaviour and in messages.
+the newest of the releases the parity jobs pin, in behaviour and in messages,
+but for a few cases that still follow an older one, such as the quotes around
+the path in some build refusals.
 For example, `"${./link}"` copies a symlink into the store as the link from
 2.34.9, where 2.24.9 copied what the link points to, and nova-nix copies the
 link. The [changelog](../../CHANGELOG.md) says where behaviour differs from
@@ -63,7 +65,9 @@ graph of the nova-pkgs package set, a profile's generations, the build
 environment `print-dev-env` captures and `develop` enters, the store paths
 `store add` and `store add-fixed` add files at, and a cache that `push` writes,
 which upstream Nix must download from under the key that signed it and refuse
-under another.
+under another. The workflow does not build nova-nix's sandbox helper,
+so nova-nix builds these cases with no sandbox, where upstream builds in its
+own.
 
 The [scoreboard](../../.github/workflows/scoreboard.yml) measures the same
 agreement over all of nixpkgs. It walks each pinned tree with both programs and
@@ -96,6 +100,8 @@ take the place of upstream's:
 | `store add` | `nix store add` |
 | `store add-fixed` | `nix-store --add-fixed` |
 | `store gc` | `nix-store --gc` |
+| `store delete` | `nix-store --delete` |
+| `store optimise` | `nix-store --optimise` |
 | `key generate-secret`, `key convert-secret-to-public` | `nix key generate-secret`, `nix key convert-secret-to-public` |
 | `daemon` | `nix daemon` |
 
@@ -152,6 +158,29 @@ store there. The [store reference](../reference/store.md) has the details.
 
 ### Builds
 
+nova-nix does not enforce a derivation's checks of its outputs. A build whose
+output breaks `allowedReferences`, `allowedRequisites`, `disallowedReferences`,
+`disallowedRequisites` or a check in `outputChecks`, its size limits included,
+succeeds, where upstream fails it. So none of them keeps a build tool or a
+secret out of an output that nova-nix builds.
+
+`requiredSystemFeatures` is not read either: nova-nix starts a build that asks
+for a feature the machine lacks, such as `kvm`, where upstream refuses it.
+
+A build of an output that is already valid, as `--check` and the build of a
+derivation's missing outputs make, writes that output at a stand-in path of the
+same length, and nova-nix then rewrites the path's hash in what the builder
+wrote. Upstream does so only outside its Linux sandbox. An output that holds its
+own path where the rewrite does not see it, as in compressed data, then differs
+from the valid one, and `--check` reports it.
+
+A builder on Linux and macOS writes its log to a pipe, where upstream gives it a
+pseudo-terminal, so a tool that asks whether its output is a terminal is told it
+is not.
+
+nova-nix prints a line of its own for each derivation it is done with,
+`[build]`, `[subst]`, `[cached]` or `[check]` and the derivation's name.
+
 A builtin builder, such as `builtin:fetchurl`, runs in nova-nix's own process,
 where upstream runs it in a child process as it runs a program. `timeout` and
 `max-silent-time` stop a builder that is a program, and not a builtin, which
@@ -187,7 +216,8 @@ exceptions noted below.
 - The store is `C:\nix\store`. Paths are hashed as `/nix/store/...`, and the
   `C:\nix\store` spelling appears only where a path meets the machine.
 - Symbolic links are native, and Windows allows them only in Developer Mode or
-  an elevated shell, so nova-nix needs one of the two.
+  an elevated shell, so a nova-nix you run yourself needs one of the two. The
+  installed service needs neither.
 - The default cache is cache.novavero.ai, which holds the Windows packages
   nova-pkgs publishes, with its key. cache.nixos.org is not listed.
 - `<nova-pkgs>` names the Windows package set with no flag, because the default
@@ -197,17 +227,22 @@ exceptions noted below.
   scheme or `flake:`.
 - `nix.conf` is `%ProgramData%\nix\nix.conf` and `%APPDATA%\nix\nix.conf`, and
   the daemon listens on the named pipe `\\.\pipe\nova-nix-daemon`.
-- A builder runs as you, in a Win32 job object, with no sandbox, unless the
-  process holds the privileges that start a process as another account
-  (SYSTEM, LocalService and NetworkService do): it then runs it as a build
-  account, as upstream's root runs one as a build user.
+- The service `nova-nix daemon install` registers runs a builder as a build
+  account, as upstream's root runs one as a build user, and sandboxes it by
+  default in a container of its own. A nova-nix you run yourself runs a builder
+  as you, in a Win32 job object, with no sandbox.
+- A sandboxed build can read every valid path in the store, where upstream's
+  Linux sandbox shows a build its inputs' closure alone. So a build can depend
+  on a path its derivation does not name, and succeed only where that path
+  happens to be in the store.
 - A socket of a build that is not fixed-output cannot bind, connect, accept or
   receive on Windows, loopback included, where the service builds as a build
   account. Upstream's sandbox gives it a loopback of its own, which its
   processes can use to reach each other; a filter on a build account cannot
   tell that from the machine's loopback, so the filters that stop the sockets
-  stop all of it. What other accounts do for the build is not stopped: name
-  resolution, which carries data both ways. [The Windows
+  stop all of it. A sandboxed build cannot resolve a name either. For one that
+  is not sandboxed the system still resolves names, which carries data both
+  ways. [The Windows
   sandbox](../architecture/windows-sandbox.md#the-network-rule) describes the
   filters.
 - On Windows the network follows the derivation's kind alone: a fixed-output
@@ -221,27 +256,21 @@ exceptions noted below.
 - A daemon on Windows ignores a client's `build-users-group`, trusted or not,
   and warns of it. Upstream's daemon applies a trusted client's, which would
   let a client change who builds.
-- A daemon that builds as itself runs no program for a client
-  `trusted-users` does not name, and no daemon runs a builtin that decodes
-  data the client supplies for one, since a builtin runs in the daemon's
-  own process. Upstream's daemon builds for every client it admits, as the
-  Windows service does a program, which it builds as a build account. The [command-line reference](https://novavero.ai/docs/nova-nix/cli)
-  says what such a client is served.
+- The installed service runs a program for every client it admits, as
+  upstream's daemon does. Any other daemon on Windows runs none for a client
+  `trusted-users` does not name. No daemon on Windows runs, for such a client, a
+  builtin that decodes data the client supplies, since a builtin runs in the
+  daemon's own process. The
+  [command-line reference](https://novavero.ai/docs/nova-nix/cli) says what such
+  a client is served.
 - A Windows service that holds the privileges that start a process as another
   account runs no program for any client, one it trusts included, where its
   own configuration sets `build-users-group` to nothing, and says it builds
   only as build accounts. Upstream's daemon, run as root with the setting
   empty, builds as root. A builder of the service's own account could take
-  from its token a privilege that starts a process as any account. A service
-  whose token lacks one of the two privileges, as one an earlier release
-  registered does, runs no program for any client either, and its refusal
-  names `nova-nix daemon install` and the privileges the token holds besides
-  `SeChangeNotifyPrivilege`, unless its token holds nothing but
-  `SeChangeNotifyPrivilege` and its configuration sets the group to nothing,
-  where it builds as its own account. One whose token holds a privilege
-  besides `SeChangeNotifyPrivilege` runs none whatever its configuration
-  says, since a builder of its own account could use it. Every builtin runs
-  for a client it trusts.
+  from its token a privilege that starts a process as any account. [Who builds
+  as a slot](../architecture/windows-sandbox.md#who-builds-as-a-slot) says what
+  a service whose token lacks one of the two privileges does.
 
 The evaluator and the hashing of store paths are the same code on every
 platform, so the Linux checks cover what they compute. There are two
@@ -343,17 +372,33 @@ nova-nix holds git to the transports a fetch may use, as it does for
 every fetch, with settings it passes to the fetch and to `git ls-remote`.
 Upstream passes none and leaves the transports to git's defaults.
 
+With `submodules = true`, nova-nix has git fetch the submodules, where upstream
+reads them with its git library. So two programs your own git configuration
+names can still run there, and upstream runs neither: a hook that a conditional
+include defines for the submodule's repository alone, and
+`uploadpack.packObjectsHook` where the submodule comes from a repository on
+this machine.
+
 ### What nova-nix does not implement
 
-- Flakes, `nix-shell` and `nix-env`, and `builtins.fetchMercurial`.
+- Flakes, `nix-shell` and `nix-env`, `nix profile upgrade`, and
+  `builtins.fetchMercurial`.
+- The checks of a build's outputs ([Builds](#builds)).
+- Content-addressed and impure derivations (`__contentAddressed` and
+  `__impure`), which are refused.
+- The `lfs`, `dirtyRev` and `dirtyShortRev` attributes of `builtins.fetchGit`,
+  and its check of a commit's signature, which are refused.
+- Builds on other machines (`builders`), and more than one build at a time in
+  one command (`max-jobs`).
 - A sandbox on Windows for a process that cannot start a build as another
-  account, and on macOS unless `sandbox = true`.
+  account.
 - The system call filter on Linux for processors other than x86, ARM and
   64-bit RISC-V. A build there is refused unless `filter-syscalls` is off.
 - A URL as a target. A target is a file, a directory, a `<NAME>` the search
   path finds, `-` for standard input, or an expression given with `--expr`.
-- Automatic garbage collection, and roots for the files a running program has
-  open.
+- Automatic garbage collection, roots for the files a running program has open,
+  and `keep-derivations` and `keep-outputs`: a collection deletes the `.drv` of
+  an output it keeps, unless a live path refers to it.
 - Through the daemon, a collection within given paths and a delete that also
   takes the referrers of the paths it names.
 - Upstream's `--verbose` (`-v`) and the messages it shows, such as the hash
