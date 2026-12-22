@@ -154,15 +154,13 @@ A path that holds one does not unpack, whichever way it arrives.
 
 nova-nix makes native symbolic links: those a NAR holds, the `result`
 link a build makes, and a profile's links. Windows lets a process make
-one only in Developer Mode or elevated. Without either, downloading a
-path that holds a link fails with an error naming the link, and a build
-whose own tool makes a link fails with that tool's error. Storing a copy
-of the target in its place would store content that does not match the
-path's own address. The installed service's account holds no privilege to
-make a link, so without Developer Mode a substitution through the service of
-a path whose archive holds one fails with that error, and such a path is
-taken into the store by a user who can make links before the install hands
-the store over.
+one only in Developer Mode, elevated, or with the privilege to create
+symbolic links. Without any of these, downloading a path that holds a link
+fails with an error naming the link, and a build whose own tool makes a link
+fails with that tool's error. Storing a copy of the target in its place would
+store content that does not match the path's own address. The install grants
+the service's account that privilege, so the service stores a path that holds
+a link with Developer Mode off. A build account does not have it.
 
 A Windows link is either a file link or a directory link, and a NAR's
 link is made as whichever its target is. So a NAR's links are made after
@@ -204,6 +202,12 @@ the NAR it came from.
 
 ## How a build runs
 
+This section describes a build by a process that cannot start one as
+another account, such as a `nova-nix` you run yourself. The installed service
+can, and runs each build as a build account, by default in a container
+([The Windows sandbox](windows-sandbox.md)). The environment below is the same
+for both.
+
 A build takes the same steps as on any platform
 ([Building a derivation](store-and-builds.md#building-a-derivation)),
 in a build directory only the user can open. The builder is started
@@ -241,11 +245,9 @@ derivation runs directly, through WoW64, and on ARM64 Windows, which runs
 the x64 nova-nix under emulation, so does an `aarch64-windows` one:
 `extra-platforms` names both by default.
 
-Nothing else contains a build. A builder can read and write whatever the
-user can, and reach the network whether or not the derivation is
-fixed-output. [The Windows sandbox](windows-sandbox.md) is the design
-that closes both, and says which of it is built: a process that can start
-one as another account runs it as a build slot's.
+Nothing else contains such a build. A builder can read and write whatever
+the user can, and reach the network whether or not the derivation is
+fixed-output.
 
 ### Shells and bash
 
@@ -555,9 +557,10 @@ runs the sandbox helper as build accounts under a test service, runs the
 daemon as a service started and stopped through the Service Control
 Manager, installs it as the service `daemon install` registers and
 checks the build accounts it makes, has a standard user read the store,
-add to it and substitute into it through the service, and uninstalls it,
-and with each
-change that lands builds the start of nova-pkgs' bootstrap chain,
+add to it, substitute into it and build GNU Hello through the service, with
+Developer Mode off and both as a user the service trusts and as one it does
+not, and uninstalls it, and with each change that lands builds the start of
+nova-pkgs' bootstrap chain,
 from its seed to `kaem`, on x64 and Arm, and GNU Hello on x64. A pull
 request that changes only light paths, such as documentation and the
 evaluator, skips those builds, and the merge queue runs them. The Hello
@@ -566,8 +569,8 @@ toolchain that a change altered.
 
 ## Where to read more
 
-- [The Windows sandbox](windows-sandbox.md): how builds are to run as
-  build accounts, and which of it is built.
+- [The Windows sandbox](windows-sandbox.md): how the service runs a build
+  as a build account in a container, and what that does not stop.
 - [The command-line reference](https://novavero.ai/docs/nova-nix/cli):
   the daemon's settings, and where Windows keeps `nix.conf` and profiles.
 - [The API reference](https://novavero.ai/docs/nova-nix/reference/): the

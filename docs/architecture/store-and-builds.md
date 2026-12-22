@@ -70,10 +70,9 @@ only what it refers to, never what it was built from.
 A build first writes the whole closure of `.drv` files evaluation
 recorded, then reads the graph back from the store and orders it,
 refusing a cycle. Each derivation is then taken as upstream's goals take
-it. Its outputs are tried before its inputs, so a package a cache holds
-never pulls in the compiler it was built with. Each output asked for is
-substituted on its own, so those a cache holds arrive though another has
-to be built, and the build leaves them as the store holds them. A
+it. Each output asked for is substituted on its own, so those a cache holds
+arrive though another has to be built, and the build leaves them as the store
+holds them. A
 substituted path's references, as the cache that serves it declares
 them, are realised before the path itself, so the store holds the
 closure of every path at every step. A derivation is built only once its
@@ -102,9 +101,9 @@ and its key on Windows. A command opens every cache the first time it
 needs one, reading each cache's `nix-cache-info` for its store directory
 and priority, and keeps what it found for the rest of the command, or of
 a daemon connection. A cache that cannot be opened is dropped with a
-warning, and what no other cache holds is built; one that opened and
-then fails is reported and the caches after it are asked, as
-[Realisation](#realisation) says.
+warning, and what no other cache holds is built;
+[Realisation](#realisation) says what happens when one fails after it
+opened.
 
 Two things vouch for what arrives. The narinfo, the file that describes
 a path, must carry a signature a trusted key verifies, unless its
@@ -223,7 +222,9 @@ written through.
 
 ## The sandbox
 
-`sandbox` is on by default on Linux and off elsewhere, as upstream's is.
+`sandbox` is on by default on Linux, as upstream's is, and in a Windows
+process that can start one as another account, as the installed service can.
+Elsewhere it is off.
 
 On Linux a sandboxed build runs in new user, mount, PID, IPC and UTS
 namespaces, with a root holding only the closure of its inputs, the
@@ -337,10 +338,11 @@ other. The filter is a constant table in that file and not one libseccomp
 builds, because nova-nix's own child, forked from GHC's threaded runtime,
 may take no memory before it executes.
 
-On Windows a build runs in a job object with no sandbox, as
-[Windows](windows.md#how-a-build-runs) describes, unless the process can
-start one as another account: it then runs as a build slot's, through the
-helper ([the Windows sandbox](windows-sandbox.md)).
+On Windows a process that can start one as another account runs each build
+through the helper as a build account, and a sandboxed one in a container of
+its own ([the Windows sandbox](windows-sandbox.md)). Any other process runs a
+build as its own user, in a job object with no sandbox
+([Windows](windows.md#how-a-build-runs)).
 
 ## Build users
 
@@ -352,7 +354,10 @@ upstream's daemon locks too, so the two never run two builds as one user.
 Every process of the member is killed before the build and again after
 it, so nothing a builder leaves behind outlives its build or reaches the
 next one. An output must belong to the member before it is made root's
-and read-only. Anyone else builds as themselves.
+and read-only. The Windows service builds as the members of two groups, one of
+them for fixed-output builds
+([Build slots](windows-sandbox.md#build-slots)). Anyone else builds as
+themselves.
 
 ## Garbage collection
 
@@ -373,7 +378,9 @@ path's lock file. It ends by removing each file in `.links` that no path
 uses any more, as upstream's does. A registered path keeps its lock file,
 where upstream deletes it once the path is valid, so a collection names
 and counts none of those, while it names and counts the lock file a failed
-build left beside the output it did not make, as upstream's does. A
+build left beside the output it did not make, as upstream's does. On Windows
+the lock files are in `.nova-nix\locks`, and a collection removes that one too
+without naming or counting it. A
 collection that stops at the byte limit a daemon client gave leaves the
 paths past it valid and on disk, except the rest of a cycle of dead paths
 it stopped in, whose rows go with the cycle's and whose trees the next
@@ -431,9 +438,10 @@ It speaks upstream's worker protocol, over a Unix socket at upstream's
 path on Linux and macOS and over a named pipe on Windows, and a nova-nix
 command can go through upstream's daemon as well as its own. On the wire
 every path is named under `/nix/store`, wherever the store's files are. On
-Windows the daemon runs no program, and no builtin that decodes data the
-client supplies, for a client `trusted-users` does not name, as
-[Windows](windows.md#the-daemon-and-the-service) says.
+Windows the installed service runs a program for every client, as a build
+account, and any other daemon only for a client `trusted-users` names. None
+runs a builtin that decodes data the client supplies for a client it does not
+name ([Windows](windows.md#the-daemon-and-the-service)).
 
 A command does not hold an open store. It runs over a record of what it
 asks of a store, so the same command runs against a store in a

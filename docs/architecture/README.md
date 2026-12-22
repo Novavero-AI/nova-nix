@@ -136,7 +136,10 @@ reaches the host's network only when it is fixed-output, as a download
 is. On macOS a profile of macOS's sandbox confines it. A small C
 program, `nova-nix-sandbox`, sets either up and starts the builder,
 because the setup has to run in the builder's process before the
-builder starts, where GHC's process library runs no code of ours.
+builder starts, where GHC's process library runs no code of ours. On
+Windows the service `nova-nix daemon install` registers runs each build
+through the same program, as a build account and by default in a
+container ([the Windows sandbox](windows-sandbox.md)).
 
 ## Windows
 
@@ -145,10 +148,8 @@ layer under it. Its store is `C:\nix\store`, but paths are hashed as
 `/nix/store/...`, so a derivation has the same paths there as anywhere,
 except a source tree copied from outside the store that holds executable
 files ([Windows](windows.md#the-executable-bit)).
-A builder runs as the user in a Win32 job object, unsandboxed, unless
-the process can start one as another account, when it runs as a build
-slot's ([the Windows sandbox](windows-sandbox.md)); the helper's part of
-that is tested in CI.
+A builder you start without the service runs as you in a Win32 job object,
+unsandboxed.
 
 The Windows package set is [nova-pkgs], built with nova-nix.
 Its [bootstrap guide][bootstrap] says how it builds a toolchain from a
