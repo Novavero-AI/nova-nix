@@ -2,11 +2,12 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 
 -- | The removal of a tree on POSIX ("Nix.Store.Tree"'s 'removeTree'): a
--- path it refuses, the call that gives a directory its owner's access
--- without opening it, and removals another process races, moving
--- directories out of the tree and putting links at its names while the
--- removal walks it.  Windows removes a tree through handles, which the
--- service checks of "Test.WindowsSandbox" test where they run.
+-- path it refuses, how it words a step that fails, the call that gives a
+-- directory its owner's access without opening it, and removals another
+-- process races, moving directories out of the tree and putting links at
+-- its names while the removal walks it.  Windows removes a tree through
+-- handles, which the service checks of "Test.WindowsSandbox" test where
+-- they run.
 module Test.TreeRemoval
   ( testTreeRemovalIO,
     treeRaceChildFlag,
@@ -35,6 +36,7 @@ import System.Environment (getExecutablePath)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO (hPutStrLn, stderr)
+import System.IO.Error (ioeGetErrorString)
 import qualified System.Info as SI
 import qualified System.Process as Proc
 import System.Timeout (timeout)
@@ -75,6 +77,32 @@ testTreeRemovalIO = do
                 pure $
                   assertEqual "the refusal" (Left InvalidArgument) (either (\(failure :: IOException) -> Left (ioe_type failure)) Right refused)
                     `andThen` assertEqual "what the part before the NUL names" True kept,
+              -- The directory the tree is in may be written and searched
+              -- but not read, so it cannot be opened; read but not
+              -- searched, so the status of its entry cannot be read; or
+              -- not written, so its entry cannot be removed once emptied.
+              -- A process that may read, write and search any directory,
+              -- as root may, meets none of these.
+              runTestM "a removal that fails says so in upstream's words: the directory the tree is in that cannot be opened, the tree whose status cannot be read, and the tree that cannot be unlinked" $ do
+                let closed = [("unreadable", "0300"), ("unsearchable", "0600"), ("unwritable", "0500")]
+                    said step path = Left (step <> " \"" <> path <> "\": Permission denied")
+                for_ closed $ \(name, mode) -> do
+                  Dir.createDirectoryIfMissing True (root </> name </> "tree")
+                  BS.writeFile (root </> name </> "tree" </> "file") "f"
+                  Proc.callProcess "chmod" [mode, root </> name]
+                listed <- try (Dir.listDirectory (root </> "unreadable"))
+                case listed of
+                  Right _ -> Pass <$ putStrLn "  SKIP  this process reads a directory its owner may not"
+                  Left (_ :: IOException) -> do
+                    failures <- traverse (\(name, _) -> try (removeTree (root </> name </> "tree"))) closed
+                    pure $
+                      assertEqual
+                        "the failures"
+                        [ said "opening directory" (root </> "unreadable"),
+                          said "getting status of" (root </> "unsearchable" </> "tree"),
+                          said "cannot unlink" (root </> "unwritable" </> "tree")
+                        ]
+                        (map (either (\(failure :: IOException) -> Left (ioeGetErrorString failure)) Right) failures),
               -- A removal gives a directory its owner may not read its
               -- owner's access by this call, after reading what is at the
               -- name; another process can put something else there

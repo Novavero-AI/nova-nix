@@ -81,15 +81,16 @@ import System.Posix.Types (DeviceID, Fd (..), FileID, FileMode)
 -- directories above the tree's root are reached as any path's are, links
 -- among them followed.  A node that cannot be removed leaves the rest of
 -- the tree to be removed, and the removal then fails with the failure of
--- the first, naming it; a directory the walk climbs back to that is not
--- the one it came down from fails it there.  A path holding a NUL names
--- no file and is refused, as every call that takes a path refuses it,
--- before anything is removed.  A directory whose owner may not read it is
--- given its owner's access without being opened, which on Linux needs
--- @fchmodat2@, a call of Linux 6.6 that the build's kernel headers must
--- number too, or a mounted @\/proc@; where there is neither, such a
--- directory with anything in it is left, failing the removal with the
--- failure to change it, unless the process may enter any directory
+-- the first, naming it, in upstream's words where upstream's removal
+-- takes the same step ('stepFailure'); a directory the walk climbs back to
+-- that is not the one it came down from fails it there.  A path holding a
+-- NUL names no file and is refused, as every call that takes a path
+-- refuses it, before anything is removed.  A directory whose owner may not
+-- read it is given its owner's access without being opened, which on
+-- Linux needs @fchmodat2@, a call of Linux 6.6 that the build's kernel
+-- headers must number too, or a mounted @\/proc@; where there is neither,
+-- such a directory with anything in it is left, failing the removal with
+-- the failure to change it, unless the process may enter any directory
 -- anyway ('KeepModes').  On macOS only a directory the process owns is
 -- changed so.
 removePosixTree :: FilePath -> IO Integer
@@ -102,28 +103,29 @@ removePosixTree path
       let spelled part = GHC.withCStringLen encoding part BS.packCStringLen
       parentBytes <- spelled parent
       root <- spelled name
-      bracket (openTop parentBytes) (traverse_ (closeCursor . fst)) $ \case
+      bracket (openTop parent parentBytes) (traverse_ (closeCursor . fst)) $ \case
         Nothing -> pure 0
         Just (cursor, top) -> do
           Removal bytes firstFailure <- removeEntry (Walk encoding modes cursor) top (Place path []) root (Removal 0 Nothing)
           maybe (pure bytes) throwIO firstFailure
   where
-    (parent, name) = splitFileName (dropTrailingPathSeparator path)
+    (above, name) = splitFileName (dropTrailingPathSeparator path)
+    parent = dropTrailingPathSeparator above
     invalidPath reason = IOError Nothing InvalidArgument "removeTree" reason Nothing (Just path)
     modeChanges bypasses
       | bypasses /= 0 = KeepModes
       | otherwise = ChangeModes
 
--- | Open the directory the tree's root is in, following links, as the
--- walk's directory, with its identity: 'Nothing' where it is not there,
--- so the tree is not either.
-openTop :: ByteString -> IO (Maybe (Cursor, Identity))
-openTop parent = do
-  opened <- try (openFdAt Nothing parent ReadOnly defaultFileFlags {directory = True, cloexec = True})
+-- | Open the directory the tree's root is in, at the path given, spelled
+-- as given, following links, as the walk's directory, with its identity:
+-- 'Nothing' where it is not there, so the tree is not either.
+openTop :: FilePath -> ByteString -> IO (Maybe (Cursor, Identity))
+openTop parent spelling = do
+  opened <- try (openFdAt Nothing spelling ReadOnly defaultFileFlags {directory = True, cloexec = True})
   case opened of
     Left (failed :: IOException)
       | isDoesNotExistError failed -> pure Nothing
-      | otherwise -> throwIO failed
+      | otherwise -> throwIO (stepFailure "opening directory" failed parent)
     Right fd -> do
       top <- identityOf fd `onException` closeFd fd
       cursor <- Cursor <$> newIORef fd
@@ -140,7 +142,7 @@ removeEntry walk here place name removal = do
   case found of
     Left errno
       | errno == eNOENT -> pure removal
-      | otherwise -> (`failedWith` removal) <$> failure walk "fstatat" place errno
+      | otherwise -> (`failedWith` removal) <$> failure walk "getting status of" place errno
     Right entry@(LeafEntry size names) -> unlinkEntry walk name entry >>= settle (counted size names removal)
     Right entry@DirectoryEntry -> do
       entered <- enter walk place name
@@ -155,7 +157,7 @@ removeEntry walk here place name removal = do
           climb walk here place
           unlinkEntry walk name entry >>= settle emptied
   where
-    settle done = maybe (pure done) (fmap (`failedWith` done) . failure walk "unlinkat" place)
+    settle done = maybe (pure done) (fmap (`failedWith` done) . failure walk "cannot unlink" place)
 
 -- | Remove the entry of the walk's directory with the name given as what
 -- it was read to be, answering the errno of a failure other than its
@@ -180,58 +182,62 @@ unlinkEntry walk name entry = do
 enter :: Walk -> Place -> ByteString -> IO (Either IOException (Maybe (Identity, [ByteString])))
 enter (Walk encoding modes (Cursor cell)) place name = mask $ \restore -> do
   parentFd <- readIORef cell
-  opened <- openEntry modes parentFd name
+  opened <- openEntry modes nodePath parentFd name
   case opened of
     Left failed
       | hasErrno eNOENT failed -> pure (Right Nothing)
-      | otherwise -> Left <$> named failed
+      | otherwise -> pure (Left failed)
     Right child -> do
-      prepared <- try (restore (prepare modes child)) `onException` closeFd child
+      prepared <- try (restore (prepare modes nodePath child)) `onException` closeFd child
       case prepared of
-        Left failed -> closeFd child *> (Left <$> named failed)
+        Left failed -> Left failed <$ closeFd child
         Right inside -> Right (Just inside) <$ (writeIORef cell child *> closeFd parentFd)
   where
-    named failed = ioeSetFileName failed <$> placePath encoding place
+    nodePath = placePath encoding place
 
 -- | Open the directory entry of the directory open at the descriptor, by
--- its name, as itself, a link not followed.  One whose owner may not read
--- it cannot be opened, so where the walk changes modes it is first given
--- its owner's access without being opened ('c_nn_tree_grant_owner').
-openEntry :: ModeChanges -> Fd -> ByteString -> IO (Either IOException Fd)
-openEntry modes parentFd name = do
-  opened <- try (openDirectoryAt parentFd name)
+-- its name, as itself, a link not followed, the action given answering
+-- its path for a failure to name.  One whose owner may not read it cannot
+-- be opened, so where the walk changes modes it is first given its
+-- owner's access without being opened ('c_nn_tree_grant_owner').
+openEntry :: ModeChanges -> IO FilePath -> Fd -> ByteString -> IO (Either IOException Fd)
+openEntry modes nodePath parentFd name = do
+  opened <- try (openDirectoryAt nodePath parentFd name)
   case (opened, modes) of
     (Left failed, ChangeModes) | hasErrno eACCES failed -> do
       given <- grantOwner parentFd name
       case given of
-        Left errno -> pure (Left (errnoToIOError "chmod" errno Nothing Nothing))
-        Right () -> try (openDirectoryAt parentFd name)
+        Left errno -> Left . errnoToIOError "chmod" errno Nothing . Just <$> nodePath
+        Right () -> try (openDirectoryAt nodePath parentFd name)
     _ -> pure opened
 
 -- | Open a directory entry of the directory open at the descriptor as
--- itself, a link not followed.
-openDirectoryAt :: Fd -> ByteString -> IO Fd
-openDirectoryAt parentFd name = openFdAt (Just parentFd) name ReadOnly defaultFileFlags {directory = True, nofollow = True, cloexec = True}
+-- itself, a link not followed, the action given answering its path for a
+-- failure to name.
+openDirectoryAt :: IO FilePath -> Fd -> ByteString -> IO Fd
+openDirectoryAt nodePath parentFd name = inStep "opening directory" nodePath (openFdAt (Just parentFd) name ReadOnly defaultFileFlags {directory = True, nofollow = True, cloexec = True})
 
 -- | Give the directory open at the descriptor its owner's access where it
 -- lacks any of it and the walk changes modes, through the descriptor, and
--- answer its identity and the names of its entries.
-prepare :: ModeChanges -> Fd -> IO (Identity, [ByteString])
-prepare modes fd = do
-  status <- getFdStatus fd
+-- answer its identity and the names of its entries, the action given
+-- answering its path for a failure to name.
+prepare :: ModeChanges -> IO FilePath -> Fd -> IO (Identity, [ByteString])
+prepare modes nodePath fd = do
+  status <- inStep "getting status of" nodePath (getFdStatus fd)
   let mode = fileMode status .&. permissionBits
   when (modes == ChangeModes && mode .&. ownerModes /= ownerModes) $
     -- A mode that cannot be changed fails nothing by itself: the removal
     -- of each entry the mode then refuses fails, naming the entry.
     setFdMode fd (mode .|. ownerModes) `catch` \(_ :: IOException) -> pure ()
-  names <- listEntries fd
+  names <- listEntries nodePath fd
   pure (Identity (deviceID status) (fileID status), names)
 
 -- | The names of the entries of the directory open at the descriptor, but
 -- for @.@ and @..@, read through a duplicate of the descriptor, which the
--- listing closes.
-listEntries :: Fd -> IO [ByteString]
-listEntries fd = bracket (duplicate fd >>= unsafeOpenDirStreamFd) closeDirStream (collect [])
+-- listing closes, the action given answering its path for a failure to
+-- name.
+listEntries :: IO FilePath -> Fd -> IO [ByteString]
+listEntries nodePath fd = bracket (inStep "opening directory" nodePath (duplicate fd >>= unsafeOpenDirStreamFd)) closeDirStream (inStep "reading directory" nodePath . collect [])
   where
     collect names stream = readDirStream stream >>= next names stream
     next names stream entryName
@@ -329,10 +335,23 @@ counted size names removal@(Removal bytes first)
 failedWith :: IOException -> Removal -> Removal
 failedWith failed (Removal bytes first) = Removal bytes (first <|> Just failed)
 
--- | The failure of the call named on the node at the place, with the
--- errno given.
+-- | The failure of the step named on the node at the place, with the
+-- errno given ('stepFailure').
 failure :: Walk -> String -> Place -> Errno -> IO IOException
-failure (Walk encoding _ _) call place errno = errnoToIOError call errno Nothing . Just <$> placePath encoding place
+failure (Walk encoding _ _) step place errno = stepFailure step (errnoToIOError "" errno Nothing Nothing) <$> placePath encoding place
+
+-- | A step of the removal that failed on the node at the path, as
+-- upstream words the same step of its removal: what the step was doing,
+-- the path in double quotes and the system's reason.  It is a
+-- 'userError', whose message is all a command prints of it, with the
+-- failure's errno kept.
+stepFailure :: String -> IOException -> FilePath -> IOException
+stepFailure step failed path = (userError (step <> " \"" <> path <> "\": " <> ioe_description failed)) {ioe_errno = ioe_errno failed}
+
+-- | Run a step of the removal, its failure worded as 'stepFailure' words
+-- it, naming the path the action given answers.
+inStep :: String -> IO FilePath -> IO a -> IO a
+inStep step nodePath action = action `catch` \(failed :: IOException) -> nodePath >>= throwIO . stepFailure step failed
 
 -- | Whether a failure carries the errno given.
 hasErrno :: Errno -> IOException -> Bool

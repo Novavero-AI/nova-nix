@@ -35,6 +35,7 @@ module Nix.Store.Tree
     moveTree,
     emptyLeftover,
     emptyLeftoverWith,
+    removalFailureMessage,
     occupied,
     ownedTree,
     placeFile,
@@ -108,12 +109,9 @@ removeTreeCounting :: FilePath -> IO Integer
 -- Only an 'IOException' is caught, so an interrupt during the removal
 -- still stops the process.
 removeTemporary :: Logger -> FilePath -> IO ()
-removeTemporary logger path = removeTree path `catch` (logTextAt logger LevelError . (ignoredLead <>) . T.pack . failureText)
+removeTemporary logger path = removeTree path `catch` (logTextAt logger LevelError . (ignoredLead <>) . T.pack . removalFailureMessage)
   where
     ignoredLead = ansiRed <> "error (ignored):" <> ansiNormal <> " "
-    failureText failure
-      | isUserError failure = ioeGetErrorString failure
-      | otherwise = displayException failure
 
 -- | Clear the path of what is there ('removeTree'), or where a node of it
 -- cannot be removed, move the tree aside to the first free name of the
@@ -153,7 +151,7 @@ clearingTo logger origin asideDirectory path removal moved = removal `catch` set
           Dir.createDirectoryIfMissing True asideDirectory
           aside <- freeName (1 :: Int)
           moveTree path aside `catch` \(_ :: IOException) -> throwIO failure
-          logWarning logger ("cannot remove '" <> T.pack path <> "'" <> origin <> " (" <> T.pack (displayException failure) <> "); it is now '" <> T.pack aside <> "'")
+          logWarning logger ("cannot remove '" <> T.pack path <> "'" <> origin <> " (" <> T.pack (removalFailureMessage failure) <> "); it is now '" <> T.pack aside <> "'")
           pure moved
     freeName number = do
       let candidate = asideDirectory </> takeFileName path <> ".leftover." <> show number
@@ -163,6 +161,15 @@ clearingTo logger origin asideDirectory path removal moved = removal `catch` set
       there <- Dir.doesPathExist candidate
       linked <- Dir.pathIsSymbolicLink candidate `catch` \(_ :: IOException) -> pure False
       pure (there || linked)
+
+-- | A removal's failure as a message names it: one in its own words, a
+-- 'userError' such as a step of the removal on POSIX fails with, is its
+-- message alone, which 'displayException' would wrap in @user error (...)@,
+-- and any other is its 'displayException'.
+removalFailureMessage :: IOException -> String
+removalFailureMessage failure
+  | isUserError failure = ioeGetErrorString failure
+  | otherwise = displayException failure
 
 -- | Move the tree at the path to the path given, on the same volume.  On
 -- Windows it is one rename of the tree's root through
@@ -279,7 +286,7 @@ emptyLeftoverWith removal logger storeDir =
     remove entry =
       defective ("removing '" <> T.pack entry <> "' from the leftover directory") $
         removal entry `catch` \(failure :: IOException) ->
-          logWarning logger ("cannot remove '" <> T.pack entry <> "' from the leftover directory (" <> T.pack (displayException failure) <> "); it stays there")
+          logWarning logger ("cannot remove '" <> T.pack entry <> "' from the leftover directory (" <> T.pack (removalFailureMessage failure) <> "); it stays there")
     -- A failure of the action that is no I/O failure and no asynchronous
     -- exception is a defect: it is said as an error naming what the call was
     -- doing, and the call goes on from there.  An asynchronous exception is

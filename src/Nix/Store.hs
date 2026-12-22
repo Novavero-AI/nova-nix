@@ -140,7 +140,7 @@ module Nix.Store
   )
 where
 
-import Control.Exception (IOException, bracket, catch, displayException, onException, throwIO, try, tryJust)
+import Control.Exception (IOException, bracket, catch, onException, throwIO, try, tryJust)
 import Control.Monad (foldM, guard, unless, when)
 import Data.Bool (bool)
 import qualified Data.ByteString as BS
@@ -177,7 +177,7 @@ import Nix.Store.Metadata (canonicalizeMetadata)
 import Nix.Store.Optimise (registerAdded)
 import Nix.Store.Path
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode, createSymlinkOfKind)
-import Nix.Store.Tree (clearTree, moveTree, occupied, ownedTree, placeFile, removeTree)
+import Nix.Store.Tree (clearTree, moveTree, occupied, ownedTree, placeFile, removalFailureMessage, removeTree)
 import Nix.Store.Upstream
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
@@ -613,7 +613,7 @@ replaceWithPrivateCopy :: Store -> FilePath -> IO (Either Text ())
 replaceWithPrivateCopy store path = replacing `catch` refusal
   where
     refusal :: IOException -> IO (Either Text ())
-    refusal failure = pure (Left (T.pack (displayException failure)))
+    refusal failure = pure (Left (T.pack (removalFailureMessage failure)))
     -- The name of the copy in its staging directory.
     copyName = "x"
     replacing = bracket (createStagingDirectory (stDir store)) removeTree copiedAt
