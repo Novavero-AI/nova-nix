@@ -99,7 +99,8 @@ gives each node an owner and a protected list that no build account may change.
 An access list is no part of a NAR, so the path's hash is unchanged.
 
 On a machine with build accounts the store's lists are laid out for them, as
-[the Windows sandbox](windows-sandbox.md#the-stores-access-lists) describes.
+[the Windows sandbox
+reference](../reference/windows-sandbox.md#the-stores-access-lists) describes.
 
 ## Path spellings
 
@@ -356,8 +357,8 @@ command checks, refuses and changes.
 
 | The install makes | The uninstall |
 | --- | --- |
-| the local groups `nixbld` and `nixfod`, the build accounts in them and the filters that stop the sockets of `nixbld` ([The build accounts the install makes](windows-sandbox.md#the-build-accounts-the-install-makes)) | removes them |
-| the service `nova-nix-devices`, which the service starts to give a build's container the access to `NUL` and the mount point manager that Windows Server's lists do not grant it ([The devices a container opens](windows-sandbox.md#the-devices-a-container-opens)) | deletes it |
+| the local groups `nixbld` and `nixfod`, the build accounts in them and the filters that stop the sockets of `nixbld` ([The build accounts the install makes](../reference/windows-sandbox.md#the-build-accounts-the-install-makes)) | removes them |
+| the service `nova-nix-devices`, which the service starts to give a build's container the access to `NUL` and the mount point manager that Windows Server's lists do not grant it ([The devices a container opens](../reference/windows-sandbox.md#the-devices-a-container-opens)) | deletes it |
 | `%ProgramData%\nix`, the folder of the system `nix.conf`, which the service checks before it reads the file ([Configuration](../reference/configuration.md#the-system-file-on-windows)) | leaves it |
 | the store, where there is none | hands it back and keeps it |
 
@@ -392,7 +393,7 @@ The containers builds run in need the same of each directory on the way to the
 build. Each directory from the drive's root to the one that holds the build
 directories gets an entry of its own that lets them list it, which the
 uninstall takes off again ([The directories on the way to the
-store](windows-sandbox.md#the-directories-on-the-way-to-the-store)).
+store](../reference/windows-sandbox.md#the-directories-on-the-way-to-the-store)).
 
 ### The path of the service's store
 
@@ -611,8 +612,9 @@ symbolic link wherever it writes one into the store:
 
 A service the install registers does not start where its account lacks one of
 the three, as where Group Policy defines the right and leaves the account out
-([Who builds as a slot](windows-sandbox.md#who-builds-as-a-slot) says how to
-mend it).
+([A service that does not
+start](../reference/windows-sandbox.md#a-service-that-does-not-start) says how
+to mend it).
 
 A service an earlier release registered, whose token lacks
 SeCreateSymbolicLinkPrivilege, says so in the event log each time it starts,
@@ -627,7 +629,7 @@ A service that holds the privileges that start a process as another account
 runs a program only as a build slot. The one `daemon install` registers holds
 them, as a daemon run as SYSTEM, LocalService or NetworkService does. What a
 service does with a program depends on its token and its own configuration
-([Who builds as a slot](windows-sandbox.md#who-builds-as-a-slot)):
+([Who builds as a slot](../reference/windows-sandbox.md#who-builds-as-a-slot)):
 
 | The service's token | Its `build-users-group` | A program |
 | --- | --- | --- |
@@ -682,7 +684,9 @@ toolchain that a change altered.
 ## Where to read more
 
 - [The Windows sandbox](windows-sandbox.md): how the service runs a build
-  as a build account in a container, and what that does not stop.
+  as a build account in a container, why, and what that does not stop.
+- [Windows sandbox reference](../reference/windows-sandbox.md): every rule,
+  access list, limit and gap of it.
 - [The command-line reference](https://novavero.ai/docs/nova-nix/cli):
   the daemon's settings, and where Windows keeps `nix.conf` and profiles.
 - [The API reference](https://novavero.ai/docs/nova-nix/reference/): the

@@ -121,14 +121,15 @@ It also makes these changes:
 - The store directory gets the owner, the access list and the label of a store
   the service keeps, which name the build accounts' groups, whatever it had
   before ([The store's access
-  lists](../architecture/windows-sandbox.md#the-store-directory)).
+  lists](windows-sandbox.md#the-store-directory)).
 - `%ProgramData%\nix`, the folder of the system `nix.conf`, is made. The
   service stops rather than read a system `nix.conf` that another account can
   change, or reach through a link ([Configuration](configuration.md)).
 
 By default each build runs in a container of its own as well, and `sandbox`
 changes that. [The Windows sandbox](../architecture/windows-sandbox.md)
-describes all of it.
+explains the design, and the [Windows sandbox reference](windows-sandbox.md) has
+every rule, limit and gap.
 
 A domain controller, a group or an account of those names that nova-nix did not
 make, and a machine whose Base Filtering Engine is not running, are refused

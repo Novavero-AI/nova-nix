@@ -278,7 +278,7 @@ checked](../architecture/windows.md#how-windows-is-checked)).
   Upstream's sandbox gives it a loopback of its own, which its processes can
   use to reach each other. A filter on a build account cannot tell that from
   the machine's loopback, so the filters that stop the sockets stop all of it
-  ([The network rule](../architecture/windows-sandbox.md#the-network-rule)).
+  ([The network rule](../reference/windows-sandbox.md#the-network-rule)).
 - A sandboxed build that is not fixed-output cannot resolve a name either. For
   one that is not sandboxed the system still resolves names, which carries data
   both ways.
@@ -315,7 +315,7 @@ withholds.
 
 A builder of the service's own account could take from its token a privilege
 that starts a process as any account. [Who builds as a
-slot](../architecture/windows-sandbox.md#who-builds-as-a-slot) says what a
+slot](../reference/windows-sandbox.md#who-builds-as-a-slot) says what a
 service whose token lacks one of the two privileges does.
 
 ### Fetching a Git work tree

@@ -160,7 +160,8 @@ seed.
 The other pages take each part further: [the evaluator](evaluator.md),
 [the store and builds](store-and-builds.md), and for Windows
 [how nova-nix runs there](windows.md) and
-[its sandbox](windows-sandbox.md). The
+[its sandbox](windows-sandbox.md), whose rules and limits are in the
+[Windows sandbox reference](../reference/windows-sandbox.md). The
 [command-line reference](https://novavero.ai/docs/nova-nix/cli) has
 every command and flag, the
 [API reference](https://novavero.ai/docs/nova-nix/reference/) the
