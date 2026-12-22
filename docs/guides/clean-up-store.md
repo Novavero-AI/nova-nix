@@ -77,16 +77,6 @@ entries. Each `SIZE` is a number of bytes to one decimal place in KiB, MiB, GiB
 or a larger unit, the first in which they are 1024 whole units or fewer, so
 1536 bytes is `1.5 KiB` and a mebibyte is `1024.0 KiB`.
 
-A path's lock file is beside it, or on Windows in `.nova-nix\locks`. nova-nix
-keeps it once the path is registered, where upstream Nix deletes it then, so
-a collection removes the lock file of each path it deletes with the path,
-without naming or counting it, and so does `store delete`. A build that
-fails leaves the lock file of the output it did not make, as upstream's
-does, and a collection deletes, names and counts that file as an entry of
-its own, as upstream's does. On Windows that lock file is not in the store
-directory, and a collection removes it, without naming or counting it, once
-its path is neither live nor registered.
-
 On Windows a path whose node another process holds open and does not let go
 of is skipped: the collection waits for that process at most 35 seconds for
 each node of it that is held, removes what it reached before that node,
@@ -151,42 +141,22 @@ make the path collectable again.
 nova-nix store delete HASH-hello
 ```
 
-Progress goes to stderr: `finding garbage collector roots...`, then
-`deleting specified paths...`, then a `deleting '/nix/store/NAME'` line for
-each path. Once it has deleted them all, it removes the copies in `.links` that
-no path uses any more, as a collection does, and says so with
-`deleting unused links...` and `note: hard linking is currently saving SIZE`.
 The last line goes to stdout, `N store paths deleted, SIZE freed`, as for
-`store gc`. It is printed when a refusal, a failure or an interrupt stops the
-command partway too, and counts the paths deleted before it; a delete stopped
-so does not clean up `.links`. A store refused before anything is deleted, one
-that upstream Nix's database also manages or one a daemon serves, prints no
-such line.
+`store gc`.
 
-The paths are taken as a set, in the order of their names whatever order you
-give them in, and a path named twice is deleted once. Each is deleted with the
-paths you named that reference it, those first, so when the app references the
-library, `nova-nix store delete HASH-lib HASH-app` deletes both, in either
-order. A path a root keeps, or that a path you did not name references, is
-refused with upstream's sentence,
-`Cannot delete path 'PATH' since it is still alive.` After it comes, for a
-path a root keeps, `nova-nix store gc --print-roots` as the way to find the
-root, and for one a path you did not name references, that path:
-`It is referenced by 'PATH', which is not named.` Paths that would be deleted
-together and reference one another in a cycle, which only an imported or old
-store's registrations can hold, are refused in upstream's words,
-`cycle detected in the references of 'PATH' from 'PATH'`, before any of them is
-deleted. A refusal ends the command there: what it deleted before stays
-deleted, and it deletes nothing more.
+A path a root keeps, or that a path you did not name references, is refused
+with `Cannot delete path 'PATH' since it is still alive.` The command ends
+there: what it deleted before stays deleted, and it deletes nothing more. For a
+path a root keeps, `nova-nix store gc --print-roots` finds the root. For one
+that another path references, the message names that path. Name both to delete
+both, in either order:
 
-A store path with nothing in the store is deleted too, as upstream deletes it:
-it gets its `deleting` line and counts, freeing nothing. A name that is no
-store path's is deleted only where the store holds an entry of that name, the
-debris an interrupted operation can leave; otherwise it is refused before
-anything is deleted, with no summary, as upstream refuses it. Where several
-arguments name no store entry, the first you gave is the one refused. A link
-to a store path, such as `result`, is not followed to the path: name the path
-the link points to.
+```sh
+nova-nix store delete HASH-lib HASH-app
+```
+
+A link to a store path, such as `result`, is not followed: name the path the
+link points to.
 
 The next build or download of a deleted path makes it again.
 
@@ -203,25 +173,13 @@ nova-nix store gc
 nova-nix store delete HASH-hello
 ```
 
-`store gc` prints how many paths the daemon deleted and the space it freed.
-`store delete` sends every path in one request and prints how many paths the
-daemon deleted and the space it freed, the line it prints without a daemon. It
-counts what the daemon answers, which is nothing when the daemon refuses a
-path, even where it deleted the paths before that one, as upstream's client
-counts. The daemon refuses a path a root keeps, or that a path you did not
-name references, in upstream's words,
-`Cannot delete path 'PATH' since it is still alive`, and takes the paths as a
-set, as `store delete` does without a daemon. The daemon deletes store paths,
-so a name that is none is refused.
+Each prints how many paths the daemon deleted and the space it freed.
 
-The daemon keeps the temporary roots of every connection to it: the
-derivations and outputs its builds and substitutions were asked for, which keeps
-their closures, and the paths its uploads made. A collection does not delete
-what a client is using. It waits for the writes in flight to end, and says so
-to the client that asked, and holds new writes until it ends, where upstream's
-daemon collects beside them; reads are not held. When another process has the
-store open, the daemon says so, lets its other clients go on, and asks again
-every five seconds.
+A collection through the daemon keeps what its clients are using: the
+derivations and outputs of the builds and downloads they asked for, and the
+paths they uploaded. It waits for the writes in flight to end and holds new
+writes until it ends. When another process has the store open, the daemon says
+so and asks again every five seconds.
 
 A collection or a delete opened directly, where a daemon serves the store, is
 refused with `a daemon serves the store at DIR; collect through it with --store
@@ -243,4 +201,5 @@ of its own.
 
 - [Manage a profile](profiles.md): the generations that keep paths.
 - [The command-line reference](https://novavero.ai/docs/nova-nix/cli): every
-  flag of `store gc`, `store delete` and `profile wipe-history`.
+  flag of `store gc`, `store delete` and `profile wipe-history`, and what each
+  refuses.
