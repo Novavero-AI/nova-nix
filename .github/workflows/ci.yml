@@ -1132,6 +1132,11 @@ jobs:
           $scratchStore = Join-Path $scratch 'store'
           $secretKeyFile = Join-Path $env:RUNNER_TEMP 'cache-secret-key'
           $cacheKeyName = 'nova-nix-ci-1'
+          # The folder a volume is mounted in, the store on that volume, and
+          # the image of the virtual disk that holds it.
+          $mountedRoot = Join-Path $env:SystemDrive "$id-mounted"
+          $mountedStore = Join-Path $mountedRoot 'store'
+          $mountedDisk = Join-Path $env:RUNNER_TEMP "$id.vhdx"
           $weak = Join-Path $env:SystemDrive "$id-weak"
           $loose = Join-Path $env:SystemDrive "$id-loose"
           $looseStore = Join-Path $loose 'root\store'
@@ -4333,6 +4338,128 @@ jobs:
             Assert-NoBuildAccounts 'the uninstall of a store named by its short name'
             'ok    a store named by a short 8.3 name is registered, kept and handed back as the store its long name names'
 
+            # A store whose root is the folder a volume is mounted in, as a
+            # store kept on another disk at C:\nix is.  The volume is a virtual
+            # disk's, since a runner has no spare disk to format: the install,
+            # the service and the uninstall are the same on it, but no build
+            # account can write there, since Windows checks each open of a file
+            # on it against its device, which keeps no Low label.
+            New-Item -ItemType Directory -Path $mountedRoot | Out-Null
+            $rootGrants = @(('{0}:(OI)(CI)F' -f $runner), '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX')
+            icacls $mountedRoot /inheritance:r /grant:r $rootGrants | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            Set-Content -LiteralPath "$mountedDisk.txt" -Encoding Ascii -Value "create vdisk file=`"$mountedDisk`" maximum=1024 type=expandable"
+            diskpart /s "$mountedDisk.txt" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "diskpart failed with $LASTEXITCODE" }
+            # The disk takes the image file's list as it is attached, and Windows
+            # checks each open of a file on it against that list too, so the
+            # service is let in before the mount.
+            icacls $mountedDisk /grant "*${serviceSid}:F" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+            $disk = Mount-DiskImage -ImagePath $mountedDisk -PassThru | Get-Disk
+            Initialize-Disk -Number $disk.Number -PartitionStyle GPT | Out-Null
+            $partition = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter
+            $partition | Format-Volume -FileSystem NTFS -Confirm:$false | Out-Null
+            $partition | Add-PartitionAccessPath -AccessPath "$mountedRoot\" | Out-Null
+            $volumeRoot = "$($partition.DriveLetter):\"
+            # Format-Volume leaves the root owned by an account that is not
+            # trusted.  Administrators own it here, so that only its list is
+            # left to be refused.
+            icacls $volumeRoot /setowner '*S-1-5-32-544' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+
+            # A new volume's root lets other accounts add to it and the folder
+            # does not, so a refusal is of the root.
+            $openVolume = Invoke-Native $installed @('daemon', 'install', '--dry-run', '--store', $mountedStore)
+            if ($openVolume.ExitCode -eq 0) { throw 'the daemon install accepted a new volume''s root as it was formatted' }
+            Assert-Match 'the refusal of a volume''s root names the volume' $openVolume.Error (' lets S-1-[0-9-]+ change it as the handover leaves it, .*' + [regex]::Escape("(the volume mounted at $mountedRoot has its root at \\?\Volume{"))
+
+            # A command that opens the store to write refuses it for the same
+            # root, whose folder it accepts, and makes nothing there.
+            $openStore = Invoke-Native $exe @('eval', '--read-write-mode', '--store', $mountedStore, $seedExpr)
+            if ($openStore.ExitCode -eq 0) { throw 'a store was opened on a new volume''s root as it was formatted' }
+            Assert-Match 'the refusal of the store names the folder and the volume' $openStore.Error ([regex]::Escape("$mountedRoot is the folder a volume is mounted in, whose root, \\?\Volume{") + '[0-9a-f-]+\}\\, lets S-1-[0-9-]+ change it')
+            if (Test-Path -LiteralPath $mountedStore) { throw "the refused command made $mountedStore" }
+
+            # /grant:r leaves an account's entries that are passed on otherwise
+            # than the one it grants, as Users has here, so the entries of every
+            # account but SYSTEM and Administrators are removed first.  The list
+            # that is left is checked, and so not the exit codes.
+            icacls $volumeRoot /remove:g '*S-1-3-0' '*S-1-5-11' '*S-1-1-0' '*S-1-5-32-545' /C | Out-Null
+            icacls $volumeRoot /inheritance:r /grant:r $rootGrants /C | Out-Null
+            Assert-Grants 'the root of the volume' $volumeRoot ($handedBack + @((New-Grant $users $readAndExecute)))
+            # Windows makes this directory in a volume's root in its own time.
+            # The install leaves it out, so it is there by then.
+            [void][IO.Directory]::CreateDirectory((Join-Path $volumeRoot 'System Volume Information'))
+            # The folder is the volume's one path while the store is installed,
+            # served and uninstalled.  The drive letter is there to read the
+            # root's own list, which the folder's path does not show.
+            $partition | Remove-PartitionAccessPath -AccessPath $volumeRoot
+            $onVolume = Invoke-Native $installed @('daemon', 'install', '--store', (Join-Path $mountedRoot.ToUpperInvariant() 'store'), '--build-accounts', "$fewerAccounts", '--fixed-output-accounts', "$fewerFixedOutputAccounts")
+            if ($onVolume.ExitCode -ne 0) { throw "the daemon install onto a store on a mounted volume failed with $($onVolume.ExitCode): $($onVolume.Error)" }
+            Assert-Match 'the install registers the service for the folder a volume is mounted in as the folder is spelled' $onVolume.Output ('(?m)^Registered the service ' + [regex]::Escape($serviceName) + ', which runs the daemon for the store ' + [regex]::Escape($mountedStore) + ' as ')
+            Assert-Match 'the install hands over the folder and the root of the volume, and leaves System Volume Information out' $onVolume.Output '(?m)^2 entries of the store were handed to the service\.\r?$'
+            Read-PoolSids
+            $partition | Add-PartitionAccessPath -AssignDriveLetter | Out-Null
+            $volumeRoot = "$((Get-Partition -DiskNumber $disk.Number -PartitionNumber $partition.PartitionNumber).DriveLetter):\"
+            Assert-Grants 'the folder the volume is mounted in' $mountedRoot ($trusted + @((New-Grant $users $readAndExecute)))
+            Assert-Grants 'the root of the mounted volume' $volumeRoot ($trusted + @((New-Grant $users $readAndExecute), $listGrant))
+            Assert-StoreDirectory 'the install on a mounted volume' $trusted $mountedStore
+            $mountedPasswordFile = Join-Path $mountedStore '.nova-nix\build-account-passwords'
+            [void](Read-Passwords 'the install on a mounted volume' $fewerCounts $mountedPasswordFile)
+            $partition | Remove-PartitionAccessPath -AccessPath $volumeRoot
+            sc.exe start $serviceName | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc start failed with $LASTEXITCODE" }
+            Wait-ServiceStatus 'Running'
+            $served = Invoke-Native $exe @('eval', '--read-write-mode', '--store', 'daemon', $seedExpr)
+            if ($served.ExitCode -ne 0) { throw "the service did not store a file on a mounted volume, and the command exited $($served.ExitCode): $($served.Error)" }
+            $servedPath = Get-StorePath $served.Output 'install-seed' $mountedStore
+            if ((Get-Content -Raw -LiteralPath $servedPath) -ne 'seeded before the install') { throw "$servedPath does not hold what the service was to store" }
+            'ok    the service serves a store on a mounted volume'
+            $offVolume = Invoke-Native $installed @('daemon', 'uninstall', '--store', $mountedStore)
+            if ($offVolume.ExitCode -ne 0) { throw "daemon uninstall of the store on a mounted volume failed with $($offVolume.ExitCode): $($offVolume.Error)" }
+            Wait-ServiceGone 'the uninstall of the store on a mounted volume'
+            Assert-NoBuildAccounts 'the uninstall of the store on a mounted volume'
+            if (Test-Path -LiteralPath $mountedPasswordFile) { throw 'the uninstall left the password file in the store on a mounted volume' }
+            Assert-Grants 'the folder the volume is mounted in, after the uninstall' $mountedRoot ($handedBack + @((New-Grant $users $readAndExecute)))
+            $partition | Add-PartitionAccessPath -AssignDriveLetter | Out-Null
+            $volumeRoot = "$((Get-Partition -DiskNumber $disk.Number -PartitionNumber $partition.PartitionNumber).DriveLetter):\"
+            Assert-Grants 'the root of the mounted volume, after the uninstall' $volumeRoot ($handedBack + @((New-Grant $users $readAndExecute)))
+            Assert-Grants 'the store on a mounted volume, after the uninstall' $mountedStore ($handedBack + @((New-Grant $users $readAndExecute)))
+            $seedAgain = Invoke-Native $exe @('eval', '--read-write-mode', '--store', $mountedStore, $seedExpr)
+            if ($seedAgain.ExitCode -ne 0) { throw "a command could not open the store on a mounted volume after the uninstall, and exited $($seedAgain.ExitCode): $($seedAgain.Error)" }
+            'ok    a store on a volume mounted at its root is installed on the volume and handed back'
+
+            # A junction in the root's place is refused, though it leads to the
+            # same volume's root.
+            $junctionRoot = "$mountedRoot-junction"
+            New-Item -ItemType Junction -Path $junctionRoot -Value $volumeRoot | Out-Null
+            try {
+              $throughJunction = Invoke-Native $installed @('daemon', 'install', '--dry-run', '--store', (Join-Path $junctionRoot 'store'))
+              Assert-Refused 'an install of a store whose root is a junction' $throughJunction 'is a symlink; this is not allowed for the Nix store and its parent directories'
+            } finally {
+              [IO.Directory]::Delete($junctionRoot)
+            }
+
+            # So is a junction to a directory on the volume, named by the
+            # volume's own name as a mount point's volume is.  A command uses
+            # a junction the user made, as itself, so it opens a store there.
+            $volumeName = (Get-Partition -DiskNumber $disk.Number -PartitionNumber $partition.PartitionNumber).AccessPaths | Where-Object { $_ -like '\\?\Volume{*' }
+            [void][IO.Directory]::CreateDirectory((Join-Path $volumeRoot 'sub'))
+            cmd /c mklink /J $junctionRoot "$($volumeName)sub" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "mklink failed with $LASTEXITCODE" }
+            try {
+              icacls $junctionRoot /inheritance:r /grant:r $rootGrants /L | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+              $junctionStore = Join-Path $junctionRoot 'store'
+              $onVolumeDirectory = Invoke-Native $exe @('eval', '--read-write-mode', '--store', $junctionStore, $seedExpr)
+              if ($onVolumeDirectory.ExitCode -ne 0) { throw "a command could not open a store through a junction to a directory on a volume, and exited $($onVolumeDirectory.ExitCode): $($onVolumeDirectory.Error)" }
+              $throughJunction = Invoke-Native $installed @('daemon', 'install', '--dry-run', '--store', $junctionStore)
+              Assert-Refused 'an install of a store whose root is a junction to a directory on a volume' $throughJunction 'is a symlink; this is not allowed for the Nix store and its parent directories'
+            } finally {
+              [IO.Directory]::Delete($junctionRoot)
+            }
+
             # A real package built through the installed service by a
             # standard user it trusts: GNU Hello for Windows from the package
             # set the lock names, in the platform's own store, C:\nix\store,
@@ -4640,6 +4767,15 @@ jobs:
             # privileges on, and is not asked first whether it exists.
             if ($null -ne ('NovaPrivileges' -as [type])) {
               Use-BackupPrivileges { Remove-Item -LiteralPath $closed -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+            # An attached image cannot be deleted, and the folder is removed
+            # itself, so that nothing follows it into the volume.
+            try {
+              if (Test-Path -LiteralPath $mountedDisk) { Dismount-DiskImage -ImagePath $mountedDisk | Out-Null }
+              if ([IO.Directory]::Exists($mountedRoot)) { [IO.Directory]::Delete($mountedRoot) }
+              Remove-Item -LiteralPath $mountedDisk, "$mountedDisk.txt" -Force -ErrorAction SilentlyContinue
+            } catch {
+              "removing the mounted volume failed: $($_.Exception.Message)"
             }
             # A junction is removed itself, so that removing the store does
             # not follow it.

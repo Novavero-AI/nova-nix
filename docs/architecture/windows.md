@@ -371,7 +371,8 @@ command checks, refuses and changes.
 The service keeps the store in place of the user who installed. The store's
 root is the directory that holds the store directory, `C:\nix` for the default
 store, or the store directory itself where it sits directly in a drive's root.
-The install hands over the root and every node under it:
+The install hands over the root and every node under it, but for System Volume
+Information in a mounted volume's root:
 
 - It replaces that user with the service in each access list.
 - It gives a node the user owned to Administrators, not to the service. An
@@ -403,8 +404,8 @@ store](../reference/windows-sandbox.md#the-directories-on-the-way-to-the-store))
 
 The store's path must be the volume's own, as upstream Nix requires of a store
 and its parent directories, which it refuses as symlinks. nova-nix has no
-`allow-symlinked-store` setting, so a link is always refused. The path must
-keep these rules:
+`allow-symlinked-store` setting, so a link is always refused, but for the one
+exception below. The path must keep these rules:
 
 - It begins with a drive letter, so a network, extended-length or device path
   is refused as given.
@@ -412,7 +413,10 @@ keep these rules:
   may be a link. nova-nix counts what plays a symlink's part on Windows as one:
   a symbolic link, a junction, a volume mount point, and a drive letter made by
   `subst` or `net use`. The first found is refused in upstream's words, naming
-  it and where it leads.
+  it and where it leads. The one exception is a root, other than the store
+  directory itself, that is the folder a volume is mounted in, which the mount
+  manager must report mounted there: the handover goes down from the volume's
+  root and hands over the folder as well.
 - No part of the path may end in a space or a dot. Windows drops either from
   the end of the last part of a path and, but for a single dot, keeps it in the
   others. A check of the path up to a directory and an open of the path through
@@ -444,7 +448,8 @@ hold:
   one the build accounts cannot list would install and could build nothing. The
   refusal names the directory and says to give Users read and execute on it.
 - The root holds the store directory alone, so that handing over everything in
-  it hands over nothing else.
+  it hands over nothing else. A mounted volume's root may hold System Volume
+  Information too, which is not handed over.
 - The root and the state directory pass the service's own check of a store as
   the install leaves them, so that an install cannot leave a store the service
   refuses.

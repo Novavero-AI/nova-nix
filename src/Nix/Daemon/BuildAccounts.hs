@@ -36,6 +36,7 @@
 --   file's from the call that creates it, so no access list other than it
 --   has been the file's.  Where the file is is reached through handles
 --   ('stateWalk'): the root of the store's handover is opened by its path,
+--   or by the name of the volume mounted there where one is,
 --   and each directory below it down to the state directory is opened as an
 --   entry of the one before, as itself, and refused where it is a link or
 --   no directory or is not on an NTFS volume.  A directory above the root
@@ -417,7 +418,7 @@ import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
 import Nix.Daemon.NetworkRule (addRule, afdPrincipals, removeRule, surveyRule)
-import Nix.Store.Access (Handed (..), HandoverDirection (..), configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, handBackStoreDirectory, handStore, inspectConfigEntry, novaNixServiceSid, passwordFileSddl, protectConfigFolder, readStoreDirectory, resetStoreDirectory, restoreConfigFolder, restoreStoreDirectory, sidFromText)
+import Nix.Store.Access (Handed (..), HandoverDirection (..), configAboveRefusal, createSystemConfigFolder, errorFileNotFound, errorPathNotFound, handBackStoreDirectory, handStore, inspectConfigEntry, mountedVolumeAt, novaNixServiceSid, passwordFileSddl, protectConfigFolder, readStoreDirectory, resetStoreDirectory, restoreConfigFolder, restoreStoreDirectory, sidFromText)
 import Nix.Store.TreeWalk (heldOpenOfStatus)
 import Nix.Store.Win32Path (win32FilePath)
 import System.Win32.Info (getFullPathName)
@@ -2536,12 +2537,13 @@ errorDirectory = 267
 
 -- | Run a call that takes the state directory of the password file at the
 -- path as the walk to it ('stateWalk'): the root of the handover as a path
--- Windows opens, and the names below it joined by backslashes.
+-- Windows opens, or the root of the volume mounted there by the volume's
+-- name ('mountedVolumeAt'), and the names below it joined by backslashes.
 withState :: FilePath -> (CWString -> CWString -> IO a) -> IO a
 withState file call = do
   store <- getFullPathName (takeDirectory (takeDirectory file))
   (root, below) <- maybe (ioError (userError (store <> " is a drive's root, which is no store directory"))) pure (stateWalk store)
-  rootPath <- win32FilePath root
+  rootPath <- mountedVolumeAt root >>= win32FilePath . fromMaybe root
   withCWString rootPath $ \cRoot -> withCWString (intercalate "\\" below) (call cRoot)
 
 passwordFileState = fileStateBy IdentityAndContents

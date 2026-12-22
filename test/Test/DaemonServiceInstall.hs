@@ -34,7 +34,7 @@ import Nix.Daemon.ServiceInstall (carryOutInstall, carryOutUninstall, checkServi
 import Nix.Daemon.ServiceInstall.Internal (EventSource (..), InstallPlan (..), ServiceState (..), UninstallPlan (..))
 import Nix.Host (Host (..))
 import Nix.Profile.Generation (Changes (..))
-import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), ConfigWayNode (..), DirAccess (..), DirSecurity (..), Distrust (..), DroppedGroup (..), FolderOrigin (..), Handover, HandoverDirection (..), HandoverLayout (..), HandoverPlan, NodeLink (..), NodePlace (..), NodeShown (..), RootListing (..), Sid, Standing (..), StoreAccounts (..), StoreMaking (..), TrustedAccounts (..), Unopened (..), ValidNode (..), WayProblem (..), administratorAccounts, administratorsSid, ancestorDistrust, binaryDistrust, checkHandover, checkServiceBinary, configFileDistrust, configFolderDistrust, configNodeRefusals, configWay, distrustMessage, driveRootDistrust, driveRootRefusal, entryInherited, entryMayName, handoverEntries, handoverFor, handoverLayout, handoverResult, handoverSddl, handoverUserRefusal, inStorePath, installedStoreDirectory, linkedInside, localSystemSid, madeDirectories, madeDirectorySddl, noTrustedAccounts, nodeProblem, novaNixServiceSid, plainFinalPath, reparseAsLink, rootForeignEntry, rootHandoverResult, rootHandoverSddl, rootListingGap, rootTrustNames, securityDistrust, sidFromText, sidText, spelledAs, startingTrust, storeCapability, storeDirectoryDistrust, storeDirectoryRefusal, storeDirectorySecurity, storeMaking, storeOwnerDistrust, storeSpellingRefusal, symlinkRefusal, systemConfigFolderSecurity, trustFound, trustedInstallerSid, unlistableDirectory, unlistableRefusal, unopenedRefusal, validPathSddl, walkableConfigPath, wayMessage, wayPath)
+import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), ConfigWayNode (..), DirAccess (..), DirSecurity (..), Distrust (..), DroppedGroup (..), FolderOrigin (..), Handover, HandoverDirection (..), HandoverLayout (..), HandoverPlan, NodeLink (..), NodePlace (..), NodeShown (..), RootListing (..), RootPlace (..), Sid, Standing (..), StoreAccounts (..), StoreMaking (..), TrustedAccounts (..), Unopened (..), ValidNode (..), WayProblem (..), administratorAccounts, administratorsSid, ancestorDistrust, binaryDistrust, checkHandover, checkServiceBinary, configFileDistrust, configFolderDistrust, configNodeRefusals, configWay, distrustMessage, driveRootDistrust, driveRootRefusal, entryInherited, entryMayName, handoverEntries, handoverFor, handoverLayout, handoverResult, handoverSddl, handoverUserRefusal, inStorePath, installedStoreDirectory, linkedInside, localSystemSid, madeDirectories, madeDirectorySddl, mountedVolumeRoot, namesVolumeRoot, noTrustedAccounts, nodeProblem, novaNixServiceSid, plainFinalPath, reparseAsLink, rootForeignEntry, rootHandoverResult, rootHandoverSddl, rootListingGap, rootTrustNames, securityDistrust, sidFromText, sidText, spelledAs, startingTrust, storeCapability, storeDirectoryDistrust, storeDirectoryRefusal, storeDirectorySecurity, storeMaking, storeOwnerDistrust, storeSpellingRefusal, symlinkRefusal, systemConfigFolderSecurity, trustFound, trustedInstallerSid, unlistableDirectory, unlistableRefusal, unopenedRefusal, validPathSddl, volumeOwnEntry, walkableConfigPath, wayMessage, wayPath)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, removePathForcibly)
 import System.FilePath (takeDirectory, (</>))
 import qualified System.FilePath.Windows as Windows
@@ -214,6 +214,26 @@ pureTests =
             `andThen` assertEqual "the first other entry is named" (Just "var") (rootForeignEntry layout ["store", "var", "other"])
             `andThen` assertEqual "a name that only starts like the store's" (Just "store2") (rootForeignEntry layout ["store2"])
             `andThen` assertEqual "a root that is the store holds the store" Nothing (rootForeignEntry (HandoverLayout [] "D:\\store" "D:\\store") ["ab12-name", ".nova-nix"]),
+    runTest "a store's root is the folder a volume is mounted in only where its reparse data and the mount manager name one volume" $
+      let name = "Volume{0a1b2c3d-0000-0000-0000-100000000000}\\"
+          volume = "\\\\?\\" <> name
+       in assertEqual "the volume both name" (Just volume) (mountedVolumeRoot name volume)
+            `andThen` assertEqual "in another case" (Just volume) (mountedVolumeRoot (map toUpper name) volume)
+            `andThen` assertEqual "a junction to a drive's root" Nothing (mountedVolumeRoot "D:\\" volume)
+            `andThen` assertEqual "another volume" Nothing (mountedVolumeRoot "Volume{ffffffff-0000-0000-0000-100000000000}\\" volume)
+            `andThen` assertEqual "a directory on the volume" Nothing (mountedVolumeRoot (name <> "store") volume)
+            `andThen` assertEqual "the targets that name a volume's root" [True, True, False, False] (map namesVolumeRoot [name, map toUpper name, name <> "store", "D:\\"]),
+    runTest "a store refused for the root of a volume mounted at its root names the folder and the volume, and does not say to move either" $
+      withBinarySids $ \users _ _ _ _ _ ->
+        assertEqual
+          "the refusal"
+          "C:\\nix is the folder a volume is mounted in, whose root, \\\\?\\Volume{0}\\, lets S-1-5-32-545 change it, so the store in C:\\nix\\store cannot be trusted; let no account but you, SYSTEM and Administrators own or change the volume's root"
+          (distrustMessage "C:\\nix" "C:\\nix\\store" (VolumeDistrust "\\\\?\\Volume{0}\\" (WritableBy users))),
+    runTest "System Volume Information is Windows' own in a volume's root, and an entry like any other in a directory" $
+      assertEqual "in a volume's root" True (volumeOwnEntry VolumeRoot "System Volume Information")
+        `andThen` assertEqual "in another case" True (volumeOwnEntry VolumeRoot "SYSTEM VOLUME INFORMATION")
+        `andThen` assertEqual "another entry of a volume's root" False (volumeOwnEntry VolumeRoot "store")
+        `andThen` assertEqual "in a directory" False (volumeOwnEntry OwnDirectory "System Volume Information"),
     runTest "what an install makes of a store is everything from the first of its root, its directory and its state directory that is missing" $
       let nix = HandoverLayout [] "C:\\nix" "C:\\nix\\store"
           nixState = "C:\\nix\\store\\.nova-nix"

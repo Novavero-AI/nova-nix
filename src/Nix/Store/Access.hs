@@ -132,9 +132,10 @@
 -- holds, move the store aside and put a store and database of their own
 -- in its place.
 --
--- The volume root itself is not held to that rule, since it cannot be: its
--- default DACL lets other users create folders in it but not delete or
--- rename one already there, and Windows may own it as TrustedInstaller.
+-- The root of the volume the store's path begins at is not held to that
+-- rule, since it cannot be: its default DACL lets other users create folders
+-- in it but not delete or rename one already there, and Windows may own it
+-- as TrustedInstaller.
 -- Every directory below it is, wherever @--store@ names the store, so a
 -- folder made at a drive root that took the root's DACL, which lets other
 -- users change what is made in it, is refused.  What an install of a store
@@ -196,7 +197,10 @@
 -- the store's directory, is given the entry that lets Users list it where it
 -- has none, as the root a handover makes has it ('rootHandoverResult').  The
 -- root holds the store's directory alone, since a handover changes all it
--- holds ('rootForeignEntry').  What is missing is made before anything that is
+-- holds ('rootForeignEntry').  The root may be the folder a volume is mounted
+-- in, which keeps the store at its path with its data on another disk: the
+-- folder is handed over as itself, and the volume from its root
+-- ('mountedVolumeAt').  What is missing is made before anything that is
 -- there is handed over, so that a name that something takes between the
 -- check and the write fails the install before any node has changed.  No
 -- directory above the root is made, and the handover writes none; the
@@ -440,6 +444,11 @@ module Nix.Store.Access
     HandoverLayout (..),
     handoverLayout,
     rootForeignEntry,
+    RootPlace (..),
+    volumeOwnEntry,
+    mountedVolumeRoot,
+    namesVolumeRoot,
+    mountedVolumeAt,
     HandoverPlan,
     planNodes,
     planMaking,
@@ -589,7 +598,7 @@ import qualified Data.ByteArray as BA
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isHexDigit, toLower)
-import Data.List (elemIndex, find, intercalate, nub, stripPrefix)
+import Data.List (elemIndex, find, intercalate, isPrefixOf, nub, stripPrefix)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
@@ -612,8 +621,8 @@ import System.Random (randomIO)
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (bracket, displayException, finally)
-import Control.Monad (filterM, foldM, forM_, unless, void)
-import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
+import Control.Monad (filterM, foldM, forM_, unless, void, (>=>))
+import Control.Monad.Except (ExceptT (..), runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.Either (fromRight)
 import Data.Foldable (for_, traverse_)
@@ -654,6 +663,7 @@ import Nix.Store.Node
     nodeFinalPath,
     nodeInfo,
     nodeLinkParents,
+    nodeLinkTarget,
     nodeSecurity,
     nodeVolume,
     setNodeSecurity,
@@ -1229,13 +1239,23 @@ distrustedStateDirectory accounts stateDir = do
   fmap (\(dir, reason) -> (dir, takeDirectory full, reason)) <$> distrustedDirectories accounts (stateDirectories full)
 
 -- | The first of the directories, in order, that exists and cannot be
--- trusted with a store kept by the accounts given, and why.
+-- trusted with a store kept by the accounts given, itself or for the volume
+-- mounted in it, and why.
 distrustedDirectories :: StoreAccounts -> [(FilePath, DirAccess)] -> IO (Maybe (FilePath, Distrust))
 distrustedDirectories accounts = firstJust distrusted
   where
     distrusted (dir, access) = do
-      descriptor <- entrySecurity dir
-      pure ((,) dir <$> (descriptor >>= descriptorDistrust accounts access))
+      own <- (>>= descriptorDistrust accounts access) <$> entrySecurity dir
+      fmap ((,) dir) <$> maybe (volumeDistrust accounts access dir) (pure . Just) own
+
+-- | Why the root of the volume mounted in a directory on the way to a store
+-- cannot be trusted as the directory itself must be, or 'Nothing' where it
+-- can or no volume is mounted there: what is below the directory is in the
+-- volume, whose root has a security descriptor of its own.
+volumeDistrust :: StoreAccounts -> DirAccess -> FilePath -> IO (Maybe Distrust)
+volumeDistrust accounts access dir = mountedVolumeAt dir >>= maybe (pure Nothing) rootDistrust
+  where
+    rootDistrust volume = fmap (VolumeDistrust volume) . (>>= descriptorDistrust accounts access) <$> entrySecurity volume
 
 -- | The first answer that is not 'Nothing' of an action over a list's
 -- elements in order, which runs no action after it.
@@ -1269,8 +1289,9 @@ fileListDirectory :: CULong
 fileListDirectory = 0x1
 
 -- | Check a directory on the way to a store, given the machine's
--- accounts and the store's directory, where it exists, and create it
--- with its access where it does not ('createStateDirectory').
+-- accounts and the store's directory, where it exists, with the root of a
+-- volume mounted in it, and create it with its access where it does not
+-- ('createStateDirectory').
 prepareDirectory :: StoreAccounts -> FilePath -> (FilePath, DirAccess) -> IO ()
 prepareDirectory accounts store (dir, access) =
   entrySecurity dir >>= maybe (createDirectoryWith access dir `catchIOError` raced) keep
@@ -1282,6 +1303,7 @@ prepareDirectory accounts store (dir, access) =
       refuseUntrusted accounts access store dir descriptor
       present <- doesDirectoryExist dir
       unless present (ioError (mkIOError alreadyExistsErrorType "createDirectory" Nothing (Just dir)))
+      volumeDistrust accounts access dir >>= traverse_ (distrustRefusal accounts dir store >=> ioError . userError)
 
 -- | Refuse the store whose directory is given, for the machine's
 -- accounts, when the directory on the way to it whose access and
@@ -1439,6 +1461,9 @@ data Distrust
   | -- | Its security descriptor does not parse
     -- ('parseSecurityDescriptor').
     UnreadableDescriptor
+  | -- | A volume is mounted in it, whose root, given by the volume's own
+    -- name, cannot be trusted, and why.
+    VolumeDistrust !FilePath !Distrust
   | -- | An allow entry grants this account, which is none of the service's
     -- executable's owners, these rights that change it ('binaryDistrust').
     ChangeableBy !Sid !Word32
@@ -1591,7 +1616,12 @@ passingDown = 0x1 .|. 0x2 .|. 0x8
 -- install-nova-nix's words where it has them.
 distrustMessage :: FilePath -> FilePath -> Distrust -> String
 distrustMessage dir store reason =
-  dir <> " " <> distrustWhy "you, SYSTEM or Administrators" reason <> ", so the store in " <> store <> " cannot be trusted; move " <> dir <> " aside and let nova-nix or install-nova-nix create it"
+  dir <> " " <> distrustWhy "you, SYSTEM or Administrators" reason <> ", so the store in " <> store <> " cannot be trusted; " <> advice
+  where
+    -- A volume's root cannot be moved aside.
+    advice = case reason of
+      VolumeDistrust _ _ -> "let no account but you, SYSTEM and Administrators own or change the volume's root"
+      _ -> "move " <> dir <> " aside and let nova-nix or install-nova-nix create it"
 
 -- | The refusal of a single-user store whose directory carries a build
 -- accounts' group's entry, as the directory of a store the service keeps
@@ -1661,6 +1691,7 @@ distrustWhy trusted reason = case reason of
   UnreadableEntry -> "carries an access entry of a kind nova-nix cannot read"
   WritableBy sid -> "lets " <> T.unpack (sidText sid) <> " change it"
   UnreadableDescriptor -> unreadableNode
+  VolumeDistrust volume why -> "is the folder a volume is mounted in, whose root, " <> volume <> ", " <> distrustWhy trusted why
   ChangeableBy sid rights -> "lets " <> T.unpack (sidText sid) <> " change it, granting " <> intercalate ", " (namedRights changeRightNames rights)
   NotOpenToService -> "is not open for reading and running to the service: no entry grants it to the service itself, Users, Everyone, Authenticated Users or SERVICE"
   OwnerUnverified owner why -> "belongs to " <> T.unpack (sidText owner) <> ", and whether that account is a member of Administrators could not be found out (" <> why <> "), so it is not known to be " <> trusted
@@ -2354,6 +2385,40 @@ rootForeignEntry layout entries
     storeName = Windows.takeFileName (hlStore layout)
     sameName first second = map toLower first == map toLower second
 
+-- | What a handover's root is.
+data RootPlace
+  = -- | A directory of its own.
+    OwnDirectory
+  | -- | The root of the volume mounted in the folder at the root's path.
+    VolumeRoot
+  deriving (Eq, Show)
+
+-- | Whether an entry of a handover's root is System Volume Information, which
+-- Windows keeps in every volume's root for itself and closes to every account
+-- but SYSTEM, so a handover neither enters it nor changes it.
+volumeOwnEntry :: RootPlace -> FilePath -> Bool
+volumeOwnEntry place name = case place of
+  OwnDirectory -> False
+  VolumeRoot -> map toLower name == "system volume information"
+
+-- | The root of the volume mounted in a folder, by the volume's own name,
+-- given where the folder's reparse data leads (@nodeLinkTarget@)
+-- and the volume the mount manager reports mounted there.  A junction carries
+-- the same reparse tag and leads to a directory's path, which an account that
+-- can change a directory above it can replace.  The two must name one volume:
+-- the system looks the name in the reparse data up among an account's own
+-- device names first, so that name alone proves nothing.
+mountedVolumeRoot :: FilePath -> FilePath -> Maybe FilePath
+mountedVolumeRoot target volume = do
+  name <- stripPrefix "\\\\?\\" volume
+  volume <$ guard (map toLower name == map toLower target)
+
+-- | Whether a link leads to a volume's root by the volume's own name, as a
+-- volume's mount point does, and not to a directory on the volume, which a
+-- junction may name the same way.
+namesVolumeRoot :: FilePath -> Bool
+namesVolumeRoot target = "volume{" `isPrefixOf` map toLower target && dropWhile (/= '}') target == "}\\"
+
 -- | Whether two spellings are one directory, as Windows compares them:
 -- without regard to case, to the separators used, or to a separator
 -- ending the path.  Two spellings of one directory that differ in any
@@ -2758,7 +2823,7 @@ withWalkPrivileges :: IO a -> IO a
 -- its directory has, so that a store reached by any spelling of its path has
 -- one layout and one registration, and the names in it are the ones a listing
 -- of its root shows.  Each directory is opened as itself, so that no link is
--- followed, and one that is a link keeps the name it was given, which the
+-- followed, and one that is a link is spelled as the link is named, which the
 -- check of the store's path then refuses.  'Left' is why a directory that
 -- exists could not be asked its name, naming the path.  On POSIX the path as
 -- given.
@@ -2781,6 +2846,11 @@ data RootListing
 -- every store's directory is open as its mode says, and Users can.
 storeRootListing :: FilePath -> IO RootListing
 
+-- | The root of the volume mounted in the folder at the path
+-- ('mountedVolumeRoot'), or 'Nothing' where none is, or nothing is there.  On
+-- POSIX no store is handed over, and there is none.
+mountedVolumeAt :: FilePath -> IO (Maybe FilePath)
+
 #if defined(mingw32_HOST_OS)
 
 longStorePath path = either (Left . failed) Right <$> try (spelledAs volumeName path)
@@ -2790,21 +2860,49 @@ longStorePath path = either (Left . failed) Right <$> try (spelledAs volumeName 
 
 storeRootListing store = case handoverLayout store of
   Nothing -> pure UsersCannotListRoot
-  Just layout -> maybe UsersCannotListRoot listingOf . (>>= parseSecurityDescriptor) <$> entrySecurity (hlRoot layout)
+  Just layout -> do
+    let root = hlRoot layout
+    volume <- mountedVolumeAt root
+    maybe UsersCannotListRoot listingOf . (>>= parseSecurityDescriptor) <$> entrySecurity (fromMaybe root volume)
   where
     listingOf security
       | maybe True listsDirectory (dsDacl security) = UsersListRoot
       | otherwise = UsersCannotListRoot
 
+foreign import ccall safe "nn_winfs.h nn_mount_point_volume"
+  c_nn_mount_point_volume :: CWString -> Ptr CWString -> Ptr CString -> IO ErrCode
+
+mountedVolumeAt folder = do
+  leads <- tryJust (guard . isDoesNotExistError) (withNodeAtAs accessReadAttributes folder target)
+  case leads of
+    Right (Just leadsTo) | namesVolumeRoot leadsTo -> mountedVolumeRoot leadsTo <$> mountManagerVolume folder
+    _ -> pure Nothing
+  where
+    target node = do
+      linked <- nodeIsLink folder node
+      case linked of
+        NodeIsLink -> Just <$> nodeLinkTarget folder node
+        NodeIsNoLink -> pure Nothing
+
+-- | The volume the mount manager says is mounted in the folder, by the
+-- volume's name.  It fails for a folder that is none of its mount points.
+mountManagerVolume :: FilePath -> IO FilePath
+mountManagerVolume folder = do
+  full <- Windows.addTrailingPathSeparator <$> getFullPathName folder
+  withCWString full $ \cFolder -> alloca $ \volumeOut -> alloca $ \failedOut -> do
+    code <- c_nn_mount_point_volume cFolder volumeOut failedOut
+    when (code /= 0) $ do
+      call <- maybePeek peekCString =<< peek failedOut
+      modifyIOError (`ioeSetFileName` folder) (failWith (fromMaybe "nn_mount_point_volume" call) code)
+    bracket (peek volumeOut) (void . localFree) peekCWString
+
 -- | The name a directory has on its volume, asked of the directory opened as
--- itself, or 'Nothing' where nothing is at the path.  A link keeps the name
--- it was reached by.
+-- itself, a link too, or 'Nothing' where nothing is at the path.
 volumeName :: FilePath -> IO (Maybe FilePath)
 volumeName candidate = do
-  found <- try (withNodeAtAs accessReadAttributes candidate (\node -> (,) <$> nodeIsLink candidate node <*> nodeFinalPath candidate node))
+  found <- try (withNodeAtAs accessReadAttributes candidate (nodeFinalPath candidate))
   case found of
-    Right (NodeIsLink, _) -> pure (Just (Windows.takeFileName candidate))
-    Right (NodeIsNoLink, final) -> pure (Just (Windows.takeFileName (shownFinalPath final)))
+    Right final -> pure (Just (Windows.takeFileName (shownFinalPath final)))
     Left problem
       | isDoesNotExistError problem -> pure Nothing
       | otherwise -> ioError problem
@@ -2867,7 +2965,9 @@ data Env = Env
     -- | The user who installs, where the store's directory is held to the
     -- owner 'storeOwnerDistrust' says, which is a handover to the service;
     -- none for a handover back, which takes the directory whoever owns it.
-    envInstaller :: !(Maybe Sid)
+    envInstaller :: !(Maybe Sid),
+    -- | What the root is, which the walk finds when it opens it.
+    envRoot :: !RootPlace
   }
 
 -- | What a walk over a part of the store found.
@@ -2877,7 +2977,8 @@ data Walk = Walk
     -- | The file reference number of each directory it entered.
     wkDirectories :: !(Set Word64),
     -- | The file reference number of each of the root, the store's directory
-    -- and the state directory it entered, by the directory's key.
+    -- and the state directory it entered, by the directory's key, and of the
+    -- root of a volume mounted in the root by the volume's name.
     wkHeld :: !(Map FilePath Word64),
     -- | The files it found with more than one name, with the file
     -- reference number of the directory each name is in, where it could
@@ -2921,7 +3022,7 @@ handoverPass pass direction stateDir = do
       let checks = case pass of
             Preview _ _ -> serviceChecks layout state
             Apply _ -> []
-          env = Env pass (handoverFor direction user) layout state checks (storeAccountsFor novaNixServiceSid builders) (Just user)
+          env = Env pass (handoverFor direction user) layout state checks (storeAccountsFor novaNixServiceSid builders) (Just user) OwnDirectory
           missing = madeDirectories layout state making
       (walked, made) <- case making of
         MakesRoot -> makeRoot env missing
@@ -2935,7 +3036,7 @@ handoverPass pass direction stateDir = do
       rootThere <- liftIO (doesPathExist (hlRoot layout))
       if rootThere
         then do
-          (walked, _) <- walkStore (Env pass (handoverFor direction user) layout state [] serviceAlone Nothing) BelowNothing
+          (walked, _) <- walkStore (Env pass (handoverFor direction user) layout state [] serviceAlone Nothing OwnDirectory) BelowNothing
           pure (planOf walked MakesNone, [])
         else pure (HandoverPlan 0 Set.empty Map.empty MakesNone (passGiveBack pass) [], [])
   where
@@ -3008,8 +3109,12 @@ listableAbove layout = do
 -- drive's root to the store's directory, is a link, a junction or a volume
 -- mount point.  Upstream Nix refuses a store whose path or a parent
 -- directory is a symlink, and nova-nix counts what plays a symlink's part
--- here as one ('symlinkRefusal').  The drive's root is asked for its final
--- path, which for a drive that is a volume's root is the drive's own and for
+-- here as one ('symlinkRefusal'), but for a root that is the folder a volume
+-- is mounted in ('mountedVolumeAt'), as upstream keeps the macOS store on a
+-- volume mounted at @\/nix@.  The store's directory itself cannot be one,
+-- since Windows keeps a folder of its own in every volume's root.  The
+-- drive's root is asked for its final path, which for a drive that is a
+-- volume's root is the drive's own and for
 -- a drive made by @subst@ or @net use@ is where it leads, and each directory
 -- below it is opened as itself and asked whether it is a link.  Both are read
 -- from what the system reports of the node and not from the device names a
@@ -3028,7 +3133,8 @@ realStorePath layout state = do
   unless present (throwError (missingDrive drive))
   final <- liftIO (finalPath drive)
   unless (either (const False) (sameDirectory drive) (plainFinalPath final)) (throwError (symlinkRefusal drive (Just (shownFinalPath final))))
-  mapM_ (notALink (\leadsTo dir -> symlinkRefusal dir leadsTo)) (nubBy sameDirectory (hlAbove layout <> [hlRoot layout, hlStore layout]))
+  mounted <- liftIO (mountedVolumeAt (hlRoot layout))
+  mapM_ (notALink (\leadsTo dir -> symlinkRefusal dir leadsTo)) (nubBy sameDirectory (hlAbove layout <> [hlRoot layout | isNothing mounted] <> [hlStore layout]))
   notALink (\_ dir -> dir <> " is a link, and the service never opens the store's state directory through one; remove the link, and the install makes the directory") state
   where
     drive = Windows.takeDrive (hlRoot layout)
@@ -3121,8 +3227,30 @@ data Below
 -- handover cannot carry) is made of the node once it is open, so it holds
 -- for a node opened that way as for any other.  Where the account holds
 -- neither privilege the walk goes on as its rights allow.
+--
+-- Where the root is the folder a volume is mounted in, the walk goes down from
+-- the volume's root, opened by the volume's name and held to the one the plan
+-- found by it, and the folder is handed over as itself after that.
 walkStore :: Env -> Below -> ExceptT String IO (Walk, [FilePath])
-walkStore env below = ExceptT . withWalkPrivileges . withNodeAt root $ \node -> runExceptT $ do
+walkStore env below = ExceptT . withWalkPrivileges $ do
+  mounted <- mountedVolumeAt root
+  case mounted of
+    Just volume | root /= hlStore layout -> withNodeAt root $ \folder -> withNodeAt volume $ \node -> runExceptT $ do
+      info <- liftIO (nodeInfo volume node)
+      (walk, made) <- onVolume volume $ do
+        holdToPlan env volume info
+        walkFrom env {envRoot = VolumeRoot} below node
+      own <- keepingMade layout made (handoverNode env root OutsideStorePaths folder)
+      pure (walk <> nodesWalk own <> mempty {wkHeld = Map.singleton (directoryKey volume) (niId info)}, made)
+    _ -> withNodeAt root (runExceptT . walkFrom env below)
+  where
+    layout = envLayout env
+    root = hlRoot layout
+    onVolume volume = withExceptT (<> " (the volume mounted at " <> root <> " has its root at " <> volume <> ")")
+
+-- | 'walkStore' from the root, open as given.
+walkFrom :: Env -> Below -> Node -> ExceptT String IO (Walk, [FilePath])
+walkFrom env below node = do
   info <- liftIO (nodeInfo root node)
   case nodeKind (niAttributes info) of
     LeafNode -> throwError (root <> " is not a directory, or is a link, which a handover does not follow")
@@ -3434,7 +3562,7 @@ visit env path node = do
       pure (linked <> nodesWalk own)
     DirectoryNode -> do
       vetStoreOwner env path node
-      listed <- liftIO (nodeChildren path node)
+      listed <- filter (not . ownedByVolume) <$> liftIO (nodeChildren path node)
       (children, given) <- givingBack env path node (withoutRemovedFirst env path listed)
       vetRoot env path children
       refuseGroupEntries env path (placeOf ValidDirectory) node
@@ -3444,6 +3572,7 @@ visit env path node = do
       own <- handoverNode env path (placeOf ValidDirectory) node
       pure (mconcat [walked | Visited walked <- visited] <> nodesWalk own <> directoryWalk (niId info) <> heldWalk env path info <> givenBackWalk given)
   where
+    ownedByVolume child = path == hlRoot (envLayout env) && volumeOwnEntry (envRoot env) (childName child)
     placeOf kind
       | inStorePath (envLayout env) path = InStorePath kind
       | otherwise = OutsideStorePaths
@@ -3655,6 +3784,8 @@ nodeIsLink path node = (\link -> if link then NodeIsLink else NodeIsNoLink) <$> 
 longStorePath = pure . Right
 
 storeRootListing _ = pure UsersListRoot
+
+mountedVolumeAt _ = pure Nothing
 
 checkHandover _ _ = pure (Right (HandoverPlan 0 Set.empty Map.empty MakesNone Nothing []))
 
