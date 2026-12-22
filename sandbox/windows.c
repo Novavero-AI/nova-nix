@@ -1026,7 +1026,7 @@ static PROCESS_INFORMATION start_builder(HANDLE token, WCHAR *command, WCHAR *en
     return process;
 }
 
-/* Why a builder's token is refused, for the build log. */
+/* Why a builder's token is refused, for the error of the build. */
 static const char *container_refusal(enum nn_container_verdict verdict)
 {
     switch (verdict) {

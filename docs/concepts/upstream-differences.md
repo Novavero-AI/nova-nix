@@ -443,8 +443,8 @@ names can still run there, and upstream runs neither:
 - Through the daemon, a collection within given paths and a delete that also
   takes the referrers of the paths it names.
 - Upstream's `--verbose` (`-v`) and the messages it shows, such as the hash
-  inodes `store optimise` loads, each file it links and each unused link a
-  collection deletes.
+  inodes `store optimise` loads, each file it links, each unused link a
+  collection deletes and each line written as a build's sandbox is set up.
 
 The [roadmap](https://github.com/orgs/Novavero-AI/projects/1) tracks the
 planned work.

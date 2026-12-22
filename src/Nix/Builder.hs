@@ -194,7 +194,7 @@ import Nix.Builder.Job (awaitBuilderExit, dieOnUnhandledException, endJob, reapJ
 import Nix.Builder.Log (BuilderEnd (..), ClocksStart (..), childErrorStatus, defaultLogLines, errorOutput, execFailureOutput, logOutput, messageArgument, openLogPipe, streamBuildLog, withLogTail)
 import Nix.Builder.LogonSession (slotWaitsMessage)
 import Nix.Builder.Protection (NewPrivileges (..), Protections (..), SyscallFilter (..), hostPersonalityFor)
-import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), ClientTrust (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network (..), NetworkNamespace (..), PastaHost (..), PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), SetupStage (..), SlotContainment (..), TunDevice (..), Unavailability (..), WindowsPlan (..), backendFallback, buildNetwork, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, networkNamespace, renderDarwinPlan, renderPlan, renderWindowsPlan, resolvConfPath, rootRefusal, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, slotBuildRefusal, slotContainment, slotSandboxUse, stopsBuilder, unavailableMessage, windowsHelperOutcome)
+import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), ClientTrust (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network (..), NetworkNamespace (..), PastaHost (..), PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxSetup, SandboxUse (..), SetupStage (..), SlotContainment (..), TunDevice (..), Unavailability (..), WindowsPlan (..), backendFallback, buildNetwork, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, networkNamespace, renderDarwinPlan, renderPlan, renderWindowsPlan, resolvConfPath, rootRefusal, sandboxPlan, sandboxUse, setupEndedMessage, setupFailureMessage, setupStageName, slotBuildRefusal, slotContainment, slotSandboxUse, stopsBuilder, unavailableMessage, windowsHelperOutcome)
 import Nix.Builder.Sandbox.Spawn (HelperRun (..), bytesFilePath, filePathBytes, processIsRoot, profileFilters, resolvedPath, runHelperWith, sandboxAvailability, sealChroot, warnFallback, withChroot)
 import Nix.Builder.Timeout (BuildTimeouts, BuilderExit (..), TimedOut, noTimeouts, timedOutMessage)
 import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, runBuiltinUnpack, unpackLabel)
@@ -1960,7 +1960,7 @@ runSandboxedBuild config context drv identity outerBuildDir plans helper network
               Left reason -> pure (Left (BuilderSandboxFailed reason))
               Right plan -> do
                 writeBuilderFiles identity invocation
-                ran <- endingBuildUser identity (runSandboxedBuilder (buildLogger context) (bcTimeouts config) helper (renderPlan plan) (helperOutcome StageExec setupStageName . setupFailureMessage plan) invocation)
+                ran <- endingBuildUser identity (runSandboxedBuilder (buildLogger context) (bcTimeouts config) (bxDrvPath context) helper (renderPlan plan) (helperOutcome StageExec setupStageName . setupFailureMessage plan) invocation)
                 case ran of
                   Left failure -> pure (Left failure)
                   Right () -> do
@@ -2102,7 +2102,7 @@ runDarwinSandboxedBuild config context drv identity buildDir plans helper networ
   let buildUser = (\user -> BuilderIds (buUid user) (buGid user)) <$> buildUserOf identity
       plan = DarwinPlan realBuild profile buildUser (darwinParameters realBuild tmpDir (doLocalNetworking options)) (map TE.encodeUtf8 environment)
   liftIO (writeBuilderFiles identity invocation)
-  ExceptT (endingBuildUser identity (runSandboxedBuilder (buildLogger context) (bcTimeouts config) helper (renderDarwinPlan plan) (helperOutcome DarwinStageExec darwinStageName . darwinSetupFailureMessage plan) invocation))
+  ExceptT (endingBuildUser identity (runSandboxedBuilder (buildLogger context) (bcTimeouts config) (bxDrvPath context) helper (renderDarwinPlan plan) (helperOutcome DarwinStageExec darwinStageName . darwinSetupFailureMessage plan) invocation))
   liftIO (continue (Written (scratchPathOf config) (writableByOthers (outputOwnerOf identity) . scratchPathOf config) (outputOwnerOf identity) ReadInPlace))
 
 -- | Run a builder as a build slot's account through the helper's Windows
@@ -2151,7 +2151,7 @@ runWindowsSandboxedBuild config context drv identity buildDir plans helper conti
             }
       planFor child = fmap planWith <$> handOverSlot user child
   liftIO (writeBuilderFiles identity invocation)
-  ran <- liftIO (endingBuildUser identity (runSandboxedBuilderWith (buildLogger context) (bcTimeouts config) helper planFor (windowsHelperOutcome buildBytes) invocation))
+  ran <- liftIO (endingBuildUser identity (runSandboxedBuilderWith (buildLogger context) (bcTimeouts config) (bxDrvPath context) helper planFor (windowsHelperOutcome buildBytes) invocation))
   ended <- liftIO (endLogonAfter user ran)
   liftIO (sayWhenSlotWaits (buildLogger context) slot ended)
   liftIO (setAsideIfProcessesRemain (buildLogger context) user ran)
@@ -3008,12 +3008,15 @@ builderProcessEnv invocation = mapMaybe asPair <$> builderEnvironment invocation
       _ -> Nothing
 
 -- | Run a builder through the sandbox helper ('runHelperWith'), given the
--- logger its lines go to, the limits it runs under, the plan as the helper
--- reads it, with the builder's environment in it ('builderEnvironment'),
--- and how a run is read for the program it executes ('helperOutcome').  A
--- program that cannot be executed in the sandbox is written to the build
--- log as an error and ends the builder with a failure status, as it does
--- outside the sandbox ('runAsInvoker').
+-- logger its lines go to, the limits it runs under, the derivation it
+-- builds, the plan as the helper reads it, with the builder's environment
+-- in it ('builderEnvironment'), and how a run is read for the program it
+-- executes ('helperOutcome').  A program that cannot be executed in the
+-- sandbox is written to the build log as an error and ends the builder
+-- with a failure status, as it does outside the sandbox ('runAsInvoker').
+-- A helper that ends before it says the sandbox is set up, reporting no
+-- failed step, fails the build in upstream's words for a child that ends
+-- so ('setupEndedMessage').
 --
 -- A run a limit stopped fails for the limit, whatever the helper made of
 -- the builder's end, unless the helper says a process of a Windows slot's
@@ -3022,20 +3025,25 @@ builderProcessEnv invocation = mapMaybe asPair <$> builderEnvironment invocation
 -- is set aside.  A builder that never started is no builder a limit
 -- stopped, and upstream's worker fails a build whose user's processes it
 -- cannot kill with that error, not with the timeout.
-runSandboxedBuilder :: Logger -> BuildTimeouts -> FilePath -> BS.ByteString -> (BS.ByteString -> Either Text () -> ExitCode -> BS.ByteString -> HelperOutcome) -> BuilderInvocation -> IO (Either BuilderFailure ())
-runSandboxedBuilder logger limits helper plan = runSandboxedBuilderWith logger limits helper (\_ -> pure (Right plan))
+runSandboxedBuilder :: Logger -> BuildTimeouts -> StorePath -> FilePath -> BS.ByteString -> (BS.ByteString -> Either Text () -> SandboxSetup -> ExitCode -> BS.ByteString -> HelperOutcome) -> BuilderInvocation -> IO (Either BuilderFailure ())
+runSandboxedBuilder logger limits drvPath helper plan = runSandboxedBuilderWith logger limits drvPath helper (\_ -> pure (Right plan))
 
 -- | 'runSandboxedBuilder' with the plan made once the helper has started,
 -- from its process ('runHelperWith').
-runSandboxedBuilderWith :: Logger -> BuildTimeouts -> FilePath -> (Proc.ProcessHandle -> IO (Either Text BS.ByteString)) -> (BS.ByteString -> Either Text () -> ExitCode -> BS.ByteString -> HelperOutcome) -> BuilderInvocation -> IO (Either BuilderFailure ())
-runSandboxedBuilderWith logger limits helper planFor outcomeOf invocation = do
+runSandboxedBuilderWith :: Logger -> BuildTimeouts -> StorePath -> FilePath -> (Proc.ProcessHandle -> IO (Either Text BS.ByteString)) -> (BS.ByteString -> Either Text () -> SandboxSetup -> ExitCode -> BS.ByteString -> HelperOutcome) -> BuilderInvocation -> IO (Either BuilderFailure ())
+runSandboxedBuilderWith logger limits drvPath helper planFor outcomeOf invocation = do
   program <- filePathBytes (invProgram invocation)
   run <- runHelperWith logger limits helper planFor (invWorkDir invocation) (invProgram invocation : invArgs invocation)
-  case (outcomeOf program (hrDelivered run) (hrExit run) (hrStatus run), hrTimedOut run) of
+  case (outcomeOf program (hrDelivered run) (hrSetup run) (hrExit run) (hrStatus run), hrTimedOut run) of
     (ProcessesRemain reason, _) -> pure (Left (BuilderNotEnded reason))
     (SlotRefused reason, _) -> pure (Left (BuilderSlotRefused reason))
     (_, Just timedOut) -> pure (Left (BuilderPastLimit timedOut))
     (SetupIncomplete reason, Nothing) -> pure (Left (BuilderSandboxFailed reason))
+    (SetupEnded exit written, Nothing) -> do
+      ended <- case exit of
+        ExitSuccess -> pure Nothing
+        ExitFailure status -> Just <$> endingText hostStatusReading (endingOfStatus hostStatusReading status)
+      pure (Left (BuilderSandboxFailed (setupEndedMessage (storePathToText defaultStoreDir drvPath) ended written)))
     (ProgramNotExecuted errno, Nothing) -> Left (BuilderEnded (ExitedWith childErrorStatus)) <$ logOutput logger (execFailureOutput program errno)
     (BuilderRan exit, Nothing) -> pure (builderExit exit)
 

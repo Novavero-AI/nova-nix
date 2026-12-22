@@ -425,16 +425,18 @@ static void log_message(struct watch *watch, struct log_copy *copy, const char *
  * The builder's process
  * ------------------------------------------------------------------------ */
 
-/* Apply the plan's profile to this process with PARAMETERS.  On a refusal
- * the interpreter's words go to the build log, in upstream's line
- * (DarwinDerivationBuilder::setUser), since a status record holds no
- * text; the process ends right after, which releases them. */
+/* Apply the plan's profile to this process with PARAMETERS.  A refusal
+ * ends the process as it ends upstream's child: the interpreter's words go
+ * to the build log in upstream's line, which the exit releases, and the
+ * process exits 1 with no record, so the build fails in upstream's error
+ * for a builder's process that ends before its sandbox is set up, which
+ * gives the line. */
 static void apply_profile(const struct plan *plan, const char *const *parameters)
 {
     char *refusal = NULL;
     if (sandbox_init_with_parameters(plan->profile, 0, parameters, &refusal) != 0) {
         fprintf(stderr, "failed to configure sandbox: %s\n", refusal != NULL ? refusal : "(null)");
-        status_fail("sandbox", 0, NO_INDEX);
+        _exit(EXIT_FAILURE);
     }
 }
 

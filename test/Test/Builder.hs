@@ -1594,13 +1594,20 @@ testSandboxPure = do
          in assertEqual "Linux" "while setting up the build environment: write of 2 bytes: Broken pipe" (Sandbox.setupFailureMessage linuxPlan "/bin/sh" (Sandbox.StatusRecord Sandbox.StageReady (fromIntegral brokenPipe) Nothing))
               `andThen` assertEqual "macOS" "while setting up the build environment: write of 2 bytes: Broken pipe" (Sandbox.darwinSetupFailureMessage darwinPlan "/bin/sh" (Sandbox.StatusRecord Sandbox.DarwinStageReady (fromIntegral brokenPipe) Nothing))
               `andThen` assertEqual "Windows" "while setting up the build environment: writing to the build log (Windows error 232)" (Sandbox.windowsSetupFailureMessage "C:\\b" "x.exe" (Sandbox.StatusRecord Sandbox.WindowsStageReady errorNoData Nothing)),
-      runTest "a run of the helper is a failed step when it reports one, else the builder's exit, unless the plan never reached it" $
+      runTest "a run of the helper is a failed step when it reports one, else the builder's exit, unless the plan never reached it or the sandbox was never set up" $
         let plan = Sandbox.SandboxPlan "/r" "/build" "50%" Sandbox.LoopbackNamespace Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 501 20) [] []
             outcome = Sandbox.helperOutcome Sandbox.StageExec Sandbox.setupStageName (Sandbox.setupFailureMessage plan "/bin/sh")
-         in assertEqual "record" (Sandbox.SetupIncomplete "while setting up the build environment: cannot set host name: Operation not permitted") (outcome (Right ()) (ExitFailure 1) "hostname 1 -1\n")
-              `andThen` assertEqual "builder" (Sandbox.BuilderRan (ExitFailure 3)) (outcome (Right ()) (ExitFailure 3) "")
-              `andThen` assertEqual "undelivered" (Sandbox.SetupIncomplete "the sandbox helper ended before it read its plan: broken pipe") (outcome (Left "broken pipe") (ExitFailure 1) "")
-              `andThen` assertEqual "a program that cannot be executed is not a setup that failed" (Sandbox.ProgramNotExecuted 2) (outcome (Right ()) (ExitFailure 1) "exec 2 -1\n"),
+            unfinished = Sandbox.SetupUnfinished ["a note"]
+         in assertEqual "record" (Sandbox.SetupIncomplete "while setting up the build environment: cannot set host name: Operation not permitted (previous messages: a note)") (outcome (Right ()) unfinished (ExitFailure 1) "hostname 1 -1\n")
+              `andThen` assertEqual "record with no line before it" (Sandbox.SetupIncomplete "while setting up the build environment: cannot set host name: Operation not permitted") (outcome (Right ()) (Sandbox.SetupUnfinished []) (ExitFailure 1) "hostname 1 -1\n")
+              `andThen` assertEqual "builder" (Sandbox.BuilderRan (ExitFailure 3)) (outcome (Right ()) Sandbox.SandboxReady (ExitFailure 3) "")
+              `andThen` assertEqual "undelivered" (Sandbox.SetupIncomplete "the sandbox helper ended before it read its plan: broken pipe (previous messages: a note)") (outcome (Left "broken pipe") unfinished (ExitFailure 1) "")
+              `andThen` assertEqual "a program that cannot be executed is not a setup that failed" (Sandbox.ProgramNotExecuted 2) (outcome (Right ()) Sandbox.SandboxReady (ExitFailure 1) "exec 2 -1\n")
+              `andThen` assertEqual "no record, and the sandbox never set up" (Sandbox.SetupEnded (ExitFailure 1) ["a note"]) (outcome (Right ()) unfinished (ExitFailure 1) ""),
+      runTest "a helper that ends before it says the sandbox is set up, reporting no step, fails in upstream's words, which give the lines it wrote" $
+        let drv = "/nix/store/00000000000000000000000000000000-x.drv"
+         in assertEqual "lines" "while waiting for the build environment for '/nix/store/00000000000000000000000000000000-x.drv' to initialize (failed with exit code 1, previous messages: failed to configure sandbox: no|a second line): unexpected EOF reading a line" (Sandbox.setupEndedMessage drv (Just "failed with exit code 1") ["failed to configure sandbox: no", "a second line"])
+              `andThen` assertEqual "none, after an exit with 0" "while waiting for the build environment for '/nix/store/00000000000000000000000000000000-x.drv' to initialize (no status, previous messages: ): unexpected EOF reading a line" (Sandbox.setupEndedMessage drv Nothing []),
       runTest "a system without the namespaces is refused in upstream's words, and a fallback warns in upstream's words on Linux and names its cause elsewhere" $
         let apparmor = Sandbox.ProbeFailed (Sandbox.StatusRecord Sandbox.ProbeAppArmor 0 Nothing)
             upstreamWarning = "auto-disabling sandboxing because the prerequisite namespaces are not available and 'sandbox-fallback' is enabled; use '--no-sandbox' or specify 'sandbox = false' setting to silence this warning"
@@ -1812,16 +1819,15 @@ testSandboxPure = do
             errno (Errno number) = fromIntegral number
             outcome = Sandbox.helperOutcome Sandbox.DarwinStageExec Sandbox.darwinStageName (Sandbox.darwinSetupFailureMessage plan "/bin/sh")
          in foldr andThen Pass [assertEqual (TE.decodeLatin1 (Sandbox.darwinStageName stage)) (Right (Just (Sandbox.StatusRecord stage 13 Nothing))) (Sandbox.parseStatus Sandbox.darwinStageName (Sandbox.darwinStageName stage <> " 13 -1\n")) | stage <- [minBound .. maxBound]]
-              `andThen` assertEqual "sandbox" "while setting up the build environment: failed to configure sandbox" (message Sandbox.DarwinStageSandbox 0)
               `andThen` assertEqual "chdir" "while setting up the build environment: changing into \"/b\": No such file or directory" (message Sandbox.DarwinStageChdir 2)
               `andThen` assertEqual "fork" "while setting up the build environment: unable to fork: Resource temporarily unavailable" (message Sandbox.DarwinStageFork (errno eAGAIN))
               `andThen` assertEqual "exec" "while setting up the build environment: executing '/bin/sh': Operation not permitted" (message Sandbox.DarwinStageExec 1)
               `andThen` assertEqual "the build log, unwatched" "the sandbox helper cannot watch the build log, which must be pollable (a pipe or a regular file, not /dev/null): Bad file descriptor" (message Sandbox.DarwinStageLogWatch 9)
               `andThen` assertEqual "the report's pipe" "while setting up the build environment: creating pipe: Too many open files" (message Sandbox.DarwinStageReport (errno eMFILE))
               `andThen` assertEqual "the report, unread" "the sandbox helper cannot read the builder's report of its setup: Input/output error" (message Sandbox.DarwinStageRelay (errno eIO))
-              `andThen` assertEqual "a Linux stage" (Sandbox.SetupIncomplete "the sandbox helper wrote a status that cannot be read: 'hostname 1 -1\n'") (outcome (Right ()) (ExitFailure 1) "hostname 1 -1\n")
-              `andThen` assertEqual "builder" (Sandbox.BuilderRan (ExitFailure 3)) (outcome (Right ()) (ExitFailure 3) "")
-              `andThen` assertEqual "a program that cannot be executed is not a setup that failed" (Sandbox.ProgramNotExecuted 13) (outcome (Right ()) (ExitFailure 1) "exec 13 -1\n"),
+              `andThen` assertEqual "a Linux stage" (Sandbox.SetupIncomplete "the sandbox helper wrote a status that cannot be read: 'hostname 1 -1\n'") (outcome (Right ()) (Sandbox.SetupUnfinished []) (ExitFailure 1) "hostname 1 -1\n")
+              `andThen` assertEqual "builder" (Sandbox.BuilderRan (ExitFailure 3)) (outcome (Right ()) Sandbox.SandboxReady (ExitFailure 3) "")
+              `andThen` assertEqual "a program that cannot be executed is not a setup that failed" (Sandbox.ProgramNotExecuted 13) (outcome (Right ()) Sandbox.SandboxReady (ExitFailure 1) "exec 13 -1\n"),
       runTest "a Windows plan renders as the helper reads it: the backend, the build directory, the token, the slot, the command line, the container and the memory cap where there is one, then entries" $
         case Access.sidFromText "S-1-5-21-1-2-3-1001" of
           Nothing -> Fail "the slot's SID does not read as one"
@@ -1952,6 +1958,9 @@ testSandboxPure = do
         setAsideForHeldNode logger AsInvoker "the node is held"
         reported <- reverse <$> readIORef said
         pure (assertEqual "reported" [(LevelWarn, "warning: cannot remove the build directory: the node is held")] reported),
+      runTestM "the prefix pasta's lines are known by is the one the helper writes them behind" $ do
+        written <- BS.readFile ("sandbox" </> "linux.c")
+        pure (assertEqual "in the helper's source" True (("pasta_log_prefix[] = \"" <> Sandbox.pastaLinePrefix <> "\";") `BS.isInfixOf` written)),
       -- The helper writes each stage under a string of its own in C, which
       -- nothing but this check ties to the name the service reads it under,
       -- so a name changed on one side would make every record of that stage
@@ -1962,7 +1971,7 @@ testSandboxPure = do
             absent = [name | stage <- [minBound .. maxBound :: Sandbox.WindowsStage], let name = Sandbox.windowsStageName stage, not (quoted name `BS.isInfixOf` written)]
         pure (assertEqual "the stage names the helper's source does not write" [] absent),
       runTest "a Windows run that leaves processes of the slot's account is read as a build that failed for them, in words that name the process, and a sweep before the build refuses the slot, unless it could not list them" $
-        let outcome = Sandbox.windowsHelperOutcome "C:\\b" "x.exe" (Right ()) (ExitFailure 1)
+        let outcome = Sandbox.windowsHelperOutcome "C:\\b" "x.exe" (Right ()) Sandbox.SandboxReady (ExitFailure 1)
          in assertEqual "a process" (Sandbox.ProcessesRemain "the build account's processes could not all be ended after the build: process 42 remains (Windows error 5)") (outcome "survivors 5 42\n")
               `andThen` assertEqual "a wait that ran out" (Sandbox.ProcessesRemain "the build account's processes could not all be ended after the build (Windows error 1460)") (outcome "survivors 1460 -1\n")
               `andThen` assertEqual "a process ended after the build" (Sandbox.ProcessesRemain "the build account had a process running after the build (process 42), started outside the build's job, which the sandbox helper ended") (outcome "survivors 0 42\n")
@@ -1970,7 +1979,9 @@ testSandboxPure = do
               `andThen` assertEqual "a listing that failed before the build is a setup step, which refuses no slot" (Sandbox.SetupIncomplete "while setting up the build environment: the sandbox helper cannot list the build account's processes (Windows error 5)") (outcome "process-list 5 -1\n")
               `andThen` assertEqual "a process ended before the build" (Sandbox.SlotRefused "while setting up the build environment: the build account had a process running before the build (process 42), which the sandbox helper ended") (outcome "sweep 0 42\n")
               `andThen` assertEqual "another setup step" (Sandbox.SetupIncomplete "while setting up the build environment: creating the build's job (Windows error 5)") (outcome "job 5 -1\n")
-              `andThen` assertEqual "no record" (Sandbox.BuilderRan (ExitFailure 1)) (outcome ""),
+              `andThen` assertEqual "no record" (Sandbox.BuilderRan (ExitFailure 1)) (outcome "")
+              `andThen` assertEqual "a process ended before the build, with the helper's note of its program" (Sandbox.SlotRefused "while setting up the build environment: the build account had a process running before the build (process 42), which the sandbox helper ended (previous messages: process 42 (x.exe) was running)") (Sandbox.windowsHelperOutcome "C:\\b" "x.exe" (Right ()) (Sandbox.SetupUnfinished ["process 42 (x.exe) was running"]) (ExitFailure 1) "sweep 0 42\n")
+              `andThen` assertEqual "no record, and the sandbox never set up" (Sandbox.SetupEnded (ExitFailure 1) []) (Sandbox.windowsHelperOutcome "C:\\b" "x.exe" (Right ()) (Sandbox.SetupUnfinished []) (ExitFailure 1) ""),
       runTest "on macOS a sandbox that cannot be made fails the build in upstream's words, whatever sandbox-fallback says, which Linux heeds" $
         let refused = Sandbox.ProbeFailed (Sandbox.StatusRecord Sandbox.ProbeSandbox 0 Nothing)
             darwin = Just Sandbox.DarwinBackend
@@ -2696,7 +2707,7 @@ testSandboxSpawnIO = do
                     assertEqual "link" (replaced (chroot </> "nix" </> "store")) linked
                       `andThen` assertEqual "missing" (replaced (chroot </> "nix" </> "gone")) missing,
                 runTestM "the helper gets the plan on standard input and no environment, and a builder it starts logs and exits as itself" $ do
-                  writeHelper "relay" ("[ \"$1\" = run ] || exit 64\nshift\n" <> readPlanInto "\"$(dirname \"$0\")/plan-copy\"" <> "env > \"$(dirname \"$0\")/environment\"\nexec 1>&2\nexec \"$@\"\n")
+                  writeHelper "relay" ("[ \"$1\" = run ] || exit 64\nshift\n" <> readPlanInto "\"$(dirname \"$0\")/plan-copy\"" <> "env > \"$(dirname \"$0\")/environment\"\nprintf '\\002\\n' >&2\nexec 1>&2\nexec \"$@\"\n")
                   let sent = framedPlan "root\0/r\0"
                   setEnv "NOVA_NIX_TEST_AMBIENT" "inherited"
                   (run, logged) <- runFake "relay" sent ["/bin/sh", "-c", "echo built; exit 3"]
@@ -2704,14 +2715,28 @@ testSandboxSpawnIO = do
                   delivered <- BS.readFile (root </> "plan-copy")
                   environment <- BS.readFile (root </> "environment")
                   pure $
-                    assertEqual "run" (Spawn.HelperRun (Right ()) (ExitFailure 3) "" Nothing) run
+                    assertEqual "run" (Spawn.HelperRun (Right ()) (ExitFailure 3) "" Nothing Sandbox.SandboxReady) run
                       `andThen` assertEqual "plan" "root\0/r\0" delivered
                       `andThen` assertEqual "log" "built\n" logged
                       `andThen` assertEqual "ambient in the helper" [] (filter ("NOVA_NIX_TEST_AMBIENT=" `BS.isPrefixOf`) (BS8.lines environment)),
                 runTestM "a step the helper reports failing comes back as its record" $ do
                   writeHelper "failing" (readPlanInto "/dev/null" <> "printf 'bind 2 0\\n'\nexit 1\n")
-                  (run, _) <- runFake "failing" (framedPlan "") ["/bin/sh"]
-                  pure (assertEqual "run" (Spawn.HelperRun (Right ()) (ExitFailure 1) "bind 2 0\n" Nothing) run),
+                  (run, _) <- runFake "failing" (framedPlan "root\0/r\0") ["/bin/sh"]
+                  pure (assertEqual "run" (Spawn.HelperRun (Right ()) (ExitFailure 1) "bind 2 0\n" Nothing (Sandbox.SetupUnfinished [])) run),
+                -- Upstream logs what its child writes before it says the
+                -- sandbox is set up only at debug verbosity, and gives it in
+                -- its error for a child that ends first.
+                runTestM "what the helper writes before it says the sandbox is set up is not logged, but for pasta's own lines, and is answered where the log ends first, without its unfinished line" $ do
+                  writeHelper "noting" ("[ \"$1\" = run ] || exit 64\nshift\n" <> readPlanInto "/dev/null" <> "printf 'a note\\n' >&2\nsleep 0.3\nprintf '\\002\\n' >&2\nexec 1>&2\nexec \"$@\"\n")
+                  writeHelper "unready" (readPlanInto "/dev/null" <> "printf 'failed to configure sandbox: no\\n' >&2\nsleep 0.3\nprintf 'a second line\\nunfinished' >&2\nexit 1\n")
+                  writeHelper "warning" ("[ \"$1\" = run ] || exit 64\nshift\n" <> readPlanInto "/dev/null" <> "printf 'pasta: no IPv6\\na note\\n' >&2\nsleep 0.3\nprintf 'pasta: no DNS\\n\\002\\n' >&2\nexec 1>&2\nexec \"$@\"\n")
+                  warned <- runFake "warning" (framedPlan "root\0/r\0") ["/bin/sh", "-c", "echo built"]
+                  noted <- runFake "noting" (framedPlan "root\0/r\0") ["/bin/sh", "-c", "echo built"]
+                  unready <- runFake "unready" (framedPlan "root\0/r\0") ["/bin/sh"]
+                  pure $
+                    assertEqual "a note in a read of its own, then the line" (Spawn.HelperRun (Right ()) ExitSuccess "" Nothing Sandbox.SandboxReady, "built\n") noted
+                      `andThen` assertEqual "pasta's own lines, once the sandbox is set up" (Spawn.HelperRun (Right ()) ExitSuccess "" Nothing Sandbox.SandboxReady, "pasta: no IPv6\npasta: no DNS\nbuilt\n") warned
+                      `andThen` assertEqual "no line" (Spawn.HelperRun (Right ()) (ExitFailure 1) "" Nothing (Sandbox.SetupUnfinished ["failed to configure sandbox: no", "a second line"]), "") unready,
                 -- Without the line the clocks would start with the helper,
                 -- and stop it before its builder ran.
                 runTestM "a builder's clocks start once the helper says the sandbox is set up, a line that is not logged, so a setup longer than the limits is not held to them" $ do
@@ -2722,7 +2747,7 @@ testSandboxSpawnIO = do
                           Spawn.runHelper (handleLogger DropEscapes logHandle) limits (helperAt name) (framedPlan "root\0/r\0") root command
                         logged <- BS.readFile logPath
                         pure (run, logged)
-                      built = Spawn.HelperRun (Right ()) ExitSuccess "" Nothing
+                      built = Spawn.HelperRun (Right ()) ExitSuccess "" Nothing Sandbox.SandboxReady
                   readyHelper "slow-setup" "sleep 2\nprintf '\\002\\n' >&2\n"
                   -- The line in two reads, and in one read with lines on
                   -- either side of it.
@@ -2736,12 +2761,12 @@ testSandboxSpawnIO = do
                     assertEqual "within its limits once set up" (built, "built\n") within
                       `andThen` assertEqual "past them once set up" (Just (TimedOutAfter 1), "built\n") (Spawn.hrTimedOut stopped, stoppedLog)
                       `andThen` assertEqual "the line in two reads" (built, "built\n") split
-                      `andThen` assertEqual "lines before and after it in its read" (built, "before\nafter\nbuilt\n") framed,
+                      `andThen` assertEqual "lines before and after it in its read, the one before the setup's" (built, "after\nbuilt\n") framed,
                 runTestM "a helper that ends before it reads the plan leaves the plan undelivered" $ do
                   writeHelper "early" "exit 1\n"
                   (run, _) <- runFake "early" (framedPlan (BS.replicate (4 * 1024 * 1024) 0x61)) ["/bin/sh"]
                   pure $ case run of
-                    Spawn.HelperRun (Left _) (ExitFailure 1) "" Nothing -> Pass
+                    Spawn.HelperRun (Left _) (ExitFailure 1) "" Nothing (Sandbox.SetupUnfinished []) -> Pass
                     other -> Fail ("expected an undelivered plan and exit 1, got " <> T.pack (show other)),
                 runTestM "a run that is interrupted returns only once the helper has ended" $ do
                   let started = root </> "started"
@@ -2776,7 +2801,7 @@ testSandboxSpawnIO = do
                   held <- withDescriptorsPastFileLimit $ \descriptors -> do
                     (_, inherited, _) <- Proc.readCreateProcessWithExitCode listing ""
                     available <- Spawn.sandboxAvailability (Just (helperAt "probing-past"))
-                    (run, _) <- runFake "running-past" (framedPlan "") ["/bin/sh"]
+                    (run, _) <- runFake "running-past" (framedPlan "root\0/r\0") ["/bin/sh"]
                     probed <- BS.readFile (root </> "probe-past-descriptors")
                     ran <- BS.readFile (root </> "run-past-descriptors")
                     pure (descriptors, inherited, available, run, probed, ran)
@@ -2786,7 +2811,7 @@ testSandboxSpawnIO = do
                       pure $
                         assertEqual "those a process started without closing them does not hold" [] (filter (`Set.notMember` Set.fromList (lines inherited)) (map show descriptors))
                           `andThen` assertRight "probe" available (const Pass)
-                          `andThen` assertEqual "run" (Spawn.HelperRun (Right ()) ExitSuccess "" Nothing) run
+                          `andThen` assertEqual "run" (Spawn.HelperRun (Right ()) ExitSuccess "" Nothing (Sandbox.SetupUnfinished [])) run
                           `andThen` assertEqual "the probe's listing" (BS8.pack closed) probed
                           `andThen` assertEqual "the run's listing" (BS8.pack closed) ran,
                 runTestM "a probe that failed is run again by the next build, and one that passed is not" $ do
@@ -3491,7 +3516,7 @@ testDarwinSandboxBody helper = do
             let missing = (drvFor 'k' "") {drvBuilder = "/nonexistent-nova-nix-test/builder", drvArgs = []}
             recorded <- buildRecording (configFor store) store missing
             pure (assertEqual "result and log" (failedText (exitedMessage testDrvPath 1 [outputAt 'k']) 1, [execFailureLine "/nonexistent-nova-nix-test/builder"]) recorded),
-        runTestM "under relaxed a derivation's own profile comes last, and one the sandbox refuses fails the build, upstream's line and the sandbox's reason in the log" $
+        runTestM "under relaxed a derivation's own profile comes last, and one the sandbox refuses fails the build in upstream's error, which gives upstream's line and the sandbox's reason, and the log does not" $
           withSandboxStore $ \store -> do
             secretBytes <- Spawn.filePathBytes (outside </> "secret")
             realSecret <- Spawn.resolvedPath secretBytes
@@ -3502,11 +3527,20 @@ testDarwinSandboxBody helper = do
             seen <- readOutput store 'd'
             refused <- withBinaryFile logPath WriteMode $ \logHandle -> buildDerivation relaxed (buildLogTo logHandle store) (withProfile 'e' "(allow nonsense-operation)") testDrvPath
             logged <- BS.readFile logPath
+            let waiting = "while waiting for the build environment for '" <> TE.encodeUtf8 (storePathToText defaultStoreDir testDrvPath) <> "' to initialize (failed with exit code 1, previous messages: "
             pure $
               assertEqual "allowed" (BuildSuccess (outputAt 'd')) allowed
                 `andThen` assertEqual "what it read" "host secret\n" seen
-                `andThen` assertEqual "refused" (failedText "while setting up the build environment: failed to configure sandbox" 1) refused
-                `andThen` assertEqual "the sandbox's words, logged" True ("failed to configure sandbox: " `BS.isInfixOf` logged),
+                `andThen` ( case refused of
+                              -- macOS's sandbox may write its own words before upstream's
+                              -- line, and its reason runs over lines.
+                              BuildFailure message 1
+                                | Just previous <- BS.stripPrefix waiting message >>= BS.stripSuffix "): unexpected EOF reading a line",
+                                  any ("failed to configure sandbox: " `BS.isPrefixOf`) (BS8.split '|' previous) ->
+                                    Pass
+                              other -> Fail ("expected upstream's error for a child that ends before its sandbox is set up, got " <> T.pack (show other))
+                          )
+                `andThen` assertEqual "the log" "" logged,
         runTestM "the helper applies a profile naming thousands of store paths, more than macOS compiles into one table for an operation" $ do
           createDirectoryIfMissing True storeRoot
           realStore <- Spawn.filePathBytes storeRoot >>= Spawn.resolvedPath
@@ -3534,7 +3568,7 @@ testDarwinSandboxBody helper = do
               `andThen` assertEqual
                 "outcome"
                 (Sandbox.BuilderRan (ExitFailure 7))
-                (Sandbox.helperOutcome Sandbox.DarwinStageExec Sandbox.darwinStageName (Sandbox.darwinSetupFailureMessage plan "/bin/sh") (Spawn.hrDelivered run) (Spawn.hrExit run) (Spawn.hrStatus run)),
+                (Sandbox.helperOutcome Sandbox.DarwinStageExec Sandbox.darwinStageName (Sandbox.darwinSetupFailureMessage plan "/bin/sh") (Spawn.hrDelivered run) (Spawn.hrSetup run) (Spawn.hrExit run) (Spawn.hrStatus run)),
         runTestM "an interrupt ends every process of the build, and leaves no build directory" $
           withSandboxStore $ \store -> do
             let marker = "987655"
@@ -3999,8 +4033,8 @@ testLinuxPastaIO = do
 pastaFailureChecks :: FilePath -> (BS.ByteString -> StoreDir -> BuildConfig) -> IO [Bool]
 pastaFailureChecks root configWith =
   sequence
-    [ runTestM "with pasta-path naming a program that exits before it configures the build's interface, a fixed-output build fails, naming the program and its exit code" $
-        failsWith "/bin/false" "while setting up the build environment: program '/bin/false' failed with exit code 1",
+    [ runTestM "with pasta-path naming a program that exits before it configures the build's interface, a fixed-output build fails, naming the program and its exit code, with the helper's note of when it ended" $
+        failsWith "/bin/false" "while setting up the build environment: program '/bin/false' failed with exit code 1 (previous messages: nova-nix-sandbox: pasta, ",
       runTestM "with pasta-path naming no file, a fixed-output build fails, saying the program cannot be executed" $
         failsWith missing ("while setting up the build environment: executing '" <> T.pack missing <> "': No such file or directory")
     ]

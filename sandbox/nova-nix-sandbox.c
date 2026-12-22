@@ -17,6 +17,8 @@
  *     (darwin.c).  A step that fails writes one record,
  *     "STAGE ERRNO INDEX\n", on the status channel, its ERRNO a Win32
  *     error code for a Windows step (backend.h), and the process exits.
+ *     A profile macOS refuses is no such step: the reason goes to the log
+ *     and the process exits, with no record and no READY_LINE.
  *     A builder that starts leaves the channel empty, but on macOS for a
  *     failure to watch the build log, and the process exits as the
  *     builder did, or fails with the reason in the build log where it
@@ -24,6 +26,8 @@
  *     Once the sandbox is set up, as the last step before the builder
  *     runs, the run writes READY_LINE on the build log; nova-nix starts
  *     the build's clocks as it reads that line, which it does not log.
+ *     Nor does it log what the run wrote before the line, but for pasta's
+ *     own lines: a run that fails there gives it in its error.
  *     Standard input stays open after the plan as a lifeline: when
  *     nova-nix closes it, by ending or dying, the builder is killed.  It
  *     is a pipe on macOS and Windows.  On Linux it is a Unix stream
