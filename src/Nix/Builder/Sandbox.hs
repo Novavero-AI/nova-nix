@@ -57,15 +57,17 @@
 -- It is a pipe, but on Linux a Unix socket, on which the helper sends one
 -- message back, the builder for nova-nix to end should the helper be
 -- killed.  On its standard output the helper writes at most one record,
--- @STAGE ERRNO INDEX@, for a step that failed ('parseStatus'), so nothing
--- there means the builder ran.  On Linux the builder's start closes that
--- output; on macOS the helper alone writes it, relaying a failed step the
--- builder's process reports and reporting a failure to watch the build
--- log, which can come after the builder ran.  The stage names here and in
--- the helper are one list.  On standard error, the build log, the helper
--- writes one line once the builder's sandbox is set up, the last step
--- before the builder runs ('sandboxReadyLine'), where a build's clocks
--- start.
+-- @STAGE ERRNO INDEX@, for a step that failed ('parseStatus').  On Linux
+-- the builder's start closes that output; on macOS the helper alone writes
+-- it, relaying a failed step the builder's process reports and reporting a
+-- failure to watch the build log, which can come after the builder ran.
+-- The stage names here and in the helper are one list.  On standard
+-- error, the build log, the helper writes one line once the builder's
+-- sandbox is set up, the last step before the builder runs
+-- ('sandboxReadyLine'), where a build's clocks start; what it writes there
+-- before that line is no line of the build log ('SandboxSetup'), but for
+-- @pasta@'s own ('pastaLine').  No record and that line mean the builder
+-- ran.
 module Nix.Builder.Sandbox
   ( -- * Settings
     SandboxMode (..),
@@ -178,6 +180,10 @@ module Nix.Builder.Sandbox
     HelperOutcome (..),
     helperOutcome,
     sandboxReadyLine,
+    pastaLine,
+    pastaLinePrefix,
+    SandboxSetup (..),
+    setupEndedMessage,
   )
 where
 
@@ -1719,14 +1725,16 @@ windowsSetupFailureMessage buildDir program record =
 -- processes of the slot remain ('ProcessesRemain').  A listing of the
 -- processes that failed before the build is a setup that did not finish,
 -- which says nothing of the slot.
-windowsHelperOutcome :: ByteString -> ByteString -> Either Text () -> ExitCode -> ByteString -> HelperOutcome
-windowsHelperOutcome buildDir program delivered exitCode status = case parseStatus windowsStageName status of
+windowsHelperOutcome :: ByteString -> ByteString -> Either Text () -> SandboxSetup -> ExitCode -> ByteString -> HelperOutcome
+windowsHelperOutcome buildDir program delivered setup exitCode status = case parseStatus windowsStageName status of
   Right (Just record)
-    | recordStage record == WindowsStageSurvivors -> ProcessesRemain (windowsSetupFailureMessage buildDir program record)
-    | recordStage record == WindowsStageSweep -> SlotRefused (windowsSetupFailureMessage buildDir program record)
-  _ -> case helperOutcome WindowsStageExec windowsStageName (windowsSetupFailureMessage buildDir program) delivered exitCode status of
-    ProgramNotExecuted code -> SetupIncomplete (windowsSetupFailureMessage buildDir program (StatusRecord WindowsStageExec code Nothing))
+    | recordStage record == WindowsStageSurvivors -> ProcessesRemain (failure record)
+    | recordStage record == WindowsStageSweep -> SlotRefused (failure record)
+  _ -> case helperOutcome WindowsStageExec windowsStageName (windowsSetupFailureMessage buildDir program) delivered setup exitCode status of
+    ProgramNotExecuted code -> SetupIncomplete (failure (StatusRecord WindowsStageExec code Nothing))
     outcome -> outcome
+  where
+    failure = withSetupLines setup . windowsSetupFailureMessage buildDir program
 
 -- ---------------------------------------------------------------------------
 -- What the helper reports
@@ -2377,7 +2385,6 @@ data DarwinStage
   | DarwinStageSetgroups
   | DarwinStageSetgid
   | DarwinStageSetuid
-  | DarwinStageSandbox
   | -- | Writing on the build log that the sandbox is set up
     -- ('sandboxReadyLine').
     DarwinStageReady
@@ -2405,25 +2412,22 @@ darwinStageName stage = case stage of
   DarwinStageSetgroups -> "setgroups"
   DarwinStageSetgid -> "setgid"
   DarwinStageSetuid -> "setuid"
-  DarwinStageSandbox -> "sandbox"
   DarwinStageReady -> "ready"
   DarwinStageExec -> "exec"
 
 -- | A failed macOS setup step, as 'setupFailureMessage' reports a Linux
 -- one, in the words of upstream Nix's errors, given the plan and the
--- program the helper executes.  A profile macOS's sandbox refuses is
--- reported with the words of upstream's line for it, @failed to configure
--- sandbox@, which the helper writes to the build log with the sandbox's
--- own reason after them.  Upstream reads that line as one of the child's
--- setup messages and reports the end of its pipe instead, while waiting
--- for the build environment to initialize, the line among its previous
--- messages.  A failure to watch the build log goes on the status channel,
--- since the log it could not watch cannot carry it: before the builder
--- starts when the log cannot be watched at all, as @\/dev\/null@ cannot,
--- or once the build has ended when watching it fails during the build,
--- and then only when the builder's process reported no failed step of
--- its own, which the helper relays, so the channel holds one record at
--- most.  A failure to read that report is the helper's own.
+-- program the helper executes.  A profile macOS's sandbox refuses is no
+-- step reported here: the builder's process writes upstream's line for it
+-- to the build log and exits, as upstream's child does, and the build fails
+-- for a helper that ended before the sandbox was set up
+-- ('setupEndedMessage').  A failure to watch the build log goes on the
+-- status channel, since the log it could not watch cannot carry it: before
+-- the builder starts when the log cannot be watched at all, as
+-- @\/dev\/null@ cannot, or once the build has ended when watching it fails
+-- during the build, and then only when the builder's process reported no
+-- failed step of its own, which the helper relays, so the channel holds
+-- one record at most.  A failure to read that report is the helper's own.
 darwinSetupFailureMessage :: DarwinPlan -> ByteString -> StatusRecord DarwinStage -> Text
 darwinSetupFailureMessage plan program record = case recordStage record of
   DarwinStageStdout -> setup (sys "cannot dup stderr into stdout")
@@ -2444,7 +2448,6 @@ darwinSetupFailureMessage plan program record = case recordStage record of
   DarwinStageSetgroups -> setup (sys "cannot set supplementary groups of build user")
   DarwinStageSetgid -> setup (sys "setgid failed")
   DarwinStageSetuid -> setup (sys "setuid failed")
-  DarwinStageSandbox -> setup "failed to configure sandbox"
   DarwinStageReady -> setup (sys readyWriteFailure)
   DarwinStageExec -> setup (sys ("executing '" <> TE.decodeUtf8Lenient program <> "'"))
   where
@@ -2463,6 +2466,10 @@ data HelperOutcome
     ProgramNotExecuted !Int
   | -- | The sandbox was not made, for the reason given.
     SetupIncomplete !Text
+  | -- | The helper ended before it said the sandbox was set up, with no
+    -- failed step reported, exiting as given, after writing the lines
+    -- given on the build log ('setupEndedMessage').
+    SetupEnded !ExitCode ![ByteString]
   | -- | The builder ran, and a process of the build user's it left could
     -- not be ended, for the reason given.  Only Windows' helper says so:
     -- its slot's account is then not given to another build.
@@ -2477,22 +2484,42 @@ data HelperOutcome
 -- | Read a run of the helper, given the stage of its backend that
 -- executes the builder's program, the backend's stage names and its report
 -- of a failed step ('setupFailureMessage', 'darwinSetupFailureMessage'),
--- whether the plan reached it, how it exited and what it wrote on its
--- status output.  A record is the step that failed, which is the builder's
--- program not being executed when it is the stage that executes it.  With
--- none, the exit is the builder's, which the helper relays, or the
--- helper's own failure after the builder ran, its reason in the build log;
--- unless the plan never reached it: then the helper ended before it could
--- report anything.
-helperOutcome :: (Enum stage, Bounded stage, Eq stage) => stage -> (stage -> ByteString) -> (StatusRecord stage -> Text) -> Either Text () -> ExitCode -> ByteString -> HelperOutcome
-helperOutcome execStage stageName failureMessage delivered exitCode status = case parseStatus stageName status of
-  Left unreadable -> SetupIncomplete unreadable
+-- whether the plan reached it, what the build log said of the sandbox, how
+-- it exited and what it wrote on its status output.  A record is the step
+-- that failed, which is the builder's program not being executed when it is
+-- the stage that executes it.  With none, the exit is the builder's, which
+-- the helper relays, or the helper's own failure after the builder ran,
+-- its reason in the build log; unless the plan never reached it, when the
+-- helper ended before it could report anything, or the log ended before
+-- the helper said the sandbox was set up, when the builder never ran.  A
+-- setup that failed gives the lines the helper wrote before it did
+-- ('withSetupLines').
+helperOutcome :: (Enum stage, Bounded stage, Eq stage) => stage -> (stage -> ByteString) -> (StatusRecord stage -> Text) -> Either Text () -> SandboxSetup -> ExitCode -> ByteString -> HelperOutcome
+helperOutcome execStage stageName failureMessage delivered setup exitCode status = case parseStatus stageName status of
+  Left unreadable -> incomplete unreadable
   Right (Just record)
     | recordStage record == execStage -> ProgramNotExecuted (recordErrno record)
-    | otherwise -> SetupIncomplete (failureMessage record)
-  Right Nothing -> case delivered of
-    Left failure -> SetupIncomplete ("the sandbox helper ended before it read its plan: " <> failure)
-    Right () -> BuilderRan exitCode
+    | otherwise -> incomplete (failureMessage record)
+  Right Nothing -> case (delivered, setup) of
+    (Left failure, _) -> incomplete ("the sandbox helper ended before it read its plan: " <> failure)
+    (Right (), SetupUnfinished written) -> SetupEnded exitCode written
+    (Right (), SandboxReady) -> BuilderRan exitCode
+  where
+    incomplete = SetupIncomplete . withSetupLines setup
+
+-- | Why a sandbox was not made, with the lines the helper wrote before it
+-- failed, which say more than the step it reports: what @pasta@ said
+-- before it exited, or what a Windows builder's token was.  They are
+-- joined as upstream joins them where its child ends with no error
+-- reported ('setupEndedMessage').
+withSetupLines :: SandboxSetup -> Text -> Text
+withSetupLines setup reason = case setup of
+  SetupUnfinished written | not (null written) -> reason <> " (" <> previousMessages written <> ")"
+  _ -> reason
+
+-- | The lines a sandbox's setup wrote, as upstream's error gives them.
+previousMessages :: [ByteString] -> Text
+previousMessages written = "previous messages: " <> T.intercalate "|" (map TE.decodeUtf8Lenient written)
 
 -- | The line the helper writes on the build log once the builder's sandbox
 -- is set up, as the last step before the builder runs, without its line
@@ -2502,6 +2529,48 @@ helperOutcome execStage stageName failureMessage delivered exitCode status = cas
 -- @READY_LINE@.
 sandboxReadyLine :: ByteString
 sandboxReadyLine = "\STX"
+
+-- | Whether a line the helper wrote as it set the sandbox up is @pasta@'s
+-- own.  @pasta@ runs with @--quiet@ ('pastaArguments'), so what it writes
+-- is a warning or an error, and a build that runs all the same logs it:
+-- its network may lack what the line names.
+pastaLine :: ByteString -> Bool
+pastaLine = BS.isPrefixOf pastaLinePrefix
+
+-- | What the helper writes before each line it copies from @pasta@, as
+-- @pasta_log_prefix@.
+pastaLinePrefix :: ByteString
+pastaLinePrefix = "pasta: "
+
+-- | What the build log said of the builder's sandbox.  The lines the
+-- helper writes before 'sandboxReadyLine' are not the build log's: upstream
+-- logs them only at debug verbosity, which nova-nix does not have, and
+-- keeps them for its error should its child end before the line.
+-- @pasta@'s lines alone are logged once the sandbox is set up
+-- ('pastaLine').
+data SandboxSetup
+  = -- | That it is set up: the log held 'sandboxReadyLine'.
+    SandboxReady
+  | -- | Nothing: the log ended first, after the lines given, oldest first.
+    SetupUnfinished ![ByteString]
+  deriving (Eq, Show)
+
+-- | Upstream's error for a builder's process that ends before it says its
+-- sandbox is set up, with no failed step reported, given the derivation as
+-- the error names it, how the process ended in upstream's words, or
+-- nothing where it exited with 0, and the lines it wrote before.
+-- Upstream's read of the next line fails at the end of the log, under the
+-- context the rest gives, which is here on one line with it, as
+-- 'setupContext' is with its error.
+setupEndedMessage :: Text -> Maybe Text -> [ByteString] -> Text
+setupEndedMessage drv ended written =
+  "while waiting for the build environment for '"
+    <> drv
+    <> "' to initialize ("
+    <> fromMaybe "no status" ended
+    <> ", "
+    <> previousMessages written
+    <> "): unexpected EOF reading a line"
 
 -- | Upstream's words for a write of its ready line that fails, to which
 -- the @errno@ is added.

@@ -315,8 +315,9 @@ which nova-nix does not give it.
 The helper starts `pasta` as the build's user once the namespaces are made. It
 runs the builder once `pasta` has configured its interface, which `pasta` says
 by writing its process ID to its standard error, a pipe the helper reads. A
-`pasta` that has not configured the interface within two minutes is ended and
-the build fails.
+`pasta` that ends first, or that has not configured the interface within two
+minutes and is ended, fails the build. The error gives the step that failed or
+how `pasta` ended, and what `pasta` and the helper wrote before it.
 
 The helper keeps a process of its own in the build's namespaces. `pasta` is
 given the build's network namespace by its path in that process's `/proc`
@@ -337,8 +338,9 @@ making the namespaces takes on Ubuntu, is neither. Ubuntu's profile lets
 `pasta` open those namespaces and the pipe, so a host needs no rule beyond the
 helper's own.
 
-The build log says nothing of `pasta` while it works. Where it fails, is slow
-or does not end, the helper notes there how far it got, when, and how it ended.
+Where the builder runs all the same, what `pasta` warned of is in the build
+log. Where `pasta` ends during the build, or does not end once the builder has,
+the helper notes there how far it got, when, and how it ended.
 
 ### On macOS
 
@@ -358,9 +360,17 @@ nova-nix starts the helper with an empty environment, so the dynamic loader
 reads nothing the derivation set, and sends it the build's plan on its standard
 input. The helper reports a step that fails as one record on its standard
 output. It writes a line on the build log once the sandbox is set up, just
-before the builder runs, which starts the build's clocks and is not logged. It
-keeps its standard input open as a lifeline: when nova-nix closes it, by ending
-or by dying, the builder is killed.
+before the builder runs, which starts the build's clocks and is not logged.
+Nor is what it writes on the log before that line, but for `pasta`'s warnings:
+upstream logs such lines only at debug verbosity.
+
+A build whose sandbox could not be set up gives those lines in its error, after
+the step that failed. A helper that ends before the line with no step reported,
+as one does on a profile macOS's sandbox refuses, fails the build with
+upstream's error for a child that ends so, which gives them too.
+
+The helper keeps its standard input open as a lifeline: when nova-nix closes
+it, by ending or by dying, the builder is killed.
 
 On Linux it works the other way too. The lifeline there is a Unix socket, on
 which the helper hands nova-nix a pidfd for the builder before the builder

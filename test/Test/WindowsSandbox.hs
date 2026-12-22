@@ -1477,11 +1477,12 @@ logOnIn group account =
         _ -> c_close_handle token *> ioError (userError ("not a SID: " <> T.unpack sidString <> " or " <> T.unpack logonString))
 
 -- | What a run of the helper came to: how it exited, what it wrote on its
--- status channel, and the build log.
+-- status channel, the build log, and what that said of the sandbox.
 data Run = Run
   { runExit :: !ExitCode,
     runStatus :: !BS.ByteString,
-    runLog :: !BS.ByteString
+    runLog :: !BS.ByteString,
+    runSetup :: !Sandbox.SandboxSetup
   }
 
 -- | A run's number, which names the files some runs hold.
@@ -1563,7 +1564,7 @@ runCommand fixture slot = runCommandHanding fixture slot (duplicating (slotToken
 runCommandHanding :: Fixture -> Slot -> Handover -> (Sandbox.WindowsPlan -> Sandbox.WindowsPlan) -> [String] -> IO Run
 runCommandHanding fixture slot handover change command = do
   (run, logBytes) <- capturingBuildLog (\logger -> Spawn.runHelperWith logger noTimeouts (fxHelper fixture) (planHanded fixture slot handover change command) (slotBuildDir slot) command)
-  pure (Run (Spawn.hrExit run) (Spawn.hrStatus run) logBytes)
+  pure (Run (Spawn.hrExit run) (Spawn.hrStatus run) logBytes (Spawn.hrSetup run))
 
 -- | Run an action with a logger that keeps each build line it is given,
 -- and answer what the action answers with the build log those lines make,
@@ -1631,7 +1632,7 @@ runHolder fixture holder operation = case holder of
   HeldBySlot slot -> runBuilder fixture slot id operation
   HeldByService -> do
     (code, out, err) <- Proc.readCreateProcessWithExitCode (Proc.proc (fxBuilder fixture) (windowsSandboxBuilderFlag : operation)) ""
-    pure (Run code (BS8.pack err) (BS8.pack out))
+    pure (Run code (BS8.pack err) (BS8.pack out) Sandbox.SandboxReady)
 
 -- | Make a tree and a file in it that holds the bytes given, have the holder
 -- take an oplock on the file and keep it, acknowledging no break, while the
@@ -2088,10 +2089,13 @@ accountCheckList fixture checks one two =
         before <- c_process_running pid
         run <- runBuilder fixture two id ["echo", "0"]
         after <- c_process_running pid
+        let keptNote setup = case setup of
+              Sandbox.SetupUnfinished [line] -> ") was running as the build's account before the build and was ended" `BS.isSuffixOf` line
+              _ -> False
         pure $
           assertEqual "running before the build" 1 before
             `andThen` assertEqual "refused, with the process named" (ExitFailure 1, Right (Just (Sandbox.StatusRecord Sandbox.WindowsStageSweep 0 (Just (fromIntegral pid))))) (reported run)
-            `andThen` assertEqual "the builder did not run" False ("out" `elem` BS8.lines (runLog run))
+            `andThen` assertEqual "the helper's note of it, kept for the build's error and not logged" (True, "") (keptNote (runSetup run), runLog run)
             `andThen` assertEqual "running after it" 0 after,
       runTestM "a build cannot reach the user's own: its TEMP, profile and APPDATA, a file only it may read, a profile file, its hive or its process" $ do
         let victim = scVictim checks

@@ -93,7 +93,7 @@ import qualified System.Process as Proc
 #if defined(mingw32_HOST_OS)
 import Control.Monad (unless)
 import Data.Maybe (fromMaybe)
-import Nix.Builder.Sandbox (DarwinPath, ProfileFilter, SandboxBackend, SkeletonEntry (..), Unavailability (..), fallbackWarning, hostSandboxBackend, parseStatus, probeStageName, unavailabilityCause)
+import Nix.Builder.Sandbox (DarwinPath, ProfileFilter, SandboxBackend, SandboxSetup (..), SkeletonEntry (..), Unavailability (..), fallbackWarning, hostSandboxBackend, parseStatus, probeStageName, unavailabilityCause)
 import System.Directory (canonicalizePath)
 import System.FilePath (takeDirectory)
 import System.Process.Internals (ProcessHandle__ (..), withProcessHandle)
@@ -101,7 +101,7 @@ import System.Win32.Event (wAIT_OBJECT_0, waitForSingleObject)
 #else
 import Data.Maybe (catMaybes, fromMaybe)
 import GHC.IO.Exception (IOException (ioe_errno))
-import Nix.Builder.Sandbox (DarwinPath, PathFound (..), ProfileFilter, SandboxBackend, SkeletonEntry (..), Unavailability (..), darwinPathTarget, fallbackWarning, hostSandboxBackend, parseStatus, probeStageName, profileFilter)
+import Nix.Builder.Sandbox (DarwinPath, PathFound (..), ProfileFilter, SandboxBackend, SandboxSetup (..), SkeletonEntry (..), Unavailability (..), darwinPathTarget, fallbackWarning, hostSandboxBackend, parseStatus, probeStageName, profileFilter)
 import qualified GHC.Foreign as GHC
 import GHC.IO.Encoding (getFileSystemEncoding)
 import System.Directory (canonicalizePath, createDirectoryIfMissing, listDirectory)
@@ -206,13 +206,16 @@ processIsRoot = (== 0) <$> getRealUserID
 -- ---------------------------------------------------------------------------
 
 -- | What a run of the helper came to: whether the plan reached it, how it
--- exited, what it wrote on its status output, and the limit its builder
--- ran past, if one stopped it.
+-- exited, what it wrote on its status output, the limit its builder ran
+-- past, if one stopped it, and what the build log said of the builder's
+-- sandbox, which is set up where a limit stopped the builder, since no
+-- clock starts before.
 data HelperRun = HelperRun
   { hrDelivered :: !(Either Text ()),
     hrExit :: !ExitCode,
     hrStatus :: !ByteString,
-    hrTimedOut :: !(Maybe TimedOut)
+    hrTimedOut :: !(Maybe TimedOut),
+    hrSetup :: !SandboxSetup
   }
   deriving (Eq, Show)
 
@@ -232,11 +235,13 @@ data HelperRun = HelperRun
 -- The status is read once the log ends and the helper is gone, since it
 -- holds at most one short record, which the pipe buffers.  The builder's
 -- clocks start once the helper says on the log that the sandbox is set up
--- ('StartWhenReady').  A builder that runs past a limit has its helper
--- ended as a run cut short does ('endHelper'), while the log is still
--- read, and the status is then read as after any run, so that what the
--- helper says of the build's processes, a Windows slot's that outlived the
--- build among it, is not lost.
+-- ('StartWhenReady'), and what the helper writes there before is no line
+-- of the build log ('hrSetup'), but for @pasta@'s own lines
+-- ('Nix.Builder.Sandbox.pastaLine').  A builder that runs past a limit has its
+-- helper ended as a run cut short does ('endHelper'), while the log is
+-- still read, and the status is then read as after any run, so that what
+-- the helper says of the build's processes, a Windows slot's that outlived
+-- the build among it, is not lost.
 --
 -- The helper starts, for a run and for its probe, with no descriptor of
 -- this process past its standard ones ("Nix.Process").  The builder it
@@ -306,7 +311,9 @@ runHelperWith logger limits helper planFor workDir command =
               exitCode <- Proc.waitForProcess process
               shBuilderEnded started >>= either E.throwIO pure
               status <- maybe (pure BS.empty) BS.hGetContents (shStatus started)
-              pure (HelperRun delivered exitCode status (either Just (const Nothing) logged))
+              pure $ case logged of
+                Left timedOut -> HelperRun delivered exitCode status (Just timedOut) SandboxReady
+                Right ((), setup) -> HelperRun delivered exitCode status Nothing setup
           )
           `E.onException` (hCloseQuietly fromBuilder *> (stop `E.finally` release))
       release

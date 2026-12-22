@@ -1065,7 +1065,8 @@ struct pasta_report {
 #define PASTA_LINE_BYTES 1024
 
 /* What a line pasta writes on its standard error is copied to the build
- * log behind, as pasta's own lines name no program. */
+ * log behind, as pasta's own lines name no program.  nova-nix knows the
+ * lines by it (Nix.Builder.Sandbox.pastaLinePrefix). */
 static const char pasta_log_prefix[] = "pasta: ";
 
 /* What the helper's notes of pasta's steps go to the build log behind. */
@@ -1134,10 +1135,10 @@ static long pasta_elapsed_ms(const struct pasta_run *run)
 static void pasta_note(const struct pasta_run *run, const char *format, ...) __attribute__((format(printf, 2, 3)));
 #endif
 
-/* Note in the build log something of pasta's that did not go as it
- * should, with the time since its holder was forked, so a build whose
- * network does not come up, or whose pasta does not end, says how far
- * pasta got. */
+/* Note something of pasta's that did not go as it should, with the time
+ * since its holder was forked, so a build whose network does not come up,
+ * or whose pasta does not end, says how far pasta got: in the error of the
+ * step that failed before the builder ran, and in the build log after. */
 static void pasta_note(const struct pasta_run *run, const char *format, ...)
 {
     va_list arguments;
@@ -1441,7 +1442,6 @@ static int read_step_report(pid_t child, struct pasta_run *run, int report)
     if (got > 0) {
         if (got != (ssize_t)sizeof failure || failure.step < 0 || (size_t)failure.step >= steps)
             fail_with_pasta(child, run, "pasta-read", EIO, NO_INDEX);
-        pasta_note(run, "failed at %s: %s", pasta_step_stages[failure.step], strerror(failure.error));
         fail_with_pasta(child, run, pasta_step_stages[failure.step], failure.error, NO_INDEX);
     }
     return 1;
