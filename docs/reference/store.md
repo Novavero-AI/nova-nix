@@ -35,8 +35,8 @@ clients it admits and trusts, and what it adds, builds and substitutes for them.
 The store is `C:\nix\store`. The installer creates `C:\nix` so
 that only you, SYSTEM and Administrators can change it, and nova-nix creates a
 store directory with the same permissions. A `C:\nix` that nova-nix creates
-itself grants other users nothing; the installer accepts it and gives it its
-own permissions. nova-nix refuses a store when the store directory, or a
+itself lets other users list it and nothing more; the installer accepts it and
+gives it its own permissions. nova-nix refuses a store when the store directory, or a
 directory on the way to it below the drive root, is owned by another account or
 lets one change it, and the error names the directory to move aside.
 Turn on Developer Mode (Settings, For developers): nova-nix makes native
@@ -46,9 +46,11 @@ either, building or downloading a path that holds a symlink fails, and so does
 a build's `result` link, unless `--no-out-link` is given.
 
 To let users who cannot write the store use it, install the daemon as a
-service from a terminal started as an administrator, running the copy of
-nova-nix that only administrators can change, such as one under Program
-Files:
+service.
+[Install nova-nix for every user](https://github.com/Novavero-AI/install-nova-nix/blob/main/docs/guides/multi-user.md#on-windows)
+does it with the installer. By hand, from a terminal started as an
+administrator, run the copy of nova-nix that only administrators can change,
+such as one under Program Files:
 
 ```powershell
 nova-nix daemon install
@@ -73,30 +75,40 @@ terminal, removes the service and gives the store back to you, and with
 command checks, refuses and changes.
 
 The install also makes the local groups `nixbld` and `nixfod` and the accounts
-in them, `nixbld1`, `nixbld2` and on for builds that are not fixed-output and
-`nixfod1` and on for fixed-output builds, which builds are to run as;
+in them: `nixbld1`, `nixbld2` and on, which run the builds that are not
+fixed-output, and `nixfod1` and on, which run the fixed-output ones.
 `--build-accounts` and `--fixed-output-accounts` set how many of each. Their
 passwords are in `.nova-nix\build-account-passwords` in the store directory,
 readable by Administrators, SYSTEM and the service alone. It adds filters to
-the Windows Filtering Platform that stop the sockets of `nixbld`, so that
-where a build that is not fixed-output runs as one of these accounts, its
-sockets cannot bind, connect, accept or receive; name resolution and what the
-system does for a build are not stopped. A domain controller, a group or an account of those names that
-nova-nix did not make, and a machine whose Base Filtering Engine is not
-running, are refused before anything changes. The install grants the
-service's account the two privileges that start a process as another account,
-so the service runs each build as one of these accounts, a fixed-output build
-as one of `nixfod`, and the one that creates a symbolic link, so the service
-can store a path that holds one
-([The Windows sandbox](../architecture/windows-sandbox.md#the-build-accounts-the-install-makes)).
-The install also gives the store directory the owner, the access list and the
-label of a store the service keeps, which name the build accounts' groups,
-whatever it had before
+the Windows Filtering Platform that stop the sockets of `nixbld`, so a build
+that is not fixed-output cannot bind, connect, accept or receive; name
+resolution and what the system does for a build are not stopped. A domain
+controller, a group or an account of those names that nova-nix did not make,
+and a machine whose Base Filtering Engine is not running, are refused before
+anything changes. The install grants the service's account the two privileges
+that start a process as another account, so the service runs each build as one
+of these accounts, and the one that creates a symbolic link, so the service can
+store a path that holds one without Developer Mode. By default each build runs
+in a container of its own as well, and `sandbox` changes that. The devices a
+container needs are opened to it by a second service the install registers,
+`nova-nix-devices`, which `nova-nix` starts when it needs it.
+[The Windows sandbox](../architecture/windows-sandbox.md) describes all of it.
+The store directory gets the owner, the access list and the label of a store
+the service keeps, which name the build accounts' groups, whatever it had before
 ([The store's access lists](../architecture/windows-sandbox.md#the-store-directory)).
 
 The install also makes `%ProgramData%\nix`, the folder of the system `nix.conf`,
 and the service stops rather than read a system `nix.conf` that another account
 can change, or reach through a link ([Configuration](configuration.md)).
+
+Another disk can hold the store in two ways. Without the service, an NTFS volume
+of the disk can be mounted at `C:\nix`, which keeps every path as it is
+([The store on another disk](https://github.com/Novavero-AI/install-nova-nix#the-store-on-another-disk)).
+`daemon install` refuses a volume mounted there, as it refuses any link on the
+way to the store, and takes a store on another drive with `--store DIR`. On
+Windows Server 2025 a sandboxed build is refused the drive letter of a file on
+some local NVMe disks, such as the `D:` of some Azure machines, and a program
+GHC built then fails as it starts. A store on the system drive is not affected.
 
 Expressions see store paths as `/nix/store/...` on Windows too, so a
 derivation has the same store path whichever platform evaluates it, except

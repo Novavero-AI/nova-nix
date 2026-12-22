@@ -9,8 +9,10 @@ settings it reads and the variables that move these files.
 
 On Linux and macOS nova-nix substitutes from cache.nixos.org, as upstream Nix
 does, and on Windows from [cache.novavero.ai](https://cache.novavero.ai), which
-holds the Windows packages [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs) publishes from its CI. A `substituters`
-setting replaces that default cache, so this line builds everything locally:
+holds the Windows packages
+[nova-pkgs](https://github.com/Novavero-AI/nova-pkgs) publishes from its CI. A
+`substituters` setting replaces that default cache, so this line builds
+everything locally:
 
 ```text
 substituters =
