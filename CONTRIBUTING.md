@@ -39,6 +39,11 @@ CI pins the ormolu and hlint versions in
 output differs between releases. CI fails on hlint warnings but not on
 suggestions.
 
+Cabal recompiles a C file only when the `.c` file itself changes, not when a
+header it includes does. After changing only a header in `cbits/`, `sandbox/`
+or `test/cbits/`, run `cabal clean` before you build. Touching the `.c` file is
+not enough, since cabal-install compares file contents.
+
 - Keep each pull request to one change, written as [Code style](#code-style)
   says.
 - A fix comes with a test that fails without it, and new behaviour comes
