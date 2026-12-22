@@ -477,7 +477,7 @@ import Nix.Store.Path
     storePathToText,
   )
 import Nix.Store.Refusal (StoreRefusal (..), refusalReport)
-import Nix.Store.Tree (emptyLeftover, removeTemporary, removeTree)
+import Nix.Store.Tree (emptyLeftover, removeTemporary)
 import Nix.Substituter (OpeningScope (..), newCacheOpenings)
 import Nix.Trust (fixedOutputInputs, renderTrustReport, trustReport, trustReportJson)
 import Nix.Trust.Fetch (FixedOutputStore (..), fetchAndScan)
@@ -2217,11 +2217,10 @@ checkExecWrappers = Map.traverseWithKey check
 -- three refusals (@CmdDevelop::run@, the last two in
 -- @MixEnvironment::setEnviron@ in command.cc), and when one is made leaves
 -- the rcfile behind, empty; here the directory is removed then, and the
--- rcfile and the files are written only once all three have passed.  The
--- directory is removed too when there are no files to write, where upstream
--- leaves it empty.  On POSIX nothing of nova-nix is left after the exec to
--- remove anything, so the directory that holds the structured attributes'
--- files outlives the shell, as upstream's does, and the rcfile removes
+-- rcfile and the files are written only once all three have passed.  On
+-- POSIX nothing of nova-nix is left after the exec to remove anything, so
+-- the directory for the structured attributes' files outlives the shell,
+-- empty where there are none, as upstream's does, and the rcfile removes
 -- itself; on Windows nova-nix removes the directory and the rcfile once the
 -- shell has ended, a removal that fails reported and not changing the
 -- shell's status.  On Linux the shell has the personality the environment's
@@ -2245,7 +2244,6 @@ developCommand console config opts store openings dataDir target attrPath args =
     caller <- processEnvironment developHost
     shellEnv <- either failError pure (shellEnvironment (nameMatchingFor currentHost) program changes (TE.encodeUtf8 (storePathToText (commandStoreDir store) gcroot)) caller)
     writeScriptFiles script
-    when (null (scriptFiles script)) (removeHostPath attrsDir)
     bracket (createRcfile developHost (\path -> renderRcfile (Shell path mode program (rcfileRemovalFor currentHost)) script)) removeHostTemporary $ \rcfile -> do
       adoptPersonality personality `catch` (failError . personalityFailure)
       started <- withStartingCodePage console (try (runShell developHost program (shellArguments mode rcfile) shellEnv))
@@ -2268,8 +2266,7 @@ shellSpawn host config opts openings storeDir captured = case host of
 
 -- | Remove a temporary file or directory once the command is done with it,
 -- a failure to remove it reported and ignored ('removeTemporary').  A path
--- already gone, as the files' directory is when it held none, is passed
--- over.
+-- already gone is passed over.
 removeHostTemporary :: BS.ByteString -> IO ()
 removeHostTemporary path = do
   logger <- cliLogger
@@ -2317,11 +2314,6 @@ environmentChanges args =
 
 writeScriptFiles :: EnvironmentScript -> IO ()
 writeScriptFiles = mapM_ (\file -> bytesHostPath (scriptFilePath file) >>= (`OsFile.writeFile'` scriptFileContents file)) . scriptFiles
-
--- | Remove a temporary file, or a directory with what it holds
--- ('removeTree'), passing over one already gone.
-removeHostPath :: BS.ByteString -> IO ()
-removeHostPath path = bytesHostPath path >>= OP.decodeFS >>= removeTree
 
 -- | The host path a path's bytes name ('hostPathFromBytes').
 bytesHostPath :: BS.ByteString -> IO OsPath

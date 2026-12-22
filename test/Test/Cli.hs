@@ -16,6 +16,7 @@ module Test.Cli
     testImportFromDerivationCLI,
     testEnsurePathCLI,
     testCheckCLI,
+    testDevelopTemporaryDirectoryCLI,
     testDevelopCLI,
     testPrintDevEnvCleanupCLI,
     testBuildUmaskCLI,
@@ -2450,6 +2451,37 @@ testCheckCLI = withTestShell $ \shell -> do
           ]
     )
 
+-- | @develop@ on POSIX starts the shell whatever becomes of the directory
+-- it makes for the structured attributes' files, which upstream's never
+-- removes once its shell has started: the directory is left where it was
+-- made, empty where there are no files, and a TMPDIR that cannot be read,
+-- where it could not be removed, does not stop the shell.  The stand-in
+-- @bash@ is the shell too ('withStandInBash').  The run with the
+-- unreadable TMPDIR is skipped where this process reads it anyway, as root
+-- does.
+testDevelopTemporaryDirectoryCLI :: IO [Bool]
+testDevelopTemporaryDirectoryCLI = do
+  putStrLn "cli/develop-temporary-directory"
+  if SI.os == "mingw32"
+    then [] <$ putStrLn "  SKIP  POSIX only"
+    else withStandInBash "develop-temporary-directory" $ \temp run -> do
+      let developing = run "develop" ["--command", "true"]
+          started (code, out, err) = code == ExitSuccess && out == "started\n" && not (any ("error" `isPrefixOf`) (lines err))
+      readable <- developing
+      made <- filter ("nix-develop-" `isPrefixOf`) <$> Dir.listDirectory temp
+      leftInside <- traverse (Dir.listDirectory . (temp </>)) made
+      unreadable <- whileUnreadable temp developing
+      sequence
+        [ runTest "develop starts the shell and leaves the directory for the structured attributes' files, empty where there are none" $
+            if started readable then assertEqual "left" [[]] leftInside else Fail (T.pack (show readable)),
+          runTestM "develop starts the shell where TMPDIR cannot be read, so the directory it makes there could not be removed" $
+            case unreadable of
+              Nothing -> Pass <$ putStrLn "  SKIP  this process reads a directory its owner may not"
+              Just result
+                | started result -> pure Pass
+                | otherwise -> pure (Fail (T.pack (show result)))
+        ]
+
 -- | @develop@ and @print-dev-env@ through the built CLI, over
 -- test/data/develop/shell.nix: what a command, a phase and the
 -- environment flags see, the refusals before and after the capture and
@@ -2618,6 +2650,10 @@ runDevelopCLI bash binary fixture ambientEnv root store marker shellTemp = do
   scriptFile <- BS.readFile ("data" </> "develop" </> "get-env.sh")
   runs <- BS8.lines <$> BS.readFile marker
   leftBehind <- Dir.listDirectory shellTemp
+  leftInside <- traverse (\name -> try (Dir.listDirectory (shellTemp </> name)) :: IO (Either IOException [FilePath])) leftBehind
+  -- The runs above whose shell started, each leaving its directory, and
+  -- the develop of each of the two substitutions.
+  let shellsStarted = length [seen, exited, phase, phaseFlag, ignored, changed, emptyName, rtsWords] + 2
   sequence
     [ runTest "--command sees the captured variables and the build input on PATH" $
         case T.splitOn "|" (T.pack seenOut) of
@@ -2702,8 +2738,9 @@ runDevelopCLI bash binary fixture ambientEnv root store marker shellTemp = do
           else Fail (outcome structuredPrinted),
       runTest "the capture is built once" $
         assertEqual "runs" ["ran"] runs,
-      runTest "nothing is left in the temporary directory: the rcfile removes itself, and no directory is kept for files there are none of" $
-        assertEqual "left" [] leftBehind
+      runTest "what is left in the temporary directory is the directory each shell started has for the structured attributes' files, empty, as upstream leaves it: the rcfile removes itself" $
+        assertEqual "directories left, one for each shell started" shellsStarted (length (filter ("nix-develop-" `isPrefixOf`) leftBehind))
+          `andThen` assertEqual "anything else left" [] [name | (name, inside) <- zip leftBehind leftInside, not ("nix-develop-" `isPrefixOf` name && either (const False) null inside)]
     ]
   where
     fixtureGreeting = "it's \"quoted\"\nand on two lines"
@@ -2761,37 +2798,52 @@ testPrintDevEnvCleanupCLI = do
   putStrLn "cli/print-dev-env-cleanup"
   if SI.os == "mingw32"
     then [] <$ putStrLn "  SKIP  POSIX only"
-    else do
-      tmpBase <- getTemporaryDirectory
-      let root = tmpBase </> "nova-nix-test-cli-print-dev-env-cleanup"
-          bash = root </> "bin" </> "bash"
-          temp = root </> "tmp"
-          expression = "derivation { name = \"cleanup\"; system = builtins.currentSystem; builder = " <> T.unpack (nixQuotedPath bash) <> "; }"
-      ambient <- isolatedStoreEnvironment root
-      binary <- builtExecutable
-      dataDir <- Dir.makeAbsolute "data"
-      let env = ("TMPDIR", temp) : ("NIX_DATA_DIR", dataDir) : filter ((`notElem` ["TMPDIR", "NIX_DATA_DIR"]) . fst) ambient
-          run = Proc.readCreateProcessWithExitCode (Proc.proc binary ["print-dev-env", "--store", root </> "store", "--no-sandbox", "--expr", expression]) {Proc.env = Just env} ""
-      bracket_
-        (forceRemoveIfExists root >> mapM_ (createDirectoryIfMissing True) [takeDirectory bash, temp])
-        (forceRemoveIfExists root)
-        ( do
-            writeFile bash "#!/bin/sh\nprintf '{\"bashFunctions\":{},\"variables\":{\"outputs\":{\"type\":\"exported\",\"value\":\"out\"},\"out\":{\"type\":\"exported\",\"value\":\"%s\"}}}' \"$out\" > \"$out\"\n"
-            Dir.getPermissions bash >>= Dir.setPermissions bash . Dir.setOwnerExecutable True
-            printed <- run
-            unremoved <- whileUnreadable temp run
-            sequence
-              [ runTestM "print-dev-env reports a temporary directory it cannot remove as an ignored error, and prints the script" $
-                  case (printed, unremoved) of
-                    (_, Nothing) -> Pass <$ putStrLn "  SKIP  this process reads a directory its owner may not"
-                    ((ExitSuccess, script, _), Just (ExitSuccess, out, err))
-                      | out == script,
-                        [line] <- filter ("error" `isPrefixOf`) (lines err),
-                        "error (ignored): " `isPrefixOf` line ->
-                          pure Pass
-                    _ -> pure (Fail (T.pack (show (printed, unremoved))))
-              ]
-        )
+    else withStandInBash "print-dev-env-cleanup" $ \temp run -> do
+      let printing = run "print-dev-env" []
+      printed <- printing
+      unremoved <- whileUnreadable temp printing
+      sequence
+        [ runTestM "print-dev-env reports a temporary directory it cannot remove as an ignored error, and prints the script" $
+            case (printed, unremoved) of
+              (_, Nothing) -> Pass <$ putStrLn "  SKIP  this process reads a directory its owner may not"
+              ((ExitSuccess, script, _), Just (ExitSuccess, out, err))
+                | out == script,
+                  [line] <- filter ("error" `isPrefixOf`) (lines err),
+                  "error (ignored): " `isPrefixOf` line ->
+                    pure Pass
+              _ -> pure (Fail (T.pack (show (printed, unremoved))))
+        ]
+
+-- | Run an action over a stand-in @bash@, in a root of its own named after
+-- the label given in the temporary directory, removed afterwards.  As the
+-- builder of an environment's capture, where @out@ is set, the stand-in
+-- writes an environment with one output and no structured attributes'
+-- files; as a shell it prints @started@.  The action is given the TMPDIR
+-- under the root and a run of the built CLI's command given, with the
+-- arguments given, over a derivation the stand-in builds, in a store under
+-- the root, with the stand-in first on PATH, that TMPDIR, the repository's
+-- data directory, and no @out@ of the caller's.  POSIX only.
+withStandInBash :: String -> (FilePath -> (String -> [String] -> IO (ExitCode, String, String)) -> IO a) -> IO a
+withStandInBash label use = do
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> ("nova-nix-test-cli-" <> label)
+      bin = root </> "bin"
+      bash = bin </> "bash"
+      temp = root </> "tmp"
+      expression = "derivation { name = " <> show label <> "; system = builtins.currentSystem; builder = " <> T.unpack (nixQuotedPath bash) <> "; }"
+  ambient <- isolatedStoreEnvironment root
+  binary <- builtExecutable
+  dataDir <- Dir.makeAbsolute "data"
+  let env = ("PATH", bin <> maybe "" (searchPathSeparator :) (lookup "PATH" ambient)) : ("TMPDIR", temp) : ("NIX_DATA_DIR", dataDir) : filter ((`notElem` ["PATH", "TMPDIR", "NIX_DATA_DIR", "out"]) . fst) ambient
+      run command args = Proc.readCreateProcessWithExitCode (Proc.proc binary ([command, "--store", root </> "store", "--no-sandbox", "--expr", expression] <> args)) {Proc.env = Just env} ""
+  bracket_
+    (forceRemoveIfExists root >> mapM_ (createDirectoryIfMissing True) [bin, temp])
+    (forceRemoveIfExists root)
+    ( do
+        writeFile bash "#!/bin/sh\nif [ -n \"${out:-}\" ]; then\n  printf '{\"bashFunctions\":{},\"variables\":{\"outputs\":{\"type\":\"exported\",\"value\":\"out\"},\"out\":{\"type\":\"exported\",\"value\":\"%s\"}}}' \"$out\" > \"$out\"\nelse\n  echo started\nfi\n"
+        Dir.getPermissions bash >>= Dir.setPermissions bash . Dir.setOwnerExecutable True
+        use temp run
+    )
 
 -- | The CLI runs with upstream's file-creation mask, 0022, whatever the one
 -- it was started with, so a builder it runs does too.  POSIX only: Windows

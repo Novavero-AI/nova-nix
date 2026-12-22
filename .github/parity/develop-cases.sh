@@ -12,7 +12,7 @@
 # profile-cases.sh runs it: its store is /nix/store, so a builder from
 # cache.nixos.org runs where its libraries are, and no store path is
 # rewritten into another directory's.  Each side then reads the capture it
-# built five ways, and the two readings must be the same bytes:
+# built six ways, and the two readings must be the same bytes:
 #
 #   json    `print-dev-env --json`: every variable, with whether bash
 #           exports it and whether it is a string, an array or an
@@ -29,6 +29,10 @@
 #           covers the arrays and functions the shell keeps to itself.
 #   machine `develop --command uname -m`: what the shell's programs take
 #           the machine for, which follows the derivation's system.
+#   tmpdir  `develop --command uname -m` with TMPDIR a directory the side
+#           may make one in but not read, so the directory it makes there
+#           for the structured attributes' files cannot be removed: upstream
+#           never removes it once its shell has started, and the shell runs.
 #   ignored `print-dev-env` with TMPDIR a directory the side may make one
 #           in but not read, so the directory it makes there cannot be
 #           removed: a failure upstream reports as an error it ignores,
@@ -61,7 +65,8 @@
 #
 # A DIFF row shows the two views of the output that differ, upstream's
 # first: one line per variable or function for json, the text for script
-# and ignored, one line per variable for shell.
+# and ignored, one line per variable for shell, the machine for machine and
+# tmpdir.
 #
 # NOVA_NIX_BIN names the executable under test and NIXPKGS the nixpkgs tree
 # both read; nix comes from PATH, with the nix-command feature that
@@ -106,6 +111,7 @@ if [ "${1:-}" = "--nova-side" ]; then
       --ignore-env --keep-env-var PATH --command env -0
     runTo "$scratch/nova" "$attr.machine" "$novaBin" develop "${target[@]}" --command uname -m
     runTo "$scratch/nova" "$attr.ignored" env TMPDIR="$scratch/unreadable" "$novaBin" print-dev-env "${target[@]}"
+    runTo "$scratch/nova" "$attr.tmpdir" env TMPDIR="$scratch/unreadable" "$novaBin" develop "${target[@]}" --command uname -m
   done
   exit 0
 fi
@@ -130,7 +136,8 @@ bashBin=$BASH
 nixBin=$(command -v nix)
 
 # A registered store path is read-only, so the cleanup makes the scratch
-# tree writable, and the ignored form's TMPDIR readable, before removing it.
+# tree writable, and the TMPDIR of the ignored and tmpdir forms readable,
+# before removing it.
 scratch=$(mktemp -d) || exit 1
 trap 'chmod u+r "$scratch/unreadable" 2>/dev/null; chmod -R u+w "$scratch" 2>/dev/null; rm -rf "$scratch"' EXIT
 work=$scratch/work
@@ -161,6 +168,7 @@ for attr in "${attrs[@]}"; do
     --ignore-env --keep-env-var PATH --command env -0
   runTo "$scratch/upstream" "$attr.machine" "${upstream[@]}" develop "${target[@]}" --command uname -m
   runTo "$scratch/upstream" "$attr.ignored" upstreamIn "$scratch/unreadable" print-dev-env "${target[@]}"
+  runTo "$scratch/upstream" "$attr.tmpdir" upstreamIn "$scratch/unreadable" develop "${target[@]}" --command uname -m
 done
 
 # nova-nix's side reads no nix.conf of the runner's, so its settings are
@@ -295,6 +303,7 @@ for attr in "${attrs[@]}"; do
   compareForm "$attr" shell viewShell
   compareForm "$attr" machine viewMachine
   compareForm "$attr" ignored viewScript
+  compareForm "$attr" tmpdir viewMachine
 done
 
 echo
