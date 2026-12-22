@@ -65,7 +65,7 @@
 
     <rect class="process" x="60" y="428" width="308" height="60" rx="6"/>
     <text class="title" x="76" y="453">the builder</text>
-    <text class="muted" x="76" y="475">as nixbld1</text>
+    <text class="muted" x="76" y="475">as nixbld1, in a container of its own</text>
 
     <path class="console" d="M368,458 L420,458"/>
 

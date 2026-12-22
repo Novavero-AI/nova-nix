@@ -8,37 +8,26 @@ sessions of that account checked for a process of it that outlived the
 build, against a store whose access lists let it add new paths and change
 no valid one. A build that is not sandboxed runs as the slot in no
 container, as upstream's build that is not sandboxed runs as a build user.
-This page says how that sandbox works, why it is built that way, and which
-of it is built.
+This page says how that sandbox works, why it is built that way, and what it
+does not close ([What is open](#what-is-open)).
 
-The sandbox helper's Windows backend ([`sandbox/windows.c`]) is built, and
-a `nova-nix` process that holds the two privileges that start a process as
-another account runs every spawned builder through it, as a build slot, in
-a container where the build is sandboxed ([Who builds as a
-slot](#who-builds-as-a-slot), [The container](#the-container)); the service `nova-nix
-daemon install` registers holds them, and Windows CI runs the installed
-service and a test service that holds them. A process without them runs a
-build as [Windows](windows.md#how-a-build-runs) describes, in a job object
-as the user, after a warning under `sandbox = true` alone, or fails with
-`sandbox-fallback = false` ([`placementFor`][builder]). The store's access lists
-([`src/Nix/Store/Access.hs`]) are built and in use: every path nova-nix
-registers on Windows gets a valid path's owner and list, and a store
-directory the service creates, as its virtual account, on a machine with a
-local `nixbld` group gets the layout for build accounts
-([The store's access lists](#the-stores-access-lists)). The daemon runs
-as a Windows service when the Service Control Manager starts it, and
-`nova-nix daemon install` registers it as one that runs as
-`NT SERVICE\nova-nix`, keeps the store
-([Windows](windows.md#the-daemon-and-the-service)), and makes the groups
-`nixbld` and `nixfod`, the build accounts in them and the filters that stop
-the sockets of `nixbld`, grants the service's account the two
-privileges ([The build accounts the install
+A `nova-nix` process that holds the two privileges that start a process as
+another account runs every spawned builder through the sandbox helper's
+Windows backend ([`sandbox/windows.c`]), as a build slot, and in a container
+where the build is sandboxed ([Who builds as a slot](#who-builds-as-a-slot),
+[The container](#the-container)). The service `nova-nix daemon install`
+registers is such a process. The install makes what its builds need: the
+build accounts, the filters that keep them off the network and the service
+that opens two devices to a container ([The build accounts the install
 makes](#the-build-accounts-the-install-makes), [The network
-rule](#the-network-rule)), and registers the service that gives a build's
-container the access to `NUL` and the mount point manager ([The devices a
-container opens](#the-devices-a-container-opens)), so the installed service
-builds as a build slot
-([What is open](#what-is-open) lists what the sandbox does not close).
+rule](#the-network-rule), [The devices a container
+opens](#the-devices-a-container-opens)). It lays the store out for them ([The
+store's access lists](#the-stores-access-lists)), and
+[Windows](windows.md#the-daemon-and-the-service) says what else it does. A
+process without the privileges runs a build as
+[Windows](windows.md#how-a-build-runs) describes, in a job object as the
+user, after a warning under `sandbox = true` alone, or fails with
+`sandbox-fallback = false` ([`placementFor`][builder]).
 
 ## What a build may reach
 
@@ -143,11 +132,10 @@ process. A build runs under a pseudoconsole, which its processes share
 
 ## How a build runs
 
-![The processes of one sandboxed build. The service, which runs as NT SERVICE\nova-nix once daemon install has registered it and is played in CI by a test service, logs the build slot on and starts nova-nix-sandbox run as itself, handing it the slot's token. The helper starts conhost, the pseudoconsole's host, which runs as the service outside the build's job and the slot's logon. It starts the builder as the slot, nixbld1 in the install's naming, inside the slot's logon, on its window station, and inside the build's job; the builder and the processes it starts share the pseudoconsole. A process another service starts for the build runs as the slot, in no job of the build. The helper's sweep ends every process running as the slot, the builder, the processes it starts and the one the other service started, before the build and after it.](windows-sandbox-build.svg)
+![The processes of one sandboxed build. The service, which runs as NT SERVICE\nova-nix once daemon install has registered it and is played in CI by a test service, logs the build slot on and starts nova-nix-sandbox run as itself, handing it the slot's token. The helper starts conhost, the pseudoconsole's host, which runs as the service outside the build's job and the slot's logon. It starts the builder as the slot, nixbld1 in the install's naming, in a container of the build's own, inside the slot's logon, on its window station, and inside the build's job; the builder and the processes it starts share the pseudoconsole. A process another service starts for the build runs as the slot, in no job of the build. The helper's sweep ends every process running as the slot, the builder, the processes it starts and the one the other service started, before the build and after it.](windows-sandbox-build.svg)
 
-The service runs as the virtual account `NT SERVICE\nova-nix` once
-`nova-nix daemon install` has registered it. It takes a free slot for each
-build ([The pool](#the-pool)), logs it on, starts the helper,
+The service runs as the virtual account `NT SERVICE\nova-nix`. It takes a
+free slot for each build ([The pool](#the-pool)), logs it on, starts the helper,
 `nova-nix-sandbox run`, as itself, and hands it the slot's token by
 duplicating it into the helper's process ([The logon and the
 handover](#the-logon-and-the-handover)), closing its own copy after the
@@ -157,34 +145,43 @@ the helper keeps it where every platform's is
 ([The sandbox](store-and-builds.md#the-sandbox)), which is why the
 service does not start builders itself.
 
-The CI step "The sandbox helper runs builds as build accounts, checked as
-a service (Windows)" in [`ci.yml`][ci] plays the service's part. As the
-runner's administrator it makes a `nixbld` group, two slot accounts in it
-named `nixbld1` and `nixbld2` with the batch logon right, a `nixfod` group
-with two such accounts, `nixfod1` and `nixfod2`, one more account in each
-group, which only the checks of what the system does for a build use, since
-the system's services may keep a logon session of an account they acted
-for, the filters that stop the sockets of `nixbld`, a listener on the loopback address over IPv4
-and over IPv6, which CI's runner has, a file shared through the machine's
-own SMB server, an administrator account in no group of build accounts, two accounts in none that each hold
-a privilege a standard user does not (one that raises a logon's integrity
-level and one that does not), an account in a group of its own, and a
-test service running as its virtual account, which runs the helper from a
-copy under Program Files that only administrators can change, and whose
-token keeps the two privileges that start a process as another account,
-`SeCreateSymbolicLinkPrivilege` and `SeChangeNotifyPrivilege` and no other
-(`NN_SERVICE_PRIVILEGES` in [`cbits/nn_service_admin.h`][admin]), and
-starts the service, whose checks log each slot on as the service does, hand its token
-to the helper by duplication and run the helper over the plans
-[`renderWindowsPlan`][sandbox-hs] writes, with the test suite itself as
-the builder, and then build a derivation through `Nix.Builder` as the
-service does, in a store of their own with the slots' passwords in its
-password file. It removes the service, the accounts, their rights, the
-filters and the groups however the checks end. The checks,
-`accountCheckList`, `storeAccountChecks`, `slotChecks`, `networkChecks`,
-`systemChecks` and `buildChecks` in
-[`test/Test/WindowsSandbox.hs`][checks], pin each behaviour of the helper,
-the service's part and the store below.
+Two CI steps in [`ci.yml`][ci] check this. "The sandbox helper runs builds as
+build accounts, checked as a service (Windows)" plays the service's part. As
+the runner's administrator it makes:
+
+- a group `nixbld` with two slot accounts, `nixbld1` and `nixbld2`, and a group
+  `nixfod` with two, `nixfod1` and `nixfod2`, each with the batch logon right,
+  and one more account in each group for the checks of what the system does for
+  a build, since the system's services may keep a logon session of an account
+  they acted for;
+- the filters that stop the sockets of `nixbld`, a listener on the loopback
+  address over IPv4 and over IPv6, which CI's runner has, and a file shared
+  through the machine's own SMB server;
+- the accounts a logon must refuse: an administrator in no group of build
+  accounts, two accounts in none that each hold a privilege a standard user
+  does not (one that raises a logon's integrity level and one that does not),
+  and an account in a group of its own;
+- a test service running as its virtual account, which runs the helper from a
+  copy under Program Files that only administrators can change. Its token
+  keeps the two privileges that start a process as another account,
+  `SeCreateSymbolicLinkPrivilege` and `SeChangeNotifyPrivilege` and no other
+  (`NN_SERVICE_PRIVILEGES` in [`cbits/nn_service_admin.h`][admin]).
+
+The test service logs each slot on as the service does, hands its token to the
+helper by duplication and runs the helper over the plans
+[`renderWindowsPlan`][sandbox-hs] writes, with the test suite itself as the
+builder. It then builds derivations through `Nix.Builder` as the service does,
+in a store of their own with the slots' passwords in its password file. The
+step removes the service, the accounts, their rights, the filters and the
+groups however the checks end. The checks, `accountCheckList`,
+`storeAccountChecks`, `slotChecks`, `networkChecks`, `systemChecks` and
+`buildChecks` in [`test/Test/WindowsSandbox.hs`][checks], pin each behaviour of
+the helper, the service's part and the store below.
+
+The other step installs the service with `nova-nix daemon install` and has a
+standard user build GNU Hello from nova-pkgs through it, once as a user the
+service trusts and once as one it does not. For the second a build also reports
+the account and the container it ran in.
 
 The service starts the helper in the helper's own folder, which only
 administrators can change, and not in the build directory, which the slot
@@ -199,18 +196,17 @@ its own folder (`SetDefaultDllDirectories`), and it ends with a record that
 names the step where that fails. The builder starts in the build directory
 the plan names.
 
-The service holds `SeAssignPrimaryTokenPrivilege`,
-`SeIncreaseQuotaPrivilege` and `SeCreateSymbolicLinkPrivilege` disabled: once
-it has checked its own executable it disables them in its own token, and it
-stops if it cannot. They stay held, so what the service may do about the
-accounts builds run as is as it was, and the service, its builtins and every
-process it starts have them disabled, the helper's probe included, which
-enables the two that start a process as another account to show it can and
-disables them again. The helper starts with them disabled and disables those
-two again before the steps below, enables them for the call that starts the
-builder alone and disables them after it. The service starts the helper with no
-console, since its standard streams are pipes, so no console host starts with
-it.
+The service holds `SeAssignPrimaryTokenPrivilege`, `SeIncreaseQuotaPrivilege`
+and `SeCreateSymbolicLinkPrivilege` disabled: once it has checked its own
+executable it disables them in its own token, and it stops if it cannot. They
+stay held, so the service still builds as slots, and the service, its builtins
+and every process it starts have them disabled. The helper's probe,
+`nova-nix-sandbox probe`, enables the two that start a process as another
+account to show it can and disables them again. The helper starts with them
+disabled and disables those two again before the steps below, enables them for
+the call that starts the builder alone and disables them after it. The service
+starts the helper with no console, since its standard streams are pipes, so no
+console host starts with it.
 
 The helper reads its plan from its standard input: the build directory,
 the value of the token's handle, the slot's SID, the builder's command
@@ -232,9 +228,7 @@ names one and the builder's environment ([`sandbox/plan.h`]). Then
    with a copy of the helper's token in which the two privileges are
    disabled, and the builder runs on it ([What is open](#what-is-open)).
 4. It enables the two privileges in its own token, the service's, for the
-   call that starts the builder alone. The helper's probe,
-   `nova-nix-sandbox probe`, checks only that it can enable them and
-   disable them again.
+   call that starts the builder alone.
 5. It starts the builder suspended, impersonating the token it was given,
    on the window station of the slot's logon, which for a build in a
    container is the one the helper made, attached to the
@@ -660,7 +654,7 @@ each build of a program in a container, it reads the two lists again and
 starts the service once more where either lacks the access, since a list
 kept since the boot may have been replaced; where the lists grant the access
 it starts nothing. A build in a container whose lists still lack the access
-after that is refused as a value with a message that names
+after that is refused, with a message that names
 `nova-nix-devices`, the exit code it last stopped with and `nova-nix daemon
 install`. A build in no container and a builtin are not affected.
 
@@ -712,46 +706,53 @@ are for ([Build users](store-and-builds.md#build-users)): its
 builder as a slot of that group, through the helper's Windows backend,
 whatever `sandbox` says, since what a build runs as is the account. SYSTEM,
 LocalService, NetworkService and a service running as one of them are such
-processes, as is the service `nova-nix daemon install` registers, whose
-account the install grants the two privileges that start a process as another
-account and whose token keeps them, and CI's test service, which is granted
-them. `sandbox` says whether the slot's build runs in a container of its own
-([The container](#the-container)), as upstream's says whether a build user's
-build runs in namespaces, and it is `true` by default for such a process, as
+processes, and so is the service `nova-nix daemon install` registers, whose
+account the install grants the two privileges. `sandbox` says whether the
+slot's build runs in a container of its own ([The
+container](#the-container)), as upstream's says whether a build user's build
+runs in namespaces, and it is `true` by default for such a process, as
 upstream's is on Linux. A derivation that sets `__noChroot` is refused under
-`sandbox = true`, as upstream refuses it. Under `relaxed` a client the daemon
-trusts has such a build run as a slot in no container, for a build that asks
-to be outside the sandbox is still not to run as the service; so is its
-fixed-output build, and so is every build under `sandbox = false`, a
-`--no-sandbox` included. A client the daemon does not trust cannot send
-`sandbox`, and `relaxed` reads as `true` for its builds: a fixed-output build
-runs in a container with the host's network, as under `true`, and a
-derivation that sets `__noChroot` is refused in upstream's words for `true`,
-since upstream's `relaxed` would let that derivation take its own build out of
-the container. Only the machine's own `sandbox = false` puts a build of such a
-client in none.
+`sandbox = true`, as upstream refuses it.
+
+A build in no container still runs as a slot, and never as the service. Those
+builds are:
+
+- every build under `sandbox = false`, which the machine's own configuration
+  sets for every client, and a client the daemon trusts sets for its own
+  builds, as with `--no-sandbox`;
+- under `relaxed`, a build of a client the daemon trusts that is fixed-output
+  or sets `__noChroot`.
+
+A client the daemon does not trust cannot send `sandbox`, and `relaxed` reads
+as `true` for its builds: a fixed-output build runs in a container with the
+host's network, as under `true`, and a derivation that sets `__noChroot` is
+refused in upstream's words for `true`, since upstream's `relaxed` would let
+that derivation take its own build out of the container. Only the machine's own
+`sandbox = false` puts a build of such a client in none.
 
 A daemon that runs as a service and builds as slots runs a program for
 every client it admits, one it does not trust included, as upstream's daemon
 runs every client's builds as build users, and holds them all to the same
 slot and container. What differs by trust is the builtins: a builtin runs
-in the service's own process, so a client the daemon does not trust has
-none run that decodes what it supplies ([What is open](#what-is-open)).
+in the service's own process, so a client the daemon trusts has every builtin
+run, `builtin:unpack` and `builtin:fetchzip` included, and one it does not
+trust has none run that decodes what it supplies ([What is
+open](#what-is-open)). That holds for every service, whatever it may do about
+programs.
 
-Such a process that is not a service builds a program as itself only where
-its own configuration sets `build-users-group` to nothing (`nix.conf`,
-`NIX_CONFIG` or its own command line), as upstream's root builds with the
-setting empty. There is then no account to sandbox a build in, so
-`sandbox = true` finds the sandbox unavailable, and `sandbox-fallback` says
-whether the build runs without one after a warning or fails. A daemon's
-client never sets the group: a Windows client does not send
-`build-users-group`, and a daemon on Windows ignores one a client sends,
-trusted or not, with a warning, where upstream applies a trusted client's,
-so that no client changes who builds or points the pool at other accounts
-([Windows](../concepts/upstream-differences.md#windows) in the departures
-from upstream). A group that does not exist, has no members or has none that
-is a build account fails the build, naming the privileges and `nova-nix
-daemon install`, which makes the accounts.
+Such a process that is not a service builds a program as itself only where its
+own configuration sets `build-users-group` to nothing (`nix.conf`, `NIX_CONFIG`
+or its own command line), as upstream's root builds with the setting empty.
+There is then no account to sandbox a build in, so `sandbox = true` finds the
+sandbox unavailable, and `sandbox-fallback` says whether the build runs without
+one after a warning or fails. A daemon's client never sets the group: a Windows
+client does not send `build-users-group`, and a daemon on Windows ignores one a
+client sends, trusted or not, with a warning, where upstream applies a trusted
+client's, so that no client changes who builds or points the pool at other
+accounts ([Where nova-nix
+differs](../concepts/upstream-differences.md#windows)). A group that does not
+exist, has no members or has none that is a build account fails the build,
+naming the privileges and `nova-nix daemon install`, which makes the accounts.
 
 A daemon that runs as a service and holds the two privileges that start a
 process as another account builds a program only as a slot, where upstream's
@@ -759,22 +760,16 @@ daemon, as root with the setting empty, builds as root. The service's own
 account holds the store and those privileges, and its token is at the
 integrity level of the service, so a builder that ran as that account could
 open the service's process or duplicate its token and reach
-`SeAssignPrimaryTokenPrivilege`, which starts a process as any account. So where the service's own configuration sets
-`build-users-group` to nothing, the service runs no program for any client,
-one it trusts included, and the refusal says the service builds only as
-build accounts and names the setting. A client it trusts has every builtin
-run, `builtin:unpack` and `builtin:fetchzip` included, and a client it does
-not trust has the builtins that decode nothing a client supplies run, and no
-other. The refusal offers no build as the service's own account.
+`SeAssignPrimaryTokenPrivilege`, which starts a process as any account. So
+where the service's own configuration sets `build-users-group` to nothing, the
+service runs no program for any client, one it trusts included. The refusal
+says the service builds only as build accounts and names the setting, and
+offers no build as the service's own account.
 
 A service that holds `SeAssignPrimaryTokenPrivilege` can start a process
 under any token it can obtain, so a compromised service can reach SYSTEM by
 known local techniques. Upstream's daemon runs as root and has the same
-reach. A builtin runs inside the service process, which holds those two
-privileges and the one that creates a symbolic link, for every client it
-serves, one it does not trust included, so a flaw in the code of a builtin
-that decodes what a client supplies would run with them. Running a builtin
-as a slot, as upstream runs one as a build user, is the planned remedy.
+reach.
 
 Windows starts a service only while its account holds each privilege the
 service's registration names as required. The registration the install
@@ -809,9 +804,7 @@ program for any client, one it trusts included. A token that holds any other
 privilege, one of the two included, runs no program for any client, whatever
 its configuration says, since a builder of the service's own account could use
 the privilege. The refusal names `nova-nix daemon install`, and, where the
-token holds any, the privileges it holds besides `SeChangeNotifyPrivilege`. A
-client it trusts has every builtin run, and a client it does not trust has the
-builtins that decode nothing a client supplies run, and no other.
+token holds any, the privileges it holds besides `SeChangeNotifyPrivilege`.
 
 A helper that is missing, cannot run or fails its probe fails the build
 with the reason, where a fallback would run the build with the service's
@@ -1248,11 +1241,8 @@ drivers):
   changes, replaced by path, which the creation of a link cannot avoid,
   after the output is canonical and so no longer the slot's to change.
 - **Copying an output** of a build in a slot, which a process of another
-  account may hold a node of ([A slot set aside](#a-slot-set-aside)): each
-  node is judged on its handle, a directory is made in the copy with the
-  case sensitivity of the one it copies, a file's bytes are read through its
-  handle into a new file with its executable stream if it has one, and a
-  link is copied as a link of its kind, its target read through its handle.
+  account may hold a node of. Each node is judged and read through its handle,
+  as [A slot set aside](#a-slot-set-aside) describes.
 - **Opening a kept build directory**, above.
 - **Telling whether a tree at a store path is the service's own**, where
   nothing has registered the path. A slot can create an entry in the store
@@ -1288,7 +1278,6 @@ A file the service places at a store path, such as a derivation file, is
 written the same way to a new name made exclusively in the store directory
 and renamed over the path, so a node planted there is replaced and nothing
 is written into it.
-
 
 ### Who may connect
 
@@ -1444,10 +1433,10 @@ and the handover](#the-logon-and-the-handover)). No other slot is granted,
 and no other logon of the slot's account, so another build can neither read, add
 to nor delete an output while it is built.
 
-A slot's build directory is the service's and the build's logon session's
-alone ([The build directory](#the-build-directory)). CI's checks give each
-slot a directory of its own whose list grants SYSTEM, Administrators, the
-service and that slot full control, and another slot's build is refused
+A slot's build directory is the service's, the build's logon session's and its
+container's alone ([The build directory](#the-build-directory)). CI's checks
+give each slot a directory of its own whose list grants SYSTEM, Administrators,
+the service and that slot full control, and another slot's build is refused
 reading, creating and deleting in it, as is a second logon of the slot's own
 account in the directory a build was given.
 
@@ -1510,17 +1499,16 @@ that gives a node a list granting a group write, as a POSIX emulation's
 The service takes a node through the access the build's default list
 gives it, and holds no take-ownership or restore privilege. A build can
 lock its output against it by giving a node a list that grants the slot
-alone, and clearing the path moves such a tree aside ([A tree a slot
-controls](#a-tree-a-slot-controls)). The service then cannot list it, and registration fails, naming
+alone. The service then cannot list it, and registration fails, naming
 the node, rather than passing it over with the access its build gave it.
-The slot that owns the output can still remove it, and the design has
-the service remove it as that slot. Holding `SeTakeOwnershipPrivilege`
-or `SeRestorePrivilege` would let the service take such a node, but
-would serve only a build that had already locked its output against it.
+The build fails, and the service moves the tree aside as it clears the
+build's output paths ([A tree a slot controls](#a-tree-a-slot-controls)).
+Holding `SeTakeOwnershipPrivilege` or `SeRestorePrivilege` would let the
+service take such a node, but would serve only a build that had already
+locked its output against it.
 
 The check of a locked output passes when registration either takes it or
-fails naming a node of it; on Windows CI it fails, as the design
-records.
+fails naming a node of it; on Windows CI it fails.
 
 ## The build accounts the install makes
 
@@ -1590,30 +1578,23 @@ slot](#who-builds-as-a-slot)). An install makes:
   access list lets the service read it.
 - **Three privileges for the service's account**,
   `SeAssignPrimaryTokenPrivilege`, `SeIncreaseQuotaPrivilege` and
-  `SeCreateSymbolicLinkPrivilege`, set in the
-  local security policy for the account's SID, which Windows computes from
-  the service's name, so the grant needs no service to be registered. The
-  first two start a process as another account. The third lets the service
-  create a symbolic link, which it does wherever it writes a link into the
-  store: to store a path it substitutes or imports that holds one, to copy an
-  output, to rewrite the target of a link an output holds, and for the
-  output of `builtin:buildenv`. The service holds it disabled, which is
-  enough, since `CreateSymbolicLinkW` enables a privilege its caller's token
-  holds for the length of the call, so no code of the service runs with it
-  enabled; the sandbox accounts step copies a tree that holds links, with
-  the privilege held disabled in the process that copies it, and finds the
-  links made. No slot's token has it, since a slot's logon is refused where its
-  token holds a privilege a standard user's does not. The service is registered with all three and `SeChangeNotifyPrivilege` as its
-  required privileges, a list that can only take privileges from a token, so
-  the grant is what puts them there. Only the privileges the account lacks
-  are granted. They are the last
-  change an install makes to the build accounts, after every part that
-  confines a slot, so that the account never holds them while one is missing,
-  and the service's registration and its Event Log source follow. An undo takes
-  back only what the install granted. Where it takes the grant back and the
-  service stays registered with the privileges required, the service does not
-  start (error 1297) until `nova-nix daemon install` gives them back or
-  `nova-nix daemon uninstall` removes it.
+  `SeCreateSymbolicLinkPrivilege`, set in the local security policy for the
+  account's SID, which Windows computes from the service's name, so the grant
+  needs no service to be registered. The first two start a process as another
+  account. The third lets the service create a symbolic link wherever it writes
+  one into the store, held disabled
+  ([Windows](windows.md#the-daemon-and-the-service)); a check copies a tree
+  that holds links with the privilege held disabled, and finds the links made.
+  No slot's token has it, since a slot's logon is refused where its token holds
+  a privilege a standard user's does not. The service is registered with all
+  three and `SeChangeNotifyPrivilege` as its required privileges, a list that
+  can only take privileges from a token, so the grant is what puts them there.
+  Only the privileges the account lacks are granted. They are the last change
+  an install makes to the build accounts, after every part that confines a
+  slot, so that the account never holds them while one is missing, and the
+  service's registration and its Event Log source follow. An undo takes back
+  only what the install granted. [Who builds as a slot](#who-builds-as-a-slot)
+  says what a service left without them does.
 
 An install also gives back the slots a build set aside ([A slot set
 aside](#a-slot-set-aside)), which is no change to the machine to undo. An
@@ -1819,9 +1800,7 @@ Rejected:
 
 ## What is open
 
-The install grants the service's account the privileges that start a process
-as another account, so a shipped install builds as a slot, and the gaps below
-are open in it:
+These gaps are open in an installed service:
 
 - **A builtin runs inside the service process, which holds the two
   privileges that start a process as another account and the one that creates
@@ -1832,8 +1811,8 @@ are open in it:
   client it does not trust is refused those. A flaw in one of them would
   run with `SeAssignPrimaryTokenPrivilege` and `SeIncreaseQuotaPrivilege`,
   and with `SeCreateSymbolicLinkPrivilege`, which creates a link wherever
-  the service may write. Running a builtin as a slot is the planned remedy.
-
+  the service may write. Upstream runs a builtin as a build user. Running one
+  as a slot is the planned remedy, and is not built.
 - **The console host of a build runs as the service.** `conhost.exe`
   starts as the account that owns the console, the helper's, which is the
   service's, outside the build's job and the slot's logon, with a copy of
@@ -1847,7 +1826,6 @@ are open in it:
   helper does while the builder runs. A privilege that is held and disabled
   can be enabled by any code that runs in the process, so a flaw in that host
   would still let its code enable them.
-
 - **A running build can deny another derivation's output path.** The
   service moves a tree it finds at an output's path aside before it builds
   there, but a build that runs while that derivation is built can make the
@@ -1870,12 +1848,11 @@ are open in it:
 - **An output's files are read by path, with no bound.** The scan for
   references reads each file of an output by an open of its path, which
   does not ask for the open to complete while an oplock break is pending, so
-  an exclusive oplock that a process of the slot holds on the file stalls
-  the scan until the holder acknowledges the break. A process of the slot
-  holds one after the build only where it survives the build, and a
-  survivor fails the build before its outputs are scanned ([A slot set
-  aside](#a-slot-set-aside)), so the stall is possible only for a holder
-  those checks miss.
+  an exclusive oplock held on the file stalls the scan until its holder
+  acknowledges the break. The scan reads the copy the output is registered
+  from, which no process of the slot can reach ([A slot set
+  aside](#a-slot-set-aside)), so none can stall it; the scan still has no
+  bound of its own.
 - **A build in no container can send data out and take data in through
   name resolution.** The filters do not stop it: the DNS Client service
   resolves a name as itself, so a build that is not fixed-output reaches the
@@ -1934,29 +1911,28 @@ are open in it:
   process outside a container can log on to any slot's account with a wrong
   password, which counts against the machine's lockout threshold where it
   sets one; a container refuses it ([The container](#the-container)), so
-  this is open only for a build in no container: under `sandbox = false`,
-  which the machine's own configuration sets for every client and a client
-  the daemon trusts sets for its own builds, or under `relaxed` for a build of
-  a client the daemon trusts that is fixed-output or sets `__noChroot`. A
-  client the daemon does not trust cannot send `sandbox`, and `relaxed` reads
-  as `true` for its builds, so only the machine's `sandbox = false` puts one
-  in none. The service passes over a slot whose account is locked out when
+  this is open only for a build in no container ([Who builds as a
+  slot](#who-builds-as-a-slot) says which those are). The service passes over a
+  slot whose account is locked out when
   a build is to take it, and a build already running as a slot whose
   account is locked out fails at its second logon, which asks about the
   account's other sessions, naming the logon that failed, and the slot
   stays in the pool.
+- **A container is refused the drive letter of a file on some disks.** On
+  Windows Server 2025 the mount point manager answers a container access denied
+  for a file on some local NVMe disks, such as the `D:` of some Azure machines,
+  though its list grants the container the access ([The devices a container
+  opens](#the-devices-a-container-opens)). `GetFinalPathNameByHandleW` then
+  fails, and a program GHC built ends as it starts, so a store on such a disk
+  cannot run those builds in a container. A store on the system drive is not
+  affected. No check runs on such a disk.
 - **A store handed to the service without the containers' grants lacks
   what a container needs until `nova-nix daemon install` is run again.**
   Its directory lacks the capability's grant to create, which the service
   refuses a build for, and its paths the capability's grant to read; the
   install gives both.
 
-Not built: a builtin that decodes data a client supplies, run as a slot for
-a client the daemon does not trust, which the service refuses; the probe
-that the service and its slots are there; and a build of nova-pkgs in the
-sandbox.
-
-Not designed:
+Not handled:
 
 - **A group deleted by hand.** The uninstall finds each group by name, so if
   an administrator deleted `nixbld` or `nixfod` by hand, its deny entries and
@@ -1979,14 +1955,6 @@ Not designed:
   them, and no check has created in one as a slot. A directory that carries
   the Low label and whose list lets Users write is open to a slot in the same
   way, and no check lists the directories that carry it.
-- **An entry planted at an output's path.** The `nixbld` group's
-  create-only right lets a build create an entry at the path another
-  derivation's output will have, and lock it against the service. What the
-  service writes at a derivation's or a source's path is made new and a
-  node found there that is not its own is removed or moved aside ([A tree a
-  slot controls](#a-tree-a-slot-controls)); the design covers an output
-  whose registration fails, not an entry found at an output's path before
-  the build that is to write it.
 
 Not yet shown, among others:
 
@@ -2002,7 +1970,7 @@ Not yet shown, among others:
   so one a tool creates with a permissive access list is reachable by a
   concurrent build, whatever the Low token refuses; a named object a build
   in a container makes is its container's alone, which a check shows, and
-  no check makes a pipe;
+  no check has a build make a pipe;
 - that a build's tools need the pseudoconsole, and not merely a console of
   their own, to run;
 - that the check of the builder's token, which reads a token security
@@ -2017,15 +1985,9 @@ Not yet shown, among others:
 - that the user's processes at Medium integrity are refused by their
   access lists, since the process CI's checks try runs elevated, at High
   integrity, which refuses a build before its access list does;
-- that a name in a directory marked case sensitive is matched as it is
-  spelled, which the walk's opens leave to the volume and no test on such a
-  directory has run;
-- that an extended attribute is removed from an output's node, which no
-  test sets;
-- which account could end a process that grants the service nothing:
-  the design names `SeDebugPrivilege`, and the owner's own rights,
-  acting as the slot with its password and `SeTakeOwnershipPrivilege` are
-  untried.
+- what would let the service end a process that grants it nothing:
+  `SeDebugPrivilege`, the owner's own rights, acting as the slot with its
+  password, and `SeTakeOwnershipPrivilege` are each untried.
 
 [access]: ../../src/Nix/Store/Access.hs
 [devices]: ../../src/Nix/Builder/Devices.hs
@@ -2041,4 +2003,3 @@ Not yet shown, among others:
 [store-tests]: ../../test/Test/Store.hs
 [`sandbox/plan.h`]: ../../sandbox/plan.h
 [`sandbox/windows.c`]: ../../sandbox/windows.c
-[`src/Nix/Store/Access.hs`]: ../../src/Nix/Store/Access.hs
