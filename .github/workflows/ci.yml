@@ -757,9 +757,12 @@ jobs:
       # user owns, which it must refuse.  The user a build must be kept from
       # is the runner's: its profile, TEMP, APPDATA and hive, this step's
       # process, a file only it may read and a file in its profile, both of
-      # which the step makes and removes.  The checks' directory is made in
-      # the runner's temporary directory, outside the runner user's profile,
-      # which the service and the slots cannot enter.  The checks run builds
+      # which the step makes and removes.  The checks' directory is made on
+      # the system drive, where an installed store is, outside the runner
+      # user's profile, which the service and the slots cannot enter.  It is
+      # not in the runner's temporary directory, which is on D: on some
+      # machines a local NVMe disk, whose drive letter the mount point
+      # manager refuses a container.  The checks run builds
       # in a less privileged AppContainer of their own as well, as builds
       # under sandbox = true run, and through the library for a client the
       # daemon trusts and for one it does not.  The check that compiles and
@@ -774,6 +777,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $suite = cabal list-bin test:nova-nix-test
           $built = cabal list-bin exe:nova-nix-sandbox
+          $root = Join-Path $env:SystemDrive "nova-nix-ci-sandbox-$PID"
           $helperDir = Join-Path $env:ProgramFiles "nova-nix-ci-helper-$PID"
           $helper = Join-Path $helperDir (Split-Path -Leaf $built)
           $distrusted = Join-Path $helperDir ('owned-by-the-runner-' + (Split-Path -Leaf $built))
@@ -785,7 +789,7 @@ jobs:
           $profileFile = Join-Path $env:USERPROFILE 'nova-nix-sandbox-profile.txt'
           $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
           try {
-            New-Item -ItemType Directory -Path $helperDir | Out-Null
+            New-Item -ItemType Directory -Path $root, $helperDir | Out-Null
             Copy-Item -LiteralPath $built -Destination $helper
             Copy-Item -LiteralPath $built -Destination $distrusted
             icacls $distrusted /setowner "*$user" | Out-Null
@@ -794,12 +798,12 @@ jobs:
             icacls $userOnly /inheritance:r /grant:r "*${user}:F" | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
             Set-Content -LiteralPath $profileFile -Value 'a file in the runner user profile'
-            & $suite --windows-sandbox-install $env:RUNNER_TEMP $helper $distrusted $bash $gcc $user $env:USERPROFILE $env:TEMP `
+            & $suite --windows-sandbox-install $root $helper $distrusted $bash $gcc $user $env:USERPROFILE $env:TEMP `
               $env:APPDATA $PID $userOnly $profileFile
             $result = $LASTEXITCODE
           } finally {
             Remove-Item -LiteralPath $userOnly, $profileFile -Force -ErrorAction SilentlyContinue
-            Remove-Item -LiteralPath $helperDir -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $root, $helperDir -Recurse -Force -ErrorAction SilentlyContinue
           }
           exit $result
 
