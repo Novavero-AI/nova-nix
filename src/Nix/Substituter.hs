@@ -251,7 +251,7 @@ module Nix.Substituter
 where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
-import Control.Exception (Exception, IOException, SomeException, bracket, catch, catches, displayException, onException, throwIO, try)
+import Control.Exception (Exception, IOException, SomeException, bracket, catch, catches, onException, throwIO, toException, try)
 import Control.Monad (mfilter, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.State.Strict (StateT, evalStateT, gets, modify')
@@ -1287,8 +1287,8 @@ data AbsenceRule
 -- hold ('cacheFilePath'), and any other failure to read the file or to
 -- write what it carries, fails, and is never retried ('attemptOn'): a
 -- file that cannot be opened, or whose read fails, in upstream's words
--- ("Nix.FileRead"), and any other failure, a write's among them, in
--- GHC's.
+-- ("Nix.FileRead"), and any other failure, a write's among them, as
+-- 'exceptionMessage' words it.
 readCacheFile :: TransferTimeouts -> OpenedCache -> Text -> (IO BS.ByteString -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure (Maybe a))
 readCacheFile timeouts cache file consume = case openedTransport cache of
   HttpTransport -> readHttpFile timeouts ForbiddenIsAbsence (ccUrl (openedConfig cache)) file consume
@@ -1309,7 +1309,7 @@ readCacheFile timeouts cache file consume = case openedTransport cache of
     readOpened path fileHandle = fmap Just <$> consume (BS.hGetSome fileHandle fileReadChunkBytes `catch` (throwIO . StreamAbort . TE.decodeUtf8Lenient . readingFailure currentHost (spelled path)))
     spelled = TE.encodeUtf8 . T.pack
     otherFailure :: IOException -> IO (Either AttemptFailure b)
-    otherFailure err = pure (Left (FatalFailure (T.pack (displayException err))))
+    otherFailure err = pure (Left (FatalFailure (exceptionMessage (toException err))))
 
 -- | Read one file of an HTTP cache, below its URL, the consumer given the
 -- body as a chunk source.  A file the cache does not hold is

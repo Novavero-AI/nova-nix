@@ -877,7 +877,7 @@ proxyRefusalFailure describe refusal = case refusal of
 -- is one, because 'withTransfer' has already raised every failure of the
 -- connection as an 'HTTP.HttpException'.
 fetchWriteFailure :: Text -> IOException -> AttemptFailure
-fetchWriteFailure url err = FatalFailure (describeFailure url (displayException err))
+fetchWriteFailure url err = FatalFailure (unableToDownload url (exceptionMessage (toException err)))
 
 -- | A @file://@ URL whose file cannot be read, or that names no file here,
 -- with the detail: never retried, since the same URL fails the same way

@@ -1362,7 +1362,7 @@ builtinRun logger builtin buildDir outputDirs = do
   outcome <- builtin buildDir outputDirs `catchSync` (pure . Left . raised)
   either (fmap Left . builtinFailed logger) (pure . Right) outcome
   where
-    raised = BuiltinThrew . TE.encodeUtf8 . T.pack . displayException
+    raised = BuiltinThrew . TE.encodeUtf8 . exceptionMessage
 
 -- | How a build ends when its builtin failed.  An error it threw is
 -- written to the build log, where upstream's builder process writes it, on

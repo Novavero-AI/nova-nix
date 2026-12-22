@@ -8711,7 +8711,7 @@ testBuiltinRaisesIO = do
         pure $ case outcome of
           Right result
             | result == failedText (exitedMessage testDrvPath 1 [environment]) 1 ->
-                assertEqual "log" ["\ESC[31;1merror:\ESC[0m user error (the logger refused)"] logged
+                assertEqual "log" ["\ESC[31;1merror:\ESC[0m the logger refused"] logged
           other -> Fail ("expected a builder that exited 1, got " <> T.pack (either show show other))
     asynchronous <-
       runTestM "an asynchronous exception ends the build, and is not an error of the builtin's" $ do

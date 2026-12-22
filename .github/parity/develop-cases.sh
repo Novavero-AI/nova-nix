@@ -37,7 +37,8 @@
 #           in but not read, so the directory it makes there cannot be
 #           removed: a failure upstream reports as an error it ignores,
 #           printing the script all the same.  Each side must print one
-#           line starting `error (ignored): `; what follows is not compared.
+#           `error (ignored): ` line, the same: both name the TMPDIR, its
+#           links resolved, as the directory they could not open.
 #
 # What is not compared byte for byte is rewritten first, the same way on
 # both sides, and only in these three ways:
@@ -259,7 +260,7 @@ compareForm() {
     return
   fi
   if [ "$form" = ignored ] && { [ "$(grep -c '^error (ignored): ' "$upBase.err")" != 1 ] ||
-    [ "$(grep -c '^error (ignored): ' "$novaBase.err")" != 1 ]; }; then
+    [ "$(grep '^error (ignored): ' "$upBase.err")" != "$(grep '^error (ignored): ' "$novaBase.err")" ]; }; then
     differs "$attr" "$form"
     failedWith upstream "$upBase"
     failedWith nova-nix "$novaBase"
