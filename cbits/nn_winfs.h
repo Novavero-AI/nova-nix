@@ -619,6 +619,13 @@ unsigned long nn_node_reparse_target(void *node, wchar_t **target,
                                      unsigned long *chars,
                                      const char **failed);
 
+/* The volume the mount manager reports mounted in the folder at the path,
+ * which ends in a separator, as \\?\Volume{GUID}\, written to *volume for
+ * the caller to release with LocalFree.  A folder no volume is mounted in
+ * fails, as GetVolumeNameForVolumeMountPointW does. */
+unsigned long nn_mount_point_volume(const wchar_t *folder, wchar_t **volume,
+                                    const char **failed);
+
 /* Whether the file the node is has a named stream of data called name (the
  * name alone, no colon, compared without regard to case), to *present as
  * one or zero: the stream is opened relative to the node, and an open that

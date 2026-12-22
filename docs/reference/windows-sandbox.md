@@ -823,7 +823,7 @@ right that changes a directory. The directories are:
 | Directory | Who gives it the entry |
 | --- | --- |
 | the drive's root, and each directory above the store's root | the install, which changes nothing else of them |
-| the store's root, where it is not the store directory | the install, once it has handed the store over |
+| the store's root, where it is not the store directory, or the root of a volume mounted there | the install, once it has handed the store over |
 | the state directory | the install, once it has handed the store over |
 | the store directory | the install, beside the right to create |
 | the directory that holds the build directories | the service, which makes it, or the install where one is there |
@@ -831,7 +831,8 @@ right that changes a directory. The directories are:
 The install adds the entry after a directory's own entries, where none already
 lets the capability list it. Nothing is passed down, and every other entry and
 flag stays. A directory the install cannot open to read and change its list, or
-that is a link, refuses the install before anything changes.
+that is a link, refuses the install before anything changes. The folder a
+volume is mounted in is not opened for this: the volume's root gets the entry.
 
 The uninstall takes off the entry that is exactly the install's, and no other,
 so the drive's root has the list it had before. An uninstall with no service

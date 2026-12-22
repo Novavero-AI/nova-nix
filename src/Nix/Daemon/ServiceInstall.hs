@@ -53,7 +53,8 @@
 -- be symlinks: it begins with a drive letter, no part of it ends in a space or
 -- a dot, the drive is a volume's root and not one made by @subst@ or a mapped
 -- network drive, and no directory on it from the drive's root down is a
--- symlink, a junction or a volume mount point.  A directory of the path that
+-- symlink, a junction or a volume mount point, but for the store's root, which
+-- may be the folder a volume is mounted in.  A directory of the path that
 -- exists is taken by the name its volume gives it (@longStorePath@ of
 -- "Nix.Store.Access"), so that a short 8.3 name is the long name it stands
 -- for.
@@ -270,7 +271,7 @@ import Nix.Builder.Devices (Device, DeviceFailure (..), allDevices, exitText, ho
 import Nix.Builder.Quarantine (quarantineSuffix)
 import Nix.Daemon.BuildAccounts (AccountsRemoval (..), HandBackStage (..), Made, StoreHandBack (handBackStore), UninstallStop (..), checkBuildAccounts, failureText, handBackDropped, handBackRemoved, madeAccounts, makeBuildAccounts, makeSystemConfig, planPrincipals, planRemoval, previewing, removeBuildAccounts, undoConfigMade, undoMade, uninstallStoreDirectory)
 import Nix.Daemon.Service (stopWaitSeconds)
-import Nix.Store.Access (DirSecurity, GiveBack (..), Handed (..), HandoverDirection (..), ListingWay (..), changeContainerListing, checkHandoverAfterRemoving, checkHandoverGivingBack, containerListedAbove, containerListedInside, containerListingChanges, handStore, longStorePath, novaNixServiceSid)
+import Nix.Store.Access (DirSecurity, GiveBack (..), Handed (..), HandoverDirection (..), HandoverLayout (..), ListingWay (..), changeContainerListing, checkHandoverAfterRemoving, checkHandoverGivingBack, containerListedAbove, containerListedInside, containerListingChanges, handStore, longStorePath, mountedVolumeAt, novaNixServiceSid)
 import System.FilePath ((</>))
 import System.Win32.Types (ErrCode, failWith, localFree)
 #endif
@@ -712,8 +713,9 @@ planInstall executable given accounts configPlaces = runExceptT $ do
     unless (sameDirectory other store) (throwError (installedElsewhere other))
   state <- liftIO serviceState
   found <- handover (checkHandoverGivingBack (setAsideFiles store) (stateDirectory store))
-  changed <- listingChanges GivingListing (installListed store)
-  let listing = filter (\directory -> directory `elem` changed || directory `elem` madeByInstall store found) (installListed store)
+  listed <- liftIO (installListed store)
+  changed <- listingChanges GivingListing listed
+  let listing = filter (\directory -> directory `elem` changed || directory `elem` madeByInstall store found) listed
   accountPlan <- ExceptT (checkBuildAccounts accounts store (planMaking found) configPlaces)
   devices <- liftIO (commandOf devicesServiceName)
   pure (InstallPlan path store existing state found listing accountPlan devices)
@@ -721,13 +723,17 @@ planInstall executable given accounts configPlaces = runExceptT $ do
 -- | The directories an install of the store given gives the containers builds
 -- run in the right to list, outermost first: each one on the way from the
 -- volume's root to the store's root, the root where it is not the store's
--- directory, the state directory and the directory that holds the build
--- directories, which a build makes where it is not there and which has the
--- right then.  The store's directory has it in the list the install gives it
--- with the build accounts' groups.
-installListed :: FilePath -> [FilePath]
-installListed store = maybe [] (\layout -> containerListedAbove layout <> containerListedInside layout state <> [state </> buildsDirName]) (handoverLayout store)
+-- directory, by the root of the volume mounted there where one is, since that
+-- is what listing the folder lists, the state directory and the directory
+-- that holds the build directories, which a build makes where it is not
+-- there and which has the right then.  The store's directory has it in the
+-- list the install gives it with the build accounts' groups.
+installListed :: FilePath -> IO [FilePath]
+installListed store = maybe (pure []) listedOf (handoverLayout store)
   where
+    listedOf layout = do
+      volume <- mountedVolumeAt (hlRoot layout)
+      pure (containerListedAbove layout <> containerListedInside layout {hlRoot = fromMaybe (hlRoot layout) volume} state <> [state </> buildsDirName])
     state = stateDirectory store
 
 -- | The directories an uninstall of the store given takes that right off

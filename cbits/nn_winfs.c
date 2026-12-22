@@ -3180,6 +3180,32 @@ unsigned long nn_node_reparse_target(void *node, wchar_t **target,
   return error;
 }
 
+/* The most characters a volume's name and its terminator take, as the
+ * documentation of GetVolumeNameForVolumeMountPointW gives them. */
+#define NN_VOLUME_NAME_CHARS 50
+
+unsigned long nn_mount_point_volume(const wchar_t *folder, wchar_t **volume,
+                                    const char **failed) {
+  wchar_t *name;
+
+  *volume = NULL;
+  *failed = NULL;
+  name = LocalAlloc(LMEM_FIXED, NN_VOLUME_NAME_CHARS * sizeof(wchar_t));
+  if (name == NULL) {
+    *failed = "LocalAlloc";
+    return GetLastError();
+  }
+  if (!GetVolumeNameForVolumeMountPointW(folder, name, NN_VOLUME_NAME_CHARS)) {
+    DWORD error = GetLastError();
+
+    LocalFree(name);
+    *failed = "GetVolumeNameForVolumeMountPointW";
+    return error;
+  }
+  *volume = name;
+  return ERROR_SUCCESS;
+}
+
 /* Whether the NTSTATUS says the buffer was too small for the answer. */
 static int buffer_too_small(NTSTATUS status) {
   return status == NN_STATUS_BUFFER_OVERFLOW ||

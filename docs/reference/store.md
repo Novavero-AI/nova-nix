@@ -78,7 +78,8 @@ for the default store, and everything in it. It makes whichever of that
 directory, the store directory and `.nova-nix` is missing, so a store that was
 never used can be installed. It is refused unless:
 
-- the directory it hands over holds nothing but the store directory
+- the directory it hands over holds nothing but the store directory, and System
+  Volume Information where a volume is mounted there
 - the store is on NTFS, which a ReFS Dev Drive is not
 - each directory above `C:\nix` already exists
 - `nova-nix-sandbox.exe`, through which the service runs every program a build
@@ -139,13 +140,27 @@ before anything changes.
 
 Another disk can hold the store in two ways:
 
-- Without the service, an NTFS volume of the disk can be mounted at
-  `C:\nix`, which keeps every path as it is ([The store on another
-  disk](https://github.com/Novavero-AI/install-nova-nix#the-store-on-another-disk)).
-  `daemon install` refuses a volume mounted there, as it refuses any link on
-  the way to the store.
+- An NTFS volume of the disk can be mounted at `C:\nix`. The store keeps its
+  path, so what you build stays the same as what the binary cache holds. The
+  [installer's
+  README](https://github.com/Novavero-AI/install-nova-nix#the-store-on-another-disk)
+  gives the steps.
 - With the service, `daemon install` takes a store on another drive with
   `--store DIR`.
+
+`nova-nix daemon install` holds the folder a volume is mounted in and the
+volume's root to the same checks and gives both to the service. It leaves out
+System Volume Information, which Windows keeps in every volume's root. It
+refuses:
+
+- a junction at `C:\nix`, since it leads to a directory rather than to a volume
+- a volume mounted anywhere else on the store's path
+
+Every command checks the volume's root as it checks the folder, so a store of
+your own on a mounted volume is refused where another account can change that
+root. The error then says who may own and change the root, since a volume's root
+cannot be moved aside. The volume's permissions protect the store only while
+the disk is attached to this machine.
 
 On Windows Server 2025 a sandboxed build is refused the drive letter of a file
 on some local NVMe disks, such as the `D:` of some Azure machines, and a
