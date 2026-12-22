@@ -491,6 +491,7 @@ static void child_main(const struct plan *plan, const char *const *parameters, i
     /* Last before the exec, as upstream's runChild calls setUser. */
     apply_profile(plan, parameters);
 
+    log_ready();
     sigprocmask(SIG_SETMASK, original_mask, NULL);
     posix_exec(argv, plan->environment);
     status_fail("exec", errno, NO_INDEX);

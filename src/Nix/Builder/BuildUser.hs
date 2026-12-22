@@ -293,7 +293,7 @@ import qualified GHC.Foreign as GHC
 import GHC.IO.Encoding (getFileSystemEncoding)
 import GHC.IO.FD (fdFD)
 import GHC.IO.Handle.FD (handleToFd)
-import Nix.Builder.Log (BuilderEnd (..), childErrorStatus, execFailureOutput, logOutput, openLogPipe, streamBuildLog)
+import Nix.Builder.Log (BuilderEnd (..), ClocksStart (..), childErrorStatus, execFailureOutput, logOutput, openLogPipe, streamBuildLog)
 import Nix.Builder.Protection (NewPrivileges (..), Personality (..), ProtectionStep (..), Protections (..), SyscallFilter (..))
 import Nix.Builder.Sandbox (Network (..), SlotContainment (..), errnoSuffix, protectionFailureMessage, setupContext)
 import System.Directory (createDirectoryIfMissing)
@@ -2127,7 +2127,7 @@ runStarted logger limits start =
                 stop = uninterruptibleMask_ (killGroup *> quietly (void reap))
                 -- The builder's tree holds the only write ends once this
                 -- process closes its own, so the tree's end ends the log.
-                follow = hClose toLog *> streamBuildLog limits killGroup (EndsWithLog ()) fromBuilder logger
+                follow = hClose toLog *> streamBuildLog limits StartWithCopy killGroup (EndsWithLog ()) fromBuilder logger
             logged <- (restore follow <* endGroup logger pid) `onException` stop
             ended <- uninterruptibleMask_ reap
             pure (Right (either BuilderTimedOut (const (BuilderExited (exitOf ended))) logged))

@@ -853,6 +853,7 @@ static int child_main(const struct child_context *context)
         setrlimit(RLIMIT_CORE, &core);
     }
 
+    log_ready();
     sigprocmask(SIG_SETMASK, &context->original_mask, NULL);
     posix_exec(context->argv, plan->environment);
     status_fail("exec", errno, NO_INDEX);

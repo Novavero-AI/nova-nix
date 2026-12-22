@@ -226,8 +226,9 @@ Its build fails with `timed out after N seconds`, as upstream's does, and a
 command exits from it with status 101. A builtin, which runs in nova-nix's own
 process, is not held to either limit.
 
-The clocks start once the builder's process, or the sandbox helper that runs
-it, has started. Any bytes the builder writes to its log start its silence over
+The clocks start once the builder's process has started, or once the sandbox
+helper has set the sandbox up and said so, as upstream's start once its child
+has set it up. Any bytes the builder writes to its log start its silence over
 from the moment they are read, as upstream's worker counts them. So the time a
 slow logger takes to take them counts, and what the builder wrote meanwhile is
 read as output before its silence is looked at again.
@@ -356,8 +357,10 @@ it execs. So a small C program, `nova-nix-sandbox`, does it.
 nova-nix starts the helper with an empty environment, so the dynamic loader
 reads nothing the derivation set, and sends it the build's plan on its standard
 input. The helper reports a step that fails as one record on its standard
-output. It keeps its standard input open as a lifeline: when nova-nix closes
-it, by ending or by dying, the builder is killed.
+output. It writes a line on the build log once the sandbox is set up, just
+before the builder runs, which starts the build's clocks and is not logged. It
+keeps its standard input open as a lifeline: when nova-nix closes it, by ending
+or by dying, the builder is killed.
 
 On Linux it works the other way too. The lifeline there is a Unix socket, on
 which the helper hands nova-nix a pidfd for the builder before the builder

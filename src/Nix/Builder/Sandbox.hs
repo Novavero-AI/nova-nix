@@ -62,7 +62,10 @@
 -- output; on macOS the helper alone writes it, relaying a failed step the
 -- builder's process reports and reporting a failure to watch the build
 -- log, which can come after the builder ran.  The stage names here and in
--- the helper are one list.
+-- the helper are one list.  On standard error, the build log, the helper
+-- writes one line once the builder's sandbox is set up, the last step
+-- before the builder runs ('sandboxReadyLine'), where a build's clocks
+-- start.
 module Nix.Builder.Sandbox
   ( -- * Settings
     SandboxMode (..),
@@ -174,6 +177,7 @@ module Nix.Builder.Sandbox
     errnoSuffix,
     HelperOutcome (..),
     helperOutcome,
+    sandboxReadyLine,
   )
 where
 
@@ -885,7 +889,7 @@ outsideSandboxMessage target = "the sandbox path '" <> TE.decodeUtf8Lenient targ
 -- | The first line of a plan, which names the version of its format and of
 -- the channels around it.  The helper refuses any other.
 planVersionLine :: ByteString
-planVersionLine = "nova-nix-sandbox-plan 8\n"
+planVersionLine = "nova-nix-sandbox-plan 9\n"
 
 -- | A plan as the helper reads it, given its tokens: the version line, a
 -- line holding the length in bytes of the rest, then each token, its
@@ -1690,6 +1694,7 @@ windowsSetupFailureMessage buildDir program record =
     WindowsStageAssign -> win "assigning the builder to the build's job"
     WindowsStageLifeline -> win "starting the sandbox helper's watch on its plan"
     WindowsStageContainer -> win "the builder's token is not of the less privileged container its plan names"
+    WindowsStageReady -> win "writing to the build log"
     WindowsStageResume -> win "starting the builder"
     WindowsStageSurvivors
       | recordErrno record == 0 -> "the build account had a process running after the build" <> process <> ", started outside the build's job, which the sandbox helper ended"
@@ -1836,6 +1841,9 @@ data SetupStage
   | StageSetuid
   | StageChdir
   | StageKeyring
+  | -- | Writing on the build log that the sandbox is set up
+    -- ('sandboxReadyLine').
+    StageReady
   | StageExec
   deriving (Eq, Show, Enum, Bounded)
 
@@ -1916,6 +1924,7 @@ setupStageName stage = case stage of
   StageSetuid -> "setuid"
   StageChdir -> "chdir"
   StageKeyring -> "keyring"
+  StageReady -> "ready"
   StageExec -> "exec"
 
 -- | A step of @nova-nix-sandbox run@ that can fail on Windows, whose
@@ -1985,6 +1994,9 @@ data WindowsStage
     -- privileged AppContainer the plan names, or cannot be read.  The
     -- builder is ended.
     WindowsStageContainer
+  | -- | Writing on the build log that the sandbox is set up
+    -- ('sandboxReadyLine').
+    WindowsStageReady
   | WindowsStageResume
   | -- | Ending the processes running as the slot's account once the build
     -- has ended.  Written for a process that was running, since the
@@ -2025,6 +2037,7 @@ windowsStageName stage = case stage of
   WindowsStageAssign -> "assign"
   WindowsStageLifeline -> "lifeline"
   WindowsStageContainer -> "container"
+  WindowsStageReady -> "ready"
   WindowsStageResume -> "resume"
   WindowsStageSurvivors -> "survivors"
 
@@ -2305,6 +2318,7 @@ setupFailureMessage plan program record =
     StageSetuid -> sys "setuid failed"
     StageChdir -> sys ("changing into '" <> shown hostBuildDir <> "'")
     StageKeyring -> sys "unable to join a new session keyring"
+    StageReady -> sys readyWriteFailure
     StageExec -> sys ("executing '" <> shown program <> "'")
   where
     sys message = message <> errnoSuffix (recordErrno record)
@@ -2364,6 +2378,9 @@ data DarwinStage
   | DarwinStageSetgid
   | DarwinStageSetuid
   | DarwinStageSandbox
+  | -- | Writing on the build log that the sandbox is set up
+    -- ('sandboxReadyLine').
+    DarwinStageReady
   | DarwinStageExec
   deriving (Eq, Show, Enum, Bounded)
 
@@ -2389,6 +2406,7 @@ darwinStageName stage = case stage of
   DarwinStageSetgid -> "setgid"
   DarwinStageSetuid -> "setuid"
   DarwinStageSandbox -> "sandbox"
+  DarwinStageReady -> "ready"
   DarwinStageExec -> "exec"
 
 -- | A failed macOS setup step, as 'setupFailureMessage' reports a Linux
@@ -2427,6 +2445,7 @@ darwinSetupFailureMessage plan program record = case recordStage record of
   DarwinStageSetgid -> setup (sys "setgid failed")
   DarwinStageSetuid -> setup (sys "setuid failed")
   DarwinStageSandbox -> setup "failed to configure sandbox"
+  DarwinStageReady -> setup (sys readyWriteFailure)
   DarwinStageExec -> setup (sys ("executing '" <> TE.decodeUtf8Lenient program <> "'"))
   where
     setup = (setupContext <>)
@@ -2474,6 +2493,20 @@ helperOutcome execStage stageName failureMessage delivered exitCode status = cas
   Right Nothing -> case delivered of
     Left failure -> SetupIncomplete ("the sandbox helper ended before it read its plan: " <> failure)
     Right () -> BuilderRan exitCode
+
+-- | The line the helper writes on the build log once the builder's sandbox
+-- is set up, as the last step before the builder runs, without its line
+-- feed.  A build's clocks start as it is read, as upstream's start once its
+-- child has set the sandbox up and said so on its log, and the line is not
+-- one of the build log's ("Nix.Builder.Log").  The helper writes it as
+-- @READY_LINE@.
+sandboxReadyLine :: ByteString
+sandboxReadyLine = "\STX"
+
+-- | Upstream's words for a write of its ready line that fails, to which
+-- the @errno@ is added.
+readyWriteFailure :: Text
+readyWriteFailure = "write of 2 bytes"
 
 -- | The system's text for an @errno@, as an error that names one gives it.
 errnoDescription :: Int -> Text

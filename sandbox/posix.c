@@ -69,6 +69,21 @@ void backend_write_status(const char *bytes, size_t length)
     }
 }
 
+int backend_write_log(const char *bytes, size_t length)
+{
+    while (length > 0) {
+        ssize_t written = write(STDERR_FILENO, bytes, length);
+        if (written < 0) {
+            if (errno == EINTR)
+                continue;
+            return errno;
+        }
+        bytes += written;
+        length -= (size_t)written;
+    }
+    return 0;
+}
+
 int backend_read_input(char *bytes, size_t length)
 {
     size_t got = 0;

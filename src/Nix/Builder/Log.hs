@@ -26,6 +26,7 @@ module Nix.Builder.Log
 
     -- * Streaming
     openLogPipe,
+    ClocksStart (..),
     BuilderEnd (..),
     streamBuildLog,
     logOutput,
@@ -51,13 +52,14 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Foldable (for_, toList)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.Maybe (isJust)
 import Data.Sequence (Seq, (|>))
 import qualified Data.Sequence as Seq
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import Nix.Builder.LogMessage (BuilderLine (..), classifyBuilderLine)
-import Nix.Builder.Sandbox (errnoDescription)
+import Nix.Builder.Sandbox (errnoDescription, sandboxReadyLine)
 import Nix.Builder.Timeout (BuildTimeouts, Silence (..), TimedOut, Watch (..), releasedSilence, watchBuilder)
 import Nix.Logger (Logger (..), ansiMagenta, ansiNormal, ansiRed, indentedUnder)
 import System.IO (Handle, hClose, hReady)
@@ -241,6 +243,16 @@ closeOnExec end = do
 
 #endif
 
+-- | When the clocks of a builder's limits start.
+data ClocksStart
+  = -- | As the copy of its log starts, once its process has.
+    StartWithCopy
+  | -- | As the copy reads the line that says its sandbox is set up
+    -- ('sandboxReadyLine'), which the sandbox helper writes just before the
+    -- builder runs, and which goes no further.  Until then no limit holds
+    -- it.
+    StartWhenReady
+
 -- | How the copy of a builder's log comes to the builder's end.
 data BuilderEnd a
   = -- | The builder has ended once its log has, and the value given is
@@ -260,18 +272,19 @@ data BuilderEnd a
 -- action given, once it runs past one of the limits given, and answer the
 -- limit it ran past.
 --
--- The clocks start as the copy does, which is once the builder's process,
--- or the sandbox helper that runs it, has started.  A read that holds
--- bytes is output at the moment it returns, and the builder's silence is
--- held from then until the copy has handed on what it read and finds
--- nothing more to read, when it counts from that output
--- ("Nix.Builder.Timeout"), as upstream's worker counts it.  The limits are
--- looked at once more at the moment the log ends, as upstream's worker
--- looks at them as it wakes to the end, and not while the copy hands on
--- the line left pending; a builder awaited by an action is held to them
--- again once that line has been handed on, until the action returns.
--- Upstream reads no more of a builder's log once its limit has passed,
--- and what the copy reads from then on reaches no logger.
+-- The clocks start as the caller says ('ClocksStart'): as the copy does,
+-- once the builder's process has started, or, for a builder the sandbox
+-- helper runs, once the helper has set the sandbox up, as upstream's worker
+-- starts them once its child has.  A read that holds bytes is output at the
+-- moment it returns, and the builder's silence is held from then until the
+-- copy has handed on what it read and finds nothing more to read, when it
+-- counts from that output ("Nix.Builder.Timeout"), as upstream's worker
+-- counts it.  The limits are looked at once more at the moment the log
+-- ends, as upstream's worker looks at them as it wakes to the end, and not
+-- while the copy hands on the line left pending; a builder awaited by an
+-- action is held to them again once that line has been handed on, until the
+-- action returns.  Upstream reads no more of a builder's log once its limit
+-- has passed, and what the copy reads from then on reaches no logger.
 --
 -- The output is read to its end, so the builder never blocks on a full
 -- pipe.  The copy runs on a thread of its own, masked but where it reads,
@@ -292,10 +305,13 @@ data BuilderEnd a
 -- itself, or of the action that awaits the builder, ends the builder and
 -- goes up.  Only once the copy has ended, and the action that awaits the
 -- builder has returned, does this return or an exception go up.
-streamBuildLog :: BuildTimeouts -> IO () -> BuilderEnd a -> Handle -> Logger -> IO (Either TimedOut a)
-streamBuildLog limits endBuilder builderEnd fromBuilder logger = do
-  started <- getMonotonicTimeNSec
-  copy <- Copy <$> newTVarIO False <*> newTVarIO False <*> newTVarIO (SilentSince started) <*> newEmptyTMVarIO <*> newEmptyTMVarIO
+streamBuildLog :: BuildTimeouts -> ClocksStart -> IO () -> BuilderEnd a -> Handle -> Logger -> IO (Either TimedOut a)
+streamBuildLog limits clocksStart endBuilder builderEnd fromBuilder logger = do
+  now <- getMonotonicTimeNSec
+  let started = case clocksStart of
+        StartWithCopy -> Just now
+        StartWhenReady -> Nothing
+  copy <- Copy <$> newTVarIO False <*> newTVarIO False <*> newTVarIO started <*> newTVarIO (SilentSince now) <*> newEmptyTMVarIO <*> newEmptyTMVarIO
   mask $ \restore -> do
     builderEnded <- case builderEnd of
       EndsWithLog value -> pure (pure (Right value))
@@ -319,12 +335,12 @@ streamBuildLog limits endBuilder builderEnd fromBuilder logger = do
             copyFailure copied
             either throwIO (const (pure ())) ended
           pure (Left timedOut)
-        watching awaited = restore (watchClocks limits started (copySilence copy) awaited) `onException` stopNow
-    logEnd <- watching ((Right <$> readTMVar (copyLogEnded copy)) `orElse` (Left <$> copyFailed copy))
+        watching awaited = restore (watchClocks limits (copyStarted copy) (copySilence copy) awaited) `onException` stopNow
+    logEnd <- watching ((Right <$> ((,) <$> readTMVar (copyLogEnded copy) <*> readTVar (copyStarted copy))) `orElse` (Left <$> copyFailed copy))
     case logEnd of
       LimitPassed timedOut -> pastLimit timedOut
       Ended (Left failure) -> failed failure
-      Ended (Right (endedAt, silence)) -> case watchBuilder limits started silence endedAt of
+      Ended (Right ((endedAt, silence), startedAt)) -> case watchStarted limits startedAt silence endedAt of
         PastLimit timedOut -> pastLimit timedOut
         _ ->
           restore (atomically (readTMVar (copyEnded copy))) `onException` stopNow >>= \case
@@ -353,6 +369,8 @@ data Copy = Copy
     copyStopping :: !(TVar Bool),
     -- | Whether the copy is handing lines on.
     copyHanding :: !(TVar Bool),
+    -- | When the clocks started, once they have.
+    copyStarted :: !(TVar (Maybe Word64)),
     copySilence :: !(TVar Silence),
     -- | The moment the log ended, and the builder's silence then.
     copyLogEnded :: !(TMVar (Word64, Silence)),
@@ -376,29 +394,38 @@ data Watched r
   | LimitPassed !TimedOut
 
 -- | Wait for what the transaction given waits for, given the limits, when
--- the builder started and its silence, looking at the limits again each
--- time one could have been reached ('watchBuilder') and each time a held
--- silence is let go.  What has come by the time the limits are looked at
--- ends the wait, as upstream's worker handles what it read before it looks
--- at the clocks.
-watchClocks :: BuildTimeouts -> Word64 -> TVar Silence -> STM r -> IO (Watched r)
-watchClocks limits started silence awaited = go
+-- the clocks started, once they have, and the builder's silence, looking
+-- at the limits again each time one could have been reached
+-- ('watchBuilder'), each time a held silence is let go and as the clocks
+-- start.  What has come by the time the limits are looked at ends the
+-- wait, as upstream's worker handles what it read before it looks at the
+-- clocks.
+watchClocks :: BuildTimeouts -> TVar (Maybe Word64) -> TVar Silence -> STM r -> IO (Watched r)
+watchClocks limits clocks silence awaited = go
   where
     go = do
       now <- getMonotonicTimeNSec
-      (seen, done) <- atomically ((,) <$> readTVar silence <*> ((Just <$> awaited) `orElse` pure Nothing))
+      (started, seen, done) <- atomically ((,,) <$> readTVar clocks <*> readTVar silence <*> ((Just <$> awaited) `orElse` pure Nothing))
       let letGo = case seen of
             SilenceHeld _ ->
               readTVar silence >>= \case
                 SilenceHeld _ -> retry
                 SilentSince _ -> pure ()
             SilentSince _ -> retry
-          waited = atomically ((Just <$> awaited) `orElse` (Nothing <$ letGo))
-      case (done, watchBuilder limits started seen now) of
+          starting = case started of
+            Nothing -> readTVar clocks >>= check . isJust
+            Just _ -> retry
+          waited = atomically ((Just <$> awaited) `orElse` (Nothing <$ (letGo `orElse` starting)))
+      case (done, watchStarted limits started seen now) of
         (Just result, _) -> pure (Ended result)
         (Nothing, PastLimit timedOut) -> pure (LimitPassed timedOut)
         (Nothing, Unlimited) -> waited >>= maybe go (pure . Ended)
         (Nothing, WithinUntil deadline) -> timeout (microsUntil now deadline) waited >>= maybe go (maybe go (pure . Ended))
+
+-- | What the limits make of a builder ('watchBuilder'), given when its
+-- clocks started, if they have: none holds one whose clocks have not.
+watchStarted :: BuildTimeouts -> Maybe Word64 -> Silence -> Word64 -> Watch
+watchStarted limits started silence now = maybe Unlimited (\at -> watchBuilder limits at silence now) started
 
 -- | Wait until the copy hands no lines on.
 handedOn :: Copy -> STM ()
@@ -437,11 +464,13 @@ microsUntil now later = fromInteger (min (toInteger (maxBound :: Int)) (negate (
 -- | Copy a builder's log, read through the first action given, to the
 -- logger.  Each read that holds bytes is the builder's output, whose
 -- silence is held while the copy hands on the lines it completes and let
--- go once the second action finds nothing more to read.  At the log's end
--- the moment and the silence are given to the watcher, before the line
--- left pending is handed on.  Once the builder is being stopped, what is
--- read is drained and goes no further, and no line is started; a
--- t'HandingStopped' thrown to the copy cuts the lines being handed on.
+-- go once the second action finds nothing more to read.  Until the clocks
+-- have started, the read that completes 'sandboxReadyLine' starts them, and
+-- the line goes no further.  At the log's end the moment and the silence
+-- are given to the watcher, before the line left pending is handed on.
+-- Once the builder is being stopped, what is read is drained and goes no
+-- further, and no line is started; a t'HandingStopped' thrown to the copy
+-- cuts the lines being handed on.
 copyBuildLog :: IO BS.ByteString -> IO Bool -> Copy -> Logger -> IO ()
 copyBuildLog readChunk moreWaiting copy logger = go emptyPendingLine
   where
@@ -454,14 +483,19 @@ copyBuildLog readChunk moreWaiting copy logger = go emptyPendingLine
             modifyTVar' (copySilence copy) releasedSilence
             silence <- readTVar (copySilence copy)
             putTMVar (copyLogEnded copy) (now, silence)
-          when handing (handOn (toList (endBuildLog pending)))
+          for_ handing $ \() -> handOn (toList (endBuildLog pending))
         else do
-          handing <- atomically (unlessStopping (writeTVar (copySilence copy) (SilenceHeld now)))
-          if not handing
-            then go pending
-            else do
-              let (complete, rest) = feedBuildLog pending chunk
-              handOn complete
+          let (complete, rest) = feedBuildLog pending chunk
+          handing <- atomically $ unlessStopping $ do
+            writeTVar (copySilence copy) (SilenceHeld now)
+            started <- readTVar (copyStarted copy)
+            case (started, break (== sandboxReadyLine) complete) of
+              (Nothing, (before, _ : after)) -> before <> after <$ writeTVar (copyStarted copy) (Just now)
+              _ -> pure complete
+          case handing of
+            Nothing -> go pending
+            Just handed -> do
+              handOn handed
               waiting <- moreWaiting
               atomically $ do
                 writeTVar (copyHanding copy) False
@@ -471,8 +505,7 @@ copyBuildLog readChunk moreWaiting copy logger = go emptyPendingLine
     -- being stopped.
     unlessStopping start = do
       stopped <- readTVar (copyStopping copy)
-      unless stopped (writeTVar (copyHanding copy) True *> start)
-      pure (not stopped)
+      if stopped then pure Nothing else Just <$> (writeTVar (copyHanding copy) True *> start)
     readUncut = readChunk `catch` \HandingStopped -> readUncut
     handOn complete = for_ complete (deliverLine logger) `catch` \HandingStopped -> pure ()
 

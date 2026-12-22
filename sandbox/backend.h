@@ -45,6 +45,12 @@ void status_report(const char *stage, int error, long index);
 /* Report a failure and end the process that saw it. */
 void status_fail(const char *stage, int error, long index) NO_RETURN;
 
+/* Write on the build log that the builder's sandbox is set up, as the last
+ * step before the builder runs, so that its clocks start there, as
+ * upstream's start once its child has set the sandbox up; a write that
+ * fails is reported, and ends the process that saw it. */
+void log_ready(void);
+
 /* ------------------------------------------------------------------------
  * A backend, for the core
  * ------------------------------------------------------------------------ */
@@ -78,6 +84,11 @@ int backend_read_input(char *bytes, size_t length);
 /* Write the LENGTH bytes at BYTES on the status channel, as far as it
  * takes them: standard output, unless backend_prepare_run moved it. */
 void backend_write_status(const char *bytes, size_t length);
+
+/* Write the LENGTH bytes at BYTES on the build log, standard error.
+ * Answers 0, or the error code of the write that failed, an errno value or
+ * on Windows a Win32 error. */
+int backend_write_log(const char *bytes, size_t length);
 
 /* Run the program ARGV[0] names with the arguments ARGV and the plan's
  * environment, in the sandbox PLAN describes, the program's own first
