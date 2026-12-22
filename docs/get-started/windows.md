@@ -93,4 +93,5 @@ that is gone. This removes the link alone:
 - [The command-line reference](https://novavero.ai/docs/nova-nix/cli): every
   command and flag.
 - [install-nova-nix](https://github.com/Novavero-AI/install-nova-nix#readme):
-  other versions, upgrades, and installing in GitHub Actions.
+  installing for every user of a machine, other versions, upgrades, and
+  GitHub Actions.

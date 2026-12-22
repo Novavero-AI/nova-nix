@@ -73,13 +73,12 @@ says what each release changed.
 
 ## Status
 
-nova-nix is experimental. Flakes and `nix-shell` are not implemented. On
-Windows a build is sandboxed only by a process that can start a process as
-another account, as the service can: it runs a build in a container, and in
-none with `sandbox = false`, with `relaxed` for a fixed-output build or one
-that sets `__noChroot` from a client the daemon trusts, or with a trusted
-client's `--no-sandbox`. On macOS a build is sandboxed only with
-`sandbox = true`.
+nova-nix is experimental. Flakes and `nix-shell` are not implemented. Builds
+are sandboxed by default on Linux, and on Windows where nova-nix's service runs
+them, which an
+[install for every user](https://github.com/Novavero-AI/install-nova-nix/blob/main/docs/guides/multi-user.md#on-windows)
+sets up. A build on Windows without the service runs as you, with no sandbox,
+and on macOS a build is sandboxed only with `sandbox = true`.
 [nova-nix and upstream Nix](https://github.com/Novavero-AI/nova-nix/blob/main/docs/concepts/upstream-differences.md)
 lists what else is not implemented.
 

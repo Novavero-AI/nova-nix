@@ -105,4 +105,5 @@ $ rm result
 - [nova-nix and upstream Nix](../concepts/upstream-differences.md): what
   nova-nix matches and where it differs.
 - [install-nova-nix](https://github.com/Novavero-AI/install-nova-nix#readme):
-  other versions, upgrades, and installing in GitHub Actions.
+  installing for every user of a machine, other versions, upgrades, and
+  GitHub Actions.
