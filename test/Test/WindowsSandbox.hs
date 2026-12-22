@@ -89,7 +89,6 @@ import GHC.IO.Handle (hDuplicateTo)
 import qualified Nix.Builder as Builder
 import qualified Nix.Builder.BuildDir as BuildDir
 import qualified Nix.Builder.BuildUser as BuildUser
-import Nix.Builder.Devices (DevicesRun (..), Ports (..), ensureDevicesWith, grantDevices, systemPorts)
 import Nix.Builder.LogonSession (LogonSession (..), logonSessionEndSeconds, sessionText)
 import Nix.Builder.Quarantine (quarantineFileName, slotSetAside)
 import qualified Nix.Builder.Sandbox as Sandbox
@@ -131,7 +130,7 @@ import qualified System.Info as SI
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (processWaitMicros, sandboxHelperVar, startWaitMicros, waitUntil, waitUntilWithin)
-import Test.Devices (failureText, testDevicesElevatedIO, withDeviceAccess)
+import Test.Devices (testDevicesElevatedIO, withDeviceAccess)
 import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, giveSlotsBack, mkTestBuildDrv, runTest, runTestM, testDrvPath, testLogger, textLogger)
 import Text.Read (readMaybe)
 
@@ -1563,25 +1562,8 @@ runCommand fixture slot = runCommandHanding fixture slot (duplicating (slotToken
 -- | 'runCommand' with the token reaching the helper as given.
 runCommandHanding :: Fixture -> Slot -> Handover -> (Sandbox.WindowsPlan -> Sandbox.WindowsPlan) -> [String] -> IO Run
 runCommandHanding fixture slot handover change command = do
-  when (isJust (slotContainer slot)) (ensureContainerDevices fixture)
   (run, logBytes) <- capturingBuildLog (\logger -> Spawn.runHelperWith logger noTimeouts (fxHelper fixture) (planHanded fixture slot handover change command) (slotBuildDir slot) command)
   pure (Run (Spawn.hrExit run) (Spawn.hrStatus run) logBytes)
-
--- | Make sure a container can open the devices, as the service does before
--- each build in one: where a list lacks the access, the administrator's run
--- is asked to give it, in place of the service @nova-nix-devices@.  The
--- lists are the machine's, and one can lose the access while the checks
--- run.  Each loss is noted, and so is an access that could not be given,
--- which the checks that open the devices then fail for.
-ensureContainerDevices :: Fixture -> IO ()
-ensureContainerDevices fixture = ensureDevicesWith ports >>= either (note . T.unpack) pure
-  where
-    ports = systemPorts {portRunService = grant}
-    grant = do
-      lacking <- portLacking systemPorts
-      note ("the devices' lists no longer grant a container the access, which is given again: " <> show lacking)
-      maybe (DevicesRan 0 0) DevicesNotRun <$> askAdministrator fixture GrantDevices
-    note = putStrLn . ("  NOTE  " <>)
 
 -- | Run an action with a logger that keeps each build line it is given,
 -- and answer what the action answers with the build log those lines make,
@@ -2681,10 +2663,9 @@ withSmbShare tag use = do
       use ""
 
 -- | What the service asks of the administrator's run, which alone may
--- change the filtering engine and the devices' access lists: the rule's
--- parts taken out of the engine, and put back, and a container given the
--- access to the devices.
-data AdministratorRequest = WithdrawRule | RestoreRule | GrantDevices
+-- change the filtering engine: the rule's parts taken out of it, and put
+-- back.
+data RuleRequest = WithdrawRule | RestoreRule
   deriving (Eq, Show, Read)
 
 -- | The files a request and its answer are written in, in the checks'
@@ -2711,8 +2692,7 @@ requestAnswerMicros = 5 * 60 * 1000000
 -- after the other and each once, for as long as this runs: take the rule's
 -- parts out of the engine, where it asks, and add those it lacks, readable
 -- by the account with the second SID, which is the service's, where it
--- asks for them back, and give a container the access to the devices, where
--- it asks for that.  What failed is the answer.
+-- asks for them back.  What failed is the answer.
 answerRequests :: FilePath -> Sid -> Sid -> IO ()
 answerRequests root group reader = go Set.empty
   where
@@ -2731,11 +2711,10 @@ answerRequests root group reader = go Set.empty
       RestoreRule -> do
         principals <- afdPrincipals >>= either (ioError . userError . T.unpack) pure
         void (addRule group (ruleAddition principals emptyRule) reader)
-      GrantDevices -> grantDevices >>= either (ioError . userError . failureText) pure
 
--- | Ask the administrator's run for a change only it may make, and wait for
--- its answer: 'Nothing' where it was done, or why it was not.
-askAdministrator :: Fixture -> AdministratorRequest -> IO (Maybe Text)
+-- | Ask the administrator's run to change the filtering engine, and wait
+-- for its answer: 'Nothing' where it was done, or why it was not.
+askAdministrator :: Fixture -> RuleRequest -> IO (Maybe Text)
 askAdministrator fixture request = do
   number <- nextRun fixture
   let answer = fxRoot fixture </> answerFileName number
