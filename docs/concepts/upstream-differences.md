@@ -17,9 +17,8 @@ held to it in five places:
   output paths upstream Nix computes. A path's hash covers the hashes of the
   derivation's inputs, so one matching derivation path vouches for a whole
   closure. Paths are hashed as `/nix/store/...` wherever the store is, so a
-  derivation has the same paths on every platform, except that on Windows a
-  source tree copied from outside the store has a different path when it
-  holds executable files.
+  derivation has the same paths on every platform. [Windows](#windows) has two
+  exceptions.
 - **The binary cache format.** nova-nix reads the narinfo and NAR files a
   cache serves, and their signatures, so on Linux and macOS it downloads what
   cache.nixos.org has built. `push` writes a directory cache that upstream Nix
@@ -27,17 +26,18 @@ held to it in five places:
 - **The daemon protocol.** `nova-nix daemon` serves clients that speak
   upstream Nix's worker protocol, and a nova-nix command can go through a
   daemon of upstream's.
-- **What you see.** `eval` prints a value as `nix-instantiate --eval` does,
-  `derivation show` prints the JSON that `nix derivation show` prints, a
-  profile keeps its generations as `nix profile` does, a failed build exits
-  with status 100, 101, 102 or 104 as upstream's worker gives, and settings
-  come from `nix.conf` and `NIX_CONFIG`. nova-nix uses upstream's wording for
-  the errors and warnings it shares.
+- **What you see.** `eval` prints a value as `nix-instantiate --eval` does, and
+  `derivation show` prints the JSON that `nix derivation show` prints. A
+  profile keeps its generations as `nix profile` does. A failed build exits
+  with status 100, 101, 102 or 104 as upstream's worker gives. Settings come
+  from `nix.conf` and `NIX_CONFIG`. nova-nix uses upstream's wording for the
+  errors and warnings it shares.
 
 Upstream's releases do not always agree. Where they differ, nova-nix follows
-the newest of the releases the parity jobs pin, in behaviour and in messages,
-but for a few cases that still follow an older one, such as the quotes around
-the path in some build refusals.
+the newest of the releases the parity jobs pin, in behaviour and in messages. A
+few cases still follow an older one, such as the quotes around the path in some
+build refusals.
+
 For example, `"${./link}"` copies a symlink into the store as the link from
 2.34.9, where 2.24.9 copied what the link points to, and nova-nix copies the
 link. The [changelog](../../CHANGELOG.md) says where behaviour differs from
@@ -52,22 +52,29 @@ has both programs evaluate the same pinned nixpkgs tree. It runs three
 pairings of a Nix release and a nixpkgs tree: the oldest held, the 26.05
 channel, and the newest of both.
 
-Its main check is [`drvpath-cases.txt`](../../.github/parity/drvpath-cases.txt),
-a list of packages from the pinned trees, a NixOS system, cross-compiled
-packages and macOS packages. Each case fails unless nova-nix's derivation path
-equals upstream's byte for byte.
-[`eval-cases.sh`](../../.github/parity/eval-cases.sh) runs in every pairing
-whose nova-nix build succeeded, whether or not those cases passed. It runs
-smaller expressions through both programs, and a difference fails the
-pairing on its own and names the expression. Other steps compare the
-lines `instantiate` prints, the JSON `derivation show` prints, the derivation
-graph of the nova-pkgs package set, a profile's generations, the build
-environment `print-dev-env` captures and `develop` enters, the store paths
-`store add` and `store add-fixed` add files at, and a cache that `push` writes,
-which upstream Nix must download from under the key that signed it and refuse
-under another. The workflow does not build nova-nix's sandbox helper,
-so nova-nix builds these cases with no sandbox, where upstream builds in its
-own.
+Its main check is
+[`drvpath-cases.txt`](../../.github/parity/drvpath-cases.txt), a list of
+packages from the pinned trees, a NixOS system, cross-compiled packages and
+macOS packages. Each case fails unless nova-nix's derivation path equals
+upstream's byte for byte.
+
+[`eval-cases.sh`](../../.github/parity/eval-cases.sh) runs smaller expressions
+through both programs, and a difference fails the pairing on its own and names
+the expression. It runs in every pairing whose nova-nix build succeeded,
+whether or not the derivation path cases passed.
+
+Other steps compare:
+
+- the lines `instantiate` prints and the JSON `derivation show` prints
+- the derivation graph of the nova-pkgs package set
+- a profile's generations
+- the build environment `print-dev-env` captures and `develop` enters
+- the store paths `store add` and `store add-fixed` add files at
+- a cache that `push` writes, which upstream Nix must download from under the
+  key that signed it and refuse under another
+
+The workflow does not build nova-nix's sandbox helper, so nova-nix builds these
+cases with no sandbox, where upstream builds in its own.
 
 The [scoreboard](../../.github/workflows/scoreboard.yml) measures the same
 agreement over all of nixpkgs. It walks each pinned tree with both programs and
@@ -78,8 +85,8 @@ run's summary holds its counts, on
 [the workflow's page](https://github.com/Novavero-AI/nova-nix/actions/workflows/scoreboard.yml).
 
 Not every check runs upstream's program. The test suite reads upstream's own
-worker-protocol test data, and on Linux a CI job downloads GNU Hello's inputs
-from cache.nixos.org, builds Hello again in nova-nix's sandbox and compares the
+worker-protocol test data. On Linux a CI job downloads GNU Hello's inputs from
+cache.nixos.org, builds Hello again in nova-nix's sandbox and compares the
 result with the cache's own output byte for byte.
 
 ## Where nova-nix differs
@@ -114,45 +121,54 @@ command and flag.
 
 Upstream Nix keeps its database in `/nix/var/nix/db`, outside the store.
 nova-nix keeps its own in `.nova-nix/` inside the store directory, with
-upstream's tables, so a store is one self-contained directory. It has no rows
-for the paths upstream Nix registers and would take them for debris. So in a
-store directory that upstream Nix's database also manages, such as `/nix/store`
-where upstream Nix is installed, a command that would add, replace or delete a
-path refuses before it writes anything, and so does `store optimise`, which
-would optimise none of upstream's paths.
+upstream's tables, so a store is one self-contained directory.
+
+That database has no rows for the paths upstream Nix registers, and nova-nix
+would take them for debris. So in a store directory that upstream Nix's
+database also manages, such as `/nix/store` where upstream Nix is installed, a
+command that would add, replace or delete a path refuses before it writes
+anything. So does `store optimise`, which would optimise none of upstream's
+paths.
 
 One process collects a store. Upstream's root can collect directly while its
-daemon runs, but `nova-nix daemon` holds the store's `daemon.lock` while it
-runs, and a `store gc` or `store delete` that opens the store directly beside it
-is refused, in words that say to run it with `--store daemon`.
+daemon runs. `nova-nix daemon` holds the store's `daemon.lock` while it runs,
+and a `store gc` or `store delete` that opens the store directly beside it is
+refused, in words that say to run it with `--store daemon`.
 
-`store delete` deletes the paths it names as `nix-store --delete` does, and
-takes names that upstream's does not: an entry of the store whose name is no
-store path's, such as the debris an interrupted operation leaves, is deleted
-too, where the store holds one of that name. It takes names and not links, so
-a link to a store path, such as `result`, is not followed to the path, as
-upstream's is: name the path the link points to. It refuses a path a root
-keeps, or that a path not named references, with upstream's sentence,
-`Cannot delete path 'PATH' since it is still alive.`, and then says why in its
-own words: for a path a root keeps it names `nova-nix store gc --print-roots`,
-and for one a path not named references it names that path. Upstream names
-`nix-store --query --roots` and `nix-store --query --referrers` instead, which
-nova-nix does not have. Through `nova-nix daemon` the refusal is upstream's,
-whole, as its client may be upstream's.
+`store delete` deletes the paths it names as `nix-store --delete` does, with
+these differences:
 
-A collection through `nova-nix daemon` waits for the writes in flight to end and
-holds new writes while it runs, where upstream's collector runs beside them. So
-does a request for a path's NAR or a derivation's outputs, which holds a store
-file open while it reads. Other reads may see a path that a running collection
-then deletes, as upstream's may. The collection also runs only while no other
-process has the store open, asking again every five seconds until none has,
-where upstream's runs whatever other processes hold; it stops asking once its
-client has gone.
+- It also takes the name of an entry of the store that is no store path's, such
+  as the debris an interrupted operation leaves, and deletes it where the store
+  holds one of that name.
+- It takes names and not links. A link to a store path, such as `result`, is
+  not followed to the path, as upstream's is: name the path the link points to.
+- It refuses a path a root keeps, or that a path not named references, with
+  upstream's sentence, `Cannot delete path 'PATH' since it is still alive.`,
+  and then says why in its own words. For a path a root keeps it names
+  `nova-nix store gc --print-roots`, and for the other it names the path that
+  references it. Upstream names `nix-store --query --roots` and
+  `nix-store --query --referrers` instead, which nova-nix does not have.
+
+Through `nova-nix daemon` the refusal is upstream's, whole, as its client may
+be upstream's.
+
+A collection through `nova-nix daemon` waits where upstream's does not ([When a
+collection runs](../architecture/store-and-builds.md#when-a-collection-runs)):
+
+- It waits for the writes in flight to end and holds new writes while it runs,
+  where upstream's collector runs beside them. It treats a request for a path's
+  NAR or a derivation's outputs, which holds a store file open while it reads,
+  in the same way. Other reads may see a path that a running collection then
+  deletes, as upstream's may.
+- It runs only while no other process has the store open, asking again every
+  five seconds until none has, where upstream's runs whatever other processes
+  hold. It stops asking once its client has gone.
 
 Give nova-nix a store of its own with `--store`, or go through upstream's
 daemon, which owns that store. A store in another directory has the same store
-paths, but a build there can write that directory into its output, and then
-the output's bytes differ from upstream's at the same path. A program from
+paths, but a build there can write that directory into its output. The output's
+bytes then differ from upstream's at the same path. A program from
 cache.nixos.org keeps `/nix/store` inside it and finds its libraries only in a
 store there. The [store reference](../reference/store.md) has the details.
 
@@ -169,9 +185,9 @@ for a feature the machine lacks, such as `kvm`, where upstream refuses it.
 
 A build of an output that is already valid, as `--check` and the build of a
 derivation's missing outputs make, writes that output at a stand-in path of the
-same length, and nova-nix then rewrites the path's hash in what the builder
-wrote. Upstream does so only outside its Linux sandbox. An output that holds its
-own path where the rewrite does not see it, as in compressed data, then differs
+same length. nova-nix then rewrites the path's hash in what the builder wrote.
+Upstream does so only outside its Linux sandbox. An output that holds its own
+path where the rewrite does not see it, as in compressed data, then differs
 from the valid one, and `--check` reports it.
 
 A builder on Linux and macOS writes its log to a pipe, where upstream gives it a
@@ -182,12 +198,13 @@ nova-nix prints a line of its own for each derivation it is done with,
 `[build]`, `[subst]`, `[cached]` or `[check]` and the derivation's name.
 
 A builtin builder, such as `builtin:fetchurl`, runs in nova-nix's own process,
-where upstream runs it in a child process as it runs a program. `timeout` and
-`max-silent-time` stop a builder that is a program, and not a builtin, which
-upstream stops as it stops a program. Their clocks start once a builder's
-process has started, or for a sandboxed build the sandbox helper's, so the
-helper's setup of the sandbox counts; upstream's start once its child has set
-the sandbox up.
+where upstream runs it in a child process as it runs a program. So `timeout`
+and `max-silent-time` stop a builder that is a program, and not a builtin,
+which upstream stops as it stops a program.
+
+The clocks of the two settings start once a builder's process has started, or
+for a sandboxed build the sandbox helper's, so the helper's setup of the
+sandbox counts. Upstream's start once its child has set the sandbox up.
 
 ### Linux builds
 
@@ -197,21 +214,39 @@ own; a nova-nix build can run as you, whose keyrings hold your keys.
 `filter-syscalls = false` turns the whole filter off.
 
 `pasta-path` gives a sandboxed fixed-output build a network namespace of its
-own, which the `pasta` program it names connects to the host's network. It is
-empty by default, as upstream's releases have no such setting; their
+own, which the `pasta` program it names connects to the host's network ([The
+network of a fixed-output
+build](../architecture/store-and-builds.md#the-network-of-a-fixed-output-build)).
+It is empty by default, as upstream's releases have no such setting. Their
 fixed-output builds share the host's network namespace, as nova-nix's do with
-`pasta-path` empty. Lix has the setting and turns it on, setting it to the
-`pasta` it is packaged with, as upstream's proposal in review does. nova-nix
-ends `pasta` by ending a process `pasta` watches, and kills it only where it
-has not ended five seconds later, where Lix kills it at once, since an
-AppArmor profile that confines `pasta` may refuse the helper the signal.
+`pasta-path` empty.
+
+Lix has the setting and turns it on, setting it to the `pasta` it is packaged
+with, as upstream's proposal in review does. nova-nix ends `pasta` by ending a
+process `pasta` watches, and kills it only where it has not ended five seconds
+later, since an AppArmor profile that confines `pasta` may refuse the helper
+the signal. Lix kills it at once.
 
 ### Windows
 
 The parity jobs run on Linux, so on Windows nova-nix's own choices are the
-behaviour. A derivation has the paths it has everywhere else, with two
-exceptions noted below.
-[Windows](../architecture/windows.md) describes each one.
+behaviour. [Windows](../architecture/windows.md) describes each one. A
+derivation has the paths it has everywhere else, with two exceptions:
+
+- Nix source reads its line endings, CRLF and a bare CR, as LF. An expression
+  saved with Windows line endings evaluates as its LF copy does, where on other
+  systems an indented string keeps each CR.
+- A source tree copied from outside the store that holds executable files has a
+  different path than on Linux, since Windows reads each file nova-nix did not
+  write as not executable.
+
+The evaluator and the hashing of store paths are otherwise the same code on
+every platform, so the Linux checks cover what they compute. CI also builds and
+tests nova-nix on Windows, and runs nova-pkgs' own checks with it before a
+change lands ([How Windows is
+checked](../architecture/windows.md#how-windows-is-checked)).
+
+#### Paths, links and settings
 
 - The store is `C:\nix\store`. Paths are hashed as `/nix/store/...`, and the
   `C:\nix\store` spelling appears only where a path meets the machine.
@@ -227,6 +262,9 @@ exceptions noted below.
   scheme or `flake:`.
 - `nix.conf` is `%ProgramData%\nix\nix.conf` and `%APPDATA%\nix\nix.conf`, and
   the daemon listens on the named pipe `\\.\pipe\nova-nix-daemon`.
+
+#### Builds on Windows
+
 - The service `nova-nix daemon install` registers runs a builder as a build
   account, as upstream's root runs one as a build user, and sandboxes it by
   default in a container of its own. A nova-nix you run yourself runs a builder
@@ -236,23 +274,29 @@ exceptions noted below.
   on a path its derivation does not name, and succeed only where that path
   happens to be in the store.
 - A socket of a build that is not fixed-output cannot bind, connect, accept or
-  receive on Windows, loopback included, where the service builds as a build
-  account. Upstream's sandbox gives it a loopback of its own, which its
-  processes can use to reach each other; a filter on a build account cannot
-  tell that from the machine's loopback, so the filters that stop the sockets
-  stop all of it. A sandboxed build cannot resolve a name either. For one that
-  is not sandboxed the system still resolves names, which carries data both
-  ways. [The Windows
-  sandbox](../architecture/windows-sandbox.md#the-network-rule) describes the
-  filters.
-- On Windows the network follows the derivation's kind alone: a fixed-output
-  build runs as a build account of the group `nixfod`, which is not filtered,
-  and its container, where it runs in one, holds `internetClient`; any other
-  build runs as one of `nixbld`, which is filtered, and its container holds
-  no network capability. Upstream gives the network to a build under
-  `sandbox = false`, to one relaxed with `__noChroot` and to an `__impure`
-  one as well, which on Windows get none. The difference fails closed: no
-  build is given a network that upstream withholds.
+  receive, loopback included, where the service builds as a build account.
+  Upstream's sandbox gives it a loopback of its own, which its processes can
+  use to reach each other. A filter on a build account cannot tell that from
+  the machine's loopback, so the filters that stop the sockets stop all of it
+  ([The network rule](../architecture/windows-sandbox.md#the-network-rule)).
+- A sandboxed build that is not fixed-output cannot resolve a name either. For
+  one that is not sandboxed the system still resolves names, which carries data
+  both ways.
+
+On Windows the network follows the derivation's kind alone:
+
+| Build | Its build account | Its container, where it runs in one |
+| --- | --- | --- |
+| Fixed-output | is of the group `nixfod`, which is not filtered | holds `internetClient` |
+| Any other | is of the group `nixbld`, which is filtered | holds no network capability |
+
+Upstream also gives the network to a build under `sandbox = false`, to one
+relaxed with `__noChroot` and to an `__impure` one, which on Windows get none.
+The difference fails closed: no build is given a network that upstream
+withholds.
+
+#### The daemon on Windows
+
 - A daemon on Windows ignores a client's `build-users-group`, trusted or not,
   and warns of it. Upstream's daemon applies a trusted client's, which would
   let a client change who builds.
@@ -264,105 +308,105 @@ exceptions noted below.
   [command-line reference](https://novavero.ai/docs/nova-nix/cli) says what such
   a client is served.
 - A Windows service that holds the privileges that start a process as another
-  account runs no program for any client, one it trusts included, where its
-  own configuration sets `build-users-group` to nothing, and says it builds
-  only as build accounts. Upstream's daemon, run as root with the setting
-  empty, builds as root. A builder of the service's own account could take
-  from its token a privilege that starts a process as any account. [Who builds
-  as a slot](../architecture/windows-sandbox.md#who-builds-as-a-slot) says what
-  a service whose token lacks one of the two privileges does.
+  account runs no program for any client, one it trusts included, where its own
+  configuration sets `build-users-group` to nothing. It says it builds only as
+  build accounts. Upstream's daemon, run as root with the setting empty, builds
+  as root.
 
-The evaluator and the hashing of store paths are the same code on every
-platform, so the Linux checks cover what they compute. There are two
-exceptions. One is that on Windows Nix source reads its line endings, CRLF and
-a bare CR, as LF, so an expression saved with Windows line endings evaluates as
-its LF copy does, where on other systems an indented string keeps each CR. The
-other is a source tree copied from outside the store that holds executable
-files: Windows reads each file nova-nix did not write as not executable, so the
-tree has a different path than on Linux. CI also builds and tests nova-nix on
-Windows, and runs nova-pkgs' own checks with it before a change lands: the
-chain from its seed to `kaem` on x64 and ARM64 Windows, and GNU Hello on x64,
-which passes without building Hello when the cache lacks a rung a change
-altered.
+A builder of the service's own account could take from its token a privilege
+that starts a process as any account. [Who builds as a
+slot](../architecture/windows-sandbox.md#who-builds-as-a-slot) says what a
+service whose token lacks one of the two privileges does.
 
 ### Fetching a Git work tree
 
 `builtins.fetchGit` of a local repository named with neither a ref nor a
-revision reads its work tree, and tells whether the tree is dirty as
-upstream's git library does, but from the content of every tracked file.
-Upstream first trusts the stat data git's index keeps: a file whose stat
-matches is unchanged without being read, and a file whose size differs is
-changed without being read. So the two can differ:
+revision reads its work tree. It tells whether the tree is dirty as upstream's
+git library does, but from the content of every tracked file. Upstream first
+trusts the stat data git's index keeps: a file whose stat matches is unchanged
+without being read, and a file whose size differs is changed without being
+read. So the two can differ:
 
-- A checkout whose stored blobs differ from its files in a way git's own
-  conversions do not undo, though the index's stat data matches the files,
-  is dirty in nova-nix and clean upstream: a Git LFS or git-crypt checkout,
-  or one whose `.gitattributes` gained `* text eol=lf` without the files
-  being renormalised. nova-nix gives it a `rev` of zeros, the dirty warning
-  and a `revCount` of 0, where upstream gives HEAD's revision and count.
-- A file whose content changed while its stat did not is dirty in nova-nix
-  and clean upstream. A file whose size changed while the content git
-  stores did not, such as one whose line endings alone were rewritten, is
-  clean in nova-nix and dirty upstream.
-- Where `core.eol` is a value upstream's git library cannot read (any but
-  `lf`, `crlf`, `native` or a false one, all of which git takes), the
-  library converts every CRLF of a file it hashes, whatever the attributes
-  say, and where `core.safecrlf` is also true it refuses a file that is not
-  empty and holds an LF no CR comes before, failing the fetch. nova-nix
-  applies both to every tracked file whose content decides, and upstream
-  only to a file whose stat it cannot trust. So under both settings
-  nova-nix fails the fetch over any tracked file that is not empty and
-  holds an LF no CR comes before, where upstream fetches a tree whose every
-  stat matches; the two agree on a tree whose every file's stat has
-  changed. Where
-  several files are refused, nova-nix names the first in the order git
-  lists the index, by bytes, and upstream the first it hashes, in an order
-  that ignores case where `core.ignorecase` is true, as git sets it by
-  default on macOS and Windows. Rarely the reverse holds: a file the index
-  records with a size of 0 that is not empty is hashed upstream even when
-  its executable bit changed, and so refused there, where nova-nix takes
-  the changed bit for a change without reading the file.
+| Work tree | nova-nix | Upstream |
+| --- | --- | --- |
+| Its stored blobs differ from its files in a way git's own conversions do not undo, though the index's stat data matches the files: a Git LFS or git-crypt checkout, or one whose `.gitattributes` gained `* text eol=lf` without the files being renormalised | dirty | clean |
+| A file's content changed while its stat did not | dirty | clean |
+| A file's size changed while the content git stores did not, as where its line endings alone were rewritten | clean | dirty |
+
+In the first case nova-nix gives a `rev` of zeros, the dirty warning and a
+`revCount` of 0, where upstream gives HEAD's revision and count.
+
+nova-nix does not read the `allow-dirty` and `warn-dirty` settings, so it
+always fetches a dirty tree and warns of it, as their defaults have it. Two
+fetches of one input in an evaluation read the tree and warn twice, where
+upstream answers the second from what it fetched first.
+
+#### Git's own settings
+
+`core.eol` can hold a value upstream's git library cannot read: any but `lf`,
+`crlf`, `native` or a false one, all of which git takes. The library then
+converts every CRLF of a file it hashes, whatever the attributes say. Where
+`core.safecrlf` is also true, it refuses a file that is not empty and holds an
+LF no CR comes before, failing the fetch.
+
+nova-nix applies both to every tracked file whose content decides, and upstream
+only to a file whose stat it cannot trust. So under both settings the two
+differ:
+
+- nova-nix fails the fetch over any tracked file that is not empty and holds an
+  LF no CR comes before, where upstream fetches a tree whose every stat
+  matches. The two agree on a tree whose every file's stat has changed.
+- Where several files are refused, nova-nix names the first in the order git
+  lists the index, by bytes. Upstream names the first it hashes, in an order
+  that ignores case where `core.ignorecase` is true, as git sets it by default
+  on macOS and Windows.
+- Rarely the reverse holds. A file the index records with a size of 0 that is
+  not empty is hashed upstream even when its executable bit changed, and so
+  refused there. nova-nix takes the changed bit for a change without reading
+  the file.
+
+nova-nix asks git for HEAD and the index, and git refuses any core setting it
+reads as a Boolean whose value is no Boolean, even where a later value of the
+setting overrides it. `core.autocrlf`, `core.filemode`, `core.symlinks`,
+`core.safecrlf`, `core.trustctime` and `core.ignorecase` are such settings. The
+fetch then fails with git's refusal, where upstream reads the tree with its git
+library.
+
+#### Submodules and the stored tree
+
+A work tree fetched with `submodules = true` is read from its HEAD commit, each
+submodule at the commit that commit records, where upstream reads each
+submodule's own work tree. Files `.gitattributes` marks `export-ignore` are
+kept, in a work tree as in a commit.
 
 Upstream 2.36.0 does not copy a work tree it fetches into its store until
-something needs the copy: it reads the store path through the work tree
-itself, mounted there. Its `builtins.readDir` lists a merged submodule's
-path with the type of the file or link the disk holds there, where
-`builtins.readFileType` of that path, and the NAR hash, give the empty
-directory the tree holds. nova-nix stores the tree and lists that path as
-`directory`, as upstream does once the path is in its store.
+something needs the copy: it reads the store path through the work tree itself,
+mounted there. nova-nix stores the tree.
 
-nova-nix asks git for HEAD and the index, and git refuses any core setting
-it reads as a Boolean whose value is no Boolean, such as `core.autocrlf`,
-`core.filemode`, `core.symlinks`, `core.safecrlf`, `core.trustctime` or
-`core.ignorecase`, even where a later value of the setting overrides it.
-Such a value fails the fetch with git's refusal, where upstream reads the
-tree with its git library.
+Upstream's `builtins.readDir` then lists a merged submodule's path with the
+type of the file or link the disk holds there, where `builtins.readFileType` of
+that path, and the NAR hash, give the empty directory the tree holds. nova-nix
+lists that path as `directory`, as upstream does once the path is in its store.
 
-A partial clone fetches nothing while nova-nix reads its work tree only
-where git reads `GIT_NO_LAZY_FETCH`: from 2.45.0, and from 2.39.4, 2.40.2,
-2.41.1, 2.42.2, 2.43.4 and 2.44.1 in those older series. An older git
-fetches a blob the clone lacks from its remote when an automatic
-end-of-line conversion asks whether that blob holds a carriage return,
-where upstream fetches nothing.
+#### Partial clones
 
-A work tree fetched with `submodules = true` is read from its HEAD commit,
-each submodule at the commit that commit records, where upstream reads each
-submodule's own work tree. nova-nix does not read the `allow-dirty` and
-`warn-dirty` settings, so it always fetches a dirty tree and warns of it, as
-their defaults have it. Two fetches of one input in an evaluation read the
-tree and warn twice, where upstream answers the second from what it fetched
-first. Files `.gitattributes` marks `export-ignore` are kept, in a work
-tree as in a commit.
+A partial clone fetches nothing while nova-nix reads its work tree only where
+git reads `GIT_NO_LAZY_FETCH`: from 2.45.0, and from 2.39.4, 2.40.2, 2.41.1,
+2.42.2, 2.43.4 and 2.44.1 in those older series. An older git fetches a blob
+the clone lacks from its remote when an automatic end-of-line conversion asks
+whether that blob holds a carriage return, where upstream fetches nothing.
 
 ### Fetching a Git commit
 
 A commit of a remote or a bare repository is fetched by git, as upstream
-fetches one, with git's report of the fetch on standard error. Upstream
-keeps the commits it fetched in a cache, and while that cache is fresh
-(`tarball-ttl`) it fetches a ref again without running git, so shows no
-report. nova-nix keeps no such cache for a ref, so every fetch of a ref
-runs git and shows its report. A pinned revision nova-nix fetched before
-is answered from its own cache, with no git run, as upstream answers one.
+fetches one, with git's report of the fetch on standard error. Upstream keeps
+the commits it fetched in a cache, and while that cache is fresh
+(`tarball-ttl`) it fetches a ref again without running git, so shows no report.
+nova-nix keeps no such cache for a ref, so every fetch of a ref runs git and
+shows its report.
+
+A pinned revision nova-nix fetched before is answered from its own cache, with
+no git run, as upstream answers one.
 
 Where the call names no ref, the branch the remote's HEAD names is
 fetched. A branch whose name is no UTF-8 is refused, since nova-nix cannot
@@ -374,10 +418,11 @@ Upstream passes none and leaves the transports to git's defaults.
 
 With `submodules = true`, nova-nix has git fetch the submodules, where upstream
 reads them with its git library. So two programs your own git configuration
-names can still run there, and upstream runs neither: a hook that a conditional
-include defines for the submodule's repository alone, and
-`uploadpack.packObjectsHook` where the submodule comes from a repository on
-this machine.
+names can still run there, and upstream runs neither:
+
+- a hook that a conditional include defines for the submodule's repository alone
+- `uploadpack.packObjectsHook`, where the submodule comes from a repository on
+  this machine
 
 ### What nova-nix does not implement
 
