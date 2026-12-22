@@ -11,7 +11,6 @@ module Test.Devices
   ( testDevices,
     testDevicesIO,
     testDevicesElevatedIO,
-    failureText,
     withDeviceAccess,
   )
 where
