@@ -180,8 +180,9 @@ following a link.
    station (the set of desktops that programs with a user interface connect
    to), the console and the job.
 6. It starts the builder suspended, as the slot and in the container. It puts
-   the builder in the job, checks that Windows did put it in the container, and
-   lets it run.
+   the builder in the job and checks that Windows did put it in the container.
+   It then writes on the build log that the sandbox is set up, which starts the
+   build's clocks, and lets the builder run.
 7. When the job is empty, the helper sweeps the account again and exits with
    the builder's exit code.
 8. The service logs the account on once more to ask which logons remain, and

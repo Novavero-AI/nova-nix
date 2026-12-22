@@ -185,6 +185,7 @@ import Foreign.C.Error
     eNOENT,
     eNOTDIR,
     ePERM,
+    ePIPE,
     errnoToIOError,
     getErrno,
     throwErrno,
@@ -1383,7 +1384,7 @@ testSandboxPure = do
                   "4:bind\NUL2:/b\NUL2:/s\NUL3:roc\NUL4:bind\NUL2:/t\NUL2:/u\NUL1:-\NUL",
                   "3:env\NUL16:LD_PRELOAD=/x.so\NUL3:env\NUL16:out=/nix/store/o\NUL"
                 ]
-         in assertEqual "bytes" ("nova-nix-sandbox-plan 8\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body) (Sandbox.renderPlan plan),
+         in assertEqual "bytes" ("nova-nix-sandbox-plan 9\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body) (Sandbox.renderPlan plan),
       runTestM "a rendered plan reads back into exactly its fields, whatever bytes they hold" $ do
         result <-
           QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
@@ -1585,6 +1586,14 @@ testSandboxPure = do
               `andThen` assertEqual "filter" "while setting up the build environment: unable to load seccomp BPF program: Permission denied" (message Sandbox.StageFilter 13 Nothing)
               `andThen` assertEqual "no filter" "while setting up the build environment: seccomp is not supported on this platform; you can bypass this error by setting the option 'filter-syscalls' to false, but note that untrusted builds can then create setuid binaries!" (message Sandbox.StageNoFilter 38 Nothing)
               `andThen` assertEqual "exec" "while setting up the build environment: executing '/bin/sh': No such file or directory" (message Sandbox.StageExec 2 Nothing),
+      runTest "a failed write of the line that says the sandbox is set up reads in upstream's words on Linux and macOS, and names the build log on Windows" $
+        let linuxPlan = Sandbox.SandboxPlan "/r" "/build" "50%" Sandbox.LoopbackNamespace Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 501 20) [] []
+            darwinPlan = Sandbox.DarwinPlan "/b" "" Nothing [] []
+            Errno brokenPipe = ePIPE
+            errorNoData = 232
+         in assertEqual "Linux" "while setting up the build environment: write of 2 bytes: Broken pipe" (Sandbox.setupFailureMessage linuxPlan "/bin/sh" (Sandbox.StatusRecord Sandbox.StageReady (fromIntegral brokenPipe) Nothing))
+              `andThen` assertEqual "macOS" "while setting up the build environment: write of 2 bytes: Broken pipe" (Sandbox.darwinSetupFailureMessage darwinPlan "/bin/sh" (Sandbox.StatusRecord Sandbox.DarwinStageReady (fromIntegral brokenPipe) Nothing))
+              `andThen` assertEqual "Windows" "while setting up the build environment: writing to the build log (Windows error 232)" (Sandbox.windowsSetupFailureMessage "C:\\b" "x.exe" (Sandbox.StatusRecord Sandbox.WindowsStageReady errorNoData Nothing)),
       runTest "a run of the helper is a failed step when it reports one, else the builder's exit, unless the plan never reached it" $
         let plan = Sandbox.SandboxPlan "/r" "/build" "50%" Sandbox.LoopbackNamespace Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 501 20) [] []
             outcome = Sandbox.helperOutcome Sandbox.StageExec Sandbox.setupStageName (Sandbox.setupFailureMessage plan "/bin/sh")
@@ -1756,7 +1765,7 @@ testSandboxPure = do
                   "5:param\NUL14:_NIX_BUILD_TOP\NUL2:/b\NUL",
                   "3:env\NUL16:out=/nix/store/o\NUL"
                 ]
-            rendered body = "nova-nix-sandbox-plan 8\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body
+            rendered body = "nova-nix-sandbox-plan 9\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body
          in assertEqual "as the invoking user" (rendered (framedBody "9:build-uid\NUL1:-\NUL9:build-gid\NUL1:-\NUL")) (Sandbox.renderDarwinPlan plan)
               `andThen` assertEqual "as a build user" (rendered (framedBody "9:build-uid\NUL3:301\NUL9:build-gid\NUL5:30000\NUL")) (Sandbox.renderDarwinPlan plan {Sandbox.darwinPlanBuildUser = Just (Sandbox.BuilderIds 301 30000)}),
       runTestM "the helper's parser reads a rendered macOS plan back into exactly its fields, and refuses one it cannot use" $ do
@@ -1819,7 +1828,7 @@ testSandboxPure = do
           Just slot ->
             let plan cap = Sandbox.WindowsPlan "C:\\b" 404 slot "\"C:\\x.exe\" \"a b\"" Nothing cap ["PATH=C:\\Windows"]
                 contained = (plan Nothing) {Sandbox.windowsPlanContainer = Access.sidFromText "S-1-15-2-1-2-3-4-5-6-7"}
-                framed body = "nova-nix-sandbox-plan 8\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body
+                framed body = "nova-nix-sandbox-plan 9\n" <> BS8.pack (show (BS.length body)) <> "\n" <> body
                 prefix =
                   [ "7:backend\NUL7:windows\NUL9:build-dir\NUL4:C:\\b\NUL",
                     "5:token\NUL3:404\NUL8:slot-sid\NUL19:S-1-5-21-1-2-3-1001\NUL",
@@ -2703,6 +2712,31 @@ testSandboxSpawnIO = do
                   writeHelper "failing" (readPlanInto "/dev/null" <> "printf 'bind 2 0\\n'\nexit 1\n")
                   (run, _) <- runFake "failing" (framedPlan "") ["/bin/sh"]
                   pure (assertEqual "run" (Spawn.HelperRun (Right ()) (ExitFailure 1) "bind 2 0\n" Nothing) run),
+                -- Without the line the clocks would start with the helper,
+                -- and stop it before its builder ran.
+                runTestM "a builder's clocks start once the helper says the sandbox is set up, a line that is not logged, so a setup longer than the limits is not held to them" $ do
+                  let readyHelper name setup = writeHelper name ("[ \"$1\" = run ] || exit 64\nshift\n" <> readPlanInto "/dev/null" <> setup <> "exec 1>&2\nexec \"$@\"\n")
+                      runLimited name limits command = do
+                        let logPath = root </> (name <> ".log")
+                        run <- withBinaryFile logPath WriteMode $ \logHandle ->
+                          Spawn.runHelper (handleLogger DropEscapes logHandle) limits (helperAt name) (framedPlan "root\0/r\0") root command
+                        logged <- BS.readFile logPath
+                        pure (run, logged)
+                      built = Spawn.HelperRun (Right ()) ExitSuccess "" Nothing
+                  readyHelper "slow-setup" "sleep 2\nprintf '\\002\\n' >&2\n"
+                  -- The line in two reads, and in one read with lines on
+                  -- either side of it.
+                  readyHelper "split-ready" "printf '\\002' >&2\nsleep 0.3\nprintf '\\n' >&2\n"
+                  readyHelper "framed-ready" "printf 'before\\n\\002\\nafter\\n' >&2\n"
+                  within <- runLimited "slow-setup" (BuildTimeouts 1 1) ["/bin/sh", "-c", "echo built"]
+                  (stopped, stoppedLog) <- runLimited "slow-setup" (BuildTimeouts 1 0) ["/bin/sh", "-c", "echo built; exec sleep 10"]
+                  split <- runLimited "split-ready" (BuildTimeouts 1 0) ["/bin/sh", "-c", "echo built"]
+                  framed <- runLimited "framed-ready" (BuildTimeouts 1 0) ["/bin/sh", "-c", "echo built"]
+                  pure $
+                    assertEqual "within its limits once set up" (built, "built\n") within
+                      `andThen` assertEqual "past them once set up" (Just (TimedOutAfter 1), "built\n") (Spawn.hrTimedOut stopped, stoppedLog)
+                      `andThen` assertEqual "the line in two reads" (built, "built\n") split
+                      `andThen` assertEqual "lines before and after it in its read" (built, "before\nafter\nbuilt\n") framed,
                 runTestM "a helper that ends before it reads the plan leaves the plan undelivered" $ do
                   writeHelper "early" "exit 1\n"
                   (run, _) <- runFake "early" (framedPlan (BS.replicate (4 * 1024 * 1024) 0x61)) ["/bin/sh"]

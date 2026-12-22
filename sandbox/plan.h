@@ -34,7 +34,7 @@
 /* The first line of every plan; a plan of another version is refused.  The
  * version covers the channels around the plan too, so that a helper and a
  * nova-nix that do not agree on them never run a build. */
-#define PLAN_VERSION_LINE "nova-nix-sandbox-plan 8\n"
+#define PLAN_VERSION_LINE "nova-nix-sandbox-plan 9\n"
 
 /* The backend a plan is for, named as the OS that backend runs on. */
 enum plan_backend {

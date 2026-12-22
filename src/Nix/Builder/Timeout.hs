@@ -17,16 +17,15 @@
 -- What the limits make of a builder at a moment is pure ('watchBuilder');
 -- the copy of its log that keeps the clocks, and stops it, is
 -- "Nix.Builder.Log"'s, which starts them as the builder's process starts,
--- or for a sandboxed build the sandbox helper's, so that the helper's
--- setup of the sandbox is counted.  Upstream's worker is one thread: it
--- takes the moment it woke to read a builder's output for the builder's
--- last output, hands what it read to the logger, which can be slow to take
--- it, and only then looks at the clocks again, so the time the logger
--- takes counts as silence, but a limit that passes meanwhile is acted on
--- only once the worker has polled again, and what the builder wrote
--- meanwhile is read first, as output.  The copy here holds a builder's
--- silence from when it reads output until it finds nothing more to read,
--- as that worker does ('Silence').
+-- or for a sandboxed build once the sandbox helper says it has set the
+-- sandbox up.  Upstream's worker is one thread: it takes the moment it woke
+-- to read a builder's output for the builder's last output, hands what it
+-- read to the logger, which can be slow to take it, and only then looks at
+-- the clocks again, so the time the logger takes counts as silence, but a
+-- limit that passes meanwhile is acted on only once the worker has polled
+-- again, and what the builder wrote meanwhile is read first, as output.
+-- The copy here holds a builder's silence from when it reads output until
+-- it finds nothing more to read, as that worker does ('Silence').
 module Nix.Builder.Timeout
   ( -- * The limits
     BuildTimeouts (..),

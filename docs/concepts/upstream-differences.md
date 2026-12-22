@@ -202,10 +202,6 @@ where upstream runs it in a child process as it runs a program. So `timeout`
 and `max-silent-time` stop a builder that is a program, and not a builtin,
 which upstream stops as it stops a program.
 
-The clocks of the two settings start once a builder's process has started, or
-for a sandboxed build the sandbox helper's, so the helper's setup of the
-sandbox counts. Upstream's start once its child has set the sandbox up.
-
 ### Linux builds
 
 A builder cannot reach the kernel's keyrings. Upstream's system call filter

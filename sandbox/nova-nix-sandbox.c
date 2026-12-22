@@ -21,6 +21,9 @@
  *     failure to watch the build log, and the process exits as the
  *     builder did, or fails with the reason in the build log where it
  *     cannot see the build out (backend_run in backend.h).
+ *     Once the sandbox is set up, as the last step before the builder
+ *     runs, the run writes READY_LINE on the build log; nova-nix starts
+ *     the build's clocks as it reads that line, which it does not log.
  *     Standard input stays open after the plan as a lifeline: when
  *     nova-nix closes it, by ending or dying, the builder is killed.  It
  *     is a pipe on macOS and Windows.  On Linux it is a Unix stream
@@ -53,6 +56,10 @@
 /* The longest line of the plan's header, its length line included. */
 #define PLAN_HEADER_LINE_MAX 64
 
+/* The line that says the builder's sandbox is set up: Nix.Builder.Sandbox's
+ * sandboxReadyLine, with its line feed. */
+#define READY_LINE "\2\n"
+
 /* ------------------------------------------------------------------------
  * Records
  * ------------------------------------------------------------------------ */
@@ -69,6 +76,13 @@ void status_fail(const char *stage, int error, long index)
 {
     status_report(stage, error, index);
     _Exit(EXIT_FAILURE);
+}
+
+void log_ready(void)
+{
+    int error = backend_write_log(READY_LINE, sizeof READY_LINE - 1);
+    if (error != 0)
+        status_fail("ready", error, NO_INDEX);
 }
 
 /* ------------------------------------------------------------------------

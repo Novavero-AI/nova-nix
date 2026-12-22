@@ -82,7 +82,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
-import Nix.Builder.Log (BuilderEnd (..), openLogPipe, streamBuildLog)
+import Nix.Builder.Log (BuilderEnd (..), ClocksStart (..), openLogPipe, streamBuildLog)
 import Nix.Builder.Timeout (BuildTimeouts, TimedOut)
 import Nix.Logger (Logger, logWarning)
 import qualified Nix.Process as Process
@@ -230,12 +230,13 @@ data HelperRun = HelperRun
 -- the log as well; on macOS it writes to a pipe of the helper's, which
 -- the helper copies into the log, so the log ends when the helper does.
 -- The status is read once the log ends and the helper is gone, since it
--- holds at most one short record, which the pipe buffers.  A builder that
--- runs past a limit has its helper ended as a run cut short does
--- ('endHelper'), while the log is still read, and the status is then read
--- as after any run, so that what the helper says of the build's
--- processes, a Windows slot's that outlived the build among it, is not
--- lost.
+-- holds at most one short record, which the pipe buffers.  The builder's
+-- clocks start once the helper says on the log that the sandbox is set up
+-- ('StartWhenReady').  A builder that runs past a limit has its helper
+-- ended as a run cut short does ('endHelper'), while the log is still
+-- read, and the status is then read as after any run, so that what the
+-- helper says of the build's processes, a Windows slot's that outlived the
+-- build among it, is not lost.
 --
 -- The helper starts, for a run and for its probe, with no descriptor of
 -- this process past its standard ones ("Nix.Process").  The builder it
@@ -301,7 +302,7 @@ runHelperWith logger limits helper planFor workDir command =
         restore
           ( do
               delivered <- maybe (pure (Left "the sandbox helper has no standard input")) (deliver process) (shInput started)
-              logged <- streamBuildLog limits (endHelper (shInput started) process) (EndsWithLog ()) fromBuilder logger
+              logged <- streamBuildLog limits StartWhenReady (endHelper (shInput started) process) (EndsWithLog ()) fromBuilder logger
               exitCode <- Proc.waitForProcess process
               shBuilderEnded started >>= either E.throwIO pure
               status <- maybe (pure BS.empty) BS.hGetContents (shStatus started)

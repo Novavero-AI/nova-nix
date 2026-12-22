@@ -191,7 +191,7 @@ import Nix.Builder.Buildenv (buildenvLabel, builtinBuildenvBuilder, runBuiltinBu
 import Nix.Builder.Devices (ensureDevices)
 import Nix.Builder.Fetchzip (attrIsTrue, builtinFetchzipBuilder, rootFor, rootedTree, unpackFailure)
 import Nix.Builder.Job (awaitBuilderExit, dieOnUnhandledException, endJob, reapJob, withJobEnd)
-import Nix.Builder.Log (BuilderEnd (..), childErrorStatus, defaultLogLines, errorOutput, execFailureOutput, logOutput, messageArgument, openLogPipe, streamBuildLog, withLogTail)
+import Nix.Builder.Log (BuilderEnd (..), ClocksStart (..), childErrorStatus, defaultLogLines, errorOutput, execFailureOutput, logOutput, messageArgument, openLogPipe, streamBuildLog, withLogTail)
 import Nix.Builder.LogonSession (slotWaitsMessage)
 import Nix.Builder.Protection (NewPrivileges (..), Protections (..), SyscallFilter (..), hostPersonalityFor)
 import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), ClientTrust (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network (..), NetworkNamespace (..), PastaHost (..), PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), SetupStage (..), SlotContainment (..), TunDevice (..), Unavailability (..), WindowsPlan (..), backendFallback, buildNetwork, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, networkNamespace, renderDarwinPlan, renderPlan, renderWindowsPlan, resolvConfPath, rootRefusal, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, slotBuildRefusal, slotContainment, slotSandboxUse, stopsBuilder, unavailableMessage, windowsHelperOutcome)
@@ -2963,7 +2963,7 @@ runBuilder logger limits invocation = do
         -- take the place of the exception the build unwinds for.
         withJobEnd process $ \job ->
           ( do
-              logged <- streamBuildLog limits (endJob job) (AwaitedBy (awaitBuilderExit process)) fromBuilder logger
+              logged <- streamBuildLog limits StartWithCopy (endJob job) (AwaitedBy (awaitBuilderExit process)) fromBuilder logger
               exitCode <- reapJob job
               pure (either BuilderTimedOut (const (BuilderExited exitCode)) logged)
           )

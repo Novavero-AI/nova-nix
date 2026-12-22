@@ -270,6 +270,22 @@ void backend_write_status(const char *bytes, size_t length)
     }
 }
 
+int backend_write_log(const char *bytes, size_t length)
+{
+    HANDLE build_log = GetStdHandle(STD_ERROR_HANDLE);
+    while (length > 0) {
+        DWORD written = 0;
+        DWORD chunk = length > MAXDWORD ? MAXDWORD : (DWORD)length;
+        if (!WriteFile(build_log, bytes, chunk, &written, NULL))
+            return (int)GetLastError();
+        if (written == 0)
+            return ERROR_WRITE_FAULT;
+        bytes += written;
+        length -= written;
+    }
+    return 0;
+}
+
 int backend_read_input(char *bytes, size_t length)
 {
     HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
@@ -1133,6 +1149,7 @@ int backend_run(const struct plan *plan, char **argv)
     CloseHandle(watcher);
     if (container != NULL)
         check_builder_container(&process, container);
+    log_ready();
     if (ResumeThread(process.hThread) == (DWORD)-1)
         status_fail("resume", (int)GetLastError(), NO_INDEX);
 
