@@ -44,10 +44,10 @@ concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# The public cache's address and signing key, which E2E (Windows) and the
-# Stage0 legs pass to the package set's scripts.  publish.yml's build-action
-# job spells them inline, as install-nova-nix's own check does, so a cache
-# move or a key rotation edits both.
+# The public cache's address and signing key, which Build (windows-latest)
+# writes in the nix.conf of the installed service.  src/Nix/Config.hs holds
+# the same two as Windows' defaults, so a cache move or a key rotation edits
+# both.
 env:
   CACHE_URL: https://cache.novavero.ai
   CACHE_PUBLIC_KEY: cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=
@@ -267,15 +267,11 @@ jobs:
       # fail CI on untouched code when upstream ships one.  Upgrades
       # bump this and the local binary together.
       #
-      # Built from Hackage, not fetched prebuilt: run-ormolu@v21
-      # downloads binaries from mrkkrp/ormolu, and that repository
-      # vanished from GitHub on 2026-08-20, taking every prebuilt
-      # ormolu with it (the action then misreports the 404 as
-      # "unformatted files").  The Hackage build depends on nothing but
-      # the package index; the binary caches.yml saves from main makes a
-      # run seconds.
-      # Undo into the action if prebuilt assets return to a stable home
-      # a released run-ormolu points at.
+      # Built from Hackage, not fetched prebuilt by run-ormolu, whose
+      # prebuilt binaries are not there to download: the build depends on
+      # nothing but the package index, and the binary caches.yml saves from
+      # main makes a run seconds.  Use the action instead once a release of
+      # it downloads binaries from a repository that is there.
       - name: Restore the formatter binary
         id: formatter-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -312,12 +308,13 @@ jobs:
       # from Ubuntu's.
       - name: Install bzip2's header
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libbz2-dev
-      # The sources that build on Linux: test/cbits/nn_test_dacl.c and
-      # sandbox/windows.c build on Windows alone, and sandbox/darwin.c on
-      # macOS alone, against headers this runner does not have.  The macOS
-      # build checks sandbox/darwin.c, and the Windows build
-      # sandbox/windows.c and the Windows branch of every file in cbits/ and
-      # test/cbits/, of which this runner sees the other branches.
+      # The sources that build on Linux: test/cbits/nn_test_dacl.c,
+      # test/cbits/nn_test_pipe_owner.c and sandbox/windows.c build on
+      # Windows alone, and sandbox/darwin.c on macOS alone, against headers
+      # this runner does not have.  The macOS build checks sandbox/darwin.c,
+      # and the Windows build the three others and the Windows branch of every
+      # file in cbits/ and test/cbits/, of which this runner sees the other
+      # branches.
       - name: Compile C99 with strict warnings
         run: |
           for f in cbits/*.c sandbox/*.c test/cbits/sandbox_check.c test/cbits/keyring.c test/cbits/process_wait.c test/cbits/close_calls.c test/cbits/connect_syscall.c test/cbits/filter_check.c test/cbits/close_range_refused.c test/cbits/orphans.c test/cbits/nn_test_sandbox_windows.c test/cbits/nn_test_network_windows.c; do
@@ -967,9 +964,9 @@ jobs:
       # trusted user, builds through the pipe, each program as a build slot of
       # nixbld, with the sandbox or without, and a fixed-output build as one of
       # nixfod, and each slot is given back and none is set aside.  The
-      # service's token keeps SeChangeNotifyPrivilege and the two privileges
-      # that start a process as another account, which the install grants the
-      # account.
+      # service's token keeps SeChangeNotifyPrivilege, the two privileges
+      # that start a process as another account and the one that creates a
+      # symbolic link, which the install grants the account.
       # The service's event log entries show their messages, not a note
       # that the source has no description.  The install also makes the
       # build accounts, which the step checks as Windows reports them: the
@@ -1675,6 +1672,13 @@ jobs:
             if (Get-Service -Name $devicesName -ErrorAction SilentlyContinue) { throw "$Label registered the service $devicesName" }
             "ok    $Label changed no access list, made no build account and registered no service"
           }
+          # How many entries a dry run of the uninstall says it would hand back:
+          # none where it names no hand back.
+          function Get-HandBackCount([string]$Output) {
+            $found = [regex]::Match($Output, '(?m)^  handing back ([0-9]+) entr(?:y|ies) of the store ')
+            if (-not $found.Success) { return 0 }
+            return [int]$found.Groups[1].Value
+          }
           # What a dry run must leave as it is: what Get-Snapshot reads, the
           # names in the store's root, its directory, its state directory and
           # the build accounts' pool directory, the password file's content,
@@ -1688,13 +1692,6 @@ jobs:
           # (src/Nix/Store/Handle.hs).  They come and go with the daemon and no
           # dry run touches them, so leaving them out leaves a comparison that
           # holds whether the daemon has made them by the time it is read.
-          # How many entries a dry run of the uninstall says it would hand back:
-          # none where it names no hand back.
-          function Get-HandBackCount([string]$Output) {
-            $found = [regex]::Match($Output, '(?m)^  handing back ([0-9]+) entr(?:y|ies) of the store ')
-            if (-not $found.Success) { return 0 }
-            return [int]$found.Groups[1].Value
-          }
           function Get-Machine {
             $names = @($parent, $store, $state, $poolDirectory) | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | ForEach-Object {
               $present = @(Get-ChildItem -LiteralPath $_ -Force | ForEach-Object { $_.Name } | Where-Object { $daemonOwnNames -cnotcontains $_ } | Sort-Object)

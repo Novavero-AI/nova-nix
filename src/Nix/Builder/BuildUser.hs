@@ -1631,9 +1631,10 @@ sessionOf (SlotToken handle) (LogonSession session) account = withCWString (T.un
 -- could not.
 data Swept = Swept !Word64 !(Maybe Text)
 
--- | End every process of the account with the SID given that this process
--- may end ('Nix.Builder.LogonSession.processSweepSeconds' at most), and say
--- how many it ended and which it could not.
+-- | End the processes of the account with the SID given, one after another
+-- and for 'Nix.Builder.LogonSession.processSweepSeconds' at most, up to the
+-- first that this process cannot end, and say how many it ended and which it
+-- could not.
 endSlotProcesses :: Sid -> IO Swept
 endSlotProcesses account = withCWString (T.unpack (sidText account)) $ \cAccount ->
   alloca $ \endedOut -> alloca $ \pidOut -> alloca $ \failedOut -> do
@@ -1806,16 +1807,15 @@ quarantineSlot user reason = uninterruptibleMask_ $ do
 
 -- | Set the slot of the account with the SID given aside, in the pool's
 -- directory given, as 'quarantineSlot' does for a slot a build holds, which
--- this is for one that is not held: every process of the account that this
--- process may end is ended first, and the reason kept says which could not
--- be.
+-- this is for one that is not held: the account's processes are ended first
+-- ('endSlotProcesses'), and the reason kept names the one that could not be,
+-- where there is one.
 quarantineAccount :: FilePath -> Sid -> Text -> IO (Either Text ())
 quarantineAccount pool account reason = uninterruptibleMask_ (endingProcesses account reason >>= setSlotAside pool account)
 
--- | End every process of the account with the SID given that this process
--- may end ('endSlotProcesses'), and give the reason a slot is set aside
--- for, with why the processes that could not be ended could not, if some
--- could not.
+-- | End the processes of the account with the SID given
+-- ('endSlotProcesses'), and give the reason a slot is set aside for, with
+-- the one that could not be ended and why, where there is one.
 endingProcesses :: Sid -> Text -> IO Text
 endingProcesses account reason = do
   Swept _ unended <- endSlotProcesses account

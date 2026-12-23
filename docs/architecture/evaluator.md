@@ -269,8 +269,10 @@ database what is valid, names the paths evaluation makes without writing
 them, and writes only what a fetcher downloads (`builtins.fetchGit` runs
 `git` from `PATH`), a copy `builtins.path` or `builtins.filterSource`
 makes of a store path with references that a string with context names,
-and what it builds for an import from derivation: an output whose
-derivation sets `allowSubstitutes = false`. It substitutes nothing.
+and what it builds for an import from derivation: an output that may not
+be substituted, which is every one under `substitute = false` and
+otherwise one whose derivation sets `allowSubstitutes = false`, unless
+`always-allow-substitutes` is on. It substitutes nothing.
 `build`, `derivation show` and the other commands that add what they
 evaluate to the store use a read-write one, as `nix-build` and
 `nix derivation show` evaluate read-write, and once evaluation ends they

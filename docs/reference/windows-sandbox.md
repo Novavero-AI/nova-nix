@@ -81,7 +81,7 @@ decides the account and `sandbox` only the container.
 | The process | Its own `build-users-group` | A derivation's program |
 | --- | --- | --- |
 | a service that holds both privileges, whatever else it holds | names a group | runs as a slot, for every client it admits, trusted or not |
-| a service that holds both privileges, whatever else it holds | is set to nothing | runs for no client, trusted ones included; the refusal names the setting |
+| a service that holds both privileges, whatever else it holds | is set to nothing | runs for no client, trusted ones included; the refusal to a trusted one names the setting |
 | a service that holds `SeChangeNotifyPrivilege` alone | is set to nothing | runs as the service's own account, for a client it trusts |
 | a service that holds `SeChangeNotifyPrivilege` alone | is anything else | runs for no client, trusted ones included |
 | a service that lacks one or both and holds any other privilege | either | runs for no client, trusted ones included |
@@ -94,8 +94,10 @@ A process's own configuration is its `nix.conf`, `NIX_CONFIG` or command line.
 - A service that holds the privileges never builds a program as itself. Its
   account holds the store, and a builder of that account could take from the
   service's token the privilege that starts a process as any account.
-- A refusal for missing privileges names `nova-nix daemon install`, and any
-  privilege the token holds besides `SeChangeNotifyPrivilege`.
+- A trusted client's refusal for missing privileges names
+  `nova-nix daemon install`, and any privilege the token holds besides
+  `SeChangeNotifyPrivilege`. Any other client's says only that the daemon runs
+  a builder for a user in `trusted-users`.
 - A build in the last row warns under `sandbox = true` alone, and fails with
   `sandbox-fallback = false`. Either message names the missing privileges.
 - A client never sets the group. A Windows client does not send
@@ -277,8 +279,9 @@ held it.
 
 To set a slot aside, the service writes a file named for the account's SID and
 ending in `.quarantine` in `userpool`, which holds the reason. The pool passes
-over the slot from then on. The service also ends every process of the account
-it can open for ending, and the reason names those it could not.
+over the slot from then on. The service also ends the processes of the account,
+one after another, and stops at the first it cannot end, which the reason
+names.
 
 Before the builder starts:
 
@@ -320,7 +323,8 @@ process that opened a node of an output before the node was made canonical
 keeps the access it was given, since access is checked when a node is opened.
 Two things protect later builds and registered outputs from it:
 
-- no process of the account that the service can open outlives the build
+- the service ends the processes of the account that it can open, up to the
+  first it cannot end
 - one it cannot open leaves its session listed, so the slot takes no build
   while it runs, and the output is registered from a copy
 
@@ -739,8 +743,8 @@ So a build can add its output. It cannot delete, rename or change another
 entry, or change the directory.
 
 `nova-nix daemon install` gives the store directory this owner, list and label
-whatever they were. It is the one directory whose list the install replaces
-whole. A later step that fails puts all three back.
+whatever they were. In the store, it is the one directory whose list the
+install replaces whole. A later step that fails puts all three back.
 
 The service refuses to log a slot on, saying the store was not handed over by
 `nova-nix daemon install`, where the directory lacks any of these:
@@ -1096,6 +1100,8 @@ Everything that refuses is found before the first change:
   directory.
 - What is at the password file's place is a link, is not a file nova-nix wrote,
   or is not owned by Administrators.
+- The folder of the system `nix.conf`, that file or a file it includes is one
+  the service would refuse to read ([Configuration](configuration.md)).
 - The state directory is a file or a link, or a link is above it in the store.
 
 A step that fails undoes itself and each step before it, the last first, and
@@ -1180,7 +1186,7 @@ pool:
 | Principals | the ones the driver's own list allows, which the install reads and prints |
 | Sub-layer | nova-nix's own, of the highest weight there is |
 | Provider | nova-nix's own. It names the service `nova-nix`: the engine disables a provider's filters at its start unless the service named starts automatically |
-| Name | `nova-nix build accounts network rule`, for every object; each has a fixed key |
+| Name | `nova-nix build accounts network rule`, to which each filter's adds what it matches; each object has a fixed key |
 | Lifetime | persistent: they hold whether the service runs or not, and the engine loads them again when it starts |
 | Access list of each object | Administrators and SYSTEM all rights, the service `FWPM_ACTRL_READ` |
 
@@ -1387,8 +1393,8 @@ checks in [`test/Test/WindowsSandbox.hs`][checks], each named for what it
 shows. As the runner's administrator it makes:
 
 - a group `nixbld` with `nixbld1` and `nixbld2`, and a group `nixfod` with
-  `nixfod1` and `nixfod2`, each with the batch logon right, and one more
-  account in each group
+  `nixfod1` and `nixfod2`, each with the batch logon right, two more accounts
+  in `nixbld` and one more in `nixfod`
 - the network rule's filters, a listener on the loopback address over IPv4 and
   IPv6, and a file shared through the machine's own SMB server
 - accounts a logon must refuse: an administrator, two that each hold a
