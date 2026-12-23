@@ -369,10 +369,17 @@ library
   -- driver through the native interface.  cbits/nn_devices.c, which only
   -- Windows builds as well, reads and changes the access lists of two
   -- devices through the native interface and the kernel object calls of
-  -- advapi32 (Nix.Builder.Devices).
+  -- advapi32 (Nix.Builder.Devices).  cbits/nn_server_trust.c, Windows' too,
+  -- has crypt32 judge a TLS server's chain (Nix.Http.SystemTrust), which
+  -- takes the chain's certificates and gives the reasons of crypton-x509
+  -- and crypton-x509-validation, as the tls package does.
   if os(windows)
     build-depends:
         Win32             >= 2.12 && < 2.15
+      , crypton-x509      >= 1.7 && < 1.10
+      , crypton-x509-validation >= 1.6 && < 1.10
+    exposed-modules:
+        Nix.Http.SystemTrust
     other-modules:
         Nix.Store.Node
         Nix.Store.NodeTree
@@ -381,6 +388,7 @@ library
         advapi32
         authz
         bcrypt
+        crypt32
         fwpuclnt
         netapi32
         ole32
@@ -389,6 +397,7 @@ library
     c-sources:
         cbits/nn_devices.c
         cbits/nn_network_rule.c
+        cbits/nn_server_trust.c
   else
     build-depends:
         unix              >= 2.8.8 && < 2.9
@@ -644,6 +653,7 @@ test-suite nova-nix-test
     Test.StoreChoice
     Test.Substituter
     Test.SyscallFilter
+    Test.SystemTrust
     Test.Timeout
     Test.TreeRemoval
     Test.TreeWalk
@@ -740,6 +750,12 @@ test-suite nova-nix-test
         iphlpapi
         fwpuclnt
         secur32
+    -- The certificates the system trust tests read and hand to Windows'
+    -- judgement (Test.SystemTrust).
+    build-depends:
+        crypton-x509      >= 1.7 && < 1.10
+      , crypton-x509-store >= 1.6 && < 1.10
+      , crypton-x509-validation >= 1.6 && < 1.10
   else
     build-depends:
         unix              >= 2.8 && < 2.9

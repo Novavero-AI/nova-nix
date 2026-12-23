@@ -13,6 +13,8 @@
 module Test.Timeout
   ( testTransferTimeouts,
     testTransferTimeoutsIO,
+    withTlsServerAs,
+    readRequestHead,
   )
 where
 
@@ -43,7 +45,7 @@ import qualified Network.Socket.ByteString as SocketBS
 import qualified Network.TLS as TLS
 import Nix.Fetch.Download (DownloadSource (..), withUrlBody)
 import Nix.Http (AttemptFailure (..), RetryEffects (..), TransferPolicy (..), attemptFailureMessage, defaultTransferPolicy, downloadUrlWith, withTransfer)
-import Nix.Http.Manager.Internal (ConnectPlace (..), attemptOrder, connectAddresses, keptManagerCount, managerFor, managersKept, newTransferManagers, plainConnectionOver)
+import Nix.Http.Manager.Internal (ConnectPlace (..), ServerTrust (..), attemptOrder, connectAddresses, keptManagerCount, managerFor, managersKept, newTransferManagers, plainConnectionOver)
 import Nix.Http.Timeout
   ( TransferTimeout (..),
     TransferTimeouts (..),
@@ -308,7 +310,7 @@ testTransferTimeoutsIO = do
         -- stops reading stalls once the system's buffers are full.
         ( "an upload whose server stops reading fails once its stall timeout has passed",
           withRoutedServer (\_ _ -> forever (threadDelay 1000000)) $ \base -> do
-            (result, seconds) <- timed (try (uploadTo (base <> "/upload") =<< freshManager (pure def)))
+            (result, seconds) <- timed (try (uploadTo (base <> "/upload") =<< freshManager (pure (JudgedBy def))))
             pure (stalledUpload result `andThen` within 1 30 seconds)
         ),
         -- Each call of the system a write makes counts its bytes as it
@@ -320,7 +322,7 @@ testTransferTimeoutsIO = do
         ( "an upload the server reads slowly but steadily is not failed",
           withSlowReader slowUpload $ \base -> do
             request <- HTTP.parseRequest (T.unpack (base <> "/upload"))
-            manager <- freshManager (pure def)
+            manager <- freshManager (pure (JudgedBy def))
             (result, seconds) <- timed (try (withTransfer request {HTTP.method = "PUT", HTTP.requestBody = HTTP.RequestBodyBS (BS.replicate slowUpload 0x78)} manager (pure . HTTP.responseStatus)))
             pure $ case result of
               Just (Right status) -> assertEqual "status" 200 (statusCode status) `andThen` within 7.5 60 seconds
@@ -387,7 +389,7 @@ testTransferTimeoutsIO = do
         ),
         ( "managers are kept for the timeouts most recently used alone, however many a daemon's clients set",
           do
-            managers <- newTransferManagers (pure def)
+            managers <- newTransferManagers (pure (JudgedBy def))
             traverse_ (\seconds -> managerFor managers (TransferTimeouts seconds 300)) [1 .. 40]
             many <- keptManagerCount managers
             _ <- managerFor managers (TransferTimeouts 40 300)
@@ -594,8 +596,13 @@ stalledUpload result = case result of
 -- connection on a thread of its own, with its socket and its TLS, once
 -- its handshake is made.  The callback gets the base URL.
 withTlsServer :: (TLS.ServerParams -> TLS.ServerParams) -> (Socket.Socket -> TLS.Context -> IO ()) -> (Text -> IO a) -> IO a
-withTlsServer adjust serve action = do
-  loaded <- TLS.credentialLoadX509 ("test" </> "data" </> "tls" </> "loopback-cert.pem") ("test" </> "data" </> "tls" </> "loopback-key.pem")
+withTlsServer = withTlsServerAs "loopback-cert.pem" "loopback-key.pem"
+
+-- | 'withTlsServer' with the certificate and key in the files named, of
+-- @test\/data\/tls@.
+withTlsServerAs :: FilePath -> FilePath -> (TLS.ServerParams -> TLS.ServerParams) -> (Socket.Socket -> TLS.Context -> IO ()) -> (Text -> IO a) -> IO a
+withTlsServerAs certificateFile keyFile adjust serve action = do
+  loaded <- TLS.credentialLoadX509 ("test" </> "data" </> "tls" </> certificateFile) ("test" </> "data" </> "tls" </> keyFile)
   credential <- either fail pure loaded
   let params = adjust def {TLS.serverShared = def {TLS.sharedCredentials = TLS.Credentials [credential]}}
   bracket (loopbackListener 8) Socket.close $ \sock -> do
@@ -642,8 +649,8 @@ readRequestHead context = go BS.empty
 
 -- | TLS that takes any server's certificate, for the loopback server's,
 -- which no store vouches for.
-trustingAnyCertificate :: TLS.Shared
-trustingAnyCertificate = def {TLS.sharedValidationCache = TLS.ValidationCache (\_ _ _ -> pure TLS.ValidationCachePass) (\_ _ _ -> pure ())}
+trustingAnyCertificate :: ServerTrust
+trustingAnyCertificate = JudgedBy def {TLS.sharedValidationCache = TLS.ValidationCache (\_ _ _ -> pure TLS.ValidationCachePass) (\_ _ _ -> pure ())}
 
 -- | Run an action under a limit far past any of the tests', what it gave
 -- or nothing when it was still running, and the seconds it took.

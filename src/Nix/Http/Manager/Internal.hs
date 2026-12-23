@@ -14,6 +14,8 @@ module Nix.Http.Manager.Internal
     transferManager,
     TransferManagers,
     newTransferManagers,
+    ServerTrust (..),
+    systemTrust,
     managerFor,
     keptManagerCount,
     managersKept,
@@ -100,6 +102,8 @@ import System.Timeout (timeout)
 import System.X509 (getSystemCertificateStore)
 #if defined(mingw32_HOST_OS)
 import Foreign.Ptr (intPtrToPtr)
+import Nix.Http.SystemTrust (systemRefusals)
+import System.Environment (lookupEnv)
 import System.Win32.Types (BOOL, DWORD, HANDLE, failIfFalse_)
 #else
 import Foreign.C.Error (Errno (..), eTIMEDOUT)
@@ -115,23 +119,23 @@ import Foreign.C.Error (Errno (..), eTIMEDOUT)
 transferManager :: TransferTimeouts -> IO HTTP.Manager
 transferManager = managerFor processManagers
 
--- | The process's managers, over the system's certificates.  Making the
--- managers' 'MVar' is the only effect of the 'unsafePerformIO', and does
--- not depend on when it runs, and @NOINLINE@ keeps GHC from inlining the
--- application and so making it more than once.
+-- | The process's managers, their servers judged as the system judges
+-- them.  Making the managers' 'MVar' is the only effect of the
+-- 'unsafePerformIO', and does not depend on when it runs, and @NOINLINE@
+-- keeps GHC from inlining the application and so making it more than once.
 processManagers :: TransferManagers
-processManagers = unsafePerformIO (newTransferManagers systemTls)
+processManagers = unsafePerformIO (newTransferManagers systemTrust)
 {-# NOINLINE processManagers #-}
 
 -- | Managers kept for reuse, each for a proxy environment and the
 -- timeouts its transfers wait by, the ones most recently used, as many as
--- 'managersKept', all over one TLS configuration, read when the first
--- manager is made.
-data TransferManagers = TransferManagers !(IO TLS.Shared) !(MVar KeptManagers)
+-- 'managersKept', all judging their servers by one t'ServerTrust', read
+-- when the first manager is made.
+data TransferManagers = TransferManagers !(IO ServerTrust) !(MVar KeptManagers)
 
 -- | The managers kept, each with the use it was last taken at, the count
--- of uses, and the TLS configuration once it has been read.
-data KeptManagers = KeptManagers !(Maybe TLS.Shared) !Word64 !(Map (ProxyEnvironment, TransferTimeouts) KeptManager)
+-- of uses, and how servers are judged once that has been read.
+data KeptManagers = KeptManagers !(Maybe ServerTrust) !Word64 !(Map (ProxyEnvironment, TransferTimeouts) KeptManager)
 
 -- | A manager kept, with the use it was last taken at.
 data KeptManager = KeptManager !Word64 !HTTP.Manager
@@ -142,10 +146,10 @@ data KeptManager = KeptManager !Word64 !HTTP.Manager
 managersKept :: Int
 managersKept = 8
 
--- | Managers over the TLS configuration the action reads, when the first
--- one is made.
-newTransferManagers :: IO TLS.Shared -> IO TransferManagers
-newTransferManagers readTls = TransferManagers readTls <$> newMVar (KeptManagers Nothing 0 Map.empty)
+-- | Managers that judge their servers as the action says, run when the
+-- first one is made.
+newTransferManagers :: IO ServerTrust -> IO TransferManagers
+newTransferManagers readTrust = TransferManagers readTrust <$> newMVar (KeptManagers Nothing 0 Map.empty)
 
 -- | The manager for the proxy variables the environment holds now and the
 -- timeouts given: the one kept for them, or a new one, kept in place of
@@ -153,17 +157,17 @@ newTransferManagers readTls = TransferManagers readTls <$> newMVar (KeptManagers
 -- A manager no longer kept goes on serving the transfers that hold it,
 -- and http-client frees it, with its connections, once none does.
 managerFor :: TransferManagers -> TransferTimeouts -> IO HTTP.Manager
-managerFor (TransferManagers readTls cell) timeouts = do
+managerFor (TransferManagers readTrust cell) timeouts = do
   env <- readProxyEnvironment
   let key = (env, timeouts)
   modifyMVar cell $ \(KeptManagers known uses kept) -> do
-    shared <- maybe readTls pure known
+    trust <- maybe readTrust pure known
     manager <- case Map.lookup key kept of
       Just (KeptManager _ manager) -> pure manager
-      Nothing -> newTransferManager shared env timeouts
+      Nothing -> newTransferManager trust env timeouts
     let !use = uses + 1
         !updated = leastRecentGone (Map.insert key (KeptManager use manager) kept)
-    pure (KeptManagers (Just shared) use updated, manager)
+    pure (KeptManagers (Just trust) use updated, manager)
   where
     leastRecentGone kept
       | Map.size kept <= managersKept = kept
@@ -177,10 +181,54 @@ managerFor (TransferManagers readTls cell) timeouts = do
 keptManagerCount :: TransferManagers -> IO Int
 keptManagerCount (TransferManagers _ cell) = (\(KeptManagers _ _ kept) -> Map.size kept) <$> readMVar cell
 
--- | TLS over the system's certificates, as http-client-tls's TLS takes
--- them through the connection package.
-systemTls :: IO TLS.Shared
-systemTls = (\store -> def {TLS.sharedCAStore = store}) <$> getSystemCertificateStore
+-- | Who judges whether a server's certificate chain is trusted for the
+-- host it was reached as.
+data ServerTrust
+  = -- | The TLS configuration given: its roots and its validation cache.
+    JudgedBy !TLS.Shared
+#if defined(mingw32_HOST_OS)
+  | -- | Windows ("Nix.Http.SystemTrust").
+    JudgedBySystem
+#endif
+
+-- | How the system's servers are judged: over the system's certificates,
+-- as http-client-tls's TLS takes them through the connection package,
+-- which @SSL_CERT_FILE@ and @SSL_CERT_DIR@ replace.  On Windows, Windows
+-- judges instead where neither is set; someone who sets one has chosen the
+-- roots, and the server is judged over those.
+systemTrust :: IO ServerTrust
+#if defined(mingw32_HOST_OS)
+systemTrust = do
+  chosen <- traverse lookupEnv rootVariables
+  if any isJust chosen then storeTrust else pure JudgedBySystem
+
+-- | The variables that name the roots to trust, as the certificate store's
+-- reader takes them.
+rootVariables :: [String]
+rootVariables = ["SSL_CERT_FILE", "SSL_CERT_DIR"]
+#else
+systemTrust = storeTrust
+#endif
+
+-- | A server judged over the certificate store the system's reader gives.
+storeTrust :: IO ServerTrust
+storeTrust = (\store -> JudgedBy def {TLS.sharedCAStore = store}) <$> getSystemCertificateStore
+
+-- | The tls package's client parameters for the host and port, with the
+-- server's name sent, and the server judged as given.  A TLS 1.2 server
+-- without the extended main secret is connected to, as curl, which upstream
+-- downloads with, connects to one, where the tls package by default refuses
+-- it; a server that has the extension uses it.
+clientParams :: ServerTrust -> String -> Int -> TLS.ClientParams
+clientParams trust host port =
+  let defaults = TLS.defaultParamsClient host (BS8.pack (show port))
+      params = defaults {TLS.clientSupported = (TLS.clientSupported defaults) {TLS.supportedExtendedMainSecret = TLS.AllowEMS}}
+   in case trust of
+        JudgedBy shared -> params {TLS.clientShared = shared}
+#if defined(mingw32_HOST_OS)
+        JudgedBySystem ->
+          params {TLS.clientHooks = (TLS.clientHooks params) {TLS.onServerCertificate = \_ _ (name, _) -> systemRefusals Nothing name}}
+#endif
 
 -- | A manager whose requests and connections go where curl's would for
 -- the proxy variables given, and give up waiting when curl's would for
@@ -189,10 +237,10 @@ systemTls = (\store -> def {TLS.sharedCAStore = store}) <$> getSystemCertificate
 -- its URL's route names ('routeRequest'), and each connection made
 -- through the SOCKS proxy the route to its host names, or straight to the
 -- host, within the connect timeout and watched ('timedConnection'), its
--- TLS over the configuration given.  A connection to an HTTP proxy is one
+-- TLS's server judged as given.  A connection to an HTTP proxy is one
 -- to a host whose route is that proxy, so it goes straight there.
-newTransferManager :: TLS.Shared -> ProxyEnvironment -> TransferTimeouts -> IO HTTP.Manager
-newTransferManager shared env timeouts =
+newTransferManager :: ServerTrust -> ProxyEnvironment -> TransferTimeouts -> IO HTTP.Manager
+newTransferManager trust env timeouts =
   HTTP.newManager
     (HTTP.managerSetProxy HTTP.proxyFromRequest (HTTPS.mkManagerSettings tlsSettings Nothing))
       { HTTP.managerModifyRequest = routeRequest env,
@@ -219,7 +267,7 @@ newTransferManager shared env timeouts =
     -- to it.
     tlsConnection sockets host port =
       bracketOnError reached closeTransport $ \transport ->
-        (,transport) <$> tlsOver shared transport (HTTP.strippedHostName host) port
+        (,transport) <$> tlsOver trust transport (HTTP.strippedHostName host) port
       where
         reached = case proxyRoute env SecureScheme (BS8.pack host) of
           Right (SocksRoute socks) -> socksTransport sockets socks host port
@@ -238,7 +286,7 @@ newTransferManager shared env timeouts =
         transportSendAll transport connect
         answer <- HTTP.makeConnection (transportRecv transport chunkSize) (transportSendAll transport) (pure ())
         checkAnswer answer
-        (,transport) <$> tlsOver shared transport (HTTP.strippedHostName origin) proxyPort
+        (,transport) <$> tlsOver trust transport (HTTP.strippedHostName origin) proxyPort
       where
         place = ConnectPlace (HTTP.strippedHostName origin) (fromMaybe proxyPort (connectPort connect)) (Just (HTTP.strippedHostName proxyHost))
 
@@ -263,18 +311,12 @@ plainLink :: Transport -> Link
 plainLink transport = Link (transportRecv transport chunkSize) (transportSendAll transport) (closeTransport transport)
 
 -- | TLS with a host over a transport, made as the connection package
--- makes it for http-client-tls: the tls package's client parameters for
--- the host and port, with the server's name sent, and the configuration
--- given, its certificates; a connection that closes with TLS's goodbye.
--- A TLS 1.2 server without the extended main secret is connected to, as
--- curl, which upstream downloads with, connects to one, where the tls
--- package by default refuses it; a server that has the extension uses it.
+-- makes it for http-client-tls, the server judged as given
+-- ('clientParams'); a connection that closes with TLS's goodbye.
 -- Closing TLS writes to the socket, which may be gone by then.
-tlsOver :: TLS.Shared -> Transport -> String -> Int -> IO Link
-tlsOver shared transport host port = do
-  let params = TLS.defaultParamsClient host (BS8.pack (show port))
-      supported = (TLS.clientSupported params) {TLS.supportedExtendedMainSecret = TLS.AllowEMS}
-  context <- TLS.contextNew (transportBackend transport) params {TLS.clientShared = shared, TLS.clientSupported = supported}
+tlsOver :: ServerTrust -> Transport -> String -> Int -> IO Link
+tlsOver trust transport host port = do
+  context <- TLS.contextNew (transportBackend transport) (clientParams trust host port)
   TLS.handshake context
   pure $
     Link
@@ -446,7 +488,9 @@ socketOpened (ConnectionSockets cell started limit told) sock = do
 -- http-client raises a failure to connect; one made as the time ran out
 -- is let go by the action given.  A name's resolution, a foreign call,
 -- cannot be ended, so a connection still resolving when its time runs
--- out fails once the resolver answers.
+-- out fails once the resolver answers.  Windows' judgement of a server's
+-- chain, a foreign call too, fails one whose time runs out in it once
+-- Windows answers.
 withinConnectTime :: ConnectionSockets -> (a -> IO ()) -> IO a -> IO a
 withinConnectTime (ConnectionSockets _ _ Nothing _) _ connect = connect
 withinConnectTime (ConnectionSockets cell started (Just micros) _) letGo connect = do
