@@ -142,28 +142,31 @@ testSlotWait = do
                     QC.counterexample "listed is decided by the limit alone" (at elapsed QC.=== (if elapsed >= limit then WaitedTooLong else WaitContinues)),
                     QC.counterexample "too long stays too long" (at elapsed /= WaitedTooLong || at (elapsed + later) == WaitedTooLong)
                   ],
-      runTestM "a record of a machine that has started since is over, whatever the session and the times, since the identifier is another session's: one the machine started less than the drift after is not" $
+      runTestM "a record of a machine that has started since is over, whatever the session and the times, since the identifier is another session's: one whose start a clock that was set moved back, or on by the drift at most, waits for the limit in uptime" $
         property $
           QC.forAll ((,,) <$> QC.arbitrary <*> QC.choose (1, 100000) <*> QC.choose (-100, 2 * fromIntegral lingeringSessionLimitSeconds)) $ \(session, extra, elapsed) ->
             let since = 1000000
                 wait = SlotWait (LogonSession session) since bootedAt
                 listed = Just (LogonSession session)
-                judgedWith started = judgeWait (Moment (since + elapsed) started) wait listed
+                judgedMoved seconds = judgeWait (Moment (since + seconds + elapsed) (bootedAt + seconds)) wait listed
                 limit = fromIntegral lingeringSessionLimitSeconds
                 byTheLimit = if elapsed >= limit then WaitedTooLong else WaitContinues
              in QC.conjoin
-                  [ QC.counterexample "started later than the drift after" (judgedWith (bootedAt + bootDriftSeconds + extra) QC.=== WaitOver),
-                    QC.counterexample "started the drift after" (judgedWith (bootedAt + bootDriftSeconds) QC.=== byTheLimit),
-                    QC.counterexample "started as the record says" (judgedWith bootedAt QC.=== byTheLimit),
-                    QC.counterexample "started before" (judgedWith (bootedAt - extra) QC.=== byTheLimit)
+                  [ QC.counterexample "started later than the drift after" (judgedMoved (bootDriftSeconds + extra) QC.=== WaitOver),
+                    QC.counterexample "started the drift after" (judgedMoved bootDriftSeconds QC.=== byTheLimit),
+                    QC.counterexample "started as the record says" (judgedMoved 0 QC.=== byTheLimit),
+                    QC.counterexample "started before" (judgedMoved (negate extra) QC.=== byTheLimit)
                   ],
-      runTest "the limit is reached at thirty minutes to the second, a clock that went back leaves the wait going, and a record that holds any time does not wrap it" $
+      runTest "the limit is reached at thirty minutes of uptime to the second, a clock set back by an hour included, and a record that holds any time does not wrap it" $
         let wait = waitingSince 5000
             listed = Just waitedSession
             limit = fromIntegral lingeringSessionLimitSeconds
+            hour = 3600
+            setBack now = Moment (now - hour) (bootedAt - hour)
          in assertEqual "a second before" WaitContinues (judgeWait (runningSince (5000 + limit - 1)) wait listed)
               `andThen` assertEqual "at the limit" WaitedTooLong (judgeWait (runningSince (5000 + limit)) wait listed)
-              `andThen` assertEqual "the clock went back" WaitContinues (judgeWait (runningSince 100) wait listed)
+              `andThen` assertEqual "a second before, the clock set back" WaitContinues (judgeWait (setBack (5000 + limit - 1)) wait listed)
+              `andThen` assertEqual "at the limit, the clock set back" WaitedTooLong (judgeWait (setBack (5000 + limit)) wait listed)
               `andThen` assertEqual "a record from the farthest past, a clock at the farthest future" WaitedTooLong (judgeWait (runningSince maxBound) (waitingSince minBound) listed)
               `andThen` assertEqual "a record from the farthest future, a clock at the farthest past" WaitContinues (judgeWait (runningSince minBound) (waitingSince maxBound) listed),
       runTestM "a slot with no record waits for nothing, and the system is not asked" $
