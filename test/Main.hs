@@ -407,6 +407,7 @@ import Test.Fetchzip (testFetchzipBuild, testFetchzipRoot)
 import Test.FileRead (testFileRead)
 import Test.GetDrvs (testDerivedTargets, testDerivedTargetsIO, testGetDrvs, testGetDrvsIO)
 import Test.Harness (evalChild, evalChildFlag, inTestSession, inTestSessionUnder, purePolicy)
+import Test.Init (testInitIO, testInitPure)
 import Test.Key (testKeys)
 import Test.LogonSession (testLogonSession)
 import Test.Optimise (testOptimiseIO, testOptimisePure)
@@ -947,6 +948,8 @@ runSuite = do
           testClosedStdoutCLI,
           testStoreAddCLI,
           testKeyCLI,
+          testInitPure,
+          testInitIO,
           testEvalOutputCLI,
           testSourceLineEndingsCLI,
           testCliReference,

@@ -1,0 +1,507 @@
+-- | @nova-nix init@: the language it finds and the Rust recipe it writes or
+-- refuses, the pin of the package set, the Nix source it writes, and the
+-- files it leaves, the package set served by the loopback fixture.
+module Test.Init
+  ( testInitPure,
+    testInitIO,
+  )
+where
+
+import qualified Codec.Archive.Tar as Tar
+import qualified Codec.Archive.Tar.Entry as TarEntry
+import qualified Codec.Compression.GZip as GZip
+import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BC
+import qualified Data.ByteString.Lazy as BL
+import Data.Containers.ListUtils (nubOrd)
+import Data.Functor.Identity (Identity (..))
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.List (isSuffixOf, stripPrefix)
+import qualified Data.Map.Strict as Map
+import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import HttpFixture (FixtureRequest (..), Reply (..), httpResponse, withRefusingPort, withRequestServer)
+import qualified Nix.Cli.Args as Cli
+import Nix.Eval.Types (mkStr)
+import Nix.Host (Host (..))
+import Nix.Http (TransferPolicy (..), defaultTransferPolicy)
+import Nix.Init
+import Nix.Init.Recipe
+import Nix.Parser (parseNix, parseResult)
+import Nix.Store.Path (validStorePathName)
+import qualified System.Directory as Dir
+import System.FilePath (takeDirectory, (</>))
+import Test.Harness
+import qualified Test.QuickCheck as QC
+
+-- ---------------------------------------------------------------------------
+-- Fixtures
+-- ---------------------------------------------------------------------------
+
+cratesIo :: Text
+cratesIo = "registry+https://github.com/rust-lang/crates.io-index"
+
+manifest :: Text
+manifest = "[package]\nname = \"hello\"\nversion = \"1.2.3\"\n\n[dependencies]\nitoa = \"1\"\n"
+
+lock :: Text
+lock = lockOf [crate "itoa" "1.0.0" (Just cratesIo) (Just "abc"), crate "hello" "1.2.3" Nothing Nothing]
+
+lockOf :: [Text] -> Text
+lockOf crates = "version = 4\n\n" <> T.intercalate "\n" crates
+
+crate :: Text -> Text -> Maybe Text -> Maybe Text -> Text
+crate name version source checksum =
+  T.unlines $
+    ["[[package]]", "name = \"" <> name <> "\"", "version = \"" <> version <> "\""]
+      <> maybe [] (\from -> ["source = \"" <> from <> "\""]) source
+      <> maybe [] (\sum' -> ["checksum = \"" <> sum' <> "\""]) checksum
+      <> ["dependencies = [", " \"other\",", "]"]
+
+-- | A project's files, and the manifests of the folders above it.
+data Project = Project
+  { projectFiles :: Map.Map FilePath ByteString,
+    projectAbove :: [Above]
+  }
+
+holding :: [(FilePath, Text)] -> Project
+holding files = Project (Map.fromList [(path, TE.encodeUtf8 text) | (path, text) <- files]) []
+
+-- | A project of a manifest and a lock, with these files in @src@.
+project :: [FilePath] -> Maybe Text -> Maybe Text -> Project
+project sources cargoToml cargoLock =
+  holding $
+    [("Cargo.toml", text) | Just text <- [cargoToml]]
+      <> [("Cargo.lock", text) | Just text <- [cargoLock]]
+      <> [("src/" <> source, "") | source <- sources]
+
+-- | A project of these files with its lock.
+locked :: [(FilePath, Text)] -> Project
+locked files = holding (("Cargo.lock", lock) : files)
+
+-- | The project below a folder whose manifest is this one.
+below :: Text -> Text -> Project -> Project
+below path cargoToml input = input {projectAbove = [Above "/repo" (T.splitOn "/" path) (TE.encodeUtf8 cargoToml)]}
+
+-- | A package of this name, with these lines after its table.
+package :: Text -> Text -> Text
+package name rest = "[package]\nname = \"" <> name <> "\"\n" <> rest
+
+folderOf :: Project -> Folder Identity
+folderOf input =
+  Folder
+    { folderName = "my folder.d",
+      folderFile = pure . (`Map.lookup` projectFiles input),
+      folderEntries = \directory ->
+        let prefix
+              | null directory || "/" `isSuffixOf` directory = directory
+              | otherwise = directory <> "/"
+         in pure (nubOrd [takeWhile (/= '/') rest | path <- Map.keys (projectFiles input), Just rest <- [stripPrefix prefix path]]),
+      folderAbove = \_ -> pure (projectAbove input)
+    }
+
+rustRecipe :: Project -> Either Text Recipe
+rustRecipe input = case detect (== "Cargo.toml") of
+  Right detector -> runIdentity (detectorRecipe detector (folderOf input))
+  Left message -> Left message
+
+-- | The name and version a manifest gives, as the recipe says them.
+found :: Text -> Either Text Text
+found cargoToml = recipeFound <$> rustRecipe (project ["main.rs"] (Just cargoToml) (Just lock))
+
+assertFound :: Text -> Text -> TestResult
+assertFound expected cargoToml = assertEqual cargoToml (Right ("a Rust project, " <> expected)) (found cargoToml)
+
+-- | A refusal whose message holds each of the words.
+assertRefused :: [Text] -> Project -> TestResult
+assertRefused words' input = case rustRecipe input of
+  Left message
+    | all (`T.isInfixOf` message) words' -> Pass
+    | otherwise -> Fail ("refused as: " <> message)
+  Right recipe -> Fail ("not refused: " <> recipeFound recipe)
+
+assertWritten :: Project -> TestResult
+assertWritten input = either (Fail . ("refused: " <>)) (const Pass) (rustRecipe input)
+
+pin :: Pin
+pin = Pin "https://example.org/archive/0.tar.gz" "sha256-B949ZQra9EqY2izZCHynrFNiBs3d9J3QvTm7MUir84Q="
+
+-- | A ref listing in the packets Git's smart HTTP protocol sends.
+listingOf :: [ByteString] -> ByteString
+listingOf refs = packet "# service=git-upload-pack\n" <> "0000" <> BS.concat (map packet refs) <> "0000"
+  where
+    packet body = BC.pack (hex4 (BS.length body + 4)) <> body
+    hex4 n = [BC.index "0123456789abcdef" ((n `div` (16 ^ place)) `mod` 16) | place <- [3 :: Int, 2, 1, 0]]
+
+commit, otherCommit :: ByteString
+commit = "826c282bd4c5cedc2078523ffd817e3529387d1e"
+otherCommit = "3191ca881b7b7bb1800072e1c9136fab5a466a00"
+
+listing :: ByteString
+listing =
+  listingOf
+    [ otherCommit <> " HEAD\0multi_ack symref=HEAD:refs/heads/main\n",
+      otherCommit <> " refs/heads/nova-pkgs-unstable-next\n",
+      commit <> " refs/heads/nova-pkgs-unstable\n",
+      otherCommit <> " refs/tags/nova-pkgs-unstable\n"
+    ]
+
+-- ---------------------------------------------------------------------------
+-- Pure
+-- ---------------------------------------------------------------------------
+
+testInitPure :: IO [Bool]
+testInitPure = do
+  putStrLn "init:"
+  sequence
+    [ runTest "a folder of no known language is told which files are looked for" $
+        assertEqual "message" (Left "no project of a language nova-nix knows; it looks for Cargo.toml (Rust)") (detectorLanguage <$> detect (const False))
+          `andThen` assertEqual "Rust" (Right "Rust") (detectorLanguage <$> detect (== "Cargo.toml")),
+      runTest "name and version are the package's" $ assertFound "hello 1.2.3" manifest,
+      runTest "a package with no version is 0.0.0" $ assertFound "hello 0.0.0" "[package]\nname = \"hello\"\n",
+      runTest "a package takes the workspace's version" $
+        assertFound "hello 4.5.6" "[package]\nname = \"hello\"\nversion.workspace = true\n[workspace.package]\nversion = \"4.5.6\"\n"
+          `andThen` assertFound "hello 4.5.6" "[workspace.package]\nversion = \"4.5.6\"\n[package]\nname = \"hello\"\nversion = { workspace = true }\n",
+      runTest "a workspace with no package is named for its folder" $
+        let named expected cargoToml =
+              assertEqual cargoToml (Right ("a Rust project, " <> expected)) $
+                recipeFound <$> rustRecipe (locked [("Cargo.toml", cargoToml), ("a/Cargo.toml", package "a" ""), ("a/src/main.rs", "")])
+         in named "my-folder.d 0.0.0" "[workspace]\nmembers = [\"a\"]\n"
+              `andThen` named "my-folder.d 2.0.0" "[workspace]\nmembers = [\n  \"a\",\n]\n[workspace.package]\nversion = \"2.0.0\"\n",
+      runTest "a name no store path holds is made one" $
+        assertFound "caf--x 1.0.0+b" "[package]\nname = \"caf\\u00e9 x\"\nversion = \"1.0.0+b\"\n",
+      runTest "CRLF line endings, a byte order mark and comments on headers are read" $
+        assertFound "hello 1.2.3" (T.replace "\n" "\r\n" manifest)
+          `andThen` assertFound "hello 1.2.3" ("\xFEFF" <> manifest)
+          `andThen` assertFound "hello 1.2.3" "[package] # the package\nname = \"hello\" # its name\nversion = \"1.2.3\"\n[[bin]] # a program\nname = \"x\"\n",
+      runTest "a manifest that names nothing is refused" $
+        assertRefused ["neither"] (project [] (Just "[dependencies]\n") (Just lock))
+          `andThen` assertRefused ["has no name"] (project [] (Just "[package]\nversion = \"1\"\n") (Just lock))
+          `andThen` assertRefused ["name", "not a string"] (project [] (Just "[package]\nname = 3\n") (Just lock))
+          `andThen` assertRefused ["version", "not a string"] (project [] (Just "[package]\nname = \"a\"\nversion = 3\n") (Just lock))
+          `andThen` assertRefused ["[workspace.package]"] (project [] (Just "[package]\nname = \"a\"\nversion.workspace = true\n") (Just lock))
+          `andThen` assertRefused ["Cargo.toml cannot be read as TOML"] (project [] (Just "[package\n") (Just lock))
+          `andThen` assertRefused ["not valid UTF-8"] ((holding []) {projectFiles = Map.fromList [("Cargo.toml", "\xff")]}),
+      runTest "a project with no lock is told how to write one" $
+        assertRefused ["Cargo.lock is missing", "cargo generate-lockfile"] (project ["main.rs"] (Just manifest) Nothing),
+      runTest "a crate from git or another registry is named with where it comes from" $
+        let from source = project ["main.rs"] (Just manifest) (Just (lockOf [crate "dep" "0.1.0" (Just source) (Just "abc")]))
+         in assertRefused ["dep 0.1.0", "git+https://example.org/dep#1"] (from "git+https://example.org/dep#1")
+              `andThen` assertRefused ["dep 0.1.0", "registry+https://example.org/index"] (from "registry+https://example.org/index"),
+      runTest "a crates.io crate with no checksum is refused" $
+        assertRefused ["dep 0.1.0", "no checksum"] (project ["main.rs"] (Just manifest) (Just (lockOf [crate "dep" "0.1.0" (Just cratesIo) Nothing]))),
+      runTest "a lock of the project's own crates alone, or of none, is written for" $
+        assertWritten (project ["main.rs"] (Just manifest) (Just "version = 4\n"))
+          `andThen` assertWritten (project ["main.rs"] (Just manifest) (Just (lockOf [crate "hello" "1.2.3" Nothing Nothing]))),
+      runTest "a lock with no checksum is told what repairs it" $
+        assertRefused ["cargo update --workspace"] (project ["main.rs"] (Just manifest) (Just (lockOf [crate "dep" "0.1.0" (Just cratesIo) Nothing]))),
+      runTest "a package that is a library alone is refused" $
+        assertRefused ["hello is a library"] (project ["lib.rs"] (Just manifest) (Just lock))
+          `andThen` assertRefused ["hello is a library"] (project [] (Just (manifest <> "[lib]\n")) (Just lock))
+          `andThen` assertRefused ["hello is a library"] (project ["lib.rs"] (Just (manifest <> "[workspace]\n")) Nothing),
+      runTest "a package with no target is refused" $
+        assertRefused ["hello has no target"] (project [] (Just manifest) (Just lock))
+          `andThen` assertRefused ["hello has no target"] (project ["main.rs"] (Just (manifest <> "[[example]]\nname = \"e\"\n")) (Just lock) `withoutFile` "src/main.rs")
+          `andThen` assertRefused ["hello has no target"] (project ["main.rs"] (Just (package "hello" "autobins = false\n")) (Just lock))
+          `andThen` assertRefused ["hello has no target"] (project ["bin/notes.txt", "bin/shared/util.rs"] (Just manifest) (Just lock)),
+      runTest "a library root is refused when only a member has a program"
+        $ assertRefused ["hello alone", "default-members = [\"crates/cli\"]"]
+        $ locked
+          [ ("Cargo.toml", manifest <> "[workspace]\nmembers = [\"crates/*\"]\n"),
+            ("src/lib.rs", ""),
+            ("crates/cli/Cargo.toml", package "cli" ""),
+            ("crates/cli/src/main.rs", "")
+          ],
+      runTest "a workspace of libraries alone is refused"
+        $ assertRefused ["no package of this workspace has a program"]
+        $ locked [("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n"), ("a/Cargo.toml", package "a" ""), ("a/src/lib.rs", "")],
+      runTest "default-members are what is built" $
+        let files defaults =
+              locked
+                [ ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\ndefault-members = " <> defaults <> "\n"),
+                  ("a/Cargo.toml", package "a" ""),
+                  ("a/src/lib.rs", ""),
+                  ("b/Cargo.toml", package "b" ""),
+                  ("b/src/main.rs", "")
+                ]
+         in assertRefused ["default-members", "[\"b\"]"] (files "[\"a\"]")
+              `andThen` assertWritten (files "[\"b\"]"),
+      runTest "a package that may hold a program is not refused" $
+        assertWritten (project ["lib.rs", "main.rs"] (Just manifest) (Just lock))
+          `andThen` assertWritten (project ["lib.rs"] (Just (manifest <> "[[bin]]\nname = \"a\"\npath = \"a.rs\"\n")) (Just lock))
+          `andThen` assertWritten (project ["lib.rs", "bin/tool.rs"] (Just manifest) (Just lock))
+          `andThen` assertWritten (project ["lib.rs", "bin/tool/main.rs"] (Just manifest) (Just lock))
+          `andThen` assertWritten
+            ( locked
+                [ ("Cargo.toml", manifest <> "[workspace]\nmembers = [\"a\"]\ndefault-members = [\".\", \"a\"]\n"),
+                  ("src/lib.rs", ""),
+                  ("a/Cargo.toml", package "a" ""),
+                  ("a/src/main.rs", "")
+                ]
+            ),
+      runTest "a member of a workspace above is sent to it" $
+        let root = "[workspace]\nmembers = [\"crates/*\"]\n"
+            sent input = assertRefused ["workspace in /repo", "run nova-nix init on that folder"] (below "crates/a" root input)
+         in sent (project ["main.rs"] (Just manifest) Nothing)
+              `andThen` sent (project ["main.rs"] (Just (package "a" "version.workspace = true\n")) (Just lock))
+              `andThen` sent (project ["main.rs"] (Just (manifest <> "other = { workspace = true }\n")) (Just lock))
+              `andThen` sent (project ["main.rs"] (Just (manifest <> "other = { path = \"../b\" }\n")) (Just lock))
+              `andThen` assertRefused ["workspace in ..", "run nova-nix init"] (project ["main.rs"] (Just (package "a" "workspace = \"..\"\n")) Nothing),
+      runTest "a folder a workspace above does not take in is a project of its own" $
+        let alone = project ["main.rs"] (Just manifest) Nothing
+         in assertRefused ["cargo generate-lockfile"] (below "tools/a" "[workspace]\nexclude = [\"tools\"]\n" alone)
+              `andThen` assertRefused ["cargo generate-lockfile"] (below "a" "[package]\nname = \"up\"\n" alone)
+              `andThen` assertWritten (below "a" "[workspace]\n" (project ["main.rs"] (Just manifest) (Just lock))),
+      runTest "a crate by a path outside the folder is refused" $
+        let outside files = assertRefused ["outside this folder", "other"] (locked (("src/main.rs", "") : files))
+            direct table = outside [("Cargo.toml", package "hello" (table <> "\nother = { path = \"../other\" }\n"))]
+         in direct "[dependencies]"
+              `andThen` direct "[dev-dependencies]"
+              `andThen` direct "[build-dependencies]"
+              `andThen` direct "[target.'cfg(windows)'.dependencies]"
+              `andThen` direct "[patch.crates-io]"
+              `andThen` outside [("Cargo.toml", package "hello" "[dependencies]\nother = { path = \"a/../../other\" }\n")]
+              `andThen` outside [("Cargo.toml", package "hello" "[dependencies]\nother = { path = \"C:/other\" }\n")]
+              `andThen` outside
+                [ ("Cargo.toml", package "hello" "[workspace]\nmembers = [\"a\"]\n"),
+                  ("a/Cargo.toml", package "a" "[dependencies]\nother = { path = \"../../other\" }\n")
+                ]
+              `andThen` outside
+                [ ("Cargo.toml", package "hello" "[dependencies]\nin = { path = \"in\" }\n"),
+                  ("in/Cargo.toml", package "in" "[dependencies]\nother = { path = \"../../other\" }\n")
+                ]
+              `andThen` outside
+                [ ("Cargo.toml", package "hello" "[dependencies]\nother = { workspace = true }\n[workspace.dependencies]\nother = { path = \"../other\" }\n")
+                ]
+              `andThen` assertRefused ["member ../other", "outside this folder"] (locked [("Cargo.toml", "[workspace]\nmembers = [\"../other\"]\n")]),
+      runTest "a crate by a path inside the folder, or one nothing uses, is not refused" $
+        assertWritten
+          ( locked
+              [ ("Cargo.toml", package "hello" "[dependencies]\nother = { path = \"crates/../other\" }\n[workspace.dependencies]\nunused = { path = \"../unused\" }\n"),
+                ("src/main.rs", ""),
+                ("other/Cargo.toml", package "other" "[dependencies]\nhello = { path = \"..\" }\n")
+              ]
+          ),
+      runTest "the branch's commit is read from a ref listing" $
+        assertEqual "commit" (Right (TE.decodeUtf8 commit)) (advertisedCommit listing)
+          `andThen` assertEqual "missing" (Left "the ref listing names no branch nova-pkgs-unstable") (advertisedCommit (listingOf [commit <> " refs/heads/main\n"]))
+          `andThen` assertEqual "not a listing" (Left "the ref listing names no branch nova-pkgs-unstable") (advertisedCommit "<!DOCTYPE html>"),
+      runTest "the written recipe parses" $
+        case rustRecipe (project ["main.rs"] (Just manifest) (Just lock)) of
+          Left message -> Fail message
+          Right recipe ->
+            assertRight "parse" (parseResult (parseNix WindowsHost testBaseDir testOrigin (TE.encodeUtf8 (renderDefaultNix pin recipe)))) (const Pass),
+      runTest "the written recipe calls the builder with the pinned set" $
+        case rustRecipe (project ["main.rs"] (Just manifest) (Just lock)) of
+          Left message -> Fail message
+          Right recipe ->
+            let stubbed =
+                  T.unlines
+                    [ "let",
+                      "  builtins = {",
+                      "    fetchTarball = pin: _: { rustPlatform.buildRustPackage = args: args // { inherit pin; }; };",
+                      "    path = args: args.name;",
+                      "    elem = _: _: false;",
+                      "  };",
+                      "  import = set: set;",
+                      "  built = (" <> renderDefaultNix pin recipe <> ");",
+                      "in \"${built.pname} ${built.version} ${built.src} ${baseNameOf built.cargoLock.lockFile} ${built.pin.url} ${built.pin.sha256}\""
+                    ]
+             in assertEval "arguments" stubbed (mkStr ("hello 1.2.3 hello-source Cargo.lock " <> pinUrl pin <> " " <> pinHash pin)),
+      runTestM "a string literal evaluates to the text it was written from" $
+        quickly $
+          QC.forAll genText $ \text ->
+            (evalNix (nixString text) == Right (mkStr text)) QC.=== True,
+      runTestM "a store name is one a store path may have" $
+        quickly $
+          QC.forAll genText $ \text ->
+            let name = storeName "fallback" text
+             in QC.counterexample (T.unpack name) (validStorePathName (name <> "-" <> name) && T.length name <= 100),
+      runTest "init takes a folder and --force, in either order" $
+        allFailures
+          [ assertEqual (T.pack (unwords args)) expected (Cli.optCommand <$> Cli.parseArgs args)
+          | (args, expected) <-
+              [ (["init"], Right (Cli.CmdInit KeepExisting ".")),
+                (["init", "a b"], Right (Cli.CmdInit KeepExisting "a b")),
+                (["init", "--force"], Right (Cli.CmdInit ReplaceExisting ".")),
+                (["init", "dir", "--force"], Right (Cli.CmdInit ReplaceExisting "dir")),
+                (["init", "a", "b"], Left "init: unexpected argument 'b'"),
+                (["init", "--yes"], Left "unknown init flag: --yes")
+              ]
+          ],
+      runTest "off Windows the next step is said to be on Windows, of no path of this system" $
+        let done = Initialised "a Rust project, hello 1.2.3" "default.nix" pin
+         in assertEqual "Windows" "next: nova-nix build ." (lastLine (initialisedLines WindowsHost "." done))
+              `andThen` assertEqual "elsewhere" "the package set builds for Windows only; next, on Windows, in a copy of this folder: nova-nix build ." (lastLine (initialisedLines PosixHost "/home/a b" done)),
+      runTest "a folder a shell would read as more than a path is quoted" $
+        let done = Initialised "a Rust project, hello 1.2.3" "default.nix" pin
+            next folder = lastLine (initialisedLines WindowsHost folder done)
+         in allFailures
+              [ assertEqual "space" "next: nova-nix build \"a b\"" (next "a b"),
+                assertEqual "ampersand" "next: nova-nix build \"C:\\x\\R&D\"" (next "C:\\x\\R&D"),
+                assertEqual "plain" "next: nova-nix build ..\\my-program" (next "..\\my-program")
+              ]
+    ]
+  where
+    withoutFile input path = input {projectFiles = Map.delete path (projectFiles input)}
+    lastLine = foldl (\_ line -> line) ""
+    quickly property = do
+      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False, QC.maxSuccess = 500} property
+      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+    -- Weighted to what a Nix literal reads as other than itself.  A Nix
+    -- string holds no NUL.
+    genText = T.concat <$> QC.listOf (QC.oneof [QC.elements ["\"", "\\", "$", "{", "}", "${", "$${", "''", "\r", "\n", "\t", " ", ".", "a", "\233", "\x1F600"], T.singleton <$> QC.elements ['\1' .. '\x2FF']])
+
+-- ---------------------------------------------------------------------------
+-- IO
+-- ---------------------------------------------------------------------------
+
+-- | A package set's archive, as a hosting service serves one: its files
+-- under one directory, gzipped.
+packageSet :: ByteString
+packageSet = BL.toStrict (GZip.compress (Tar.write [entry "set-0/default.nix" "{ }: { rustPlatform.buildRustPackage = args: args; }\n"]))
+  where
+    entry name body = case TarEntry.toTarPath False name of
+      Right path -> TarEntry.fileEntry path body
+      Left err -> error (show err)
+
+testInitIO :: IO [Bool]
+testInitIO = do
+  putStrLn "init io:"
+  tmpBase <- Dir.getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-init"
+      -- A space and a letter outside ASCII, as a user's folder may have.
+      folder = root </> "a proj\233ct"
+      recipe = folder </> "default.nix"
+      write name text = do
+        Dir.createDirectoryIfMissing True (takeDirectory (folder </> name))
+        BS.writeFile (folder </> name) (TE.encodeUtf8 text)
+      policy = defaultTransferPolicy {tpAttempts = 1}
+      run repository overwrite = initProject testLogger policy repository overwrite folder
+      -- What the recipe reached through a folder builds, and which of the
+      -- folders named as a build's own its source holds.
+      valueThrough reached = do
+        storeDir <- evalNixIOStoreDir
+        evalNixIOStore storeDir reached $
+          "let built = import "
+            <> nixString (T.pack (reached </> "default.nix"))
+            <> "; has = name: if builtins.pathExists \"${built.src}/${name}\" then \"1\" else \"0\"; "
+            <> "in \"${built.pname} ${built.version} ${has \"target\"}${has \"result\"}${has \"src/target/mod.rs\"}${has \"src/result/mod.rs\"}\""
+  forceRemoveIfExists root
+  Dir.createDirectoryIfMissing True folder
+  requests <- newIORef (0 :: Int)
+  archiveStatus <- newIORef ("200 OK" :: ByteString)
+  let answer request = do
+        atomicModifyIORef' requests (\count -> (count + 1, ()))
+        status <- readIORef archiveStatus
+        pure . Send $ case frTarget request of
+          "/set/info/refs?service=git-upload-pack" -> httpResponse "200 OK" listing
+          "/empty/info/refs?service=git-upload-pack" -> httpResponse "200 OK" (listingOf [])
+          target
+            | target == "/set/archive/" <> commit <> ".tar.gz" -> httpResponse status packageSet
+          _ -> httpResponse "404 Not Found" ""
+  results <- withRequestServer answer $ \base -> do
+    let repository = base <> "/set"
+    sequence
+      [ runTestM "a folder of no known language gets no file and no fetch" $ do
+          outcome <- run repository KeepExisting
+          written <- Dir.doesPathExist recipe
+          made <- readIORef requests
+          pure $
+            assertLeftHas "Cargo.toml (Rust)" outcome
+              `andThen` assertEqual "written" False written
+              `andThen` assertEqual "requests" 0 made,
+        runTestM "a refused project gets no file and no fetch" $ do
+          write "Cargo.toml" manifest
+          write ("src" </> "main.rs") "fn main() {}\n"
+          outcome <- run repository KeepExisting
+          written <- Dir.doesPathExist recipe
+          made <- readIORef requests
+          pure $
+            assertLeftHas "Cargo.lock is missing" outcome
+              `andThen` assertEqual "written" False written
+              `andThen` assertEqual "requests" 0 made,
+        runTestM "the written recipe evaluates, its pin's hash the one fetchTarball computes" $ do
+          write "Cargo.lock" lock
+          write ("target" </> "left") "left by cargo\n"
+          write ("result" </> "left") "left by a build\n"
+          write ("src" </> "target" </> "mod.rs") "// a module\n"
+          write ("src" </> "result" </> "mod.rs") "// a module\n"
+          outcome <- run repository KeepExisting
+          case outcome of
+            Left message -> pure (Fail message)
+            Right done -> do
+              value <- valueThrough folder
+              pure $
+                assertEqual "found" "a Rust project, hello 1.2.3" (initialisedFound done)
+                  `andThen` assertEqual "url" (repository <> "/archive/" <> TE.decodeUtf8 commit <> ".tar.gz") (pinUrl (initialisedPin done))
+                  `andThen` assertEqual "value" (Right (mkStr "hello 1.2.3 0011")) value,
+        runTestM "the written recipe leaves out what builds left in a folder reached through a link" $ do
+          canLink <- symlinksAvailable
+          if not canLink
+            then pure Pass
+            else do
+              let linked = root </> "linked"
+              Dir.createDirectoryLink folder linked
+              value <- valueThrough linked
+              Dir.removeDirectoryLink linked
+              pure (assertEqual "value" (Right (mkStr "hello 1.2.3 0011")) value),
+        runTestM "a default.nix that is a folder is said to be one, with --force or without" $ do
+          Dir.removeFile recipe
+          Dir.createDirectory recipe
+          before <- readIORef requests
+          outcomes <- traverse (run repository) [KeepExisting, ReplaceExisting]
+          after <- readIORef requests
+          Dir.removeDirectory recipe
+          pure $
+            allFailures (map (assertLeftHas "is a folder") outcomes)
+              `andThen` assertEqual "requests" before after,
+        runTestM "a ref listing with no branch says what to do" $ do
+          outcome <- run (base <> "/empty") ReplaceExisting
+          pure (assertLeftHas "answered, but the ref listing names no branch" outcome),
+        runTestM "a default.nix that is there is kept" $ do
+          write "default.nix" "mine\n"
+          before <- readIORef requests
+          outcome <- run repository KeepExisting
+          kept <- BS.readFile recipe
+          after <- readIORef requests
+          pure $
+            assertLeftHas "--force" outcome
+              `andThen` assertEqual "kept" "mine\n" kept
+              `andThen` assertEqual "requests" before after,
+        runTestM "a fetch that fails leaves the default.nix --force would replace" $ do
+          atomicModifyIORef' archiveStatus (const ("404 Not Found", ()))
+          outcome <- run repository ReplaceExisting
+          kept <- BS.readFile recipe
+          atomicModifyIORef' archiveStatus (const ("200 OK", ()))
+          pure $
+            assertLeftHas "needs the network" outcome
+              `andThen` assertEqual "kept" "mine\n" kept,
+        runTestM "--force replaces it, and leaves no other file" $ do
+          outcome <- run repository ReplaceExisting
+          replaced <- BS.readFile recipe
+          entries <- Dir.listDirectory folder
+          pure $ case outcome of
+            Left message -> Fail message
+            Right _ ->
+              assertEqual "replaced" True ("let" `BS.isPrefixOf` replaced)
+                `andThen` assertEqual "temporary files" [] (filter (".tmp" `T.isInfixOf`) (map T.pack entries)),
+        runTestM "no network is said, and nothing is written" $ do
+          Dir.removeFile recipe
+          withRefusingPort $ \dead -> do
+            outcome <- run (dead <> "/set") KeepExisting
+            written <- Dir.doesPathExist recipe
+            pure $
+              assertLeftHas "needs the network" outcome
+                `andThen` assertEqual "written" False written
+      ]
+  forceRemoveIfExists root
+  pure results
+  where
+    assertLeftHas needle outcome = case outcome of
+      Left message
+        | needle `T.isInfixOf` message -> Pass
+        | otherwise -> Fail ("refused as: " <> message)
+      Right done -> Fail ("not refused: " <> T.pack (show (done :: Initialised)))
