@@ -48,8 +48,9 @@ not enough, since cabal-install compares file contents.
   says.
 - A fix comes with a test that fails without it, and new behaviour comes
   with tests of it.
-- CI builds and tests on Linux, macOS and Windows. Draft pull requests do
-  not run CI; mark yours ready for review to run it.
+- CI builds and tests on Linux, macOS and Windows, on macOS once the pull
+  request is in the merge queue. Draft pull requests do not run CI; mark
+  yours ready for review to run it.
 - Give a new dependency PVP bounds, lower and upper. A lower bound raised
   above the oldest release that builds names the API that needs it, in a
   comment in `nova-nix.cabal`.
