@@ -13,6 +13,7 @@ module Test.Proxy
     idleProgramFlag,
     idleProgram,
     withProxyVariables,
+    withOnlyVariables,
   )
 where
 
@@ -550,12 +551,16 @@ withCredentials proxy = "http://u:p%40w@" <> T.unpack (T.drop (T.length "http://
 -- | Run an action with the proxy variables given set, an empty value
 -- set as empty, and every other one unset, as they were again after it.
 withProxyVariables :: [(String, String)] -> IO a -> IO a
-withProxyVariables settings action = bracket (traverse lookupEnv names) restore $ \_ -> do
+withProxyVariables = withOnlyVariables ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"]
+
+-- | Run an action with the settings given and every other variable named
+-- unset, the named ones as they were again after it.
+withOnlyVariables :: [String] -> [(String, String)] -> IO a -> IO a
+withOnlyVariables names settings action = bracket (traverse lookupEnv names) restore $ \_ -> do
   mapM_ unsetEnv names
   mapM_ (\(name, value) -> Blank.setEnv name value True) settings
   action
   where
-    names = ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"]
     restore saved = mapM_ (\(name, value) -> maybe (unsetEnv name) (\held -> Blank.setEnv name held True) value) (zip names saved)
 
 -- | A loopback HTTP server that answers every request with the reply

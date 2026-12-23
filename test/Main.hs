@@ -491,6 +491,7 @@ import Test.Substituter
     testVerifySigs,
   )
 import Test.SyscallFilter (testSyscallFilter)
+import Test.SystemTrust (testSystemTrust)
 import Test.Timeout (testTransferTimeouts, testTransferTimeoutsIO)
 import Test.TreeRemoval (testTreeRemovalIO, treeRaceChild, treeRaceChildFlag)
 import Test.TreeWalk (testTreeWalkPure)
@@ -833,6 +834,7 @@ runSuite = do
           testInheritedSocketsIO,
           testTransferTimeouts,
           testTransferTimeoutsIO,
+          testSystemTrust,
           testPushPure,
           testPushClosureIO,
           testPushSource,
