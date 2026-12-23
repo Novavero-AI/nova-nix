@@ -13361,6 +13361,25 @@ testBuilder = withTestShell $ \shell -> do
                 pure (assertEqual "the build" True ran `andThen` assertEqual "moved aside" True movedAside)
               )
               `finally` (Proc.readProcessWithExitCode "chflags" ["-R", "nouchg", storeRoot] "" *> forceRemoveIfExists storeRoot),
+      runTestM "a kept build directory that cannot be opened to other users is warned of with the failure's own words alone" $ do
+        tmpBase <- getTemporaryDirectory
+        (logger, said) <- sayingLogger
+        let storeRoot = tmpBase </> "nova-nix-test-builder-unopened"
+            storeDir = StoreDir storeRoot
+            firstOutput = StorePath (T.replicate 31 "a" <> "v") "unopened"
+            dir = T.pack (buildDirFor storeDir firstOutput)
+        forceRemoveIfExists storeRoot
+        createDirectoryIfMissing True storeRoot
+        withBuildDir logger storeDir firstOutput WorksInBuildDir KeepFailed (const (ioError (userError "nested too deeply"))) (const (pure ())) (const BuildFailed) (const (pure ()))
+        messages <- said
+        forceRemoveIfExists storeRoot
+        pure $
+          assertEqual
+            "what was said"
+            [ SaidMessage LevelWarn ("warning: cannot open the kept build directory '" <> dir <> "' to other users (nested too deeply)"),
+              SaidMessage LevelInfo ("note: keeping build directory \"" <> dir <> "\"")
+            ]
+            messages,
       -- The rewrite of a store hash in a file opens it without following
       -- a link, so one put where the file was is refused, not followed.
       runTestM "a file's rewrite in place does not follow a link put where the file was" $

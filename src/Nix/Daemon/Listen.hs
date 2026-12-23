@@ -50,12 +50,13 @@ import qualified Nix.Daemon.Auth as Auth
 import Nix.Daemon.Connection (ConnectionEnd (..), Transport)
 import Nix.Daemon.Protocol (Trust (..))
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
+import Nix.Http (exceptionMessage)
 import Nix.Logger (Logger, logMessage)
 #if !defined(mingw32_HOST_OS)
 import Data.Bifunctor (bimap)
 import Nix.StateDir (readSystemStateDirectoryBytes)
 import Control.Concurrent (ThreadId, forkIO, forkIOWithUnmask, killThread, myThreadId, throwTo)
-import Control.Exception (Exception (..), IOException, asyncExceptionFromException, asyncExceptionToException, bracket, catch, displayException, finally, mask, mask_, onException, try)
+import Control.Exception (Exception (..), IOException, asyncExceptionFromException, asyncExceptionToException, bracket, catch, finally, mask, mask_, onException, try)
 import Control.Monad (forever, when)
 import Data.Bits ((.&.))
 import Foreign.C.Types (CInt (..))
@@ -75,7 +76,7 @@ import qualified System.Posix.User.ByteString as Posix
 #endif
 #if defined(mingw32_HOST_OS)
 import Control.Concurrent (ThreadId, forkIOWithUnmask, killThread, myThreadId, threadDelay)
-import Control.Exception (IOException, displayException, finally, mask_, onException, try)
+import Control.Exception (IOException, finally, mask_, onException, toException, try)
 import Data.Foldable (traverse_)
 import qualified Nix.Daemon.Pipe as Pipe
 #endif
@@ -216,9 +217,9 @@ serveListener logger options (Listener waiting) = withConnections (`acceptFrom` 
           try (Pipe.awaitClient inst >> handOver spawn inst) >>= \case
             Right () -> acceptFrom spawn (0 :: Int)
             Left (err :: IOException) -> do
-              logMessage logger ("error: while processing connection: accepting connection: " <> T.pack (displayException err))
+              logMessage logger ("error: while processing connection: accepting connection: " <> exceptionMessage (toException err))
               if failures + 1 >= acceptFailureLimit
-                then ioError (userError ("accepting connections failed " <> show acceptFailureLimit <> " times in a row, the last with: " <> displayException err))
+                then ioError (userError ("accepting connections failed " <> show acceptFailureLimit <> " times in a row, the last with: " <> T.unpack (exceptionMessage (toException err))))
                 else threadDelay acceptRetryMicros >> acceptFrom spawn (failures + 1)
     -- The next instance is made before the connected one is handed to
     -- its thread, so the pipe always has an instance of the daemon's and
@@ -241,7 +242,7 @@ serveListener logger options (Listener sock) = withConnections (forever . accept
     -- stays interruptible.
     acceptOne spawn =
       mask_ (accept sock >>= \(conn, _) -> spawn (serveClient logger options conn `finally` close conn) `onException` close conn)
-        `catch` \(err :: IOException) -> logMessage logger ("error: while processing connection: accepting connection: " <> T.pack (displayException err))
+        `catch` \(err :: IOException) -> logMessage logger ("error: while processing connection: accepting connection: " <> exceptionMessage (toException err))
 #endif
 
 -- | Run the accept loop with what it spawns each connection's thread by,
@@ -284,7 +285,7 @@ serveClient logger options conn = case doTrust options of
       Auth.Admitted trust _ -> do
         logMessage logger (Auth.acceptedMessage process admission)
         try (doServe options trust (Pipe.instanceTransport conn)) >>= \case
-          Left (err :: IOException) -> logMessage logger ("error: " <> T.pack (displayException err))
+          Left (err :: IOException) -> logMessage logger ("error: " <> exceptionMessage (toException err))
           Right (HandshakeFailed reason) -> logMessage logger ("error: " <> reason)
           Right _ -> pure ()
 
@@ -340,7 +341,7 @@ serveClient logger options conn = do
       logMessage logger (Auth.acceptedMessage (Auth.peerProcess peer) admission)
       ended <- try (try (watchingHangup conn (doServe options trust (socketTransport conn))))
       case ended of
-        Left (err :: IOException) -> logMessage logger ("error: " <> T.pack (displayException err))
+        Left (err :: IOException) -> logMessage logger ("error: " <> exceptionMessage (toException err))
         Right (Left ClientHungUp) -> pure ()
         Right (Right (HandshakeFailed reason)) -> logMessage logger ("error: " <> reason)
         Right (Right _) -> pure ()
