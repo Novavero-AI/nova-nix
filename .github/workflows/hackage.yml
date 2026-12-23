@@ -43,6 +43,10 @@ jobs:
   upload:
     name: Upload ${{ inputs.version }}
     runs-on: ubuntu-latest
+    # Holds HACKAGE_TOKEN, and admits main and release tags alone.
+    environment:
+      name: hackage
+      url: https://hackage.haskell.org/package/nova-nix-${{ inputs.version }}
     steps:
       # The tag, not the default branch: what gets uploaded has to be the tree
       # that was released, not whatever main has moved on to since.
