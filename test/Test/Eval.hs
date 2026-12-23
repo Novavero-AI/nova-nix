@@ -11696,6 +11696,7 @@ testFetchGitPins = do
   let tmpStore = tmpBase </> "nova-nix-test-pins-store"
       repoDir = tmpBase </> "nova-nix-test-pins-repo"
       bareDir = tmpBase </> "nova-nix-test-pins-bare"
+      misnamedDir = tmpBase </> "nova-nix-test-pins-misnamed"
       linkedDir = tmpBase </> "nova-nix-test-pins-linked"
       cacheHome = tmpBase </> "nova-nix-test-pins-cache"
       nixEscape = T.concatMap (\c -> if c == '\\' then "\\\\" else T.singleton c) . T.pack
@@ -11714,6 +11715,7 @@ testFetchGitPins = do
   forceRemoveIfExists tmpStore
   forceRemoveIfExists repoDir
   forceRemoveIfExists bareDir
+  forceRemoveIfExists misnamedDir
   forceRemoveIfExists linkedDir
   forceRemoveIfExists cacheHome
   savedCacheHome <- lookupEnv "XDG_CACHE_HOME"
@@ -12001,6 +12003,18 @@ testFetchGitPins = do
               fetchGitFields val ["rev"] >>= \case
                 [("rev", revVal)] | revVal == mkStr sideSha -> pure Pass
                 other -> pure (Fail (T.pack (show other))),
+        -- The branch is one only a repository's owner can make, as git
+        -- refuses to name a branch by a whole digest.
+        runTestM "allRefs checks out a pinned rev though a branch of its name is at another commit" $ case shas of
+          (sha : _) -> do
+            _ <- fixtureGit tmpBase ["clone", "--quiet", "--bare", "--", repoDir, misnamedDir]
+            _ <- fixtureGit misnamedDir ["update-ref", "refs/heads/" <> T.unpack sha, T.unpack sideSha]
+            honest <- factsAt repoDir ("rev = \"" <> sha <> "\"; ") ["rev", "narHash"]
+            misnamed <- factsAt misnamedDir ("rev = \"" <> sha <> "\"; allRefs = true; ") ["rev", "narHash"]
+            pure $
+              either (Fail . ("the plain fetch failed: " <>)) (const Pass) honest
+                `andThen` assertEqual "tree" honest misnamed
+          [] -> pure (Fail "fixture returned no commits"),
         -- A ref makes the fetch clone, as a work tree's would not, so the
         -- clone's own fetch is what fails.
         runTestM "a failing fetch leaves no scratch clone behind" $ do
@@ -12018,6 +12032,7 @@ testFetchGitPins = do
   forceRemoveIfExists tmpStore
   forceRemoveIfExists repoDir
   forceRemoveIfExists bareDir
+  forceRemoveIfExists misnamedDir
   forceRemoveIfExists linkedDir
   forceRemoveIfExists cacheHome
   pure results
@@ -12766,6 +12781,17 @@ testFetchGitSubmodules = do
           pure $ case outcome of
             Right (VStr narHash _) -> assertEqual "narHash" ("sha256-" <> B64.encode (sha256Digest (NAR.serialise tree))) (bytesText narHash)
             other -> Fail ("expected a hash, got " <> T.pack (show other)),
+        -- The branch is one only a repository's owner can make, as git
+        -- refuses to name a branch by a whole digest.
+        runTestM "fetchGit takes a submodule at the commit the tree records though a branch of its name is at another" $ do
+          (sub, commit) <- repository ("misnamed" </> "sub") [("s.txt", "sub\n")]
+          BS.writeFile (sub </> "s.txt") "other\n"
+          _ <- fixtureGit sub ["commit", "--quiet", "--all", "-m", "other"]
+          other <- fixtureGit sub ["rev-parse", "HEAD"]
+          _ <- fixtureGit sub ["update-ref", "refs/heads/" <> T.unpack commit, T.unpack other]
+          (dir, _) <- repository ("misnamed" </> "super") [("a.txt", "one\n")]
+          tip <- recording dir "[submodule \"sub\"]\n\tpath = sub\n\turl = ../sub\n" [("sub", commit)]
+          assertEqual "the submodule's files" (Right [("s.txt", "sub\n")]) <$> fetchedBelow dir tip "sub",
         runTestM "fetchGit refuses a submodule with no URL git's library reads, and one whose relative URL leaves its repository's root" $ do
           (dir, commit) <- repository ("refused" </> "super") [("a.txt", "one\n")]
           missing <- recording dir "[submodule \"sub\"]\n\tpath = sub\n" [("sub", commit)]

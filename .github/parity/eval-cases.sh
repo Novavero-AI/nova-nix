@@ -3230,6 +3230,13 @@ if upstreamAtLeast 2.35.0; then
   withNovaStore checkValue "fetchGit takes the revCount given for a shallow fetch of a work tree" "(builtins.fetchGit { url = \"$fixture/repo\"; shallow = true; revCount = 7; }).revCount"
   withNovaStore checkValue "fetchGit takes the lastModified and revCount given for a bare repository" "let r = builtins.fetchGit { url = \"$fixture/bare.git\"; lastModified = 5; revCount = 7; }; in [ r.lastModified r.revCount ]"
 fi
+# A branch can be named by the digits of a commit and stand at another,
+# though git makes none of that name itself.
+git clone --quiet --bare "$fixture/repo" "$fixture/misnamed.git"
+emptyTree=$(git -C "$fixture/misnamed.git" hash-object -t tree -w --stdin </dev/null)
+otherCommit=$(git -C "$fixture/misnamed.git" -c user.name=parity -c user.email=parity@localhost commit-tree -p "$fetchedRev" -m other "$emptyTree")
+git -C "$fixture/misnamed.git" update-ref "refs/heads/$fetchedRev" "$otherCommit"
+withNovaStore checkValue "fetchGit takes a rev for the commit it names where a branch of its name is at another" "let r = builtins.fetchGit { url = \"$fixture/misnamed.git\"; rev = \"$fetchedRev\"; allRefs = true; }; in [ r.rev r.narHash ]"
 withNovaStore checkValue "fetchGit takes exportIgnore" "(builtins.fetchGit { url = \"$fixture/repo\"; exportIgnore = false; }).outPath"
 refused "fetchGit refuses exportIgnore with submodules, under the line naming the input" "builtins.fetchGit { url = \"$fixture/repo\"; exportIgnore = true; submodules = true; }" "'git+file://$fixture/repo?exportIgnore=1&submodules=1'"
 # A file URL with a relative path names the repository there under the
