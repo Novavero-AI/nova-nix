@@ -14063,9 +14063,10 @@ testRealiseContextIO = do
       -- output has a hash and no algorithm, which breaks the format, and
       -- one whose output is content-addressed with no fixed hash, which
       -- needs ca-derivations.
-      brokenFormatName, floatingName :: FilePath
+      brokenFormatName, floatingName, sourcedName :: FilePath
       brokenFormatName = "1b2c3d4f5g6h7i8j9k0l1m2n3p4q5r6s-parity-import-format.drv"
       floatingName = "0a1b2c3d4f5g6h7i8j9k0l1m2n3p4q5r-parity-import-floating.drv"
+      sourcedName = "2c3d4f5g6h7i8j9k0l1m2n3p4q5r6s7v-parity-sourced.drv"
       brokenFormatPath = "/nix/store/" <> T.pack brokenFormatName
       floatingPath = "/nix/store/" <> T.pack floatingName
       derivationWithOutput fields = "Derive([(\"out\"," <> fields <> ")],[],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"out\",\"\")])"
@@ -14124,6 +14125,7 @@ testRealiseContextIO = do
   BS.writeFile (unStoreDir storeDir </> "4s9wp5x2a9n3cb873zpagl1vnlgphgsw-parity-import-drv.drv") "Derive([(\"dev\",\"/nix/store/cbqixlsh7l2zwy39bsbqbz6fk0b8kvbp-parity-import-drv-dev\",\"\",\"\"),(\"out\",\"/nix/store/jg3gjcabb9fhk9vlla70f946y4q8rn47-parity-import-drv\",\"\",\"\")],[],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"builder\",\"/bin/sh\"),(\"dev\",\"/nix/store/cbqixlsh7l2zwy39bsbqbz6fk0b8kvbp-parity-import-drv-dev\"),(\"name\",\"parity-import-drv\"),(\"out\",\"/nix/store/jg3gjcabb9fhk9vlla70f946y4q8rn47-parity-import-drv\"),(\"outputs\",\"out dev\"),(\"system\",\"x86_64-linux\")])"
   BS.writeFile (unStoreDir storeDir </> brokenFormatName) (derivationWithOutput "\"/nix/store/jg3gjcabb9fhk9vlla70f946y4q8rn47-parity-import-drv\",\"\",\"abc\"")
   BS.writeFile (unStoreDir storeDir </> floatingName) (derivationWithOutput "\"\",\"sha512\",\"\"")
+  BS.writeFile (unStoreDir storeDir </> sourcedName) "Derive([(\"out\",\"/nix/store/jg3gjcabb9fhk9vlla70f946y4q8rn47-parity-import-drv\",\"\",\"\")],[],[\"/nix/store/9vf1z27jyg6f8cr3j1ivpaglzszhg7hz-parity-read-a\"],\"x86_64-linux\",\"/bin/sh\",[],[(\"out\",\"/nix/store/jg3gjcabb9fhk9vlla70f946y4q8rn47-parity-import-drv\")])"
   BL.writeFile tarball . GZip.compress . Tar.write
     =<< either (ioError . userError) (\path -> pure [TarEntry.fileEntry path "{ v = \"from a tarball\"; }\n"]) (TarEntry.toTarPath False "top/default.nix")
   BS.writeFile fetchedFile "fetched bytes\n"
@@ -14232,6 +14234,12 @@ testRealiseContextIO = do
             pure $ case answer of
               Right (VBool False) -> Pass
               other -> Fail ("expected a string with no context, got: " <> T.pack (show other)),
+          runTestM "a derivation that takes the closure of one whose source's references the store refuses to give fails with the store's words alone" $ do
+            (ops, _) <- fakeRealiseStore (const True) Nothing
+            let failing = ops {soQueries = (soQueries ops) {sqReferences = \_ -> ioError (userError "the store cannot answer")}}
+                closureOf = "builtins.appendContext \"\" { \"/nix/store/" <> T.pack sourcedName <> "\" = { allOutputs = true; }; }"
+            answer <- evalWith (readOnlyOver failing) ("(derivation { name = \"n\"; system = \"s\"; builder = \"b\"; closure = " <> closureOf <> "; }).drvPath")
+            pure (assertEqual "failure" (Left "the store cannot answer") (importFailure answer)),
           -- A path value's copy is stored with no references, so the store
           -- is not asked for them when a file in it is read.
           runTestM "a file read from the copy of a path value names no reference, and the store is asked nothing" $ do

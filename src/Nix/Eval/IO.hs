@@ -1456,7 +1456,7 @@ instance MonadEval EvalIO where
             case answer of
               Right (Right found) -> Right found <$ EvalIO (liftIO (modifyIORef' (esStoreReferences st) (Map.insert sp found)))
               Right (Left failure) -> pure (Left failure)
-              Left failure -> pure (Left (T.pack (displayException failure)))
+              Left failure -> pure (Left (exceptionText failure))
     where
       synchronous :: SomeException -> Maybe SomeException
       synchronous err = maybe (Just err) (const Nothing) (fromException err :: Maybe SomeAsyncException)
