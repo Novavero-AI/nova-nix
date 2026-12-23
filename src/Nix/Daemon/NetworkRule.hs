@@ -55,8 +55,8 @@
 -- setting @EveryoneIncludesAnonymous@ puts it there.  A token that holds
 -- Everyone and not the group is one the permit filters match, so with the
 -- setting on a build that impersonates an anonymous logon would not be
--- blocked, and the service refuses a build as a build account for as long
--- as it is on ('anonymousGap').
+-- blocked, and the service refuses a build that is not fixed-output for as
+-- long as it is on ('anonymousGap').
 --
 -- The filters are persistent: the engine keeps them across restarts and
 -- applies them whether or not the service runs, so a service that crashes
