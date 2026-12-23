@@ -365,6 +365,14 @@ testTransferTimeoutsIO = do
                 Just (Just outcome) -> Fail ("expected the upload to be interrupted, got " <> T.pack (show (outcome :: Either HTTP.HttpException ())))
                 Nothing -> Fail "the interrupted upload's connection was not closed"
         ),
+        ( "a TLS 1.2 server without the extended main secret is connected to",
+          answeredOverTls (tls12Only . withMainSecret TLS.NoEMS)
+        ),
+        -- A server that requires the extension refuses a client that does
+        -- not offer it.
+        ( "a TLS 1.2 server that requires the extended main secret is offered it",
+          answeredOverTls (tls12Only . withMainSecret TLS.RequireEMS)
+        ),
         ( "a body that arrives slowly but steadily is not failed",
           withCountingServer (Paced "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n" "steadily" 400000) $ \base _ -> do
             (result, _) <- timed (downloadUrlWith (TransferTimeouts 15 1) (base <> "/paced") drained)
@@ -429,6 +437,16 @@ testTransferTimeoutsIO = do
                   `andThen` assertEqual "bodies that did not arrive whole" [] [answer | answers <- paced, answer@(Left _) <- answers]
                   `andThen` (if not (any null connects) && all ((>= 5) . length) paced then Pass else Fail "too few transfers ran beside the timeouts")
     freshManager readTls = newTransferManagers readTls >>= (`managerFor` TransferTimeouts 15 1)
+    answeredOverTls adjust = do
+      let serve _ context = do
+            readRequestHead context
+            TLS.sendData context "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            TLS.bye context
+      withTlsServer adjust serve $ \url -> do
+        manager <- freshManager (pure trustingAnyCertificate)
+        request <- HTTP.parseRequest (T.unpack url)
+        status <- withTransfer request manager (pure . statusCode . HTTP.responseStatus)
+        pure (assertEqual "status" 200 status)
     slowUpload = 96 * 1024 * 1024
     quickRetries = defaultTransferPolicy {tpDelayMs = 1, tpRateLimitedDelayMs = 1}
     -- A body of the request's own, sent sixteen bytes at a time, two
@@ -587,6 +605,10 @@ withTlsServer adjust serve action = do
 -- | A TLS server's parameters with TLS 1.2 alone.
 tls12Only :: TLS.ServerParams -> TLS.ServerParams
 tls12Only params = params {TLS.serverSupported = (TLS.serverSupported params) {TLS.supportedVersions = [TLS.TLS12]}}
+
+-- | A TLS server's parameters with the extended main secret as given.
+withMainSecret :: TLS.EMSMode -> TLS.ServerParams -> TLS.ServerParams
+withMainSecret mode params = params {TLS.serverSupported = (TLS.serverSupported params) {TLS.supportedExtendedMainSecret = mode}}
 
 -- | What a client sends, as the bytes on the wire, until it ends the
 -- connection.

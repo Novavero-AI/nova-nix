@@ -266,10 +266,15 @@ plainLink transport = Link (transportRecv transport chunkSize) (transportSendAll
 -- makes it for http-client-tls: the tls package's client parameters for
 -- the host and port, with the server's name sent, and the configuration
 -- given, its certificates; a connection that closes with TLS's goodbye.
+-- A TLS 1.2 server without the extended main secret is connected to, as
+-- curl, which upstream downloads with, connects to one, where the tls
+-- package by default refuses it; a server that has the extension uses it.
 -- Closing TLS writes to the socket, which may be gone by then.
 tlsOver :: TLS.Shared -> Transport -> String -> Int -> IO Link
 tlsOver shared transport host port = do
-  context <- TLS.contextNew (transportBackend transport) (TLS.defaultParamsClient host (BS8.pack (show port))) {TLS.clientShared = shared}
+  let params = TLS.defaultParamsClient host (BS8.pack (show port))
+      supported = (TLS.clientSupported params) {TLS.supportedExtendedMainSecret = TLS.AllowEMS}
+  context <- TLS.contextNew (transportBackend transport) params {TLS.clientShared = shared, TLS.clientSupported = supported}
   TLS.handshake context
   pure $
     Link
