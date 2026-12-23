@@ -77,10 +77,10 @@
 -- path's DACL grants what it would inherit from it, with the user as its
 -- owner.  A build directory a slot builds in is given to its logon session
 -- ('giveSlotDirectory'): a protected DACL that grants full control to the
--- service and the build's logon session alone, passed down to what the
--- build makes with the Low mandatory label, so no other account, and no
--- other logon of the slot's account, reads or changes the build while it
--- runs.
+-- service, the build's logon session and, where the build runs in one, its
+-- container alone, passed down to what the build makes with the Low
+-- mandatory label, so no other account, and no other logon of the slot's
+-- account, reads or changes the build while it runs.
 --
 -- A parent created on the way to a store grants full control to the
 -- user, SYSTEM and Administrators, passed down, and read and execute to
@@ -199,7 +199,9 @@
 -- holds ('rootForeignEntry').  What is missing is made before anything that is
 -- there is handed over, so that a name that something takes between the
 -- check and the write fails the install before any node has changed.  No
--- directory above the root is made or written.
+-- directory above the root is made, and the handover writes none; the
+-- install adds the containers' listing entry to each
+-- ('changeContainerListing').
 -- Each must exist and already be closed to every account but the service,
 -- SYSTEM and Administrators, which 'checkHandover' says, since an account
 -- that can change one can replace the root.  The volume's root is not one,
@@ -211,12 +213,13 @@
 -- The root and the state directory must also pass the service's own check of
 -- a store ('securityDistrust') as the handover leaves them, so that no
 -- handover leaves a store the service refuses.  A store's directory below the
--- root is not checked for who can change it: it is an entry of a root only
--- the service, SYSTEM and Administrators can change, and an install gives it
--- the owner, list and label of a service's store itself
--- ('resetStoreDirectory'), whatever it holds, so what it holds now, an entry
--- for a group that is gone among it, is no reason to refuse the install that
--- replaces it.  Its owner is checked where the install did not make it: it
+-- root that is there before an install is refused where its list lets an
+-- account that is not trusted delete or rename an entry of it, delete it, or
+-- change its list or its owner, and where its list cannot be read
+-- ('storeDirectoryDistrust').  An entry that only lets an account read it or
+-- add to it, one for a group that is gone among them, is no reason to refuse:
+-- the install gives the directory the owner, list and label of a service's
+-- store itself ('resetStoreDirectory').  Its owner is checked too: it
 -- is the user who installs, the service, SYSTEM or Administrators
 -- ('storeOwnerDistrust'), since a handover leaves what another account owns in
 -- the directory that account's.  A store's directory directly in a drive's

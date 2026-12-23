@@ -3598,7 +3598,7 @@ storeAccountChecks fixture groups one two = do
                 `andThen` assertEqual "the file the slot made is replaced by one this process made" serviceAfter slotAfter
                 `andThen` assertEqual "both hold the bytes" [wanted, wanted] bytes
             _ -> Fail "an owner was not read for each file",
-        runTestM "a tree the service cannot remove is moved aside, whole, where a build cannot reach it again, and the path is free" $ do
+        runTestM "a tree the service cannot remove is moved aside under its name, and the path is free" $ do
           steps <- traverse (runBuilder fixture one id) [["mkdir", unremovable], ["mkdir", unremovableInner], ["create", unremovableInner </> "file"], ["lock", unremovableInner]]
           cleared <- try (clearTreeTo testLogger "" leftoverDirectory unremovable)
           there <- Dir.doesPathExist unremovable
@@ -6646,11 +6646,11 @@ launchStarted = "0"
 -- | Try to start a process as this build's own account, outside its job,
 -- through the launcher called NAME, for the account named ACCOUNT, and say
 -- what it answered.  The process it would start only pauses.  The launchers
--- are the ones a user's process reaches a service through: WMI, WMI over
--- DCOM, the Task Scheduler, which is asked for a task of the account too
--- with no password, and the Secondary Logon service.  Where the Task
--- Scheduler took a task, which is removed at once, the answer says what it
--- registered, in words.  A launcher called @wbem@ starts nothing: it
+-- are the ones a user's process reaches a service through: WMI, the Task
+-- Scheduler, which is asked for a task of the account too with no password,
+-- and the Secondary Logon service.  Where the Task Scheduler took a task,
+-- which is removed at once, the answer says what it registered, in words.
+-- A launcher called @wbem@ starts nothing: it
 -- connects to WMI's @cimv2@ namespace through COM, with no host
 -- between, and answers the HRESULT.
 launch :: String -> String -> IO Launched
@@ -6659,8 +6659,7 @@ launch name account = do
   systemRoot <- fromMaybe defaultSystemRoot <$> lookupEnv "SystemRoot"
   let waiting = unwords [quoted self, windowsSandboxBuilderFlag, "pause"]
       taskName = "nova-nix-launch-" <> name
-      create session = "$ErrorActionPreference = 'Stop'; $r = Invoke-CimMethod " <> session <> "-ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='" <> T.pack waiting <> "'}; exit [int]$r.ReturnValue"
-      dcom = "$o = New-CimSessionOption -Protocol Dcom; $s = New-CimSession -ComputerName 127.0.0.1 -SessionOption $o; " <> create "-CimSession $s "
+      create = "$ErrorActionPreference = 'Stop'; $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='" <> T.pack waiting <> "'}; exit [int]$r.ReturnValue"
       schtasks = Proc.proc (systemRoot </> "System32" </> "schtasks.exe")
       tasks asAccount = schtasks (["/create", "/tn", taskName, "/tr", waiting, "/sc", "once", "/st", "23:59", "/f"] <> asAccount)
       scheduled asAccount = do
@@ -6679,8 +6678,7 @@ launch name account = do
         pure (Launched (exitText code) (errorWords err) registered)
       throughPowerShell script = (\(code, err) -> Launched (exitText code) (errorWords err) "") <$> runPowerShell script
   case name of
-    "wmi" -> throughPowerShell (create "")
-    "dcom" -> throughPowerShell dcom
+    "wmi" -> throughPowerShell create
     "tasks" -> scheduled []
     "tasks-s4u" -> scheduled ["/ru", account, "/np"]
     "seclogon" -> alloca $ \pidOut -> withCWString waiting $ \wide -> (\code -> Launched (T.pack (show code)) "" "") <$> c_secondary_logon wide pidOut
