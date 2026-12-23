@@ -182,17 +182,46 @@ jobs:
             || { echo "unexpected untracked files in nixpkgs" >&2; exit 1; }
           echo "NIXPKGS=$PWD/nixpkgs-ref" >> "$GITHUB_ENV"
 
-      - name: Build nova-nix
+      - name: Drop the apt sources nothing here installs from
+        uses: ./.github/actions/apt-sources
+
+      # Both sides run as they are installed: upstream from its installer,
+      # and nova-nix from the tree a Linux release archive holds, with the
+      # sandbox helper and share/ where nova-nix looks for them and a static
+      # busybox in libexec/ as the /bin/sh a sandboxed build sees.  So each
+      # builds in its sandbox, the default of both.  Ubuntu gives a user
+      # namespace capabilities only to a program that an AppArmor profile
+      # with a userns rule covers, and this one covers the helper alone.
+      - name: Build nova-nix, laid out as a Linux release, and check its sandbox
         id: build
-        run: cabal build exe:nova-nix
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/nova-nix"
+          .github/executables/stage.sh "$root"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends busybox-static
+          mkdir -p "$root/libexec/nova-nix"
+          cp -L "$(command -v busybox)" "$root/libexec/nova-nix/sh"
+          profile="$RUNNER_TEMP/nova-nix-sandbox.apparmor"
+          printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
+            "profile nova-nix-sandbox $root/bin/nova-nix-sandbox flags=(unconfined) {" '  userns,' '}' > "$profile"
+          sudo apparmor_parser -r "$profile"
+          # A system that cannot make the sandbox builds without it after a
+          # warning, unless sandbox-fallback is off.  The cases below keep the
+          # default, so this build, whose builder checks that it sees the
+          # sandbox's build directory, is what fails there.  $NIX_BUILD_TOP
+          # and $out are the builder's, not the shell's.
+          # shellcheck disable=SC2016
+          NIX_CONFIG=$'sandbox-fallback = false\nsubstituters =' "$root/bin/nova-nix" build --no-out-link --store "$RUNNER_TEMP/sandbox-store" \
+            --expr 'derivation { name = "parity-sandboxed"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "[ $NIX_BUILD_TOP = /build ] && echo built > $out" ]; }'
+          echo "NOVA_NIX_BIN=$root/bin/nova-nix" >> "$GITHUB_ENV"
 
       # One row per case, both evaluators reading the tree verified above;
       # any mismatch or failure in either evaluator fails the step.  The
       # fetchgit case fetches a pinned rev from GitHub during evaluation,
       # the host this job already depends on for the checkout and nixpkgs.
       - name: drvPath cases vs upstream Nix
-        run: |
-          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/drvpath-cases.sh
+        run: .github/parity/drvpath-cases.sh
 
       # The drvPath cases agree or they do not; what they cannot do is say
       # WHERE inside a closure a disagreement lives.  This runs a case set
@@ -202,8 +231,7 @@ jobs:
       # drvPath cases fail, which is when it is needed.
       - name: Evaluation case set vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/eval-cases.sh
+        run: .github/parity/eval-cases.sh
 
       # What a program can observe of `derivation`, which nova-nix defines
       # in Nix source of its own: every probe in test/data's corpus for
@@ -212,8 +240,7 @@ jobs:
       # this names how.
       - name: derivation probes vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/derivation-cases.sh
+        run: .github/parity/derivation-cases.sh
 
       # The lines `instantiate` and `nix-instantiate` print for each case:
       # the .drv paths of the derivations an expression holds, in the order
@@ -221,8 +248,7 @@ jobs:
       # the nixpkgs tree, so it runs whatever the evaluator cases found.
       - name: instantiate vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/instantiate-cases.sh
+        run: .github/parity/instantiate-cases.sh
 
       # The JSON of each case's derivation alone and with its closure, and
       # with its closure read back from the store the evaluation wrote it
@@ -233,8 +259,7 @@ jobs:
       # found, on the rows whose Nix prints the format nova-nix does.
       - name: derivation show vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.derivation-show }}
-        run: |
-          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/derivation-show-cases.sh
+        run: .github/parity/derivation-show-cases.sh
 
       # The package set at the revision .github/nova-pkgs.json locks, fetched
       # by the executable just built, for the check below.
@@ -243,29 +268,22 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.package-set }}
         run: |
           set -euo pipefail
-          bash .github/nova-pkgs/fetch.sh "$(cabal list-bin exe:nova-nix)" "$RUNNER_TEMP/pkgs-store" "$RUNNER_TEMP/nova-pkgs"
+          bash .github/nova-pkgs/fetch.sh "$NOVA_NIX_BIN" "$RUNNER_TEMP/pkgs-store" "$RUNNER_TEMP/nova-pkgs"
 
       # The package set's own script holds nova-nix to this row's Nix on two
       # counts: both evaluators print the same derivation graph for its
       # targets, and both find its fetchurl to have the identity of
-      # upstream's <nix/fetchurl.nix>.  An executable run from dist-newstyle
-      # has no share/ beside it, so NIX_DATA_DIR names the bundled <nix/*>
-      # files.
+      # upstream's <nix/fetchurl.nix>.
       - name: The package set's derivation graph vs upstream Nix
         if: ${{ !cancelled() && steps.package-set.outcome == 'success' }}
-        env:
-          NIX_DATA_DIR: ${{ github.workspace }}/data
-        run: |
-          set -euo pipefail
-          bash "$RUNNER_TEMP/nova-pkgs/tests/parity.sh" "$(cabal list-bin exe:nova-nix)"
+        run: bash "$RUNNER_TEMP/nova-pkgs/tests/parity.sh" "$NOVA_NIX_BIN"
 
       # Derivations built by both, or refused by both: the systems a machine
       # builds for besides its own.  It reads nothing of the nixpkgs tree, so
       # it runs whatever the evaluator cases found.
       - name: Builds vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/build-cases.sh
+        run: .github/parity/build-cases.sh
 
       # Builds that fail, by both, compared by the status each exits with:
       # a builder's failure, a fixed output's hash mismatch, a check's
@@ -275,8 +293,7 @@ jobs:
       # whatever the evaluator cases found.
       - name: Failed builds' statuses vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/status-cases.sh
+        run: .github/parity/status-cases.sh
 
       # The same source paths, and then a derivation whose builder fails, in
       # a store of each, collected by both, which from 2.33.0 must report
@@ -289,8 +306,7 @@ jobs:
       # of the nixpkgs tree, so it runs whatever the evaluator cases found.
       - name: Garbage collection vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/gc-cases.sh
+        run: .github/parity/gc-cases.sh
 
       # A file:// cache that nova-nix pushes, signed with a key made for the
       # run and then made read-only, which this row's upstream must
@@ -307,8 +323,7 @@ jobs:
       # nixpkgs tree, so it runs whatever the evaluator cases found.
       - name: Upstream substitutes from a cache nova-nix pushes
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/push-cases.sh
+        run: .github/parity/push-cases.sh
 
       # One sequence of changes to a profile on each side, compared after
       # every step, and a builtin:buildenv derivation in buildenv.nix's shape
@@ -318,8 +333,7 @@ jobs:
       # tree, so it runs whatever the evaluator cases found.
       - name: Profiles and builtin:buildenv vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/profile-cases.sh
+        run: .github/parity/profile-cases.sh
 
       # Three derivations over nixpkgs' stdenv, one with structured
       # attributes and one for i686-linux, each captured by both builders and
@@ -332,8 +346,7 @@ jobs:
       # nova-nix does.
       - name: develop and print-dev-env vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.develop }}
-        run: |
-          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/develop-cases.sh
+        run: .github/parity/develop-cases.sh
 
       # The same source paths in a store of each, optimised twice, then a
       # path deleted and the rest collected: after each step the two stores
@@ -344,8 +357,7 @@ jobs:
       # tree, so it runs whatever the evaluator cases found.
       - name: The store's optimisation vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/optimise-cases.sh
+        run: .github/parity/optimise-cases.sh
 
       # A daemon of nova-nix's at a socket path a socket address has no room
       # for, which this row's upstream must add a file through, and from
@@ -355,8 +367,7 @@ jobs:
       # found.
       - name: The daemon's socket vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/daemon-cases.sh
+        run: .github/parity/daemon-cases.sh
 
       # Files and directories each side adds to a store of its own with
       # store add and store add-fixed, and upstream's nix store add and
@@ -367,8 +378,7 @@ jobs:
       # whatever the evaluator cases found.
       - name: store add and store add-fixed vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/store-cases.sh
+        run: .github/parity/store-cases.sh
 
   # The one context branch protection requires of this workflow, so that
   # bumping a matrix row leaves the required name unchanged.  A required

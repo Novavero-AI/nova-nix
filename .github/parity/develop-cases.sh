@@ -40,18 +40,13 @@
 #           `error (ignored): ` line, the same: both name the TMPDIR, its
 #           links resolved, as the directory they could not open.
 #
-# What is not compared byte for byte is rewritten first, the same way on
-# both sides, and only in these three ways:
+# Both sides build in their sandboxes, which show the builder the same
+# build directory, so NIX_BUILD_TOP and everything named under it are
+# compared as they are, and a side that built without its sandbox differs.
 #
-#   - The build directory.  Upstream's daemon builds in a sandbox that shows
-#     the builder /build.  nova-nix finds no sandbox helper beside the
-#     executable this job built, so it builds unsandboxed, after a warning,
-#     in a directory under its state directory.  Each side's own
-#     NIX_BUILD_TOP, read from its json output, becomes /build wherever it
-#     appears, so the two sides must still agree that TMPDIR, TMP, TEMP,
-#     TEMPDIR and the structured attributes' files are under it, and on
-#     everything else, HOME, TERM and NIX_LOG_FD included: upstream's
-#     builder sets each of those whether or not it is sandboxed.
+# What is not compared byte for byte is rewritten first, the same way on
+# both sides, and only in these two ways:
+#
 #   - The directory of the structured attributes' files, which both sides
 #     name after a process id and a counter: nix-dev-env-PID-N for
 #     print-dev-env and nix-develop-PID-N for develop.  Both make it under
@@ -69,11 +64,11 @@
 # and ignored, one line per variable for shell, the machine for machine and
 # tmpdir.
 #
-# NOVA_NIX_BIN names the executable under test and NIXPKGS the nixpkgs tree
-# both read; nix comes from PATH, with the nix-command feature that
-# `nix develop` needs.  Linux only: nova-nix's side needs passwordless sudo,
-# unshare and setpriv for its namespace, and the comparison needs GNU sort's
-# -z, jq and perl.
+# NOVA_NIX_BIN names the executable under test, in the tree a Linux release
+# holds, and NIXPKGS the nixpkgs tree both read; nix comes from PATH, with
+# the nix-command feature that `nix develop` needs.  Linux only: nova-nix's
+# side needs passwordless sudo, unshare and setpriv for its namespace, and
+# the comparison needs GNU sort's -z, jq and perl.
 #
 # No set -e: a mismatch is a row of the table, not a reason to stop before
 # the rest of the set has run.
@@ -173,16 +168,13 @@ for attr in "${attrs[@]}"; do
 done
 
 # nova-nix's side reads no nix.conf of the runner's, so its settings are
-# nova-nix's own defaults, cache.nixos.org among them.  An executable run
-# from dist-newstyle has no share/ beside it, so NIX_DATA_DIR names the
-# bundled <nix/*> files and get-env.sh.
+# nova-nix's own defaults, cache.nixos.org among them.
 sudo -n unshare --mount --propagation private -- \
   sh -c 'root=$1; uid=$2; gid=$3; shift 3; mount --bind "$root" /nix && exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$@"' \
   sh "$scratch/nova-root" "$(id -u)" "$(id -g)" \
   env -i PATH="$shellPath" HOME="$scratch/nova-home" XDG_CACHE_HOME="$scratch/nova-home/cache" TMPDIR="$scratch/tmp" \
   NIX_STATE_HOME="$scratch/nova-home/state" NIX_CONF_DIR="$scratch/nova-conf" \
   XDG_CONFIG_HOME="$scratch/nova-home/config" XDG_CONFIG_DIRS="$scratch/nova-conf" \
-  NIX_DATA_DIR="$repoRoot/data" \
   "$bashBin" "$repoRoot/.github/parity/develop-cases.sh" --nova-side "$scratch" "$novaBin" "$repoRoot" "$nixpkgs" ||
   {
     echo "nova-nix's side failed in its mount namespace" >&2
@@ -190,20 +182,13 @@ sudo -n unshare --mount --propagation private -- \
   }
 echo
 
-# What a side's output is once the three rewrites the header lists are made,
-# given the build directory the side's own json output names.  perl, since
-# the shell form's output holds NUL bytes.
+# What a side's output is once the two rewrites the header lists are made.
+# perl, since the shell form's output holds NUL bytes.
 normalise() {
-  BUILD_DIR=$1 perl -0777 -pe '
-    s/\Q$ENV{BUILD_DIR}\E/\/build/g if length $ENV{BUILD_DIR};
+  perl -0777 -pe '
     s{/nix-(dev-env|develop)-[0-9]+-[0-9]+/}{/nix-$1-PID-N/}g;
     s{/nix-shell\.[A-Za-z0-9]{6}(?![A-Za-z0-9])}{/nix-shell.XXXXXX}g;
   '
-}
-
-# The build directory a side's json output names, or nothing.
-buildDirectory() {
-  jq -r '.variables.NIX_BUILD_TOP.value // empty' "$1" 2>/dev/null
 }
 
 # What a view of an output shows: for json, a line for each variable,
@@ -248,7 +233,6 @@ failedWith() {
 compareForm() {
   local attr=$1 form=$2 view=$3
   local upBase=$scratch/upstream/$attr.$form novaBase=$scratch/nova/$attr.$form
-  local upDir novaDir
   checked=$((checked + 1))
 
   # An empty output is a failure of either side, not agreement.
@@ -267,10 +251,8 @@ compareForm() {
     return
   fi
 
-  upDir=$(buildDirectory "$scratch/upstream/$attr.json.out")
-  novaDir=$(buildDirectory "$scratch/nova/$attr.json.out")
-  normalise "$upDir" <"$upBase.out" >"$upBase.normal"
-  normalise "$novaDir" <"$novaBase.out" >"$novaBase.normal"
+  normalise <"$upBase.out" >"$upBase.normal"
+  normalise <"$novaBase.out" >"$novaBase.normal"
   # The order bash lists an environment in is not compared.
   if [ "$form" = shell ]; then
     LC_ALL=C sort -z <"$upBase.normal" >"$upBase.sorted" && mv "$upBase.sorted" "$upBase.normal"
