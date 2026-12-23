@@ -1,0 +1,1 @@
+- **On Windows a build slot that waits for a session to end waits 30 minutes of the machine's uptime, whatever the clock is set to meanwhile.** The wait was measured by the clock, so one set back kept the slot from taking a build for as much longer.

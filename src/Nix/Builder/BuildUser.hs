@@ -1495,7 +1495,7 @@ settledEnding user ending = case ending of
     account = memberUid (slotMember user)
 
 -- | The system's clock, in whole seconds since 1970, which a slot's wait is
--- measured by since it must mean the same after a restart of the service.
+-- recorded by since it must mean the same after a restart of the service.
 secondsNow :: IO Int64
 secondsNow = floor <$> getPOSIXTime
 

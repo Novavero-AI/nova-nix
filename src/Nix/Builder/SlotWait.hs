@@ -36,10 +36,12 @@
 -- A record the service cannot read is one it cannot rely on, which fails the
 -- choice with the reason, and one that is not a record is none.  The time
 -- is the system's clock, since it must mean the same after a restart, and
--- when the machine started is that clock less the machine's uptime: a clock
--- that was set in between moves it, which can end a wait early, and a slot
--- whose wait ended early is set aside by the next build's look at its
--- account's sessions where the session is still there.  The system tells
+-- when the machine started is that clock less the machine's uptime.  The
+-- wait is measured in uptime, one time less the other, so a clock that is
+-- set does not change its length.  A clock set forward moves the start,
+-- which can read as a restart and end a wait early, and a slot whose wait
+-- ended early is set aside by the next build's look at its account's
+-- sessions where the session is still there.  The system tells
 -- the service nothing of a session that another account's logon holds, not
 -- even when it began, so nothing but the identifier says it is the same
 -- session later.
@@ -178,8 +180,8 @@ data Moment = Moment
 -- machine started is the clock less its uptime, which moves by the seconds a
 -- reading is rounded to and by a clock that is corrected; a restart moves it
 -- by the time the machine took to stop and start and for its service to run
--- a build, which is longer.  A clock corrected by more than this ends a wait
--- early, which sets the slot aside at the next build if the session is
+-- a build, which is longer.  A clock set forward by more than this ends a
+-- wait early, which sets the slot aside at the next build if the session is
 -- still there.
 bootDriftSeconds :: Int64
 bootDriftSeconds = 30
@@ -188,17 +190,19 @@ bootDriftSeconds = 30
 -- session if the system lists it.  A slot waits only while the system lists
 -- the session it recorded, which it does not where the machine has started
 -- since the record was made, since the identifier then is another session's;
--- and the limit is reached 'lingeringSessionLimitSeconds' after the build
--- ended, where a clock that went back since is a wait that has not yet
--- reached it.  The differences are taken as 'Integer', since a record that
--- is corrupt may hold any time.
+-- and the limit is reached once the machine has run for
+-- 'lingeringSessionLimitSeconds' after the build ended, whatever the clock
+-- was set to meanwhile.  The differences are taken as 'Integer', since a
+-- record that is corrupt may hold any time.
 judgeWait :: Moment -> SlotWait -> Maybe LogonSession -> WaitVerdict
 judgeWait (Moment now boot) (SlotWait _ since recordedBoot) listed = case listed of
   Nothing -> WaitOver
   Just _
     | toInteger boot - toInteger recordedBoot > toInteger bootDriftSeconds -> WaitOver
-    | toInteger now - toInteger since >= toInteger lingeringSessionLimitSeconds -> WaitedTooLong
+    | uptime now boot - uptime since recordedBoot >= toInteger lingeringSessionLimitSeconds -> WaitedTooLong
     | otherwise -> WaitContinues
+  where
+    uptime time started = toInteger time - toInteger started
 
 -- | What taking a slot finds of its wait.
 data Standing

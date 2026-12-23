@@ -352,7 +352,7 @@ runs. The service does not tell these apart.
 
 Session identifiers start again after a restart, so one listed then is another
 session's. A restart is told from the system's clock and the machine's uptime,
-so a clock corrected by more than 30 seconds can end a wait early. The checks
+so a clock set forward by more than 30 seconds can end a wait early. The checks
 before the next build then find the session.
 
 Thirty minutes is three times the ten for which Windows keeps the session of a
@@ -1242,7 +1242,7 @@ A fixed-output build is not asked about the rule.
 | 10 seconds | the service's sweep, where a build's session stays listed | the build fails, and the slot is set aside |
 | 25 seconds | the session questions and that sweep together | none of its own: it is the sum of the waits in it |
 | 30 minutes | a slot's wait for a session, from the build's end | the slot is set aside |
-| 30 seconds | a change of the clock before it reads as a restart | the wait ends |
+| 30 seconds | how far the clock is set forward before it reads as a restart | the wait ends |
 | 30 seconds | the helper's end once the service closes its lifeline | the service terminates the helper, which ends the build's job and sweeps nothing |
 | 30 seconds | a run of `nova-nix-devices` | a build in a container is refused, where a list still lacks the access |
 | 35 seconds | each system call on a node another process holds open | the call is cancelled ([A node another process holds open](#a-node-another-process-holds-open)) |
