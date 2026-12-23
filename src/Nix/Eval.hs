@@ -137,12 +137,11 @@ import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (chr, digitToInt, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, isOctDigit)
-import Data.Containers.ListUtils (nubOrd)
 import Data.Either (fromRight, partitionEithers)
 import Data.Foldable (toList, traverse_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.Int (Int64)
-import Data.List (sort, sortOn)
+import Data.List (find, sort, sortOn)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
@@ -287,9 +286,10 @@ import Nix.Fetch.Archive (FetchFailure (..))
 import Nix.Fetch.Attrs (AttrValue (..), Attrs, maybeBoolAttr, maybeIntAttr, maybeStrAttr, strAttr)
 import Nix.Fetch.GitConvert (PathAttributes, asksIndexCarriageReturn, blobObjectId, cleaning, convertLineEndings, objectFormat, refusesContent, unspecifiedAttributes, withoutIdent)
 import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputNarHash, inputRev, inputToUrlString, isNullRev, matchesRefRegex, tarballInputUrl, tarballUrl)
+import Nix.Fetch.Submodule (Submodule (..), commitSubmodules, isRelativeUrl, submoduleAttrs, submoduleUrl)
 import Nix.Fetch.Url (Checked, refuse, renderUrl, resolvePseudoUrl, runChecked)
 import qualified Nix.Fetch.Url as Url
-import Nix.Fetch.WorkTree (Comparison (..), EntryOutcome (..), EntryState (..), IndexEntry (..), WorkTreeFiles, WorkTreeSettings (..), blobAnswers, blobsHoldingCr, entryComparison, executablePaths, indexDiffersFromHead, indexEntries, isRegularFile, pathAttributes, pathBytes, readBlobAnswers, settledState, treeEntries, workTreeListing, workTreeSettings)
+import Nix.Fetch.WorkTree (Comparison (..), EntryOutcome (..), EntryState (..), IndexEntry (..), TreeEntry (..), WorkTreeFiles, WorkTreeSettings (..), blobAnswers, blobsHoldingCr, entryComparison, executablePaths, indexDiffersFromHead, indexEntries, isRegularFile, pathAttributes, pathBytes, readBlobAnswers, settledState, treeEntries, workTreeListing, workTreeSettings)
 import Nix.Flake.Ref (FlakeRef, flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, fileIngestionPrefix, fixedOutputReferences, hashAlgoRefusal, hashPlaceholder, makeFixedOutputPath, makeFixedOutputPathWithReferences, parseAnyHash, parseHashAlgo, parseHashAlgoOpt, sha256Digest)
 import Nix.Host (currentHost)
@@ -5064,21 +5064,57 @@ fetchGitCommit args checkedRef remote = do
 -- 'fetchGitCommit'\'s scratch-dir cleanup.
 fetchGitInClone :: (MonadEval m) => FetchGitArgs -> Maybe Text -> GitRemote -> Text -> m FetchCache
 fetchGitInClone args checkedRef remote cloneDir = do
-  let ctx = "builtins.fetchGit"
-      url = fgaUrl args
+  clone <- checkOutCommit args checkedRef remote cloneDir
+  let url = fgaUrl args
       name = fgaName args
-      submodules = fgaSubmodules args
       shallow = fgaShallow args
-      depthArgs = if shallow then ["--depth", "1"] else []
-      -- A repository read where it is, where upstream fetches nothing:
-      -- @allRefs@ fetches everything, and otherwise a pinned rev is
-      -- itself the refspec: a depth-1 fetch of a branch tip cannot
-      -- contain any other revision, so asking for the SHA is what lets
-      -- @shallow@ and @rev@ compose (and what finds a rev not on the
-      -- fetched ref).
+  rev <- gitText clone ["rev-parse", "HEAD"]
+  -- Truncated history cannot answer rev-list: the count would be the
+  -- fetch depth, not the revision's depth, and @revCount@ can reach a
+  -- derivation's environment.  Upstream reports 0 under @shallow@ (its
+  -- fetcher skips computing the attribute and eval fills the default;
+  -- observed from nix-instantiate 2.33.2), so 0 is recorded here and
+  -- cache hits replay it.
+  revCount <-
+    if shallow
+      then pure 0
+      else gitDecimal clone ["rev-list", "--count", "HEAD"]
+  lastModified <- commitTime clone "HEAD"
+  removeGitMetadata "builtins.fetchGit" cloneDir
+  storePath <- copyPathToStore Fetched cloneDir name Set.empty Nothing
+  narHash <- narHashOfPath cloneDir
+  let fields =
+        FetchCache
+          { fcStorePath = storePath,
+            fcRev = rev,
+            fcRevCount = revCount,
+            fcLastModified = lastModified,
+            fcNarHash = bytesToBase64 narHash
+          }
+  -- Remembered only for a pinned revision; see fetchGitRevision.  @allRefs@ is
+  -- deliberately not in the key: it changes only whether a fetch can
+  -- succeed, never what a given revision's entry holds.
+  case fgaRev args of
+    Nothing -> pure ()
+    Just pinned -> writeFetchCache (fetchCacheKey url name pinned (fgaSubmodules args) shallow) (encodeFetchCache fields)
+  pure fields
+
+-- | A commit fetched into an empty directory made its clone and checked out
+-- there, its submodules below it where they are asked for
+-- ('checkOutSubmodules'), and every file it records as executable marked
+-- so.  Answers the site of the clone.
+checkOutCommit :: (MonadEval m) => FetchGitArgs -> Maybe Text -> GitRemote -> Text -> m GitSite
+checkOutCommit args checkedRef remote cloneDir = do
+  let depthArgs = if fgaShallow args then ["--depth", "1"] else []
+      -- A repository read where it is, where upstream fetches nothing: a
+      -- pinned rev is itself the refspec, as upstream reads it whether or
+      -- not a ref holds it, under @allRefs@ too: a depth-1 fetch of a
+      -- branch tip cannot contain any other revision, so asking for the
+      -- SHA is what lets @shallow@ and @rev@ compose.  @allRefs@ with no
+      -- rev fetches everything.
       fetchTarget
-        | fgaAllRefs args = allRefsFetchSpec
         | Just pinned <- fgaRev args = pinned
+        | fgaAllRefs args = allRefsFetchSpec
         | otherwise = fromMaybe defaultFetchRef checkedRef
       -- The pinned rev when there is one; under an allRefs fetch with
       -- only a ref, that ref (FETCH_HEAD after a refs/* fetch is
@@ -5089,10 +5125,10 @@ fetchGitInClone args checkedRef remote cloneDir = do
         (Nothing, True, Just ref) -> ref
         _ -> fetchHeadRef
   -- The commit reaches the clone as upstream's fetch reaches it
-  -- ('commitReach'); every other step but the submodules' update runs in
-  -- the clone as upstream's git library reads a commit, under none of
-  -- the variables that would point git at another repository and none of
-  -- the user's configuration ('CommitEnvironment').
+  -- ('commitReach'); every other step runs in the clone as upstream's git
+  -- library reads a commit, under none of the variables that would point
+  -- git at another repository and none of the user's configuration
+  -- ('CommitEnvironment').
   reach <- commitReach remote
   -- The template, and the empty file git reads as the global
   -- configuration, are written before the repository is made.
@@ -5119,40 +5155,110 @@ fetchGitInClone args checkedRef remote cloneDir = do
   -- @git checkout -- X@ reads X as a pathspec, the opposite of what a
   -- leading separator means elsewhere.
   git ["checkout", "--quiet", "--force", checkoutTarget, "--"]
-  when submodules $ do
-    hooks <- configuredHooks cloneDir
-    void (gitOutput (GitSite cloneDir (gitTransportConfig ++ submoduleConfig hooks cloneDir) SubmoduleEnvironment) ["submodule", "update", "--init", "--recursive"] "")
   markExecutablesFromIndex clone
-  rev <- gitText clone ["rev-parse", "HEAD"]
-  -- Truncated history cannot answer rev-list: the count would be the
-  -- fetch depth, not the revision's depth, and @revCount@ can reach a
-  -- derivation's environment.  Upstream reports 0 under @shallow@ (its
-  -- fetcher skips computing the attribute and eval fills the default;
-  -- observed from nix-instantiate 2.33.2), so 0 is recorded here and
-  -- cache hits replay it.
-  revCount <-
-    if shallow
-      then pure 0
-      else gitDecimal clone ["rev-list", "--count", "HEAD"]
-  lastModified <- commitTime clone "HEAD"
-  removeGitMetadata ctx cloneDir
-  storePath <- copyPathToStore Fetched cloneDir name Set.empty Nothing
-  narHash <- narHashOfPath cloneDir
-  let fields =
-        FetchCache
-          { fcStorePath = storePath,
-            fcRev = rev,
-            fcRevCount = revCount,
-            fcLastModified = lastModified,
-            fcNarHash = bytesToBase64 narHash
-          }
-  -- Remembered only for a pinned revision; see fetchGitRevision.  @allRefs@ is
-  -- deliberately not in the key: it changes only whether a fetch can
-  -- succeed, never what a given revision's entry holds.
-  case fgaRev args of
-    Nothing -> pure ()
-    Just pinned -> writeFetchCache (fetchCacheKey url name pinned submodules shallow) (encodeFetchCache fields)
-  pure fields
+  when (fgaSubmodules args) (checkOutSubmodules args remote clone)
+  pure clone
+
+-- | The submodules of the commit checked out at a site, each fetched and
+-- checked out at its path there ('checkOutCommit'), and its own below it,
+-- as upstream's git scheme fetches each as an input of its own: the
+-- commit the tree records, from the URL @.gitmodules@ gives
+-- ('submoduleUrl'), with every ref the repository there has.  So no
+-- setting of @.gitmodules@ but its path, its URL and its branch counts,
+-- and git runs no more of what the user's configuration names than it
+-- does for any commit.  A @.gitmodules@ git cannot parse is refused, and one
+-- that includes another file has that left unread.
+checkOutSubmodules :: (MonadEval m) => FetchGitArgs -> GitRemote -> GitSite -> m ()
+checkOutSubmodules args remote clone = do
+  entries <- treeEntries <$> gitOutput clone ["ls-tree", "-r", "-z", "--full-tree", "HEAD"] ""
+  forM_ [teObject entry | entry <- entries, tePath entry == [".gitmodules"], isRegularFile (teMode entry)] $ \modules -> do
+    -- Listed whole, since git gives a search that matches nothing and a file
+    -- it cannot parse one exit code, and from standard input, since git does
+    -- not know a byte order mark in what it reads as a blob.
+    contents <- gitOutput clone ["cat-file", "blob", bytesToTextLossy modules] ""
+    listed <- gitOutput clone ["config", "-z", "--no-includes", "--file", "-", "--list"] contents
+    let submodules = commitSubmodules listed entries
+    base <-
+      if any (isRelativeUrl . smUrl) submodules
+        then Just . TE.encodeUtf8 <$> submoduleUrlBase remote clone
+        else pure Nothing
+    traverse_ (checkOutSubmodule args base clone) submodules
+
+-- | One submodule of the commit checked out at a site
+-- ('checkOutSubmodules'), given what its repository's relative URLs start
+-- from, where one of them is relative.  Its ref is held to what the input's
+-- own reading holds it to and no more, as its commit is fetched whatever ref
+-- it is on, and git is handed none.
+checkOutSubmodule :: (MonadEval m) => FetchGitArgs -> Maybe BS.ByteString -> GitSite -> Submodule -> m ()
+checkOutSubmodule args base clone submodule = do
+  url <- case submoduleUrl base (smUrl submodule) of
+    Just resolved -> gitUrlAttribute hostPathRules resolved
+    Nothing -> throwEvalError ("resolving Git submodule URL '" <> bytesToTextLossy (smUrl submodule) <> "'")
+  input <- inputStep (`inputFromAttrs` submoduleAttrs url (maybe "HEAD" TE.encodeUtf8 (fgaRef args)) submodule)
+  shown <- inputUrlText input
+  addErrorTrace (fetchingInput shown) $ do
+    rev <- inputFeatureAttr inputRev input >>= traverse (either throwEvalError pure . checkGitRev)
+    submoduleArgs <- fetchGitArgs rev Nothing input
+    checkedUrl <- either throwEvalError pure (checkGitUrl (fgaUrl submoduleArgs))
+    submoduleRemote <- gitRemote hostPathRules checkedUrl
+    place <- submodulePlace clone (smPath submodule)
+    void (checkOutCommit submoduleArgs {fgaUrl = checkedUrl} (Just defaultFetchRef) submoduleRemote place)
+
+-- | What a relative URL in the @.gitmodules@ of a commit starts from, given
+-- the repository it is of and the site it is checked out at, as upstream's
+-- git library has it, under the user's configuration, which may put
+-- another URL for one (@url.BASE.insteadOf@).  For a repository that is
+-- fetched it is the URL it is fetched from; for one read where it is, the
+-- URL of its default remote, the one the branch its HEAD names tracks or
+-- else @origin@, or with neither, its own path ('repositoryPath').  A
+-- remote the configuration gives settings but no URL is none.
+submoduleUrlBase :: (MonadEval m) => GitRemote -> GitSite -> m Text
+submoduleUrlBase remote clone =
+  commitReach remote >>= \case
+    FetchedByGit -> gitFetchUrl hostPathRules remote >>= asConfigured (workTreeSite (gsRepository clone))
+    ReadInPlace -> do
+      -- git answers 1 for a HEAD that names a commit and no branch.
+      branch <- gitLineUnless [1] site ["symbolic-ref", "--quiet", "HEAD"]
+      tracked <- if T.null branch then pure "" else gitLine site ["for-each-ref", "--format=%(upstream:remotename)", branch]
+      -- git answers 1 for a key that is not set.
+      urls <- traverse (\name -> gitLineUnless [1] site ["config", "--get", "remote." <> name <> ".url"]) (filter (`notElem` ["", "."]) [tracked, "origin"])
+      maybe (repositoryPath site) (asConfigured site) (find (not . T.null) urls)
+  where
+    site = workTreeSite (gitRemoteText remote)
+    -- The URL the configuration puts for one, with nothing contacted.
+    asConfigured at url = gitLine at ["ls-remote", "--get-url", "--", url]
+
+-- | The path of the repository at a site that is not bare: its work tree,
+-- or for a linked one, whose git directory is not the one it shares, the
+-- directory that one is in.
+repositoryPath :: (MonadEval m) => GitSite -> m Text
+repositoryPath site = do
+  own <- gitLine site ["rev-parse", "--git-dir"]
+  shared <- gitLine site ["rev-parse", "--git-common-dir"]
+  if own == shared
+    then gitLine site ["rev-parse", "--show-toplevel"]
+    else pure (T.dropWhileEnd (/= '/') shared)
+
+-- | The directory a checkout made at a submodule's path, empty and reached
+-- through directories alone.  Anything else there is refused: on a disk
+-- that takes two spellings for one name, a link the commit holds may stand
+-- for a directory on the way, and what is written through it would land
+-- where it leads.
+submodulePlace :: (MonadEval m) => GitSite -> [BS.ByteString] -> m Text
+submodulePlace clone path = do
+  place <- foldM below (gsRepository clone) path
+  held <- listDirectory place
+  if null held then pure place else refused
+  where
+    below dir component = do
+      listed <- listDirectory dir
+      case find ((== component) . TE.encodeUtf8 . fst) listed of
+        Nothing -> refused
+        Just (name, listedType) -> do
+          let entry = dir <> "/" <> name
+          kind <- entryFileType entry listedType
+          if kind == "directory" then pure entry else refused
+    refused = throwEvalError ("builtins.fetchGit: the checkout holds no empty directory at the path of the submodule '" <> bytesToTextLossy (pathBytes path) <> "'")
 
 -- | A work tree fetched as upstream's git scheme fetches one, from where
 -- it is: the files git tracks there as they are on disk, whatever its
@@ -5307,11 +5413,6 @@ data GitEnvironment
     -- program the user's configuration names, by a conditional include
     -- or not, reaches git there.
     CommitEnvironment !Text
-  | -- | As upstream reaches a commit's submodules, each fetched by git
-    -- under the environment upstream inherits: as 'RepositoryEnvironment'
-    -- but with the configuration the environment gives, which git itself
-    -- keeps when it runs in another repository.
-    SubmoduleEnvironment
   | -- | As upstream runs git itself to fetch a commit: under this process's
     -- whole environment, with the git directory of the repository at the
     -- site named on the command line, which no variable overrides, as
@@ -5338,34 +5439,6 @@ workTreeSite path = GitSite path [] RepositoryEnvironment
 commitConfig :: [Text]
 commitConfig = gitTransportConfig ++ ["-c", "core.longpaths=true"]
 
--- | The settings under which @git submodule update@ writes a submodule's
--- files as upstream's git library reads them, the bytes each blob holds,
--- and runs none of the programs the configuration names, where it runs
--- under the user's configuration, which its fetch needs for the
--- transports it reaches a submodule by.  Each submodule's repository is
--- made from the clone's template ('templateDirectory'), whose attributes
--- outrank every other, convert nothing and run no filter
--- ('committedAttributes'); git looks for a hook in the template's hooks
--- directory, which holds none, and runs none of those the configuration
--- defines for an event (@hook.<name>.event@, from git 2.54;
--- 'configuredHooks'), each turned off by its name; a checkout leaves a
--- submodule's own submodules to the update, which @submodule.recurse@
--- would otherwise have it check out, and fail to, before they are there;
--- and a submodule's paths are written past the limit Windows sets, as
--- the commit's are ('commitConfig').
-submoduleConfig :: [Text] -> Text -> [Text]
-submoduleConfig hooks cloneDir =
-  [ "-c",
-    "init.templateDir=" <> templateDirectory cloneDir,
-    "-c",
-    "core.hooksPath=" <> templateDirectory cloneDir <> "/hooks",
-    "-c",
-    "submodule.recurse=false",
-    "-c",
-    "core.longpaths=true"
-  ]
-    ++ concat [["-c", "hook." <> name <> ".enabled=false"] | name <- hooks]
-
 -- | The clone's template, as git is handed it.
 templateDirectory :: Text -> Text
 templateDirectory cloneDir = T.intercalate "/" (cloneDir : cloneTemplate)
@@ -5388,23 +5461,6 @@ cloneConfiguration = [".git", "nova-nix-configuration"]
 -- @.gitattributes@ or the configuration says.
 committedAttributes :: BS.ByteString
 committedAttributes = "* -text -eol -crlf -ident -filter -working-tree-encoding\n"
-
--- | The names of the hooks the configuration defines for an event
--- (@hook.<name>.event@), which 'submoduleConfig' turns off for the
--- submodules' update: read as that update reads the configuration, at
--- the clone, a repository by then.  A hook a conditional include defines
--- only for a submodule's own repository, which the read cannot see, is
--- not among them.  A name @-c@ cannot carry, one holding @=@, which ends
--- the name there, or one that is no UTF-8, is refused, as nova-nix could
--- not keep its hook from running.
-configuredHooks :: (MonadEval m) => Text -> m [Text]
-configuredHooks cloneDir = do
-  listing <- gitOutputUnless [1] (GitSite cloneDir [] SubmoduleEnvironment) ["config", "--null", "--name-only", "--get-regexp", "^hook\\..*\\.event$"] ""
-  traverse hookName (nubOrd (filter (not . BS.null) (BS.split 0 listing)))
-  where
-    hookName key = case TE.decodeUtf8' <$> (BS.stripSuffix ".event" =<< BS.stripPrefix "hook." key) of
-      Just (Right name) | not ("=" `T.isInfixOf` name) -> pure name
-      _ -> throwEvalError ("builtins.fetchGit: the configuration defines a hook, '" <> bytesToTextLossy key <> "', which nova-nix cannot keep from running as it updates the submodules")
 
 -- | Run git at a site with the arguments and the input given, its
 -- streams as bytes, which no locale decodes ('runProgram').
@@ -5429,7 +5485,6 @@ gitProgram :: GitSite -> [Text] -> BS.ByteString -> ProgramRun
 gitProgram site args input = case gsEnvironment site of
   RepositoryEnvironment -> asLibraryReads (repositoryVariables ++ configurationVariables) []
   CommitEnvironment global -> asLibraryReads (repositoryVariables ++ configurationVariables) [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", global)]
-  SubmoduleEnvironment -> asLibraryReads repositoryVariables []
   InheritedEnvironment ->
     ProgramRun
       { runName = "git",
@@ -5469,6 +5524,18 @@ gitOutputUnless silent site args input = do
 -- space around it.
 gitText :: (MonadEval m) => GitSite -> [Text] -> m Text
 gitText site args = T.strip . TE.decodeUtf8Lenient <$> gitOutput site args ""
+
+-- | The line git writes at a site, a path or a URL, as it is but for the
+-- newline that ends it.
+gitLine :: (MonadEval m) => GitSite -> [Text] -> m Text
+gitLine = gitLineUnless []
+
+-- | 'gitLine' where git's exit with one of the statuses given writes
+-- nothing that counts.
+gitLineUnless :: (MonadEval m) => [Int] -> GitSite -> [Text] -> m Text
+gitLineUnless silent site args = do
+  written <- gitOutputUnless silent site args ""
+  decodedText "builtins.fetchGit" (fromMaybe written (BS.stripSuffix "\n" written))
 
 -- | A decimal git writes at a site.
 gitDecimal :: (MonadEval m) => GitSite -> [Text] -> m Integer
@@ -5535,10 +5602,10 @@ indexListingOptions = ["-z", "-v", "--stage"]
 -- repository at a site, each by the bytes git lists its path with, which
 -- no locale decodes.  On POSIX git's checkout has set the bit; on
 -- Windows the mode has nowhere to live on disk, so it is read back from
--- the index, each submodule's included, before @.git@ is stripped.
+-- the index before @.git@ is stripped.
 markExecutablesFromIndex :: (MonadEval m) => GitSite -> m ()
 markExecutablesFromIndex site = do
-  listing <- gitOutput site ("ls-files" : "--recurse-submodules" : indexListingOptions) ""
+  listing <- gitOutput site ("ls-files" : indexListingOptions) ""
   traverse_ (setExecutableFile (gsRepository site)) (executablePaths (indexEntries listing))
 
 -- | What @builtins.fetchGit@ hands back, from the few facts about a fetch
@@ -5611,7 +5678,8 @@ shortRevision = T.take 7
 -- rather than a stale-data one.
 --
 -- The leading version tag invalidates every entry written before a change
--- in what the fields mean.
+-- in what the fields mean, and the one that says submodules were taken
+-- those written before a change in which are.
 fetchCacheKey :: Text -> Text -> Text -> Bool -> Bool -> Text
 fetchCacheKey url name rev submodules shallow =
   T.intercalate
@@ -5620,7 +5688,7 @@ fetchCacheKey url name rev submodules shallow =
       url,
       name,
       rev,
-      if submodules then "submodules" else "no-submodules",
+      if submodules then "submodules-2" else "no-submodules",
       if shallow then "shallow" else "full"
     ]
 

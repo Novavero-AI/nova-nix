@@ -197,6 +197,7 @@ library
     Nix.Fetch.FileUrl
     Nix.Fetch.GitConvert
     Nix.Fetch.Input
+    Nix.Fetch.Submodule
     Nix.Fetch.Tar
     Nix.Fetch.Tree
     Nix.Fetch.Url
