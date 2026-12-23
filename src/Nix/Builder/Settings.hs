@@ -31,7 +31,7 @@ module Nix.Builder.Settings
 where
 
 import Control.Applicative ((<|>))
-import Control.Monad (filterM)
+import Control.Monad (filterM, mfilter)
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as BS
@@ -42,7 +42,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
-import Nix.Builder (BuildConfig (..), defaultBuildConfig)
+import Nix.Builder (BuildConfig (..), defaultBuildConfig, tunDevicePath)
 import Nix.Builder.BuildDir (FailedBuilds (..))
 import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), ProcessPrivilege (..), buildUsersFor, buildUsersSupported, defaultBuildUsersGroup, processPrivilege, userPoolDir)
 import qualified Nix.Builder.Cores as Cores
@@ -62,9 +62,11 @@ import Nix.Store.Handle (AutoOptimise (..))
 import Nix.Store.Path (StoreDir (..))
 import Nix.Substituter (CacheConfig (..), OpeningScope, RequireSigs (..))
 import Paths_nova_nix (getBinDir)
-import System.Directory (doesFileExist, exeExtension)
+import System.Directory (doesFileExist, doesPathExist, exeExtension)
 import System.Environment (getExecutablePath)
 import System.FilePath (takeDirectory, (<.>), (</>))
+import System.IO (IOMode (ReadWriteMode), withBinaryFile)
+import System.IO.Error (catchIOError)
 import qualified System.Info
 
 -- ---------------------------------------------------------------------------
@@ -88,6 +90,9 @@ data MachineDefaults = MachineDefaults
     -- | The @sandbox-paths@ a release archive's bundled shell gives: the
     -- shell as @\/bin\/sh@ on Linux, where the archive carries one.
     mdSandboxShell :: !(Set BS.ByteString),
+    -- | The @pasta-path@ default: the @pasta@ a release archive carries,
+    -- where this machine has the device it runs on ('bundledPasta').
+    mdPasta :: !(Maybe BS.ByteString),
     -- | Whether the process can start a build as another account: root on
     -- Linux and macOS, a process that holds the two privileges that start
     -- a process as another account on Windows.  It builds as
@@ -131,6 +136,7 @@ machineDefaults readKernelFile = runExceptT $ do
       <*> (Set.fromList . extraPlatforms currentPlatform <$> Cores.readMachine)
       <*> (listToMaybe <$> filterM doesFileExist (helperCandidates privilege exeDir binDir))
       <*> bundledSandboxShell exeDir
+      <*> bundledPasta exeDir
       <*> pure privilege
       <*> pure userPool
       <*> defaultSslCertFile
@@ -299,8 +305,9 @@ configToCaches config
 -- system paths ('darwinSandboxPaths'), unless a plain assignment replaces
 -- it, as upstream's default names the shell a package was built with and
 -- those paths; @allowed-impure-host-deps@ keeps upstream's macOS prefixes
--- the same way.  @require-drop-supplementary-groups@ is on for root.  An
--- empty @pasta-path@ names no program.
+-- the same way.  @require-drop-supplementary-groups@ is on for root.
+-- @pasta-path@ is the bundled @pasta@ unless it is set, and names no
+-- program when it is set empty.
 sandboxConfig :: MachineDefaults -> NixConfig -> SandboxConfig
 sandboxConfig defaults config =
   SandboxConfig
@@ -313,7 +320,7 @@ sandboxConfig defaults config =
       scAllowedImpureHostDeps = withDefault platformImpureHostPrefixes (ncAllowedImpureHostDeps config),
       scViolationLog = if ncDarwinLogSandboxViolations config then ViolationsLogged else ViolationsUnlogged,
       scCaFile = ncSslCertFile config <|> mdCaFile defaults,
-      scPastaPath = if BS.null (ncPastaPath config) then Nothing else Just (ncPastaPath config),
+      scPastaPath = mfilter (not . BS.null) (ncPastaPath config <|> mdPasta defaults),
       scHelper = mdSandboxHelper defaults
     }
 
@@ -377,21 +384,38 @@ helperCandidates privilege exeDir binDir = case privilege of
 helperBeside :: FilePath -> FilePath
 helperBeside exeDir = exeDir </> sandboxHelperName
 
--- | Where a release archive keeps the shell a sandboxed build sees as
--- @\/bin\/sh@, relative to the directory holding @bin@.
-bundledShellSubpath :: FilePath
-bundledShellSubpath = "libexec" </> "nova-nix" </> "sh"
+-- | A program a release archive for Linux carries for its sandbox, given
+-- the directory of nova-nix's own executable and the program's name: in
+-- @libexec\/nova-nix@ beside the directory holding the executable.
+-- 'Nothing' where the archive carries none, and on any other system.
+bundledProgram :: FilePath -> FilePath -> IO (Maybe BS.ByteString)
+bundledProgram exeDir name
+  | System.Info.os /= "linux" = pure Nothing
+  | otherwise = do
+      let program = takeDirectory exeDir </> "libexec" </> "nova-nix" </> name
+      present <- doesFileExist program
+      traverse filePathBytes (if present then Just program else Nothing)
 
 -- | The @sandbox-paths@ default: a release archive's bundled shell as
 -- @\/bin\/sh@ on Linux, where the archive carries one, and otherwise
 -- nothing, upstream's default for a Nix built without a sandbox shell.
 bundledSandboxShell :: FilePath -> IO (Set BS.ByteString)
-bundledSandboxShell exeDir
-  | System.Info.os /= "linux" = pure Set.empty
-  | otherwise = do
-      let shell = takeDirectory exeDir </> bundledShellSubpath
-      present <- doesFileExist shell
-      Set.fromList <$> traverse (fmap ("/bin/sh=" <>) . filePathBytes) [shell | present]
+bundledSandboxShell exeDir = maybe Set.empty (Set.singleton . ("/bin/sh=" <>)) <$> bundledProgram exeDir "sh"
+
+-- | The @pasta-path@ default: a release archive's bundled @pasta@, where
+-- the TUN device a build's network runs through opens.  A machine without
+-- the device, as many containers are, or whose kernel has no driver for it,
+-- keeps the host's network for a fixed-output build, which would otherwise
+-- have none.  A path that is not there is not opened, since that would make
+-- a file at it.
+bundledPasta :: FilePath -> IO (Maybe BS.ByteString)
+bundledPasta exeDir = bundledProgram exeDir "pasta" >>= maybe (pure Nothing) whereTunOpens
+  where
+    whereTunOpens program = do
+      there <- doesPathExist tunDevicePath
+      if there
+        then (Just program <$ withBinaryFile tunDevicePath ReadWriteMode (const (pure ()))) `catchIOError` const (pure Nothing)
+        else pure Nothing
 
 -- | Upstream's @ssl-cert-file@ default: @NIX_SSL_CERT_FILE@ when it is
 -- set, else @SSL_CERT_FILE@, when the value is not empty; else the first

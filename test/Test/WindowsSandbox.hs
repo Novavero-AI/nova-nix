@@ -4279,6 +4279,7 @@ buildChecks fixture checks one two fixedOutputSlots = do
               mdExtraPlatforms = Set.empty,
               mdSandboxHelper = helper,
               mdSandboxShell = Set.empty,
+              mdPasta = Nothing,
               mdPrivilege = BuildUser.CanStartAsAccount,
               mdUserPool = Just InStoreState,
               mdCaFile = Nothing

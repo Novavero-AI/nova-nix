@@ -5,7 +5,7 @@
 # executable artifact and Stage0's are this tree, Parity runs nova-nix from
 # it, and a release archive is this tree with the license files, the README
 # and the third-party notices (third-party-notices.sh) beside it and, on
-# Linux, the sandbox's shell in libexec/.
+# Linux, the sandbox's programs in libexec/ (linux-programs.sh).
 #
 # cabal install packs the package and copies every executable it has,
 # whatever targets it names, so the ones that ship are copied by name:

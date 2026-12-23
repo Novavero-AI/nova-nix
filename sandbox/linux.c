@@ -1397,13 +1397,16 @@ static void become_pasta(const struct plan *plan, char **argv, int userns, int r
  * standard error, as pasta's command line names them; the build's ids when
  * the helper is root; death with the helper, where the kernel lets it; the
  * signal mask the helper started with; then the program, with no
- * environment.  A step that fails is written on FAILURES, which the exec
- * closes, and ends the process. */
+ * environment.  The program may be in a directory of root's that the build's
+ * ids may not search, so it is opened before they are taken and executed
+ * from there where its path is refused.  A step that fails is written on
+ * FAILURES, which the exec closes, and ends the process. */
 static void become_pasta(const struct plan *plan, char **argv, int userns, int ready, int failures,
                          const sigset_t *mask)
 {
     static char *const no_environment[] = {NULL};
     int null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+    int program = open(argv[0], O_PATH | O_CLOEXEC);
 
     if (null_fd < 0 || dup2(null_fd, STDIN_FILENO) < 0 || dup2(userns, STDOUT_FILENO) < 0
         || dup2(ready, STDERR_FILENO) < 0)
@@ -1424,6 +1427,10 @@ static void become_pasta(const struct plan *plan, char **argv, int userns, int r
     if (strchr(argv[0], '/') == NULL)
         pasta_step_failed(failures, PASTA_STEP_EXEC, ENOENT);
     posix_exec(argv, no_environment);
+    if (errno == EACCES && program >= 0) {
+        fexecve(program, argv, no_environment);
+        errno = EACCES;
+    }
     pasta_step_failed(failures, PASTA_STEP_EXEC, errno);
 }
 

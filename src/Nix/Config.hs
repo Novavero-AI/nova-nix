@@ -302,10 +302,11 @@ data NixConfig = NixConfig
     ncFilterSyscalls :: !Bool,
     -- | Upstream @allow-new-privileges@.
     ncAllowNewPrivileges :: !Bool,
-    -- | @pasta-path@: the @pasta@ program through which a sandboxed
-    -- fixed-output build on Linux reaches the network from a network
-    -- namespace of its own, empty for none.
-    ncPastaPath :: !ByteString,
+    -- | @pasta-path@, when a source sets it: the @pasta@ program through
+    -- which a sandboxed fixed-output build on Linux reaches the network
+    -- from a network namespace of its own, empty for none.  Its default is
+    -- the one installed with nova-nix, which only IO can find.
+    ncPastaPath :: !(Maybe ByteString),
     -- | Upstream's @ssl-cert-file@, when a source sets it.  Its default
     -- comes from the environment and the files there are, which only IO
     -- can find.
@@ -472,7 +473,7 @@ defaultNixConfigFor host =
       ncRequireDropSupplementaryGroups = Nothing,
       ncFilterSyscalls = True,
       ncAllowNewPrivileges = False,
-      ncPastaPath = "",
+      ncPastaPath = Nothing,
       ncSslCertFile = Nothing,
       ncBuildUsersGroup = Nothing,
       ncStore = Nothing,
@@ -1542,7 +1543,7 @@ getBytes :: BytesField -> NixConfig -> Maybe ByteString
 getBytes SandboxBuildDirField = Just . ncSandboxBuildDir
 getBytes SandboxDevShmSizeField = Just . ncSandboxDevShmSize
 getBytes SslCertFileField = ncSslCertFile
-getBytes PastaPathField = Just . ncPastaPath
+getBytes PastaPathField = ncPastaPath
 getBytes BuildUsersGroupField = ncBuildUsersGroup
 getBytes StoreField = ncStore
 getBytes BashPromptField = Just . ncBashPrompt
@@ -1556,7 +1557,7 @@ setBytes :: BytesField -> ByteString -> NixConfig -> NixConfig
 setBytes SandboxBuildDirField v config = config {ncSandboxBuildDir = v}
 setBytes SandboxDevShmSizeField v config = config {ncSandboxDevShmSize = v}
 setBytes SslCertFileField v config = config {ncSslCertFile = Just v}
-setBytes PastaPathField v config = config {ncPastaPath = v}
+setBytes PastaPathField v config = config {ncPastaPath = Just v}
 setBytes BuildUsersGroupField v config = config {ncBuildUsersGroup = Just v}
 setBytes StoreField v config = config {ncStore = Just v}
 setBytes BashPromptField v config = config {ncBashPrompt = v}

@@ -3008,6 +3008,7 @@ servedDefaults =
       mdExtraPlatforms = Set.empty,
       mdSandboxHelper = Nothing,
       mdSandboxShell = Set.empty,
+      mdPasta = Nothing,
       mdPrivilege = RunsUnprivileged,
       mdUserPool = Just (InSystemState "/nix/var/nix/userpool"),
       mdCaFile = Nothing

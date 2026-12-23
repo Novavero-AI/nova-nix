@@ -213,12 +213,13 @@ own; a nova-nix build can run as you, whose keyrings hold your keys.
 own, which the `pasta` program it names connects to the host's network ([The
 network of a fixed-output
 build](../architecture/store-and-builds.md#the-network-of-a-fixed-output-build)).
-It is empty by default, as upstream's releases have no such setting. Their
+It is by default the `pasta` a Linux release archive carries, where the machine
+has `/dev/net/tun`. Upstream's releases have no such setting, and their
 fixed-output builds share the host's network namespace, as nova-nix's do with
 `pasta-path` empty.
 
-Lix has the setting and turns it on, setting it to the `pasta` it is packaged
-with, as upstream's proposal in review does. nova-nix ends `pasta` by ending a
+Lix has the setting too, and sets it to the `pasta` it is packaged with, as
+upstream's proposal in review does. nova-nix ends `pasta` by ending a
 process `pasta` watches, and kills it only where it has not ended five seconds
 later, since an AppArmor profile that confines `pasta` may refuse the helper
 the signal. Lix kills it at once.

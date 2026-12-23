@@ -133,16 +133,16 @@ jobs:
         if: runner.os == 'Linux'
         uses: ./.github/actions/apt-sources
 
-      # A Linux archive carries a static busybox as the shell a sandboxed
-      # build sees at /bin/sh, as packaged upstream Nix carries its
-      # busybox-sandbox-shell: nova-nix defaults sandbox-paths to it when
-      # it is in libexec/, so a derivation whose builder is /bin/sh builds
-      # in the sandbox.  BusyBox is GPL-2.0, so the release carries the
-      # source the binary was built from: Ubuntu's source package of the
-      # installed version, which apt fetches against the archive's signed
-      # index and which is checked here against its own .dsc's hashes.  The
-      # copyright notice beside the binary names that asset.
-      - name: Bundle the sandbox shell and its source (Linux)
+      # A Linux archive carries the programs its sandbox runs with
+      # (linux-programs.sh): a static busybox as the shell a sandboxed build
+      # sees at /bin/sh, as packaged upstream Nix carries one, and pasta,
+      # which connects a fixed-output build's own network namespace.  Both
+      # are under the GNU General Public License, so the release carries the
+      # source each was built from: Ubuntu's source package of the installed
+      # version, which apt fetches against the archive's signed index and
+      # which is checked here against its own .dsc's hashes.  The copyright
+      # notice beside each program names that asset.
+      - name: Bundle the sandbox's programs and their sources (Linux)
         if: runner.os == 'Linux'
         shell: bash
         env:
@@ -151,33 +151,41 @@ jobs:
           set -euo pipefail
           codename=$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release)
           printf '%s\n' 'Types: deb-src' 'URIs: http://archive.ubuntu.com/ubuntu' \
-            "Suites: $codename $codename-updates $codename-security" 'Components: main' \
+            "Suites: $codename $codename-updates $codename-security" 'Components: main universe' \
             'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
-            | sudo tee /etc/apt/sources.list.d/nova-nix-busybox-source.sources >/dev/null
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends busybox-static
-          shell=$(command -v busybox)
-          file -L "$shell" | grep -q 'statically linked' || { echo "::error::$shell is not statically linked"; exit 1; }
-          package=$(dpkg-query -W -f='${source:Package}' busybox-static)
-          source_version=$(dpkg-query -W -f='${source:Version}' busybox-static)
-          binary_version=$(dpkg-query -W -f='${Version}' busybox-static)
-          # Debian leaves the epoch out of file names.
-          asset="$stem-busybox-${source_version#*:}-source.tar.gz"
-          workdir=$(mktemp -d)
-          (cd "$workdir" && apt-get source --download-only "$package=$source_version")
-          dsc=$(find "$workdir" -maxdepth 1 -name '*.dsc')
-          awk '/^Checksums-Sha256:/ { listed = 1; next } /^[^ ]/ { listed = 0 } listed && NF == 3 { print $1 "  " $3 }' "$dsc" \
-            | (cd "$workdir" && sha256sum --strict -c -)
-          tar czf "$asset" -C "$workdir" .
-          mkdir -p "$stem/libexec/nova-nix"
-          cp -L "$shell" "$stem/libexec/nova-nix/sh"
-          {
-            echo "libexec/nova-nix/sh is BusyBox, from Ubuntu's busybox-static ${binary_version}, under the GNU General Public License, version 2."
-            echo "Its complete corresponding source, Ubuntu's source package ${package} ${source_version}, is the release asset"
-            echo "${asset} of https://github.com/${GITHUB_REPOSITORY}/releases/tag/v${VERSION}."
-            echo
-            cat /usr/share/doc/busybox-static/copyright
-          } > "$stem/libexec/nova-nix/sh.copyright"
+            | sudo tee /etc/apt/sources.list.d/nova-nix-program-sources.sources >/dev/null
+          .github/executables/linux-programs.sh "$stem"
+          # The notices name the license by the file Ubuntu keeps it in,
+          # which other systems lack.
+          cp -L /usr/share/common-licenses/GPL-2 "$stem/libexec/nova-nix/"
+          # carry PROGRAM TITLE LICENSE PACKAGE: the source of a package as a
+          # release asset, and its notice beside the program.
+          carry() {
+            local program=$1 title=$2 license=$3 binary=$4 package source_version binary_version asset workdir dsc
+            package=$(dpkg-query -W -f='${source:Package}' "$binary")
+            source_version=$(dpkg-query -W -f='${source:Version}' "$binary")
+            binary_version=$(dpkg-query -W -f='${Version}' "$binary")
+            # Debian leaves the epoch out of file names, and GitHub gives an
+            # asset a dot for each tilde in its name.
+            asset="$stem-$package-${source_version#*:}-source.tar.gz"
+            asset=${asset//\~/.}
+            workdir=$(mktemp -d)
+            (cd "$workdir" && apt-get source --download-only "$package=$source_version")
+            dsc=$(find "$workdir" -maxdepth 1 -name '*.dsc')
+            awk '/^Checksums-Sha256:/ { listed = 1; next } /^[^ ]/ { listed = 0 } listed && NF == 3 { print $1 "  " $3 }' "$dsc" \
+              | (cd "$workdir" && sha256sum --strict -c -)
+            tar czf "$asset" -C "$workdir" .
+            {
+              echo "libexec/nova-nix/$program is $title, from Ubuntu's $binary ${binary_version}, under the GNU General Public License,"
+              echo "$license, which the file GPL-2 beside it holds."
+              echo "Its complete corresponding source, Ubuntu's source package ${package} ${source_version}, is the release asset"
+              echo "${asset} of https://github.com/${GITHUB_REPOSITORY}/releases/tag/v${VERSION}."
+              echo
+              cat "/usr/share/doc/$binary/copyright"
+            } > "$stem/libexec/nova-nix/$program.copyright"
+          }
+          carry sh BusyBox 'version 2' busybox-static
+          carry pasta 'pasta, of passt, and pasta.avx2 the same for a processor with AVX2' 'version 2 or later' passt
 
       # The asset has to work before it is published, not after someone
       # reports that it does not.  nova_nix_datadir is pointed at nothing so
@@ -301,8 +309,9 @@ jobs:
           [Get started on Windows](https://github.com/${GITHUB_REPOSITORY}/blob/v${VERSION}/docs/get-started/windows.md)
           builds GNU Hello from it with the public cache.
 
-          The Linux archive's \`libexec/nova-nix/sh\` is BusyBox, GPL-2.0;
-          its source is the \`busybox\` source asset beside the archives.
+          The Linux archive's \`libexec/nova-nix/\` holds BusyBox as \`sh\`, under
+          GPL-2.0, and passt's \`pasta\`, under GPL-2.0 or later; their sources
+          are the \`busybox\` and \`passt\` source assets beside the archives.
           Where an archive's executables link GMP in statically, its
           THIRD-PARTY-NOTICES.txt offers GMP's source, which is the \`gmp\`
           source asset beside the archives.
@@ -324,8 +333,8 @@ jobs:
         run: |
           set -euo pipefail
           count=$(gh release view "v${VERSION}" --json assets --jq '.assets | length')
-          if [ "$count" -ne 6 ]; then
-            echo "expected 6 assets (3 archives, the Linux archive's busybox source, GMP's source, SHA256SUMS), found ${count}" >&2
+          if [ "$count" -ne 7 ]; then
+            echo "expected 7 assets (3 archives, the Linux archive's busybox and passt sources, GMP's source, SHA256SUMS), found ${count}" >&2
             gh release view "v${VERSION}" --json assets --jq '.assets[].name' >&2
             exit 1
           fi
