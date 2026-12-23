@@ -10,9 +10,9 @@
 -- directories deep (@parse@ in archive.cc at 2.36.0).  Those refusals
 -- hold on every host, through nova-cache's parser, which makes the same
 -- ones.  Every other limit belongs to a filesystem, so it is decided per
--- host ('NameRules'): a name the host cannot hold is refused before anything
--- is written, and a store path holding one does not materialize there,
--- whichever way it arrives.
+-- host ('NameRules'): a name the host cannot hold is refused before its entry
+-- is written, and a store path holding one is not registered there, whichever
+-- way it arrives.
 --
 -- The decisions are pure and take the rules as an argument, so every
 -- host's answer is testable on any host.  Only 'entryNamePath' and

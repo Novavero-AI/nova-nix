@@ -100,8 +100,12 @@ $ rm result
 - [The command-line reference](https://novavero.ai/docs/nova-nix/cli): every
   command and flag.
 - [The store](../reference/store.md): where it is and how to set it up.
-- [Configuration](../reference/configuration.md): the `nix.conf` settings
-  nova-nix reads.
+- [Pin a package set in a project](../guides/use-in-a-project.md),
+  [manage a profile](../guides/profiles.md),
+  [use binary caches](../guides/binary-caches.md) and
+  [clean up the store](../guides/clean-up-store.md): guides to one task each.
+- [Configuration](../reference/configuration.md): where `nix.conf` is and how
+  nova-nix reads it.
 - [nova-nix and upstream Nix](../concepts/upstream-differences.md): what
   nova-nix matches and where it differs.
 - [install-nova-nix](https://github.com/Novavero-AI/install-nova-nix#readme):

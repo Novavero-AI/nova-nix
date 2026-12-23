@@ -162,7 +162,7 @@ differ only by case. For each, nova-nix keeps the NAR's meaning on disk
 rather than an approximation of it.
 
 A NAR can also name an entry Windows cannot hold at all. nova-nix refuses such
-a path before it writes anything, whichever way the path arrives. It refuses a
+a path whichever way it arrives, and never writes that entry. It refuses a
 link target with no UTF-16 form, and a directory entry name that:
 
 - holds a character Win32 reserves (`<`, `>`, `:`, `"`, `\`, `|`, `?`, `*` or a
@@ -217,13 +217,19 @@ executable there.
 ### Names that differ only by case
 
 Windows compares names without regard to case, and a NAR can hold two siblings
-whose names differ only by case. When one does, the directory being unpacked
-gets NTFS's per-directory case-sensitivity flag while it is still empty, the
-mechanism WSL uses, and both names are kept as spelled.
+whose names differ only by case. How both are kept depends on how the path
+arrives:
+
+- When the whole tree is known before it is written, the directory gets NTFS's
+  per-directory case-sensitivity flag while it is still empty, the mechanism
+  WSL uses, and both names are kept as spelled.
+- When the NAR is unpacked as it arrives, as a download is, the later sibling
+  takes upstream's case-hack suffix, `~nix~case~hack~<N>`. The flag can be set
+  only on an empty directory, and a stream does not say which names follow.
 
 Where the flag is refused, as on a volume that is not NTFS, the later sibling
-takes upstream's case-hack suffix, `~nix~case~hack~<N>`, which serializing
-strips again. Either way the path serializes back to the NAR it came from.
+takes the suffix too. Serializing strips the suffix again, so either way the
+path serializes back to the NAR it came from.
 
 ## How a build runs
 
@@ -551,7 +557,9 @@ root, so a name made outside the root in between is refused as well.
 
 A node with an entry the install cannot carry over, or with no access list, is
 refused only where the install would have to change it. A node that names the
-user neither as its owner nor in its access list is left as it is.
+user neither as its owner nor in its access list keeps its owner and its
+entries, and one in a store path is given the entry for the builds' containers
+where it lacks it.
 
 The pass that writes holds to the directories the first pass found. Before it
 writes any node below, it holds the root, the store directory and the state

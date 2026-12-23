@@ -90,6 +90,10 @@ that is gone. This removes the link alone:
 
 - [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs#readme): the package
   set, pinning it in a project, and how its toolchain is built.
+- [Manage a profile](../guides/profiles.md),
+  [use binary caches](../guides/binary-caches.md),
+  [clean up the store](../guides/clean-up-store.md) and
+  [install by hand](../guides/install-by-hand.md): guides to one task each.
 - [The command-line reference](https://novavero.ai/docs/nova-nix/cli): every
   command and flag.
 - [install-nova-nix](https://github.com/Novavero-AI/install-nova-nix#readme):

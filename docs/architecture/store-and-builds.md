@@ -153,7 +153,7 @@ The build gets a directory of its own in the store's state directory, named for
 its first output's hash and open to the user nova-nix runs as alone. The call
 that makes it fails if anything already has the name. The first output's lock
 keeps the name to one build at a time, so anything found there was left by a
-build that was killed, and is removed.
+build that was killed or kept by `keep-failed`, and is removed.
 
 In `/tmp` the name would be one any local user could create first. Under the
 state directory it is open to no one the store is not, since whoever can write
@@ -233,9 +233,9 @@ from the moment they are read, as upstream's worker counts them. So the time a
 slow logger takes to take them counts, and what the builder wrote meanwhile is
 read as output before its silence is looked at again.
 
-On Windows outside the sandbox both limits hold until the builder's own process
-has exited, which can be after its log has ended. Then its job is ended, so a
-process the builder left running ends, as upstream ends a build's leftover
+On Windows outside the sandbox both limits hold until the log has ended and the
+builder's own process has exited, whichever is later. Then its job is ended, so
+a process the builder left running ends, as upstream ends a build's leftover
 processes.
 
 The build goes on only once every process of the job has exited, however it
@@ -551,9 +551,9 @@ upstream's daemon as well as its own. On the wire every path is named under
 `/nix/store`, wherever the store's files are.
 
 On Windows the installed service runs a program for every client, as a build
-account, and any other daemon only for a client `trusted-users` names. None
-runs a builtin that decodes data the client supplies for a client that setting
-does not name ([Windows](windows.md#the-daemon-and-the-service)).
+account, and a daemon run in a console only for a client `trusted-users` names.
+Neither runs a builtin that decodes data the client supplies for a client that
+setting does not name ([Windows](windows.md#the-daemon-and-the-service)).
 
 A command does not hold an open store. It runs over a record of what it asks of
 a store, so the same command runs against a store in a directory, a store
