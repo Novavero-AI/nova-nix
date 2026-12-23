@@ -98,6 +98,7 @@ module Nix.Builder.Sandbox
     NetworkNamespace (..),
     PastaHost (..),
     TunDevice (..),
+    HostIpv6 (..),
     networkNamespace,
     pastaArguments,
     pastaResolvConf,
@@ -465,8 +466,9 @@ data NetworkNamespace
     -- The build reaches the host's network as a process of the user
     -- @pasta@ runs as does, through the sockets @pasta@ opens for it, the
     -- host's loopback among it ('pastaArguments'), and not what the host's
-    -- namespace holds besides, its abstract Unix sockets among it.
-    PastaNamespace !ByteString
+    -- namespace holds besides, its abstract Unix sockets among it.  It
+    -- has IPv6 where the host does.
+    PastaNamespace !ByteString !HostIpv6
   | -- | One of its own with no interface up: a fixed-output build where
     -- @pasta-path@ names a program but the host has no TUN device for
     -- it, so the build reaches no network at all.
@@ -478,11 +480,18 @@ data NetworkNamespace
 data TunDevice = TunDeviceFound | TunDeviceMissing
   deriving (Eq, Show)
 
+-- | Whether the host's kernel has IPv6, which one started without it, as
+-- some hardened hosts are, gives no namespace either.
+data HostIpv6 = HostIpv6Found | HostIpv6Missing
+  deriving (Eq, Show)
+
 -- | What the host has for @pasta@ when @pasta-path@ names a program: the
--- program, as the helper runs it, and whether the host has the TUN device.
+-- program, as the helper runs it, whether the host has the TUN device, and
+-- whether it has IPv6.
 data PastaHost = PastaHost
   { phProgram :: !ByteString,
-    phTunDevice :: !TunDevice
+    phTunDevice :: !TunDevice,
+    phIpv6 :: !HostIpv6
   }
   deriving (Eq, Show)
 
@@ -500,7 +509,7 @@ networkNamespace network pasta = case (network, pasta) of
   (PrivateNetwork, _) -> LoopbackNamespace
   (HostNetwork, Nothing) -> HostNamespace
   (HostNetwork, Just host) -> case phTunDevice host of
-    TunDeviceFound -> PastaNamespace (phProgram host)
+    TunDeviceFound -> PastaNamespace (phProgram host) (phIpv6 host)
     TunDeviceMissing -> UnconnectedNamespace
 
 -- | The address of the gateway of a build that @pasta@ connects, to which
@@ -517,7 +526,9 @@ pastaAddressV6 = "64:ff9b:1:4b8e:472e:a5c8:a9fe:0102"
 -- | The arguments the helper runs @pasta@ with after its program: quietly,
 -- in the foreground, configuring the namespace's interface, @eth0@, with
 -- the build's addresses and gateways, and the DNS queries sent to a
--- gateway forwarded to the host's resolver.  The helper adds the rest:
+-- gateway forwarded to the host's resolver.  On a host without IPv6 it is
+-- told to do without, since it fails where it cannot set an IPv6 address
+-- it is given.  The helper adds the rest:
 -- @pasta@'s standard error, a pipe the helper reads, as where @pasta@
 -- writes its process ID once it has configured the interface, which ends
 -- its setup, and the namespaces, the network namespace by its path in the
@@ -534,8 +545,8 @@ pastaAddressV6 = "64:ff9b:1:4b8e:472e:a5c8:a9fe:0102"
 -- (@-T auto@ and @-U auto@), and a port the builder listens on is bound on
 -- every address of the host, on all its interfaces, and forwarded to the
 -- build (@-t auto@ and @-u auto@).
-pastaArguments :: [ByteString]
-pastaArguments =
+pastaArguments :: HostIpv6 -> [ByteString]
+pastaArguments ipv6 =
   [ "--quiet",
     "--foreground",
     "--config-net",
@@ -546,27 +557,24 @@ pastaArguments =
     "--netmask",
     "16",
     "--dns-forward",
-    pastaGatewayV4,
-    "--gateway",
-    pastaGatewayV6,
-    "--address",
-    pastaAddressV6,
-    "--dns-forward",
-    pastaGatewayV6,
-    "--ns-ifname",
-    "eth0"
+    pastaGatewayV4
   ]
+    ++ ( case ipv6 of
+           HostIpv6Found -> ["--gateway", pastaGatewayV6, "--address", pastaAddressV6, "--dns-forward", pastaGatewayV6]
+           HostIpv6Missing -> ["--ipv4-only"]
+       )
+    ++ ["--ns-ifname", "eth0"]
 
 -- | The @\/etc\/resolv.conf@ a build that @pasta@ connects sees, given the
 -- host's: the host's with its nameserver lines, each a line that starts
 -- with @nameserver@ and a space or a tab, as the resolver reads one,
--- replaced by the two gateways @pasta@ forwards DNS queries from, since
--- the host's nameservers may be addresses only the host reaches, such as
--- its own loopback.
-pastaResolvConf :: ByteString -> ByteString
-pastaResolvConf host =
+-- replaced by the gateways @pasta@ forwards DNS queries from, the IPv6 one
+-- where the host has IPv6, since the host's nameservers may be addresses
+-- only the host reaches, such as its own loopback.
+pastaResolvConf :: HostIpv6 -> ByteString -> ByteString
+pastaResolvConf ipv6 host =
   BS8.unlines (filter (not . nameserverLine) (BS8.lines host))
-    <> BS.concat ["nameserver " <> gateway <> "\n" | gateway <- [pastaGatewayV4, pastaGatewayV6]]
+    <> BS.concat ["nameserver " <> gateway <> "\n" | gateway <- pastaGatewayV4 : [pastaGatewayV6 | ipv6 == HostIpv6Found]]
   where
     nameserverLine line = case BS8.uncons <$> BS.stripPrefix "nameserver" line of
       Just (Just (separator, _)) -> separator == ' ' || separator == '\t'
@@ -870,7 +878,7 @@ sandboxPlan inputs
       | otherwise = [(node, Entry node ReadOnlyBind RequiredPath SourceResolved) | node <- deviceNodes]
     networkFiles = case piNamespace inputs of
       LoopbackNamespace -> []
-      PastaNamespace _ -> hostFiles (filter (/= resolvConfPath) hostNetworkFiles)
+      PastaNamespace _ _ -> hostFiles (filter (/= resolvConfPath) hostNetworkFiles)
       HostNamespace -> hostFiles hostNetworkFiles
       UnconnectedNamespace -> hostFiles hostNetworkFiles
     hostFiles files =
@@ -943,8 +951,8 @@ renderPlan plan =
       LoopbackNamespace -> ["network", "private"]
       HostNamespace -> ["network", "host"]
       UnconnectedNamespace -> ["network", "unconnected"]
-      PastaNamespace program ->
-        let commandLine = program : pastaArguments
+      PastaNamespace program ipv6 ->
+        let commandLine = program : pastaArguments ipv6
          in ["network", "pasta", "pasta", BS8.pack (show (length commandLine))] ++ commandLine
     dropGroupsToken groups = case groups of
       RequireDropGroups -> "require"
@@ -1008,7 +1016,7 @@ chrootSkeleton storeDir buildDirSeen namespace hostResolvConf paths =
   where
     networkFile = case namespace of
       LoopbackNamespace -> [SkeletonFile "/etc/hosts" "127.0.0.1 localhost\n::1 localhost\n"]
-      PastaNamespace _ -> nsswitch : [SkeletonFile resolvConfPath (pastaResolvConf conf) | Just conf <- [hostResolvConf]]
+      PastaNamespace _ ipv6 -> nsswitch : [SkeletonFile resolvConfPath (pastaResolvConf ipv6 conf) | Just conf <- [hostResolvConf]]
       HostNamespace -> [nsswitch]
       UnconnectedNamespace -> [nsswitch]
     nsswitch = SkeletonFile "/etc/nsswitch.conf" "hosts: files dns\nservices: files\n"
@@ -2339,7 +2347,7 @@ setupFailureMessage plan program record =
     indexText = maybe "" (T.pack . show) (recordIndex record)
     -- The program as upstream's error for a program names one, quoted.
     pastaProgram = case planNamespace plan of
-      PastaNamespace pasta -> "'" <> shown pasta <> "'"
+      PastaNamespace pasta _ -> "'" <> shown pasta <> "'"
       _ -> "pasta"
     -- The process the helper keeps in the build's namespaces for pasta.
     holder = "the process that holds the build's namespaces for " <> pastaProgram

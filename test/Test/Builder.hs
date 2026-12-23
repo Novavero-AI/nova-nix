@@ -1467,9 +1467,9 @@ testSandboxPure = do
                         pure (found QC.=== expected)
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       runTest "a fixed-output build's namespace is the host's without pasta-path, and with it one of its own that pasta connects, or none connects without a TUN device; any other build's has a loopback interface alone" $
-        let found = Just (Sandbox.PastaHost "/usr/bin/pasta" Sandbox.TunDeviceFound)
-            missing = Just (Sandbox.PastaHost "/usr/bin/pasta" Sandbox.TunDeviceMissing)
-         in assertEqual "fixed-output" [Sandbox.HostNamespace, Sandbox.PastaNamespace "/usr/bin/pasta", Sandbox.UnconnectedNamespace] (map (Sandbox.networkNamespace Sandbox.HostNetwork) [Nothing, found, missing])
+        let found = Just (Sandbox.PastaHost "/usr/bin/pasta" Sandbox.TunDeviceFound Sandbox.HostIpv6Found)
+            missing = Just (Sandbox.PastaHost "/usr/bin/pasta" Sandbox.TunDeviceMissing Sandbox.HostIpv6Found)
+         in assertEqual "fixed-output" [Sandbox.HostNamespace, Sandbox.PastaNamespace "/usr/bin/pasta" Sandbox.HostIpv6Found, Sandbox.UnconnectedNamespace] (map (Sandbox.networkNamespace Sandbox.HostNetwork) [Nothing, found, missing])
               `andThen` assertEqual "input-addressed" (replicate 3 Sandbox.LoopbackNamespace) (map (Sandbox.networkNamespace Sandbox.PrivateNetwork) [Nothing, found, missing]),
       runTest "a plan's network that pasta connects carries pasta's command line: its program, the build's addresses and its DNS forwarded, to which the helper adds the pipe it reads and the namespaces" $
         let tokens namespace = renderedPlanTokens (Sandbox.SandboxPlan "/r" "/build" "50%" namespace Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 501 20) [] [])
@@ -1496,23 +1496,25 @@ testSandboxPure = do
                 "--ns-ifname",
                 "eth0"
               ]
-         in assertEqual "pasta" (foldMap planToken (["network", "pasta", "pasta", "20"] ++ commandLine)) (between (tokens (Sandbox.PastaNamespace "/usr/bin/pasta")))
+         in assertEqual "pasta" (foldMap planToken (["network", "pasta", "pasta", "20"] ++ commandLine)) (between (tokens (Sandbox.PastaNamespace "/usr/bin/pasta" Sandbox.HostIpv6Found)))
+              `andThen` assertEqual "pasta on a host without IPv6" (foldMap planToken (["network", "pasta", "pasta", "15"] ++ take 12 commandLine ++ ["--ipv4-only", "--ns-ifname", "eth0"])) (between (tokens (Sandbox.PastaNamespace "/usr/bin/pasta" Sandbox.HostIpv6Missing)))
               `andThen` assertEqual "unconnected" (foldMap planToken ["network", "unconnected"]) (between (tokens Sandbox.UnconnectedNamespace))
               `andThen` assertEqual "host" (foldMap planToken ["network", "host"]) (between (tokens Sandbox.HostNamespace)),
       runTest "a fixed-output build that pasta connects is bound the host's network files and CA bundle but resolv.conf, which its chroot holds with pasta's nameservers, and an unconnected one all of them" $
         let etcBinds namespace = map Sandbox.bindTarget (filter (("/etc/" `BS.isPrefixOf`) . Sandbox.bindTarget) (either (const []) Sandbox.planBinds (Sandbox.sandboxPlan sandboxPlanInputs {Sandbox.piNamespace = namespace, Sandbox.piCaFile = Just "/host/ca.pem"})))
-            skeletonFiles hostResolvConf = [(path, contents) | Sandbox.SkeletonFile path contents <- Sandbox.chrootSkeleton "/nix/store" "/build" (Sandbox.PastaNamespace "/usr/bin/pasta") hostResolvConf [], "/etc/" `BS.isPrefixOf` path, path `notElem` ["/etc/passwd", "/etc/group"]]
+            skeletonFiles hostResolvConf = [(path, contents) | Sandbox.SkeletonFile path contents <- Sandbox.chrootSkeleton "/nix/store" "/build" (Sandbox.PastaNamespace "/usr/bin/pasta" Sandbox.HostIpv6Found) hostResolvConf [], "/etc/" `BS.isPrefixOf` path, path `notElem` ["/etc/passwd", "/etc/group"]]
             nsswitch = ("/etc/nsswitch.conf", "hosts: files dns\nservices: files\n")
-         in assertEqual "pasta's binds" ["/etc/hosts", "/etc/services", "/etc/ssl/certs/ca-certificates.crt"] (etcBinds (Sandbox.PastaNamespace "/usr/bin/pasta"))
+         in assertEqual "pasta's binds" ["/etc/hosts", "/etc/services", "/etc/ssl/certs/ca-certificates.crt"] (etcBinds (Sandbox.PastaNamespace "/usr/bin/pasta" Sandbox.HostIpv6Found))
               `andThen` assertEqual "unconnected binds" ["/etc/hosts", "/etc/resolv.conf", "/etc/services", "/etc/ssl/certs/ca-certificates.crt"] (etcBinds Sandbox.UnconnectedNamespace)
               `andThen` assertEqual "pasta's skeleton" [nsswitch, ("/etc/resolv.conf", "search lan\nnameserver 169.254.1.1\nnameserver 64:ff9b:1:4b8e:472e:a5c8:a9fe:0101\n")] (skeletonFiles (Just "nameserver 127.0.0.53\nsearch lan\n"))
               `andThen` assertEqual "a host without resolv.conf" [nsswitch] (skeletonFiles Nothing),
-      runTest "a build that pasta connects sees the host's resolv.conf with each nameserver line, as the resolver reads one, replaced by pasta's two" $
+      runTest "a build that pasta connects sees the host's resolv.conf with each nameserver line, as the resolver reads one, replaced by pasta's two, or by its IPv4 one on a host without IPv6" $
         let pastas = "nameserver 169.254.1.1\nnameserver 64:ff9b:1:4b8e:472e:a5c8:a9fe:0101\n"
-         in assertEqual "stub resolver" ("# managed\nsearch example.com\noptions edns0 trust-ad\n" <> pastas) (Sandbox.pastaResolvConf "# managed\nnameserver 127.0.0.53\nsearch example.com\noptions edns0 trust-ad\n")
-              `andThen` assertEqual "tab, IPv6 and no final newline" ("search lan\n" <> pastas) (Sandbox.pastaResolvConf "nameserver\t10.0.0.1\nsearch lan\nnameserver ::1")
-              `andThen` assertEqual "lines the resolver does not read as nameservers" ("# nameserver 10.0.0.1\n nameserver 10.0.0.2\nnameservers 10.0.0.3\nnameserver\n" <> pastas) (Sandbox.pastaResolvConf "# nameserver 10.0.0.1\n nameserver 10.0.0.2\nnameservers 10.0.0.3\nnameserver\n")
-              `andThen` assertEqual "empty" pastas (Sandbox.pastaResolvConf ""),
+         in assertEqual "stub resolver" ("# managed\nsearch example.com\noptions edns0 trust-ad\n" <> pastas) (Sandbox.pastaResolvConf Sandbox.HostIpv6Found "# managed\nnameserver 127.0.0.53\nsearch example.com\noptions edns0 trust-ad\n")
+              `andThen` assertEqual "tab, IPv6 and no final newline" ("search lan\n" <> pastas) (Sandbox.pastaResolvConf Sandbox.HostIpv6Found "nameserver\t10.0.0.1\nsearch lan\nnameserver ::1")
+              `andThen` assertEqual "lines the resolver does not read as nameservers" ("# nameserver 10.0.0.1\n nameserver 10.0.0.2\nnameservers 10.0.0.3\nnameserver\n" <> pastas) (Sandbox.pastaResolvConf Sandbox.HostIpv6Found "# nameserver 10.0.0.1\n nameserver 10.0.0.2\nnameservers 10.0.0.3\nnameserver\n")
+              `andThen` assertEqual "empty" pastas (Sandbox.pastaResolvConf Sandbox.HostIpv6Found "")
+              `andThen` assertEqual "without IPv6" "search lan\nnameserver 169.254.1.1\n" (Sandbox.pastaResolvConf Sandbox.HostIpv6Missing "nameserver ::1\nsearch lan\n"),
       runTestM "rewriting resolv.conf for pasta keeps every other line in order, names pasta's nameservers alone, and rewrites its own output to itself" $ do
         let genLine = BS.concat <$> QC.listOf (QC.elements ["nameserver", " ", "\t", "10.0.0.1", "search", "#", "options", "\r", "x"])
             genConf = QC.oneof [BS8.unlines <$> QC.listOf genLine, BS8.intercalate "\n" <$> QC.listOf genLine]
@@ -1520,13 +1522,13 @@ testSandboxPure = do
         result <-
           QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
             QC.forAll genConf $ \conf ->
-              let rewritten = Sandbox.pastaResolvConf conf
+              let rewritten = Sandbox.pastaResolvConf Sandbox.HostIpv6Found conf
                in filter (not . nameserver) (BS8.lines rewritten) QC.=== filter (not . nameserver) (BS8.lines conf)
                     QC..&&. filter nameserver (BS8.lines rewritten) QC.=== ["nameserver 169.254.1.1", "nameserver 64:ff9b:1:4b8e:472e:a5c8:a9fe:0101"]
-                    QC..&&. Sandbox.pastaResolvConf rewritten QC.=== rewritten
+                    QC..&&. Sandbox.pastaResolvConf Sandbox.HostIpv6Found rewritten QC.=== rewritten
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       runTest "a failed step of pasta's, or of the process that holds the build's namespaces for it, names pasta's program, and how either ended before its setup did" $
-        let plan = Sandbox.SandboxPlan "/r" "/build" "50%" (Sandbox.PastaNamespace "/usr/bin/pasta") Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 501 20) [] []
+        let plan = Sandbox.SandboxPlan "/r" "/build" "50%" (Sandbox.PastaNamespace "/usr/bin/pasta" Sandbox.HostIpv6Found) Sandbox.TolerateKeptGroups strictProtections (Sandbox.BuilderIds 501 20) [] []
             message stage number index = Sandbox.setupFailureMessage plan "/bin/sh" (Sandbox.StatusRecord stage number index)
          in assertEqual "exec" "while setting up the build environment: executing '/usr/bin/pasta': No such file or directory" (message Sandbox.StagePastaExec 2 Nothing)
               `andThen` assertEqual "exit" "while setting up the build environment: program '/usr/bin/pasta' failed with exit code 1" (message Sandbox.StagePastaExit 0 (Just 1))
@@ -2265,7 +2267,7 @@ genSandboxPlanInputs = do
   outputs <- QC.sublistOf pool
   closure <- QC.sublistOf pool
   paths <- QC.listOf (Sandbox.SandboxPath <$> QC.elements targets <*> QC.elements ("/host" : pool) <*> QC.elements [Sandbox.RequiredPath, Sandbox.OptionalPath])
-  namespace <- QC.elements [Sandbox.LoopbackNamespace, Sandbox.HostNamespace, Sandbox.PastaNamespace "/usr/bin/pasta", Sandbox.UnconnectedNamespace]
+  namespace <- QC.elements [Sandbox.LoopbackNamespace, Sandbox.HostNamespace, Sandbox.PastaNamespace "/usr/bin/pasta" Sandbox.HostIpv6Found, Sandbox.UnconnectedNamespace]
   caFile <- QC.elements [Nothing, Just "/ca.pem", Just ""]
   pure sandboxPlanInputs {Sandbox.piInputs = inputs, Sandbox.piOutputs = outputs, Sandbox.piSandboxClosure = closure, Sandbox.piSandboxPaths = paths, Sandbox.piNamespace = namespace, Sandbox.piCaFile = caFile}
 
@@ -2315,8 +2317,8 @@ readRenderedPlan bytes = do
       ("pasta", "pasta" : count : afterCount) -> do
         size <- readMaybe (BS8.unpack count)
         (program : arguments, afterLine) <- Just (splitAt size afterCount)
-        guard (arguments == Sandbox.pastaArguments)
-        Just (Sandbox.PastaNamespace program, afterLine)
+        ipv6 <- lookup arguments [(Sandbox.pastaArguments host, host) | host <- [Sandbox.HostIpv6Found, Sandbox.HostIpv6Missing]]
+        Just (Sandbox.PastaNamespace program ipv6, afterLine)
       _ -> Nothing
     splitTokens remaining
       | BS.null remaining = Just []
@@ -2368,7 +2370,7 @@ genPlanAnyBytes =
     <$> genPath
     <*> genPath
     <*> genText
-    <*> QC.oneof [QC.elements [Sandbox.LoopbackNamespace, Sandbox.HostNamespace, Sandbox.UnconnectedNamespace], Sandbox.PastaNamespace <$> genPath]
+    <*> QC.oneof [QC.elements [Sandbox.LoopbackNamespace, Sandbox.HostNamespace, Sandbox.UnconnectedNamespace], Sandbox.PastaNamespace <$> genPath <*> QC.elements [Sandbox.HostIpv6Found, Sandbox.HostIpv6Missing]]
     <*> QC.elements [Sandbox.RequireDropGroups, Sandbox.TolerateKeptGroups]
     <*> genProtections
     <*> (Sandbox.BuilderIds <$> QC.choose (0, idMax) <*> QC.choose (0, idMax))
@@ -2403,7 +2405,7 @@ withoutNuls plan =
       Sandbox.planBuildDir = strip (Sandbox.planBuildDir plan),
       Sandbox.planDevShmSize = strip (Sandbox.planDevShmSize plan),
       Sandbox.planNamespace = case Sandbox.planNamespace plan of
-        Sandbox.PastaNamespace program -> Sandbox.PastaNamespace (strip program)
+        Sandbox.PastaNamespace program ipv6 -> Sandbox.PastaNamespace (strip program) ipv6
         namespace -> namespace,
       Sandbox.planBinds = [bind {Sandbox.bindTarget = strip (Sandbox.bindTarget bind), Sandbox.bindSource = strip (Sandbox.bindSource bind)} | bind <- Sandbox.planBinds plan],
       Sandbox.planEnvironment = map strip (Sandbox.planEnvironment plan)
@@ -2421,7 +2423,7 @@ helperCanUse plan =
     && notElem "" pasta
   where
     pasta = case Sandbox.planNamespace plan of
-      Sandbox.PastaNamespace program -> [program]
+      Sandbox.PastaNamespace program _ -> [program]
       _ -> []
     fields = [Sandbox.planRoot plan, Sandbox.planBuildDir plan] ++ concat [[Sandbox.bindTarget bind, Sandbox.bindSource bind] | bind <- Sandbox.planBinds plan]
 
@@ -4027,20 +4029,28 @@ testLinuxPastaIO = do
 
 -- | A fixed-output build under @pasta-path@ whose @pasta@ fails before it
 -- has configured the build's interface fails, saying how: a program that
--- exits, and one that cannot be executed.  Neither needs @pasta@, only what
--- the sandbox needs and a TUN device, without which no @pasta@ is started.
--- Each build is in a store of its own beneath the directory given, built as
--- the configuration given for the program and its store says.
+-- exits, one in a directory only the user running this may search, which a
+-- build user may not, and one that cannot be executed.  None needs @pasta@,
+-- only what the sandbox needs and a TUN device, without which no @pasta@ is
+-- started.  Each build is in a store of its own beneath the directory given,
+-- built as the configuration given for the program and its store says.
 pastaFailureChecks :: FilePath -> (BS.ByteString -> StoreDir -> BuildConfig) -> IO [Bool]
 pastaFailureChecks root configWith =
   sequence
     [ runTestM "with pasta-path naming a program that exits before it configures the build's interface, a fixed-output build fails, naming the program and its exit code, with the helper's note of when it ended" $
         failsWith "/bin/false" "while setting up the build environment: program '/bin/false' failed with exit code 1 (previous messages: nova-nix-sandbox: pasta, ",
+      runTestM "with pasta-path naming a program in a directory only its owner may search, a fixed-output build runs it, as a build user too" $
+        bracket_ (forceRemoveIfExists private) (forceRemoveIfExists private) $ do
+          Dir.createDirectoryIfMissing True private
+          Proc.callProcess "/bin/chmod" ["0700", private]
+          Dir.copyFile "/bin/false" (private </> "false")
+          failsWith (private </> "false") ("while setting up the build environment: program '" <> T.pack (private </> "false") <> "' failed with exit code 1"),
       runTestM "with pasta-path naming no file, a fixed-output build fails, saying the program cannot be executed" $
         failsWith missing ("while setting up the build environment: executing '" <> T.pack missing <> "': No such file or directory")
     ]
   where
     missing = root </> "no-such-pasta"
+    private = root <> "-private"
     failsWith program expected =
       bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
         bracket (openStore testLogger (StoreDir (root </> "store"))) closeStore $ \store -> do
@@ -4303,7 +4313,8 @@ pastaChecks root configFor =
                 `andThen` assertEqual "the helper's notes of pasta's" [] (filter ("nova-nix-sandbox: pasta, " `T.isInfixOf`) (T.lines logged)),
           runTestM "with pasta-path a fixed-output build's resolv.conf names the gateways pasta forwards DNS from, in place of the host's nameservers" $ do
             hostConf <- either (\(_ :: IOException) -> Nothing) Just <$> try (BS.readFile "/etc/resolv.conf")
-            let expected = maybe "none\n" Sandbox.pastaResolvConf hostConf
+            ipv6 <- Dir.doesFileExist "/proc/net/if_inet6"
+            let expected = maybe "none\n" (Sandbox.pastaResolvConf (if ipv6 then Sandbox.HostIpv6Found else Sandbox.HostIpv6Missing)) hostConf
             seen <- writtenBy "a fixed-output build that reads its resolv.conf" (fixedOutputDrv 'f' "if [ -e /etc/resolv.conf ]; then /bin/busybox cat /etc/resolv.conf > $out; else echo none > $out; fi" expected)
             pure (assertEqual "resolv.conf" (Right expected) seen)
         ]

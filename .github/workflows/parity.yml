@@ -187,33 +187,30 @@ jobs:
 
       # Both sides run as they are installed: upstream from its installer,
       # and nova-nix from the tree a Linux release archive holds, with the
-      # sandbox helper and share/ where nova-nix looks for them and a static
-      # busybox in libexec/ as the /bin/sh a sandboxed build sees.  So each
-      # builds in its sandbox, the default of both.  Ubuntu gives a user
-      # namespace capabilities only to a program that an AppArmor profile
-      # with a userns rule covers, and this one covers the helper alone.
+      # sandbox helper, share/ and the sandbox's programs in libexec/ where
+      # nova-nix looks for them.  So each builds in its sandbox, the default
+      # of both.  Ubuntu gives a user namespace capabilities only to a
+      # program that an AppArmor profile with a userns rule covers, and this
+      # one covers the helper alone.
       - name: Build nova-nix, laid out as a Linux release, and check its sandbox
         id: build
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/nova-nix"
           .github/executables/stage.sh "$root"
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends busybox-static
-          mkdir -p "$root/libexec/nova-nix"
-          cp -L "$(command -v busybox)" "$root/libexec/nova-nix/sh"
+          .github/executables/linux-programs.sh "$root"
           profile="$RUNNER_TEMP/nova-nix-sandbox.apparmor"
           printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
             "profile nova-nix-sandbox $root/bin/nova-nix-sandbox flags=(unconfined) {" '  userns,' '}' > "$profile"
           sudo apparmor_parser -r "$profile"
           # A system that cannot make the sandbox builds without it after a
           # warning, unless sandbox-fallback is off.  The cases below keep the
-          # default, so this build, whose builder checks that it sees the
-          # sandbox's build directory, is what fails there.  $NIX_BUILD_TOP
-          # and $out are the builder's, not the shell's.
-          # shellcheck disable=SC2016
-          NIX_CONFIG=$'sandbox-fallback = false\nsubstituters =' "$root/bin/nova-nix" build --no-out-link --store "$RUNNER_TEMP/sandbox-store" \
-            --expr 'derivation { name = "parity-sandboxed"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "[ $NIX_BUILD_TOP = /build ] && echo built > $out" ]; }'
+          # default, so these builds, whose builders check that they run in
+          # it, are what fails there.
+          for attribute in confined connected; do
+            NIX_CONFIG=$'sandbox-fallback = false\nsubstituters =' "$root/bin/nova-nix" build --no-out-link \
+              --store "$RUNNER_TEMP/sandbox-store" .github/parity/sandbox.nix -A "$attribute"
+          done
           echo "NOVA_NIX_BIN=$root/bin/nova-nix" >> "$GITHUB_ENV"
 
       # One row per case, both evaluators reading the tree verified above;

@@ -34,7 +34,8 @@ An archive unpacks to one directory named after it, holding `bin/`,
 `share/nova-nix/`, the README, the license files and
 `THIRD-PARTY-NOTICES.txt`, which holds the licenses of the software the
 executables are built from, and on Linux `libexec/nova-nix/`, which holds the
-shell a sandboxed build runs as `/bin/sh`. The executable finds the Nix
+shell a sandboxed build runs as `/bin/sh` and the `pasta` that connects a
+sandboxed fixed-output build to the network. The executable finds the Nix
 expressions it bundles in `share/nova-nix/` from its own location, so keep the
 directory together and put its `bin/` on `PATH`. `SHA256SUMS`, attached to the
 same release, lists each archive's checksum.

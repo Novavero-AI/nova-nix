@@ -1447,7 +1447,7 @@
         "name": "allow-new-privileges"
       },
       {
-        "description": "The `pasta` program, from passt, through which a sandboxed fixed-output build on Linux reaches the network from a network namespace of its own, out of reach of the host's abstract Unix sockets; empty, the default, leaves such a build the host's network namespace",
+        "description": "The `pasta` program, from passt, through which a sandboxed fixed-output build on Linux reaches the network from a network namespace of its own, out of reach of the host's abstract Unix sockets; empty leaves such a build the host's network namespace. The default is the `pasta` a release archive carries, where the machine has `/dev/net/tun`, and empty otherwise",
         "flag": null,
         "name": "pasta-path"
       },

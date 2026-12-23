@@ -114,6 +114,7 @@ module Nix.Builder
     BuilderRefusal (..),
     BuilderAction (..),
     defaultBuildConfig,
+    tunDevicePath,
 
     -- * Pure pieces (exported for tests)
     AttrsDelivery (..),
@@ -194,7 +195,7 @@ import Nix.Builder.Job (awaitBuilderExit, dieOnUnhandledException, endJob, reapJ
 import Nix.Builder.Log (BuilderEnd (..), ClocksStart (..), childErrorStatus, defaultLogLines, errorOutput, execFailureOutput, logOutput, messageArgument, openLogPipe, streamBuildLog, withLogTail)
 import Nix.Builder.LogonSession (slotWaitsMessage)
 import Nix.Builder.Protection (NewPrivileges (..), Protections (..), SyscallFilter (..), hostPersonalityFor)
-import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), ClientTrust (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network (..), NetworkNamespace (..), PastaHost (..), PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxSetup, SandboxUse (..), SetupStage (..), SlotContainment (..), TunDevice (..), Unavailability (..), WindowsPlan (..), backendFallback, buildNetwork, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, networkNamespace, renderDarwinPlan, renderPlan, renderWindowsPlan, resolvConfPath, rootRefusal, sandboxPlan, sandboxUse, setupEndedMessage, setupFailureMessage, setupStageName, slotBuildRefusal, slotContainment, slotSandboxUse, stopsBuilder, unavailableMessage, windowsHelperOutcome)
+import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), ClientTrust (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), HostIpv6 (..), Network (..), NetworkNamespace (..), PastaHost (..), PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxSetup, SandboxUse (..), SetupStage (..), SlotContainment (..), TunDevice (..), Unavailability (..), WindowsPlan (..), backendFallback, buildNetwork, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, networkNamespace, renderDarwinPlan, renderPlan, renderWindowsPlan, resolvConfPath, rootRefusal, sandboxPlan, sandboxUse, setupEndedMessage, setupFailureMessage, setupStageName, slotBuildRefusal, slotContainment, slotSandboxUse, stopsBuilder, unavailableMessage, windowsHelperOutcome)
 import Nix.Builder.Sandbox.Spawn (HelperRun (..), bytesFilePath, filePathBytes, processIsRoot, profileFilters, resolvedPath, runHelperWith, sandboxAvailability, sealChroot, warnFallback, withChroot)
 import Nix.Builder.Timeout (BuildTimeouts, BuilderExit (..), TimedOut, noTimeouts, timedOutMessage)
 import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, runBuiltinUnpack, unpackLabel)
@@ -1999,17 +2000,19 @@ runSandboxedBuild config context drv identity outerBuildDir plans helper network
 -- ('networkNamespace'), which looks at the host only for a fixed-output
 -- build under @pasta-path@: for the program, found as upstream spawns a
 -- program, a name without a slash looked up on @PATH@ and a relative path
--- taken from the working directory, and for the TUN device, which the
+-- taken from the working directory, for the TUN device, which the
 -- proposal that adds @pasta-path@ upstream looks for as a path that
--- exists, without following a link.  A name not on @PATH@ is passed on as
--- it is, and the helper fails to execute it.
+-- exists, without following a link, and for IPv6, whose addresses the
+-- kernel lists in a file only where it has it.  A name not on @PATH@ is
+-- passed on as it is, and the helper fails to execute it.
 linuxNamespaceFor :: SandboxConfig -> Network -> IO NetworkNamespace
 linuxNamespaceFor sandbox network = case (network, scPastaPath sandbox) of
   (HostNetwork, Just named) -> do
     path <- bytesFilePath named
     program <- filePathBytes =<< if any isPathSeparator path then makeAbsolute path else fromMaybe path <$> findExecutable path
-    missing <- nothingAt tunDevicePath
-    pure (networkNamespace network (Just (PastaHost program (bool TunDeviceFound TunDeviceMissing missing))))
+    tun <- bool TunDeviceFound TunDeviceMissing <$> nothingAt tunDevicePath
+    ipv6 <- bool HostIpv6Found HostIpv6Missing <$> nothingAt "/proc/net/if_inet6"
+    pure (networkNamespace network (Just (PastaHost program tun ipv6)))
   _ -> pure (networkNamespace network Nothing)
 
 -- | The device @pasta@ gives a namespace its interface with.
@@ -2022,7 +2025,7 @@ tunDevicePath = "/dev/net/tun"
 -- reads it.  No other namespace needs it.
 pastaResolvConfFor :: NetworkNamespace -> IO (Either Text (Maybe ByteString))
 pastaResolvConfFor namespace = case namespace of
-  PastaNamespace _ -> do
+  PastaNamespace _ _ -> do
     resolvConf <- bytesFilePath resolvConfPath
     missing <- nothingAt resolvConf
     if missing

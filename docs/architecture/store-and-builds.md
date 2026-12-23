@@ -284,17 +284,25 @@ its hash and a download needs the network.
 
 ### The network of a fixed-output build
 
-A fixed-output build shares the host's network namespace, as upstream's does,
-unless `pasta-path` names the `pasta` program, from passt. It then gets a
-namespace of its own too, which `pasta` connects to the host's network. The
-build reaches what a process of `pasta`'s user reaches, through the sockets
-`pasta` opens for it, and its `/etc/resolv.conf` names `pasta`'s DNS forwarders
-in place of the host's nameservers.
+Where `pasta-path` names the `pasta` program, from passt, a fixed-output build
+gets a namespace of its own too, which `pasta` connects to the host's network.
+It is by default the `pasta` a Linux release archive carries, where the
+`/dev/net/tun` device `pasta` needs opens. With `pasta-path` empty, as it is by
+default without either, the build shares the host's network namespace, as
+upstream's does. A build whose `pasta` cannot run fails, as it does where only
+root may open the device and builds run as build users.
+
+With `pasta`, the build reaches what a process of `pasta`'s user reaches,
+through the sockets `pasta` opens for it, and its `/etc/resolv.conf` names
+`pasta`'s DNS forwarders in place of the host's nameservers. They forward to the
+first IPv4 and the first IPv6 nameserver the host's file names, and to no other.
+The build has IPv6 where the host's kernel does. It ends up to a second after
+its builder, since `pasta` looks once a second whether the build has ended.
 
 What the host's namespace holds besides is out of reach: the host's interfaces
 and routes, and the abstract Unix sockets of host processes. A host process
-cannot reach such a socket in the build either. Where the host has no
-`/dev/net/tun` for `pasta`, such a build reaches no network at all.
+cannot reach such a socket in the build either. Where `pasta-path` is set and
+the host has no `/dev/net/tun`, such a build reaches no network at all.
 
 `pasta` runs with its defaults, as Lix's does, so three ways between the build
 and the host stay open:
@@ -332,11 +340,11 @@ another process's in a namespace root made.
 
 Once the builder has ended, the helper ends `pasta` by ending the process it
 kept, and signals `pasta` only where it has not ended five seconds later.
-Ubuntu's AppArmor profile for `pasta` takes signals only from unconfined
-processes and from `pasta` itself. A helper under a profile of its own, which
-making the namespaces takes on Ubuntu, is neither. Ubuntu's profile lets
-`pasta` open those namespaces and the pipe, so a host needs no rule beyond the
-helper's own.
+Ubuntu's AppArmor profile for `pasta`, which covers the one it installs and not
+one a release archive carries, takes signals only from unconfined processes and
+from `pasta` itself. A helper under a profile of its own, which making the
+namespaces takes on Ubuntu, is neither. Ubuntu's profile lets `pasta` open those
+namespaces and the pipe, so a host needs no rule beyond the helper's own.
 
 Where the builder runs all the same, what `pasta` warned of is in the build
 log. Where `pasta` ends during the build, or does not end once the builder has,
@@ -401,9 +409,9 @@ in the sandbox or out of it:
   listed below.
 - Where the kernel's Landlock can refuse it, from Linux 6.12, it cannot connect
   to the abstract Unix sockets of processes outside the build. An unsandboxed
-  build, or a fixed-output one without `pasta-path`, otherwise shares a network
-  namespace with those. An unsandboxed build with `allow-new-privileges` set
-  goes without this, unless nova-nix runs as root.
+  build, or a fixed-output one with `pasta-path` empty, otherwise shares a
+  network namespace with those. An unsandboxed build with
+  `allow-new-privileges` set goes without this, unless nova-nix runs as root.
 - It has the personality of the derivation's system, 32-bit for an `i686-linux`
   one on x86_64, and its addresses are not randomised.
 

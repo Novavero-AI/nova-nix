@@ -2460,10 +2460,13 @@ testDaemonBuilds = withTestShell $ \shell -> do
                 `andThen` assertEqual "neither" (SyscallsUnfiltered, NewPrivilegesRefused) (chosen False False)
                 `andThen` assertEqual "allow-new-privileges alone" (SyscallsUnfiltered, NewPrivilegesAllowed) (chosen False True)
                 `andThen` assertEqual "both" (SyscallsFiltered, NewPrivilegesAllowed) (chosen True True),
-        runTest "pasta-path gives a build's sandbox the program it names, and empty, its default, none" $
-          let named path = scPastaPath (bcSandbox (settingsBuildConfig testDefaults OpeningsPerRun defaultNixConfig {ncPastaPath = path} defaultStoreDir))
-           in assertEqual "default" Nothing (named (ncPastaPath defaultNixConfig))
-                `andThen` assertEqual "named" (Just "/usr/bin/pasta") (named "/usr/bin/pasta"),
+        runTest "pasta-path gives a build's sandbox the program it names, and none when it is empty, and unset the one installed with nova-nix" $
+          let named bundled path = scPastaPath (bcSandbox (settingsBuildConfig testDefaults {mdPasta = bundled} OpeningsPerRun defaultNixConfig {ncPastaPath = path} defaultStoreDir))
+              installed = Just "/opt/nova-nix/libexec/nova-nix/pasta"
+           in assertEqual "unset, with none installed" Nothing (named Nothing (ncPastaPath defaultNixConfig))
+                `andThen` assertEqual "unset" installed (named installed (ncPastaPath defaultNixConfig))
+                `andThen` assertEqual "empty" Nothing (named installed (Just ""))
+                `andThen` assertEqual "named" (Just "/usr/bin/pasta") (named installed (Just "/usr/bin/pasta")),
         runTest "a trusted client's extra-platforms replaces the machine's, its extra-extra-platforms adds to them, and an untrusted client's is refused with upstream's warning" $
           let current = Ops.ConnectionSettings (Proto.Verbosity 3) defaultNixConfig Nothing
               client overrides = Ops.ClientSettings False False False (Proto.Verbosity 3) 1 0 True Ops.unsetCores True (Map.fromList overrides)
@@ -3487,8 +3490,8 @@ cachedNarFile :: StorePath -> FilePath
 cachedNarFile path = "nar/" <> T.unpack (spName path) <> ".nar"
 
 -- | Machine defaults a served store's builds fall back on, the same on
--- every machine: one core, no extra platforms, no sandbox helper or
--- bundled shell, not root, so no build users, and no certificate bundle.
+-- every machine: one core, no extra platforms, no sandbox helper, bundled
+-- shell or pasta, not root, so no build users, and no certificate bundle.
 testDefaults :: MachineDefaults
 testDefaults =
   MachineDefaults
@@ -3496,6 +3499,7 @@ testDefaults =
       mdExtraPlatforms = Set.empty,
       mdSandboxHelper = Nothing,
       mdSandboxShell = Set.empty,
+      mdPasta = Nothing,
       mdPrivilege = RunsUnprivileged,
       mdUserPool = Just (InSystemState "/nix/var/nix/userpool"),
       mdCaFile = Nothing
