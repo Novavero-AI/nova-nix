@@ -5118,7 +5118,10 @@ fetchGitInClone args checkedRef remote cloneDir = do
   -- empty, is then taken to have deleted.  Trailing @--@, not leading:
   -- @git checkout -- X@ reads X as a pathspec, the opposite of what a
   -- leading separator means elsewhere.
-  git ["checkout", "--quiet", "--force", checkoutTarget, "--"]
+  -- A pinned revision is checked out as the commit it names: by its digest
+  -- alone, git would check out a branch of that name first, and under
+  -- @allRefs@ the repository it is fetched from can have one, at any commit.
+  git ["checkout", "--quiet", "--force", maybe checkoutTarget (<> "^{commit}") (fgaRev args), "--"]
   when submodules $ do
     hooks <- configuredHooks cloneDir
     void (gitOutput (GitSite cloneDir (gitTransportConfig ++ submoduleConfig hooks cloneDir) SubmoduleEnvironment) ["submodule", "update", "--init", "--recursive"] "")
