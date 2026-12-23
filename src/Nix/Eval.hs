@@ -7433,7 +7433,7 @@ valueToXML mode depth written forced =
 stopAtFailure :: (MonadEval m) => XmlMode -> XmlWritten -> m (XmlWalk m) -> m (XmlWalk m)
 stopAtFailure mode written = case xmlFailure mode of
   XmlRaises -> id
-  XmlStops -> handleEvalFailure (\raise -> pure (XmlWalk mempty written (Just raise)))
+  XmlStops -> handleEvalFailure (pure . XmlWalk mempty written . Just)
 
 -- | Each attribute of a set, in name order, as an @attr@ element holding
 -- its value, and its position when the mode gives them and it has one.

@@ -1238,14 +1238,14 @@ leftByHandover user users access = either (const made) (fromMaybe made) (handove
 handoverResultOf :: DirAccess -> Handover -> DirSecurity -> Either String (Maybe DirSecurity)
 handoverResultOf access = case access of
   RootAccess -> rootHandoverResult
-  _ -> \handover -> handoverResult handover OutsideStorePaths
+  _ -> (`handoverResult` OutsideStorePaths)
 
 -- | The SDDL a handover to the service leaves on a directory of the access
 -- given, as 'handoverResultOf' says.
 handoverSddlOf :: DirAccess -> Handover -> DirSecurity -> Either String (Maybe T.Text)
 handoverSddlOf access = case access of
   RootAccess -> rootHandoverSddl
-  _ -> \handover -> handoverSddl handover OutsideStorePaths
+  _ -> (`handoverSddl` OutsideStorePaths)
 
 -- | The entries a directory has that the user made as the access given, the
 -- user in the place of the service: Windows reads them back as these.
