@@ -44,7 +44,7 @@ import Data.Int (Int64)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (listToMaybe)
+import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import qualified Data.Text as T
@@ -58,6 +58,7 @@ import Nix.Develop.Shell (EnvironmentBase (..), NameMatching, nameMatchingFor, s
 import Nix.Eval.Print (XmlLocations (..))
 import Nix.Hash (FileIngestionMethod (..), parseHashAlgo, sha256Algo)
 import Nix.Host (currentHost)
+import Nix.Init (Overwrite (..))
 import Nix.Profile.Generation (Changes (..))
 import Nix.Refusal (Refusal)
 import Nix.SearchPath (NixPathFlag (..))
@@ -253,6 +254,9 @@ data Command
     -- runs, which gives a build's container the access to the null device
     -- and the mount point manager.  It takes no other argument.
     CmdDaemonGrantDevices
+  | -- | @init@: write the @default.nix@ of the project in the folder, the
+    -- working directory given none, replacing one there only as told.
+    CmdInit !Overwrite !FilePath
   | -- | No command given.  Usage on stderr, non-zero: a bare invocation
     -- is a usage error, and a caller testing the exit status must see one.
     CmdUsage
@@ -297,6 +301,7 @@ storeFlagOf (CmdDaemon {}) = ValueFlag
 storeFlagOf (CmdDaemonInstall {}) = ValueFlag
 storeFlagOf (CmdDaemonUninstall {}) = ValueFlag
 storeFlagOf CmdDaemonGrantDevices = ValueFlag
+storeFlagOf (CmdInit {}) = ValueFlag
 storeFlagOf CmdUsage = ValueFlag
 storeFlagOf CmdHelp = ValueFlag
 storeFlagOf CmdVersion = ValueFlag
@@ -828,7 +833,8 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
         ("store", goStore),
         ("profile", goProfile),
         ("key", goKey),
-        ("daemon", goDaemonWord)
+        ("daemon", goDaemonWord),
+        ("init", \opts -> goInit opts KeepExisting Nothing)
       ]
     -- Sub-parser for eval: handles --strict and --expr interleaved with the file arg.
     goEval opts [] = Right opts {optCommand = CmdEval instantiatedByDefault}
@@ -1053,6 +1059,12 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goPush _ _ (arg@('-' : _) : _) = Left ("unknown push flag: " ++ arg)
     goPush opts pushArgs (path : rest) =
       goPush opts (pushArgs {paPaths = paPaths pushArgs ++ [path]}) rest
+    goInit opts overwrite folder [] = Right opts {optCommand = CmdInit overwrite (fromMaybe "." folder)}
+    goInit opts _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goInit opts _ folder ("--force" : rest) = goInit opts ReplaceExisting folder rest
+    goInit _ _ _ (arg@('-' : _) : _) = Left ("unknown init flag: " ++ arg)
+    goInit opts overwrite Nothing (path : rest) = goInit opts overwrite (Just path) rest
+    goInit _ _ _ (arg : _) = Left ("init: unexpected argument '" ++ arg ++ "'")
     -- Sub-parser for store maintenance verbs.
     goStore _ [] = Left ("store: expected a subcommand (" ++ storeVerbs ++ ")")
     goStore opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}

@@ -58,6 +58,9 @@ module Nix.Eval.IO
     nixPathValue,
     allowEvalPath,
 
+    -- * Scratch space
+    newScratchDirectory,
+
     -- * Errors
     EvalFailure (..),
     untracedFailure,

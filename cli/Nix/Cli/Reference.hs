@@ -94,7 +94,8 @@ import qualified System.FilePath.Windows as Windows
 -- | The commands, in the order the reference lists them.  The global
 -- form, @nova-nix@ with no command, is 'globalForm'.
 data CommandName
-  = EvalCommand
+  = InitCommand
+  | EvalCommand
   | InstantiateCommand
   | BuildCommand
   | DevelopCommand
@@ -186,6 +187,7 @@ commandNames = [minBound .. maxBound]
 -- | The words that select a command after the program's name.
 commandWords :: CommandName -> [Text]
 commandWords name = case name of
+  InitCommand -> ["init"]
   EvalCommand -> ["eval"]
   InstantiateCommand -> ["instantiate"]
   BuildCommand -> ["build"]
@@ -251,6 +253,15 @@ globalForm =
 -- | What the reference says about each command.
 command :: CommandName -> CommandEntry
 command name = case name of
+  InitCommand ->
+    CommandEntry
+      { commandForms = Form "[PATH]" "Write the default.nix that builds the project in a folder" :| [],
+        commandDescription =
+          "Works out from the files of the project in `PATH`, or in the working directory, how to build it, and writes its `default.nix`, which pins the package set nova-pkgs at the commit its `nova-pkgs-unstable` branch is at and calls the set's builder for the project's language. The network is needed for the pin, and nothing is added to the store. The one language is Rust: a folder with a `Cargo.toml` and a `Cargo.lock`, built by `rustPlatform.buildRustPackage`, which reads the lock at each build. No file is written for a folder of no language it knows, or for a project the build would fail on: one with no `Cargo.lock`, a crate from a git repository or from a registry other than crates.io, a crates.io crate with no checksum, a build that makes no program, a crate by a path outside the folder, or a workspace member's folder, whose workspace is where to run it. A `default.nix` that is there is kept unless `--force` is given. The package set builds for Windows only, so the file written on another system builds on Windows.",
+        commandExamples =
+          Example "Write the `default.nix` of the project in the working directory." ("init" :| []) []
+            :| [Example "Replace the `default.nix` of a project in another folder." ("init" :| ["--force", "./my-program"]) []]
+      }
   EvalCommand ->
     CommandEntry
       { commandForms =
@@ -839,6 +850,7 @@ data FlagName
   | HashAlgoFlag
   | AddRecursiveFlag
   | PrintRootsFlag
+  | ForceFlag
   | KeyNameFlag
   | ProfileFlag
   | PriorityFlag
@@ -1026,6 +1038,8 @@ flag name = case name of
     long "hash-algo" (Just "ALGO") "Hash with `ALGO`, one of `md5`, `sha1`, `sha256` (the default) and `sha512`" storeAddOnly
   AddRecursiveFlag ->
     long "recursive" Nothing "Hash the NAR of what is at each `PATH`, as a recursive fixed-output derivation's output is hashed, in place of a file's bytes" (CommandFlag (StoreAddFixedCommand :| []))
+  ForceFlag ->
+    long "force" Nothing "Replace a `default.nix` that is already there" (CommandFlag (InitCommand :| []))
   PrintRootsFlag ->
     long "print-roots" Nothing "List the roots as `LINK -> PATH` and delete nothing" (CommandFlag (StoreGcCommand :| []))
   KeyNameFlag ->

@@ -325,6 +325,7 @@ import Nix.Flake.Registry (RegistrySource (..), globalRegistrySource)
 import Nix.Hash (FileIngestionMethod, parseHashAlgo)
 import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
+import Nix.Init (Overwrite, initProject, initialisedLines, novaPkgs)
 import Nix.Json (Json, renderJson)
 import Nix.Key
   ( generateSecretKey,
@@ -716,6 +717,7 @@ runCommand = withUtf8Console $ \console -> do
     CmdDaemonInstall accounts fixedOutput changes -> daemonInstallCommand accounts fixedOutput changes opts
     CmdDaemonUninstall changes -> daemonUninstallCommand changes opts
     CmdDaemonGrantDevices -> grantDevicesCommand
+    CmdInit overwrite folder -> initCommand config overwrite folder
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
     CmdVersion -> toStdout (putStrLn versionLine)
@@ -783,6 +785,15 @@ ioFailureMessage :: IOException -> String
 ioFailureMessage failure
   | isUserError failure = ioeGetErrorString failure
   | otherwise = displayException failure
+
+-- | Write a project's @default.nix@ ('initProject'), and say what was found,
+-- what was written and what comes next.
+initCommand :: NixConfig -> Overwrite -> FilePath -> IO ()
+initCommand config overwrite folder = do
+  logger <- cliLogger
+  initProject logger (settingsTransferPolicy config) novaPkgs overwrite folder >>= \case
+    Left refusal -> failWith ("error: " <> refusal)
+    Right done -> toStdout (mapM_ TIO.putStrLn (initialisedLines currentHost folder done))
 
 -- | What @--version@ reports.  Cabal's version, which is the one the publish
 -- workflow's tag guard checks a tag against, so a downloaded binary names
