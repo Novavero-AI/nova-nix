@@ -45,7 +45,6 @@ data RealiseEvent
   | EvFetched StorePath
   | EvBuilt Text
   | EvChecked Text
-  | EvReported Realise.Realised Text
   deriving (Eq, Show)
 
 -- | A fake store and two caches, asked in order.  A cache entry maps a path
@@ -161,8 +160,7 @@ fakeRealiseEffects failing =
         pure $
           if Set.member name failing
             then Left (Realise.BuilderStopped Realise.PermanentFault (TE.encodeUtf8 ("building " <> name <> " failed")))
-            else Right (maybe Realise.OutputsMatch (`Realise.OutputDiffers` Realise.RebuildDiscarded) (find differs (map doPath (drvOutputs drv)))),
-      Realise.reReport = \status drv -> fakeEvent (EvReported status (fakeDrvName drv))
+            else Right (maybe Realise.OutputsMatch (`Realise.OutputDiffers` Realise.RebuildDiscarded) (find differs (map doPath (drvOutputs drv))))
     }
 
 fakeDrvName :: Derivation -> Text
@@ -741,8 +739,7 @@ testRealise = do
                 [ EvQueried (fakePath "pkg-bin"),
                   EvQueried (fakePath "pkg-lib"),
                   EvFetched (fakePath "pkg-lib"),
-                  EvFetched (fakePath "pkg-bin"),
-                  EvReported Realise.Substituted "pkg-bin"
+                  EvFetched (fakePath "pkg-bin")
                 ]
               )
               (result, events),
@@ -760,8 +757,8 @@ testRealise = do
             requested = evalState (Realise.realiseEach settings Realise.BuildNormal (fakeRealiseEffects Set.empty) (DepGraph.DepGraph (Map.fromList nodes)) [(pkgDrv, Set.fromList ["pkg-bin", "pkg-lib"])]) start
          in assertEqual
               "realise"
-              (Right (), [EvFetched (fakePath "pkg-bin"), EvBuilt "pkg-bin"], [Realise.Built])
-              (result, realiseWork events, [status | EvReported status _ <- events])
+              (Right (), [EvFetched (fakePath "pkg-bin"), EvBuilt "pkg-bin"])
+              (result, realiseWork events)
               `andThen` assertEqual "the build and the outputs it was asked" [("pkg-bin", Set.fromList ["pkg-bin", "pkg-lib"])] (fwBuiltFor world)
               `andThen` assertEqual "valid" (Set.fromList [fakePath "pkg-bin", fakePath "pkg-lib"]) (fwValid world)
               `andThen` assertEqual "the request's outcome, which a daemon reports" (Right (Map.singleton pkgDrv (Realise.RequestRealised Realise.Built))) requested,
@@ -872,8 +869,7 @@ testRealise = do
                   EvQueriedNext (fakePath "hello-out"),
                   EvQueried (fakePath "lib-out"),
                   EvFetched (fakePath "lib-out"),
-                  EvFetched (fakePath "hello-out"),
-                  EvReported Realise.Substituted "hello-out"
+                  EvFetched (fakePath "hello-out")
                 ]
               )
               (result, events),
@@ -1009,7 +1005,7 @@ testRealise = do
       runTest "valid outputs need no cache at all" $
         let (result, events, _) =
               runRealise Set.empty [fakeNode "hello" ["hello-out"] [("gcc", ["gcc-out"])], fakeNode "gcc" ["gcc-out"] []] [] ["hello-out"] "hello"
-         in assertEqual "realise" (Right (), [EvReported Realise.AlreadyValid "hello-out"]) (result, events),
+         in assertEqual "realise" (Right (), []) (result, events),
       runTest "a dependency two others share is realised once" $
         let (result, events, _) =
               runRealise
@@ -1092,8 +1088,8 @@ testRealise = do
               runRealise Set.empty [fakeNode "app" ["app-out"] [("lib", [])], fakeNode "lib" ["lib-out"] []] [] [] "app"
          in assertEqual
               "realise"
-              (Right (), [EvReported Realise.Built "app-out"])
-              (result, [event | event@(EvReported _ _) <- events]),
+              (Right (), [EvBuilt "app-out"])
+              (result, realiseWork events),
       runTest "a later request for outputs already realised realises nothing again" $
         let (result, events, _) =
               runRealise
@@ -1107,8 +1103,8 @@ testRealise = do
                 "app"
          in assertEqual
               "realise"
-              (Right (), [EvReported Realise.Substituted "lib-out", EvReported Realise.Built "mid-out", EvReported Realise.Built "app-out"])
-              (result, [event | event@(EvReported _ _) <- events]),
+              (Right (), [EvFetched (fakePath "lib-dev"), EvBuilt "mid-out", EvBuilt "app-out"])
+              (result, realiseWork events),
       runTest "a failed input stops the build of what depends on it" $
         let (result, events, _) =
               runRealise
@@ -1323,7 +1319,7 @@ testRealise = do
       -- its dependent has to be built.
       runTest "an input's allowSubstitutes is read once its dependent has to be built, though the input's outputs are valid" $
         let nodes = [fakeNode "app" ["app-out"] [("hello", ["hello-out"])], fakeNodeWith mistyped "hello" ["hello-out"] []]
-         in assertEqual "of a valid derivation" (Right (), [EvReported Realise.AlreadyValid "app-out"]) (endedWith (runRealise Set.empty nodes [] ["app-out", "hello-out"] "app"))
+         in assertEqual "of a valid derivation" (Right (), []) (endedWith (runRealise Set.empty nodes [] ["app-out", "hello-out"] "app"))
               `andThen` assertEqual "of one to build" (Left mistypedRefusal, [EvQueried (fakePath "app-out")]) (endedWith (runRealise Set.empty nodes [] ["hello-out"] "app")),
       runTest "a structured allowSubstitutes that is no Boolean is refused under a line naming it, as upstream refuses it" $
         let options env = Options.derivationAttrs helloDrv (drvWith env) >>= Bifunctor.first refusalLines . Options.derivationOptions
@@ -1395,7 +1391,7 @@ testRealise = do
         foldr
           ( \(label, outputs, refusal) rest ->
               let nodes = [fakeNode "app" ["app-out"] [("hello", map doName outputs)], untypedHello Map.empty outputs]
-               in assertEqual (label <> ", of a valid derivation") (Right (), [EvReported Realise.AlreadyValid "app-out"]) (endedWith (runRealise Set.empty nodes [] ["app-out"] "app"))
+               in assertEqual (label <> ", of a valid derivation") (Right (), []) (endedWith (runRealise Set.empty nodes [] ["app-out"] "app"))
                     `andThen` assertEqual (label <> ", of one to build") (Left refusal, [EvQueried (fakePath "app-out")]) (endedWith (runRealise Set.empty nodes [] [] "app"))
                     `andThen` rest
           )
@@ -1443,8 +1439,8 @@ testRealise = do
         let (result, events, _) = runCheck Set.empty helloAndGcc [("hello-out", []), ("gcc-out", [])] ["hello-out"] "hello"
          in assertEqual
               "check"
-              (Right (), [EvFetched (fakePath "gcc-out"), EvChecked "hello-out"], [EvReported Realise.Substituted "gcc-out", EvReported Realise.Checked "hello-out"], False)
-              (result, realiseWork events, [event | event@(EvReported _ _) <- events], EvQueried helloOut `elem` events),
+              (Right (), [EvFetched (fakePath "gcc-out"), EvChecked "hello-out"], False)
+              (result, realiseWork events, EvQueried helloOut `elem` events),
       runTest "a check builds an input no cache holds, and never the root" $
         let (result, events, _) = runCheck Set.empty helloAndGcc [] ["hello-out"] "hello"
          in assertEqual "check" (Right (), [EvBuilt "gcc-out", EvChecked "hello-out"]) (result, realiseWork events),
@@ -1457,7 +1453,7 @@ testRealise = do
         let (result, events, _) =
               runCheckIn Realise.NoFallback (fakeWorld [] ["hello-out"]) {fwUnstable = Set.singleton helloOut} Set.empty [fakeNode "hello" ["hello-out"] []] "hello"
             differs = Realise.NotDeterministic helloDrv helloOut Realise.RebuildDiscarded
-         in assertEqual "check" (Left differs, [EvChecked "hello-out"], []) (result, realiseWork events, [status | EvReported status _ <- events])
+         in assertEqual "check" (Left differs, [EvChecked "hello-out"]) (result, realiseWork events)
               `andThen` assertEqual
                 "message"
                 ("derivation '" <> helloDrvText <> "' may not be deterministic: output \"" <> T.pack (storePathToFilePath defaultStoreDir helloOut) <> "\" differs")
@@ -1539,8 +1535,8 @@ testRealise = do
         let (result, events, _) = runCheck Set.empty helloAndGcc [("hello-out", []), ("gcc-out", [])] [] "hello"
          in assertEqual
               "check"
-              (Right (), [EvFetched helloOut, EvFetched (fakePath "gcc-out"), EvChecked "hello-out"], [Realise.Substituted, Realise.Substituted, Realise.Checked])
-              (result, realiseWork events, [status | EvReported status _ <- events]),
+              (Right (), [EvFetched helloOut, EvFetched (fakePath "gcc-out"), EvChecked "hello-out"])
+              (result, realiseWork events),
       runTest "of two outputs only the one that is not valid is fetched before the check" $
         let (result, events, _) =
               runCheck Set.empty [fakeNode "pkg" ["pkg-bin", "pkg-lib"] []] [("pkg-bin", []), ("pkg-lib", [])] ["pkg-bin"] "pkg"
@@ -1693,8 +1689,8 @@ testRealise = do
                 [("left", ["left-out"]), ("right", ["right-out"])]
          in assertEqual
               "requests"
-              (Right (), [EvReported Realise.Built "base-out", EvReported Realise.Built "left-out", EvReported Realise.Built "right-out"])
-              (result, [event | event@(EvReported _ _) <- events]),
+              (Right (), [EvBuilt "base-out", EvBuilt "left-out", EvBuilt "right-out"])
+              (result, realiseWork events),
       runTest "two requests for outputs of one derivation are realised as one request for both" $
         let (result, events, _) =
               runRequests
@@ -1704,8 +1700,8 @@ testRealise = do
                 [("pkg", ["pkg-lib"]), ("pkg", ["pkg-bin"])]
          in assertEqual
               "requests"
-              (Right (), [EvFetched (fakePath "pkg-bin"), EvFetched (fakePath "pkg-lib")], [Realise.Substituted])
-              (result, realiseWork events, [status | EvReported status _ <- events]),
+              (Right (), [EvFetched (fakePath "pkg-bin"), EvFetched (fakePath "pkg-lib")])
+              (result, realiseWork events),
       -- A failed goal ends every other unless keep-going is set
       -- (Worker::removeGoal in worker.cc), and buildPaths then names every
       -- request its worker did not finish (entry-points.cc).
@@ -1730,12 +1726,21 @@ testRealise = do
       -- The worker's first pass finishes a goal whose outputs are valid
       -- (Worker::run in worker.cc), before any build can fail.
       runTest "a request whose outputs are valid is realised before the others, and a failure does not name it" $
-        let (result, events, _) =
-              runRequests (fakeWorld [] ["z-out"]) (Set.singleton "a-out") [fakeNode "a" ["a-out"] [], fakeNode "z" ["z-out"] []] [("a", ["a-out"]), ("z", ["z-out"])]
+        let nodes = [fakeNode "a" ["a-out"] [], fakeNode "z" ["z-out"] []]
+            failure = Realise.BuildFailed Realise.PermanentFault "building a-out failed"
+            (result, events, _) = runRequests (fakeWorld [] ["z-out"]) (Set.singleton "a-out") nodes [("a", ["a-out"]), ("z", ["z-out"])]
+            (each, _) =
+              runState
+                (Realise.realiseEach (Realise.RealiseSettings Realise.NoFallback Realise.HeedAllowSubstitutes) Realise.BuildNormal (fakeRealiseEffects (Set.singleton "a-out")) (DepGraph.DepGraph (Map.fromList nodes)) [(fakePath (name <> ".drv"), Set.singleton (name <> "-out")) | name <- ["a", "z"]])
+                (fakeWorld [] ["z-out"])
          in assertEqual
               "requests"
-              (Left (Realise.FailedWith (Realise.BuildFailed Realise.PermanentFault "building a-out failed")), [EvReported Realise.AlreadyValid "z-out"])
-              (result, [event | event@(EvReported _ _) <- events]),
+              (Left (Realise.FailedWith failure), [])
+              (result, realiseWork events)
+              `andThen` assertEqual
+                "how each ended"
+                (Right (Map.fromList [(fakePath "a.drv", Realise.RequestFailed failure []), (fakePath "z.drv", Realise.RequestRealised Realise.AlreadyValid)]))
+                each,
       -- c's goal is b's input goal, so it is done when d's build fails.  d is
       -- an input no request asked for, so b's request is the one reported,
       -- as not built for it.

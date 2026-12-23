@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build derivations with nova-nix's `build` and upstream's `nix-build`, one
 # at a time, and compare what each makes of it: both must build it, to the
-# same store path with the same contents, or both must refuse it.
+# same store path with the same contents, or both must refuse it, and each
+# must say the same of the builds it starts.
 #
 # The rows hold the systems a machine runs besides its own, extra-platforms:
 # its default, which on x86_64 Linux, where the parity workflow runs, has
@@ -67,6 +68,12 @@ buildBoth() {
   novaPath=$(printf '%s\n' "$novaPath" | tail -n1)
 }
 
+# Whether both said the same of the builds they started: a line as each one's
+# builder runs, and none for a derivation refused before.
+saidAlike() {
+  cmp -s <(grep "^building '" "$scratch/upstream.log") <(grep "^building '" "$scratch/nova.log")
+}
+
 differs() {
   failures=$((failures + 1))
   printf '  DIFF  %s\n' "$label"
@@ -76,11 +83,11 @@ differs() {
   sed 's/^/            /' "$scratch/nova.log"
 }
 
-# A label, a system, a setting under which both must build and, when it is
-# not the usual one, the builder's script.
+# A label, a system, a setting under which both must build, saying so alike,
+# and, when it is not the usual one, the builder's script.
 builds() {
   buildBoth "$@"
-  if [ "$upstreamStatus" -eq 0 ] && [ "$novaStatus" -eq 0 ] &&
+  if [ "$upstreamStatus" -eq 0 ] && [ "$novaStatus" -eq 0 ] && saidAlike &&
     [ "${upstreamPath##*/}" = "${novaPath##*/}" ] && cmp -s "$upstreamPath" "$novaPath"; then
     printf '  ok    %s\n' "$label"
   else
@@ -89,10 +96,10 @@ builds() {
 }
 
 # A label, a system and a setting under which both must refuse to build,
-# each naming the system.
+# each naming the system and neither saying it builds.
 refuses() {
   buildBoth "$@"
-  if [ "$upstreamStatus" -ne 0 ] && [ "$novaStatus" -ne 0 ] &&
+  if [ "$upstreamStatus" -ne 0 ] && [ "$novaStatus" -ne 0 ] && saidAlike &&
     grep -qF "$system" "$scratch/upstream.log" && grep -qF "$system" "$scratch/nova.log"; then
     printf '  ok    %s\n' "$label"
   else

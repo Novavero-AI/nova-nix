@@ -395,6 +395,7 @@ eventLogLogger =
       logErrorInfo = \level -> writeEvent (eventLevel level) . eventText,
       logBuildDisplay = OmitsBuildLog,
       logBuildLine = const (pure ()),
+      logBuilderRuns = pure (),
       logActivity = quietActivity
     }
   where

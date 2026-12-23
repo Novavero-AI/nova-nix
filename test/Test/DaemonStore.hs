@@ -1316,7 +1316,7 @@ memoryTests narHash =
           assertEqual "checked" (Right ()) checked
             `andThen` assertEqual "asked" [([Proto.DerivedBuilt fooPath (Proto.someOutputs (Proto.OutputName "out" :| []))], Proto.BuildCheck)] (heldBuilds state),
       runTestM "a build the daemon fails stops with its message, and with status 1 from protocol 1.26 on, the activities it left open stopped, and one that cannot ask the daemon stops with the reason" $ do
-        let building = Building fooPath
+        let building = Building fooPath Nothing
             report =
               [ Ops.ActivityStarted (Ops.storeActivity defaultStoreDir (Proto.ActivityId 1) Proto.noParentActivity building),
                 Ops.ActivityResult (Proto.ActivityId 1) Proto.resBuildLogLine [Proto.FieldString "the builder says"]
@@ -1860,7 +1860,7 @@ servedTests =
                 if linked
                   then outLinkRooted served ops builtOutput
                   else Pass <$ putStrLn "  SKIP  out-link roots need symlink privilege"
-              let building = Building drvPath
+              let building = Building drvPath Nothing
                   activity = [event | event <- logged, not (isMessage event)]
                   isMessage = \case LoggedMessage _ _ -> True; _ -> False
               pure $

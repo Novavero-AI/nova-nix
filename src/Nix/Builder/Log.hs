@@ -52,7 +52,7 @@ import Control.Exception (AsyncException (ThreadKilled), Exception (..), SomeExc
 import Control.Monad (unless, void, when)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
-import Data.Foldable (for_, toList)
+import Data.Foldable (for_, toList, traverse_)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Maybe (isJust)
 import Data.Sequence (Seq, (|>))
@@ -280,6 +280,8 @@ data BuilderEnd a
 -- once the builder's process has started, when there is no sandbox to set
 -- up, or, for a builder the sandbox helper runs, once the helper has set
 -- the sandbox up, as upstream's worker starts them once its child has.
+-- The logger is told that the builder runs then ('logBuilderRuns'), before
+-- it is handed any line.
 -- Until then what the log holds is no output of the builder's: its lines
 -- are kept, those of @pasta@'s own to be handed on once the clocks start
 -- ('pastaLine'), and a line left pending at the log's end is dropped, as
@@ -500,49 +502,58 @@ microsUntil now later = fromInteger (min (toInteger (maxBound :: Int)) (negate (
 -- pending is handed on, if the clocks have started.  Once the builder is
 -- being stopped, what is read is drained and goes no further, and no line
 -- is started; a t'HandingStopped' thrown to the copy cuts the lines being
--- handed on.
+-- handed on.  As the clocks start, that the builder runs is handed on as a
+-- line is, ahead of the first.
 copyBuildLog :: IO BS.ByteString -> IO Bool -> Copy -> Logger -> IO ()
-copyBuildLog readChunk moreWaiting copy logger = go emptyPendingLine
+copyBuildLog readChunk moreWaiting copy logger = do
+  begun <- atomically $ unlessStopping $ do
+    started <- clocksStarted <$> readTVar (copyClocks copy)
+    started <$ for_ started (writeTVar (copySilence copy) . SilenceHeld)
+  for_ begun (handOver . traverse_ (const (logBuilderRuns logger)))
+  go emptyPendingLine
   where
     go pending = do
       chunk <- readUncut
       now <- getMonotonicTimeNSec
       if BS.null chunk
         then do
-          handing <- atomically $ unlessStopping $ do
+          clocks <- atomically $ unlessStopping $ do
             modifyTVar' (copySilence copy) releasedSilence
             silence <- readTVar (copySilence copy)
             putTMVar (copyLogEnded copy) (now, silence)
             readTVar (copyClocks copy)
-          case handing of
-            Just (StartedAt _) -> handOn (toList (endBuildLog pending))
+          case clocks of
+            Just (StartedAt _) -> handing (handOn (toList (endBuildLog pending)))
             _ -> pure ()
         else do
           let (complete, rest) = feedBuildLog pending chunk
-          handing <- atomically $ unlessStopping $ do
+          handed <- atomically $ unlessStopping $ do
             writeTVar (copySilence copy) (SilenceHeld now)
             clocks <- readTVar (copyClocks copy)
             case clocks of
-              StartedAt _ -> pure complete
+              StartedAt _ -> pure (handOn complete)
               SettingUp held -> case break (== sandboxReadyLine) complete of
-                (setup, _ : after) -> (filter pastaLine (toList held <> setup) <> after) <$ writeTVar (copyClocks copy) (StartedAt now)
-                (setup, []) -> [] <$ writeTVar (copyClocks copy) (SettingUp (held <> Seq.fromList setup))
-          case handing of
+                (setup, _ : after) -> (logBuilderRuns logger *> handOn (filter pastaLine (toList held <> setup) <> after)) <$ writeTVar (copyClocks copy) (StartedAt now)
+                (setup, []) -> pure () <$ writeTVar (copyClocks copy) (SettingUp (held <> Seq.fromList setup))
+          case handed of
             Nothing -> go pending
-            Just handed -> do
-              handOn handed
-              waiting <- moreWaiting
-              atomically $ do
-                writeTVar (copyHanding copy) False
-                unless waiting (modifyTVar' (copySilence copy) releasedSilence)
-              go rest
-    -- Start handing lines on, after what is given, unless the builder is
-    -- being stopped.
+            Just reports -> handOver reports *> go rest
+    -- Start handing on, after what is given, unless the builder is being
+    -- stopped.
     unlessStopping start = do
       stopped <- readTVar (copyStopping copy)
       if stopped then pure Nothing else Just <$> (writeTVar (copyHanding copy) True *> start)
     readUncut = readChunk `catch` \HandingStopped -> readUncut
-    handOn complete = for_ complete (deliverLine logger) `catch` \HandingStopped -> pure ()
+    handing reports = reports `catch` \HandingStopped -> pure ()
+    -- Hand on, and then look at the builder's silence again, unless it
+    -- wrote meanwhile.
+    handOver reports = do
+      handing reports
+      waiting <- moreWaiting
+      atomically $ do
+        writeTVar (copyHanding copy) False
+        unless waiting (modifyTVar' (copySilence copy) releasedSilence)
+    handOn = traverse_ (deliverLine logger)
 
 -- | How much builder output one read takes at most.  The lines written
 -- do not depend on it.
@@ -550,10 +561,12 @@ readSize :: Int
 readSize = 65536
 
 -- | Hand bytes a builder wrote to the logger as 'streamBuildLog' hands
--- the output of one that ends where they do: each line they complete, by
--- the line discipline, then the line left pending if it holds any bytes.
+-- the output of one that ends where they do: that it ran, each line they
+-- complete, by the line discipline, then the line left pending if it holds
+-- any bytes.
 logOutput :: Logger -> BS.ByteString -> IO ()
 logOutput logger output = do
+  logBuilderRuns logger
   let (complete, pending) = feedBuildLog emptyPendingLine output
   for_ complete (deliverLine logger)
   for_ (endBuildLog pending) (deliverLine logger)

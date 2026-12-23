@@ -210,9 +210,9 @@ import Nix.Fetch.Tree (Blob, Tree, withTreeNarSource)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, hashFinalizeBytes, hashInitWithAlgo, hashPlaceholder, hashUpdateChunk, hexToBytes, makeStorePath, sha256Digest)
 import Nix.Http (AttemptFailure (..), RetryEffects, TransferPolicy (..), attemptFailureMessage, catchSync, defaultTransferPolicy, downloadUrlWith, exceptionMessage, ioRetryEffects, retryTransient)
 import Nix.Key (signingKeys)
-import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Level (LevelError), Logger (logAt, logBuildDisplay), indentedUnder, localStoreUrl, logError, logMessage, logWarning, logWarningInfo, withActivity)
+import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Level (LevelError), Logger (logAt, logBuildDisplay, logBuilderRuns), indentedUnder, localStoreUrl, logError, logMessage, logWarning, logWarningInfo, withActivity, withBuildActivity)
 import Nix.Push (narHashMatches)
-import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome (..), DifferingRebuild (..), EnsureFailure (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), PathEnsured (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noOutputsMessage, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, refusedBuildMessage, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
+import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome (..), DifferingRebuild (..), EnsureFailure (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), PathEnsured (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noOutputsMessage, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, refusedBuildMessage, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
 import Nix.ReferenceOrder (ReferenceCycle (..), orderByReferences)
 import Nix.Store (ArchiveEnd (..), AutoOptimise (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), RegistrationTime (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, narParseRefusal, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, replaceWithCopy, replaceWithPrivateCopy, rewriteBytes, rewriteStoreHashes, scanReferences, signRegistration, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
 import Nix.Store.Access (Sid, checkServiceBinary)
@@ -699,6 +699,8 @@ data BuildResult
 --
 -- A store upstream Nix's database may also manage fails the build before
 -- any of this ("Nix.Store.Upstream").
+--
+-- The build is an activity of the store's logger from when its builder runs.
 buildDerivation :: BuildConfig -> Store -> Derivation -> StorePath -> IO BuildResult
 buildDerivation config store drv drvPath =
   either stoppedResult BuildSuccess <$> buildOutputs config store drv drvPath
@@ -833,13 +835,23 @@ stoppingOnException build =
 -- path.  A derivation another process finished while we waited for them is
 -- adopted rather than redone: rebuilding would delete a registered path
 -- out from under whoever is already using it, which is why substitution
--- adopts a finished path too.
+-- adopts a finished path too.  The build is an activity of the store's
+-- logger ('asBuildActivity').
 buildOutputs :: BuildConfig -> Store -> Derivation -> StorePath -> IO (Either BuildStop StorePath)
 buildOutputs config store drv drvPath =
   stoppingOnException $
     withOutputLocks config store drv (maybe build (pure . Right))
   where
-    build = buildUnderLock config store drvPath drv RedirectValid (const BuildSucceeded) (registerOutputs (bcSecretKeyFiles config) store drv drvPath)
+    build = asBuildActivity store (Building drvPath Nothing) $ \reporting ->
+      buildUnderLock config reporting drvPath drv RedirectValid (const BuildSucceeded) (registerOutputs (bcSecretKeyFiles config) reporting drv drvPath)
+
+-- | Run a build or a check with the store reporting through an activity of
+-- its logger, which starts once the builder runs ('withBuildActivity'), as
+-- upstream's does.  So one refused before that has none, for its system or
+-- for a sandbox that cannot be made or set up, nor has a derivation that is
+-- adopted.
+asBuildActivity :: Store -> ActivityStart -> (Store -> IO a) -> IO a
+asBuildActivity store start action = withBuildActivity (stLogger store) start (\logger -> action store {stLogger = logger})
 
 -- | Check a derivation, given its @.drv@ path and the outputs asked of
 -- it, at least one: build it again beside its valid outputs and compare
@@ -863,7 +875,8 @@ buildOutputs config store drv drvPath =
 -- output's wrong hash, a key file that cannot be read or holds no key);
 -- an output asked for is not valid, so there is nothing to compare its
 -- rebuild with; or the store is one upstream Nix's database may also
--- manage, refused before anything is touched ("Nix.Store.Upstream").
+-- manage, refused before anything is touched ("Nix.Store.Upstream").  The
+-- rebuild is an activity of the store's logger, as 'buildDerivation' says.
 checkDerivation :: BuildConfig -> Store -> Derivation -> StorePath -> NonEmpty DerivationOutput -> IO (Either FailedBuild CheckVerdict)
 checkDerivation config store drv drvPath asked =
   first failedBuild <$> checkOutputs config store drv drvPath asked
@@ -891,7 +904,8 @@ checkDerivation config store drv drvPath asked =
 -- goes on has a registration to compare a rebuild with.  Each other
 -- output is compared if it has a registration, as upstream's builder
 -- compares every output that is valid, and otherwise built and compared
--- with nothing.
+-- with nothing.  The rebuild is an activity, as a build is
+-- ('buildOutputs').
 checkOutputs :: BuildConfig -> Store -> Derivation -> StorePath -> NonEmpty DerivationOutput -> IO (Either BuildStop CheckVerdict)
 checkOutputs config store drv drvPath asked =
   stoppingOnException $
@@ -900,7 +914,8 @@ checkOutputs config store drv drvPath asked =
     compareUnderLock = do
       registered <- outputRegistrations store drv
       if all ((`Map.member` registered) . doName) asked
-        then buildUnderLock config store drvPath drv (RedirectRegistered (Map.keysSet registered)) verdictEnding (compareOutputs (bcFailedBuilds config) (bcSecretKeyFiles config) store drv drvPath registered)
+        then asBuildActivity store (Checking drvPath) $ \reporting ->
+          buildUnderLock config reporting drvPath drv (RedirectRegistered (Map.keysSet registered)) verdictEnding (compareOutputs (bcFailedBuilds config) (bcSecretKeyFiles config) reporting drv drvPath registered)
         else pure (Left (BuildStop unexpectedlyInvalidMessage ordinaryFailureStatus))
 
 -- | What the store records of each output of a derivation that is valid,
@@ -1357,8 +1372,10 @@ threw = Left . BuiltinThrew . TE.encodeUtf8
 -- | A builtin as the build runs it.  Whatever it raises is an error it
 -- threw, as upstream's builder process takes any exception of its
 -- builtin, except an asynchronous one, which ends the build ('catchSync').
+-- It runs from here on ('logBuilderRuns').
 builtinRun :: Logger -> (FilePath -> [(Text, FilePath)] -> IO (Either BuiltinFailure ())) -> FilePath -> [(Text, FilePath)] -> IO (Either BuilderFailure ())
 builtinRun logger builtin buildDir outputDirs = do
+  logBuilderRuns logger
   outcome <- builtin buildDir outputDirs `catchSync` (pure . Left . raised)
   either (fmap Left . builtinFailed logger) (pure . Right) outcome
   where
@@ -4222,8 +4239,7 @@ realiseWithoutWriting logger config valid reason = realiseRequestsWith logger co
                 seFetch = \_ _ -> pure (NotFetched DeliveryFailed)
               },
           reBuild = \_ _ _ -> pure (Left (BuildThrew (TE.encodeUtf8 reason))),
-          reCheck = \_ _ _ -> pure (Left (BuildThrew (TE.encodeUtf8 reason))),
-          reReport = \status drv -> liftIO (logRealised logger status drv)
+          reCheck = \_ _ _ -> pure (Left (BuildThrew (TE.encodeUtf8 reason)))
         }
 
 -- | Read each requested @.drv@ and every input it reaches from the store,
@@ -4331,19 +4347,14 @@ type Realising = StateT CacheMemo IO
 runRealising :: BuildConfig -> Realising a -> IO a
 runRealising config = runQueries (bcCacheOpenings config)
 
--- | The store, caches and builder that "Nix.Realise" drives, each build
--- and check an activity of the store's logger.  A build or a check refused
--- under 'bcBuilderAdmission' starts none, as no builder runs.
+-- | The store, caches and builder that "Nix.Realise" drives.
 realiseEffects :: BuildConfig -> Store -> RealiseEffects Substitute Realising
 realiseEffects config store =
   RealiseEffects
     { reSubst = substEffects config store,
-      reBuild = \drv drvPath _ -> liftIO (maybe (asActivity (Building drvPath) (\reporting -> buildReporting config reporting drv drvPath)) (refusedUnlessFinished config store drv drvPath) (builderRefusalFor config drv)),
-      reCheck = \drv drvPath asked -> liftIO (maybe (asActivity (Checking drvPath) (\reporting -> checkDerivation config reporting drv drvPath asked)) (pure . Left . refusedBuild drvPath) (builderRefusalFor config drv)),
-      reReport = \status drv -> liftIO (logRealised (stLogger store) status drv)
+      reBuild = \drv drvPath _ -> liftIO (maybe (buildReporting config store drv drvPath) (refusedUnlessFinished config store drv drvPath) (builderRefusalFor config drv)),
+      reCheck = \drv drvPath asked -> liftIO (maybe (checkDerivation config store drv drvPath asked) (pure . Left . refusedBuild drvPath) (builderRefusalFor config drv))
     }
-  where
-    asActivity start action = withActivity (stLogger store) start (\logger -> action store {stLogger = logger})
 
 -- | The refusal of a build or a check under 'bcBuilderAdmission', or nothing
 -- where it is made.  "Nix.Realise" builds a derivation only once its outputs
@@ -4505,18 +4516,6 @@ failedBuild stop = case stop of
   -- ended the call, as one that could not be taken is.
   SlotUnusable reason -> BuildThrew (TE.encodeUtf8 reason)
 
--- | Format a status tag for display.
-statusTag :: Realised -> Text
-statusTag AlreadyValid = "[cached]"
-statusTag Substituted = "[subst] "
-statusTag Built = "[build] "
-statusTag Checked = "[check] "
-
--- | Tell the logger how a dependency was realised.
-logRealised :: Logger -> Realised -> Derivation -> IO ()
-logRealised logger status drv =
-  logMessage logger ("  " <> statusTag status <> " " <> formatDrvName drv)
-
 -- | Substitute a path from the cache that offered it, as the narinfo the
 -- reference query read describes it ('fetchSubstituteWith'), asking no
 -- cache again, and register it, as upstream's goal for one path copies it
@@ -4549,8 +4548,7 @@ logRealised logger status drv =
 -- of in upstream's words ('goneWarning') as upstream warns of one, as an
 -- error's record at the warning level ('logWarningInfo'); nothing else is
 -- said of either, and nothing at all of a substitute that arrived, as
--- upstream says nothing once one has.  The realisation's own status line
--- for a derivation whose outputs arrived is the realisation's to say.
+-- upstream says nothing once one has.
 substituteOffered :: BuildConfig -> Store -> Substitute -> IO FetchOutcome
 substituteOffered config store substitute = do
   result <-
@@ -4579,8 +4577,8 @@ substituteOffered config store substitute = do
     refusalOf = exceptionMessage . toException
     failed message = NotFetched DeliveryFailed <$ logAt (stLogger store) LevelError (indentedUnder (TE.encodeUtf8 errorPrefix) (TE.encodeUtf8 message))
 
--- | Format a derivation name for status output (display-only, so the
--- byte-string env value decodes lossily).
+-- | A derivation's name, as an error shows it, so the byte-string env value
+-- decodes lossily.
 formatDrvName :: Derivation -> Text
 formatDrvName drv =
   case Map.lookup "name" (drvEnv drv) of

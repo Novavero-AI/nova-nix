@@ -686,6 +686,7 @@ tunnelLogger served send =
       logErrorInfo = \level -> report . ErrorLine (logVerbosity level),
       logBuildDisplay = OmitsBuildLog,
       logBuildLine = report . LogLine (logVerbosity LevelInfo),
+      logBuilderRuns = pure (),
       logActivity = startWithin Proto.noParentActivity
     }
   where

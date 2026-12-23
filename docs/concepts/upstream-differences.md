@@ -194,9 +194,6 @@ A builder on Linux and macOS writes its log to a pipe, where upstream gives it a
 pseudo-terminal, so a tool that asks whether its output is a terminal is told it
 is not.
 
-nova-nix prints a line of its own for each derivation it is done with,
-`[build]`, `[subst]`, `[cached]` or `[check]` and the derivation's name.
-
 A builtin builder, such as `builtin:fetchurl`, runs in nova-nix's own process,
 where upstream runs it in a child process as it runs a program. So `timeout`
 and `max-silent-time` stop a builder that is a program, and not a builtin,

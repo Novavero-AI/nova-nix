@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Fail builds with nova-nix and with upstream, one at a time, and compare
-# the status each exits with.  Upstream's worker composes it from what
-# failed (Worker::failingExitStatus in worker.cc at 2.24.9, ExitStatusFlags
-# in build-result.cc at 2.36.0): 100 when the builder of a derivation that is
+# the status each exits with and the line each says as a build or a check
+# starts.  Upstream's worker composes the status from what failed
+# (Worker::failingExitStatus in worker.cc at 2.24.9, ExitStatusFlags in
+# build-result.cc at 2.36.0): 100 when the builder of a derivation that is
 # not fixed-output fails, 101 when a builder runs past timeout or
 # max-silent-time, 102 when a fixed output is not the one its derivation
-# fixes, 104 when a check finds an output different, and 1 for a failure it
-# records nothing of, such as a fixed-output builder's.  A build
-# that fails beneath another, or beneath an import from derivation, gives
-# the status of what failed.
+# fixes, 104 when a check finds an output different, and 1 for a failure
+# it records nothing of, such as a fixed-output builder's.  A build that
+# fails beneath another, or beneath an import from derivation, gives the
+# status of what failed.
 #
 # Upstream reports these statuses only from a store it opens itself: through
 # its daemon every failed build is 1, as the daemon's error carries no
@@ -165,12 +166,20 @@ instantiateBoth() {
   novaStatus=$?
 }
 
-# A label, the status both must have exited with, and any text both must
-# have printed, where another failure could exit with the same status.
+# Whether both said the same of the builds and checks they started: a line as
+# each one's builder runs, and none for one refused before.
+saidAlike() {
+  local started="^(building|checking outputs of) '"
+  cmp -s <(grep -E "$started" "$scratch/upstream.log") <(grep -E "$started" "$scratch/nova.log")
+}
+
+# A label, the status both must have exited with, having said the same of
+# what they started, and any text both must have printed, where another
+# failure could exit with the same status.
 exits() {
   checked=$((checked + 1))
   local said=${3:-}
-  if [ "$upstreamStatus" -eq "$2" ] && [ "$novaStatus" -eq "$2" ] &&
+  if [ "$upstreamStatus" -eq "$2" ] && [ "$novaStatus" -eq "$2" ] && saidAlike &&
     { [ -z "$said" ] || { grep -qFw -- "$said" "$scratch/upstream.log" && grep -qFw -- "$said" "$scratch/nova.log"; }; }; then
     printf '  ok    %s (exit %s)\n' "$1" "$2"
   else

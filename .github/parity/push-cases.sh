@@ -345,7 +345,7 @@ if upstreamAtLeast 2.34.0; then
   fi
   novaSubstitute "file://$cache file://$scratch/cache-none" "$(cat "$scratch/keys/signing-public")" "$scratch/nova-unread-sig-then" "$scratch/nova-unread-sig-then.log" ||
     fail "nova-nix did not realise $top from the cache after the one whose narinfo has a Sig line that does not read" "$scratch/nova-unread-sig-then.log"
-  if grep -q '\[build\]' "$scratch/nova-unread-sig-then.log"; then
+  if grep -q "^building '" "$scratch/nova-unread-sig-then.log"; then
     fail "nova-nix built the closure rather than substitute it from the cache after the one whose narinfo has a Sig line that does not read" "$scratch/nova-unread-sig-then.log"
   fi
   printf "  ok    a Sig line that does not read, with a cache after it: both substitute from that cache\n"
@@ -398,13 +398,11 @@ fi
 # its own, what it would fetch before its copies and after them that no
 # --add-root was given, which it says of a result it roots nowhere and
 # nix-build --no-out-link, the counterpart of nova-nix's build, does not
-# say.  nova-nix's are its whole stderr less the status line its build
-# says of each derivation it substituted, which upstream has no
-# counterpart of, so a line nova-nix says before the first copy or after
-# the last differs too.  The arguments are the row's label and a command
-# that breaks the copy of the cache it is given.  A gone NAR is a warning
-# from 2.33.0, and an error before; a hash mismatch's hashes are SRI from
-# 2.35.0, and Nix32 before, which nova-nix does not print.
+# say.  nova-nix's are its whole stderr, so a line nova-nix says before the
+# first copy or after the last differs too.  The arguments are the row's
+# label and a command that breaks the copy of the cache it is given.  A gone
+# NAR is a warning from 2.33.0, and an error before; a hash mismatch's hashes
+# are SRI from 2.35.0, and Nix32 before, which nova-nix does not print.
 failsOver() {
   label=$1
   shift
@@ -424,8 +422,7 @@ failsOver() {
   substitutionLines <"$scratch/upstream-$label.log" >"$scratch/upstream-$label.lines"
   [ -s "$scratch/upstream-$label.lines" ] ||
     fail "upstream said no copy of a path as it substituted $top past the NAR that is $label" "$scratch/upstream-$label.log"
-  sed '/^  \[subst\]  /d' "$scratch/nova-$label.log" >"$scratch/nova-$label.lines"
-  diff "$scratch/upstream-$label.lines" "$scratch/nova-$label.lines" >"$scratch/$label.diff" ||
+  diff "$scratch/upstream-$label.lines" "$scratch/nova-$label.log" >"$scratch/$label.diff" ||
     fail "nova-nix said otherwise than upstream as it substituted $top past the NAR that is $label (upstream's lines <, nova-nix's >)" "$scratch/$label.diff"
   printf "  ok    a NAR that is %s, with a cache after it: both say upstream's lines and substitute from that cache\n" "$label"
 }

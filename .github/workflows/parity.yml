@@ -285,12 +285,13 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: .github/parity/build-cases.sh
 
-      # Builds that fail, by both, compared by the status each exits with:
-      # a builder's failure, a fixed output's hash mismatch, a check's
-      # difference and an import from derivation.  Upstream's daemon reports
-      # every failed build as 1, so upstream runs as root, through sudo, on
-      # the local store.  It reads nothing of the nixpkgs tree, so it runs
-      # whatever the evaluator cases found.
+      # Builds that fail, by both, compared by the status each exits with and
+      # the line each says as a build or a check starts: a builder's failure,
+      # a fixed output's hash mismatch, a check's difference and an import
+      # from derivation.  Upstream's daemon reports every failed build as 1,
+      # so upstream runs as root, through sudo, on the local store.  It reads
+      # nothing of the nixpkgs tree, so it runs whatever the evaluator cases
+      # found.
       - name: Failed builds' statuses vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: .github/parity/status-cases.sh
