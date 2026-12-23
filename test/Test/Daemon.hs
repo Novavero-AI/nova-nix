@@ -2184,7 +2184,11 @@ servedConfig config = serverConfig {Conn.scConfig = config}
 -- daemon that does not stop is a failure, as a stop that waits forever
 -- would otherwise hang the suite.
 withSocketDaemon :: Listen.TrustOverride -> (NixConfig -> NixConfig) -> (StoreDir -> BS.ByteString -> IO [Text] -> IO TestResult) -> IO TestResult
-withSocketDaemon trust configure body =
+withSocketDaemon = withSocketDaemonServing (\served config -> serveLocal served (servedConfig config))
+
+-- | 'withSocketDaemon' for a daemon that serves each client as given.
+withSocketDaemonServing :: (ServedStore -> NixConfig -> Proto.Trust -> Conn.Transport IO -> IO Conn.ConnectionEnd) -> Listen.TrustOverride -> (NixConfig -> NixConfig) -> (StoreDir -> BS.ByteString -> IO [Text] -> IO TestResult) -> IO TestResult
+withSocketDaemonServing serve trust configure body =
   withServedStore $ \root store served logger logged -> do
     let config = configure defaultNixConfig
     auth <- Listen.authSettingsFor config
@@ -2195,7 +2199,7 @@ withSocketDaemon trust configure body =
           Left refusal -> pure (Fail (Listen.listenFailureText refusal))
           Right listener -> do
             stopped <- newEmptyMVar
-            let options = Listen.DaemonOptions trust auth (serveLocal served (servedConfig config))
+            let options = Listen.DaemonOptions trust auth (serve served config)
             thread <- forkFinally (Listen.serveListener logger options listener) (\_ -> putMVar stopped ())
             ran <- timeout socketTestMicros (body (stDir store) address logged) `onException` stop thread stopped listener
             stoppedInTime <- stop thread stopped listener
@@ -2327,6 +2331,14 @@ testDaemonSocketIO = do
                   "logged"
                   [True]
                   (map (\message -> "error: while processing connection: user '" `T.isPrefixOf` message && "' is not allowed to connect to the Nix daemon" `T.isSuffixOf` message) messages),
+      runTestM "a connection that fails in its own words is logged in those words alone" $
+        withSocketDaemonServing (\_ _ _ _ -> ioError (userError "the store refused")) Listen.ForceTrusted id $ \_ address logged ->
+          bracket (connectDaemon address) linkClose $ \link -> do
+            written <- receiveToEnd link
+            messages <- logged
+            pure $
+              assertEqual "written" "" written
+                `andThen` assertEqual "logged" ["accepted connection from pid <unknown>, user <unknown> (trusted)", "error: the store refused"] messages,
       runTestM "a daemon told to trust every client trusts one no setting names, without asking who it is" $
         withSocketDaemon Listen.ForceTrusted (\config -> config {ncTrustedUsers = [], ncAllowedUsers = []}) $ \_ address logged ->
           bracket (connectDaemon address) linkClose $ \link -> do

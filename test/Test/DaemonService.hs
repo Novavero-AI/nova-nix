@@ -16,7 +16,7 @@ import qualified Data.Text as T
 import Data.Word (Word32)
 import Nix.Builder.LogonSession (slotLogonSeconds, slotReleaseSeconds)
 import Nix.Builder.Sandbox.Spawn (helperEndSeconds)
-import Nix.Daemon.Service (Ending (..), ServiceHost (..), endingOutcome, hostLogger, reportRunning, serviceExitCode, serviceName, stopWaitSeconds, withServiceHost)
+import Nix.Daemon.Service (Ending (..), ServiceHost (..), endingOutcome, failureEvent, hostLogger, reportRunning, serviceExitCode, serviceName, stopWaitSeconds, withServiceHost)
 import Nix.Logger (Level (..), Logger (..), plainLogger)
 import Nix.Store.TreeWalk (heldNodeWaitSeconds)
 import Nix.Utf16 (takeUtf16, utf16Length)
@@ -36,7 +36,12 @@ testDaemonService :: IO [Bool]
 testDaemonService = do
   putStrLn "daemon/service"
   sequence
-    [ runTest "a service that ended with an exit status reports it, and with any other exception reports 1" $
+    [ runTest "the event log is told a failure raised in its own words as those words alone, and nothing of an exit status" $
+        assertEqual
+          "events"
+          [Just "the listener is closed", Nothing]
+          (map failureEvent [toException (userError "the listener is closed"), toException (ExitFailure 1)]),
+      runTest "a service that ended with an exit status reports it, and with any other exception reports 1" $
         assertEqual "success" 0 (codeOf ExitSuccess)
           `andThen` assertEqual "failure" 3 (codeOf (ExitFailure 3))
           `andThen` assertEqual "the largest code" maxCode (codeOf (ExitFailure (fromIntegral maxCode)))

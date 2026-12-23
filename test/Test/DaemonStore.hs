@@ -22,7 +22,7 @@ import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, myThreadId
 import Control.Concurrent.Async (Async, async, asyncThreadId, cancel, poll, wait, withAsync)
 import Control.Concurrent.Chan (newChan, writeChan)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryTakeMVar)
-import Control.Exception (AsyncException (UserInterrupt), ErrorCall (..), IOException, SomeException, bracket, catch, displayException, finally, onException, throwIO, try)
+import Control.Exception (AsyncException (UserInterrupt), ErrorCall (..), Exception, IOException, SomeException, bracket, catch, displayException, finally, onException, throwIO, try)
 import Control.Monad (forM_, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, withExceptT)
 import Control.Monad.IO.Class (liftIO)
@@ -979,7 +979,7 @@ memoryTests narHash =
       runTestM "an exception thrown while the settings are sent is reported as it is, not as a failed handshake, and closes the connection and fails every operation after as a failed connection" $ do
         daemon <- newFakeDaemon narHash contentPath [(fooPath, Set.empty)]
         let config = storeConfig unusedDir
-            connector = fakeConnector daemon >>= traverse (\(transport, closing) -> pure (throwingOnSetOptions transport, closing))
+            connector = fakeConnector daemon >>= traverse (\(transport, closing) -> pure (throwingOnSetOptions (ErrorCall "the settings failed") transport, closing))
             reason = either (\(err :: IOException) -> T.pack (ioeGetErrorString err)) (const "no failure")
         (queried, added) <-
           withDaemonStore config connector $ \ops ->
@@ -1026,6 +1026,25 @@ memoryTests narHash =
             `andThen` assertEqual "tried" 1 failures
             `andThen` assertEqual "interrupt" (Left UserInterrupt) interrupt
             `andThen` assertEqual "after the interrupt" (Set.singleton fooPath) afterInterrupt,
+      runTestM "a connector, a handshake, the settings and an operation that fail in their own words are reported in those words, without GHC's wrapping of a user error" $ do
+        daemon <- newFakeDaemon narHash contentPath [(fooPath, Set.empty)]
+        broken <- newIORef False
+        let config = storeConfig unusedDir
+            refusal = ioError (userError "refused")
+            refusingReceive = Conn.Transport refusal (\_ -> pure ()) (pure True)
+            refusingSend transport = transport {Conn.transportSend = \builder -> readIORef broken >>= \gone -> if gone then refusal else Conn.transportSend transport builder}
+            valid ops = sqValidPaths (soQueries ops) (Set.singleton fooPath)
+            reasonOf connector before = withDaemonStore config connector $ \ops ->
+              before ops *> (either (\(err :: IOException) -> T.pack (ioeGetErrorString err)) (const "no failure") <$> try (valid ops))
+        connecting <- reasonOf refusal (const (pure ()))
+        greeting <- reasonOf (pure (Right (refusingReceive, pure ()))) (const (pure ()))
+        settling <- reasonOf (fmap (first (throwingOnSetOptions (userError "refused"))) <$> fakeConnector daemon) (const (pure ()))
+        operating <- reasonOf (fmap (first refusingSend) <$> fakeConnector daemon) (\ops -> valid ops *> writeIORef broken True)
+        pure $
+          assertEqual "connector" "refused" connecting
+            `andThen` assertEqual "handshake" (openFailureText (dscAddress config) (Client.ConnectionLost "refused")) greeting
+            `andThen` assertEqual "settings" "refused" settling
+            `andThen` assertEqual "operation" "refused" operating,
       runTestM "a connection that breaks fails the operation that finds it with the reason and is closed, and the next operation connects again" $ do
         daemon <- newFakeDaemon narHash contentPath [(fooPath, Set.empty)]
         broken <- newIORef False
@@ -1700,11 +1719,11 @@ losingOnSetOptions transport = do
 
 -- | A transport that throws once the client sends the operation that sets
 -- its options.
-throwingOnSetOptions :: Conn.Transport IO -> Conn.Transport IO
-throwingOnSetOptions transport = transport {Conn.transportSend = send}
+throwingOnSetOptions :: (Exception failure) => failure -> Conn.Transport IO -> Conn.Transport IO
+throwingOnSetOptions failure transport = transport {Conn.transportSend = send}
   where
     send builder
-      | BS.take (BS.length setOptionsCode) (BL.toStrict (BB.toLazyByteString builder)) == setOptionsCode = throwIO (ErrorCall "the settings failed")
+      | BS.take (BS.length setOptionsCode) (BL.toStrict (BB.toLazyByteString builder)) == setOptionsCode = throwIO failure
       | otherwise = Conn.transportSend transport builder
 
 -- | What a request that sets the client's options begins with: its

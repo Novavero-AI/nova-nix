@@ -77,7 +77,7 @@ where
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (Handler (..), IOException, SomeAsyncException (..), SomeException, bracket, catch, catches, displayException, fromException, throwIO, toException)
-import Control.Monad (guard)
+import Control.Monad (guard, mfilter)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
@@ -234,9 +234,12 @@ catchSync action handler = action `catch` classify
 -- prints.  nova-cache's walk error is one, naming the file and the access
 -- that failed.
 exceptionMessage :: SomeException -> Text
-exceptionMessage err = case fromException err of
-  Just ioErr | isUserError ioErr -> T.pack (ioeGetErrorString ioErr)
-  _ -> T.pack (displayException err)
+exceptionMessage err = T.pack (fromMaybe (displayException err) (userErrorWords err))
+
+-- | The words a 'userError' was raised in, or 'Nothing' of any other
+-- exception.
+userErrorWords :: SomeException -> Maybe String
+userErrorWords err = ioeGetErrorString <$> mfilter isUserError (fromException err)
 
 -- ---------------------------------------------------------------------------
 -- Download
@@ -810,8 +813,9 @@ htmlMarker = "<html>"
 -- or, once the response's status has arrived, as an HTTP error of that
 -- status with curl's text after it, a t'TimedOutResponse'; and
 -- http-client's own timeouts, which no manager here sets.  Every other
--- transport failure is transient, name resolution and TLS included.  The
--- message names the URL and the failure only: the client's own rendering
+-- transport failure is transient, name resolution and TLS included, and
+-- one raised in words of its own, as a SOCKS proxy's refusal is, is those
+-- words.  The message names the URL and the failure only: the client's own rendering
 -- prints the whole request record over a dozen lines, and a retry would
 -- repeat it.
 fetchExceptionFailure :: Text -> HTTP.HttpException -> AttemptFailure
@@ -835,9 +839,11 @@ exceptionFailure describe err = case err of
       | Just timedOut <- fromException inner -> FatalFailure (describe (timedOutDetail timedOut))
       | Just (TimedOutResponse status body _) <- fromException inner ->
           FatalFailure (describe ("HTTP error " <> show (HTTP.statusCode status) <> " (curl error: " <> curlTimedOut <> ")") <> shownResponseBody body)
+      | Just refusal <- userErrorWords inner -> TransientFailure noRetryHint (describe refusal)
     HTTP.ConnectionFailure inner
       | Just unmarked <- fromException inner -> FatalFailure (describe (displayException (unmarked :: UnmarkedSocket)))
       | Just timedOut <- fromException inner -> FatalFailure (describe (timedOutDetail timedOut))
+      | Just refusal <- userErrorWords inner -> TransientFailure noRetryHint (describe refusal)
     _ -> TransientFailure noRetryHint (describe (show content))
 
 -- | A timeout as upstream words a failure with no HTTP status: curl's

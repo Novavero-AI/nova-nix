@@ -169,7 +169,7 @@ module Nix.Daemon.ClientStore
 where
 
 import Control.Concurrent.MVar (MVar, newMVar, putMVar, swapMVar, takeMVar)
-import Control.Exception (Handler (..), IOException, bracket, catches, displayException, finally, mask, onException, try)
+import Control.Exception (Handler (..), IOException, bracket, catches, displayException, finally, mask, onException, toException, try)
 import Control.Monad (unless, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
@@ -228,7 +228,7 @@ import Nix.DependencyGraph (DepNode (..))
 import Nix.Derivation (Derivation, toATerm)
 import Nix.Eval.Policy (hostPathRules)
 import Nix.Fetch.Url (encodeUrlPath, pathToUrlPath)
-import Nix.Http (catchSync)
+import Nix.Http (catchSync, exceptionMessage)
 import Nix.Logger (Logger)
 import Nix.Push.Source (PushSource (..), PushedPath (..))
 import Nix.Realise (ClosureOutcome (..), ordinaryFailureStatus)
@@ -410,7 +410,7 @@ daemonOperation session settle steps = mask $ \restore -> do
     runOn restore link = do
       ran <-
         ( (Right <$> restore (continueSession defaultStoreDir (linkTransport link) (sessionReport session) (linkSession link) steps))
-            `catches` [ Handler (\(err :: IOException) -> pure (Left (T.pack (displayException err)))),
+            `catches` [ Handler (\(err :: IOException) -> pure (Left (exceptionMessage (toException err)))),
                         Handler (\(err :: NAR.NarWalkError) -> pure (Left (walkFailureText err)))
                       ]
         )
@@ -444,14 +444,13 @@ openLink session = mask $ \restore ->
   where
     address = sessionAddress session
     report = sessionReport session
-    connecting = sessionConnector session `catchSync` (pure . Left . exceptionText)
-    greeting transport = first (openFailureText address) <$> (openSession defaultStoreDir offeredVersion transport report `catchSync` (pure . Left . ConnectionLost . exceptionText))
-    settling transport close fresh = settled `catchSync` (pure . Left . exceptionText)
+    connecting = sessionConnector session `catchSync` (pure . Left . exceptionMessage)
+    greeting transport = first (openFailureText address) <$> (openSession defaultStoreDir offeredVersion transport report `catchSync` (pure . Left . ConnectionLost . exceptionMessage))
+    settling transport close fresh = settled `catchSync` (pure . Left . exceptionMessage)
       where
         settled = do
           (sent, next) <- continueSession defaultStoreDir transport report fresh (sendSettings (sessionSettings session))
           pure (either (Left . failureText) (\() -> Right (Link transport next close)) sent)
-    exceptionText = T.pack . displayException
 
 -- | Send the client's settings for the connection, as upstream's client
 -- does once the handshake is made, unless the daemon grants

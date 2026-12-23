@@ -70,6 +70,7 @@ module Nix.Daemon.Service
     -- * How it ends
     Ending (..),
     endingOutcome,
+    failureEvent,
     serviceExitCode,
     ServiceFailure (..),
     serviceExitCodes,
@@ -81,12 +82,13 @@ import Data.Text (Text)
 import Data.Word (Word32)
 import Nix.Builder.LogonSession (slotLogonSeconds, slotReleaseSeconds)
 import Nix.Builder.Sandbox.Spawn (helperEndSeconds)
+import Nix.Http (exceptionMessage)
 import Nix.Store.TreeWalk (heldNodeWaitSeconds)
 import System.Exit (ExitCode (..))
 #if defined(mingw32_HOST_OS)
 import Control.Concurrent (forkIO, killThread)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (AsyncException (ThreadKilled), Exception, SomeException, displayException, fromException, mask, onException, throwIO, try)
+import Control.Exception (AsyncException (ThreadKilled), Exception, SomeException, fromException, mask, onException, throwIO, try)
 import Control.Monad (unless)
 import qualified Data.ByteString as BS
 import qualified Data.Text as T
@@ -252,6 +254,14 @@ endingOutcome (StopRequested result) = case result of
   Left failure | Just ThreadKilled <- fromException failure -> Right Nothing
   _ -> Just <$> result
 
+-- | What the event log is told of the exception that ended a service's
+-- work: its message, or 'Nothing' for an exit status, which the command
+-- already said as it ended the work.
+failureEvent :: SomeException -> Maybe Text
+failureEvent failure = case fromException failure :: Maybe ExitCode of
+  Just _ -> Nothing
+  Nothing -> Just (exceptionMessage failure)
+
 -- ---------------------------------------------------------------------------
 -- The wait to stop
 -- ---------------------------------------------------------------------------
@@ -347,12 +357,10 @@ stopFailure reported
       ioError (userError "the service is stopped, but its connection to the Service Control Manager did not end in time")
   | otherwise = failWith "nn_service_stopped" reported
 
--- | Write an exception that ended the work to the event log, unless it is
--- an exit status, which the command already said as it ended the work.
+-- | Write an exception that ended the work to the event log, as
+-- 'failureEvent' words it.
 logFailure :: SomeException -> IO ()
-logFailure failure = case (fromException failure :: Maybe ExitCode) of
-  Just _ -> pure ()
-  Nothing -> writeEvent eventError (T.pack (displayException failure))
+logFailure = mapM_ (writeEvent eventError) . failureEvent
 
 -- | The Win32 error @nn_service_start@ answers where the Service Control
 -- Manager did not start the process: @ERROR_FAILED_SERVICE_CONTROLLER_CONNECT@,

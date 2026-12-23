@@ -379,7 +379,7 @@ testProxyRoutingIO = do
         let name = replicate 200 'a'
         result <- withProxyVariables [("http_proxy", "socks5h://localhost/" <> name <> "%C3%B8")] (downloadUrlWith defaultTransferTimeouts "http://origin.invalid/x" (fmap (Right . BS.concat) . HTTP.brConsume))
         pure $ case result of
-          Left (TransientFailure hint message) | hint == noRetryHint, T.pack ("the SOCKS proxy /" <> name <> "\248: Unix socket path too long") `T.isInfixOf` message -> Pass
+          Left (TransientFailure hint message) | hint == noRetryHint, T.pack ("unable to download 'http://origin.invalid/x': the SOCKS proxy /" <> name <> "\248: Unix socket path too long") `T.isPrefixOf` message -> Pass
           Left failure -> Fail ("expected the path refused for now, got " <> attemptFailureMessage failure)
           Right _ -> Fail "expected the path refused, got a download",
       runTestM "a socks5h proxy is given the host's name, or its address when it is one, and a socks5 proxy the address it resolves to here" $
@@ -437,7 +437,9 @@ testProxyRoutingIO = do
         withSocksServer (SocksStub TcpSocks 5 BoundIPv4) $ \port _ -> do
           result <- withProxyVariables [("http_proxy", "socks5h://127.0.0.1:" <> show port)] (downloadUrlWith defaultTransferTimeouts "http://origin.invalid/x" (fmap (Right . BS.concat) . HTTP.brConsume))
           pure $ case result of
-            Left (TransientFailure hint message) | hint == noRetryHint, "cannot complete SOCKS5 connection to origin.invalid. (5)" `T.isInfixOf` message -> Pass
+            Left (TransientFailure hint message)
+              | hint == noRetryHint ->
+                  assertEqual "message" ("unable to download 'http://origin.invalid/x': the SOCKS proxy 127.0.0.1:" <> T.pack (show port) <> ": cannot complete SOCKS5 connection to origin.invalid. (5)") message
             Left failure -> Fail ("expected a transient SOCKS refusal, got " <> attemptFailureMessage failure)
             Right _ -> Fail "expected a SOCKS refusal, got a download",
       runTestM "credentials reach the proxy as the environment's bytes" $

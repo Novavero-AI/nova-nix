@@ -4,7 +4,7 @@
 -- is a directory made for each test, so all of it runs on every system.
 module Test.SlotWait (testSlotWait) where
 
-import Control.Exception (bracket)
+import Control.Exception (bracket, finally)
 import Control.Monad (void)
 import qualified Data.ByteString as BS
 import Data.IORef (modifyIORef', newIORef, readIORef)
@@ -272,6 +272,21 @@ testSlotWait = do
                 `andThen` assertEqual "cleared" (Right ()) cleared
                 `andThen` assertEqual "none" (Right Nothing) read3
                 `andThen` assertEqual "cleared again" (Right ()) clearedAgain
+          Nothing -> pure (Fail "the tests' SID does not read as a SID"),
+      -- A directory its owner may not write to keeps what it holds, from
+      -- any user but root, and on every system but Windows.
+      runTestM "a record that cannot be removed is reported in the failure's own words" $
+        case account of
+          Just sid -> withPool $ \pool -> do
+            void (recordWait pool sid (waitingSince 1))
+            writable <- Dir.getPermissions pool
+            cleared <- (Dir.setPermissions pool (Dir.setOwnerWritable False writable) *> clearWait pool sid) `finally` Dir.setPermissions pool writable
+            pure $ case cleared of
+              Right () -> Pass
+              Left failure
+                | "user error" `T.isInfixOf` failure -> Fail ("the failure holds GHC's wrapping: " <> failure)
+                | T.pack (waitFileName sid) `T.isInfixOf` failure -> Pass
+                | otherwise -> Fail ("the failure does not name the record: " <> failure)
           Nothing -> pure (Fail "the tests' SID does not read as a SID"),
       runTestM "a record that cannot be read fails the choice, as a directory in its place cannot" $
         case account of
