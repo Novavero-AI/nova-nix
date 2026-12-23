@@ -4600,9 +4600,9 @@ jobs:
             $helloBuilt = @($helloLines | Where-Object { $_ -match '^\s*\[build\]' })
             if ($helloBuilt.Count -ne 1 -or $helloBuilt[0] -notmatch '\bhello\b') { throw "the service built $($helloBuilt.Count) derivations, not Hello alone: $($helloBuilt -join '; ')" }
             if (@($helloLines | Where-Object { $_ -match '^\s*\[subst\]\s+stdenv-windows\b' }).Count -eq 0) { throw 'the service did not substitute the stdenv' }
-            $applets = @(Get-ChildItem -LiteralPath $platformStore -Directory -Filter '*-busybox-*-applets')
-            if ($applets.Count -ne 1) { throw "the store holds $($applets.Count) busybox applet directories, not the one the stdenv names" }
-            $appletLink = Get-Item -LiteralPath (Join-Path $applets[0].FullName 'bin\install.exe')
+            $tools = @(Get-ChildItem -LiteralPath $platformStore -Directory -Filter '*-stdenv-windows-tools')
+            if ($tools.Count -ne 1) { throw "the store holds $($tools.Count) directories of the stdenv's tools, not the one the stdenv names" }
+            $appletLink = Get-Item -LiteralPath (Join-Path $tools[0].FullName 'bin\install.exe')
             if ($appletLink.LinkType -ne 'SymbolicLink') { throw "$($appletLink.FullName) is not a symbolic link: $($appletLink.LinkType)" }
             'ok    Hello was built through the service, the stdenv was substituted, with its busybox applets as the symbolic links they are, and nothing else was built'
             $helloPath = (Get-Content -LiteralPath (Join-Path $helloOut 'hello.out') | Select-Object -Last 1).Trim()
