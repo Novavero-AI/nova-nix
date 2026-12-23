@@ -459,6 +459,7 @@ directory of named objects are no other build's. It has no profile.
 | an event made outside any container under a `Global\` name with no access list | a check shows it answered as access denied, where a build in no container opens it |
 | the name of the account it runs as, looked up from its SID, so `whoami` fails | a check shows it |
 | creating in a folder that lets Users create and carries the Low label | a check shows it, where a build in no container can |
+| reading where a link points (`FSCTL_GET_REPARSE_POINT`), whatever its list grants | it was measured on build 26100, where an AppContainer that is not a less privileged one may. Windows still follows the link, and `GetFinalPathNameByHandle` gives the path it leads to. A program that reads its own link to find itself fails, as busybox-w32's applets do when they start another program |
 
 An object a build in a container names is made in the container's own
 directory. A check shows that the service does not find such an event in the
