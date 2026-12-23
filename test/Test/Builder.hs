@@ -11904,6 +11904,10 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
             assertEqual "path, outcome, validity and the lock free" ([top], Just (Realise.NotFetched Realise.DeliveryFailed), [False, False], True)
               . fst
               <$> substitutedFrom "alone" key [const . withDep] (fetchedOffered top),
+          runTestM "a substitute the store refuses to register is reported in the store's words alone" $ do
+            (_, said, bases) <- substitutedSaying "refused-registration" key [const . withDep] (fetchedOffered top)
+            let refused = SaidMessage LevelError ("error: path '" <> storePathToText defaultStoreDir dep <> "' is not valid")
+            pure (assertEqual "what was said" (concatMap (\base -> attemptAt top base ++ [refused]) bases) said),
           runTestM "a substitute fetches and registers the path its narinfo was checked for, and lets its lock go" $
             assertEqual "path, outcome, validity and the lock free" ([dep], Just Realise.Fetched, [True, False], True)
               . fst
