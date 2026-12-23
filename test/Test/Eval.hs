@@ -113,6 +113,8 @@ module Test.Eval
     testFetchGitCommitTime,
     testFetchGitClones,
     testFetchGitCommittedBytes,
+    testFetchGitSubmodules,
+    testGitSubmoduleRules,
     testFetchGitWorkTrees,
     testGitWorkTreeRules,
     testPathInterp,
@@ -502,6 +504,8 @@ import Nix.Fetch.FileUrl
   )
 import Nix.Fetch.GitConvert (AttributeValue (..), AutoCrlf (..), LineSettings (..), ObjectFormat (..), PathAttributes (..), asksIndexCarriageReturn, blobObjectId, cleaning, convertLineEndings, objectFormat, refusesContent, unspecifiedAttributes, withoutIdent)
 import qualified Nix.Fetch.Input as Input
+import Nix.Fetch.Submodule (Submodule (..))
+import qualified Nix.Fetch.Submodule as Submodule
 import Nix.Fetch.Url
   ( percentEncode,
     resolvePseudoUrl,
@@ -12458,13 +12462,10 @@ testFetchGitCommittedBytes = do
           pure $
             assertEqual "files" (Right (tip, [("a.txt", "one\n")])) outcome
               `andThen` assertEqual "a hook ran" False ran,
-        -- Each submodule's repository is made by git as the clone's is,
-        -- and checked out under the same configuration.
-        -- The update runs under the user's configuration, which its
-        -- fetch needs: the hooks it names, the one it defines for an event
-        -- and the template GIT_TEMPLATE_DIR names, which would make the
-        -- submodule's repository without the clone's attributes, are
-        -- each kept from it.
+        -- Each submodule's clone is made as the commit's own is, so the
+        -- hooks the user's configuration names, the one it defines for an
+        -- event, its filters and the template GIT_TEMPLATE_DIR names, which
+        -- would make the clone without its attributes, are each kept from it.
         runTestM "fetchGit keeps the bytes of a commit's submodules and runs none of their filters or hooks" $ do
           (sub, _, files) <- converted "sub" (conversions <> "a.txt filter=upper\n")
           let dir = scenarios </> "super"
@@ -12504,23 +12505,6 @@ testFetchGitCommittedBytes = do
           pure $
             assertEqual "files" (Right (tip, [("a.txt", "one\n")])) outcome
               `andThen` assertEqual "a hook ran" False ran,
-        -- A hook whose name holds @=@ cannot be named on git's command
-        -- line, which ends a name at its first @=@: the submodules'
-        -- update, which runs under the user's configuration, refuses it,
-        -- and the rest of a fetch, which reads none of that, runs no hook.
-        runTestM "fetchGit refuses a hook the configuration defines that it cannot keep from running as it updates submodules" $ do
-          let dir = scenarios </> "hook-unnamed"
-              settings = "[hook \"a=b\"]\n\tevent = post-checkout\n\tcommand = true\n"
-          _ <- makeGitFixture dir [("a.txt", "one\n")]
-          tip <- fixtureGit dir ["rev-parse", "HEAD"]
-          withSubmodules <- underGlobal "hook-unnamed" settings (fetchedFiles (nixEscape dir) ("rev = \"" <> tip <> "\"; submodules = true; ") "")
-          without <- underGlobal "hook-unnamed" settings (fetchedFiles (nixEscape dir) ("rev = \"" <> tip <> "\"; name = \"hook-unnamed\"; ") "")
-          pure $
-            ( case withSubmodules of
-                Left err | "the configuration defines a hook, 'hook.a=b.event', which nova-nix cannot keep from running as it updates the submodules" `T.isInfixOf` err -> Pass
-                other -> Fail ("expected the hook refused, got " <> T.pack (show other))
-            )
-              `andThen` assertEqual "without submodules" (Right (tip, [("a.txt", "one\n")])) without,
         -- A hook a conditional include defines whose condition holds only
         -- once the clone is a repository, with a remote, reaches no step
         -- that reads the commit, which runs under none of the user's
@@ -12556,8 +12540,8 @@ testFetchGitCommittedBytes = do
           outcome <- withEnvVar "GIT_TEMPLATE_DIR" template (fetchedFiles (nixEscape dir) ("rev = \"" <> tip <> "\"; ") "")
           pure (assertEqual "files" (Right (tip, files)) outcome),
         -- Under submodule.recurse a checkout would check the submodules
-        -- out itself, and fail, before the update fetches them: the
-        -- clone's, and, in the update, a submodule's own.
+        -- out itself, and fail, before each is fetched: the commit's, and a
+        -- submodule's own.
         runTestM "fetchGit fetches a commit's submodules, and theirs, under a global submodule.recurse" $ do
           let nested = scenarios </> "recurse-nested"
               sub = scenarios </> "recurse-sub"
@@ -12595,6 +12579,371 @@ testFetchGitCommittedBytes = do
   forceRemoveIfExists scenarios
   forceRemoveIfExists cacheHome
   pure results
+
+-- | The submodules of a commit as upstream's git scheme fetches them: each
+-- path its tree records a commit at that @.gitmodules@ names, the commit
+-- fetched from the URL there, a relative one from the repository's default
+-- remote or else its path, whatever else @.gitmodules@ says, with none of
+-- the hooks git would run, and nothing written outside the clone.
+testFetchGitSubmodules :: IO [Bool]
+testFetchGitSubmodules = do
+  putStrLn "eval/fetchgit-submodules"
+  tmpBase <- getTemporaryDirectory
+  let tmpStore = tmpBase </> "nova-nix-test-submodules-store"
+      scenarios = tmpBase </> "nova-nix-test-submodules"
+      cacheHome = tmpBase </> "nova-nix-test-submodules-cache"
+      storeDir = StoreDir tmpStore
+      forwardSlashes = T.replace "\\" "/" . T.pack
+      -- A repository at a path below the test's own, with a file, and its
+      -- commit.
+      repository name files = do
+        let dir = scenarios </> name
+        Dir.createDirectoryIfMissing True (takeDirectory dir)
+        _ <- makeGitFixture dir files
+        (,) dir <$> fixtureGit dir ["rev-parse", "HEAD"]
+      -- A commit that records each commit given at its path, beside the
+      -- text of a .gitmodules.
+      recording dir modules commits = do
+        BS.writeFile (dir </> ".gitmodules") modules
+        _ <- fixtureGit dir ["add", "--", ".gitmodules"]
+        forM_ commits $ \(path, commit) -> fixtureGit dir ["update-index", "--add", "--cacheinfo", "160000," <> T.unpack commit <> "," <> path]
+        _ <- fixtureGit dir ["commit", "--quiet", "-m", "submodules"]
+        fixtureGit dir ["rev-parse", "HEAD"]
+      fetched dir tip = "(builtins.fetchGit { url = \"" <> forwardSlashes dir <> "\"; rev = \"" <> tip <> "\"; submodules = true; })"
+      -- What the directory given below the tree of a commit fetched with
+      -- its submodules holds, but for git's own files.
+      fetchedBelow dir tip below = do
+        outcome <- evalNixIOStore storeDir tmpBase (fetched dir tip)
+        case outcome of
+          Left err -> pure (Left err)
+          Right val ->
+            fetchGitFields val ["outPath"] >>= \case
+              [("outPath", out)] | Just sp <- fetchedStorePath out -> do
+                let tree = storePathToFilePath storeDir sp </> below
+                names <- filter (/= ".gitmodules") . sort <$> Dir.listDirectory tree
+                Right <$> traverse (\name -> (,) name . bytesText <$> BS.readFile (tree </> name)) names
+              other -> pure (Left ("no store path: " <> T.pack (show other)))
+      underGlobal name settings action = do
+        let global = scenarios </> (name <> ".gitconfig")
+        BS.writeFile global (TE.encodeUtf8 settings)
+        withEnvVar "GIT_CONFIG_GLOBAL" global action
+      failing expected outcome = case outcome of
+        Left err | expected `T.isInfixOf` err -> Pass
+        other -> Fail ("expected a failure holding '" <> expected <> "', got " <> T.pack (show other))
+  forM_ [tmpStore, scenarios, cacheHome] forceRemoveIfExists
+  Dir.createDirectoryIfMissing True scenarios
+  savedCacheHome <- lookupEnv "XDG_CACHE_HOME"
+  setEnv "XDG_CACHE_HOME" cacheHome
+  results <-
+    sequence
+      [ runTestM "fetchGit follows a submodule's relative URL from the path of a repository with no remote" $ do
+          (_, commit) <- repository ("pathless" </> "sub") [("s.txt", "sub\n")]
+          (dir, _) <- repository ("pathless" </> "super") [("a.txt", "one\n")]
+          tip <- recording dir "[submodule \"sub\"]\n\tpath = sub\n\turl = ../sub\n" [("sub", commit)]
+          assertEqual "the submodule's files" (Right [("s.txt", "sub\n")]) <$> fetchedBelow dir tip "sub",
+        -- origin is on another path than the repository, and the remote
+        -- the checked out branch tracks on a third.
+        runTestM "fetchGit follows a submodule's relative URL from the repository's origin, and from the remote its branch tracks ahead of that" $ do
+          (_, byOrigin) <- repository ("origin" </> "sub") [("s.txt", "by origin\n")]
+          (_, byTracked) <- repository ("tracked" </> "sub") [("s.txt", "by the tracked remote\n")]
+          (dir, _) <- repository ("local" </> "super") [("a.txt", "one\n")]
+          let modules = "[submodule \"sub\"]\n\tpath = sub\n\turl = ../sub\n"
+              remoteAt name place = fixtureGit dir ["remote", "add", name, T.unpack (forwardSlashes (scenarios </> place </> "super"))]
+          first <- recording dir modules [("sub", byOrigin)]
+          _ <- remoteAt "origin" "origin"
+          fromOrigin <- fetchedBelow dir first "sub"
+          second <- recording dir modules [("sub", byTracked)]
+          branch <- T.unpack <$> fixtureGit dir ["symbolic-ref", "--short", "HEAD"]
+          _ <- remoteAt "other" "tracked"
+          _ <- fixtureGit dir ["config", "branch." <> branch <> ".remote", "other"]
+          _ <- fixtureGit dir ["config", "branch." <> branch <> ".merge", "refs/heads/" <> branch]
+          fromTracked <- fetchedBelow dir second "sub"
+          pure $
+            assertEqual "from origin" (Right [("s.txt", "by origin\n")]) fromOrigin
+              `andThen` assertEqual "from the tracked remote" (Right [("s.txt", "by the tracked remote\n")]) fromTracked,
+        runTestM "fetchGit follows the relative URL of a submodule's own submodule from the submodule's URL" $ do
+          (_, inner) <- repository ("nested" </> "elsewhere" </> "inner") [("i.txt", "inner\n")]
+          (sub, _) <- repository ("nested" </> "elsewhere" </> "sub") [("s.txt", "sub\n")]
+          commit <- recording sub "[submodule \"inner\"]\n\tpath = in/ner\n\turl = ../inner\n" [("in/ner", inner)]
+          (dir, _) <- repository ("nested" </> "super") [("a.txt", "one\n")]
+          tip <- recording dir "[submodule \"sub\"]\n\tpath = sub\n\turl = ../elsewhere/sub\n" [("sub", commit)]
+          assertEqual "the nested submodule's files" (Right [("i.txt", "inner\n")]) <$> fetchedBelow dir tip ("sub" </> "in" </> "ner"),
+        runTestM "fetchGit fetches a submodule whose settings tell git to update none, and leaves a commit .gitmodules does not name an empty directory" $ do
+          (_, commit) <- repository ("settings" </> "sub") [("s.txt", "sub\n")]
+          (dir, _) <- repository ("settings" </> "super") [("a.txt", "one\n")]
+          tip <- recording dir "[submodule \"sub\"]\n\tpath = sub\n\turl = ../sub\n\tupdate = none\n\tactive = false\n[submodule \"gone\"]\n\tpath = gone\n\turl = ../gone\n" [("sub", commit), ("unnamed", commit)]
+          named <- fetchedBelow dir tip "sub"
+          unnamed <- fetchedBelow dir tip "unnamed"
+          pure (assertEqual "the submodule's files" (Right [("s.txt", "sub\n")]) named `andThen` assertEqual "the commit with no name" (Right []) unnamed),
+        -- The commit is one a ref never held, as a checkout of a commit
+        -- alone leaves one made on it.
+        runTestM "fetchGit fetches a submodule at a commit no ref of its repository holds, at a branch of a name git takes" $ do
+          (sub, _) <- repository ("detached" </> "sub") [("s.txt", "sub\n")]
+          _ <- fixtureGit sub ["checkout", "--quiet", "--detach"]
+          BS.writeFile (sub </> "s.txt") "detached\n"
+          _ <- fixtureGit sub ["commit", "--quiet", "--all", "-m", "detached"]
+          commit <- fixtureGit sub ["rev-parse", "HEAD"]
+          _ <- fixtureGit sub ["checkout", "--quiet", "-"]
+          (dir, _) <- repository ("detached" </> "super") [("a.txt", "one\n")]
+          tip <- recording dir "[submodule \"sub\"]\n\tpath = sub\n\turl = ../sub\n\tbranch = _dev\n" [("sub", commit)]
+          assertEqual "the submodule's files" (Right [("s.txt", "detached\n")]) <$> fetchedBelow dir tip "sub",
+        runTestM "fetchGit follows a submodule's relative URL from the URL the user's configuration puts for origin's" $ do
+          (_, commit) <- repository ("mirror" </> "sub") [("s.txt", "mirrored\n")]
+          (dir, _) <- repository ("mirrored" </> "super") [("a.txt", "one\n")]
+          _ <- fixtureGit dir ["remote", "add", "origin", "https://nova-nix.invalid/org/super.git"]
+          tip <- recording dir "[submodule \"sub\"]\n\tpath = sub\n\turl = ../sub\n" [("sub", commit)]
+          let settings = "[url \"" <> forwardSlashes (scenarios </> "mirror" </> "super.git") <> "\"]\n\tinsteadOf = https://nova-nix.invalid/org/super.git\n"
+          assertEqual "the submodule's files" (Right [("s.txt", "mirrored\n")]) <$> underGlobal "mirrored" settings (fetchedBelow dir tip "sub"),
+        runTestM "fetchGit follows a submodule's relative URL from the URL the user's configuration puts for the one a repository is fetched from" $ do
+          (_, commit) <- repository ("rewritten" </> "sub") [("s.txt", "rewritten\n")]
+          (dir, _) <- repository ("rewritten" </> "super") [("a.txt", "one\n")]
+          tip <- recording dir "[submodule \"sub\"]\n\tpath = sub\n\turl = ../sub\n" [("sub", commit)]
+          let bare = scenarios </> "rewritten" </> "super.git"
+              settings = "[url \"" <> forwardSlashes bare <> "\"]\n\tinsteadOf = https://nova-nix.invalid/org/super.git\n"
+          _ <- fixtureGit dir ["clone", "--quiet", "--bare", ".", bare]
+          assertEqual "the submodule's files" (Right [("s.txt", "rewritten\n")]) <$> underGlobal "rewritten" settings (fetchedBelow "https://nova-nix.invalid/org/super.git" tip "sub"),
+        -- The user's configuration may give every origin a setting, and a
+        -- repository its own, with neither naming a URL.
+        runTestM "fetchGit follows a submodule's relative URL from the path of a repository whose origin has settings and no URL" $ do
+          (_, commit) <- repository ("settled" </> "sub") [("s.txt", "sub\n")]
+          (dir, _) <- repository ("settled" </> "super") [("a.txt", "one\n")]
+          first <- recording dir "[submodule \"sub\"]\n\tpath = sub\n\turl = ../sub\n" [("sub", commit)]
+          byUser <- underGlobal "settled" "[remote \"origin\"]\n\tprune = true\n" (fetchedBelow dir first "sub")
+          _ <- fixtureGit dir ["config", "remote.origin.prune", "true"]
+          second <- recording dir "[submodule \"sub\"]\n\tpath = sub\n\turl = ./../sub\n" []
+          byRepository <- fetchedBelow dir second "sub"
+          pure $
+            assertEqual "a setting of the user's" (Right [("s.txt", "sub\n")]) byUser
+              `andThen` assertEqual "a setting of the repository's" (Right [("s.txt", "sub\n")]) byRepository,
+        runTestM "fetchGit follows a submodule's relative URL from the work tree of a repository whose git directory is elsewhere" $ do
+          (_, commit) <- repository ("separate" </> "sub") [("s.txt", "sub\n")]
+          (dir, _) <- repository ("separate" </> "super") [("a.txt", "one\n")]
+          tip <- recording dir "[submodule \"sub\"]\n\tpath = sub\n\turl = ../sub\n" [("sub", commit)]
+          Dir.createDirectoryIfMissing True (scenarios </> "separate-git")
+          _ <- fixtureGit dir ["init", "--quiet", "--separate-git-dir=" <> (scenarios </> "separate-git" </> ".git")]
+          assertEqual "the submodule's files" (Right [("s.txt", "sub\n")]) <$> fetchedBelow dir tip "sub",
+        -- A linked work tree's own path is not its repository's: relative
+        -- URLs start from the directory the shared git directory is in.
+        runTestM "fetchGit follows a submodule's relative URL from the main work tree of a linked one, and from the directory of a bare repository one is linked to" $ do
+          (_, commit) <- repository ("linking" </> "sub") [("s.txt", "sub\n")]
+          (main, _) <- repository ("linking" </> "super") [("a.txt", "one\n")]
+          beside <- recording main "[submodule \"sub\"]\n\tpath = sub\n\turl = ../sub\n" [("sub", commit)]
+          below <- recording main "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n" []
+          let linked = scenarios </> "links" </> "of-main"
+              bare = scenarios </> "linking" </> "super.git"
+              linkedToBare = scenarios </> "links" </> "of-bare"
+          _ <- fixtureGit main ["worktree", "add", "--quiet", "--detach", linked]
+          _ <- fixtureGit main ["clone", "--quiet", "--bare", ".", bare]
+          _ <- fixtureGit bare ["remote", "remove", "origin"]
+          _ <- fixtureGit bare ["worktree", "add", "--quiet", "--detach", linkedToBare]
+          fromMain <- fetchedBelow linked beside "sub"
+          fromBare <- fetchedBelow linkedToBare below "sub"
+          pure $
+            assertEqual "linked to a main work tree" (Right [("s.txt", "sub\n")]) fromMain
+              `andThen` assertEqual "linked to a bare repository" (Right [("s.txt", "sub\n")]) fromBare,
+        runTestM "fetchGit follows a submodule's relative URL from the URL a bare repository is fetched from" $ do
+          (_, commit) <- repository ("fetched" </> "sub") [("s.txt", "sub\n")]
+          (dir, _) <- repository ("fetched" </> "super") [("a.txt", "one\n")]
+          tip <- recording dir "[submodule \"sub\"]\n\tpath = sub\n\turl = ../sub\n" [("sub", commit)]
+          let bare = scenarios </> "fetched" </> "super.git"
+          _ <- fixtureGit dir ["clone", "--quiet", "--bare", ".", bare]
+          assertEqual "the submodule's files" (Right [("s.txt", "sub\n")]) <$> fetchedBelow bare tip "sub",
+        runTestM "fetchGit takes the last of two submodules given one path, and marks a submodule's file executable" $ do
+          (sub, _) <- repository ("doubled" </> "sub") [("run.sh", "run\n")]
+          _ <- fixtureGit sub ["update-index", "--chmod=+x", "run.sh"]
+          _ <- fixtureGit sub ["commit", "--quiet", "-m", "executable"]
+          commit <- fixtureGit sub ["rev-parse", "HEAD"]
+          (dir, _) <- repository ("doubled" </> "super") [("a.txt", "one\n")]
+          let modules = "[submodule \"a\"]\n\tpath = sub\n\turl = ../gone\n[submodule \"b\"]\n\tpath = sub\n\turl = ../sub\n"
+              tree =
+                NAR.NarDirectory
+                  [ (".gitmodules", NAR.NarRegular False modules),
+                    ("a.txt", NAR.NarRegular False "one\n"),
+                    ("sub", NAR.NarDirectory [("run.sh", NAR.NarRegular True "run\n")])
+                  ]
+          tip <- recording dir modules [("sub", commit)]
+          outcome <- evalNixIOStore storeDir tmpBase (fetched dir tip <> ".narHash")
+          pure $ case outcome of
+            Right (VStr narHash _) -> assertEqual "narHash" ("sha256-" <> B64.encode (sha256Digest (NAR.serialise tree))) (bytesText narHash)
+            other -> Fail ("expected a hash, got " <> T.pack (show other)),
+        runTestM "fetchGit refuses a submodule with no URL git's library reads, and one whose relative URL leaves its repository's root" $ do
+          (dir, commit) <- repository ("refused" </> "super") [("a.txt", "one\n")]
+          missing <- recording dir "[submodule \"sub\"]\n\tpath = sub\n" [("sub", commit)]
+          noUrl <- fetchedBelow dir missing ""
+          _ <- fixtureGit dir ["remote", "add", "origin", "https://nova-nix.invalid/super"]
+          above <- recording dir "[submodule \"sub\"]\n\tpath = sub\n\turl = ../../../sub\n" [("sub", commit)]
+          outside <- fetchedBelow dir above ""
+          pure (failing "resolving Git submodule URL ''" noUrl `andThen` failing "resolving Git submodule URL '../../../sub'" outside),
+        runTestM "fetchGit refuses a .gitmodules git cannot parse, whether it breaks at its first entry or after one" $ do
+          (_, commit) <- repository ("broken" </> "sub") [("s.txt", "sub\n")]
+          (dir, _) <- repository ("broken" </> "super") [("a.txt", "one\n")]
+          let entry = "[submodule \"sub\"]\n\tpath = sub\n\turl = ../sub\n"
+          first <- recording dir "[submodule \"sub\"\n\tpath = sub\n\turl = ../sub\n" [("sub", commit)]
+          atFirst <- fetchedBelow dir first "sub"
+          second <- recording dir (entry <> "[submodule \"other\"\n\tpath = other\n\turl = ../sub\n") [("other", commit)]
+          afterOne <- fetchedBelow dir second "other"
+          third <- recording dir (entry <> "[submodule \"other\"]\n\tpath = \"other\n") []
+          unclosed <- fetchedBelow dir third "other"
+          pure (failing "bad config" atFirst `andThen` failing "bad config" afterOne `andThen` failing "bad config" unclosed),
+        runTestM "fetchGit reads a .gitmodules that starts with a byte order mark and ends its lines as Windows does" $ do
+          (_, commit) <- repository ("marked" </> "sub") [("s.txt", "sub\n")]
+          (dir, _) <- repository ("marked" </> "super") [("a.txt", "one\n")]
+          tip <- recording dir "\xEF\xBB\xBF[submodule \"sub\"]\r\n\tpath = sub\r\n\turl = ../sub\r\n" [("sub", commit)]
+          assertEqual "the submodule's files" (Right [("s.txt", "sub\n")]) <$> fetchedBelow dir tip "sub",
+        -- What the included file says would give the submodule its URL.
+        runTestM "fetchGit reads no file a .gitmodules includes, and fetches the submodules it names itself" $ do
+          (_, commit) <- repository ("including" </> "sub") [("s.txt", "sub\n")]
+          (dir, _) <- repository ("including" </> "super") [("a.txt", "one\n")]
+          let included = scenarios </> "including" </> "settings"
+          BS.writeFile included "[submodule \"sub\"]\n\turl = ../sub\n"
+          relative <- recording dir "[include]\n\tpath = other\n[submodule \"sub\"]\n\tpath = sub\n\turl = ../sub\n" [("sub", commit)]
+          named <- fetchedBelow dir relative "sub"
+          absolute <- recording dir (TE.encodeUtf8 ("[include]\n\tpath = " <> forwardSlashes included <> "\n[submodule \"sub\"]\n\tpath = sub\n")) []
+          unnamed <- fetchedBelow dir absolute "sub"
+          pure (assertEqual "the submodule's files" (Right [("s.txt", "sub\n")]) named `andThen` failing "resolving Git submodule URL ''" unnamed),
+        -- A hook a conditional include defines for the submodule's own
+        -- repository, by where it is and by its remote, and the one a
+        -- fetch from a repository on this machine runs its packs through.
+        -- An older git (before 2.54) runs no hook of the first kind.
+        runTestM "fetchGit runs no hook the global configuration defines for a submodule's repository alone" $ do
+          (_, commit) <- repository ("hooked" </> "sub") [("s.txt", "sub\n")]
+          (dir, _) <- repository ("hooked" </> "super") [("a.txt", "one\n")]
+          tip <- recording dir "[submodule \"sub\"]\n\tpath = sub\n\turl = ../sub\n" [("sub", commit)]
+          let marker = scenarios </> "hooked-ran"
+              included = scenarios </> "hooked.included"
+              packs = scenarios </> "hooked-packs.sh"
+              settings =
+                T.concat ["[includeIf \"" <> condition <> "\"]\n\tpath = " <> forwardSlashes included <> "\n" | condition <- ["gitdir:**/sub/", "gitdir:**/sub/.git", "gitdir:**/modules/sub", "hasconfig:remote.*.url:**/sub"]]
+                  <> "[uploadpack]\n\tpackObjectsHook = "
+                  <> forwardSlashes packs
+                  <> "\n"
+          BS.writeFile included (TE.encodeUtf8 ("[hook \"Sub\"]\n\tevent = post-checkout\n\tevent = reference-transaction\n\tcommand = touch '" <> forwardSlashes marker <> "'\n"))
+          BS.writeFile packs (TE.encodeUtf8 ("#!/bin/sh\ntouch '" <> forwardSlashes marker <> "'\nexec \"$@\"\n"))
+          Dir.getPermissions packs >>= Dir.setPermissions packs . Dir.setOwnerExecutable True
+          outcome <- underGlobal "hooked" settings (fetchedBelow dir tip "sub")
+          ran <- Dir.doesFileExist marker
+          pure (assertEqual "the submodule's files" (Right [("s.txt", "sub\n")]) outcome `andThen` assertEqual "a hook ran" False ran),
+        -- The commit holds a link beside a submodule below a directory
+        -- whose name differs from the link's in case alone.  Where the
+        -- disk takes the two for one, the submodule's files would land
+        -- where the link leads.
+        runTestM "fetchGit writes no submodule through a link the commit holds" $ do
+          let outside = scenarios </> "linked" </> "outside"
+          (_, commit) <- repository ("linked" </> "sub") [("s.txt", "sub\n")]
+          (dir, _) <- repository ("linked" </> "super") [("a.txt", "one\n")]
+          Dir.createDirectoryIfMissing True (outside </> "sub")
+          let target = scenarios </> "linked" </> "target"
+          BS.writeFile target (TE.encodeUtf8 (forwardSlashes outside))
+          link <- fixtureGit dir ["hash-object", "-w", "--no-filters", "--", target]
+          _ <- fixtureGit dir ["update-index", "--add", "--cacheinfo", "120000," <> T.unpack link <> ",links"]
+          tip <- recording dir "[submodule \"sub\"]\n\tpath = Links/sub\n\turl = ../sub\n" [("Links/sub", commit)]
+          outcome <- fetchedBelow dir tip ("Links" </> "sub")
+          written <- Dir.listDirectory (outside </> "sub")
+          pure $
+            assertEqual "written where the link leads" [] written
+              `andThen` case outcome of
+                Right files -> assertEqual "the submodule's files" [("s.txt", "sub\n")] files
+                Left err -> if "Links/sub" `T.isInfixOf` err then Pass else Fail err
+      ]
+  maybe (unsetEnv "XDG_CACHE_HOME") (setEnv "XDG_CACHE_HOME") savedCacheHome
+  forM_ [tmpStore, scenarios, cacheHome] forceRemoveIfExists
+  pure results
+
+-- | What a commit's @.gitmodules@ and its tree say of its submodules, and
+-- the URL each is fetched from, as upstream's git library has each.
+testGitSubmoduleRules :: IO [Bool]
+testGitSubmoduleRules = do
+  putStrLn "eval/git-submodule-rules"
+  let one = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+      two = "ce013625030ba8dba906f756967f9e9ca394464a"
+      listing pairs = BS.concat [key <> "\n" <> value <> "\0" | (key, value) <- pairs]
+      gitlink path object = TreeEntry 0o160000 object path
+  sequence
+    [ runTest "a submodule is a path .gitmodules names that the tree records a commit at" $
+        assertEqual
+          "submodules"
+          [Submodule ["b", "c"] "../c" "" two, Submodule ["sub"] "https://h/sub" "main" one]
+          ( Submodule.commitSubmodules
+              ( listing
+                  [ ("submodule.sub.path", "sub"),
+                    ("submodule.sub.url", "https://h/sub"),
+                    ("submodule.sub.branch", "main"),
+                    ("submodule.of.b/c.url", "../c"),
+                    ("submodule.of.b/c.path", "./b//x/../c/"),
+                    ("submodule.file.path", "file"),
+                    ("submodule.gone.path", "gone"),
+                    ("submodule.root.path", "."),
+                    ("submodule.path", "unnamed"),
+                    ("include.path", "unnamed"),
+                    ("includeif.gitdir:x.path", "unnamed")
+                  ]
+              )
+              [gitlink ["sub"] one, gitlink ["b", "c"] two, gitlink ["unnamed"] one, TreeEntry 0o100644 one ["file"]]
+          ),
+      runTest "the first value of a submodule's key counts, one with no URL has an empty one, and of those given one path the last counts, in the order of their names" $
+        assertEqual "the first value" [Submodule ["sub"] "" "" one] (Submodule.commitSubmodules (listing [("submodule.s.path", "sub"), ("submodule.s.path", "other")]) [gitlink ["sub"] one, gitlink ["other"] two])
+          `andThen` assertEqual
+            "names"
+            [Submodule ["z"] "1" "" one, Submodule ["a"] "3" "" two]
+            (Submodule.commitSubmodules (listing [("submodule.3.path", "a"), ("submodule.3.url", "3"), ("submodule.2.path", "a"), ("submodule.2.url", "2"), ("submodule.1.path", "z"), ("submodule.1.url", "1")]) [gitlink ["a"] two, gitlink ["z"] one]),
+      runTestM "a relative URL that is followed leaves no segment that leads elsewhere below the root it starts at" $ do
+        let segment = QC.elements [".", "..", "a", "b.git", ""]
+            relative = (<>) <$> QC.elements ["./", "../"] <*> (BS.intercalate "/" <$> QC.listOf segment)
+            base = (<>) <$> QC.elements ["https://h/", "file:///", "/", "C:/", "ssh://git@h/"] <*> (BS.intercalate "/" <$> QC.listOf (QC.elements ["x", "y", "z.git"]))
+        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+          QC.forAll ((,) <$> base <*> relative) $ \(from, url) -> case Submodule.submoduleUrl (Just from) url of
+            Nothing -> QC.property True
+            Just followed -> QC.counterexample (show followed) (not (any (`elem` [".", ".."]) (BS8.split '/' followed)))
+        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTest "a submodule's URL is followed from its repository's where it is relative, and stands as it is where it is not" $
+        assertEqual
+          "URLs"
+          [ Just "https://h/org/sub",
+            Just "https://h/org/super/sub",
+            Just "https://h/sub",
+            Just "https://sub",
+            Nothing,
+            Just "git@h:org/sub",
+            Just "/srv/sub/",
+            Nothing,
+            Just "C:/src/sub",
+            Nothing,
+            Just "//server/sub",
+            Nothing,
+            Just "file:///srv/sub",
+            Nothing,
+            Just "../../sub",
+            Just "https://h/org/sub",
+            Just "ssh://h/sub",
+            Just "/srv/sub",
+            Nothing,
+            Nothing
+          ]
+          [ Submodule.submoduleUrl (Just base) url
+          | (base, url) <-
+              [ ("https://h/org/super", "../sub"),
+                ("https://h/org/super", "./sub"),
+                ("https://h/org/super/", "../../sub"),
+                ("https://h/org/super", "../../../sub"),
+                ("https://h/org/super", "../../../../sub"),
+                ("git@h:org/super", "../sub"),
+                ("/srv/super", ".././sub//"),
+                ("/srv/super", "../../../sub"),
+                ("C:/src/super", "../sub"),
+                ("C:/src/super", "../../../sub"),
+                ("//server/super", "../sub"),
+                ("//server/super", "../../sub"),
+                ("file:///srv/super.git", "../sub"),
+                ("file:///srv/super.git", "../../../sub"),
+                ("super", "../../../sub"),
+                ("https://h/org/super", "..\\sub"),
+                ("https://h/org/super", "ssh://h/sub"),
+                ("https://h/org/super", "/srv/sub"),
+                ("https://h/org/super", "sub"),
+                ("https://h/org/super", "")
+              ]
+          ]
+    ]
 
 -- | The rules a work tree's status and read follow, from what git lists
 -- of its index, its HEAD, its settings and its attributes: each held

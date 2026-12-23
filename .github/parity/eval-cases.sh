@@ -3474,6 +3474,52 @@ git -C "$fixture/torn" read-tree -m HEAD~2 HEAD HEAD~1
 mkdir "$fixture/torn/sub"
 printf 'inside\n' >"$fixture/torn/sub/inside"
 withNovaStore check "fetchGit takes a submodule a merge left unresolved for a change, and reads what the disk holds there" "($listTree) (builtins.fetchGit \"$fixture/torn\")"
+# A commit fetched with its submodules, held to its NAR hash: the tree each
+# relative URL leads to, from the repository's path while it has no remote
+# and from its origin once it has one, a submodule's own submodule, one
+# whose settings tell git to update none, and a commit .gitmodules does not
+# name, which is an empty directory.
+recordSubmodules() {
+  local dir=$1 commit
+  shift
+  git -C "$dir" add -- .gitmodules
+  for commit in "$@"; do
+    git -C "$dir" update-index --add --cacheinfo "160000,$commit"
+  done
+  git -C "$dir" -c user.name=parity -c user.email=parity@localhost commit --quiet -m submodules
+}
+for place in parts elsewhere; do
+  git init --quiet "$fixture/$place/inner"
+  printf 'inner of %s\n' "$place" >"$fixture/$place/inner/i"
+  commitAll "$fixture/$place/inner"
+  git init --quiet "$fixture/$place/sub"
+  printf 'sub of %s\n' "$place" >"$fixture/$place/sub/s"
+  commitAll "$fixture/$place/sub"
+  printf '[submodule "inner"]\n\tpath = in/ner\n\turl = ../inner\n' >"$fixture/$place/sub/.gitmodules"
+  recordSubmodules "$fixture/$place/sub" "$(git -C "$fixture/$place/inner" rev-parse HEAD),in/ner"
+done
+git init --quiet "$fixture/parts/super"
+printf 'super\n' >"$fixture/parts/super/a"
+commitAll "$fixture/parts/super"
+printf '[submodule "sub"]\n\tpath = sub\n\turl = ../sub\n\tupdate = none\n' >"$fixture/parts/super/.gitmodules"
+subRev=$(git -C "$fixture/parts/sub" rev-parse HEAD)
+recordSubmodules "$fixture/parts/super" "$subRev,sub" "$subRev,unnamed"
+withSubmodules() {
+  printf 'let r = builtins.fetchGit { url = "%s"; rev = "%s"; submodules = true; }; in builtins.toJSON [ r.rev r.narHash r.submodules ]' "$1" "$(git -C "$1" rev-parse HEAD)"
+}
+withNovaStore check "fetchGit fetches a commit's submodules by URLs relative to its path" "$(withSubmodules "$fixture/parts/super")"
+git -C "$fixture/parts/super" remote add origin "$fixture/elsewhere/super"
+recordSubmodules "$fixture/parts/super" "$(git -C "$fixture/elsewhere/sub" rev-parse HEAD),sub"
+withNovaStore check "fetchGit fetches a commit's submodules by URLs relative to its origin" "$(withSubmodules "$fixture/parts/super")"
+printf '[include]\n\tpath = other\n[submodule "sub"]\n\tpath = sub\n\turl = ../sub\n' >"$fixture/parts/super/.gitmodules"
+recordSubmodules "$fixture/parts/super"
+withNovaStore check "fetchGit fetches the submodules of a .gitmodules that includes a file by a relative path" "$(withSubmodules "$fixture/parts/super")"
+printf '\357\273\277[submodule "sub"]\n\tpath = sub\n\turl = ../sub\n' >"$fixture/parts/super/.gitmodules"
+recordSubmodules "$fixture/parts/super"
+withNovaStore check "fetchGit fetches the submodules of a .gitmodules that starts with a byte order mark" "$(withSubmodules "$fixture/parts/super")"
+printf '[submodule "sub"]\n\tpath = sub\n' >"$fixture/parts/super/.gitmodules"
+recordSubmodules "$fixture/parts/super"
+withNovaStore refused "fetchGit refuses a submodule with no URL" "$(withSubmodules "$fixture/parts/super")"
 echo
 
 echo "== what fetchTarball refuses of its URL =="

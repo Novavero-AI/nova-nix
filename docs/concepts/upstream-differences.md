@@ -413,13 +413,18 @@ nova-nix holds git to the transports a fetch may use, as it does for
 every fetch, with settings it passes to the fetch and to `git ls-remote`.
 Upstream passes none and leaves the transports to git's defaults.
 
-With `submodules = true`, nova-nix has git fetch the submodules, where upstream
-reads them with its git library. So two programs your own git configuration
-names can still run there, and upstream runs neither:
+With `submodules = true`, nova-nix fetches some submodules upstream refuses:
 
-- a hook that a conditional include defines for the submodule's repository alone
-- `uploadpack.packObjectsHook`, where the submodule comes from a repository on
-  this machine
+- one whose URL is relative, in a repository fetched from a `file:` URL, as a
+  bare repository on this machine is, or whose default remote has one. Upstream
+  makes a URL of it that it then cannot read
+- one whose URL is relative, in a repository whose branch tracks another branch
+  of its own. nova-nix starts from `origin`, or from the repository's path
+- the first of two given one path, when it cannot be fetched. nova-nix fetches
+  the second alone, the one both take
+
+An `include` in a commit's `.gitmodules`, which could name a file on this
+machine, is not read, where upstream reads it.
 
 ### What nova-nix does not implement
 

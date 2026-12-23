@@ -21,6 +21,7 @@ module Nix.Fetch.WorkTree
     indexEntries,
     TreeEntry (..),
     treeEntries,
+    configEntries,
     WorkTreeSettings (..),
     workTreeSettings,
     pathAttributes,
@@ -178,9 +179,7 @@ workTreeSettings listed = do
         wsSymlinks = symlinks
       }
   where
-    values = Map.fromList (map keyValue (records listed))
-    keyValue record = case BS.break (== newline) record of
-      (key, rest) -> (BS8.map toLower key, BS.stripPrefix "\n" rest)
+    values = Map.fromList [(BS8.map toLower key, value) | (key, value) <- configEntries listed]
     boolean key = maybe (Right True) (refusedUnless key configBool) (Map.lookup key values)
     readAutoCrlf key value
       | lowered value == Just "input" = Right AutoCrlfInput
@@ -197,6 +196,11 @@ workTreeSettings listed = do
     eolReadable value = case lowered value of
       Just word -> word `elem` ["lf", "crlf", "native"] || configBool (Just word) == Just False
       Nothing -> False
+
+-- | The keys and values @git config -z@ lists, in the order it lists them:
+-- each key, then a newline and its value where it has one, ended by a NUL.
+configEntries :: ByteString -> [(ByteString, Maybe ByteString)]
+configEntries = map (fmap (BS.stripPrefix "\n") . BS.break (== newline)) . records
 
 -- | A value git's configuration gives as a Boolean, read as git and
 -- upstream's git library both read one: a key with no value is true, as
