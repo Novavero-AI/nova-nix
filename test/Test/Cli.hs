@@ -2021,13 +2021,13 @@ testImportFromDerivationCLI = withTestShell $ \shell -> do
             runTest "--no-allow-import-from-derivation refuses an import from a derivation whose output is valid, in upstream's words" $
               if flagOffCode == ExitFailure 1 && maybe False refusesImport (lastLineOf flagOffErr) then Pass else Fail (outcome flagOffRun),
             runTest "allow-import-from-derivation = false in NIX_CONFIG refuses an import from a derivation before anything is built" $
-              if configOffCode == ExitFailure 1 && maybe False refusesImport (lastLineOf configOffErr) && not ("[build]" `isInfixOf` configOffErr)
+              if configOffCode == ExitFailure 1 && maybe False refusesImport (lastLineOf configOffErr) && not ("building '" `isInfixOf` configOffErr)
                 then Pass
                 else Fail (outcome configOffRun),
             -- The warning comes before the build (realiseContext in
             -- primops.cc at 2.34.9), so it precedes the build's own lines.
             runTest "trace-import-from-derivation in NIX_CONFIG warns of the import, naming its output, before the build" $
-              case break ("[build]  ifd-made" `isInfixOf`) (lines tracedErr) of
+              case break (\line -> "building '/nix/store/" `isPrefixOf` line && "-ifd-made.drv'..." `isSuffixOf` line) (lines (filter (/= '\r') tracedErr)) of
                 (before, _ : _)
                   | traced == Just "keptbuiltdata",
                     any (\line -> "warning: built '/nix/store/" `isPrefixOf` line && "-ifd-made.drv^out' during evaluation due to an import from derivation" `isSuffixOf` line) before ->
@@ -2369,7 +2369,7 @@ testCheckCLI = withTestShell $ \shell -> do
           [ runTest "a check that passes exits 0 and prints the path the build printed" $
               case (printed sameOut, sameCode) of
                 (Just path, ExitSuccess)
-                  | printed sameCheckedOut == Just path && "[check]" `T.isInfixOf` T.pack sameErr -> Pass
+                  | printed sameCheckedOut == Just path && any (\line -> "checking outputs of '/nix/store/" `isPrefixOf` line && ".drv'..." `isSuffixOf` line) (stderrLines sameErr) -> Pass
                 _ -> Fail ("build: " <> outcome sameBuilt <> "; check: " <> outcome sameChecked),
             -- Upstream lays the hint's lines under its first line,
             -- indented as wide as @error: @, and the hint's second line
@@ -4601,7 +4601,7 @@ testTrustCLI = do
         assertEqual
           ("exited " <> T.pack (show mismatchCode) <> ": " <> T.pack mismatchErr)
           (ExitFailure 102, True)
-          (mismatchCode, "trust: " `isPrefixOf` mismatchErr && "hash mismatch in fixed-output derivation '" `isInfixOf` mismatchErr),
+          (mismatchCode, any ("trust: hash mismatch in fixed-output derivation '" `isPrefixOf`) (lines mismatchErr)),
       runTest "trust asks the caches for each input no builtin fetches before it reports one as not read" $
         assertEqual "requests" (sort asked) (sort (nub (filter (`elem` asked) seen))),
       -- Each input is a run of its own, and the command is one scope.

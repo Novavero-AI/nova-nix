@@ -7,9 +7,9 @@
 -- has a level, and a build, a substitution or a copy is an activity
 -- ('withActivity'), so a daemon can pass each on to its client as
 -- upstream's daemon passes on its logger's calls.  'handleLogger'
--- writes them to a handle, a message, a build line or the line a copy
--- starts with filtered for the terminal as upstream's default logger
--- filters one ('filterLogLine').
+-- writes them to a handle, a message, a build line or the line a build, a
+-- check or a copy starts with filtered for the terminal as upstream's
+-- default logger filters one ('filterLogLine').
 -- A message upstream's logger lays out under a lead, as an error is, is
 -- laid out here the same way ('indentedUnder').
 module Nix.Logger
@@ -30,8 +30,10 @@ module Nix.Logger
     ActivityStart (..),
     Started (..),
     withActivity,
+    withBuildActivity,
     startLine,
-    copyingText,
+    activityText,
+    checkingVerb,
     localStoreUrl,
 
     -- * Terminal filter
@@ -51,7 +53,9 @@ module Nix.Logger
   )
 where
 
+import Control.Concurrent.MVar (modifyMVarMasked_, newMVar, readMVar)
 import Control.Exception (IOException, bracket, catch)
+import Control.Monad ((>=>))
 import Data.Bits (shiftL, (.&.), (.|.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
@@ -92,6 +96,11 @@ data Logger = Logger
     -- deliver rather than throw, since a build is not to fail over its
     -- log.
     logBuildLine :: !(BS.ByteString -> IO ()),
+    -- | That the builder this logger's lines are of runs, once its process
+    -- has started and its sandbox, if it has one, is set up: what the
+    -- activity of a build waits for ('withBuildActivity').  It is told
+    -- before any of the builder's lines, and may be told more than once.
+    logBuilderRuns :: !(IO ()),
     -- | Start an activity ('withActivity'): what is reported within it
     -- goes as the t'Started' it gives says.
     logActivity :: !(ActivityStart -> IO Started)
@@ -175,6 +184,7 @@ plainLogger message line =
       logErrorInfo = message,
       logBuildDisplay = PrintsBuildLog,
       logBuildLine = line,
+      logBuilderRuns = pure (),
       logActivity = activity
     }
   where
@@ -204,8 +214,9 @@ handleLogger escapes handle = (plainLogger (const write) write) {logActivity = a
 
 -- | What an activity is.
 data ActivityStart
-  = -- | A derivation's build.
-    Building !StorePath
+  = -- | A derivation's build, and the machine a daemon said it is on, where
+    -- it is on another.
+    Building !StorePath !(Maybe Text)
   | -- | A derivation built again, its outputs compared with those the
     -- store holds.
     Checking !StorePath
@@ -213,7 +224,7 @@ data ActivityStart
     Substituting !StorePath !Text
   | -- | A path copied from the store at one URL into the store at
     -- another, as a substitution copies one from its cache into this
-    -- store ('localStoreUrl'), said as 'copyingText' says it.
+    -- store ('localStoreUrl'), said as 'activityText' says it.
     Copying !StorePath !Text !Text
   deriving (Eq, Show)
 
@@ -226,18 +237,47 @@ withActivity logger start action =
   bracket (logActivity logger start) startedStop $ \started ->
     action logger {logBuildLine = startedLine started, logActivity = startedActivity started}
 
--- | The line upstream's default logger writes as an activity starts, for
--- the activities the command line writes one for: a copy's text with an
--- ellipsis after it, the path spelled under the logical store
--- directory.  A substitution has no text.  A build's and a check's text
--- is not written, as the realisation says once each has ended how it
--- ended instead ("Nix.Builder").
+-- | 'withActivity' for a build, whose activity starts only once its builder
+-- runs ('logBuilderRuns'), however often that is told of, and never does
+-- where the build ends first.  What is reported before then is reported
+-- through the logger given.
+withBuildActivity :: Logger -> ActivityStart -> (Logger -> IO a) -> IO a
+withBuildActivity logger start action =
+  bracket (newMVar Nothing) (readMVar >=> traverse_ startedStop) $ \begun -> do
+    let reporting before running = readMVar begun >>= maybe before running
+    action
+      logger
+        { logBuilderRuns = modifyMVarMasked_ begun (maybe (Just <$> logActivity logger start) (pure . Just)),
+          logBuildLine = \line -> reporting (logBuildLine logger line) (`startedLine` line),
+          logActivity = \part -> reporting (logActivity logger part) (`startedActivity` part)
+        }
+
+-- | The line the command line writes as an activity starts, as upstream's
+-- default logger does: the activity's text ('activityText') with an
+-- ellipsis after it, its paths spelled under the logical store directory.
 startLine :: ActivityStart -> Maybe BS.ByteString
-startLine start = case start of
-  Copying path from to -> Just (copyingText defaultStoreDir path from to <> activityEllipsis)
+startLine = fmap (<> activityEllipsis) . activityText defaultStoreDir
+
+-- | What an activity says it is, as upstream words it, its paths spelled
+-- under the store directory given.  A substitution says nothing, as the
+-- copy it makes says where the path comes from.
+activityText :: StoreDir -> ActivityStart -> Maybe BS.ByteString
+activityText storeDir start = case start of
+  Building drv machine -> Just (naming buildingVerb drv <> maybe BS.empty (\name -> " on '" <> TE.encodeUtf8 name <> "'") machine)
+  Checking drv -> Just (naming checkingVerb drv)
   Substituting _ _ -> Nothing
-  Building _ -> Nothing
-  Checking _ -> Nothing
+  Copying path from to -> Just (copyingText storeDir path from to)
+  where
+    naming verb drv = verb <> TE.encodeUtf8 (storePathToText storeDir drv) <> "'"
+
+-- | What a build's text says before the derivation it names.
+buildingVerb :: BS.ByteString
+buildingVerb = "building '"
+
+-- | What a check's text says before the derivation it names, which tells one
+-- from a build, an activity of the same type.
+checkingVerb :: BS.ByteString
+checkingVerb = "checking outputs of '"
 
 -- | What upstream's logger writes after an activity's text as it starts.
 activityEllipsis :: BS.ByteString

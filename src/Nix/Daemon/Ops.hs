@@ -86,7 +86,7 @@ import qualified Data.ByteString.Char8 as BS8
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -142,7 +142,7 @@ import Nix.Daemon.Protocol
   )
 import Nix.Daemon.Wire (Decoder, getBool, getBytes, getList, getWord32, getWord64, malformed, putBool, putBytes, putNum)
 import Nix.Host (Host (..))
-import Nix.Logger (ActivityStart (..), Level (..), copyingText, indentedUnder)
+import Nix.Logger (ActivityStart (..), Level (..), activityText, checkingVerb, indentedUnder)
 import Nix.Store.Path (StoreDir, StorePath, parseStorePath, storePathToText)
 #if defined(mingw32_HOST_OS)
 import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes)
@@ -1017,34 +1017,28 @@ logVerbosity = \case
 -- | The activity upstream's daemon sends its client for one of the
 -- store's, by its number and the number of the activity it is part of: a
 -- build or a check as upstream's derivation goal starts one, at the info
--- level, naming the derivation, no machine and round 1 of 1; a
--- substitution as its substitution goal starts one, at the error level
--- with no text, naming the path and the cache; and a copy as upstream's
--- copy of a path between stores starts one, at the info level, saying
--- what 'copyingText' says and naming the path and the two stores.
+-- level, naming the derivation, the machine it is on if it is on another,
+-- and round 1 of 1; a substitution as its substitution goal starts one, at
+-- the error level, naming the path and the cache; and a copy as upstream's
+-- copy of a path between stores starts one, at the info level, naming the
+-- path and the two stores.  Each says what 'activityText' gives.
 storeActivity :: StoreDir -> ActivityId -> ActivityId -> ActivityStart -> Activity
-storeActivity storeDir number parent = \case
-  Building drv -> derivationActivity buildingVerb drv
-  Checking drv -> derivationActivity checkingVerb drv
-  Substituting path cache -> Activity number errorVerbosity actSubstitute BS.empty [FieldString (spelled path), FieldString (TE.encodeUtf8 cache)] parent
-  Copying path from to -> Activity number (logVerbosity LevelInfo) actCopyPath (copyingText storeDir path from to) [FieldString (spelled path), FieldString (TE.encodeUtf8 from), FieldString (TE.encodeUtf8 to)] parent
+storeActivity storeDir number parent start = case start of
+  Building drv machine -> derivationActivity drv (maybe BS.empty TE.encodeUtf8 machine)
+  Checking drv -> derivationActivity drv BS.empty
+  Substituting path cache -> activity errorVerbosity actSubstitute [FieldString (spelled path), FieldString (TE.encodeUtf8 cache)]
+  Copying path from to -> activity (logVerbosity LevelInfo) actCopyPath [FieldString (spelled path), FieldString (TE.encodeUtf8 from), FieldString (TE.encodeUtf8 to)]
   where
     spelled = TE.encodeUtf8 . storePathToText storeDir
-    derivationActivity verb drv =
-      Activity number (logVerbosity LevelInfo) actBuild (verb <> spelled drv <> "'") [FieldString (spelled drv), FieldString BS.empty, FieldInt 1, FieldInt 1] parent
-
--- | What a build's text says before the derivation it names, and what a
--- check's does.
-buildingVerb, checkingVerb :: ByteString
-buildingVerb = "building '"
-checkingVerb = "checking outputs of '"
+    activity verbosity kind fields = Activity number verbosity kind (fromMaybe BS.empty (activityText storeDir start)) fields parent
+    derivationActivity drv machine = activity (logVerbosity LevelInfo) actBuild [FieldString (spelled drv), FieldString machine, FieldInt 1, FieldInt 1]
 
 -- | The store's activity an activity a daemon started is, if it is one:
 -- what 'storeActivity' makes, and what upstream's daemon sends of the same
 -- work.  A build is an activity of the build type whose first field names
 -- the derivation, a check when its text says it checks outputs and a build
--- otherwise, so a build on a machine, which says where in its text and
--- fields, and a repair, whose text says it repairs, read as builds.  A
+-- otherwise, with the machine its second field names, so a repair, whose
+-- text says it repairs, reads as a build.  A
 -- substitution is an activity of the substitution type whose first two
 -- fields name the path and the cache, and a copy one of the copy type
 -- whose first three name the path, the store it comes from and the one it
@@ -1053,7 +1047,7 @@ checkingVerb = "checking outputs of '"
 activityStart :: StoreDir -> Activity -> Maybe ActivityStart
 activityStart storeDir activity = case actFields activity of
   FieldString named : rest
-    | actType activity == actBuild -> derivationStart <$> path named
+    | actType activity == actBuild -> derivationStart (machineIn rest) <$> path named
     | actType activity == actSubstitute,
       FieldString cache : _ <- rest ->
         Substituting <$> path named <*> utf8 cache
@@ -1064,9 +1058,13 @@ activityStart storeDir activity = case actFields activity of
   where
     path = either (const Nothing) (parseStorePath storeDir) . TE.decodeUtf8'
     utf8 = either (const Nothing) Just . TE.decodeUtf8'
-    derivationStart
+    derivationStart machine
       | checkingVerb `BS.isPrefixOf` actText activity = Checking
-      | otherwise = Building
+      | otherwise = (`Building` machine)
+    -- The machine is empty for a build on the daemon's own.
+    machineIn = \case
+      FieldString machine : _ | not (BS.null machine) -> utf8 machine
+      _ -> Nothing
 
 -- | What the store is given for an operation's work: where it reports, the
 -- connection's settings, and who the client is to the daemon.  The report

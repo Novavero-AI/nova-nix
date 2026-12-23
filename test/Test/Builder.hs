@@ -154,7 +154,7 @@ import Data.Either (fromRight, isLeft, isRight)
 import Data.Foldable (for_, toList, traverse_)
 import Data.Functor.Identity (Identity (..))
 import qualified Data.Graph as Graph
-import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int32, Int64)
 import Data.List (find, inits, isPrefixOf, mapAccumL, nub, partition, sort, sortOn, stripPrefix)
 import Data.List.NonEmpty (NonEmpty (..))
@@ -387,6 +387,7 @@ import Nix.Logger
     logWarningInfo,
     plainLogger,
     withActivity,
+    withBuildActivity,
   )
 import qualified Nix.Profile.Generation as Gen
 import qualified Nix.Profile.Manifest as Manifest
@@ -4742,13 +4743,16 @@ testLinuxSandboxBody helper busybox = do
                     `andThen` assertEqual "requests from the private build" [] beforeFixed
                     `andThen` assertEqual "fixed build" (BuildSuccess fixedPath) fixed
                     `andThen` assertEqual "requests from the fixed build" ["/fixed"] afterFixed,
-          runTestM "a setup step that fails is reported in upstream's words, and no chroot is left" $
+          runTestM "a setup step that fails is reported in upstream's words, with no activity started, and no chroot is left" $
             withSandboxStore $ \store -> do
+              (logger, said) <- sayingLogger
               let missing = sandbox {Sandbox.scPaths = Sandbox.scPaths sandbox ++ [Sandbox.SandboxPath "/missing" "/nonexistent-nova-nix-test" Sandbox.RequiredPath]}
-              result <- buildDerivation ((configFor store) {bcSandbox = missing}) store (drvFor '9' "echo ran > $out") testDrvPath
+              result <- buildDerivation ((configFor store) {bcSandbox = missing}) store {stLogger = logger} (drvFor '9' "echo ran > $out") testDrvPath
+              started <- (\reports -> [start | SaidStart _ start <- reports]) <$> said
               left <- Dir.doesPathExist (Spawn.chrootDirFor (buildDirFor (stDir store) (outputAt '9')))
               pure $
                 assertEqual "result" (failedText "while setting up the build environment: getting attributes of path '/nonexistent-nova-nix-test': No such file or directory" 1) result
+                  `andThen` assertEqual "activities" [] started
                   `andThen` assertEqual "chroot left" False left,
           -- The output's letter is this test's alone: the group shares a store, and a
           -- derivation whose outputs are all valid in it is adopted without running
@@ -6094,9 +6098,47 @@ testBuildLogIO = withTestShell $ \shell -> do
           BuildSuccess _ ->
             assertEqual
               "the build's reports, its messages aside"
-              [ReportedStart (Building testDrvPath), ReportedLine "one", ReportedLine "two", ReportedLine "three", ReportedStop]
+              [ReportedStart (Building testDrvPath Nothing), ReportedLine "one", ReportedLine "two", ReportedLine "three", ReportedStop]
               [report | report <- reported, not (isMessage report)]
           BuildFailure msg code -> Fail ("build failed (exit " <> T.pack (show code) <> "): " <> bytesText msg),
+      -- Upstream starts a build's activity once its builder runs, which none
+      -- does for a system this machine cannot build for, or in a sandbox it
+      -- cannot make.
+      runTestM "a build refused before its builder runs is no activity of the store's logger" $ do
+        forceRemoveIfExists tmpStore
+        (logger, said) <- sayingLogger
+        let foreignDrv = nativeDrv {drvPlatform = OtherPlatform "nova-nix-no-such-system"}
+            unsandboxable config = config {bcSandbox = (bcSandbox config) {Sandbox.scMode = Sandbox.SandboxEnabled, Sandbox.scFallback = Sandbox.RefuseUnsandboxed, Sandbox.scHelper = Nothing}}
+            refusals store =
+              traverse
+                (\(config, drv) -> buildDerivation config store drv testDrvPath)
+                [(defaultBuildConfig (stDir store), foreignDrv), (unsandboxable (defaultBuildConfig (stDir store)), nativeDrv)]
+        results <- bracket (openStore logger (StoreDir tmpStore)) closeStore refusals `finally` forceRemoveIfExists tmpStore
+        messages <- said
+        let failed = \case
+              BuildFailure _ _ -> True
+              BuildSuccess _ -> False
+            started = [start | SaidStart _ start <- messages]
+        pure (assertEqual "refused" [True, True] (map failed results) `andThen` assertEqual "activities" [] started),
+      runTestM "a build's activity starts once its builder runs, however often that is told of, holds what is reported from then on, and never starts where none runs" $ do
+        (logger, said) <- sayingLogger
+        lines_ <- newIORef []
+        let listening = logger {logBuildLine = \line -> modifyIORef' lines_ (line :)}
+        withBuildActivity listening (Building testDrvPath Nothing) $ \building -> do
+          logBuildLine building "before"
+          withActivity building (Checking testDrvPath) (const (pure ()))
+          logBuilderRuns building
+          logBuilderRuns building
+          logBuildLine building "within"
+          withActivity building (Checking testDrvPath) (const (pure ()))
+        withBuildActivity listening (Building testDrvPath Nothing) (`logMessage` "refused")
+        reports <- said
+        outside <- readIORef lines_
+        let build = Building testDrvPath Nothing
+            check = Checking testDrvPath
+        pure $
+          assertEqual "reports" [SaidStart Nothing check, SaidStop check, SaidStart Nothing build, SaidStart (Just build) check, SaidStop check, SaidStop build, SaidMessage LevelInfo "refused"] reports
+            `andThen` assertEqual "lines outside the activity" ["before"] outside,
       runTestM "a handle's logger writes a warning after upstream's prefix and a message as it is" $ do
         (messagesFile, messagesHandle) <- openTempFile tmpBase "nova-nix-test-logger"
         let logger = handleLogger DropEscapes messagesHandle
@@ -6108,14 +6150,17 @@ testBuildLogIO = withTestShell $ \shell -> do
       -- Upstream's logger writes an activity's text with an ellipsis as it
       -- starts, a copy's naming the store that is not a local store or a
       -- daemon named by its scheme alone.
-      runTestM "a handle's logger writes a copy's line as it starts, in upstream's words, and nothing for a substitution's or a build's start or for any stop" $ do
+      runTestM "a handle's logger writes a line in upstream's words as a build, a check or a copy starts, and nothing for a substitution's start or for any stop" $ do
         (messagesFile, messagesHandle) <- openTempFile tmpBase "nova-nix-test-logger-copy"
         let logger = handleLogger DropEscapes messagesHandle
             copied = StorePath (T.replicate 32 "c") "copied"
             spelled = TE.encodeUtf8 (storePathToText defaultStoreDir copied)
+            derivation = TE.encodeUtf8 (storePathToText defaultStoreDir testDrvPath)
         withActivity logger (Substituting copied "https://cache.example") $ \substituting ->
           withActivity substituting (Copying copied "https://cache.example" localStoreUrl) (const (pure ()))
-        withActivity logger (Building testDrvPath) (const (pure ()))
+        withActivity logger (Building testDrvPath Nothing) (const (pure ()))
+        withActivity logger (Building testDrvPath (Just "ssh://builder")) (const (pure ()))
+        withActivity logger (Checking testDrvPath) (const (pure ()))
         withActivity logger (Copying copied "daemon" "ssh://builder") (const (pure ()))
         withActivity logger (Copying copied "ssh://a" "ssh://b") (const (pure ()))
         hClose messagesHandle
@@ -6125,6 +6170,9 @@ testBuildLogIO = withTestShell $ \shell -> do
             "written"
             ( BS8.unlines
                 [ "copying path '" <> spelled <> "' from 'https://cache.example'...",
+                  "building '" <> derivation <> "'...",
+                  "building '" <> derivation <> "' on 'ssh://builder'...",
+                  "checking outputs of '" <> derivation <> "'...",
                   "copying path '" <> spelled <> "' to 'ssh://builder'...",
                   "copying path '" <> spelled <> "' from 'ssh://a' to 'ssh://b'..."
                 ]
@@ -6421,6 +6469,12 @@ testBuildTimeoutsIO = withTestShell $ \shell -> do
               result <- buildLogged (BuildTimeouts 0 2) logger 'f' "i=0; while [ $i -lt 60 ]; do echo tick; sleep 0.1; i=$((i + 1)); done; echo built > $out"
               lines_ <- taken
               pure (assertEqual "result" (BuildSuccess (outAt 'f')) result `andThen` assertEqual "lines taken" 60 (length lines_)),
+            runTestM "nor is one while a logger holds the start of the build's activity for that long" $ do
+              (logger, _, taken) <- holdingFirst 0
+              let holdingStart = logger {logActivity = \start -> threadDelay (4 * 1000000) *> logActivity logger start}
+              result <- buildLogged (BuildTimeouts 0 2) holdingStart 'k' "i=0; while [ $i -lt 60 ]; do echo tick; sleep 0.1; i=$((i + 1)); done; echo built > $out"
+              lines_ <- taken
+              pure (assertEqual "result" (BuildSuccess (outAt 'k')) result `andThen` assertEqual "lines taken" 60 (length lines_)),
             runTestM "a builder that runs past timeout while a logger holds a line is stopped for its run, and the line is taken whole" $ do
               (logger, _, taken) <- holdingFirst (5 * 1000000)
               result <- buildLogged (BuildTimeouts 3 2) logger 'g' ("echo first; " <> writing)
@@ -8967,17 +9021,21 @@ testBuilderAdmissionIO = do
   -- The output is not valid when the build asks, and the test makes it so
   -- once the build is waiting for the lock the test holds.
   adopted <-
-    inFreshStore "a refused build whose outputs became valid while it waited for their locks succeeds, with no activity started" $ \store -> do
-      reports <- newIORef []
-      waiting <- newEmptyMVar
-      held <- acquirePathLock testLogger (stDir store) outSP
-      (announced, result) <- withAsync (building (recording store reports (\_ -> void (tryPutMVar waiting ()))) (derivationWith "/bin/sh" [])) $ \build -> do
-        announced <- timeout processWaitMicros (takeMVar waiting)
-        makeValid store
-        releasePathLock held
-        (,) announced <$> wait build
-      reported <- readIORef reports
-      pure (assertEqual "the build waited for the lock" (Just ()) announced `andThen` assertEqual "result" (Right ()) result `andThen` assertEqual "activities" [] (activities reported))
+    traverse
+      ( \(kind, admission) ->
+          inFreshStore (kind <> " build whose outputs became valid while it waited for their locks succeeds, with no activity started") $ \store -> do
+            reports <- newIORef []
+            waiting <- newEmptyMVar
+            held <- acquirePathLock testLogger (stDir store) outSP
+            (announced, result) <- withAsync (buildingUnder admission (recording store reports (\_ -> void (tryPutMVar waiting ()))) (derivationWith "/bin/sh" [])) $ \build -> do
+              announced <- timeout processWaitMicros (takeMVar waiting)
+              makeValid store
+              releasePathLock held
+              (,) announced <$> wait build
+            reported <- readIORef reports
+            pure (assertEqual "the build waited for the lock" (Just ()) announced `andThen` assertEqual "result" (Right ()) result `andThen` assertEqual "activities" [] (activities reported))
+      )
+      [("a refused", BuildersRefused refusal), ("an admitted", BuildersAdmitted)]
   alreadyValid <-
     inFreshStore "a refused build whose outputs are valid succeeds, with no activity started" $ \store -> do
       reports <- newIORef []
@@ -8995,7 +9053,7 @@ testBuilderAdmissionIO = do
       outcome <- timeout processWaitMicros (checking (recording store reports (const (pure ()))) (derivationWith "/bin/sh" [])) `finally` releasePathLock held
       reported <- readIORef reports
       pure (assertEqual "answered while the output's lock was held" (Just refusedAs) outcome `andThen` assertEqual "activities" [] (activities reported))
-  pure (classified <> concat refusedBuilds <> adopted <> alreadyValid <> refusedCheck)
+  pure (classified <> concat refusedBuilds <> concat adopted <> alreadyValid <> refusedCheck)
   where
     outSP = StorePath (T.replicate 31 "b" <> "f") "admission"
     refusal = BuilderRefusal "why" "what to do"
@@ -9004,9 +9062,9 @@ testBuilderAdmissionIO = do
     derivationWith builder attrs = (mkTestBuildDrv "sh" outSP "") {drvBuilder = builder, drvEnv = Map.fromList attrs}
     -- The realisation's effects over a store, whose locks a build takes in
     -- its own directory.
-    refusing store = underAt (stDir store) (BuildersRefused refusal)
-    building store drv = let config = refusing store in runRealising config (Realise.reBuild (realiseEffects config store) drv testDrvPath Set.empty)
-    checking store drv = let config = refusing store in runRealising config (Realise.reCheck (realiseEffects config store) drv testDrvPath (DerivationOutput "out" outSP "" "" :| []))
+    building = buildingUnder (BuildersRefused refusal)
+    buildingUnder admission store drv = let config = underAt (stDir store) admission in runRealising config (Realise.reBuild (realiseEffects config store) drv testDrvPath Set.empty)
+    checking store drv = let config = underAt (stDir store) (BuildersRefused refusal) in runRealising config (Realise.reCheck (realiseEffects config store) drv testDrvPath (DerivationOutput "out" outSP "" "" :| []))
     refusedAs = Left (Realise.BuilderStopped Realise.InputRejectedFault (TE.encodeUtf8 (Realise.refusedBuildMessage testDrvPath "why" "what to do")))
     -- A test over a store of its own, as one test.
     inFreshStore name body = withTempStore (\store -> pure <$> runTestM name (body store))
@@ -11983,14 +12041,13 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
               SaidError LevelWarn ("warning: file 'nar/dep.nar' does not exist in binary cache '" <> base <> "'"),
           -- Upstream says nothing once a substitution succeeds, so the
           -- copies of a derivation's outputs say no more than where each
-          -- comes from, and the realisation then says the derivation was
-          -- substituted, in its own status line.
-          runTestM "a derivation whose outputs a cache supplies says where each output is copied from, and then its status line" $ do
+          -- comes from.
+          runTestM "a derivation whose outputs a cache supplies says where each output is copied from, and nothing more" $ do
             ((result, held), said, bases) <- substitutedSaying "realised-quietly" key [const . bothOutputs] builtMulti
             pure $
               assertEqual
                 "result, what out and dev hold, and what was said"
-                ((BuildSuccess multiOut, [Just "multi\n", Just "multi-dev\n"]), sortOn show (SaidMessage LevelInfo "  [subst]  multi" : concat [attemptAt path base | base <- bases, path <- [multiOut, multiDev]]))
+                ((BuildSuccess multiOut, [Just "multi\n", Just "multi-dev\n"]), sortOn show (concat [attemptAt path base | base <- bases, path <- [multiOut, multiDev]]))
                 ((result, held), sortOn show said),
           runTestM "a closure of four paths requests each narinfo once" $ do
             ((outcome, paths), seen) <- substitutedFrom "narinfo-once" key [const . links] (substitutedClosure (take 1 chain) chain)

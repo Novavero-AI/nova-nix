@@ -186,12 +186,15 @@ substitute_into() {
   # shellcheck disable=SC2086
   $MEASURE_PREFIX "$NOVA_NIX_BIN" build "$SCRIPT_DIR/$fixture" --store "$store" --no-out-link \
     --substituter "$LOOP_URL" --trusted-key "$PUB_KEY" \
-    2> "$stderr_log" | tail -n 1
-  grep -Fq '[subst]' "$stderr_log" || {
+    2> "$stderr_log" | tail -n 1 || {
     cat "$stderr_log" >&2
     fail "$fixture did not substitute"
   }
-  ! grep -Fq '[build]' "$stderr_log" || {
+  grep -q "^copying path '" "$stderr_log" || {
+    cat "$stderr_log" >&2
+    fail "$fixture did not substitute"
+  }
+  ! grep -q "^building '" "$stderr_log" || {
     cat "$stderr_log" >&2
     fail "$fixture fell back to a local build"
   }
@@ -274,11 +277,11 @@ OUT_LOCAL_B=$("$NOVA_NIX_BIN" build "$SCRIPT_DIR/local.nix" --store "$STORE_B" -
   fail "local.nix failed in store B"
 }
 echo "store B path: $OUT_LOCAL_B"
-grep -Fq '[build]' "$LOCAL_LOG" || {
+grep -q "^building '" "$LOCAL_LOG" || {
   cat "$LOCAL_LOG" >&2
   fail "local.nix was not built"
 }
-! grep -Fq '[subst]' "$LOCAL_LOG" || {
+! grep -q "^copying path '" "$LOCAL_LOG" || {
   cat "$LOCAL_LOG" >&2
   fail "local.nix was substituted, and it forbids substitutes"
 }
@@ -308,8 +311,8 @@ echo "store A path: $OUT_STABLE_A"
 push_from "$STORE_A" "$LOOP_URL" zstd "$OUT_STABLE_A"
 
 # Store D holds nothing, so the check first substitutes the output and
-# then builds it again beside the substituted one: both tags are in the
-# log, and the ordinary build's is not.
+# then builds it again beside the substituted one: the log says it copied
+# the path and checked its outputs, and not that it built it.
 STABLE_LOG="$LOG_DIR/check-stable.nix.log"
 OUT_STABLE_D=$("$NOVA_NIX_BIN" build "$SCRIPT_DIR/stable.nix" --check --store "$STORE_D" --no-out-link \
   --substituter "$LOOP_URL" --trusted-key "$PUB_KEY" 2> "$STABLE_LOG" | tail -n 1) || {
@@ -317,15 +320,15 @@ OUT_STABLE_D=$("$NOVA_NIX_BIN" build "$SCRIPT_DIR/stable.nix" --check --store "$
   fail "the check of stable.nix failed in store D"
 }
 echo "store D path: $OUT_STABLE_D"
-grep -Fq '[subst]' "$STABLE_LOG" || {
+grep -q "^copying path '" "$STABLE_LOG" || {
   cat "$STABLE_LOG" >&2
   fail "stable.nix was not substituted before the check"
 }
-grep -Fq '[check]' "$STABLE_LOG" || {
+grep -q "^checking outputs of '" "$STABLE_LOG" || {
   cat "$STABLE_LOG" >&2
   fail "stable.nix was not built again and compared"
 }
-! grep -Fq '[build]' "$STABLE_LOG" || {
+! grep -q "^building '" "$STABLE_LOG" || {
   cat "$STABLE_LOG" >&2
   fail "stable.nix was built as an ordinary build, not checked"
 }

@@ -197,8 +197,7 @@ printed. On Windows the URL is `file:///D:/cache` for the directory `D:\cache`.
 Without the key, nova-nix warns `ignoring substitute for 'PATH' from 'URL', as
 it's not signed by any of the keys in 'trusted-public-keys'` and builds the
 path itself. With it, nova-nix says `copying path 'PATH' from 'URL'...` as it
-copies each path the directory holds, and a derivation whose outputs came from
-it shows as `[subst]` in the build's progress.
+copies each path the directory holds.
 
 ## Where to go next
 

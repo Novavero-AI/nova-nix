@@ -4596,10 +4596,10 @@ jobs:
             # holds the toolchain and busybox's applets, came from the cache,
             # and its applets are the symbolic links the service created.
             $helloLines = @(Get-Content -LiteralPath $helloLog)
-            $helloLines | Where-Object { $_ -match '^\s*\[[a-z]+\]' }
-            $helloBuilt = @($helloLines | Where-Object { $_ -match '^\s*\[build\]' })
-            if ($helloBuilt.Count -ne 1 -or $helloBuilt[0] -notmatch '\bhello\b') { throw "the service built $($helloBuilt.Count) derivations, not Hello alone: $($helloBuilt -join '; ')" }
-            if (@($helloLines | Where-Object { $_ -match '^\s*\[subst\]\s+stdenv-windows\b' }).Count -eq 0) { throw 'the service did not substitute the stdenv' }
+            $helloLines | Where-Object { $_ -match "^(building|copying path) '/nix/store/" }
+            $helloBuilt = @($helloLines | Where-Object { $_ -match "^building '/nix/store/" })
+            if ($helloBuilt.Count -ne 1 -or $helloBuilt[0] -notmatch "-hello\.drv'") { throw "the service built $($helloBuilt.Count) derivations, not Hello alone: $($helloBuilt -join '; ')" }
+            if (@($helloLines | Where-Object { $_ -match "^copying path '/nix/store/[0-9a-df-np-sv-z]{32}-stdenv-windows\b" }).Count -eq 0) { throw 'the service did not substitute the stdenv' }
             $tools = @(Get-ChildItem -LiteralPath $platformStore -Directory -Filter '*-stdenv-windows-tools')
             if ($tools.Count -ne 1) { throw "the store holds $($tools.Count) directories of the stdenv's tools, not the one the stdenv names" }
             $appletLink = Get-Item -LiteralPath (Join-Path $tools[0].FullName 'bin\install.exe')
@@ -4668,14 +4668,14 @@ jobs:
               if ((Get-Content -LiteralPath $buildExit).Trim() -ne '0') { throw "the build of $Expression by the standard user, which the service does not trust, exited $((Get-Content -LiteralPath $buildExit).Trim()), above" }
               Write-Host "ok    the build of $Expression through the service by a user it does not trust took $((Get-Content -LiteralPath (Join-Path $buildOut 'build.seconds')).Trim()) seconds"
               return [pscustomobject]@{
-                Built = @(Get-Content -LiteralPath (Join-Path $buildOut 'build.err') | Where-Object { $_ -match '^\s*\[build\]' })
+                Built = @(Get-Content -LiteralPath (Join-Path $buildOut 'build.err') | Where-Object { $_ -match "^building '/nix/store/" })
                 Printed = (Get-Content -LiteralPath (Join-Path $buildOut 'build.out') | Select-Object -Last 1).Trim()
               }
             }
             $reported = Invoke-UntrustedBuild 'report' $work 'build.nix'
             Assert-ContainerReport 'the build by a user the service does not trust' (Get-StorePath $reported.Printed 'user-built' $platformStore)
             $untrusted = Invoke-UntrustedBuild 'hello' $packages 'ci-hello-untrusted.nix'
-            if ($untrusted.Built.Count -ne 1 -or $untrusted.Built[0] -notmatch '\bhello\b') { throw "the service built $($untrusted.Built.Count) derivations for a user it does not trust, not Hello alone: $($untrusted.Built -join '; ')" }
+            if ($untrusted.Built.Count -ne 1 -or $untrusted.Built[0] -notmatch "-hello\.drv'") { throw "the service built $($untrusted.Built.Count) derivations for a user it does not trust, not Hello alone: $($untrusted.Built -join '; ')" }
             if ($untrusted.Printed -notmatch ('^' + [regex]::Escape($platformStore) + '\\[0-9a-df-np-sv-z]{32}-hello$') -or $untrusted.Printed -eq $helloPath) { throw "the build of Hello by a user the service does not trust printed $($untrusted.Printed), which is no hello of its own in $platformStore" }
             $untrustedGreeting = (& (Join-Path $untrusted.Printed 'bin\hello.exe') | Out-String).Trim()
             if ($untrustedGreeting -ne 'Hello, world!') { throw "hello.exe, built for a user the service does not trust, printed $untrustedGreeting" }
@@ -5488,7 +5488,7 @@ jobs:
             # status, and the refusals this step asks for end with 1.  Each
             # run's status is checked where the run is made.
             $global:LASTEXITCODE = 0
-            [pscustomobject]@{ Output = $out; Code = $code; Error = [string](Get-Content -Raw -LiteralPath $err) }
+            [pscustomobject]@{ Output = $out; Code = $code; Error = (Get-Content -Raw -LiteralPath $err) + '' }
           }
           function Assert-Run([string]$Label, $Run, [int]$Code, $Output) {
             $got = $Run.Output -join "`n"
@@ -5713,13 +5713,13 @@ jobs:
       # store's.  On Linux that output is the cache's too.  On macOS it is
       # that of Hello under another name (the comment above the job says
       # why), which nova-nix builds in the sandbox first, so that build is the
-      # one [build] line.  With sandbox-fallback off, a Linux system that
+      # one `building` line.  With sandbox-fallback off, a Linux system that
       # cannot make the sandbox fails the build rather than building without
-      # it, as macOS always does.  Each derivation's line says how it was
-      # realised.  The check finds every input in the store or the cache, so a
-      # [build] line there is a derivation the cache did not supply, and the
-      # rebuild is the one [check] line.  On macOS what the profile refuses
-      # goes to the system log, for the last step.
+      # it, as macOS always does.  The check finds every input in the store or
+      # the cache, so a `building` line there is a derivation the cache did
+      # not supply, and the rebuild is the one `checking outputs of` line.  On
+      # macOS what the profile refuses goes to the system log, for the last
+      # step.
       - name: Build Hello again in the sandbox, beside cache.nixos.org's (Linux) or its own (macOS)
         timeout-minutes: 30
         shell: bash
@@ -5758,8 +5758,8 @@ jobs:
             first="$RUNNER_TEMP/hello-first.log"
             "$RUNNER_TEMP/bin/nova-nix" build --no-out-link --expr "$expr" \
               2>&1 > /dev/null | tee "$first" >&2
-            builds=$(grep -cE '^  \[build\] ' "$first" || true)
-            named=$(grep -cE "^  \\[build\\]  $name-[0-9.]+\$" "$first" || true)
+            builds=$(grep -c "^building '/nix/store/" "$first" || true)
+            named=$(grep -cE "^building '/nix/store/[0-9a-z]{32}-$name-[0-9.]+[.]drv'" "$first" || true)
             if [ "$builds" != 1 ] || [ "$named" != 1 ]; then
               echo "::error::nova-nix printed $builds lines building derivations, $named of them building $name, where Hello's first build is the one line building $name"
               exit 1
@@ -5789,11 +5789,11 @@ jobs:
               exit 1
               ;;
           esac
-          if grep -E '^  \[build\] ' "$log"; then
+          if grep "^building '/nix/store/" "$log"; then
             echo "::error::nova-nix built the derivations above, which cache.nixos.org did not supply"
             exit 1
           fi
-          checks=$(grep -cE "^  \\[check\\]  $name-[0-9.]+\$" "$log" || true)
+          checks=$(grep -cE "^checking outputs of '/nix/store/[0-9a-z]{32}-$name-[0-9.]+[.]drv'" "$log" || true)
           if [ "$checks" != 1 ]; then
             echo "::error::nova-nix printed $checks lines checking $name, not one, so this step no longer reads its output"
             exit 1

@@ -142,7 +142,7 @@ codecProperty prop = do
 genActivityStart :: QC.Gen ActivityStart
 genActivityStart =
   QC.oneof
-    [ Building <$> genFixturePath ".drv",
+    [ Building <$> genFixturePath ".drv" <*> QC.oneof [pure Nothing, pure (Just "ssh://builder")],
       Checking <$> genFixturePath ".drv",
       Substituting <$> genFixturePath "" <*> (T.pack <$> QC.arbitrary),
       Copying <$> genFixturePath "" <*> (T.pack <$> QC.arbitrary) <*> (T.pack <$> QC.arbitrary)
@@ -2375,20 +2375,20 @@ testDaemonBuilds = withTestShell $ \shell -> do
             [ Proto.Activity (Proto.ActivityId 7) (Proto.Verbosity 3) Proto.actBuild ("building '" <> spelled builtDrvPath <> "'") [Proto.FieldString (spelled builtDrvPath), Proto.FieldString "", Proto.FieldInt 1, Proto.FieldInt 1] (Proto.ActivityId 0),
               Proto.Activity (Proto.ActivityId 8) (Proto.Verbosity 3) Proto.actBuild ("checking outputs of '" <> spelled builtDrvPath <> "'") [Proto.FieldString (spelled builtDrvPath), Proto.FieldString "", Proto.FieldInt 1, Proto.FieldInt 1] (Proto.ActivityId 0)
             ]
-            [ Ops.storeActivity defaultStoreDir (Proto.ActivityId 7) Proto.noParentActivity (Building builtDrvPath),
+            [ Ops.storeActivity defaultStoreDir (Proto.ActivityId 7) Proto.noParentActivity (Building builtDrvPath Nothing),
               Ops.storeActivity defaultStoreDir (Proto.ActivityId 8) Proto.noParentActivity (Checking builtDrvPath)
             ],
         runTestM "the activity a store starts reads back from what the daemon sends of it" $
           codecProperty $
             QC.forAll ((,) <$> genActivityStart <*> QC.arbitrary) $ \(start, number) ->
               Ops.activityStart defaultStoreDir (Ops.storeActivity defaultStoreDir (Proto.ActivityId number) Proto.noParentActivity start) QC.=== Just start,
-        runTest "an upstream daemon's build on a machine, and a repair, read as a build, and an activity of another kind, or that names nothing the store holds, reads as none" $
+        runTest "an upstream daemon's build on a machine reads as one there, and a repair as a build, and an activity of another kind, or that names nothing the store holds, reads as none" $
           let activity text fields kind = Proto.Activity (Proto.ActivityId 3) (Proto.Verbosity 3) kind text fields (Proto.ActivityId 0)
               derivationFields = [Proto.FieldString (spelled builtDrvPath), Proto.FieldString "", Proto.FieldInt 1, Proto.FieldInt 1]
               building text fields = activity text fields Proto.actBuild
               startOf = Ops.activityStart defaultStoreDir
-           in assertEqual "on a machine" (Just (Building builtDrvPath)) (startOf (building ("building '" <> spelled builtDrvPath <> "' on 'ssh://builder'") [Proto.FieldString (spelled builtDrvPath), Proto.FieldString "ssh://builder", Proto.FieldInt 1, Proto.FieldInt 1]))
-                `andThen` assertEqual "repair" (Just (Building builtDrvPath)) (startOf (building ("repairing outputs of '" <> spelled builtDrvPath <> "'") derivationFields))
+           in assertEqual "on a machine" (Just (Building builtDrvPath (Just "ssh://builder"))) (startOf (building ("building '" <> spelled builtDrvPath <> "' on 'ssh://builder'") [Proto.FieldString (spelled builtDrvPath), Proto.FieldString "ssh://builder", Proto.FieldInt 1, Proto.FieldInt 1]))
+                `andThen` assertEqual "repair" (Just (Building builtDrvPath Nothing)) (startOf (building ("repairing outputs of '" <> spelled builtDrvPath <> "'") derivationFields))
                 `andThen` assertEqual "check" (Just (Checking builtDrvPath)) (startOf (building ("checking outputs of '" <> spelled builtDrvPath <> "'") derivationFields))
                 `andThen` assertEqual "another kind" Nothing (startOf (activity "downloading" derivationFields (Proto.ActivityType 101)))
                 `andThen` assertEqual "a copy without the store it goes to" Nothing (startOf (activity "copying" [Proto.FieldString (spelled builtPath), Proto.FieldString "https://cache.example"] Proto.actCopyPath))

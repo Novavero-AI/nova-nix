@@ -64,7 +64,7 @@ testDaemonClient = do
     [ runTestM "the daemon's messages reach a logger as the local store's own calls" $ do
         (logger, events) <- eventLogger
         relay <- Client.newRelay defaultStoreDir logger
-        let building = Building fooPath
+        let building = Building fooPath Nothing
             started = Ops.storeActivity defaultStoreDir (Proto.ActivityId 7) Proto.noParentActivity building
             unknown = Proto.ActivityId 99
         mapM_
@@ -130,18 +130,18 @@ testDaemonClient = do
         (logger, events) <- eventLogger
         relay <- Client.newRelay defaultStoreDir logger
         let start number target = Proto.StderrStartActivity (Ops.storeActivity defaultStoreDir (Proto.ActivityId number) Proto.noParentActivity target)
-        mapM_ (Client.relayMessage relay) [start 1 (Building fooPath), start 2 (Checking barPath), start 1 (Building missingPath)]
+        mapM_ (Client.relayMessage relay) [start 1 (Building fooPath Nothing), start 2 (Checking barPath), start 1 (Building missingPath Nothing)]
         Client.stopOpenActivities relay
         Client.stopOpenActivities relay
         Client.relayMessage relay (Proto.StderrStopActivity (Proto.ActivityId 2))
         assertEqual
           "logged"
-          [ LoggedStart (Building fooPath),
+          [ LoggedStart (Building fooPath Nothing),
             LoggedStart (Checking barPath),
-            LoggedStart (Building missingPath),
-            LoggedStop (Building fooPath),
+            LoggedStart (Building missingPath Nothing),
+            LoggedStop (Building fooPath Nothing),
             LoggedStop (Checking barPath),
-            LoggedStop (Building missingPath)
+            LoggedStop (Building missingPath Nothing)
           ]
           <$> events,
       runTestM "an exception that arrives as the daemon's start of an activity is kept leaves the activity kept, so that it is stopped" $ do
@@ -159,7 +159,7 @@ testDaemonClient = do
                     uninterruptibleMask_ (takeMVar proceed)
                     pure (Started (\_ -> pure ()) (logActivity logger) (modifyIORef' stops (+ 1)))
                 }
-            start = Proto.StderrStartActivity (Ops.storeActivity defaultStoreDir (Proto.ActivityId 1) Proto.noParentActivity (Building fooPath))
+            start = Proto.StderrStartActivity (Ops.storeActivity defaultStoreDir (Proto.ActivityId 1) Proto.noParentActivity (Building fooPath Nothing))
         relay <- Client.newRelay defaultStoreDir logger
         reader <- async (try (Client.relayMessage relay start))
         takeMVar inLogger
@@ -658,6 +658,7 @@ eventLogger = do
             logErrorInfo = \level -> record . LoggedMessage level,
             logBuildDisplay = PrintsBuildLog,
             logBuildLine = record . LoggedBuildLine,
+            logBuilderRuns = pure (),
             logActivity = startWithin Nothing
           }
   pure (logger, reverse <$> readIORef events)

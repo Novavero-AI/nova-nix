@@ -1008,9 +1008,7 @@ data RealiseEffects s m = RealiseEffects
     -- and compare each valid output with what the store holds.  It
     -- registers nothing, and keeps nothing it built but a rebuild that
     -- differs, where the verdict says it was kept.
-    reCheck :: !(Derivation -> StorePath -> NonEmpty DerivationOutput -> m (Either FailedBuild CheckVerdict)),
-    -- | Report how a derivation was realised.
-    reReport :: !(Realised -> Derivation -> m ())
+    reCheck :: !(Derivation -> StorePath -> NonEmpty DerivationOutput -> m (Either FailedBuild CheckVerdict))
   }
 
 -- | Realise a graph from its root, or under 'BuildCheck' check the root
@@ -1119,15 +1117,14 @@ checkRoot settings effects graph (root, wanted) = case Map.lookup root (unDepGra
   where
     rootFailed failure = Left (Stopped root failure nothingRealised [])
     checkAllowed depNode allowed asked = do
-      let drv = dnDerivation depNode
-          outputs = map doPath (NE.toList asked)
+      let outputs = map doPath (NE.toList asked)
       valid <- allValid effects outputs
       if valid
         then rebuild depNode asked
         else do
           substituted <- outputsFromCaches effects allowed outputs
           case (substituted, substitutionStop (rsFallback settings) root substituted) of
-            (ClosureComplete, _) -> reReport effects Substituted drv *> rebuild depNode asked
+            (ClosureComplete, _) -> rebuild depNode asked
             (_, Just failure) -> pure (rootFailed failure)
             (_, Nothing) -> pure (rootFailed (OutputsNotValid root))
     rebuild depNode asked = do
@@ -1135,9 +1132,9 @@ checkRoot settings effects graph (root, wanted) = case Map.lookup root (unDepGra
       inputs <- realiseAll settings effects graph (withOutputs root (outputNames drv) nothingRealised) (Map.toList (dnDeps depNode))
       case inputs of
         Left stopped -> pure (Left (waitingOn depNode stopped))
-        Right _ -> runExceptT (ExceptT (sourcesRealised settings effects root drv) *> ExceptT (first buildFailure <$> reCheck effects drv root asked)) >>= either (pure . rootFailed) (checked drv)
-    checked drv OutputsMatch = Right () <$ reReport effects Checked drv
-    checked _ (OutputDiffers output differing) = pure (rootFailed (NotDeterministic root output differing))
+        Right _ -> runExceptT (ExceptT (sourcesRealised settings effects root drv) *> ExceptT (first buildFailure <$> reCheck effects drv root asked)) <&> either rootFailed checked
+    checked OutputsMatch = Right ()
+    checked (OutputDiffers output differing) = rootFailed (NotDeterministic root output differing)
 
 -- | The outputs of a derivation that a check is asked for by name, as
 -- 'reCheck' takes them: the derivation's own, and at least one.  A name
@@ -1170,7 +1167,7 @@ data Assessment
     -- derivation, or the outputs asked of it are realised already.
     NothingToRealise
   | -- | Every output asked of the derivation is valid.
-    OutputsValid !DepNode
+    OutputsValid
   | -- | Some output asked of the derivation is not valid.  The paths are
     -- those of every output asked, and the derivation may or may not be
     -- substituted.
@@ -1201,7 +1198,7 @@ assess settings effects graph realised (node, wanted) = case Map.lookup node (un
         valid <- allValid effects outputs
         pure . Right $
           if valid
-            then OutputsValid depNode
+            then OutputsValid
             else OutputsWanted depNode outputs (substitutesAllowed (rsSubstitutes settings) options)
       where
         drv = dnDerivation depNode
@@ -1251,14 +1248,14 @@ realiseNode settings effects graph realised request@(node, wanted) =
     failedWith done failure = Left (Stopped node failure done [])
     seen = withOutputs node wanted realised
     stopFor = substitutionStop (rsFallback settings) node
-    reported status drv done = Right done {roStatuses = Map.insert node status (roStatuses done)} <$ reReport effects status drv
+    realisedAs status done = Right done {roStatuses = Map.insert node status (roStatuses done)}
     realiseAssessed NothingToRealise = pure (Right realised)
-    realiseAssessed (OutputsValid depNode) = reported AlreadyValid (dnDerivation depNode) seen
+    realiseAssessed OutputsValid = pure (realisedAs AlreadyValid seen)
     realiseAssessed (OutputsWanted depNode outputs allowed) = substituteOrBuild depNode outputs allowed
     substituteOrBuild depNode outputs allowed = do
       substituted <- outputsFromCaches effects allowed outputs
       case (substituted, stopFor substituted) of
-        (ClosureComplete, _) -> reported Substituted (dnDerivation depNode) seen
+        (ClosureComplete, _) -> pure (realisedAs Substituted seen)
         (_, Just failure) -> pure (failedWith realised failure)
         (_, Nothing) -> buildFromInputs depNode
     buildFromInputs depNode = do
@@ -1266,11 +1263,9 @@ realiseNode settings effects graph realised request@(node, wanted) =
       inputs <- realiseAll settings effects graph seen (Map.toList (dnDeps depNode))
       case inputs of
         Left stopped -> pure (Left (waitingOn depNode stopped))
-        Right done -> do
-          built <- runExceptT (ExceptT (sourcesRealised settings effects node drv) *> ExceptT (first buildFailure <$> reBuild effects drv node wanted))
-          case built of
-            Left failure -> pure (failedWith done failure)
-            Right () -> reported Built drv done {roOutputs = Map.insert node (outputNames drv) (roOutputs done)}
+        Right done ->
+          runExceptT (ExceptT (sourcesRealised settings effects node drv) *> ExceptT (first buildFailure <$> reBuild effects drv node wanted))
+            <&> either (failedWith done) (\() -> realisedAs Built done {roOutputs = Map.insert node (outputNames drv) (roOutputs done)})
 
 -- | The failure a substitution attempt for a derivation stops the build
 -- with, if it stops it: a failed query always, and a failed substitute,
@@ -1605,11 +1600,10 @@ realiseRun settings effects graph requests = do
   case firstPass of
     Left (node, failure) -> pure (RequestsRun (Map.singleton node (RequestFailed failure [])) (Just (FailedWith failure)))
     Right assessments -> do
-      let valid = [(request, depNode) | (request, OutputsValid depNode) <- assessments]
-      mapM_ (reReport effects AlreadyValid . dnDerivation . snd) valid
+      let valid = Map.fromList [request | (request, OutputsValid) <- assessments]
       inTurn
-        (RealisedOutputs (Map.fromList (map fst valid)) (Map.fromList [(node, AlreadyValid) | ((node, _), _) <- valid]))
-        (Map.fromList [(node, RequestRealised AlreadyValid) | ((node, _), _) <- valid])
+        (RealisedOutputs valid (AlreadyValid <$ valid))
+        (RequestRealised AlreadyValid <$ valid)
         [(request, outputs) | (request, OutputsWanted _ outputs _) <- assessments]
   where
     assessRequest request@(node, _) = (,) request <$> ExceptT (first (node,) <$> assess settings effects graph nothingRealised request)
