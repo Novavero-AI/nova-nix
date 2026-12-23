@@ -84,6 +84,10 @@ module Nix.Eval
     -- * Failing with a refusal
     throwRefusal,
 
+    -- * Fetching an input
+    fetchGitFlake,
+    heldPinnedPath,
+
     -- * Fetcher transport validation (pure, exported for tests)
     checkGitUrl,
     checkGitRef,
@@ -4732,7 +4736,7 @@ gitUrlAttribute rules url = do
 fetchGitInput :: (MonadEval m) => Attrs -> m NixValue
 fetchGitInput given = do
   input <- inputStep (\ctx -> withExportIgnore given >>= inputFromAttrs ctx . Map.insert "type" (AttrString "git"))
-  fetchGit (Map.keys given) input
+  fetchGit input
 
 -- | @fetchGit@'s own default (fetchTree.cc): @exportIgnore@ on, unless
 -- it is given or submodules are asked for.
@@ -4756,8 +4760,8 @@ withExportIgnore attrs
 -- the NAR hash is read under the line; then the rest of what the fetch
 -- reads ('fetchGitArgs'), and the revision is fetched
 -- ('fetchGitRevision').
-fetchGit :: (MonadEval m) => [Text] -> Input -> m NixValue
-fetchGit given input = do
+fetchGit :: (MonadEval m) => Input -> m NixValue
+fetchGit input = do
   policy <- evalPolicy
   when (epPureEval policy) $ do
     -- Locked is a revision that is not the null one (the git scheme's
@@ -4771,6 +4775,14 @@ fetchGit given input = do
         else throwEvalError ("in pure evaluation mode, 'fetchGit' doesn't fetch unlocked input '" <> shown <> "'")
   checkUri =<< inputUrlText input
   inputStep (`refuseFinalInput` input)
+  (args, tree, fields) <- fetchGitInputTree input
+  fetchGitResult (fgaSubmodules args) tree (givenFacts args tree fields)
+
+-- | The fetch of a git input, once it is one that may be fetched: what it
+-- asked for, the tree it named and the facts about it.  An attribute
+-- nova-nix does not implement is refused, unless it is a flag that is off.
+fetchGitInputTree :: (MonadEval m) => Input -> m (FetchGitArgs, FetchedTree, FetchCache)
+fetchGitInputTree input = do
   shown <- inputUrlText input
   rev <- addErrorTrace (fetchingInput shown) (inputFeatureAttr inputRev input >>= traverse (either throwEvalError pure . checkGitRev))
   -- Upstream has no rule for whether a repository's export-ignore
@@ -4779,11 +4791,23 @@ fetchGit given input = do
   submodules <- inputAttr (maybeBoolAttr "submodules") input
   when (exportIgnore == Just True && submodules == Just True) $
     addErrorTrace (fetchingInput shown) (throwEvalError "exportIgnore and submodules are not supported together yet")
-  case filter (`notElem` fetchGitSupportedAttrs) given of
-    unimplemented : _ -> throwEvalError ("builtins.fetchGit: nova-nix does not implement the git attribute '" <> unimplemented <> "'")
+  case Map.keys (Map.filterWithKey asksUnimplemented (inputAttrs input)) of
+    unimplemented : _ -> throwEvalError ("nova-nix does not implement the git attribute '" <> unimplemented <> "' of '" <> shown <> "'")
     [] -> pure ()
   narHash <- addErrorTrace (fetchingInput shown) (inputFeatureAttr inputNarHash input >>= traverse (decodedText "builtins.fetchGit"))
-  fetchGitArgs rev narHash input >>= fetchGitRevision shown
+  args <- fetchGitArgs rev narHash input
+  (fields, tree) <- fetchGitRevision shown args
+  pure (args, tree, fields)
+  where
+    asksUnimplemented name value =
+      name `notElem` ("type" : fetchGitSupportedAttrs) && not (name `elem` ["lfs", "verifyCommit"] && value == AttrBool False)
+
+-- | The tree of a flake's git input: its store path, and its NAR hash in
+-- SRI.
+fetchGitFlake :: (MonadEval m) => Input -> m (Text, Text)
+fetchGitFlake input = facts <$> fetchGitInputTree input
+  where
+    facts (_, _, fields) = (fcStorePath fields, "sha256-" <> fcNarHash fields)
 
 -- | What an input's attributes give under a reader of them.
 inputAttr :: (MonadEval m) => (Attrs -> Checked a) -> Input -> m a
@@ -4849,16 +4873,13 @@ fetchGitArgs rev narHash input = do
     text = decodedText "builtins.fetchGit"
 
 -- | Fetch one revision of the input named first into the store, or its
--- work tree; returns upstream's @fetchGit@ attrset (@outPath@, @rev@,
--- @shortRev@, @revCount@, @submodules@, @lastModified@,
--- @lastModifiedDate@, @narHash@, and @dirtyRev@ and @dirtyShortRev@ for a
--- dirty work tree).  The URL's transport and @ref@ are validated before they
--- reach git ('checkGitUrl', 'checkGitRef'), and @rev@ reaches it as the
--- hex of its digest ('checkGitRev'); neither of the last two may lead
--- with @-@.  What fails as the tree is fetched does so under upstream's
--- line naming the input ('fetchingInput').  A @lastModified@ and
--- @revCount@ the input gives are handed back as 'givenFacts' says.
-fetchGitRevision :: (MonadEval m) => Text -> FetchGitArgs -> m NixValue
+-- work tree; returns the facts about it and what it read.  The URL's
+-- transport and @ref@ are validated before they reach git ('checkGitUrl',
+-- 'checkGitRef'), and @rev@ reaches it as the hex of its digest
+-- ('checkGitRev'); neither of the last two may lead with @-@.  What fails
+-- as the tree is fetched does so under upstream's line naming the input
+-- ('fetchingInput').
+fetchGitRevision :: (MonadEval m) => Text -> FetchGitArgs -> m (FetchCache, FetchedTree)
 fetchGitRevision shown args = do
   (fields, tree) <- addErrorTrace (fetchingInput shown) $
     case (,) <$> checkGitUrl (fgaUrl args) <*> traverse checkGitRef (fgaRef args) of
@@ -4894,7 +4915,7 @@ fetchGitRevision shown args = do
     let produced = "sha256-" <> fcNarHash fields
      in unless (produced == declared) $
           throwEvalError ("NAR hash mismatch in input '" <> shown <> "', expected '" <> produced <> "' but got '" <> declared <> "'")
-  fetchGitResult (fgaSubmodules args) tree (givenFacts args tree fields)
+  pure (fields, tree)
 
 -- | Where a fetch reads its tree from ('treeSource').
 data TreeSource

@@ -1778,7 +1778,7 @@
         "name": "stalled-download-timeout"
       },
       {
-        "description": "How many seconds the download of `builtins.fetchurl`, `builtins.fetchTarball`, a lookup path URL or a flake's tarball input is reused before the server is asked whether it is current, `0` asking every time; `builtins.fetchurl` and `builtins.fetchTarball` with a `sha256` are answered by the store when it holds the path, and by this cache when it does not (default 3600)",
+        "description": "How many seconds the download of `builtins.fetchurl`, `builtins.fetchTarball`, a lookup path URL, a flake's tarball input or the page of GitHub, GitLab or SourceHut that says which commit a flake's branch or tag names is reused before the server is asked whether it is current, `0` asking every time; a commit's own archive is not asked for again; `builtins.fetchurl` and `builtins.fetchTarball` with a `sha256` are answered by the store when it holds the path, and by this cache when it does not (default 3600)",
         "flag": null,
         "name": "tarball-ttl"
       },
