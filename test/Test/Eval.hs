@@ -212,7 +212,7 @@ import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, ord)
-import Data.Either (fromRight, isRight)
+import Data.Either (fromRight, isLeft, isRight)
 import Data.Foldable (toList, traverse_)
 import Data.Functor ((<&>))
 import Data.Functor.Identity (Identity (..))
@@ -570,10 +570,12 @@ import Nix.Store.Path
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Refusal (StoreRefusal (..), untracedRefusal)
 import Nix.Store.Tree (removeTree)
+import Nix.Toml (TOMLValue (..), parseTOML)
 import NodeStatus (NodeStatus (..), nodeStatus)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.NAR as NAR
+import Numeric (showHex)
 import System.Directory
   ( createDirectoryIfMissing,
     doesDirectoryExist,
@@ -594,6 +596,7 @@ import System.Timeout (timeout)
 import Test.Builder (deepChainLength, deepTreeSpareDescriptors, makeDeepChain, startWaitMicros)
 import Test.Harness
   ( TestResult (..),
+    allFailures,
     andThen,
     assertEqual,
     assertEval,
@@ -11177,8 +11180,245 @@ testFromTOML = do
         assertEval
           "toml-single-line"
           "(builtins.fromTOML \"x = 4\\ny = \\\"z\\\" # cmt\").y"
-          (mkStr "z")
+          (mkStr "z"),
+      runTest "a string keeps its commas, quotes and brackets where it stands" $
+        allFailures
+          [ tomlReads "x = [\"say \\\"it's\\\" now\", \"b\"]" (table [("x", strings ["say \"it's\" now", "b"])]),
+            tomlReads "t = { d = \"the \\\"user's\\\" x\", v = \"1\" }" (table [("t", table [("d", TOMLStr "the \"user's\" x"), ("v", TOMLStr "1")])]),
+            tomlReads "x = [\"\"\"it's\"\"\", \"b\"]" (table [("x", strings ["it's", "b"])]),
+            tomlReads "x = [\"\"\"a \"b's\" c\"\"\", \"b\"]" (table [("x", strings ["a \"b's\" c", "b"])]),
+            tomlReads "x = ['''it's''', \"]\"]" (table [("x", strings ["it's", "]"])]),
+            tomlReads "x = ['c(d, e)', 'f']" (table [("x", strings ["c(d, e)", "f"])])
+          ],
+      runTest "a # inside a string starts no comment" $
+        allFailures
+          [ tomlReads "x = 'C# lib'" (table [("x", TOMLStr "C# lib")]),
+            tomlReads "x = ['a # b'] # c" (table [("x", strings ["a # b"])]),
+            tomlReads "x = \"a 3.5\\\" disk # tool\"" (table [("x", TOMLStr "a 3.5\" disk # tool")])
+          ],
+      runTest "the escapes of a basic string" $
+        allFailures
+          [ tomlReads "x = \"\\U0001F980\\u00e9\\b\\t\\n\\f\\r\\\\\"" (table [("x", TOMLStr "\x1F980\233\b\t\n\f\r\\")]),
+            tomlReads "x = \"\"\"\na\\   \n\n   b\\\"c\"\"\"" (table [("x", TOMLStr "ab\"c")]),
+            tomlReads "x = \"\"\"\"a\"\"\"\"" (table [("x", TOMLStr "\"a\"")]),
+            tomlReads "x = '''\r\na\r\nb''''" (table [("x", TOMLStr "a\r\nb'")])
+          ],
+      runTest "a header's quoted key may hold dots, brackets and #" $
+        allFailures
+          [ tomlReads "[target.'cfg(windows)'.dependencies]\na = 1" (table [("target", table [("cfg(windows)", table [("dependencies", table [("a", TOMLInt 1)])])])]),
+            tomlReads "[ a . \"b.c]#\" ] # d\n[[ e.'f' ]]" (table [("a", table [("b.c]#", table [])]), ("e", table [("f", TOMLArray [table []])])])
+          ],
+      runTest "a header under an array of tables adds to its last element" $
+        tomlReads "[[p]]\nname = \"a\"\n[p.q]\nr = 1\n[[p]]\nname = \"b\"" (table [("p", TOMLArray [table [("name", TOMLStr "a"), ("q", table [("r", TOMLInt 1)])], table [("name", TOMLStr "b")]])]),
+      runTest "a header adds to a table under an array of tables, and to one a header passed through" $
+        allFailures
+          [ tomlReads "[[a.b]]\n[a]\n[[a.b]]\n[a.b.c]" (table [("a", table [("b", TOMLArray [table [], table [("c", table [])]])])]),
+            tomlReads "[a.b]\n[a]\nc = 1" (table [("a", table [("b", table []), ("c", TOMLInt 1)])])
+          ],
+      runTest "a value, a table and an array of tables are not one another" $
+        allFailures
+          [ assertEqual document True (isLeft (parseTOML document))
+          | document <-
+              [ "a = []\n[[a]]",
+                "a = [{}]\n[[a]]",
+                "a = [{}]\n[a.b]",
+                "a = {}\n[a]",
+                "a = {}\n[[a.b]]",
+                "a = 1\n[a.b]",
+                "a = 1\na.b = 2",
+                "a = { b = {}, b.c = 1 }",
+                "[a]\n[[a]]",
+                "[[a]]\n[a]",
+                "a.b = 1\n[[a]]",
+                "[[t.a]]\n[t]\na.c = 2",
+                "a.b = 1\na = 2",
+                "[x.y]\n[x]\ny = 3",
+                "[[x.y]]\n[x]\ny = 3",
+                "x = { a.b = 1, a = 2 }"
+              ]
+          ],
+      runTest "a key assigned twice takes the later value" $
+        tomlReads "a = 1\na = 2" (table [("a", TOMLInt 2)]),
+      runTest "a long integer is refused without reading all of it" $
+        allFailures
+          [ tomlReads ("x = 0b" <> T.replicate 100 "0" <> "11") (table [("x", TOMLInt 3)]),
+            assertEqual "long" True (isLeft (parseTOML ("x = 1" <> T.replicate 1000000 "0")))
+          ],
+      runTest "a header may follow a value on its line" $
+        tomlReads "a = 1 [b]\nc = \"d\"[[e]]" (table [("a", TOMLInt 1), ("b", table [("c", TOMLStr "d")]), ("e", TOMLArray [table []])]),
+      runTest "the dotted keys of an inline table share their table" $
+        tomlReads "x = { a.b = 1, a.c = 2 }" (table [("x", table [("a", table [("b", TOMLInt 1), ("c", TOMLInt 2)])])]),
+      runTest "a byte order mark is read past" $
+        tomlReads "\xFEFF[a] # b" (table [("a", table [])]),
+      runTest "numbers, dates and times" $
+        allFailures
+          [ tomlReads "x = [+1.5, -0, 1_000, 0xDEAD_beef, 0o7_1, 0b1_0, 1e+1_0, 3.14e05]" (table [("x", TOMLArray [TOMLFloat 1.5, TOMLInt 0, TOMLInt 1000, TOMLInt 3735928559, TOMLInt 57, TOMLInt 2, TOMLFloat 1e10, TOMLFloat 314000])]),
+            tomlReads "x = [1979-05-27, 07:32:00, 1979-05-27 07:32:00.5-07:00, 1979-05-27t07:32:00z]" (table [("x", TOMLArray (replicate 4 TOMLDatetime))])
+          ],
+      runTest "what is not TOML is refused" $
+        allFailures
+          [ assertEqual document True (isLeft (parseTOML document))
+          | document <-
+              [ "x = 1 y = 2",
+                "x = \"a\" \"b\"",
+                "x = truex",
+                "x = [1,,2]",
+                "x = [,]",
+                "x = [1",
+                "x = { a = 1, }",
+                "x = { a = 1\n}",
+                "x = { a = 1",
+                "x = \"a",
+                "x = \"a\nb\"",
+                "x = \"\"\"a",
+                "x = \"\"\"a\"\"\"\"\"\"",
+                "x = \"\\x41\"",
+                "x = \"\\uD800\"",
+                "x = \"\\U00110000\"",
+                "x = \"\x01\"",
+                "# \x01",
+                "x = 1\r",
+                "x = 01",
+                "x = 1__0",
+                "x = 1.",
+                "x = .1",
+                "x = +0x1",
+                "x = 1e999",
+                "x = 1e-400",
+                "x = 9223372036854775808",
+                "\"\"\"x\"\"\" = 1",
+                "x. = 1",
+                "= 1",
+                "x =",
+                "x",
+                "[a",
+                "[ [a]]",
+                "[[a] ]",
+                "[a] b = 1",
+                "[]"
+              ]
+          ],
+      runTest "a refusal says its line" $
+        assertEqual "message" (Left "line 3: expected a value") (parseTOML "a = 1\n\nb = @\n"),
+      runTestM "a document is read back as what it was written from" $ do
+        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False, QC.maxSuccess = 1000} $
+          QC.forAll genTomlDocument $ \(expected, written) ->
+            QC.counterexample (show written) (parseTOML written QC.=== Right expected)
+        pure $ if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))
     ]
+  where
+    tomlReads document expected = assertEqual document (Right expected) (parseTOML document)
+    table = TOMLTable . Map.fromList
+    strings = TOMLArray . map TOMLStr
+
+-- | A TOML table and one way to write it: its values in any of their forms,
+-- its tables and arrays of tables inline or under headers.
+genTomlDocument :: QC.Gen (TOMLValue, T.Text)
+genTomlDocument = do
+  plain <- genTomlEntries 2
+  -- The suffix holds letters no generated key does, so no name is both.
+  sections <- map (\(name, section) -> (name <> "-section", section)) . Map.toList . Map.fromList <$> genSections
+  pairs <- traverse writtenPair plain
+  headed <- traverse headedSection sections
+  pure
+    ( TOMLTable (Map.fromList (plain <> [(name, sectionValue section) | (name, section) <- sections])),
+      T.unlines (pairs <> concat headed)
+    )
+  where
+    genSections = QC.chooseInt (0, 3) >>= \count -> QC.vectorOf count ((,) <$> genTomlText <*> genSection)
+    genSection =
+      QC.oneof
+        [ Left <$> genTomlEntries 1,
+          Right <$> (QC.chooseInt (1, 3) >>= \count -> QC.vectorOf count (genTomlEntries 1))
+        ]
+    -- A name no generated key is.
+    subName = "sub-section"
+    sectionValue = either (TOMLTable . Map.fromList) (TOMLArray . map (TOMLTable . Map.fromList . (<> [(subName, TOMLTable (Map.fromList [("n", TOMLInt 1)]))])))
+    lineComment = QC.elements ["", " ", " # c", "\t#\"'[{,="]
+    writtenPair (name, value) = do
+      spelledKey <- genTomlKey name
+      spelled <- genTomlValue value
+      comment <- lineComment
+      pure (spelledKey <> " = " <> spelled <> comment)
+    headedSection (name, section) = do
+      spelledKey <- genTomlKey name
+      let under open close fields = do
+            comment <- lineComment
+            written <- traverse writtenPair fields
+            pure ((open <> spelledKey <> close <> comment) : written)
+      case section of
+        Left fields -> under "[" "]" fields
+        -- Each element is followed by a table of its own under a header.
+        Right elements -> fmap concat . forM elements $ \fields -> do
+          opened <- under "[[" "]]" fields
+          pure (opened <> ["[" <> spelledKey <> "." <> subName <> "]", "n = 1"])
+
+genTomlEntries :: Int -> QC.Gen [(T.Text, TOMLValue)]
+genTomlEntries depth = do
+  count <- QC.chooseInt (0, 4)
+  entries <- QC.vectorOf count ((,) <$> genTomlText <*> genTomlData depth)
+  pure (Map.toList (Map.fromList entries))
+
+genTomlData :: Int -> QC.Gen TOMLValue
+genTomlData depth =
+  QC.oneof $
+    [ TOMLStr <$> genTomlText,
+      TOMLInt <$> QC.arbitrary,
+      TOMLInt <$> QC.elements [minBound, maxBound, 0],
+      TOMLFloat <$> QC.elements [0, 1.5, -2.25e-7, 6.02e23, 1 / 0],
+      TOMLBool <$> QC.arbitrary
+    ]
+      <> [TOMLArray <$> (QC.chooseInt (0, 3) >>= \count -> QC.vectorOf count (genTomlData (depth - 1))) | depth > 0]
+      <> [TOMLTable . Map.fromList <$> genTomlEntries (depth - 1) | depth > 0]
+
+-- | Text weighted to what a TOML string or key reads as other than itself.
+genTomlText :: QC.Gen T.Text
+genTomlText = T.concat <$> QC.listOf (QC.elements ["\"", "'", "\"\"\"", "'''", "\\", "#", ",", "[", "]", "{", "}", "=", ".", " ", "\t", "\n", "\r\n", "\r", "\b", "\f", "\x01", "\DEL", "a", "1", "-", "\233", "\x1F980"])
+
+genTomlKey :: T.Text -> QC.Gen T.Text
+genTomlKey name = QC.elements (basicToml name : [name | isBare] <> ["'" <> name <> "'" | T.all literalHolds name])
+  where
+    isBare = not (T.null name) && T.all (\c -> isAsciiLower c || isAsciiUpper c || isDigit c || c == '_' || c == '-') name
+    literalHolds c = c /= '\'' && (c == '\t' || (c >= ' ' && c /= '\DEL'))
+
+genTomlValue :: TOMLValue -> QC.Gen T.Text
+genTomlValue value = case value of
+  TOMLStr text -> genTomlString text
+  TOMLInt number -> pure (T.pack (show number))
+  TOMLFloat number -> pure (if isInfinite number then "inf" else T.pack (show number))
+  TOMLBool flag -> pure (if flag then "true" else "false")
+  TOMLDatetime -> pure "1979-05-27"
+  TOMLArray items -> do
+    spelled <- traverse (\item -> (\before text after -> before <> text <> after) <$> blank <*> genTomlValue item <*> blank) items
+    ending <- if null items then blank else QC.oneof [pure "", ("," <>) <$> blank]
+    pure ("[" <> T.intercalate "," spelled <> ending <> "]")
+  TOMLTable fields -> do
+    spelled <- traverse (\(name, field) -> (\key text -> key <> " = " <> text) <$> genTomlKey name <*> genTomlValue field) (Map.toList fields)
+    pure ("{ " <> T.intercalate ", " spelled <> " }")
+  where
+    blank = QC.elements ["", " ", "\n", "\r\n", " # ]'\"\n", "\t\n  "]
+
+basicToml :: T.Text -> T.Text
+basicToml text = "\"" <> T.concatMap (tomlEscaped []) text <> "\""
+
+-- | A character as a basic string writes it, one of those given as itself.
+tomlEscaped :: [Char] -> Char -> T.Text
+tomlEscaped raw c
+  | c `elem` raw = T.singleton c
+  | c == '"' = "\\\""
+  | c == '\\' = "\\\\"
+  | (c < ' ' && c /= '\t') || c == '\DEL' = "\\u" <> T.justifyRight 4 '0' (T.pack (showHex (ord c) ""))
+  | otherwise = T.singleton c
+
+genTomlString :: T.Text -> QC.Gen T.Text
+genTomlString text =
+  QC.elements $
+    [basicToml text, "\"\"\"\n" <> multiline <> "\"\"\""]
+      <> ["'" <> text <> "'" | T.all (\c -> c /= '\'' && plain c) text]
+      <> ["'''\n" <> text <> "'''" | not ("'''" `T.isInfixOf` text), not ("'" `T.isSuffixOf` text), T.all (\c -> c == '\n' || plain c) (T.replace "\r\n" "\n" text)]
+  where
+    plain c = c == '\t' || (c >= ' ' && c /= '\DEL')
+    multiline = T.concatMap (tomlEscaped ['\n']) text
 
 testAttrPath :: IO [Bool]
 testAttrPath = do

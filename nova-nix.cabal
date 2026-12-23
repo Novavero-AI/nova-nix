@@ -220,6 +220,7 @@ library
     Nix.SearchPath
     Nix.StateDir
     Nix.Substituter
+    Nix.Toml
     Nix.Trust
     Nix.Trust.Fetch
     Nix.Trust.Scan

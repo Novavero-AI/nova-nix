@@ -338,6 +338,27 @@ bytesDiff() {
   printf '          nova-nix stderr  %s\n' "$(cat "$streams/nova.err")"
 }
 
+# An expression both evaluators must refuse, where what upstream says is not
+# compared.
+refusedByBoth() {
+  label=$1
+  expr=$2
+  checked=$((checked + 1))
+  upstream=$(cd "$fixture" && nix-instantiate --eval -I "nix=$repoRoot/data/nix" -E "$expr" 2>&1)
+  upstreamStatus=$?
+  nova=$(cd "$fixture" && "$novaBin" eval ${novaStore:+--store "$novaStore"} -I "nix=$repoRoot/data/nix" --expr "$expr" 2>&1)
+  novaStatus=$?
+  if [ "$upstreamStatus" -ne 0 ] && [ "$novaStatus" -ne 0 ]; then
+    printf '  ok    %s\n' "$label"
+  else
+    failures=$((failures + 1))
+    printf '  DIFF  %s\n' "$label"
+    printf '          expression  %s\n' "$expr"
+    printf '          upstream    (exit %s) %s\n' "$upstreamStatus" "$upstream"
+    printf '          nova-nix    (exit %s) %s\n' "$novaStatus" "$nova"
+  fi
+}
+
 # The lines of the input that end in the text given.
 endingIn() {
   awk -v suffix="$1" 'length($0) >= length(suffix) && substr($0, length($0) - length(suffix) + 1) == suffix'
@@ -2523,6 +2544,70 @@ echo
 echo "== what fromTOML makes of a date =="
 refused "fromTOML refuses a date" 'builtins.fromTOML "d = 1979-05-27"'
 refused "fromTOML refuses a time" 'builtins.fromTOML "t = 07:32:00"'
+echo
+
+echo "== how fromTOML reads strings, keys and headers =="
+# A document from a file, so that each row holds the TOML as written.
+tomlCase() {
+  printf '%s\n' "$2" >"$fixture/case.toml"
+  check "$1" 'builtins.fromTOML (builtins.readFile ./case.toml)'
+}
+tomlCase "an apostrophe between escaped quotes" 'x = ["say \"it'\''s\" now", "b"]
+t = { d = "the \"user'\''s\" x", v = "1" }'
+tomlCase "multi-line strings in an array" "x = [\"\"\"it's\"\"\", '''a \"b\"''', \"c\"]"
+tomlCase "a # inside strings" "x = ['C# lib', 'a # b'] # c
+y = \"a 3.5\\\" disk # tool\""
+tomlCase "the \\u and \\U escapes" 'x = "\U0001F980\u00e9"'
+tomlCase "quoted keys in headers" "[target.'cfg(windows)'.dependencies]
+a = 1
+[[ b . \"c.d]#\" ]] # e"
+tomlCase "a table under an array of tables" '[[p]]
+name = "a"
+[p.q]
+r = 1
+[[p]]
+name = "b"'
+# An older release's parser wants a newline there.
+if upstreamAtLeast 2.32.0; then
+  tomlCase "a header after a value on its line" 'a = 1 [b]'
+fi
+tomlCase "dotted keys of an inline table" 'x = { a.b = 1, a.c = 2 }'
+tomlCase "quotes before the closing quotes" 'x = """"a""""'
+tomlCase "a backslash that ends a line" 'x = """a\
+
+  b"""'
+# Upstream's message is its parser's own report of the place, so only that
+# both refuse is compared.
+tomlRefused() {
+  printf '%s\n' "$2" >"$fixture/case.toml"
+  refusedByBoth "$1" 'builtins.fromTOML (builtins.readFile ./case.toml)'
+}
+tomlRefused "a second pair on a line" 'x = 1 y = 2'
+tomlRefused "a trailing comma in an inline table" 'x = { a = 1, }'
+tomlRefused "an inline table over two lines" 'x = { a = 1
+}'
+tomlRefused "a leading zero" 'x = 01'
+tomlRefused "a surrogate escape" 'x = "\uD800"'
+tomlRefused "an array of tables over an array written as a value" 'a = []
+[[a]]'
+tomlRefused "a header into an inline table" 'a = {}
+[a.b]'
+tomlRefused "a table header naming an array of tables" '[[a]]
+[a]'
+tomlRefused "an array header naming a table" '[a]
+[[a]]'
+tomlRefused "a dotted key into an array of tables" '[[t.a]]
+[t]
+a.c = 2'
+tomlRefused "a value over a table of dotted keys" 'a.b = 1
+a = 2'
+tomlRefused "a value over a table under a header" '[x.y]
+[x]
+y = 3'
+tomlRefused "a value over an array of tables" '[[x.y]]
+[x]
+y = 3'
+tomlRefused "a value over a dotted table of an inline table" 'x = { a.b = 1, a = 2 }'
 echo
 
 echo "== what convertHash reads first =="
