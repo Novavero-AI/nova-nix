@@ -460,6 +460,26 @@ With `submodules = true`, nova-nix fetches some submodules upstream refuses:
 An `include` in a commit's `.gitmodules`, which could name a file on this
 machine, is not read, where upstream reads it.
 
+### Fetching from GitHub, GitLab and SourceHut
+
+A `flake:` search path entry that names a repository of a forge is held to its
+`narHash` where it has one, and is not fetched where the store holds that tree
+already. Newer upstream releases read the hash there and check nothing against
+it. The same goes for a Git repository the registry gives a `narHash`.
+
+The owner of a GitLab repository can be a group and the groups below it, with a
+slash or `%2F` between them, so `gitlab:group%2Fbelow/repo` is fetched. Newer
+upstream releases read the `%2F` as a slash and ask GitLab for a page it does
+not have.
+
+Every character of a repository's, a branch's or a tag's name is part of the
+name. Upstream puts the names into a page's address as they are, so a `#` cuts
+one short, and looks for a SourceHut branch or tag by a pattern, so `v1.0` can
+find `v1x0`.
+
+`access-tokens` is not read, so a private repository is fetched through its Git
+URL, such as `git+ssh://git@github.com/owner/repo`.
+
 ### What nova-nix does not implement
 
 - Flakes, `nix-shell` and `nix-env`, `nix profile upgrade`, and
@@ -467,8 +487,8 @@ machine, is not read, where upstream reads it.
 - The checks of a build's outputs ([Builds](#builds)).
 - Content-addressed and impure derivations (`__contentAddressed` and
   `__impure`), which are refused.
-- The `lfs`, `dirtyRev` and `dirtyShortRev` attributes of `builtins.fetchGit`,
-  and its check of a commit's signature, which are refused.
+- `lfs = true`, `dirtyRev` and `dirtyShortRev` in `builtins.fetchGit`, and its
+  check of a commit's signature, which are refused.
 - Builds on other machines (`builders`), and more than one build at a time in
   one command (`max-jobs`).
 - A sandbox on Windows for a process that cannot start a build as another

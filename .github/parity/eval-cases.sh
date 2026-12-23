@@ -10,7 +10,8 @@
 # PATH, and is compared at upstream's default show-trace and experimental
 # features, as the parity workflow configures it, so a local run wants a
 # nix.conf that changes neither.  Portable to bash 3.2, which is what macOS
-# ships: no mapfile, no associative arrays.
+# ships: no mapfile, no associative arrays.  The rows of a GitHub flake
+# fetch it from github.com.
 #
 # No set -e: a mismatch is the output, not a reason to stop before the rest
 # of the set has run.
@@ -4280,6 +4281,14 @@ if upstreamAtLeast 2.36.0; then
   NIX_PATH="r=/nix/store/short" withConfig "restrict-eval = true" refused "under restrict-eval a root in the store directory that names no store path fails the start" '1'
 fi
 withConfig "$flakesOn" withNovaStore checkValue "a flake: entry's file URL names a file" "builtins.readFile (builtins.findFile [ { prefix = \"p\"; path = \"flake:file://$fixture/data.txt\"; } ] \"p\")"
+# A Git flake is fetched as fetchGit fetches its input, and a GitHub one as
+# the archive GitHub makes of the commit, so its path is that of the
+# archive's tree.  Its repository holds a few small files.  Newer upstream
+# releases do not hold the tree a lookup fetches to its NAR hash, as
+# nova-nix does.
+withConfig "$flakesOn" withNovaStore checkValue "a Git flake is fetched at the revision it names" "toString (builtins.findFile [ { prefix = \"p\"; path = \"flake:git+file://$fixture/repo?rev=$fetchedRev\"; } ] \"p\")"
+withConfig "$flakesOn" withNovaStore checkValue "a GitHub flake is fetched as the archive of its commit" 'toString (builtins.findFile [ { prefix = "p"; path = "flake:github:NixOS/flake-registry/0cf23bb0dd27be8fbdc859dc75b93eb09fe0ff94"; } ] "p")'
+upstreamAtLeast 2.34.9 || withConfig "$flakesOn" refused "a GitHub flake of another NAR hash is refused" 'builtins.findFile [ { prefix = "p"; path = "flake:github:NixOS/flake-registry/0cf23bb0dd27be8fbdc859dc75b93eb09fe0ff94?narHash=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D"; } ] "p"'
 # A path flake's path is made canonical lexically before anything is read
 # (getAbsPath), so a .. is not read through a link before it, a trailing
 # separator is dropped, and a directory that is not there may be passed

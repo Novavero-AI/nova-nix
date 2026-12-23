@@ -136,8 +136,10 @@ import Nix.Eval
     eval,
     evalBytecode,
     evalParsed,
+    fetchGitFlake,
     findInSearchPath,
     force,
+    heldPinnedPath,
     importedDerivationValue,
     parseFlakeEntry,
     sessionNames,
@@ -305,7 +307,8 @@ import Nix.Fetch.Download
     withUrlBodyConditional,
   )
 import Nix.Fetch.FileUrl (fileUrlRead, fileUrlRefusalDetail)
-import Nix.Fetch.Input (Input (..), InputContext (..), Scheme (..), TarballUrl, tarballParsedUrl, tarballUrl, tarballUrlText)
+import Nix.Fetch.Forge (Commit, ForgeRepository, archiveUrl, commitFromDigest, forgeRepository, refCommit)
+import Nix.Fetch.Input (Input (..), InputContext (..), Scheme (..), TarballUrl, inputRev, tarballParsedUrl, tarballUrl, tarballUrlText)
 import Nix.Fetch.Tree (Blob, Tree, treeNarBytes, treeNarHash, withTreeNarSource)
 import Nix.Fetch.Url (isZipUrl, resolvePseudoUrl, runChecked)
 import Nix.Fetch.WorkTree (Admission (..), WorkTreeFiles (..), WorkTreeNode (..), admission)
@@ -991,7 +994,7 @@ downloadEntry entry = case TE.decodeUtf8' entry of
     mapM_ warnMessage warnings
     either (const failed) download parsed
   where
-    download url = fetchArchive url "source" Nothing >>= either (const failed) (pure . Just . TE.encodeUtf8)
+    download url = fetchArchive ServedTree url "source" Nothing >>= either (const failed) (pure . Just . TE.encodeUtf8)
     failed = Nothing <$ warnMessage ("Nix search path entry '" <> bytesToTextLossy entry <> "' cannot be downloaded, ignoring")
 
 -- | Allow a root as upstream's constructor allows one: the root, and the
@@ -1083,9 +1086,13 @@ flakeInputContext = do
 -- leaves it; a @tarball@
 -- input downloaded and unpacked, and a @file@ input downloaded as one
 -- file, each under its @name@ or as @source@ and held to its @narHash@
--- when it has one.  What is fetched is allowed, as upstream allows it.
--- Any other input, a Git, Mercurial, GitHub, GitLab or SourceHut one, is
--- refused, naming the entry as written and the input.
+-- when it has one; a Git input's tree ('fetchGitFlake'); and a GitHub,
+-- GitLab or SourceHut one as the archive the forge makes of its commit
+-- ('forgeCommit').  A repository's tree that the store holds under the
+-- input's @narHash@ is taken with no fetch, and one that is fetched is held
+-- to it, as older upstream releases hold it and newer ones do not in a
+-- lookup.  What is fetched is allowed, as upstream allows it.  A Mercurial
+-- input is refused, naming the entry as written and the input.
 fetchFlakeInput :: BS.ByteString -> Input -> EvalIO Text
 fetchFlakeInput entry input = do
   ctx <- flakeInputContext
@@ -1096,7 +1103,13 @@ fetchFlakeInput entry input = do
       narHashPin declared = do
         text <- either (const (throwEvalError ("input attribute 'narHash' of '" <> shown <> "' is not valid UTF-8"))) pure declared
         digest <- either (throwEvalError . refusalText (icFeatures ctx)) pure (parseNarHash text)
-        pure (digest, \got -> "NAR hash mismatch in input '" <> shown <> "', expected '" <> sri digest <> "' but got '" <> sri got <> "'")
+        pure (digest, mismatch digest . sri)
+      mismatch declared got = "NAR hash mismatch in input '" <> shown <> "', expected '" <> sri declared <> "' but got '" <> got <> "'"
+      heldTree pin = heldPinnedPath name NarIngestion Set.empty (fst <$> pin)
+      gitTree pin = do
+        (storePath, got) <- fetchGitFlake input {inputAttrs = Map.delete "narHash" (inputAttrs input)}
+        for_ pin $ \(declared, _) -> unless (sri declared == got) (fetching (throwEvalError (mismatch declared got)))
+        pure storePath
   case (inputScheme input, textAttr "path", textAttr "url") of
     (Just SchemePath, Just declared, _) -> fetching $ do
       path <- canonPathValue <$> either (const (throwEvalError ("cannot fetch input '" <> shown <> "': its path has no UTF-8 reading"))) pure declared
@@ -1119,12 +1132,41 @@ fetchFlakeInput entry input = do
       pin <- traverse narHashPin (textAttr "narHash")
       bytes <- fetchUrlBytes url >>= either throwEvalError pure
       storeNarEntry Fetched name Set.empty pin (NAR.NarRegular False bytes)
+    -- The fetch of a Git input names it in what it refuses.
+    (Just SchemeGit, _, _) -> do
+      pin <- fetching (traverse narHashPin (textAttr "narHash"))
+      heldTree pin >>= maybe (gitTree pin) pure
+    _ | Just repository <- forgeRepository input -> fetching $ do
+      pin <- traverse narHashPin (textAttr "narHash")
+      heldTree pin >>= maybe (forgeArchive ctx repository pin >>= either fetchFailure pure) pure
     _ -> throwEvalError ("search path entry '" <> bytesToTextLossy entry <> "' names the flake '" <> shown <> "', which nova-nix does not fetch")
   where
     textAttr name = case Map.lookup name (inputAttrs input) of
       Just (AttrString value) -> Just (TE.decodeUtf8' value)
       _ -> Nothing
     sri digest = "sha256-" <> B64.encode digest
+    forgeArchive ctx repository pin = do
+      commit <- forgeCommit ctx repository input
+      parsed <- either throwEvalError pure (fst (runChecked (tarballUrl (bytesToTextLossy (archiveUrl repository commit)))))
+      fetchArchive CommitTree parsed "source" pin >>= traverse (\storePath -> storePath <$ allowPath storePath)
+
+-- | The commit a forge's input is fetched at: the revision it gives, or
+-- else the one its ref names, or its default branch, asked of the forge
+-- ('refCommit').  A page the forge answers with is kept as a file
+-- @fetchurl@ downloads is, so it is asked again only once that is stale.
+forgeCommit :: InputContext -> ForgeRepository -> Input -> EvalIO Commit
+forgeCommit ctx repository input =
+  checked (inputRev (icFeatures ctx) (inputAttrs input)) >>= maybe asked (given . snd)
+  where
+    given = maybe (throwEvalError "a forge's revision is a SHA-1") pure . commitFromDigest
+    asked = do
+      shown <- either throwEvalError pure (showInput ctx input {inputAttrs = Map.insert "ref" (AttrString ref) (inputAttrs input)})
+      refCommit readPage shown repository ref >>= either throwEvalError pure
+    ref = case Map.lookup "ref" (inputAttrs input) of
+      Just (AttrString named) -> named
+      _ -> "HEAD"
+    readPage url = fetchFileToStore (bytesToTextLossy url) "source" Nothing >>= either throwEvalError readFileBytes
+    checked = either throwEvalError pure . fst . runChecked
 
 -- | The entries of every flake registry the session names
 -- ('sessionFlakeRegistries'), in its order, each read once a session, as
@@ -1830,7 +1872,7 @@ instance MonadEval EvalIO where
 
   -- A fetch result: upstream allows the store path every fetcher returns.
   fetchArchiveToStore url name pin =
-    fetchArchive url name pin >>= either (pure . Left) (\storePath -> Right storePath <$ allowPath storePath)
+    fetchArchive ServedTree url name pin >>= either (pure . Left) (\storePath -> Right storePath <$ allowPath storePath)
 
   fetchFileToStore url name pin =
     fetchFile url name pin >>= either (pure . Left) (\storePath -> Right storePath <$ allowPath storePath)
@@ -3559,10 +3601,11 @@ addedWithReferences name refs entry = do
 -- unpacks one and added to the store under the name, as
 -- 'fetchArchiveToStore' fetches it, but not allowed: a search path entry
 -- upstream downloads is not ('downloadEntry').  A download the session's
--- cache holds a fresh result of is not made again, and one it holds an
--- expired result of is asked about first ('cachedFetch').
-fetchArchive :: TarballUrl -> Text -> Maybe (BS.ByteString, BS.ByteString -> Text) -> EvalIO (Either FetchFailure Text)
-fetchArchive parsed name pin = do
+-- cache holds a fresh result of, as any result of a commit's archive is, is
+-- not made again, and one it holds an expired result of is asked about
+-- first ('cachedFetch').
+fetchArchive :: ArchiveTree -> TarballUrl -> Text -> Maybe (BS.ByteString, BS.ByteString -> Text) -> EvalIO (Either FetchFailure Text)
+fetchArchive tree parsed name pin = do
   st <- EvalIO ask
   refusal <- wrapIO (localArchiveRefusal (esStoreDir st) url)
   case refusal of
@@ -3571,7 +3614,7 @@ fetchArchive parsed name pin = do
       Left message -> pure (Left (FetchFailure [] message))
       Right source -> withScratchDirectory tarballScratchPrefix $ \scratch ->
         cachedFetch
-          ArchiveFetch
+          (ArchiveFetch tree)
           url
           name
           pin
@@ -3643,20 +3686,28 @@ data FetchKind
     FileFetch
   | -- | An archive: kept under its URL alone, added as the NAR of its
     -- tree, and a transfer that fails is a failure.
-    ArchiveFetch
+    ArchiveFetch !ArchiveTree
+
+-- | Which tree an archive's URL serves.
+data ArchiveTree
+  = -- | Whichever it serves now, so what it served is a result until it
+    -- expires.
+    ServedTree
+  | -- | A commit's, which the URL names, so what it served never expires.
+    CommitTree
 
 -- | What an entry of a fetch is kept under.
 fetchKey :: FetchKind -> Text -> Text -> Key
 fetchKey kind url name = case kind of
   FileFetch -> FileKey url name
-  ArchiveFetch -> TarballKey url
+  ArchiveFetch _ -> TarballKey url
 
 -- | How a fetch's result is added to the store, which with its name and
 -- digest gives its store path.
 fetchIngestion :: FetchKind -> FileIngestionMethod
 fetchIngestion kind = case kind of
   FileFetch -> FlatIngestion
-  ArchiveFetch -> NarIngestion
+  ArchiveFetch _ -> NarIngestion
 
 -- | A fetch that downloads what a URL serves and keeps it in the session's
 -- download cache ('esDownloadCache'), as upstream's fetchers keep theirs.
@@ -3666,7 +3717,8 @@ fetchIngestion kind = case kind of
 -- downloaded; a fresh entry's result is the fetch's, and no request is
 -- made; an expired entry's validator, when it has one, is sent with the
 -- request, and a server that answers that the copy is current keeps the
--- entry's result for another @tarball-ttl@ seconds.  A download is kept
+-- entry's result for another @tarball-ttl@ seconds.  An entry of a commit's
+-- archive is always fresh ('CommitTree').  A download is kept
 -- under every URL it was redirected through.  A session with no cache
 -- downloads each time and keeps nothing.
 --
@@ -3694,7 +3746,10 @@ cachedFetch kind url name pin download store = do
         Just entry -> do
           valid <- entryHeld name method entry
           pure (entry <$ guard valid)
-      case decide (dcTtl cache) now held of
+      let decision = case kind of
+            ArchiveFetch CommitTree -> maybe Download UseHeld held
+            _ -> decide (dcTtl cache) now held
+      case decision of
         Download -> transfer (Just cache) Nothing
         UseHeld entry -> reuse (entryDigest entry)
         Revalidate entry -> transfer (Just cache) (Just entry)

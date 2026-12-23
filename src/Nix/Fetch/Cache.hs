@@ -4,15 +4,16 @@
 -- the download.
 --
 -- A fetch that downloads what a URL serves (@builtins.fetchurl@,
--- @builtins.fetchTarball@, a lookup path URL, a flake's tarball input)
--- keeps what it downloaded, as upstream Nix does, by URL, and for
--- @tarball-ttl@ seconds (3600 unless set) answers from that with no
--- request.  Once the time is up it asks the server again, sending the
--- @ETag@ it stored as a validator, and a server that answers 304 Not
--- Modified keeps the stored result current for another @tarball-ttl@
--- seconds.  A result whose store path is no longer valid is no result,
--- and every URL a download was redirected through is recorded, so a later
--- fetch of any of them finds it.
+-- @builtins.fetchTarball@, a lookup path URL, a flake's tarball input, the
+-- page of a forge that names a ref's commit) keeps what it downloaded, as
+-- upstream Nix does, by URL, and for @tarball-ttl@ seconds (3600 unless
+-- set) answers from that with no request.  Once the time is up it asks the
+-- server again, sending the @ETag@ it stored as a validator, and a server
+-- that answers 304 Not Modified keeps the stored result current for another
+-- @tarball-ttl@ seconds.  The archive a forge makes of a commit is kept as
+-- well, and is never asked for again.  A result whose store path is no
+-- longer valid is no result, and every URL a download was redirected
+-- through is recorded, so a later fetch of any of them finds it.
 --
 -- An entry is what a download made of the body: the time it was stored,
 -- the validator, and the SHA-256 of the file or of the tree's NAR, which
