@@ -1,1 +1,0 @@
-- **An evaluation that fails because the store cannot give a path's references says so in the store's words alone.** The message was wrapped in `user error (...)`, as GHC shows such an error, where upstream prints the message by itself.
