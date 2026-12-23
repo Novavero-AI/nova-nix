@@ -68,8 +68,8 @@
 # daemon nor the runner's store takes part; nova-nix's is a store directory
 # of its own beside it.  Upstream builds in a store whose files are not
 # under its store directory only in a sandbox (makeDerivationBuilder in
-# unix-derivation-builder.cc), whose namespaces the runner lets root alone
-# make, so upstream runs as root, through passwordless sudo, on that store
+# unix-derivation-builder.cc), whose namespaces the runner lets it make only
+# as root, so upstream runs as root, through passwordless sudo, on that store
 # throughout, and nova-nix as this user.
 #
 # NOVA_NIX_BIN names the executable under test; nix-store, nix-build and
