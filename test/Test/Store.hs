@@ -1672,8 +1672,31 @@ testPathInfo = withTestShell $ \shell -> do
       -- A derivation's file at its path, with outputs at the paths given.
       writeDerivation drvPath outputs =
         BS.writeFile (storePathToFilePath dir drvPath) (toATerm (mkTestBuildDrv shell (at "0" "unused") "true") {drvOutputs = [DerivationOutput name out "" "" | (name, out) <- outputs]})
+      peerHoldMicros = 300000
+      -- What an action gives that starts while another connection writes,
+      -- which commits a moment later.
+      whilePeerWrites :: IO a -> IO (Either SQL.SQLError a)
+      whilePeerWrites action = do
+        peer <- SQL.open dbPath
+        SQL.execute_ peer "BEGIN IMMEDIATE"
+        released <- newEmptyMVar
+        _ <- forkIO ((threadDelay peerHoldMicros >> SQL.execute_ peer "COMMIT") `finally` SQL.close peer `finally` putMVar released ())
+        try action `finally` takeMVar released
   sequence
-    [ runTestM "registration round-trips whether this store built a path, its signatures and its content address" $ do
+    [ runTestM "a derivation's registration, which reads before it writes, waits for a peer's write" $
+        inFreshStore $ \db -> do
+          let drvPath = at "1" "held.drv"
+          writeDerivation drvPath [("out", at "2" "held")]
+          outcome <- whilePeerWrites (registerPath db (registration drvPath []))
+          registered <- isValidPath db drvPath
+          pure (assertEqual "outcome" (Right ()) outcome `andThen` assertEqual "registered" True registered),
+      runTestM "a path's removal, which reads before it writes, waits for a peer's write" $
+        inFreshStore $ \db -> do
+          let sp = at "1" "held"
+          registerPath db (registration sp [])
+          outcome <- whilePeerWrites (unregisterPathRow db (pathText sp))
+          pure (assertEqual "outcome" (Right RowUnregistered) outcome),
+      runTestM "registration round-trips whether this store built a path, its signatures and its content address" $ do
         counter <- newIORef (0 :: Int)
         inFreshStore $ \db -> do
           result <-
