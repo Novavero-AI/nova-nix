@@ -1,0 +1,1 @@
+- **`nova-nix init` writes the recipe of a project with crates from git repositories.** It refused them, as nova-pkgs' Rust builder did. The builder takes each from the commit `Cargo.lock` records, which nova-nix fetches with `git`, so the recipe states no hash for it.

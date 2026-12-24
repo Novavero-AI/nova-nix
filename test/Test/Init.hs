@@ -125,6 +125,14 @@ assertRefused words' input = case rustRecipe input of
 assertWritten :: Project -> TestResult
 assertWritten input = either (Fail . ("refused: " <>)) (const Pass) (rustRecipe input)
 
+-- | A project whose lock has one crate, from the source given.
+dependingOn :: Text -> Project
+dependingOn source = project ["main.rs"] (Just manifest) (Just (lockOf [crate "dep" "0.1.0" (Just source) Nothing]))
+
+-- | A refusal of a crate from the source given that names both.
+assertRefusesSource :: Text -> TestResult
+assertRefusesSource source = assertRefused ["the crate dep 0.1.0 comes from " <> source <> ", and only"] (dependingOn source)
+
 pin :: Pin
 pin = Pin "https://example.org/archive/0.tar.gz" "sha256-B949ZQra9EqY2izZCHynrFNiBs3d9J3QvTm7MUir84Q="
 
@@ -186,10 +194,23 @@ testInitPure = do
           `andThen` assertRefused ["not valid UTF-8"] ((holding []) {projectFiles = Map.fromList [("Cargo.toml", "\xff")]}),
       runTest "a project with no lock is told how to write one" $
         assertRefused ["Cargo.lock is missing", "cargo generate-lockfile"] (project ["main.rs"] (Just manifest) Nothing),
-      runTest "a crate from git or another registry is named with where it comes from" $
-        let from source = project ["main.rs"] (Just manifest) (Just (lockOf [crate "dep" "0.1.0" (Just source) (Just "abc")]))
-         in assertRefused ["dep 0.1.0", "git+https://example.org/dep#1"] (from "git+https://example.org/dep#1")
-              `andThen` assertRefused ["dep 0.1.0", "registry+https://example.org/index"] (from "registry+https://example.org/index"),
+      runTest "a crate from a git repository is taken by its commit" $
+        assertWritten (dependingOn "git+https://example.org/dep#0123456789abcdef0123456789abcdef01234567")
+          `andThen` assertWritten (dependingOn "git+https://example.org/dep?branch=feature%2Fx#0123456789abcdef0123456789abcdef01234567")
+          `andThen` assertWritten (dependingOn "git+https://example.org/dep?tag=v1#0123456789abcdef0123456789abcdef01234567")
+          `andThen` assertWritten (dependingOn "git+https://example.org/dep?rev=0123456#0123456789abcdef0123456789abcdef01234567"),
+      runTest "a crate from a git repository the package set does not take is refused" $
+        assertRefusesSource "git+https://example.org/dep"
+          `andThen` assertRefusesSource "git+https://example.org/dep#"
+          `andThen` assertRefusesSource "git+https://example.org/dep#main"
+          `andThen` assertRefusesSource "git+https://example.org/dep#0123456789ABCDEF0123456789ABCDEF01234567"
+          `andThen` assertRefusesSource "git+#0123456789abcdef0123456789abcdef01234567"
+          `andThen` assertRefusesSource "git+?branch=main#0123456789abcdef0123456789abcdef01234567"
+          `andThen` assertRefusesSource "git+https://example.org/dep?branch=#0123456789abcdef0123456789abcdef01234567"
+          `andThen` assertRefusesSource "git+https://example.org/dep?path=x#0123456789abcdef0123456789abcdef01234567",
+      runTest "a crate from another registry is named with where it comes from" $
+        assertRefusesSource "registry+https://example.org/index"
+          `andThen` assertRefusesSource "sparse+https://example.org/index/",
       runTest "a crates.io crate with no checksum is refused" $
         assertRefused ["dep 0.1.0", "no checksum"] (project ["main.rs"] (Just manifest) (Just (lockOf [crate "dep" "0.1.0" (Just cratesIo) Nothing]))),
       runTest "a lock of the project's own crates alone, or of none, is written for" $
