@@ -278,6 +278,16 @@ The variables of `impureEnvVars` win over the derivation's own. Names compare
 without regard to case, so two spellings of one name never both reach the
 builder.
 
+`PATH` does not decide every program. Where one starts another by its bare name
+through `CreateProcess`, Windows looks in `System32` and the Windows directory
+before `PATH`. Build tools share the names `curl`, `expand`, `find`, `sort`,
+`tar`, `timeout` and `whoami` with programs there, and `bash` too on a machine
+with WSL. nova-nix does not hide them from a build: every program loads its
+libraries from `System32`, and a program whose folder can be read is found in
+it. So where a Rust build script or a Python script starts one of these tools,
+the derivation has to give it the tool's full path. bash, busybox-w32 and make
+search `PATH` themselves.
+
 A builder named relative to the working directory adds none of its own
 directories to `PATH`. The working directory is the build directory, and a file
 the build writes there would otherwise resolve ahead of every tool.
