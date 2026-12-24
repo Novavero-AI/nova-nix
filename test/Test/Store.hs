@@ -92,7 +92,7 @@ import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Import (addTextToStore, importNar, replacePath)
 import Nix.Store.Metadata (MetadataChange (..), NodeKind (..), NodeMetadata (..), Ownership (..), canonicalPermissions, executablePermissions, metadataChanges, readOnlyPermissions, storeModificationTime)
 import Nix.Store.Ops (Derivers (..), EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore, withOpenedOnFirstUse)
-import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode (..), badStorePathText, canonicalStoreDirOn, defaultStoreDir, defaultStoreDirText, isCanonicalStoreText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, qualifyPathText, storePathBasename, storePathHashLen, storePathToFilePath, storePathToText, storeTextToFilePath, windowsStoreDir)
+import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode (..), badStorePathText, canonicalStoreDirOn, defaultStoreDir, defaultStoreDirText, hashPartsIn, isCanonicalStoreText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, qualifyPathText, storePathBasename, storePathHashLen, storePathToFilePath, storePathToText, storeTextToFilePath, windowsStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Refusal (StoreRefusal (..), refusalReport, refusedWhile, untracedRefusal)
 import Nix.Store.Size (renderSize)
@@ -7124,6 +7124,17 @@ testStoreOps = do
           refs <- scanReferences [candidate] scanDir
           removeIfExists scanDir
           pure (assertEqual "no partial refs" [] refs),
+        runTestM "hashPartsIn finds the hash parts a search for each finds" $ do
+          -- Pieces that make hash parts overlap, repeat, follow each other at
+          -- once and miss by one character, inside the alphabet and out of it.
+          let hashParts = ["0123456789abcdfghijklmnpqrsvwxyz", "123456789abcdfghijklmnpqrsvwxyz0", BS.replicate storePathHashLen 97]
+              pieces = hashParts <> ["0", "a", "z", "e", "/", "\0", "\xff", BS.replicate (storePathHashLen - 1) 97, "0123456789abcdef", BS.concat (replicate 3 "0123456789abcdfghijklmnpqrsvwxyz")]
+          result <-
+            QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+              QC.forAll (BS.concat <$> QC.listOf (QC.elements pieces)) $ \bytes ->
+                hashPartsIn (Map.fromList [(part, part) | part <- hashParts]) bytes
+                  QC.=== Set.fromList (filter (`BS.isInfixOf` bytes) hashParts)
+          pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
         runTestM "rewriteBytes agrees with a substring replacement model" $ do
           result <-
             QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
