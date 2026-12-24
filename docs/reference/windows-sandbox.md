@@ -393,6 +393,7 @@ Where the copy or the move fails, the build fails and registers nothing.
 | In the output | In the copy |
 | --- | --- |
 | a file | its bytes, and its executable stream if it has one |
+| a file with several names | a file under each name |
 | a directory | a directory with the same case sensitivity |
 | a link, dangling or not | a link of the same kind, to a file or to a directory, with the same target |
 | a junction | a link; nothing it names is in the copy |
@@ -937,6 +938,12 @@ handle. It requires all of these:
   An entry that only passes down counts, and so does one for the slot's own
   account or OWNER RIGHTS. One for CREATOR OWNER does not.
 - An entry for OWNER RIGHTS applies to the node and grants read control alone.
+
+A file with several names in the output is checked and changed at the name the
+service reaches first, which makes it the service's. Its other names pass,
+since the service knows the file by its volume and file ID, and only while its
+owner and list are as the service left them. A link to any other file the slot
+does not own is refused.
 
 | What fails | The refusal, in upstream's words |
 | --- | --- |

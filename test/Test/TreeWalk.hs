@@ -20,7 +20,7 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
-import Nix.Store.Access (AclEntry (..), DirSecurity (..), Distrust (..), SlotIdentity (..), StoreAccounts (..), ValidNode (..), administratorsSid, canonicalDistrust, localSystemSid, novaNixServiceSid, sidFromText, slotOutputDistrust, storeCapability)
+import Nix.Store.Access (AclEntry (..), DirSecurity (..), Distrust (..), SlotIdentity (..), StoreAccounts (..), ValidNode (..), administratorsSid, canonicalDistrust, localSystemSid, namesCanonicalFile, novaNixServiceSid, sidFromText, slotOutputDistrust, storeCapability)
 import Nix.Store.TreeWalk (Entry (..), Facts (..), Order (..), TreeKind (..), TreeOps (..), attributeDirectory, attributeReparsePoint, heldNodeWaitSeconds, heldOpenError, heldOpenOfStatus, heldOpenStatus, isHeldOpenError, kindOfAttributes, posixSemanticsUnsupported, walkTree)
 import Numeric (readHex)
 import System.Directory (listDirectory)
@@ -332,6 +332,14 @@ testTreeWalkPure = do
                   `andThen` assertEqual "a slot's account that owns it, whatever it holds" (Just (OwnedBy (Just slot))) (judged builders ValidLeaf True (Just slot) (Just leaf))
                   `andThen` assertEqual "no owner" (Just (OwnedBy Nothing)) (judged builders ValidLeaf True Nothing (Just leaf))
           _ -> Fail "the tests' SIDs do not read as SIDs",
+      runTest "a node is another name of a file made canonical only where it is one of those files and its owner and list are as they were left" $
+        let passed = namesCanonicalFile (Set.fromList [1 :: Int, 2])
+         in assertEqual "one of the files, as it was left" True (passed 2 Nothing)
+              `andThen` assertEqual "one of the files, its list changed since" False (passed 2 (Just NotValidPathList))
+              `andThen` assertEqual "one of the files' identities, on a file another account owns" False (passed 2 (Just (OwnedBy (Just administratorsSid))))
+              `andThen` assertEqual "another file with the owner and list a file is left with" False (passed 3 Nothing)
+              `andThen` assertEqual "another file with others" False (passed 3 (Just NotValidPathList))
+              `andThen` assertEqual "any file where none was made canonical" False (namesCanonicalFile Set.empty (2 :: Int) Nothing),
       runTestM "an access list is trusted exactly when no account it grants a right that changes the node to is outside the build's logon, the service, SYSTEM and Administrators, and an entry for OWNER RIGHTS that applies to the node grants read control alone" $
         case traverse sidFromText [slotText, logonText, otherText, usersText, ownerRightsText] of
           Just [slot, logon, other, users, ownerRights] ->

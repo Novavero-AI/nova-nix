@@ -54,7 +54,8 @@
 -- by node on the handle that changes it, before the node is changed: it
 -- must belong to the slot's account and no account but the build's logon
 -- session, the service, SYSTEM and Administrators may be granted a right
--- that changes it ('canonicalizeOutput').
+-- that changes it, unless it is another name of a file the walk has changed
+-- already ('canonicalizeOutput').
 --
 -- 'metadataChanges' decides what one node needs from what it reads of
 -- it, without touching the filesystem, and 'canonicalizeMetadata' walks
@@ -94,11 +95,14 @@ import qualified Nix.Store.ExecBit as ExecBit
 #if defined(mingw32_HOST_OS)
 
 import Control.Exception (bracket, finally, throwIO, try)
-import Control.Monad (void)
+import Control.Monad (void, when)
 import Data.Bits (testBit, (.|.))
+import Data.ByteString (ByteString)
+import Data.IORef (modifyIORef', newIORef, readIORef)
+import qualified Data.Set as Set
 import Data.Word (Word64)
 import Foreign.Ptr (Ptr)
-import Nix.Store.Access (DirSecurity, Distrust (..), ValidNode, parseSecurityDescriptor, slotOutputJudge, withValidPathDescriptors)
+import Nix.Store.Access (DirSecurity, Distrust (..), ValidNode, canonicalNodeJudge, namesCanonicalFile, parseSecurityDescriptor, slotOutputJudge, withValidPathDescriptors)
 import Nix.Store.Node
   ( Node,
     accessReadAttributes,
@@ -108,6 +112,7 @@ import Nix.Store.Node
     accessWriteDac,
     accessWriteEa,
     accessWriteOwner,
+    nodeIdentity,
     nodeSecurity,
     ReadOnlyAttribute (..),
     setNodeReadOnly,
@@ -291,8 +296,16 @@ canonicalizeMetadata :: FilePath -> IO ()
 -- of, which a build that closed its own files to the service has made.
 -- The check of a node is made on the handle the node is changed through,
 -- before the change, so a node swapped for another after a separate check
--- cannot be taken over.  A build that ran as the user nova-nix runs as, on
--- Windows, is not checked: its account is the service's own.
+-- cannot be taken over.  A file with more than one name in the output is
+-- judged and changed at the name the walk reaches first, and is the
+-- service's from then on, so its other names are passed as upstream passes
+-- them: the walk remembers which files it changed, by the identity each has
+-- on its volume, and a node that is not the slot's passes where it is one of
+-- those and its owner and DACL are as the walk left them
+-- ('Nix.Store.Access.namesCanonicalFile').  A link to a file the walk did not
+-- change is refused, whichever name is reached first.  A build that ran as the
+-- user nova-nix runs as, on Windows, is not checked: its account is the
+-- service's own.
 canonicalizeOutput :: OutputOwner -> FilePath -> IO (Maybe FilePath)
 
 -- | Run an action that adds, removes or replaces an entry of a canonical
@@ -365,12 +378,23 @@ canonicalizeOutput owner root = case owner of
   OwnedByInvoker -> Nothing <$ canonicalizeMetadata root
   OwnedBySlot slot -> do
     judge <- slotOutputJudge
+    canonicalJudge <- canonicalNodeJudge
+    -- The files changed are kept in a cell the walk's action adds to, which
+    -- only this call reads and one thread writes: the walk answers a result
+    -- only to stop.
+    changedFiles <- newIORef Set.empty
     withValidPathDescriptors $ \descriptorFor -> do
       let check facts held@(Held path node _) = do
             fault <- nodeFault judge slot path node
             case fault of
-              Just _ -> pure (Just path)
-              Nothing -> Nothing <$ canonicalizeHeld descriptorFor facts held
+              Just _ -> do
+                changed <- readIORef changedFiles
+                passed <- isChangedFile canonicalJudge changed facts held
+                pure (if passed then Nothing else Just path)
+              Nothing -> do
+                canonicalizeHeld descriptorFor facts held
+                when (factNames facts > 1) (nodeIdentity path node >>= modifyIORef' changedFiles . Set.insert)
+                pure Nothing
       walked <- try (walkNodeTree NodeFirst canonicalAccess check root)
       case walked of
         Right found -> pure found
@@ -414,6 +438,15 @@ nodeFault :: (SlotIdentity -> DirSecurity -> Maybe Distrust) -> SlotIdentity -> 
 nodeFault judge slot path node = do
   descriptor <- nodeSecurity path node
   pure (maybe (Just UnreadableDescriptor) (judge slot) (parseSecurityDescriptor descriptor))
+
+-- | Whether an open node is another name of a file a walk made canonical
+-- ('namesCanonicalFile'), given the judge 'canonicalNodeJudge' gives and the
+-- identities of the files the walk changed.
+isChangedFile :: (ValidNode -> ByteString -> Maybe Distrust) -> Set.Set (Word64, Word64, Word64) -> Facts -> Held -> IO Bool
+isChangedFile judge changed facts (Held path node _) = do
+  identity <- nodeIdentity path node
+  descriptor <- nodeSecurity path node
+  pure (namesCanonicalFile changed identity (judge (validNodeFor (factKind facts)) descriptor))
 
 isPlainFile path = do
   node <- classifyWalkNode path
