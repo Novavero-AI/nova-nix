@@ -72,12 +72,20 @@ module Nix.Store.Path
     storePathHashLen,
     isNixBase32Char,
     nix32DigitValue,
+
+    -- * Hash parts in bytes
+    hashPartsIn,
   )
 where
 
 import qualified Data.ByteString as BS
+import Data.ByteString.Internal (w2c)
 import Data.Char (chr, isAscii, isAsciiLower, isAsciiUpper, isDigit, ord, toUpper)
 import Data.List (elemIndex, intercalate)
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import Data.Set (Set)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -399,6 +407,25 @@ nix32DigitValue :: Char -> Maybe Int
 nix32DigitValue c
   | isNixBase32Char c = Just (fromIntegral (BS.index nix32Places (ord c)))
   | otherwise = Nothing
+
+-- | What the map holds for each of its hash parts that occurs in the bytes.
+-- A key that is no hash part, 'storePathHashLen' characters of nix-base32, is
+-- never found.
+--
+-- One pass, as upstream's scanner makes: a window as long as a hash part
+-- moves past the last character in it that no hash part has, and is looked
+-- up where it holds none.  A search for each hash part would read the bytes
+-- once for every path of a build's input closure.  The answer holds the
+-- map's own values and no slice of the bytes, so it keeps none of them alive.
+hashPartsIn :: (Ord a) => Map BS.ByteString a -> BS.ByteString -> Set a
+hashPartsIn hashParts = go Set.empty
+  where
+    go !found bytes
+      | BS.length window < storePathHashLen = found
+      | Just place <- BS.findIndexEnd (not . isNixBase32Char . w2c) window = go found (BS.drop (place + 1) bytes)
+      | otherwise = go (maybe found (`Set.insert` found) (Map.lookup window hashParts)) (BS.drop 1 bytes)
+      where
+        window = BS.take storePathHashLen bytes
 
 -- | A rejected store-path name: the name itself plus the first rule it
 -- broke, so every boundary reports the same diagnosis.

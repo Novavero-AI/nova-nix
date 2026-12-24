@@ -407,8 +407,8 @@ moveOutput src dest
 -- | Byte-scan a tree for store path references.
 --
 -- Searches each scan unit ('collectScanUnits': regular file bytes,
--- symlink target strings and entry names) for each candidate's bare
--- 32-character hash - the same needle upstream Nix scans for.  Matching
+-- symlink target strings and entry names) for the candidates' bare
+-- 32-character hashes ('hashPartsIn') - what upstream Nix scans for.  Matching
 -- the hash rather than a store-dir-prefixed path keeps the scan
 -- independent of the spelling the builder embedded (canonical
 -- @\/nix\/store\/...@, @C:\\nix\\store\\...@, @C:\/nix\/store\/...@):
@@ -419,12 +419,10 @@ moveOutput src dest
 scanReferences :: [StorePath] -> FilePath -> IO [StorePath]
 scanReferences candidates dir = do
   let candidateSet = Set.fromList [(spHash sp, sp) | sp <- candidates]
-      needles = [(TE.encodeUtf8 h, h) | (h, _) <- Set.toList candidateSet]
+      hashParts = Map.fromList [(TE.encodeUtf8 h, h) | (h, _) <- Set.toList candidateSet]
       -- The accumulator is forced at each step: a lazy union would keep
       -- every scanned file's bytes alive in its thunks until the end.
-      scanned !acc unit = do
-        contents <- scanUnitBytes unit
-        pure (Set.union acc (Set.fromList [h | (needle, h) <- needles, needle `BS.isInfixOf` contents]))
+      scanned !acc unit = Set.union acc . hashPartsIn hashParts <$> scanUnitBytes unit
   units <- collectScanUnits dir
   foundHashes <- foldM scanned Set.empty units
   pure [sp | (h, sp) <- Set.toList candidateSet, Set.member h foundHashes]
