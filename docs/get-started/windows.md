@@ -91,6 +91,7 @@ that is gone. This removes the link alone:
 - [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs#readme): the package
   set, pinning it in a project, and how its toolchain is built.
 - [Manage a profile](../guides/profiles.md),
+  [set up a PC from a file](../guides/windows-settings.md),
   [use binary caches](../guides/binary-caches.md),
   [clean up the store](../guides/clean-up-store.md) and
   [install by hand](../guides/install-by-hand.md): guides to one task each.

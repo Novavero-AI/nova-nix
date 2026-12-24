@@ -1261,6 +1261,156 @@
           "usage": "nova-nix daemon grant-devices"
         }
       ]
+    },
+    {
+      "description": "Evaluates a file of settings, compares what it asks for with the PC, and prints each change a `pc switch` would make, a line each, with the old value and the new one, and what would make the switch refuse. It changes no setting and records nothing.\n\nThe file is `FILE`, or its `default.nix` where that is a folder, and without one `nova-nix\\pc.nix` in the user's Roaming AppData folder; a `pc.nix` in the working directory is read only when it is named. Its value is what `pkgs.pc` of nova-pkgs makes of the settings.\n\nThe settings are those of the signed-in user alone: files in the profile folder, environment variables, entries of the user's `PATH`, and values below `HKEY_CURRENT_USER`. The command takes no administrator's rights and refuses to run with the raised ones of an administrator, and while `USERPROFILE` is set to another folder than the profile folder. What it records is in `nova-nix\\pc` in the Local AppData folder, and a second command at the same time is refused. On other systems it is refused.",
+      "examples": [
+        {
+          "arguments": [
+            "pc",
+            "plan"
+          ],
+          "command": "nova-nix pc plan",
+          "description": "Say what your own file of settings would change.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "pc",
+            "plan",
+            "./laptop.nix"
+          ],
+          "command": "nova-nix pc plan ./laptop.nix",
+          "description": "Say what another file would change.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix pc plan",
+      "synopsis": [
+        {
+          "summary": "Say what a switch would change on this Windows PC",
+          "usage": "nova-nix pc plan [FILE]"
+        }
+      ]
+    },
+    {
+      "description": "Evaluates a file of settings and makes the changes that `pc plan` prints, all of them or none: where one fails, those before it are taken back, and where the command is stopped, the next `pc switch`, `pc rollback` or `pc remove` first takes back what it changed. What was there before nova-nix first set a thing is kept, a file under a second name and a value in nova-nix's record, until it is given back: a setting that is no longer in the file goes back to it. An entry for a `PATH` of the type `REG_SZ`, in which Windows replaces no variables, is written with them replaced. The switch makes a generation, numbered after the newest, or none where there is nothing to change. A thing that somebody changed after nova-nix set it makes the switch refuse, by name, before anything is changed; with `--force` it is replaced, and the file that was there is kept aside, where the command says.\n\nThe file is `FILE`, or its `default.nix` where that is a folder, and without one `nova-nix\\pc.nix` in the user's Roaming AppData folder; a `pc.nix` in the working directory is read only when it is named. Its value is what `pkgs.pc` of nova-pkgs makes of the settings.\n\nThe settings are those of the signed-in user alone: files in the profile folder, environment variables, entries of the user's `PATH`, and values below `HKEY_CURRENT_USER`. The command takes no administrator's rights and refuses to run with the raised ones of an administrator, and while `USERPROFILE` is set to another folder than the profile folder. What it records is in `nova-nix\\pc` in the Local AppData folder, and a second command at the same time is refused. On other systems it is refused.",
+      "examples": [
+        {
+          "arguments": [
+            "pc",
+            "switch"
+          ],
+          "command": "nova-nix pc switch",
+          "description": "Bring your settings to your own file.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "pc",
+            "switch",
+            "--force"
+          ],
+          "command": "nova-nix pc switch --force",
+          "description": "Replace what was changed by hand, keeping each file that is replaced.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix pc switch",
+      "synopsis": [
+        {
+          "summary": "Bring your settings on this Windows PC to what a file says",
+          "usage": "nova-nix pc switch [FILE]"
+        }
+      ]
+    },
+    {
+      "description": "Makes the changes that lead to the newest generation older than the current one, or with `--to N` to generation `N`, all of them or none, as `pc switch` does. Nothing is evaluated: a generation keeps its settings and the contents of its files. It makes no generation, and the next switch that changes something makes one numbered after the newest. With `--force` a thing that somebody changed after nova-nix set it is replaced, as `pc switch --force` replaces it.\n\nThe settings are those of the signed-in user alone: files in the profile folder, environment variables, entries of the user's `PATH`, and values below `HKEY_CURRENT_USER`. The command takes no administrator's rights and refuses to run with the raised ones of an administrator, and while `USERPROFILE` is set to another folder than the profile folder. What it records is in `nova-nix\\pc` in the Local AppData folder, and a second command at the same time is refused. On other systems it is refused.",
+      "examples": [
+        {
+          "arguments": [
+            "pc",
+            "rollback"
+          ],
+          "command": "nova-nix pc rollback",
+          "description": "Go back to the generation before the current one.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "pc",
+            "rollback",
+            "--to",
+            "2"
+          ],
+          "command": "nova-nix pc rollback --to 2",
+          "description": "Go to generation 2.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix pc rollback",
+      "synopsis": [
+        {
+          "summary": "Bring your settings back to the generation before the current one",
+          "usage": "nova-nix pc rollback"
+        },
+        {
+          "summary": "Bring your settings to generation N",
+          "usage": "nova-nix pc rollback --to N"
+        }
+      ]
+    },
+    {
+      "description": "Prints each generation that `pc switch` made, the oldest first: its number, the day in UTC it was made, and `current` for the one the settings are at.\n\nThe settings are those of the signed-in user alone: files in the profile folder, environment variables, entries of the user's `PATH`, and values below `HKEY_CURRENT_USER`. The command takes no administrator's rights and refuses to run with the raised ones of an administrator, and while `USERPROFILE` is set to another folder than the profile folder. What it records is in `nova-nix\\pc` in the Local AppData folder, and a second command at the same time is refused. On other systems it is refused.",
+      "examples": [
+        {
+          "arguments": [
+            "pc",
+            "history"
+          ],
+          "command": "nova-nix pc history",
+          "description": "Print the generations.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix pc history",
+      "synopsis": [
+        {
+          "summary": "Print the generations of your settings on this Windows PC",
+          "usage": "nova-nix pc history"
+        }
+      ]
+    },
+    {
+      "description": "Puts back what was there before nova-nix first set each thing, and removes what was not there, the folders and registry keys nova-nix made among them once they are empty; an empty one that cannot be removed now is named, and a later change tries again. A thing that somebody changed after nova-nix set it stays as it is and is named, and the command then exits with status 1; with `--force` it is given back as well, and a file that was there is kept aside, where the command says. The generations stay, so `pc rollback --to N` brings one back.\n\nThe settings are those of the signed-in user alone: files in the profile folder, environment variables, entries of the user's `PATH`, and values below `HKEY_CURRENT_USER`. The command takes no administrator's rights and refuses to run with the raised ones of an administrator, and while `USERPROFILE` is set to another folder than the profile folder. What it records is in `nova-nix\\pc` in the Local AppData folder, and a second command at the same time is refused. On other systems it is refused.",
+      "examples": [
+        {
+          "arguments": [
+            "pc",
+            "remove"
+          ],
+          "command": "nova-nix pc remove",
+          "description": "Give back everything.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "pc",
+            "remove",
+            "--force"
+          ],
+          "command": "nova-nix pc remove --force",
+          "description": "Give back what was changed by hand since, too.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix pc remove",
+      "synopsis": [
+        {
+          "summary": "Give back all that nova-nix pc set on this Windows PC",
+          "usage": "nova-nix pc remove"
+        }
+      ]
     }
   ],
   "configuration": {
@@ -2350,9 +2500,12 @@
     {
       "argument": null,
       "commands": [
-        "nova-nix init"
+        "nova-nix init",
+        "nova-nix pc switch",
+        "nova-nix pc rollback",
+        "nova-nix pc remove"
       ],
-      "description": "Replace a `default.nix` that is already there",
+      "description": "For `init`, replace a `default.nix` that is already there; for the `pc` commands, replace what somebody changed after nova-nix set it, and keep each file that is replaced",
       "name": "--force",
       "spellings": [
         "--force"
@@ -2410,7 +2563,8 @@
     {
       "argument": "N",
       "commands": [
-        "nova-nix profile rollback"
+        "nova-nix profile rollback",
+        "nova-nix pc rollback"
       ],
       "description": "Switch to generation `N` in place of the one before the current",
       "name": "--to",
@@ -2621,7 +2775,7 @@
     }
   ],
   "global": {
-    "description": "nova-nix evaluates Nix expressions, writes the derivations they hold to the store, builds derivations, starts shells with a derivation's build environment, reports what a derivation's closure relies on, prints derivations as JSON, pushes store paths to a binary cache, keeps profiles of packages, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's.",
+    "description": "nova-nix evaluates Nix expressions, writes the derivations they hold to the store, builds derivations, starts shells with a derivation's build environment, reports what a derivation's closure relies on, prints derivations as JSON, pushes store paths to a binary cache, keeps profiles of packages, sets up a Windows user's own settings, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's.",
     "examples": [
       {
         "arguments": [
