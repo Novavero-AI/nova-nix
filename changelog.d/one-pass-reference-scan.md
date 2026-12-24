@@ -1,2 +1,0 @@
-- **A build with many inputs is registered sooner.** The search of its outputs for references read each file once for every path of the input closure, which for the crates of a Rust project, hundreds of inputs and thousands of files, took longer than the build itself. It is now one pass over each file, as upstream's is.
-- **Library API:** `Nix.Store.Path` exports `hashPartsIn`, which finds the hash parts of store paths in bytes.
