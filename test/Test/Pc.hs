@@ -1,22 +1,29 @@
 -- | @nova-nix pc@'s plan, as it is read and refused, the places and values of
--- the registry, the text of a @PATH@ and the paths of files.
+-- the registry, the text of a @PATH@, the paths of files, and the record that
+-- is kept of a PC.
 module Test.Pc
   ( testPcPlan,
+    testPcRecord,
   )
 where
 
 import qualified Data.ByteString as BS
 import Data.Containers.ListUtils (nubOrd)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (mapMaybe)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Nix.Json (parseJsonBytes)
+import Nix.Json (parseJsonBytes, renderJson)
 import Nix.Pc.AnyCase (AnyCase (..))
 import Nix.Pc.PathList (PathEdit (..), PathEntry, Variables, addEntry, applyEdit, entryText, hasEntry, pathEntry, recordedEntry, removeEntry, withVariables)
-import Nix.Pc.Plan (About (..), FileSource (..), Plan (..), Setting (..), noAbout, readPlan)
-import Nix.Pc.ProfilePath (profilePath)
-import Nix.Pc.Registry (RegistryValue (..), dwordValue, expandingValue, qwordValue, registryPlace, textValue, textsValue, valueText, variablePlace)
+import Nix.Pc.Plan (About (..), FileSource (..), Item (..), Plan (..), Setting (..), noAbout, readPlan)
+import Nix.Pc.ProfilePath (ProfilePath, profilePath, recordedPath)
+import Nix.Pc.Record (planJson, readRecordedPlan, readState, stateJson)
+import Nix.Pc.Registry (RegistryPlace, RegistryValue (..), dwordValue, expandingValue, placeKey, qwordValue, recordedKey, recordedPlace, registryPlace, textValue, textsValue, valueText, variablePlace)
+import Nix.Pc.State (Container (..), ContentHash (..), FileState (..), GenerationMade (..), Held (..), HeldFile (..), HeldPath (..), HeldValue (..), KeptName (..), OriginalEntry (..), OriginalFile (..), Pending (..), State (..), Step (..), emptyState, itemContainers)
+import Nix.Profile.Generation (EpochSeconds (..), GenerationNumber (..))
 import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertRight, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 
@@ -192,6 +199,100 @@ testPcPlan = do
 -- | The variables whose values the tests know.
 variables :: Variables
 variables = Map.fromList [(AnyCase "X", "C:\\x"), (AnyCase "Y", "%X%")]
+
+-- ---------------------------------------------------------------------------
+-- The record
+-- ---------------------------------------------------------------------------
+
+testPcRecord :: IO [Bool]
+testPcRecord = do
+  putStrLn "pc record:"
+  sequence
+    [ runTestM "a record is read back as it was written" . holdsFor $
+        QC.forAll genState $ \state ->
+          let written = renderJson (stateJson state)
+              found = either (const Nothing) readState (parseJsonBytes written)
+           in QC.conjoin [found QC.=== Just state, (renderJson . stateJson <$> found) QC.=== Just written],
+      runTestM "a generation's plan is read back as it was written" . holdsFor $
+        QC.forAll genPlan $ \plan ->
+          let written = renderJson (planJson plan)
+              found = either (const Nothing) readRecordedPlan (parseJsonBytes written)
+           in QC.conjoin [found QC.=== Just plan, (renderJson . planJson <$> found) QC.=== Just written],
+      runTest "a record of another form is none" $
+        assertEqual "a plan" Nothing (readState (planJson (Plan [])))
+          `andThen` assertEqual "a record" Nothing (readRecordedPlan (stateJson emptyState)),
+      runTest "an item is in each of the keys and folders above it, the outermost first" $
+        assertEqual
+          "file"
+          (map (FolderContainer . recordedPath) ["a", "a\\b"])
+          (itemContainers (FileItem (recordedPath "a\\b\\c")))
+          `andThen` assertEqual "a file in the profile folder" [] (itemContainers (FileItem (recordedPath "a")))
+          `andThen` assertEqual
+            "value"
+            (map KeyContainer <$> traverse recordedKey ["HKCU\\A", "HKCU\\A\\B"])
+            (itemContainers . ValueItem <$> recordedPlace "HKCU\\A\\B" "x")
+    ]
+
+genState :: QC.Gen State
+genState =
+  State
+    <$> QC.arbitrary
+    <*> QC.oneof [pure Nothing, Just <$> genNumber]
+    <*> few (GenerationMade <$> genNumber <*> (EpochSeconds <$> QC.arbitrary))
+    <*> genHeld
+    <*> (Set.fromList <$> few genContainer)
+    <*> genMaybe (Pending <$> few genStep <*> (Set.fromList <$> few genContainer))
+  where
+    genNumber = GenerationNumber <$> QC.arbitrary
+
+genHeld :: QC.Gen Held
+genHeld =
+  Held . Map.fromList
+    <$> few ((,) <$> genFile <*> (HeldFile <$> genOriginal <*> genContents))
+    <*> (Map.fromList <$> few ((,) <$> genPlace <*> (HeldValue <$> genMaybe genValue <*> genValue <*> genAbout)))
+    <*> genMaybe (HeldPath <$> genMaybe genValue <*> (Map.fromList <$> few ((,) <$> genEntry <*> QC.elements [EntryWasThere, EntryAdded])))
+  where
+    genOriginal = QC.oneof [pure NoOriginal, pure OriginalInPlace, OriginalKept <$> genKept <*> genContents]
+
+genStep :: QC.Gen Step
+genStep =
+  QC.oneof
+    [ FileStep <$> genFile <*> genFileState <*> genFileState,
+      ValueStep <$> genPlace <*> genMaybe genValue <*> genMaybe genValue <*> genAbout,
+      PathStep <$> genMaybe genValue <*> genMaybe genValue <*> genEdit
+    ]
+  where
+    genFileState = QC.oneof [pure NoFile, OurFile <$> genContents, TheirFile <$> genKept <*> genContents]
+
+genPlan :: QC.Gen (Plan ContentHash)
+genPlan = Plan <$> few (QC.oneof [FileSetting <$> genFile <*> genContents, ValueSetting <$> genPlace <*> genValue <*> genAbout, EntrySetting <$> genEntry])
+
+genContainer :: QC.Gen Container
+genContainer = QC.oneof [KeyContainer . placeKey <$> genPlace, FolderContainer <$> genFile]
+
+genFile :: QC.Gen ProfilePath
+genFile = recordedPath <$> QC.elements [".gitconfig", ".GitConfig", ".config\\a.toml", "caf\233\\\"x\""]
+
+genPlace :: QC.Gen RegistryPlace
+genPlace = QC.elements (mapMaybe (uncurry recordedPlace) [("HKCU\\Software\\A", ""), ("HKCU\\software\\a", "Name"), ("HKCU\\Environment", "EDITOR")])
+
+genValue :: QC.Gen RegistryValue
+genValue = RegistryValue <$> QC.arbitrary <*> (BS.pack <$> QC.arbitrary)
+
+genAbout :: QC.Gen About
+genAbout = About <$> genMaybe (QC.elements ["theme.dark", ""]) <*> genMaybe (pure "Environment")
+
+genContents :: QC.Gen ContentHash
+genContents = ContentHash <$> QC.elements ["ab12", "cd34"]
+
+genKept :: QC.Gen KeptName
+genKept = KeptName <$> QC.elements ["1-1", "2-1"]
+
+genMaybe :: QC.Gen a -> QC.Gen (Maybe a)
+genMaybe gen = QC.oneof [pure Nothing, Just <$> gen]
+
+few :: QC.Gen a -> QC.Gen [a]
+few = QC.resize 4 . QC.listOf
 
 -- | A property as a test's result.
 holdsFor :: (QC.Testable property) => property -> IO TestResult

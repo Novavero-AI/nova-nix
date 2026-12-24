@@ -431,7 +431,7 @@ import Test.Parser
     testUndefinedVariables,
     testUndefinedVariablesIO,
   )
-import Test.Pc (testPcPlan)
+import Test.Pc (testPcPlan, testPcRecord)
 import Test.Process (standardInputChild, standardInputChildFlag, testProcessIO)
 import Test.Proxy
   ( idleProgram,
@@ -954,6 +954,7 @@ runSuite = do
           testInitPure,
           testInitIO,
           testPcPlan,
+          testPcRecord,
           testEvalOutputCLI,
           testSourceLineEndingsCLI,
           testCliReference,

@@ -235,7 +235,9 @@ library
     Nix.Pc.PathList
     Nix.Pc.Plan
     Nix.Pc.ProfilePath
+    Nix.Pc.Record
     Nix.Pc.Registry
+    Nix.Pc.State
     Nix.Http
     Nix.Http.Manager
     Nix.Http.Manager.Internal
