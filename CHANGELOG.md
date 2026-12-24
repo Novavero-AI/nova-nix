@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.19.0.0 - 2026-12-24
+
+`nova-nix init` writes the `default.nix` of a Rust project, so `nova-nix build .` builds it with no recipe written by hand. On Windows, Windows itself judges a TLS server's certificate chain, so a new installation no longer refuses servers whose root it has not met yet.
+
+A build says `building '...'...` as its builder starts, as upstream's does, `builtins.fromTOML` no longer loses elements of an array or refuses a valid string, key or header, and `builtins.fetchGit` fetches submodules as upstream does. A Linux release archive carries `pasta`, which gives a sandboxed fixed-output build a network namespace of its own. Two builds that record paths in one store at the same moment no longer end one of them with a database error. The Library API section lists breaking changes, so this is a major version.
+
+### Library API
+
+Breaking changes and additions for code that uses nova-nix as a library:
+
+- **`Nix.Realise`'s `RealiseEffects` no longer has `reReport`.** `realiseEach` says how each request was realised.
+- **`Nix.Logger`'s `Building` holds the machine a build is on, and `Logger` has `logBuilderRuns`.** A build's log tells `logBuilderRuns` once the builder runs, and `withBuildActivity` starts a build's activity then. The module exports `activityText`, what an activity says it is, and `checkingVerb`, and no longer `copyingText`.
+- **`Nix.Builder`'s `buildDerivation` and `checkDerivation` start the activity of their build themselves.**
+- **`NixConfig`'s `ncPastaPath` is a `Maybe`, `Nothing` where no source sets it, and `MachineDefaults` has `mdPasta`, its default.** `Nix.Builder` exports `tunDevicePath`.
+- **`Nix.Builder.Sandbox`'s `PastaHost`, `PastaNamespace`, `pastaArguments` and `pastaResolvConf` take a `HostIpv6`, whether the host has IPv6.**
+- **`Nix.Http.Manager.Internal.newTransferManagers` takes a `ServerTrust` in place of the tls package's `Shared`.** The module exports `systemTrust`, and on Windows `Nix.Http.SystemTrust` exports `systemRefusals`.
+- **`Nix.Init`, `Nix.Init.Recipe` and `Nix.Init.Rust` are new, and `Nix.Eval.IO` exports `newScratchDirectory`.**
+- **`Nix.Toml` is new, with `parseTOML` and `TOMLValue`.**
+- **`Nix.Fetch.Submodule` is new, and says what a commit's submodules are and where each is fetched from.** `Nix.Fetch.WorkTree` exports `configEntries`, what `git config -z` lists.
+- **`Nix.Daemon.Service` exports `failureEvent`, what the event log is told of the exception that ended a service's work.**
+
+### CLI
+
+- **`nova-nix init` writes the `default.nix` of a Rust project.** It reads `Cargo.toml` and `Cargo.lock`, pins nova-pkgs at the head of its `nova-pkgs-unstable` branch and calls `rustPlatform.buildRustPackage`, so a project whose crates come from crates.io builds with `nova-nix build .` and no recipe written by hand. A project that build would fail on, such as a library alone, a workspace member's folder or a crate by a path outside the folder, gets a message that says what to do, and no file.
+- **A build says `building '...'...` as its builder starts, and a check `checking outputs of '...'...`, in place of the `[build]`, `[subst]`, `[cached]` and `[check]` lines.** Those came once nova-nix was done with a derivation, so a long build ran with nothing on the screen to say what it was, and a script written for upstream Nix's output found none of them. A path that comes from a cache is still told of as its copy starts, and one that is valid already is not mentioned, as upstream has it. A client of a daemon that builds on another machine is told which.
+
+### Evaluation
+
+- **`builtins.fromTOML` reads every string, key and header of TOML 1.0.0 where it stands.** The document was split on commas, comments and quotes before its strings were found, so an array or inline table could silently lose elements, and valid documents were refused: a `#` in a literal string, a `\U` escape, a header with a quoted key such as `[target.'cfg(windows)'.dependencies]`. A `[table]` header under an array of tables adds to the array's last element, where it replaced the array. A value, a table and an array of tables are refused where one is written over the other, as upstream refuses them, and reading a long array of tables or multi-line string takes time in proportion to it. A byte order mark is read past, and text that is not TOML, which was partly read as something else, is refused as upstream Nix refuses it.
+
+### Fetching
+
+- **`builtins.fetchGit` with `allRefs = true` checks out the commit `rev` names whatever the repository calls its branches.** git takes a name for a branch before it takes it for a commit, so a repository with a branch named by the 40 digits of the pinned revision gave that branch's commit in its place, and the tree fetched was not the one pinned. Upstream reads the commit by its digest.
+- **`builtins.fetchGit` with `submodules = true` fetches each submodule as upstream does, as a repository of its own.** It ran `git submodule update` under your git configuration, so for a submodule in a repository with a work tree on this machine two programs that configuration names could run, where upstream runs neither: a hook a conditional include defines for its repository alone, which could add files to the fetched tree, and `uploadpack.packObjectsHook`. A relative URL is now followed from the repository's default remote, where a repository on this machine has one, and from its path otherwise. Every ref of a submodule's repository is fetched, and a setting of `.gitmodules` upstream does not read, such as `update = none`, no longer leaves a submodule out. A hook whose name nova-nix could not turn off no longer stops the fetch.
+- **`builtins.fetchGit` with both `rev` and `allRefs = true` finds a commit no ref holds, in a repository with a work tree on this machine.** Only the refs were fetched from it, where upstream reads the commit in place.
+- **A download from a TLS 1.2 server without the extended main secret is made.** It failed with `peer does not support Extended Main Secret`: the tls package refuses such a server by default, where curl, which upstream Nix downloads with, connects to it. A server that has the extension still uses it.
+
+### Builder
+
+- **A sandboxed fixed-output build on Linux has a network namespace of its own by default, where nova-nix is installed from a release archive.** The archive now carries `pasta`, from passt, and `pasta-path` is that program unless you set it. So such a build no longer reaches the host's abstract Unix sockets, and no host process reaches one of the build's. A machine where `/dev/net/tun` does not open, as in many containers, keeps the host's network for these builds, and so does `pasta-path` set empty. Where the bundled `pasta` is used and cannot run, the build fails and says why.
+- **A sandboxed fixed-output build under `pasta-path` works on a Linux host without IPv6, and as root with a `pasta` in a directory the build users may not search.** Its `pasta` was told to set an IPv6 address, which failed, and was executed by its path as the build user.
+
+### Store
+
+- **Two nova-nix processes that record paths in one store at the same moment wait for each other.** One could end with an uncaught `SQLite3 returned ErrorBusy`: registering a derivation and removing a path each read the database before writing to it, and SQLite waits for no lock once a transaction has read, whatever timeout the connection has. Each now takes the write lock first, for which it waits up to an hour, as upstream does.
+
+### Daemon
+
+- **The daemon, the Windows service, a download and a build report a failure raised in its own words as those words alone.** GHC shows such a failure as `user error (...)`, and so did the daemon's log line for a connection that failed, the event the Windows service writes as it ends with a failure, a client's error for a daemon it could not talk to, a download a SOCKS proxy refused, and the warning that a kept build directory cannot be opened to other users.
+
+### Windows
+
+- **On Windows, a TLS server's certificate chain is judged by Windows.** Windows ships few of the roots it trusts and adds each of the others when a chain that needs one is first verified through it. nova-nix compared a chain with the roots the store already held, so on a new installation a download could fail with `certificate has unknown CA`. `SSL_CERT_FILE` and `SSL_CERT_DIR` still choose the roots where either is set.
+
 ## 0.18.0.0 - 2026-12-23
 
 On Windows a store can be on another disk: `nova-nix daemon install` accepts a `C:\nix` that is the folder an NTFS volume is mounted in, so the store keeps its path.

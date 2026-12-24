@@ -1,1 +1,0 @@
-- **A download from a TLS 1.2 server without the extended main secret is made.** It failed with `peer does not support Extended Main Secret`: the tls package refuses such a server by default, where curl, which upstream Nix downloads with, connects to it. A server that has the extension still uses it.
