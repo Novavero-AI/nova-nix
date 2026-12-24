@@ -216,6 +216,7 @@ library
     Nix.Push.Directory
     Nix.Push.Source
     Nix.Realise
+    Nix.Realise.Ahead
     Nix.Refusal
     Nix.SearchPath
     Nix.StateDir
@@ -617,6 +618,7 @@ test-suite nova-nix-test
     DirDacl
     HttpFixture
     NodeStatus
+    Test.Ahead
     Test.Archive
     Test.BuildAccounts
     Test.Builder

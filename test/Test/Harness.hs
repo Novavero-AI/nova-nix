@@ -1171,7 +1171,7 @@ offeredThenFetched :: TransferPolicy -> RetryEffects IO -> Store -> [Subst.Cache
 offeredThenFetched policy effects store caches sp = do
   offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger policy effects Realise.NoFallback caches sp)
   case offer of
-    Realise.Offered substitute _ -> Subst.fetchSubstituteWith policy effects store substitute pure
+    Realise.Offered substitute _ -> Subst.fetchSubstituteWith Subst.WaitsForLock policy effects store substitute pure
     Realise.NotOffered -> pure Subst.SubstNotFound
     Realise.QueryFailed failure -> pure (Subst.SubstError failure)
 

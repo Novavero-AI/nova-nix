@@ -15,6 +15,7 @@ import System.Exit (exitFailure, exitSuccess)
 import System.FilePath ((</>))
 import System.IO (BufferMode (..), hSetBuffering, stdout)
 import qualified System.Process as Proc
+import Test.Ahead (testAhead)
 import Test.Archive (testArchiveProperties, testFetchTarballIO, testTarReader, testTarSink)
 import Test.BuildAccounts
   ( buildAccountsLogon,
@@ -805,6 +806,7 @@ runSuite = do
           testTrustFetch,
           testTrustScanIO,
           testRealise,
+          testAhead,
           testRealiseContext,
           testRealiseContextIO,
           testEnsureStorePathIO,

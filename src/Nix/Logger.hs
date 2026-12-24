@@ -75,7 +75,8 @@ import System.IO (Handle, hIsTerminalDevice)
 -- Loggers
 -- ---------------------------------------------------------------------------
 
--- | What an operation reports through.
+-- | What an operation reports through.  Several threads may report through
+-- one at once, and it takes each thing it is told whole.
 data Logger = Logger
   { -- | A message for the user at a level, one line without its line
     -- feed: a wait on a lock, a step of a collection, a warning

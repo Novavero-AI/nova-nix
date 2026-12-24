@@ -133,6 +133,17 @@ or downloaded and held until its row is committed. Validity is checked
 again once the lock is held, so a path another process finished in the
 meantime is adopted rather than fetched twice.
 
+What a build or a substitution is planned to substitute is fetched before its
+[realisation](#realisation) starts, up to `max-substitution-jobs` paths at once,
+each once every path it references is valid. No fetch begins after one has
+failed, and none is made of a path whose lock is held, of an output of a
+derivation to be built, or of what references any of these. A check, and a plan
+of a single path, fetch nothing first. The realisation takes what is left, and
+input sources, one at a time, and tries a failed path again. A failed download is
+reported before the next cache is tried, and the last cache's by the realisation.
+What the caches answered the plan about a path, a failure included, answers the
+realisation the first time it asks.
+
 The narinfo and NAR formats and the signatures come from
 [nova-cache](https://github.com/Novavero-AI/nova-cache/blob/main/README.md), the
 library nova-nix shares with the cache server. nova-nix keeps no

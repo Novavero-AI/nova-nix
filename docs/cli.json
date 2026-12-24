@@ -1317,6 +1317,11 @@
         "name": "always-allow-substitutes"
       },
       {
+        "description": "How many paths are substituted at once, a path only once every path it references is there, `0` counting as `1`; also named `substitution-max-jobs` (default 16)",
+        "flag": null,
+        "name": "max-substitution-jobs"
+      },
+      {
         "description": "The `NIX_BUILD_CORES` a builder is given, `0` giving the default count: the CPU limit of the process's cgroup on Linux, otherwise the hardware threads (default `0`)",
         "flag": null,
         "name": "cores"
