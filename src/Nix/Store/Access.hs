@@ -419,6 +419,7 @@ module Nix.Store.Access
     canonicalNodeJudge,
     canonicalNodeDistrust,
     canonicalDistrust,
+    namesCanonicalFile,
 
     -- * Handing a store to the service
     HandoverDirection (..),
@@ -1576,6 +1577,16 @@ canonicalDistrust accounts node protected (DirSecurity owner dacl)
   | owner /= Just (saService accounts) = Just (OwnedBy owner)
   | not protected || dacl /= Just (map grantEntry (validPathGrants accounts node)) = Just NotValidPathList
   | otherwise = Nothing
+
+-- | Whether a node is another name of a file that
+-- 'Nix.Store.Metadata.canonicalizeOutput' made canonical, given the
+-- identities of the files it made so, the node's own identity, and what
+-- 'canonicalNodeDistrust' finds wrong with the node: it has one of those
+-- identities, and its owner and DACL are as they were left.  The identity
+-- alone is not enough, since a file system may give that of a file deleted
+-- meanwhile to a new one.
+namesCanonicalFile :: (Ord identity) => Set identity -> identity -> Maybe Distrust -> Bool
+namesCanonicalFile canonical identity distrust = Set.member identity canonical && isNothing distrust
 
 -- | Why a node of a tree at a store path that no registration vouches for
 -- cannot be taken as the service's own, or 'Nothing' when it can: the

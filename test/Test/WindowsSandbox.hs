@@ -2555,6 +2555,9 @@ data NamedOutput
   | -- | The derivation whose build ends with its logon session, so that no
     -- slot waits, and whose output is registered from a copy all the same.
     EndedSessionOutput
+  | -- | The derivation whose builder gives a file of its output a second
+    -- name.
+    LinkedOutput
   deriving (Eq, Show, Enum, Bounded)
 
 -- | The length of the hash part of a store path.
@@ -3213,6 +3216,9 @@ storeAccountChecks fixture groups one two = do
       stuck = store </> "stuck"
       stuckInner = stuck </> "inner"
       multiple = store </> "multiple"
+      paired = store </> "paired"
+      beside = store </> "beside"
+      canonicalFile = base </> "canonical-file"
       written = store </> "written"
       rewritten = store </> "rewritten"
       keptTree = base </> "kept-tree"
@@ -3503,6 +3509,39 @@ storeAccountChecks fixture groups one two = do
               `andThen` assertEqual "giving the file the Low label, Win32 error" 0 labelled
               `andThen` assertEqual "the slot's hard link, Win32 error" (Just 0) (attempt hardLinked)
               `andThen` assertEqual "a file of the service's with two names is refused, by whichever name is reached first" True (refused `elem` map (Just . (multiple </>)) ["by-service", "by-service-too"]),
+        runTestM "an output is the slot's to register where a file it owns has two names in it, in two directories" $ do
+          let names = [paired </> "first", paired </> "sub" </> "second"]
+          steps <- traverse (runBuilder fixture one id) [["mkdir", paired], ["create", paired </> "first"], ["mkdir", paired </> "sub"], ["hard-link", paired </> "sub" </> "second", paired </> "first"]]
+          refused <- canonicalizeOutput (slotOwner one) paired
+          owners <- traverse ownerOf names
+          carried <- traverse (carries "a name's DACL" True (validEntries itself)) names
+          removeTree paired
+          pure $
+            assertEqual "the build's steps" (replicate 4 (Just 0)) (map attempt steps)
+              `andThen` assertEqual "a node refused" Nothing refused
+              `andThen` assertEqual "the owner by each name" (map (const (Right (Just service))) names) owners
+              `andThen` foldr andThen Pass carried,
+        -- NTFS lists a directory in the order of its names, so the walk
+        -- reaches the link before the slot's file by the first name and after
+        -- both of the file's names by the second.  The file linked to is one
+        -- the service made canonical itself, so that nothing but its identity
+        -- tells it from a file of the output the walk has changed.
+        runTestM "an output is refused for a link to a canonical file of the service's, reached before or after the two names of a file the slot owns" $ do
+          BS.writeFile canonicalFile "the service wrote this"
+          canonicalizeMetadata canonicalFile
+          let refusedBeside name = do
+                steps <- traverse (runBuilder fixture one id) [["mkdir", beside], ["create", beside </> "own"], ["hard-link", beside </> "own-too", beside </> "own"]]
+                linking <- plantedHardLink (beside </> name) canonicalFile
+                refused <- canonicalizeOutput (slotOwner one) beside
+                removeTree beside
+                pure $
+                  assertEqual (T.pack name <> ": the build's steps") (replicate 3 (Just 0)) (map attempt steps)
+                    `andThen` assertEqual (T.pack name <> ": the service's hard link, Win32 error") 0 linking
+                    `andThen` assertEqual (T.pack name <> ": the node refused") (Just (beside </> name)) refused
+          before <- refusedBeside "a-link"
+          after <- refusedBeside "z-link"
+          removeTree canonicalFile
+          pure (before `andThen` after),
         runTestM "writing a file into a directory a build wrote to refuses a name the build took, a file or a junction, and writes nothing through it" $ do
           slotWritable writeTarget
           steps <- traverse (runBuilder fixture one id) [["mkdir", written], ["create", written </> "taken"], ["junction", written </> "link", writeTarget]]
@@ -4730,6 +4769,17 @@ buildChecks fixture checks one two fixedOutputSlots = do
           root <- refusedWith "the output itself" relaxed (output 'p') (derivationRunning ["make-output-open", service, T.unpack usersSid] (output 'p')) ["suspicious ownership or permission on", "rejecting this build output"]
           inside <- refusedWith "a node in the output" relaxed (output 'q') (derivationRunning ["make-tree-open", service, T.unpack usersSid] (output 'q')) ["invalid ownership on file"]
           pure (root `andThen` inside),
+        slotCheck "an output in which the build gave a file two names is registered with a file under each, which holds what the build wrote" $ do
+          let path = namedOutput LinkedOutput
+          result <- built (withHelper (sandboxSetting Sandbox.SandboxRelaxed)) (derivationRunning ["make-tree-linked"] path)
+          case result of
+            Builder.BuildFailure message _ -> pure (Fail ("the build failed: " <> bytesText message))
+            Builder.BuildSuccess _ -> do
+              registered <- isValid store path
+              contents <- traverse (BS.readFile . (onDisk path </>)) ["child", "sub" </> "linked"]
+              pure $
+                assertEqual "the output is registered" True registered
+                  `andThen` assertEqual "what the file under each name holds" ["built", "built"] contents,
         -- The process the build leaves is one the service may query and not
         -- end, so it stays while the checks run, and the slots are given back
         -- only once it has ended, as the install gives them back once whoever
@@ -6198,6 +6248,11 @@ windowsSandboxBuilder operation = case operation of
     Dir.createDirectory path
     BS.writeFile (path </> "child") "built"
     openedTo (path </> "child") service other >>= checked
+  ["make-tree-linked"] -> outputPath $ \path -> do
+    Dir.createDirectory path
+    BS.writeFile (path </> "child") "built"
+    Dir.createDirectory (path </> "sub")
+    plantedHardLink (path </> "sub" </> "linked") (path </> "child") >>= checked
   ["plant-and-fail", held, release, link, target] -> do
     plantedJunction link target >>= \code -> logLine ("junction", T.pack (show code)) *> checked code
     writeWhole held ""
