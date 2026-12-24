@@ -2129,7 +2129,7 @@ unsigned long nn_node_entry(void *parent, const wchar_t *name, int mode,
                             unsigned long access, void *descriptor,
                             void **node, const char **failed) {
   size_t chars = wcslen(name);
-  int kind = mode & ~NN_ENTRY_EXACT_CASE;
+  int kind = mode & ~(NN_ENTRY_EXACT_CASE | NN_ENTRY_WRITE_THROUGH);
   int makes = kind == NN_ENTRY_CREATE || kind == NN_ENTRY_CREATE_DIRECTORY;
   ULONG options = NODE_OPEN_BASE_OPTIONS;
   UNICODE_STRING entry;
@@ -2153,6 +2153,9 @@ unsigned long nn_node_entry(void *parent, const wchar_t *name, int mode,
    * in order has no use for either. */
   if ((access & SYNCHRONIZE) != 0) {
     options |= FILE_SYNCHRONOUS_IO_NONALERT;
+  }
+  if ((mode & NN_ENTRY_WRITE_THROUGH) != 0) {
+    options |= FILE_WRITE_THROUGH;
   }
   entry.Buffer = (PWSTR)name;
   entry.Length = (USHORT)(chars * sizeof(WCHAR));

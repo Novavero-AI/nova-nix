@@ -6,6 +6,7 @@ module Nix.Pc.Registry
   ( -- * Keys
     RegistryKey,
     keyText,
+    keyPath,
     recordedKey,
     enclosingKeys,
 
@@ -59,7 +60,12 @@ newtype RegistryKey = RegistryKey (NonEmpty AnyCase)
 
 -- | A key as a message writes it, @HKCU\\Software\\Example@.
 keyText :: RegistryKey -> Text
-keyText (RegistryKey names) = T.intercalate keySeparator (userRoot : map anyCaseText (NE.toList names))
+keyText key = userRoot <> keySeparator <> keyPath key
+
+-- | A key by its names below @HKEY_CURRENT_USER@, as Windows is asked for
+-- it.
+keyPath :: RegistryKey -> Text
+keyPath (RegistryKey names) = T.intercalate keySeparator (map anyCaseText (NE.toList names))
 
 -- | The key that 'keyText' wrote, whatever is refused of a new one: what
 -- was set there can still be given back.
