@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.20.0.0 - 2026-12-24
+
+A first build of a Rust project is quicker: paths are downloaded side by side, and an output is searched for references in one pass. On GitHub's Windows runners the first build of a small one took 52 seconds on average where 0.19.0.0 took 67. `nova-nix init` writes the recipe of a project with crates from git repositories too.
+
+The Library API section lists breaking changes, so this is a major version.
+
+### Library API
+
+Breaking changes and additions for code that uses nova-nix as a library:
+
+- **`Nix.Substituter.fetchSubstituteWith` takes a `PathLocking`, which says whether it waits for the path's lock or its caller holds it.** The module exports `memoPlanned`, the answers a plan leaves for the realisation after it in the same run.
+- **`BuildConfig` has `bcSubstitutionJobs`, 1 in `defaultBuildConfig`, and `NixConfig` has `ncMaxSubstitutionJobs`.**
+- **`Nix.Realise.Ahead` is new: `fetchAhead` makes a plan's fetches side by side before a realisation and says which paths landed.**
+- **A `Logger` may be used by several threads at once.**
+- **`Nix.Store.Path` exports `hashPartsIn`, which finds the hash parts of store paths in bytes.**
+
+### CLI
+
+- **`nova-nix init` writes the recipe of a project with crates from git repositories.** It refused them, as nova-pkgs' Rust builder did. The builder takes each from the commit `Cargo.lock` records, which nova-nix fetches with `git`, so the recipe states no hash for it.
+- **The command-line reference describes `daemon`, `daemon install` and `daemon uninstall` in short paragraphs.** Each says what the command does, what it needs, what it changes and what to do when it is refused, where one long paragraph held every detail. The details are in the documentation, in a new daemon reference and in the Windows pages. In `docs/cli.json` a command's `description` is still one string, with a blank line between its paragraphs.
+
+### Store
+
+- **Paths are downloaded side by side, up to the new `max-substitution-jobs` setting's 16 at once.** What a build is planned to download now arrives before its first step, each path once every path it references is in the store. The build downloads the rest one at a time, as it asks for it: input sources, outputs of derivations it has to build, a path another process is downloading, what references any of these, and what was left when a download failed. A daemon's client that asks for several derivations is told that one was substituted, as upstream's daemon says, where another's download brought its output, and not that it was already valid. The setting, also named `substitution-max-jobs`, has upstream's default, and 0 counts as 1. An interrupted download no longer leaves an unpacked tree that no store path describes.
+- **A build with many inputs is registered sooner.** The search of its outputs for references read each file once for every path of the input closure, which for the crates of a Rust project, hundreds of inputs and thousands of files, took longer than the build itself. It is now one pass over each file, as upstream's is.
+
 ## 0.19.0.0 - 2026-12-24
 
 `nova-nix init` writes the `default.nix` of a Rust project, so `nova-nix build .` builds it with no recipe written by hand. On Windows, Windows itself judges a TLS server's certificate chain, so a new installation no longer refuses servers whose root it has not met yet.
