@@ -119,7 +119,6 @@ import Database.SQLite.Simple
     query,
     query_,
     withImmediateTransaction,
-    withTransaction,
   )
 import qualified Database.SQLite3 as SQLite3
 import Nix.Daemon.Protocol (ContentAddress, Signature, parseContentAddress, parseSignature, renderContentAddress, renderSignature)
@@ -317,8 +316,8 @@ createStoreDirectories dir = traverse_ (createStateDirectory . (unStoreDir dir <
 -- ('migrateSchema').
 configureDB :: StoreDir -> Connection -> IO StoreDB
 configureDB dir conn = do
-  execute_ conn "PRAGMA journal_mode=WAL"
   waitWhileBusy conn
+  execute_ conn "PRAGMA journal_mode=WAL"
   -- SQLite leaves foreign keys OFF per connection; without this the Refs
   -- REFERENCES clauses are inert, and deleting a ValidPaths row (path
   -- deletion, garbage collection) would leave dangling Refs edges that
@@ -350,7 +349,7 @@ configureDB dir conn = do
 migrateSchema :: StoreDB -> IO ()
 migrateSchema db = do
   outdated <- schemaOutdated conn
-  when outdated (withImmediateTransaction conn upgrade)
+  when outdated (writeTransaction db upgrade)
   where
     conn = sdbConn db
     upgrade = do
@@ -385,11 +384,18 @@ databaseTables :: Connection -> IO (Set Text)
 databaseTables conn = Set.fromList . map fromOnly <$> query_ conn "SELECT name FROM sqlite_master WHERE type = 'table'"
 
 -- | Have a connection wait up to an hour for a peer's lock, as upstream's
--- does (sqlite3_busy_timeout(db, 60 * 60 * 1000) in the @SQLite@ constructor,
--- sqlite.cc), where SQLite's default timeout of zero fails at once with
--- ErrorBusy.  The pragma reaches the same API, and writes nothing.
+-- does, where SQLite's default timeout of zero fails at once with
+-- ErrorBusy.  The pragma writes nothing.
 waitWhileBusy :: Connection -> IO ()
 waitWhileBusy conn = execute_ conn "PRAGMA busy_timeout=3600000"
+
+-- | Run an action in a transaction that takes the write lock as it begins,
+-- waiting for a peer's ('waitWhileBusy').  One that reads before it writes
+-- would otherwise fail at once with ErrorBusy while a peer writes, whatever
+-- the timeout: SQLite does not wait for the write lock in a transaction
+-- that has read, since what it read may be out of date.
+writeTransaction :: StoreDB -> IO a -> IO a
+writeTransaction db = withImmediateTransaction (sdbConn db)
 
 -- | Open the database of a store that has one, for reading only.  The
 -- connection is opened read-only and wrapped in sqlite-simple's
@@ -548,7 +554,7 @@ registerPath db reg = registerPaths db [reg]
 -- does, and only within the batch, so a cycle closed through a path
 -- registered before it is not refused.
 registerPaths :: StoreDB -> [PathRegistration] -> IO ()
-registerPaths db regs = withTransaction (sdbConn db) $ do
+registerPaths db regs = writeTransaction db $ do
   unregistered <- filterM (fmap not . isValidPath db) (Set.toAscList (Set.fromList (filter isDerivation (map prPath regs))))
   mapM_ (insertPathRow db) regs
   mapM_ (insertPathRefs db) (sortOn prPath regs)
@@ -769,7 +775,7 @@ data UnregisterResult
 -- run in one transaction, so a registration cannot interleave between
 -- the check and the delete.
 unregisterPathRow :: StoreDB -> Text -> IO UnregisterResult
-unregisterPathRow db pathText = withTransaction conn $ do
+unregisterPathRow db pathText = writeTransaction db $ do
   idRows <- query conn "SELECT id FROM ValidPaths WHERE path = ?" (Only pathText) :: IO [Only Int]
   case idRows of
     [] -> pure RowAbsent
@@ -812,7 +818,7 @@ unregisterPathRow db pathText = withTransaction conn $ do
 -- list: SQLite caps bound variables per statement, and a dead set at
 -- nixpkgs scale is larger than that cap.
 unregisterPathRows :: StoreDB -> [Text] -> IO UnregisterResult
-unregisterPathRows db paths = withTransaction conn $ do
+unregisterPathRows db paths = writeTransaction db $ do
   execute_ conn "CREATE TEMP TABLE IF NOT EXISTS DeadPaths (path TEXT PRIMARY KEY)"
   execute_ conn "DELETE FROM DeadPaths"
   executeMany conn "INSERT OR IGNORE INTO DeadPaths (path) VALUES (?)" (map Only paths)
