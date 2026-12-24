@@ -48,7 +48,9 @@ module Nix.Store.Node
     withChildNode,
     withChildNodeRead,
     withEntryNode,
+    withDurableEntry,
     withCreatedNode,
+    withNewDurableFile,
     withCreatedDirectory,
     withNewFile,
     withFileLook,
@@ -319,6 +321,12 @@ entryOpen = 0x100
 entryCreate = 2
 entryCreateDirectory = 3
 
+-- | What is added to one of these (@NN_ENTRY_WRITE_THROUGH@) for a handle by
+-- which NTFS puts each change on the disk before the call that makes it
+-- returns.
+entryWriteThrough :: CInt
+entryWriteThrough = 0x200
+
 -- | The call a node call named as having failed, or the fallback.
 failedCall :: String -> Ptr CString -> IO String
 failedCall fallback failedOut = fromMaybe fallback <$> (maybePeek peekCString =<< peek failedOut)
@@ -468,6 +476,17 @@ openEntry (Node parent) name mode access descriptor =
 -- a path or names a stream is refused.
 withEntryNode :: Node -> FilePath -> Word32 -> (Node -> IO a) -> IO (Either NodeFailure a)
 withEntryNode parent name access = withOpened (openEntry parent name entryOpen access nullPtr)
+
+-- | 'withEntryNode', through a handle by which NTFS puts each change on the
+-- disk before the call that makes it returns: a rename, a link and a
+-- deletion as well as bytes.
+withDurableEntry :: Node -> FilePath -> Word32 -> (Node -> IO a) -> IO (Either NodeFailure a)
+withDurableEntry parent name access = withOpened (openEntry parent name (entryOpen .|. entryWriteThrough) access nullPtr)
+
+-- | 'withCreatedNode' with the access list the directory passes down, through
+-- a handle such as 'withDurableEntry' opens.
+withNewDurableFile :: Node -> FilePath -> Word32 -> (Node -> IO a) -> IO (Either NodeFailure a)
+withNewDurableFile parent name access = withOpened (openEntry parent name (entryCreate .|. entryWriteThrough) access nullPtr)
 
 -- | Make the file called name in the directory whose node is given, with
 -- the security descriptor given from its first moment, or the DACL the

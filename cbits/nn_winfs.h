@@ -451,12 +451,15 @@ unsigned long nn_node_open_child_read(void *parent, unsigned long long id,
  * is the system's to say: it does in a directory whose per-directory
  * case-sensitivity flag is set, and where the system-wide setting that
  * makes every lookup insensitive is off, and otherwise the volume's own
- * case rules apply. */
+ * case rules apply.  NN_ENTRY_WRITE_THROUGH, ORed with one of them, opens a
+ * handle by which NTFS puts each change on the disk before the call that
+ * makes it returns: bytes, a rename, a link and a deletion alike. */
 #define NN_ENTRY_OPEN 0
 #define NN_ENTRY_OPEN_DIRECTORY 1
 #define NN_ENTRY_CREATE 2
 #define NN_ENTRY_CREATE_DIRECTORY 3
 #define NN_ENTRY_EXACT_CASE 0x100
+#define NN_ENTRY_WRITE_THROUGH 0x200
 
 /* Open the entry called name of the directory whose handle is parent, as
  * mode says (NN_ENTRY_*), through the handle and by no path.  A link is

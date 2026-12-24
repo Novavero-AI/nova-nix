@@ -5,6 +5,7 @@ module Nix.Pc.ProfilePath
     profilePath,
     recordedPath,
     pathText,
+    pathNames,
     foldersAbove,
   )
 where
@@ -25,7 +26,11 @@ newtype ProfilePath = ProfilePath (NonEmpty AnyCase)
 
 -- | A path as it is written below the profile folder, with backslashes.
 pathText :: ProfilePath -> Text
-pathText (ProfilePath names) = T.intercalate "\\" (map anyCaseText (NE.toList names))
+pathText = T.intercalate "\\" . NE.toList . pathNames
+
+-- | The names that lead from the profile folder to a path, its own last.
+pathNames :: ProfilePath -> NonEmpty Text
+pathNames (ProfilePath names) = anyCaseText <$> names
 
 -- | The path that 'pathText' wrote, whatever is refused of a new one: a file
 -- that was put there can still be given back.

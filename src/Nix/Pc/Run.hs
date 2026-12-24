@@ -43,6 +43,7 @@ module Nix.Pc.Run
   ( -- * The PC
     Machine (..),
     KeptAs (..),
+    Purpose (..),
 
     -- * Comparing
     compareNow,
@@ -137,6 +138,14 @@ data KeptAs
     KeepsSameFile
   | -- | Another file, or there is none at the path.
     KeepsAnother
+  deriving (Eq, Show)
+
+-- | What a run is for.
+data Purpose
+  = -- | To look at a PC and at its record, and to make nothing.
+    ToLook
+  | -- | To change it.
+    ToChange
   deriving (Eq, Show)
 
 -- ---------------------------------------------------------------------------

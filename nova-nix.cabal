@@ -386,7 +386,9 @@ library
   -- advapi32 (Nix.Builder.Devices).  cbits/nn_server_trust.c, Windows' too,
   -- has crypt32 judge a TLS server's chain (Nix.Http.SystemTrust), which
   -- takes the chain's certificates and gives the reasons of crypton-x509
-  -- and crypton-x509-validation, as the tls package does.
+  -- and crypton-x509-validation, as the tls package does.  A user's settings
+  -- are set in the registry through advapi32, and the user's windows are
+  -- told of them through user32 (Nix.Pc.Win32).
   if os(windows)
     build-depends:
         Win32             >= 2.12 && < 2.15
@@ -394,6 +396,8 @@ library
       , crypton-x509-validation >= 1.6 && < 1.10
     exposed-modules:
         Nix.Http.SystemTrust
+        Nix.Pc.Win32
+        Nix.Pc.Windows
     other-modules:
         Nix.Store.Node
         Nix.Store.NodeTree
@@ -408,6 +412,7 @@ library
         ole32
         secur32
         shell32
+        user32
     c-sources:
         cbits/nn_devices.c
         cbits/nn_network_rule.c
@@ -661,6 +666,7 @@ test-suite nova-nix-test
     Test.Parser
     Test.Pc
     Test.PcRun
+    Test.PcWindows
     Test.Process
     Test.Proxy
     Test.Push
