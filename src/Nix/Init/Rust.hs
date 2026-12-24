@@ -20,7 +20,7 @@ import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Nix.Init.Recipe (Above (..), Detector (..), Folder (..), Recipe (..), nixString, storeName)
+import Nix.Init.Recipe (Above (..), Detector (..), Folder (..), Recipe (..), RecipeSource (..), nixString, storeName)
 import Nix.Toml (TOMLValue (..), parseTOML)
 
 -- | The detector of a Cargo project.
@@ -29,7 +29,7 @@ rustDetector =
   Detector
     { detectorLanguage = "Rust",
       detectorMarker = manifestFile,
-      detectorRecipe = runExceptT . rustRecipe
+      detectorRecipe = FromFiles (runExceptT . rustRecipe)
     }
 
 manifestFile, lockFile, sourceDirectory, programsDirectory, mainSource, librarySource :: FilePath
@@ -107,6 +107,7 @@ rustRecipe folder = do
   pure
     Recipe
       { recipeFound = "a Rust project, " <> pname <> " " <> storeVersion,
+        recipeNotes = [],
         recipeExpression = buildRustPackage pname storeVersion
       }
 

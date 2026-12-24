@@ -717,7 +717,7 @@ runCommand = withUtf8Console $ \console -> do
     CmdDaemonInstall accounts fixedOutput changes -> daemonInstallCommand accounts fixedOutput changes opts
     CmdDaemonUninstall changes -> daemonUninstallCommand changes opts
     CmdDaemonGrantDevices -> grantDevicesCommand
-    CmdInit overwrite folder -> initCommand config overwrite folder
+    CmdInit overwrite folder -> initCommand config opts chosenStore openings dataDir overwrite folder
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
     CmdVersion -> toStdout (putStrLn versionLine)
@@ -787,13 +787,23 @@ ioFailureMessage failure
   | otherwise = displayException failure
 
 -- | Write a project's @default.nix@ ('initProject'), and say what was found,
--- what was written and what comes next.
-initCommand :: NixConfig -> Overwrite -> FilePath -> IO ()
-initCommand config overwrite folder = do
+-- what was written and what comes next, filtered as an error is, since a note
+-- quotes the project's files.  The store is chosen, and opened, only for a
+-- project that the package set is asked about.
+initCommand :: NixConfig -> CliOpts -> IO CommandStore -> OpeningScope -> FilePath -> Overwrite -> FilePath -> IO ()
+initCommand config opts chosenStore openings dataDir overwrite folder = do
   logger <- cliLogger
-  initProject logger (settingsTransferPolicy config) novaPkgs overwrite folder >>= \case
+  escapes <- escapeFilterFor stdout
+  initProject evaluate currentHost logger (settingsTransferPolicy config) novaPkgs overwrite folder >>= \case
     Left refusal -> failWith ("error: " <> refusal)
-    Right done -> toStdout (mapM_ TIO.putStrLn (initialisedLines currentHost folder done))
+    Right done -> toStdout (mapM_ (\line -> BS.putStr (filterLogLine escapes (TE.encodeUtf8 line) <> "\n")) (initialisedLines currentHost folder done))
+  where
+    evaluate source =
+      (chosenStore >>= \store -> evalToJson config impure store openings dataDir (TargetExpr (T.unpack source)))
+        `onException` printError "no default.nix was written"
+    -- The expression names the project by its path, which a pure evaluation
+    -- does not read, whatever the configuration says of the user's own.
+    impure = opts {optPurity = FlaggedImpure}
 
 -- | What @--version@ reports.  Cabal's version, which is the one the publish
 -- workflow's tag guard checks a tag against, so a downloaded binary names
@@ -1052,6 +1062,13 @@ evalCommand config opts valueOutput store openings dataDir target = do
       WrittenBytes bytes -> finished (printWritten bytes)
       -- An evaluation that failed adds nothing to the store, as any other.
       StoppedBytes bytes raise -> printWritten bytes >> evalOrExit st raise >>= absurd
+
+-- | The JSON of a target's value, every part of it evaluated, in a session
+-- that builds what the evaluation imports.
+evalToJson :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> IO BS.ByteString
+evalToJson config opts store openings dataDir target =
+  withCommandStore store config opts (buildConfigFor config opts openings) $ \ops -> withTarget config opts (commandStoreDir store) (ReadWriteSession ops) dataDir RegionsCollect target $ \st _ parsed ->
+    evalOrExit st (compileSource parsed >>= evalBytecode (evalBaseEnv st) >>= resultAsJson ForceValues)
 
 -- | The store an @eval@ session realises contexts against: read-only by
 -- default ('withReadOnlySession'), and under @--read-write-mode@ the

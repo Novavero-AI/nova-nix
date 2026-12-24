@@ -1,8 +1,8 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 
--- | @nova-nix init@: work out from a project's files how to build it, and
--- write its @default.nix@, which pins the package set and calls the
--- language's builder.  A language is one entry of 'detectors'.
+-- | @nova-nix init@: work out how to build the project in a folder, from its
+-- files or by the package set, and write its @default.nix@, which pins the
+-- set.  A language is one entry of 'detectors'.
 module Nix.Init
   ( -- * Writing a project's recipe
     initProject,
@@ -16,32 +16,38 @@ module Nix.Init
     detect,
     Pin (..),
     renderDefaultNix,
+    onNetworkShare,
     advertisedCommit,
     pinnedBranch,
   )
 where
 
 import Control.Exception (IOException, bracket, try)
-import Control.Monad (filterM)
+import Control.Monad (filterM, when)
+import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
+import Control.Monad.Trans (lift)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import Data.Char (isAlphaNum, isHexDigit)
-import Data.List (find)
+import Data.List (find, isPrefixOf)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.CacheDirectory (writeCacheFile)
+import Nix.Eval.CanonPath (canonPathValueOn)
 import Nix.Eval.IO (newScratchDirectory)
 import Nix.Fetch.Archive (FetchFailure (..), unpackArchive)
 import Nix.Fetch.Download (DownloadSource (..), downloadBytes, withUrlBody)
 import Nix.Fetch.Tree (treeNarHash)
 import Nix.Host (Host (..))
 import Nix.Http (TransferPolicy)
-import Nix.Init.Recipe (Above (..), Detector (..), Folder (..), Recipe (..), nixString)
+import Nix.Init.Recipe (Above (..), Detector (..), Folder (..), Recipe (..), RecipeSource (..), nixString)
 import Nix.Init.Rust (rustDetector)
-import Nix.Logger (Logger)
+import Nix.Json (Json (..), parseJsonBytes)
+import Nix.Logger (Logger, logMessage)
 import Nix.Store.Tree (removeTemporary)
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
@@ -52,7 +58,17 @@ import System.FilePath (dropTrailingPathSeparator, takeDirectory, takeFileName, 
 -- | The languages a recipe can be written for, the first whose file a
 -- folder holds being the folder's.
 detectors :: [Detector]
-detectors = [rustDetector]
+detectors = [rustDetector, cmakeDetector]
+
+-- | A CMake project.  CMake alone knows what its files come to, so the
+-- package set runs it.
+cmakeDetector :: Detector
+cmakeDetector =
+  Detector
+    { detectorLanguage = "CMake",
+      detectorMarker = "CMakeLists.txt",
+      detectorRecipe = FromPackageSet "init/cmake.nix"
+    }
 
 -- | The language of a folder that holds the files the predicate says it
 -- does.
@@ -143,10 +159,19 @@ pinPackageSet logger policy repository = do
 -- The project's folder
 -- ---------------------------------------------------------------------------
 
+-- | A folder's own path, which no link leads through.
+canonicalFolder :: FilePath -> IO FilePath
+canonicalFolder = fmap dropTrailingPathSeparator . Dir.canonicalizePath
+
+-- | Whether a folder's own path on Windows is on a network share, which no
+-- path of the Nix language names.
+onNetworkShare :: FilePath -> Bool
+onNetworkShare = isPrefixOf "\\\\"
+
 -- | The folder on disk, as a detector reads it.
 projectFolder :: FilePath -> IO (Folder IO)
 projectFolder folder = do
-  canonical <- dropTrailingPathSeparator <$> Dir.canonicalizePath folder
+  canonical <- canonicalFolder folder
   pure
     Folder
       { folderName = T.pack (takeFileName canonical),
@@ -178,7 +203,12 @@ projectFolder folder = do
 
 -- | The text of a @default.nix@.
 renderDefaultNix :: Pin -> Recipe -> Text
-renderDefaultNix pin recipe =
+renderDefaultNix pin = withPackageSet pin . recipeExpression
+
+-- | An expression of these lines, in which @nova-pkgs@ is the folder of the
+-- pinned package set and @pkgs@ the set.
+withPackageSet :: Pin -> [Text] -> Text
+withPackageSet pin body =
   T.unlines $
     [ "let",
       "  nova-pkgs = builtins.fetchTarball {",
@@ -188,7 +218,42 @@ renderDefaultNix pin recipe =
       "  pkgs = import nova-pkgs { };",
       "in"
     ]
-      <> recipeExpression recipe
+      <> body
+
+-- | The recipe that a function of the package set makes for the project in a
+-- folder, given by its own path, or why it makes none.
+askPackageSet :: (Text -> IO ByteString) -> Host -> Text -> FilePath -> Pin -> IO (Either Text Recipe)
+askPackageSet evaluate host function canonical pin =
+  recipeAnswer
+    <$> evaluate
+      ( withPackageSet
+          pin
+          [ "let function = nova-pkgs + " <> nixString ("/" <> function) <> "; in",
+            "if builtins.pathExists function then",
+            "  import function {",
+            "    project = " <> nixString (canonPathValueOn host (T.pack canonical)) <> ";",
+            "    name = " <> nixString (T.pack (takeFileName canonical)) <> ";",
+            "  }",
+            "else",
+            "  { refusal = " <> nixString ("the package set " <> pinUrl pin <> " has no " <> function <> ", which writes the recipe of such a project") <> "; }"
+          ]
+      )
+
+-- | The answer of such a function: a @refusal@, or what was @found@, the
+-- @notes@ on the recipe and its @expression@.
+recipeAnswer :: ByteString -> Either Text Recipe
+recipeAnswer answer = case parseJsonBytes answer of
+  Right (JsonObject fields)
+    | Just (JsonString refusal) <- Map.lookup "refusal" fields -> Left refusal
+    | Just (JsonString found) <- Map.lookup "found" fields,
+      Just (JsonArray notes) <- Map.lookup "notes" fields,
+      Just messages <- traverse message notes,
+      Just (JsonString expression) <- Map.lookup "expression" fields ->
+        Right (Recipe found messages (T.lines expression))
+  _ -> Left "the package set answers in a form this nova-nix does not read, so it is for another version of nova-nix"
+  where
+    message (JsonString text) = Just text
+    message _ = Nothing
 
 -- | Whether a @default.nix@ already there is replaced.
 data Overwrite = KeepExisting | ReplaceExisting
@@ -198,6 +263,8 @@ data Overwrite = KeepExisting | ReplaceExisting
 data Initialised = Initialised
   { -- | What it found, as a message says it.
     initialisedFound :: !Text,
+    -- | What the user is to know of the recipe, a message each.
+    initialisedNotes :: ![Text],
     -- | The file it wrote.
     initialisedFile :: !FilePath,
     -- | What the file pins.
@@ -206,14 +273,15 @@ data Initialised = Initialised
   deriving (Eq, Show)
 
 -- | What is said of a recipe written for the folder the command named, on
--- a host: what was found, the file and its pin, and the command that
--- builds it.
+-- a host: what was found, the notes on the recipe, the file and its pin, and
+-- the command that builds it.
 initialisedLines :: Host -> FilePath -> Initialised -> [Text]
 initialisedLines host folder done =
-  [ "found " <> initialisedFound done,
-    "wrote " <> T.pack (initialisedFile done) <> ", which pins " <> pinUrl (initialisedPin done),
-    next
-  ]
+  ["found " <> initialisedFound done]
+    <> map ("note: " <>) (initialisedNotes done)
+    <> [ "wrote " <> T.pack (initialisedFile done) <> ", which pins " <> pinUrl (initialisedPin done),
+         next
+       ]
   where
     next = case host of
       WindowsHost -> "next: nova-nix build " <> quoted (T.pack (dropTrailingPathSeparator folder))
@@ -231,9 +299,11 @@ recipeFile = "default.nix"
 
 -- | Write the @default.nix@ of the project in a folder, pinning the package
 -- set of the repository at a URL, or say why nothing was written.  The
--- file is written whole or not at all.
-initProject :: Logger -> TransferPolicy -> Text -> Overwrite -> FilePath -> IO (Either Text Initialised)
-initProject logger policy repository overwrite folder = do
+-- file is written whole or not at all.  The evaluator gives the JSON of what
+-- an expression evaluates to and runs the builds that takes, and the host is
+-- the one nova-nix runs on.
+initProject :: (Text -> IO ByteString) -> Host -> Logger -> TransferPolicy -> Text -> Overwrite -> FilePath -> IO (Either Text Initialised)
+initProject evaluate host logger policy repository overwrite folder = do
   isFolder <- Dir.doesDirectoryExist folder
   if not isFolder
     then pure (Left (T.pack folder <> " is not a directory"))
@@ -258,12 +328,24 @@ initProject logger policy repository overwrite folder = do
                 else Nothing
     readProject = do
       markers <- filterM (Dir.doesFileExist . (folder </>)) (map detectorMarker detectors)
-      case detect (`elem` markers) of
-        Left message -> pure (Left message)
-        -- A refusal is met here, before anything is fetched.
-        Right detector -> readFor detector >>= either (pure . Left) pinAndWrite
-    readFor detector = projectFolder folder >>= detectorRecipe detector
-    pinAndWrite recipe = pinPackageSet logger policy repository >>= either (pure . Left) (write recipe)
+      either (pure . Left) (runExceptT . initialise) (detect (`elem` markers))
+    initialise detector = do
+      -- What can be refused with no package set is, before one is fetched.
+      recipeWith <- case detectorRecipe detector of
+        FromFiles recipeOf -> const . pure <$> ExceptT (projectFolder folder >>= recipeOf)
+        FromPackageSet function -> case host of
+          WindowsHost -> do
+            canonical <- lift (canonicalFolder folder)
+            when (onNetworkShare canonical) $
+              throwError (T.pack canonical <> " is on a network share, where the package set cannot read a project; run nova-nix init in a copy of it on a drive of this machine")
+            pure $ \pin -> do
+              lift (logMessage logger ("asking " <> detectorLanguage detector <> " what the project needs and builds, which can take a few minutes"))
+              ExceptT (askPackageSet evaluate host function canonical pin)
+          PosixHost ->
+            throwError ("this is a " <> detectorLanguage detector <> " project, and the package set runs " <> detectorLanguage detector <> " on it to write its recipe, which it does on Windows only; run nova-nix init there, in a copy of this folder")
+      pin <- ExceptT (pinPackageSet logger policy repository)
+      recipe <- recipeWith pin
+      ExceptT (write recipe pin)
     write recipe pin = do
       -- Looked for again: the fetch takes long enough for a file to appear.
       refused <- existing
@@ -271,4 +353,4 @@ initProject logger policy repository overwrite folder = do
         Just message -> pure (Left message)
         Nothing -> do
           writeCacheFile target (TE.encodeUtf8 (renderDefaultNix pin recipe))
-          pure (Right (Initialised (recipeFound recipe) target pin))
+          pure (Right (Initialised (recipeFound recipe) (recipeNotes recipe) target pin))

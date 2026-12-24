@@ -7,6 +7,7 @@
 module Nix.Init.Recipe
   ( -- * Languages
     Detector (..),
+    RecipeSource (..),
     Folder (..),
     Above (..),
     Recipe (..),
@@ -26,18 +27,27 @@ import Nix.Store.Path (validStorePathName)
 -- Languages
 -- ---------------------------------------------------------------------------
 
--- | One language: the file that says a project is written in it, and how
--- its recipe is made.
+-- | One language: the file that says a project is written in it, and what
+-- its recipe is made from.
 data Detector = Detector
   { -- | The language's name, as a message says it.
     detectorLanguage :: !Text,
     -- | The file whose presence in a folder makes it a project of the
     -- language.
     detectorMarker :: !FilePath,
-    -- | The recipe of a project, or why none that builds can be written,
-    -- which says what is missing and what to do.
-    detectorRecipe :: forall m. (Monad m) => Folder m -> m (Either Text Recipe)
+    -- | What its projects' recipes are made from.
+    detectorRecipe :: !RecipeSource
   }
+
+-- | What the recipes of a language are made from.
+data RecipeSource
+  = -- | The project's files, which say all that a recipe needs: the recipe,
+    -- or why none that builds can be written, which says what is missing and
+    -- what to do.
+    FromFiles (forall m. (Monad m) => Folder m -> m (Either Text Recipe))
+  | -- | A file of the package set, by its path in it: a function that has the
+    -- project's own build system say what it needs, in a build.
+    FromPackageSet !Text
 
 -- | A project's folder as a detector reads it, each path relative to it
 -- with @/@ between its parts, and empty for the folder itself.
@@ -68,6 +78,8 @@ data Above = Above
 data Recipe = Recipe
   { -- | What was found, as a message says it.
     recipeFound :: !Text,
+    -- | What the user is to know of the recipe, a message each.
+    recipeNotes :: ![Text],
     -- | The lines of the Nix expression that builds it, in which @pkgs@ is
     -- the package set.
     recipeExpression :: ![Text]
