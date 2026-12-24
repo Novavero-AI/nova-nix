@@ -5,13 +5,15 @@
 -- and what the next run leaves is held to what was there.
 module Test.PcRun
   ( testPcRun,
+    testPcCommands,
   )
 where
 
 import Control.Monad (unless, void, when)
 import Control.Monad.Except (ExceptT, runExceptT, throwError)
-import Control.Monad.State.Strict (State, get, gets, put, runState)
+import Control.Monad.State.Strict (State, get, gets, modify', put, runState)
 import Control.Monad.Trans (lift)
+import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Either (fromRight)
 import Data.Foldable (for_)
@@ -22,14 +24,17 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import Nix.Hash (sha256Hex)
+import Nix.Pc (Session (..))
+import qualified Nix.Pc as Command
 import Nix.Pc.AnyCase (AnyCase (..))
 import Nix.Pc.Compare (Comparison (..), HandChanges (..), LeftBecause (..), editedPath)
 import Nix.Pc.PathList (PathEdit (..), PathEntry, Variables, addEntry, entryText, hasEntry, recordedEntry, removeEntry, withVariables)
 import Nix.Pc.Plan (About (..), Item (..), Plan (..), Setting (..), noAbout)
 import Nix.Pc.ProfilePath (ProfilePath, foldersAbove, recordedPath)
 import Nix.Pc.Registry (RegistryKey, RegistryPlace, RegistryValue (..), dwordValue, enclosingKeys, expandingValue, pathPlace, placeKey, recordedPlace, textValue, valueText, withText)
-import Nix.Pc.Run (KeptAs (..), Machine (..), Next (..), Outcome (..), applyChange, compareNow, undoChange)
-import Nix.Pc.State (Container (..), ContentHash (..), GenerationMade (..), Held (..), HeldFile (..), KeptName, OriginalFile (..), emptyState, heldItems, itemContainers, nothingHeld)
+import Nix.Pc.Run (KeptAs (..), Machine (..), Next (..), Outcome (..), applyChange, compareNow, leftBehind, undoChange)
+import Nix.Pc.State (Container (..), ContentHash (..), GenerationMade (..), Held (..), HeldFile (..), KeptName (..), OriginalFile (..), emptyState, itemContainers, nothingHeld)
 import qualified Nix.Pc.State as Pc
 import Nix.Profile.Generation (EpochSeconds (..), GenerationNumber (..))
 import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, runTest, runTestM)
@@ -176,6 +181,149 @@ testPcRun = do
     changedByHand = meddled (ReplacesFile file (ContentHash "9")) underPlan
     heldOn = Pc.stateHeld . worldRecord
 
+-- | The commands on such a PC: what each says, and what the PC then is.
+testPcCommands :: IO [Bool]
+testPcCommands = do
+  putStrLn "pc commands:"
+  sequence
+    [ runTest "a switch says what it changes and makes a generation, and a second one makes none" $
+        assertEqual
+          "first"
+          ( Right (),
+            [ "settings of me",
+              "file      .gitconfig   new contents, and the present one is kept",
+              "variable  EDITOR       not there -> \"code --wait\"",
+              "registry  area.option  Setting: not there -> 1",
+              "path      C:\\a         added at the end",
+              telling,
+              "programs started from now on see the variables; those that run, this window among them, do not",
+              "generation 1 is current"
+            ]
+          )
+          (fst (commanded mine (switched settings)))
+          `andThen` assertEqual
+            "second"
+            (Right (), ["settings of me", "nothing to change; generation 1 is current"])
+            (fst (commanded underSettings (switched settings))),
+      runTest "a rollback goes to an earlier generation, and the next switch makes the newest" $
+        let atThird = after (after mine (switched (fileOf "2"))) (switched (fileOf "3"))
+            back given session = Command.rollBack session LeaveHandChanges (GenerationNumber <$> given)
+            atFirst = after atThird (back Nothing)
+            atSecond = after atFirst (back (Just 2))
+            newest = after atSecond (switched (fileOf "4"))
+         in assertEqual "back" (Right (), ["settings of me", "file  .gitconfig  new contents", "generation 1 is current"]) (fst (commanded atThird (back Nothing)))
+              `andThen` assertEqual "contents" (map (Just . contentHash) ["2", "3", "4"]) (map (contentsAt file) [atFirst, atSecond, newest])
+              `andThen` assertEqual "none before" (Left "there is no generation before 1") (fst (fst (commanded atFirst (back Nothing))))
+              `andThen` assertEqual "unknown" (Left "there is no generation 9") (fst (fst (commanded newest (back (Just 9)))))
+              `andThen` assertEqual "history" (Right (), ["1  1970-01-01", "2  1970-01-01", "3  1970-01-01  current"]) (fst (commanded newest Command.showGenerations)),
+      runTest "what was changed by hand stops a switch, and is kept aside when it is replaced" $
+        let changed = byHand (after mine (switched (fileOf "2")))
+            forced session = Command.switchTo session ReplaceHandChanges (fileOf "3")
+         in assertEqual
+              "refused"
+              (Left (T.intercalate "\n" ["nothing was changed, because of:", namedByHand, "put the change into your file of settings, or give --force, which replaces it and keeps a file that is replaced"]))
+              (fst (fst (commanded changed (switched (fileOf "3")))))
+              `andThen` assertEqual "left" (viewOf changed) (viewOf (after changed (switched (fileOf "3"))))
+              `andThen` assertEqual "planned" (Right (), ["settings of me", "a switch is refused because of:", namedByHand, "0 changes; nothing was changed"]) (fst (commanded changed (`Command.showPlan` fileOf "3")))
+              `andThen` assertEqual
+                "forced"
+                (Right (), ["settings of me", "file  .gitconfig  new contents, and the present one is kept", "kept aside: the file .gitconfig as it was, in kept/2-1", "generation 2 is current"])
+                (fst (commanded changed forced))
+              `andThen` assertEqual "aside" [UsersOwn 0, SomebodyElses 2] (Map.elems (worldKept (after changed forced))),
+      runTest "a removal gives back what there was, and names what was changed by hand" $
+        let removed hand session = Command.giveBack session hand
+            partly = after (byHand underSettings) (removed LeaveHandChanges)
+            whole = after underSettings (removed LeaveHandChanges)
+         in assertEqual "whole" (Right (), ["given back: 4 of 4 settings"]) (closing (commanded underSettings (removed LeaveHandChanges)))
+              `andThen` assertEqual "as before" (foundOn mine) (foundOn whole)
+              `andThen` assertEqual "again" (Right (), ["settings of me", "nothing to give back; nova-nix holds no setting of yours"]) (fst (commanded whole (removed LeaveHandChanges)))
+              `andThen` assertEqual
+                "partly"
+                (Left (T.intercalate "\n" ["these stay as they are:", namedByHand, "nova-nix pc remove --force gives back what was there before nova-nix"]), ["given back: 3 of 4 settings"])
+                (closing (commanded (byHand underSettings) (removed LeaveHandChanges)))
+              `andThen` assertEqual "the rest" (Right (), ["given back: 1 of 1 settings"]) (closing (commanded partly (removed ReplaceHandChanges)))
+              `andThen` assertEqual "as before, then" (foundOn mine) (foundOn (after partly (removed ReplaceHandChanges))),
+      runTest "a folder that a program works in is named, and a later removal takes it" $
+        let made = after mine (switched (Plan [FileSetting (recordedPath "d\\a") "2"]))
+            removed session = Command.giveBack session LeaveHandChanges
+            inUse = made {worldInUse = Set.singleton (FolderContainer (recordedPath "d"))}
+            left = after inUse removed
+         in assertEqual "named" (Right (), ["settings of me", "file  d\\a  removed", "still there, since it cannot be removed now: the folder d; a later change tries again", "given back: 1 of 1 settings"]) (fst (commanded inUse removed))
+              `andThen` assertEqual "still in use" (Right (), ["settings of me", "still there, since it cannot be removed now: the folder d; a later change tries again", "nova-nix holds no setting of yours"]) (fst (commanded left removed))
+              `andThen` assertEqual "free" (Right (), ["settings of me", "nova-nix holds no setting of yours"]) (fst (commanded left {worldInUse = Set.empty} removed))
+              `andThen` assertEqual "as before" (foundOn mine) (foundOn (after left {worldInUse = Set.empty} removed)),
+      runTest "a kept file that is not given back is named" $
+        let changed = underFile {worldContents = Map.insert (UsersOwn 0) (contentHash "7") (worldContents underFile)}
+            underFile = after mine (switched (fileOf "2"))
+         in assertEqual
+              "named"
+              (Right (), ["still kept, though nothing gives it back: kept/1-1, which was changed or could not be removed", "given back: 1 of 1 settings"])
+              (drop 1 <$> fst (commanded (meddled (ReplacesFile file (contentHash "1")) changed) (`Command.giveBack` LeaveHandChanges))),
+      runTest "a run that was stopped is told of by plan, and taken back before anything else" $
+        let stopped = lastStop mine (switched settings worldSession)
+            ((_, said), done) = commanded stopped (switched settings)
+         in assertEqual
+              "planned"
+              (Right (), ["a run was stopped before it was done; the next nova-nix pc switch, rollback or remove first takes back what it changed"])
+              (fst (commanded stopped (`Command.showPlan` settings)))
+              `andThen` assertEqual
+                "taken back"
+                ["a run was stopped before it was done, and is taken back first", telling, "taken back: 4 changes; everything is as it was before", "settings of me"]
+                (take 4 said)
+              `andThen` assertEqual "then made" (foundOn underSettings) (foundOn done),
+      runTest "a command in which an effect fails says why and leaves the PC as it was" $
+        allFailures
+          [ case ended of
+              Just (Right ()) -> assertEqual "made" (viewOf underSettings) (viewOf left)
+              Just (Left _) -> assertEqual "as it was" (viewOf mine) (viewOf left)
+              Nothing -> Fail "it was stopped"
+          | n <- [0 .. mostEffects],
+            let (ended, left) = runOn (FailOnceAfter n) mine (switched settings worldSession)
+          ]
+    ]
+  where
+    file = recordedPath ".gitconfig"
+    mine = worldOf [(file, contentHash "1")] [] (Registry Set.empty Map.empty)
+    byHand = meddled (ReplacesFile file (contentHash "9"))
+    namedByHand = "  the file .gitconfig: somebody changed it after nova-nix set it"
+    telling = "telling the programs that run; each window that is slow to answer can hold this up for a second"
+    fileOf contents = Plan [FileSetting file contents]
+    settings =
+      Plan $
+        planSettings (fileOf "2")
+          <> [ValueSetting place (textValue "code --wait") noAbout | Just place <- [recordedPlace "HKCU\\Environment" "EDITOR"]]
+          <> [ValueSetting place (dwordValue 1) (About (Just "area.option") Nothing) | Just place <- [recordedPlace "HKCU\\Software\\X" "Setting"]]
+          <> [EntrySetting (recordedEntry "C:\\a")]
+    underSettings = after mine (switched settings)
+    switched plan session = Command.switchTo session LeaveHandChanges plan
+    after world command = snd (commanded world command)
+    foundOn world = (viewFiles (viewOf world), viewFolders (viewOf world), viewRegistry (viewOf world))
+    closing ((ended, said), _) = (ended, take 1 (reverse said))
+
+-- | What a command answered and said, and the PC after it.
+commanded :: World -> (Session OnWorld -> OnWorld (Either Text ())) -> ((Either Text (), [Text]), World)
+commanded world command = ((fromMaybe (Left "it was stopped") ended, worldSaid after), after)
+  where
+    (ended, after) = runOn NoTrouble world {worldSaid = []} (command worldSession)
+
+-- | What a command works on, on such a PC.
+worldSession :: Session OnWorld
+worldSession =
+  Session
+    { sessionMachine = worldMachine,
+      sessionAccount = "me",
+      sessionState = gets (Right . worldRecord),
+      sessionKeep = pure . contentHash,
+      sessionSavePlan = \number plan -> modify' (\world -> world {worldPlans = Map.insert number plan (worldPlans world)}),
+      sessionPlanOf = \number -> gets (Right . Map.lookup number . worldPlans),
+      sessionKeptAt = \(KeptName name) -> "kept/" <> name,
+      sessionTime = pure (EpochSeconds 0),
+      sessionSay = \said -> modify' (\world -> world {worldSaid = worldSaid world <> said})
+    }
+
+contentHash :: ByteString -> ContentHash
+contentHash = ContentHash . sha256Hex
+
 -- | A property as a test's result, over enough cases for the rarer meetings
 -- of two changes.
 holds :: QC.Property -> IO TestResult
@@ -204,6 +352,9 @@ data World = World
     worldInUse :: !(Set Container),
     -- | The areas that programs were told of.
     worldTold :: !(Set Text),
+    worldPlans :: !(Map GenerationNumber (Plan ContentHash)),
+    -- | What the commands said to the user, line by line.
+    worldSaid :: ![Text],
     worldTrouble :: !Trouble
   }
   deriving (Show)
@@ -469,7 +620,7 @@ tidied :: World -> World
 tidied world = foldl' without world {worldRecord = state {Pc.stateMade = Pc.stateMade state `Set.difference` waiting}} (Set.toDescList waiting)
   where
     state = worldRecord world
-    waiting = Pc.stateMade state `Set.difference` Set.fromList (concatMap itemContainers (heldItems (Pc.stateHeld state)))
+    waiting = leftBehind state
     without left container
       | container `Set.member` occupied left = left
       | otherwise = withContainers (Set.delete container) left
@@ -692,6 +843,8 @@ worldOf files folders registry =
       worldRecord = emptyState,
       worldInUse = Set.empty,
       worldTold = Set.empty,
+      worldPlans = Map.empty,
+      worldSaid = [],
       worldTrouble = NoTrouble
     }
   where

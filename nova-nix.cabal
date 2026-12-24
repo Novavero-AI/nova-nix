@@ -231,6 +231,7 @@ library
     Nix.Init
     Nix.Init.Recipe
     Nix.Init.Rust
+    Nix.Pc
     Nix.Pc.AnyCase
     Nix.Pc.Compare
     Nix.Pc.PathList
@@ -238,6 +239,7 @@ library
     Nix.Pc.ProfilePath
     Nix.Pc.Record
     Nix.Pc.Registry
+    Nix.Pc.Report
     Nix.Pc.Run
     Nix.Pc.State
     Nix.Http

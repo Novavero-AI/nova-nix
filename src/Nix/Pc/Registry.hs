@@ -31,10 +31,13 @@ module Nix.Pc.Registry
     expandsVariables,
     valueText,
     withText,
+    shownValue,
   )
 where
 
+import Data.Bits (shiftL, (.|.))
 import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isControl)
@@ -254,3 +257,17 @@ valueText value
 -- | A value of the same type that holds another text.
 withText :: Text -> RegistryValue -> RegistryValue
 withText text value = value {valueBytes = terminated text}
+
+-- | A value as a message shows it: a text in quotes, a list of them, a
+-- number, and of a value of any other type its type and size.
+shownValue :: RegistryValue -> Text
+shownValue value
+  | Just text <- valueText value = quoted text
+  | valueType value == multiStringType = "[" <> T.intercalate ", " (map quoted (filter (not . T.null) (T.splitOn "\0" (TE.decodeUtf16LEWith TE.lenientDecode bytes)))) <> "]"
+  | valueType value `elem` [dwordType, qwordType] = shown (BS.foldr (\byte above -> above `shiftL` 8 .|. toInteger byte) 0 bytes)
+  | otherwise = "a value of the type " <> shown (toInteger (valueType value)) <> ", " <> shown (toInteger (BS.length bytes)) <> " bytes long"
+  where
+    bytes = valueBytes value
+    shown = T.pack . show
+    -- A control character would be read by the terminal.
+    quoted text = "\"" <> T.map (\c -> if isControl c then '?' else c) text <> "\""
