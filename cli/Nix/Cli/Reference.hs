@@ -120,6 +120,11 @@ data CommandName
   | DaemonInstallCommand
   | DaemonUninstallCommand
   | DaemonGrantDevicesCommand
+  | PcPlanCommand
+  | PcSwitchCommand
+  | PcRollbackCommand
+  | PcHistoryCommand
+  | PcRemoveCommand
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 -- | What the reference says about a command, or about the global form.
@@ -213,6 +218,11 @@ commandWords name = case name of
   DaemonInstallCommand -> ["daemon", "install"]
   DaemonUninstallCommand -> ["daemon", "uninstall"]
   DaemonGrantDevicesCommand -> ["daemon", "grant-devices"]
+  PcPlanCommand -> ["pc", "plan"]
+  PcSwitchCommand -> ["pc", "switch"]
+  PcRollbackCommand -> ["pc", "rollback"]
+  PcHistoryCommand -> ["pc", "history"]
+  PcRemoveCommand -> ["pc", "remove"]
 
 -- | A command as it is invoked, @nova-nix store gc@.
 commandInvocation :: CommandName -> Text
@@ -244,7 +254,7 @@ globalForm =
   CommandEntry
     { commandForms = Form "COMMAND [FLAG...]" "Run one command, with the flags it takes" :| [],
       commandDescription =
-        "nova-nix evaluates Nix expressions, writes the derivations they hold to the store, builds derivations, starts shells with a derivation's build environment, reports what a derivation's closure relies on, prints derivations as JSON, pushes store paths to a binary cache, keeps profiles of packages, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's." :| [],
+        "nova-nix evaluates Nix expressions, writes the derivations they hold to the store, builds derivations, starts shells with a derivation's build environment, reports what a derivation's closure relies on, prints derivations as JSON, pushes store paths to a binary cache, keeps profiles of packages, sets up a Windows user's own settings, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's." :| [],
       commandExamples =
         Example "Print the release this binary was built from." ("--version" :| []) []
           :| [Example "Print the commands, flags and settings." ("--help" :| []) []]
@@ -748,6 +758,65 @@ command name = case name of
           Example "Registered by `daemon install`, and run by the Service Control Manager." ("daemon" :| ["grant-devices"]) []
             :| []
       }
+  PcPlanCommand ->
+    CommandEntry
+      { commandForms = Form "[FILE]" "Say what a switch would change on this Windows PC" :| [],
+        commandDescription =
+          "Evaluates a file of settings, compares what it asks for with the PC, and prints each change a `pc switch` would make, a line each, with the old value and the new one, and what would make the switch refuse. It changes no setting and records nothing."
+            :| [pcFileRule, pcRules],
+        commandExamples =
+          Example "Say what your own file of settings would change." ("pc" :| ["plan"]) []
+            :| [Example "Say what another file would change." ("pc" :| ["plan", "./laptop.nix"]) []]
+      }
+  PcSwitchCommand ->
+    CommandEntry
+      { commandForms = Form "[FILE]" "Bring your settings on this Windows PC to what a file says" :| [],
+        commandDescription =
+          "Evaluates a file of settings and makes the changes that `pc plan` prints, all of them or none: where one fails, those before it are taken back, and where the command is stopped, the next `pc switch`, `pc rollback` or `pc remove` first takes back what it changed. What was there before nova-nix first set a thing is kept, a file under a second name and a value in nova-nix's record, until it is given back: a setting that is no longer in the file goes back to it. An entry for a `PATH` of the type `REG_SZ`, in which Windows replaces no variables, is written with them replaced. The switch makes a generation, numbered after the newest, or none where there is nothing to change. A thing that somebody changed after nova-nix set it makes the switch refuse, by name, before anything is changed; with `--force` it is replaced, and the file that was there is kept aside, where the command says."
+            :| [pcFileRule, pcRules],
+        commandExamples =
+          Example "Bring your settings to your own file." ("pc" :| ["switch"]) []
+            :| [Example "Replace what was changed by hand, keeping each file that is replaced." ("pc" :| ["switch", "--force"]) []]
+      }
+  PcRollbackCommand ->
+    CommandEntry
+      { commandForms =
+          Form "" "Bring your settings back to the generation before the current one"
+            :| [Form "--to N" "Bring your settings to generation N"],
+        commandDescription =
+          "Makes the changes that lead to the newest generation older than the current one, or with `--to N` to generation `N`, all of them or none, as `pc switch` does. Nothing is evaluated: a generation keeps its settings and the contents of its files. It makes no generation, and the next switch that changes something makes one numbered after the newest. With `--force` a thing that somebody changed after nova-nix set it is replaced, as `pc switch --force` replaces it."
+            :| [pcRules],
+        commandExamples =
+          Example "Go back to the generation before the current one." ("pc" :| ["rollback"]) []
+            :| [Example "Go to generation 2." ("pc" :| ["rollback", "--to", "2"]) []]
+      }
+  PcHistoryCommand ->
+    CommandEntry
+      { commandForms = Form "" "Print the generations of your settings on this Windows PC" :| [],
+        commandDescription =
+          "Prints each generation that `pc switch` made, the oldest first: its number, the day in UTC it was made, and `current` for the one the settings are at."
+            :| [pcRules],
+        commandExamples = Example "Print the generations." ("pc" :| ["history"]) [] :| []
+      }
+  PcRemoveCommand ->
+    CommandEntry
+      { commandForms = Form "" "Give back all that nova-nix pc set on this Windows PC" :| [],
+        commandDescription =
+          "Puts back what was there before nova-nix first set each thing, and removes what was not there, the folders and registry keys nova-nix made among them once they are empty; an empty one that cannot be removed now is named, and a later change tries again. A thing that somebody changed after nova-nix set it stays as it is and is named, and the command then exits with status 1; with `--force` it is given back as well, and a file that was there is kept aside, where the command says. The generations stay, so `pc rollback --to N` brings one back."
+            :| [pcRules],
+        commandExamples =
+          Example "Give back everything." ("pc" :| ["remove"]) []
+            :| [Example "Give back what was changed by hand since, too." ("pc" :| ["remove", "--force"]) []]
+      }
+
+-- | Which file of settings a command reads, as their descriptions say.
+pcFileRule :: Text
+pcFileRule = "The file is `FILE`, or its `default.nix` where that is a folder, and without one `nova-nix\\pc.nix` in the user's Roaming AppData folder; a `pc.nix` in the working directory is read only when it is named. Its value is what `pkgs.pc` of nova-pkgs makes of the settings."
+
+-- | What the commands on a user's own settings share, as their descriptions
+-- say.
+pcRules :: Text
+pcRules = "The settings are those of the signed-in user alone: files in the profile folder, environment variables, entries of the user's `PATH`, and values below `HKEY_CURRENT_USER`. The command takes no administrator's rights and refuses to run with the raised ones of an administrator, and while `USERPROFILE` is set to another folder than the profile folder. What it records is in `nova-nix\\pc` in the Local AppData folder, and a second command at the same time is refused. On other systems it is refused."
 
 -- | What a profile is and where it is, as the descriptions of the
 -- commands that change one say.
@@ -1064,7 +1133,7 @@ flag name = case name of
   AddRecursiveFlag ->
     long "recursive" Nothing "Hash the NAR of what is at each `PATH`, as a recursive fixed-output derivation's output is hashed, in place of a file's bytes" (CommandFlag (StoreAddFixedCommand :| []))
   ForceFlag ->
-    long "force" Nothing "Replace a `default.nix` that is already there" (CommandFlag (InitCommand :| []))
+    long "force" Nothing "For `init`, replace a `default.nix` that is already there; for the `pc` commands, replace what somebody changed after nova-nix set it, and keep each file that is replaced" (CommandFlag (InitCommand :| [PcSwitchCommand, PcRollbackCommand, PcRemoveCommand]))
   PrintRootsFlag ->
     long "print-roots" Nothing "List the roots as `LINK -> PATH` and delete nothing" (CommandFlag (StoreGcCommand :| []))
   KeyNameFlag ->
@@ -1076,7 +1145,7 @@ flag name = case name of
   RegexFlag ->
     long "regex" (Just "PATTERN") "Select the packages whose identifier a POSIX extended regular expression matches whole, ignoring case: for a package a flake added, its flake reference and attribute, and for any other the names of the store paths it holds, without their versions" (CommandFlag (ProfileRemoveCommand :| []))
   ToFlag ->
-    long "to" (Just "N") "Switch to generation `N` in place of the one before the current" (CommandFlag (ProfileRollbackCommand :| []))
+    long "to" (Just "N") "Switch to generation `N` in place of the one before the current" (CommandFlag (ProfileRollbackCommand :| [PcRollbackCommand]))
   OlderThanFlag ->
     long "older-than" (Just "AGE") "Delete only the generations older than `AGE`, `N` days written `Nd`, keeping the newest of them" (CommandFlag (ProfileWipeHistoryCommand :| []))
   DryRunFlag ->

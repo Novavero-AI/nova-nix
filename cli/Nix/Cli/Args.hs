@@ -10,6 +10,7 @@
 module Nix.Cli.Args
   ( CliOpts (..),
     Command (..),
+    PcCommand (..),
     OutputKind (..),
     ValueOutput (..),
     storeFlagOf,
@@ -59,6 +60,7 @@ import Nix.Eval.Print (XmlLocations (..))
 import Nix.Hash (FileIngestionMethod (..), parseHashAlgo, sha256Algo)
 import Nix.Host (currentHost)
 import Nix.Init (Overwrite (..))
+import Nix.Pc.Compare (HandChanges (..))
 import Nix.Profile.Generation (Changes (..))
 import Nix.Refusal (Refusal)
 import Nix.SearchPath (NixPathFlag (..))
@@ -257,6 +259,8 @@ data Command
   | -- | @init@: write the @default.nix@ of the project in the folder, the
     -- working directory given none, replacing one there only as told.
     CmdInit !Overwrite !FilePath
+  | -- | @pc@: a command on the signed-in user's own settings.
+    CmdPc !PcCommand
   | -- | No command given.  Usage on stderr, non-zero: a bare invocation
     -- is a usage error, and a caller testing the exit status must see one.
     CmdUsage
@@ -264,6 +268,18 @@ data Command
     -- succeeded, and pipeable without redirecting stderr.
     CmdHelp
   | CmdVersion
+  deriving (Eq, Show)
+
+-- | A command on the signed-in user's own settings.  Each file of settings is
+-- the one named, or else the one in the user's own folder.
+data PcCommand
+  = PcPlan !(Maybe FilePath)
+  | PcSwitch !HandChanges !(Maybe FilePath)
+  | -- | The value of @--to@ is read when the command runs, as @profile
+    -- rollback@'s is.
+    PcRollback !HandChanges !(Maybe String)
+  | PcHistory
+  | PcRemove !HandChanges
   deriving (Eq, Show)
 
 -- | How a command's @--store@ flag sets the @store@ setting, which only a
@@ -302,6 +318,7 @@ storeFlagOf (CmdDaemonInstall {}) = ValueFlag
 storeFlagOf (CmdDaemonUninstall {}) = ValueFlag
 storeFlagOf CmdDaemonGrantDevices = ValueFlag
 storeFlagOf (CmdInit {}) = ValueFlag
+storeFlagOf (CmdPc {}) = ValueFlag
 storeFlagOf CmdUsage = ValueFlag
 storeFlagOf CmdHelp = ValueFlag
 storeFlagOf CmdVersion = ValueFlag
@@ -834,7 +851,8 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
         ("profile", goProfile),
         ("key", goKey),
         ("daemon", goDaemonWord),
-        ("init", \opts -> goInit opts KeepExisting Nothing)
+        ("init", \opts -> goInit opts KeepExisting Nothing),
+        ("pc", goPc)
       ]
     -- Sub-parser for eval: handles --strict and --expr interleaved with the file arg.
     goEval opts [] = Right opts {optCommand = CmdEval instantiatedByDefault}
@@ -1065,6 +1083,39 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goInit _ _ _ (arg@('-' : _) : _) = Left ("unknown init flag: " ++ arg)
     goInit opts overwrite Nothing (path : rest) = goInit opts overwrite (Just path) rest
     goInit _ _ _ (arg : _) = Left ("init: unexpected argument '" ++ arg ++ "'")
+    goPc _ [] = Left ("pc: expected a subcommand (" ++ pcVerbs ++ ")")
+    goPc opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goPc opts ("plan" : rest) = goPcPlan opts Nothing rest
+    goPc opts ("switch" : rest) = goPcSwitch opts LeaveHandChanges Nothing rest
+    goPc opts ("rollback" : rest) = goPcRollback opts LeaveHandChanges Nothing rest
+    goPc opts ("history" : rest) = goPcHistory opts rest
+    goPc opts ("remove" : rest) = goPcRemove opts LeaveHandChanges rest
+    goPc _ (sub : _) = Left ("unknown pc subcommand: " ++ sub ++ " (expected: " ++ pcVerbs ++ ")")
+    pcVerbs = "plan, switch, rollback, history, remove"
+    goPcPlan opts file [] = Right opts {optCommand = CmdPc (PcPlan file)}
+    goPcPlan opts _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goPcPlan _ _ (arg@('-' : _) : _) = Left ("unknown pc plan flag: " ++ arg)
+    goPcPlan opts Nothing (path : rest) = goPcPlan opts (Just path) rest
+    goPcPlan _ _ (arg : _) = Left ("pc plan: unexpected argument '" ++ arg ++ "'")
+    goPcSwitch opts hand file [] = Right opts {optCommand = CmdPc (PcSwitch hand file)}
+    goPcSwitch opts _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goPcSwitch opts _ file ("--force" : rest) = goPcSwitch opts ReplaceHandChanges file rest
+    goPcSwitch _ _ _ (arg@('-' : _) : _) = Left ("unknown pc switch flag: " ++ arg)
+    goPcSwitch opts hand Nothing (path : rest) = goPcSwitch opts hand (Just path) rest
+    goPcSwitch _ _ _ (arg : _) = Left ("pc switch: unexpected argument '" ++ arg ++ "'")
+    goPcRollback opts hand to [] = Right opts {optCommand = CmdPc (PcRollback hand to)}
+    goPcRollback opts _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goPcRollback opts _ to ("--force" : rest) = goPcRollback opts ReplaceHandChanges to rest
+    goPcRollback opts hand _ ("--to" : number : rest) = goPcRollback opts hand (Just number) rest
+    goPcRollback _ _ _ ["--to"] = Left "--to requires a value"
+    goPcRollback _ _ _ (arg : _) = Left ("unknown pc rollback argument: " ++ arg)
+    goPcHistory opts [] = Right opts {optCommand = CmdPc PcHistory}
+    goPcHistory opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goPcHistory _ (arg : _) = Left ("unknown pc history argument: " ++ arg)
+    goPcRemove opts hand [] = Right opts {optCommand = CmdPc (PcRemove hand)}
+    goPcRemove opts _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goPcRemove opts _ ("--force" : rest) = goPcRemove opts ReplaceHandChanges rest
+    goPcRemove _ _ (arg : _) = Left ("unknown pc remove argument: " ++ arg)
     -- Sub-parser for store maintenance verbs.
     goStore _ [] = Left ("store: expected a subcommand (" ++ storeVerbs ++ ")")
     goStore opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}

@@ -5410,6 +5410,14 @@ jobs:
             }
           }
 
+      # The commands themselves, on the profile and the registry of the
+      # runner's account, which are thrown away with the runner.
+      - name: nova-nix pc sets the account's own settings and gives them back (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: pwsh
+        run: .github/windows-exe/check-pc.ps1 -Exe staged/bin/nova-nix.exe
+
       # On Windows develop starts the derivation's builder as its shell, as a
       # child it waits for, and exits with the shell's status.  The builder
       # here is Git for Windows' bash, which the runner has, over a stdenv

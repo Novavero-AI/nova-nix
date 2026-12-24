@@ -33,6 +33,7 @@ module Nix.Pc.Windows
   ( -- * The user's PC
     PcPlaces (..),
     userPlaces,
+    keptAt,
     Pc,
     withPc,
     pcMachine,
@@ -143,6 +144,10 @@ withPc purpose places action = do
 -- | One of nova-nix's folders.
 ownFolder :: Pc -> FilePath -> FilePath
 ownFolder pc name = recordFolder (pcPlaces pc) </> name
+
+-- | Where a name keeps a file of the user's.
+keptAt :: Pc -> KeptName -> FilePath
+keptAt pc (KeptName name) = ownFolder pc originalsName </> T.unpack name
 
 -- | The names in nova-nix's folder: the files that are kept, the contents of
 -- those a plan sets, the plans of the generations, the record, the lock, and a

@@ -15,9 +15,11 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import qualified Nix.Cli.Args as Cli
 import Nix.Json (parseJsonBytes, renderJson)
 import Nix.Pc (planFromJson)
 import Nix.Pc.AnyCase (AnyCase (..))
+import Nix.Pc.Compare (HandChanges (..))
 import Nix.Pc.PathList (PathEdit (..), PathEntry, Variables, addEntry, applyEdit, entryText, hasEntry, pathEntry, recordedEntry, removeEntry, withVariables)
 import Nix.Pc.Plan (About (..), FileSource (..), Item (..), Plan (..), Setting (..), noAbout, readPlan)
 import Nix.Pc.ProfilePath (ProfilePath, profilePath, recordedPath)
@@ -64,7 +66,26 @@ testPcPlan :: IO [Bool]
 testPcPlan = do
   putStrLn "pc plan:"
   sequence
-    [ runTestM "a plan comes with its files' contents, or names the one that cannot be read" $ do
+    [ runTest "the pc commands take a file, --force and --to where each reads them" $
+        allFailures
+          [ assertEqual (T.pack (unwords args)) expected (Cli.optCommand <$> Cli.parseArgs ("pc" : args))
+          | (args, expected) <-
+              [ (["plan"], Right (Cli.CmdPc (Cli.PcPlan Nothing))),
+                (["plan", "a.nix"], Right (Cli.CmdPc (Cli.PcPlan (Just "a.nix")))),
+                (["plan", "--force"], Left "unknown pc plan flag: --force"),
+                (["switch", "a.nix", "--force"], Right (Cli.CmdPc (Cli.PcSwitch ReplaceHandChanges (Just "a.nix")))),
+                (["switch", "a.nix", "b.nix"], Left "pc switch: unexpected argument 'b.nix'"),
+                (["rollback"], Right (Cli.CmdPc (Cli.PcRollback LeaveHandChanges Nothing))),
+                (["rollback", "--force", "--to", "2"], Right (Cli.CmdPc (Cli.PcRollback ReplaceHandChanges (Just "2")))),
+                (["rollback", "2"], Left "unknown pc rollback argument: 2"),
+                (["rollback", "--to"], Left "--to requires a value"),
+                (["history"], Right (Cli.CmdPc Cli.PcHistory)),
+                (["remove", "--force"], Right (Cli.CmdPc (Cli.PcRemove ReplaceHandChanges))),
+                (["remove", "a.nix"], Left "unknown pc remove argument: a.nix"),
+                ([], Left "pc: expected a subcommand (plan, switch, rollback, history, remove)")
+              ]
+          ],
+      runTestM "a plan comes with its files' contents, or names the one that cannot be read" $ do
         let fileFrom source = "{\"form\":\"pc-1\",\"changes\":[{\"kind\":\"file\",\"path\":\"a\"," <> source <> "}]}"
         written <- planFromJson (fileFrom "\"text\":\"\195\188\"")
         absent <- planFromJson (fileFrom "\"source\":\"no-such-folder/a\"")

@@ -95,6 +95,7 @@ import Nix.Cli.Args
     ListFormat (..),
     OutLink,
     OutputKind (..),
+    PcCommand (..),
     ProfileSelection (..),
     PurityFlag (..),
     PushArgs (..),
@@ -360,6 +361,9 @@ import Nix.Parser
     renderParseWarning,
     renderSourceError,
   )
+import Nix.Pc (giveBack, planFromJson, rollBack, showGenerations, showPlan, switchTo)
+import Nix.Pc.Run (Purpose (..))
+import Nix.Pc.User (userPlanFile, withUserSession)
 import Nix.Profile.Generation
   ( Change (..),
     Changes (..),
@@ -719,6 +723,7 @@ runCommand = withUtf8Console $ \console -> do
     CmdDaemonUninstall changes -> daemonUninstallCommand changes opts
     CmdDaemonGrantDevices -> grantDevicesCommand
     CmdInit overwrite folder -> initCommand config opts chosenStore openings dataDir overwrite folder
+    CmdPc asked -> pcCommand config opts chosenStore openings dataDir asked
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
     CmdVersion -> toStdout (putStrLn versionLine)
@@ -805,6 +810,39 @@ initCommand config opts chosenStore openings dataDir overwrite folder = do
     -- The expression names the project by its path, which a pure evaluation
     -- does not read, whatever the configuration says of the user's own.
     impure = opts {optPurity = FlaggedImpure}
+
+-- | Run a command on the signed-in user's own settings.
+pcCommand :: NixConfig -> CliOpts -> IO CommandStore -> OpeningScope -> FilePath -> PcCommand -> IO ()
+pcCommand config opts chosenStore openings dataDir asked =
+  withUserSession purpose (toStdout . mapM_ TIO.putStrLn) run >>= orStop
+  where
+    purpose = case asked of
+      PcPlan _ -> ToLook
+      PcHistory -> ToLook
+      PcSwitch _ _ -> ToChange
+      PcRollback _ _ -> ToChange
+      PcRemove _ -> ToChange
+    orStop :: Either T.Text a -> IO a
+    orStop = either (failWith . ("error: " <>)) pure
+    run session = case asked of
+      PcPlan file -> settingsIn file >>= showPlan session
+      PcSwitch hand file -> settingsIn file >>= switchTo session hand
+      PcRollback hand to -> orStop (traverse readGenerationNumber to) >>= rollBack session hand
+      PcHistory -> showGenerations session
+      PcRemove hand -> giveBack session hand
+    settingsIn named = do
+      file <- maybe ownFile pure named
+      store <- chosenStore
+      json <- withReadOnlySession config opts store openings $ \session ->
+        withTarget config opts (commandStoreDir store) session dataDir RegionsCollect (TargetFile file) $ \st autoArgs parsed ->
+          evalOrExit st (evalParsed (pure (evalBaseEnv st)) parsed >>= autoCallFunction autoArgs >>= resultAsJson ForceValues)
+      planFromJson json >>= orStop . first ((T.pack file <> ": ") <>)
+    ownFile = do
+      file <- userPlanFile
+      there <- doesFileExist file
+      if there
+        then pure file
+        else orStop (Left ("there is no file of settings at " <> T.pack file <> "; write one there, or name another after the command"))
 
 -- | What @--version@ reports.  Cabal's version, which is the one the publish
 -- workflow's tag guard checks a tag against, so a downloaded binary names

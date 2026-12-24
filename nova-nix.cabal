@@ -242,6 +242,7 @@ library
     Nix.Pc.Report
     Nix.Pc.Run
     Nix.Pc.State
+    Nix.Pc.User
     Nix.Http
     Nix.Http.Manager
     Nix.Http.Manager.Internal
