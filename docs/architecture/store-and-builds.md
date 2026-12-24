@@ -629,6 +629,8 @@ says how the parity jobs are pinned.
 - [Windows](windows.md): how the store and builds work there.
 - [The store](../reference/store.md): choosing a store directory and
   setting one up on each platform.
+- [Daemon reference](../reference/daemon.md): whom a daemon admits and what it
+  does for them.
 - [The command-line reference](https://novavero.ai/docs/nova-nix/cli):
   every command, flag and setting, the store's among them.
 - [The API reference](https://novavero.ai/docs/nova-nix/reference/): the

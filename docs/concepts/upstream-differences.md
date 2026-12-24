@@ -299,9 +299,9 @@ withholds.
   upstream's daemon does. Any other daemon on Windows runs none for a client
   `trusted-users` does not name. No daemon on Windows runs, for such a client, a
   builtin that decodes data the client supplies, since a builtin runs in the
-  daemon's own process. The
-  [command-line reference](https://novavero.ai/docs/nova-nix/cli) says what such
-  a client is served.
+  daemon's own process. The [daemon
+  reference](../reference/daemon.md#what-a-client-it-does-not-trust-may-do)
+  says what such a client is served.
 - A Windows service that holds the privileges that start a process as another
   account runs no program for any client, one it trusts included, where its own
   configuration sets `build-users-group` to nothing. It says it builds only as
@@ -444,8 +444,8 @@ machine, is not read, where upstream reads it.
 - Automatic garbage collection, roots for the files a running program has open,
   and `keep-derivations` and `keep-outputs`: a collection deletes the `.drv` of
   an output it keeps, unless a live path refers to it.
-- Through the daemon, a collection within given paths and a delete that also
-  takes the referrers of the paths it names.
+- Through the daemon, a collection within given paths, a delete that also
+  takes the referrers of the paths it names, and adding signatures to a path.
 - Upstream's `--verbose` (`-v`) and the messages it shows, such as the hash
   inodes `store optimise` loads, each file it links, each unused link a
   collection deletes and each line written as a build's sandbox is set up.

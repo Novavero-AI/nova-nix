@@ -50,7 +50,8 @@ other, from the same folder.
 The trusted accounts are:
 
 - SYSTEM, Administrators and TrustedInstaller
-- the members of Administrators
+- the members of Administrators, directly or through a group; an account whose
+  membership Windows cannot tell is not trusted
 - the account the daemon runs as: the service's own account, or the account
   that runs it in a console
 - the service's own account wherever the check runs, a console daemon's included
@@ -100,7 +101,12 @@ read would break, is refused, naming it, and is not waited for.
 ### What the install does
 
 `nova-nix daemon install` makes the `%ProgramData%\nix` folder as the service
-requires it. It walks the `nix.conf` in that folder and in the folder
+requires it. Administrators owns the folder. SYSTEM and Administrators have
+full control of it, and Users may read it. Owning a file made in it gives the
+right to read the file and no more, which stops an administrator's processes
+that are not elevated from changing the file's owner or access list.
+
+The install walks the `nix.conf` in that folder and in the folder
 `NIX_CONF_DIR` names for the service, each file they include and every folder
 on the way, and refuses whatever fails before it changes anything.
 
@@ -114,22 +120,29 @@ on the way, and refuses whatever fails before it changes anything.
 - If a later step fails, a folder the install made is kept, empty and
   protected, so that no other account can make it first. A folder it only
   protected gets back its owner and access list.
-
-[The command-line reference](https://novavero.ai/docs/nova-nix/cli) says what
-the install checks and changes.
+- It never changes the owner or access list of a `nix.conf`.
 
 ### When it is refused
 
 A service that refuses stops with service-specific exit code 4, and the
 Application event log names the file and the reason. `nova-nix daemon` run in a
-console prints the refusal and exits with status 4. A refusal says what to do:
+console prints the refusal and exits with status 4. The service and a daemon in
+a console also refuse to start where `NIX_CONF_DIR` is not set and Windows
+reports no ProgramData folder. The install is refused wherever Windows reports
+none.
+
+Where the file is not there, the folders on the way to it are still checked,
+since an account that could replace one could put a file there.
+
+A refusal says what to do:
 
 | Refused | What to do |
 | --- | --- |
+| `%ProgramData%\nix`, such as one made by hand, since ProgramData lets Users add to a folder made in it, or one that holds an entry another account owns | Move it away and run the install again. Then write `nix.conf` anew in the folder it makes, or copy the settings into a new file there: a file moved in keeps the owner and access list it had. |
 | A folder the install does not make, such as the one `NIX_CONF_DIR` names or one an included file is in | Make a new folder only administrators can change, write `nix.conf` anew in it, and point `NIX_CONF_DIR` at it or move the include there. |
 | A file | Read it, delete it, and write the settings in a new file as an administrator. |
 | A folder above | Make it right where it is. |
 
-Changing the owner or access list of a folder in the first row does not help,
-since an account that held a handle to it keeps the rights that handle was
-given.
+Changing the owner or access list of a folder in the first two rows does not
+help, since an account that held a handle to it keeps the rights that handle
+was given.

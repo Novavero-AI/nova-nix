@@ -157,17 +157,16 @@ seed.
 
 ## Where to read more
 
-The other pages take each part further: [the evaluator](evaluator.md),
-[the store and builds](store-and-builds.md), and for Windows
-[how nova-nix runs there](windows.md) and
-[its sandbox](windows-sandbox.md), whose rules and limits are in the
-[Windows sandbox reference](../reference/windows-sandbox.md). The
-[command-line reference](https://novavero.ai/docs/nova-nix/cli) has
-every command and flag, the
-[API reference](https://novavero.ai/docs/nova-nix/reference/) the
-library's modules and types, and the
-[roadmap](https://github.com/orgs/Novavero-AI/projects/1) what is not
-built yet.
+The other pages take each part further: [the evaluator](evaluator.md), [the
+store and builds](store-and-builds.md), and for Windows [how nova-nix runs
+there](windows.md) and [its sandbox](windows-sandbox.md), whose rules and
+limits are in the [Windows sandbox reference](../reference/windows-sandbox.md).
+The [daemon reference](../reference/daemon.md) has what a daemon does for its
+clients, the [command-line reference](https://novavero.ai/docs/nova-nix/cli)
+has every command and flag, the [API
+reference](https://novavero.ai/docs/nova-nix/reference/) the library's modules
+and types, and the [roadmap](https://github.com/orgs/Novavero-AI/projects/1)
+what is not built yet.
 
 [nova-pkgs]: https://github.com/Novavero-AI/nova-pkgs
 [bootstrap]: https://github.com/Novavero-AI/nova-pkgs/blob/main/docs/bootstrap.md
