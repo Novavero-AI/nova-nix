@@ -33,9 +33,8 @@ there. `--store` chooses, and `nova-nix --help` says how.
 
 `nova-nix daemon` serves the store to other users' clients in upstream Nix's
 protocol, over a Unix socket as `nix daemon` does, or on Windows over the named
-pipe `\\.\pipe\nova-nix-daemon`. The [command-line
-reference](https://novavero.ai/docs/nova-nix/cli) says which clients it admits
-and trusts, and what it adds, builds and substitutes for them.
+pipe `\\.\pipe\nova-nix-daemon`. The [daemon reference](daemon.md) says which
+clients it admits and trusts, and what it does for them.
 
 ## Windows
 
@@ -92,8 +91,17 @@ never used can be installed. It is refused unless:
 | `nova-nix daemon uninstall` | removes the service and gives the store back to you |
 | `nova-nix daemon uninstall --store DIR` | gives back the store of a service that is already removed |
 
-The [command-line reference](https://novavero.ai/docs/nova-nix/cli) says what
-each command checks, refuses and changes.
+Everything that can refuse either command is checked before the first change.
+[A dry run](daemon.md#a-dry-run) makes the checks alone. These pages list what
+is checked and changed:
+
+- the store and the folders above it: [The daemon and the
+  service](../architecture/windows.md#the-daemon-and-the-service)
+- the build accounts, the filters and the access lists: [Windows sandbox
+  reference](windows-sandbox.md#the-build-accounts-the-install-makes)
+- the system `nix.conf`:
+  [Configuration](configuration.md#the-system-file-on-windows)
+- the service itself: [Daemon reference](daemon.md#the-windows-service)
 
 ### What the install makes
 

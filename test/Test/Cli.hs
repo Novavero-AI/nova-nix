@@ -4928,8 +4928,8 @@ testCliReference = do
                 [ text
                 | entry <- Ref.globalForm : map Ref.command Ref.commandNames,
                   text <-
-                    Ref.commandDescription entry
-                      : map Ref.formSummary (toList (Ref.commandForms entry))
+                    toList (Ref.commandDescription entry)
+                      ++ map Ref.formSummary (toList (Ref.commandForms entry))
                       ++ map Ref.exampleDescription (toList (Ref.commandExamples entry))
                 ]
                   ++ [Ref.flagDescription (Ref.flag name) | name <- Ref.flagNames]
@@ -4937,11 +4937,23 @@ testCliReference = do
                   ++ [Ref.configDescription Ref.configuration]
            in assertEqual "unclosed" [] (filter (odd . T.count (T.singleton Ref.codeMark)) marked)
                 `andThen` assertEqual "printed" [] (filter (T.any (== Ref.codeMark)) Ref.helpLines),
+        runTest "the JSON holds each description's paragraphs with a blank line between them" $
+          let paragraphs = map (toList . Ref.commandDescription . Ref.command) Ref.commandNames
+              described =
+                [ T.splitOn "\n\n" description
+                | Right (JsonObject reference) <- [parseJson (TE.decodeUtf8 Ref.referenceJson)],
+                  Just (JsonArray entries) <- [Map.lookup "commands" reference],
+                  JsonObject entry <- entries,
+                  Just (JsonString description) <- [Map.lookup "description" entry]
+                ]
+              broken paragraph = T.null (T.strip paragraph) || T.any (`elem` ("\r\n" :: String)) paragraph
+           in assertEqual "descriptions" paragraphs described
+                `andThen` assertEqual "empty or holding a line break" [] (filter broken (toList (Ref.commandDescription Ref.globalForm) ++ concat paragraphs)),
         runTest "help fits its width" $
           assertEqual "longer" [] (filter ((> Ref.helpWidth) . T.length) Ref.helpLines),
         runTest "the reference says how long daemon uninstall waits for the service to stop, which is how long the service is given" $
           let waiting = "waiting up to " <> T.pack (show stopWaitSeconds) <> " seconds for it to stop"
-           in assertEqual "the wait" True (waiting `T.isInfixOf` Ref.commandDescription (Ref.command Ref.DaemonUninstallCommand)),
+           in assertEqual "the wait" True (any (waiting `T.isInfixOf`) (Ref.commandDescription (Ref.command Ref.DaemonUninstallCommand))),
         runTest "an example reads as it is typed" $
           assertEqual "shell" "nova-nix eval --expr '1 + 2'" (Ref.exampleCommandLine (Ref.Example "" ("eval" :| ["--expr", "1 + 2"]) []))
             `andThen` assertEqual "quote" "'it'\\''s'" (Ref.shellQuote "it's")

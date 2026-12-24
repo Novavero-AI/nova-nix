@@ -343,8 +343,8 @@ reading anything from it, and matches the token's user and groups against
 Windows has no root, so `trusted-users` defaults to the machine's
 Administrators group, named by its SID. Whether a client belongs to
 `build-users-group` is read from its account, not from the token it presents,
-which it can shape. [The command-line
-reference](https://novavero.ai/docs/nova-nix/cli) says how those settings name
+which it can shape. [Who may
+connect](../reference/daemon.md#who-may-connect) says how those settings name
 accounts.
 
 While the daemon runs, no other user can take a client in its place. The daemon
@@ -371,9 +371,9 @@ and writes what it says to the Application event log under the source
 
 `nova-nix daemon install`, from an elevated session, registers it as the
 service `nova-nix`, which starts at boot and runs as the virtual account
-`NT SERVICE\nova-nix`. `nova-nix daemon uninstall` removes it. [The
-command-line reference](https://novavero.ai/docs/nova-nix/cli) lists what each
-command checks, refuses and changes.
+`NT SERVICE\nova-nix`. `nova-nix daemon uninstall` removes it. [The Windows
+service](../reference/daemon.md#the-windows-service) lists what it is
+registered with.
 
 | The install makes | The uninstall |
 | --- | --- |
@@ -539,6 +539,10 @@ and Administrators, and `nova-nix daemon uninstall --store` hands them back.
 
 ### The walk of the handover
 
+The account that runs the install must be a user's, as an elevated
+administrator's is. SYSTEM, Administrators and the service are refused, since a
+store already trusts them and the handover would replace their entries.
+
 The install walks the root twice. The first pass reads every node and finds
 every refusal, before the second writes the first node. The service is
 registered last, so a refusal changes nothing. A run that fails while writing
@@ -679,9 +683,9 @@ refused to a client it does not trust.
 The daemon refuses such a build at the point it would run it, once the outputs
 are found neither valid nor substitutable, as upstream refuses a build it will
 not run. It serves such a client what is valid already or that a cache holds.
-[The command-line reference](https://novavero.ai/docs/nova-nix/cli) lists the
-builtins and what such a client is served. Upstream's daemon builds for every
-client it admits.
+[What a client it does not trust may
+do](../reference/daemon.md#what-a-client-it-does-not-trust-may-do) lists the
+builtins. Upstream's daemon builds for every client it admits.
 
 ## How Windows is checked
 
@@ -714,6 +718,8 @@ toolchain that a change altered.
   as a build account in a container, why, and what that does not stop.
 - [Windows sandbox reference](../reference/windows-sandbox.md): every rule,
   access list, limit and gap of it.
+- [Daemon reference](../reference/daemon.md): whom the daemon admits, what it
+  does for them, and how the service is registered.
 - [The command-line reference](https://novavero.ai/docs/nova-nix/cli):
   the daemon's settings, and where Windows keeps `nix.conf` and profiles.
 - [The API reference](https://novavero.ai/docs/nova-nix/reference/): the

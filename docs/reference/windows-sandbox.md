@@ -116,7 +116,7 @@ which run, in every service:
 | Client | Builtins that run |
 | --- | --- |
 | trusted | every one, `builtin:unpack` and `builtin:fetchzip` included |
-| not trusted | those that do not decode what the client supplies |
+| not trusted | those that do not decode what the client supplies ([which they are](daemon.md#what-a-client-it-does-not-trust-may-do)) |
 
 #### A service that does not start
 
@@ -799,9 +799,15 @@ keeps too, so a build in a container can read a path registered before.
   capability, while it replaces the service's entry with the user's. The groups
   are deleted after that.
 
-An uninstall is refused before anything changes where a node has an entry that
-may name a group and is no plain allow entry, or where the store directory is a
-link.
+The entry that lets Users list the root stays.
+
+An uninstall is refused before anything changes in two cases, where the groups
+are still there. The refusal names the node or the directory:
+
+| Refused | What to do |
+| --- | --- |
+| A node has an entry that may name a group and is no plain allow entry | Remove the entry: `icacls NODE /remove:d GROUP` does it for one that denies. An inherited entry goes from the directory that sets it. Where no directory sets it any more, `icacls NODE /reset` gives the node what its directory passes down |
+| The store directory is a link | Name the directory the link leads to with `--store` |
 
 #### The walk of the store
 
@@ -1026,8 +1032,7 @@ ends a call on a file a slot holds is not shown.
 ## The build accounts the install makes
 
 The header of [`src/Nix/Daemon/BuildAccounts.hs`][build-accounts] gives the
-steps, and the [command-line reference](https://novavero.ai/docs/nova-nix/cli)
-what each command checks and refuses. An install makes:
+steps. An install makes:
 
 | What | Details |
 | --- | --- |
@@ -1108,15 +1113,20 @@ Everything that refuses is found before the first change:
 A step that fails undoes itself and each step before it, the last first, and
 says what it could not undo. The SID of each group and account is checked just
 before each change, so one that appears after the install looked is not taken
-for nova-nix's.
+for nova-nix's. A service the install had stopped stays registered and is left
+stopped. It may not start until the install is run again.
 
 ### What an uninstall does
+
+It stops the service first. One that does not stop in time ends the uninstall
+there, with the service and the store left as they are. Then:
 
 1. It removes the password file, and what a stopped install left at its
    temporary name. A file it cannot remove stops it here. The failure names the
    file and says to close what holds it, or remove it, and run the uninstall
-   again. A link or a directory holds no password, so one it cannot remove is
-   said and left.
+   again. The service is left stopped, and `Start-Service nova-nix` starts it. A
+   link or a directory holds no password, so one it cannot remove is said and
+   left.
 2. It takes every right the policy holds for the service's account, others'
    grants included. It finds the account by its SID, whether or not the service
    is there.
@@ -1125,11 +1135,12 @@ for nova-nix's.
    `nixbld`, and every right the group holds, others' grants included.
 5. It deletes the groups.
 
-It leaves a group or an account that nova-nix did not make. Run again, it
-carries on from where it stopped. A failure once step 3 has begun says that the
-store may have been handed back in whole or in part, and to run the uninstall
-again. The service does not start meanwhile, since its account no longer holds
-the privileges it starts with.
+It leaves a group or an account that nova-nix did not make. On a domain
+controller, where an install makes neither, it hands the store back and removes
+the files of step 1. Run again, it carries on from where it stopped. A failure
+once step 3 has begun says that the store may have been handed back in whole or
+in part, and to run the uninstall again. The service does not start meanwhile,
+since its account no longer holds the privileges it starts with.
 
 With no service and no `--store` the store is not known. The uninstall then
 leaves the password file, and keeps the groups with nothing of their own, since
@@ -1142,7 +1153,8 @@ It is refused where:
   account of it is nova-nix's, since the filters are removed through the engine
 - the store it names has a directory that is not there or cannot be read, and a
   group an install made is still there, since nothing then shows whether the
-  store has entries for it. A domain controller has no such group
+  store has entries for it. Name the store the service serves, or make an empty
+  directory there if the store is gone. A domain controller has no such group
 
 ## The network rule
 
