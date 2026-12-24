@@ -270,7 +270,7 @@ jobs:
       # The source of the GMP an archive's executables link in statically,
       # which the Lesser General Public License has the release carry.  It is
       # the file GHC builds GMP from, and the hash it is held to is pinned with
-      # its URL in third-party/ghc-bundled.env, which the archives' notices
+      # its commit in third-party/ghc-bundled.env, which the archives' notices
       # name it from too.
       - name: Fetch the source of GMP
         working-directory: assets
@@ -278,8 +278,11 @@ jobs:
           set -euo pipefail
           # shellcheck source=.github/executables/third-party/ghc-bundled.env
           . ../.github/executables/third-party/ghc-bundled.env
-          curl --fail --silent --show-error --location --retry 5 --retry-all-errors --remote-name "$GMP_SOURCE_URL"
-          echo "$GMP_SOURCE_SHA256  ${GMP_SOURCE_URL##*/}" | sha256sum --strict -c -
+          tarballs=$RUNNER_TEMP/gmp-tarballs
+          git init --quiet "$tarballs"
+          git -C "$tarballs" fetch --quiet --depth 1 "$GMP_SOURCE_REPOSITORY.git" "$GMP_SOURCE_COMMIT"
+          git -C "$tarballs" show "FETCH_HEAD:$GMP_SOURCE_FILE" > "$GMP_SOURCE_FILE"
+          echo "$GMP_SOURCE_SHA256  $GMP_SOURCE_FILE" | sha256sum --strict -c -
 
       # Generated after the download, so every line hashes the exact bytes
       # that get uploaded.
