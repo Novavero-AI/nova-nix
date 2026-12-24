@@ -1,6 +1,7 @@
--- | @nova-nix init@: the language it finds and the Rust recipe it writes or
--- refuses, the pin of the package set, the Nix source it writes, and the
--- files it leaves, the package set served by the loopback fixture.
+-- | @nova-nix init@: the language it finds, the Rust recipe it writes or
+-- refuses, what it makes of the package set's answer for a CMake project, the
+-- pin of the set, the Nix source it writes, and the files it leaves, the
+-- package set served by the loopback fixture.
 module Test.Init
   ( testInitPure,
     testInitIO,
@@ -24,8 +25,8 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import HttpFixture (FixtureRequest (..), Reply (..), httpResponse, withRefusingPort, withRequestServer)
 import qualified Nix.Cli.Args as Cli
-import Nix.Eval.Types (mkStr)
-import Nix.Host (Host (..))
+import Nix.Eval.Types (NixValue (..), mkStr)
+import Nix.Host (Host (..), currentHost)
 import Nix.Http (TransferPolicy (..), defaultTransferPolicy)
 import Nix.Init
 import Nix.Init.Recipe
@@ -103,9 +104,10 @@ folderOf input =
     }
 
 rustRecipe :: Project -> Either Text Recipe
-rustRecipe input = case detect (== "Cargo.toml") of
-  Right detector -> runIdentity (detectorRecipe detector (folderOf input))
-  Left message -> Left message
+rustRecipe input =
+  detect (== "Cargo.toml") >>= \detector -> case detectorRecipe detector of
+    FromFiles recipeOf -> runIdentity (recipeOf (folderOf input))
+    FromPackageSet function -> Left ("asks " <> function)
 
 -- | The name and version a manifest gives, as the recipe says them.
 found :: Text -> Either Text Text
@@ -165,8 +167,9 @@ testInitPure = do
   putStrLn "init:"
   sequence
     [ runTest "a folder of no known language is told which files are looked for" $
-        assertEqual "message" (Left "no project of a language nova-nix knows; it looks for Cargo.toml (Rust)") (detectorLanguage <$> detect (const False))
-          `andThen` assertEqual "Rust" (Right "Rust") (detectorLanguage <$> detect (== "Cargo.toml")),
+        assertEqual "message" (Left "no project of a language nova-nix knows; it looks for Cargo.toml (Rust), CMakeLists.txt (CMake)") (detectorLanguage <$> detect (const False))
+          `andThen` assertEqual "CMake" (Right "CMake") (detectorLanguage <$> detect (== "CMakeLists.txt"))
+          `andThen` assertEqual "both" (Right "Rust") (detectorLanguage <$> detect (const True)),
       runTest "name and version are the package's" $ assertFound "hello 1.2.3" manifest,
       runTest "a package with no version is 0.0.0" $ assertFound "hello 0.0.0" "[package]\nname = \"hello\"\n",
       runTest "a package takes the workspace's version" $
@@ -353,17 +356,24 @@ testInitPure = do
               ]
           ],
       runTest "off Windows the next step is said to be on Windows, of no path of this system" $
-        let done = Initialised "a Rust project, hello 1.2.3" "default.nix" pin
+        let done = Initialised "a Rust project, hello 1.2.3" [] "default.nix" pin
          in assertEqual "Windows" "next: nova-nix build ." (lastLine (initialisedLines WindowsHost "." done))
               `andThen` assertEqual "elsewhere" "the package set builds for Windows only; next, on Windows, in a copy of this folder: nova-nix build ." (lastLine (initialisedLines PosixHost "/home/a b" done)),
       runTest "a folder a shell would read as more than a path is quoted" $
-        let done = Initialised "a Rust project, hello 1.2.3" "default.nix" pin
+        let done = Initialised "a Rust project, hello 1.2.3" [] "default.nix" pin
             next folder = lastLine (initialisedLines WindowsHost folder done)
          in allFailures
               [ assertEqual "space" "next: nova-nix build \"a b\"" (next "a b"),
                 assertEqual "ampersand" "next: nova-nix build \"C:\\x\\R&D\"" (next "C:\\x\\R&D"),
                 assertEqual "plain" "next: nova-nix build ..\\my-program" (next "..\\my-program")
-              ]
+              ],
+      runTest "a folder on a network share is told from one on a drive" $
+        assertEqual "share, drive" (True, False) (onNetworkShare "\\\\server\\share\\app", onNetworkShare "C:\\share\\app"),
+      runTest "the notes on a recipe are said before the file is" $
+        assertEqual
+          "lines"
+          ["found a CMake project, app", "note: one", "note: two", "wrote default.nix, which pins " <> pinUrl pin, "next: nova-nix build ."]
+          (initialisedLines WindowsHost "." (Initialised "a CMake project, app" ["one", "two"] "default.nix" pin))
     ]
   where
     withoutFile input path = input {projectFiles = Map.delete path (projectFiles input)}
@@ -382,7 +392,23 @@ testInitPure = do
 -- | A package set's archive, as a hosting service serves one: its files
 -- under one directory, gzipped.
 packageSet :: ByteString
-packageSet = BL.toStrict (GZip.compress (Tar.write [entry "set-0/default.nix" "{ }: { rustPlatform.buildRustPackage = args: args; }\n"]))
+packageSet = archiveOf [("default.nix", "{ }: { rustPlatform.buildRustPackage = args: args; }\n")]
+
+-- | A package set with a function for CMake projects, which answers with what
+-- it is given, or refuses a project with a file @refused@.
+askedSet :: ByteString
+askedSet =
+  archiveOf
+    [ ("default.nix", "{ }: { }\n"),
+      ( "init/cmake.nix",
+        "{ project, name, ... }:\n\
+        \if builtins.pathExists \"${project}/refused\" then { refusal = \"first\\nsecond\"; }\n\
+        \else { found = name; notes = [ project ]; expression = \"pkgs.a {\\n}\\n\"; }\n"
+      )
+    ]
+
+archiveOf :: [(FilePath, BL.ByteString)] -> ByteString
+archiveOf files = BL.toStrict (GZip.compress (Tar.write [entry ("set-0/" <> name) body | (name, body) <- files]))
   where
     entry name body = case TarEntry.toTarPath False name of
       Right path -> TarEntry.fileEntry path body
@@ -400,7 +426,21 @@ testInitIO = do
         Dir.createDirectoryIfMissing True (takeDirectory (folder </> name))
         BS.writeFile (folder </> name) (TE.encodeUtf8 text)
       policy = defaultTransferPolicy {tpAttempts = 1}
-      run repository overwrite = initProject testLogger policy repository overwrite folder
+      noEvaluation _ = fail "nothing is to be evaluated"
+      run repository overwrite = initProject noEvaluation currentHost testLogger policy repository overwrite folder
+      -- A CMake project beside it, whose evaluator is the suite's own.
+      cmakeFolder = root </> "a c\233 project"
+      cmakeRecipe = cmakeFolder </> "default.nix"
+      runCMake evaluate host repository = initProject evaluate host testLogger policy repository ReplaceExisting cmakeFolder
+      asJson source = do
+        storeDir <- evalNixIOStoreDir
+        value <- evalNixIOStore storeDir cmakeFolder ("builtins.toJSON (" <> source <> ")")
+        case value of
+          Right (VStr json _) -> pure json
+          other -> fail (show other)
+      refusedCMake needle outcome = do
+        written <- Dir.doesPathExist cmakeRecipe
+        pure (assertLeftHas needle outcome `andThen` assertEqual "written" False written)
       -- What the recipe reached through a folder builds, and which of the
       -- folders named as a build's own its source holds.
       valueThrough reached = do
@@ -412,6 +452,8 @@ testInitIO = do
             <> "in \"${built.pname} ${built.version} ${has \"target\"}${has \"result\"}${has \"src/target/mod.rs\"}${has \"src/result/mod.rs\"}\""
   forceRemoveIfExists root
   Dir.createDirectoryIfMissing True folder
+  Dir.createDirectoryIfMissing True cmakeFolder
+  BS.writeFile (cmakeFolder </> "CMakeLists.txt") "project(app)\n"
   requests <- newIORef (0 :: Int)
   archiveStatus <- newIORef ("200 OK" :: ByteString)
   let answer request = do
@@ -419,9 +461,11 @@ testInitIO = do
         status <- readIORef archiveStatus
         pure . Send $ case frTarget request of
           "/set/info/refs?service=git-upload-pack" -> httpResponse "200 OK" listing
+          "/asked/info/refs?service=git-upload-pack" -> httpResponse "200 OK" listing
           "/empty/info/refs?service=git-upload-pack" -> httpResponse "200 OK" (listingOf [])
           target
             | target == "/set/archive/" <> commit <> ".tar.gz" -> httpResponse status packageSet
+            | target == "/asked/archive/" <> commit <> ".tar.gz" -> httpResponse "200 OK" askedSet
           _ -> httpResponse "404 Not Found" ""
   results <- withRequestServer answer $ \base -> do
     let repository = base <> "/set"
@@ -516,7 +560,34 @@ testInitIO = do
             written <- Dir.doesPathExist recipe
             pure $
               assertLeftHas "needs the network" outcome
-                `andThen` assertEqual "written" False written
+                `andThen` assertEqual "written" False written,
+        runTestM "a CMake project is refused off Windows, before any fetch" $ do
+          before <- readIORef requests
+          result <- runCMake noEvaluation PosixHost (base <> "/asked") >>= refusedCMake "on Windows only"
+          after <- readIORef requests
+          pure (result `andThen` assertEqual "requests" before after),
+        runTestM "a package set that cannot write a CMake recipe says so" $
+          runCMake asJson WindowsHost repository >>= refusedCMake "has no init/cmake.nix",
+        runTestM "an answer in another form is refused" $
+          runCMake (const (pure "[]")) WindowsHost (base <> "/asked") >>= refusedCMake "another version of nova-nix",
+        runTestM "a note in another form is refused, not left out" $
+          runCMake (const (pure "{\"found\":\"app\",\"notes\":[{}],\"expression\":\"pkgs.a\"}")) WindowsHost (base <> "/asked") >>= refusedCMake "another version of nova-nix",
+        runTestM "the package set's refusal is given whole" $ do
+          BS.writeFile (cmakeFolder </> "refused") ""
+          result <- runCMake asJson WindowsHost (base <> "/asked") >>= refusedCMake "first\nsecond"
+          Dir.removeFile (cmakeFolder </> "refused")
+          pure result,
+        runTestM "the package set's recipe is written, asked for the folder by its own path and name" $ do
+          outcome <- runCMake asJson WindowsHost (base <> "/asked")
+          canonical <- Dir.canonicalizePath cmakeFolder
+          case outcome of
+            Left message -> pure (Fail message)
+            Right done -> do
+              written <- BS.readFile cmakeRecipe
+              pure $
+                assertEqual "found" "a c\233 project" (initialisedFound done)
+                  `andThen` assertEqual "notes" [T.replace "\\" "/" (T.pack canonical)] (initialisedNotes done)
+                  `andThen` assertEqual "recipe" True ("\nin\npkgs.a {\n}\n" `BS.isSuffixOf` written)
       ]
   forceRemoveIfExists root
   pure results
