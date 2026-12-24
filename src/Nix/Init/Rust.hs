@@ -11,6 +11,7 @@ import Control.Monad (filterM, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.Trans (lift)
 import Data.ByteString (ByteString)
+import Data.Char (isAsciiUpper, isHexDigit)
 import Data.Foldable (for_, traverse_)
 import Data.List (find, isPrefixOf, isSuffixOf, sort)
 import Data.Map.Strict (Map)
@@ -46,6 +47,22 @@ absentVersion = "0.0.0"
 -- | The source Cargo records for a crate from crates.io.
 cratesIoSource :: Text
 cratesIoSource = "registry+https://github.com/rust-lang/crates.io-index"
+
+-- | Whether a crate's source is a git repository as Cargo records one: its
+-- URL, the branch, tag or revision Cargo.toml names, if any, and the commit
+-- the crate was taken from.
+fromGit :: Text -> Bool
+fromGit source = case T.breakOn "#" <$> T.stripPrefix "git+" source of
+  Just (place, commit) ->
+    let (repository, reference) = T.breakOn "?" place
+     in not (T.null repository)
+          && (T.null reference || any (`names` reference) ["?branch=", "?tag=", "?rev="])
+          && T.length commit > 1
+          && T.all isCommitDigit (T.drop 1 commit)
+  Nothing -> False
+  where
+    names kind = maybe False (not . T.null) . T.stripPrefix kind
+    isCommitDigit c = isHexDigit c && not (isAsciiUpper c)
 
 -- | The tables of a manifest that name the crates it depends on, in the
 -- spellings Cargo reads.
@@ -370,8 +387,8 @@ holdsLibrary folder manifest
 
 -- | Refuse the crates the build refuses: the package set's importCargoLock
 -- takes a package with no source as one of the project's own, and otherwise
--- takes only one from crates.io with a checksum.  The two sets of rules are
--- to stay the same.
+-- takes only one from a git repository, by its commit, or from crates.io, by
+-- its checksum.  The two sets of rules are to stay the same.
 checkLock :: Table -> Either Text ()
 checkLock lock = case Map.lookup "package" lock of
   Nothing -> Right ()
@@ -385,6 +402,7 @@ checkLock lock = case Map.lookup "package" lock of
       _ -> malformed
     checkSourced package source = case (Map.lookup "name" package, Map.lookup "version" package, source) of
       (Just (TOMLStr name), Just (TOMLStr version), TOMLStr from)
+        | fromGit from -> Right ()
         | from /= cratesIoSource ->
             Left
               ( "the crate "
@@ -393,7 +411,7 @@ checkLock lock = case Map.lookup "package" lock of
                   <> version
                   <> " comes from "
                   <> from
-                  <> ", and only crates from crates.io can be built; depend on a release of it on crates.io, or keep its source in the project and depend on it by path"
+                  <> ", and only crates from crates.io, or from a git repository by its branch, tag or commit, can be built; depend on a release of it on crates.io, or keep its source in the project and depend on it by path"
               )
         | not (Map.member "checksum" package) ->
             Left ("Cargo.lock records no checksum for the crate " <> name <> " " <> version <> "; run cargo update --workspace, which adds it and keeps the locked versions, then run nova-nix init again")
