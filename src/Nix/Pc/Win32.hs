@@ -19,6 +19,7 @@ module Nix.Pc.Win32
 
     -- * The user's session
     tellSettingsChanged,
+    setMouse,
     isElevatedHalf,
   )
 where
@@ -33,6 +34,7 @@ import Data.Word (Word32, Word8)
 import Foreign.C.String (CWString, withCWString)
 import Foreign.C.Types (CInt (..), CIntPtr (..), CUInt (..), CUIntPtr (..))
 import Foreign.Marshal.Alloc (alloca, allocaBytes)
+import Foreign.Marshal.Array (withArray)
 import Foreign.Ptr (Ptr, castPtr, intPtrToPtr, nullPtr, ptrToIntPtr)
 import Foreign.Storable (peek, poke, sizeOf)
 import Nix.Pc.Registry (RegistryValue (..))
@@ -152,6 +154,16 @@ tellSettingsChanged area = withCWString area $ \cArea ->
     abortIfHung = 0x0002
     answerMilliseconds = 1000
 
+-- | Have the session's mouse move by these two thresholds and this speed,
+-- which Windows otherwise reads from the registry only when the user signs in.
+-- It refuses where the process is in no session with a mouse, over SSH for
+-- one, and then the sign-in is still to come.
+setMouse :: (CInt, CInt, CInt) -> IO ()
+setMouse (threshold1, threshold2, speed) =
+  withArray [threshold1, threshold2, speed] $ \motion -> void (c_SystemParametersInfoW spiSetMouse 0 motion 0)
+  where
+    spiSetMouse = 0x0004
+
 -- | Whether the process is the full half of an administrator's split token:
 -- started as administrator by a user who otherwise has the limited half.
 -- Where there is no split, there is no other half, and it is not.
@@ -203,6 +215,9 @@ foreign import ccall safe "windows.h RegFlushKey"
 -- It waits for other programs.
 foreign import ccall safe "windows.h SendMessageTimeoutW"
   c_SendMessageTimeoutW :: HANDLE -> CUInt -> CUIntPtr -> CIntPtr -> CUInt -> CUInt -> Ptr CUIntPtr -> IO CIntPtr
+
+foreign import ccall unsafe "windows.h SystemParametersInfoW"
+  c_SystemParametersInfoW :: CUInt -> CUInt -> Ptr CInt -> CUInt -> IO CInt
 
 foreign import ccall unsafe "windows.h GetTokenInformation"
   c_GetTokenInformation :: HANDLE -> CInt -> Ptr CInt -> Word32 -> Ptr Word32 -> IO CInt

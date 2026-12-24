@@ -78,7 +78,7 @@ import Nix.Pc.Compare (Comparison (..), HandChanges, compareFound, editedPath, f
 import Nix.Pc.PathList (Variables, inverseEdit)
 import Nix.Pc.Plan (About (..), Item (..), Plan, itemText)
 import Nix.Pc.ProfilePath (ProfilePath, foldersAbove, pathText)
-import Nix.Pc.Registry (RegistryPlace, RegistryValue, enclosingKeys, pathPlace, variableName)
+import Nix.Pc.Registry (RegistryPlace, RegistryValue, enclosingKeys, mouseArea, movesMouse, pathPlace, variableName)
 import Nix.Pc.State (Container (..), ContentHash, FileState (..), GenerationMade, Held (..), HeldFile (..), HeldPath (..), HeldValue (..), KeptName, OriginalFile (..), Pending (..), State (..), Step (..), fileContents, heldItems, itemContainers, stepItems)
 import Nix.Profile.Generation (GenerationNumber)
 
@@ -127,7 +127,8 @@ data Machine m = Machine
     removeIfEmpty :: !(Container -> ExceptT Text m ()),
     -- | Replace the record in one step, with the new one flushed first.
     writeState :: !(State -> ExceptT Text m ()),
-    -- | Tell running programs that these areas of the settings changed.
+    -- | Tell running programs that these areas of the settings changed, and
+    -- put in force what no program does.
     announce :: !(Set Text -> m ())
   }
 
@@ -381,7 +382,7 @@ tell machine steps = announce machine (foldMap areas steps)
   where
     areas step = case step of
       FileStep {} -> Set.empty
-      ValueStep place _ _ about -> Set.fromList ([environmentArea | isJust (variableName place)] <> toList (aboutArea about))
+      ValueStep place _ _ about -> Set.fromList ([environmentArea | isJust (variableName place)] <> [mouseArea | movesMouse place] <> toList (aboutArea about))
       PathStep {} -> Set.singleton environmentArea
 
 -- | The word that tells programs that the user's variables changed.

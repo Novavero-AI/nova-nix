@@ -32,10 +32,16 @@ module Nix.Pc.Registry
     valueText,
     withText,
     shownValue,
+
+    -- * The mouse
+    mouseArea,
+    movesMouse,
+    mouseMotion,
   )
 where
 
-import Data.Bits (shiftL, (.|.))
+import Control.Monad ((>=>))
+import Data.Bits (shiftL, toIntegralSized, (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
@@ -44,14 +50,16 @@ import Data.Char (isControl)
 import Data.List (find, inits, isPrefixOf)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
-import Data.Maybe (mapMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TE
 import Data.Word (Word32, Word64)
+import Foreign.C.Types (CInt)
 import Nix.Pc.AnyCase (AnyCase (..))
 import Nix.Utf16 (utf16Length)
+import Text.Read (readMaybe)
 
 -- ---------------------------------------------------------------------------
 -- Keys
@@ -271,3 +279,34 @@ shownValue value
     shown = T.pack . show
     -- A control character would be read by the terminal.
     quoted text = "\"" <> T.map (\c -> if isControl c then '?' else c) text <> "\""
+
+-- ---------------------------------------------------------------------------
+-- The mouse
+-- ---------------------------------------------------------------------------
+
+-- | The area of the settings that the mouse's motion is one of.
+mouseArea :: Text
+mouseArea = "Mouse"
+
+-- | The places of the numbers that the mouse moves by: the two thresholds of
+-- its acceleration, and its speed.
+threshold1Place, threshold2Place, speedPlace :: RegistryPlace
+threshold1Place = mousePlace "MouseThreshold1"
+threshold2Place = mousePlace "MouseThreshold2"
+speedPlace = mousePlace "MouseSpeed"
+
+mousePlace :: Text -> RegistryPlace
+mousePlace = RegistryPlace (RegistryKey (AnyCase "Control Panel" :| [AnyCase "Mouse"])) . AnyCase
+
+-- | Whether a place has one of the numbers of 'mouseMotion'.
+movesMouse :: RegistryPlace -> Bool
+movesMouse = (`elem` [threshold1Place, threshold2Place, speedPlace])
+
+-- | The numbers that the mouse moves by, its two thresholds and its speed,
+-- given how the value at a place is read.  Each is written as text, and one
+-- that is not there, or is no number, is the one a new account has.
+mouseMotion :: (Applicative f) => (RegistryPlace -> f (Maybe RegistryValue)) -> f (CInt, CInt, CInt)
+mouseMotion valueAt = (,,) <$> number 6 threshold1Place <*> number 10 threshold2Place <*> number 1 speedPlace
+  where
+    number usual place = fromMaybe usual . (>>= written) <$> valueAt place
+    written = valueText >=> readMaybe . T.unpack >=> (toIntegralSized :: Integer -> Maybe CInt)

@@ -146,6 +146,13 @@ testPcRun = do
               `andThen` assertEqual "a PATH entry" (Set.singleton "Environment") (told [EntrySetting (recordedEntry "C:\\a")])
               `andThen` assertEqual "values" [Set.singleton "Area", Set.singleton "Area", Set.fromList ["Area", "Environment"]] [told [value place (Just "Area")] | place <- places]
               `andThen` assertEqual "no area" [Set.empty, Set.empty, Set.singleton "Environment"] [told [value place Nothing] | place <- places],
+      runTest "the mouse's numbers are put in force when they are set and when they are given back" $
+        allFailures
+          [ assertEqual name (told, told) (worldTold set, worldTold (afterRun set {worldTold = Set.empty} (removeAll LeaveHandChanges)))
+          | (name, told) <- [("MouseThreshold1", Set.singleton "Mouse"), ("mousespeed", Set.singleton "Mouse"), ("SwapMouseButtons", Set.empty)],
+            Just place <- [recordedPlace "HKCU\\Control Panel\\Mouse" name],
+            let set = afterRun bare (switchTo LeaveHandChanges (Plan [ValueSetting place (textValue "0") noAbout]))
+          ],
       runTest "a file where a folder has to be is refused before any change" $
         assertEqual
           "refused"
