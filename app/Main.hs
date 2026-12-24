@@ -372,6 +372,7 @@ import Nix.Profile.Generation
     WipeScope (..),
     absolutePath,
     checkProfileStore,
+    configHomeFolder,
     currentEpochSeconds,
     cutoffBefore,
     findGenerations,
@@ -2105,12 +2106,12 @@ variableHostPath name value =
 -- folder cannot be found and @NIX_CONF_DIR@ is not set; the dirs default to
 -- none, because the one Windows directory that answers to them is already the
 -- system file, and a file read twice applies its @extra-@ settings twice.
--- The config home comes from @directory@ (@~\/.config@ on Unix,
--- @%APPDATA%@ on Windows, @XDG_CONFIG_HOME@ only when it is absolute); the
--- dirs list is filtered the same way, since 'splitSearchPath' turns an
--- empty POSIX entry into @.@, where upstream's tokenizer drops it, and the
--- XDG spec says a relative entry is ignored.  @NIX_CONFIG_HOME@, which
--- takes the config home's place, is carried as its bytes.
+-- The config home is 'configHomeFolder', which takes @XDG_CONFIG_HOME@ only
+-- when it is absolute; the dirs list is filtered the same way, since
+-- 'splitSearchPath' turns an empty POSIX entry into @.@, where upstream's
+-- tokenizer drops it, and the XDG spec says a relative entry is ignored.
+-- @NIX_CONFIG_HOME@, which takes the config home's place, is carried as its
+-- bytes.
 configLocations :: IO Config.ConfigLocations
 configLocations = platformSystemConfDir >>= configLocationsFor
 
@@ -2121,7 +2122,7 @@ configLocationsFor platformFolder = do
   confDir <- configVariable nixConfDirVar
   userFiles <- configVariable nixUserConfFilesVar
   nixConfigHome <- configVariable nixConfigHomeVar
-  home <- OsDir.getXdgDirectory OsDir.XdgConfig mempty
+  home <- configHomeFolder
   configDirs <- configVariablePath xdgConfigDirsVar
   defaultConfigDirs <- traverse OP.encodeFS platformConfigDirs
   pure

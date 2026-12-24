@@ -58,6 +58,7 @@ module Nix.Profile.Generation
     variablePath,
     readHome,
     localAppDataFolder,
+    configHomeFolder,
     resolveDefaultProfile,
 
     -- * Generations
@@ -147,8 +148,10 @@ import System.OsPath (OsPath, (</>))
 import qualified System.OsPath as OP
 import Text.Read (readMaybe)
 #if defined(mingw32_HOST_OS)
+import Data.Bits ((.|.))
 import Foreign.Ptr (nullPtr)
-import System.Win32.Shell (cSIDL_LOCAL_APPDATA, sHGFP_TYPE_CURRENT, sHGetFolderPath)
+import System.IO.Error (catchIOError)
+import System.Win32.Shell (CSIDL, cSIDL_APPDATA, cSIDL_LOCAL_APPDATA, sHGFP_TYPE_CURRENT, sHGetFolderPath)
 #else
 import Foreign.C.Error (Errno (..), eNOTDIR)
 import GHC.IO.Exception (IOException (ioe_errno))
@@ -286,6 +289,27 @@ localAppDataFolder = do
 #else
 localAppDataFolder = pure (Left "this host has no Local AppData folder")
 #endif
+
+-- | The folder that holds the configuration of the user's programs, which
+-- need not be there: @XDG_CONFIG_HOME@ when that is absolute, and otherwise
+-- @~\/.config@, or the Roaming AppData folder on Windows.
+configHomeFolder :: IO OsPath
+#if defined(mingw32_HOST_OS)
+-- Windows names a folder that is not there only where it is told not to look.
+configHomeFolder = xdgConfigHome `catchIOError` const (OP.encodeFS =<< sHGetFolderPath nullPtr (cSIDL_APPDATA .|. withoutLooking) nullPtr sHGFP_TYPE_CURRENT)
+
+-- | What is added to a folder's identifier to have its path without a look at
+-- whether it is there, @CSIDL_FLAG_DONT_VERIFY@, which the Win32 package does
+-- not name.
+withoutLooking :: CSIDL
+withoutLooking = 0x4000
+#else
+configHomeFolder = xdgConfigHome
+#endif
+
+-- | The XDG config home as the directory package finds it.
+xdgConfigHome :: IO OsPath
+xdgConfigHome = OsDir.getXdgDirectory OsDir.XdgConfig mempty
 
 -- | The user's home, as upstream's @getHome@ finds it, any warning told
 -- to the logger.  Upstream finds it once for the process: a command that
