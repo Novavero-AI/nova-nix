@@ -163,6 +163,7 @@ settingsBuildConfig defaults scope config storeDir =
     { bcCaches = configToCaches config,
       bcFallback = settingsFallback config,
       bcSubstitutes = settingsSubstitutes config,
+      bcSubstitutionJobs = ncMaxSubstitutionJobs config,
       bcTransferPolicy = settingsTransferPolicy config,
       bcCores = settingsCores defaults config,
       bcExtraPlatforms = settingsExtraPlatforms defaults config,

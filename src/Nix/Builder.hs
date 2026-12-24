@@ -159,11 +159,11 @@ module Nix.Builder
   )
 where
 
-import Control.Exception (IOException, bracket, bracket_, displayException, finally, onException, toException, try, uninterruptibleMask_)
-import Control.Monad (filterM, guard, unless, when, (<=<))
+import Control.Exception (Handler (..), IOException, bracket, bracket_, catches, displayException, finally, onException, toException, try, uninterruptibleMask_)
+import Control.Monad (filterM, guard, join, unless, void, when, (<=<))
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
-import Control.Monad.State.Strict (StateT)
+import Control.Monad.State.Strict (StateT, gets, modify')
 import Data.Bifunctor (bimap, first)
 import Data.Bool (bool)
 import Data.ByteString (ByteString)
@@ -177,7 +177,7 @@ import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe, isNothing, mapMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe, maybeToList)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -185,6 +185,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Word (Word32, Word64)
+import Database.SQLite.Simple (SQLError)
 import qualified Network.HTTP.Client as HTTP
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, createBuildsDirectory, removeBuildDir, sandboxedBuildDir, withBuildDir, workDirIn)
 import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), ProcessPrivilege (CanStartAsAccount), SlotEnd (..), buGid, buUid, buildUserContainer, buildUserSid, buildUserSlot, endSlotLogon, fixedOutputUsers, giveBuildDirToBuildUser, giveToBuildUser, handOverSlot, invokingUserIds, killBuildUser, openStoreToBuildUsers, processPrivilege, quarantineSlot, runAsBuildUser, runAsInvoker, signalDescription, withBuildUser, worldWritableAncestor, worldWritableMessage)
@@ -213,9 +214,10 @@ import Nix.Http (AttemptFailure (..), RetryEffects, TransferPolicy (..), attempt
 import Nix.Key (signingKeys)
 import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Level (LevelError), Logger (logAt, logBuildDisplay, logBuilderRuns), indentedUnder, localStoreUrl, logError, logMessage, logWarning, logWarningInfo, withActivity, withBuildActivity)
 import Nix.Push (narHashMatches)
-import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome (..), DifferingRebuild (..), EnsureFailure (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), PathEnsured (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noOutputsMessage, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, refusedBuildMessage, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
+import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome (..), DifferingRebuild (..), EnsureFailure (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), OutputSelection (..), PathEnsured (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted (..), buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noOutputsMessage, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, refusedBuildMessage, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
+import Nix.Realise.Ahead (Attempt (..), fetchAhead, fetchesOf)
 import Nix.ReferenceOrder (ReferenceCycle (..), orderByReferences)
-import Nix.Store (ArchiveEnd (..), AutoOptimise (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), RegistrationTime (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, narParseRefusal, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, replaceWithCopy, replaceWithPrivateCopy, rewriteBytes, rewriteStoreHashes, scanReferences, signRegistration, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
+import Nix.Store (ArchiveEnd (..), AutoOptimise (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), RegistrationTime (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, closeStoreDB, finishNarUnpack, freshCopyPath, isValid, moveOutput, narParseRefusal, newNarUnpackSink, openStoreDB, placeInStore, queryPathInfo, queryReferences, registerPaths, releasePathLock, replaceWithCopy, replaceWithPrivateCopy, rewriteBytes, rewriteStoreHashes, scanReferences, signRegistration, sinkNarStream, tryAcquirePathLock, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
 import Nix.Store.Access (Sid, checkServiceBinary)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Inputs (newInputClosure)
@@ -225,7 +227,7 @@ import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spHash, spName), 
 import Nix.Store.Refusal (StoreRefusal (..))
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
 import Nix.Store.Tree (clearTree, openKeptTree, removeTree, writeNewFile)
-import Nix.Substituter (CacheConfig (ccUrl), CacheMemo, OpeningScope (..), SubstResult (..), Substitute, fetchSubstituteWith, goneWarning, narStreamFailure, queryMassQueryWith, queryNextOfferWith, queryReferencesWith, runQueries, substituteCache, substitutePath, substituteSizes, withXzAttempt)
+import Nix.Substituter (CacheConfig (ccUrl), CacheMemo (memoPlanned), OpeningScope (..), PathLocking (..), SubstResult (..), Substitute, fetchSubstituteWith, goneWarning, narStreamFailure, queryMassQueryWith, queryNextOfferWith, queryReferencesWith, runQueries, substituteCache, substitutePath, substituteSizes, withXzAttempt)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
@@ -464,6 +466,9 @@ data BuildConfig = BuildConfig
     bcSubstitutes :: !SubstitutesSetting,
     -- | Whether a substitute may be fetched and written to the store.
     bcSubstitution :: !SubstitutionAccess,
+    -- | How many paths a run fetches at once at most, where 0 counts as 1:
+    -- upstream's @max-substitution-jobs@ ("Nix.Realise.Ahead").
+    bcSubstitutionJobs :: !Word32,
     -- | What 'buildWithDeps' does with the derivation it is given:
     -- upstream's build mode, which @nix-build --check@ sets.  Nothing
     -- else reads it, and 'buildDerivation' never checks.
@@ -624,7 +629,8 @@ data SubstitutionAccess
 -- this process is root takes IO to find.  It signs nothing, as upstream's
 -- @secret-key-files@ names no file by default.  A build that fails
 -- keeps nothing, as upstream's @keep-failed@ defaults off.  No limit
--- stops a builder, as none does by upstream's default.  Each run opens
+-- stops a builder, as none does by upstream's default.  Paths are fetched
+-- one at a time, where upstream fetches up to 16 at once.  Each run opens
 -- the caches it asks ('OpeningsPerRun'), since a cell to share takes IO to
 -- make: this is the configuration of a test or a library caller that makes
 -- a single run.  A command or a daemon connection, whose runs share what
@@ -638,6 +644,7 @@ defaultBuildConfig dir =
       bcFallback = NoFallback,
       bcSubstitutes = HeedAllowSubstitutes,
       bcSubstitution = SubstituteFromCaches,
+      bcSubstitutionJobs = 1,
       bcMode = BuildNormal,
       bcCores = baselineCores,
       bcExtraPlatforms = Set.fromList (extraPlatforms currentPlatform (plainMachine currentPlatform)),
@@ -4164,7 +4171,8 @@ buildWithDeps config store rootDrv rootDrvPath = do
       graph <- acyclicGraph <$> buildDepGraph (readDrvFromStore config) rootDrv rootDrvPath
       either (pure . stoppedResult) realiseGraph graph
     realiseGraph depGraph = do
-      result <- runRealising config (realise (realiseSettings config) (bcMode config) (realiseEffects config store) depGraph rootDrvPath)
+      let ahead = fetchRequested config (bcMode config) store [(rootDrvPath, Set.fromList (map doName (drvOutputs rootDrv)))] depGraph
+      result <- runRealising config (ahead *> realise (realiseSettings config) (bcMode config) (realiseEffects config store) depGraph rootDrvPath)
       case result of
         Left failure -> pure (stoppedResult (failureStop config failure))
         Right () ->
@@ -4187,7 +4195,7 @@ buildWithDeps config store rootDrv rootDrvPath = do
 buildRequests :: BuildConfig -> Store -> [(StorePath, Set Text)] -> IO (Either BuildStop ())
 buildRequests config store requests = do
   refusal <- upstreamManagedRefusal ReplacesUpstreamPaths (bcStoreDir config)
-  maybe (realiseRequestsWith (stLogger store) config (realiseEffects config store) requests) (\reason -> pure (Left (BuildStop reason ordinaryFailureStatus))) refusal
+  maybe (realiseRequestsWith (stLogger store) config (void . fetchRequested config BuildNormal store requests) (realiseEffects config store) requests) (\reason -> pure (Left (BuildStop reason ordinaryFailureStatus))) refusal
 
 -- | Realise several derivations the store holds as 'buildRequests' does,
 -- or under 'BuildCheck' check each, and say how each one asked for ended
@@ -4197,6 +4205,10 @@ buildRequests config store requests = do
 -- stop it, as they stop 'buildRequests'.  The failure of an input that
 -- left a request unrealised is logged as an error, as 'buildRequests' logs
 -- it, since upstream's goal for it logs it whatever asked for the build.
+--
+-- A request that finds its outputs valid ended substituted where one was
+-- fetched before the realisation, as upstream's goal for it ends, which looks
+-- at them before anything is fetched.
 buildRequestsEach :: BuildConfig -> BuildMode -> Store -> [(StorePath, Set Text)] -> IO (Either BuildStop (Map StorePath RequestOutcome))
 buildRequestsEach config mode store requests = fmap snd <$> requestsEachOver config mode store requests
 
@@ -4210,9 +4222,14 @@ requestsEachOver config mode store requests = do
       graph <- acyclicGraph <$> buildDepGraphFrom (readDrvFromStore config) (map fst requests)
       either (pure . Left) realised graph
     realised depGraph = do
-      outcomes <- first (failureStop config) <$> runRealising config (realiseEach (realiseSettings config) mode (realiseEffects config store) depGraph requests)
+      outcomes <- first (failureStop config) <$> runRealising config (realising depGraph)
       either (const (pure ())) (traverse_ (traverse_ (logError (stLogger store)) . requestOutcomeLog (bcStoreDir config))) outcomes
       pure ((,) depGraph <$> outcomes)
+    realising depGraph = do
+      landed <- fetchRequested config mode store requests depGraph
+      let fetched = Set.fromList [drvPath | request@(drvPath, _) <- requests, any (`Set.member` landed) (requestedOutputs depGraph request)]
+          ended drvPath outcome = if outcome == RequestRealised AlreadyValid && Set.member drvPath fetched then RequestRealised Substituted else outcome
+      fmap (Map.mapWithKey ended) <$> realiseEach (realiseSettings config) mode (realiseEffects config store) depGraph requests
 
 -- | The stop a failure that ends a call reports.
 failureStop :: BuildConfig -> RealiseFailure -> BuildStop
@@ -4229,7 +4246,7 @@ failureStop config failure = RealisationStopped (realiseFailureMessage (bcStoreD
 -- and what the validity answer reads, so a refusal of a substitution comes
 -- before the refusal of the store.
 realiseWithoutWriting :: Logger -> BuildConfig -> (StorePath -> IO Bool) -> Text -> [(StorePath, Set Text)] -> IO (Either BuildStop ())
-realiseWithoutWriting logger config valid reason = realiseRequestsWith logger config effects
+realiseWithoutWriting logger config valid reason = realiseRequestsWith logger config (const (pure ())) effects
   where
     refused = pure . QueryFailed . noWriteAccessMessage
     effects =
@@ -4247,16 +4264,17 @@ realiseWithoutWriting logger config valid reason = realiseRequestsWith logger co
 
 -- | Read each requested @.drv@ and every input it reaches from the store,
 -- refuse a cycle among them, and realise the requests over the effects
--- given, with the message and status a build that stops reports.  A
+-- given, once the action given has run over the graph, with the message
+-- and status a build that stops reports.  A
 -- request that could not be built because an input failed is reported as
 -- not built for it, after the input's failure, which is logged as an error.
-realiseRequestsWith :: Logger -> BuildConfig -> RealiseEffects Substitute Realising -> [(StorePath, Set Text)] -> IO (Either BuildStop ())
-realiseRequestsWith logger config effects requests = do
+realiseRequestsWith :: Logger -> BuildConfig -> (DepGraph -> Realising ()) -> RealiseEffects Substitute Realising -> [(StorePath, Set Text)] -> IO (Either BuildStop ())
+realiseRequestsWith logger config before effects requests = do
   graph <- acyclicGraph <$> buildDepGraphFrom (readDrvFromStore config) (map fst requests)
   either (pure . Left) realiseIn graph
   where
     realiseIn depGraph = do
-      result <- runRealising config (realiseRequests (realiseSettings config) effects depGraph requests)
+      result <- runRealising config (before depGraph *> realiseRequests (realiseSettings config) effects depGraph requests)
       either (traverse_ (logError logger) . requestsFailureLog (bcStoreDir config)) pure result
       pure (first (\failure -> RealisationStopped (requestsFailureMessage (bcStoreDir config) failure) (requestsFailureStatus failure)) result)
 
@@ -4429,16 +4447,19 @@ queryCaches query config store = case bcSubstitution config of
 -- 'planMissing'), asking 'bcCaches' as a build asks them and reading each
 -- derivation from the store.
 planMissingPaths :: BuildConfig -> Store -> [Wanted] -> IO (Either Text MissingPaths)
-planMissingPaths config store wanted = runRealising config (planMissing (bcSubstitutes config) effects wanted)
+planMissingPaths config store wanted = runRealising config (planMissing (bcSubstitutes config) (missingEffects config store) wanted)
+
+-- | The store and caches a plan asks.
+missingEffects :: BuildConfig -> Store -> MissingEffects Substitute Realising
+missingEffects config store =
+  MissingEffects
+    { meValid = seValid substituting,
+      meDerivation = liftIO . readDrvFromStore config,
+      meOffer = seReferences substituting,
+      meSizes = substituteSizes
+    }
   where
     substituting = substEffects config store
-    effects =
-      MissingEffects
-        { meValid = seValid substituting,
-          meDerivation = liftIO . readDrvFromStore config,
-          meOffer = seReferences substituting,
-          meSizes = substituteSizes
-        }
 
 -- | Which of the paths a cache in 'bcCaches' offers, or why one could not
 -- be asked, as a mass query asks: only the caches that state
@@ -4453,6 +4474,72 @@ substitutablePaths config store paths = runRealising config (fmap (Set.fromList 
         NotOffered -> Right Nothing
         QueryFailed why -> Left why
 
+-- | The paths of the outputs a request names of its derivation.
+requestedOutputs :: DepGraph -> (StorePath, Set Text) -> [StorePath]
+requestedOutputs (DepGraph nodes) (drvPath, names) =
+  [doPath output | Just node <- [Map.lookup drvPath nodes], output <- drvOutputs (dnDerivation node), doName output `Set.member` names]
+
+-- | 'fetchMissing' for what requests ask of the derivations of a graph, but
+-- not for a check, nor where a request names an output its derivation does
+-- not have, which is refused before anything is substituted.
+fetchRequested :: BuildConfig -> BuildMode -> Store -> [(StorePath, Set Text)] -> DepGraph -> Realising (Set StorePath)
+fetchRequested config mode store requests depGraph
+  | mode == BuildNormal && all named requests =
+      fetchMissing config store (fmap dnDerivation . (`Map.lookup` unDepGraph depGraph)) [WantedOutputs drvPath (TheseOutputs names) | (drvPath, names) <- requests]
+  | otherwise = pure Set.empty
+  where
+    named request@(_, names) = length (requestedOutputs depGraph request) == Set.size names
+
+-- | Fetch what realising some paths will substitute, up to
+-- 'bcSubstitutionJobs' at once ("Nix.Realise.Ahead"), given the derivations
+-- the plan may read, and say which paths landed.  The realisation comes after
+-- it in the same run, and is given each of the plan's answers once
+-- ('memoPlanned').  Where nothing may be fetched, or the plan cannot be made,
+-- this does nothing, and the realisation meets the reason itself.
+fetchMissing :: BuildConfig -> Store -> (StorePath -> Maybe Derivation) -> [Wanted] -> Realising (Set StorePath)
+fetchMissing config store derivationOf wanted = do
+  refusal <- liftIO (upstreamManagedRefusal ReplacesUpstreamPaths (stDir store))
+  if bcSubstitutionJobs config < 2 || null (bcCaches config) || isJust refusal
+    then pure Set.empty
+    else do
+      let asking = missingEffects config store
+          -- A plan may ask about an output twice.
+          offered path = gets (Map.lookup path . memoPlanned) >>= maybe (asked path) pure
+          asked path = meOffer asking path >>= \offer -> offer <$ modify' (\memo -> memo {memoPlanned = Map.insert path offer (memoPlanned memo)})
+          effects = asking {meDerivation = pure . maybe (Left "not a derivation of this run") Right . derivationOf, meOffer = offered}
+          fetching offers missing = fetchAhead (bcSubstitutionJobs config) (fetchesOf (maybe [] (map doPath . drvOutputs) . derivationOf) offers missing) (fetchUnlocked config store)
+      planned <- planMissing (bcSubstitutes config) effects wanted
+      offers <- gets memoPlanned
+      liftIO (either (const (pure Set.empty)) (fetching offers) planned)
+
+-- | Substitute a path ahead of a realisation, as the realisation would, over
+-- a database connection of its own, since a transaction belongs to a
+-- connection.  A path whose lock is held is left alone, since on Windows a wait
+-- for a lock cannot be interrupted, and so is one whose lock cannot be tried or
+-- for which no connection can be opened.
+--
+-- A substitute that fails is reported once a later cache's is tried, and
+-- not where none is left, since the realisation then tries the path again.
+fetchUnlocked :: BuildConfig -> Store -> Substitute -> IO Attempt
+fetchUnlocked config store substitute =
+  holding (tryAcquirePathLock (stDir store) path) releasePathLock $ \lock ->
+    holding (Just <$> openStoreDB (stDir store)) closeStoreDB $ \db -> do
+      unreported <- newIORef (pure ())
+      let own = store {stDB = db}
+          fetch offered = do
+            join (readIORef unreported)
+            trySubstitute (LockHeld lock) config own offered
+              >>= either (\(why, report) -> NotFetched why <$ writeIORef unreported report) (const (pure Fetched))
+          -- What the path's first substitute references is valid already.
+          offer asked = pure (if asked == path then Offered substitute [] else NotOffered)
+          effects = (substEffects config own) {seReferences = offer, seFetch = const (liftIO . fetch)}
+      outcome <- runRealising config (substituteClosure effects [path])
+      pure (if outcome == ClosureComplete then Landed else Failed)
+  where
+    path = substitutePath substitute
+    holding :: IO (Maybe a) -> (a -> IO ()) -> (a -> IO Attempt) -> IO Attempt
+    holding acquire release = bracket (acquire `catches` [Handler (\(_ :: IOException) -> pure Nothing), Handler (\(_ :: SQLError) -> pure Nothing)]) (traverse_ release) . maybe (pure Skipped)
+
 -- | Substitute paths from 'bcCaches' with everything they reference,
 -- references first ('substituteClosure'), as a build substitutes a
 -- derivation's outputs, and build nothing.  Each path is substituted on
@@ -4462,7 +4549,7 @@ substitutablePaths config store paths = runRealising config (fmap (Set.fromList 
 -- ('fetchSubstituteWith'), and the outcome is a failed one.
 substituteFromCaches :: BuildConfig -> Store -> [StorePath] -> IO ClosureOutcome
 substituteFromCaches config store paths =
-  runRealising config (substituteClosure (substEffects config store) paths)
+  runRealising config (fetchMissing config store (const Nothing) (map WantedPath paths) *> substituteClosure (substEffects config store) paths)
 
 -- | Make a path valid, as upstream's worker does for @ensurePath@
 -- (@Worker::ensurePath@ in build\/entry-points.cc at 2.36.0): one the
@@ -4553,19 +4640,27 @@ failedBuild stop = case stop of
 -- said of either, and nothing at all of a substitute that arrived, as
 -- upstream says nothing once one has.
 substituteOffered :: BuildConfig -> Store -> Substitute -> IO FetchOutcome
-substituteOffered config store substitute = do
+substituteOffered config store substitute =
+  trySubstitute WaitsForLock config store substitute
+    >>= either (\(why, report) -> NotFetched why <$ report) (const (pure Fetched))
+
+-- | 'substituteOffered', with the path's lock come by as given, and with a
+-- substitute that did not deliver the path left for the caller to report:
+-- why it did not, and the report.
+trySubstitute :: PathLocking -> BuildConfig -> Store -> Substitute -> IO (Either (Undelivered, IO ()) ())
+trySubstitute locking config store substitute = do
   result <-
     withActivity (stLogger store) (Substituting path url) $ \substituting ->
       isValid store path >>= \case
         True -> pure SubstAlreadyValid
         False ->
           withActivity substituting (Copying path url localStoreUrl) $ \copying ->
-            fetchSubstituteWith (bcTransferPolicy config) (ioRetryEffects copying) store {stLogger = copying} substitute register
-  case result of
-    SubstArrived (Right ()) -> pure Fetched
+            fetchSubstituteWith locking (bcTransferPolicy config) (ioRetryEffects copying) store {stLogger = copying} substitute register
+  pure $ case result of
+    SubstArrived (Right ()) -> Right ()
     SubstArrived (Left refusal) -> failed refusal
-    SubstAlreadyValid -> pure Fetched
-    SubstNotFound -> NotFetched Gone <$ logWarningInfo (stLogger store) (TE.encodeUtf8 (goneWarning substitute))
+    SubstAlreadyValid -> Right ()
+    SubstNotFound -> Left (Gone, logWarningInfo (stLogger store) (TE.encodeUtf8 (goneWarning substitute)))
     SubstError err -> failed err
   where
     path = substitutePath substitute
@@ -4578,7 +4673,7 @@ substituteOffered config store substitute = do
         Left e -> pure (Left (refusalOf e))
     refusalOf :: IOException -> Text
     refusalOf = exceptionMessage . toException
-    failed message = NotFetched DeliveryFailed <$ logAt (stLogger store) LevelError (indentedUnder (TE.encodeUtf8 errorPrefix) (TE.encodeUtf8 message))
+    failed message = Left (DeliveryFailed, logAt (stLogger store) LevelError (indentedUnder (TE.encodeUtf8 errorPrefix) (TE.encodeUtf8 message)))
 
 -- | A derivation's name, as an error shows it, so the byte-string env value
 -- decodes lossily.

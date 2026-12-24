@@ -191,7 +191,7 @@ module Nix.Substituter
     substituteCache,
     substitutePriority,
     substituteSizes,
-    CacheMemo,
+    CacheMemo (memoPlanned),
     runQueries,
     OpeningScope (..),
     CacheOpenings,
@@ -199,6 +199,7 @@ module Nix.Substituter
     queryReferencesWith,
     queryMassQueryWith,
     queryNextOfferWith,
+    PathLocking (..),
     fetchSubstituteWith,
     goneWarning,
 
@@ -252,7 +253,7 @@ where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
 import Control.Exception (Exception, IOException, SomeException, bracket, catch, catches, onException, throwIO, toException, try)
-import Control.Monad (mfilter, void, when)
+import Control.Monad (mfilter, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.State.Strict (StateT, evalStateT, gets, modify')
 import Data.Bifunctor (bimap, first)
@@ -271,6 +272,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
+import Database.SQLite.Simple (SQLError)
 import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Types.Status as HTTP
 import Nix.CacheDirectory (CacheInfo (..), CacheOpenFailure (..), MassQuery (..), cacheFilePath, cacheInfoFileName, fileUrlDirectory, openCacheDirectory, readCacheInfo)
@@ -286,11 +288,11 @@ import Nix.Http.Timeout (TransferTimeouts)
 import Nix.Key (refusedKeyReport, trustedKeys)
 import Nix.Logger (Level (..), Logger (..), logError, logTextAt, logWarning)
 import Nix.Realise (Fallback (..), Offer (..))
-import Nix.Store (AddressedPath (..), ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), SignatureRequirement (..), Store (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, finishNarUnpack, isValid, narHashMismatch, narParseRefusal, narSizeMismatch, newNarUnpackSink, notContentAddressed, sinkNarStream, unpackNarEntry, upstreamManagedRefusal, volumeCaseHack, withPathLock)
+import Nix.Store (AddressedPath (..), ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathLock, SignatureRequirement (..), Store (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, finishNarUnpack, isValid, narHashMismatch, narParseRefusal, narSizeMismatch, newNarUnpackSink, notContentAddressed, sinkNarStream, unpackNarEntry, upstreamManagedRefusal, volumeCaseHack, withPathLock)
 import Nix.Store.DB (PathRegistration (..), RegistrationTime (..), Ultimate (..))
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Path (StoreDir, StorePath (spHash, spName), defaultStoreDir, storePathFromBaseName, storePathFromText, storePathHashLen, storePathToFilePath, storePathToText)
-import Nix.Store.Tree (clearTree, removeTree)
+import Nix.Store.Tree (clearTree, removeTemporary, removeTree)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Bzip2 as Bzip2
 import qualified NovaCache.Hash as Hash
@@ -426,20 +428,24 @@ substitutePriority (Substitute _ cache _ _) = openedPriority cache
 -- finds what opening them found.  Each cache that answers about a path is
 -- asked once: the narinfo it served, which validated, or 'Nothing' when it
 -- does not hold the path.  A query that failed is not remembered, so the
--- next one asks again.  Upstream's per-store path-info cache keeps the
--- same: the info a substituter returned, a path it lacks included, and
--- never a failure, which is thrown before the cache is written.  Its
--- entries expire after @narinfo-cache-positive-ttl@ and
--- @narinfo-cache-negative-ttl@ (a month and an hour) and are also kept on
--- disk across runs; these last one run, as nothing here expires an entry
--- and a daemon connection that kept them would answer from a cache's old
--- contents.
+-- next one asks again, but for the one after a plan ('memoPlanned').
+-- Upstream's per-store path-info cache keeps the same: the info a
+-- substituter returned, a path it lacks included, and never a failure,
+-- which is thrown before the cache is written.  Its entries expire after
+-- @narinfo-cache-positive-ttl@ and @narinfo-cache-negative-ttl@ (a month
+-- and an hour) and are also kept on disk across runs; these last one run,
+-- as nothing here expires an entry and a daemon connection that kept them
+-- would answer from a cache's old contents.
 data CacheMemo = CacheMemo
   { -- | What opening each cache found, which the run shares with every
     -- other run given the same cell.
     memoOpenings :: !CacheOpenings,
     -- | What each cache said about each path, by narinfo URL.
-    memoNarInfos :: !(Map Text (Maybe NarInfo.NarInfo))
+    memoNarInfos :: !(Map Text (Maybe NarInfo.NarInfo)),
+    -- | What a plan made in the run was answered about each path, a failed
+    -- query included, which the next 'queryReferencesWith' of the path takes
+    -- as its answer.
+    memoPlanned :: !(Map StorePath (Offer Substitute))
   }
 
 -- | How long what opening a cache found lasts.
@@ -461,11 +467,12 @@ data OpeningScope
 -- mutable state at the one boundary where a process's runs meet: a
 -- command, or a daemon connection, makes it once and hands it to every
 -- run it makes, and everything decided from what it holds ('openingFrom',
--- 'cacheSite') is pure.  The runs that share a cell never overlap: the
+-- 'cacheSite') is pure.  The runs that open a cache never overlap: the
 -- CLI runs one command's runs in turn, and each daemon connection has a
--- cell of its own and serves one operation at a time.  An opening is made
--- with the cell held, which therefore blocks no other run, and keeps the
--- lookup and the insertion one step.
+-- cell of its own and serves one operation at a time.  Fetches made side
+-- by side ("Nix.Realise.Ahead") open none.  An opening is made with the
+-- cell held, which therefore blocks no other run, and keeps the lookup and
+-- the insertion one step.
 newtype CacheOpenings = CacheOpenings (MVar (Map Text CacheOpening))
   deriving (Eq)
 
@@ -492,7 +499,11 @@ runQueries scope queries = do
   openings <- case scope of
     OpeningsPerRun -> newCacheOpenings
     OpeningsShared shared -> pure shared
-  evalStateT queries CacheMemo {memoOpenings = openings, memoNarInfos = Map.empty}
+  evalStateT queries CacheMemo {memoOpenings = openings, memoNarInfos = Map.empty, memoPlanned = Map.empty}
+
+-- | How a fetch comes by the lock of its path: it waits for the lock and lets
+-- it go once it has ended, or its caller holds this one until then.
+data PathLocking = WaitsForLock | LockHeld !PathLock
 
 -- | Fetch a path from the cache that offered it, as that cache's narinfo
 -- describes it, asking no cache anything more: the build's half of a
@@ -523,9 +534,9 @@ runQueries scope queries = do
 -- exception is one ('catchSync'), while an asynchronous one propagates: an
 -- interrupt mid-download must abort the substitution, never send the path
 -- to the next cache and from there to a local build.
-fetchSubstituteWith :: TransferPolicy -> RetryEffects IO -> Store -> Substitute -> (PathRegistration -> IO a) -> IO (SubstResult a)
-fetchSubstituteWith policy effects store (Substitute sp cache narInfo _) =
-  underPathLock store sp $
+fetchSubstituteWith :: PathLocking -> TransferPolicy -> RetryEffects IO -> Store -> Substitute -> (PathRegistration -> IO a) -> IO (SubstResult a)
+fetchSubstituteWith locking policy effects store (Substitute sp cache narInfo _) =
+  underPathLock locking store sp $
     streamFromCache (Retrying policy effects) store cache sp narInfo
       `catchSync` (pure . SubstError . exceptionMessage)
 
@@ -545,18 +556,28 @@ goneWarning (Substitute _ cache narInfo _) = "file '" <> NarInfo.niUrl narInfo <
 -- is still held, so that the row commits before another process can take
 -- the lock.  A store upstream Nix's database may also manage is refused
 -- before the lock is taken, and a path valid under the lock is adopted
--- ('SubstAlreadyValid').  The lock is held within one bracket and
--- released on every exit, the action's included.
-underPathLock :: Store -> StorePath -> IO (SubstResult PathRegistration) -> (PathRegistration -> IO a) -> IO (SubstResult a)
-underPathLock store sp substituteLocked arrived = do
+-- ('SubstAlreadyValid').  A lock taken here is held within one bracket and
+-- released on every exit, the action's included.  An exception, an
+-- interrupt among them, that comes once the path is unpacked and before its
+-- row has committed removes the tree, which no row describes, and goes up
+-- even where that fails, which is reported.  Where the path's validity cannot
+-- be read the tree stays, for a collection to remove if no row describes it.
+underPathLock :: PathLocking -> Store -> StorePath -> IO (SubstResult PathRegistration) -> (PathRegistration -> IO a) -> IO (SubstResult a)
+underPathLock locking store sp substituteLocked arrived = do
   refusal <- upstreamManagedRefusal ReplacesUpstreamPaths (stDir store)
-  maybe (withPathLock (stLogger store) (stDir store) sp (const locked)) (pure . SubstError) refusal
+  maybe underLock (pure . SubstError) refusal
   where
+    underLock = case locking of
+      WaitsForLock -> withPathLock (stLogger store) (stDir store) sp (const locked)
+      LockHeld _ -> locked
     locked = do
       valid <- isValid store sp
       if valid
         then pure SubstAlreadyValid
-        else substituteLocked >>= traverse arrived
+        else (substituteLocked >>= traverse arrived) `onException` removeUnregistered
+    removeUnregistered = do
+      valid <- try (isValid store sp)
+      unless (either (const True :: SQLError -> Bool) id valid) (removeTemporary (stLogger store) (storePathToFilePath (stDir store) sp))
 
 -- | What the caches say about a path's references, from the first cache
 -- whose narinfo may be used, with the t'Substitute' that fetches the path
@@ -582,9 +603,13 @@ underPathLock store sp substituteLocked arrived = do
 -- A cache that answered about the path before in this run answers from
 -- the run's t'CacheMemo' instead, so a closure requests each narinfo
 -- once and a path no cache holds is looked for once; a query that failed
--- is made again.
+-- is made again.  What a plan of the run was answered about the path is given
+-- first, and once ('memoPlanned').
 queryReferencesWith :: Logger -> TransferPolicy -> RetryEffects IO -> Fallback -> [CacheConfig] -> StorePath -> StateT CacheMemo IO (Offer Substitute)
-queryReferencesWith = queryWith EveryCache
+queryReferencesWith logger policy effects fallback caches sp = do
+  planned <- gets (Map.lookup sp . memoPlanned)
+  modify' (\memo -> memo {memoPlanned = Map.delete sp (memoPlanned memo)})
+  maybe (queryWith EveryCache logger policy effects fallback caches sp) pure planned
 
 -- | 'queryReferencesWith' as a mass query asks, which of many paths the
 -- caches hold: only the caches that state @WantMassQuery: 1@ in their
@@ -688,8 +713,8 @@ openCaches logger retry caches = do
 -- | One cache, opened in the scope the cell belongs to ('openCaches'):
 -- 'Nothing' when it is passed over.  A cache the cell holds is not opened
 -- again, so a warning of one passed over is given once, by the run that
--- opened it.  The cell is held across the opening, and the runs that share
--- a cell follow one another, so none waits for another's retries.  The map
+-- opened it.  The cell is held across the opening, and the runs that open
+-- a cache follow one another, so none waits for another's retries.  The map
 -- put back is forced, as 'modifyMVar' stores it unevaluated, so the cell
 -- holds the map and not a chain of insertions.
 openCache :: Logger -> Retrying -> CacheOpenings -> CacheConfig -> IO (Either Text (Maybe OpenedCache))
@@ -1073,7 +1098,7 @@ unpackVerifiedNar :: Store -> StorePath -> VerifiedNar -> [StorePath] -> Maybe T
 unpackVerifiedNar store sp verified refs deriver sigs arrived =
   case NAR.deserialise (verifiedNarBytes verified) of
     Left err -> pure (SubstError (narParseRefusal "NAR deserialisation failed: " err))
-    Right narEntry -> underPathLock store sp (unpackLocked narEntry) arrived
+    Right narEntry -> underPathLock WaitsForLock store sp (unpackLocked narEntry) arrived
   where
     digest = verifiedNarDigest verified
     destPath = storePathToFilePath (stDir store) sp

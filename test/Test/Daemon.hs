@@ -2417,6 +2417,10 @@ testDaemonBuilds = withTestShell $ \shell -> do
           let attempts config = tpAttempts (bcTransferPolicy (settingsBuildConfig testDefaults OpeningsPerRun config defaultStoreDir))
            in assertEqual "default" defaultDownloadAttempts (attempts defaultNixConfig)
                 `andThen` assertEqual "set" 2 (attempts defaultNixConfig {ncDownloadAttempts = 2}),
+        runTest "max-substitution-jobs sets how many paths a connection fetches at once, upstream's 16 when it sets none" $
+          let jobs config = bcSubstitutionJobs (settingsBuildConfig testDefaults OpeningsPerRun config defaultStoreDir)
+           in assertEqual "default" 16 (jobs defaultNixConfig)
+                `andThen` assertEqual "set" 2 (jobs defaultNixConfig {ncMaxSubstitutionJobs = 2}),
         runTest "the file transfer settings give each transfer's waits before a retry and its timeouts, upstream's when they set none" $
           let policy = either (const Nothing) (\config -> Just (bcTransferPolicy (settingsBuildConfig testDefaults OpeningsPerRun config defaultStoreDir))) . resolveConfig . map (uncurry ConfigAssignment)
            in assertEqual "default" (Just defaultTransferPolicy) (policy [])

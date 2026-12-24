@@ -24,7 +24,9 @@
 -- (@bash-prompt@ and its prefix and suffix), which experimental features
 -- are on (@experimental-features@), who may connect to the daemon and
 -- what it lets them do (@trusted-users@, @allowed-users@,
--- @build-users-group@, @trusted-substituters@), how many times a
+-- @build-users-group@, @trusted-substituters@), how many paths are
+-- substituted at once (@max-substitution-jobs@, also named
+-- @substitution-max-jobs@), how many times a
 -- download or upload is tried (@filetransfer-retry-attempts@, also
 -- named @download-attempts@), how long it waits before each retry
 -- (@filetransfer-retry-delay@ and the settings beside it), how long it
@@ -364,6 +366,9 @@ data NixConfig = NixConfig
     -- | Upstream's @trusted-substituters@: substituters a client the
     -- daemon does not trust may ask for.
     ncTrustedSubstituters :: ![Text],
+    -- | Upstream's @max-substitution-jobs@: how many paths are substituted
+    -- at once, where 0 counts as 1.
+    ncMaxSubstitutionJobs :: !Word32,
     -- | Upstream's @filetransfer-retry-attempts@: how many times one
     -- download or upload is tried before it fails.
     ncDownloadAttempts :: !Word32,
@@ -491,6 +496,7 @@ defaultNixConfigFor host =
       ncTrustedUsers = defaultTrustedUsers host,
       ncAllowedUsers = ["*"],
       ncTrustedSubstituters = [],
+      ncMaxSubstitutionJobs = defaultSubstitutionJobs,
       ncDownloadAttempts = defaultDownloadAttempts,
       ncRetryDelayMs = defaultRetryDelayMs,
       ncRateLimitedDelayMs = defaultRateLimitedDelayMs,
@@ -503,6 +509,10 @@ defaultNixConfigFor host =
       ncBuildTimeout = noTimeLimit,
       ncMaxSilentTime = noTimeLimit
     }
+
+-- | Upstream's default for @max-substitution-jobs@.
+defaultSubstitutionJobs :: Word32
+defaultSubstitutionJobs = 16
 
 -- | Upstream's default for @timeout@ and @max-silent-time@: no limit.
 noTimeLimit :: Int64
@@ -1115,6 +1125,7 @@ unitBase = 1024
 -- @build-fallback@ -> @fallback@, @build-cores@ -> @cores@,
 -- @build-use-chroot@ and @build-use-sandbox@ -> @sandbox@,
 -- @build-chroot-dirs@ and @build-sandbox-paths@ -> @sandbox-paths@,
+-- @substitution-max-jobs@ -> @max-substitution-jobs@,
 -- @download-attempts@ -> @filetransfer-retry-attempts@,
 -- @build-timeout@ -> @timeout@,
 -- @build-max-silent-time@ -> @max-silent-time@) and the
@@ -1216,6 +1227,7 @@ resolveName name = case baseSetting name of
       | n == traceImportFromDerivationKey = Just (BoolSetting TraceImportFromDerivationField)
       | n == maxCallDepthKey = Just (ScalarSetting MaxCallDepthField)
       | n == coresKey || n == coresAlias = Just (ScalarSetting CoresField)
+      | n == substitutionJobsKey || n == substitutionJobsAlias = Just (ScalarSetting SubstitutionJobsField)
       | n == downloadAttemptsKey || n == downloadAttemptsAlias = Just (ScalarSetting DownloadAttemptsField)
       | n == tarballTtlKey = Just (ScalarSetting TarballTtlField)
       | n == retryDelayKey = Just (ScalarSetting RetryDelayField)
@@ -1326,7 +1338,7 @@ data BytesField
   deriving (Eq, Show)
 
 -- | The scalar settings, which only ever replace.
-data ScalarField = MaxCallDepthField | CoresField | DownloadAttemptsField | TarballTtlField | RetryDelayField | RateLimitedDelayField | MaxRetryDelayField
+data ScalarField = MaxCallDepthField | CoresField | SubstitutionJobsField | DownloadAttemptsField | TarballTtlField | RetryDelayField | RateLimitedDelayField | MaxRetryDelayField
   deriving (Eq, Show)
 
 -- | The size settings, upstream's @size_t@ ones, which only ever replace.
@@ -1405,6 +1417,7 @@ listFieldKey TrustedSubstitutersField = trustedSubstitutersKey
 getScalar :: ScalarField -> NixConfig -> Maybe Word32
 getScalar MaxCallDepthField = Just . ncMaxCallDepth
 getScalar CoresField = ncCores
+getScalar SubstitutionJobsField = Just . ncMaxSubstitutionJobs
 getScalar DownloadAttemptsField = Just . ncDownloadAttempts
 getScalar TarballTtlField = Just . ncTarballTtl
 getScalar RetryDelayField = Just . ncRetryDelayMs
@@ -1414,6 +1427,7 @@ getScalar MaxRetryDelayField = Just . ncMaxRetryDelayMs
 setScalar :: ScalarField -> Word32 -> NixConfig -> NixConfig
 setScalar MaxCallDepthField v config = config {ncMaxCallDepth = v}
 setScalar CoresField v config = config {ncCores = Just v}
+setScalar SubstitutionJobsField v config = config {ncMaxSubstitutionJobs = v}
 setScalar DownloadAttemptsField v config = config {ncDownloadAttempts = v}
 setScalar TarballTtlField v config = config {ncTarballTtl = v}
 setScalar RetryDelayField v config = config {ncRetryDelayMs = v}
@@ -1439,6 +1453,7 @@ setLong StalledDownloadTimeoutField v config = config {ncStalledDownloadTimeout 
 scalarFieldKey :: ScalarField -> ByteString
 scalarFieldKey MaxCallDepthField = maxCallDepthKey
 scalarFieldKey CoresField = coresKey
+scalarFieldKey SubstitutionJobsField = substitutionJobsKey
 scalarFieldKey DownloadAttemptsField = downloadAttemptsKey
 scalarFieldKey TarballTtlField = tarballTtlKey
 scalarFieldKey RetryDelayField = retryDelayKey
@@ -1827,6 +1842,7 @@ boolCarriage RequireSigsField = everySystem
 scalarCarriage :: ScalarField -> Carriage
 scalarCarriage MaxCallDepthField = ClientsOwn
 scalarCarriage CoresField = InOptions
+scalarCarriage SubstitutionJobsField = everySystem
 scalarCarriage DownloadAttemptsField = everySystem
 scalarCarriage TarballTtlField = ClientsOwn
 scalarCarriage RetryDelayField = everySystem
@@ -1947,6 +1963,10 @@ maxSilentTimeAlias = "build-max-silent-time"
 
 tarballTtlKey :: ByteString
 tarballTtlKey = "tarball-ttl"
+
+substitutionJobsKey, substitutionJobsAlias :: ByteString
+substitutionJobsKey = "max-substitution-jobs"
+substitutionJobsAlias = "substitution-max-jobs"
 
 downloadAttemptsKey, downloadAttemptsAlias :: ByteString
 downloadAttemptsKey = "filetransfer-retry-attempts"

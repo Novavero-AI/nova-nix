@@ -115,7 +115,7 @@ module Nix.Daemon.LocalStore
 where
 
 import Control.Concurrent (ThreadId, threadDelay, throwTo)
-import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar, withMVar)
 import Control.Exception (Handler (..), IOException, bracket, catch, catches, displayException, finally, mask_, onException, toException, uninterruptibleMask_)
 import Control.Monad (filterM, join, when, (>=>))
 import Data.Bifunctor (bimap, first)
@@ -235,8 +235,12 @@ serveLocal served config trust transport =
   bracket (openStoreDB (stDir (ssStore served))) closeStoreDB $ \db ->
     bracket register release $ \(number, hold) -> do
       openings <- newCacheOpenings
-      let store = connectionStore served (scConfig config) (ssStore served) {stDB = db} number hold openings (transportConnected transport)
-      serveConnection config trust (gatedStore (ssGate served) hold store) transport
+      -- The threads of one operation report at once, and a message goes to
+      -- the client whole.
+      sending <- newMVar ()
+      let whole = transport {transportSend = withMVar sending . const . transportSend transport}
+          store = connectionStore served (scConfig config) (ssStore served) {stDB = db} number hold openings (transportConnected transport)
+      serveConnection config trust (gatedStore (ssGate served) hold store) whole
         `catch` \lost -> do
           throwTo (ssServing served) (lost :: LeaseLost)
           pure (ClosedOnError (daemonError (T.pack (displayException lost))))

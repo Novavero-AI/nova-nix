@@ -233,6 +233,7 @@ import Nix.Builder
     buildEnvironment,
     buildPath,
     buildRequests,
+    buildRequestsEach,
     buildWithDeps,
     builderActionOf,
     builderCommandLine,
@@ -11934,6 +11935,20 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
         outcome <- traverse (substituteOffered config store) substitute
         (,,,) (map Subst.substitutePath (maybeToList substitute)) outcome <$> mapM (isValid store) [dep, top] <*> lockFree store path
       lockFree store path = tryAcquirePathLock (stDir store) path >>= maybe (pure False) (\lock -> True <$ releasePathLock lock)
+      -- A path's substitute fetched, and its registration interrupted.
+      interruptedRegistering path config store = do
+        offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger defaultTransferPolicy (ioRetryEffects testLogger) Realise.NoFallback (bcCaches config) path)
+        let interrupted substitute = try (void (Subst.fetchSubstituteWith Subst.WaitsForLock defaultTransferPolicy (ioRetryEffects testLogger) store substitute (const (throwIO UserInterrupt :: IO ()))))
+        ended <- traverse interrupted (offeredSubstitute offer)
+        (,,,) ended <$> Dir.doesPathExist (storePathToFilePath (stDir store) path) <*> isValid store path <*> lockFree store path
+      -- A substitution whose run fetches up to 16 paths at once.
+      sideBySide substitute config = substitute config {bcSubstitutionJobs = 16}
+      -- Realise outputs of the derivation with two: how the request ended,
+      -- then what its outputs and what they reference hold.
+      requestedMulti names config store = do
+        writeDrv store multiDrv multiDrvSP
+        outcomes <- buildRequestsEach config Realise.BuildNormal store [(multiDrvSP, Set.fromList names)]
+        (,) outcomes <$> traverse (heldAt store) [multiOut, multiDev, dep, other]
       -- A derivation whose builder copies the line its input source holds
       -- to its output, with nothing but the shell, since a build's PATH
       -- names nothing.
@@ -12060,6 +12075,48 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
                 "result, what out and dev hold, and what was said"
                 ((BuildSuccess multiOut, [Just "multi\n", Just "multi-dev\n"]), sortOn show (concat [attemptAt path base | base <- bases, path <- [multiOut, multiDev]]))
                 ((result, held), sortOn show said),
+          runTestM "a derivation whose outputs are fetched side by side ends substituted, with the paths and the requests of one fetch at a time" $
+            case servedPaths [(multiOut, [dep]), (multiDev, [other]), (dep, []), (other, [])] of
+              Left err -> pure (Fail (T.pack err))
+              Right (_, both) -> do
+                let realised label substitute = fmap (map sort) <$> substitutedFrom label key [const . both] substitute
+                alone <- realised "requested-alone" (requestedMulti ["out", "dev"])
+                together <- realised "requested-side-by-side" (sideBySide (requestedMulti ["out", "dev"]))
+                pure $
+                  assertEqual "one at a time" (Right (Map.singleton multiDrvSP (Realise.RequestRealised Realise.Substituted)), map Just ["multi\n", "multi-dev\n", "dep\n", "other\n"]) (fst alone)
+                    `andThen` assertEqual "side by side" alone together,
+          runTestM "a request for an output its derivation does not have asks no cache for anything" $
+            assertEqual "nothing held, and the requests made" ([Nothing, Nothing, Nothing, Nothing], [[]])
+              . (\((_, held), seen) -> (held, seen))
+              <$> substitutedFrom "absent-output" key [const . bothOutputs] (sideBySide (requestedMulti ["out", "absent"])),
+          runTestM "a substitute that fails in a fetch side by side is reported before the next cache's is tried, and by the realisation's own try where there is none" $ do
+            let failing target _
+                  | target == narRequest top = Send (httpResponse "501 Not Implemented" "")
+                  | otherwise = withDep target
+                refused base = SaidMessage LevelError ("error: unable to download '" <> base <> "/nar/top.nar': HTTP error 501")
+                run label routes = substitutedSaying label key routes (sideBySide (substitutedClosure [top] [dep, top]))
+            ((landed, _), said, bases) <- run "side-by-side-next" [failing, const . withDep]
+            ((failed, _), saidAlone, lastBases) <- run "side-by-side-failed" [failing]
+            pure $ case (bases, lastBases) of
+              ([base, next], [only]) ->
+                assertEqual "a cache left" (Realise.ClosureComplete, attemptAt dep base ++ attemptAt top base ++ [refused base] ++ attemptAt top next) (landed, said)
+                  `andThen` assertEqual "none left" (Realise.ClosureFailed, attemptAt dep only ++ attemptAt top only ++ attemptAt top only ++ [refused only]) (failed, saidAlone)
+              _ -> Fail "expected two caches, then one",
+          -- The lock is let go once the realisation says it waits.
+          runTestM "a path whose lock is held elsewhere is left to the realisation, which waits for it" $ do
+            let beside config store =
+                  bracket (acquirePathLock testLogger (stDir store) dep) releasePathLock $ \held -> do
+                    let logger = stLogger store
+                    outcome <- substitutedClosure [top] [dep, top] config store {stLogger = logger {logAt = \level message -> logAt logger level message <* releasePathLock held}}
+                    pure (outcome, pathLockFilePath (stDir store) dep)
+            (((outcome, paths), lockFile), said, bases) <- substitutedSaying "lock-held" key [const . withDep] (sideBySide beside)
+            let (starts, stops) = splitAt 2 (concatMap (attemptAt dep) bases)
+                expected = starts ++ [SaidMessage LevelInfo (waitingForLockMessage lockFile)] ++ stops ++ concatMap (attemptAt top) bases
+            pure (assertEqual "outcome, validity and what was said" (Realise.ClosureComplete, [True, True], expected) (outcome, map fst paths, said)),
+          runTestM "an interrupt once a path is unpacked and before it is registered leaves no tree of it, and lets its lock go" $
+            assertEqual "how it ended, whether its tree is there, whether it is valid, and the lock free" (Just (Left UserInterrupt), False, False, True)
+              . fst
+              <$> substitutedFrom "interrupted-registration" key [const . withDep] (interruptedRegistering dep),
           runTestM "a closure of four paths requests each narinfo once" $ do
             ((outcome, paths), seen) <- substitutedFrom "narinfo-once" key [const . links] (substitutedClosure (take 1 chain) chain)
             pure $
@@ -12128,7 +12185,7 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
                     result,
           -- The hole sends top to its input, whose output references the
           -- hole too.
-          runTestM "a path no cache holds is asked about once in a run" $ do
+          runTestM "a path no cache holds is asked about once in a run, and one whose query failed again, the failure said once, with 1 and 16 jobs" $ do
             let hole = StorePath (T.replicate 32 "z") "hole"
                 midOut = StorePath (T.replicate 32 "m") "mid"
                 topOut = StorePath (T.replicate 32 "k") "top-out"
@@ -12149,14 +12206,23 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
                     }
                 midDrv = hollowDrv "mid" midOut Map.empty
                 topDrv = hollowDrv "top" topOut (Map.singleton midDrvSP ["out"])
-            case servedPaths [(topOut, [hole]), (midOut, [hole])] of
-              Left err -> pure (Fail (T.pack err))
-              Right (_, holed) -> do
-                result <- substitutedFrom "hole" key [const . holed] $ \config store -> do
+                builtTop config store = do
                   writeDrv store midDrv midDrvSP
                   writeDrv store topDrv topDrvSP
                   buildWithDeps config store topDrv topDrvSP
-                pure (assertEqual "result and narinfo requests" (BuildSuccess topOut, [map narInfoRequest [topOut, hole, midOut]]) result),
+                holding = [(topOut, [hole]), (midOut, [hole])]
+            case (,) <$> servedPaths holding <*> servedPaths ((hole, []) : holding) of
+              Left err -> pure (Fail (T.pack err))
+              Right ((_, holed), (_, whole)) -> do
+                let failingOnce target earlier = if target == narInfoRequest hole && earlier == 0 then Send (httpResponse "501 Not Implemented" "") else whole target
+                    builtWith jobs = substitutedSaying ("hole-fails-" ++ show jobs) key [failingOnce] (\config -> builtTop config {bcFallback = Realise.BuildFromSource, bcSubstitutionJobs = jobs})
+                    told (built, said, _) = (built, [line | SaidError _ line <- said], [path | SaidStart _ (Substituting path _) <- said])
+                    expected (_, _, bases) = (BuildSuccess topOut, ["error: unable to download '" <> base <> "/" <> spHash hole <> ".narinfo': HTTP error 501" | base <- bases], [hole, midOut])
+                result <- substitutedFrom "hole" key [const . holed] builtTop
+                failed <- traverse builtWith [1, 16]
+                pure $
+                  assertEqual "result and narinfo requests" (BuildSuccess topOut, [map narInfoRequest [topOut, hole, midOut]]) result
+                    `andThen` assertEqual "result, errors, and paths substituted" (map expected failed) (map told failed),
           -- The cache holds top's output, which references mid's, and not
           -- mid's.  Upstream's goal for top's output ends for want of a
           -- substitute for mid's, and top builds once mid is built, though

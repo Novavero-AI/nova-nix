@@ -1720,6 +1720,7 @@ localFixedOutputs config opts openings opened =
         { bcCaches = configToCaches settings,
           bcFallback = settingsFallback settings,
           bcSubstitutes = settingsSubstitutes settings,
+          bcSubstitutionJobs = ncMaxSubstitutionJobs settings,
           bcTransferPolicy = settingsTransferPolicy settings,
           bcSecretKeyFiles = ncSecretKeyFiles settings,
           bcExperimentalFeatures = ncExperimentalFeatures config,

@@ -5169,7 +5169,7 @@ genStoreAssignment =
       assign (pure "sandbox") (QC.elements ["true", "relaxed", "false"]),
       assign (spellings ["sandbox-paths", "build-chroot-dirs", "allowed-impure-host-deps"]) genTokens,
       assign (QC.elements ["sandbox-build-dir", "sandbox-dev-shm-size", "ssl-cert-file", "build-users-group", "pasta-path"]) genToken,
-      assign (QC.elements ["filetransfer-retry-attempts", "download-attempts", "log-lines", "connect-timeout", "stalled-download-timeout"]) (BS8.pack . show <$> QC.choose (0 :: Int, 99)),
+      assign (QC.elements ["max-substitution-jobs", "substitution-max-jobs", "filetransfer-retry-attempts", "download-attempts", "log-lines", "connect-timeout", "stalled-download-timeout"]) (BS8.pack . show <$> QC.choose (0 :: Int, 99)),
       assign (QC.elements ["timeout", "build-timeout"]) (BS8.pack . show <$> QC.choose (-99 :: Int, 99))
     ]
   where
@@ -5256,6 +5256,7 @@ testNixConfig = do
       refused = either (const True) (const False) . depthOf
       cores = fmap ncCores . resolveTexts
       attempts = fmap ncDownloadAttempts . resolveTexts
+      substitutionJobs = fmap ncMaxSubstitutionJobs . resolveTexts
       tarballTtl = fmap ncTarballTtl . resolveTexts
       logLines = fmap ncLogLines . resolveTexts
       waits = fmap (\config -> (ncConnectTimeout config, ncStalledDownloadTimeout config)) . resolveTexts
@@ -5481,6 +5482,12 @@ testNixConfig = do
           (cores ["cores = all"], cores ["build-cores = -1"]),
       runTest "extra-cores and extra-build-cores are unknown names, not appends" $
         assertEqual "cores-extra" (Right Nothing) (cores ["extra-cores = 4", "extra-build-cores = 4"]),
+      runTest "the paths substituted at once are upstream's 16 until a source sets them by either name, 0 included, and a count that does not read is refused under the setting's name" $
+        assertEqual
+          "jobs-set"
+          (Right [16, 3, 1, 0, 2])
+          (traverse substitutionJobs [[], ["substitution-max-jobs = 3"], ["max-substitution-jobs = 1"], ["max-substitution-jobs = 0"], ["max-substitution-jobs = 9", "substitution-max-jobs = 2"]])
+          `andThen` assertEqual "jobs-invalid" (Left "setting 'max-substitution-jobs' has invalid value 'many'") (substitutionJobs ["substitution-max-jobs = many"]),
       -- filetransfer-retry-attempts: a scalar under the same grammar, whose
       -- older name download-attempts is its alias.
       runTest "the download attempts are upstream's 5 until a source sets them by either name, 0 included" $
@@ -5852,6 +5859,7 @@ testNixConfig = do
                   ("extra-platforms", "c-d a-b"),
                   ("ssl-cert-file", "/ca.pem"),
                   ("build-users-group", "nixbld"),
+                  ("substitution-max-jobs", "8"),
                   ("download-attempts", "4"),
                   ("filetransfer-retry-delay", "50"),
                   ("filetransfer-retry-jitter", "no"),
@@ -5889,6 +5897,7 @@ testNixConfig = do
                           ("allowed-impure-host-deps", "/lib"),
                           ("extra-platforms", "a-b c-d"),
                           ("ssl-cert-file", "/ca.pem"),
+                          ("max-substitution-jobs", "8"),
                           ("filetransfer-retry-attempts", "4"),
                           ("filetransfer-retry-delay", "50"),
                           ("filetransfer-retry-jitter", "false"),
