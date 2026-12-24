@@ -36,7 +36,7 @@ import Control.Applicative ((<|>))
 import Control.Concurrent (ThreadId, forkIOWithUnmask, killThread)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Control.Concurrent.STM (STM, TVar, atomically, modifyTVar', newTVarIO, readTVar, retry, writeTVar)
-import Control.Exception (Exception (..), IOException, SomeAsyncException (..), SomeException, bracketOnError, catch, finally, mask, onException, throwIO, toException, try, tryJust, uninterruptibleMask_)
+import Control.Exception (Exception (..), IOException, SomeAsyncException (..), SomeException, bracketOnError, catch, finally, mask, mask_, onException, throwIO, toException, try, tryJust, uninterruptibleMask_)
 import Control.Monad (filterM, unless, void, when)
 import Data.Bits (shiftR, toIntegralSized, (.&.))
 import Data.ByteString (ByteString)
@@ -742,7 +742,7 @@ transportBackend transport =
 transportRecv :: Transport -> Int -> IO ByteString
 transportRecv transport@(Transport sock _ _ _) count =
   transportCall transport Reading BS.length $
-    BSI.createUptoN count (\buffer -> either absurd id <$> Socket.recvBufWith sock buffer count never)
+    BSI.createUptoN count (\buffer -> untilInterrupted (Socket.recvBufWith sock buffer count))
 
 -- | Send all the bytes given, each call of the system a wait of its own
 -- that sends at most 'sendBytes' of them, as curl sends an upload a
@@ -755,7 +755,7 @@ transportSendAll transport@(Transport sock _ _ _) bytes = BSU.unsafeUseAsCString
     go buffer left
       | left <= 0 = pure ()
       | otherwise = do
-          sent <- transportCall transport Writing id (either absurd id <$> Socket.sendBufWith sock buffer (min left sendBytes) never)
+          sent <- transportCall transport Writing id (untilInterrupted (Socket.sendBufWith sock buffer (min left sendBytes)))
           go (buffer `plusPtr` sent) (left - sent)
 
 -- | The most bytes one call of the system sends: curl's upload buffer,
@@ -763,10 +763,14 @@ transportSendAll transport@(Transport sock _ _ _) bytes = BSU.unsafeUseAsCString
 sendBytes :: Int
 sendBytes = 65536
 
--- | A caller that never gives up on a call of the system: an interrupt
--- ends it.
-never :: STM Void
-never = retry
+-- | Make a call of a socket that an exception, and nothing else, ends
+-- early, where the call waits.  The call begins masked: on Windows network
+-- runs it on a thread of its own and can cancel it only once the caller
+-- waits for it.  An exception before that would leave the call going with
+-- its caller gone, and the system would write what a receive gets, and how
+-- the call ended, into memory the program has put to another use.
+untilInterrupted :: (STM Void -> IO (Either Void a)) -> IO a
+untilInterrupted call = mask_ (either absurd id <$> call retry)
 
 -- ---------------------------------------------------------------------------
 -- Happy eyeballs
@@ -1153,7 +1157,7 @@ streamSocket sockets ready connecting family protocol address =
     socketOpened sockets sock
     closeOnExec sock `catch` unmarkedSocket
     ready sock
-    connecting (either absurd id <$> Socket.connectWith sock address never)
+    connecting (untilInterrupted (Socket.connectWith sock address))
     pure sock
 
 -- | A socket that could not be marked so that no program this process
