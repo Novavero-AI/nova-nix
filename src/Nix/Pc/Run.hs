@@ -52,6 +52,7 @@ module Nix.Pc.Run
     Next (..),
     Outcome (..),
     applyChange,
+    leftBehind,
 
     -- * Taking a change back
     Undoing (..),
@@ -344,6 +345,11 @@ makeContainers machine side step = unless leavesNothing $
 -- | What the items are in, the outermost first.
 containersOf :: [Item] -> Set Container
 containersOf = Set.fromList . concatMap itemContainers
+
+-- | The keys and folders that nova-nix made and could not remove yet: nothing
+-- that it holds is in them.
+leftBehind :: State -> Set Container
+leftBehind state = stateMade state `Set.difference` containersOf (heldItems (stateHeld state))
 
 -- | Remove each of the keys and folders nova-nix made that no held item is in
 -- any more, if it is empty, the innermost first, and answer those that are

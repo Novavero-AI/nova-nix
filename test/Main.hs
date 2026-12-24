@@ -432,7 +432,7 @@ import Test.Parser
     testUndefinedVariablesIO,
   )
 import Test.Pc (testPcPlan, testPcRecord)
-import Test.PcRun (testPcRun)
+import Test.PcRun (testPcCommands, testPcRun)
 import Test.PcWindows (testPcWindowsIO)
 import Test.Process (standardInputChild, standardInputChildFlag, testProcessIO)
 import Test.Proxy
@@ -958,6 +958,7 @@ runSuite = do
           testPcPlan,
           testPcRecord,
           testPcRun,
+          testPcCommands,
           testPcWindowsIO,
           testEvalOutputCLI,
           testSourceLineEndingsCLI,

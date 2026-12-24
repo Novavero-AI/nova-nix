@@ -16,12 +16,13 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Json (parseJsonBytes, renderJson)
+import Nix.Pc (planFromJson)
 import Nix.Pc.AnyCase (AnyCase (..))
 import Nix.Pc.PathList (PathEdit (..), PathEntry, Variables, addEntry, applyEdit, entryText, hasEntry, pathEntry, recordedEntry, removeEntry, withVariables)
 import Nix.Pc.Plan (About (..), FileSource (..), Item (..), Plan (..), Setting (..), noAbout, readPlan)
 import Nix.Pc.ProfilePath (ProfilePath, profilePath, recordedPath)
 import Nix.Pc.Record (planJson, readRecordedPlan, readState, stateJson)
-import Nix.Pc.Registry (RegistryPlace, RegistryValue (..), dwordValue, expandingValue, placeKey, qwordValue, recordedKey, recordedPlace, registryPlace, textValue, textsValue, valueText, variablePlace)
+import Nix.Pc.Registry (RegistryPlace, RegistryValue (..), dwordValue, expandingValue, placeKey, qwordValue, recordedKey, recordedPlace, registryPlace, shownValue, textValue, textsValue, valueText, variablePlace)
 import Nix.Pc.State (Container (..), ContentHash (..), FileState (..), GenerationMade (..), Held (..), HeldFile (..), HeldPath (..), HeldValue (..), KeptName (..), OriginalEntry (..), OriginalFile (..), Pending (..), State (..), Step (..), emptyState, itemContainers)
 import Nix.Profile.Generation (EpochSeconds (..), GenerationNumber (..))
 import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertRight, runTest, runTestM)
@@ -63,7 +64,14 @@ testPcPlan :: IO [Bool]
 testPcPlan = do
   putStrLn "pc plan:"
   sequence
-    [ runTest "every kind of change is read, in the plan's order" $
+    [ runTestM "a plan comes with its files' contents, or names the one that cannot be read" $ do
+        let fileFrom source = "{\"form\":\"pc-1\",\"changes\":[{\"kind\":\"file\",\"path\":\"a\"," <> source <> "}]}"
+        written <- planFromJson (fileFrom "\"text\":\"\195\188\"")
+        absent <- planFromJson (fileFrom "\"source\":\"no-such-folder/a\"")
+        pure $
+          assertEqual "written" (Right (Plan [FileSetting (recordedPath "a") "\195\188"])) written
+            `andThen` refusal absent ["no-such-folder/a", "cannot be read"],
+      runTest "every kind of change is read, in the plan's order" $
         assertEqual
           "plan"
           ( do
@@ -122,6 +130,18 @@ testPcPlan = do
           `andThen` assertEqual "texts" (RegistryValue 7 "a\0\0\0b\0\0\0\0\0") (textsValue ["a", "b"])
           `andThen` assertEqual "dword" (RegistryValue 4 (BS.pack [2, 1, 0, 0])) (dwordValue 258)
           `andThen` assertEqual "qword" (RegistryValue 11 (BS.pack [1, 0, 0, 0, 0, 0, 0, 0])) (qwordValue 1),
+      runTest "a value is shown as its type reads it, with nothing in it for the terminal to act on" $
+        allFailures
+          [ assertEqual shown shown (shownValue value)
+          | (shown, value) <-
+              [ ("\"a?b\"", textValue "a\tb"),
+                ("\"%X%\"", expandingValue "%X%"),
+                ("258", dwordValue 258),
+                ("18446744073709551615", qwordValue maxBound),
+                ("[\"a\", \"b\"]", textsValue ["a", "b"]),
+                ("a value of the type 3, 2 bytes long", RegistryValue 3 "ab")
+              ]
+          ],
       runTest "a value's text is read only where the text gives the value back" $
         assertEqual "text" (Just "a;b") (valueText (expandingValue "a;b"))
           `andThen` assertEqual "with no NUL" (Just "a") (valueText (RegistryValue 1 "a\0"))
