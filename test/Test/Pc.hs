@@ -1,0 +1,213 @@
+-- | @nova-nix pc@'s plan, as it is read and refused, the places and values of
+-- the registry, the text of a @PATH@ and the paths of files.
+module Test.Pc
+  ( testPcPlan,
+  )
+where
+
+import qualified Data.ByteString as BS
+import Data.Containers.ListUtils (nubOrd)
+import qualified Data.Map.Strict as Map
+import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import Nix.Json (parseJsonBytes)
+import Nix.Pc.AnyCase (AnyCase (..))
+import Nix.Pc.PathList (PathEdit (..), PathEntry, Variables, addEntry, applyEdit, entryText, hasEntry, pathEntry, recordedEntry, removeEntry, withVariables)
+import Nix.Pc.Plan (About (..), FileSource (..), Plan (..), Setting (..), noAbout, readPlan)
+import Nix.Pc.ProfilePath (profilePath)
+import Nix.Pc.Registry (RegistryValue (..), dwordValue, expandingValue, qwordValue, registryPlace, textValue, textsValue, valueText, variablePlace)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertRight, runTest, runTestM)
+import qualified Test.QuickCheck as QC
+
+-- ---------------------------------------------------------------------------
+-- The plan
+-- ---------------------------------------------------------------------------
+
+-- | The plan of these changes, written as JSON.
+planOf :: [Text] -> Either Text (Plan FileSource)
+planOf changes = readText ("{\"form\":\"pc-1\",\"changes\":[" <> T.intercalate "," changes <> "]}")
+
+readText :: Text -> Either Text (Plan FileSource)
+readText text = either (const (Left "not JSON")) readPlan (parseJsonBytes (TE.encodeUtf8 text))
+
+-- | A change that is refused in words that hold each of these.
+refusedFor :: [Text] -> [Text] -> TestResult
+refusedFor changes = refusal (planOf changes)
+
+refusal :: Either Text a -> [Text] -> TestResult
+refusal result expected = case result of
+  Right _ -> Fail ("not refused, for " <> T.intercalate ", " expected)
+  Left message
+    | all (`T.isInfixOf` message) expected -> Pass
+    | otherwise -> Fail ("refused as: " <> message)
+
+-- | A registry value of a type, in a key of its own.
+registryChange :: Text -> Text -> Text
+registryChange kind value = "{\"kind\":\"registry\",\"key\":\"HKCU\\\\Software\\\\Example\",\"name\":\"Setting\",\"type\":\"" <> kind <> "\",\"value\":" <> value <> "}"
+
+registryAt :: Text -> Text
+registryAt key = "{\"kind\":\"registry\",\"key\":\"" <> T.replace "\\" "\\\\" key <> "\",\"name\":\"Setting\",\"type\":\"dword\",\"value\":1}"
+
+fileChange :: Text -> Text
+fileChange path = "{\"kind\":\"file\",\"path\":\"" <> T.replace "\\" "\\\\" path <> "\",\"text\":\"\"}"
+
+testPcPlan :: IO [Bool]
+testPcPlan = do
+  putStrLn "pc plan:"
+  sequence
+    [ runTest "every kind of change is read, in the plan's order" $
+        assertEqual
+          "plan"
+          ( do
+              file <- profilePath ".gitconfig"
+              nested <- profilePath ".config/a.toml"
+              editor <- variablePlace "EDITOR"
+              tools <- variablePlace "TOOLS"
+              bin <- pathEntry "%USERPROFILE%\\bin"
+              extensions <- registryPlace "HKCU\\Software\\Explorer" "HideFileExt"
+              pure . Plan $
+                [ FileSetting file (SourcePath "C:/dots/gitconfig"),
+                  FileSetting nested (SourceText "x = 1\n"),
+                  ValueSetting editor (textValue "code --wait") noAbout,
+                  ValueSetting tools (expandingValue "%USERPROFILE%\\t") noAbout,
+                  EntrySetting bin,
+                  ValueSetting extensions (dwordValue 0) (About (Just "explorer.showFileExtensions") (Just "ShellState"))
+                ]
+          )
+          ( planOf
+              [ "{\"kind\":\"file\",\"path\":\".gitconfig\",\"source\":\"C:/dots/gitconfig\"}",
+                "{\"kind\":\"file\",\"path\":\".config/a.toml\",\"text\":\"x = 1\\n\"}",
+                "{\"kind\":\"variable\",\"name\":\"EDITOR\",\"value\":\"code --wait\",\"expand\":false}",
+                "{\"kind\":\"variable\",\"name\":\"TOOLS\",\"value\":\"%USERPROFILE%\\\\t\",\"expand\":true}",
+                "{\"kind\":\"pathEntry\",\"entry\":\"%USERPROFILE%\\\\bin\"}",
+                "{\"kind\":\"registry\",\"key\":\"HKEY_CURRENT_USER\\\\Software\\\\Explorer\",\"name\":\"HideFileExt\",\"type\":\"dword\",\"value\":0,\"option\":\"explorer.showFileExtensions\",\"area\":\"ShellState\"}"
+              ]
+          ),
+      runTest "a value that is no plan, and a plan of another form, are refused by name" $
+        refusal (readText "{\"name\":\"hello\"}") ["pkgs.pc"]
+          `andThen` refusal (readText "{\"form\":\"pc-2\",\"changes\":[]}") ["'pc-2'", "'pc-1'"]
+          `andThen` refusal (readText "[]") ["array", "not a set"],
+      runTest "a kind, a field and a type that are not known are refused by name" $
+        refusedFor ["{\"kind\":\"service\",\"name\":\"x\"}"] ["'service'", "newer"]
+          `andThen` refusal (readText "{\"form\":\"pc-1\",\"changes\":[],\"machine\":{}}") ["'machine'"]
+          `andThen` refusedFor ["{\"kind\":\"pathEntry\",\"entry\":\"C:\\\\bin\",\"first\":true}"] ["C:\\bin", "'first'"]
+          `andThen` refusedFor [registryChange "link" "\"x\""] ["'link'", "HKCU\\Software\\Example"],
+      runTest "an item set twice is refused, whatever its case" $
+        refusedFor [fileChange ".gitconfig", fileChange ".GITCONFIG"] ["the file .GITCONFIG twice"]
+          `andThen` refusedFor ["{\"kind\":\"variable\",\"name\":\"A\",\"value\":\"\"}", "{\"kind\":\"variable\",\"name\":\"a\",\"value\":\"\"}"] ["the variable a twice"],
+      runTest "a PATH entry that two files of a plan ask for is no such conflict" $
+        assertRight "a plan" (planOf ["{\"kind\":\"pathEntry\",\"entry\":\"C:\\\\bin\"}", "{\"kind\":\"pathEntry\",\"entry\":\"c:\\\\BIN\\\\\"}"]) (const Pass),
+      runTest "a file inside another file is refused" $
+        refusedFor [fileChange "a/b", fileChange "A"] ["a\\b inside it"],
+      runTest "a file has a source or a text" $
+        refusedFor ["{\"kind\":\"file\",\"path\":\"a\"}"] ["the file a", "either"]
+          `andThen` refusedFor ["{\"kind\":\"file\",\"path\":\"a\",\"source\":\"C:/a\",\"text\":\"\"}"] ["either"],
+      runTest "a number that its type does not hold is refused" $
+        refusedFor [registryChange "dword" "4294967296"] ["32 bits"]
+          `andThen` refusedFor [registryChange "dword" "-1"] ["32 bits"]
+          `andThen` refusedFor [registryChange "qword" "-1"] ["64 bits"]
+          `andThen` refusedFor [registryChange "dword" "\"1\""] ["string", "not a whole number"]
+          `andThen` refusedFor [registryChange "multiString" "[\"a\",\"\"]"] ["empty text"],
+      runTest "a value has the bytes the registry holds" $
+        assertEqual "text" (RegistryValue 1 "a\0\0\0") (textValue "a")
+          `andThen` assertEqual "expanding" (RegistryValue 2 "\0\0") (expandingValue "")
+          `andThen` assertEqual "texts" (RegistryValue 7 "a\0\0\0b\0\0\0\0\0") (textsValue ["a", "b"])
+          `andThen` assertEqual "dword" (RegistryValue 4 (BS.pack [2, 1, 0, 0])) (dwordValue 258)
+          `andThen` assertEqual "qword" (RegistryValue 11 (BS.pack [1, 0, 0, 0, 0, 0, 0, 0])) (qwordValue 1),
+      runTest "a value's text is read only where the text gives the value back" $
+        assertEqual "text" (Just "a;b") (valueText (expandingValue "a;b"))
+          `andThen` assertEqual "with no NUL" (Just "a") (valueText (RegistryValue 1 "a\0"))
+          `andThen` assertEqual "another type" Nothing (valueText (dwordValue 1))
+          `andThen` assertEqual "half a unit" Nothing (valueText (RegistryValue 1 "a"))
+          `andThen` assertEqual "half a pair" Nothing (valueText (RegistryValue 1 (BS.pack [0, 0xD8])))
+          `andThen` assertEqual "a NUL inside" Nothing (valueText (RegistryValue 1 "a\0\0\0b\0")),
+      runTest "a place that is not the plan's to set is refused, with whose it is" $
+        allFailures
+          [ refusedFor [registryAt "HKLM\\Software\\Example"] ["HKLM", "signed-in user"],
+            refusedFor [registryAt "HKCU"] ["names no key"],
+            refusedFor [registryAt "HKCU\\Software\\\\Example"] ["empty name"],
+            refusal (registryPlace "HKCU\\Environment\0\\Example" "Setting") ["control character"],
+            refusal (registryPlace "HKCU\\Software\\Example" "Setting\0") ["HKCU\\Software\\Example", "control character"],
+            refusedFor [registryAt "HKCU\\environment"] ["environment.variables"],
+            refusedFor [registryAt "HKCU\\Volatile Environment\\1"] ["sign-in"],
+            refusedFor [registryAt "HKCU\\Software\\Policies\\Example"] ["policies"],
+            refusedFor [registryAt "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer"] ["policies"],
+            refusedFor [registryAt "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.pdf\\UserChoice"] ["default app"],
+            refusal (variablePlace "path") ["environment.path"],
+            refusal (variablePlace "") ["no name"],
+            refusal (variablePlace "A=B") ["="],
+            refusal (variablePlace "A\0") ["control character"]
+          ],
+      runTest "a path that is not a file in the profile folder is refused" $
+        allFailures
+          ( [ refusal (profilePath path) [path]
+            | path <- ["", "/a", "a//b", "a/", "../a", "a/./b", "C:/a", "C:a", "a:b", "a?", "a\tb", "a.", "a ", "nul", "a/COM1.txt", "lpt\178", "AppData/Local/NOVA-NIX/pc/x"]
+            ]
+              <> [ assertRight path (profilePath path) (const Pass)
+                 | path <- [".gitconfig", "a/b\\c", "console", "com", "AppData/Local/nova-nixos/x", "caf\233"]
+                 ]
+          ),
+      runTest "an entry of a PATH is a full path" $
+        allFailures
+          ( [refusal (pathEntry entry) [entry] | entry <- ["", "bin", "C:bin", "a;C:\\b", "\"C:\\b\"", "\\", "\\\\", "%USERPROFILE%bin", "%USERPROFILE", "%%\\b", "C:\\\tools", "C:\\a\0"]]
+              <> [assertRight entry (pathEntry entry) (const Pass) | entry <- ["C:\\b", "c:/b", "%USERPROFILE%\\b", "%TOOLS%", "%TOOLS%/b", "%HOMEDRIVE%%HOMEPATH%\\b", "\\\\server\\share"]]
+          ),
+      runTestM "taking out the entry that was added gives back any PATH, to the letter" . holdsFor $
+        QC.forAll genPath $ \path ->
+          QC.forAll genEntry $ \entry ->
+            not (hasEntry variables entry path) QC.==>
+              QC.conjoin
+                [ removeEntry variables entry (addEntry entry path) QC.=== path,
+                  QC.property (hasEntry variables entry (addEntry entry path))
+                ],
+      runTestM "a change made twice to a PATH that repeats no entry is made once" . holdsFor $
+        QC.forAll (T.intercalate ";" . nubOrd . T.splitOn ";" <$> genPath) $ \path ->
+          QC.forAll genEdit $ \edit ->
+            applyEdit variables edit (applyEdit variables edit (Just path)) QC.=== applyEdit variables edit (Just path),
+      runTest "an entry is added after the others and leaves the rest as it is" $
+        assertEqual "none" (Just "C:\\b") (applyEdit variables (PathEdit [recordedEntry "C:\\b"] []) Nothing)
+          `andThen` assertEqual "empty entries" "C:\\a;;C:\\c;C:\\b;" (addEntry (recordedEntry "C:\\b") "C:\\a;;C:\\c;")
+          `andThen` assertEqual "case and backslash" True (hasEntry variables (recordedEntry "c:\\A") "C:\\a\\;C:\\b")
+          `andThen` assertEqual "the last" "C:\\b;C:\\a" (removeEntry variables (recordedEntry "C:\\b") "C:\\b;C:\\a;c:\\B\\"),
+      runTest "the variables of an entry are put in as Windows does it" $
+        allFailures
+          [ assertEqual given expected (entryText (withVariables variables (recordedEntry given)))
+          | (given, expected) <-
+              [ ("%X%\\c", "C:\\x\\c"),
+                ("%x%%Y%", "C:\\x%X%"),
+                ("%Z%\\c", "%Z%\\c"),
+                ("50%X%", "50C:\\x"),
+                ("%Z%X%", "%ZC:\\x"),
+                ("%%X", "%%X"),
+                ("a%", "a%")
+              ]
+          ],
+      runTest "an entry is found and taken out in a PATH that was written with its variables put in" $
+        assertEqual "found" True (hasEntry variables (recordedEntry "%X%\\c") "C:\\a;c:\\X\\c")
+          `andThen` assertEqual "taken out" "C:\\a" (removeEntry variables (recordedEntry "%X%\\c") "C:\\a;c:\\X\\c")
+          `andThen` assertEqual "not known" False (hasEntry variables (recordedEntry "%Z%\\c") "C:\\a;c:\\X\\c")
+    ]
+
+-- | The variables whose values the tests know.
+variables :: Variables
+variables = Map.fromList [(AnyCase "X", "C:\\x"), (AnyCase "Y", "%X%")]
+
+-- | A property as a test's result.
+holdsFor :: (QC.Testable property) => property -> IO TestResult
+holdsFor property = do
+  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
+  pure $ if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))
+
+genPath :: QC.Gen Text
+genPath = T.intercalate ";" <$> QC.resize 6 (QC.listOf (QC.elements ["", "C:\\a", "c:\\A\\", "C:\\b", "%X%\\c", "D:\\ d"]))
+
+genEntry :: QC.Gen PathEntry
+genEntry = recordedEntry <$> QC.elements ["C:\\a", "C:\\B", "%X%\\c", "C:\\x\\c", "E:\\e"]
+
+-- | A change that takes out no entry it adds.
+genEdit :: QC.Gen PathEdit
+genEdit = do
+  added <- QC.sublistOf (map recordedEntry ["C:\\a", "E:\\e"])
+  removed <- QC.sublistOf (map recordedEntry ["C:\\b", "%X%\\c"])
+  pure (PathEdit added removed)
