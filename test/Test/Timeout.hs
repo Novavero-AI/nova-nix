@@ -7,9 +7,10 @@
 -- the order curl tries a host's addresses in, and, against loopback
 -- servers, a connection not made in time, a host whose first address
 -- never answers, a connect the system gives up on, a server that stalls
--- a download or an upload, an upload interrupted where it waits, a body
--- that arrives slowly but steadily, the managers a process keeps, and
--- timeouts beside transfers they must not touch.
+-- a download or an upload, an upload interrupted where it waits, reads
+-- interrupted as they begin, a body that arrives slowly but steadily, the
+-- managers a process keeps, and timeouts beside transfers they must not
+-- touch.
 module Test.Timeout
   ( testTransferTimeouts,
     testTransferTimeoutsIO,
@@ -18,11 +19,11 @@ module Test.Timeout
   )
 where
 
-import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (concurrently, forConcurrently, withAsync)
+import Control.Concurrent (threadDelay, yield)
+import Control.Concurrent.Async (async, cancel, concurrently, forConcurrently, replicateConcurrently, withAsync)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
 import Control.Exception (SomeException, bracket, bracketOnError, displayException, finally, fromException, try)
-import Control.Monad (foldM, forever, unless, when, (>=>))
+import Control.Monad (foldM, forever, replicateM, unless, when, (>=>))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Default.Class (def)
@@ -38,7 +39,7 @@ import Data.Word (Word16)
 import Foreign.C.Types (CInt, CLong, CULong)
 import HttpFixture (Clients (..), Reply (..), readHeaders, serveListener, withRequestServer, withSilentServer)
 import qualified Network.HTTP.Client as HTTP
-import qualified Network.HTTP.Client.Internal as HTTP (Connection (connectionClose, connectionWrite), unHttpExceptionContentWrapper)
+import qualified Network.HTTP.Client.Internal as HTTP (Connection (connectionClose, connectionRead, connectionWrite), unHttpExceptionContentWrapper)
 import Network.HTTP.Types.Status (statusCode)
 import qualified Network.Socket as Socket
 import qualified Network.Socket.ByteString as SocketBS
@@ -148,14 +149,15 @@ testTransferTimeouts = do
 
 -- | Each timeout against loopback servers.  The tests that hold servers
 -- of their own run at once, their outcomes told in order; those that set
--- the proxy variables, which every transfer reads, and the one that runs
--- many transfers beside timeouts, run after them, one at a time.
+-- the proxy variables, which every transfer reads, the one that interrupts
+-- many reads, and the one that runs many transfers beside timeouts, run
+-- after them, one at a time.
 testTransferTimeoutsIO :: IO [Bool]
 testTransferTimeoutsIO = do
   putStrLn "http/timeouts-io"
   outcomes <- forConcurrently independent (\(name, test) -> (,) name <$> settled test)
   told <- traverse (uncurry runTest) outcomes
-  alone <- sequence [connectExchange, socksExchange, besideTimeouts]
+  alone <- sequence [connectExchange, socksExchange, interrupted, besideTimeouts]
   pure (told <> alone)
   where
     independent =
@@ -413,6 +415,8 @@ testTransferTimeoutsIO = do
             let url = "http://origin.invalid/x"
             (result, seconds) <- timed (downloadUrlWith (TransferTimeouts 1 300) url drained)
             pure (connectTimedOut url result `andThen` within 1 10 seconds)
+    interrupted =
+      runTestM "a read interrupted as it begins leaves no receive behind it to take the bytes of the next" interruptedReads
     -- Connections open and close throughout, so a socket a timeout
     -- touched after its wait, or by a handle the system had since given
     -- to another socket, would break a transfer beside it.  Windows'
@@ -778,6 +782,47 @@ trickledWrite
       threadDelay 100000
       chunk <- SocketBS.recv taker (min left 1024)
       unless (BS.null chunk) (taking taker (left - BS.length chunk))
+
+-- | A read of each of many connections whose peers send nothing,
+-- interrupted as it begins, and then a byte from each peer: how many of the
+-- next reads did not get theirs.  A receive that an interrupted read had
+-- left going would take the byte, since the system fills receives in the
+-- order they were made.  Each connection has one such read, since the
+-- interrupt of a later one can end what an earlier one left.  A read is
+-- begun and not yet waiting for so short a time that few interrupts fall in
+-- it, so there are many connections.
+interruptedReads :: IO TestResult
+interruptedReads = do
+  (arrived, _) <- timed (replicateConcurrently threads (replicateM connectionsEach readAfterInterrupt))
+  pure (assertEqual "reads that did not get their byte" (Just 0) (length . concatMap (filter (/= Just "x")) <$> arrived))
+  where
+    threads = 16
+    connectionsEach = 40
+    readAfterInterrupt =
+      withLoopbackPair $ \reader peer -> do
+        connection <- plainConnectionOver Nothing reader
+        -- Held until the last read has ended, as 'trickledWrite' holds its
+        -- connection.
+        held <- newIORef connection
+        ( do
+            reading <- async (HTTP.connectionRead connection)
+            -- The reading thread runs, until it waits or the scheduler takes
+            -- its turn from it.
+            yield
+            cancel reading
+            SocketBS.sendAll peer "x"
+            timeout (5 * 1000000) (HTTP.connectionRead connection)
+          )
+          `finally` (readIORef held >>= HTTP.connectionClose)
+
+-- | The two ends of a loopback connection.
+withLoopbackPair :: (Socket.Socket -> Socket.Socket -> IO a) -> IO a
+withLoopbackPair action =
+  bracket (loopbackListener 1) Socket.close $ \listener -> do
+    address <- Socket.getSocketName listener
+    bracket (Socket.socket Socket.AF_INET Socket.Stream Socket.defaultProtocol) Socket.close $ \near -> do
+      Socket.connect near address
+      bracket (fst <$> Socket.accept listener) Socket.close (action near)
 
 -- | Read what a client sends until it ends the connection.
 drainSocket :: Socket.Socket -> IO ()
