@@ -1,0 +1,750 @@
+{-# LANGUAGE TupleSections #-}
+
+-- | @nova-nix pc@ on a PC that is a value: a change is stopped before each of
+-- its writes, fails at each of its effects, or meets somebody else's change,
+-- and what the next run leaves is held to what was there.
+module Test.PcRun
+  ( testPcRun,
+  )
+where
+
+import Control.Monad (unless, void, when)
+import Control.Monad.Except (ExceptT, runExceptT, throwError)
+import Control.Monad.State.Strict (State, get, gets, put, runState)
+import Control.Monad.Trans (lift)
+import qualified Data.ByteString as BS
+import Data.Either (fromRight)
+import Data.Foldable (for_)
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Set (Set)
+import qualified Data.Set as Set
+import Data.Text (Text)
+import qualified Data.Text as T
+import Nix.Pc.AnyCase (AnyCase (..))
+import Nix.Pc.Compare (Comparison (..), HandChanges (..), LeftBecause (..), editedPath)
+import Nix.Pc.PathList (PathEdit (..), PathEntry, Variables, addEntry, entryText, hasEntry, recordedEntry, removeEntry, withVariables)
+import Nix.Pc.Plan (About (..), Item (..), Plan (..), Setting (..), noAbout)
+import Nix.Pc.ProfilePath (ProfilePath, foldersAbove, recordedPath)
+import Nix.Pc.Registry (RegistryKey, RegistryPlace, RegistryValue (..), dwordValue, enclosingKeys, expandingValue, pathPlace, placeKey, recordedPlace, textValue, valueText, withText)
+import Nix.Pc.Run (KeptAs (..), Machine (..), Next (..), Outcome (..), applyChange, compareNow, undoChange)
+import Nix.Pc.State (Container (..), ContentHash (..), GenerationMade (..), Held (..), HeldFile (..), KeptName, OriginalFile (..), emptyState, heldItems, itemContainers, nothingHeld)
+import qualified Nix.Pc.State as Pc
+import Nix.Profile.Generation (EpochSeconds (..), GenerationNumber (..))
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, runTest, runTestM)
+import qualified Test.QuickCheck as QC
+
+testPcRun :: IO [Bool]
+testPcRun = do
+  putStrLn "pc run:"
+  sequence
+    [ runTestM "a change stopped before any write is taken back whole" (holds stoppedAnywhere),
+      runTestM "a change in which any effect fails is taken back whole" (holds failingAnywhere),
+      runTestM "removing gives back all that was there, after any plans" (holds removedWhole),
+      runTestM "what somebody else changed after a stop is left to them" (holds meddledAnywhere),
+      runTest "a file changed by hand is left and named, and is kept when it is replaced" $
+        let asked = switchTo LeaveHandChanges (filePlan "3")
+            forced = afterRun changedByHand (switchTo ReplaceHandChanges (filePlan "3"))
+            removed = afterRun forced (removeAll LeaveHandChanges)
+         in assertEqual "refused" (Just (Left [(FileItem file, ChangedByHand)])) (fst (runOn NoTrouble changedByHand asked))
+              `andThen` assertEqual "left" (viewOf changedByHand) (viewOf (afterRun changedByHand asked))
+              `andThen` assertEqual "replaced" (Just (ContentHash "3")) (contentsAt file forced)
+              `andThen` assertEqual "given back" (Just (UsersOwn 0)) (Map.lookup file (worldFiles removed))
+              `andThen` assertEqual "kept" [SomebodyElses 2] (Map.elems (worldKept removed)),
+      runTest "removing leaves a file changed by hand and still holds it" $
+        let removed = afterRun changedByHand (removeAll LeaveHandChanges)
+         in assertEqual "contents" (Just (ContentHash "9")) (contentsAt file removed)
+              `andThen` assertEqual "held" (heldFiles (heldOn changedByHand)) (heldFiles (heldOn removed)),
+      runTest "a kept file goes once its contents are back at its path" $
+        let removed = afterRun (meddled (ReplacesFile file (ContentHash "1")) underPlan) (removeAll LeaveHandChanges)
+         in assertEqual "kept" Map.empty (worldKept removed)
+              `andThen` assertEqual "held" nothingHeld (heldOn removed),
+      runTest "a file edited into the new contents before it was kept stays the user's" $
+        let begun = snd (runOn (StopAfter 1) mine (switchTo LeaveHandChanges (filePlan "2")))
+            recovered = afterRun (meddled (EditsFile file (ContentHash "2")) begun) recover
+         in assertEqual "file" (Just (UsersOwn 0)) (Map.lookup file (worldFiles recovered))
+              `andThen` assertEqual "kept" Map.empty (worldKept recovered)
+              `andThen` assertEqual "under way" Nothing (Pc.statePending (worldRecord recovered)),
+      runTest "a file given back and then written over by somebody else is held no longer" $
+        let returned = lastStop underPlan (removeAll LeaveHandChanges)
+            recovered = afterRun (meddled (ReplacesFile file (ContentHash "2")) returned) recover
+         in assertEqual "returned" (Just (UsersOwn 0)) (Map.lookup file (worldFiles returned))
+              `andThen` assertEqual "file" (Just (SomebodyElses 2)) (Map.lookup file (worldFiles recovered))
+              `andThen` assertEqual "held" nothingHeld (heldOn recovered),
+      runTest "a file that was left in place is still given back after a stopped change" $
+        let inPlace = afterRun mine (switchTo LeaveHandChanges (filePlan "1"))
+            replaced = lastStop inPlace (switchTo LeaveHandChanges (filePlan "2"))
+            recovered = afterRun (meddled (ReplacesFile file (ContentHash "9")) replaced) recover
+            removed = afterRun recovered (removeAll ReplaceHandChanges)
+         in assertEqual "in place" (Just (UsersOwn 0)) (Map.lookup file (worldFiles inPlace))
+              `andThen` assertEqual "left" (Just (ContentHash "9")) (contentsAt file recovered)
+              `andThen` assertEqual "given back" (Just (UsersOwn 0)) (Map.lookup file (worldFiles removed)),
+      runTest "a kept file that was changed since stays kept, though its first contents are back at its path" $
+        let changed = underPlan {worldContents = Map.insert (UsersOwn 0) (ContentHash "7") (worldContents underPlan)}
+            (ended, removed) = runOn NoTrouble (meddled (ReplacesFile file (ContentHash "1")) changed) (removeAll LeaveHandChanges)
+         in assertEqual "kept" [UsersOwn 0] (Map.elems (worldKept removed))
+              `andThen` assertEqual "named" (Just (Right (Changed (worldRecord removed) (Map.keys (worldKept removed))))) ended,
+      runTest "a value or a file made after a stop is the user's alone, unless a later step was made"
+        $ allFailures
+        $ [ assertEqual "value" (if valueIn second stopped == Just (dwordValue 1) then Nothing else Just theirs) (valueIn first (removedAfter (SetsValue first theirs) stopped))
+          | first : second : _ <- [places],
+            stopped <- stoppedRuns (worldOf [] [] allKeys) (switchTo LeaveHandChanges twoValues)
+          ]
+          <> [ assertEqual "file" (if contentsAt other stopped == Just (ContentHash "2") then Nothing else Just (ContentHash "9")) (contentsAt file (removedAfter (ReplacesFile file (ContentHash "9")) stopped))
+             | stopped <- stoppedRuns bare (switchTo LeaveHandChanges twoFiles)
+             ],
+      runTest "a step that cannot be taken back stops none of the others, and the next run takes it back" $
+        let before = worldOf [(file, ContentHash "1")] [] allKeys
+            begun = lastStop before (switchTo LeaveHandChanges (Plan (planSettings twoFiles <> planSettings twoValues)))
+            blocked = begun {worldFiles = Map.delete other (worldFiles begun), worldFolders = Set.insert other (worldFolders begun)}
+            recovered = afterRun (foldl' (flip meddled) blocked [SetsValue place theirs | place <- take 1 places]) recover
+         in assertEqual "the others" (Just (UsersOwn 0)) (Map.lookup file (worldFiles recovered))
+              `andThen` assertEqual "values" (Map.fromList [(place, theirs) | place <- take 1 places]) (registryValues (worldRegistry recovered))
+              `andThen` assertEqual "under way" True (isJust (Pc.statePending (worldRecord recovered)))
+              `andThen` assertEqual "given back" (viewOf before) (viewOf (afterRun recovered {worldFolders = Set.delete other (worldFolders recovered)} (removeAll ReplaceHandChanges))),
+      runTest "an empty folder that a program works in stays, for a later run to remove" $
+        let nested = afterRun bare (switchTo LeaveHandChanges (Plan [FileSetting (recordedPath "d\\e\\a") (ContentHash "1")]))
+            (ended, removed) = runOn NoTrouble nested {worldInUse = Set.singleton (FolderContainer (recordedPath "d\\e"))} (removeAll LeaveHandChanges)
+         in assertEqual "removed" (Just (Right (Changed (worldRecord removed) []))) ended
+              `andThen` assertEqual "held" nothingHeld (heldOn removed)
+              `andThen` assertEqual "folders" (Set.fromList (map recordedPath ["d", "d\\e"])) (worldFolders removed)
+              `andThen` assertEqual "then none" Set.empty (worldFolders (afterRun removed {worldInUse = Set.empty} (removeAll LeaveHandChanges))),
+      runTest "an entry has its variables put in where the PATH is of the type in which Windows does not" $
+        let plain = withPath (textValue "C:\\a;")
+            set = afterRun plain (entriesOf ["%X%\\c"])
+         in assertEqual "written" (Just (textValue "C:\\a;C:\\x\\c;")) (valueIn pathPlace set)
+              `andThen` assertEqual "again" (viewRegistry (viewOf set)) (viewRegistry (viewOf (afterRun set (entriesOf ["%X%\\c"]))))
+              `andThen` assertEqual "given back" (viewOf plain) (viewOf (afterRun set (removeAll LeaveHandChanges)))
+              `andThen` ( case fst (runOn NoTrouble plain (entriesOf ["%Z%\\c"])) of
+                            Just (Left [(EntryItem _, CannotChange why)]) | "REG_SZ" `T.isInfixOf` why -> Pass
+                            ended -> Fail ("not known: " <> T.pack (show ended))
+                        ),
+      runTest "an entry stays nova-nix's when the PATH is written again, and when the plan names its folder otherwise" $
+        let set = afterRun (withPath (expandingValue "C:\\a")) (entriesOf ["%X%\\c"])
+            removed world = valueText =<< valueIn pathPlace (afterRun world (removeAll LeaveHandChanges))
+         in assertEqual "written again" (Just "C:\\a") (removed (meddled WritesPathAgain set))
+              `andThen` assertEqual "in full" (Just "C:\\a;%X%\\c") (valueText =<< valueIn pathPlace (afterRun set (entriesOf ["C:\\x\\c"])))
+              `andThen` assertEqual "then removed" (Just "C:\\a") (removed (afterRun set (entriesOf ["C:\\x\\c"]))),
+      runTest "a folder that a plan names twice, by a variable and in full, is one entry" $
+        let set = afterRun (withPath (expandingValue "C:\\a")) (entriesOf ["%X%\\c", "C:\\x\\c"])
+         in assertEqual "set" (Just "C:\\a;%X%\\c") (valueText =<< valueIn pathPlace set)
+              `andThen` assertEqual "given back" (Just "C:\\a") (valueText =<< valueIn pathPlace (afterRun set (removeAll LeaveHandChanges))),
+      runTest "a PATH in which nothing changes keeps its very bytes" $
+        let unterminated = Just (RegistryValue 1 "a\0")
+            edit = PathEdit [recordedEntry "A"] [recordedEntry "b"]
+         in assertEqual "value" (Just unterminated) (editedPath worldVariables Nothing edit unterminated),
+      runTest "programs are told of the areas that changed, and of no others" $
+        let value place area = ValueSetting place (dwordValue 1) (About Nothing area)
+            told settings = worldTold (afterRun bare (switchTo LeaveHandChanges (Plan settings)))
+         in assertEqual "a file" Set.empty (worldTold underPlan)
+              `andThen` assertEqual "a PATH entry" (Set.singleton "Environment") (told [EntrySetting (recordedEntry "C:\\a")])
+              `andThen` assertEqual "values" [Set.singleton "Area", Set.singleton "Area", Set.fromList ["Area", "Environment"]] [told [value place (Just "Area")] | place <- places]
+              `andThen` assertEqual "no area" [Set.empty, Set.empty, Set.singleton "Environment"] [told [value place Nothing] | place <- places],
+      runTest "a file where a folder has to be is refused before any change" $
+        assertEqual
+          "refused"
+          (Just (Left [(FileItem inside, CannotChange "a file is where the folder would be")]))
+          (fst (runOn NoTrouble mine (switchTo LeaveHandChanges insidePlan))),
+      runTest "a file and a folder of one name take each other's place in two switches" $
+        let ours = afterRun bare (switchTo LeaveHandChanges (filePlan "1"))
+            nested = afterRun bare (switchTo LeaveHandChanges insidePlan)
+            twoSwitches world plan = afterRun (afterRun world (switchTo LeaveHandChanges (Plan []))) (switchTo LeaveHandChanges plan)
+            refused held = "it cannot be there together with " <> held <> ", which nova-nix holds; it takes two switches, the first to a plan with neither"
+         in assertEqual "inside" (Just (Left [(FileItem inside, CannotChange (refused ".gitconfig"))])) (fst (runOn NoTrouble ours (switchTo LeaveHandChanges insidePlan)))
+              `andThen` assertEqual "outside" (Just (Left [(FileItem file, CannotChange (refused ".gitconfig\\a"))])) (fst (runOn NoTrouble nested (switchTo LeaveHandChanges (filePlan "1"))))
+              `andThen` assertEqual "then inside" (Just (ContentHash "1")) (contentsAt inside (twoSwitches ours insidePlan))
+              `andThen` assertEqual "then outside" (Just (ContentHash "1")) (contentsAt file (twoSwitches nested (filePlan "1")))
+    ]
+  where
+    file = recordedPath ".gitconfig"
+    other = recordedPath "other"
+    twoFiles = Plan [FileSetting path (ContentHash "2") | path <- [file, other]]
+    twoValues = Plan [ValueSetting place (dwordValue 1) noAbout | place <- take 2 places]
+    theirs = textValue "theirs"
+    removedAfter meddling stopped = afterRun (meddled meddling stopped) (removeAll ReplaceHandChanges)
+    allKeys = Registry (Set.fromList (concatMap (enclosingKeys . placeKey) (pathPlace : places))) Map.empty
+    withPath value = worldOf [] [] allKeys {registryValues = Map.singleton pathPlace value}
+    entriesOf entries = switchTo LeaveHandChanges (Plan (map (EntrySetting . recordedEntry) entries))
+    inside = recordedPath ".gitconfig\\a"
+    insidePlan = Plan [FileSetting inside (ContentHash "1")]
+    filePlan contents = Plan [FileSetting file (ContentHash contents)]
+    noRegistry = Registry Set.empty Map.empty
+    bare = worldOf [] [] noRegistry
+    mine = worldOf [(file, ContentHash "1")] [] noRegistry
+    underPlan = afterRun mine (switchTo LeaveHandChanges (filePlan "2"))
+    changedByHand = meddled (ReplacesFile file (ContentHash "9")) underPlan
+    heldOn = Pc.stateHeld . worldRecord
+
+-- | A property as a test's result, over enough cases for the rarer meetings
+-- of two changes.
+holds :: QC.Property -> IO TestResult
+holds property = do
+  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False, QC.maxSuccess = cases} property
+  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+  where
+    cases = 400
+
+-- ---------------------------------------------------------------------------
+-- A PC that is a value
+-- ---------------------------------------------------------------------------
+
+-- | A PC.  A file is told from another one with the same contents by who made
+-- it, and has one or two names: its path and the name that keeps it.
+data World = World
+  { worldFiles :: !(Map ProfilePath FileId),
+    worldKept :: !(Map KeptName FileId),
+    worldContents :: !(Map FileId ContentHash),
+    worldFolders :: !(Set ProfilePath),
+    worldRegistry :: !Registry,
+    -- | The registry as it is on the disk.
+    worldFlushed :: !Registry,
+    worldRecord :: !Pc.State,
+    -- | The keys and folders that a program works in.
+    worldInUse :: !(Set Container),
+    -- | The areas that programs were told of.
+    worldTold :: !(Set Text),
+    worldTrouble :: !Trouble
+  }
+  deriving (Show)
+
+-- | A file, by who made it and a number.
+data FileId = UsersOwn !Int | NovaNix !Int | SomebodyElses !Int
+  deriving (Eq, Ord, Show)
+
+data Registry = Registry
+  { registryKeys :: !(Set RegistryKey),
+    registryValues :: !(Map RegistryPlace RegistryValue)
+  }
+  deriving (Eq, Show)
+
+-- | What goes wrong in a run.
+data Trouble
+  = NoTrouble
+  | -- | It is stopped after this many writes.
+    StopAfter !Int
+  | -- | After this many effects, one fails.
+    FailOnceAfter !Int
+  | -- | After this many effects, every one fails.
+    FailAllAfter !Int
+  deriving (Show)
+
+data Stopped = Stopped
+
+-- | A run on such a PC, which leaves it as it is where it is stopped.
+type OnWorld = ExceptT Stopped (State World)
+
+data Access = Reads | Writes
+  deriving (Eq)
+
+-- | One effect, unless the trouble comes first.
+effect :: Access -> (World -> Either Text (a, World)) -> ExceptT Text OnWorld a
+effect access change = do
+  world <- get
+  case worldTrouble world of
+    StopAfter 0 | access == Writes -> lift (throwError Stopped)
+    StopAfter n | access == Writes -> put world {worldTrouble = StopAfter (n - 1)}
+    FailOnceAfter 0 -> put world {worldTrouble = NoTrouble} *> throwError "it fails"
+    FailOnceAfter n -> put world {worldTrouble = FailOnceAfter (n - 1)}
+    FailAllAfter 0 -> throwError "it fails"
+    FailAllAfter n -> put world {worldTrouble = FailAllAfter (n - 1)}
+    _ -> pure ()
+  (result, changed) <- either throwError pure . change =<< get
+  result <$ put changed
+
+reading :: (World -> Either Text a) -> ExceptT Text OnWorld a
+reading look = effect Reads (\world -> (,world) <$> look world)
+
+writing :: (World -> Either Text World) -> ExceptT Text OnWorld ()
+writing change = effect Writes (fmap ((),) . change)
+
+-- | The effects, each refusing what a right run never asks for.
+worldMachine :: Machine OnWorld
+worldMachine =
+  Machine
+    { fileAt = \path -> reading $ \world -> do
+        when (path `Set.member` worldFolders world) (Left "it is a folder")
+        Right (contentsAt path world),
+      placeFile = \contents path -> writing (newFile NovaNix path contents),
+      deleteFile = \path -> writing $ \world ->
+        world {worldFiles = Map.delete path (worldFiles world)} <$ known "no file to delete" path (worldFiles world),
+      keepFile = \path name -> writing $ \world -> do
+        file <- known "no file to keep" path (worldFiles world)
+        when (name `Map.member` worldKept world) (Left "the name keeps a file")
+        Right world {worldKept = Map.insert name file (worldKept world)},
+      contentsUnder = \name -> reading $ \world -> Right ((`Map.lookup` worldContents world) =<< Map.lookup name (worldKept world)),
+      keptFile = \name path -> reading $ \world -> Right $ case Map.lookup name (worldKept world) of
+        Nothing -> KeepsNothing
+        kept
+          | kept == Map.lookup path (worldFiles world) -> KeepsSameFile
+          | otherwise -> KeepsAnother,
+      returnFile = \name path -> writing $ \world -> do
+        file <- known "no file to return" name (worldKept world)
+        when (Map.lookup path (worldFiles world) == Just file) (Left "the file is at its path")
+        inFolders path world
+        Right world {worldFiles = Map.insert path file (worldFiles world), worldKept = Map.delete name (worldKept world)},
+      dropKept = \name -> writing $ \world ->
+        world {worldKept = Map.delete name (worldKept world)} <$ known "no name to drop" name (worldKept world),
+      valueAt = \place -> reading (Right . Map.lookup place . registryValues . worldRegistry),
+      setValue = \place value -> writing $ \world -> do
+        let registry = worldRegistry world
+        unless (placeKey place `Set.member` registryKeys registry) (Left "no key to set a value in")
+        when (isNothing value) (void (known "no value to remove" place (registryValues registry)))
+        Right world {worldRegistry = registry {registryValues = Map.alter (const value) place (registryValues registry)}},
+      variablesNow = pure worldVariables,
+      flushRegistry = writing $ \world -> Right world {worldFlushed = worldRegistry world},
+      containerThere = \container -> reading $ \world -> case container of
+        FolderContainer path | path `Map.member` worldFiles world -> Left "a file is where the folder would be"
+        _ -> Right (isThere container world),
+      makeContainer = \container -> writing $ \world -> do
+        when (isThere container world) (Left "it is there already")
+        unless (all (`isThere` world) (outside container)) (Left "nothing to make it in")
+        Right (withContainers (Set.insert container) world),
+      removeIfEmpty = \container -> writing $ \world -> do
+        let full = container `Set.member` occupied world
+        when (not full && container `Set.member` worldInUse world) (Left "a program works in it")
+        Right (if full then world else withContainers (Set.delete container) world),
+      writeState = \state -> writing $ \world -> Right world {worldRecord = state},
+      announce = \areas -> void . runExceptT . writing $ \world -> Right world {worldTold = worldTold world <> areas}
+    }
+
+-- | The variables that are set on such a PC.
+worldVariables :: Variables
+worldVariables = Map.singleton (AnyCase "X") "C:\\x"
+
+known :: (Ord key) => Text -> key -> Map key value -> Either Text value
+known refusal key = maybe (Left refusal) Right . Map.lookup key
+
+contentsAt :: ProfilePath -> World -> Maybe ContentHash
+contentsAt path world = (`Map.lookup` worldContents world) =<< Map.lookup path (worldFiles world)
+
+inFolders :: ProfilePath -> World -> Either Text ()
+inFolders path world = do
+  when (path `Set.member` worldFolders world) (Left "a folder is where the file would be")
+  unless (all (`Set.member` worldFolders world) (foldersAbove path)) (Left "no folder to put a file in")
+
+-- | Put a new file at a path.
+newFile :: (Int -> FileId) -> ProfilePath -> ContentHash -> World -> Either Text World
+newFile maker path contents world = do
+  inFolders path world
+  let file = maker (Map.size (worldContents world))
+  Right world {worldFiles = Map.insert path file (worldFiles world), worldContents = Map.insert file contents (worldContents world)}
+
+containers :: World -> Set Container
+containers world = Set.map FolderContainer (worldFolders world) <> Set.map KeyContainer (registryKeys (worldRegistry world))
+
+isThere :: Container -> World -> Bool
+isThere container = Set.member container . containers
+
+-- | What a key or folder is in, the outermost first.
+outside :: Container -> [Container]
+outside container = case container of
+  FolderContainer path -> map FolderContainer (foldersAbove path)
+  KeyContainer key -> map KeyContainer (filter (/= key) (enclosingKeys key))
+
+-- | The keys and folders that have something in them.
+occupied :: World -> Set Container
+occupied world = foldMap (Set.fromList . outside) (containers world) <> foldMap (Set.fromList . itemContainers) items
+  where
+    items = map FileItem (Map.keys (worldFiles world)) <> map ValueItem (Map.keys (registryValues (worldRegistry world)))
+
+withContainers :: (Set Container -> Set Container) -> World -> World
+withContainers change world =
+  world
+    { worldFolders = Set.fromList [path | FolderContainer path <- after],
+      worldRegistry = (worldRegistry world) {registryKeys = Set.fromList [key | KeyContainer key <- after]}
+    }
+  where
+    after = Set.toList (change (containers world))
+
+-- ---------------------------------------------------------------------------
+-- Runs
+-- ---------------------------------------------------------------------------
+
+-- | What a run came to: 'Nothing' where it was stopped.
+runOn :: Trouble -> World -> OnWorld a -> (Maybe a, World)
+runOn trouble world action = case runState (runExceptT action) world {worldTrouble = trouble} of
+  (result, after) -> (either (\Stopped -> Nothing) Just result, after {worldTrouble = NoTrouble})
+
+afterRun :: World -> OnWorld a -> World
+afterRun world = snd . runOn NoTrouble world
+
+-- | What a run leaves where it is stopped before each of its writes.
+stoppedRuns :: World -> OnWorld a -> [World]
+stoppedRuns world action = map snd (takeWhile (isNothing . fst) [runOn (StopAfter n) world action | n <- [0 ..]])
+
+-- | What a run leaves where it is stopped before the write that says its change
+-- is made.
+lastStop :: World -> OnWorld a -> World
+lastStop world = foldl' (\_ stopped -> stopped) world . filter (isJust . Pc.statePending . worldRecord) . stoppedRuns world
+
+-- | Take back what a stopped run left, as every run does first.
+recover :: OnWorld ()
+recover = do
+  state <- gets worldRecord
+  for_ (Pc.statePending state) (undoChange worldMachine state)
+
+-- | Why a run changed nothing, or what became of the change.
+type Ended = Either [(Item, LeftBecause)] Outcome
+
+switchTo :: HandChanges -> Plan ContentHash -> OnWorld Ended
+switchTo hand plan = do
+  recover
+  state <- gets worldRecord
+  comparison <- compareNow worldMachine hand state plan
+  let number = GenerationNumber (Pc.stateRun state + 1)
+      made = Pc.stateGenerations state <> [GenerationMade number (EpochSeconds 0)]
+  if null (comparedLeft comparison)
+    then Right <$> applyChange worldMachine state (Next comparison (Just number) made)
+    else pure (Left (comparedLeft comparison))
+
+-- | Give back all that is held, but for what somebody else changed.
+removeAll :: HandChanges -> OnWorld Ended
+removeAll hand = do
+  recover
+  state <- gets worldRecord
+  comparison <- compareNow worldMachine hand state (Plan [])
+  Right <$> applyChange worldMachine state (Next comparison Nothing [])
+
+-- ---------------------------------------------------------------------------
+-- What a run is held to
+-- ---------------------------------------------------------------------------
+
+-- | A PC as its user finds it, and what nova-nix records of it.  A file that
+-- nova-nix wrote again is the same one.
+data View = View
+  { viewFiles :: !(Map ProfilePath (Maybe FileId, ContentHash)),
+    viewKept :: !(Map KeptName FileId),
+    viewFolders :: !(Set ProfilePath),
+    viewRegistry :: !Registry,
+    viewRecord :: !Pc.State
+  }
+  deriving (Eq, Show)
+
+viewOf :: World -> View
+viewOf world =
+  View
+    { viewFiles = Map.mapMaybe (\file -> (,) (usersOwn file) <$> Map.lookup file (worldContents world)) (worldFiles world),
+      viewKept = worldKept world,
+      viewFolders = worldFolders world,
+      viewRegistry = worldRegistry world,
+      viewRecord = (worldRecord world) {Pc.stateRun = 0}
+    }
+  where
+    usersOwn file = case file of
+      NovaNix _ -> Nothing
+      _ -> Just file
+
+-- | All of a view but an item, the keys and folders it is in, and the record.
+besides :: Item -> View -> (Map ProfilePath (Maybe FileId, ContentHash), Set ProfilePath, Registry)
+besides item view = case item of
+  FileItem path -> (Map.delete path (viewFiles view), viewFolders view `Set.difference` Set.fromList (foldersAbove path), registry)
+  ValueItem place -> (viewFiles view, viewFolders view, without place)
+  EntryItem _ -> (viewFiles view, viewFolders view, without pathPlace)
+  where
+    registry = viewRegistry view
+    without place =
+      Registry
+        (registryKeys registry `Set.difference` Set.fromList (enclosingKeys (placeKey place)))
+        (Map.delete place (registryValues registry))
+
+valueIn :: RegistryPlace -> World -> Maybe RegistryValue
+valueIn place = Map.lookup place . registryValues . worldRegistry
+
+pathTextOf :: World -> Text
+pathTextOf world = fromMaybe "" (valueText =<< valueIn pathPlace world)
+
+-- | Whether a PC has what a plan asks for.
+follows :: Plan ContentHash -> World -> Bool
+follows plan world = all has (planSettings plan)
+  where
+    has setting = case setting of
+      FileSetting path contents -> contentsAt path world == Just contents
+      ValueSetting place value _ -> valueIn place world == Just value
+      EntrySetting entry -> hasEntry worldVariables entry (pathTextOf world)
+
+-- | A PC without the empty keys and folders that its record still has for a
+-- later run to remove.
+tidied :: World -> World
+tidied world = foldl' without world {worldRecord = state {Pc.stateMade = Pc.stateMade state `Set.difference` waiting}} (Set.toDescList waiting)
+  where
+    state = worldRecord world
+    waiting = Pc.stateMade state `Set.difference` Set.fromList (concatMap itemContainers (heldItems (Pc.stateHeld state)))
+    without left container
+      | container `Set.member` occupied left = left
+      | otherwise = withContainers (Set.delete container) left
+
+-- | The names that keep a file nothing records.
+unrecorded :: World -> Set KeptName
+unrecorded world = Map.keysSet (worldKept world) `Set.difference` Set.fromList recorded
+  where
+    recorded = [name | HeldFile (OriginalKept name _) _ <- Map.elems (heldFiles (Pc.stateHeld (worldRecord world)))]
+
+-- ---------------------------------------------------------------------------
+-- Properties
+-- ---------------------------------------------------------------------------
+
+-- | A PC that a plan is in force on, and the next plan.
+genUnderPlan :: QC.Gen (World, Plan ContentHash)
+genUnderPlan = do
+  world <- genWorld
+  first <- genPlan
+  (,) (afterRun world (switchTo LeaveHandChanges first)) <$> genPlan
+
+-- | A change that is stopped before one of its writes is taken back whole by
+-- the next run, whether or not the registry lost what was not flushed, and
+-- also where that run is itself stopped before one of its writes, or one of
+-- its effects fails.  The last stop is as programs are told, and by then the
+-- change is made.
+stoppedAnywhere :: QC.Property
+stoppedAnywhere = QC.forAll genUnderPlan $ \(old, plan) -> QC.forAll (QC.chooseInt (0, mostEffects)) $ \n ->
+  let done = afterRun old (switchTo LeaveHandChanges plan)
+      leads world stopped =
+        (viewOf (tidied (afterRun (snd (runOn (FailOnceAfter n) stopped recover)) recover)) QC.=== viewOf world)
+          : [ viewOf (afterRun left recover) QC.=== viewOf world
+            | begun <- [stopped, poweredOff stopped],
+              left <- begun : stoppedRuns begun recover
+            ]
+   in QC.conjoin $ case reverse (stoppedRuns old (switchTo LeaveHandChanges plan)) of
+        [] -> [viewOf done QC.=== viewOf old]
+        telling : earlier -> leads done telling <> concatMap (leads old) earlier
+
+-- | A PC that lost what the registry had not flushed.
+poweredOff :: World -> World
+poweredOff world = world {worldRegistry = worldFlushed world}
+
+-- | Where an effect fails, the PC is as it was, or the change was done.  Where
+-- every later effect fails too, the next run takes the change back.
+failingAnywhere :: QC.Property
+failingAnywhere = QC.forAll genUnderPlan $ \(old, plan) -> QC.forAll (QC.chooseInt (0, mostEffects)) $ \n ->
+  let new = afterRun old (switchTo LeaveHandChanges plan)
+      switched ended = case ended of
+        Just (Right Changed {}) -> new
+        _ -> old
+      (once, afterOnce) = runOn (FailOnceAfter n) old (switchTo LeaveHandChanges plan)
+      (always, afterAll) = runOn (FailAllAfter n) old (switchTo LeaveHandChanges plan)
+   in viewOf (tidied afterOnce)
+        QC.=== viewOf (switched once)
+        QC..&&. viewOf (tidied (afterRun afterAll recover))
+          QC.=== viewOf (switched always)
+
+-- | As many effects as a run on the largest of these plans has, and a few
+-- more.
+mostEffects :: Int
+mostEffects = 70
+
+-- | Whatever plans were in force, one after another, removing gives back every
+-- file, value, type and byte that was there, and a plan in force has nothing
+-- left to change.
+removedWhole :: QC.Property
+removedWhole = QC.forAll genWorld $ \world -> QC.forAll (QC.resize 4 (QC.listOf genPlan)) $ \plans ->
+  let steps = scanl switched (world, QC.property True) plans
+      switched (before, _) plan = case runOn NoTrouble before (switchTo LeaveHandChanges plan) of
+        (Just (Right Changed {}), after) -> (after, inForce plan after)
+        (ended, after) -> (after, QC.counterexample (show ended) (viewOf after QC.=== viewOf before))
+      inForce plan after =
+        QC.counterexample (show (viewOf after)) (follows plan after)
+          QC..&&. fmap comparedSteps (fst (runOn NoTrouble after (compared plan)))
+            QC.=== Just []
+      compared plan = do
+        state <- gets worldRecord
+        compareNow worldMachine LeaveHandChanges state plan
+   in QC.conjoin (map snd steps)
+        QC..&&. viewOf (afterRun (foldl' (\_ (after, _) -> after) world steps) (removeAll LeaveHandChanges))
+          QC.=== viewOf world
+
+-- | What somebody else does to one item.
+data Meddling
+  = EditsFile !ProfilePath !ContentHash
+  | ReplacesFile !ProfilePath !ContentHash
+  | DeletesFile !ProfilePath
+  | SetsValue !RegistryPlace !RegistryValue
+  | DeletesValue !RegistryPlace
+  | AddsEntry !PathEntry
+  | TakesOutEntry !PathEntry
+  | -- | As .NET does it: as a @REG_SZ@, with the values of its variables.
+    WritesPathAgain
+  deriving (Show)
+
+meddledItem :: Meddling -> Item
+meddledItem meddling = case meddling of
+  EditsFile path _ -> FileItem path
+  ReplacesFile path _ -> FileItem path
+  DeletesFile path -> FileItem path
+  SetsValue place _ -> ValueItem place
+  DeletesValue place -> ValueItem place
+  AddsEntry entry -> EntryItem entry
+  TakesOutEntry entry -> EntryItem entry
+  WritesPathAgain -> ValueItem pathPlace
+
+-- | A PC after somebody else's change, where there is something to change.
+-- They write a @PATH@ with no NUL at its end, as nova-nix never does, so that
+-- the bytes say who wrote it last.
+meddled :: Meddling -> World -> World
+meddled meddling world = case meddling of
+  EditsFile path contents -> case Map.lookup path (worldFiles world) of
+    Just file -> world {worldContents = Map.insert file contents (worldContents world)}
+    Nothing -> world
+  ReplacesFile path contents -> fromRight world (newFile SomebodyElses path contents world)
+  DeletesFile path -> world {worldFiles = Map.delete path (worldFiles world)}
+  SetsValue place value -> withValue place value
+  DeletesValue place -> world {worldRegistry = registry {registryValues = Map.delete place (registryValues registry)}}
+  AddsEntry entry -> withPath id (addEntry entry)
+  TakesOutEntry entry -> withPath id (removeEntry worldVariables entry)
+  WritesPathAgain -> withPath (const (textValue "")) (entryText . withVariables worldVariables . recordedEntry)
+  where
+    withPath typed change = case valueIn pathPlace world of
+      Just now | Just text <- valueText now -> withValue pathPlace (unterminated (withText (change text) (typed now)))
+      _ -> world
+    withValue place value
+      | placeKey place `Set.member` registryKeys registry = world {worldRegistry = registry {registryValues = Map.insert place value (registryValues registry)}}
+      | otherwise = world
+    registry = worldRegistry world
+    unterminated value = value {valueBytes = BS.dropEnd nulBytes (valueBytes value)}
+    nulBytes = 2
+
+-- | What somebody else changes after a run was stopped stays as they left it.
+-- The rest is taken back, or stays where no change is under way: before the
+-- record of one, and after the record that says it is made.  No file of the
+-- user's is lost or kept under a name that nothing records, and what was there
+-- first is still given back.
+meddledAnywhere :: QC.Property
+meddledAnywhere = QC.forAll genUnderPlan $ \(old, plan) -> QC.forAll genMeddling $ \meddling ->
+  let new = afterRun old (switchTo LeaveHandChanges plan)
+      rest = besides (meddledItem meddling) . viewOf
+      removed world = afterRun world (removeAll ReplaceHandChanges)
+      current = Pc.stateCurrent . worldRecord
+      check stopped =
+        let world = meddled meddling stopped
+            recovered = afterRun world recover
+            (before, after)
+              | isJust (Pc.statePending (worldRecord stopped)) = (old, new)
+              | current stopped == current new = (new, new)
+              | otherwise = (old, old)
+         in QC.counterexample (show (viewOf world) <> "\n" <> show (viewOf recovered)) $
+              QC.conjoin
+                [ QC.counterexample "the rest" (rest recovered QC.=== rest before),
+                  QC.counterexample "what was there first" (rest (removed recovered) QC.=== rest (removed old)),
+                  QC.counterexample "the item" (staysChanged meddling (before, after) world recovered),
+                  QC.counterexample "a name nothing records" (unrecorded recovered QC.=== Set.empty),
+                  QC.counterexample "a file is lost" (usersFiles world QC.=== usersFiles recovered),
+                  QC.counterexample "a change is under way" (isNothing (Pc.statePending (worldRecord recovered)))
+                ]
+   in QC.conjoin (map check (stoppedRuns old (switchTo LeaveHandChanges plan)))
+
+-- | The user's first files that a name still leads to.
+usersFiles :: World -> Set FileId
+usersFiles world = Set.fromList [file | file@(UsersOwn _) <- Map.elems (worldFiles world) <> Map.elems (worldKept world)]
+
+-- | Whether an item is as somebody else left it, unless that is also a state
+-- of it before or after the change, given the PC in both, as they left it and
+-- as it is.
+staysChanged :: Meddling -> (World, World) -> World -> World -> Bool
+staysChanged meddling (old, new) left now = case meddledItem meddling of
+  FileItem path -> stays (contentsAt path)
+  ValueItem place | place /= pathPlace -> stays (valueIn place)
+  -- A PATH that already has the entries it is to have keeps its very bytes,
+  -- and every other one keeps its type.
+  _ ->
+    foldersOf now == wanted
+      && (foldersOf left /= wanted || valueIn pathPlace now == valueIn pathPlace left)
+      && and ((==) <$> typeIn now <*> typeIn left)
+  where
+    -- An entry that somebody took out stays out, unless the change took it out
+    -- as well.
+    wanted = case meddling of
+      AddsEntry entry | folder entry `Set.member` foldersOf left -> Set.insert (folder entry) (foldersOf old)
+      TakesOutEntry entry | folder entry `Set.notMember` foldersOf left, folder entry `Set.member` foldersOf new -> Set.delete (folder entry) (foldersOf old)
+      _ -> foldersOf old
+    stays :: (Eq a) => (World -> a) -> Bool
+    stays look = look now == look left || look left `elem` [look old, look new]
+    typeIn = fmap valueType . valueIn pathPlace
+    folder = withVariables worldVariables
+    foldersOf = Set.fromList . map (folder . recordedEntry) . filter (not . T.null) . T.splitOn ";" . pathTextOf
+
+-- ---------------------------------------------------------------------------
+-- PCs, plans and changes
+-- ---------------------------------------------------------------------------
+
+genWorld :: QC.Gen World
+genWorld = do
+  paths <- genPaths
+  contents <- traverse (const genContents) paths
+  folders <- if recordedPath "d" `elem` paths then pure [] else QC.sublistOf (map recordedPath ["d", "d\\e", "f"])
+  values <- QC.sublistOf places >>= traverse (\place -> (,) place <$> genValue)
+  path <- QC.oneof [pure Nothing, Just <$> genPathValue]
+  keys <- QC.sublistOf (map placeKey (pathPlace : places))
+  let set = Map.fromList (values <> [(pathPlace, value) | Just value <- [path]])
+      registry = Registry (Set.fromList (concatMap enclosingKeys (keys <> map placeKey (Map.keys set)))) set
+  pure (worldOf (zip paths contents) folders registry)
+
+-- | A PC with these files, folders and values, on which nova-nix holds
+-- nothing.
+worldOf :: [(ProfilePath, ContentHash)] -> [ProfilePath] -> Registry -> World
+worldOf files folders registry =
+  World
+    { worldFiles = Map.fromList [(path, file) | (file, (path, _)) <- numbered],
+      worldKept = Map.empty,
+      worldContents = Map.fromList [(file, contents) | (file, (_, contents)) <- numbered],
+      worldFolders = Set.fromList (concatMap (foldersAbove . fst) files <> concatMap (\folder -> folder : foldersAbove folder) folders),
+      worldRegistry = registry,
+      worldFlushed = registry,
+      worldRecord = emptyState,
+      worldInUse = Set.empty,
+      worldTold = Set.empty,
+      worldTrouble = NoTrouble
+    }
+  where
+    numbered = zip (map UsersOwn [0 ..]) files
+
+genPlan :: QC.Gen (Plan ContentHash)
+genPlan = do
+  files <- genPaths >>= traverse (\path -> FileSetting path <$> genContents)
+  values <- QC.sublistOf places >>= traverse (\place -> (\value -> ValueSetting place value noAbout) <$> genValue)
+  entries <- QC.sublistOf (map recordedEntry ["C:\\a", "%X%\\c", "C:\\x\\c", "E:\\e"]) >>= QC.shuffle
+  Plan <$> QC.shuffle (files <> values <> map EntrySetting entries)
+
+genMeddling :: QC.Gen Meddling
+genMeddling =
+  QC.oneof
+    [ EditsFile <$> genPath <*> genOthers,
+      ReplacesFile <$> genPath <*> genOthers,
+      DeletesFile <$> genPath,
+      SetsValue <$> QC.elements places <*> QC.oneof [genValue, pure (textValue "somebody else's")],
+      DeletesValue <$> QC.elements places,
+      pure (AddsEntry (recordedEntry "Z:\\z")),
+      TakesOutEntry . recordedEntry <$> QC.elements ["C:\\a", "%X%\\c", "D:\\d", "E:\\e"],
+      pure WritesPathAgain
+    ]
+  where
+    genPath = QC.elements manyPaths
+    genOthers = QC.oneof [genContents, pure (ContentHash "somebody else's")]
+
+-- | Paths of files none of which is inside another: at times one is where the
+-- others have a folder.
+genPaths :: QC.Gen [ProfilePath]
+genPaths = QC.frequency [(8, QC.sublistOf manyPaths), (1, pure [recordedPath "d"])]
+
+manyPaths :: [ProfilePath]
+manyPaths = map recordedPath ["a", "d\\b", "d\\e\\c"]
+
+places :: [RegistryPlace]
+places = mapMaybe (uncurry recordedPlace) [("HKCU\\Software\\A", "x"), ("HKCU\\Software\\A\\B", ""), ("HKCU\\Environment", "EDITOR")]
+
+genContents :: QC.Gen ContentHash
+genContents = ContentHash <$> QC.elements ["1", "2", "3"]
+
+genValue :: QC.Gen RegistryValue
+genValue = QC.elements [textValue "1", expandingValue "1", dwordValue 1, RegistryValue 1 "odd"]
+
+-- | A @PATH@ of either type, with or without a NUL at its end, and at times a
+-- value that is none.
+genPathValue :: QC.Gen RegistryValue
+genPathValue = do
+  text <- T.intercalate ";" <$> QC.resize 4 (QC.listOf (QC.elements ["", "C:\\a", "c:\\A\\", "%X%\\c", "C:\\x\\c", "D:\\d"]))
+  QC.frequency
+    [ (4, pure (expandingValue text)),
+      (4, pure (textValue text)),
+      (1, pure (RegistryValue 2 "D\0:\0\\\0d\0")),
+      (1, pure (dwordValue 1))
+    ]

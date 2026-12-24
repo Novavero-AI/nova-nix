@@ -232,11 +232,13 @@ library
     Nix.Init.Recipe
     Nix.Init.Rust
     Nix.Pc.AnyCase
+    Nix.Pc.Compare
     Nix.Pc.PathList
     Nix.Pc.Plan
     Nix.Pc.ProfilePath
     Nix.Pc.Record
     Nix.Pc.Registry
+    Nix.Pc.Run
     Nix.Pc.State
     Nix.Http
     Nix.Http.Manager
@@ -658,6 +660,7 @@ test-suite nova-nix-test
     Test.Optimise
     Test.Parser
     Test.Pc
+    Test.PcRun
     Test.Process
     Test.Proxy
     Test.Push
