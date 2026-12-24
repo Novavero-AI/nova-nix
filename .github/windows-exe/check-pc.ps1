@@ -6,10 +6,11 @@
   Runs the commands as a user does, on the profile folder and the registry of
   the account that runs the script, so it is for a machine that is thrown
   away.  The settings are one of each kind: a file in the place of one that is
-  there, a file in a folder that is not, a variable, an entry of the Path and a
-  registry value in a key that is not there.  Once they are removed, the
-  account has to be as it was: the file with its times and its access list, and
-  the Path with its bytes and its type.
+  there, a file in a folder that is not, a variable, an entry of the Path, a
+  registry value in a key that is not there, and the numbers the mouse moves
+  by, which have to be in force at once.  Once they are removed, the account
+  has to be as it was: the file with its times and its access list, and the
+  Path with its bytes and its type.
 
 .PARAMETER Exe
   The nova-nix to check.
@@ -34,6 +35,19 @@ $key = 'HKCU:\Software\nova-nix-check'
 $entry = 'C:\nova-nix-check'
 $work = Join-Path ([IO.Path]::GetTempPath()) 'nova-nix-check-pc'
 
+Add-Type -Namespace NovaNixCheck -Name User32 -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true)]
+public static extern bool SystemParametersInfoW(uint action, uint size, int[] values, uint flags);
+'@
+
+# The thresholds and the speed that the session's mouse moves by.
+function Get-Mouse {
+  $spiGetMouse = 3
+  $values = [int[]]::new(3)
+  if (-not [NovaNixCheck.User32]::SystemParametersInfoW($spiGetMouse, 0, $values, 0)) { throw 'SPI_GETMOUSE failed' }
+  "$values"
+}
+
 function Get-UserPath {
   $environment = Get-Item -LiteralPath 'HKCU:\Environment'
   if ($environment.GetValueNames() -notcontains 'Path') { return 'none' }
@@ -49,6 +63,7 @@ function Get-Settings {
     "variables: $((Get-Item -LiteralPath 'HKCU:\Environment').GetValueNames() | Sort-Object)"
     "Path: $(Get-UserPath)"
     "key: $(Test-Path -LiteralPath $key)"
+    "mouse: $(Get-Mouse)"
   ) -join "`n"
 }
 
@@ -85,12 +100,15 @@ try {
     { kind = "variable"; name = "NOVA_NIX_CHECK"; value = "%USERPROFILE%\\x"; expand = true; }
     { kind = "pathEntry"; entry = "C:\\nova-nix-check"; }
     { kind = "registry"; key = "HKCU\\Software\\nova-nix-check\\Inner"; name = "Setting"; type = "dword"; value = 1; }
+    { kind = "registry"; key = "HKCU\\Control Panel\\Mouse"; name = "MouseThreshold1"; type = "string"; value = "0"; }
+    { kind = "registry"; key = "HKCU\\Control Panel\\Mouse"; name = "MouseThreshold2"; type = "string"; value = "0"; }
+    { kind = "registry"; key = "HKCU\\Control Panel\\Mouse"; name = "MouseSpeed"; type = "string"; value = "0"; }
   ];
 }
 '@)
   $before = Get-Settings
 
-  Assert-Pc 0 @('plan', $plan) @('5 changes; nothing was changed')
+  Assert-Pc 0 @('plan', $plan) @('8 changes; nothing was changed')
   Assert-Pc 0 @('history') @('there is no generation yet')
   Assert-Equal 'after a plan' $before (Get-Settings)
   Assert-Equal 'a record after a plan' $false (Test-Path -LiteralPath $record)
@@ -120,6 +138,7 @@ try {
   Assert-Equal 'the variable' (Join-Path $userFolder 'x') ([Environment]::GetEnvironmentVariable('NOVA_NIX_CHECK', 'User'))
   Assert-Equal 'the entry' $entry (@([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ })[-1])
   Assert-Equal 'the value' 1 (Get-ItemPropertyValue -LiteralPath "$key\Inner" -Name 'Setting')
+  Assert-Equal 'the mouse' '0 0 0' (Get-Mouse)
 
   Assert-Pc 0 @('switch', $plan) @('nothing to change; generation 1 is current')
 
@@ -131,7 +150,7 @@ try {
   Assert-Pc 0 @('rollback') @('generation 1 is current')
   Assert-Pc 0 @('history') @('1  ', '2  ', '  current')
 
-  Assert-Pc 0 @('remove') @('given back: 5 of 5 settings')
+  Assert-Pc 0 @('remove') @('given back: 8 of 8 settings')
   Assert-Equal 'after the removal' $before (Get-Settings)
 } finally {
   Remove-Item -LiteralPath $work, $record, $theirs -Recurse -Force -ErrorAction SilentlyContinue

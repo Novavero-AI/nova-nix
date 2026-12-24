@@ -66,10 +66,10 @@ import Nix.Pc.AnyCase (AnyCase (..))
 import Nix.Pc.Plan (Plan)
 import Nix.Pc.ProfilePath (ProfilePath, pathNames)
 import Nix.Pc.Record (planJson, readRecordedPlan, readState, stateJson)
-import Nix.Pc.Registry (keyPath, placeKey, placeName)
+import Nix.Pc.Registry (keyPath, mouseArea, mouseMotion, placeKey, placeName)
 import Nix.Pc.Run (KeptAs (..), Machine (..), Purpose (..))
 import Nix.Pc.State (Container (..), ContentHash (..), KeptName (..), State, emptyState)
-import Nix.Pc.Win32 (flushUserRegistry, keyThere, makeKey, readValue, removeEmptyKey, removeValue, tellSettingsChanged, writeValue)
+import Nix.Pc.Win32 (flushUserRegistry, keyThere, makeKey, readValue, removeEmptyKey, removeValue, setMouse, tellSettingsChanged, writeValue)
 import Nix.Profile.Generation (GenerationNumber (..))
 import Nix.Store.Access (errorFileNotFound, errorPathNotFound)
 import Nix.Store.Node (Node (..), NodeFailure, NodeInfo (..), accessDelete, accessListDirectory, accessReadAttributes, accessReadData, accessSynchronize, accessWriteAttributes, accessWriteData, deleteNode, failNode, linkNode, nodeBytes, nodeChildren, nodeIdentity, nodeInfo, tryReplaceNode, withCreatedDirectory, withDurableEntry, withNewDurableFile, withNodeAtAs, writeNodeBytes)
@@ -179,7 +179,7 @@ pcMachine pc =
       returnFile = \kept path ->
         found =<< atKept kept deleteAccess (\_ file -> inFolderOf pc path (\folder name -> effect (tryReplaceNode name file folder name >>= orFail name))),
       dropKept = \kept -> found =<< atKept kept deleteAccess delete,
-      valueAt = \place -> effect (readValue (keyAt (placeKey place)) (nameAt place)),
+      valueAt = effect . valueOf,
       setValue = \place -> effect . maybe (removeValue (keyAt (placeKey place)) (nameAt place)) (writeValue (keyAt (placeKey place)) (nameAt place)),
       variablesNow = Map.fromList . map (bimap (AnyCase . T.pack) T.pack) <$> getEnvironment,
       flushRegistry = effect flushUserRegistry,
@@ -194,11 +194,14 @@ pcMachine pc =
         KeyContainer key -> effect (removeEmptyKey (keyAt key))
         FolderContainer path -> void (withFolderOf pc path (\folder name -> onEntry folder name removeAccess deleteEmpty)),
       writeState = effect . writeRecord pc,
-      announce = traverse_ (tellSettingsChanged . T.unpack)
+      announce = traverse_ $ \area -> do
+        when (area == mouseArea) (mouseMotion valueOf >>= setMouse)
+        tellSettingsChanged (T.unpack area)
     }
   where
     keyAt key = T.unpack (keyPrefix (pcPlaces pc) <> keyPath key)
     nameAt = T.unpack . anyCaseText . placeName
+    valueOf place = readValue (keyAt (placeKey place)) (nameAt place)
     keptName (KeptName name) = T.unpack name
     originals = ownFolder pc originalsName
     atKept kept = onOwn originals (keptName kept)

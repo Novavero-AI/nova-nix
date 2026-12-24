@@ -9,6 +9,7 @@ where
 
 import qualified Data.ByteString as BS
 import Data.Containers.ListUtils (nubOrd)
+import Data.Functor.Identity (Identity (..))
 import qualified Data.Map.Strict as Map
 import Data.Maybe (mapMaybe)
 import qualified Data.Set as Set
@@ -24,7 +25,7 @@ import Nix.Pc.PathList (PathEdit (..), PathEntry, Variables, addEntry, applyEdit
 import Nix.Pc.Plan (About (..), FileSource (..), Item (..), Plan (..), Setting (..), noAbout, readPlan)
 import Nix.Pc.ProfilePath (ProfilePath, profilePath, recordedPath)
 import Nix.Pc.Record (planJson, readRecordedPlan, readState, stateJson)
-import Nix.Pc.Registry (RegistryPlace, RegistryValue (..), dwordValue, expandingValue, placeKey, qwordValue, recordedKey, recordedPlace, registryPlace, shownValue, textValue, textsValue, valueText, variablePlace)
+import Nix.Pc.Registry (RegistryPlace, RegistryValue (..), dwordValue, expandingValue, mouseMotion, placeKey, placeName, qwordValue, recordedKey, recordedPlace, registryPlace, shownValue, textValue, textsValue, valueText, variablePlace)
 import Nix.Pc.State (Container (..), ContentHash (..), FileState (..), GenerationMade (..), Held (..), HeldFile (..), HeldPath (..), HeldValue (..), KeptName (..), OriginalEntry (..), OriginalFile (..), Pending (..), State (..), Step (..), emptyState, itemContainers)
 import Nix.Profile.Generation (EpochSeconds (..), GenerationNumber (..))
 import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertRight, runTest, runTestM)
@@ -170,6 +171,15 @@ testPcPlan = do
           `andThen` assertEqual "half a unit" Nothing (valueText (RegistryValue 1 "a"))
           `andThen` assertEqual "half a pair" Nothing (valueText (RegistryValue 1 (BS.pack [0, 0xD8])))
           `andThen` assertEqual "a NUL inside" Nothing (valueText (RegistryValue 1 "a\0\0\0b\0")),
+      runTest "the mouse moves by the numbers that are written as text, and else by a new account's" $
+        allFailures
+          [ assertEqual (T.pack (show written)) motion (runIdentity (mouseMotion (Identity . (`lookup` written) . anyCaseText . placeName)))
+          | (motion, written) <-
+              [ ((6, 10, 1), []),
+                ((0, 0, 0), [("MouseThreshold1", textValue "0"), ("MouseThreshold2", textValue "0"), ("MouseSpeed", textValue "0")]),
+                ((5, 10, 1), [("MouseThreshold1", textValue "5"), ("MouseThreshold2", dwordValue 0), ("MouseSpeed", textValue "4294967296")])
+              ]
+          ],
       runTest "a place that is not the plan's to set is refused, with whose it is" $
         allFailures
           [ refusedFor [registryAt "HKLM\\Software\\Example"] ["HKLM", "signed-in user"],
