@@ -579,8 +579,8 @@ stoppingService :: Text
 stoppingService = "stopping the service " <> serviceName
 
 -- | Install the service, given the path of the nova-nix executable it runs,
--- the directory of the store it serves, how many build accounts to make in
--- each pool and where the system configuration is where the machine has one
+-- the directory of the store it serves, the count of build accounts asked for
+-- in each pool and where the system configuration is where the machine has one
 -- (the module header says what that does), or why it was refused.  The store's
 -- path is spelled as its volume spells it once the process is known to be
 -- elevated, since the names of the directories of a path that is closed to
