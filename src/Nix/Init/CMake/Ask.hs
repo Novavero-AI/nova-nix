@@ -17,7 +17,7 @@ where
 
 import Data.Char (isAlphaNum, isAscii)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isNothing, mapMaybe)
+import Data.Maybe (isJust, isNothing, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -46,22 +46,39 @@ data Found = Found | NotFound
 asksOf :: LibraryNames -> Facts -> [Ask]
 asksOf names facts = concatMap asked (factsCalls facts)
   where
-    asked call = case callCommand call of
-      "find_package" -> [ask CMakePackage [variable] variable (if Set.member variable (factsNotFound facts) then NotFound else Found)]
-      -- The other arguments, folders and options, have no package.
-      "find_library" -> [ask LinkedLibrary (soughtIn options) variable (if isNotFound facts variable then NotFound else Found)]
-      "pkg_check_modules" -> pkgConfig : [ask PkgConfigModule [name] name modulesFound | name <- modules]
-      "pkg_search_module" -> pkgConfig : [ask PkgConfigModule modules variable modulesFound | not (null modules)]
-      _ -> []
+    asked call = libraries <> concatMap component (named <> used)
       where
         (variable, options) = headed call
+        libraries = case callCommand call of
+          "find_package" -> [ask CMakePackage [variable] variable (if Set.member variable (factsNotFound facts) then NotFound else Found)]
+          -- The other arguments, folders and options, have no package.
+          "find_library" -> [ask LinkedLibrary (soughtIn options) variable (if isNotFound facts variable then NotFound else Found)]
+          "pkg_check_modules" -> pkgConfig : [ask PkgConfigModule [name] name modulesFound | name <- modules]
+          "pkg_search_module" -> pkgConfig : [ask PkgConfigModule modules variable modulesFound | not (null modules)]
+          _ -> []
         ask kind wanted holder found = Ask (headOr holder wanted) holder (callPlace call) found (provider names kind wanted)
+        -- A component that the set has in a package of its own goes by the name
+        -- of the target that CMake's module makes for it.
+        named = [variable <> "::" <> option | callCommand call == "find_package", option <- options]
+        used = [target | (target, holder) <- vulkanPrograms, any (\word -> any (`T.isInfixOf` word) [target, holder]) (callArguments call)]
+        component target = [ask CMakePackage [target] target Found | isJust (provider names CMakePackage [target])]
         -- A project may include CMake's module for it with no find_package.
         pkgConfig = ask CMakePackage ["PkgConfig"] variable Found
         modules = filter (not . T.null) (map withoutVersion (filter (`Set.notMember` pkgConfigOptions) options))
         withoutVersion = T.takeWhile (`notElem` ['<', '>', '=', ' '])
         modulesFound = if Map.lookup (variable <> "_FOUND") (factsCache facts) == Just "" then NotFound else Found
     pkgConfigOptions = Set.fromList ["REQUIRED", "QUIET", "NO_CMAKE_PATH", "NO_CMAKE_ENVIRONMENT_PATH", "IMPORTED_TARGET", "GLOBAL"]
+
+-- | The programs that CMake's module for Vulkan looks for though no component
+-- names them, each by its target and the variable that holds its path.  A
+-- project that asks for Vulkan alone may use them, and the module finds
+-- Vulkan without them.  CMake writes the variable's own name in the value of
+-- one that it does not find, so a call that uses the value has the name too.
+vulkanPrograms :: [(Text, Text)]
+vulkanPrograms =
+  [ ("Vulkan::glslc", "Vulkan_GLSLC_EXECUTABLE"),
+    ("Vulkan::glslangValidator", "Vulkan_GLSLANG_VALIDATOR_EXECUTABLE")
+  ]
 
 -- | What the link lines of these targets name, the build does not make, and
 -- only the linker looks for, in vain.
