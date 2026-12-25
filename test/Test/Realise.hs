@@ -138,6 +138,10 @@ fakeSubst =
             pure Realise.Fetched
     }
 
+-- | What the first cache answers about each of some paths, as a plan asks.
+fakeOffers :: [StorePath] -> State FakeWorld [(StorePath, Realise.Offer FakeCache)]
+fakeOffers = traverse (\sp -> (,) sp <$> Realise.seReferences fakeSubst sp)
+
 fakeRealiseEffects :: Set.Set Text -> Realise.RealiseEffects FakeCache (State FakeWorld)
 fakeRealiseEffects failing =
   Realise.RealiseEffects
@@ -654,6 +658,72 @@ loneRequestLaw checkCase =
     observed action =
       let (result, final) = runState action (csWorld setup)
        in (result, reverse (fwEvents final), fwValid final, fwBuiltFor final)
+
+-- | The law of a plan, for one 'CheckCase': what realising every output of
+-- the root would take is what looking at one thing wanted after another
+-- finds, and no path is asked about twice.  Where a path cannot be asked
+-- about, the plan fails as the first such path asked about does.  Answers
+-- that end with the first failed query give the same as all of them.
+--
+-- Both ends are held to about a third of the share 'genCheckCase' gives them
+-- (about 42% and 13% in this order).
+planLaw :: CheckCase -> QC.Property
+planLaw checkCase =
+  QC.counterexample (show queried)
+    . QC.cover 14 (isRight planned && not (null queried)) "every path asked about was answered"
+    . QC.cover 4 (isLeft planned) "a path could not be asked about"
+    $ QC.conjoin
+      [ planned QC.=== maybe (Right oneByOne) (Left . fakeQueryFailure) (find (`Set.member` fwUnreachable world) queried),
+        fst (planOver untilFailure) QC.=== planned,
+        QC.counterexample "a path was asked about twice" (length queried == Set.size (Set.fromList queried))
+      ]
+  where
+    setup = checkSetup checkCase
+    derivations = Map.fromList [(path, (DepGraph.dnDerivation node) {drvInputDrvs = Map.map Set.toList (DepGraph.dnDeps node)}) | (path, node) <- csNodes setup]
+    world = (csWorld setup) {fwValid = fwValid (csWorld setup) <> Map.keysSet derivations}
+    root = Realise.WantedOutputs (fakePath (csRoot setup <> ".drv")) Realise.EveryOutput
+    planOver answering =
+      let effects =
+            Realise.MissingEffects
+              { Realise.meValid = Realise.seValid fakeSubst,
+                Realise.meDerivation = \path -> pure (maybe (Left ("no derivation at " <> spName path)) Right (Map.lookup path derivations)),
+                Realise.meOffers = fmap answering . fakeOffers,
+                Realise.meSizes = const (10, 20)
+              }
+       in runState (Realise.planMissing Realise.HeedAllowSubstitutes effects [root]) world
+    (planned, final) = planOver id
+    queried = [path | EvQueried path <- reverse (fwEvents final)]
+    untilFailure answers = case break (failedQuery . snd) answers of
+      (answered, rest) -> answered ++ take 1 rest
+    failedQuery offer = case offer of
+      Realise.QueryFailed _ -> True
+      _ -> False
+    oneByOne =
+      let (built, substituted, unknown) = foldMap (fst . comesTo) (closure Set.empty [root])
+          count = fromIntegral (Set.size substituted)
+       in Realise.MissingPaths built substituted unknown (10 * count) (20 * count)
+    closure seen pending = case pending of
+      [] -> seen
+      wanted : rest
+        | Set.member wanted seen -> closure seen rest
+        | otherwise -> closure (Set.insert wanted seen) (snd (comesTo wanted) ++ rest)
+    -- What one thing wanted adds to the paths built, substituted and unknown,
+    -- and what it needs.
+    comesTo wanted = case wanted of
+      Realise.WantedPath path
+        | Set.member path (fwValid world) -> (mempty, [])
+        | Just references <- Map.lookup path (fwCache world) -> ((Set.empty, Set.singleton path, Set.empty), map Realise.WantedPath references)
+        | otherwise -> ((Set.empty, Set.empty, Set.singleton path), [])
+      Realise.WantedOutputs drvPath selection -> maybe ((Set.empty, Set.empty, Set.singleton drvPath), []) (outputsComeTo drvPath selection) (Map.lookup drvPath derivations)
+    outputsComeTo drvPath selection drv
+      | null absent = (mempty, [])
+      | Map.notMember "allowSubstitutes" (drvEnv drv) && all (`Map.member` fwCache world) absent = (mempty, map Realise.WantedPath absent)
+      | otherwise = ((Set.singleton drvPath, Set.empty, Set.empty), [Realise.WantedOutputs input (Realise.TheseOutputs (Set.fromList outputs)) | (input, outputs) <- Map.toList (drvInputDrvs drv)])
+      where
+        absent = [doPath output | output <- drvOutputs drv, wantedOf selection (doName output), Set.notMember (doPath output) (fwValid world)]
+    wantedOf selection name = case selection of
+      Realise.EveryOutput -> True
+      Realise.TheseOutputs names -> Set.member name names
 
 -- | A random reference graph: each node references only lower nodes, so the
 -- graph is acyclic, and some nodes are absent from the cache.
@@ -1980,7 +2050,7 @@ testRealise = do
               Realise.MissingEffects
                 { Realise.meValid = Realise.seValid fakeSubst,
                   Realise.meDerivation = \_ -> pure (Right (drvWith mistyped)),
-                  Realise.meOffer = Realise.seReferences fakeSubst,
+                  Realise.meOffers = fakeOffers,
                   Realise.meSizes = const (0, 0)
                 }
             plan setting valid = evalState (Realise.planMissing setting effects [Realise.WantedOutputs helloDrv Realise.EveryOutput]) (fakeWorld [("hello-out", [])] ("hello.drv" : valid))
@@ -1997,7 +2067,7 @@ testRealise = do
               Realise.MissingEffects
                 { Realise.meValid = Realise.seValid fakeSubst,
                   Realise.meDerivation = \path -> pure (Left ("no derivation at " <> spName path)),
-                  Realise.meOffer = Realise.seReferences fakeSubst,
+                  Realise.meOffers = fakeOffers,
                   Realise.meSizes = const (0, 0)
                 }
             world = (fakeWorld [] []) {fwUnreachable = Set.singleton (fakePath "far")}
@@ -2023,7 +2093,25 @@ testRealise = do
         property (QC.checkCoverage (QC.forAll genCheckCase realiseLaw)),
       -- 'loneRequestLaw', over the same graphs.
       runTestM "a request for every output of the root realises it as a build of the root does" $
-        property (QC.checkCoverage (QC.forAll genCheckCase loneRequestLaw))
+        property (QC.checkCoverage (QC.forAll genCheckCase loneRequestLaw)),
+      runTest "the caches are asked once about all that a generation wants, a derivation's outputs among it, and never again about a path" $
+        let cache = fakeCache [("lib-out", []), ("a-out", ["c-out", "d-out"]), ("c-out", []), ("d-out", ["c-out", "e-out"]), ("e-out", [])]
+            top = (DepGraph.dnDerivation (snd (fakeNode "top" ["top-out", "top-dev"] []))) {drvInputDrvs = Map.singleton (fakePath "lib.drv") ["lib-out"]}
+            effects =
+              Realise.MissingEffects
+                { Realise.meValid = \path -> pure (path `elem` [topDrv, fakePath "lib.drv"]),
+                  Realise.meDerivation = \path -> pure (Right (if path == topDrv then top else derivationOf "lib")),
+                  Realise.meOffers = \paths -> [(path, maybe Realise.NotOffered (Realise.Offered FirstCache) (Map.lookup path cache)) | path <- paths] <$ modify' (paths :),
+                  Realise.meSizes = const (0, 0)
+                }
+            (planned, calls) = runState (Realise.planMissing Realise.HeedAllowSubstitutes effects [Realise.WantedOutputs topDrv Realise.EveryOutput, Realise.WantedPath (fakePath "a-out")]) []
+         in assertEqual
+              "whether there is a plan, and the paths of each call"
+              (True, [["top-out", "top-dev", "a-out"], ["lib-out", "c-out", "d-out"], ["e-out"]])
+              (isRight planned, map (map spName) (reverse calls)),
+      -- 'planLaw', over the same graphs.
+      runTestM "what realising would take is what looking at one path after another finds, or the first failure of the paths asked about" $
+        property (QC.checkCoverage (QC.forAll genCheckCase planLaw))
     ]
   where
     forbidding = Map.singleton "allowSubstitutes" ""
@@ -2042,7 +2130,7 @@ testRealise = do
        in Realise.MissingEffects
             { Realise.meValid = Realise.seValid fakeSubst,
               Realise.meDerivation = \path -> pure (maybe (Left ("no derivation at " <> spName path)) Right (Map.lookup path derivations)),
-              Realise.meOffer = Realise.seReferences fakeSubst,
+              Realise.meOffers = fakeOffers,
               Realise.meSizes = const (10, 20)
             }
     helloDrv = fakePath "hello.drv"

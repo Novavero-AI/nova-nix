@@ -141,8 +141,10 @@ derivation to be built, or of what references any of these. A check, and a plan
 of a single path, fetch nothing first. The realisation takes what is left, and
 input sources, one at a time, and tries a failed path again. A failed download is
 reported before the next cache is tried, and the last cache's by the realisation.
-What the caches answered the plan about a path, a failure included, answers the
-realisation the first time it asks.
+The plan asks the caches about many paths at once, those wanted and then those
+they need, until a query fails; with `fallback` set, a path whose last cache
+fails counts as not offered, and the plan goes on. What the caches answered about
+a path, a failure included, answers the realisation the first time it asks.
 
 The narinfo and NAR formats and the signatures come from
 [nova-cache](https://github.com/Novavero-AI/nova-cache/blob/main/README.md), the

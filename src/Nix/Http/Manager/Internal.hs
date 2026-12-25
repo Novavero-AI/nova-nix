@@ -19,6 +19,7 @@ module Nix.Http.Manager.Internal
     managerFor,
     keptManagerCount,
     managersKept,
+    connectionsPerHost,
 
     -- * Connections
     attemptOrder,
@@ -146,6 +147,16 @@ data KeptManager = KeptManager !Word64 !HTTP.Manager
 managersKept :: Int
 managersKept = 8
 
+-- | How many idle connections to one host a manager keeps for the next
+-- requests, where http-client keeps 10 unless told otherwise, and how many
+-- queries "Nix.Substituter" makes at once (@queryEach@), so that each finds a
+-- connection kept.  It is no limit on the connections open to a host: the
+-- fetches at once are as many as @max-substitution-jobs@ says, and the plans
+-- of a daemon's clients each make their own queries.  The number is
+-- upstream's default for @http-connections@.
+connectionsPerHost :: Int
+connectionsPerHost = 25
+
 -- | Managers that judge their servers as the action says, run when the
 -- first one is made.
 newTransferManagers :: IO ServerTrust -> IO TransferManagers
@@ -232,7 +243,8 @@ clientParams trust host port =
 
 -- | A manager whose requests and connections go where curl's would for
 -- the proxy variables given, and give up waiting when curl's would for
--- the timeouts given: http-client-tls's settings, with no wait of
+-- the timeouts given: http-client-tls's settings, with
+-- 'connectionsPerHost' idle connections to a host kept, no wait of
 -- http-client's own for a response to begin, each request given the proxy
 -- its URL's route names ('routeRequest'), and each connection made
 -- through the SOCKS proxy the route to its host names, or straight to the
@@ -243,7 +255,8 @@ newTransferManager :: ServerTrust -> ProxyEnvironment -> TransferTimeouts -> IO 
 newTransferManager trust env timeouts =
   HTTP.newManager
     (HTTP.managerSetProxy HTTP.proxyFromRequest (HTTPS.mkManagerSettings tlsSettings Nothing))
-      { HTTP.managerModifyRequest = routeRequest env,
+      { HTTP.managerConnCount = connectionsPerHost,
+        HTTP.managerModifyRequest = routeRequest env,
         HTTP.managerResponseTimeout = HTTP.responseTimeoutNone,
         HTTP.managerRawConnection = pure (\address host port -> timed (\sockets -> rawConnection sockets address host port)),
         HTTP.managerTlsConnection = pure (\_ host port -> timed (\sockets -> tlsConnection sockets host port)),

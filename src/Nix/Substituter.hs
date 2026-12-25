@@ -199,6 +199,7 @@ module Nix.Substituter
     queryReferencesWith,
     queryMassQueryWith,
     queryNextOfferWith,
+    queryEach,
     PathLocking (..),
     fetchSubstituteWith,
     goneWarning,
@@ -255,12 +256,12 @@ import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
 import Control.Exception (Exception, IOException, SomeException, bracket, catch, catches, onException, throwIO, toException, try)
 import Control.Monad (mfilter, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
-import Control.Monad.State.Strict (StateT, evalStateT, gets, modify')
+import Control.Monad.State.Strict (StateT, evalStateT, get, gets, modify')
 import Data.Bifunctor (bimap, first)
 import qualified Data.ByteString as BS
 import Data.Either (isRight)
 import Data.Foldable (traverse_)
-import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sortBy)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -283,11 +284,12 @@ import Nix.FileRead (openingFailure, readingFailure)
 import Nix.Hash (FileIngestionMethod (..), ModuloHash, moduloHashFinalize, moduloHashInit, moduloHashUpdate)
 import Nix.Host (currentHost)
 import Nix.Http (AttemptFailure (..), ErrorResponse (..), RetryEffects, TransferError (..), TransferPolicy (..), attemptFailureMessage, catchSync, exceptionMessage, noRetryHint, readBodyCapped, readErrorResponse, responseError, responseFailure, retryTransient, transferFailureHandlers, withTransfer, withUserAgent)
-import Nix.Http.Manager (transferManager)
+import Nix.Http.Manager (connectionsPerHost, transferManager)
 import Nix.Http.Timeout (TransferTimeouts)
 import Nix.Key (refusedKeyReport, trustedKeys)
 import Nix.Logger (Level (..), Logger (..), logError, logTextAt, logWarning)
 import Nix.Realise (Fallback (..), Offer (..))
+import Nix.Realise.Ahead (sideBySide)
 import Nix.Store (AddressedPath (..), ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathLock, SignatureRequirement (..), Store (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, finishNarUnpack, isValid, narHashMismatch, narParseRefusal, narSizeMismatch, newNarUnpackSink, notContentAddressed, sinkNarStream, unpackNarEntry, upstreamManagedRefusal, volumeCaseHack, withPathLock)
 import Nix.Store.DB (PathRegistration (..), RegistrationTime (..), Ultimate (..))
 import qualified Nix.Store.ExecBit as ExecBit
@@ -440,8 +442,9 @@ data CacheMemo = CacheMemo
   { -- | What opening each cache found, which the run shares with every
     -- other run given the same cell.
     memoOpenings :: !CacheOpenings,
-    -- | What each cache said about each path, by narinfo URL.
-    memoNarInfos :: !(Map Text (Maybe NarInfo.NarInfo)),
+    -- | What each cache said about each path, by narinfo URL: a cell, since
+    -- the queries made side by side each add to it ('queryEach').
+    memoNarInfos :: !(IORef (Map Text (Maybe NarInfo.NarInfo))),
     -- | What a plan made in the run was answered about each path, a failed
     -- query included, which the next 'queryReferencesWith' of the path takes
     -- as its answer.
@@ -471,8 +474,9 @@ data OpeningScope
 -- CLI runs one command's runs in turn, and each daemon connection has a
 -- cell of its own and serves one operation at a time.  Fetches made side
 -- by side ("Nix.Realise.Ahead") open none.  An opening is made with the
--- cell held, which therefore blocks no other run, and keeps the lookup and
--- the insertion one step.
+-- cell held, which blocks no other run, and keeps the lookup and the
+-- insertion one step.  Of a run's queries made side by side ('queryEach') one
+-- opens a cache and the others, which need it open, wait for that.
 newtype CacheOpenings = CacheOpenings (MVar (Map Text CacheOpening))
   deriving (Eq)
 
@@ -499,7 +503,8 @@ runQueries scope queries = do
   openings <- case scope of
     OpeningsPerRun -> newCacheOpenings
     OpeningsShared shared -> pure shared
-  evalStateT queries CacheMemo {memoOpenings = openings, memoNarInfos = Map.empty, memoPlanned = Map.empty}
+  narInfos <- newIORef Map.empty
+  evalStateT queries CacheMemo {memoOpenings = openings, memoNarInfos = narInfos, memoPlanned = Map.empty}
 
 -- | How a fetch comes by the lock of its path: it waits for the lock and lets
 -- it go once it has ended, or its caller holds this one until then.
@@ -650,6 +655,24 @@ queryWith selection logger policy effects fallback caches sp = do
 queryNextOfferWith :: Logger -> TransferPolicy -> RetryEffects IO -> Fallback -> Substitute -> StateT CacheMemo IO (Offer Substitute)
 queryNextOfferWith logger policy effects fallback (Substitute sp _ _ later) = offerFrom logger (Retrying policy effects) fallback later sp
 
+-- | Make a query about each of these paths, 'connectionsPerHost' of them at
+-- once, and give the answers in the order of the paths.  Once a query has
+-- failed no other begins, so a cache that went away is not asked about every
+-- path, and the answers leave out only paths after the first that failed.
+-- Under 'BuildFromSource' a path whose last cache fails is 'NotOffered', which
+-- is no failed query, so the rest are still asked about.  The queries share
+-- what the caches said and what opening them found, and leave the answers a
+-- plan was given ('memoPlanned') as they are.
+queryEach :: (StorePath -> StateT CacheMemo IO (Offer s)) -> [StorePath] -> StateT CacheMemo IO [(StorePath, Offer s)]
+queryEach query paths = do
+  memo <- get
+  liftIO (sideBySide connectionsPerHost (failed . snd) (\path -> (,) path <$> evalStateT (query path) memo) paths)
+  where
+    failed offer = case offer of
+      QueryFailed _ -> True
+      Offered _ _ -> False
+      NotOffered -> False
+
 -- | The first offer for a path among caches in the order given, as
 -- upstream's substitution goal looks for one (@PathSubstitutionGoal::init@
 -- in build\/substitution-goal.cc at 2.34.9 and 2.36.0).  A cache whose
@@ -714,8 +737,8 @@ openCaches logger retry caches = do
 -- 'Nothing' when it is passed over.  A cache the cell holds is not opened
 -- again, so a warning of one passed over is given once, by the run that
 -- opened it.  The cell is held across the opening, and the runs that open
--- a cache follow one another, so none waits for another's retries.  The map
--- put back is forced, as 'modifyMVar' stores it unevaluated, so the cell
+-- a cache follow one another, so no run waits for another's retries.  The
+-- map put back is forced, as 'modifyMVar' stores it unevaluated, so the cell
 -- holds the map and not a chain of insertions.
 openCache :: Logger -> Retrying -> CacheOpenings -> CacheConfig -> IO (Either Text (Maybe OpenedCache))
 openCache logger retry (CacheOpenings cell) cache = modifyMVar cell $ \found ->
@@ -887,17 +910,19 @@ data NarInfoAnswer
 -- as upstream's parser throws on one.
 askCache :: Retrying -> OpenedCache -> StorePath -> StateT CacheMemo IO ([Text], NarInfoAnswer)
 askCache retry opened sp = do
-  remembered <- gets (Map.lookup url . memoNarInfos)
-  case remembered of
-    Just held -> liftIO (heldAnswer held)
-    Nothing -> do
-      fetched <- liftIO (fetchNarInfo retry opened narInfoFile)
-      case fetched of
-        Left failure -> pure ([], NarInfoFailed failure)
-        Right held -> do
-          when (isRight (traverse_ (validateNarInfoFields narInfoFile) held)) $
-            modify' (\memo -> memo {memoNarInfos = Map.insert url held (memoNarInfos memo)})
-          liftIO (heldAnswer held)
+  narInfos <- gets memoNarInfos
+  liftIO $ do
+    remembered <- Map.lookup url <$> readIORef narInfos
+    case remembered of
+      Just held -> heldAnswer held
+      Nothing -> do
+        fetched <- fetchNarInfo retry opened narInfoFile
+        case fetched of
+          Left failure -> pure ([], NarInfoFailed failure)
+          Right held -> do
+            when (isRight (traverse_ (validateNarInfoFields narInfoFile) held)) $
+              atomicModifyIORef' narInfos (\others -> (Map.insert url held others, ()))
+            heldAnswer held
   where
     cache = openedConfig opened
     narInfoFile = narInfoFileName sp

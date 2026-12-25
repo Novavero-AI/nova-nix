@@ -22,6 +22,7 @@ module HttpFixture
     withRequestServer,
     withDirectoryServer,
     withKeepAliveDirectoryServer,
+    withCountedDirectoryServer,
     withSilentServer,
     Clients (..),
     serveListener,
@@ -164,7 +165,15 @@ withDirectoryServer root = withRequestServer (fmap (Send . uncurry httpResponse)
 -- client is served on a thread of its own until it closes the
 -- connection.
 withKeepAliveDirectoryServer :: FilePath -> (Text -> IO a) -> IO a
-withKeepAliveDirectoryServer root = withLoopbackServer EachOnItsOwnThread (serveKept BS.empty)
+withKeepAliveDirectoryServer root action = withCountedDirectoryServer root (\base _ -> action base)
+
+-- | 'withKeepAliveDirectoryServer', whose callback also gets how many
+-- connections the server has taken.
+withCountedDirectoryServer :: FilePath -> (Text -> IO Int -> IO a) -> IO a
+withCountedDirectoryServer root action = do
+  taken <- newIORef 0
+  let serve client = atomicModifyIORef' taken (\count -> (count + 1, ())) >> serveKept BS.empty client
+  withLoopbackServer EachOnItsOwnThread serve (\base -> action base (readIORef taken))
   where
     serveKept pending client = do
       next <- nextRequest client pending
@@ -381,6 +390,6 @@ httpResponseWith status headers body =
 slowBodyChunks, slowBodyIntervalMicros, fixtureBacklog, maxHeaderBytes, headerChunkBytes :: Int
 slowBodyChunks = 600
 slowBodyIntervalMicros = 100000
-fixtureBacklog = 8
+fixtureBacklog = 64
 maxHeaderBytes = 8192
 headerChunkBytes = 4096
