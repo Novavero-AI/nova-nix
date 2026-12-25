@@ -32,7 +32,10 @@ data Contents = Contents
     -- every project.
     contentsLeft :: ![(Owner, Text)],
     -- | The names of the root project's libraries that no install rule takes.
-    contentsUninstalled :: ![Text]
+    contentsUninstalled :: ![Text],
+    -- | Whether it holds a program, or where an install rule stops, whether
+    -- the project builds one.
+    contentsHasProgram :: !Bool
   }
   deriving (Eq, Show)
 
@@ -74,17 +77,19 @@ builtTargets = map builtTarget . built
 -- they are for that one, and the recipe does not run them.
 packageContents :: Build -> Contents
 packageContents build = case installing of
-  InstallStops _ -> Contents installing [] [] [] []
+  InstallStops _ -> Contents installing [] [] [] [] (any isProgram everything)
   _ ->
     Contents
       { contentsInstalling = installing,
         contentsCopied = map (builtFile . NE.head) wanted,
         contentsTwins = concatMap (map builtFile . NE.tail) wanted,
         contentsLeft = [(if isOwn (builtTarget one) then RootProject else targetOwner (builtTarget one), nameOf one) | one <- everything, not (isPacked one), not (isInstalled one)],
-        contentsUninstalled = [targetName target | target <- buildTargets build, targetOwner target == RootProject, targetKind target `elem` [StaticLibrary, DynamicLibrary], not (hasInstalled target)]
+        contentsUninstalled = [targetName target | target <- buildTargets build, targetOwner target == RootProject, targetKind target `elem` [StaticLibrary, DynamicLibrary], not (hasInstalled target)],
+        contentsHasProgram = any (\one -> isProgram one && (isPacked one || isInstalled one)) everything
       }
   where
     everything = built build
+    isProgram = (== Program) . targetKind . builtTarget
     hasRoot = any ((== RootProject) . targetOwner . builtTarget) everything
     isOwn target = not hasRoot || targetOwner target == RootProject
     rules = [rule | rule <- buildRules build, not hasRoot || ruleOwner rule == RootProject]

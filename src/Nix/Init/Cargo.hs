@@ -109,6 +109,7 @@ cargoRecipe folder = do
     Recipe
       { recipeFound = "a Rust project, " <> pname <> " " <> storeVersion,
         recipeNotes = [],
+        recipeHasProgram = True,
         recipeExpression = toList (buildRustPackage pname storeVersion)
       }
 

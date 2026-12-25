@@ -317,6 +317,7 @@ settled project look = case factsOutcome (lookFacts look) of
           Recipe
             { recipeFound = T.unwords ("a CMake project," : name : [version | not (T.null version)]),
               recipeNotes = notes project look contents,
+              recipeHasProgram = contentsHasProgram contents,
               recipeExpression = toList (derivation project "./." title (lookGiven look) {givenDownloads = pinned look} (phases contents))
             }
     where
