@@ -68,9 +68,10 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Traversable (for)
 import Nix.Builder (BuildConfig (..), BuildStop (..), OutputRefusal (..), SubstitutionAccess (..), buildRequests, checkStored, ensurePath, realiseWithoutWriting, stopReported)
+import Nix.Http (catchSync, exceptionMessage)
 import Nix.Logger (Logger)
 import Nix.Realise (ensureFailureMessage, ordinaryFailureStatus)
-import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addOutLinkRoot, addSourceTree, canonicalStoreDir, closeStore, closeStoreDB, dbFileName, isValidPath, materializeEvalSources, metaDirName, openStore, openStoreDBReadOnly, queryReferences, queryValidDerivers, readRecordedDerivations, sourceTreePath, storeTablesExist, upstreamManagedRefusal, writeEvalClosure)
+import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addLinkRoots, addOutLinkRoot, addSourceTree, canonicalStoreDir, closeStore, closeStoreDB, dbFileName, isValidPath, materializeEvalSources, metaDirName, openStore, openStoreDBReadOnly, queryReferences, queryValidDerivers, readRecordedDerivations, sourceTreePath, storeTablesExist, upstreamManagedRefusal, writeEvalClosure)
 import Nix.Store.Access (checkStateDirectory)
 import Nix.Store.CaseSensitive (probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
@@ -190,6 +191,12 @@ data StoreOps m = StoreOps
     -- | Link a path to a store path and register the link as a root,
     -- answering the link as the root records it, or why it was refused.
     soAddOutLinkRoot :: !(FilePath -> StorePath -> m (Either Text FilePath)),
+    -- | Register links that are there as roots, as 'soAddOutLinkRoot'
+    -- registers the one it makes ('Nix.Store.GC.makeLinkRoots'), or say why
+    -- that failed, a store that cannot be opened or reached included.  In a
+    -- store upstream Nix's database also manages nothing is registered and
+    -- nothing refused, since its roots are upstream's to keep.
+    soRootLinks :: !([FilePath] -> m (Either Text ())),
     -- | How the trees an evaluation writes reach this store.
     soEvalWrites :: !(EvalWrites m)
   }
@@ -335,9 +342,17 @@ withLocalStore logger config action = withOpenedOnFirstUse opening closeStore (a
                   False -> Left (BuildStop reason ordinaryFailureStatus),
           soCheck = \drvPath outputs -> building (\store -> checkStored config store drvPath outputs),
           soAddOutLinkRoot = \link path -> upstreamManagedRefusal RootsUpstreamPaths dir >>= maybe (useStore >>= \store -> addOutLinkRoot store link path) (pure . Left),
+          soRootLinks = rootLinks,
           soEvalWrites = WrittenInDirectory
         }
       where
+        -- Opening the store fails by the disk, by SQLite, or by a row that
+        -- does not decode, each with an exception type of its own.
+        rootLinks links
+          | null links = pure (Right ())
+          | otherwise =
+              (upstreamManagedRefusal RootsUpstreamPaths dir >>= maybe (useStore >>= (`addLinkRoots` links)) (const (pure (Right ()))))
+                `catchSync` (pure . Left . exceptionMessage)
         building run = refusing >>= maybe (useStore >>= run) (pure . Left . (`BuildStop` ordinaryFailureStatus))
         heldIn queries path = Set.member path <$> sqValidPaths queries (Set.singleton path)
         ensureStop failure = BuildStop (ensureFailureMessage failure) ordinaryFailureStatus

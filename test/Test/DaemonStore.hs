@@ -1388,7 +1388,29 @@ memoryTests narHash =
                 `andThen` assertEqual "inside the store" (Left ("creating a garbage collector root (" <> quoted insidePath <> ") in the Nix store is forbidden (are you running nova-nix build inside the store?)")) inside
                 `andThen` assertEqual "a file in the way" (Left ("cannot create symlink " <> quoted plainFile <> "; already exists")) clobbered
                 `andThen` assertEqual "rooted for the connection before the link was looked at, the link made and the one refused" [TempRooted fooPath, TempRooted fooPath] (heldCalls state)
-                `andThen` assertEqual "the link's bytes recorded as an indirect root, for the link made alone" [BS8.pack linkPath] (heldIndirectRoots state)
+                `andThen` assertEqual "the link's bytes recorded as an indirect root, for the link made alone" [BS8.pack linkPath] (heldIndirectRoots state),
+      -- What is at each path is no link, so none can be readied on Windows,
+      -- and a link elsewhere needs no readying.
+      runTestM "links that are there are recorded by the daemon, with one warning that says how many cannot be readied, and a daemon that cannot be asked is the answer" $
+        withScratch "nn-store-links" $ \root -> do
+          said <- newIORef []
+          daemon <- newFakeDaemon narHash contentPath []
+          let config = (storeConfig unusedDir) {dscLogger = plainLogger (\_ line -> modifyIORef' said (line :)) (const (pure ()))}
+              files = map (root </>) ["one", "two", "three"]
+              unreachable = pure (Left (refusedAt (dscAddress config)))
+          mapM_ (`BS.writeFile` "not a link") files
+          none <- withDaemonStore config (fakeConnector daemon) (`soRootLinks` [])
+          dialsForNone <- dialCounts (fakeDials daemon)
+          rooted <- withDaemonStore config (fakeConnector daemon) (`soRootLinks` files)
+          warnings <- readIORef said
+          state <- readIORef (fakeHeld daemon)
+          unasked <- withDaemonStore (storeConfig unusedDir) unreachable (`soRootLinks` files)
+          pure $
+            assertEqual "none" (Right (), (0, 0)) (none, dialsForNone)
+              `andThen` assertEqual "rooted" (Right ()) rooted
+              `andThen` assertEqual "recorded" (map BS8.pack files) (heldIndirectRoots state)
+              `andThen` assertEqual "warned" [True | onWindows] (map ("deletes what 3 links lead to" `BS.isInfixOf`) warnings)
+              `andThen` assertEqual "cannot ask" (Left (refusedAt (dscAddress config))) unasked
     ]
   where
     fst3 (path, _, _) = path

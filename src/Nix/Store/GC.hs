@@ -175,8 +175,10 @@ module Nix.Store.GC
     GcRoot (..),
     findRoots,
     addOutLinkRoot,
+    addLinkRoots,
     LinkRooting (..),
     makeOutLinkRoot,
+    makeLinkRoots,
     addIndirectRoot,
     gcRootsDir,
     autoRootsDir,
@@ -262,7 +264,7 @@ import qualified System.Directory.OsPath as OsDir
 import System.FilePath (normalise, splitDirectories, takeDirectory, takeFileName, (</>))
 import qualified System.FilePath.Windows as Windows
 import System.IO.Error (tryIOError)
-import System.OsPath (decodeFS, encodeFS)
+import System.OsPath (OsPath, decodeFS, encodeFS)
 
 -- ---------------------------------------------------------------------------
 -- Layout
@@ -587,16 +589,24 @@ isUnderDir dir path = splitDirectories (normalise dir) `isPrefixOf` splitDirecto
 -- shared lease never reads a torn one, and a record already holding the
 -- link is left alone, since its content is a function of its name.
 addOutLinkRoot :: Store -> FilePath -> StorePath -> IO (Either Text FilePath)
-addOutLinkRoot store =
-  makeOutLinkRoot (stDir store) (LinkRooting (\_ -> pure (Right ())) (\_ -> pure ()) (\bytes -> Right () <$ publishRecord (stDir store) bytes))
+addOutLinkRoot store = makeOutLinkRoot (stDir store) (localRooting store)
+
+-- | Root links that are there in a local store: 'makeLinkRoots', as
+-- 'addOutLinkRoot' is 'makeOutLinkRoot'.
+addLinkRoots :: Store -> [FilePath] -> IO (Either Text ())
+addLinkRoots store = makeLinkRoots (localRooting store)
+
+-- | How a local store roots what is made while its lease is held.
+localRooting :: Store -> LinkRooting
+localRooting store = LinkRooting (\_ -> pure (Right ())) (\_ -> pure ()) (\bytes -> Right () <$ publishRecord (stDir store) bytes)
 
 -- | How a store keeps an out-link's path from collection: while the link
 -- is made, and once it is.
 data LinkRooting = LinkRooting
   { -- | Keep a path from collection until the link exists.
     lrHold :: !(StorePath -> IO (Either Text ())),
-    -- | Ready the link, which exists, for the collections that read it.
-    lrReady :: !(FilePath -> IO ()),
+    -- | Ready links, which exist, for the collections that read them.
+    lrReady :: !([FilePath] -> IO ()),
     -- | Record the link as a root, given the bytes of its absolute
     -- spelling.
     lrRecord :: !(ByteString -> IO (Either Text ()))
@@ -645,9 +655,32 @@ makeOutLinkRoot dir rooting rawLink sp = do
       createDirectoryIfMissing True (takeDirectory link)
     target <- liftIO (encodeFS (storePathToFilePath dir sp))
     ExceptT (createSymlinkOfKind spelled target)
-    liftIO (lrReady rooting link)
+    liftIO (lrReady rooting [link])
     ExceptT (lrRecord rooting linkBytes)
     pure link
+
+-- | Root links that are there, as 'makeOutLinkRoot' roots the one it makes:
+-- all of them are readied ('lrReady'), and then each is recorded
+-- ('lrRecord'), until the first that cannot be, which is the answer.  A
+-- record that is there stays as it is, and one that is gone, since a
+-- collection drops the record of a link it does not find, as while the
+-- link's drive is away, is made again.  No link is made again, so each keeps
+-- its time.
+--
+-- The paths are not held ('lrHold'): one that nothing else keeps is a
+-- collection's to take until its link's record is made, so a caller that has
+-- just added a path holds it.
+makeLinkRoots :: LinkRooting -> [FilePath] -> IO (Either Text ())
+makeLinkRoots rooting links = do
+  lrReady rooting links
+  cwd <- OsDir.getCurrentDirectory
+  runExceptT (traverse_ (recordFrom cwd) links)
+  where
+    recordFrom :: OsPath -> FilePath -> ExceptT Text IO ()
+    recordFrom cwd link = do
+      spelled <- liftIO (absolutePath cwd <$> encodeFS link)
+      linkBytes <- maybe (throwError (unrecordableLinkMessage link)) pure (hostPathBytes spelled)
+      ExceptT (lrRecord rooting linkBytes)
 
 -- | Record a link someone else made as a root, by the bytes of its
 -- absolute spelling, as upstream records an indirect root: what

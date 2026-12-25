@@ -21,6 +21,14 @@
 -- @nova-nix build@ links its output ('Nix.Store.Ops.soAddOutLinkRoot',
 -- upstream's @addPermRoot@), so it is an indirect root of the store it names.
 --
+-- A change to a profile, a rollback and a wipe of its history also root
+-- again the link of every generation that stays
+-- ('Nix.Store.Ops.soRootLinks').  Upstream roots a generation only when it
+-- makes the link, so one whose record a collection dropped, or whose link
+-- the store's daemon may not read, keeps nothing from then on, even where a
+-- change uses the generation again.  Here the next of these commands mends
+-- both, and makes no link again, so a generation keeps its time.
+--
 -- A change to a profile reads the profile's link, makes the new
 -- generation's store path with no lock held, then takes the profile's
 -- lock and starts again if the link moved meanwhile, as @nix-env@ does
@@ -123,6 +131,7 @@ import Data.Int (Int32, Int64)
 import Data.List (isPrefixOf, sort, sortOn, stripPrefix, unsnoc)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust, listToMaybe, mapMaybe)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock.POSIX (getPOSIXTime, posixSecondsToUTCTime)
@@ -710,10 +719,14 @@ makeGeneration logger ops storeDir profile manifest = do
 
 -- | The generation a profile switches to for a store path: the newest,
 -- when it already names the path, or the next, linked and rooted as an
--- out-link is (@createGeneration@ in profiles.cc).
+-- out-link is (@createGeneration@ in profiles.cc).  The links of the
+-- generations there are, the newest among them, are first rooted again,
+-- which is all that roots the newest where the profile keeps it.  Its path
+-- needs no hold for that, since the store holds a path it was just given.
 createGeneration :: StoreOps IO -> StoreDir -> OsPath -> StorePath -> ExceptT ProfileFailure IO Generation
 createGeneration ops storeDir profile path = do
   generations <- ExceptT (listGenerations profile)
+  ExceptT (first (StoreRefused . untracedRefusal) <$> rootGenerations ops generations)
   target <- liftIO (OP.encodeFS (storePathToFilePath storeDir path))
   newest <- traverse withTarget (listToMaybe (reverse generations))
   case nextGeneration newest target of
@@ -730,6 +743,20 @@ createGeneration ops storeDir profile path = do
       case linked of
         Left failure -> throwError (ProfileIOFailed ("reading symbolic link \"" <> hostPathText (generationPath generation) <> "\": " <> T.pack (show failure)))
         Right target -> pure (generation, target)
+
+-- | Root the links of generations that are there
+-- ('Nix.Store.Ops.soRootLinks').
+rootGenerations :: StoreOps IO -> [Generation] -> IO (Either Text ())
+rootGenerations ops generations = traverse (OP.decodeFS . generationPath) generations >>= soRootLinks ops
+
+-- | Root again the generations that stay, before a rollback or a wipe
+-- changes the profile's links.  Neither needs the store for anything else,
+-- and upstream's ask it nothing, so where the store cannot root them the
+-- change goes on with a warning.
+keepGenerations :: Logger -> StoreOps IO -> OsPath -> [Generation] -> IO ()
+keepGenerations logger ops profile generations = rootGenerations ops generations >>= either (logWarning logger . unrooted) pure
+  where
+    unrooted reason = "the generations of profile \"" <> hostPathText profile <> "\" could not be registered as garbage collector roots, so a collection may delete their packages: " <> reason
 
 -- | Run an action holding a profile's lock, @\<profile\>.lock@
 -- (@PathLocks::lockPaths@ in unix\/pathlocks.cc), with upstream's line
@@ -908,27 +935,35 @@ wipePlan scope current dated = case scope of
 
 -- | Switch a profile to the generation a rollback names, holding its lock,
 -- with upstream's line naming the two generations, the current one 0 when
--- there is none; with 'DryRun' only the line.  The line and a wait on the
--- lock go to the logger.
-switchGeneration :: Logger -> OsPath -> RollbackTarget -> Changes -> IO (Either ProfileFailure ())
-switchGeneration logger profile target changes = withProfileLock logger profile . runExceptT $ do
+-- there is none; with 'DryRun' only the line.  Every generation is rooted
+-- again before the switch ('Nix.Store.Ops.soRootLinks').  The line, a
+-- warning where that fails and a wait on the lock go to the logger.
+switchGeneration :: Logger -> StoreOps IO -> OsPath -> RollbackTarget -> Changes -> IO (Either ProfileFailure ())
+switchGeneration logger ops profile target changes = withProfileLock logger profile . runExceptT $ do
   (dated, current) <- ExceptT (findGenerations profile)
   destination <- ExceptT (pure (rollbackPlan target current (map datedGeneration dated)))
   liftIO (logMessage logger ("switching profile from version " <> numberText (fromMaybe (GenerationNumber 0) current) <> " to " <> numberText (generationNumber destination)))
   case changes of
     DryRun -> pure ()
-    MakeChanges -> ExceptT (first ProfileIOFailed <$> replaceLink profile (OP.takeFileName (generationPath destination)))
+    MakeChanges -> do
+      liftIO (keepGenerations logger ops profile (map datedGeneration dated))
+      ExceptT (first ProfileIOFailed <$> replaceLink profile (OP.takeFileName (generationPath destination)))
 
 -- | Wipe a profile's history as 'wipePlan' plans it, holding its lock,
 -- with upstream's line for each generation deleted and its warning for
 -- each kept; with 'DryRun' the line says the generation would be deleted,
 -- and none is.  A generation is deleted by its name for its number, as
--- upstream deletes one.  The lines, the warnings and a wait on the lock go
--- to the logger.
-wipeHistory :: Logger -> OsPath -> WipeScope -> Changes -> IO (Either ProfileFailure ())
-wipeHistory logger profile scope changes = withProfileLock logger profile . runExceptT $ do
+-- upstream deletes one.  Those that stay are rooted again before any is
+-- deleted ('Nix.Store.Ops.soRootLinks'), since a collection is what follows
+-- a wipe.  The lines, the warnings and a wait on the lock go to the logger.
+wipeHistory :: Logger -> StoreOps IO -> OsPath -> WipeScope -> Changes -> IO (Either ProfileFailure ())
+wipeHistory logger ops profile scope changes = withProfileLock logger profile . runExceptT $ do
   (dated, current) <- ExceptT (findGenerations profile)
-  traverse_ apply (wipePlan scope current dated)
+  let steps = wipePlan scope current dated
+      removed = Set.fromList [number | RemoveGeneration number <- steps]
+      staying = filter ((`Set.notMember` removed) . generationNumber) (map datedGeneration dated)
+  when (changes == MakeChanges) (liftIO (keepGenerations logger ops profile staying))
+  traverse_ apply steps
   where
     apply step = case (step, changes) of
       (KeepNewerGeneration number, _) ->
