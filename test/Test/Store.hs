@@ -54,6 +54,7 @@ import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import qualified Data.Set as Set
+import Data.String (fromString)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -1503,6 +1504,9 @@ testStoreDB = do
               told = fmap (either (\(failure :: SomeException) -> displayException failure) (const "opened"))
           createStoreDirectories fresh
           peer <- SQL.open (unStoreDir fresh </> metaDirName </> dbFileName)
+          -- The opening reads the database each time it tries for the lock,
+          -- and the peer's commit has to wait for such a read to end.
+          SQL.execute_ peer (fromString ("PRAGMA busy_timeout=" <> show (raceWatchdogMicros `div` 1000)))
           SQL.execute_ peer "BEGIN IMMEDIATE"
           opening <- newEmptyMVar
           _ <- forkIO (try (openStoreDB fresh >>= closeStoreDB) >>= putMVar opening)
