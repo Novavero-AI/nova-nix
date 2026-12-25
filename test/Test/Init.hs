@@ -29,6 +29,7 @@ import Nix.Eval.Types (NixValue (..), mkStr)
 import Nix.Host (Host (..), currentHost)
 import Nix.Http (TransferPolicy (..), defaultTransferPolicy)
 import Nix.Init
+import Nix.Init.GitRefs (branchCommit, isDefaultBranch, readRefs, tagCommit)
 import Nix.Init.Recipe
 import Nix.Parser (parseNix, parseResult)
 import Nix.Store.Path (validStorePathName)
@@ -308,10 +309,27 @@ testInitPure = do
                 ("other/Cargo.toml", package "other" "[dependencies]\nhello = { path = \"..\" }\n")
               ]
           ),
-      runTest "the branch's commit is read from a ref listing" $
-        assertEqual "commit" (Right (TE.decodeUtf8 commit)) (advertisedCommit listing)
-          `andThen` assertEqual "missing" (Left "the ref listing names no branch nova-pkgs-unstable") (advertisedCommit (listingOf [commit <> " refs/heads/main\n"]))
-          `andThen` assertEqual "not a listing" (Left "the ref listing names no branch nova-pkgs-unstable") (advertisedCommit "<!DOCTYPE html>"),
+      runTest "a branch's commit is read from a ref listing, and none from another answer" $
+        allFailures
+          [ assertEqual label expected ((`branchCommit` pinnedBranch) =<< readRefs answer)
+          | (label, expected, answer) <-
+              [ ("listed", Just (TE.decodeLatin1 commit), listing),
+                ("missing", Nothing, listingOf [commit <> " refs/heads/main\n"]),
+                ("not a listing", Nothing, "<!DOCTYPE html>"),
+                ("cut", Nothing, BS.take 100 listing),
+                ("no commit", Nothing, listingOf ["main refs/heads/nova-pkgs-unstable\n"])
+              ]
+          ],
+      runTest "a tag with a message is the commit behind it, and one with none its own" $
+        let listed = listingOf [otherCommit <> " refs/tags/noted\n", commit <> " refs/tags/noted^{}\n", commit <> " refs/tags/light\n"]
+         in assertEqual "commits" (Just [Just (TE.decodeLatin1 commit), Just (TE.decodeLatin1 commit), Nothing]) ((\refs -> map (tagCommit refs) ["noted", "light", "main"]) <$> readRefs listed),
+      runTest "the default branch is the one that HEAD names" $
+        assertEqual "branches" (Just [True, False, False]) ((\refs -> map (isDefaultBranch refs) ["main", "nova-pkgs-unstable", ""]) <$> readRefs listing),
+      runTestM "each branch of a listing has its commit" $
+        quickly $
+          QC.forAll (Map.fromList <$> QC.listOf ((,) <$> genRef <*> QC.vectorOf 40 (QC.elements "0123456789abcdef"))) $ \commits ->
+            let listed = listingOf [BC.pack object <> " refs/heads/" <> TE.encodeUtf8 name <> "\n" | (name, object) <- Map.toList commits]
+             in ((\refs -> map (branchCommit refs) (Map.keys commits)) <$> readRefs listed) QC.=== Just (map (Just . T.pack) (Map.elems commits)),
       runTest "the written recipe parses" $
         case cargoRecipe (project ["main.rs"] (Just manifest) (Just lock)) of
           Left message -> Fail message
@@ -411,6 +429,7 @@ testInitPure = do
     quickly property = do
       result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False, QC.maxSuccess = 500} property
       pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+    genRef = T.pack <$> QC.listOf1 (QC.elements "az09/._-\233\x1F600")
     -- Weighted to what a Nix literal reads as other than itself.  A Nix
     -- string holds no NUL.
     genText = T.concat <$> QC.listOf (QC.oneof [QC.elements ["\"", "\\", "$", "{", "}", "${", "$${", "''", "\r", "\n", "\t", " ", ".", "a", "\233", "\x1F600"], T.singleton <$> QC.elements ['\1' .. '\x2FF']])

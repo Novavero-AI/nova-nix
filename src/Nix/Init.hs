@@ -20,7 +20,6 @@ module Nix.Init
     Pin (..),
     renderDefaultNix,
     onNetworkShare,
-    advertisedCommit,
     pinnedBranch,
   )
 where
@@ -31,11 +30,9 @@ import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.Trans (lift)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import qualified Data.ByteString.Char8 as BC
-import Data.Char (isAlphaNum, isHexDigit)
+import Data.Char (isAlphaNum)
 import Data.List (find, isPrefixOf)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -48,13 +45,13 @@ import Nix.Fetch.Tree (treeNarHash)
 import Nix.Host (Host (..))
 import Nix.Http (TransferPolicy)
 import Nix.Init.Cargo (cargoDetector)
+import Nix.Init.GitRefs (branchCommit, readRefs, refsUrl)
 import Nix.Init.Recipe (Above (..), Attribute (..), Detector (..), Folder (..), Recipe (..), RecipeSource (..), attribute, callLines, letLines, nixString)
 import Nix.Json (Json (..), parseJsonBytes)
 import Nix.Logger (Logger, logMessage)
 import Nix.Store.Tree (removeTemporary)
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
-import Numeric (readHex)
 import qualified System.Directory as Dir
 import System.FilePath (dropTrailingPathSeparator, takeDirectory, takeFileName, (</>))
 
@@ -102,49 +99,19 @@ data Pin = Pin
   }
   deriving (Eq, Show)
 
--- | The commit a repository's ref listing gives 'pinnedBranch', the listing
--- being what Git's smart HTTP protocol answers @info/refs@ with: packets,
--- each a length of four hex digits, which counts itself, and that many
--- bytes.  A ref's packet is its commit, a space and its name, which a NUL
--- or a newline ends.
-advertisedCommit :: ByteString -> Either Text Text
-advertisedCommit listing = maybe (Left unnamed) Right (listToMaybe (mapMaybe branchCommit (packets listing)))
-  where
-    unnamed = "the ref listing names no branch " <> pinnedBranch
-    wanted = "refs/heads/" <> TE.encodeUtf8 pinnedBranch
-    branchCommit packet = do
-      let (commit, rest) = BC.break (== ' ') packet
-          name = BC.takeWhile (\c -> c /= '\0' && c /= '\n') (BS.drop 1 rest)
-      if name == wanted && BS.length commit `elem` commitLengths && BC.all isHexDigit commit
-        then either (const Nothing) Just (TE.decodeUtf8' commit)
-        else Nothing
-    -- SHA-1's and SHA-256's, in hex.
-    commitLengths = [40, 64]
-    packets bytes
-      | BS.length bytes < lengthDigits = []
-      | otherwise = case readHex (BC.unpack (BS.take lengthDigits bytes)) of
-          [(size, "")]
-            -- A length too short to count itself marks the end of a
-            -- section and holds nothing.
-            | size < lengthDigits -> packets (BS.drop lengthDigits bytes)
-            | otherwise -> BS.take (size - lengthDigits) (BS.drop lengthDigits bytes) : packets (BS.drop size bytes)
-          _ -> []
-    lengthDigits = 4
-
--- | The pin of the commit the repository's 'pinnedBranch' is at.  The
--- commit is read from Git's ref listing, which counts against no limit of
--- a hosting service's API, and the hash is that of the tree
--- @builtins.fetchTarball@ unpacks from the archive, by its own code.
+-- | The pin of the commit the repository's 'pinnedBranch' is at, whose hash
+-- is that of the tree @builtins.fetchTarball@ unpacks from the archive, by its
+-- own code.
 pinPackageSet :: Logger -> TransferPolicy -> Text -> IO (Either Text Pin)
 pinPackageSet logger policy repository = do
-  let listingUrl = repository <> "/info/refs?service=git-upload-pack"
+  let listingUrl = refsUrl repository
   listing <- downloadBytes logger policy listingUrl (RemoteUrl listingUrl)
   case listing of
     Left message -> pure (Left (unreachable message))
-    Right bytes -> either (pure . Left . unlisted listingUrl) pinCommit (advertisedCommit bytes)
+    Right bytes -> maybe (pure (Left (unlisted listingUrl))) pinCommit ((`branchCommit` pinnedBranch) =<< readRefs bytes)
   where
-    unlisted url message =
-      unpinned (url <> " answered, but " <> message <> "; check that nothing on the network answers in its place, then run nova-nix init again")
+    unlisted url =
+      unpinned (url <> " answered, but the ref listing names no branch " <> pinnedBranch <> "; check that nothing on the network answers in its place, then run nova-nix init again")
     unpinned = ("cannot pin the package set: " <>)
     pinCommit commit = do
       let url = repository <> "/archive/" <> commit <> ".tar.gz"

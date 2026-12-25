@@ -230,6 +230,7 @@ library
     Nix.Hash
     Nix.Init
     Nix.Init.Cargo
+    Nix.Init.GitRefs
     Nix.Init.Recipe
     Nix.Pc
     Nix.Pc.AnyCase
