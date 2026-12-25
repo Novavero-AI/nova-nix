@@ -96,7 +96,8 @@ libraryKinds =
   Map.fromList
     [ ("cmake", object ([("ZLIB", JsonString "zlib"), ("Threads", JsonNull), ("PkgConfig", JsonString "pkg-config"), ("sdl2", JsonString "lower"), ("SDL2", JsonString "upper"), ("Vulkan", JsonString "vulkan-loader"), ("Vulkan::glslc", JsonString "shaderc")] <> [(name, JsonString name) | name <- packages])),
       ("pkg-config", object [("sdl2", JsonString "SDL2")]),
-      ("link", object [("z", JsonString "zlib"), ("m", JsonNull)])
+      ("link", object [("z", JsonString "zlib"), ("m", JsonNull)]),
+      ("program", object [("Spirv-opt", JsonString "spirv-tools")])
     ]
 
 -- | Packages, each of which takes one look.
@@ -358,9 +359,12 @@ testInitCMake = do
                 (PkgConfigModule, ["sdl3", "sdl2"], Just (Package "SDL2")),
                 (PkgConfigModule, ["SDL2"], Nothing),
                 (LinkedLibrary, ["zlib", "m", "z"], Just Toolchain),
-                (LinkedLibrary, [], Nothing)
+                (LinkedLibrary, [], Nothing),
+                (ProgramFile, ["opt", "SPIRV-OPT.EXE"], Just (Package "spirv-tools"))
               ]
           ],
+      runTest "a package set may list no programs" $
+        assertEqual "provider" (Right Nothing) ((\names -> provider names ProgramFile ["spirv-opt"]) <$> readLibraryNames (JsonObject (Map.delete "program" libraryKinds))),
       runTest "libraries in another form are refused" $
         allFailures
           [ assertEqual label (Left "the package set lists its libraries in a form that this nova-nix does not read") (void (readLibraryNames json))
@@ -589,6 +593,11 @@ testInitCMake = do
                 ([call "find_package" [""], call "find_library" ["Z", "NAMES", ""], call "find_package" []], [tools])
               ]
           ],
+      runTest "a program that the project does not find is a package's" $
+        let looking cached = (calling [call "find_program" ["OPT", "NAMES", "spirv-opt", "opt", "HINTS", "C:/sdk"]]) {factsCache = Map.insert "OPT" cached (factsCache made)}
+            project recipe = looking (if "    buildInputs = [ pkgs.spirv-tools ];" `elem` recipe then "C:/bin/spirv-opt.exe" else "OPT-NOTFOUND")
+         in assertEqual "inputs" (Right ([tools, "buildInputs = [ pkgs.spirv-tools ];"] <> installPhase ["app.exe"])) (attributesOf <$> answerTo project)
+              `andThen` assertEqual "found" (Right (tools : installPhase ["app.exe"])) (attributesOf <$> answer (looking "C:/bin/opt.exe")),
       runTest "a project for a CMake too old gets the flag that CMake names" $
         let flag = "cmakeFlags = [ \"-DCMAKE_POLICY_VERSION_MINIMUM=3.5\" ];"
             project recipe = if ("    " <> flag) `elem` recipe then made else stopping "CMake Error\n  Or, add -DCMAKE_POLICY_VERSION_MINIMUM=3.5 to try\n" made

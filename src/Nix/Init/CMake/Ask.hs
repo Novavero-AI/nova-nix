@@ -53,6 +53,9 @@ asksOf names facts = concatMap asked (factsCalls facts)
           "find_package" -> [ask CMakePackage [variable] variable (if Set.member variable (factsNotFound facts) then NotFound else Found)]
           -- The other arguments, folders and options, have no package.
           "find_library" -> [ask LinkedLibrary (soughtIn options) variable (if isNotFound facts variable then NotFound else Found)]
+          -- One that the set does not have is no library, and is named with the
+          -- files that the project does not find.
+          "find_program" -> [ask ProgramFile (soughtIn options) variable Found | isNotFound facts variable, isJust (provider names ProgramFile (soughtIn options))]
           "pkg_check_modules" -> pkgConfig : [ask PkgConfigModule [name] name modulesFound | name <- modules]
           "pkg_search_module" -> pkgConfig : [ask PkgConfigModule modules variable modulesFound | not (null modules)]
           _ -> []
