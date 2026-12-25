@@ -24,12 +24,11 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
-import Nix.Pc.AnyCase (AnyCase (..))
 import Nix.Pc.Compare (LeftBecause (..))
 import Nix.Pc.PathList (PathEdit (..), entryText)
 import Nix.Pc.Plan (About (..), Item (..), itemText)
 import Nix.Pc.ProfilePath (pathText)
-import Nix.Pc.Registry (RegistryPlace, keyText, placeName, placeText, shownValue, variableName)
+import Nix.Pc.Registry (RegistryPlace, keyText, placeShownName, placeText, shownValue, variableName)
 import Nix.Pc.Run (Ending (..), Undoing (..), leftBehind)
 import Nix.Pc.State (Container (..), FileState (..), GenerationMade (..), KeptName, State (..), Step (..), keptOriginals, stepItems)
 import Nix.Profile.Generation (GenerationNumber (..), generationDate)
@@ -62,7 +61,7 @@ stepRows step = case step of
 valueRow :: RegistryPlace -> About -> Text -> (Text, Text, Text)
 valueRow place about change = case (variableName place, aboutOption about) of
   (Just name, _) -> ("variable", name, change)
-  (Nothing, Just option) -> ("registry", option, anyCaseText (placeName place) <> ": " <> change)
+  (Nothing, Just option) -> ("registry", option, placeShownName place <> ": " <> change)
   (Nothing, Nothing) -> ("registry", placeText place, change)
 
 fileChange :: FileState -> FileState -> Text
