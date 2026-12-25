@@ -32,7 +32,7 @@ where
 
 import Control.Concurrent (forkFinally, killThread, myThreadId)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (IOException, bracket, onException, try)
+import Control.Exception (IOException, bracket, displayException, onException, try)
 import Control.Monad (replicateM, void, when)
 import Control.Monad.State.Strict (State, gets, modify', runState, state)
 import DaemonLink (DaemonLink (..), connectDaemon, daemonAddress, listenerOpenToUsers)
@@ -3239,7 +3239,14 @@ testDaemonBuilds = withTestShell $ \shell -> do
                   refused "not a content address because it is not in the form '<prefix>:<rest>': bogus",
                   Right (Right (Just Nothing))
                 ]
-                answers
+                answers,
+        runTestM "the NAR of a valid path whose tree cannot be read is refused in the words of the read that failed" $
+          withServedStore $ \_ store served _ _ -> do
+            unread <- try (ExecBit.withNarSource NAR.CaseHackDisabled (storePathToFilePath (stDir store) fooPath) (const (pure ())))
+            (ended, _) <- serveAdding served defaultNixConfig Proto.Trusted [reqPath 38 fooPath]
+            pure $ case unread of
+              Left failure -> assertEqual "ended" (Conn.ClosedOnError (Ops.daemonError (T.pack (displayException (failure :: NAR.NarWalkError))))) ended
+              Right () -> Fail "a path with nothing at it was read"
       ]
   pure (basics ++ served)
   where

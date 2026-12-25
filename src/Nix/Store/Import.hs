@@ -471,7 +471,7 @@ placeDump (EndedDump add sp address archive) =
     store = daStore add
     settle dest = do
       liftIO (canonicalizeMetadata dest)
-      (narHash, narSize) <- liftIO (narOfPath (volumeCaseHack (stCaseSensitivity store)) dest)
+      (narHash, narSize) <- liftIO (ExecBit.narOfPath (volumeCaseHack (stCaseSensitivity store)) dest)
       for_ archive $ \(ReadArchive digest _) ->
         unless (narHash == digest) $
           throwError (untracedRefusal (storePathToText defaultStoreDir sp <> ": the unpacked tree does not serialise to the NAR it was unpacked from"))
@@ -492,16 +492,6 @@ abandonDumpAdd add = closeReading (daReading add) >> removeStaging (stLogger (da
       -- written to it is no failure of the add; closing is what lets
       -- Windows remove it.
       ReadingFile handle -> hClose handle `catch` \(_ :: IOException) -> pure ()
-
--- | The SHA-256 and size of a path's NAR, read as it streams.
-narOfPath :: NAR.CaseHack -> FilePath -> IO (Hash.NixHash, Int)
-narOfPath caseHack path = ExecBit.withNarSource caseHack path (absorb Hash.hashInit 0)
-  where
-    absorb !hashing !size pull = do
-      chunk <- pull
-      if BS.null chunk
-        then pure (Hash.hashFinalize hashing, size)
-        else absorb (Hash.hashUpdate hashing chunk) (size + BS.length chunk) pull
 
 -- ---------------------------------------------------------------------------
 -- Staging
@@ -777,9 +767,9 @@ readSourceAdd caseHack purpose name method algo source = runExceptT $ do
     -- of the files it holds takes from those, or the parser's refusal.
     passed :: (a -> BS.ByteString -> a) -> a -> (b -> BS.ByteString -> b) -> b -> ExceptT Refusal IO (NarHash, Int, a, Either Stream.NarParseError b)
     passed archiveStep archiveStart contentsStep contentsStart = do
-      (narHash, narSize, pass) <- stated (ExceptT (walkRefused (archiveRead caseHack source (passChunk archiveStep contentsStep) (ArchivePass archiveStart contentsStart Stream.narStream))))
+      (narHashing, narSize, pass) <- stated (ExceptT (walkRefused (ExecBit.withNarSource caseHack source (ExecBit.foldNar (passChunk archiveStep contentsStep) (ArchivePass archiveStart contentsStart Stream.narStream)))))
       let (archive, parse) = passEnd contentsStep pass
-      pure (narHash, narSize, archive, parse)
+      pure (narHashFinalize narHashing, narSize, archive, parse)
     -- An archive the parser refuses is refused for an add, and taken for
     -- the path alone, whose hash does not need the parse.
     parsedToAdd :: Either Stream.NarParseError () -> ExceptT Refusal IO ()
@@ -851,17 +841,6 @@ openedRoot source =
       Dir.doesDirectoryExist source >>= \case
         True -> pure (Right RootDirectory)
         False -> either (Left . openingFileMessage (T.pack source)) (const (Right RootFile)) <$> try (withBinaryFile source ReadMode (const (pure ())))
-
--- | The NAR hash and size of an object, and what a step over the archive's
--- chunks makes from the start given, from one pass over the archive.
-archiveRead :: NAR.CaseHack -> FilePath -> (a -> BS.ByteString -> a) -> a -> IO (NarHash, Int, a)
-archiveRead caseHack source step start = ExecBit.withNarSource caseHack source (absorb Hash.hashInit 0 start)
-  where
-    absorb !narHashing !size !made pull = do
-      chunk <- pull
-      if BS.null chunk
-        then pure (narHashFinalize narHashing, size, made)
-        else absorb (Hash.hashUpdate narHashing chunk) (size + BS.length chunk) (step made chunk) pull
 
 -- | The store path an object read for an add is made valid at.
 sourceAddPath :: SourceAdd -> StorePath

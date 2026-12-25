@@ -464,6 +464,8 @@ import Test.Store
   ( deepStagingChild,
     deepStagingChildFlag,
     openers,
+    scanMemoryChild,
+    scanMemoryChildFlag,
     testCaseSensitiveVolumeIO,
     testExecBit,
     testFoldingVolumeIO,
@@ -540,6 +542,7 @@ main = do
     [flag, root] | flag == deepTreeChildFlag -> deepTreeChild root
     [flag, root] | flag == deepScratchChildFlag -> inTestSession (deepScratchChild root)
     [flag, root] | flag == deepStagingChildFlag -> deepStagingChild root
+    [flag, file] | flag == scanMemoryChildFlag -> scanMemoryChild file
     [flag, base] | flag == treeRaceChildFlag -> treeRaceChild base
     [flag, setting, helper, storeRoot] | flag == windowsFallbackChildFlag -> windowsFallbackChild setting helper storeRoot
     [flag, out, ready] | flag == sandboxEscapeChildFlag -> sandboxEscapeChild out ready

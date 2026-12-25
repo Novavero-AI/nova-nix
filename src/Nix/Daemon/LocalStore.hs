@@ -173,6 +173,7 @@ import Nix.Store.Path (StorePath (spName), defaultStoreDir, defaultStoreDirText,
 import Nix.Store.Refusal (StoreRefusal (..), refusedWhile, untracedRefusal)
 import Nix.Substituter (CacheOpenings, OpeningScope (..), newCacheOpenings)
 import NovaCache.Hash (NixHash (..), formatNixHash, parseNixHash)
+import qualified NovaCache.NAR as NAR
 import System.FilePath (takeFileName)
 import qualified System.OsPath as OP
 
@@ -1099,13 +1100,15 @@ wirePath spelled = do
 -- Failures
 -- ---------------------------------------------------------------------------
 
--- | Run a read of the store, its failure to read the disk or the
--- database an error the client is sent, a refusal the store raised in
--- its own words as those words alone ('exceptionMessage').
+-- | Run a read of the store, its failure to read the disk, a tree on it
+-- (a t'NAR.NarWalkError') or the database an error the client is sent, a
+-- refusal the store raised in its own words as those words alone
+-- ('exceptionMessage').
 reading :: IO a -> IO (Either DaemonError a)
 reading action =
   (Right <$> action)
     `catches` [ Handler (\(err :: IOException) -> pure (Left (daemonError (exceptionMessage (toException err))))),
+                Handler (\(err :: NAR.NarWalkError) -> pure (Left (daemonError (T.pack (displayException err))))),
                 Handler (\(err :: SQLError) -> pure (Left (daemonError (T.pack (displayException err)))))
               ]
 

@@ -22,6 +22,8 @@ module Nix.Store.ExecBit
     serialiseFromPath,
     serialiseIfReadable,
     withNarSource,
+    foldNar,
+    narOfPath,
     narHashOfPath,
     execStreamName,
     execStreamContent,
@@ -212,16 +214,26 @@ serialiseIfReadable mode path =
 withNarSource :: NAR.CaseHack -> FilePath -> (IO BS.ByteString -> IO a) -> IO a
 withNarSource = NAR.withNarSourceOpts . serialiseOptions
 
--- | The NAR hash of a path, read through the same exec-bit source of
--- truth 'serialiseFromPath' writes.  Streams on every platform: the
--- archive is pulled in chunks with the flags answered as
--- 'serialiseOptions' says, and the digest folds over them.
+-- | Pull a NAR to its end ('withNarSource') and answer its SHA-256, still
+-- to be finished, its size, and what a step over its chunks makes from the
+-- start given.  Each result of the step is forced as it is made, so no
+-- chunk is held once the step has let go of it.
+foldNar :: (a -> BS.ByteString -> a) -> a -> IO BS.ByteString -> IO (Hash.HashContext, Int, a)
+foldNar step start pull = go Hash.hashInit 0 start
+  where
+    go !hashing !size !made = do
+      chunk <- pull
+      if BS.null chunk
+        then pure (hashing, size, made)
+        else go (Hash.hashUpdate hashing chunk) (size + BS.length chunk) (step made chunk)
+
+-- | The SHA-256 and the size of a path's NAR, read as it streams through
+-- the exec-bit source of truth 'serialiseFromPath' reads.
+narOfPath :: NAR.CaseHack -> FilePath -> IO (Hash.NixHash, Int)
+narOfPath mode path = do
+  (hashing, size, ()) <- withNarSource mode path (foldNar const ())
+  pure (Hash.hashFinalize hashing, size)
+
+-- | The hash of 'narOfPath' alone.
 narHashOfPath :: NAR.CaseHack -> FilePath -> IO Hash.NixHash
-narHashOfPath mode path =
-  withNarSource mode path $ \pull ->
-    let go !ctx = do
-          chunk <- pull
-          if BS.null chunk
-            then pure (Hash.hashFinalize ctx)
-            else go (Hash.hashUpdate ctx chunk)
-     in go Hash.hashInit
+narHashOfPath mode path = fst <$> narOfPath mode path

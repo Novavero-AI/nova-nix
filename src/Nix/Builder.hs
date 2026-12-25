@@ -27,10 +27,10 @@
 -- 5. Builder writes output to @$out@ (the output store path, or a scratch
 --    path for an output already valid; a Linux sandboxed build's is that
 --    path beneath its chroot)
--- 6. Nix scans the output for references to other store paths
--- 7. Output is placed in the store and registered ('Nix.Store.placeInStore':
---    a Linux sandboxed build's moves out of its chroot, any other build's
---    is there already)
+-- 6. Nix reads the output's NAR once, for its hash and size and the store
+--    paths it references ('Nix.Store.scanReferences')
+-- 7. Output is placed in the store and registered (a Linux sandboxed
+--    build's moves out of its chroot, any other build's is there already)
 --
 -- == Checking
 --
@@ -217,7 +217,7 @@ import Nix.Push (narHashMatches)
 import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome (..), DifferingRebuild (..), EnsureFailure (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), OutputSelection (..), PathEnsured (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted (..), buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noOutputsMessage, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, refusedBuildMessage, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
 import Nix.Realise.Ahead (Attempt (..), fetchAhead, fetchesOf)
 import Nix.ReferenceOrder (ReferenceCycle (..), orderByReferences)
-import Nix.Store (ArchiveEnd (..), AutoOptimise (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), RegistrationTime (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, closeStoreDB, finishNarUnpack, freshCopyPath, isValid, moveOutput, narParseRefusal, newNarUnpackSink, openStoreDB, placeInStore, queryPathInfo, queryReferences, registerPaths, releasePathLock, replaceWithCopy, replaceWithPrivateCopy, rewriteBytes, rewriteStoreHashes, scanReferences, signRegistration, sinkNarStream, tryAcquirePathLock, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
+import Nix.Store (ArchiveEnd (..), AutoOptimise (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), RegistrationTime (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, closeStoreDB, finishNarUnpack, freshCopyPath, isValid, moveOutput, narParseRefusal, newNarUnpackSink, openStoreDB, queryPathInfo, queryReferences, registerPaths, registrationOf, releasePathLock, replaceWithCopy, replaceWithPrivateCopy, rewriteBytes, rewriteStoreHashes, scanReferences, signRegistration, sinkNarStream, tryAcquirePathLock, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
 import Nix.Store.Access (Sid, checkServiceBinary)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Inputs (newInputClosure)
@@ -1424,7 +1424,7 @@ runWorkDir run = case run of
 -- that is already valid, which the builder is still handed (a package with
 -- a @dev@ output has one builder writing both) but which must not be
 -- touched: it is registered, its @NarHash@ describes its current bytes,
--- and 'placeInStore' has already sealed it read-only.  A valid output is
+-- and it was sealed read-only as it was placed.  A valid output is
 -- written to a scratch path as upstream writes one wherever it builds
 -- outside a Linux chroot (@startBuilder@ in local-derivation-goal.cc at
 -- 2.24.9, @startBuild@ in unix-derivation-builder.cc at 2.36.0).
@@ -1932,7 +1932,7 @@ builderIdsOf identity = case identity of
 -- that path beneath the chroot's root, upstream's @toRealPathChroot@
 -- (@registerOutputs@ in local-derivation-goal.cc at 2.24.9).  The chroot is
 -- in the store's state directory, so the move into the store is a rename
--- ('Nix.Store.placeInStore').  The directory the builder sees is one inside
+-- ('Nix.Store.moveOutput').  The directory the builder sees is one inside
 -- the build directory, made with it ('sandboxedBuildDir').  An
 -- @--exec-wrapper@ launcher is bound into the chroot as a @sandbox-paths@
 -- entry naming itself.
@@ -3731,6 +3731,10 @@ data BuiltOutput = BuiltOutput
   { boOutput :: !DerivationOutput,
     -- | Where the builder wrote it.
     boDir :: !FilePath,
+    -- | The hash of its NAR.
+    boNarHash :: !Hash.NixHash,
+    -- | The size of its NAR.
+    boNarSize :: !Int,
     -- | The references the scan found in it.
     boReferences :: ![StorePath]
   }
@@ -3798,7 +3802,7 @@ scanOutput store scan written plan = do
 -- under a flat hash that is not a regular file its owner may not execute is
 -- refused ('flatOutputRefusal'), as upstream refuses one before it hashes
 -- the output or signs it; and its hashes are rewritten and
--- its references scanned ('scanBuilt').  Whether others could
+-- its NAR read ('scanBuilt').  Whether others could
 -- write the output is read from what the builder left, before a Linux
 -- sandboxed build's seal changed its mode.  Its chroot is closed to
 -- other users before this ('Nix.Builder.Sandbox.Spawn.sealChroot'); a process
@@ -3828,7 +3832,7 @@ preparedOutput store reading scan output outDir open owner = do
   when (flatFixed output) $ do
     plain <- liftIO (isPlainFile outDir)
     unless plain (throwError (flatOutputRefusal outDir))
-  liftIO (scanBuilt scan output outDir)
+  liftIO (scanBuilt (volumeCaseHack (stCaseSensitivity store)) scan output outDir)
   where
     flatFixed out = not (T.null (doHashAlgo out)) && not (fst (splitHashMode (doHashAlgo out)))
 
@@ -3842,17 +3846,23 @@ privateCopyMessage output = "the output '" <> doName output <> "' is registered 
 privateCopyRefusal :: DerivationOutput -> Text -> Text
 privateCopyRefusal output reason = "cannot replace the output '" <> doName output <> "' with a copy no process has open: " <> reason
 
--- | Rewrite scratch hashes in an output the builder wrote, then scan it
--- for references to the input closure and this derivation's outputs.
+-- | Rewrite scratch hashes in an output the builder wrote, then read its NAR
+-- once ('scanReferences'), for the hash and size it is registered or
+-- compared with and its references to the input closure and this
+-- derivation's outputs.  The case hack is the store volume's.
 --
 -- One scan, not two: the candidates already carry this derivation's own
 -- outputs, and after the rewrite the tree names them by their final
 -- hashes, so a self- or cross-output reference is an ordinary hit.
-scanBuilt :: OutputScan -> DerivationOutput -> FilePath -> IO BuiltOutput
-scanBuilt scan output outDir = do
+-- Placing the output ('placeOutput') does not change its NAR, so its hash is
+-- the placed tree's: a move and a copy keep every name, target and file's
+-- bytes, and canonical metadata keeps each file's executable mark, the one
+-- thing a NAR holds of a node's metadata.
+scanBuilt :: NAR.CaseHack -> OutputScan -> DerivationOutput -> FilePath -> IO BuiltOutput
+scanBuilt caseHack scan output outDir = do
   rewriteStoreHashes (osScratchRewrites scan) outDir
-  refs <- dedupStorePaths <$> scanReferences (osCandidates scan) outDir
-  pure (BuiltOutput output outDir refs)
+  (narHash, narSize, refs) <- scanReferences caseHack (osCandidates scan) outDir
+  pure (BuiltOutput output outDir narHash narSize (dedupStorePaths refs))
 
 -- | The names of the sibling outputs among an output's references.
 siblingNames :: [DerivationOutput] -> [StorePath] -> Set Text
@@ -3929,10 +3939,8 @@ differingVerdict failedBuilds store built =
 -- the valid one, which is all upstream compares (@newInfo.narHash !=
 -- oldInfo.narHash@ in @registerOutputs@, local-derivation-goal.cc at
 -- 2.24.9, derivation-builder-impl.cc at 2.36.0), and one that is not
--- valid, given no hash, with nothing.  The rebuilt tree's hash
--- is 'ExecBit.narHashOfPath', which streams the archive that registration
--- serialises whole ('Nix.Store.registrationFor'), under the same case-hack
--- mode and source of the executable bit.
+-- valid, given no hash, with nothing.  The rebuilt tree's hash is the one
+-- its scan read ('scanBuilt').
 --
 -- A fixed output is held to its declared hash first, as a build holds it:
 -- upstream raises that mismatch for a checked fixed output and never
@@ -3942,12 +3950,10 @@ differingVerdict failedBuilds store built =
 compareOutput :: NAR.CaseHack -> StorePath -> (BuiltOutput, Maybe Text) -> IO (Either BuildStop (Maybe BuiltOutput))
 compareOutput caseHack drvPath (built, recorded) = do
   fixedCheck <- verifyFixedOutput caseHack drvPath (boOutput built) (boReferences built) (boDir built)
-  case (fixedCheck, recorded) of
-    (Left err, _) -> pure (Left (FixedOutputRefused err))
-    (Right (), Nothing) -> pure (Right Nothing)
-    (Right (), Just recordedHash) -> do
-      rebuilt <- Hash.formatNixHash <$> ExecBit.narHashOfPath caseHack (boDir built)
-      pure (Right (if narHashMatches recordedHash rebuilt then Nothing else Just built))
+  pure $ case (fixedCheck, recorded) of
+    (Left err, _) -> Left (FixedOutputRefused err)
+    (Right (), Nothing) -> Right Nothing
+    (Right (), Just recordedHash) -> Right (if narHashMatches recordedHash (Hash.formatNixHash (boNarHash built)) then Nothing else Just built)
 
 -- | Place a scanned output in the store and check a fixed output's
 -- content, returning its t'PathRegistration'; @Nothing@ for an output
@@ -3958,12 +3964,13 @@ compareOutput caseHack drvPath (built, recorded) = do
 placeOutput :: Store -> StorePath -> Maybe Text -> ScannedOutput -> IO (Either OutputRefusal (Maybe PathRegistration))
 placeOutput store drvPath deriver scanned = case scanned of
   AlreadyRegistered -> pure (Right Nothing)
-  NeedsRegistering (BuiltOutput output outDir refs) -> do
+  NeedsRegistering BuiltOutput {boOutput = output, boDir = outDir, boNarHash = narHash, boNarSize = narSize, boReferences = refs} -> do
     -- An unsandboxed or macOS sandboxed builder wrote straight into the
     -- store path, so there outDir IS the target and placing it moves
     -- nothing; a Linux sandboxed one's moves out of the chroot here.
     let targetPath = storePathToFilePath (stDir store) (doPath output)
-    reg <- placeInStore store outDir (doPath output) deriver refs
+    moveOutput outDir targetPath
+    canonicalizeMetadata targetPath
     fixedCheck <- verifyFixedOutput (volumeCaseHack (stCaseSensitivity store)) drvPath output refs targetPath
     case fixedCheck of
       Left err -> do
@@ -3972,7 +3979,7 @@ placeOutput store drvPath deriver scanned = case scanned of
         -- a tree that placing made read-only.
         removeTree targetPath
         pure (Left err)
-      Right () -> pure (Right (Just reg {prUltimate = Ultimate, prContentAddress = fixedOutputAddress output}))
+      Right () -> pure (Right (Just (registrationOf (doPath output) deriver refs narHash narSize) {prUltimate = Ultimate, prContentAddress = fixedOutputAddress output}))
 
 -- | The content address a fixed output's declaration gives it: its
 -- method, algorithm and hash, which 'verifyFixedOutput' holds the output

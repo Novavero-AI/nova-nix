@@ -75,6 +75,10 @@ module Nix.Store.Path
 
     -- * Hash parts in bytes
     hashPartsIn,
+    HashPartSearch,
+    newHashPartSearch,
+    searchHashParts,
+    hashPartsFound,
   )
 where
 
@@ -408,22 +412,44 @@ nix32DigitValue c
   | isNixBase32Char c = Just (fromIntegral (BS.index nix32Places (ord c)))
   | otherwise = Nothing
 
--- | What the map holds for each of its hash parts that occurs in the bytes.
--- A key that is no hash part, 'storePathHashLen' characters of nix-base32, is
--- never found.
+-- | What the map holds for each of its hash parts that occurs in the bytes,
+-- as 'searchHashParts' finds it.  The answer holds no slice of the bytes.
+hashPartsIn :: (Ord a) => Map BS.ByteString a -> BS.ByteString -> Set a
+hashPartsIn hashParts = hashPartsFound . searchHashParts hashParts newHashPartSearch
+
+-- | A search for hash parts in bytes that come in chunks: what it found so
+-- far, and the end of the bytes so far, in which a hash part may have begun.
+data HashPartSearch a = HashPartSearch !(Set a) !BS.ByteString
+
+-- | A search that has had no bytes.
+newHashPartSearch :: HashPartSearch a
+newHashPartSearch = HashPartSearch Set.empty BS.empty
+
+-- | What a search found in the bytes it has had, wherever one chunk of them
+-- ended and the next began.
+hashPartsFound :: HashPartSearch a -> Set a
+hashPartsFound (HashPartSearch found _) = found
+
+-- | Give a search the next chunk of its bytes: it finds what the map holds
+-- for each of its hash parts that occurs in them.  A key that is no hash
+-- part, 'storePathHashLen' characters of nix-base32, is never found.
 --
 -- One pass, as upstream's scanner makes: a window as long as a hash part
 -- moves past the last character in it that no hash part has, and is looked
 -- up where it holds none.  A search for each hash part would read the bytes
--- once for every path of a build's input closure.  The answer holds the
--- map's own values and no slice of the bytes, so it keeps none of them alive.
-hashPartsIn :: (Ord a) => Map BS.ByteString a -> BS.ByteString -> Set a
-hashPartsIn hashParts = go Set.empty
+-- once for every path of a build's input closure.  What was found is the
+-- map's own values, so a search keeps no chunk alive but the last.
+searchHashParts :: (Ord a) => Map BS.ByteString a -> HashPartSearch a -> BS.ByteString -> HashPartSearch a
+searchHashParts hashParts (HashPartSearch before ending) chunk =
+  HashPartSearch (within (within before (ending <> BS.take unfinished chunk)) chunk) (endOf (ending <> endOf chunk))
   where
-    go !found bytes
+    -- The most of a hash part that can lie on one side of a chunk's end.
+    unfinished = storePathHashLen - 1
+    endOf bytes = BS.drop (BS.length bytes - unfinished) bytes
+    within !found bytes
       | BS.length window < storePathHashLen = found
-      | Just place <- BS.findIndexEnd (not . isNixBase32Char . w2c) window = go found (BS.drop (place + 1) bytes)
-      | otherwise = go (maybe found (`Set.insert` found) (Map.lookup window hashParts)) (BS.drop 1 bytes)
+      | Just place <- BS.findIndexEnd (not . isNixBase32Char . w2c) window = within found (BS.drop (place + 1) bytes)
+      | otherwise = within (maybe found (`Set.insert` found) (Map.lookup window hashParts)) (BS.drop 1 bytes)
       where
         window = BS.take storePathHashLen bytes
 
