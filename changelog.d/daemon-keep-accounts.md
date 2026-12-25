@@ -1,2 +1,0 @@
-- **On Windows, `nova-nix daemon install` with no count given keeps the build accounts that are there.** It set each pool to its default, 32 and 8, so running the install again without the counts of the first, as the installer does to upgrade, removed the accounts above them. It now leaves at least the default and removes none. A count that is given still removes the accounts above it.
-- **Library API:** the fields of `Nix.Daemon.BuildAccounts.PoolSizes` are a `Maybe SlotCount`, `Nothing` where no count is given, and `poolSize` takes the accounts that are there.

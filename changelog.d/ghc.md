@@ -1,1 +1,0 @@
-- **nova-nix is built with GHC 9.14.2.** It fixes several mistakes of GHC 9.14.1 in the code it compiles, some of which can crash a program.

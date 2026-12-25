@@ -1,2 +1,0 @@
-- **`nova-nix pc remove` and `pc rollback` make no folder where nova-nix has set nothing.** Both made `nova-nix\pc` in the Local AppData folder, for the record of a PC, before they found that there was nothing to give back or to go back to.
-- **Library API:** `Nix.Pc.Run.Purpose` has `ToGoBack`, for a run that only goes back on what is recorded.

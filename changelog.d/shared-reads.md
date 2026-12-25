@@ -1,1 +1,0 @@
-- **On Windows the service gives one path to two clients at the same moment.** It sends a path as an archive, and held each file that it read so that no other thread could open it, so one of two clients that asked for a path at once could get `resource busy (file is locked)`. nova-cache 0.15.1.0, which nova-nix is now built with, shares the files it reads.

@@ -1,1 +1,0 @@
-- **`nova-nix init` finds the programs that a CMake project looks for.** `find_program(GLSLC glslc)` asks for a program by the name of its file. init noted that CMake does not find it, and the recipe did not build where the project needs it. Where nova-pkgs has a package with the program, the recipe has the package.

@@ -1,1 +1,0 @@
-- **An edit of the `default.nix` that `nova-nix init` wrote for a Rust project does not build the project again.** The recipe lies in the folder that it builds, so its text was part of the project's source, and a comment added to it gave the package another store path. The recipe that init writes leaves its own file out.
