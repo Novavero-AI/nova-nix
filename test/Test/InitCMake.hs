@@ -94,7 +94,7 @@ facts =
 libraryKinds :: Map Text Json
 libraryKinds =
   Map.fromList
-    [ ("cmake", object ([("ZLIB", JsonString "zlib"), ("Threads", JsonNull), ("PkgConfig", JsonString "pkg-config"), ("sdl2", JsonString "lower"), ("SDL2", JsonString "upper")] <> [(name, JsonString name) | name <- packages])),
+    [ ("cmake", object ([("ZLIB", JsonString "zlib"), ("Threads", JsonNull), ("PkgConfig", JsonString "pkg-config"), ("sdl2", JsonString "lower"), ("SDL2", JsonString "upper"), ("Vulkan", JsonString "vulkan-loader"), ("Vulkan::glslc", JsonString "shaderc")] <> [(name, JsonString name) | name <- packages])),
       ("pkg-config", object [("sdl2", JsonString "SDL2")]),
       ("link", object [("z", JsonString "zlib"), ("m", JsonNull)])
     ]
@@ -581,6 +581,11 @@ testInitCMake = do
                 ([call "pkg_check_modules" ["SDL", "QUIET", "sdl2>=2.0", "none"]], ["nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];", "buildInputs = [ pkgs.SDL2 ];"]),
                 ([call "pkg_search_module" ["SDL", "sdl3", "sdl2"]], ["nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];", "buildInputs = [ pkgs.SDL2 ];"]),
                 ([call "find_library" ["Z", "NAMES", "zlib", "z", "HINTS", "C:/z"]], [tools, "buildInputs = [ pkgs.zlib ];"]),
+                ([call "find_package" ["Vulkan", "1.1", "REQUIRED", "COMPONENTS", "glslc", "dxc"]], [tools, "buildInputs = [ pkgs.shaderc pkgs.vulkan-loader ];"]),
+                ([call "find_package" ["Vulkan"], call "add_custom_command" ["COMMAND", "Vulkan_GLSLC_EXECUTABLE-NOTFOUND", "-O"]], [tools, "buildInputs = [ pkgs.shaderc pkgs.vulkan-loader ];"]),
+                ([call "find_package" ["Vulkan"], call "add_custom_command" ["COMMAND", "$<TARGET_FILE:Vulkan::glslc>"]], [tools, "buildInputs = [ pkgs.shaderc pkgs.vulkan-loader ];"]),
+                ([call "find_package" ["Vulkan"], call "if" ["Vulkan_GLSLANG_VALIDATOR_EXECUTABLE"]], [tools, "buildInputs = [ pkgs.vulkan-loader ];"]),
+                ([call "find_package" ["ZLIB", "COMPONENTS", "glslc"]], [tools, "buildInputs = [ pkgs.zlib ];"]),
                 ([call "find_package" [""], call "find_library" ["Z", "NAMES", ""], call "find_package" []], [tools])
               ]
           ],
