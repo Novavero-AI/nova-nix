@@ -5132,7 +5132,7 @@ cliSelects name parsed = case (name, parsed) of
   (Ref.DaemonInstallCommand, Cli.CmdDaemonInstall {}) -> True
   (Ref.DaemonUninstallCommand, Cli.CmdDaemonUninstall {}) -> True
   (Ref.DaemonGrantDevicesCommand, Cli.CmdDaemonGrantDevices) -> True
-  (Ref.InitCommand, Cli.CmdInit _ _) -> True
+  (Ref.InitCommand, Cli.CmdInit _) -> True
   (Ref.PcPlanCommand, Cli.CmdPc (Cli.PcPlan _)) -> True
   (Ref.PcSwitchCommand, Cli.CmdPc (Cli.PcSwitch _ _)) -> True
   (Ref.PcRollbackCommand, Cli.CmdPc (Cli.PcRollback _ _)) -> True

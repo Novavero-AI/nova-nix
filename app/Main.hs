@@ -91,6 +91,7 @@ import Nix.Cli.Args
     Command (..),
     DevEnvFormat (..),
     DevelopArgs (..),
+    InitArgs (..),
     JsonLayout (..),
     ListFormat (..),
     OutLink,
@@ -326,7 +327,7 @@ import Nix.Flake.Registry (RegistrySource (..), globalRegistrySource)
 import Nix.Hash (FileIngestionMethod, parseHashAlgo)
 import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
-import Nix.Init (Overwrite, initProject, initialisedLines, novaPkgs)
+import Nix.Init (InitOptions (..), initProject, initialisedLines, novaPkgs, setCommit)
 import Nix.Json (Json, renderJson)
 import Nix.Key
   ( generateSecretKey,
@@ -722,7 +723,7 @@ runCommand = withUtf8Console $ \console -> do
     CmdDaemonInstall accounts fixedOutput changes -> daemonInstallCommand accounts fixedOutput changes opts
     CmdDaemonUninstall changes -> daemonUninstallCommand changes opts
     CmdDaemonGrantDevices -> grantDevicesCommand
-    CmdInit overwrite folder -> initCommand config opts chosenStore openings dataDir overwrite folder
+    CmdInit initArgs -> initCommand config opts chosenStore openings dataDir initArgs
     CmdPc asked -> pcCommand config opts chosenStore openings dataDir asked
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
@@ -796,17 +797,19 @@ ioFailureMessage failure
 -- what was written and what comes next, filtered as an error is, since a note
 -- quotes the project's files.  The store is chosen, and opened, only for a
 -- project that the package set is asked about.
-initCommand :: NixConfig -> CliOpts -> IO CommandStore -> OpeningScope -> FilePath -> Overwrite -> FilePath -> IO ()
-initCommand config opts chosenStore openings dataDir overwrite folder = do
+initCommand :: NixConfig -> CliOpts -> IO CommandStore -> OpeningScope -> FilePath -> InitArgs -> IO ()
+initCommand config opts chosenStore openings dataDir initArgs = do
+  commit <- either (failWith . ("error: " <>)) pure (traverse (setCommit . T.pack) (iaSetCommit initArgs))
   logger <- cliLogger
   escapes <- escapeFilterFor stdout
-  initProject evaluate currentHost logger (settingsTransferPolicy config) novaPkgs overwrite folder >>= \case
+  initProject evaluate currentHost logger (settingsTransferPolicy config) novaPkgs (InitOptions (iaOverwrite initArgs) commit) folder >>= \case
     Left refusal -> failWith ("error: " <> refusal)
     Right done -> toStdout (mapM_ (\line -> BS.putStr (filterLogLine escapes (TE.encodeUtf8 line) <> "\n")) (initialisedLines currentHost folder done))
   where
     evaluate source =
       (chosenStore >>= \store -> evalToJson config impure store openings dataDir (TargetExpr (T.unpack source)))
         `onException` printError "no default.nix was written"
+    folder = fromMaybe "." (iaFolder initArgs)
     -- The expression names the project by its path, which a pure evaluation
     -- does not read, whatever the configuration says of the user's own.
     impure = opts {optPurity = FlaggedImpure}

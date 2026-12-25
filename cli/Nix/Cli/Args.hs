@@ -27,6 +27,7 @@ module Nix.Cli.Args
     DevEnvFormat (..),
     TrustFormat (..),
     ShownDerivations (..),
+    InitArgs (..),
     PushArgs (..),
     StoreAddArgs (..),
     ProfileSelection (..),
@@ -45,7 +46,7 @@ import Data.Int (Int64)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, listToMaybe)
+import Data.Maybe (listToMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import qualified Data.Text as T
@@ -256,9 +257,8 @@ data Command
     -- runs, which gives a build's container the access to the null device
     -- and the mount point manager.  It takes no other argument.
     CmdDaemonGrantDevices
-  | -- | @init@: write the @default.nix@ of the project in the folder, the
-    -- working directory given none, replacing one there only as told.
-    CmdInit !Overwrite !FilePath
+  | -- | @init@: write the @default.nix@ of the project in a folder.
+    CmdInit !InitArgs
   | -- | @pc@: a command on the signed-in user's own settings.
     CmdPc !PcCommand
   | -- | No command given.  Usage on stderr, non-zero: a bare invocation
@@ -268,6 +268,17 @@ data Command
     -- succeeded, and pipeable without redirecting stderr.
     CmdHelp
   | CmdVersion
+  deriving (Eq, Show)
+
+-- | What @init@ is given.
+data InitArgs = InitArgs
+  { -- | Whether a @default.nix@ that is there is replaced.
+    iaOverwrite :: !Overwrite,
+    -- | The commit of the package set to pin, as it is given.
+    iaSetCommit :: !(Maybe String),
+    -- | The project's folder, the working directory given none.
+    iaFolder :: !(Maybe FilePath)
+  }
   deriving (Eq, Show)
 
 -- | A command on the signed-in user's own settings.  Each file of settings is
@@ -851,7 +862,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
         ("profile", goProfile),
         ("key", goKey),
         ("daemon", goDaemonWord),
-        ("init", \opts -> goInit opts KeepExisting Nothing),
+        ("init", \opts -> goInit opts (InitArgs KeepExisting Nothing Nothing)),
         ("pc", goPc)
       ]
     -- Sub-parser for eval: handles --strict and --expr interleaved with the file arg.
@@ -1077,12 +1088,15 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goPush _ _ (arg@('-' : _) : _) = Left ("unknown push flag: " ++ arg)
     goPush opts pushArgs (path : rest) =
       goPush opts (pushArgs {paPaths = paPaths pushArgs ++ [path]}) rest
-    goInit opts overwrite folder [] = Right opts {optCommand = CmdInit overwrite (fromMaybe "." folder)}
-    goInit opts _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
-    goInit opts _ folder ("--force" : rest) = goInit opts ReplaceExisting folder rest
-    goInit _ _ _ (arg@('-' : _) : _) = Left ("unknown init flag: " ++ arg)
-    goInit opts overwrite Nothing (path : rest) = goInit opts overwrite (Just path) rest
-    goInit _ _ _ (arg : _) = Left ("init: unexpected argument '" ++ arg ++ "'")
+    goInit opts initArgs [] = Right opts {optCommand = CmdInit initArgs}
+    goInit opts _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goInit opts initArgs ("--force" : rest) = goInit opts initArgs {iaOverwrite = ReplaceExisting} rest
+    goInit opts initArgs ("--nova-pkgs" : commit : rest) = goInit opts initArgs {iaSetCommit = Just commit} rest
+    goInit _ _ ["--nova-pkgs"] = Left "--nova-pkgs requires a value"
+    goInit _ _ (arg@('-' : _) : _) = Left ("unknown init flag: " ++ arg)
+    goInit opts initArgs (arg : rest) = case iaFolder initArgs of
+      Nothing -> goInit opts initArgs {iaFolder = Just arg} rest
+      Just _ -> Left ("init: unexpected argument '" ++ arg ++ "'")
     goPc _ [] = Left ("pc: expected a subcommand (" ++ pcVerbs ++ ")")
     goPc opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goPc opts ("plan" : rest) = goPcPlan opts Nothing rest
