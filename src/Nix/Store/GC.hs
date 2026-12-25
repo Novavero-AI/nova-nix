@@ -253,7 +253,7 @@ import Nix.Store.Optimise (deleteUnusedLinks)
 import Nix.Store.Path (StoreDir (..), StorePath (spHash), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, storePathHashLen, storePathToFilePath)
 import Nix.Store.Size (renderSize)
 import Nix.Store.Symlink (Look (..), WalkNode (..), classifyWalkNode, createSymlinkOfKind, lookAtNode, readBytes, readNames, readTarget, unlinkIfExists)
-import Nix.Store.Tree (clearTreeCounting)
+import Nix.Store.Tree (clearTreeCounting, flushFile)
 import Nix.Store.TreeWalk (isHeldOpenError)
 import Nix.Store.Upstream (UpstreamHazard (..), upstreamManagedRefusal, upstreamStateDir)
 import qualified NovaCache.Base32 as Base32
@@ -502,8 +502,10 @@ upstreamProfilesDirName = "profiles"
 -- under @auto@ and a basename-named permanent root elsewhere.  An entry
 -- that may not be looked at or read, or that is gone once it is read, is
 -- reported with upstream's line, stays and contributes nothing; any other
--- failure propagates, as upstream's does.  What the walk reports goes to the
--- logger.
+-- failure propagates, as upstream's does.  A record whose bytes do not have
+-- the name it is under, which is what a write cut short leaves, names no
+-- out-link to follow, so it is one that cannot be read, and the path it kept
+-- is collected.  What the walk reports goes to the logger.
 walkRoots :: Logger -> StoreDir -> FilePath -> IO [RootCandidate]
 walkRoots logger storeDir path = do
   look <- lookAtNode path
@@ -520,9 +522,11 @@ walkRoots logger storeDir path = do
     linked target = case parseStoreTarget storeDir target of
       Just sp -> pure [RootCandidate path sp (Just target)]
       Nothing -> followIndirect logger storeDir path (takeDirectory path </> target)
-    -- A record holding bytes no host path has, which on Windows only a hand
-    -- edit leaves, names no out-link.
-    recorded bytes = traverse decodeFS (hostPathFromBytes bytes) >>= maybe (pure []) (followIndirect logger storeDir path)
+    recorded bytes
+      | indirectRootRecordName bytes /= takeFileName path = unread
+      -- A record holding bytes no host path has, which on Windows only a
+      -- hand edit leaves, names no out-link.
+      | otherwise = traverse decodeFS (hostPathFromBytes bytes) >>= maybe (pure []) (followIndirect logger storeDir path)
 
 -- | Report an entry of the roots directory that cannot be read, which
 -- contributes no root.
@@ -650,7 +654,8 @@ addIndirectRoot store = publishRecord (stDir store)
 
 -- | Write an out-link's record into @auto@ by rename, given the bytes of
 -- the link's spelling, unless a record with that content is already
--- there.
+-- there.  The record is flushed before the rename, so that a power cut
+-- leaves no record without its bytes, which would keep nothing.
 publishRecord :: StoreDir -> BS.ByteString -> IO ()
 publishRecord dir content = do
   let record = autoRootsDir dir </> indirectRootRecordName content
@@ -659,6 +664,7 @@ publishRecord dir content = do
   existing <- try (BS.readFile record) :: IO (Either IOException BS.ByteString)
   when (existing /= Right content) $ do
     BS.writeFile staging content
+    flushFile staging
     renamePath staging record
 
 -- ---------------------------------------------------------------------------
