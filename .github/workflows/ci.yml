@@ -4634,14 +4634,14 @@ jobs:
             Wait-DevicesGranted 'the service started for the user it does not trust'
             [IO.File]::WriteAllText((Join-Path $packages 'ci-hello-untrusted.nix'), '(import ./tests/ladder/stdenv.nix).hello.overrideAttrs (_: { novaNixCi = "untrusted-user"; })')
             Set-Content -LiteralPath (Join-Path $work 'untrusted.ps1') -Value @'
-          param([string]$Exe, [string]$Directory, [string]$Expression, [string]$DataDir, [string]$Out)
+          param([string]$Exe, [string]$Directory, [string]$Command, [string]$DataDir, [string]$Out)
           $ErrorActionPreference = 'Stop'
           $env:NIX_DATA_DIR = $DataDir
           $code = 1
           $began = Get-Date
           try {
             Set-Location -LiteralPath $Directory
-            $process = Start-Process -FilePath $Exe -ArgumentList @('build', '--store', 'daemon', '--no-out-link', $Expression) -NoNewWindow -Wait -PassThru `
+            $process = Start-Process -FilePath $Exe -ArgumentList $Command -NoNewWindow -Wait -PassThru `
               -RedirectStandardOutput (Join-Path $Out 'build.out') -RedirectStandardError (Join-Path $Out 'build.err')
             $code = $process.ExitCode
           } catch {
@@ -4651,13 +4651,13 @@ jobs:
             Set-Content -LiteralPath (Join-Path $Out 'build.exit') -Value $code
           }
           '@
-            # A build by the standard user, which the service does not trust,
+            # A command of the standard user, which the service does not trust,
             # as a task of its own account: what it printed and logged, and
             # the lines of the log that name a derivation it built.
-            function Invoke-UntrustedBuild([string]$Name, [string]$Directory, [string]$Expression) {
+            function Invoke-Untrusted([string]$Name, [string]$Directory, [string]$Command) {
               $buildOut = Join-Path $work "untrusted-$Name"
               New-Item -ItemType Directory -Path $buildOut | Out-Null
-              $buildArguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Exe "{1}" -Directory "{2}" -Expression "{3}" -DataDir "{4}" -Out "{5}"' -f (Join-Path $work 'untrusted.ps1'), $installed, $Directory, $Expression, $dataCopy, $buildOut
+              $buildArguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Exe "{1}" -Directory "{2}" -Command "{3}" -DataDir "{4}" -Out "{5}"' -f (Join-Path $work 'untrusted.ps1'), $installed, $Directory, $Command, $dataCopy, $buildOut
               [void](Register-ScheduledTask -TaskName $userName -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $buildArguments) -User $userName -Password $password -RunLevel Limited -Force)
               Start-ScheduledTask -TaskName $userName
               $buildExit = Join-Path $buildOut 'build.exit'
@@ -4667,24 +4667,58 @@ jobs:
               }
               foreach ($stream in 'build.out', 'build.err') {
                 $shown = Join-Path $buildOut $stream
-                if (Test-Path -LiteralPath $shown) { Write-Host "$Expression, ${stream}, its last $helloLogShown lines:"; Get-Content -LiteralPath $shown | Select-Object -Last $helloLogShown | Out-Host } else { Write-Host "$Expression, $stream was not written" }
+                if (Test-Path -LiteralPath $shown) { Write-Host "nova-nix $Command, ${stream}, its last $helloLogShown lines:"; Get-Content -LiteralPath $shown | Select-Object -Last $helloLogShown | Out-Host } else { Write-Host "nova-nix $Command, $stream was not written" }
               }
-              if (-not (Test-Path -LiteralPath $buildExit)) { throw "the build of $Expression by the standard user, which the service does not trust, did not finish in $($helloTimeout.TotalMinutes) minutes" }
-              if ((Get-Content -LiteralPath $buildExit).Trim() -ne '0') { throw "the build of $Expression by the standard user, which the service does not trust, exited $((Get-Content -LiteralPath $buildExit).Trim()), above" }
-              Write-Host "ok    the build of $Expression through the service by a user it does not trust took $((Get-Content -LiteralPath (Join-Path $buildOut 'build.seconds')).Trim()) seconds"
+              if (-not (Test-Path -LiteralPath $buildExit)) { throw "nova-nix $Command by the standard user, which the service does not trust, did not finish in $($helloTimeout.TotalMinutes) minutes" }
+              if ((Get-Content -LiteralPath $buildExit).Trim() -ne '0') { throw "nova-nix $Command by the standard user, which the service does not trust, exited $((Get-Content -LiteralPath $buildExit).Trim()), above" }
+              Write-Host "ok    nova-nix $Command through the service by a user it does not trust took $((Get-Content -LiteralPath (Join-Path $buildOut 'build.seconds')).Trim()) seconds"
               return [pscustomobject]@{
                 Built = @(Get-Content -LiteralPath (Join-Path $buildOut 'build.err') | Where-Object { $_ -match "^building '/nix/store/" })
-                Printed = (Get-Content -LiteralPath (Join-Path $buildOut 'build.out') | Select-Object -Last 1).Trim()
+                Printed = "$(Get-Content -LiteralPath (Join-Path $buildOut 'build.out') | Select-Object -Last 1)".Trim()
               }
             }
-            $reported = Invoke-UntrustedBuild 'report' $work 'build.nix'
+            $reported = Invoke-Untrusted 'report' $work 'build --store daemon --no-out-link build.nix'
             Assert-ContainerReport 'the build by a user the service does not trust' (Get-StorePath $reported.Printed 'user-built' $platformStore)
-            $untrusted = Invoke-UntrustedBuild 'hello' $packages 'ci-hello-untrusted.nix'
+            $untrusted = Invoke-Untrusted 'hello' $packages 'build --store daemon --no-out-link ci-hello-untrusted.nix'
             if ($untrusted.Built.Count -ne 1 -or $untrusted.Built[0] -notmatch "-hello\.drv'") { throw "the service built $($untrusted.Built.Count) derivations for a user it does not trust, not Hello alone: $($untrusted.Built -join '; ')" }
             if ($untrusted.Printed -notmatch ('^' + [regex]::Escape($platformStore) + '\\[0-9a-df-np-sv-z]{32}-hello$') -or $untrusted.Printed -eq $helloPath) { throw "the build of Hello by a user the service does not trust printed $($untrusted.Printed), which is no hello of its own in $platformStore" }
             $untrustedGreeting = (& (Join-Path $untrusted.Printed 'bin\hello.exe') | Out-String).Trim()
             if ($untrustedGreeting -ne 'Hello, world!') { throw "hello.exe, built for a user the service does not trust, printed $untrustedGreeting" }
             "ok    $($untrusted.Printed)\bin\hello.exe, built for a user the service does not trust, prints $untrustedGreeting"
+
+            # The out-link of a build and the generation of a profile, in the
+            # user's own folder, whose list gives nothing to the service or to
+            # a group its token holds.  The service's collection has to follow
+            # both, and to drop their records once they are gone.  The user
+            # makes them with Developer Mode, which a symbolic link takes.
+            Set-ItemProperty -LiteralPath $developerModeKey -Name $developerModeName -Value 1 -Type DWord
+            $userFolder = (Get-CimInstance -ClassName Win32_UserProfile -Filter "SID = '$userSid'").LocalPath
+            $serviceIdentities = @($account, $users, 'Everyone', 'NT AUTHORITY\Authenticated Users', 'NT AUTHORITY\SERVICE', 'NT SERVICE\ALL SERVICES')
+            $serviceMayRead = @(Get-Allowed $userFolder | Where-Object { $serviceIdentities -contains $_ })
+            if ($serviceMayRead.Count -ne 0) { throw "$userFolder grants $($serviceMayRead -join ', ') a right, which the service then has as well, so the links in it show nothing" }
+            $rootsExpr = Join-Path $work 'ci-roots.nix'
+            [IO.File]::WriteAllText($rootsExpr, 'let made = name: derivation { inherit name; system = builtins.currentSystem; builder = "cmd.exe"; args = [ "/c" "mkdir %out% && echo ${name}>%out%\\${name}.txt" ]; }; in { linked = made "ci-linked"; installed = made "ci-installed"; }')
+            [void](Invoke-Untrusted 'linked' $userFolder "build --store daemon --out-link ci-result $rootsExpr -A linked")
+            [void](Invoke-Untrusted 'installed' $userFolder "profile add --store daemon --profile .\ci-profile $rootsExpr -A installed")
+            $userLinks = @(foreach ($name in 'ci-result', 'ci-profile-1-link') {
+              $link = Get-Item -LiteralPath (Join-Path $userFolder $name)
+              if ($link.LinkType -ne 'SymbolicLink') { throw "$($link.FullName) is not a symbolic link: $($link.LinkType)" }
+              [pscustomobject]@{ Link = $link.FullName; Path = "$($link.Target)" }
+            })
+            function Assert-Collected([string]$Label, [bool]$Kept) {
+              $collected = Invoke-Native $installed @('store', 'gc', '--store', 'daemon')
+              if ($collected.ExitCode -ne 0) { throw "a collection by the service exited $($collected.ExitCode)" }
+              $records = @(Get-ChildItem -LiteralPath (Join-Path $platformState 'gcroots\auto') -File | ForEach-Object { Get-Content -Raw -LiteralPath $_.FullName })
+              foreach ($root in $userLinks) {
+                $path = Test-Path -LiteralPath $root.Path
+                $record = $records -contains $root.Link
+                if ($path -ne $Kept -or $record -ne $Kept) { throw "${Label}, a collection by the service left the path $($root.Path): $path, and the record of $($root.Link): $record; both should be $Kept" }
+                Write-Host "ok    ${Label}, a collection by the service left the path $($root.Path): $path, and the record of $($root.Link): $record"
+              }
+            }
+            Assert-Collected "with the links in a user's own folder" $true
+            foreach ($root in $userLinks) { [IO.Directory]::Delete($root.Link) }
+            Assert-Collected 'once the links are gone' $false
 
             $platformRemoved = Invoke-Native $installed @('daemon', 'uninstall')
             if ($platformRemoved.ExitCode -ne 0) { throw "daemon uninstall of the platform store failed with $($platformRemoved.ExitCode): $($platformRemoved.Error)" }
