@@ -48,7 +48,7 @@ import Nix.Fetch.Tree (treeNarHash)
 import Nix.Host (Host (..))
 import Nix.Http (TransferPolicy)
 import Nix.Init.Cargo (cargoDetector)
-import Nix.Init.Recipe (Above (..), Detector (..), Folder (..), Recipe (..), RecipeSource (..), nixString)
+import Nix.Init.Recipe (Above (..), Attribute (..), Detector (..), Folder (..), Recipe (..), RecipeSource (..), attribute, callLines, letLines, nixString)
 import Nix.Json (Json (..), parseJsonBytes)
 import Nix.Logger (Logger, logMessage)
 import Nix.Store.Tree (removeTemporary)
@@ -211,17 +211,17 @@ renderDefaultNix pin = withPackageSet pin . recipeExpression
 -- | An expression of these lines, in which @nova-pkgs@ is the folder of the
 -- pinned package set and @pkgs@ the set.
 withPackageSet :: Pin -> [Text] -> Text
-withPackageSet pin body =
-  T.unlines $
-    [ "let",
-      "  nova-pkgs = builtins.fetchTarball {",
-      "    url = " <> nixString (pinUrl pin) <> ";",
-      "    sha256 = " <> nixString (pinHash pin) <> ";",
-      "  };",
-      "  pkgs = import nova-pkgs { };",
-      "in"
-    ]
-      <> body
+withPackageSet pin =
+  T.unlines
+    . letLines
+      [ Attribute [] "nova-pkgs" $
+          callLines
+            "builtins.fetchTarball"
+            [ attribute "url" (nixString (pinUrl pin)),
+              attribute "sha256" (nixString (pinHash pin))
+            ],
+        attribute "pkgs" "import nova-pkgs { }"
+      ]
 
 -- | The recipe that a function of the package set makes for the project in a
 -- folder, given by its own path, or why it makes none.

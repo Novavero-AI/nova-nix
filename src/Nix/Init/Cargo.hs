@@ -14,13 +14,14 @@ import Data.ByteString (ByteString)
 import Data.Char (isAsciiUpper, isHexDigit)
 import Data.Foldable (for_, traverse_)
 import Data.List (find, isPrefixOf, isSuffixOf, sort)
+import Data.List.NonEmpty (NonEmpty, toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Nix.Init.Recipe (Above (..), Detector (..), Folder (..), Recipe (..), RecipeSource (..), nixString, storeName)
+import Nix.Init.Recipe (Above (..), Attribute (..), Detector (..), Folder (..), Recipe (..), RecipeSource (..), attribute, callLines, nixString, storeName)
 import Nix.Toml (TOMLValue (..), parseTOML)
 
 -- | The detector of a Cargo project.
@@ -108,7 +109,7 @@ cargoRecipe folder = do
     Recipe
       { recipeFound = "a Rust project, " <> pname <> " " <> storeVersion,
         recipeNotes = [],
-        recipeExpression = buildRustPackage pname storeVersion
+        recipeExpression = toList (buildRustPackage pname storeVersion)
       }
 
 -- | A file's TOML document.  Cargo reads past a byte order mark, as the
@@ -424,16 +425,18 @@ checkLock lock = case Map.lookup "package" lock of
 -- build of cargo's own or of nova-nix's leaves at its root.  The root is
 -- known by its Cargo.lock: the filter is given paths with every link
 -- resolved, which a path written in the recipe is not.
-buildRustPackage :: Text -> Text -> [Text]
+buildRustPackage :: Text -> Text -> NonEmpty Text
 buildRustPackage pname version =
-  [ "pkgs.rustPlatform.buildRustPackage {",
-    "  pname = " <> nixString pname <> ";",
-    "  version = " <> nixString version <> ";",
-    "  src = builtins.path {",
-    "    name = " <> nixString (pname <> "-source") <> ";",
-    "    path = ./.;",
-    "    filter = path: type: !(baseNameOf path == \".git\" || builtins.elem (baseNameOf path) [ \"target\" \"result\" ] && builtins.pathExists (dirOf path + \"/Cargo.lock\"));",
-    "  };",
-    "  cargoLock.lockFile = ./Cargo.lock;",
-    "}"
-  ]
+  callLines
+    "pkgs.rustPlatform.buildRustPackage"
+    [ attribute "pname" (nixString pname),
+      attribute "version" (nixString version),
+      Attribute [] "src" $
+        callLines
+          "builtins.path"
+          [ attribute "name" (nixString (pname <> "-source")),
+            attribute "path" "./.",
+            attribute "filter" "path: type: !(baseNameOf path == \".git\" || builtins.elem (baseNameOf path) [ \"target\" \"result\" ] && builtins.pathExists (dirOf path + \"/Cargo.lock\"))"
+          ],
+      attribute "cargoLock.lockFile" "./Cargo.lock"
+    ]

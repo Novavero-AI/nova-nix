@@ -12,15 +12,25 @@ module Nix.Init.Recipe
     Above (..),
     Recipe (..),
 
-    -- * Names and Nix source
+    -- * Names
     storeName,
+
+    -- * Nix source
     nixString,
+    Attribute (..),
+    attribute,
+    callLines,
+    letLines,
   )
 where
 
 import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import Nix.Expr.Print (builderText, quotedBytes)
 import Nix.Store.Path (validStorePathName)
 
 -- ---------------------------------------------------------------------------
@@ -87,7 +97,7 @@ data Recipe = Recipe
   deriving (Eq, Show)
 
 -- ---------------------------------------------------------------------------
--- Names and Nix source
+-- Names
 -- ---------------------------------------------------------------------------
 
 -- | The longest name or version a recipe holds.  A recipe joins two such
@@ -110,16 +120,50 @@ storeName fallback text
       | validStorePathName (T.pack ['a', c]) = c
       | otherwise = '-'
 
+-- ---------------------------------------------------------------------------
+-- Nix source
+-- ---------------------------------------------------------------------------
+
 -- | A Nix string literal that evaluates to the text, which holds no NUL, as
--- no Nix string does.  Every @$@ is escaped, so none opens an
--- interpolation, and so is a carriage return, which Nix reads as a newline
--- when a literal holds it unescaped.
+-- no Nix string does.  It is the literal that Nix prints for that string,
+-- all on one line, so it can stand in a comment too.
 nixString :: Text -> Text
-nixString text = "\"" <> T.concatMap escaped text <> "\""
+nixString text = builderText (quotedBytes (BS.length bytes) bytes)
   where
-    escaped c = case c of
-      '"' -> "\\\""
-      '\\' -> "\\\\"
-      '$' -> "\\$"
-      '\r' -> "\\r"
-      _ -> T.singleton c
+    bytes = TE.encodeUtf8 text
+
+-- | An attribute of a set.
+data Attribute = Attribute
+  { -- | The lines of the comment above it.
+    attributeComment :: ![Text],
+    -- | Its name, as Nix source.
+    attributeName :: !Text,
+    -- | The lines of its value, as Nix source.
+    attributeValue :: !(NonEmpty Text)
+  }
+  deriving (Eq, Show)
+
+-- | An attribute with a value of one line and no comment.
+attribute :: Text -> Text -> Attribute
+attribute name value = Attribute [] name (value :| [])
+
+-- | The lines of a function applied to a set.
+callLines :: Text -> [Attribute] -> NonEmpty Text
+callLines function attributes = (function <> " {") :| (bindingLines attributes <> ["}"])
+
+-- | The lines of an expression that these are bound in.
+letLines :: [Attribute] -> [Text] -> [Text]
+letLines bindings body = "let" : bindingLines bindings <> ("in" : body)
+
+-- | The lines of these attributes between the braces of a set, or between
+-- @let@ and @in@.
+bindingLines :: [Attribute] -> [Text]
+bindingLines = concatMap (map indented . binding)
+  where
+    binding (Attribute comment name (value :| more)) = map ("# " <>) comment <> ended (name <> " = " <> value) more
+    ended line rest = case rest of
+      [] -> [line <> ";"]
+      next : more -> line : ended next more
+    indented line
+      | T.null line = line
+      | otherwise = "  " <> line
