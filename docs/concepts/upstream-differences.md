@@ -257,6 +257,8 @@ checked](../architecture/windows.md#how-windows-is-checked)).
   upstream cuts every entry at whitespace.
 - `nix.conf` is `%ProgramData%\nix\nix.conf` and `%APPDATA%\nix\nix.conf`, and
   the daemon listens on the named pipe `\\.\pipe\nova-nix-daemon`.
+- A UTF-8 byte-order mark at the start of `nix.conf` is skipped. Upstream reads
+  one as part of the first setting's name.
 
 #### Builds on Windows
 
