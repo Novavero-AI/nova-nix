@@ -40,6 +40,7 @@ module Nix.Store.Tree
     ownedTree,
     placeFile,
     writeNewFile,
+    flushFile,
     openKeptTree,
   )
 where
@@ -67,9 +68,10 @@ import qualified Data.Text.Encoding as TE
 import Nix.Logger (logError)
 import Nix.Store.Access (NamePrefix (..), ValidNode (..), createPrivateDirectory, daclProtected, withValidPathDescriptors)
 import Nix.Store.DB (metaDirName)
-import Nix.Store.Node (accessReadAttributes, accessReadControl, accessWriteDac, accessWriteOwner, failNode, nodeSecurity, renameNewNode, setNodeSecurity, tryReplaceNode)
+import Nix.Store.Node (Node (..), accessReadAttributes, accessReadControl, accessSynchronize, accessWriteDac, accessWriteData, accessWriteOwner, failNode, nodeSecurity, renameNewNode, setNodeSecurity, tryReplaceNode, withNodeAtAs)
 import Nix.Store.NodeTree (Held (..), Refused (..), keepsNodeFile, moveNodeTree, moveNodeTreeIf, nodeThere, ownedNodeTree, removeNodeTree, removeNodeTreeCounting, walkNodeTreeFrom, withStagedNodeFile, writeNodeFile)
 import Nix.Store.TreeWalk (Facts (..), Order (EntriesFirst), TreeKind (..))
+import System.Win32.File (flushFileBuffers)
 
 #else
 
@@ -78,6 +80,8 @@ import qualified Nix.Store.Metadata as Metadata
 import Nix.Store.PosixTree (removePosixDirectory, removePosixTree)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
 import System.IO (hClose, openBinaryTempFile)
+import System.Posix.IO (OpenFileFlags (cloexec), OpenMode (WriteOnly), closeFd, defaultFileFlags, openFd)
+import System.Posix.Unistd (fileSynchronise)
 
 #endif
 
@@ -305,6 +309,12 @@ withStagedFile :: Logger -> FilePath -> ByteString -> (FilePath -> NonEmpty (IO 
 -- is written through it; elsewhere it is written as @writeFile@ does.
 writeNewFile :: FilePath -> ByteString -> IO ()
 
+-- | Have the system hand the bytes of the file at the path to the disk, and
+-- return once it has.  Without it a power cut after the file is renamed can
+-- leave the new name with a file whose bytes were never written.  On macOS
+-- the disk may still hold the bytes in its own cache then.
+flushFile :: FilePath -> IO ()
+
 -- | Open the nodes of a kept failed build's directory to every account that
 -- may read a valid path, each through its handle given the owner and access
 -- list a valid path's nodes have ('Nix.Store.Access.validPathSddl'): the
@@ -399,6 +409,8 @@ withStagedFile logger path bytes use =
 
 writeNewFile = writeNodeFile
 
+flushFile path = withNodeAtAs (accessWriteData .|. accessSynchronize) path (\(Node handle) -> flushFileBuffers handle)
+
 openKeptTree root = withValidPathDescriptors $ \descriptorFor ->
   let open (Facts kind names) (Held path node depth) = case kind of
         TreeLink -> pure Nothing
@@ -454,6 +466,8 @@ withStagedFile logger path bytes use =
     removeStaged staged = Dir.removeFile staged `catch` \failure -> unless (isDoesNotExistError failure) (removeTemporary logger staged)
 
 writeNewFile = BS.writeFile
+
+flushFile path = bracket (openFd path WriteOnly defaultFileFlags {cloexec = True}) closeFd fileSynchronise
 
 openKeptTree _ = pure ()
 

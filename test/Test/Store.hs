@@ -6002,6 +6002,24 @@ testStoreGC = do
                       ([GcRoot rootFile (pathText top)], ["cannot read potential root \"" <> T.pack locked <> "\""])
                       (roots, logged)
                   ),
+          -- A power cut can leave a record without the bytes it is named
+          -- for.
+          runTestM "a record that does not hold the bytes it is named for is reported and stays, and is made whole when its link is recorded again" $ do
+            bytes <- fromRight "" <$> spellingOf (linkDir </> "torn")
+            let record = autoRootsDir sd </> indirectRootRecordName bytes
+            createDirectoryIfMissing True (autoRootsDir sd)
+            BS.writeFile record ""
+            (_, logged) <- withLogged store (`collectGarbage` Set.empty)
+            stayed <- Dir.doesFileExist record
+            addIndirectRoot store bytes
+            whole <- BS.readFile record
+            _ <- collect
+            left <- Dir.doesFileExist record
+            pure $
+              assertEqual "the lines that name the record" ["cannot read potential root \"" <> T.pack record <> "\""] (filter (T.pack record `T.isInfixOf`) logged)
+                `andThen` assertEqual "the record stayed" True stayed
+                `andThen` assertEqual "recorded again" bytes whole
+                `andThen` assertEqual "whole, it is stale as its link is not there" False left,
           -- On Windows a drive that is not there may be another sign-in's.
           runTestM "a record goes where nothing is at its link and where a file is in the link's way, and stays where the link's drive is not there" $ do
             BS.writeFile (linkDir </> "in-the-way") ""
