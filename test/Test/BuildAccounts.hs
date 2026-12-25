@@ -56,6 +56,7 @@ import Nix.Daemon.BuildAccounts
     Occupant (..),
     Password,
     Plan (..),
+    PoolSizes (..),
     PoolSurvey (..),
     Progress (..),
     Reading (..),
@@ -855,7 +856,6 @@ nameTests =
     runTest "a count is a whole number from 1 to the most there may be, as --build-accounts and --fixed-output-accounts give it" $
       assertEqual "the default" 32 (unSlotCount defaultSlotCount)
         `andThen` assertEqual "the fixed-output default is fewer, as fixed-output builds are fetches" True (unSlotCount defaultFixedOutputSlotCount < unSlotCount defaultSlotCount)
-        `andThen` assertEqual "each pool's size" (unSlotCount defaultSlotCount, unSlotCount defaultFixedOutputSlotCount) (unSlotCount (poolSize defaultPoolSizes OrdinaryPool), unSlotCount (poolSize defaultPoolSizes FixedOutputPool))
         `andThen` assertEqual "the most" 1024 maxSlotCount
         `andThen` assertEqual "one" (Right 1) (unSlotCount <$> parseSlotCount flag "1")
         `andThen` assertEqual "the default's own" (Right 32) (unSlotCount <$> parseSlotCount flag "32")
@@ -869,10 +869,20 @@ nameTests =
         `andThen` assertEqual "letters" True (isLeft (parseSlotCount flag "3x"))
         `andThen` assertEqual "a number that does not fit an Int" True (isLeft (parseSlotCount flag "99999999999999999999"))
         `andThen` assertEqual "the message names the flag and what was given" (Left "--build-accounts takes a whole number from 1 to 1024, not 'many'") (parseSlotCount flag "many")
-        `andThen` assertEqual "whichever flag it was given by" (Left "--fixed-output-accounts takes a whole number from 1 to 1024, not '0'") (parseSlotCount "--fixed-output-accounts" "0")
+        `andThen` assertEqual "whichever flag it was given by" (Left "--fixed-output-accounts takes a whole number from 1 to 1024, not '0'") (parseSlotCount "--fixed-output-accounts" "0"),
+    runTest "an install that is asked for no count leaves the default, or up to the last account there is where that is more, and one that is asked for a count leaves that many" $
+      assertEqual "no accounts" (32, 8) (sizes defaultPoolSizes [])
+        `andThen` assertEqual "fewer than the default" (32, 8) (sizes defaultPoolSizes (slotsOf [(OrdinaryPool, 3), (FixedOutputPool, 2)]))
+        `andThen` assertEqual "more than the default" (40, 10) (sizes defaultPoolSizes (slotsOf [(OrdinaryPool, 40), (FixedOutputPool, 10)]))
+        `andThen` assertEqual "more in one pool" (32, 10) (sizes defaultPoolSizes (slotsOf [(OrdinaryPool, 32), (FixedOutputPool, 10)]))
+        `andThen` assertEqual "one missing before the last" (40, 8) (sizes defaultPoolSizes (map ordinarySlot ([1 .. 6] <> [8 .. 40])))
+        `andThen` assertEqual "the last there may be, and one above it" (1024, 8) (sizes defaultPoolSizes [ordinarySlot 1024, ordinarySlot 1025])
+        `andThen` assertEqual "one above the most there may be" (32, 8) (sizes defaultPoolSizes [ordinarySlot 1025])
+        `andThen` assertEqual "a count for one pool" (Right (3, 10)) ((\count -> sizes defaultPoolSizes {ordinarySlots = Just count} (slotsOf [(OrdinaryPool, 40), (FixedOutputPool, 10)])) <$> parseSlotCount flag "3")
   ]
   where
     flag = "--build-accounts"
+    sizes asked made = (unSlotCount (poolSize asked made OrdinaryPool), unSlotCount (poolSize asked made FixedOutputPool))
 
 -- ---------------------------------------------------------------------------
 -- Passwords
@@ -1177,6 +1187,14 @@ planTests =
        in assertEqual "the first install resets the store's directory once" (Right [ResetStoreDirectory storeDirectory]) (storeResets <$> installPlanFor made)
             `andThen` assertEqual "the directory it gave" (Right (StoreAt storeDirectory (Just (storeDirectorySecurity [groupSid], True)))) (svStore <$> after)
             `andThen` assertEqual "the next install plans, and resets nothing" (Right (Right [])) (fmap (fmap storeResets . installPlanFor) after),
+    runTestM "an install that is asked for no count keeps every account there is, in each pool" $
+      property $
+        QC.forAll ((,) <$> QC.sublistOf [1 .. keptRange] <*> QC.sublistOf [1 .. keptRange]) $ \(ordinary, fixedOutput) ->
+          let made = map ordinarySlot ordinary <> map fixedOutputSlot fixedOutput
+              passwords = passwordsForPools [(pool, unSlotCount (poolSize defaultPoolSizes made pool)) | pool <- allPools]
+           in case installPlan passwordFile passwords (installedBothSurvey ordinary fixedOutput) of
+                Left refusals -> QC.counterexample (show refusals) False
+                Right steps -> ([slot | DropAccount slot _ <- steps], [slot | ResetAccount _ slot _ _ _ <- steps]) QC.=== ([], made),
     runTest "every refusal is given at once, and nothing is planned" $
       let everything = withGroup (Group foreignSid "made by hand") (withAccounts [(1, Account foreignSid "someone's")] emptySurvey {svDomain = DomainController, svFaults = Map.fromList [(DriveRoot, DirectoryMissing)], svFile = StateMissing})
        in assertEqual "five" 5 (length (refusalsOf (installPlan passwordFile (passwordsFor 2) everything)))
@@ -1772,6 +1790,11 @@ planTests =
 -- | The most accounts the properties make.
 accountRange :: Int
 accountRange = 12
+
+-- | The most accounts of a pool that the property of an install with no
+-- count starts from: more than either pool's default.
+keptRange :: Int
+keptRange = 40
 
 -- | How many accounts someone else's the properties put above them.
 foreignRange :: Int

@@ -1047,7 +1047,7 @@ steps. An install makes:
 | Five rights for each group | [below](#rights-and-privileges) |
 | Four entries for each group | they deny it creating a file or a subdirectory in the root of the system drive, ProgramData, `C:\Users\Public` and `%SystemRoot%\Temp` |
 | Twelve filters for `nixbld` | they stop its sockets ([The network rule](#the-network-rule)), and are added before its accounts |
-| The accounts `nixbld1` to `nixbldN` and `nixfod1` to `nixfodM` | 32 and 8 by default, as `--build-accounts` and `--fixed-output-accounts` set; the second pool is the smaller because its builds are downloads. Each is in its pool's group and kept off the sign-in screen |
+| The accounts `nixbld1` to `nixbldN` and `nixfod1` to `nixfodM` | as many as `--build-accounts` and `--fixed-output-accounts` say, or without them [those that are there, and at least 32 and 8](#how-many-accounts); the second pool is the smaller because its builds are downloads. Each is in its pool's group and kept off the sign-in screen |
 | A random password for each account | in `build-account-passwords` in the state directory |
 | Three privileges for the service's account | [below](#rights-and-privileges). They come after every part that confines a slot, so the account never holds them while one is missing. The service is registered after them |
 
@@ -1062,6 +1062,20 @@ An entry that denies creating comes before every entry that allows, and applies
 to its directory alone. A subdirectory of ProgramData, `Windows\Temp` or Public
 keeps the right to create that it inherited for Users ([What is
 open](#what-is-open)).
+
+### How many accounts
+
+Each pool has a count of its own:
+
+| The install is given | Accounts of the pool afterwards |
+| --- | --- |
+| a count | that many. Those above it are removed, and those missing are made |
+| no count | 1 to the highest number there is, and at least 32 of `nixbld` and 8 of `nixfod`. None is removed, and one missing below the highest is made |
+
+- An install that is to leave fewer than 32 or 8 is given the count each time.
+- Every account that stays gets a new password.
+- Only accounts with the comment `nova-nix build account` count. An install
+  makes at most 1024 in a pool, and removes one numbered above that.
 
 ### Rights and privileges
 

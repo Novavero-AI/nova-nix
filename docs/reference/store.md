@@ -110,8 +110,8 @@ builds:
 
 | Group | Accounts | Builds | How many |
 | --- | --- | --- | --- |
-| `nixbld` | `nixbld1`, `nixbld2` and on | those that are not fixed-output | `--build-accounts` |
-| `nixfod` | `nixfod1` and on | the fixed-output ones | `--fixed-output-accounts` |
+| `nixbld` | `nixbld1`, `nixbld2` and on | those that are not fixed-output | `--build-accounts`, or at least 32 |
+| `nixfod` | `nixfod1` and on | the fixed-output ones | `--fixed-output-accounts`, or at least 8 |
 
 It also makes these changes:
 

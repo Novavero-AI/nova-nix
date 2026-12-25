@@ -1287,7 +1287,9 @@ jobs:
           $defaultFixedOutputAccounts = 8
           $fewerAccounts = 3
           $fewerFixedOutputAccounts = 2
+          $moreAccounts = 33
           $defaultCounts = @($defaultAccounts, $defaultFixedOutputAccounts)
+          $moreCounts = @($moreAccounts, $defaultFixedOutputAccounts)
           $fewerCounts = @($fewerAccounts, $fewerFixedOutputAccounts)
           $hiddenKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList'
           $passwordFile = Join-Path $state 'build-account-passwords'
@@ -3902,14 +3904,15 @@ jobs:
 
             # An uninstall that names the store, which hands it back where
             # the service is already gone, and is refused for another store
-            # than the service's.
-            $installedAgain = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+            # than the service's.  The install makes more accounts than the
+            # default, which the dry run further down, given no count, keeps.
+            $installedAgain = Invoke-Native $installed @('daemon', 'install', '--store', $store, '--build-accounts', "$moreAccounts")
             if ($installedAgain.ExitCode -ne 0) { throw "the daemon install after the uninstall failed with $($installedAgain.ExitCode)" }
             Assert-Match 'the install after an uninstall registers the service' $installedAgain.Output '^Registered the service nova-nix'
             Assert-Match 'the install after an uninstall hands the store over again' $installedAgain.Output '(?m)^[1-9][0-9]* entries of the store'
-            Assert-Match 'the install after an uninstall says how many build accounts it set up' $installedAgain.Output ('(?m)^' + [regex]::Escape((Get-AccountsText $defaultCounts)))
+            Assert-Match 'the install after an uninstall says how many build accounts it set up' $installedAgain.Output ('(?m)^' + [regex]::Escape((Get-AccountsText $moreCounts)))
             Read-PoolSids
-            Assert-BuildAccounts 'the install after an uninstall' $defaultCounts
+            Assert-BuildAccounts 'the install after an uninstall' $moreCounts
             Assert-GroupRights 'the install after an uninstall'
             Assert-ServicePrivileges 'the install after an uninstall' $true
             Assert-Denials 'the install after an uninstall' $true
@@ -3961,6 +3964,8 @@ jobs:
             if ($dry.ExitCode -ne 0) { throw "daemon install --dry-run over the running service failed with $($dry.ExitCode): $($dry.Error)" }
             Assert-Match 'the dry run of the install over the running service says nothing was changed' $dry.Output '(?m)^Nothing was changed\. The install would change the machine by:\r?$'
             Assert-Match 'the dry run of the install over the running service says it would stop the service' $dry.Output ('(?m)^  stopping the service ' + $serviceName + '\r?$')
+            Assert-Match 'the dry run of the install over the running service, given no count, keeps the last account' $dry.Output ('(?m)^  setting the password of the account ' + $pools[0].Group + $moreAccounts + '\r?$')
+            if ($dry.Output -cmatch '(?m)^  (making|removing) the account') { throw "the dry run of the install over the running service, given no count, would change which accounts there are: $($dry.Output)" }
             Assert-Match 'the dry run of the install over the running service says it would update the service' $dry.Output ('(?m)^  updating the service ' + $serviceName + ' to run ')
             Assert-Match 'the dry run of the install over the running service says it would update the service that grants the devices' $dry.Output ('(?m)^  updating the service ' + $devicesName + ' to run ')
             if ((Get-Machine) -cne $beforeDry) { throw 'the dry run of the install over the running service changed the machine' }
@@ -4068,7 +4073,7 @@ jobs:
             $unnamed = Invoke-Native $installed @('daemon', 'uninstall')
             if ($unnamed.ExitCode -ne 0) { throw "daemon uninstall with no store failed with $($unnamed.ExitCode)" }
             Assert-Match 'an uninstall that names no store, with the service gone, says so' $unnamed.Output 'is not installed'
-            Assert-Match 'an uninstall that names no store says how many build accounts it removed' $unnamed.Output "(?m)^Removed $($defaultAccounts + $defaultFixedOutputAccounts) build accounts\."
+            Assert-Match 'an uninstall that names no store says how many build accounts it removed' $unnamed.Output "(?m)^Removed $($moreAccounts + $defaultFixedOutputAccounts) build accounts\."
             if ($unnamed.Output -match 'handed back') { throw "an uninstall that names no store handed something back: $($unnamed.Output)" }
             Assert-Match 'an uninstall that names no store says the password file is left' $unnamed.Error '(?s)warning: no store is named.*is left in place.*uninstall --store DIR removes it'
             Assert-Match 'an uninstall that names no store says the right to list the drive''s root is left' $unnamed.Error '(?s)warning: no store is named, so the right the install gave the containers builds run in to list the drive''s root.*is left in place.*uninstall --store DIR takes it off'

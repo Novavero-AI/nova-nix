@@ -16,9 +16,11 @@
 -- * The groups @nixbld@ and @nixfod@, each with a comment that marks it as
 --   nova-nix's.
 --
--- * The accounts, 32 of @nixbld@ by default and as many as
---   @--build-accounts@ says, and 8 of @nixfod@ by default and as many as
---   @--fixed-output-accounts@ says.
+-- * The accounts, as many of @nixbld@ as @--build-accounts@ says and as many
+--   of @nixfod@ as @--fixed-output-accounts@ says, those above the count being
+--   removed.  Where no count is given an install keeps the accounts of the
+--   pool that are there and makes those missing below the last of them, and
+--   up to 32 of @nixbld@ and 8 of @nixfod@ ('poolSize').
 --   Each is in its pool's group, has a password that never expires and that it
 --   cannot change, has a comment that marks it as nova-nix's, and is kept
 --   off the sign-in screen.  Windows puts each account in Users too, and
@@ -387,7 +389,7 @@ import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -403,11 +405,10 @@ import qualified System.FilePath.Windows as Windows
 import System.IO.Error (ioeGetErrorString, isUserError)
 #if defined(mingw32_HOST_OS)
 import Control.Exception (bracket, onException, throwIO, try)
-import Control.Monad (forM, void)
+import Control.Monad (filterM, forM, void)
 import Data.Bits ((.&.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Internal as BSI
-import Data.Maybe (fromMaybe)
 import Data.List (intercalate)
 import Data.Word (Word8)
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, peekCWStringLen, withCWString)
@@ -519,25 +520,25 @@ parseSlotCount flag text = maybe (Left refusal) Right (decimalValue text >>= slo
 unSlotCount :: SlotCount -> Int
 unSlotCount (SlotCount number) = number
 
--- | The count of @nixbld@ accounts an install makes where it is asked for no
--- other.
+-- | The fewest @nixbld@ accounts an install leaves where it is asked for no
+-- count.
 defaultSlotCount :: SlotCount
 defaultSlotCount = SlotCount defaultSlots
 
--- | How many @nixbld@ accounts an install makes where it is asked for no
--- other count.
+-- | How many @nixbld@ accounts an install leaves at the least where it is
+-- asked for no count.
 defaultSlots :: Int
 defaultSlots = 32
 
--- | The count of @nixfod@ accounts an install makes where it is asked for no
--- other.
+-- | The fewest @nixfod@ accounts an install leaves where it is asked for no
+-- count.
 defaultFixedOutputSlotCount :: SlotCount
 defaultFixedOutputSlotCount = SlotCount defaultFixedOutputSlots
 
--- | How many @nixfod@ accounts an install makes where it is asked for no
--- other count: a quarter of the others, since a fixed-output build fetches
--- what it is given, and waits on the network where another build uses the
--- machine's processors.
+-- | How many @nixfod@ accounts an install leaves at the least where it is
+-- asked for no count: a quarter of the others, since a fixed-output build
+-- fetches what it is given, and waits on the network where another build uses
+-- the machine's processors.
 defaultFixedOutputSlots :: Int
 defaultFixedOutputSlots = 8
 
@@ -546,23 +547,35 @@ defaultFixedOutputSlots = 8
 maxSlotCount :: Int
 maxSlotCount = 1024
 
--- | How many accounts each pool has.
+-- | The count of accounts an install is asked for in each pool, 'Nothing'
+-- where it is asked for none ('poolSize').
 data PoolSizes = PoolSizes
   { -- | The accounts of 'OrdinaryPool'.
-    ordinarySlots :: !SlotCount,
+    ordinarySlots :: !(Maybe SlotCount),
     -- | The accounts of 'FixedOutputPool'.
-    fixedOutputSlots :: !SlotCount
+    fixedOutputSlots :: !(Maybe SlotCount)
   }
   deriving (Eq, Show)
 
--- | The sizes an install makes where it is asked for no other.
+-- | The sizes of an install that is asked for no count.
 defaultPoolSizes :: PoolSizes
-defaultPoolSizes = PoolSizes defaultSlotCount defaultFixedOutputSlotCount
+defaultPoolSizes = PoolSizes Nothing Nothing
 
--- | How many accounts a pool has.
-poolSize :: PoolSizes -> AccountPool -> SlotCount
-poolSize sizes OrdinaryPool = ordinarySlots sizes
-poolSize sizes FixedOutputPool = fixedOutputSlots sizes
+-- | How many accounts an install leaves in a pool, given the accounts
+-- nova-nix made that are there: the count it is asked for, or, where it is
+-- asked for none, the highest number of an account of the pool, and no less
+-- than the pool's default.  It is the highest number and not how many there
+-- are, since the accounts of a pool are numbered from 1 to its size: in a pool
+-- that lacks one, the size by their number would remove the last.  An account
+-- whose number is above 'maxSlotCount' is not one an install makes, and does
+-- not count.
+poolSize :: PoolSizes -> [Slot] -> AccountPool -> SlotCount
+poolSize sizes made pool = fromMaybe kept asked
+  where
+    kept = foldl' max least (mapMaybe slotCount [number | Slot owner number <- made, owner == pool])
+    (asked, least) = case pool of
+      OrdinaryPool -> (ordinarySlots sizes, defaultSlotCount)
+      FixedOutputPool -> (fixedOutputSlots sizes, defaultFixedOutputSlotCount)
 
 -- ---------------------------------------------------------------------------
 -- Passwords
@@ -2178,11 +2191,11 @@ windowsBuildRefusal build
 -- of a call to Windows is thrown as the error it is.
 passwordFileState :: FilePath -> IO FileState
 
--- | Look at the machine and plan an install of this many accounts in each
--- pool for the store whose directory is given, which the install makes
--- as far as the 'StoreMaking' given says (the directories that are not
--- there, which are no refusal: its handover makes them first), or say why it
--- is refused ('installPlan'):
+-- | Look at the machine and plan an install of the accounts 'poolSize' says
+-- for the sizes given, for the store whose directory is given, which the
+-- install makes as far as the 'StoreMaking' given says (the directories that
+-- are not there, which are no refusal: its handover makes them first), or say
+-- why it is refused ('installPlan'):
 -- a Windows build older than 'minimumWindowsBuild' is, before the machine is
 -- looked at further.  The system configuration is looked at where its places
 -- are given.  Nothing is changed.  Each account is given a password of
@@ -2237,7 +2250,8 @@ checkBuildAccounts sizes store making configPlaces = do
   case windowsBuildRefusal build of
     Just refusal -> pure (Left refusal)
     Nothing -> do
-      passwords <- generatePasswords sizes
+      made <- ownSlots
+      passwords <- generatePasswords (poolSize sizes made)
       let file = passwordFilePath store
       survey <- surveyMachine IdentityAndContents making (Just novaNixServiceSid) (Map.keys passwords) (Just file) (Just store) configPlaces
       pure (first joinRefusals (splitPlan (ourGroups survey) <$> installPlan file passwords survey))
@@ -2284,11 +2298,11 @@ performChangeSafely :: Change -> IO (Either Text ())
 performChangeSafely (Take action) = attempt (performAction action)
 performChangeSafely (DeleteGroup pool sid) = attempt (deleteGroup pool sid)
 
--- | Give each of the accounts of each pool, as many as its size says, a
+-- | Give each of the accounts of each pool, given how many each has, a
 -- password of its own.
-generatePasswords :: PoolSizes -> IO (Map Slot Password)
-generatePasswords sizes = do
-  generated <- forM [Slot pool number | pool <- allPools, number <- [1 .. unSlotCount (poolSize sizes pool)]] $ \slot ->
+generatePasswords :: (AccountPool -> SlotCount) -> IO (Map Slot Password)
+generatePasswords sizeOf = do
+  generated <- forM [Slot pool number | pool <- allPools, number <- [1 .. unSlotCount (sizeOf pool)]] $ \slot ->
     (,) slot . passwordFromBytes <$> randomBytes passwordRandomBytes
   pure (Map.fromList generated)
 
@@ -2428,6 +2442,10 @@ existingSlots = concat <$> forM allPools existingIn
         code <- c_account_names prefix namesOut failedOut
         when (code /= 0) (failure failedOut code)
         bracket (peek namesOut) (void . localFree) (fmap (mapMaybe (parseSlotName . T.pack)) . peekMultiString)
+
+-- | The accounts nova-nix made, in either pool.
+ownSlots :: IO [Slot]
+ownSlots = existingSlots >>= filterM (fmap (isJust . ourAccount) . occupantOf . slotName)
 
 -- | The strings of a multi-string: each ends with a NUL and the list with
 -- another.

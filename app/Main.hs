@@ -130,8 +130,6 @@ import Nix.Daemon.BuildAccounts
     Described (..),
     PoolSizes (..),
     Slot (..),
-    defaultFixedOutputSlotCount,
-    defaultSlotCount,
     denyDirectory,
     parseSlotCount,
     passwordFilePath,
@@ -2968,7 +2966,8 @@ shuttingDownLine = "\rshutting down\ESC[K"
 -- configuration folder, @nix@ in the ProgramData folder Windows names, one
 -- only administrators can change, refusing where that folder cannot be found,
 -- hand the store to the service, and make the build accounts, as many as
--- @--build-accounts@ and @--fixed-output-accounts@ say.  A second service,
+-- @--build-accounts@ and @--fixed-output-accounts@ say, or where one is not
+-- given those that are there and no fewer than the default.  A second service,
 -- which the first starts to give a build's container the access to two
 -- devices, is registered with it.
 -- The folder is that one whether or not @NIX_CONF_DIR@ names another, which
@@ -2980,9 +2979,9 @@ shuttingDownLine = "\rshutting down\ESC[K"
 daemonInstallCommand :: Maybe String -> Maybe String -> Changes -> CliOpts -> IO ()
 daemonInstallCommand given givenFixedOutput changes opts = do
   storeDir <- daemonStoreDir "daemon install" failWith (installSpellingRefusal currentHost) opts
-  let readCount flag fallback = maybe (pure fallback) (either (failWith . ("daemon install: " <>)) pure . parseSlotCount flag . T.pack)
-  ordinary <- readCount "--build-accounts" defaultSlotCount given
-  fixedOutput <- readCount "--fixed-output-accounts" defaultFixedOutputSlotCount givenFixedOutput
+  let readCount flag = traverse (either (failWith . ("daemon install: " <>)) pure . parseSlotCount flag . T.pack)
+  ordinary <- readCount "--build-accounts" given
+  fixedOutput <- readCount "--fixed-output-accounts" givenFixedOutput
   let accounts = PoolSizes ordinary fixedOutput
   upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (failWith . ("daemon install: " <>))
   self <- getExecutablePath

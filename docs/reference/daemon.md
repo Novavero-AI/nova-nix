@@ -131,6 +131,8 @@ It exits 0 where the command would go on.
 - The install checks the executable it is run as and the sandbox helper beside
   it. So an installer first puts nova-nix where the service is to run it, then
   runs the dry run from there, and changes nothing else unless it passes.
+- The install names each build account it would make, remove or give a new
+  password ([How many accounts](windows-sandbox.md#how-many-accounts)).
 - The uninstall leaves the service running. It prints what an uninstall would
   leave as `warning:` lines on stderr.
 - The uninstall's dry run does not find a password file that another process
