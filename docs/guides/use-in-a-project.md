@@ -40,6 +40,13 @@ curl -fsSL -H "Accept: application/vnd.github.sha" https://api.github.com/repos/
 
 ## Write default.nix
 
+For a Rust or CMake project on Windows, `nova-nix init` writes this file, with
+the commit and the hash in it, as
+[Build a Rust program on Windows](https://github.com/Novavero-AI/nova-pkgs/blob/main/docs/guides/rust-on-windows.md)
+and
+[Build a CMake project on Windows](https://github.com/Novavero-AI/nova-pkgs/blob/main/docs/guides/cmake-on-windows.md)
+show. For another project, write it by hand.
+
 Save this as `default.nix` in the project folder. On Windows, replace
 `<commit>` with the commit:
 
@@ -68,8 +75,6 @@ pkgs.hello
 `sha256` holds a placeholder, which the next step replaces. `pkgs.hello` is a
 package of the set to build. Write the project's own packages against `pkgs`
 the same way.
-[Build a Rust program on Windows](https://github.com/Novavero-AI/nova-pkgs/blob/main/docs/guides/rust-on-windows.md)
-does so for a Cargo project.
 
 ## Get the hash
 

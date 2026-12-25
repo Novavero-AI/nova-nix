@@ -90,7 +90,8 @@ that is gone. This removes the link alone:
 
 - [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs#readme): the package
   set, pinning it in a project, and how its toolchain is built.
-- [Manage a profile](../guides/profiles.md),
+- [Pin a package set in a project](../guides/use-in-a-project.md),
+  [manage a profile](../guides/profiles.md),
   [run a program on a PC without nova-nix](../guides/run-without-a-store.md),
   [set up a PC from a file](../guides/windows-settings.md),
   [use binary caches](../guides/binary-caches.md),

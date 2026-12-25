@@ -23,8 +23,7 @@ notepad $env:APPDATA\nova-nix\pc.nix
 ```
 
 The file takes `pkgs.pc` of [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs)
-and gives it your settings. Replace `<commit>` and the hash as
-[Pin a package set in a project](use-in-a-project.md) describes:
+and gives it your settings:
 
 ```nix
 let
@@ -47,8 +46,18 @@ pkgs.pc {
 }
 ```
 
-`./gitconfig` is a file beside `pc.nix`. In a Nix string each backslash is
+Replace `<commit>` and the hash as
+[Pin a package set in a project](use-in-a-project.md) describes. Here
+`nova-nix pc plan` is the command that stops and prints the hash. Keep the
+settings you want and take out the rest. In a Nix string each backslash is
 written twice.
+
+`./gitconfig` is a file beside `pc.nix`, which you make. This copies the
+`.gitconfig` you have:
+
+```powershell
+copy $HOME\.gitconfig $env:APPDATA\nova-nix\gitconfig
+```
 
 `nova-nix pc` builds nothing, so a setting cannot name a package. Install
 programs in [a profile](profiles.md).
@@ -57,6 +66,14 @@ The settings are described at the top of
 [`default.nix`](https://github.com/Novavero-AI/nova-pkgs/blob/main/pc/default.nix),
 and those with a name, such as `theme.dark`, in
 [`named-settings.nix`](https://github.com/Novavero-AI/nova-pkgs/blob/main/pc/named-settings.nix).
+The named ones cover File Explorer, the mouse, Start, the taskbar and dark
+mode, and each is `true` or `false`.
+
+`nova-nix pc` refuses to set a file outside your profile folder or in
+nova-nix's own folder there, and a registry value that belongs to Windows or to
+whoever manages the PC, such as one below `Software\Policies` or the default app
+of a file type. `environment.path` sets your `Path`, and
+`environment.variables` refuses it.
 
 Settings that belong together can go in a file of their own, which
 `imports = [ ./work.nix ];` adds. Lists are joined, the imported ones first.

@@ -70,11 +70,15 @@ Other steps compare:
 - a profile's generations
 - the build environment `print-dev-env` captures and `develop` enters
 - the store paths `store add` and `store add-fixed` add files at
+- which builds succeed, and the status a failed one exits with
+- what `store gc`, `store delete` and `store optimise` leave in a store and
+  print
+- a daemon's socket at a path too long for a socket address
 - a cache that `push` writes, which upstream Nix must download from under the
   key that signed it and refuse under another
 
-The workflow does not build nova-nix's sandbox helper, so nova-nix builds these
-cases with no sandbox, where upstream builds in its own.
+Both programs run as they are installed, nova-nix from the tree a Linux release
+archive holds, so each builds in its own sandbox.
 
 The [scoreboard](../../.github/workflows/scoreboard.yml) measures the same
 agreement over all of nixpkgs. It walks each pinned tree with both programs and
@@ -113,7 +117,9 @@ take the place of upstream's:
 | `daemon` | `nix daemon` |
 
 `push` writes the directory layout that `nix copy --to file://` writes, and
-`trust` is described in [Trust and rebuild checks](trust-and-rebuilds.md). The
+`trust` is described in [Trust and rebuild checks](trust-and-rebuilds.md).
+`init` writes a project's `default.nix`, and `pc` applies a Windows user's own
+settings from one file. Upstream has neither. The
 [command-line reference](https://novavero.ai/docs/nova-nix/cli) has every
 command and flag.
 
@@ -259,6 +265,8 @@ checked](../architecture/windows.md#how-windows-is-checked)).
   the daemon listens on the named pipe `\\.\pipe\nova-nix-daemon`.
 - A UTF-8 byte-order mark at the start of `nix.conf` is skipped. Upstream reads
   one as part of the first setting's name.
+- A Nix file that starts with a UTF-8 or UTF-16 byte-order mark is read in that
+  encoding, on every system. Upstream does not parse one.
 
 #### Builds on Windows
 

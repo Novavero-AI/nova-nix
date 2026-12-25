@@ -41,9 +41,8 @@ extra-trusted-public-keys = cache.example.org-1:BASE64
 ```
 
 `BASE64` stands for the rest of the cache's public key. On Windows, save the
-file as UTF-8 without a byte-order mark.
-[Configuration](../reference/configuration.md) says where else `nix.conf` is
-read.
+file as UTF-8. [Configuration](../reference/configuration.md) says where else
+`nix.conf` is read.
 
 For one command, `--substituter URL` and `--trusted-key KEY` add a cache and a
 key on top of what is configured:
