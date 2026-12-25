@@ -3,7 +3,8 @@
 -- | What @nova-nix init@ knows of a build tool: which file of a project's
 -- folder says that the tool builds it, what a recipe for it is made of,
 -- and the pieces of Nix source a recipe is written with.  Everything here is
--- pure: "Nix.Init" reads the files and writes the recipe.
+-- pure: "Nix.Init" reads the files, asks the servers and the package set, and
+-- writes the recipe.
 module Nix.Init.Recipe
   ( -- * Build tools
     Detector (..),
@@ -77,9 +78,9 @@ data RecipeSource
     -- or why none that builds can be written, which says what is missing and
     -- what to do.
     FromFiles (forall m. (Monad m) => Folder m -> m (Either Text Recipe))
-  | -- | A file of the package set, by its path in it: a function that has the
-    -- project's own build system say what it needs, in a build.
-    FromPackageSet !Text
+  | -- | Those files and looks at the project, in which its own build system
+    -- says what it needs.
+    FromLooks (forall m. (Monad m) => Folder m -> Looks m -> m (Either Text Recipe))
 
 -- | A project's folder as a detector reads it, each path relative to it
 -- with @/@ between its parts, and empty for the folder itself.

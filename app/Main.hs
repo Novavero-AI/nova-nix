@@ -1103,11 +1103,12 @@ evalCommand config opts valueOutput store openings dataDir target = do
       StoppedBytes bytes raise -> printWritten bytes >> evalOrExit st raise >>= absurd
 
 -- | The JSON of a target's value, every part of it evaluated, in a session
--- that builds what the evaluation imports.
+-- that builds what the evaluation imports and adds what it makes to the store.
 evalToJson :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> IO BS.ByteString
 evalToJson config opts store openings dataDir target =
   withCommandStore store config opts (buildConfigFor config opts openings) $ \ops -> withTarget config opts (commandStoreDir store) (ReadWriteSession ops) dataDir RegionsCollect target $ \st _ parsed ->
     evalOrExit st (compileSource parsed >>= evalBytecode (evalBaseEnv st) >>= resultAsJson ForceValues)
+      <* (sessionObjects st >>= soAddEvalObjects ops >>= either (failWith . refusalReport) pure)
 
 -- | The store an @eval@ session realises contexts against: read-only by
 -- default ('withReadOnlySession'), and under @--read-write-mode@ the

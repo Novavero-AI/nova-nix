@@ -13,6 +13,8 @@ where
 import qualified Codec.Archive.Tar as Tar
 import qualified Codec.Archive.Tar.Entry as TarEntry
 import qualified Codec.Compression.GZip as GZip
+import Control.Exception (IOException, displayException, try)
+import Control.Monad (when)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
@@ -27,15 +29,18 @@ import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Traversable (for)
 import HttpFixture (FixtureRequest (..), Reply (..), httpResponse, withRefusingPort, withRequestServer)
 import qualified Nix.Cli.Args as Cli
 import Nix.Eval.DirEntry (NodeKind (..))
 import Nix.Eval.Types (NixValue (..), mkStr)
+import Nix.Hash (bytesToHexText, rawHashWithAlgo, sha256Hex)
 import Nix.Host (Host (..), currentHost)
 import Nix.Http (TransferPolicy (..), defaultTransferPolicy)
 import Nix.Init
 import Nix.Init.GitRefs (branchCommit, isDefaultBranch, readRefs, tagCommit)
 import Nix.Init.Recipe
+import Nix.Json (Json (..), renderJson)
 import Nix.Parser (parseNix, parseResult)
 import Nix.Store.Path (validStorePathName)
 import qualified System.Directory as Dir
@@ -133,7 +138,7 @@ cargoRecipe :: Project -> Either Text Recipe
 cargoRecipe input =
   detect (== "Cargo.toml") >>= \detector -> case detectorRecipe detector of
     FromFiles recipeOf -> runIdentity (recipeOf (folderOf input))
-    FromPackageSet function -> Left ("asks " <> function)
+    FromLooks _ -> Left "is not for a Rust project"
 
 -- | The name and version a manifest gives, as the recipe says them.
 found :: Text -> Either Text Text
@@ -470,18 +475,34 @@ testInitPure = do
 packageSet :: ByteString
 packageSet = archiveOf [("default.nix", "{ }: { rustPlatform.buildRustPackage = args: args; }\n")]
 
--- | A package set with a function for CMake projects, which answers with what
--- it is given, or refuses a project with a file @refused@.
-askedSet :: ByteString
-askedSet =
+-- | A package set whose look at a CMake project says that it builds a program,
+-- and takes the project's own file for the trace of its calls.  It refuses a
+-- project with a file @refused@.
+lookingSet :: ByteString
+lookingSet =
   archiveOf
-    [ ("default.nix", "{ }: { }\n"),
-      ( "init/cmake.nix",
-        "{ project, name, ... }:\n\
-        \if builtins.pathExists \"${project}/refused\" then { refusal = \"first\\nsecond\"; }\n\
-        \else { found = name; notes = [ project ]; expression = \"pkgs.a {\\n}\\n\"; }\n"
+    [ ("default.nix", "{ }: { stdenv.mkDerivation = args: args; fetchurl = args: args; cmake = \"cmake\"; ninja = \"ninja\"; }\n"),
+      ( "init/cmake-look.nix",
+        "{ version, recipe }:\n\
+        \if builtins.pathExists \"${recipe.src}/refused\" then { refusal = \"first\\nsecond\"; }\n\
+        \else {\n\
+        \  names = { cmake = { }; pkg-config = { }; link = { }; };\n\
+        \  files = {\n\
+        \    status = \"0\\n\";\n\
+        \    trace = builtins.readFile \"${recipe.src}/CMakeLists.txt\";\n\
+        \    fetched = \"\"; not-found = \"\"; installed = \"\"; stopped = \"\"; unlinked = \"\";\n\
+        \    cache = \"CMAKE_PROJECT_NAME:STATIC=app\\n\";\n\
+        \    built = \"app.exe\\n\";\n\
+        \    \"codemodel.json\" = builtins.toJSON { configurations = [ { projects = [ { name = \"app\"; } ]; targets = [ { jsonFile = \"app.json\"; projectIndex = 0; } ]; } ]; };\n\
+        \    \"reply/app.json\" = builtins.toJSON { id = \"app\"; name = \"app\"; type = \"EXECUTABLE\"; nameOnDisk = \"app.exe\"; artifacts = [ { path = \"app.exe\"; } ]; };\n\
+        \  };\n\
+        \}\n"
       )
     ]
+
+-- | A file that a project downloads.
+wordsServed :: ByteString
+wordsServed = "some words\n"
 
 archiveOf :: [(FilePath, BL.ByteString)] -> ByteString
 archiveOf files = BL.toStrict (GZip.compress (Tar.write [entry ("set-0/" <> name) body | (name, body) <- files]))
@@ -514,6 +535,15 @@ testInitIO = do
         case value of
           Right (VStr json _) -> pure json
           other -> fail (show other)
+      -- The project's file, which is the trace of a call that downloads this
+      -- and has its hash by this algorithm.
+      downloading algorithm url =
+        BS.writeFile (cmakeFolder </> "CMakeLists.txt") . renderJson . JsonObject . Map.fromList $
+          [ ("cmd", JsonString "file"),
+            ("file", JsonString "CMakeLists.txt"),
+            ("line", JsonInt 1),
+            ("args", JsonArray (map JsonString ["DOWNLOAD", url, "build/words", "EXPECTED_HASH", T.toUpper algorithm <> "=" <> maybe "" bytesToHexText (rawHashWithAlgo algorithm wordsServed)]))
+          ]
       refusedCMake needle outcome = do
         written <- Dir.doesPathExist cmakeRecipe
         pure (assertLeftHas needle outcome `andThen` assertEqual "written" False written)
@@ -537,11 +567,12 @@ testInitIO = do
         status <- readIORef archiveStatus
         pure . Send $ case frTarget request of
           "/set/info/refs?service=git-upload-pack" -> httpResponse "200 OK" listing
-          "/asked/info/refs?service=git-upload-pack" -> httpResponse "200 OK" listing
+          "/looking/info/refs?service=git-upload-pack" -> httpResponse "200 OK" listing
+          "/words" -> httpResponse "200 OK" wordsServed
           "/empty/info/refs?service=git-upload-pack" -> httpResponse "200 OK" (listingOf [])
           target
             | target == "/set/archive/" <> commit <> ".tar.gz" -> httpResponse status packageSet
-            | target == "/asked/archive/" <> commit <> ".tar.gz" -> httpResponse "200 OK" askedSet
+            | target == "/looking/archive/" <> commit <> ".tar.gz" -> httpResponse "200 OK" lookingSet
           _ -> httpResponse "404 Not Found" ""
   results <- withRequestServer answer $ \base -> do
     let repository = base <> "/set"
@@ -618,7 +649,7 @@ testInitIO = do
           kept <- BS.readFile recipe
           atomicModifyIORef' archiveStatus (const ("200 OK", ()))
           pure $
-            assertLeftHas "needs the network" outcome
+            assertLeftHas "cannot fetch the package set to pin it" outcome
               `andThen` assertEqual "kept" "mine\n" kept,
         runTestM "--force replaces it, and leaves no other file" $ do
           outcome <- run repository ReplaceExisting
@@ -635,35 +666,71 @@ testInitIO = do
             outcome <- run (dead <> "/set") KeepExisting
             written <- Dir.doesPathExist recipe
             pure $
-              assertLeftHas "needs the network" outcome
+              assertLeftHas "cannot fetch the package set to pin it" outcome
                 `andThen` assertEqual "written" False written,
         runTestM "a CMake project is refused off Windows, before any fetch" $ do
           before <- readIORef requests
-          result <- runCMake noEvaluation PosixHost (base <> "/asked") >>= refusedCMake "on Windows only"
+          result <- runCMake noEvaluation PosixHost (base <> "/looking") >>= refusedCMake "on Windows only"
           after <- readIORef requests
           pure (result `andThen` assertEqual "requests" before after),
-        runTestM "a package set that cannot write a CMake recipe says so" $
-          runCMake asJson WindowsHost repository >>= refusedCMake "has no init/cmake.nix",
-        runTestM "an answer in another form is refused" $
-          runCMake (const (pure "[]")) WindowsHost (base <> "/asked") >>= refusedCMake "another version of nova-nix",
-        runTestM "a note in another form is refused, not left out" $
-          runCMake (const (pure "{\"found\":\"app\",\"notes\":[{}],\"expression\":\"pkgs.a\"}")) WindowsHost (base <> "/asked") >>= refusedCMake "another version of nova-nix",
+        runTestM "an answer of the package set in another form is refused" $
+          runCMake (const (pure "[]")) WindowsHost (base <> "/looking") >>= refusedCMake "another version of nova-nix",
         runTestM "the package set's refusal is given whole" $ do
           BS.writeFile (cmakeFolder </> "refused") ""
-          result <- runCMake asJson WindowsHost (base <> "/asked") >>= refusedCMake "first\nsecond"
+          result <- runCMake asJson WindowsHost (base <> "/looking") >>= refusedCMake "first\nsecond"
           Dir.removeFile (cmakeFolder </> "refused")
           pure result,
-        runTestM "the package set's recipe is written, asked for the folder by its own path and name" $ do
-          outcome <- runCMake asJson WindowsHost (base <> "/asked")
-          canonical <- Dir.canonicalizePath cmakeFolder
+        runTestM "a server that does not have what a CMake project downloads is named, with its answer" $ do
+          downloading "sha512" (base <> "/gone")
+          outcome <- try (runCMake asJson WindowsHost (base <> "/looking"))
+          allOf <- traverse (`refusedCMake` either (\failure -> Left (T.pack (displayException (failure :: IOException)))) id outcome) [base <> "/gone", "404"]
+          pure (allFailures allOf),
+        runTestM "a download is checked by the hash that the project gives, of each algorithm" $ do
+          told <- for fileAlgorithms $ \algorithm -> do
+            downloading algorithm (base <> "/words")
+            fmap (filter ("/words" `T.isInfixOf`) . initialisedNotes) <$> runCMake asJson WindowsHost (base <> "/looking")
+          pure (assertEqual "notes" (Right [] <$ fileAlgorithms) told),
+        runTestM "a link in a project's folder is one, and not what it leads to" $ do
+          canLink <- symlinksAvailable
+          if not canLink
+            then pure Pass
+            else do
+              Dir.createFileLink "CMakeLists.txt" (cmakeFolder </> "link")
+              kinds <- traverse (folderKind (projectFolder cmakeFolder)) ["link", "CMakeLists.txt", "absent"]
+              Dir.removeFile (cmakeFolder </> "link")
+              pure (assertEqual "kinds" [Just SymlinkNode, Just RegularNode, Nothing] kinds),
+        runTestM "the recipe of a CMake project is written from looks at it, and evaluates" $ do
+          downloading "sha512" (base <> "/words")
+          -- No folder of the project, whatever is there on this machine.
+          BS.writeFile (cmakeFolder </> ".gitmodules") (TE.encodeUtf8 ("path = " <> T.pack folder <> "\n"))
+          outcome <- runCMake asJson WindowsHost (base <> "/looking")
           case outcome of
             Left message -> pure (Fail message)
             Right done -> do
-              written <- BS.readFile cmakeRecipe
+              written <- TE.decodeUtf8 <$> BS.readFile cmakeRecipe
+              storeDir <- evalNixIOStoreDir
+              canLink <- symlinksAvailable
+              let linked = root </> "a linked project"
+              when canLink (Dir.createDirectoryLink cmakeFolder linked)
+              values <- for (cmakeFolder : [linked | canLink]) $ \reached ->
+                evalNixIOStore storeDir reached $
+                  "let built = import "
+                    <> nixString (T.pack (reached </> "default.nix"))
+                    <> "; has = name: if builtins.pathExists \"${built.src}/${name}\" then \"1\" else \"0\"; "
+                    <> "in \"${built.name} ${has \"CMakeLists.txt\"}${has \"default.nix\"}\""
+              when canLink (Dir.removeDirectoryLink linked)
+              -- The recipe's own fetch has the output path of this derivation.
+              held <-
+                evalNixIOStore storeDir cmakeFolder $
+                  "let fetch = derivation { name = \"download\"; system = \"any\"; builder = \"none\"; outputHashMode = \"flat\"; outputHashAlgo = \"sha256\"; outputHash = "
+                    <> nixString (sha256Hex wordsServed)
+                    <> "; }; in if builtins.pathExists (builtins.unsafeDiscardStringContext fetch.outPath) then \"held\" else \"fetched again\""
               pure $
-                assertEqual "found" "a c\233 project" (initialisedFound done)
-                  `andThen` assertEqual "notes" [T.replace "\\" "/" (T.pack canonical)] (initialisedNotes done)
-                  `andThen` assertEqual "recipe" True ("\nin\npkgs.a {\n}\n" `BS.isSuffixOf` written)
+                assertEqual "found" "a CMake project, app" (initialisedFound done)
+                  `andThen` assertEqual "submodules" True (any (("submodules are empty: " <> T.pack folder) `T.isInfixOf`) (initialisedNotes done))
+                  `andThen` assertEqual "download" True (("url = " <> nixString (base <> "/words") <> ";\n      sha256 = " <> nixString (sha256Hex wordsServed)) `T.isInfixOf` written)
+                  `andThen` assertEqual "store" (Right (mkStr "held")) held
+                  `andThen` assertEqual "values" (Right (mkStr "app 10") <$ values) values
       ]
   forceRemoveIfExists root
   pure results
