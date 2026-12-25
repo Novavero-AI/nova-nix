@@ -6,7 +6,8 @@
 -- what it downloads, are in the next look, until one asks for no more, and
 -- the recipe is that of the last look.
 module Nix.Init.CMake
-  ( cmakeRecipe,
+  ( cmakeDetector,
+    cmakeRecipe,
   )
 where
 
@@ -32,8 +33,17 @@ import Nix.Init.CMake.Download (Checked (..), Commit (..), Download (..), Option
 import Nix.Init.CMake.Facts (Build (..), Call (..), Facts (..), Outcome (..), Owner (..), callsOf, fetchContentModule, lookVersion, readFacts)
 import Nix.Init.CMake.Package (Contents (..), Installing (..), builtTargets, packageContents)
 import Nix.Init.Library (LibraryNames, Provider (..), readLibraryNames)
-import Nix.Init.Recipe (Attribute (..), Folder (..), Looks (..), Recipe (..), asciiLower, attribute, callLines, enumerated, headOr, letLines, nixString, pieces, shellWord, storeName, textLines)
+import Nix.Init.Recipe (Attribute (..), Detector (..), Folder (..), Looks (..), Recipe (..), RecipeSource (..), asciiLower, attribute, callLines, enumerated, headOr, letLines, nixString, pieces, shellWord, storeName, textLines)
 import Nix.Json (Json (..))
+
+-- | CMake projects.
+cmakeDetector :: Detector
+cmakeDetector =
+  Detector
+    { detectorProject = "CMake",
+      detectorMarker = "CMakeLists.txt",
+      detectorRecipe = FromLooks cmakeRecipe
+    }
 
 -- | The recipe of the CMake project in a folder, or why there is none.
 cmakeRecipe :: (Monad m) => Folder m -> Looks m -> m (Either Text Recipe)
