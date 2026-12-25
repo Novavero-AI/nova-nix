@@ -248,10 +248,11 @@ data Command
     CmdDaemon !TrustOverride !(Maybe String)
   | -- | @daemon install@: register the daemon as a Windows service for
     -- the selected store and make the build accounts, as many as the counts
-    -- given, as the command line spells them, or the defaults: the first
-    -- for builds that are not fixed-output, the second for fixed-output
-    -- builds.  The counts are checked when the command runs.  With
-    -- @--dry-run@ it makes the checks and changes nothing.
+    -- given, as the command line spells them: the first for builds that are
+    -- not fixed-output, the second for fixed-output builds.  Where one is not
+    -- given, the accounts that are there stay, and more are made where there
+    -- are fewer than the default.  The counts are checked when the command
+    -- runs.  With @--dry-run@ it makes the checks and changes nothing.
     CmdDaemonInstall !(Maybe String) !(Maybe String) !Changes
   | -- | @daemon uninstall@: remove that service, handing back the store it
     -- serves or, with @--store@, the one that flag names.  With @--dry-run@
