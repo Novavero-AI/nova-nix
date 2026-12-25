@@ -4686,6 +4686,13 @@ jobs:
             if ($untrustedGreeting -ne 'Hello, world!') { throw "hello.exe, built for a user the service does not trust, printed $untrustedGreeting" }
             "ok    $($untrusted.Printed)\bin\hello.exe, built for a user the service does not trust, prints $untrustedGreeting"
 
+            # The user's PC gets a package while Developer Mode is off.  A file
+            # in the user's own folder keeps the package, and the collections
+            # below have to treat that file as they do the links.
+            [IO.File]::WriteAllText((Join-Path $work 'ci-pc.nix'), 'let tool = derivation { name = "ci-tool"; system = builtins.currentSystem; builder = "cmd.exe"; args = [ "/c" "mkdir %out%\\bin && echo @echo the tool runs>%out%\\bin\\ci-tool.cmd" ]; }; in { form = "pc-1"; changes = [ { kind = "package"; path = tool.outPath; inherit (tool) drvPath; output = "out"; } ]; }')
+            $switched = Invoke-Untrusted 'pc-switch' $work '--store daemon pc switch ci-pc.nix'
+            if ($switched.Printed -ne 'generation 1 is current') { throw "pc switch ended with $($switched.Printed)" }
+
             # The out-link of a build and the generations of a profile, in the
             # user's own folder, whose list gives nothing to the service or to
             # a group its token holds.  The service's collection has to follow
@@ -4738,19 +4745,23 @@ jobs:
               if ($link.LinkType -ne 'SymbolicLink') { throw "$($link.FullName) is not a symbolic link: $($link.LinkType)" }
               [pscustomobject]@{ Link = $link.FullName; Path = "$($link.Target)" }
             })
+            $keptBy = @(Get-ChildItem -LiteralPath (Join-Path $userFolder 'AppData\Local\nova-nix\pc') -Recurse -File -Filter '*-ci-tool')
+            if ($keptBy.Count -ne 1) { throw "$($keptBy.Count) files keep the package of the user's PC, not one" }
+            $userRoots = $userLinks + [pscustomobject]@{ Link = $keptBy[0].FullName; Path = (Join-Path $platformStore $keptBy[0].Name) }
             function Assert-Collected([string]$Label, [bool]$Kept) {
               Invoke-Collection
               $records = @(Get-ChildItem -LiteralPath (Join-Path $platformState 'gcroots\auto') -File | ForEach-Object { Get-Content -Raw -LiteralPath $_.FullName })
-              foreach ($root in $userLinks) {
+              foreach ($root in $userRoots) {
                 $path = Test-Path -LiteralPath $root.Path
                 $record = $records -contains $root.Link
                 if ($path -ne $Kept -or $record -ne $Kept) { throw "${Label}, a collection by the service left the path $($root.Path): $path, and the record of $($root.Link): $record; both should be $Kept" }
                 Write-Host "ok    ${Label}, a collection by the service left the path $($root.Path): $path, and the record of $($root.Link): $record"
               }
             }
-            Assert-Collected "with the links in a user's own folder" $true
+            Assert-Collected "with the links and the file in a user's own folder" $true
             foreach ($root in $userLinks) { [IO.Directory]::Delete($root.Link) }
-            Assert-Collected 'once the links are gone' $false
+            [void](Invoke-Untrusted 'pc-remove' $work 'pc remove')
+            Assert-Collected 'once the user has removed them' $false
 
             $platformRemoved = Invoke-Native $installed @('daemon', 'uninstall')
             if ($platformRemoved.ExitCode -ne 0) { throw "daemon uninstall of the platform store failed with $($platformRemoved.ExitCode): $($platformRemoved.Error)" }
@@ -5482,12 +5493,16 @@ jobs:
           }
 
       # The commands themselves, on the profile and the registry of the
-      # runner's account, which are thrown away with the runner.
+      # runner's account, which are thrown away with the runner.  The store is
+      # in the drive's root, since other accounts may change the runner's own
+      # folders, and no build is written below one of those.
       - name: nova-nix pc sets the account's own settings and gives them back (Windows)
         if: runner.os == 'Windows'
         timeout-minutes: 5
+        env:
+          NIX_CONFIG: substituters =
         shell: pwsh
-        run: .github/windows-exe/check-pc.ps1 -Exe staged/bin/nova-nix.exe
+        run: .github/windows-exe/check-pc.ps1 -Exe staged/bin/nova-nix.exe -Store 'C:\nova-nix-check-pc-store'
 
       # On Windows develop starts the derivation's builder as its shell, as a
       # child it waits for, and exits with the shell's status.  The builder
