@@ -176,6 +176,10 @@ data Command
     -- when one is given, as the command line spells it, and link its
     -- output as the link says.
     CmdBuild !Target !(Maybe String) !OutLink
+  | -- | @bundle@: build the target's derivation, at the attribute path when
+    -- one is given, as the command line spells it, and make a folder of its
+    -- output that runs without a store, at the path when one is given.
+    CmdBundle !Target !(Maybe String) !(Maybe FilePath)
   | -- | @instantiate@: write the target's derivations, at the attribute
     -- path when one is given, to the store and print their @.drv@ paths,
     -- each linked from a root the path after @--add-root@ names, as the
@@ -301,9 +305,9 @@ data PcCommand
 -- profile model upstream's @nix@ command, whose flag is the one every
 -- setting has ('SettingFlag').  The rest take it as a value alone
 -- ('ValueFlag'): @eval@, @instantiate@ and @build@ model @nix-instantiate@
--- and @nix-build@, and @store add-fixed@ models @nix-store --add-fixed@,
--- whose flag does not mark the setting, and the others reach no daemon or
--- have no upstream command.
+-- and @nix-build@, @bundle@ builds as @build@ does, and @store add-fixed@
+-- models @nix-store --add-fixed@, whose flag does not mark the setting, and
+-- the others reach no daemon or have no upstream command.
 storeFlagOf :: Command -> StoreFlag
 storeFlagOf (CmdDevelop {}) = SettingFlag
 storeFlagOf (CmdPrintDevEnv {}) = SettingFlag
@@ -314,6 +318,7 @@ storeFlagOf (CmdProfileRemove {}) = SettingFlag
 storeFlagOf (CmdEval {}) = ValueFlag
 storeFlagOf (CmdInstantiate {}) = ValueFlag
 storeFlagOf (CmdBuild {}) = ValueFlag
+storeFlagOf (CmdBundle {}) = ValueFlag
 storeFlagOf (CmdTrust {}) = ValueFlag
 storeFlagOf (CmdPush {}) = ValueFlag
 storeFlagOf (CmdStoreAddFixed {}) = ValueFlag
@@ -367,8 +372,8 @@ instantiatedByDefault :: Target
 instantiatedByDefault = TargetFile "./default.nix"
 
 -- | What @nix-build@ builds given no target, the working directory, so
--- its @default.nix@ (nix-build.cc at 2.36.0): what @build@ and @trust@
--- read given none.
+-- its @default.nix@ (nix-build.cc at 2.36.0): what @build@, @bundle@ and
+-- @trust@ read given none.
 builtByDefault :: Target
 builtByDefault = TargetFile "."
 
@@ -379,6 +384,7 @@ builtByDefault = TargetFile "."
 defaultTarget :: TargetCommand -> Maybe Target
 defaultTarget kind = case kind of
   BuildsTarget -> Just builtByDefault
+  BundlesTarget -> Just builtByDefault
   TrustsTarget -> Just builtByDefault
   InstantiatesTarget -> Just instantiatedByDefault
   DevelopsTarget -> Nothing
@@ -616,6 +622,9 @@ data ShownDerivations
 data TargetCommand
   = -- | @build@, which builds it.
     BuildsTarget
+  | -- | @bundle@, which builds it and makes a folder of it that runs
+    -- without a store.
+    BundlesTarget
   | -- | @instantiate@, which writes its derivations to the store and prints
     -- their paths.
     InstantiatesTarget
@@ -634,6 +643,7 @@ data TargetCommand
 targetWord :: TargetCommand -> String
 targetWord kind = case kind of
   BuildsTarget -> "build"
+  BundlesTarget -> "bundle"
   InstantiatesTarget -> "instantiate"
   DevelopsTarget -> "develop"
   PrintsDevEnv -> "print-dev-env"
@@ -649,6 +659,7 @@ targetWord kind = case kind of
 buildsTarget :: TargetCommand -> Bool
 buildsTarget kind = case kind of
   BuildsTarget -> True
+  BundlesTarget -> True
   InstantiatesTarget -> True
   AddsToProfile -> True
   DevelopsTarget -> False
@@ -663,6 +674,7 @@ buildsTarget kind = case kind of
 runsBuilders :: TargetCommand -> Bool
 runsBuilders kind = case kind of
   BuildsTarget -> True
+  BundlesTarget -> True
   InstantiatesTarget -> True
   AddsToProfile -> True
   DevelopsTarget -> True
@@ -678,6 +690,7 @@ printsJson kind = case kind of
   TrustsTarget -> True
   ShowsDerivation -> True
   BuildsTarget -> False
+  BundlesTarget -> False
   InstantiatesTarget -> False
   DevelopsTarget -> False
   AddsToProfile -> False
@@ -689,6 +702,9 @@ data BuildArgs = BuildArgs
     -- | Where @build@ links its output.  Only @build@ takes a flag that
     -- sets it.
     baOutLink :: !OutLink,
+    -- | Where @bundle@ makes its folder.  Only @bundle@ takes a flag that
+    -- sets it.
+    baBundleFolder :: !(Maybe FilePath),
     -- | The path @instantiate@ roots what it prints from.  Only
     -- @instantiate@ takes a flag that sets it.
     baAddRoot :: !(Maybe FilePath),
@@ -716,7 +732,7 @@ data BuildArgs = BuildArgs
 
 -- | Target command arguments before any flag is parsed.
 emptyBuildArgs :: BuildArgs
-emptyBuildArgs = BuildArgs Nothing Nothing defaultOutLink Nothing DefaultProfile Nothing emptyDevelopArgs DevEnvScript TrustLines TargetDerivation IndentedOnTerminal
+emptyBuildArgs = BuildArgs Nothing Nothing defaultOutLink Nothing Nothing DefaultProfile Nothing emptyDevelopArgs DevEnvScript TrustLines TargetDerivation IndentedOnTerminal
 
 -- | Arguments to the push command.
 data PushArgs = PushArgs
@@ -855,6 +871,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       [ ("eval", goEval),
         ("instantiate", \opts -> goTarget InstantiatesTarget opts emptyBuildArgs),
         ("build", \opts -> goTarget BuildsTarget opts emptyBuildArgs),
+        ("bundle", \opts -> goTarget BundlesTarget opts emptyBuildArgs),
         ("develop", \opts -> goTarget DevelopsTarget opts emptyBuildArgs),
         ("print-dev-env", \opts -> goTarget PrintsDevEnv opts emptyBuildArgs),
         ("trust", \opts -> goTarget TrustsTarget opts emptyBuildArgs),
@@ -922,12 +939,12 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goEval _ (arg@('-' : _) : _) = Left ("unknown eval flag: " ++ arg)
     goEval opts (path : rest) =
       go (opts {optCommand = CmdEval (fileTarget path)}) rest
-    -- Sub-parser for the target commands (build, develop, print-dev-env,
-    -- trust, derivation show and profile add): the target, -A, and the
-    -- shared flags in any order, and each command's own flags.  The shared
-    -- flags are handled here rather than deferred back to 'go' so that one
-    -- can follow the file argument, which is where a caller reaches for
-    -- it, and so that -A is still recognised after it.
+    -- Sub-parser for the target commands (build, bundle, develop,
+    -- print-dev-env, trust, derivation show and profile add): the target,
+    -- -A, and the shared flags in any order, and each command's own flags.
+    -- The shared flags are handled here rather than deferred back to 'go' so
+    -- that one can follow the file argument, which is where a caller reaches
+    -- for it, and so that -A is still recognised after it.
     goTarget kind opts targetArgs [] = finishTarget kind opts targetArgs
     goTarget _ opts _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goTarget kind opts targetArgs ("--store" : dir : rest) =
@@ -986,6 +1003,8 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       | flag `elem` outLinkFlags = goTarget BuildsTarget opts (targetArgs {baOutLink = OutLinkAt path}) rest
     goTarget BuildsTarget opts targetArgs (flag : rest)
       | flag `elem` noOutLinkFlags = goTarget BuildsTarget opts (targetArgs {baOutLink = NoOutLink}) rest
+    goTarget BundlesTarget opts targetArgs (flag : path : rest)
+      | flag `elem` outFolderFlags = goTarget BundlesTarget opts (targetArgs {baBundleFolder = Just path}) rest
     -- Each --add-root replaces what the ones before it said, so the later
     -- one wins, as nix-instantiate assigns its root as it reads each, and an
     -- empty path names no root, as it takes none from one.
@@ -1059,6 +1078,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     finishTarget kind opts targetArgs = case (baTarget targetArgs <|> defaultTarget kind, kind) of
       (Nothing, _) -> Left (targetWord kind ++ " requires a PATH, <NAME>, - or --expr EXPR")
       (Just target, BuildsTarget) -> Right opts {optCommand = CmdBuild target (baAttrPath targetArgs) (baOutLink targetArgs)}
+      (Just target, BundlesTarget) -> Right opts {optCommand = CmdBundle target (baAttrPath targetArgs) (baBundleFolder targetArgs)}
       (Just target, InstantiatesTarget) -> Right opts {optCommand = CmdInstantiate target (baAttrPath targetArgs) (baAddRoot targetArgs)}
       (Just target, DevelopsTarget) -> Right opts {optCommand = CmdDevelop target (baAttrPath targetArgs) (baDevelop targetArgs)}
       (Just target, PrintsDevEnv) -> Right opts {optCommand = CmdPrintDevEnv target (baAttrPath targetArgs) (baFormat targetArgs) (baJsonLayout targetArgs)}
@@ -1418,6 +1438,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       [extraFeaturesFlag, "-I", "--include", "--nix-path", "--extra-nix-path", "--store", "--substituter", "--trusted-key", "--exec-wrapper", "--expr", "--add-root", "--cache", "--key-file", "--secret-key-file", "--compression", "--profile", "--priority", "--regex", "--to", "--older-than", "--key-name", "--socket-path", "--build-accounts", "--fixed-output-accounts", "--timeout", "--max-silent-time", "--mode", "--hash-algo"]
         ++ attrFlags
         ++ outLinkFlags
+        ++ outFolderFlags
         ++ nameFlags
     -- CMake's spelling, which it takes with a space after it or without.
     defineFlags = ["-D", "--define"]
@@ -1449,6 +1470,9 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     withFeatures features opts = opts {optExtraExperimentalFeatures = optExtraExperimentalFeatures opts ++ [features]}
     -- The result link, under both of nix-build's spellings.
     outLinkFlags = ["-o", "--out-link"]
+    -- The folder of a bundle, whose short spelling is that of the link of a
+    -- build, for where the result goes.
+    outFolderFlags = ["-o", "--out-dir"]
     -- No result link, under both of nix-build's spellings.
     noOutLinkFlags = ["--no-out-link", "--no-link"]
     -- Upstream's keep-failed, under nix-build's two spellings; nix build

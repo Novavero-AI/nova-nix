@@ -6217,6 +6217,57 @@ jobs:
           printed=$(PATH=$(cygpath -u "$SYSTEMROOT")/System32 "$program" | tr -d '\r')
           [ "$printed" = "zlib 1., $rev" ] || { echo "::error::$program printed $printed"; exit 1; }
 
+      # curl asks for libcurl by its path in the store, and libcurl for the
+      # DLLs of zlib and brotli.  dllpath, which wrote those paths, is a second
+      # reader of where they are, so each program and DLL of the bundle is held
+      # against the store's own file with its names put back by dllpath.  The
+      # store then moves away, so curl.exe starts only if the folder holds all
+      # that it needs.  Hello's condition stands for the public cache holding
+      # the toolchain, as for init.
+      - name: bundle makes a folder of curl that runs without the store
+        if: steps.hello.outputs.built == 'true'
+        timeout-minutes: 15
+        shell: bash
+        working-directory: ${{ runner.temp }}/nova-pkgs
+        run: |
+          set -euo pipefail
+          exe="$RUNNER_TEMP/bin/nova-nix.exe"
+          bundle=$(cygpath -u "$RUNNER_TEMP")/bundle
+          fail() { echo "::error::$1"; exit 1; }
+          built() { cygpath -u "$("$exe" build . -A "$1" --no-out-link | tail -n 1 | tr -d '\r')"; }
+
+          "$exe" bundle . -A curl -o "$(cygpath -w "$bundle")"
+          curl=$(built curl)
+          dllpath=$(built dllpath)/bin/dllpath.exe
+
+          # The programs and DLLs that curl.exe leads to, by their names in the
+          # bundle's bin, each with the file of the store that it comes from.
+          declare -A origins=([curl.exe]="$curl/bin/curl.exe")
+          queue=(curl.exe)
+          for ((index = 0; index < ${#queue[@]}; index++)); do
+            name=${queue[index]}
+            install -m 644 "${origins[$name]}" reverted
+            listing=$("$dllpath" --list reverted | tr -d '\r')
+            while IFS=$'\t' read -r _ _ linked current; do
+              [[ $current == [A-Za-z]:* ]] || continue
+              "$dllpath" --revert "$linked" reverted
+              needed=${current##*\\}
+              [[ -z ${origins[$needed]-} ]] || continue
+              origins[$needed]=$(cygpath -u "$current")
+              queue+=("$needed")
+            done <<<"$listing"
+            cmp reverted "$bundle/bin/$name"
+            echo "ok    $name"
+          done
+          images=$(find "$bundle" -name '*.exe' -o -name '*.dll' | wc -l)
+          [ "$images" -eq "${#queue[@]}" ] || fail "the bundle holds $images programs and DLLs, and curl.exe leads to ${#queue[@]}"
+          [ -d "$bundle/share/licenses/brotli" ] || fail "the bundle lacks brotli's license files"
+
+          mv C:/nix/store C:/nix/store-away
+          trap 'mv C:/nix/store-away C:/nix/store' EXIT
+          version=$(PATH=$(cygpath -u "$SYSTEMROOT")/System32 "$bundle/bin/curl.exe" --version)
+          grep -F brotli/ <<<"$version" || fail "curl printed $version"
+
   # ---------------------------------------------------------------------------
   # End-to-end (Linux): the full binary-cache loop against a real
   # nova-cache-server - push --compression zstd from one scratch store,

@@ -21,6 +21,7 @@ import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Nix.Bundle (defaultFolder)
 import Nix.Init.Recipe (Above (..), Attribute (..), Detector (..), Folder (..), Recipe (..), RecipeSource (..), attribute, callLines, nixString, storeName)
 import Nix.Toml (TOMLValue (..), parseTOML)
 
@@ -438,7 +439,7 @@ buildRustPackage pname version =
           "builtins.path"
           [ attribute "name" (nixString (pname <> "-source")),
             attribute "path" "./.",
-            attribute "filter" "path: type: !(baseNameOf path == \".git\" || builtins.elem (baseNameOf path) [ \"target\" \"result\" \"default.nix\" ] && builtins.pathExists (dirOf path + \"/Cargo.lock\"))"
+            attribute "filter" ("path: type: !(baseNameOf path == \".git\" || builtins.elem (baseNameOf path) [ \"target\" \"result\" " <> nixString (T.pack defaultFolder) <> " \"default.nix\" ] && builtins.pathExists (dirOf path + \"/Cargo.lock\"))")
           ],
       attribute "cargoLock.lockFile" "./Cargo.lock"
     ]

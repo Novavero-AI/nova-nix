@@ -227,6 +227,9 @@ library
     Nix.Trust.Scan
     Nix.Utf16
     Nix.Builtins
+    Nix.Bundle
+    Nix.Bundle.Image
+    Nix.Bundle.Plan
     Nix.Hash
     Nix.Init
     Nix.Init.CMake
@@ -647,6 +650,7 @@ test-suite nova-nix-test
     Test.Archive
     Test.BuildAccounts
     Test.Builder
+    Test.Bundle
     Test.BuildUser
     Test.CData
     Test.CharacterWidth

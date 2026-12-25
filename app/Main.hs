@@ -85,6 +85,7 @@ import Nix.Builder.Settings
     settingsTransferPolicy,
   )
 import Nix.Builtins (parseSearchPathEntry, rootScopeNames)
+import Nix.Bundle (bundleOutput, defaultFolder, freeFolder)
 import Nix.Cli.Args
   ( AutoArg (..),
     CliOpts (..),
@@ -348,6 +349,7 @@ import Nix.Logger
     filterLogLine,
     handleLogger,
     indentedUnder,
+    logMessage,
     logTextAt,
     logWarning,
     logWarningBytes,
@@ -699,6 +701,7 @@ runCommand = withUtf8Console $ \console -> do
       OutputValue valueOutput -> chosenStore >>= \store -> evalCommand config opts valueOutput store openings dataDir target
     CmdInstantiate target attrPath addRoot -> attributePath attrPath >>= \path -> chosenStore >>= \store -> instantiateCommand config opts store openings dataDir target path addRoot
     CmdBuild target attrPath outLink -> attributePath attrPath >>= \path -> chosenStore >>= \store -> buildCommand config opts store openings dataDir target path outLink
+    CmdBundle target attrPath folder -> attributePath attrPath >>= \path -> bundleCommand config opts chosenStore openings dataDir target path folder
     CmdDevelop target attrPath developArgs -> attributePath attrPath >>= \path -> chosenStore >>= \store -> developCommand console config opts store openings dataDir target path developArgs
     CmdPrintDevEnv target attrPath format layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> printDevEnvCommand config opts store openings dataDir target path format layout
     CmdTrust target attrPath format layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> trustCommand config opts store openings dataDir target path format layout
@@ -1477,42 +1480,22 @@ buildCommand config opts store openings dataDir target attrPath outLink = do
   -- nix-build prints it, so a failed link prints nothing a script would
   -- take for success.
   (outcome, outputPaths) <- withCommandStore store config opts (buildConfigFor config opts openings) $ \ops -> do
-    -- The session ends before the build starts, freeing the evaluation's
-    -- memory: the build needs only what is read out of it here.  The
-    -- full .drv closure (root + every transitive input) recorded during
-    -- evaluation is written to the store before building, and the root's
-    -- own recipe is read from the same record, or from the store when the
-    -- target is a derivation it holds, so what is built is what its path
-    -- hashes.
-    (wanted, outputPaths, evalObjects) <-
-      evalTargetDerivations config opts storeDir (ReadWriteSession ops) dataDir target attrPath $ \st packages -> do
-        wanted <- evalOrExit st (traverse builtOutput packages)
-        -- Resolved before the build, as nix-build resolves the outputs it
-        -- realizes before building anything.
-        outputPaths <- traverse (\(drvSP, outputName) -> evalOrExit st (derivationAt drvSP) >>= (`namedOutputPath` outputName)) wanted
-        (,,) wanted outputPaths <$> sessionObjects st
+    buildable <- evalBuildable config opts storeDir ops dataDir target attrPath
     let -- Each package with how many derivations were found before its
         -- own: a link is named for that number.
-        positioned = derivationPositions fst wanted
+        positioned = derivationPositions fst (buildableOutputs buildable)
+        outputPaths = buildablePaths buildable
         links = [(link, path) | ((earlier, (_, outputName)), path) <- zip positioned outputPaths, Just link <- [outLinkFor outLink earlier outputName]]
-        -- Evaluation computes the paths of the sources it coerced and of
-        -- the .drv files it recorded, and writes trees such as
-        -- builtins.toFile's.  An import from derivation adds all of it
-        -- made by then, so a build adds the rest first; the add passes
-        -- over what is valid.  The whole recorded .drv closure goes in,
-        -- each root's own recipe among it, since the build reads each one
-        -- back.
         -- With --check each derivation is checked, in the order found, for
         -- the outputs its packages select, as nix-build asks a check of
-        -- them alone, and otherwise those outputs are realised, the only
-        -- ones nix-build realises.
+        -- them alone.
         checks = Map.elems (Map.fromListWith (\(_, added) (drvSP, outputs) -> (drvSP, outputs <> added)) [(earlier, (drvSP, outputName :| [])) | (earlier, (drvSP, outputName)) <- positioned])
-        build = case buildModeFor opts of
-          BuildNormal -> soBuild ops (Map.toAscList (Map.fromListWith Set.union [(drvSP, Set.singleton outputName) | (drvSP, outputName) <- wanted]))
-          BuildCheck -> runExceptT (traverse_ (ExceptT . uncurry (soCheck ops)) checks)
     outcome <- runExceptT $ do
-      ExceptT (first AddRefused <$> soAddEvalObjects ops evalObjects)
-      ExceptT (first BuildStopped <$> build)
+      case buildModeFor opts of
+        BuildNormal -> buildOutputs ops buildable
+        BuildCheck -> do
+          addObjectsOf ops buildable
+          traverse_ (ExceptT . fmap (first BuildStopped) . uncurry (soCheck ops)) checks
       traverse_ (\(link, path) -> ExceptT (first LinkRefused <$> soAddOutLinkRoot ops link path)) links
     pure (outcome, outputPaths)
   case outcome of
@@ -1520,6 +1503,80 @@ buildCommand config opts store openings dataDir target attrPath outLink = do
     Right _ -> toStdout (traverse_ (TIO.putStrLn . T.pack . storePathToFilePath storeDir) outputPaths)
   where
     storeDir = commandStoreDir store
+
+-- | Build the output the target stands for, as 'buildCommand' does, make a
+-- folder from it that runs on a PC without a store ("Nix.Bundle"), and print
+-- the folder.
+bundleCommand :: NixConfig -> CliOpts -> IO CommandStore -> OpeningScope -> FilePath -> Target -> Maybe T.Text -> Maybe FilePath -> IO ()
+bundleCommand config opts chosenStore openings dataDir target attrPath given = do
+  when (currentHost /= WindowsHost) $
+    failWith "error: nova-nix bundle makes a folder of Windows programs, and works on Windows only"
+  -- Refused here too, since the build before the folder can take long.
+  freeFolder folder >>= orStop
+  store <- chosenStore
+  let storeDir = commandStoreDir store
+  refuseUpstreamManaged "bundle" store
+  logger <- cliLogger
+  notes <- withCommandStore store config opts (buildConfigFor config opts openings) $ \ops -> do
+    buildable <- evalBuildable config opts storeDir ops dataDir target attrPath
+    output <- case Set.toList (Set.fromList (buildablePaths buildable)) of
+      [output] -> pure output
+      outputs -> failWith ("error: a bundle is made from one package, and the target holds " <> T.pack (show (length outputs)))
+    runExceptT (buildOutputs ops buildable) >>= either reportStop pure
+    -- The files are copied before the store closes: its lease keeps a
+    -- concurrent collection from the output.
+    bundleOutput logger storeDir (soQueries ops) output folder >>= orStop
+  traverse_ (logMessage logger . ("note: " <>)) notes
+  toStdout (TIO.putStrLn (T.pack folder))
+  where
+    folder = fromMaybe defaultFolder given
+    orStop :: Either T.Text a -> IO a
+    orStop = either (failWith . ("error: " <>)) pure
+
+-- | What a target holds for a command to build.
+data Buildable = Buildable
+  { -- | Each derivation with the output it stands for, in the order found.
+    buildableOutputs :: ![(StorePath, T.Text)],
+    -- | The path of each of those outputs.
+    buildablePaths :: ![StorePath],
+    -- | What the evaluation made, which a build reads.
+    buildableObjects :: !EvalObjects
+  }
+
+-- | Evaluate a target to what it holds to build.
+--
+-- The session ends here, before a build starts, freeing the evaluation's
+-- memory: the build needs only what is read out of it.  The full @.drv@
+-- closure (root + every transitive input) recorded during evaluation is
+-- written to the store before building, and the root's own recipe is read
+-- from the same record, or from the store when the target is a derivation it
+-- holds, so what is built is what its path hashes.
+evalBuildable :: NixConfig -> CliOpts -> StoreDir -> StoreOps IO -> FilePath -> Target -> Maybe T.Text -> IO Buildable
+evalBuildable config opts storeDir ops dataDir target attrPath =
+  evalTargetDerivations config opts storeDir (ReadWriteSession ops) dataDir target attrPath $ \st packages -> do
+    wanted <- evalOrExit st (traverse builtOutput packages)
+    -- Resolved before the build, as nix-build resolves the outputs it
+    -- realizes before building anything.
+    outputPaths <- traverse (\(drvSP, outputName) -> evalOrExit st (derivationAt drvSP) >>= (`namedOutputPath` outputName)) wanted
+    Buildable wanted outputPaths <$> sessionObjects st
+
+-- | Realise the outputs selected of each derivation, the only ones that
+-- @nix-build@ realises.
+buildOutputs :: StoreOps IO -> Buildable -> ExceptT BuildCommandStop IO ()
+buildOutputs ops buildable = do
+  addObjectsOf ops buildable
+  ExceptT (first BuildStopped <$> soBuild ops (Map.toAscList (Map.fromListWith Set.union [(drvSP, Set.singleton outputName) | (drvSP, outputName) <- buildableOutputs buildable])))
+
+-- | Add what an evaluation made to the store.
+--
+-- Evaluation computes the paths of the sources it coerced and of the @.drv@
+-- files it recorded, and writes trees such as @builtins.toFile@'s.  An import
+-- from derivation adds all of it made by then, so a build adds the rest
+-- first; the add passes over what is valid.  The whole recorded @.drv@
+-- closure goes in, each root's own recipe among it, since the build reads
+-- each one back.
+addObjectsOf :: StoreOps IO -> Buildable -> ExceptT BuildCommandStop IO ()
+addObjectsOf ops buildable = ExceptT (first AddRefused <$> soAddEvalObjects ops (buildableObjects buildable))
 
 -- | Each element with how many distinct keys came before the first element
 -- of its own key, the order a build numbers its links in.

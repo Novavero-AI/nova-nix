@@ -98,6 +98,7 @@ data CommandName
   | EvalCommand
   | InstantiateCommand
   | BuildCommand
+  | BundleCommand
   | DevelopCommand
   | PrintDevEnvCommand
   | TrustCommand
@@ -196,6 +197,7 @@ commandWords name = case name of
   EvalCommand -> ["eval"]
   InstantiateCommand -> ["instantiate"]
   BuildCommand -> ["build"]
+  BundleCommand -> ["bundle"]
   DevelopCommand -> ["develop"]
   PrintDevEnvCommand -> ["print-dev-env"]
   TrustCommand -> ["trust"]
@@ -254,7 +256,7 @@ globalForm =
   CommandEntry
     { commandForms = Form "COMMAND [FLAG...]" "Run one command, with the flags it takes" :| [],
       commandDescription =
-        "nova-nix evaluates Nix expressions, writes the derivations they hold to the store, builds derivations, starts shells with a derivation's build environment, reports what a derivation's closure relies on, prints derivations as JSON, pushes store paths to a binary cache, keeps profiles of packages, sets up a Windows user's own settings, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's." :| [],
+        "nova-nix evaluates Nix expressions, writes the derivations they hold to the store, builds derivations, makes folders of Windows programs that run without a store, starts shells with a derivation's build environment, reports what a derivation's closure relies on, prints derivations as JSON, pushes store paths to a binary cache, keeps profiles of packages, sets up a Windows user's own settings, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's." :| [],
       commandExamples =
         Example "Print the release this binary was built from." ("--version" :| []) []
           :| [Example "Print the commands, flags and settings." ("--help" :| []) []]
@@ -401,6 +403,33 @@ command name = case name of
                  Example
                    "Check GNU Hello on Windows: Hello and what it is built from are downloaded where the public cache holds them and built where it does not, then Hello is built again, and the command fails if its output comes out different."
                    ("build" :| [".", "-A", "hello", "--check"])
+                   []
+               ]
+      }
+  BundleCommand ->
+    CommandEntry
+      { commandForms =
+          Form "PATH" "Make a folder that runs without a store from a derivation in a .nix file, or a directory's default.nix"
+            :| [ Form "'<NAME>'" "Make a folder that runs without a store from a derivation in the file the search path finds for NAME",
+                 Form "-" "Make a folder that runs without a store from the expression read from standard input",
+                 Form "--expr 'EXPR'" "Make a folder that runs without a store from an inline expression",
+                 Form "" "Make a folder that runs without a store from the working directory's default.nix"
+               ],
+        commandDescription =
+          "Evaluates "
+            <> targetSource
+            <> ", selects the attribute `-A` names when it is given, builds the derivation found as `build` does, copies its output to a new folder, `./result-bundle` or the one that `--out-dir` names, and prints the folder. The programs in it run on a Windows PC that has no store. The command works on Windows only."
+              :| [ "A program in the store asks for a DLL by the DLL's path there. In the folder it asks by the DLL's name, which Windows looks for in the folder of the program, so each DLL is copied beside each program that needs it, directly or through another DLL. A DLL of the output that no program asks for by its path, such as a plugin, has what it needs copied beside every program, and beside itself too, except for a DLL that every program loads when it starts. In an output without a program, a DLL is copied beside each DLL that needs it. The files in `share/licenses` of each package that a DLL comes from are copied to the folder's `share/licenses`, except for a DLL that a package of prebuilt programs copied in itself, which does not say where it came from. Links are followed, and the output's `nix-support` is left out.",
+                   "The command fails, and makes no folder, where the folder is there already, where the target holds more than one output or its output is one file, where a link leads nowhere or to a folder that it is in, where two different files belong in one place, where a DLL is not there, where a program or DLL cannot be read, and where one that asks for a DLL by its path in the store is signed or does not record the name it was linked by. A note on stderr names each store path that the folder's files still hold, with the first file that holds it: a program that reads something there may not run on another PC. Another names each program or DLL that asks for a DLL by a path that is not in the store."
+                 ],
+        commandExamples =
+          Example
+            "Make the folder `./result-bundle` from the project in the working directory."
+            ("bundle" :| [])
+            []
+            :| [ Example
+                   "Make the folder `hello` from GNU Hello, in a clone of nova-pkgs, the Windows package set."
+                   ("bundle" :| [".", "-A", "hello", "-o", "hello"])
                    []
                ]
       }
@@ -893,6 +922,7 @@ data FlagName
   | AttrFlag
   | OutLinkFlag
   | NoOutLinkFlag
+  | OutDirFlag
   | AddRootFlag
   | StrictFlag
   | AtermFlag
@@ -1031,6 +1061,8 @@ flag name = case name of
     short 'o' "out-link" (Just "PATH") "Link the output from `PATH` in place of `./result`" buildOnly
   NoOutLinkFlag ->
     aliased "no-out-link" "no-link" Nothing "Create no link to the output, and no GC root" buildOnly
+  OutDirFlag ->
+    short 'o' "out-dir" (Just "PATH") "Make the folder at `PATH` in place of `./result-bundle`" bundleOnly
   AddRootFlag ->
     long "add-root" (Just "PATH") "Link each `.drv` printed from `PATH`, with `-2`, `-3` and so on after it for the later ones, and print the link in place of the `.drv`; each link is a GC root" instantiateOnly
   StrictFlag ->
@@ -1118,7 +1150,7 @@ flag name = case name of
   RelaxedSandboxFlag ->
     long "relaxed-sandbox" Nothing "Enable sandboxing, but allow builds to disable it" evaluating
   ExecWrapperFlag ->
-    long "exec-wrapper" (Just "S=PATH") "Run system `S`'s derivations through `PATH` (repeatable), unless `S` is nova-nix's own system or one `extra-platforms` names, e.g. `x86_64-windows=/usr/bin/wine`; refused where the store is reached through a daemon" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, ProfileAddCommand]))
+    long "exec-wrapper" (Just "S=PATH") "Run system `S`'s derivations through `PATH` (repeatable), unless `S` is nova-nix's own system or one `extra-platforms` names, e.g. `x86_64-windows=/usr/bin/wine`; refused where the store is reached through a daemon" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, ProfileAddCommand]))
   CacheFlag ->
     long "cache" (Just "URL") "The cache to push to: a nova-cache server's `http://` or `https://` URL, or a directory's `file://` URL (required)" pushOnly
   AllFlag ->
@@ -1180,7 +1212,7 @@ flag name = case name of
   FixedOutputAccountsFlag ->
     long "fixed-output-accounts" (Just "M") ("Make `M` build accounts for fixed-output builds, `nixfod1` to `nixfodM`, a whole number from 1 to " <> T.pack (show maxSlotCount) <> " (default " <> T.pack (show (unSlotCount defaultFixedOutputSlotCount)) <> ", or as many as there already are if more)") (CommandFlag (DaemonInstallCommand :| []))
   StoreFlag ->
-    long "store" (Just "STORE") "Use `STORE`: `auto`, the default, which opens the store directly when its `.nova-nix` directory can be read and written and otherwise goes through the daemon when its socket, or on Windows its pipe, is there; `daemon`, the daemon at its default address; `unix://PATH`, the daemon at that socket, or on Windows `unix://\\\\.\\pipe\\NAME`, that pipe; `local`, the platform store, opened directly; or a store directory, a path with a path separator in it (`./store` for one in the working directory, since a word on its own is refused, as upstream refuses it), which is the store itself, opened directly. Overrides the `store` setting and `NIX_REMOTE`. `daemon` serves a store it opens itself, so it reads this flag alone, and `daemon install` and `daemon uninstall` take the store the service is for, so all three take `auto` or `local` for the platform store or a store directory. A store that holds paths, none of them under the directory it is opened at, is refused" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, PushCommand, StoreAddCommand, StoreAddFixedCommand, StoreDeleteCommand, StoreGcCommand, StoreOptimiseCommand, ProfileAddCommand, ProfileRemoveCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, KeyGenerateSecretCommand, KeyConvertSecretToPublicCommand, DaemonCommand, DaemonInstallCommand, DaemonUninstallCommand]))
+    long "store" (Just "STORE") "Use `STORE`: `auto`, the default, which opens the store directly when its `.nova-nix` directory can be read and written and otherwise goes through the daemon when its socket, or on Windows its pipe, is there; `daemon`, the daemon at its default address; `unix://PATH`, the daemon at that socket, or on Windows `unix://\\\\.\\pipe\\NAME`, that pipe; `local`, the platform store, opened directly; or a store directory, a path with a path separator in it (`./store` for one in the working directory, since a word on its own is refused, as upstream refuses it), which is the store itself, opened directly. Overrides the `store` setting and `NIX_REMOTE`. `daemon` serves a store it opens itself, so it reads this flag alone, and `daemon install` and `daemon uninstall` take the store the service is for, so all three take `auto` or `local` for the platform store or a store directory. A store that holds paths, none of them under the directory it is opened at, is refused" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, PushCommand, StoreAddCommand, StoreAddFixedCommand, StoreDeleteCommand, StoreGcCommand, StoreOptimiseCommand, ProfileAddCommand, ProfileRemoveCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, KeyGenerateSecretCommand, KeyConvertSecretToPublicCommand, DaemonCommand, DaemonInstallCommand, DaemonUninstallCommand]))
   HelpFlag ->
     long "help" Nothing "Print the commands, flags and settings, and exit" GlobalFlag
   VersionFlag ->
@@ -1192,6 +1224,7 @@ flag name = case name of
     shortAliased letter longName aliasName = FlagEntry longName (Just letter) (Just aliasName)
     evalOnly = CommandFlag (EvalCommand :| [])
     buildOnly = CommandFlag (BuildCommand :| [])
+    bundleOnly = CommandFlag (BundleCommand :| [])
     instantiateOnly = CommandFlag (InstantiateCommand :| [])
     pushOnly = CommandFlag (PushCommand :| [])
     storeAddOnly = CommandFlag (StoreAddCommand :| [])
@@ -1204,11 +1237,11 @@ flag name = case name of
     prettyCommands = CommandFlag (PrintDevEnvCommand :| [TrustCommand, DerivationShowCommand, ProfileListCommand])
     -- The commands that select an attribute of what they evaluate, and
     -- those that evaluate.
-    selecting = CommandFlag (InstantiateCommand :| [BuildCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, ProfileAddCommand])
-    evaluating = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, ProfileAddCommand])
+    selecting = CommandFlag (InstantiateCommand :| [BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, ProfileAddCommand])
+    evaluating = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, ProfileAddCommand])
     -- The commands whose builds keep-failed can keep: trust builds only
     -- with builtins, which keep nothing.
-    building = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, DevelopCommand, PrintDevEnvCommand, DerivationShowCommand, ProfileAddCommand])
+    building = CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, BundleCommand, DevelopCommand, PrintDevEnvCommand, DerivationShowCommand, ProfileAddCommand])
 
 -- ---------------------------------------------------------------------------
 -- Configuration
