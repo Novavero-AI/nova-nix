@@ -10,6 +10,7 @@ import Control.Monad (void)
 import Control.Monad.Except (runExceptT)
 import Data.ByteString (ByteString)
 import Data.Char (toLower, toUpper)
+import Data.Foldable (toList)
 import Data.Functor.Identity (Identity (..))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -22,7 +23,7 @@ import Nix.Eval.DirEntry (NodeKind (..))
 import Nix.Init.CMake.Download
 import Nix.Init.CMake.Facts
 import Nix.Init.Library
-import Nix.Init.Recipe (Folder (..), letLines)
+import Nix.Init.Recipe
 import Nix.Json (Json (..))
 import Test.Harness
 import Test.Init (folderOfFiles, listingOf)
@@ -140,17 +141,20 @@ held = "held\n"
 hashOf :: Text -> Text
 hashOf = fromMaybe "" . fileHash (hashesOf held)
 
+servers :: Servers Identity
+servers = Servers (pure . fetched) (pure . fmap hashesOf . fetched)
+  where
+    fetched url = maybe (Left (url <> " does not answer")) Right (Map.lookup url served)
+
 -- | A project with a file, an earlier build, a folder of git and a link.
 sources :: Sources Identity
 sources =
   Sources
     { sourcesFolder = folder {folderKind = \path -> if path == "held/link" then pure (Just SymlinkNode) else folderKind folder path},
       sourcesBuildFolder = "build",
-      sourcesFetch = pure . fetched,
-      sourcesHashes = pure . fmap hashesOf . fetched
+      sourcesServers = servers
     }
   where
-    fetched url = maybe (Left (url <> " does not answer")) Right (Map.lookup url served)
     folder = folderOfFiles "app" (Map.fromList [(path, held) | path <- ["held/README", "held/link", "build/README", "older/CMakeCache.txt", "older/README", "ext/.git/config"]])
 
 -- | The download of a content that is declared with these arguments.
@@ -352,7 +356,7 @@ testInitCMake = do
                 "  '';",
                 "in"
               ]
-              (letLines (downloadBindings downloads <> downloadCopies "build" downloads) []),
+              (toList (letLines (downloadBindings downloads <> downloadCopies "build" downloads) [])),
       runTest "a project that downloads nothing has no such attribute" $
         assertEqual "attributes" [] (downloadBindings [] <> downloadCopies "build" []),
       runTestM "a CMake package is found whatever the case of its name" $

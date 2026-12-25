@@ -15,6 +15,8 @@ module Nix.Init.CMake.Facts
     -- * Calls
     Call (..),
     callPlace,
+    headed,
+    callsOf,
     fetchContentModule,
 
     -- * The build
@@ -77,10 +79,21 @@ data Call = Call
 callPlace :: Call -> Text
 callPlace call = callFile call <> ":" <> T.pack (show (callLine call))
 
+-- | The first argument of a call, empty where a variable leaves it none, and
+-- the others.
+headed :: Call -> (Text, [Text])
+headed call = case callArguments call of
+  [] -> ("", [])
+  first : others -> (first, others)
+
 -- | The file of the calls in CMake's module FetchContent, wherever CMake has
 -- it.
 fetchContentModule :: Text
 fetchContentModule = "FetchContent.cmake"
+
+-- | The arguments of the calls of a command, given in lower case.
+callsOf :: Text -> Facts -> [(Text, [Text])]
+callsOf command facts = [headed call | call <- factsCalls facts, callCommand call == command]
 
 -- | The build that CMake writes, and what the look's trials of it say.  Every
 -- path is relative to the build folder.
