@@ -110,8 +110,10 @@ try {
 
   Assert-Pc 0 @('plan', $plan) @('8 changes; nothing was changed')
   Assert-Pc 0 @('history') @('there is no generation yet')
-  Assert-Equal 'after a plan' $before (Get-Settings)
-  Assert-Equal 'a record after a plan' $false (Test-Path -LiteralPath $record)
+  Assert-Pc 0 @('remove') @('nothing to give back')
+  Assert-Pc 1 @('rollback') @('no generation is current')
+  Assert-Equal 'before a switch' $before (Get-Settings)
+  Assert-Equal 'a record before a switch' $false (Test-Path -LiteralPath $record)
 
   # Windows finds the record by this variable, and the profile folder without.
   $env:USERPROFILE = $work

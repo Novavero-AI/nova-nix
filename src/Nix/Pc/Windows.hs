@@ -120,19 +120,24 @@ userPlaces = do
 -- folder open.
 data Pc = Pc
   { pcPlaces :: !PcPlaces,
-    pcProfile :: !Node
+    pcProfile :: !Node,
+    -- | Whether nova-nix's folder was there as the run began, so that the run
+    -- holds its lock.
+    pcRecorded :: !Bool
   }
 
--- | Run an action on a PC, or answer that another run is at work on it.  A run
--- that only looks makes no folder, and where there is none, no other run is.
+-- | Run an action on a PC, or answer that another run is at work on it.  Only
+-- a run that is to change the PC makes nova-nix's folder, and where there is
+-- none, no other run is.
 withPc :: Purpose -> PcPlaces -> (Pc -> IO a) -> IO (Maybe a)
 withPc purpose places action = do
-  when (purpose == ToChange) $
+  begun <- doesDirectoryExist (recordFolder places)
+  when (purpose == ToChange || purpose == ToGoBack && begun) $
     traverse_ (createDirectoryIfMissing True . (recordFolder places </>)) [originalsName, contentsName, plansName]
-  there <- doesDirectoryExist (recordFolder places)
+  let there = begun || purpose == ToChange
   record <- canonicalizePath (recordFolder places)
   profile <- canonicalizePath (profileFolder places)
-  let onPc = withFolder profile (action . Pc places {recordFolder = record})
+  let onPc = withFolder profile (\node -> action (Pc places {recordFolder = record} node there))
   if there
     then withTryFileLock (record </> lockName) Exclusive $ \_ -> do
       -- What a run that was stopped as it wrote a new file left.
@@ -233,9 +238,12 @@ removeAccess = accessListDirectory .|. accessDelete .|. accessReadAttributes .|.
 
 -- | The record of the PC, which is empty before the first change.  It is
 -- never taken to be empty while there are plans or files of the user's that it
--- was kept with: what nova-nix set would then pass for the user's own.
+-- was kept with: what nova-nix set would then pass for the user's own.  A run
+-- without the lock takes it to be empty, whatever another run writes meanwhile.
 readRecord :: Pc -> IO (Either Text State)
-readRecord pc = runExceptT (readJson folder recordName readState startAnew >>= maybe unrecorded pure)
+readRecord pc
+  | pcRecorded pc = runExceptT (readJson folder recordName readState startAnew >>= maybe unrecorded pure)
+  | otherwise = pure (Right emptyState)
   where
     folder = recordFolder (pcPlaces pc)
     unrecorded = do

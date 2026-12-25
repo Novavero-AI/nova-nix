@@ -103,6 +103,19 @@ testPcWindowsIO = do
           (,,) (length (comparedSteps comparison)) <$> readRecord pc <*> readSavedPlan pc (GenerationNumber 1)
         there <- Dir.doesPathExist (recordFolder places)
         pure (assertEqual "found" (Just (1, Right emptyState, Right Nothing)) found `andThen` assertEqual "a folder" False there),
+      runTestM "a run that goes back makes nothing where nothing is recorded, and elsewhere is told of another run and of a lost record" . onPc $ \places -> do
+        record <- withPc ToGoBack places readRecord
+        there <- Dir.doesPathExist (recordFolder places)
+        made <- switchWith id settings places
+        second <- withPc ToChange places (\_ -> withPc ToGoBack places (\_ -> pure ()))
+        Dir.removeFile (recordFolder places </> "state.json")
+        lost <- withPc ToGoBack places readRecord
+        pure $
+          assertEqual "record" (Just (Right emptyState)) record
+            `andThen` assertEqual "a folder" False there
+            `andThen` isMade made
+            `andThen` assertEqual "second" (Just Nothing) second
+            `andThen` isLost lost,
       runTestM "a folder that a program works in stays, for a later run to remove" . onPc $ \places -> do
         made <- switchWith id settings places
         removed <- Dir.withCurrentDirectory (profileFolder places </> "new") (removeAll places)
