@@ -33,9 +33,10 @@ import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Data.Time.Clock (diffUTCTime, getCurrentTime)
+import Data.Time.Clock (getCurrentTime)
 import Data.Word (Word16)
 import Foreign.C.Types (CInt, CLong, CULong)
+import GHC.Clock (getMonotonicTime)
 import HttpFixture (Clients (..), Reply (..), readHeaders, serveListener, withRequestServer, withSilentServer)
 import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Client.Internal as HTTP (Connection (connectionClose, connectionWrite), unHttpExceptionContentWrapper)
@@ -653,13 +654,15 @@ trustingAnyCertificate :: ServerTrust
 trustingAnyCertificate = JudgedBy def {TLS.sharedValidationCache = TLS.ValidationCache (\_ _ _ -> pure TLS.ValidationCachePass) (\_ _ _ -> pure ())}
 
 -- | Run an action under a limit far past any of the tests', what it gave
--- or nothing when it was still running, and the seconds it took.
+-- or nothing when it was still running, and the seconds it took.  They are
+-- those of the clock that timeouts are kept by: the system sets the time of
+-- day right while a test runs, which can make a second look shorter.
 timed :: IO a -> IO (Maybe a, Double)
 timed action = do
-  started <- getCurrentTime
+  started <- getMonotonicTime
   result <- timeout (60 * 1000000) action
-  ended <- getCurrentTime
-  pure (result, realToFrac (diffUTCTime ended started))
+  ended <- getMonotonicTime
+  pure (result, ended - started)
 
 -- | That a transfer took at least the seconds of its timeout and less than
 -- a bound far past it.
