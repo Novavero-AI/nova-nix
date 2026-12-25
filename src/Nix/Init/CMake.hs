@@ -39,7 +39,7 @@ import Nix.Json (Json (..))
 cmakeRecipe :: (Monad m) => Folder m -> Looks m -> m (Either Text Recipe)
 cmakeRecipe folder looks = runExceptT $ do
   project <- lift (readProject folder)
-  settle folder looks project 1 Map.empty (Given Set.empty [] Map.empty)
+  settle folder looks project (Given Set.empty [] Map.empty)
 
 -- ---------------------------------------------------------------------------
 -- The project's folder
@@ -111,26 +111,34 @@ data Look = Look
 -- | A download, or why the recipe cannot have it.
 type Pin = Either Text Download
 
--- | A download may ask for others, and each of those takes one more look.
--- This ends the looks at a project that asks for another file each time.
-mostLooks :: Int
-mostLooks = 12
+-- | The looks at which a download is gone that the look before asked for, after
+-- which the project is taken to choose another each time that CMake runs.  Any
+-- other look brings the project further, and there is no limit to those: CMake
+-- may stop at each package and each content that is missing.
+mostGone :: Int
+mostGone = 5
 
--- | The recipe from the look of this number, with what it is given, or from
--- one with what that look asks for besides.  The pins are those of earlier
--- looks, by the arguments of their calls: a file is fetched once, and a branch
--- that moves between two looks does not ask for a third.
-settle :: (Monad m) => Folder m -> Looks m -> Project -> Int -> Map [Text] Pin -> Given -> ExceptT Text m Recipe
-settle folder looks project number pins given = do
-  answer <- ExceptT (looksEvaluate looks (toList (lookExpression project given)))
-  (names, facts) <- liftEither (readLook answer)
-  (known, look) <- readDownloads folder looks project pins given names facts
-  let next = nextGiven look
-      recipe
-        | next == given = liftEither (settled project look)
-        | number == mostLooks = throwError ("init has looked at the project " <> T.pack (show mostLooks) <> " times, and it still asks for more: " <> T.intercalate ", " (news given next))
-        | otherwise = settle folder looks project (number + 1) known next
-  recipe
+-- | The recipe from a look with what it is given, or from one with what that
+-- look asks for besides.
+settle :: (Monad m) => Folder m -> Looks m -> Project -> Given -> ExceptT Text m Recipe
+settle folder looks project = go 0 Map.empty []
+  where
+    -- The looks so far at which a download is gone, the pins of earlier looks
+    -- by the arguments of their calls, and the downloads that this look is the
+    -- first to have.  With the pins a file is fetched once, and a branch that
+    -- moves between two looks does not ask for a third.
+    go !gone pins new given = do
+      answer <- ExceptT (looksEvaluate looks (toList (lookExpression project given)))
+      (names, facts) <- liftEither (readLook answer)
+      (known, look) <- readDownloads folder looks project pins given names facts
+      let next = nextGiven look
+          counted = if any (isGone project look) new then gone + 1 else gone
+      case news given next of
+        [] | next == given -> liftEither (settled project look)
+        others@(_ : _)
+          | counted >= mostGone ->
+              throwError ("the project downloads something else each time that CMake runs, this time " <> T.intercalate ", " others <> ", so no recipe can pin it; give each download a name and an address that stay the same")
+        others -> go counted known others next
 
 -- | The look at the project as the package set makes it.
 lookExpression :: Project -> Given -> NonEmpty Text
@@ -234,7 +242,7 @@ nextGiven look =
   Given
     { givenInputs = Set.union (givenInputs given) (Set.fromList [package | Ask {askProvider = Just (Package package)} <- lookAsks look <> links]),
       givenFlags = if null (givenFlags given) then flags else givenFlags given,
-      givenDownloads = Map.union (Map.fromListWith (\_ earlier -> earlier) [(downloadName download, download) | (_, Right download) <- lookContents look <> lookFiles look]) (givenDownloads given)
+      givenDownloads = Map.union (askedDownloads look) (givenDownloads given)
     }
   where
     given = lookGiven look
@@ -248,11 +256,25 @@ nextGiven look =
       Just version -> not (T.null version) && T.all (\c -> isDigit c || c == '.') version
       Nothing -> False
 
--- | What the next look has that this one has not, or has otherwise.
+-- | The downloads that the project's calls ask for, by their names in the recipe.
+askedDownloads :: Look -> Map Text Download
+askedDownloads look = Map.fromListWith (\_ earlier -> earlier) [(downloadName download, download) | (_, Right download) <- lookContents look <> lookFiles look]
+
+-- | Whether the project does not ask for a download of this name that the look
+-- has, or asks for another.  A call that it makes only where there is no file
+-- is not there, and the condition that has the file's path is.
+isGone :: Project -> Look -> Text -> Bool
+isGone project look = \name -> case Map.lookup name asked of
+  Just download -> Map.lookup name (givenDownloads (lookGiven look)) /= Just download
+  Nothing -> Set.notMember (projectBuildFolder project <> "/" <> name) named
+  where
+    asked = askedDownloads look
+    named = Set.fromList (concatMap callArguments (factsCalls (lookFacts look)))
+
+-- | The downloads that the next look has and this one has not, or has
+-- otherwise.
 news :: Given -> Given -> [Text]
-news given next =
-  Set.toList (Set.difference (givenInputs next) (givenInputs given))
-    <> [name | (name, download) <- Map.toList (givenDownloads next), Map.lookup name (givenDownloads given) /= Just download]
+news given next = [name | (name, download) <- Map.toList (givenDownloads next), Map.lookup name (givenDownloads given) /= Just download]
 
 -- ---------------------------------------------------------------------------
 -- The answer

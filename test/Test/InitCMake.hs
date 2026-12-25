@@ -94,10 +94,14 @@ facts =
 libraryKinds :: Map Text Json
 libraryKinds =
   Map.fromList
-    [ ("cmake", object [("ZLIB", JsonString "zlib"), ("Threads", JsonNull), ("PkgConfig", JsonString "pkg-config"), ("sdl2", JsonString "lower"), ("SDL2", JsonString "upper")]),
+    [ ("cmake", object ([("ZLIB", JsonString "zlib"), ("Threads", JsonNull), ("PkgConfig", JsonString "pkg-config"), ("sdl2", JsonString "lower"), ("SDL2", JsonString "upper")] <> [(name, JsonString name) | name <- packages])),
       ("pkg-config", object [("sdl2", JsonString "SDL2")]),
       ("link", object [("z", JsonString "zlib"), ("m", JsonNull)])
     ]
+
+-- | Packages, each of which takes one look.
+packages :: [Text]
+packages = map (T.append "part-" . T.singleton) ['a' .. 't']
 
 object :: [(Text, Json)] -> Json
 object = JsonObject . Map.fromList
@@ -713,9 +717,22 @@ testInitCMake = do
                     ("undeclared", refusedFor "it has no declaration to read", void (answer (calling [populated "ext/x"])))
                   ]
               ],
-      runTest "a project that asks for something else in each look is refused" $
+      runTest "a project may ask for one package after another, each of which stops CMake" $
+        let project recipe = case filter (\name -> not (any ((" pkgs." <> name <> " ") `T.isInfixOf`) recipe)) packages of
+              [] -> calling (map required packages)
+              missing : _ -> stopping "no\n" (calling (map required (takeWhile (/= missing) packages <> [missing])))
+            required name = call "find_package" [name, "REQUIRED"]
+         in assertEqual "inputs" (Right ["buildInputs = [ " <> T.unwords (map ("pkgs." <>) packages) <> " ];"]) (filter ("buildInputs" `T.isPrefixOf`) . attributesOf <$> answerTo project),
+      runTest "a project may download one content after another, each of which stops CMake" $
+        let contents = [T.pack ("part" <> show number) | number <- [1 .. 13 :: Int]]
+            project recipe = fetching (const (map (`declare` ["URL", archive]) reached)) reached recipe
+              where
+                reached = case span (has recipe) contents of
+                  (present, missing) -> present <> take 1 missing
+         in assertEqual "contents" (Right contents) ((\recipe -> filter (has (recipeExpression recipe)) contents) <$> answerTo project),
+      runTest "a project that downloads something else in each look is refused" $
         let project recipe = calling [fetchTo ("build/" <> T.pack (show (length (filter ("pkgs.fetchurl {" `T.isSuffixOf`) recipe)))) []]
-         in assertEqual "refusal" (Left "init has looked at the project 12 times, and it still asks for more: 11") (answerTo project),
+         in assertEqual "refusal" (Left "the project downloads something else each time that CMake runs, this time 5, so no recipe can pin it; give each download a name and an address that stay the same") (answerTo project),
       runTest "what is in the project's folder counts: an empty submodule, presets, and a file named BUILD" $
         let files = [("BUILD", held), ("CMakePresets.json", held), ("ext/full/README", held), (".gitmodules", "[submodule \"json\"]\r\n\tpath = ext/json\r\n[submodule \"full\"]\r\n\tpath = ext/full\r\n")]
             answerOf = answerIn "folder" files . const
