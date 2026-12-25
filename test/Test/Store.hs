@@ -89,7 +89,7 @@ import Nix.Push (computeClosure)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
 import Nix.ReferenceOrder (ReferenceCycle (..))
-import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), LockPlacement (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), UnusedLinks (..), acquirePathLock, addIndirectRoot, addOutLinkRoot, addToStore, argumentRefusal, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockPlacement, lockedPathOf, locksDirName, makeLinkRoots, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, moveCanonical, narParseRefusal, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referenceCycleMessage, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, signRegistration, specificStillAliveMessage, stillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unnamedReferrerMessage, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
+import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), LockPlacement (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), UnusedLinks (..), acquirePathLock, addFileRoot, addIndirectRoot, addOutLinkRoot, addToStore, argumentRefusal, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockPlacement, lockedPathOf, locksDirName, makeLinkRoots, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, moveCanonical, narParseRefusal, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referenceCycleMessage, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, signRegistration, specificStillAliveMessage, stillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unnamedReferrerMessage, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
 import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), HandoverLayout (..), ListingEdit (..), ListingWay (..), SlotIdentity (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, addContainerListing, addLinkReading, appContainerSid, buildersGrantMessage, capabilitySid, changeContainerListing, configFileDistrust, configNodeRefusals, containerListedAbove, containerListedInside, containerListing, containerListingChanges, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, entryInherited, handoverLayout, inspectConfigEntry, letServiceReadLink, novaNixServiceSid, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, removeContainerListing, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeCapability, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
 import qualified Nix.Store.Access as Access (sidText)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack, volumeCaseHack)
@@ -6105,6 +6105,51 @@ testStoreGC = do
               assertEqual "recorded" (stale <> elsewhere) made
                 `andThen` assertEqual "left" elsewhere left
                 `andThen` assertEqual "reported" ["cannot read potential root \"" <> T.pack record <> "\"" | record <- elsewhere] (filter ("cannot read" `T.isPrefixOf`) logged),
+          runTestM "a file named after a path keeps the path until the file is removed" $ do
+            let kept = linkDir </> "kept" </> T.unpack (basenameOf orphan)
+            plant orphan "orphan bytes"
+            registerPath (stDB store) (PathRegistration orphan "sha256:o" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
+            made <- addFileRoot store (takeDirectory kept) orphan
+            recordedAs <- spellingOf kept
+            roots <- findRoots store
+            first <- collect
+            Dir.removeFile kept
+            second <- collect
+            recordGone <- either (const (pure False)) (fmap not . Dir.doesFileExist . (autoRootsDir sd </>) . indirectRootRecordName) recordedAs
+            inside <- addFileRoot store (unStoreDir sd) orphan
+            pure $
+              assertEqual "made" (Right ()) made
+                `andThen` assertEqual "roots" (sort [GcRoot rootFile (pathText top), GcRoot kept (pathText orphan)]) roots
+                `andThen` assertEqual "deleted while the file is there" [] (gcrDeleted first)
+                `andThen` assertEqual "deleted once it is not" [pathFile orphan] (gcrDeleted second)
+                `andThen` assertEqual "the record went with it" True recordGone
+                `andThen` assertEqual "refused in the store" True (either ("in the Nix store is forbidden" `T.isInfixOf`) (const False) inside),
+          runTestM "a file in a folder the collector may not enter keeps the path it is named after, until it is gone" $ do
+            let closed = linkDir </> "kept-closed"
+                kept = closed </> T.unpack (basenameOf orphan)
+            plant orphan "orphan bytes"
+            registerPath (stDB store) (PathRegistration orphan "sha256:o" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
+            made <- addFileRoot store closed orphan
+            whileClosed <- whileUnsearchable closed ((,) <$> withLogged store findRoots <*> collect)
+            Dir.removePathForcibly closed
+            onceGone <- collect
+            pure $
+              assertEqual "made" (Right ()) made
+                `andThen` maybe Pass (assertEqual "while it is closed: the roots, the lines and what is deleted" ((sort [GcRoot rootFile (pathText top), GcRoot kept (pathText orphan)], []), []) . fmap gcrDeleted) whileClosed
+                `andThen` assertEqual "deleted once the file is gone" [pathFile orphan] (gcrDeleted onceGone),
+          -- Upstream has no such root, so a link under gcroots that an
+          -- operator made does not become one.
+          runTestM "a link under gcroots to a file named after a path is no root" $
+            if not canLink
+              then Pass <$ putStrLn "  SKIP  a link needs symlink privilege"
+              else do
+                let target = linkDir </> T.unpack (basenameOf dep)
+                    operators = gcRootsDir sd </> "operators"
+                BS.writeFile target ""
+                Dir.createFileLink target operators
+                roots <- findRoots store
+                traverse_ Dir.removePathForcibly [operators, target]
+                pure (assertEqual "roots" [GcRoot rootFile (pathText top)] roots),
           runTestM "removing the root lets the closure go in one sweep" $ do
             Dir.removeFile rootFile
             results <- collect

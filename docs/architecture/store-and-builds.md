@@ -498,6 +498,11 @@ link through the service lets it read that link alone ([What the install
 makes](../reference/store.md#what-the-install-makes)). It cannot read a link
 that another program puts in the place of that one.
 
+A record can name a file in place of a link. The file is empty, and its own name
+is the name of the store path it keeps, such as `HASH-cmake-4.5.0`. Making it
+takes no right to make links, and it keeps its path even where the collector may
+not look at it.
+
 For a store at `/nix/store`, the roots upstream's clients keep under
 `/nix/var/nix` count too. The collector keeps no roots for files a running
 program has open, and does not keep a live output's `.drv`.

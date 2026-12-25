@@ -732,6 +732,7 @@ eachOpening config =
       soCheck = \drvPath outputs -> withLocalStore testLogger config (\ops -> soCheck ops drvPath outputs),
       soAddOutLinkRoot = \link path -> withLocalStore testLogger config (\ops -> soAddOutLinkRoot ops link path),
       soRootLinks = \links -> withLocalStore testLogger config (`soRootLinks` links),
+      soAddFileRoot = \directory path -> withLocalStore testLogger config (\ops -> soAddFileRoot ops directory path),
       soEvalWrites = WrittenInDirectory
     }
 
@@ -1540,6 +1541,7 @@ unexpectedOps =
       soCheck = \_ _ -> pure (Left (BuildStop "a check no test asked for" 1)),
       soAddOutLinkRoot = \_ _ -> pure (Left "a root no test asked for"),
       soRootLinks = \_ -> pure (Left "a root no test asked for"),
+      soAddFileRoot = \_ _ -> pure (Left "a root no test asked for"),
       soEvalWrites = WrittenInDirectory
     }
 

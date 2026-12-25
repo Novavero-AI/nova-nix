@@ -29,6 +29,10 @@
 --   out-link the walk may not look at stays and is reported, and a look
 --   that fails in any other way ends the walk, and with it the collection,
 --   before anything is deleted.
+--   'makeFileRoot' records a file in place of a link, which roots the path
+--   it is named after, as a permanent root's file does.  It needs no right
+--   to make links on Windows, and it is a root though the collector may
+--   not look at it, as a service may not look into a user's own folder.
 --
 -- A store in a directory upstream's local store also uses
 -- (@\/nix\/store@, or @\<root\>\/nix\/store@) reads, the same way, the
@@ -179,6 +183,8 @@ module Nix.Store.GC
     LinkRooting (..),
     makeOutLinkRoot,
     makeLinkRoots,
+    addFileRoot,
+    makeFileRoot,
     addIndirectRoot,
     gcRootsDir,
     autoRootsDir,
@@ -252,7 +258,7 @@ import Nix.Store.DB (UnregisterResult (..), isValidPath, linksDirName, metaDirNa
 import Nix.Store.Handle (CollectorLock, Store (..), heldStore, withCollectionDomain, withCollectorLock)
 import Nix.Store.Lock (LockPlacement (..), lockFilePathOf, lockPlacement, lockedPathOf, prepareLockDirectory, removeLockFileOf, removeUnguardedLocks, withLockFile)
 import Nix.Store.Optimise (deleteUnusedLinks)
-import Nix.Store.Path (StoreDir (..), StorePath (spHash), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, storePathHashLen, storePathToFilePath)
+import Nix.Store.Path (StoreDir (..), StorePath (spHash), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, storePathBasename, storePathHashLen, storePathToFilePath)
 import Nix.Store.Size (renderSize)
 import Nix.Store.Symlink (Look (..), WalkNode (..), classifyWalkNode, createSymlinkOfKind, lookAtNode, readBytes, readNames, readTarget, unlinkIfExists)
 import Nix.Store.Tree (clearTreeCounting, flushFile)
@@ -535,32 +541,40 @@ walkRoots logger storeDir path = do
 reportUnread :: Logger -> FilePath -> IO [RootCandidate]
 reportUnread logger entry = [] <$ logMessage logger (unreadableRootMessage entry)
 
--- | The second hop of an indirect root: the out-link the record names.
--- A symlink into the store is the root (reported under the out-link's
--- own path, which is what the user created); an absent out-link
--- ('lookAtNode') makes a record under @auto@ stale, and it is unlinked
--- ('unlinkIfExists'); anything else is not a root.  The removal is reported
--- to the logger, and a record that cannot be unlinked is passed over, as
--- upstream passes it over: it names no root, and the next collection tries
--- again.
+-- | The second hop of an indirect root: the out-link the record names, or
+-- the file ('makeFileRoot').  A symlink into the store is the root
+-- (reported under the out-link's own path, which is what the user
+-- created), and a regular file that a record under @auto@ names roots the
+-- store path it is named after; an absent out-link ('lookAtNode') makes
+-- such a record stale, and it is unlinked ('unlinkIfExists'); anything else
+-- is not a root.  The removal is reported to the logger, and a record that
+-- cannot be unlinked is passed over, as upstream passes it over: it names no
+-- root, and the next collection tries again.
 --
--- A look that is refused is no absence: the record is reported and stays,
--- though the path it keeps does not, since only the out-link says which
--- path that is.  A look that fails names the record and the out-link, so
--- that a person can remove the one or mend the way to the other.
+-- A look that is refused is no absence.  A record that names a file by the
+-- name of a store path keeps that path without one, and any other is
+-- reported and stays, though the path it keeps does not, since only the
+-- out-link says which path that is.  A look that fails names the record and
+-- the out-link, so that a person can remove the one or mend the way to the
+-- other.
 followIndirect :: Logger -> StoreDir -> FilePath -> FilePath -> IO [RootCandidate]
 followIndirect logger storeDir record outLink = do
   look <- lookAtNode outLink `catch` (throwIO . unfollowed)
   case look of
-    LookRefused -> reportUnread logger record
+    LookRefused
+      | null named -> reportUnread logger record
+      | otherwise -> pure named
     Looked WalkSymlink -> (readTarget outLink `catch` (throwIO . unfollowed)) >>= maybe (reportUnread logger record) (pure . rootOf)
+    Looked WalkRegular -> pure named
     Looked WalkAbsent
-      | isUnderDir (autoRootsDir storeDir) record -> do
+      | recorded -> do
           logMessage logger (removingStaleLinkMessage record outLink)
           void (tryIOError (encodeFS record >>= unlinkIfExists))
           pure []
     Looked _ -> pure []
   where
+    recorded = isUnderDir (autoRootsDir storeDir) record
+    named = [RootCandidate outLink sp Nothing | recorded, Just sp <- [parseStorePathBaseName (T.pack (takeFileName outLink))]]
     rootOf target = [RootCandidate outLink sp (Just target) | Just sp <- [parseStoreTarget storeDir target]]
     unfollowed :: IOException -> IOException
     unfollowed = userError . T.unpack . unfollowedRootMessage record outLink
@@ -596,12 +610,17 @@ addOutLinkRoot store = makeOutLinkRoot (stDir store) (localRooting store)
 addLinkRoots :: Store -> [FilePath] -> IO (Either Text ())
 addLinkRoots store = makeLinkRoots (localRooting store)
 
+-- | Keep a path of a local store by a file: 'makeFileRoot', as
+-- 'addOutLinkRoot' is 'makeOutLinkRoot'.
+addFileRoot :: Store -> FilePath -> StorePath -> IO (Either Text ())
+addFileRoot store = makeFileRoot (stDir store) (localRooting store)
+
 -- | How a local store roots what is made while its lease is held.
 localRooting :: Store -> LinkRooting
 localRooting store = LinkRooting (\_ -> pure (Right ())) (\_ -> pure ()) (\bytes -> Right () <$ publishRecord (stDir store) bytes)
 
--- | How a store keeps an out-link's path from collection: while the link
--- is made, and once it is.
+-- | How a store keeps an out-link's path from collection, or a file's:
+-- while the link is made, and once it is.
 data LinkRooting = LinkRooting
   { -- | Keep a path from collection until the link exists.
     lrHold :: !(StorePath -> IO (Either Text ())),
@@ -636,28 +655,49 @@ data LinkRooting = LinkRooting
 -- created, one code path for every platform, and the link is briefly absent
 -- rather than briefly two things.
 makeOutLinkRoot :: StoreDir -> LinkRooting -> FilePath -> StorePath -> IO (Either Text FilePath)
-makeOutLinkRoot dir rooting rawLink sp = do
+makeOutLinkRoot dir rooting rawLink sp = runExceptT $ do
+  (spelled, link, linkBytes) <- ExceptT (heldSpelling dir rooting rawLink sp)
+  node <- liftIO (classifyWalkNode link)
+  replaceable <- liftIO $ case node of
+    WalkAbsent -> pure True
+    WalkSymlink -> isJust . parseStoreTarget dir <$> getSymbolicLinkTarget link
+    _ -> pure False
+  unless replaceable (throwError (alreadyExistsMessage link))
+  liftIO $ do
+    when (node == WalkSymlink) (unlinkIfExists spelled)
+    createDirectoryIfMissing True (takeDirectory link)
+  target <- liftIO (encodeFS (storePathToFilePath dir sp))
+  ExceptT (createSymlinkOfKind spelled target)
+  liftIO (lrReady rooting [link])
+  ExceptT (lrRecord rooting linkBytes)
+  pure link
+
+-- | Keep a store path by a file: an empty one in the directory given,
+-- which is made where it is missing, named after the path and recorded as
+-- an out-link is.  The path is kept until the file is removed.  The file is
+-- not readied ('lrReady'), since a collector that may not look at it keeps
+-- the path by its name.  A file in the store is refused, as a link there is.
+makeFileRoot :: StoreDir -> LinkRooting -> FilePath -> StorePath -> IO (Either Text ())
+makeFileRoot dir rooting directory sp = runExceptT $ do
+  (_, file, fileBytes) <- ExceptT (heldSpelling dir rooting (directory </> T.unpack (storePathBasename sp)) sp)
+  ExceptT (first (unmade file) <$> tryIOError (createDirectoryIfMissing True (takeDirectory file) *> BS.writeFile file BS.empty))
+  ExceptT (lrRecord rooting fileBytes)
+  where
+    unmade file failure = "cannot make " <> quotedPath file <> ", which would keep a store path from collection: " <> T.pack (displayException failure)
+
+-- | The absolute spelling of what is to root a store path, as a path, as a
+-- 'FilePath' and as the bytes a record holds, once the store path is held
+-- ('lrHold'), or why it cannot root one.
+heldSpelling :: StoreDir -> LinkRooting -> FilePath -> StorePath -> IO (Either Text (OsPath, FilePath, ByteString))
+heldSpelling dir rooting raw sp = do
   cwd <- OsDir.getCurrentDirectory
-  spelled <- absolutePath cwd <$> encodeFS rawLink
+  spelled <- absolutePath cwd <$> encodeFS raw
   link <- decodeFS spelled
   runExceptT $ do
     when (isUnderDir (unStoreDir dir) link) (throwError (rootInsideStoreMessage link))
     linkBytes <- maybe (throwError (unrecordableLinkMessage link)) pure (hostPathBytes spelled)
     ExceptT (lrHold rooting sp)
-    node <- liftIO (classifyWalkNode link)
-    replaceable <- liftIO $ case node of
-      WalkAbsent -> pure True
-      WalkSymlink -> isJust . parseStoreTarget dir <$> getSymbolicLinkTarget link
-      _ -> pure False
-    unless replaceable (throwError (alreadyExistsMessage link))
-    liftIO $ do
-      when (node == WalkSymlink) (unlinkIfExists spelled)
-      createDirectoryIfMissing True (takeDirectory link)
-    target <- liftIO (encodeFS (storePathToFilePath dir sp))
-    ExceptT (createSymlinkOfKind spelled target)
-    liftIO (lrReady rooting [link])
-    ExceptT (lrRecord rooting linkBytes)
-    pure link
+    pure (spelled, link, linkBytes)
 
 -- | Root links that are there, as 'makeOutLinkRoot' roots the one it makes:
 -- all of them are readied ('lrReady'), and then each is recorded
