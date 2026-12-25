@@ -5,6 +5,8 @@
 module Test.Init
   ( testInitPure,
     testInitIO,
+    folderOfFiles,
+    listingOf,
   )
 where
 
@@ -15,16 +17,19 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as BL
+import Data.Char (toLower)
 import Data.Containers.ListUtils (nubOrd)
+import Data.Foldable (toList)
 import Data.Functor.Identity (Identity (..))
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
-import Data.List (isSuffixOf, stripPrefix)
+import Data.List (isPrefixOf, isSuffixOf)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import HttpFixture (FixtureRequest (..), Reply (..), httpResponse, withRefusingPort, withRequestServer)
 import qualified Nix.Cli.Args as Cli
+import Nix.Eval.DirEntry (NodeKind (..))
 import Nix.Eval.Types (NixValue (..), mkStr)
 import Nix.Host (Host (..), currentHost)
 import Nix.Http (TransferPolicy (..), defaultTransferPolicy)
@@ -71,6 +76,36 @@ data Project = Project
 holding :: [(FilePath, Text)] -> Project
 holding files = Project (Map.fromList [(path, TE.encodeUtf8 text) | (path, text) <- files]) []
 
+-- | A ref listing in the packets Git's smart HTTP protocol sends.
+listingOf :: [ByteString] -> ByteString
+listingOf refs = packet "# service=git-upload-pack\n" <> "0000" <> BS.concat (map packet refs) <> "0000"
+  where
+    packet body = BC.pack (hex4 (BS.length body + 4)) <> body
+    hex4 n = [BC.index "0123456789abcdef" ((n `div` (16 ^ place)) `mod` 16) | place <- [3 :: Int, 2, 1, 0]]
+
+-- | A folder of this name that holds these files, by their paths, as Windows
+-- reads it, whatever the case of a name.
+folderOfFiles :: (Applicative m) => Text -> Map.Map FilePath ByteString -> Folder m
+folderOfFiles name files =
+  Folder
+    { folderName = name,
+      folderFile = \path -> pure (Map.lookup (map toLower path) (Map.mapKeys (map toLower) files)),
+      folderEntries = pure . entries,
+      folderKind = \path ->
+        pure $
+          if Map.member (map toLower path) (Map.mapKeys (map toLower) files)
+            then Just RegularNode
+            else if null (entries path) then Nothing else Just DirectoryNode,
+      folderAbove = \_ -> pure []
+    }
+  where
+    entries directory =
+      nubOrd [takeWhile (/= '/') (drop (length prefix) path) | path <- Map.keys files, map toLower prefix `isPrefixOf` map toLower path]
+      where
+        prefix
+          | null directory || "/" `isSuffixOf` directory = directory
+          | otherwise = directory <> "/"
+
 -- | A project of a manifest and a lock, with these files in @src@.
 project :: [FilePath] -> Maybe Text -> Maybe Text -> Project
 project sources cargoToml cargoLock =
@@ -92,17 +127,7 @@ package :: Text -> Text -> Text
 package name rest = "[package]\nname = \"" <> name <> "\"\n" <> rest
 
 folderOf :: Project -> Folder Identity
-folderOf input =
-  Folder
-    { folderName = "my folder.d",
-      folderFile = pure . (`Map.lookup` projectFiles input),
-      folderEntries = \directory ->
-        let prefix
-              | null directory || "/" `isSuffixOf` directory = directory
-              | otherwise = directory <> "/"
-         in pure (nubOrd [takeWhile (/= '/') rest | path <- Map.keys (projectFiles input), Just rest <- [stripPrefix prefix path]]),
-      folderAbove = \_ -> pure (projectAbove input)
-    }
+folderOf input = (folderOfFiles "my folder.d" (projectFiles input)) {folderAbove = \_ -> pure (projectAbove input)}
 
 cargoRecipe :: Project -> Either Text Recipe
 cargoRecipe input =
@@ -138,13 +163,6 @@ assertRefusesSource source = assertRefused ["the crate dep 0.1.0 comes from " <>
 
 pin :: Pin
 pin = Pin "https://example.org/archive/0.tar.gz" "sha256-B949ZQra9EqY2izZCHynrFNiBs3d9J3QvTm7MUir84Q="
-
--- | A ref listing in the packets Git's smart HTTP protocol sends.
-listingOf :: [ByteString] -> ByteString
-listingOf refs = packet "# service=git-upload-pack\n" <> "0000" <> BS.concat (map packet refs) <> "0000"
-  where
-    packet body = BC.pack (hex4 (BS.length body + 4)) <> body
-    hex4 n = [BC.index "0123456789abcdef" ((n `div` (16 ^ place)) `mod` 16) | place <- [3 :: Int, 2, 1, 0]]
 
 commit, otherCommit :: ByteString
 commit = "826c282bd4c5cedc2078523ffd817e3529387d1e"
@@ -386,6 +404,13 @@ testInitPure = do
         quickly $
           QC.forAll genText $ \text ->
             evalNix ("# " <> nixString text <> "\n1") QC.=== Right (VInt 1),
+      runTestM "a path of the project is one word of a shell command in a recipe, of that path" $
+        quickly $
+          QC.forAll genText $ \path ->
+            let word = if shellWord path == path then path else "'./" <> T.replace "'" "'\\''" path <> "'"
+             in (evalNix (T.unlines (toList (textLines ["cp " <> shellWord path]))) == Right (mkStr ("cp " <> word <> "\n"))) QC.=== True,
+      runTest "a space after a newline in a path of the project is kept" $
+        assertEqual "value" (Right (mkStr "cp './a\n  b'\n")) (evalNix (T.unlines (toList (textLines ["cp " <> shellWord "a\n  b"])))),
       runTestM "a store name is one a store path may have" $
         quickly $
           QC.forAll genText $ \text ->
