@@ -31,6 +31,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.Traversable (for)
 import Nix.Builder (BuildConfig (..), defaultBuildConfig)
+import Nix.Derivation (toATerm)
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.IO (EvalIO, EvalState (..), SessionStore (..), newEvalStateWith, runEvalIO)
 import Nix.Eval.Policy (EvalPolicy (..), unrestrictedPolicy)
@@ -40,11 +41,12 @@ import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Fetch.Input (tarballUrl)
 import Nix.Fetch.Url (runChecked)
 import Nix.Logger (Logger)
-import Nix.Store (AutoOptimise (..), Store (..), acquirePathLock, canonicalizeMetadata, closeStore, isValid, materializeEvalStoreWrites, moveNarUnpack, moveOutput, openStore, placeTree, registrationFor, releasePathLock, unpackNarTree)
+import Nix.Store (AutoOptimise (..), Store (..), acquirePathLock, canonicalizeMetadata, closeStore, isValid, materializeEvalStoreWrites, moveNarUnpack, moveOutput, openStore, placeTree, registrationFor, releasePathLock, unpackNarTree, writeEvalClosure)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), queryPathInfo, registerPath)
+import Nix.Store.Lock (pathLockFilePath)
 import Nix.Store.Metadata (executablePermissions)
 import Nix.Store.Ops (EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries)
-import Nix.Store.Optimise (FileIdentity, fileNames, optimisePath)
+import Nix.Store.Optimise (FileIdentity, fileNames, optimisePath, registerReleased)
 import Nix.Store.Path (StoreDir (..), StoreWriteMode (..), defaultStoreDir, parseStorePath, storePathToFilePath)
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Tree (occupied, removeTree)
@@ -53,7 +55,7 @@ import qualified System.Directory as Dir
 import System.FilePath (takeFileName, (</>))
 import System.IO (IOMode (ReadMode), withBinaryFile)
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, canonicalAs, eachOpening, fileUrlOf, forceRemoveIfExists, runTestM, runTogether, symlinksAvailable, tarDir, tarFile, testLogger, testSessionStore, textLogger, urlPathOf, withCapabilities)
+import Test.Harness (TestResult (..), andThen, assertEqual, canonicalAs, eachOpening, fileUrlOf, forceRemoveIfExists, runTestM, runTogether, simpleTestDrv, symlinksAvailable, tarDir, tarFile, testLogger, testSessionStore, textLogger, urlPathOf, withCapabilities)
 import Test.PlaceFile (privateNames, writers)
 
 -- | How many times the evaluations place the same two trees together, each
@@ -87,7 +89,9 @@ testPlaceTreeIO = do
       partial = ("a part of its tree", partThere)
   sequence $
     [ runTestM "evaluations that copy the same folder and fetch the same archive at the same moment all succeed, and register the trees they name" $
-        together LeavesAdded
+        together LeavesAdded,
+      runTestM "so do evaluations whose store links the files of each path it adds" $
+        together OptimisesAdded
     ]
       <> [ runTestM (who <> " that waits for its path's lock with " <> found <> " at the path keeps the tree " <> ended <> " meanwhile") $
              inRoot (keepsPlaced root make again before end)
@@ -115,6 +119,10 @@ testPlaceTreeIO = do
              inRoot (opensFirst root),
            runTestM "a registered tree whose files the store has linked stays the one it is" $
              inRoot (keepsOptimised root),
+           runTestM "the files of a registered tree are linked under its path's lock" $
+             inRoot (linksUnderLock root),
+           runTestM "a derivation's file is linked, and no lock file is left for it" $
+             inRoot (linksDerivation root),
            runTestM "an unpacking that is refused or fails leaves what is at the path" $
              inRoot (failureLeaves root),
            runTestM "a tree is moved to its path where another program holds a file of it open" $
@@ -430,6 +438,48 @@ keepsOptimised root = bracket (openStore testLogger dir) closeStore $ \store -> 
           pure (assertEqual "the evaluation succeeds" [] (lefts [again]) `andThen` assertEqual "the tree and its first file" linked kept)
     place >>= either (pure . Fail) (`onStorePath` check)
   pure (foldr andThen Pass results)
+  where
+    dir = storeIn root
+
+-- | Register a tree whose path's lock is held, in a store that links the files
+-- of each path it adds: the path is valid while the store waits for the lock,
+-- and its files are linked once the lock is free.
+linksUnderLock :: FilePath -> IO TestResult
+linksUnderLock root = bracket (openStore testLogger dir) closeStore $ \store -> do
+  let check sp = do
+        (logger, waits) <- waitListener
+        let first = storePathToFilePath dir sp </> firstFile
+            names = snd <$> fileNames first
+        registration <- registrationFor store sp Nothing []
+        bracket (acquirePathLock testLogger dir sp) releasePathLock $ \lock ->
+          withAsync (registerReleased store {stAutoOptimise = OptimisesAdded, stLogger = logger} [registration] []) $ \registering -> do
+            waited <- waits
+            valid <- isValid store sp
+            namesBefore <- names
+            releasePathLock lock
+            wait registering
+            namesAfter <- names
+            pure $
+              assertEqual "the store waited for the lock, with the path valid" (Just (), True) (waited, valid)
+                `andThen` assertEqual "how many names the first file had, and has" (1, 2) (namesBefore, namesAfter)
+  evaluating root (copyFolder root) >>= either (pure . Fail) (`onStorePath` check)
+  where
+    dir = storeIn root
+
+-- | Register a tree and a derivation, as an evaluation's, in a store that links
+-- the files of each path it adds: both are linked, and only the tree has a lock
+-- file.
+linksDerivation :: FilePath -> IO TestResult
+linksDerivation root = bracket (openStore testLogger dir) closeStore $ \store -> do
+  let recipe = StorePath (T.replicate 32 "d") "linked.drv"
+      check path sp = do
+        writeEvalClosure store {stAutoOptimise = OptimisesAdded} (Map.singleton path ([], WriteRecursive)) [(recipe, simpleTestDrv, toATerm simpleTestDrv)]
+        names <- traverse (fmap snd . fileNames) [storePathToFilePath dir sp </> firstFile, storePathToFilePath dir recipe]
+        locked <- traverse (Dir.doesPathExist . pathLockFilePath dir) [sp, recipe]
+        pure $
+          assertEqual "how many names the tree's first file and the derivation have" [2, 2] names
+            `andThen` assertEqual "whether the tree and the derivation have a lock file" [True, False] locked
+  evaluating root (copyFolder root) >>= either (pure . Fail) (\path -> onStorePath path (check path))
   where
     dir = storeIn root
 

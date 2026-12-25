@@ -178,7 +178,7 @@ import Nix.Store.GC
 import Nix.Store.Handle
 import Nix.Store.Lock
 import Nix.Store.Metadata (canonicalizeMetadata)
-import Nix.Store.Optimise (registerAdded)
+import Nix.Store.Optimise (registerAdded, registerReleased)
 import Nix.Store.Path
 import Nix.Store.SharedRead (readStoreFile)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode, createSymlinkOfKind)
@@ -824,7 +824,7 @@ writeEvalClosure :: Store -> Map Text ([StorePath], StoreWriteMode) -> [(StorePa
 writeEvalClosure store storeWrites derivations = do
   writes <- evalStoreWriteRegistrations store storeWrites
   drvs <- drvClosureRegistrations store derivations
-  registerAdded store (writes <> drvs)
+  registerReleased store writes drvs
 
 -- ---------------------------------------------------------------------------
 -- Exclusive creation
@@ -1774,7 +1774,7 @@ sourceAddress sp (Hash.NixHash digest)
 materializeEvalStoreWrites :: Store -> Map Text ([StorePath], StoreWriteMode) -> IO ()
 materializeEvalStoreWrites store storeWrites = do
   regs <- evalStoreWriteRegistrations store storeWrites
-  unless (null regs) (registerAdded store regs)
+  unless (null regs) (registerReleased store regs [])
 
 -- | The registration of each store object evaluation wrote that the store
 -- does not hold yet and whose tree is still there, its metadata made
@@ -1809,26 +1809,20 @@ evalStoreWriteRegistrations store storeWrites = catMaybes <$> mapM prepare (Map.
                   -- it would record a hash its bytes do not have, then
                   -- seal the lie.  Refuse loudly instead.
                   ours <- ownedTree dest
-                  unless ours $
-                    throwIO
-                      ( userError
-                          ( "refusing to register "
-                              <> T.unpack spText
-                              <> ": the tree at the path holds a node the service does not own; "
-                              <> "delete the path and re-evaluate"
-                          )
-                      )
-                  written <- writtenTree (stCaseSensitivity store) dest sp refs mode
+                  written <- if ours then writtenTree (stCaseSensitivity store) dest sp refs mode else pure Nothing
                   case written of
-                    Nothing ->
-                      throwIO
-                        ( userError
-                            ( "refusing to register "
-                                <> T.unpack spText
-                                <> ": the on-disk content does not reproduce its store path; "
-                                <> "delete the path and re-evaluate"
-                            )
-                        )
+                    Nothing -> do
+                      -- Another process that registered the path since it was
+                      -- asked about may have had its files linked, by an
+                      -- optimisation of the whole store, which takes no
+                      -- path's lock.
+                      registered <- isValid store sp
+                      unless registered . throwIO . userError $
+                        "refusing to register "
+                          <> T.unpack spText
+                          <> (if ours then ": the on-disk content does not reproduce its store path; " else ": the tree at the path holds a node the service does not own; ")
+                          <> "delete the path and re-evaluate"
+                      pure Nothing
                     Just (address, entry) -> do
                       canonicalizeMetadata dest
                       -- Made here and not when the batch is registered, so
