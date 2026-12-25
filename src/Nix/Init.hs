@@ -3,6 +3,9 @@
 -- | @nova-nix init@: work out how to build the project in a folder, from its
 -- files or by the package set, and write its @default.nix@, which pins the
 -- set.  A language is one entry of 'detectors'.
+--
+-- "Nix.Init.Rust" writes a Rust project's recipe.  A CMake project's is
+-- written by the package set, in @init/cmake.nix@ of nova-pkgs.
 module Nix.Init
   ( -- * Writing a project's recipe
     initProject,
