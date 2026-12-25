@@ -148,6 +148,9 @@ data Purpose
     ToLook
   | -- | To change it.
     ToChange
+  | -- | To go back on changes that are recorded.  Where there is no record
+    -- there are none, and nothing is made.
+    ToGoBack
   deriving (Eq, Show)
 
 -- ---------------------------------------------------------------------------

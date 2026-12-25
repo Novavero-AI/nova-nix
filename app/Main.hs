@@ -826,8 +826,8 @@ pcCommand config opts chosenStore openings dataDir asked =
       PcPlan _ -> ToLook
       PcHistory -> ToLook
       PcSwitch _ _ -> ToChange
-      PcRollback _ _ -> ToChange
-      PcRemove _ -> ToChange
+      PcRollback _ _ -> ToGoBack
+      PcRemove _ -> ToGoBack
     orStop :: Either T.Text a -> IO a
     orStop = either (failWith . ("error: " <>)) pure
     run session = case asked of
