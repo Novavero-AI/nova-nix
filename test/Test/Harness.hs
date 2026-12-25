@@ -87,7 +87,6 @@ module Test.Harness
     throwawayKey,
     throwawaySecretKey,
     withTempStore,
-    withCapabilities,
     runTogether,
     deleteNamed,
     forceRemoveIfExists,
@@ -158,7 +157,7 @@ module Test.Harness
 where
 
 import qualified Codec.Archive.Tar.Entry as TarEntry
-import Control.Concurrent (getNumCapabilities, newEmptyMVar, newQSemN, putMVar, readMVar, setNumCapabilities, signalQSemN, waitQSemN)
+import Control.Concurrent (newEmptyMVar, newQSemN, putMVar, readMVar, signalQSemN, waitQSemN)
 import Control.Concurrent.Async (concurrently, mapConcurrently)
 import Control.Exception (IOException, SomeAsyncException (..), SomeException, bracket, bracket_, displayException, fromException, throwIO, try)
 import Control.Monad (filterM, unless, when)
@@ -992,16 +991,10 @@ withTempStore action = do
   forceRemoveIfExists tmpStore
   pure results
 
--- | Run an action with at least the number of capabilities given, so that as
--- many threads run at once.
-withCapabilities :: Int -> IO a -> IO a
-withCapabilities count action = bracket getNumCapabilities setNumCapabilities $ \current -> do
-  when (current < count) (setNumCapabilities count)
-  action
-
 -- | Run the actions each on a thread of its own, none of which begins its
 -- action before the last thread has started, and give what each came to, a
--- failure as its text.
+-- failure as its text.  They run in parallel only in a group the suite runs
+-- on several capabilities, which "Main" lists.
 runTogether :: [IO a] -> IO [Either Text a]
 runTogether actions = do
   started <- newQSemN 0

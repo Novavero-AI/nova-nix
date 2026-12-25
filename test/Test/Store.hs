@@ -12,6 +12,8 @@ module Test.Store
     testCaseSensitiveVolumeIO,
     testFoldingVolumeIO,
     testStoreDB,
+    testStoreDBTogether,
+    openers,
     testPathInfo,
     testStoreMoved,
     testStoreImports,
@@ -120,7 +122,7 @@ import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (deepTreeSpareDescriptors)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertEvalErrorIO, bytesText, cannotCheckMessage, canonicalAs, checkNamed, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, runTogether, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, testWithShell, textLogger, walkWatchdogMicros, whileUnreadable, whileUnsearchable, withCapabilities, withTempStore, withTestShell)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertEvalErrorIO, bytesText, cannotCheckMessage, canonicalAs, checkNamed, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, runTogether, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, testWithShell, textLogger, walkWatchdogMicros, whileUnreadable, whileUnsearchable, withTempStore, withTestShell)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 import UserResources (limitOpenDescriptors)
@@ -1517,11 +1519,6 @@ testStoreDB = do
           pure $
             assertEqual "while the peer writes" Nothing (told early)
               `andThen` assertEqual "once it has written" (Just "opened") (told outcome),
-        runTestM "db openings of one new store at the same moment all succeed" $ do
-          outcomes <- withCapabilities openers . forM [1 .. openingRounds] $ \n -> do
-            let fresh = StoreDir (unStoreDir storeDir </> "opened-together-" <> show n)
-            runTogether (replicate openers (bracket (openStoreDB fresh) closeStoreDB (`isValidPath` StorePath (T.replicate 32 "a") "unknown")))
-          pure (assertEqual "the answers" (replicate (openers * openingRounds) (Right False)) (concat outcomes)),
         -- register with refs + query
         runTestM "db register with refs + query" $ do
           db <- openStoreDB storeDir
@@ -1676,6 +1673,19 @@ testStoreDB = do
             if length refsC == 2 && aPath `elem` refsC && bPath `elem` refsC && null refsA
               then Pass
               else Fail ("bad ref graph: c refs=" <> T.pack (show refsC) <> " a refs=" <> T.pack (show refsA))
+      ]
+
+-- | Openings of one store in parallel, on as many capabilities as 'openers'.
+testStoreDBTogether :: IO [Bool]
+testStoreDBTogether = do
+  putStrLn "store/db-together"
+  withTempStoreDB $ \storeDir ->
+    sequence
+      [ runTestM "db openings of one new store at the same moment all succeed" $ do
+          outcomes <- forM [1 .. openingRounds] $ \n -> do
+            let fresh = StoreDir (unStoreDir storeDir </> "opened-together-" <> show n)
+            runTogether (replicate openers (bracket (openStoreDB fresh) closeStoreDB (`isValidPath` StorePath (T.replicate 32 "a") "unknown")))
+          pure (assertEqual "the answers" (replicate (openers * openingRounds) (Right False)) (concat outcomes))
       ]
 
 -- | What a path's info records beyond its NAR, whether this store built

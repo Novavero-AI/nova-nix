@@ -4,6 +4,7 @@
 -- failing case, and exits non-zero unless every case passes.
 module Main (main) where
 
+import Control.Concurrent (setNumCapabilities)
 import Control.Exception (finally)
 import qualified Data.ByteString as BS
 import qualified Nix.Cli.Reference as Ref
@@ -437,8 +438,8 @@ import Test.Parser
 import Test.Pc (testPcPlan, testPcRecord)
 import Test.PcRun (testPcCommands, testPcRun)
 import Test.PcWindows (testPcWindowsIO)
-import Test.PlaceFile (testPlaceFileIO)
-import Test.PlaceTree (testPlaceTreeIO)
+import Test.PlaceFile (testPlaceFileIO, testPlaceFileTogether, writers)
+import Test.PlaceTree (testPlaceTreeIO, testPlaceTreeTogether)
 import Test.Process (standardInputChild, standardInputChildFlag, testProcessIO)
 import Test.Proxy
   ( idleProgram,
@@ -461,6 +462,7 @@ import Test.SlotWait (testSlotWait)
 import Test.Store
   ( deepStagingChild,
     deepStagingChildFlag,
+    openers,
     testCaseSensitiveVolumeIO,
     testExecBit,
     testFoldingVolumeIO,
@@ -475,6 +477,7 @@ import Test.Store
     testSerialiseIfReadableIO,
     testStoreAccessIO,
     testStoreDB,
+    testStoreDBTogether,
     testStoreDelete,
     testStoreDirSpelling,
     testStoreGC,
@@ -587,7 +590,7 @@ runSuite = do
   hSetBuffering stdout LineBuffering
   putStrLn "nova-nix test suite"
   putStrLn "==================="
-  results <-
+  onOne <-
     concat
       <$> sequence
         [ testExprTypes,
@@ -1020,7 +1023,15 @@ runSuite = do
           testConfigBytesCLI,
           testInterruptsPropagate
         ]
-  let total = length results
+  -- The groups above run with one capability, as nova-nix does.  Those that
+  -- need several come last, since the count may rise but never fall: a lower
+  -- count disables the capability the main thread may be on, and the runtime
+  -- can lose the thread's wakeup when it moves the thread off it, which stops
+  -- the suite for good.
+  setNumCapabilities (max openers writers)
+  onSeveral <- concat <$> sequence [testStoreDBTogether, testPlaceFileTogether, testPlaceTreeTogether]
+  let results = onOne <> onSeveral
+      total = length results
       passed = length (filter id results)
       failed = total - passed
   putStrLn $ "\n" ++ show passed ++ "/" ++ show total ++ " passed"
