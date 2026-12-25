@@ -766,7 +766,7 @@ reportWalkFailure failure = do
 -- does, still does all of its work.  GHC's flush of stdout at exit meets the
 -- same failure when the write left bytes in the buffer, and passes it to the
 -- finalizer exception handler; this program sets none, and the default
--- ignores it (@flushStdHandles@ in ghc-internal at 9.14.1).
+-- ignores it (@flushStdHandles@ in ghc-internal at 9.14.2).
 toStdout :: IO () -> IO ()
 toStdout = handleJust readerGone pure
 
@@ -774,7 +774,7 @@ toStdout = handleJust readerGone pure
 -- of the pipe it writes to: EPIPE on stdout, the one failure GHC's own
 -- top-level handler also ends quietly.  GHC on Windows reports a write to
 -- a pipe being closed as EPIPE too (@blockingWriteRawBufferPtr@ in
--- ghc-internal at 9.14.1).
+-- ghc-internal at 9.14.2).
 readerGone :: IOException -> Maybe ()
 readerGone failure
   | fmap Errno (ioe_errno failure) == Just ePIPE && ioe_handle failure == Just stdout = Just ()

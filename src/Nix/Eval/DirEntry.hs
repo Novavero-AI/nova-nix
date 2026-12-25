@@ -188,7 +188,7 @@ classifyNode fp = nodeKind <$> getSymbolicLinkStatus fp
 -- (@ERROR_FILE_NOT_FOUND@, @ERROR_PATH_NOT_FOUND@,
 -- @ERROR_INVALID_DRIVE@, @ERROR_NO_MORE_FILES@, @ERROR_BAD_NETPATH@,
 -- @ERROR_BAD_NET_NAME@, @ERROR_BAD_PATHNAME@ and
--- @ERROR_FILENAME_EXCED_RANGE@, in Win32Utils.c of GHC 9.14.1), or to
+-- @ERROR_FILENAME_EXCED_RANGE@, in Win32Utils.c of GHC 9.14.2), or to
 -- @ENOTDIR@, which the table maps none to.
 entryIsLink :: OsPath -> IO (Maybe Bool)
 #if defined(mingw32_HOST_OS)

@@ -90,7 +90,7 @@ jobs:
       - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
         id: setup
         with:
-          ghc-version: "9.14.1"
+          ghc-version: "9.14.2"
           cabal-version: "latest"
 
       - name: Cache Cabal store

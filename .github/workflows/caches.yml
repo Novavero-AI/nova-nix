@@ -98,12 +98,12 @@ jobs:
         if: runner.os == 'macOS'
         uses: ./.github/actions/macos-ghc
         with:
-          ghc-version: "9.14.1"
+          ghc-version: "9.14.2"
 
       - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
         id: setup
         with:
-          ghc-version: "9.14.1"
+          ghc-version: "9.14.2"
           cabal-version: "latest"
 
       # The installation setup made, saved once it links a program, so
@@ -181,7 +181,7 @@ jobs:
       - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
         id: setup
         with:
-          ghc-version: "9.14.1"
+          ghc-version: "9.14.2"
           cabal-version: "latest"
 
       - name: Plan the build
@@ -235,7 +235,7 @@ jobs:
       - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
         id: setup
         with:
-          ghc-version: "9.14.1"
+          ghc-version: "9.14.2"
           cabal-version: "latest"
 
       # As Build from sdist plans it: unpacked outside the checkout, with
@@ -306,11 +306,11 @@ jobs:
         if: runner.os == 'macOS'
         uses: ./.github/actions/macos-ghc
         with:
-          ghc-version: "9.14.1"
+          ghc-version: "9.14.2"
 
       - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
         with:
-          ghc-version: "9.14.1"
+          ghc-version: "9.14.2"
           cabal-version: "latest"
 
       - name: Plan the install
@@ -344,7 +344,7 @@ jobs:
       - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
         if: steps.lookup.outputs.cache-hit != 'true'
         with:
-          ghc-version: "9.14.1"
+          ghc-version: "9.14.2"
           cabal-version: "latest"
 
       - name: Build ormolu from Hackage
