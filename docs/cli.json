@@ -20,6 +20,15 @@
           "command": "nova-nix init --force ./my-program",
           "description": "Replace the `default.nix` of a project in another folder.",
           "output": []
+        },
+        {
+          "arguments": [
+            "init",
+            "-DWITH_VIDEO=OFF"
+          ],
+          "command": "nova-nix init -DWITH_VIDEO=OFF",
+          "description": "Write the recipe of a CMake project with an option of its own turned off.",
+          "output": []
         }
       ],
       "name": "nova-nix init",
@@ -2520,6 +2529,18 @@
       "name": "--nova-pkgs",
       "spellings": [
         "--nova-pkgs"
+      ]
+    },
+    {
+      "argument": "NAME=VALUE",
+      "commands": [
+        "nova-nix init"
+      ],
+      "description": "For a CMake project, set a variable as `cmake -DNAME=VALUE` does, and keep it in the recipe; the space after `-D` may be left out, and the value cannot have a space, `*`, `?` or `[`",
+      "name": "--define",
+      "spellings": [
+        "-D",
+        "--define"
       ]
     },
     {

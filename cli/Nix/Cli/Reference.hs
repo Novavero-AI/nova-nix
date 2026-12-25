@@ -273,7 +273,9 @@ command name = case name of
                ],
         commandExamples =
           Example "Write the `default.nix` of the project in the working directory." ("init" :| []) []
-            :| [Example "Replace the `default.nix` of a project in another folder." ("init" :| ["--force", "./my-program"]) []]
+            :| [ Example "Replace the `default.nix` of a project in another folder." ("init" :| ["--force", "./my-program"]) [],
+                 Example "Write the recipe of a CMake project with an option of its own turned off." ("init" :| ["-DWITH_VIDEO=OFF"]) []
+               ]
       }
   EvalCommand ->
     CommandEntry
@@ -946,6 +948,7 @@ data FlagName
   | PrintRootsFlag
   | ForceFlag
   | SetCommitFlag
+  | DefineFlag
   | KeyNameFlag
   | ProfileFlag
   | PriorityFlag
@@ -1137,6 +1140,8 @@ flag name = case name of
     long "force" Nothing "For `init`, replace a `default.nix` that is already there; for the `pc` commands, replace what somebody changed after nova-nix set it, and keep each file that is replaced" (CommandFlag (InitCommand :| [PcSwitchCommand, PcRollbackCommand, PcRemoveCommand]))
   SetCommitFlag ->
     long "nova-pkgs" (Just "REV") "Pin nova-pkgs at the commit `REV`, all 40 hexadecimal digits of it, in place of the newest of its `nova-pkgs-unstable` branch" (CommandFlag (InitCommand :| []))
+  DefineFlag ->
+    short 'D' "define" (Just "NAME=VALUE") "For a CMake project, set a variable as `cmake -DNAME=VALUE` does, and keep it in the recipe; the space after `-D` may be left out, and the value cannot have a space, `*`, `?` or `[`" (CommandFlag (InitCommand :| []))
   PrintRootsFlag ->
     long "print-roots" Nothing "List the roots as `LINK -> PATH` and delete nothing" (CommandFlag (StoreGcCommand :| []))
   KeyNameFlag ->

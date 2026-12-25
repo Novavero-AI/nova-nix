@@ -19,6 +19,12 @@ module Nix.Init.Recipe
     fetchedName,
     Recipe (..),
 
+    -- * What a person sets
+    Definition,
+    definition,
+    definitionName,
+    definitionFlag,
+
     -- * Names
     storeName,
 
@@ -44,7 +50,7 @@ where
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Char (isAsciiLower, isAsciiUpper, isDigit, toLower)
+import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isSpace, toLower)
 import Data.Containers.ListUtils (nubOrd)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Text (Text)
@@ -80,7 +86,30 @@ data RecipeSource
     FromFiles (forall m. (Monad m) => Folder m -> m (Either Text Recipe))
   | -- | Those files and looks at the project, in which its own build system
     -- says what it needs.
-    FromLooks (forall m. (Monad m) => Folder m -> Looks m -> m (Either Text Recipe))
+    FromLooks (forall m. (Monad m) => [Definition] -> Folder m -> Looks m -> m (Either Text Recipe))
+
+-- | A variable that a person sets for the build system: @NAME=VALUE@.
+newtype Definition = Definition Text
+  deriving (Eq, Show)
+
+-- | The definition of this text, or why it is none.  The recipe has it as a
+-- word of @cmakeFlags@, which the shell splits at spaces and reads as
+-- patterns of file names.
+definition :: Text -> Either Text Definition
+definition text
+  | T.null name || T.null value = Left ("-D takes NAME=VALUE, and not " <> text)
+  | T.any (\c -> isSpace c || c `elem` ['*', '?', '[']) text = Left ("-D" <> text <> " has a space, *, ? or [, which cmakeFlags in a recipe cannot hold")
+  | otherwise = Right (Definition text)
+  where
+    (name, value) = T.breakOn "=" text
+
+-- | The name in a definition.
+definitionName :: Definition -> Text
+definitionName (Definition text) = T.takeWhile (/= '=') text
+
+-- | A definition as the build system is given it.
+definitionFlag :: Definition -> Text
+definitionFlag (Definition text) = "-D" <> text
 
 -- | A project's folder as a detector reads it, each path relative to it
 -- with @/@ between its parts, and empty for the folder itself.

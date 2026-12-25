@@ -1,0 +1,2 @@
+- **`nova-nix init -DNAME=VALUE` sets a variable of a CMake project, in its recipe too.** A project may need a library only for a part that an option of its own turns off, and init refused it where nova-pkgs does not have the library. The option had to go into a recipe that init did not write.
+- **Library API:** `Nix.Init.InitOptions` has `initDefinitions`, a list of the `Definition`s that `definition` of `Nix.Init.Recipe` makes, and the function in `FromLooks` takes them first.

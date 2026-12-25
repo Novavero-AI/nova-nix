@@ -33,7 +33,7 @@ import Nix.Init.CMake.Download (Checked (..), Commit (..), Download (..), Option
 import Nix.Init.CMake.Facts (Build (..), Call (..), Facts (..), Outcome (..), Owner (..), callsOf, fetchContentModule, lookVersion, readFacts)
 import Nix.Init.CMake.Package (Contents (..), Installing (..), builtTargets, packageContents)
 import Nix.Init.Library (LibraryNames, Provider (..), readLibraryNames)
-import Nix.Init.Recipe (Attribute (..), Detector (..), Folder (..), Looks (..), Recipe (..), RecipeSource (..), asciiLower, attribute, callLines, enumerated, headOr, letLines, nixString, pieces, shellWord, storeName, textLines)
+import Nix.Init.Recipe (Attribute (..), Definition, Detector (..), Folder (..), Looks (..), Recipe (..), RecipeSource (..), asciiLower, attribute, callLines, definitionFlag, definitionName, enumerated, headOr, letLines, nixString, pieces, shellWord, storeName, textLines)
 import Nix.Json (Json (..))
 
 -- | CMake projects.
@@ -46,10 +46,19 @@ cmakeDetector =
     }
 
 -- | The recipe of the CMake project in a folder, or why there is none.
-cmakeRecipe :: (Monad m) => Folder m -> Looks m -> m (Either Text Recipe)
-cmakeRecipe folder looks = runExceptT $ do
+cmakeRecipe :: (Monad m) => [Definition] -> Folder m -> Looks m -> m (Either Text Recipe)
+cmakeRecipe definitions folder looks = runExceptT $ do
+  mapM_ (throwError . reserved) (take 1 (filter (`Set.member` lookVariables) (map variableOf definitions)))
   project <- lift (readProject folder)
-  settle folder looks project (Given Set.empty [] Map.empty)
+  settle folder looks project (Given Set.empty (map definitionFlag definitions) Map.empty)
+  where
+    variableOf = T.takeWhile (/= ':') . definitionName
+    reserved variable = "-D" <> variable <> " cannot be given: init sets " <> variable <> " itself to look at the project"
+
+-- | The variables that a look gives CMake after all others, so that it would
+-- not have a person's value, and the recipe would.
+lookVariables :: Set Text
+lookVariables = Set.fromList ["CMAKE_PROJECT_INCLUDE", "CMAKE_PROJECT_TOP_LEVEL_INCLUDES", "FETCHCONTENT_FULLY_DISCONNECTED"]
 
 -- ---------------------------------------------------------------------------
 -- The project's folder
@@ -78,7 +87,7 @@ readProject folder = do
       { projectName = folderName folder,
         projectBuildFolder = if Just RegularNode `elem` kinds then "build-cmake" else defaultBuildFolder,
         projectEmptySubmodules = emptied,
-        projectPresets = ["the project has a " <> T.pack presetsFile <> ", whose presets the recipe does not use" | isJust presets]
+        projectPresets = ["the project has a " <> T.pack presetsFile <> ", whose presets the recipe does not use; nova-nix init -DNAME=VALUE gives CMake an option of one" | isJust presets]
       }
   where
     presetsFile = "CMakePresets.json"
@@ -257,7 +266,7 @@ nextGiven :: Look -> Given
 nextGiven look =
   Given
     { givenInputs = Set.union (givenInputs given) (Set.fromList [package | Ask {askProvider = Just (Package package)} <- lookAsks look <> links]),
-      givenFlags = if null (givenFlags given) then flags else givenFlags given,
+      givenFlags = givenFlags given <> (if any isPolicyFlag (givenFlags given) then [] else flags),
       givenDownloads = Map.union (askedDownloads look) (givenDownloads given)
     }
   where

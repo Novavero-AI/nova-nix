@@ -328,6 +328,7 @@ import Nix.Hash (FileIngestionMethod, parseHashAlgo)
 import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
 import Nix.Init (InitOptions (..), initProject, initialisedLines, novaPkgs, setCommit)
+import Nix.Init.Recipe (definition)
 import Nix.Json (Json, renderJson)
 import Nix.Key
   ( generateSecretKey,
@@ -799,10 +800,12 @@ ioFailureMessage failure
 -- project that the package set is asked about.
 initCommand :: NixConfig -> CliOpts -> IO CommandStore -> OpeningScope -> FilePath -> InitArgs -> IO ()
 initCommand config opts chosenStore openings dataDir initArgs = do
-  commit <- either (failWith . ("error: " <>)) pure (traverse (setCommit . T.pack) (iaSetCommit initArgs))
+  options <- either (failWith . ("error: " <>)) pure $ do
+    commit <- traverse (setCommit . T.pack) (iaSetCommit initArgs)
+    InitOptions (iaOverwrite initArgs) commit <$> traverse (definition . T.pack) (iaDefinitions initArgs)
   logger <- cliLogger
   escapes <- escapeFilterFor stdout
-  initProject evaluate currentHost logger (settingsTransferPolicy config) novaPkgs (InitOptions (iaOverwrite initArgs) commit) folder >>= \case
+  initProject evaluate currentHost logger (settingsTransferPolicy config) novaPkgs options folder >>= \case
     Left refusal -> failWith ("error: " <> refusal)
     Right done -> toStdout (mapM_ (\line -> BS.putStr (filterLogLine escapes (TE.encodeUtf8 line) <> "\n")) (initialisedLines currentHost folder done))
   where
