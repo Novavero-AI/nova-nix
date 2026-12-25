@@ -432,7 +432,7 @@ buildRustPackage pname version =
     "pkgs.rustPlatform.buildRustPackage"
     [ attribute "pname" (nixString pname),
       attribute "version" (nixString version),
-      Attribute [] "src" $
+      Attribute [] Nothing "src" $
         callLines
           "builtins.path"
           [ attribute "name" (nixString (pname <> "-source")),

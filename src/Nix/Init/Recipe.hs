@@ -23,18 +23,22 @@ module Nix.Init.Recipe
     nixString,
     Attribute (..),
     attribute,
+    setLines,
     callLines,
     letLines,
+    textLines,
+    shellWord,
   )
 where
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Char (isAsciiUpper, toLower)
+import Data.Char (isAsciiLower, isAsciiUpper, isDigit, toLower)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Nix.Eval.DirEntry (NodeKind)
 import Nix.Expr.Print (builderText, quotedBytes)
 import Nix.Store.Path (validStorePathName)
 
@@ -73,6 +77,8 @@ data Folder m = Folder
     folderFile :: FilePath -> m (Maybe ByteString),
     -- | The entries of a directory, none if there is no such directory.
     folderEntries :: FilePath -> m [FilePath],
+    -- | What is at a path, if anything is.  A link is not followed.
+    folderKind :: FilePath -> m (Maybe NodeKind),
     -- | The files of a name in the folders that hold this one, the nearest
     -- first.
     folderAbove :: FilePath -> m [Above]
@@ -154,6 +160,8 @@ nixString text = builderText (quotedBytes (BS.length bytes) bytes)
 data Attribute = Attribute
   { -- | The lines of the comment above it.
     attributeComment :: ![Text],
+    -- | The comment behind it.
+    attributeRemark :: !(Maybe Text),
     -- | Its name, as Nix source.
     attributeName :: !Text,
     -- | The lines of its value, as Nix source.
@@ -163,25 +171,47 @@ data Attribute = Attribute
 
 -- | An attribute with a value of one line and no comment.
 attribute :: Text -> Text -> Attribute
-attribute name value = Attribute [] name (value :| [])
+attribute name value = Attribute [] Nothing name (value :| [])
+
+-- | The lines of a set.
+setLines :: [Attribute] -> NonEmpty Text
+setLines attributes = "{" :| (bindingLines attributes <> ["}"])
 
 -- | The lines of a function applied to a set.
 callLines :: Text -> [Attribute] -> NonEmpty Text
-callLines function attributes = (function <> " {") :| (bindingLines attributes <> ["}"])
+callLines function attributes = case setLines attributes of
+  open :| rest -> (function <> " " <> open) :| rest
 
 -- | The lines of an expression that these are bound in.
 letLines :: [Attribute] -> [Text] -> [Text]
 letLines bindings body = "let" : bindingLines bindings <> ("in" : body)
+
+-- | The lines of a text of these lines, which are Nix source in it: @${@ is
+-- the value of an expression there, and two single quotes are its end.
+textLines :: [Text] -> NonEmpty Text
+textLines contents = "''" :| (map ("  " <>) contents <> ["''"])
+
+-- | A path in the project's folder as a word of a shell command, in a line of
+-- 'textLines'.
+shellWord :: Text -> Text
+shellWord path = case T.uncons path of
+  Just (c, rest) | isPlain c && T.all (\other -> isPlain other || other `elem` ['/', '+', '-']) rest -> path
+  _ -> escaped ("'./" <> T.replace "'" "'\\''" path <> "'")
+  where
+    isPlain c = isAsciiUpper c || isAsciiLower c || isDigit c || c == '.' || c == '_'
+    -- Nix takes the spaces after an escaped newline for the line's indentation
+    -- and drops them, but not the value of an expression.
+    escaped = T.replace "\r" "''\\r" . T.replace "\n" "''\\n" . T.replace "\n " "''\\n${\" \"}" . T.replace "${" "''${" . T.replace "''" "'''"
 
 -- | The lines of these attributes between the braces of a set, or between
 -- @let@ and @in@.
 bindingLines :: [Attribute] -> [Text]
 bindingLines = concatMap (map indented . binding)
   where
-    binding (Attribute comment name (value :| more)) = map ("# " <>) comment <> ended (name <> " = " <> value) more
-    ended line rest = case rest of
-      [] -> [line <> ";"]
-      next : more -> line : ended next more
+    binding (Attribute comment remark name (value :| more)) = map ("# " <>) comment <> ended (";" <> maybe "" (" # " <>) remark) (name <> " = " <> value) more
+    ended end line rest = case rest of
+      [] -> [line <> end]
+      next : more -> line : ended end next more
     indented line
       | T.null line = line
       | otherwise = "  " <> line

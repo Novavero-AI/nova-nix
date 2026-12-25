@@ -38,6 +38,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.CacheDirectory (writeCacheFile)
 import Nix.Eval.CanonPath (canonPathValueOn)
+import Nix.Eval.DirEntry (classifyNode)
 import Nix.Eval.IO (newScratchDirectory)
 import Nix.Fetch.Archive (FetchFailure (..), unpackArchive)
 import Nix.Fetch.Download (DownloadSource (..), downloadBytes, withUrlBody)
@@ -147,6 +148,7 @@ projectFolder folder = do
       { folderName = T.pack (takeFileName canonical),
         folderFile = readIfThere . (folder </>),
         folderEntries = listIfThere . (folder </>),
+        folderKind = kindIfThere . (folder </>),
         folderAbove = above canonical []
       }
   where
@@ -156,6 +158,7 @@ projectFolder folder = do
     listIfThere path = do
       there <- Dir.doesDirectoryExist path
       if there then Dir.listDirectory path else pure []
+    kindIfThere path = either (\(_ :: IOException) -> Nothing) Just <$> try (classifyNode path)
     -- A root is its own parent.
     above inner below file
       | parent == inner = pure []
@@ -181,7 +184,7 @@ withPackageSet :: Pin -> [Text] -> Text
 withPackageSet pin =
   T.unlines
     . letLines
-      [ Attribute [] "nova-pkgs" $
+      [ Attribute [] Nothing "nova-pkgs" $
           callLines
             "builtins.fetchTarball"
             [ attribute "url" (nixString (pinUrl pin)),
