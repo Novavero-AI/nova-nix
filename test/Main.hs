@@ -403,6 +403,7 @@ import Test.FetchCache
     testFetchCacheExpiry,
     testFetchCacheHome,
     testFetchCacheStorage,
+    testFetchRecordIO,
   )
 import Test.Fetchzip (testFetchzipBuild, testFetchzipRoot)
 import Test.FileRead (testFileRead)
@@ -823,6 +824,7 @@ runSuite = do
           testFetchCacheEntries,
           testFetchCacheStorage,
           testFetchCacheHome,
+          testFetchRecordIO,
           testSubstituter,
           testStatedContentAddress,
           testCaseSensitiveVolumeIO,

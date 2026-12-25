@@ -1,12 +1,14 @@
 -- | Tests of the download cache ("Nix.Fetch.Cache"): when an entry stands
 -- for its download, what a download does with what it holds, the entry's
 -- file, what a key names, and where the cache is kept
--- ("Nix.Fetch.CacheHome").
+-- ("Nix.Fetch.CacheHome"); and of the record of a pinned fetch that
+-- evaluation keeps ('writeFetchCache').
 module Test.FetchCache
   ( testFetchCacheExpiry,
     testFetchCacheEntries,
     testFetchCacheStorage,
     testFetchCacheHome,
+    testFetchRecordIO,
   )
 where
 
@@ -21,16 +23,20 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Nix.Environment (readOnce)
+import Nix.Eval.IO (runEvalIO)
+import Nix.Eval.Types (MonadEval (lookupFetchCache, writeFetchCache))
 import Nix.Fetch.Cache (Decision (..), DownloadCache (..), Entry (..), Key (..), decide, decodeEntry, defaultTarballTtl, downloadCacheName, encodeEntry, entryExpired, keyFileName, lookupEntry, recordEntry, withKeyUrl)
 import Nix.Fetch.CacheHome (CacheHome (..), cacheDirectory, lazyDownloadCache)
-import Nix.Hash (bytesToHexText)
+import Nix.Hash (bytesToHexText, sha256Digest)
 import Nix.Http (etagBytes, etagFromBytes)
+import Nix.Store.Path (StoreDir (..))
 import qualified System.Directory as Dir
 import qualified System.Environment.Blank as Blank
-import System.FilePath ((</>))
+import System.FilePath (takeDirectory, (</>))
+import System.IO (IOMode (WriteMode), withBinaryFile)
 import qualified System.Info as SI
 import qualified System.OsPath as OP
-import Test.Harness (TestResult (..), assertEqual, forceRemoveIfExists, runTest, runTestM, textLogger, withEnvVar)
+import Test.Harness (TestResult (..), assertEqual, forceRemoveIfExists, runTest, runTestM, testEvalState, textLogger, withEnvVar)
 import qualified Test.QuickCheck as QC
 
 -- | A QuickCheck property as a test result.
@@ -310,3 +316,28 @@ testFetchCacheHome = do
              pure (assertEqual "home" (Just "/h/.cache/nix", Just "/h/.cache/nix", 1) (first, second, count))
          | SI.os /= "mingw32"
          ]
+
+-- ---------------------------------------------------------------------------
+-- The record of a pinned fetch
+-- ---------------------------------------------------------------------------
+
+-- | A record is written while another process is part way through writing the
+-- same one.  A process may use any name beside the record for that, and here
+-- it holds the one a writer without a name of its own would take: GHC refuses
+-- a file one of its handles writes to a second one, as Windows refuses one
+-- that another process writes.
+testFetchRecordIO :: IO [Bool]
+testFetchRecordIO = do
+  putStrLn "fetch/record"
+  tmpBase <- Dir.getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-fetch-record"
+      key = "a pinned fetch"
+      record = root </> "nova-nix" </> "fetch" </> T.unpack (bytesToHexText (sha256Digest (TE.encodeUtf8 key)))
+  bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
+    sequence
+      [ runTestM "a fetch is recorded while another process writes a file beside its record" . withEnvVar "XDG_CACHE_HOME" root $ do
+          Dir.createDirectoryIfMissing True (takeDirectory record)
+          st <- testEvalState (StoreDir (root </> "store")) root
+          found <- withBinaryFile (record <> ".tmp") WriteMode . const $ runEvalIO st (writeFetchCache key "recorded" *> lookupFetchCache key)
+          pure (assertEqual "the record" (Right (Just "recorded")) found)
+      ]
