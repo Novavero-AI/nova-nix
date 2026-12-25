@@ -422,7 +422,8 @@ checkLock lock = case Map.lookup "package" lock of
     malformed = Left "Cargo.lock is not one cargo wrote; write it again with cargo generate-lockfile"
 
 -- | The package set's builder on the project's folder, without what a
--- build of cargo's own or of nova-nix's leaves at its root.  The root is
+-- build of cargo's own or of nova-nix's leaves at its root, and without the
+-- recipe there, an edit of which is no change of the project.  The root is
 -- known by its Cargo.lock: the filter is given paths with every link
 -- resolved, which a path written in the recipe is not.
 buildRustPackage :: Text -> Text -> NonEmpty Text
@@ -436,7 +437,7 @@ buildRustPackage pname version =
           "builtins.path"
           [ attribute "name" (nixString (pname <> "-source")),
             attribute "path" "./.",
-            attribute "filter" "path: type: !(baseNameOf path == \".git\" || builtins.elem (baseNameOf path) [ \"target\" \"result\" ] && builtins.pathExists (dirOf path + \"/Cargo.lock\"))"
+            attribute "filter" "path: type: !(baseNameOf path == \".git\" || builtins.elem (baseNameOf path) [ \"target\" \"result\" \"default.nix\" ] && builtins.pathExists (dirOf path + \"/Cargo.lock\"))"
           ],
       attribute "cargoLock.lockFile" "./Cargo.lock"
     ]
