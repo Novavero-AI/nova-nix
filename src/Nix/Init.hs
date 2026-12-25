@@ -31,6 +31,7 @@ import Control.Monad.Trans (lift)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Char (isAlphaNum)
+import Data.Foldable (toList)
 import Data.List (find, isPrefixOf)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
@@ -183,6 +184,7 @@ renderDefaultNix pin = withPackageSet pin . recipeExpression
 withPackageSet :: Pin -> [Text] -> Text
 withPackageSet pin =
   T.unlines
+    . toList
     . letLines
       [ Attribute [] Nothing "nova-pkgs" $
           callLines

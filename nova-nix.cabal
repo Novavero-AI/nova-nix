@@ -229,8 +229,10 @@ library
     Nix.Builtins
     Nix.Hash
     Nix.Init
+    Nix.Init.CMake.Ask
     Nix.Init.CMake.Download
     Nix.Init.CMake.Facts
+    Nix.Init.CMake.Package
     Nix.Init.Cargo
     Nix.Init.GitRefs
     Nix.Init.Library

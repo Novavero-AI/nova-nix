@@ -10,6 +10,11 @@ module Nix.Init.Recipe
     RecipeSource (..),
     Folder (..),
     Above (..),
+    Servers (..),
+    FileHashes (..),
+    fileAlgorithms,
+    hashesOf,
+    fetchedName,
     Recipe (..),
 
     -- * Names
@@ -18,6 +23,7 @@ module Nix.Init.Recipe
     -- * Text of a project
     asciiLower,
     pieces,
+    headOr,
 
     -- * Nix source
     nixString,
@@ -40,6 +46,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Eval.DirEntry (NodeKind)
 import Nix.Expr.Print (builderText, quotedBytes)
+import Nix.Hash (bytesToHexText, rawHashWithAlgo, sha256Hex)
 import Nix.Store.Path (validStorePathName)
 
 -- ---------------------------------------------------------------------------
@@ -83,6 +90,36 @@ data Folder m = Folder
     -- first.
     folderAbove :: FilePath -> m [Above]
   }
+
+-- | What servers hold.
+data Servers m = Servers
+  { -- | What a server has at a URL, or a refusal that says what it answers.
+    serversFetch :: Text -> m (Either Text ByteString),
+    -- | The hashes of the file that a server has at a URL, which may be too
+    -- large to hold, or such a refusal.
+    serversHashes :: Text -> m (Either Text FileHashes)
+  }
+
+-- | The hashes of a file, in lower-case hex.
+data FileHashes = FileHashes
+  { fileSha256 :: !Text,
+    -- | Its hash by one of the 'fileAlgorithms'.
+    fileHash :: Text -> Maybe Text
+  }
+
+-- | The algorithms by which a file can be checked, by the names that they have
+-- in the Nix language.
+fileAlgorithms :: [Text]
+fileAlgorithms = ["md5", "sha1", "sha256", "sha512"]
+
+-- | The hashes of a file with these contents.
+hashesOf :: ByteString -> FileHashes
+hashesOf contents = FileHashes (sha256Hex contents) (\algorithm -> bytesToHexText <$> rawHashWithAlgo algorithm contents)
+
+-- | The name in the store of a file that a project downloads.  The recipe
+-- fetches it under the name that init has, so the store has it already.
+fetchedName :: Text
+fetchedName = "download"
 
 -- | A file in a folder that holds the project's folder.
 data Above = Above
@@ -144,6 +181,10 @@ asciiLower = T.map (\c -> if isAsciiUpper c then toLower c else c)
 pieces :: (Char -> Bool) -> Text -> [Text]
 pieces isSeparator = filter (not . T.null) . T.split isSeparator
 
+-- | The first of a list, or this where it is empty.
+headOr :: a -> [a] -> a
+headOr = foldr const
+
 -- ---------------------------------------------------------------------------
 -- Nix source
 -- ---------------------------------------------------------------------------
@@ -164,7 +205,8 @@ data Attribute = Attribute
     attributeRemark :: !(Maybe Text),
     -- | Its name, as Nix source.
     attributeName :: !Text,
-    -- | The lines of its value, as Nix source.
+    -- | The lines of its value, as Nix source, of which the first is empty
+    -- where the value starts below the name.
     attributeValue :: !(NonEmpty Text)
   }
   deriving (Eq, Show)
@@ -183,8 +225,8 @@ callLines function attributes = case setLines attributes of
   open :| rest -> (function <> " " <> open) :| rest
 
 -- | The lines of an expression that these are bound in.
-letLines :: [Attribute] -> [Text] -> [Text]
-letLines bindings body = "let" : bindingLines bindings <> ("in" : body)
+letLines :: [Attribute] -> [Text] -> NonEmpty Text
+letLines bindings body = "let" :| bindingLines bindings <> ("in" : body)
 
 -- | The lines of a text of these lines, which are Nix source in it: @${@ is
 -- the value of an expression there, and two single quotes are its end.
@@ -208,7 +250,7 @@ shellWord path = case T.uncons path of
 bindingLines :: [Attribute] -> [Text]
 bindingLines = concatMap (map indented . binding)
   where
-    binding (Attribute comment remark name (value :| more)) = map ("# " <>) comment <> ended (";" <> maybe "" (" # " <>) remark) (name <> " = " <> value) more
+    binding (Attribute comment remark name (value :| more)) = map ("# " <>) comment <> ended (";" <> maybe "" (" # " <>) remark) (T.stripEnd (name <> " = " <> value)) more
     ended end line rest = case rest of
       [] -> [line <> end]
       next : more -> line : ended end next more

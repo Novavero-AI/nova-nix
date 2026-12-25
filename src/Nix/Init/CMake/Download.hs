@@ -10,12 +10,12 @@ module Nix.Init.CMake.Download
     Checked (..),
     downloadName,
     downloadLabel,
+    downloadChecked,
+    contentName,
     fetchContentFolder,
 
     -- * From the project's calls
     Sources (..),
-    FileHashes (..),
-    hashesOf,
     Options (..),
     optionsOf,
     pinContent,
@@ -31,7 +31,6 @@ import Control.Applicative ((<|>))
 import Control.Monad (foldM)
 import Control.Monad.Except (ExceptT (..))
 import Control.Monad.Trans (lift)
-import Data.ByteString (ByteString)
 import Data.Char (isAsciiUpper, isDigit, isHexDigit)
 import Data.List.NonEmpty (NonEmpty)
 import Data.Map.Strict (Map)
@@ -43,9 +42,8 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Eval.DirEntry (NodeKind (..))
 import Nix.Expr.Print (printSymbol)
-import Nix.Hash (bytesToHexText, hashAlgoBytes, rawHashWithAlgo, sha256Hex)
 import Nix.Init.GitRefs (Refs, branchCommit, isDefaultBranch, readRefs, refsUrl, tagCommit)
-import Nix.Init.Recipe (Attribute (..), Folder (..), asciiLower, attribute, callLines, nixString, pieces, setLines, shellWord, textLines)
+import Nix.Init.Recipe (Attribute (..), FileHashes (..), Folder (..), Servers (..), asciiLower, attribute, callLines, fetchedName, fileAlgorithms, hashesOf, nixString, pieces, setLines, shellWord, textLines)
 
 -- ---------------------------------------------------------------------------
 -- Downloads
@@ -102,8 +100,12 @@ data Checked = Checked | Unchecked
 -- | The name of a download in a recipe.
 downloadName :: Download -> Text
 downloadName download = case download of
-  Content name _ -> name <> "-src"
+  Content name _ -> contentName name
   BuildFile path _ -> path
+
+-- | The name of the download of a content.
+contentName :: Text -> Text
+contentName content = content <> "-src"
 
 -- | The folder in the build folder that has those of the contents.
 fetchContentFolder :: Text
@@ -114,6 +116,14 @@ downloadLabel :: Download -> Text
 downloadLabel download = case download of
   Content name _ -> name
   BuildFile _ remote -> remoteUrl remote
+
+-- | Whether the project says what a download is, by a commit, by a hash or by
+-- having it.
+downloadChecked :: Download -> Checked
+downloadChecked download = case download of
+  Content _ (Remote remote) -> remoteChecked remote
+  Content _ _ -> Checked
+  BuildFile _ remote -> remoteChecked remote
 
 -- ---------------------------------------------------------------------------
 -- The options of a call
@@ -177,23 +187,8 @@ data Sources m = Sources
   { sourcesFolder :: !(Folder m),
     -- | The project's build folder, in lower case.
     sourcesBuildFolder :: !Text,
-    -- | What a server has at a URL, or a refusal that says what it answers.
-    sourcesFetch :: Text -> m (Either Text ByteString),
-    -- | The hashes of the file that a server has at a URL, which may be too
-    -- large to hold, or such a refusal.
-    sourcesHashes :: Text -> m (Either Text FileHashes)
+    sourcesServers :: !(Servers m)
   }
-
--- | The hashes of a file, in lower-case hex.
-data FileHashes = FileHashes
-  { fileSha256 :: !Text,
-    -- | Its hash by an algorithm that "Nix.Hash" knows, by the name there.
-    fileHash :: Text -> Maybe Text
-  }
-
--- | The hashes of a file with these contents.
-hashesOf :: ByteString -> FileHashes
-hashesOf contents = FileHashes (sha256Hex contents) (\algorithm -> bytesToHexText <$> rawHashWithAlgo algorithm contents)
 
 -- | The download of a content, by its name in lower case, that a call of
 -- @FetchContent_Declare@ with these options declares, or why a recipe cannot
@@ -203,7 +198,7 @@ pinContent sources content arguments
   | Map.member "GIT_SUBMODULES" given = refused "GIT_SUBMODULES names some of its submodules, and init takes all or none"
   | unheeded : _ <- optionsRefused options = refused ("it uses " <> unheeded)
   | isAddress repository && isCommit = pure (Right (commitOf (asciiLower tag) Nothing))
-  | isAddress repository = listed . readRefs <$> ExceptT (sourcesFetch sources (refsUrl repository))
+  | isAddress repository = listed . readRefs <$> ExceptT (serversFetch (sourcesServers sources) (refsUrl repository))
   | Map.member url given && isNothing hash = refused "its URL is a list without a hash, of which CMake takes the first that answers"
   | T.null repository && isAddress url = fmap (Content content . Remote) <$> remoteFile sources url hash
   | T.null repository = fmap (Content content) <$> lift (projectOrigin sources url hash)
@@ -266,7 +261,7 @@ statedHash anyHash md5 given = Map.lookup anyHash given <|> ("MD5=" <>) <$> Map.
 remoteFile :: (Monad m) => Sources m -> Text -> Maybe Text -> ExceptT Text m (Either Text RemoteFile)
 remoteFile sources url hash = case hashCheck hash of
   Left refusal -> pure (Left refusal)
-  Right check -> pin check <$> ExceptT (sourcesHashes sources url)
+  Right check -> pin check <$> ExceptT (serversHashes (sourcesServers sources) url)
   where
     pin check hashes = RemoteFile url (fileSha256 hashes) <$> check hashes
 
@@ -276,7 +271,7 @@ hashCheck :: Maybe Text -> Either Text (FileHashes -> Either Text Checked)
 hashCheck hash = case T.breakOn "=" <$> hash of
   Just (name, stated)
     | T.length stated <= 1 -> Right (const (Right Unchecked))
-    | isNothing (hashAlgoBytes algorithm) -> Left ("init cannot check the " <> name <> " hash that the project gives it")
+    | algorithm `notElem` fileAlgorithms -> Left ("init cannot check the " <> name <> " hash that the project gives it")
     | otherwise -> Right (\hashes -> if fileHash hashes algorithm == Just digits then Right Checked else Left ("it does not have the " <> name <> " hash that the project gives it"))
     where
       algorithm = asciiLower name
@@ -357,7 +352,7 @@ fetcherOf download = case download of
     fetchFile remote =
       callLines
         "pkgs.fetchurl"
-        [ attribute "name" (nixString "download"),
+        [ attribute "name" (nixString fetchedName),
           attribute "url" (nixString (remoteUrl remote)),
           attribute "sha256" (nixString (remoteSha256 remote))
         ]
