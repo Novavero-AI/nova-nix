@@ -212,6 +212,11 @@ testPcCommands = do
             "second"
             (Right (), ["settings of me", "nothing to change; generation 1 is current"])
             (fst (commanded underSettings (switched settings))),
+      runTest "a key's default value is shown by the name the registry editor gives it" $
+        assertEqual
+          "planned"
+          (Right (), ["settings of me", "registry  area.option  (Default): not there -> \"\"", "1 change; nothing was changed"])
+          (fst (commanded mine (`Command.showPlan` Plan [ValueSetting place (textValue "") (About (Just "area.option") Nothing) | Just place <- [recordedPlace "HKCU\\Software\\X" ""]]))),
       runTest "a rollback goes to an earlier generation, and the next switch makes the newest" $
         let atThird = after (after mine (switched (fileOf "2"))) (switched (fileOf "3"))
             back given session = Command.rollBack session LeaveHandChanges (GenerationNumber <$> given)

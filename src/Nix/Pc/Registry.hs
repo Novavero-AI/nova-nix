@@ -14,6 +14,7 @@ module Nix.Pc.Registry
     RegistryPlace,
     placeKey,
     placeName,
+    placeShownName,
     placeText,
     registryPlace,
     variablePlace,
@@ -140,9 +141,16 @@ placeKey (RegistryPlace key _) = key
 placeName :: RegistryPlace -> AnyCase
 placeName (RegistryPlace _ name) = name
 
+-- | The name of a place as a message writes it: a key's default value has
+-- the name that Windows' registry editor gives it.
+placeShownName :: RegistryPlace -> Text
+placeShownName (RegistryPlace _ (AnyCase name))
+  | T.null name = "(Default)"
+  | otherwise = name
+
 -- | A place as a message writes it: its key, and its name in brackets.
 placeText :: RegistryPlace -> Text
-placeText (RegistryPlace key (AnyCase name)) = keyText key <> " [" <> (if T.null name then "(Default)" else name) <> "]"
+placeText place = keyText (placeKey place) <> " [" <> placeShownName place <> "]"
 
 -- | The place of a value that a plan sets by its key and its name, or why
 -- it may not.
