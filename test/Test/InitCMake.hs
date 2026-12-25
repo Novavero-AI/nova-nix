@@ -767,6 +767,20 @@ testInitCMake = do
          in assertEqual "json" (Left (T.intercalate "\n" [emptied, presets, after message])) (answerOf (stopping message made))
               `andThen` assertEqual "another error" (Left (T.intercalate "\n" [presets, after "CMake Error: no compiler\n"])) (answerOf (stopping "CMake Error: no compiler\n" made))
               `andThen` assertEqual "recipe" (Right (tools : "cmakeBuildDir = \"build-cmake\";" : installPhase ["app.exe"], [presets, noRules, emptied])) (parts <$> answerOf made),
+      runTest "what a project takes from beside its folder is named, and not what is in the folder" $
+        let files = [(path, held) | path <- ["../common/a.h", "sub/../../other/a.c", "sub/../inc/a.h", "../inc/a.h"]]
+            calls =
+              [ call "add_subdirectory" ["../common", "../inc"],
+                (call "add_executable" ["app", "../../other/a.c", "main.c"]) {callFile = "sub/CMakeLists.txt"},
+                (call "include_directories" ["../inc"]) {callFile = "sub/CMakeLists.txt"},
+                (call "include_directories" ["../common"]) {callFile = "build/_deps/x-src/CMakeLists.txt"},
+                call "include" ["../gone.cmake"],
+                call "set" ["DOCS", "../common"]
+              ]
+            answerOf = answerIn "folder" files . const
+            outside = "these are outside this folder, and the build sees only this folder: ../common (CMakeLists.txt:7), ../../other/a.c (sub/CMakeLists.txt:7); move them into it, or run nova-nix init on a folder that holds them too and has a CMakeLists.txt"
+         in assertEqual "stops" (Left (outside <> "\n" <> after "no\n")) (answerOf (stopping "no\n" (calling calls)))
+              `andThen` assertEqual "goes on" (Right [outside, noRules]) (recipeNotes <$> answerOf (calling calls)),
       runTest "what install rules leave out is a program's DLL, or named" $
         assertEqual
           "package"

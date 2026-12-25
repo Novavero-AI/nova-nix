@@ -30,7 +30,7 @@ import Data.Traversable (mapAccumM)
 import Nix.Eval.DirEntry (NodeKind (..))
 import Nix.Init.CMake.Ask (Ask (..), Found (..), asksOf, isFetching, lacking, linksOf, mentions, missingParts, unfoundFiles)
 import Nix.Init.CMake.Download (Checked (..), Commit (..), Download (..), Options (..), Origin (..), Sources (..), contentName, downloadBindings, downloadChecked, downloadCopies, downloadLabel, downloadName, fetchContentFolder, optionsOf, pinContent, pinFile)
-import Nix.Init.CMake.Facts (Build (..), Call (..), Facts (..), Outcome (..), Owner (..), callsOf, fetchContentModule, lookVersion, readFacts)
+import Nix.Init.CMake.Facts (Build (..), Call (..), Facts (..), Outcome (..), Owner (..), callPlace, callsOf, fetchContentModule, lookVersion, readFacts)
 import Nix.Init.CMake.Package (Contents (..), Installing (..), builtTargets, packageContents)
 import Nix.Init.Library (LibraryNames, Provider (..), readLibraryNames)
 import Nix.Init.Recipe (Attribute (..), Definition, Detector (..), Folder (..), Looks (..), Recipe (..), RecipeSource (..), asciiLower, attribute, callLines, definitionFlag, definitionName, enumerated, headOr, letLines, nixString, pieces, shellWord, storeName, textLines)
@@ -124,7 +124,9 @@ data Look = Look
     -- | Each content, and each file that a call downloads, by what the project
     -- calls it.
     lookContents :: ![(Text, Pin)],
-    lookFiles :: ![(Text, Pin)]
+    lookFiles :: ![(Text, Pin)],
+    -- | What the project takes from outside its folder, each with the call.
+    lookOutside :: ![Text]
   }
 
 -- | A download, or why the recipe cannot have it.
@@ -192,6 +194,7 @@ readDownloads :: (Monad m) => Folder m -> Looks m -> Project -> Map [Text] Pin -
 readDownloads folder looks project pins given names facts = do
   (withContents, contents) <- mapAccumM pinOnce pins (map contentPin wanted)
   (known, files) <- mapAccumM pinOnce withContents [filePin url others | ("DOWNLOAD", url : others) <- callsOf "file" facts]
+  outside <- lift (takenFromOutside folder project facts)
   pure
     ( known,
       Look
@@ -203,7 +206,8 @@ readDownloads folder looks project pins given names facts = do
             Stopped _ -> [],
           lookAbsent = Set.fromList absent,
           lookContents = contents,
-          lookFiles = files
+          lookFiles = files,
+          lookOutside = outside
         }
     )
   where
@@ -229,6 +233,30 @@ readDownloads folder looks project pins given names facts = do
       Nothing -> do
         result <- pin
         pure (Map.insert call result known, (label, result))
+
+-- | What the project's own calls take from outside its folder, each with the
+-- call.  A path in a call starts from the folder of the call's file, or from
+-- the project's where the project gives it in full, so it is the one of the two
+-- that is there.
+takenFromOutside :: (Monad m) => Folder m -> Project -> Facts -> m [Text]
+takenFromOutside folder project facts = concat <$> sequence [outside call path | call <- factsCalls facts, isOwn project call, path <- sourcesIn call, ".." `elem` T.split (== '/') path]
+  where
+    outside call path = do
+      there <- filterM (fmap isJust . folderKind folder . T.unpack) [T.dropWhileEnd (/= '/') (callFile call) <> path, path]
+      pure [because path (callPlace call) | any leadsOut (take 1 there)]
+    sourcesIn call
+      | callCommand call `elem` ["add_subdirectory", "configure_file", "include"] = take 1 (callArguments call)
+      | callCommand call `elem` ["add_executable", "add_library", "include_directories", "link_directories", "target_include_directories", "target_link_directories", "target_sources"] = callArguments call
+      | otherwise = []
+
+-- | Whether a path that starts from a folder leads out of it.
+leadsOut :: Text -> Bool
+leadsOut = any (< 0) . scanl step (0 :: Int) . T.split (== '/')
+  where
+    step depth part
+      | part == ".." = depth - 1
+      | part `elem` ["", "."] = depth
+      | otherwise = depth + 1
 
 -- | The options of the first declaration of each content, by its name in lower
 -- case.
@@ -342,6 +370,7 @@ reasons :: Project -> Look -> [Text]
 reasons project look =
   enumerated "nova-pkgs does not have what the project needs" missing
     <> emptied
+    <> outside
     <> enumerated "the project downloads these when it is configured or built, which nova-nix init does not pin" unpinned
   where
     unpinned = notPinned project look
@@ -355,10 +384,17 @@ reasons project look =
     emptied = case factsOutcome (lookFacts look) of
       Stopped message | any (mentions message . T.takeWhileEnd (/= '/')) (projectEmptySubmodules project) -> submodules project
       _ -> []
+    outside = case factsOutcome (lookFacts look) of
+      Stopped _ -> outsiders look
+      Configured _ -> []
 
 -- | What to do about the project's git submodules that are not there.
 submodules :: Project -> [Text]
 submodules project = map (<> "; git submodule update --init --recursive fills them in a clone of the project") (enumerated "the folders of these git submodules are empty" (projectEmptySubmodules project))
+
+-- | What to do about what the project takes from outside its folder.
+outsiders :: Look -> [Text]
+outsiders look = map (<> "; move them into it, or run nova-nix init on a folder that holds them too and has a CMakeLists.txt") (enumerated "these are outside this folder, and the build sees only this folder" (lookOutside look))
 
 -- | What the project downloads and the recipe cannot have, each with why.
 notPinned :: Project -> Look -> [Text]
@@ -414,7 +450,8 @@ pinned look = Map.withoutKeys (givenDownloads (lookGiven look)) (Set.fromList [d
 notes :: Project -> Look -> Contents -> [Text]
 notes project look contents =
   concat
-    [ enumerated "CMake does not find these, and configures the project without them" ([askLibrary ask | ask <- lookAsks look, askFound ask == NotFound, not (isFetching ask)] <> unfoundFiles facts),
+    [ outsiders look,
+      enumerated "CMake does not find these, and configures the project without them" ([askLibrary ask | ask <- lookAsks look, askFound ask == NotFound, not (isFetching ask)] <> unfoundFiles facts),
       enumerated "the project builds these, which its install rules leave out" [file | (RootProject, file) <- contentsLeft contents],
       enumerated "the project builds these for a project inside it, and they are not in the package" [because file inner | (InnerProject inner, file) <- contentsLeft contents],
       enumerated "the project builds more than one program or DLL of a name, and these are not in the package" (contentsTwins contents),
@@ -436,12 +473,15 @@ notes project look contents =
     -- other projects.
     offered = Set.fromList [target | (name, "ALIAS" : target : _) <- callsOf "add_library" facts, "::" `T.isInfixOf` name]
 
--- | Whether the project's own files, and not those of its downloads, say that
--- it has tests.
+-- | Whether a call is in the project's own files, and not in those of its
+-- downloads.
+isOwn :: Project -> Call -> Bool
+isOwn project call = not (any (`T.isPrefixOf` callFile call) [projectBuildFolder project <> "/", fetchContentModule])
+
+-- | Whether the project's own files say that it has tests.
 hasTests :: Project -> Facts -> Bool
-hasTests project = any isTest . filter isOwn . factsCalls
+hasTests project = any isTest . filter (isOwn project) . factsCalls
   where
-    isOwn call = not (any (`T.isPrefixOf` callFile call) [projectBuildFolder project <> "/", fetchContentModule])
     isTest call = case callCommand call of
       "enable_testing" -> True
       "add_test" -> True
