@@ -48,7 +48,6 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
-import Data.Version (showVersion)
 import Data.Void (Void, absurd)
 import Data.Word (Word64)
 import Foreign.C.Error (Errno (..), ePIPE)
@@ -121,6 +120,28 @@ import Nix.Cli.Reference
     helpLines,
     renderIndentedJson,
     systemConfDirSource,
+  )
+import Nix.Cli.Upgrade
+  ( Steps (..),
+    Wanted (..),
+    archiveFor,
+    describeUpgrade,
+    downloadRelease,
+    findRelease,
+    installRelease,
+    installState,
+    newestRelease,
+    nothingToDo,
+    ownedByUser,
+    parseRelease,
+    recordRelease,
+    releaseName,
+    runningInstall,
+    saysRelease,
+    stateWarnings,
+    upgradable,
+    upgradedLines,
+    wantedRelease,
   )
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
@@ -321,6 +342,7 @@ import Nix.Eval.Symbol (symbolIntern)
 import Nix.Eval.Types (clistThunks, mkStrBytes, mkThunkBc)
 import Nix.ExperimentalFeature (addFeatures, featureSetWarnings, parseFeatures)
 import Nix.Fetch.CacheHome (lazyDownloadCache)
+import Nix.Fetch.Download (DownloadSource (RemoteUrl), downloadBytes)
 import Nix.FileLimit (raiseFileLimit)
 import Nix.Flake.Registry (RegistrySource (..), globalRegistrySource)
 import Nix.Hash (FileIngestionMethod, parseHashAlgo)
@@ -524,6 +546,7 @@ import System.IO
     utf8,
   )
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isUserError)
+import qualified System.Info
 import System.Mem (performMajorGC)
 import System.OsPath (OsPath)
 import qualified System.OsPath as OP
@@ -728,6 +751,7 @@ runCommand = withUtf8Console $ \console -> do
     CmdDaemonGrantDevices -> grantDevicesCommand
     CmdInit initArgs -> initCommand config opts chosenStore openings dataDir initArgs
     CmdPc asked -> pcCommand config opts chosenStore openings dataDir asked
+    CmdUpgrade named changes -> upgradeCommand config named changes
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
     CmdVersion -> toStdout (putStrLn versionLine)
@@ -862,11 +886,52 @@ pcCommand config opts chosenStore openings dataDir asked =
         then pure file
         else orStop (Left ("there is no file of settings at " <> T.pack file <> "; write one there, or name another after the command"))
 
+-- | Put another release in the place of the install this nova-nix runs from
+-- ("Nix.Cli.Upgrade"): the one that is named, or the newest.
+upgradeCommand :: NixConfig -> Maybe String -> Changes -> IO ()
+upgradeCommand config named changes = do
+  root <- runningInstall >>= orStop . upgradable
+  ownedByUser root >>= orStop
+  archive <- orStop (maybe (Left "there is no release for this system") Right (archiveFor System.Info.os System.Info.arch))
+  logger <- cliLogger
+  let policy = settingsTransferPolicy config
+      download url = downloadBytes logger policy url (RemoteUrl url)
+  wanted <- case T.pack <$> named of
+    Nothing -> NewestRelease <$> (newestRelease logger policy >>= orStop)
+    Just given -> NamedRelease <$> orStop (maybe (Left ("'" <> given <> "' is no version, such as 0.22.0.0")) Right (parseRelease given))
+  state <- installState root
+  let release = wantedRelease wanted
+  case nothingToDo state version wanted of
+    Just reason -> say [reason]
+    Nothing -> do
+      offer <- findRelease download archive release >>= orStop
+      case changes of
+        DryRun -> dryRunReport "upgrade" (describeUpgrade root version offer) (stateWarnings state)
+        MakeChanges -> do
+          reportWarnings (stateWarnings state)
+          say ["Downloading " <> releaseName release <> "."]
+          let finish = do
+                notRecorded <- recordRelease root release
+                say (upgradedLines version release)
+                reportWarnings notRecorded
+              steps =
+                Steps
+                  { readArchive = downloadRelease download offer,
+                    checkProgram = saysRelease release,
+                    sayWaiting = say . (: []),
+                    finishUpgrade = finish
+                  }
+          installRelease steps root >>= orStop
+  where
+    orStop :: Either T.Text a -> IO a
+    orStop = either (failWith . ("error: " <>)) pure
+    say = toStdout . mapM_ TIO.putStrLn
+
 -- | What @--version@ reports.  Cabal's version, which is the one the publish
 -- workflow's tag guard checks a tag against, so a downloaded binary names
 -- exactly the release it came from and a bug report can say which build.
 versionLine :: String
-versionLine = "nova-nix " <> showVersion version
+versionLine = T.unpack (releaseName version)
 
 -- | Canonicalize and read a source file, or the @default.nix@ of a
 -- directory, which upstream's @resolveExprPath@ appends to a path that is

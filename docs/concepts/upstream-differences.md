@@ -115,6 +115,7 @@ take the place of upstream's:
 | `store optimise` | `nix-store --optimise` |
 | `key generate-secret`, `key convert-secret-to-public` | `nix key generate-secret`, `nix key convert-secret-to-public` |
 | `daemon` | `nix daemon` |
+| `upgrade` | `nix upgrade-nix` |
 
 `push` writes the directory layout that `nix copy --to file://` writes, and
 `trust` is described in [Trust and rebuild checks](trust-and-rebuilds.md).

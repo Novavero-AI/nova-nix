@@ -102,12 +102,12 @@ $ rm result
 - [The store](../reference/store.md): where it is and how to set it up.
 - [Pin a package set in a project](../guides/use-in-a-project.md),
   [manage a profile](../guides/profiles.md),
-  [use binary caches](../guides/binary-caches.md) and
-  [clean up the store](../guides/clean-up-store.md): guides to one task each.
+  [use binary caches](../guides/binary-caches.md),
+  [clean up the store](../guides/clean-up-store.md) and
+  [upgrade nova-nix](../guides/upgrade.md): guides to one task each.
 - [Configuration](../reference/configuration.md): where `nix.conf` is and how
   nova-nix reads it.
 - [nova-nix and upstream Nix](../concepts/upstream-differences.md): what
   nova-nix matches and where it differs.
 - [install-nova-nix](https://github.com/Novavero-AI/install-nova-nix#readme):
-  installing for every user of a machine, other versions, upgrades, and
-  GitHub Actions.
+  installing for every user of a machine, other versions, and GitHub Actions.

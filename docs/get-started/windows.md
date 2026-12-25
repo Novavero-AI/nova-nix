@@ -95,10 +95,10 @@ that is gone. This removes the link alone:
   [run a program on a PC without nova-nix](../guides/run-without-a-store.md),
   [set up a PC from a file](../guides/windows-settings.md),
   [use binary caches](../guides/binary-caches.md),
-  [clean up the store](../guides/clean-up-store.md) and
+  [clean up the store](../guides/clean-up-store.md),
+  [upgrade nova-nix](../guides/upgrade.md) and
   [install by hand](../guides/install-by-hand.md): guides to one task each.
 - [The command-line reference](https://novavero.ai/docs/nova-nix/cli): every
   command and flag.
 - [install-nova-nix](https://github.com/Novavero-AI/install-nova-nix#readme):
-  installing for every user of a machine, other versions, upgrades, and
-  GitHub Actions.
+  installing for every user of a machine, other versions, and GitHub Actions.

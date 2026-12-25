@@ -1469,6 +1469,48 @@
           "usage": "nova-nix pc remove"
         }
       ]
+    },
+    {
+      "description": "Downloads the release from GitHub, checks it against the hash in the release's `SHA256SUMS`, starts it once, and then puts it in the place of the one that is installed. The store, the profiles and `nix.conf` stay as they are.\n\nIt works on the install that nova-nix runs from, where the installer put that for one user: `%LOCALAPPDATA%\\Programs\\nova-nix` on Windows and `~/.nova-nix` elsewhere. An install for every user of a machine is upgraded by the installer, and any other the way it was installed, so both are refused.\n\nThe exchange is made whole or not at all: where Windows refuses to move a file or a folder because a program has it open, what was moved goes back. If the machine goes off or the terminal is closed meanwhile, the next upgrade puts a whole release in, the same version too. Files of your own in the install's folder go with the old release, as they do with the installer.\n\nA nova-nix that runs meanwhile, or a terminal in the install's `bin`, does not stop the upgrade. A build that is running may fail, since it starts the other release's helpers, and can be started again. A second upgrade at the same time is refused.\n\nWith `--dry-run` it finds the release, says what it would change, and downloads no archive.",
+      "examples": [
+        {
+          "arguments": [
+            "upgrade"
+          ],
+          "command": "nova-nix upgrade",
+          "description": "Upgrade to the newest release.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "upgrade",
+            "--dry-run"
+          ],
+          "command": "nova-nix upgrade --dry-run",
+          "description": "Say what that would change, without changing anything.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "upgrade",
+            "0.22.0.0"
+          ],
+          "command": "nova-nix upgrade 0.22.0.0",
+          "description": "Go to a release by its version.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix upgrade",
+      "synopsis": [
+        {
+          "summary": "Put the newest release of nova-nix in the place of the one that runs",
+          "usage": "nova-nix upgrade"
+        },
+        {
+          "summary": "Put another release in its place, an older one too",
+          "usage": "nova-nix upgrade VERSION"
+        }
+      ]
     }
   ],
   "configuration": {
@@ -2707,7 +2749,8 @@
         "nova-nix profile rollback",
         "nova-nix profile wipe-history",
         "nova-nix daemon install",
-        "nova-nix daemon uninstall"
+        "nova-nix daemon uninstall",
+        "nova-nix upgrade"
       ],
       "description": "Say what the command would change, and change nothing: for `store add`, print the store path it would add",
       "name": "--dry-run",
@@ -2893,7 +2936,7 @@
     }
   ],
   "global": {
-    "description": "nova-nix writes the `default.nix` of a project, evaluates Nix expressions, writes the derivations they hold to the store, builds derivations, makes folders of Windows programs that run without a store, starts shells with a derivation's build environment, reports what a derivation's closure relies on, prints derivations as JSON, pushes store paths to a binary cache, keeps profiles of packages, sets up a Windows user's own settings, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's.",
+    "description": "nova-nix writes the `default.nix` of a project, evaluates Nix expressions, writes the derivations they hold to the store, builds derivations, makes folders of Windows programs that run without a store, starts shells with a derivation's build environment, reports what a derivation's closure relies on, prints derivations as JSON, pushes store paths to a binary cache, keeps profiles of packages, sets up a Windows user's own settings, upgrades itself, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's.",
     "examples": [
       {
         "arguments": [
