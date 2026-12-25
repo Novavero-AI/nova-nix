@@ -229,8 +229,10 @@ library
     Nix.Builtins
     Nix.Hash
     Nix.Init
+    Nix.Init.CMake.Facts
     Nix.Init.Cargo
     Nix.Init.GitRefs
+    Nix.Init.Library
     Nix.Init.Recipe
     Nix.Pc
     Nix.Pc.AnyCase
@@ -664,6 +666,7 @@ test-suite nova-nix-test
     Test.GetDrvs
     Test.Harness
     Test.Init
+    Test.InitCMake
     Test.Key
     Test.LogonSession
     Test.Optimise

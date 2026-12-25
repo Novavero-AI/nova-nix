@@ -426,9 +426,6 @@ testInitPure = do
   where
     withoutFile input path = input {projectFiles = Map.delete path (projectFiles input)}
     lastLine = foldl (\_ line -> line) ""
-    quickly property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False, QC.maxSuccess = 500} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
     genRef = T.pack <$> QC.listOf1 (QC.elements "az09/._-\233\x1F600")
     -- Weighted to what a Nix literal reads as other than itself.  A Nix
     -- string holds no NUL.

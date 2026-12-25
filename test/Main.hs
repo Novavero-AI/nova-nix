@@ -409,6 +409,7 @@ import Test.FileRead (testFileRead)
 import Test.GetDrvs (testDerivedTargets, testDerivedTargetsIO, testGetDrvs, testGetDrvsIO)
 import Test.Harness (evalChild, evalChildFlag, inTestSession, inTestSessionUnder, purePolicy)
 import Test.Init (testInitIO, testInitPure)
+import Test.InitCMake (testInitCMake)
 import Test.Key (testKeys)
 import Test.LogonSession (testLogonSession)
 import Test.Optimise (testOptimiseIO, testOptimisePure)
@@ -955,6 +956,7 @@ runSuite = do
           testKeyCLI,
           testInitPure,
           testInitIO,
+          testInitCMake,
           testPcPlan,
           testPcRecord,
           testPcRun,

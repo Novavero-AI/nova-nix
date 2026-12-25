@@ -15,6 +15,10 @@ module Nix.Init.Recipe
     -- * Names
     storeName,
 
+    -- * Text of a project
+    asciiLower,
+    pieces,
+
     -- * Nix source
     nixString,
     Attribute (..),
@@ -26,6 +30,7 @@ where
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import Data.Char (isAsciiUpper, toLower)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -119,6 +124,19 @@ storeName fallback text
     allowed c
       | validStorePathName (T.pack ['a', c]) = c
       | otherwise = '-'
+
+-- ---------------------------------------------------------------------------
+-- Text of a project
+-- ---------------------------------------------------------------------------
+
+-- | A text with its ASCII letters in lower case, and any other character as
+-- it is, which is how CMake compares the names that it takes in any case.
+asciiLower :: Text -> Text
+asciiLower = T.map (\c -> if isAsciiUpper c then toLower c else c)
+
+-- | The pieces between these separators, without the empty ones.
+pieces :: (Char -> Bool) -> Text -> [Text]
+pieces isSeparator = filter (not . T.null) . T.split isSeparator
 
 -- ---------------------------------------------------------------------------
 -- Nix source

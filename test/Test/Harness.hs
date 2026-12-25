@@ -16,6 +16,7 @@ module Test.Harness
     runTest,
     runTestM,
     settled,
+    quickly,
     assertEqual,
     andThen,
     allFailures,
@@ -336,6 +337,12 @@ settled action = do
       | Just (_ :: SomeAsyncException) <- fromException e -> throwIO e
       | otherwise -> pure (Fail ("uncaught exception: " <> T.pack (show e)))
     Right result -> pure result
+
+-- | A property's result over as many cases as a quick one can have.
+quickly :: (QC.Testable property) => property -> IO TestResult
+quickly property = do
+  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False, QC.maxSuccess = 500} property
+  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 assertEqual :: (Eq a, Show a) => Text -> a -> a -> TestResult
 assertEqual label expected actual
