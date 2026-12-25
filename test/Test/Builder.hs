@@ -10265,7 +10265,7 @@ testBuildCheckIO = withTestShell $ \shell -> do
           keptValue <- T.strip <$> TIO.readFile (keptPath store outSP </> "value")
           keptSelf <- T.strip <$> TIO.readFile (keptPath store outSP </> "self")
           keptRow <- queryPathInfo (stDB store) (keptName outSP)
-          keptWritable <- Dir.writable <$> getPermissions (keptPath store outSP </> "value")
+          keptNodes <- traverse (uncurry canonicalAs) [(0o555, keptPath store outSP), (0o444, keptPath store outSP </> "value"), (0o444, keptPath store outSP </> "self")]
           buildDirKept <- Dir.doesDirectoryExist (buildDirFor (stDir store) outSP)
           pure $
             assertEqual "build" (BuildSuccess outSP) built
@@ -10275,7 +10275,7 @@ testBuildCheckIO = withTestShell $ \shell -> do
               `andThen` assertEqual "the kept rebuild" "second" keptValue
               `andThen` assertEqual "its own path, rewritten from the scratch path's" (T.pack outPath) keptSelf
               `andThen` assertEqual "a row for the kept rebuild" Nothing keptRow
-              `andThen` assertEqual "the kept rebuild's file writable" False keptWritable
+              `andThen` foldr andThen Pass keptNodes
               `andThen` assertEqual "the build directory" True buildDirKept,
       -- Upstream removes what is at the .check path before it moves the
       -- rebuild there.
@@ -10919,7 +10919,19 @@ testOutputCycleBuildIO = withTestShell $ \shell -> do
               | not (doRowRemoved outcome) -> Fail "the setup did not unregister out"
               | otherwise -> assertEqual "valid, out's references" ([True, True], Set.fromList [pathText leafDev]) (leafValid, leafRefs)
             (_, _, BuildFailure msg code) -> Fail ("the rebuild failed (exit " <> T.pack (show code) <> "): " <> bytesText msg)
-            _ -> Fail "the setup did not reach a registered dev and an unregistered out"
+            _ -> Fail "the setup did not reach a registered dev and an unregistered out",
+        -- dev is valid when leaf is rebuilt, so leaf names dev's scratch path
+        -- until it is rewritten, which gives the file that names it a new
+        -- time.
+        runTestM "an output is registered canonical, and so is one rewritten to name its registered sibling" $
+          foldr andThen Pass
+            <$> traverse
+              (uncurry canonicalAs)
+              [ (0o555, storePathToFilePath sd onewayOut),
+                (0o444, storePathToFilePath sd onewayOut </> "self"),
+                (0o555, storePathToFilePath sd leafOut),
+                (0o444, storePathToFilePath sd leafOut </> "dev")
+              ]
       ]
 
 -- | Each output a build registers is signed with the key in every file
