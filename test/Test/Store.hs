@@ -6425,6 +6425,22 @@ testStoreGC = do
                     pure $
                       assertEqual "deleted beside the link" [pathFile orphan] (gcrDeleted kept)
                         `andThen` assertEqual "deleted once the link is gone" (sort (map pathFile [dep, top])) (sort (gcrDeleted after)),
+              runTestM "a link whose name ends in a dot is replaced as itself, and the file beside it stays" $ do
+                registerTrio
+                let folder = linkDir </> "beside"
+                    link = folder </> "result."
+                createDirectoryIfMissing True folder
+                BS.writeFile (folder </> "result") "beside"
+                rooted <- addOutLinkRoot store link top
+                again <- addOutLinkRoot store link dep
+                beside <- BS.readFile (folder </> "result")
+                target <- Dir.getSymbolicLinkTarget link
+                Dir.removePathForcibly folder
+                _ <- collect
+                pure $
+                  assertEqual "made twice" [Right link, Right link] [rooted, again]
+                    `andThen` assertEqual "the file beside it" "beside" beside
+                    `andThen` assertEqual "where it leads" (T.unpack (pathText dep)) target,
               -- A link that leads to itself is a way the system cannot
               -- follow, and a share that cannot be reached, which is
               -- Windows', says nothing about what it holds.
