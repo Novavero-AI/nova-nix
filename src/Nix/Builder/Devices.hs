@@ -52,6 +52,7 @@ module Nix.Builder.Devices
     devicesServiceName,
     DevicesRun (..),
     runDevicesService,
+    devicesRunSeconds,
     exitText,
 
     -- * Before a build in a container
@@ -323,6 +324,12 @@ refusalMessage lacking ran = "the container of a build cannot open " <> missing 
       DevicesRan win32 specific -> "it last exited with code " <> exitText win32 specific
       DevicesNotRun cause -> "it could not be run: " <> cause
 
+-- | How long, in seconds, 'runDevicesService' waits for the service to stop:
+-- the time the Service Control Manager allows a service to start.  The daemon
+-- answers no client before that wait has ended.
+devicesRunSeconds :: Int
+devicesRunSeconds = 30
+
 #if defined(mingw32_HOST_OS)
 -- | The number the table of @cbits\/nn_devices.c@ gives a device.
 deviceNumber :: Device -> CUInt
@@ -370,17 +377,12 @@ changeDevices call = alloca $ \stepOut -> do
   pure (if code == 0 then Right () else Left (DeviceFailure (fromIntegral code) (fromIntegral step)))
 
 runDevicesService = withCWString (T.unpack devicesServiceName) $ \name -> alloca $ \win32Out -> alloca $ \specificOut -> alloca $ \failedOut -> do
-  code <- c_run name (fromIntegral (runSeconds * millisecondsPerSecond)) win32Out specificOut failedOut
+  code <- c_run name (fromIntegral (devicesRunSeconds * millisecondsPerSecond)) win32Out specificOut failedOut
   if code == 0
     then DevicesRan <$> (fromIntegral <$> peek win32Out) <*> (fromIntegral <$> peek specificOut)
     else do
       call <- maybePeek peekCString =<< peek failedOut
       pure (DevicesNotRun (notRunText (fromIntegral code) (T.pack <$> call)))
-
--- | How long, in seconds, a start of the service is waited for: the time the
--- Service Control Manager allows a service to start.
-runSeconds :: Int
-runSeconds = 30
 
 -- | Milliseconds in a second, which the wait is given in.
 millisecondsPerSecond :: Int
@@ -391,7 +393,7 @@ millisecondsPerSecond = 1000
 notRunText :: Word32 -> Maybe Text -> Text
 notRunText code call
   | code == errorServiceDoesNotExist = "it is not registered"
-  | code == errorTimeout = "it did not stop within " <> T.pack (show runSeconds) <> " seconds"
+  | code == errorTimeout = "it did not stop within " <> T.pack (show devicesRunSeconds) <> " seconds"
   | otherwise = fromMaybe "a call" call <> " failed with error " <> T.pack (show code)
 
 -- | The Win32 errors a start of the service answers that have a message of

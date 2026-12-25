@@ -125,19 +125,21 @@ import Nix.Cli.Upgrade
   ( Steps (..),
     Wanted (..),
     archiveFor,
+    checkRelease,
     describeUpgrade,
     downloadRelease,
     findRelease,
+    findService,
     installRelease,
     installState,
+    mayUpgrade,
     newestRelease,
     nothingToDo,
-    ownedByUser,
     parseRelease,
     recordRelease,
     releaseName,
     runningInstall,
-    saysRelease,
+    serviceSteps,
     stateWarnings,
     upgradable,
     upgradedLines,
@@ -890,8 +892,10 @@ pcCommand config opts chosenStore openings dataDir asked =
 -- ("Nix.Cli.Upgrade"): the one that is named, or the newest.
 upgradeCommand :: NixConfig -> Maybe String -> Changes -> IO ()
 upgradeCommand config named changes = do
-  root <- runningInstall >>= orStop . upgradable
-  ownedByUser root >>= orStop
+  install <- runningInstall
+  root <- orStop (upgradable currentHost install)
+  mayUpgrade install root >>= orStop
+  service <- findService install root >>= orStop
   archive <- orStop (maybe (Left "there is no release for this system") Right (archiveFor System.Info.os System.Info.arch))
   logger <- cliLogger
   let policy = settingsTransferPolicy config
@@ -906,19 +910,20 @@ upgradeCommand config named changes = do
     Nothing -> do
       offer <- findRelease download archive release >>= orStop
       case changes of
-        DryRun -> dryRunReport "upgrade" (describeUpgrade root version offer) (stateWarnings state)
+        DryRun -> dryRunReport "upgrade" (describeUpgrade root version offer service) (stateWarnings state)
         MakeChanges -> do
           reportWarnings (stateWarnings state)
           say ["Downloading " <> releaseName release <> "."]
           let finish = do
-                notRecorded <- recordRelease root release
+                notRecorded <- recordRelease install root release
                 say (upgradedLines version release)
                 reportWarnings notRecorded
               steps =
                 Steps
                   { readArchive = downloadRelease download offer,
-                    checkProgram = saysRelease release,
-                    sayWaiting = say . (: []),
+                    checkProgram = checkRelease release service,
+                    sayWaiting = sayLine,
+                    servedBy = serviceSteps sayLine root version release <$> service,
                     finishUpgrade = finish
                   }
           installRelease steps root >>= orStop
@@ -926,6 +931,7 @@ upgradeCommand config named changes = do
     orStop :: Either T.Text a -> IO a
     orStop = either (failWith . ("error: " <>)) pure
     say = toStdout . mapM_ TIO.putStrLn
+    sayLine = say . (: [])
 
 -- | What @--version@ reports.  Cabal's version, which is the one the publish
 -- workflow's tag guard checks a tag against, so a downloaded binary names

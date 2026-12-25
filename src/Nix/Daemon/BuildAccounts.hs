@@ -266,6 +266,8 @@ module Nix.Daemon.BuildAccounts
     maxSlotCount,
     PoolSizes (..),
     defaultPoolSizes,
+    keptPoolSizes,
+    madePoolSizes,
     poolSize,
 
     -- * Passwords
@@ -561,21 +563,33 @@ data PoolSizes = PoolSizes
 defaultPoolSizes :: PoolSizes
 defaultPoolSizes = PoolSizes Nothing Nothing
 
+-- | The counts that keep the accounts given, which nova-nix made, and make no
+-- other: the highest number of an account of each pool, and none for a pool
+-- without one.  It is the highest number and not how many there are, since the
+-- accounts of a pool are numbered from 1 to its size: in a pool that lacks one,
+-- the size by their number would remove the last.  An account whose number is
+-- above 'maxSlotCount' is not one an install makes, and does not count.
+keptPoolSizes :: [Slot] -> PoolSizes
+keptPoolSizes made = PoolSizes (highest OrdinaryPool) (highest FixedOutputPool)
+  where
+    highest pool = foldl' max Nothing [slotCount number | Slot owner number <- made, owner == pool]
+
+-- | The counts that keep the build accounts of this machine as they are, which
+-- a system with no Windows services has none of.  A failure of a call to Windows
+-- is thrown as the error it is.
+madePoolSizes :: IO PoolSizes
+
 -- | How many accounts an install leaves in a pool, given the accounts
 -- nova-nix made that are there: the count it is asked for, or, where it is
--- asked for none, the highest number of an account of the pool, and no less
--- than the pool's default.  It is the highest number and not how many there
--- are, since the accounts of a pool are numbered from 1 to its size: in a pool
--- that lacks one, the size by their number would remove the last.  An account
--- whose number is above 'maxSlotCount' is not one an install makes, and does
--- not count.
+-- asked for none, the one that keeps them ('keptPoolSizes'), and no less than
+-- the pool's default.
 poolSize :: PoolSizes -> [Slot] -> AccountPool -> SlotCount
-poolSize sizes made pool = fromMaybe kept asked
+poolSize sizes made pool = fromMaybe (maybe least (max least) (asked kept)) (asked sizes)
   where
-    kept = foldl' max least (mapMaybe slotCount [number | Slot owner number <- made, owner == pool])
+    kept = keptPoolSizes made
     (asked, least) = case pool of
-      OrdinaryPool -> (ordinarySlots sizes, defaultSlotCount)
-      FixedOutputPool -> (fixedOutputSlots sizes, defaultFixedOutputSlotCount)
+      OrdinaryPool -> (ordinarySlots, defaultSlotCount)
+      FixedOutputPool -> (fixedOutputSlots, defaultFixedOutputSlotCount)
 
 -- ---------------------------------------------------------------------------
 -- Passwords
@@ -2245,6 +2259,8 @@ denyDirectory :: DenyTarget -> IO FilePath
 
 #if defined(mingw32_HOST_OS)
 
+madePoolSizes = keptPoolSizes <$> ownSlots
+
 checkBuildAccounts sizes store making configPlaces = do
   build <- windowsBuild
   case windowsBuildRefusal build of
@@ -2996,6 +3012,8 @@ foreign import capi unsafe "nn_build_accounts.h value NN_BUILD_NOT_STAGED_FILE"
 
 passwordFileState _ = ioError (userError (T.unpack notWindows))
 
+
+madePoolSizes = pure defaultPoolSizes
 
 checkBuildAccounts _ _ _ _ = pure (Left notWindows)
 

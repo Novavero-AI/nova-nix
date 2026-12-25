@@ -44,8 +44,9 @@
 #define DEVICES_ACCOUNT L"LocalSystem"
 #define DEVICES_PRIVILEGES L"SeChangeNotifyPrivilege\0"
 
-/* How often, in milliseconds, a service that runs is asked whether it has
- * stopped: the Service Control Manager has no handle to wait on. */
+/* How often, in milliseconds, a service that was started is asked whether it
+ * runs yet, or has stopped: the Service Control Manager has no handle to wait
+ * on. */
 #define RUN_POLL_MS 100
 
 /* The largest a service's configuration, QUERY_SERVICE_CONFIGW and the
@@ -91,19 +92,32 @@
  * a process's whole environment block is far smaller. */
 #define ENVIRONMENT_VALUE_MAX_BYTES (1UL << 20)
 
-unsigned long nn_service_admin_elevated(int *elevated, const char **failed) {
+/* The Administrators group's SID, in *ADMINISTRATORS, for the caller to
+ * release with FreeSid.  A failure names its call in *FAILED. */
+static unsigned long administrators_sid(PSID *administrators,
+                                        const char **failed) {
   SID_IDENTIFIER_AUTHORITY authority = SECURITY_NT_AUTHORITY;
+
+  *administrators = NULL;
+  if (!AllocateAndInitializeSid(&authority, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                                DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0,
+                                administrators)) {
+    *failed = "AllocateAndInitializeSid";
+    return GetLastError();
+  }
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_service_admin_elevated(int *elevated, const char **failed) {
   PSID administrators = NULL;
   BOOL member = FALSE;
-  unsigned long error = ERROR_SUCCESS;
+  unsigned long error;
 
   *elevated = 0;
   *failed = NULL;
-  if (!AllocateAndInitializeSid(&authority, 2, SECURITY_BUILTIN_DOMAIN_RID,
-                                DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0,
-                                &administrators)) {
-    *failed = "AllocateAndInitializeSid";
-    return GetLastError();
+  error = administrators_sid(&administrators, failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
   }
   /* The token's enabled groups are the ones that count: a filtered token
    * an administrator runs with unelevated holds Administrators for deny
@@ -115,6 +129,30 @@ unsigned long nn_service_admin_elevated(int *elevated, const char **failed) {
     error = GetLastError();
   }
   FreeSid(administrators);
+  return error;
+}
+
+unsigned long nn_service_admin_own(const char **failed) {
+  TOKEN_OWNER owner = {NULL};
+  HANDLE token = NULL;
+  unsigned long error;
+
+  *failed = NULL;
+  error = administrators_sid(&owner.Owner, failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT, &token)) {
+    *failed = "OpenProcessToken";
+    error = GetLastError();
+  } else {
+    if (!SetTokenInformation(token, TokenOwner, &owner, sizeof owner)) {
+      *failed = "SetTokenInformation(TokenOwner)";
+      error = GetLastError();
+    }
+    CloseHandle(token);
+  }
+  FreeSid(owner.Owner);
   return error;
 }
 
@@ -388,7 +426,7 @@ unsigned long nn_service_command(const wchar_t *name, wchar_t **command,
 }
 
 unsigned long nn_service_stop(const wchar_t *name, unsigned long timeout_ms,
-                              const char **failed) {
+                              int *ran, const char **failed) {
   SC_HANDLE manager = NULL;
   SC_HANDLE service = NULL;
   SERVICE_STATUS status;
@@ -397,6 +435,7 @@ unsigned long nn_service_stop(const wchar_t *name, unsigned long timeout_ms,
   int stopped = 0;
   unsigned long error;
 
+  *ran = 0;
   *failed = NULL;
   error = open_service(name, SERVICE_STOP | SERVICE_QUERY_STATUS, &manager,
                        &service, failed);
@@ -422,11 +461,65 @@ unsigned long nn_service_stop(const wchar_t *name, unsigned long timeout_ms,
       }
     }
     if (error == ERROR_SUCCESS && !stopped) {
+      *ran = 1;
       if (GetTickCount64() >= deadline) {
         error = ERROR_TIMEOUT;
       } else {
         Sleep(STOP_POLL_MS);
       }
+    }
+  }
+  close_service(manager, service);
+  return error;
+}
+
+unsigned long nn_service_admin_start(const wchar_t *name,
+                                     unsigned long timeout_ms,
+                                     unsigned long *win32_code,
+                                     unsigned long *specific_code,
+                                     const char **failed) {
+  SC_HANDLE manager = NULL;
+  SC_HANDLE service = NULL;
+  SERVICE_STATUS status;
+  ULONGLONG deadline;
+  int asked = 0;
+  int running = 0;
+  unsigned long error;
+
+  *win32_code = 0;
+  *specific_code = 0;
+  *failed = NULL;
+  error = open_service(name, SERVICE_START | SERVICE_QUERY_STATUS, &manager,
+                       &service, failed);
+  deadline = GetTickCount64() + timeout_ms;
+  while (error == ERROR_SUCCESS && !running) {
+    if (!QueryServiceStatus(service, &status)) {
+      *failed = "QueryServiceStatus";
+      error = GetLastError();
+    } else if (status.dwCurrentState == SERVICE_RUNNING) {
+      running = 1;
+    } else if (status.dwCurrentState == SERVICE_STOPPED && asked) {
+      *win32_code = status.dwWin32ExitCode;
+      *specific_code = status.dwServiceSpecificExitCode;
+      error = ERROR_SERVICE_NOT_ACTIVE;
+    } else if (GetTickCount64() >= deadline) {
+      error = ERROR_TIMEOUT;
+    } else if (status.dwCurrentState == SERVICE_STOPPED) {
+      if (StartServiceW(service, 0, NULL)) {
+        asked = 1;
+      } else {
+        error = GetLastError();
+        if (error == ERROR_SERVICE_ALREADY_RUNNING) {
+          /* Something else started it since, or the process of the stopped
+           * service has yet to end: the status says which. */
+          error = ERROR_SUCCESS;
+          Sleep(RUN_POLL_MS);
+        } else {
+          *failed = "StartServiceW";
+        }
+      }
+    } else {
+      Sleep(RUN_POLL_MS);
     }
   }
   close_service(manager, service);

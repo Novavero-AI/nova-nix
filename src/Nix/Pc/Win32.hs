@@ -1,10 +1,12 @@
--- | The Windows calls that only @nova-nix pc@ makes: on the registry of the
--- user a process runs as, on the programs that run in the user's session, and
--- on what the process itself may do.
+-- | The Windows calls that @nova-nix pc@ makes: on the registry of the user a
+-- process runs as, on the programs that run in the user's session, and on what
+-- the process itself may do.  @nova-nix upgrade@ makes those on the registry
+-- too, for the list of installed apps, which is the machine's where an install
+-- is for every user.
 --
--- A key is named by its path below @HKEY_CURRENT_USER@, and each call opens it
--- and closes it.  A call that Windows refuses raises an 'IOError' with the
--- name of the call and Windows' own words.
+-- A key is named by its path below @HKEY_CURRENT_USER@, or below the t'Hive' a
+-- call is given, and each call opens it and closes it.  A call that Windows
+-- refuses raises an 'IOError' with the name of the call and Windows' own words.
 --
 -- Windows only: the module is built on Windows alone.
 module Nix.Pc.Win32
@@ -16,6 +18,11 @@ module Nix.Pc.Win32
     readValue,
     writeValue,
     removeValue,
+
+    -- * Any registry
+    Hive (..),
+    readValueIn,
+    writeValueIn,
 
     -- * The user's session
     tellSettingsChanged,
@@ -46,16 +53,34 @@ import System.Win32.Types (ErrCode, HANDLE, failIf_, failUnlessSuccess, failWith
 -- The user's registry
 -- ---------------------------------------------------------------------------
 
--- | @HKEY_CURRENT_USER@ (winreg.h), a handle that is always open.
+-- | A root that the path of a key begins below.
+data Hive
+  = -- | @HKEY_CURRENT_USER@, the settings of the user a process runs as.
+    UserHive
+  | -- | @HKEY_LOCAL_MACHINE@, the machine's, which administrators write.
+    MachineHive
+  deriving (Eq, Show)
+
+-- | The handle of a root (winreg.h), which is always open.
+hiveHandle :: Hive -> HANDLE
+hiveHandle UserHive = intPtrToPtr (-0x7FFFFFFF)
+hiveHandle MachineHive = intPtrToPtr (-0x7FFFFFFE)
+
+-- | @HKEY_CURRENT_USER@.
 currentUser :: HANDLE
-currentUser = intPtrToPtr (-0x7FFFFFFF)
+currentUser = hiveHandle UserHive
+
+-- | Run an action on a key of the user's registry, or answer that there is
+-- none.
+withKey :: REGSAM -> String -> (HANDLE -> IO a) -> IO (Maybe a)
+withKey = withKeyIn UserHive
 
 -- | Run an action on a key, or answer that there is none.
-withKey :: REGSAM -> String -> (HANDLE -> IO a) -> IO (Maybe a)
-withKey access path action = bracket open (traverse_ closeKey) (traverse action)
+withKeyIn :: Hive -> REGSAM -> String -> (HANDLE -> IO a) -> IO (Maybe a)
+withKeyIn hive access path action = bracket open (traverse_ closeKey) (traverse action)
   where
     open = withCWString path $ \cPath -> alloca $ \keyOut -> do
-      code <- c_RegOpenKeyExW currentUser cPath 0 access keyOut
+      code <- c_RegOpenKeyExW (hiveHandle hive) cPath 0 access keyOut
       if code == errorFileNotFound
         then pure Nothing
         else do
@@ -97,8 +122,12 @@ flushUserRegistry = do
 -- written as well, so that one the user may not write is refused before
 -- anything is changed.
 readValue :: String -> String -> IO (Maybe RegistryValue)
-readValue path name =
-  fmap join . withKey (kEY_QUERY_VALUE .|. kEY_SET_VALUE) path $ \key ->
+readValue = readValueIn UserHive
+
+-- | 'readValue' of a key below any root.
+readValueIn :: Hive -> String -> String -> IO (Maybe RegistryValue)
+readValueIn hive path name =
+  fmap join . withKeyIn hive (kEY_QUERY_VALUE .|. kEY_SET_VALUE) path $ \key ->
     withCWString name $ \cName -> alloca $ \typeOut -> alloca $ \sizeOut ->
       -- A value may grow after its size was asked for, and is then asked for
       -- again.
@@ -122,17 +151,21 @@ readValue path name =
 
 -- | Set the value of a name in a key that is there.
 writeValue :: String -> String -> RegistryValue -> IO ()
-writeValue path name (RegistryValue kind bytes) =
-  inKey path $ \key -> withCWString name $ \cName ->
+writeValue = writeValueIn UserHive
+
+-- | 'writeValue' in a key below any root.
+writeValueIn :: Hive -> String -> String -> RegistryValue -> IO ()
+writeValueIn hive path name (RegistryValue kind bytes) =
+  inKey hive path $ \key -> withCWString name $ \cName ->
     BS.useAsCStringLen bytes $ \(buffer, size) ->
       failUnlessSuccess "RegSetValueExW" (c_RegSetValueExW key cName 0 kind (castPtr buffer) (fromIntegral size))
 
 -- | Remove the value of a name from a key.
 removeValue :: String -> String -> IO ()
-removeValue path name = inKey path $ \key -> withCWString name (failUnlessSuccess "RegDeleteValueW" . c_RegDeleteValueW key)
+removeValue path name = inKey UserHive path $ \key -> withCWString name (failUnlessSuccess "RegDeleteValueW" . c_RegDeleteValueW key)
 
-inKey :: String -> (HANDLE -> IO ()) -> IO ()
-inKey path action = withKey kEY_SET_VALUE path action >>= maybe (failWith "RegOpenKeyExW" errorFileNotFound) pure
+inKey :: Hive -> String -> (HANDLE -> IO ()) -> IO ()
+inKey hive path action = withKeyIn hive kEY_SET_VALUE path action >>= maybe (failWith "RegOpenKeyExW" errorFileNotFound) pure
 
 -- | @ERROR_MORE_DATA@ (winerror.h).
 errorMoreData :: ErrCode
