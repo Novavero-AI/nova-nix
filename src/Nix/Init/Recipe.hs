@@ -117,19 +117,19 @@ data Recipe = Recipe
 maxRecipeNameLength :: Int
 maxRecipeNameLength = 100
 
--- | A text as part of a store path name: each character no store path name
--- holds becomes @-@, leading dots go, since a name may not be @.@ or @..@,
--- and the fallback stands for a text that leaves nothing.
+-- | A text as part of a store path name: the characters that no such name
+-- holds are a @-@ between those that one does, leading dots go, since a name
+-- may not be @.@ or @..@, and the fallback stands for a text that leaves
+-- nothing.
 storeName :: Text -> Text -> Text
 storeName fallback text
   | T.null kept = fallback
   | otherwise = kept
   where
-    kept = T.take maxRecipeNameLength (T.dropWhile (== '.') (T.map allowed text))
-    -- After a letter, so that a dot is judged as one inside a name.
-    allowed c
-      | validStorePathName (T.pack ['a', c]) = c
-      | otherwise = '-'
+    kept = T.take maxRecipeNameLength (T.dropWhile (== '.') (T.intercalate "-" (pieces (not . isAllowed) text)))
+    -- After a letter, so that a dot is judged as one inside a name.  Windows
+    -- has no question mark in the name of a file.
+    isAllowed c = validStorePathName (T.pack ['a', c]) && c /= '?'
 
 -- ---------------------------------------------------------------------------
 -- Text of a project

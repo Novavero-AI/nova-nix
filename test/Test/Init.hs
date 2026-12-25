@@ -201,7 +201,7 @@ testInitPure = do
          in named "my-folder.d 0.0.0" "[workspace]\nmembers = [\"a\"]\n"
               `andThen` named "my-folder.d 2.0.0" "[workspace]\nmembers = [\n  \"a\",\n]\n[workspace.package]\nversion = \"2.0.0\"\n",
       runTest "a name no store path holds is made one" $
-        assertFound "caf--x 1.0.0+b" "[package]\nname = \"caf\\u00e9 x\"\nversion = \"1.0.0+b\"\n",
+        assertFound "caf-x 1.0.0+b" "[package]\nname = \"caf\\u00e9 x\"\nversion = \"1.0.0+b\"\n",
       runTest "CRLF line endings, a byte order mark and comments on headers are read" $
         assertFound "hello 1.2.3" (T.replace "\n" "\r\n" manifest)
           `andThen` assertFound "hello 1.2.3" ("\xFEFF" <> manifest)
@@ -416,6 +416,11 @@ testInitPure = do
           QC.forAll genText $ \text ->
             let name = storeName "fallback" text
              in QC.counterexample (T.unpack name) (validStorePathName (name <> "-" <> name) && T.length name <= 100),
+      runTest "what no store name holds is one dash inside a name" $
+        allFailures
+          [ assertEqual text expected (storeName "fallback" text)
+          | (text, expected) <- [("..a \"b${c}", "a-b-c"), ("a--b", "a--b"), ("1.2+3?", "1.2+3"), ("?? ", "fallback"), ("..", "fallback")]
+          ],
       runTest "init takes a folder and --force, in either order" $
         allFailures
           [ assertEqual (T.pack (unwords args)) expected (Cli.optCommand <$> Cli.parseArgs args)
