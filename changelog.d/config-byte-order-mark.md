@@ -1,2 +1,0 @@
-- **On Windows a `nix.conf` may start with a UTF-8 byte order mark.** `Out-File -Encoding utf8` of Windows PowerShell 5.1 writes one, and some editors do. nova-nix took it for the start of the first setting's name and ignored that setting as unknown, or refused the file where a comment came first. On Linux and macOS the mark is read as upstream Nix reads it, as part of the name.
-- **Library API:** `Nix.Config.parseConfigLines` takes the `Host` whose rules it reads a source by.

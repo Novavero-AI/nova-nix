@@ -1,2 +1,0 @@
-- **`nova-nix init` says where the result of a build is.** Its last lines were the file that it wrote and the command that builds it. They now say too that the result is in `.\result` then, and to look for programs in `.\result\bin` where the project builds one.
-- **Library API:** `Nix.Init.Recipe.Recipe` has `recipeHasProgram`, `Nix.Init.Initialised` has `initialisedHasProgram`, and `Nix.Init.CMake.Package.Contents` has `contentsHasProgram`.

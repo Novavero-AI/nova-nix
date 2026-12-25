@@ -1,2 +1,0 @@
-- **`nova-nix init --nova-pkgs REV` pins nova-pkgs at that commit.** init always took the newest commit of the `nova-pkgs-unstable` branch, so two projects had the same package set only if their recipes were written on the same day. `REV` is a whole commit, so that the recipe works on another machine.
-- **Library API:** `Nix.Init.initProject` takes `InitOptions`, which has the `Overwrite` and a `SetCommit` that `setCommit` makes. `Nix.Init.GitRefs` has `isWholeCommit`.
