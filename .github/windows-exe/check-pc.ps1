@@ -12,13 +12,25 @@
   has to be as it was: the file with its times and its access list, and the
   Path with its bytes and its type.
 
+  Packages come next, small ones that are built here: the Path has to find the
+  program of the generation that is current, a collection has to leave the
+  packages of every generation, a package that cannot be had has to change
+  nothing, and once all is removed a collection has to delete them, but for
+  those of a generation that a rollback has brought back.
+
 .PARAMETER Exe
   The nova-nix to check.
+
+.PARAMETER Store
+  The folder of a store for the packages, which is not there yet.
 #>
 [CmdletBinding()]
 param(
   [Parameter(Mandatory)]
-  [string]$Exe
+  [string]$Exe,
+
+  [Parameter(Mandatory)]
+  [string]$Store
 )
 
 $ErrorActionPreference = 'Stop'
@@ -69,7 +81,7 @@ function Get-Settings {
 
 # Run a command and hold it to its exit code and to texts it has to print.
 function Assert-Pc([int]$ExitCode, [string[]]$Arguments, [string[]]$Says) {
-  $output = @(& $program pc @Arguments 2>&1 | ForEach-Object { "$_" }) -join "`n"
+  $output = @(& $program --store $Store pc @Arguments 2>&1 | ForEach-Object { "$_" }) -join "`n"
   Write-Host "> nova-nix pc $Arguments`n$output`n"
   if ($LASTEXITCODE -ne $ExitCode) { throw "nova-nix pc $Arguments exited $LASTEXITCODE, not $ExitCode" }
   foreach ($text in $Says) {
@@ -81,7 +93,50 @@ function Assert-Equal([string]$What, $Expected, $Actual) {
   if ($Expected -cne $Actual) { throw "${What}: expected`n$Expected`nfound`n$Actual" }
 }
 
-foreach ($path in $record, $ownPlan, $theirs, $newFolder, $key) {
+# Write a file of settings whose packages are this list.  A tool has one
+# program, which says which tool it is of.
+function Set-Packages([string]$Path, [string]$Packages) {
+  [IO.File]::WriteAllText($Path, @'
+let
+  package = name: command: derivation {
+    inherit name;
+    system = builtins.currentSystem;
+    builder = "cmd.exe";
+    args = [ "/c" command ];
+  };
+  tool = name: package "check-${name}" "mkdir %out%\\bin && echo @echo tool ${name}>%out%\\bin\\nova-nix-check.cmd";
+in
+{
+  form = "pc-1";
+  changes = map (package: {
+    kind = "package";
+    path = package.outPath;
+    inherit (package) drvPath;
+    output = package.outputName;
+  }) [ PACKAGES ];
+}
+'@.Replace('PACKAGES', $Packages))
+}
+
+# What a program that is started now finds as nova-nix-check, by what it says.
+function Get-Tool {
+  $own = $env:Path
+  $env:Path = 'Machine', 'User' | ForEach-Object { [Environment]::GetEnvironmentVariable('Path', $_) } | Join-String -Separator ';'
+  try {
+    if (Get-Command nova-nix-check -ErrorAction SilentlyContinue) { "$(& nova-nix-check)" } else { 'none' }
+  } finally {
+    $env:Path = $own
+  }
+}
+
+# The packages that a collection leaves in the store.
+function Get-CollectedStore {
+  & $program --store $Store store gc | Out-Host
+  if ($LASTEXITCODE -ne 0) { throw "nova-nix store gc exited $LASTEXITCODE" }
+  "$(Get-ChildItem -LiteralPath $Store -Directory -Filter '*-check-*' | ForEach-Object { $_.Name -replace '^[^-]*-' } | Sort-Object)"
+}
+
+foreach ($path in $record, $ownPlan, $theirs, $newFolder, $key, $Store) {
   if (Test-Path -LiteralPath $path) { throw "$path is there already" }
 }
 
@@ -154,6 +209,51 @@ try {
 
   Assert-Pc 0 @('remove') @('given back: 8 of 8 settings')
   Assert-Equal 'after the removal' $before (Get-Settings)
+
+  $packages = Join-Path $work 'packages.nix'
+  Set-Packages $packages '(tool "one")'
+  Assert-Pc 0 @('plan', $packages) @('package  check-one  added', 'the store lacks check-one', '1 change; nothing was changed')
+  Assert-Equal 'a package that a plan built' $false (Test-Path -Path (Join-Path $Store '*-check-one'))
+  Assert-Pc 0 @('switch', $packages) @('building what the store lacks: check-one', 'generation 3 is current')
+  Assert-Equal 'the first tool' 'tool one' (Get-Tool)
+  Assert-Pc 0 @('switch', $packages) @('nothing to change; generation 3 is current')
+
+  Set-Packages $packages '(tool "two")'
+  Assert-Pc 0 @('switch', $packages) @('package  check-two  added', 'package  check-one  taken out', 'generation 4 is current')
+  Assert-Equal 'the second tool' 'tool two' (Get-Tool)
+  Assert-Equal 'what the generations keep' 'check-one check-two' (Get-CollectedStore)
+  Assert-Pc 0 @('rollback') @('generation 3 is current')
+  Assert-Equal 'the tool after a rollback' 'tool one' (Get-Tool)
+
+  $current = Get-Settings
+  foreach ($refused in @(
+      @('(tool "three") (package "check-broken" "exit 1")', 'check-broken'),
+      @('(tool "three") (package "check-empty" "mkdir %out%")', 'check-empty has no program'),
+      @('(tool "one") (tool "two")', 'both have the program nova-nix-check.cmd')
+    )) {
+    Set-Packages $packages $refused[0]
+    Assert-Pc 1 @('switch', $packages) @('nothing was changed', $refused[1])
+    Assert-Equal 'after a switch that is refused' $current (Get-Settings)
+    Assert-Equal 'the tool after a switch that is refused' 'tool one' (Get-Tool)
+  }
+  # The packages of the last one are both in the store, so the plan knows.
+  Assert-Pc 0 @('plan', $packages) @('a switch is refused because of:', 'both have the program nova-nix-check.cmd')
+  Assert-Equal 'what is kept after them' 'check-one check-two' (Get-CollectedStore)
+
+  Assert-Pc 0 @('remove') @('package  check-one  taken out', 'given back: 1 of 1 settings')
+  Assert-Equal 'after the packages are removed' $before (Get-Settings)
+
+  Assert-Pc 0 @('rollback', '--to', '3') @('package  check-one  added', 'generation 3 is current')
+  Assert-Equal 'what a rollback after a removal keeps' 'check-one' (Get-CollectedStore)
+  Assert-Equal 'the tool after a rollback after a removal' 'tool one' (Get-Tool)
+  Assert-Pc 0 @('remove') @('given back: 1 of 1 settings')
+  Assert-Equal 'what is kept in the end' '' (Get-CollectedStore)
+  Assert-Pc 1 @('rollback', '--to', '3') @('nothing was changed', 'no longer has the derivation that builds check-one')
+  Assert-Equal 'after a rollback to a package that is gone' $before (Get-Settings)
 } finally {
-  Remove-Item -LiteralPath $work, $record, $theirs -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $work, $record, $theirs, $Store -Recurse -Force -ErrorAction SilentlyContinue
 }
+
+# Explicit, so that the status of the last command, which is refused as it
+# should be, is not the script's.
+exit 0
