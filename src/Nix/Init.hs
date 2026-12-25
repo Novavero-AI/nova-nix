@@ -265,6 +265,8 @@ data Initialised = Initialised
     initialisedFound :: !Text,
     -- | What the user is to know of the recipe, a message each.
     initialisedNotes :: ![Text],
+    -- | Whether what the recipe builds has a program to run.
+    initialisedHasProgram :: !Bool,
     -- | The file it wrote.
     initialisedFile :: !FilePath,
     -- | What the file pins.
@@ -273,14 +275,15 @@ data Initialised = Initialised
   deriving (Eq, Show)
 
 -- | What is said of a recipe written for the folder the command named, on
--- a host: what was found, the notes on the recipe, the file and its pin, and
--- the command that builds it.
+-- a host: what was found, the notes on the recipe, the file and its pin, the
+-- command that builds it, and where on Windows the result is then.
 initialisedLines :: Host -> FilePath -> Initialised -> [Text]
 initialisedLines host folder done =
   ["found " <> initialisedFound done]
     <> map ("note: " <>) (initialisedNotes done)
     <> [ "wrote " <> T.pack (initialisedFile done) <> ", which pins " <> pinUrl (initialisedPin done),
-         next
+         next,
+         "then the result is in .\\result" <> if initialisedHasProgram done then "; look for its programs in .\\result\\bin" else ""
        ]
   where
     next = case host of
@@ -356,4 +359,4 @@ initProject evaluate host logger policy repository options folder = do
         Just message -> pure (Left message)
         Nothing -> do
           writeCacheFile target (TE.encodeUtf8 (renderDefaultNix pin recipe))
-          pure (Right (Initialised (recipeFound recipe) (recipeNotes recipe) target pin))
+          pure (Right (Initialised (recipeFound recipe) (recipeNotes recipe) (recipeHasProgram recipe) target pin))

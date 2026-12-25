@@ -448,28 +448,28 @@ testInitPure = do
               ]
           ],
       runTest "off Windows the next step is said to be on Windows, of no path of this system" $
-        let done = Initialised "a Rust project, hello 1.2.3" [] "default.nix" pin
-         in assertEqual "Windows" "next: nova-nix build ." (lastLine (initialisedLines WindowsHost "." done))
-              `andThen` assertEqual "elsewhere" "the package set builds for Windows only; next, on Windows, in a copy of this folder: nova-nix build ." (lastLine (initialisedLines PosixHost "/home/a b" done)),
+        assertEqual "Windows" "next: nova-nix build ." (next WindowsHost ".")
+          `andThen` assertEqual "elsewhere" "the package set builds for Windows only; next, on Windows, in a copy of this folder: nova-nix build ." (next PosixHost "/home/a b"),
       runTest "a folder a shell would read as more than a path is quoted" $
-        let done = Initialised "a Rust project, hello 1.2.3" [] "default.nix" pin
-            next folder = lastLine (initialisedLines WindowsHost folder done)
-         in allFailures
-              [ assertEqual "space" "next: nova-nix build \"a b\"" (next "a b"),
-                assertEqual "ampersand" "next: nova-nix build \"C:\\x\\R&D\"" (next "C:\\x\\R&D"),
-                assertEqual "plain" "next: nova-nix build ..\\my-program" (next "..\\my-program")
-              ],
+        allFailures
+          [ assertEqual "space" "next: nova-nix build \"a b\"" (next WindowsHost "a b"),
+            assertEqual "ampersand" "next: nova-nix build \"C:\\x\\R&D\"" (next WindowsHost "C:\\x\\R&D"),
+            assertEqual "plain" "next: nova-nix build ..\\my-program" (next WindowsHost "..\\my-program")
+          ],
       runTest "a folder on a network share is told from one on a drive" $
         assertEqual "share, drive" (True, False) (onNetworkShare "\\\\server\\share\\app", onNetworkShare "C:\\share\\app"),
       runTest "the notes on a recipe are said before the file is" $
         assertEqual
           "lines"
-          ["found a CMake project, app", "note: one", "note: two", "wrote default.nix, which pins " <> pinUrl pin, "next: nova-nix build ."]
-          (initialisedLines WindowsHost "." (Initialised "a CMake project, app" ["one", "two"] "default.nix" pin))
+          ["found a CMake project, app", "note: one", "note: two", "wrote default.nix, which pins " <> pinUrl pin, "next: nova-nix build .", "then the result is in .\\result"]
+          (initialisedLines WindowsHost "." (Initialised "a CMake project, app" ["one", "two"] False "default.nix" pin)),
+      runTest "programs are looked for only where there are some" $
+        assertEqual "last" ["then the result is in .\\result; look for its programs in .\\result\\bin"] (drop 3 (initialisedLines WindowsHost "." rust))
     ]
   where
     withoutFile input path = input {projectFiles = Map.delete path (projectFiles input)}
-    lastLine = foldl (\_ line -> line) ""
+    rust = Initialised "a Rust project, hello 1.2.3" [] True "default.nix" pin
+    next host folder = T.concat (take 1 (drop 2 (initialisedLines host folder rust)))
     genRef = T.pack <$> QC.listOf1 (QC.elements "az09/._-\233\x1F600")
     -- Weighted to what a Nix literal reads as other than itself.  A Nix
     -- string holds no NUL.

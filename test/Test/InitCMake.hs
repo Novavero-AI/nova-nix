@@ -526,7 +526,7 @@ testInitCMake = do
       runTest "a program with no install rule is copied, from the project's folder without what is not source" $
         assertEqual
           "recipe"
-          ( Right . Recipe "a CMake project, app 1.2" [noRules] $
+          ( Right . Recipe "a CMake project, app 1.2" [noRules] True $
               [ "pkgs.stdenv.mkDerivation {",
                 "  pname = \"app\";",
                 "  version = \"1.2\";",
@@ -833,6 +833,19 @@ testInitCMake = do
             note = "no install rule takes these libraries of the project, so the package has nothing to link with them: voice.a"
          in assertEqual "left" (Right [note, noRules]) (recipeNotes <$> answer (calling [offer "voice.a", call "add_library" ["internal", "ALIAS", "internal.a"]]) {factsOutcome = Configured build})
               `andThen` assertEqual "installed" (Right []) (recipeNotes <$> answer (calling [offer "voice.a"]) {factsOutcome = Configured (installing ["voice.a", "app.exe"] build)}),
+      runTest "a recipe says whether its package has a program" $
+        let library = targetOf DynamicLibrary "x.dll"
+            hasProgram build = recipeHasProgram <$> answer made {factsOutcome = Configured build}
+         in allFailures
+              [ assertEqual label (Right expected) (hasProgram build)
+              | (label, expected, build) <-
+                  [ ("copied", True, building [app, library]),
+                    ("installed", True, installing ["app.exe"] (building [app])),
+                    ("a library alone", False, building [library]),
+                    ("an example left out", False, installing ["x.dll"] (building [app, library])),
+                    ("a rule that stops", True, (installing ["."] (building [app])) {buildStopped = Just "no\n"})
+                  ]
+              ],
       runTest "a project with nothing to package is refused, with the rule that its library needs" $
         let nothing targets = answer made {factsOutcome = Configured (building targets)}
             message = "the project builds no program and no DLL and installs no file, so its package would be empty"

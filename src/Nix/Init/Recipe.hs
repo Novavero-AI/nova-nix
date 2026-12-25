@@ -183,6 +183,8 @@ data Recipe = Recipe
     recipeFound :: !Text,
     -- | What the user is to know of the recipe, a message each.
     recipeNotes :: ![Text],
+    -- | Whether what it builds has a program to run.
+    recipeHasProgram :: !Bool,
     -- | The lines of the Nix expression that builds it, in which @pkgs@ is
     -- the package set.
     recipeExpression :: ![Text]
