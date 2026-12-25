@@ -1,6 +1,6 @@
 -- | @nova-nix init@ for a CMake project: what it reads of the package set's
--- look at one, the names of the set's libraries, and what the project
--- downloads.
+-- look at one, the names of the set's libraries, what the project downloads,
+-- and the recipe that it writes from the looks, or why there is none.
 module Test.InitCMake
   ( testInitCMake,
   )
@@ -20,11 +20,12 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Eval.DirEntry (NodeKind (..))
+import Nix.Init.CMake (cmakeRecipe)
 import Nix.Init.CMake.Download
 import Nix.Init.CMake.Facts
 import Nix.Init.Library
 import Nix.Init.Recipe
-import Nix.Json (Json (..))
+import Nix.Json (Json (..), renderJson)
 import Test.Harness
 import Test.Init (folderOfFiles, listingOf)
 import qualified Test.QuickCheck as QC
@@ -93,7 +94,7 @@ facts =
 libraryKinds :: Map Text Json
 libraryKinds =
   Map.fromList
-    [ ("cmake", object [("ZLIB", JsonString "zlib"), ("Threads", JsonNull), ("sdl2", JsonString "lower"), ("SDL2", JsonString "upper")]),
+    [ ("cmake", object [("ZLIB", JsonString "zlib"), ("Threads", JsonNull), ("PkgConfig", JsonString "pkg-config"), ("sdl2", JsonString "lower"), ("SDL2", JsonString "upper")]),
       ("pkg-config", object [("sdl2", JsonString "SDL2")]),
       ("link", object [("z", JsonString "zlib"), ("m", JsonNull)])
     ]
@@ -164,6 +165,163 @@ pinned = runIdentity . runExceptT . pinContent sources "x"
 -- | The download of a file from the archive to this path.
 pinnedFile :: Text -> [Text] -> Either Text (Either Text Download)
 pinnedFile path = runIdentity . runExceptT . pinFile sources archive path
+
+-- ---------------------------------------------------------------------------
+-- Made-up projects
+-- ---------------------------------------------------------------------------
+
+-- | The files of a look that says these facts.
+filesOf :: Facts -> Map Text Text
+filesOf project =
+  Map.fromList $
+    [ ("trace", T.unlines (map (written . callJson) (factsCalls project))),
+      ("fetched", T.unlines (factsFetched project)),
+      ("not-found", T.intercalate ";" (Set.toList (factsNotFound project))),
+      ("cache", T.unlines [name <> ":STRING=" <> value | (name, value) <- Map.toList (factsCache project)])
+    ]
+      <> case factsOutcome project of
+        Stopped message -> [("status", "1\n"), ("errors", message)]
+        Configured build ->
+          [ ("status", "0\n"),
+            ("codemodel.json", written (object [("configurations", JsonArray [modelJson build])])),
+            ("built", T.unlines (Set.toList (buildFiles build))),
+            ("installed", T.unlines (Set.toList (buildInstalled build))),
+            ("stopped", fromMaybe "" (buildStopped build)),
+            ("unlinked", T.unlines (Set.toList (buildUnlinked build)))
+          ]
+            <> [("reply/" <> targetId one, written (targetJson one)) | one <- buildTargets build]
+            <> [("reply/folder " <> name, written (object [("installers", JsonArray [ruleJson rule | rule <- buildRules build, ownerName (ruleOwner rule) == name])])) | name <- projectNames]
+  where
+    written = TE.decodeUtf8 . renderJson
+    callJson one =
+      object
+        [ ("cmd", JsonString (callCommand one)),
+          ("file", JsonString (callFile one)),
+          ("line", JsonInt (callLine one)),
+          ("args", JsonArray (map JsonString (callArguments one)))
+        ]
+    modelJson build =
+      object
+        [ ("projects", JsonArray [object [("name", JsonString name)] | name <- projectNames]),
+          ("directories", JsonArray [object [("projectIndex", JsonInt index), ("jsonFile", JsonString ("folder " <> name))] | (index, name) <- zip [0 ..] projectNames]),
+          ("targets", JsonArray [object [("projectIndex", JsonInt (if targetOwner one == RootProject then 0 else 1)), ("jsonFile", JsonString (targetId one))] | one <- buildTargets build])
+        ]
+    projectNames = ["app", "brought"]
+    ownerName owner = case owner of
+      RootProject -> "app"
+      InnerProject name -> name
+    ruleJson rule = object [("type", JsonString (if ruleKind rule == ExportRule then "export" else "target"))]
+    targetJson one =
+      object $
+        [ ("id", JsonString (targetId one)),
+          ("name", JsonString (targetName one)),
+          ("type", JsonString (typeOf (targetKind one))),
+          ("artifacts", JsonArray [object [("path", JsonString path)] | path <- targetArtifacts one]),
+          ("dependencies", JsonArray [object [("id", JsonString needed)] | needed <- targetNeeds one]),
+          ("link", object [("commandFragments", JsonArray [object [("fragment", JsonString link)] | link <- targetLinks one])])
+        ]
+          <> [("nameOnDisk", JsonString name) | Just name <- [targetFileName one]]
+    typeOf kind = case kind of
+      Program -> "EXECUTABLE"
+      DynamicLibrary -> "SHARED_LIBRARY"
+      StaticLibrary -> "STATIC_LIBRARY"
+      OtherTarget -> "UTILITY"
+
+-- | A project that CMake configures, with a program and no install rule.
+made :: Facts
+made = Facts [] [] Set.empty (Map.fromList [("CMAKE_PROJECT_NAME", "app"), ("CMAKE_PROJECT_VERSION", "1.2")]) (Configured (building [app]))
+
+-- | A project with these calls.
+calling :: [Call] -> Facts
+calling calls = made {factsCalls = calls}
+
+-- | The same where CMake stops with this message.
+stopping :: Text -> Facts -> Facts
+stopping message project = project {factsOutcome = Stopped message}
+
+-- | A build of these targets, which has no install rule.
+building :: [Target] -> Build
+building targets = Build targets [] (Set.fromList (concatMap targetArtifacts targets)) Set.empty Nothing Set.empty
+
+-- | One whose rules install these files.
+installing :: [Text] -> Build -> Build
+installing files build = build {buildRules = [Rule RootProject OtherRule | _ <- files], buildInstalled = Set.fromList files}
+
+app :: Target
+app = targetOf Program "app.exe"
+
+-- | A target of the root project that makes a file.
+targetOf :: TargetKind -> Text -> Target
+targetOf kind path = Target path name kind RootProject (Just name) [path] [] []
+  where
+    name = T.takeWhileEnd (/= '/') path
+
+-- | The same of the project that the root brings along.
+inner :: Target -> Target
+inner one = one {targetOwner = InnerProject "brought"}
+
+call :: Text -> [Text] -> Call
+call command = Call command "CMakeLists.txt" 7
+
+declare :: Text -> [Text] -> Call
+declare name = call "fetchcontent_declare" . (name :)
+
+-- | A call that downloads the archive to this path.
+fetchTo :: Text -> [Text] -> Call
+fetchTo path = call "file" . (["DOWNLOAD", archive, path] <>)
+
+-- | The answer to a project in a folder that holds these files, whose look
+-- says this where its recipe has these lines.
+answerIn :: Text -> [(FilePath, ByteString)] -> ([Text] -> Facts) -> Either Text Recipe
+answerIn name files project = runIdentity (cmakeRecipe (folderOfFiles name (Map.fromList files)) (Looks servers (lookAt project)))
+
+-- | A look at this project, by the lines of its recipe.
+lookAt :: (Applicative m) => ([Text] -> Facts) -> [Text] -> m (Either Text Json)
+lookAt project recipe = pure (Right (object [("names", JsonObject libraryKinds), ("files", JsonObject (JsonString <$> filesOf (project recipe)))]))
+
+answerTo :: ([Text] -> Facts) -> Either Text Recipe
+answerTo = answerIn "folder" [("held/README", held)]
+
+-- | The answer to a project whose looks all say the same.
+answer :: Facts -> Either Text Recipe
+answer = answerTo . const
+
+-- | A project that stops without these contents, by the lines of a recipe.
+fetching :: ([Text] -> [Call]) -> [Text] -> [Text] -> Facts
+fetching calls contents recipe
+  | null gone = calling (calls recipe)
+  | otherwise = (stopping "no\n" (calling (calls recipe))) {factsFetched = gone}
+  where
+    gone = filter (not . has recipe) contents
+
+-- | Whether the recipe of these lines downloads a content.
+has :: [Text] -> Text -> Bool
+has recipe content = any (("/_deps/" <> content <> "-src") `T.isSuffixOf`) recipe
+
+-- | The lines of a recipe after its source, without the indentation.
+attributesOf :: Recipe -> [Text]
+attributesOf = map (T.drop 2) . takeWhile (/= "}") . drop 1 . dropWhile (/= "  };") . dropWhile (/= "  src = builtins.path {") . recipeExpression
+
+tools :: Text
+tools = "nativeBuildInputs = [ pkgs.cmake pkgs.ninja ];"
+
+-- | The lines that copy these files, where no rule installs any, and where
+-- one does.
+installPhase, postInstall :: [Text] -> [Text]
+installPhase files = ["installPhase = ''", "  runHook preInstall"] <> copies files <> ["  runHook postInstall", "'';"]
+postInstall files = ["postInstall = ''"] <> copies files <> ["'';"]
+
+copies :: [Text] -> [Text]
+copies files = "  mkdir -p \"$out/bin\"" : ["  cp " <> one <> " \"$out/bin\"" | one <- files]
+
+noRules, downloading, unhashed :: Text
+noRules = "no install rule of the project's own puts a file in the package, so it holds the programs and DLLs alone, and no file that they read when they run"
+downloading = "the project downloads these when it is configured or built, which nova-nix init does not pin: "
+unhashed = "the project gives no hash of these downloads, and the recipe has them as they are today: "
+
+-- | What is said of a project that stops with this message.
+after :: Text -> Text
+after message = "the project does not build:\n\n" <> message
 
 testInitCMake :: IO [Bool]
 testInitCMake = do
@@ -359,6 +517,297 @@ testInitCMake = do
               (toList (letLines (downloadBindings downloads <> downloadCopies "build" downloads) [])),
       runTest "a project that downloads nothing has no such attribute" $
         assertEqual "attributes" [] (downloadBindings [] <> downloadCopies "build" []),
+      runTest "a look that is made from facts has them" $
+        assertEqual "facts" (Right facts) (readFacts (filesOf facts)),
+      runTest "a program with no install rule is copied, from the project's folder without what is not source" $
+        assertEqual
+          "recipe"
+          ( Right . Recipe "a CMake project, app 1.2" [noRules] $
+              [ "pkgs.stdenv.mkDerivation {",
+                "  pname = \"app\";",
+                "  version = \"1.2\";",
+                "  src = builtins.path {",
+                "    name = \"source\";",
+                "    path = ./.;",
+                "    # Without git's files, a recipe beside a CMakeLists.txt, as this one is,",
+                "    # the link to an earlier result and any build folder, which is one that",
+                "    # holds a CMakeCache.txt.",
+                "    filter =",
+                "      path: type:",
+                "      !(builtins.elem (baseNameOf path) [ \".git\" \"CMakeCache.txt\" ])",
+                "      && !(baseNameOf path == \"default.nix\" && builtins.pathExists (dirOf path + \"/CMakeLists.txt\"))",
+                "      && !(type == \"symlink\" && baseNameOf path == \"result\")",
+                "      && !(builtins.pathExists (path + \"/CMakeCache.txt\"));",
+                "  };",
+                "  nativeBuildInputs = [ pkgs.cmake pkgs.ninja ];",
+                "  installPhase = ''",
+                "    runHook preInstall",
+                "    mkdir -p \"$out/bin\"",
+                "    cp app.exe \"$out/bin\"",
+                "    runHook postInstall",
+                "  '';",
+                "}"
+              ]
+          )
+          (answer made),
+      runTest "a look is the package set's, of a recipe with neither a name nor phases of the project" $
+        let expression = either T.lines (const []) (runIdentity (cmakeRecipe (folderOfFiles "folder" Map.empty) (Looks servers (pure . Left . T.unlines))))
+         in assertEqual "start" ["import (nova-pkgs + \"/init/cmake-look.nix\") {", "  version = 1;", "  recipe = pkgs.stdenv.mkDerivation {", "    name = \"cmake-look\";", "    src = builtins.path {", "      name = \"source\";", "      path = project;"] (take 7 expression)
+              `andThen` assertEqual "end" ["    };", "    " <> tools, "  };", "}"] (drop (length expression - 4) expression),
+      runTest "an answer of the package set that is a refusal or has another form is refused" $
+        allFailures
+          [ assertEqual (bytesText (renderJson said)) (Left expected) (runIdentity (cmakeRecipe (folderOfFiles "folder" Map.empty) (Looks servers (const (pure (Right said))))))
+          | (said, expected) <-
+              [ (object [("refusal", JsonString "nova-nix 1.0 is needed")], "nova-nix 1.0 is needed"),
+                (object [("files", object [])], "the package set answers in a form this nova-nix does not read, so it is for another version of nova-nix"),
+                (object [("names", JsonObject libraryKinds), ("files", object [])], "the package set's look at the project has no file status")
+              ]
+          ],
+      runTest "the packages of what is asked for are inputs of the next look, and of the recipe" $
+        let project recipe
+              | "    buildInputs = [ pkgs.upper pkgs.zlib ];" `elem` recipe = calling [call "find_package" ["Threads"]]
+              | "    buildInputs = [ pkgs.zlib ];" `elem` recipe = calling [call "find_package" ["SDL2"]]
+              | otherwise = calling [call "find_package" ["PkgConfig", "REQUIRED"], call "find_package" ["zlib"]]
+         in assertEqual "attributes" (Right (["nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];", "buildInputs = [ pkgs.upper pkgs.zlib ];"] <> installPhase ["app.exe"])) (attributesOf <$> answerTo project),
+      runTest "each way to ask for a library is read" $
+        allFailures
+          [ assertEqual (T.pack (show asked)) (Right (expected <> installPhase ["app.exe"])) (attributesOf <$> answer (calling asked))
+          | (asked, expected) <-
+              [ ([call "pkg_check_modules" ["NONE"]], ["nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];"]),
+                ([call "pkg_check_modules" ["SDL", "QUIET", "sdl2>=2.0", "none"]], ["nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];", "buildInputs = [ pkgs.SDL2 ];"]),
+                ([call "pkg_search_module" ["SDL", "sdl3", "sdl2"]], ["nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];", "buildInputs = [ pkgs.SDL2 ];"]),
+                ([call "find_library" ["Z", "NAMES", "zlib", "z", "HINTS", "C:/z"]], [tools, "buildInputs = [ pkgs.zlib ];"]),
+                ([call "find_package" [""], call "find_library" ["Z", "NAMES", ""], call "find_package" []], [tools])
+              ]
+          ],
+      runTest "a project for a CMake too old gets the flag that CMake names" $
+        let flag = "cmakeFlags = [ \"-DCMAKE_POLICY_VERSION_MINIMUM=3.5\" ];"
+            project recipe = if ("    " <> flag) `elem` recipe then made else stopping "CMake Error\n  Or, add -DCMAKE_POLICY_VERSION_MINIMUM=3.5 to try\n" made
+         in assertEqual "attributes" (Right ([tools, flag] <> installPhase ["app.exe"])) (attributesOf <$> answerTo project),
+      runTest "what the set lacks is named where CMake stops for it, and noted where it goes on" $
+        let asked =
+              [ call "find_package" ["Doxygen"],
+                call "find_package" ["SDL3", "REQUIRED"],
+                (call "find_library" ["SDL3_LIBRARY", "sdl3"]) {callFile = "FindSDL3.cmake"},
+                call "find_library" ["PIXMAN", "pixman-1"],
+                call "pkg_check_modules" ["GTK", "gtk+-3.0 >= 3.2"],
+                call "find_library" ["MATH", "m"],
+                call "find_package" ["ZLIB", "99"],
+                call "find_program" ["GLSLC", "NAMES", "glslc"],
+                call "check_include_files" ["stdio.h", "zlib.h", "HAVE_Z"],
+                call "check_include_file" ["poll.h", "HAVE_POLL"]
+              ]
+            refusedWith message = answer (stopping message (calling asked))
+            sdl = "CMake Error: no file \"SDL3Config.cmake\" provided by \"SDL3\", no SDL3_LIBRARY\n"
+            gtk = "CMake Error: PIXMAN is NOTFOUND, and I'm without 'gtk+-3.0'\n"
+         in assertEqual "SDL3" (Left ("nova-pkgs does not have what the project needs: SDL3 (CMakeLists.txt:7)\n" <> after sdl)) (refusedWith sdl)
+              `andThen` assertEqual "GTK" (Left ("nova-pkgs does not have what the project needs: pixman-1 (CMakeLists.txt:7), gtk+-3.0 (CMakeLists.txt:7)\n" <> after gtk)) (refusedWith gtk)
+              `andThen` assertEqual
+                "notes"
+                (Right ["CMake does not find these, and configures the project without them: Doxygen, pixman-1, gtk+-3.0, ZLIB, glslc, HAVE_Z, poll.h", noRules])
+                ( recipeNotes
+                    <$> answer
+                      (calling asked)
+                        { factsNotFound = Set.fromList ["Other", "Doxygen", "ZLIB"],
+                          factsCache = Map.fromList [("CMAKE_PROJECT_NAME", "app"), ("PIXMAN", "PIXMAN-NOTFOUND"), ("GTK_FOUND", ""), ("GLSLC", "GLSLC-NOTFOUND"), ("HAVE_Z", ""), ("HAVE_POLL", "")]
+                        }
+                ),
+      runTest "a part that is missing of a package that the set has is named" $
+        let message = "CMake Error at Find.cmake:227 (message):\n  Could NOT find SDL2 (missing: glslc\n  spirv) (found version \"2.0\")\nCall Stack (most recent call first):\n  CMakeLists.txt:7 (find_package)\n\n"
+         in assertEqual
+              "refusal"
+              (Left ("nova-pkgs does not have what the project needs: glslc spirv of SDL2 (CMakeLists.txt:7)\n" <> after message))
+              (answer (stopping message (calling [call "find_package" ["SDL2"], (call "find_package" ["SDL2"]) {callLine = 70}, call "find_package" ["ZLIB"]]))),
+      runTest "a library of a link line that the linker does not find is a package's, or lacking" $
+        let linking links files missing = made {factsOutcome = Configured (building [app {targetLinks = links}]) {buildFiles = Set.fromList files, buildUnlinked = Set.fromList missing}}
+         in assertEqual "package" (Right ([tools, "buildInputs = [ pkgs.zlib ];"] <> installPhase ["app.exe"])) (attributesOf <$> answer (linking ["a/libx.a -lz -lgdi32"] ["app.exe"] ["z"]))
+              `andThen` assertEqual "lacking" (Left "nova-pkgs does not have what the project needs: raylib (linked by app.exe)") (answer (linking ["-lz -lraylib -lown"] ["app.exe", "own/libown.a"] ["z", "raylib", "own"])),
+      runTest "what a project downloads and the recipe cannot have is named" $
+        let external = call "externalproject_add" ["sdl", "URL", "https://example.invalid/sdl.zip"]
+            file = call "file" ["DOWNLOAD", "https://example.invalid/CPM.cmake", "CPM.cmake"]
+            withSteps build = build {buildFiles = Set.fromList ["app.exe", "sdl-prefix/src/sdl-stamp/sdl-download", "own-prefix/src/own-stamp/own-download"]}
+            cpm = "https://example.invalid/CPM.cmake (its path does not start with CMAKE_BINARY_DIR)"
+         in assertEqual
+              "stops"
+              (Left (downloading <> "raylib (it has no declaration to read), sdl (ExternalProject_Add downloads it during the build), " <> cpm <> "\n" <> after "CMake Error: no raylib\n"))
+              (answer (stopping "CMake Error: no raylib\n" (calling [external, file, (call "find_package" ["raylib", "QUIET"]) {callFile = "FetchContent.cmake"}])) {factsFetched = ["raylib", "raylib"]})
+              `andThen` assertEqual
+                "builds"
+                (Left (downloading <> "sdl (ExternalProject_Add downloads it during the build), lua (FetchContent_Populate with a source downloads it each time)"))
+                (answer (calling [external, file, call "fetchcontent_populate" ["lua", "URL", "https://example.invalid/lua.zip"]]) {factsOutcome = Configured (withSteps (building [app {targetLinks = ["-lSDL3"]}])) {buildUnlinked = Set.singleton "SDL3"}})
+              `andThen` assertEqual
+                "noted"
+                (Right [noRules, "the project downloads these when it is configured, which the recipe does not pin: " <> cpm])
+                (recipeNotes <$> answer (calling [file, call "externalproject_add" ["own", "SOURCE_DIR", "own"]]) {factsOutcome = Configured (withSteps (building [app]))}),
+      runTest "a content that FetchContent would download is in the next look and the recipe" $
+        let calls = [declare "Ray" ["GIT_REPOSITORY", repository, "GIT_TAG", "next"], declare "ray" ["URL", "https://example.invalid/other.zip"], declare "lua" ["URL", archive]]
+            found = answerTo (fetching (const calls) ["ray", "lua"])
+         in assertEqual "bindings" (Right ["  downloads = {", "    lua-src = pkgs.fetchurl {", "    ray-src = builtins.fetchGit {"]) (filter ("{" `T.isSuffixOf`) . takeWhile (/= "in") . recipeExpression <$> found)
+              `andThen` assertEqual "flag" (Right [tools, "cmakeFlags = [ \"-DFETCHCONTENT_FULLY_DISCONNECTED=ON\" ];", "# CMake looks here first.  They are copies, which the build may write to."]) (take 3 . attributesOf <$> found)
+              `andThen` assertEqual "notes" (Right [noRules, "the project takes the newest commit of these branches, and the recipe that of today: ray (next)", unhashed <> "lua"]) (recipeNotes <$> found),
+      runTest "a server is asked once for each call, however many looks have it" $
+        let asking ask url = ([url], runIdentity (ask servers url))
+            project = fetching (const [declare "x" ["GIT_REPOSITORY", repository, "GIT_TAG", "next"], declare "y" ["URL", archive]]) ["x", "y"]
+         in assertEqual
+              "asked"
+              [repository <> "/info/refs?service=git-upload-pack", archive]
+              (fst (cmakeRecipe (folderOfFiles "folder" Map.empty) (Looks (Servers (asking serversFetch) (asking serversHashes)) (lookAt project)))),
+      runTest "a content that CMake does not look for in the build folder, or of another name, is refused" $
+        assertEqual "elsewhere" (Left (downloading <> "x (the project does not look for it in build/_deps)\n" <> after "no\n")) (answer (stopping "no\n" (calling [declare "x" ["URL", archive]])) {factsFetched = ["x"]})
+          `andThen` assertEqual "a name" (Left (downloading <> "$(x) (it has no declaration to read)\n" <> after "no\n")) (answerTo (fetching (const [declare "$(x)" ["URL", archive]]) ["$(x)"])),
+      runTest "a server that does not answer refuses the recipe" $
+        assertEqual "refusal" (Left "https://example.invalid/gone does not answer") (answerTo (fetching (const [declare "x" ["URL", "https://example.invalid/gone"]]) ["x"])),
+      runTest "the first declaration of a content may be in another content, which only a later look has" $
+        let ofTag tag = declare "x" ["GIT_REPOSITORY", repository, "GIT_TAG", tag]
+            nested earlier = answerTo (fetching (\recipe -> [declare "other" ["URL", archive]] <> [earlier | has recipe "other"] <> [ofTag "v3"]) ["other", "x"])
+         in assertEqual "tag" (Right ["      rev = \"" <> commitOf '7' <> "\"; # \"noted\""]) (filter ("rev = " `T.isInfixOf`) . recipeExpression <$> nested (ofTag "noted"))
+              `andThen` assertEqual "refusal" (Left (downloading <> "x (it uses PATCH_COMMAND)")) (nested (declare "x" ["URL", archive, "PATCH_COMMAND", "git", "apply"])),
+      runTest "a content that CMake finds as a package of the set is no download" $
+        let project name isFound recipe
+              | isFound && any ("buildInputs" `T.isInfixOf`) recipe = calling calls
+              | has recipe (T.toLower name) = (calling calls) {factsNotFound = Set.singleton name}
+              | otherwise = (stopping "no\n" (calling calls)) {factsFetched = [name]}
+              where
+                calls = [declare name ["URL", archive, "FIND_PACKAGE_ARGS"], (call "find_package" [name, "QUIET"]) {callFile = "FetchContent.cmake"}]
+         in allFailures
+              [ assertEqual (name <> T.pack (show isFound)) (Right expected) (recipeNotes <$> answerTo (project name isFound))
+              | (name, isFound, expected) <- [("ZLIB", True, [noRules]), ("ZLIB", False, [noRules, unhashed <> "zlib"]), ("Threads", False, [noRules, unhashed <> "threads"])]
+              ],
+      runTest "a content that is not there yet is no library that the linker lacks" $
+        let calls = [declare "z" ["URL", archive]]
+            project recipe
+              | has recipe "z" = calling calls
+              | otherwise = (calling calls) {factsFetched = ["z"], factsOutcome = Configured (building [app {targetLinks = ["-lz"]}]) {buildUnlinked = Set.singleton "z"}}
+         in assertEqual "inputs" (Right []) (filter ("buildInputs" `T.isPrefixOf`) . attributesOf <$> answerTo project),
+      runTest "a file that a call makes only where there is none is in the recipe, and one it makes each time is noted" $
+        let guarded recipe = [fetchTo "build/words" [] | not (any ("build/words" `T.isSuffixOf`) recipe)]
+            eachTime = "https://example.invalid/one (it gives no hash, so CMake downloads it each time)"
+         in assertEqual "guarded" (Right ["  downloads = {", "    \"words\" = pkgs.fetchurl {"]) (filter ("{" `T.isSuffixOf`) . takeWhile (/= "in") . recipeExpression <$> answerTo (calling . guarded))
+              `andThen` assertEqual
+                "each time"
+                (packaged (installPhase ["app.exe"]) [noRules, "the project downloads these when it is configured, which the recipe does not pin: " <> eachTime])
+                (parts <$> answer (calling [fetchTo "build/words" []]))
+              `andThen` assertEqual
+                "stops"
+                (Left (downloading <> eachTime <> "\n" <> after "no\n"))
+                (answer (stopping "no\n" (calling [fetchTo "build/words" []]))),
+      runTest "a content whose folder is there is refused, unless the recipe fills that or it is no download" $
+        let url = ["URL", archive]
+            ours = "build/_deps/x-src"
+            into folder = fetchTo (folder <> "/a") ["EXPECTED_MD5", hashOf "md5"]
+            given name folder = call "set" ["FETCHCONTENT_SOURCE_DIR_" <> name, folder, "CACHE", "PATH"]
+            populated folder = call "fetchcontent_setpopulated" ["X", "SOURCE_DIR", folder]
+            there folder options calls = void (answer (calling ([declare "X" options, populated folder] <> calls)))
+            refusedFor reason = Left (downloading <> "x (" <> reason <> ")")
+         in allFailures
+              [ assertEqual label expected found
+              | (label, expected, found) <-
+                  [ ("ours", Right (), there ours url [into ours, call "fetchcontent_setpopulated" ["ZLIB"]]),
+                    ("ours with two slashes", Right (), there "build/_deps//x-src" url [into ours]),
+                    ("no download", Right (), there "ext/x" ["SOURCE_DIR", "ext/x", "DOWNLOAD_COMMAND", ""] []),
+                    ("given", Right (), there "ext/x" (url <> ["SOURCE_DIR", "build/x"]) [given "X" "ext/x"]),
+                    ("patched", refusedFor "it uses PATCH_COMMAND", there ours (url <> ["PATCH_COMMAND", "git", "apply"]) [into ours]),
+                    ("elsewhere", refusedFor "it uses SOURCE_DIR", there "build/x" (url <> ["SOURCE_DIR", "build/x"]) [into "build/x"]),
+                    ("another command", refusedFor "it uses SOURCE_DIR", there "ext/x" ["SOURCE_DIR", "ext/x", "DOWNLOAD_COMMAND", "git", "clone"] []),
+                    ("given elsewhere", refusedFor "the project does not look for it in build/_deps", there "build/deps/x-src" url [into "build/deps/x-src", given "X" "ext/x", given "Y" "build/deps/x-src"]),
+                    ("undeclared", refusedFor "it has no declaration to read", void (answer (calling [populated "ext/x"])))
+                  ]
+              ],
+      runTest "a project that asks for something else in each look is refused" $
+        let project recipe = calling [fetchTo ("build/" <> T.pack (show (length (filter ("pkgs.fetchurl {" `T.isSuffixOf`) recipe)))) []]
+         in assertEqual "refusal" (Left "init has looked at the project 12 times, and it still asks for more: 11") (answerTo project),
+      runTest "what is in the project's folder counts: an empty submodule, presets, and a file named BUILD" $
+        let files = [("BUILD", held), ("CMakePresets.json", held), ("ext/full/README", held), (".gitmodules", "[submodule \"json\"]\r\n\tpath = ext/json\r\n[submodule \"full\"]\r\n\tpath = ext/full\r\n")]
+            answerOf = answerIn "folder" files . const
+            emptied = "the folders of these git submodules are empty: ext/json; git submodule update --init --recursive fills them in a clone of the project"
+            presets = "the project has a CMakePresets.json, whose presets the recipe does not use"
+            message = "CMake Error: ext/json is not an existing directory\n"
+         in assertEqual "json" (Left (T.intercalate "\n" [emptied, presets, after message])) (answerOf (stopping message made))
+              `andThen` assertEqual "another error" (Left (T.intercalate "\n" [presets, after "CMake Error: no compiler\n"])) (answerOf (stopping "CMake Error: no compiler\n" made))
+              `andThen` assertEqual "recipe" (Right (tools : "cmakeBuildDir = \"build-cmake\";" : installPhase ["app.exe"], [presets, noRules, emptied])) (parts <$> answerOf made),
+      runTest "what install rules leave out is a program's DLL, or named" $
+        assertEqual
+          "package"
+          (packaged (postInstall ["libcore.dll"]) ["the project builds these, which its install rules leave out: tests.exe"])
+          (package (installing ["bin/app.exe", "."] (building [(targetOf Program "bin/app.exe") {targetNeeds = ["libcore.dll"]}, targetOf Program "tests.exe", targetOf DynamicLibrary "libcore.dll"]))),
+      runTest "install rules for data are run, and the programs copied besides" $
+        assertEqual "package" (packaged (postInstall ["app.exe"]) []) (package (installing ["."] (building [app]))),
+      runTest "install rules that stop where they are tried are run, with a note that says so" $
+        assertEqual
+          "package"
+          (packaged [] ["the project's install rules need more than init can try them with, so what they leave out is not known: cannot find a.dat"])
+          (package (building [app]) {buildRules = [Rule RootProject OtherRule], buildStopped = Just "\n  cannot find\n  a.dat\n"}),
+      runTest "a library's rules leave its example out" $
+        assertEqual "package" (packaged [] ["the project builds these, which its install rules leave out: app.exe"]) (package (building [app]) {buildRules = [Rule RootProject ExportRule], buildInstalled = Set.singleton "."}),
+      runTest "of two programs of a name one is copied, and the other named" $
+        assertEqual
+          "package"
+          (packaged (installPhase ["one/tool.exe"]) ["the project builds more than one program or DLL of a name, and these are not in the package: two/Tool.exe", noRules])
+          (package (building [targetOf Program "one/tool.exe", targetOf Program "two/Tool.exe"])),
+      runTest "a project inside gives the package the DLLs a program needs, and is named with the rest" $
+        assertEqual
+          "package"
+          (packaged (installPhase ["app.exe", "ext/SDL2.dll"]) ["the project builds these for a project inside it, and they are not in the package: other.dll (brought), testsdl.exe (brought)", noRules])
+          ( package
+              ( building
+                  [ app {targetNeeds = ["libengine.a"]},
+                    (inner (targetOf StaticLibrary "libengine.a")) {targetNeeds = ["ext/SDL2.dll"]},
+                    inner (targetOf DynamicLibrary "ext/SDL2.dll"),
+                    inner (targetOf DynamicLibrary "ext/other.dll"),
+                    (inner (targetOf Program "ext/testsdl.exe")) {targetNeeds = ["ext/other.dll"]}
+                  ]
+              )
+                { buildRules = [Rule (InnerProject "brought") OtherRule],
+                  buildInstalled = Set.singleton "ext/testsdl.exe"
+                }
+          ),
+      runTest "where the root project has no program, those of the projects inside are the package's" $
+        assertEqual "package" (packaged (installPhase ["server/server.exe"]) [noRules]) (package (building [inner (targetOf Program "server/server.exe")])),
+      runTest "a program of a project inside is named like the root's where the package is that of both" $
+        assertEqual
+          "package"
+          (packaged [] ["the project builds these, which its install rules leave out: tests.exe"])
+          ( package
+              (building [inner (targetOf Program "server.exe"), inner (targetOf Program "tests.exe")])
+                { buildRules = [Rule (InnerProject "brought") OtherRule],
+                  buildInstalled = Set.singleton "server.exe"
+                }
+          ),
+      -- The second file is it's ${here} ''.exe, in the shell's quotes and then
+      -- in Nix's.
+      runTest "names of the project are text to Nix and to the shell" $
+        assertEqual
+          "package"
+          (packaged (installPhase ["'./-x.exe'", "'./../it'\\'''s ''${here} '\\''''\\'''.exe'"]) [noRules])
+          (package (building [targetOf Program "-x.exe", targetOf Program "../it's ${here} ''.exe"])),
+      runTest "a name is one that a store path can have, or the folder's" $
+        allFailures
+          [ assertEqual cached (Right ("a CMake project, " <> expected)) (recipeFound <$> answerIn folder [] (const made {factsCache = Map.singleton "CMAKE_PROJECT_NAME" cached}))
+          | (cached, folder, expected) <- [("..a \"b${c}", "folder", "a-b-c"), ("Project", "folder", "folder"), ("??", "folder", "folder"), ("Project", "", "project"), ("??", "??", "project")]
+          ],
+      runTest "a library that no install rule takes is named, if the project offers it to others" $
+        let offer name = call "add_library" ["voice::" <> name, "ALIAS", name]
+            build = building [app, targetOf StaticLibrary "voice.a", targetOf StaticLibrary "internal.a"]
+            note = "no install rule takes these libraries of the project, so the package has nothing to link with them: voice.a"
+         in assertEqual "left" (Right [note, noRules]) (recipeNotes <$> answer (calling [offer "voice.a", call "add_library" ["internal", "ALIAS", "internal.a"]]) {factsOutcome = Configured build})
+              `andThen` assertEqual "installed" (Right []) (recipeNotes <$> answer (calling [offer "voice.a"]) {factsOutcome = Configured (installing ["voice.a", "app.exe"] build)}),
+      runTest "a project with nothing to package is refused, with the rule that its library needs" $
+        let nothing targets = answer made {factsOutcome = Configured (building targets)}
+            message = "the project builds no program and no DLL and installs no file, so its package would be empty"
+         in assertEqual "nothing" (Left message) (nothing [])
+              `andThen` assertEqual "a library" (Left (message <> "; a rule of the project's own, install(TARGETS x.a), puts its libraries there")) (nothing [targetOf StaticLibrary "x.a", inner (targetOf StaticLibrary "y.a")]),
+      runTest "the project's own tests are noted, and not those of its downloads" $
+        let note = "the project has tests, which the recipe does not build; the line doCheck = true; builds and runs them, and init does not look at what they need besides"
+         in allFailures
+              [ assertEqual (T.pack (show asked)) (Right (expected <> [noRules])) (recipeNotes <$> answer (calling [asked]))
+              | (expected, asked) <-
+                  [ ([note], call "enable_testing" []),
+                    ([note], call "include" ["CTest"]),
+                    ([note], call "if" ["BUILD_TESTING", "AND", "MINGW"]),
+                    ([], call "include" ["CPack"]),
+                    ([], (call "enable_testing" []) {callFile = "build/_deps/x-src/CMakeLists.txt"})
+                  ]
+              ],
       runTestM "a CMake package is found whatever the case of its name" $
         quickly $
           QC.forAll (traverse (\letter -> QC.elements [toLower letter, toUpper letter]) "Threads") $ \name ->
@@ -368,6 +817,9 @@ testInitCMake = do
     origin download = case download of
       Content _ (GitCommit commit) -> (T.foldl' (\_ digit -> digit) ' ' (commitHash commit), commitBranch commit)
       _ -> ('-', Nothing)
+    package build = parts <$> answer made {factsOutcome = Configured build}
+    parts found = (attributesOf found, recipeNotes found)
+    packaged attributes notes = Right (tools : attributes, notes)
     submodules download = case download of
       Content _ (GitCommit commit) -> commitSubmodules commit
       _ -> WithSubmodules

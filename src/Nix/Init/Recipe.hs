@@ -10,6 +10,7 @@ module Nix.Init.Recipe
     RecipeSource (..),
     Folder (..),
     Above (..),
+    Looks (..),
     Servers (..),
     FileHashes (..),
     fileAlgorithms,
@@ -24,6 +25,9 @@ module Nix.Init.Recipe
     asciiLower,
     pieces,
     headOr,
+
+    -- * Messages
+    enumerated,
 
     -- * Nix source
     nixString,
@@ -40,6 +44,7 @@ where
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, toLower)
+import Data.Containers.ListUtils (nubOrd)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -47,6 +52,7 @@ import qualified Data.Text.Encoding as TE
 import Nix.Eval.DirEntry (NodeKind)
 import Nix.Expr.Print (builderText, quotedBytes)
 import Nix.Hash (bytesToHexText, rawHashWithAlgo, sha256Hex)
+import Nix.Json (Json)
 import Nix.Store.Path (validStorePathName)
 
 -- ---------------------------------------------------------------------------
@@ -89,6 +95,15 @@ data Folder m = Folder
     -- | The files of a name in the folders that hold this one, the nearest
     -- first.
     folderAbove :: FilePath -> m [Above]
+  }
+
+-- | What a detector has besides the project's folder.
+data Looks m = Looks
+  { looksServers :: !(Servers m),
+    -- | The value of a Nix expression of these lines, for which the builds
+    -- run that it takes.  In it @nova-pkgs@ is the folder of the package set,
+    -- @pkgs@ the set and @project@ the project's folder.
+    looksEvaluate :: [Text] -> m (Either Text Json)
   }
 
 -- | What servers hold.
@@ -184,6 +199,14 @@ pieces isSeparator = filter (not . T.null) . T.split isSeparator
 -- | The first of a list, or this where it is empty.
 headOr :: a -> [a] -> a
 headOr = foldr const
+
+-- ---------------------------------------------------------------------------
+-- Messages
+-- ---------------------------------------------------------------------------
+
+-- | A message of a text and these items, each once, if there are any.
+enumerated :: Text -> [Text] -> [Text]
+enumerated text items = [text <> ": " <> T.intercalate ", " (nubOrd items) | not (null items)]
 
 -- ---------------------------------------------------------------------------
 -- Nix source

@@ -1,6 +1,6 @@
 -- | What CMake says of a project: the files of a look, which the package set
 -- makes by configuring the project as its recipe does
--- (@init/cmake-look.nix@ of the set, whose version 1 this reads).
+-- (@init/cmake-look.nix@ of the set).
 --
 -- The files are text in UTF-8, decoded where the evaluator hands them over.
 -- A project's own files need not be, and two marks stand for bytes that are
@@ -8,7 +8,8 @@
 -- question mark in what CMake and ninja print, so such bytes in a message
 -- cost no project its recipe.
 module Nix.Init.CMake.Facts
-  ( readFacts,
+  ( lookVersion,
+    readFacts,
     Facts (..),
     Outcome (..),
 
@@ -40,6 +41,10 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Init.Recipe (asciiLower, pieces)
 import Nix.Json (Json (..), parseJson)
+
+-- | The version of a look that this module reads.
+lookVersion :: Int
+lookVersion = 1
 
 -- | What one look says.
 data Facts = Facts
