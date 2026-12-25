@@ -79,7 +79,9 @@
 -- the registration; after it, a path a failure leaves partly linked is
 -- valid with the bytes it had, where before it, on Windows, a tree a
 -- later write met unregistered holds a file with two names, which the
--- service does not take as its own.
+-- service does not take as its own.  A path that is written under its lock
+-- is optimised under it too, by a writer that held it until then or takes
+-- it again ('registerReleased').
 module Nix.Store.Optimise
   ( -- * The links directory
     linksDirectory,
@@ -90,6 +92,7 @@ module Nix.Store.Optimise
     optimiseStore,
     optimisePath,
     registerAdded,
+    registerReleased,
     notYetValid,
     optimiseAdded,
     optimiseSummaryLine,
@@ -106,7 +109,7 @@ where
 
 import Control.Exception (catch, onException, throwIO)
 import Control.Monad (filterM, foldM, unless, when)
-import Data.Foldable (traverse_)
+import Data.Foldable (for_, traverse_)
 import Data.List (isPrefixOf, tails)
 import Data.Maybe (isJust)
 import Data.Set (Set)
@@ -120,6 +123,7 @@ import Nix.Store.CaseSensitive (volumeCaseHack)
 import Nix.Store.DB (PathRegistration (..), isValidPath, linksDirName, queryAllValidPaths, registerPaths)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Handle (AutoOptimise (..), Store (..))
+import Nix.Store.Lock (withPathLock)
 import Nix.Store.Metadata (whileEntriesChange)
 import Nix.Store.Path (StoreDir (..), StorePath, storePathFromBaseName, storePathToFilePath)
 import Nix.Store.Size (renderSize)
@@ -293,6 +297,29 @@ registerAdded store registrations = do
   added <- notYetValid store registrations
   registerPaths (stDB store) registrations
   optimiseAdded store added
+
+-- | 'registerAdded' for what an evaluation made, whose locks the caller does
+-- not hold: the paths it wrote and its derivations, registered together, as
+-- either may reference the other.
+--
+-- Each path it wrote is optimised under its lock.  A process that asked
+-- whether the path is valid before it was registered reads the tree and makes
+-- it canonical under that lock, which would refuse a link made in one of its
+-- directories at that moment, and so would another process that links the same
+-- files.  A caller that holds a path's lock calls 'registerAdded', as the lock
+-- cannot be taken twice.
+--
+-- A derivation is optimised without its lock.  It is one file, written with no
+-- lock, in the store's own directory, which stays open to changes, so the lock
+-- would guard nothing, and its file, which stays in the store, would lie beside
+-- each derivation of a package set.
+registerReleased :: Store -> [PathRegistration] -> [PathRegistration] -> IO ()
+registerReleased store written derivations = do
+  addedPaths <- notYetValid store written
+  addedDerivations <- notYetValid store derivations
+  registerPaths (stDB store) (written <> derivations)
+  for_ addedPaths $ \path -> withPathLock (stLogger store) (stDir store) path (const (optimiseAdded store [path]))
+  optimiseAdded store addedDerivations
 
 -- | The paths of the registrations given that are not valid, which a
 -- registration of them adds, where the store optimises what it adds, and
