@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.21.0.0 - 2026-12-25
+
+`nova-nix init` writes the recipe of a C or C++ project that builds with CMake, the libraries it downloads included. `nova-nix pc` sets a Windows user's files, environment variables, `PATH` and settings from one file, and gives back what was there before.
+
+The Library API section lists breaking changes, so this is a major version.
+
+### Library API
+
+Breaking changes and additions for code that uses nova-nix as a library:
+
+- **`Nix.Init.initProject` takes an evaluator and a `Host` before its other arguments.** `Initialised` has `initialisedNotes`, and `Recipe` has `recipeNotes`. `Detector`'s `detectorRecipe` is a `RecipeSource`: `FromFiles`, with the function it was, or `FromPackageSet`, with a file of the set.
+- **`Nix.Pc` is new: the commands over a `Session` that says how a PC is read and changed.** `Nix.Pc.User` has the signed-in user's, and the modules below `Nix.Pc` hold the plan, the record, the comparison and the run.
+- **`Nix.Store.Node` has `withDurableEntry` and `withNewDurableFile`, whose changes to a folder are on the disk when they return.**
+- **`Nix.Store.Access` exports `namesCanonicalFile`, which says whether a node is another name of a file already made canonical.**
+- **`Nix.Profile.Generation` has `configHomeFolder`.**
+
+### CLI
+
+- **`nova-nix init` writes the recipe of a CMake project, on Windows.** It refused every project but Rust ones. What a `CMakeLists.txt` needs and builds is known only once CMake has run it, so init has the package set it pins run the project's CMake in a build, and writes the recipe the set answers with, or says why there is none. What CMake downloads for the project is pinned in the recipe, by commit or by hash. For Rust nothing changes, and a folder with a `Cargo.toml` too is a Rust project.
+- **`nova-nix pc` brings a Windows user's own settings to one file, and gives them back.** `pc switch` sets files in the profile folder, environment variables, entries of the user's `PATH` and values below `HKEY_CURRENT_USER`, as `pkgs.pc` of nova-pkgs describes them, and `pc plan` says beforehand what that changes. The changes are recorded before the first is made, and all of them are made or none: a failure takes back what was done, and after a crash the next command does. Each switch makes a generation, which `pc rollback` goes back to and `pc history` lists. What was there before nova-nix is kept, and `pc remove` puts it back. The mouse moves by the numbers below `HKCU\Control Panel\Mouse` as soon as they are set or given back, and not only at the next sign-in. What somebody changed since stops a switch, by name, unless `--force` is given. The commands take no administrator rights and refuse to run with them raised.
+- **A command no longer crashes on Windows where the profile folder has no `AppData\Roaming` in it.** Windows does not name the folder of the user's `nix.conf` when it is not there, and every command stopped at that. nova-nix now has Windows name it without a look at whether it is there, and a folder that is not there holds no `nix.conf`, as on Unix.
+
+### Store
+
+- **On Windows, the installed service registers an output in which the build gave a file several names.** It made the file its own at the first name and then refused the second with `invalid ownership on file`, so a package that installs one program under two names by a hard link could not be built. Upstream Nix passes such a file too, and also one that two outputs of a build share, which is still refused here. A link to a file the build does not own is still refused, whichever name is reached first.
+
+### Fetching
+
+- **On Windows an interrupted download or upload no longer leaves a call of its socket going.** An interrupt or a stall timeout that arrived in the moment between a read's or a write's start and its wait ended the transfer and not the call. What the server sent next, and how the call ended, were then written into memory the program had put to another use, which could crash it or change what it held. The call now always ends before the transfer does.
+
 ## 0.20.0.0 - 2026-12-24
 
 A first build of a Rust project is quicker: paths are downloaded side by side, and an output is searched for references in one pass. On GitHub's Windows runners the first build of a small one took 52 seconds on average where 0.19.0.0 took 67. `nova-nix init` writes the recipe of a project with crates from git repositories too.
