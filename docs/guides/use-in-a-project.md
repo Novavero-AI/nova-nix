@@ -118,6 +118,8 @@ installs other versions.
 ## Where to go next
 
 - [Manage a profile](profiles.md): keep what you built on your `PATH`.
+- [Run a program on a PC without nova-nix](run-without-a-store.md): on Windows,
+  make a folder to copy to another PC.
 - [Use binary caches](binary-caches.md): the caches a build downloads from, and
   adding your own.
 - [Clean up the store](clean-up-store.md): free the space old builds hold.

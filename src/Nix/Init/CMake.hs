@@ -27,6 +27,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Traversable (mapAccumM)
+import Nix.Bundle (defaultFolder)
 import Nix.Eval.DirEntry (NodeKind (..))
 import Nix.Init.CMake.Ask (Ask (..), Found (..), asksOf, isFetching, lacking, linksOf, mentions, missingParts, unfoundFiles)
 import Nix.Init.CMake.Download (Checked (..), Commit (..), Download (..), Options (..), Origin (..), Sources (..), contentName, downloadBindings, downloadChecked, downloadCopies, downloadLabel, downloadName, fetchContentFolder, optionsOf, pinContent, pinFile)
@@ -521,15 +522,15 @@ derivation project folder title given after = case downloadBindings downloads of
         [ attribute "name" (nixString "source"),
           attribute "path" folder,
           Attribute
-            [ "Without git's files, a recipe beside a CMakeLists.txt, as this one is,",
-              "the link to an earlier result and any build folder, which is one that",
-              "holds a CMakeCache.txt."
+            [ "Without git's files, a bundle, a recipe beside a CMakeLists.txt, as this",
+              "one is, the link to an earlier result and any build folder, which is one",
+              "that holds a CMakeCache.txt."
             ]
             Nothing
             "filter"
             ( ""
                 :| [ "  path: type:",
-                     "  !(builtins.elem (baseNameOf path) [ \".git\" \"CMakeCache.txt\" ])",
+                     "  !(builtins.elem (baseNameOf path) [ \".git\" \"CMakeCache.txt\" " <> nixString (T.pack defaultFolder) <> " ])",
                      "  && !(baseNameOf path == \"default.nix\" && builtins.pathExists (dirOf path + \"/CMakeLists.txt\"))",
                      "  && !(type == \"symlink\" && baseNameOf path == \"result\")",
                      "  && !(builtins.pathExists (path + \"/CMakeCache.txt\"))"

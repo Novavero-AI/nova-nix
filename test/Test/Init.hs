@@ -377,7 +377,7 @@ testInitPure = do
                     "  src = builtins.path {",
                     "    name = \"hello-source\";",
                     "    path = ./.;",
-                    "    filter = path: type: !(baseNameOf path == \".git\" || builtins.elem (baseNameOf path) [ \"target\" \"result\" \"default.nix\" ] && builtins.pathExists (dirOf path + \"/Cargo.lock\"));",
+                    "    filter = path: type: !(baseNameOf path == \".git\" || builtins.elem (baseNameOf path) [ \"target\" \"result\" \"result-bundle\" \"default.nix\" ] && builtins.pathExists (dirOf path + \"/Cargo.lock\"));",
                     "  };",
                     "  cargoLock.lockFile = ./Cargo.lock;",
                     "}"
@@ -567,7 +567,7 @@ testInitIO = do
           "let built = import "
             <> nixString (T.pack (reached </> "default.nix"))
             <> "; has = name: if builtins.pathExists \"${built.src}/${name}\" then \"1\" else \"0\"; "
-            <> "in \"${built.pname} ${built.version} ${has \"target\"}${has \"result\"}${has \"default.nix\"}${has \"src/target/mod.rs\"}${has \"src/result/mod.rs\"}\""
+            <> "in \"${built.pname} ${built.version} ${has \"target\"}${has \"result\"}${has \"result-bundle\"}${has \"default.nix\"}${has \"src/target/mod.rs\"}${has \"src/result/mod.rs\"}\""
   forceRemoveIfExists root
   Dir.createDirectoryIfMissing True folder
   Dir.createDirectoryIfMissing True cmakeFolder
@@ -612,6 +612,7 @@ testInitIO = do
           write "Cargo.lock" lock
           write ("target" </> "left") "left by cargo\n"
           write ("result" </> "left") "left by a build\n"
+          write ("result-bundle" </> "left") "left by a bundle\n"
           write ("src" </> "target" </> "mod.rs") "// a module\n"
           write ("src" </> "result" </> "mod.rs") "// a module\n"
           outcome <- run repository KeepExisting
@@ -622,7 +623,7 @@ testInitIO = do
               pure $
                 assertEqual "found" "a Rust project, hello 1.2.3" (initialisedFound done)
                   `andThen` assertEqual "url" (repository <> "/archive/" <> TE.decodeUtf8 commit <> ".tar.gz") (pinUrl (initialisedPin done))
-                  `andThen` assertEqual "value" (Right (mkStr "hello 1.2.3 00011")) value,
+                  `andThen` assertEqual "value" (Right (mkStr "hello 1.2.3 000011")) value,
         runTestM "the written recipe leaves out what builds left in a folder reached through a link" $ do
           canLink <- symlinksAvailable
           if not canLink
@@ -632,7 +633,7 @@ testInitIO = do
               Dir.createDirectoryLink folder linked
               value <- valueThrough linked
               Dir.removeDirectoryLink linked
-              pure (assertEqual "value" (Right (mkStr "hello 1.2.3 00011")) value),
+              pure (assertEqual "value" (Right (mkStr "hello 1.2.3 000011")) value),
         runTestM "a default.nix that is a folder is said to be one, with --force or without" $ do
           Dir.removeFile recipe
           Dir.createDirectory recipe

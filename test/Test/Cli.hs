@@ -3892,13 +3892,14 @@ testInstantiateCLI = do
                 Cli.CmdEval target -> Just target
                 Cli.CmdInstantiate target _ _ -> Just target
                 Cli.CmdBuild target _ _ -> Just target
+                Cli.CmdBundle target _ _ -> Just target
                 Cli.CmdDevelop target _ _ -> Just target
                 Cli.CmdPrintDevEnv target _ _ _ -> Just target
                 Cli.CmdTrust target _ _ _ -> Just target
                 Cli.CmdDerivationShow target _ _ _ -> Just target
                 Cli.CmdProfileAdd target _ _ _ -> Just target
                 _ -> Nothing
-              targetCommands = [["eval"], ["instantiate"], ["build"], ["develop"], ["print-dev-env"], ["trust"], ["derivation", "show"], ["profile", "add"]]
+              targetCommands = [["eval"], ["instantiate"], ["build"], ["bundle"], ["develop"], ["print-dev-env"], ["trust"], ["derivation", "show"], ["profile", "add"]]
            in assertEqual "each command" (map (const (Right (Just Cli.TargetStdin))) targetCommands) [targetOf <$> parsed (command ++ ["-"]) | command <- targetCommands]
                 `andThen` assertEqual "among flags" (Right (Cli.CmdInstantiate Cli.TargetStdin (Just "a") (Just "root"))) (parsed ["instantiate", "--add-root", "root", "-", "-A", "a"])
                 `andThen` assertEqual "eval's flags after it" (Right (Cli.CmdEval Cli.TargetStdin)) (parsed ["eval", "-", "--strict"])
@@ -5073,6 +5074,7 @@ cliOperands name flagName = case name of
   Ref.EvalCommand -> expression
   Ref.InstantiateCommand -> expression
   Ref.BuildCommand -> expression
+  Ref.BundleCommand -> expression
   Ref.DevelopCommand -> expression
   Ref.PrintDevEnvCommand -> expression
   Ref.TrustCommand -> expression
@@ -5110,6 +5112,7 @@ cliSelects name parsed = case (name, parsed) of
   (Ref.EvalCommand, Cli.CmdEval _) -> True
   (Ref.InstantiateCommand, Cli.CmdInstantiate {}) -> True
   (Ref.BuildCommand, Cli.CmdBuild {}) -> True
+  (Ref.BundleCommand, Cli.CmdBundle {}) -> True
   (Ref.DevelopCommand, Cli.CmdDevelop {}) -> True
   (Ref.PrintDevEnvCommand, Cli.CmdPrintDevEnv {}) -> True
   (Ref.TrustCommand, Cli.CmdTrust {}) -> True

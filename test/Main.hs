@@ -115,6 +115,7 @@ import Test.Builder
     windowsFallbackChild,
     windowsFallbackChildFlag,
   )
+import Test.Bundle (testBundleCLI, testBundleFolder, testBundleImage, testBundlePlan)
 import Test.CData
   ( arenaGuardChild,
     arenaGuardChildFlag,
@@ -959,6 +960,10 @@ runSuite = do
           testInitPure,
           testInitIO,
           testInitCMake,
+          testBundleImage,
+          testBundlePlan,
+          testBundleFolder,
+          testBundleCLI,
           testPcPlan,
           testPcRecord,
           testPcRun,
