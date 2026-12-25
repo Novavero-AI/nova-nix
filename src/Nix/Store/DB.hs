@@ -92,7 +92,7 @@ module Nix.Store.DB
   )
 where
 
-import Control.Exception (IOException, bracketOnError, throwIO, try)
+import Control.Exception (IOException, bracketOnError, throwIO, try, tryJust)
 import Control.Monad (filterM, guard, mfilter, unless, when)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -318,7 +318,7 @@ createStoreDirectories dir = traverse_ (createStateDirectory . (unStoreDir dir <
 configureDB :: StoreDir -> Connection -> IO StoreDB
 configureDB dir conn = do
   waitWhileBusy conn
-  execute_ conn "PRAGMA journal_mode=WAL"
+  useWriteAheadLog conn
   -- SQLite leaves foreign keys OFF per connection; without this the Refs
   -- REFERENCES clauses are inert, and deleting a ValidPaths row (path
   -- deletion, garbage collection) would leave dangling Refs edges that
@@ -389,6 +389,26 @@ databaseTables conn = Set.fromList . map fromOnly <$> query_ conn "SELECT name F
 -- ErrorBusy.  The pragma writes nothing.
 waitWhileBusy :: Connection -> IO ()
 waitWhileBusy conn = execute_ conn "PRAGMA busy_timeout=3600000"
+
+-- | Have the database keep a write-ahead log, a mode that is the database's
+-- own and stays once it is set.
+--
+-- The pragma reads the mode, and takes the write lock only where it has to
+-- change it, which makes it a transaction that writes after it has read:
+-- where a peer holds the lock it fails at once with ErrorBusy, whatever the
+-- timeout ('writeTransaction').  That peer is another opening of a new
+-- database, most often setting the mode.  A transaction that takes the lock as
+-- it begins waits for the peer, and then the pragma is tried again.  It finds
+-- the mode set, or sets it where the peer has ended without doing so, or
+-- meets the next peer.  Each round waits until a peer that holds the lock has
+-- done its write, and once one of them has set the mode the pragma writes
+-- nothing and cannot be refused, so the rounds are no more than the writes of
+-- the other openings.
+useWriteAheadLog :: Connection -> IO ()
+useWriteAheadLog conn = tryJust peerWrites setMode >>= either (const (withImmediateTransaction conn (pure ()) *> useWriteAheadLog conn)) pure
+  where
+    setMode = execute_ conn "PRAGMA journal_mode=WAL"
+    peerWrites failure = guard (SQLite3.sqlError failure == SQLite3.ErrorBusy)
 
 -- | Run an action in a transaction that takes the write lock as it begins,
 -- waiting for a peer's ('waitWhileBusy').  One that reads before it writes
