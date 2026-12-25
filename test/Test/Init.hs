@@ -364,6 +364,10 @@ testInitPure = do
         quickly $
           QC.forAll genText $ \text ->
             (evalNix (nixString text) == Right (mkStr text)) QC.=== True,
+      runTestM "a string literal is on one line, so a comment that holds one ends with it" $
+        quickly $
+          QC.forAll genText $ \text ->
+            evalNix ("# " <> nixString text <> "\n1") QC.=== Right (VInt 1),
       runTestM "a store name is one a store path may have" $
         quickly $
           QC.forAll genText $ \text ->
