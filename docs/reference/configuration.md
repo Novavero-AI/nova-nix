@@ -11,10 +11,9 @@ environment variable, as upstream Nix does:
 `nova-nix --help` lists the order they apply in, the settings it reads and the
 variables that move these files.
 
-On Windows, write nix.conf as UTF-8 without a byte-order mark: after one,
-nova-nix ignores the first setting, or refuses the file when its first line is
-a comment. Windows PowerShell 5.1's `>` writes UTF-16, which nova-nix refuses
-as a syntax error.
+On Windows, write nix.conf as UTF-8, with or without a byte-order mark. Windows
+PowerShell 5.1's `>` writes UTF-16, which nova-nix refuses as a syntax error;
+its `Out-File -Encoding utf8` writes UTF-8.
 
 ## Caches
 

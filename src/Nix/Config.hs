@@ -755,7 +755,7 @@ expandConfigSource readConfigFile = runExceptT . expandWithin readConfigFile []
 -- | Expand one source beneath the names of the files including it.
 expandWithin :: (Monad m) => ReadConfigFile m -> [OsPath] -> ConfigSource -> ExceptT Text m [ConfigAssignment]
 expandWithin readConfigFile ancestors (ConfigSource name text) = do
-  parsed <- liftEither (parseConfigLines name text)
+  parsed <- liftEither (parseConfigLines currentHost name text)
   concat <$> traverse (expandLine readConfigFile (name :| ancestors)) parsed
 
 -- | Expand one line of the file at the chain's head: an assignment is
@@ -993,9 +993,16 @@ data ConfigAssignment = ConfigAssignment
 -- security-relevant file must not pass for an empty setting.  The error
 -- quotes the line as upstream does, comment-truncated and otherwise
 -- verbatim, leading whitespace included.
-parseConfigLines :: OsPath -> ByteString -> Either Text [ConfigLine]
-parseConfigLines name = fmap catMaybes . traverse (parseLine . BS8.takeWhile (/= commentChar)) . BS8.lines
+--
+-- On 'WindowsHost' a UTF-8 byte order mark that starts the source, as some
+-- programs of Windows write one, is no part of its first line.  On
+-- 'PosixHost' it is, as upstream reads it.
+parseConfigLines :: Host -> OsPath -> ByteString -> Either Text [ConfigLine]
+parseConfigLines host name = fmap catMaybes . traverse (parseLine . BS8.takeWhile (/= commentChar)) . BS8.lines . unmarked
   where
+    unmarked text = case host of
+      WindowsHost -> fromMaybe text (BS.stripPrefix utf8Mark text)
+      PosixHost -> text
     parseLine line = case configTokens line of
       [] -> Right Nothing
       [directive, target]
@@ -2095,6 +2102,10 @@ bangIncludeDirective = "!include"
 
 commentChar :: Char
 commentChar = '#'
+
+-- | The byte order mark of a text in UTF-8.
+utf8Mark :: ByteString
+utf8Mark = "\xEF\xBB\xBF"
 
 tokenSeparators :: ByteString
 tokenSeparators = " \t\n\r"

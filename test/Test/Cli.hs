@@ -5433,6 +5433,18 @@ testNixConfig = do
           (uris ["allowed-uris = https://a\xC2\xA0https://b\vhttps://c\fhttps://d https://e\rhttps://f\thttps://g"]),
       runTest "a CRLF line ends where its LF does" $
         assertEqual "crlf" (Right ["https://a"]) (subs ["substituters = https://a\r\n"]),
+      runTest "a UTF-8 byte order mark at the start of a source is no part of its first line on Windows, and is of it elsewhere, as upstream has it" $
+        let marked text = "\xEF\xBB\xBF" <> text
+            parsed host = Config.parseConfigLines host (asciiPath "nix.conf")
+            setting name = Config.LineAssignment (Config.ConfigAssignment name "a")
+         in assertEqual "windows" (Right [setting "store"]) (parsed WindowsHost (marked "store = a\n"))
+              `andThen` assertEqual "windows, a comment" (Right [setting "store"]) (parsed WindowsHost (marked "# a comment\nstore = a\n"))
+              `andThen` assertEqual "windows, a later line" (Right [setting (marked "store")]) (parsed WindowsHost ("\n" <> marked "store = a\n"))
+              `andThen` assertEqual "elsewhere" (Right [setting (marked "store")]) (parsed PosixHost (marked "store = a\n"))
+              `andThen` assertEqual
+                "a file"
+                (Right (if currentHost == WindowsHost then ["https://a"] else ncSubstituters Config.defaultNixConfig))
+                (subs [marked "substituters = https://a\n"]),
       runTest "a Boolean value ending in a no-break space is upstream's invalid-value error" $
         assertEqual "nbsp-bool" (Left "Boolean setting 'pure-eval' has invalid value 'true\xA0'") (ncPureEval <$> resolveTexts ["pure-eval = true\xC2\xA0"]),
       -- Bytes with no UTF-8 reading in a setting.
