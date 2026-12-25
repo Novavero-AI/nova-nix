@@ -9,14 +9,15 @@ module Test.PcRun
   )
 where
 
-import Control.Monad (unless, void, when)
+import Control.Monad (unless, void, when, (>=>))
 import Control.Monad.Except (ExceptT, runExceptT, throwError)
 import Control.Monad.State.Strict (State, get, gets, modify', put, runState)
 import Control.Monad.Trans (lift)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Either (fromRight)
+import Data.Either (fromRight, isLeft)
 import Data.Foldable (for_)
+import Data.List (partition)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
@@ -25,18 +26,23 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Hash (sha256Hex)
+import Nix.Json (Json)
 import Nix.Pc (Session (..))
 import qualified Nix.Pc as Command
 import Nix.Pc.AnyCase (AnyCase (..))
 import Nix.Pc.Compare (Comparison (..), HandChanges (..), LeftBecause (..), editedPath)
+import Nix.Pc.Packages (Supply (..))
 import Nix.Pc.PathList (PathEdit (..), PathEntry, Variables, addEntry, entryText, hasEntry, recordedEntry, removeEntry, withVariables)
-import Nix.Pc.Plan (About (..), Item (..), Plan (..), Setting (..), noAbout)
+import Nix.Pc.Plan (About (..), Item (..), Package (..), Plan (..), Setting (..), entryPackage, noAbout)
 import Nix.Pc.ProfilePath (ProfilePath, foldersAbove, recordedPath)
+import Nix.Pc.Record (planJson, readRecordedPlan)
 import Nix.Pc.Registry (RegistryKey, RegistryPlace, RegistryValue (..), dwordValue, enclosingKeys, expandingValue, pathPlace, placeKey, recordedPlace, textValue, valueText, withText)
 import Nix.Pc.Run (KeptAs (..), Machine (..), Next (..), Outcome (..), applyChange, compareNow, leftBehind, undoChange)
 import Nix.Pc.State (Container (..), ContentHash (..), GenerationMade (..), Held (..), HeldFile (..), KeptName (..), OriginalFile (..), emptyState, itemContainers, nothingHeld)
 import qualified Nix.Pc.State as Pc
 import Nix.Profile.Generation (EpochSeconds (..), GenerationNumber (..))
+import Nix.Store.Path (StoreDir (..), storePathBasename, windowsStoreDir)
+import Nix.Store.Path.Internal (StorePath (..))
 import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 
@@ -216,68 +222,71 @@ testPcCommands = do
         assertEqual
           "planned"
           (Right (), ["settings of me", "registry  area.option  (Default): not there -> \"\"", "1 change; nothing was changed"])
-          (fst (commanded mine (`Command.showPlan` Plan [ValueSetting place (textValue "") (About (Just "area.option") Nothing) | Just place <- [recordedPlace "HKCU\\Software\\X" ""]]))),
+          (fst (commanded mine (planned (Plan [ValueSetting place (textValue "") (About (Just "area.option") Nothing) | Just place <- [recordedPlace "HKCU\\Software\\X" ""]])))),
       runTest "a rollback goes to an earlier generation, and the next switch makes the newest" $
         let atThird = after (after mine (switched (fileOf "2"))) (switched (fileOf "3"))
-            back given session = Command.rollBack session LeaveHandChanges (GenerationNumber <$> given)
-            atFirst = after atThird (back Nothing)
-            atSecond = after atFirst (back (Just 2))
+            atFirst = after atThird (rolledBack Nothing)
+            atSecond = after atFirst (rolledBack (Just 2))
             newest = after atSecond (switched (fileOf "4"))
-         in assertEqual "back" (Right (), ["settings of me", "file  .gitconfig  new contents", "generation 1 is current"]) (fst (commanded atThird (back Nothing)))
+         in assertEqual "back" (Right (), ["settings of me", "file  .gitconfig  new contents", "generation 1 is current"]) (fst (commanded atThird (rolledBack Nothing)))
               `andThen` assertEqual "contents" (map (Just . contentHash) ["2", "3", "4"]) (map (contentsAt file) [atFirst, atSecond, newest])
-              `andThen` assertEqual "none before" (Left "there is no generation before 1") (fst (fst (commanded atFirst (back Nothing))))
-              `andThen` assertEqual "unknown" (Left "there is no generation 9") (fst (fst (commanded newest (back (Just 9)))))
+              `andThen` assertEqual "none before" (Left "there is no generation before 1") (fst (fst (commanded atFirst (rolledBack Nothing))))
+              `andThen` assertEqual "unknown" (Left "there is no generation 9") (fst (fst (commanded newest (rolledBack (Just 9)))))
               `andThen` assertEqual "history" (Right (), ["1  1970-01-01", "2  1970-01-01", "3  1970-01-01  current"]) (fst (commanded newest Command.showGenerations)),
       runTest "what was changed by hand stops a switch, and is kept aside when it is replaced" $
         let changed = byHand (after mine (switched (fileOf "2")))
-            forced session = Command.switchTo session ReplaceHandChanges (fileOf "3")
+            forced session = Command.switchTo session worldSupply ReplaceHandChanges (fileOf "3")
          in assertEqual
               "refused"
               (Left (T.intercalate "\n" ["nothing was changed, because of:", namedByHand, "put the change into your file of settings, or give --force, which replaces it and keeps a file that is replaced"]))
               (fst (fst (commanded changed (switched (fileOf "3")))))
               `andThen` assertEqual "left" (viewOf changed) (viewOf (after changed (switched (fileOf "3"))))
-              `andThen` assertEqual "planned" (Right (), ["settings of me", "a switch is refused because of:", namedByHand, "0 changes; nothing was changed"]) (fst (commanded changed (`Command.showPlan` fileOf "3")))
+              `andThen` assertEqual "planned" (Right (), ["settings of me", "a switch is refused because of:", namedByHand, "0 changes; nothing was changed"]) (fst (commanded changed (planned (fileOf "3"))))
               `andThen` assertEqual
                 "forced"
                 (Right (), ["settings of me", "file  .gitconfig  new contents, and the present one is kept", "kept aside: the file .gitconfig as it was, in kept/2-1", "generation 2 is current"])
                 (fst (commanded changed forced))
               `andThen` assertEqual "aside" [UsersOwn 0, SomebodyElses 2] (Map.elems (worldKept (after changed forced))),
       runTest "a removal gives back what there was, and names what was changed by hand" $
-        let removed hand session = Command.giveBack session hand
-            partly = after (byHand underSettings) (removed LeaveHandChanges)
+        let partly = after (byHand underSettings) (removed LeaveHandChanges)
             whole = after underSettings (removed LeaveHandChanges)
          in assertEqual "whole" (Right (), ["given back: 4 of 4 settings"]) (closing (commanded underSettings (removed LeaveHandChanges)))
               `andThen` assertEqual "as before" (foundOn mine) (foundOn whole)
               `andThen` assertEqual "again" (Right (), ["settings of me", "nothing to give back; nova-nix holds no setting of yours"]) (fst (commanded whole (removed LeaveHandChanges)))
               `andThen` assertEqual
                 "partly"
-                (Left (T.intercalate "\n" ["these stay as they are:", namedByHand, "nova-nix pc remove --force gives back what was there before nova-nix"]), ["given back: 3 of 4 settings"])
+                ( Left . T.intercalate "\n" $
+                    [ "these stay as they are:",
+                      namedByHand,
+                      "nova-nix pc remove --force gives back what was there before nova-nix"
+                    ],
+                  ["given back: 3 of 4 settings"]
+                )
                 (closing (commanded (byHand underSettings) (removed LeaveHandChanges)))
               `andThen` assertEqual "the rest" (Right (), ["given back: 1 of 1 settings"]) (closing (commanded partly (removed ReplaceHandChanges)))
               `andThen` assertEqual "as before, then" (foundOn mine) (foundOn (after partly (removed ReplaceHandChanges))),
       runTest "a folder that a program works in is named, and a later removal takes it" $
         let made = after mine (switched (Plan [FileSetting (recordedPath "d\\a") "2"]))
-            removed session = Command.giveBack session LeaveHandChanges
             inUse = made {worldInUse = Set.singleton (FolderContainer (recordedPath "d"))}
-            left = after inUse removed
-         in assertEqual "named" (Right (), ["settings of me", "file  d\\a  removed", "still there, since it cannot be removed now: the folder d; a later change tries again", "given back: 1 of 1 settings"]) (fst (commanded inUse removed))
-              `andThen` assertEqual "still in use" (Right (), ["settings of me", "still there, since it cannot be removed now: the folder d; a later change tries again", "nova-nix holds no setting of yours"]) (fst (commanded left removed))
-              `andThen` assertEqual "free" (Right (), ["settings of me", "nova-nix holds no setting of yours"]) (fst (commanded left {worldInUse = Set.empty} removed))
-              `andThen` assertEqual "as before" (foundOn mine) (foundOn (after left {worldInUse = Set.empty} removed)),
+            left = after inUse (removed LeaveHandChanges)
+         in assertEqual "named" (Right (), ["settings of me", "file  d\\a  removed", "still there, since it cannot be removed now: the folder d; a later change tries again", "given back: 1 of 1 settings"]) (fst (commanded inUse (removed LeaveHandChanges)))
+              `andThen` assertEqual "still in use" (Right (), ["settings of me", "still there, since it cannot be removed now: the folder d; a later change tries again", "nova-nix holds no setting of yours"]) (fst (commanded left (removed LeaveHandChanges)))
+              `andThen` assertEqual "free" (Right (), ["settings of me", "nova-nix holds no setting of yours"]) (fst (commanded left {worldInUse = Set.empty} (removed LeaveHandChanges)))
+              `andThen` assertEqual "as before" (foundOn mine) (foundOn (after left {worldInUse = Set.empty} (removed LeaveHandChanges))),
       runTest "a kept file that is not given back is named" $
         let changed = underFile {worldContents = Map.insert (UsersOwn 0) (contentHash "7") (worldContents underFile)}
             underFile = after mine (switched (fileOf "2"))
          in assertEqual
               "named"
               (Right (), ["still kept, though nothing gives it back: kept/1-1, which was changed or could not be removed", "given back: 1 of 1 settings"])
-              (drop 1 <$> fst (commanded (meddled (ReplacesFile file (contentHash "1")) changed) (`Command.giveBack` LeaveHandChanges))),
+              (drop 1 <$> fst (commanded (meddled (ReplacesFile file (contentHash "1")) changed) (removed LeaveHandChanges))),
       runTest "a run that was stopped is told of by plan, and taken back before anything else" $
         let stopped = lastStop mine (switched settings worldSession)
             ((_, said), done) = commanded stopped (switched settings)
          in assertEqual
               "planned"
               (Right (), ["a run was stopped before it was done; the next nova-nix pc switch, rollback or remove first takes back what it changed"])
-              (fst (commanded stopped (`Command.showPlan` settings)))
+              (fst (commanded stopped (planned settings)))
               `andThen` assertEqual
                 "taken back"
                 ["a run was stopped before it was done, and is taken back first", telling, "taken back: 4 changes; everything is as it was before", "settings of me"]
@@ -291,6 +300,123 @@ testPcCommands = do
               Nothing -> Fail "it was stopped"
           | n <- [0 .. mostEffects],
             let (ended, left) = runOn (FailOnceAfter n) mine (switched settings worldSession)
+          ],
+      runTest "a plan names the packages that come and those a switch first has to build, and changes nothing" $
+        let ((ended, said), left) = commanded mine (planned (programs [cmake, ninja]))
+         in assertEqual
+              "said"
+              [ "settings of me",
+                "package  cmake  added",
+                "package  ninja  added",
+                "the store lacks cmake; a switch first fetches or builds what it lacks",
+                "2 changes; nothing was changed"
+              ]
+              said
+              `andThen` assertEqual "ended" (Right ()) ended
+              `andThen` assertEqual "left" (viewOf mine, worldStore mine, Map.empty) (viewOf left, worldStore left, worldKeeps left),
+      runTest "a plan names what a switch refuses in the packages that the store has" $
+        let holding packages = mine {worldStore = Set.fromList (map packagePath packages)}
+            said world = snd (fst (commanded world (planned (programs [cmake, another]))))
+         in assertEqual
+              "both held"
+              [ "settings of me",
+                "package  cmake    added",
+                "package  another  added",
+                "a switch is refused because of:",
+                "  " <> bothHaveCMake,
+                "2 changes; nothing was changed"
+              ]
+              (said (holding [cmake, another]))
+              `andThen` assertEqual
+                "one held"
+                ["the store lacks another; a switch first fetches or builds what it lacks", "2 changes; nothing was changed"]
+                (drop 3 (said (holding [cmake]))),
+      runTest "a switch builds a package, keeps it and has its programs on the PATH, and a second one changes nothing" $
+        assertEqual
+          "said"
+          ( Right (),
+            [ "settings of me",
+              "fetching or building what the store lacks: cmake",
+              "package  cmake  added",
+              telling,
+              "programs started from now on see the variables; those that run, this window among them, do not",
+              "generation 1 is current"
+            ]
+          )
+          (fst (commanded mine (switched (programs [cmake]))))
+          `andThen` assertEqual "path" "C:\\nix\\store\\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cmake\\bin" (pathTextOf underCmake)
+          `andThen` assertEqual "kept" (keeps [(1, [cmake])]) (worldKeeps underCmake)
+          `andThen` assertEqual "again" (Right (), ["settings of me", "nothing to change; generation 1 is current"]) (fst (commanded underCmake (switched (programs [cmake])))),
+      runTest "a package taken out of the file is gone after the next switch, and a rollback has it again" $
+        let ((_, said), swapped) = commanded underCmake (switched (programs [ninja]))
+            collected = swapped {worldStore = Set.empty}
+            ((_, saidBack), back) = commanded collected (rolledBack Nothing)
+         in assertEqual "said" ["package  ninja  added", "package  cmake  taken out"] (take 2 (drop 1 said))
+              `andThen` assertEqual "programs" [packagePath ninja] (onPath swapped)
+              `andThen` assertEqual "kept for each generation" (keeps [(1, [cmake]), (2, [ninja])]) (worldKeeps swapped)
+              `andThen` assertEqual "said back" ["fetching or building what the store lacks: cmake", "package  cmake  added", "package  ninja  taken out"] (take 3 (drop 1 saidBack))
+              `andThen` assertEqual "programs back" [packagePath cmake] (onPath back),
+      runTest "a removal gives back the PATH and lets go of the packages of every generation" $
+        let twice = after underBoth (switched (programs [ninja]))
+            done = after twice (removed LeaveHandChanges)
+         in assertEqual "as before" (foundOn mine) (foundOn done)
+              `andThen` assertEqual "kept" Map.empty (worldKeeps done),
+      runTest "a rollback after a removal has the packages of its generation again, and keeps them" $
+        let given = after underNinja (removed LeaveHandChanges)
+            ((ended, _), back) = commanded given {worldStore = Set.empty} (rolledBack (Just 1))
+         in assertEqual "let go" Map.empty (worldKeeps given)
+              `andThen` assertEqual "ended" (Right ()) ended
+              `andThen` assertEqual "programs" [packagePath cmake] (onPath back)
+              `andThen` assertEqual "kept" (keeps [(1, [cmake])]) (worldKeeps back),
+      runTest "a removal that was stopped anywhere is finished by the next one" $
+        allFailures
+          [ assertEqual "ended" (Right ()) ended
+              `andThen` assertEqual "as before" (foundOn mine) (foundOn done)
+              `andThen` assertEqual "kept" Map.empty (worldKeeps done)
+          | stopped <- stoppedRuns underNinja (removed LeaveHandChanges worldSession),
+            let ((ended, _), done) = commanded stopped (removed LeaveHandChanges)
+          ],
+      runTest "a removal that leaves something keeps the packages" $
+        let ((ended, _), left) = commanded (byHand underBoth) (removed LeaveHandChanges)
+         in assertEqual "said" ["the packages of every generation stay kept from collection until a remove leaves nothing"] (either (take 1 . reverse . T.lines) (const []) ended)
+              `andThen` assertEqual "programs" [] (onPath left)
+              `andThen` assertEqual "kept" (keeps [(1, [cmake])]) (worldKeeps left),
+      runTest "a switch and a rollback that change nothing keep a package that was kept no more" $
+        allFailures
+          [ assertEqual "said" (Right (), ["settings of me", "nothing to change; generation 1 is current"]) said
+              `andThen` assertEqual "kept" (keeps [(1, [cmake])]) (worldKeeps kept)
+          | command <- [switched (programs [cmake]), rolledBack (Just 1)],
+            let (said, kept) = commanded underCmake {worldKeeps = Map.empty} command
+          ],
+      runTest "what somebody changes while the packages are built is left to them" $
+        let meanwhile = worldSupply {supplyObtain = \packages -> supplyObtain worldSupply packages <* modify' byHand}
+            ((ended, _), left) = commanded underSettings (\session -> Command.switchTo session meanwhile LeaveHandChanges both)
+         in assertEqual "refused" ["nothing was changed, because of:", namedByHand] (either (take 2 . T.lines) (const []) ended)
+              `andThen` assertEqual "left" (viewOf (byHand underSettings), Map.empty) (viewOf left, worldKeeps left),
+      runTest "a rollback under another store has the places of its packages there on the PATH" $
+        let elsewhere = worldSupply {supplyStoreDir = StoreDir "D:\\store"}
+            back = after underNinja (\session -> Command.rollBack session elsewhere LeaveHandChanges Nothing)
+         in assertEqual "path" ("D:\\store\\" <> storePathBasename (packagePath cmake) <> "\\bin") (pathTextOf back),
+      runTest "packages that cannot be had, or cannot stand together, leave the PC as it was and are not kept" $
+        allFailures
+          [ assertEqual "refused" (Left ("nothing was changed: " <> why)) ended
+              `andThen` assertEqual "left" (viewOf underCmake, worldKeeps underCmake) (viewOf left, worldKeeps left)
+          | (packages, why) <-
+              [ ([ninja, broken], "it does not build"),
+                ([ninja, bare], "bare has no program in its folder bin; leave it out of packages, or name the output of it that has one"),
+                ([cmake, ninja, another], bothHaveCMake)
+              ],
+            let ((ended, _), left) = commanded underCmake (switched (Plan (planSettings settings <> planSettings (programs packages))))
+          ],
+      runTest "a command that fails or is stopped anywhere leaves no package on the PATH that is not kept" $
+        allFailures
+          [ assertEqual (name <> ", not kept") [] (filter (`Set.notMember` Set.unions (Map.elems (worldKeeps left))) (onPath left))
+              `andThen` if fails && command /= Removes then assertEqual (name <> ", as it was") (viewOf world) (viewOf left) else Pass
+          | (name, world, command) <- [("switch", underCmake, Switches), ("rollback", underNinja, RollsBack), ("remove", underNinja, Removes)],
+            trouble <- [FailOnceAfter, StopAfter],
+            n <- [0 .. mostEffects],
+            let (ended, left) = runOn (trouble n) world (runs command worldSession)
+                fails = maybe False isLeft ended
           ]
     ]
   where
@@ -307,10 +433,34 @@ testPcCommands = do
           <> [ValueSetting place (dwordValue 1) (About (Just "area.option") Nothing) | Just place <- [recordedPlace "HKCU\\Software\\X" "Setting"]]
           <> [EntrySetting (recordedEntry "C:\\a")]
     underSettings = after mine (switched settings)
-    switched plan session = Command.switchTo session LeaveHandChanges plan
+    programs = Plan . map PackageSetting
+    cmake = package "a" "cmake"
+    ninja = package "b" "ninja"
+    another = package "c" "another"
+    bare = package "d" "bare"
+    broken = package "f" "broken"
+    bothHaveCMake = "cmake and another both have the program CMake.cmd, and only one of them would be found; leave one out"
+    both = Plan (planSettings settings <> planSettings (programs [cmake]))
+    underBoth = after mine (switched both)
+    underCmake = after mine (switched (programs [cmake]))
+    underNinja = after underCmake (switched (programs [ninja]))
+    onPath world = mapMaybe (entryPackage . recordedEntry) (T.splitOn ";" (pathTextOf world))
+    keeps kept = Map.fromList [("packages/" <> show (number :: Int), Set.fromList (map packagePath packages)) | (number, packages) <- kept]
+    runs command = case command of
+      Switches -> switched (programs [ninja])
+      RollsBack -> rolledBack Nothing
+      Removes -> removed LeaveHandChanges
+    planned plan session = Command.showPlan session worldSupply plan
+    switched plan session = Command.switchTo session worldSupply LeaveHandChanges plan
+    rolledBack given session = Command.rollBack session worldSupply LeaveHandChanges (GenerationNumber <$> given)
+    removed hand session = Command.giveBack session hand
     after world command = snd (commanded world command)
     foundOn world = (viewFiles (viewOf world), viewFolders (viewOf world), viewRegistry (viewOf world))
     closing ((ended, said), _) = (ended, take 1 (reverse said))
+
+-- | The commands that change such a PC.
+data Changes = Switches | RollsBack | Removes
+  deriving (Eq)
 
 -- | What a command answered and said, and the PC after it.
 commanded :: World -> (Session OnWorld -> OnWorld (Either Text ())) -> ((Either Text (), [Text]), World)
@@ -326,12 +476,43 @@ worldSession =
       sessionAccount = "me",
       sessionState = gets (Right . worldRecord),
       sessionKeep = pure . contentHash,
-      sessionSavePlan = \number plan -> modify' (\world -> world {worldPlans = Map.insert number plan (worldPlans world)}),
-      sessionPlanOf = \number -> gets (Right . Map.lookup number . worldPlans),
+      sessionSavePlan = \number plan -> modify' (\world -> world {worldPlans = Map.insert number (planJson plan) (worldPlans world)}),
+      sessionPlanOf = \storeDir number -> gets (Right . (Map.lookup number . worldPlans >=> readRecordedPlan storeDir)),
       sessionKeptAt = \(KeptName name) -> "kept/" <> name,
+      sessionPackagesAt = \(GenerationNumber number) -> "packages/" <> show number,
+      sessionFreePackages = runExceptT (writing (\world -> Right world {worldKeeps = Map.empty})),
+      sessionKeepsPackages = gets (not . Map.null . worldKeeps),
       sessionTime = pure (EpochSeconds 0),
       sessionSay = \said -> modify' (\world -> world {worldSaid = worldSaid world <> said})
     }
+
+-- | The store of such a PC, in which everything builds but for one package.
+worldSupply :: Supply OnWorld
+worldSupply =
+  Supply
+    { supplyStoreDir = windowsStoreDir,
+      supplyHas = \packages -> gets (\world -> partition ((`Set.member` worldStore world) . packagePath) packages),
+      supplyObtain = \packages -> runExceptT . writing $ \world -> do
+        when ("broken" `elem` map nameOf packages) (Left "it does not build")
+        Right world {worldStore = worldStore world <> Set.fromList (map packagePath packages)},
+      supplyPrograms = \asked -> runExceptT . reading $ \world -> do
+        unless (packagePath asked `Set.member` worldStore world) (Left "no such package in the store")
+        Right $ case nameOf asked of
+          "bare" -> []
+          "another" -> ["CMake.cmd"]
+          name -> [name <> ".exe"],
+      supplyKeep = \folder paths -> runExceptT . writing $ \world -> do
+        unless (all (`Set.member` worldStore world) paths) (Left "no such path to keep")
+        Right world {worldKeeps = Map.alter (const (if null paths then Nothing else Just (Set.fromList paths))) folder (worldKeeps world)}
+    }
+  where
+    nameOf = spName . packagePath
+
+-- | A package of that store, given the character its hash is made of.
+package :: Text -> Text -> Package
+package character name = Package (at (name <> ".drv")) "out" (at name) (recordedEntry (T.intercalate "\\" ["C:\\nix\\store", storePathBasename (at name), "bin"]))
+  where
+    at = StorePath (T.replicate 32 character)
 
 contentHash :: ByteString -> ContentHash
 contentHash = ContentHash . sha256Hex
@@ -364,7 +545,11 @@ data World = World
     worldInUse :: !(Set Container),
     -- | The areas that programs were told of.
     worldTold :: !(Set Text),
-    worldPlans :: !(Map GenerationNumber (Plan ContentHash)),
+    worldPlans :: !(Map GenerationNumber Json),
+    -- | What the store holds.
+    worldStore :: !(Set StorePath),
+    -- | What the files of a folder keep from collection.
+    worldKeeps :: !(Map FilePath (Set StorePath)),
     -- | What the commands said to the user, line by line.
     worldSaid :: ![Text],
     worldTrouble :: !Trouble
@@ -625,6 +810,7 @@ follows plan world = all has (planSettings plan)
       FileSetting path contents -> contentsAt path world == Just contents
       ValueSetting place value _ -> valueIn place world == Just value
       EntrySetting entry -> hasEntry worldVariables entry (pathTextOf world)
+      PackageSetting wanted -> hasEntry worldVariables (packageEntry wanted) (pathTextOf world)
 
 -- | A PC without the empty keys and folders that its record still has for a
 -- later run to remove.
@@ -856,6 +1042,8 @@ worldOf files folders registry =
       worldInUse = Set.empty,
       worldTold = Set.empty,
       worldPlans = Map.empty,
+      worldStore = Set.fromList [StorePath (T.replicate 32 "b") "ninja"],
+      worldKeeps = Map.empty,
       worldSaid = [],
       worldTrouble = NoTrouble
     }

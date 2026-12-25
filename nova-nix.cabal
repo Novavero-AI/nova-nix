@@ -246,6 +246,7 @@ library
     Nix.Pc
     Nix.Pc.AnyCase
     Nix.Pc.Compare
+    Nix.Pc.Packages
     Nix.Pc.PathList
     Nix.Pc.Plan
     Nix.Pc.ProfilePath

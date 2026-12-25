@@ -22,8 +22,8 @@ and downloads from binary caches. Its commands are its own: `nova-nix eval`,
   aarch64-darwin packages the same way. So on Linux and macOS it downloads
   what cache.nixos.org has built.
 - **Recipes and settings from one command.** On Windows, `init` writes the
-  `default.nix` of a Rust or CMake project, and `pc` applies your own Windows
-  settings from one file and gives the old ones back.
+  `default.nix` of a Rust or CMake project, and `pc` sets up your programs
+  and Windows settings from one file and gives the old settings back.
 - **Checks you can run.** `build --check` rebuilds a package and compares it
   with the store's copy, and `trust` lists the fixed-output derivations a
   closure's build rests on, and which of them run as builders or hold prebuilt

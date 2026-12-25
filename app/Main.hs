@@ -364,6 +364,7 @@ import Nix.Parser
     renderSourceError,
   )
 import Nix.Pc (giveBack, planFromJson, rollBack, showGenerations, showPlan, switchTo)
+import Nix.Pc.Packages (storeSupply)
 import Nix.Pc.Run (Purpose (..))
 import Nix.Pc.User (userPlanFile, withUserSession)
 import Nix.Profile.Generation
@@ -832,18 +833,28 @@ pcCommand config opts chosenStore openings dataDir asked =
     orStop :: Either T.Text a -> IO a
     orStop = either (failWith . ("error: " <>)) pure
     run session = case asked of
-      PcPlan file -> settingsIn file >>= showPlan session
-      PcSwitch hand file -> settingsIn file >>= switchTo session hand
-      PcRollback hand to -> orStop (traverse readGenerationNumber to) >>= rollBack session hand
+      PcPlan file -> onSettings withReadOnlySession file (showPlan session)
+      PcSwitch hand file -> onSettings withReadWriteSession file (\supply -> switchTo session supply hand)
+      PcRollback hand to -> do
+        number <- orStop (traverse readGenerationNumber to)
+        store <- chosenStore
+        withReadWriteSession config opts store openings (\stored -> rollBack session (supplyOf store stored) hand number)
       PcHistory -> showGenerations session
       PcRemove hand -> giveBack session hand
-    settingsIn named = do
+    -- The packages are had in the session that evaluated the file, since a
+    -- build reads the derivations it made.
+    onSettings withSession named use = do
       file <- maybe ownFile pure named
       store <- chosenStore
-      json <- withReadOnlySession config opts store openings $ \session ->
-        withTarget config opts (commandStoreDir store) session dataDir RegionsCollect (TargetFile file) $ \st autoArgs parsed ->
+      withSession config opts store openings $ \stored -> do
+        json <- withTarget config opts (commandStoreDir store) stored dataDir RegionsCollect (TargetFile file) $ \st autoArgs parsed ->
           evalOrExit st (evalParsed (pure (evalBaseEnv st)) parsed >>= autoCallFunction autoArgs >>= resultAsJson ForceValues)
-      planFromJson json >>= orStop . first ((T.pack file <> ": ") <>)
+            <* addMade stored st
+        plan <- planFromJson (commandStoreDir store) json >>= orStop . first ((T.pack file <> ": ") <>)
+        use (supplyOf store stored) plan
+    supplyOf store stored = case stored of
+      ReadOnlySession queries ops -> storeSupply (commandStoreDir store) queries ops
+      ReadWriteSession ops -> storeSupply (commandStoreDir store) (soQueries ops) ops
     ownFile = do
       file <- userPlanFile
       there <- doesFileExist file
@@ -1098,11 +1109,7 @@ evalCommand config opts valueOutput store openings dataDir target = do
           | Map.null autoArgs = pure
           | otherwise = autoCallFunction autoArgs
     (env, result, output) <- evalOrExit st (evalRooted opts valueOutput (evalBaseEnv st) call parsed)
-    let finished write = do
-          case session of
-            ReadOnlySession _ _ -> pure ()
-            ReadWriteSession ops -> sessionObjects st >>= soAddEvalObjects ops >>= either (failWith . refusalReport) pure
-          write >> writeCensus env result >> writeRegionCensus
+    let finished write = addMade session st >> write >> writeCensus env result >> writeRegionCensus
     case output of
       PrintedValue val -> finished (printResult val)
       WrittenBytes bytes -> finished (printWritten bytes)
@@ -1123,8 +1130,21 @@ evalToJson config opts store openings dataDir target =
 -- key, fallback and launcher flags reach what it builds.
 withEvalSessionStore :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> (SessionStore -> IO a) -> IO a
 withEvalSessionStore config opts store openings action
-  | optReadWriteMode opts = withCommandStore store config opts (buildConfigFor config opts openings) (action . ReadWriteSession)
+  | optReadWriteMode opts = withReadWriteSession config opts store openings action
   | otherwise = withReadOnlySession config opts store openings action
+
+-- | Run an action with a session's store that a build uses, under the
+-- command's build configuration.
+withReadWriteSession :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> (SessionStore -> IO a) -> IO a
+withReadWriteSession config opts store openings action =
+  withCommandStore store config opts (buildConfigFor config opts openings) (action . ReadWriteSession)
+
+-- | Add what a session's evaluation made to its store, which a read-only
+-- session leaves as it is.
+addMade :: SessionStore -> EvalState -> IO ()
+addMade session st = case session of
+  ReadOnlySession _ _ -> pure ()
+  ReadWriteSession ops -> sessionObjects st >>= soAddEvalObjects ops >>= either (failWith . refusalReport) pure
 
 -- | What a session's evaluation made: the copies of the paths it coerced,
 -- the trees it wrote and the derivations it recorded, as the store adds

@@ -436,7 +436,7 @@ import Test.Parser
     testUndefinedVariables,
     testUndefinedVariablesIO,
   )
-import Test.Pc (testPcPlan, testPcRecord)
+import Test.Pc (testPcPackages, testPcPlan, testPcRecord)
 import Test.PcRun (testPcCommands, testPcRun)
 import Test.PcWindows (testPcWindowsIO)
 import Test.PlaceFile (testPlaceFileIO, testPlaceFileTogether, writers)
@@ -978,6 +978,7 @@ runSuite = do
           testBundleCLI,
           testPcPlan,
           testPcRecord,
+          testPcPackages,
           testPcRun,
           testPcCommands,
           testPcWindowsIO,

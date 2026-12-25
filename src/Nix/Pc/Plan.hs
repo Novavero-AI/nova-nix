@@ -1,11 +1,12 @@
 {-# LANGUAGE DeriveTraversable #-}
 
 -- | What a PC is to have, as plain data: the files, environment variables,
--- @PATH@ entries and registry values of the signed-in user.  The package set
--- makes a plan of a user's own file, and 'readPlan' reads it.  All of a plan
--- is read before any of it is used, and what this nova-nix does not know of
--- is refused by name, since a part that is passed over is a setting the user
--- asked for and did not get.
+-- @PATH@ entries and registry values of the signed-in user, and the packages
+-- whose programs the user's @PATH@ finds.  The package set makes a plan of a
+-- user's own file, and 'readPlan' reads it.  All of a plan is read before any
+-- of it is used, and what this nova-nix does not know of is refused by name,
+-- since a part that is passed over is a setting the user asked for and did
+-- not get.
 module Nix.Pc.Plan
   ( -- * Plans
     Plan (..),
@@ -15,6 +16,13 @@ module Nix.Pc.Plan
     noAbout,
     readPlan,
 
+    -- * Packages
+    Package (..),
+    planPackages,
+    programsName,
+    programsEntry,
+    entryPackage,
+
     -- * What a plan is about
     Item (..),
     settingItem,
@@ -22,13 +30,14 @@ module Nix.Pc.Plan
   )
 where
 
+import Control.Applicative ((<|>))
 import Control.Monad (foldM_, unless)
 import Data.Bits (toIntegralSized)
+import Data.Containers.ListUtils (nubOrdOn)
 import Data.Foldable (for_)
 import Data.List (find)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -36,6 +45,7 @@ import Nix.Json (Json (..), jsonTypeName)
 import Nix.Pc.PathList (PathEntry, entryText, pathEntry)
 import Nix.Pc.ProfilePath (ProfilePath, foldersAbove, pathText, profilePath)
 import Nix.Pc.Registry (RegistryPlace, RegistryValue, dwordValue, expandingValue, placeText, qwordValue, registryPlace, textValue, textsValue, variableName, variablePlace)
+import Nix.Store.Path (StoreDir (..), StorePath (spName), defaultStoreDir, parseStorePath, parseStorePathBaseName, storePathBasename)
 
 -- ---------------------------------------------------------------------------
 -- Plans
@@ -55,6 +65,8 @@ data Setting file
     ValueSetting !RegistryPlace !RegistryValue !About
   | -- | An entry in the user's @PATH@.
     EntrySetting !PathEntry
+  | -- | A package whose programs the user's @PATH@ finds.
+    PackageSetting !Package
   deriving (Eq, Show, Functor, Foldable, Traversable)
 
 -- | Where the contents of a plan's file come from.
@@ -79,6 +91,48 @@ noAbout :: About
 noAbout = About Nothing Nothing
 
 -- ---------------------------------------------------------------------------
+-- Packages
+-- ---------------------------------------------------------------------------
+
+-- | A package of a store whose programs a PC is to have.
+data Package = Package
+  { -- | The derivation that makes it.
+    packageDerivation :: !StorePath,
+    -- | The output of the derivation that has the programs.
+    packageOutput :: !Text,
+    -- | Where that output is.
+    packagePath :: !StorePath,
+    -- | The entry of the @PATH@ that names the folder of the programs.
+    packageEntry :: !PathEntry
+  }
+  deriving (Eq, Show)
+
+-- | The packages of a plan, each once.
+planPackages :: Plan file -> [Package]
+planPackages plan = nubOrdOn packagePath [package | PackageSetting package <- planSettings plan]
+
+-- | The folder of a package's programs, by its name in the package.
+programsName :: Text
+programsName = "bin"
+
+-- | What stands between the names of a Windows path.
+pathSeparator :: Text
+pathSeparator = "\\"
+
+-- | The entry of the @PATH@ that names the folder of the programs of a store
+-- path, in a store directory.
+programsEntry :: StoreDir -> StorePath -> Either Text PathEntry
+programsEntry (StoreDir dir) path =
+  pathEntry (T.intercalate pathSeparator [T.replace "/" pathSeparator (T.pack dir), storePathBasename path, programsName])
+
+-- | The store path whose programs an entry of the @PATH@ finds, if it is such
+-- an entry.
+entryPackage :: PathEntry -> Maybe StorePath
+entryPackage entry = case reverse (T.splitOn pathSeparator (entryText entry)) of
+  folder : name : _ | folder == programsName -> parseStorePathBaseName name
+  _ -> Nothing
+
+-- ---------------------------------------------------------------------------
 -- What a plan is about
 -- ---------------------------------------------------------------------------
 
@@ -95,6 +149,7 @@ settingItem setting = case setting of
   FileSetting path _ -> FileItem path
   ValueSetting place _ _ -> ValueItem place
   EntrySetting entry -> EntryItem entry
+  PackageSetting package -> EntryItem (packageEntry package)
 
 -- | An item as a message names it.
 itemText :: Item -> Text
@@ -112,16 +167,17 @@ itemText item = case item of
 planForm :: Text
 planForm = "pc-1"
 
--- | The plan that a JSON value holds, or the first reason it is none.
-readPlan :: Json -> Either Text (Plan FileSource)
-readPlan value = do
+-- | The plan that a JSON value holds, for packages in a store directory, or
+-- the first reason it is none.
+readPlan :: StoreDir -> Json -> Either Text (Plan FileSource)
+readPlan storeDir value = do
   fields <- objectOf "the plan" value
   form <- maybe (Left "this is no plan for a PC, which pkgs.pc { ... } of nova-pkgs makes") (textOf "the plan's form") (Map.lookup "form" fields)
   unless (form == planForm) $
     Left ("the plan is of the form '" <> form <> "', and this nova-nix reads '" <> planForm <> "'; another version of nova-nix reads it")
   onlyFields "the plan" ["form", "changes"] fields
-  settings <- traverse readSetting =<< listOf "the plan's changes" =<< field "the plan" "changes" fields
-  foldM_ distinct Set.empty [item | item <- map settingItem settings, not (repeats item)]
+  settings <- traverse (readSetting storeDir) =<< listOf "the plan's changes" =<< field "the plan" "changes" fields
+  foldM_ distinct Map.empty [setting | setting <- settings, not (repeats (settingItem setting))]
   noFileInFile [path | FileSetting path _ <- settings]
   pure (Plan settings)
 
@@ -133,12 +189,21 @@ repeats item = case item of
   FileItem _ -> False
   ValueItem _ -> False
 
--- | Add an item to those the plan has set so far, or refuse a second setting
--- of one.
-distinct :: Set Item -> Item -> Either Text (Set Item)
-distinct seen item
-  | item `Set.member` seen = Left ("the plan sets " <> itemText item <> " twice")
-  | otherwise = Right (Set.insert item seen)
+-- | Add a setting to those the plan has so far, or refuse a second one for the
+-- same item.  Where each of two files comes from is said, since a folder of
+-- the user's own makes a file of the plan of each file in it.
+distinct :: Map Item (Setting FileSource) -> Setting FileSource -> Either Text (Map Item (Setting FileSource))
+distinct seen setting = case Map.lookup item seen of
+  Just earlier -> Left ("the plan sets " <> itemText item <> " twice" <> bothSources earlier setting)
+  Nothing -> Right (Map.insert item setting seen)
+  where
+    item = settingItem setting
+    bothSources earlier later = case (earlier, later) of
+      (FileSetting _ one, FileSetting _ other) -> ", to " <> sourceText one <> " and to " <> sourceText other
+      _ -> T.empty
+    sourceText source = case source of
+      SourcePath path -> "what is in " <> path
+      SourceText _ -> "a text"
 
 -- | Refuse a file where another one of the plan has a folder.
 noFileInFile :: [ProfilePath] -> Either Text ()
@@ -148,8 +213,8 @@ noFileInFile paths = for_ paths $ \path ->
   where
     files = Set.fromList paths
 
-readSetting :: Json -> Either Text (Setting FileSource)
-readSetting value = do
+readSetting :: StoreDir -> Json -> Either Text (Setting FileSource)
+readSetting storeDir value = do
   fields <- objectOf "a change of the plan" value
   kind <- textField "a change of the plan" "kind" fields
   case kind of
@@ -178,7 +243,19 @@ readSetting value = do
       given <- field named "value" fields
       registryValue <- readValue named given =<< textField named "type" fields
       ValueSetting place registryValue <$> readAbout named fields
+    "package" -> do
+      path <- storePathField "a package" "path" fields
+      let named = "the package " <> spName path
+      onlyFields named ["kind", "path", "drvPath", "output"] fields
+      derivation <- storePathField named "drvPath" fields
+      output <- textField named "output" fields
+      PackageSetting . Package derivation output path <$> programsEntry storeDir path
     _ -> Left ("the plan has a change of the kind '" <> kind <> "', which this nova-nix does not know; a newer one may")
+  where
+    storePathField named name fields = do
+      text <- textField named name fields
+      maybe (Left (named <> "'s " <> name <> " is '" <> text <> "', which is no path of the store")) Right $
+        parseStorePath defaultStoreDir text <|> parseStorePath storeDir text
 
 -- | Where a file's contents come from: its @source@ or its @text@, of which
 -- it has one.
