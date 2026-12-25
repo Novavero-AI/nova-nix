@@ -364,7 +364,7 @@ unsigned long nn_account_is_administrator(const wchar_t *sid, int *member,
  * (nn_node_link), a read (nn_node_read_into), a write (nn_node_write), a
  * copy of a file's data (nn_node_copy_data), the deletion of a stream
  * (nn_node_strip) or the setting of a security descriptor
- * (nn_node_set_security), may wait for the holder
+ * (nn_node_set_security, nn_node_restore_security), may wait for the holder
  * to acknowledge the break, and the system sets no limit to that wait.
  * Which of them do depends on the level of the oplock and on the call, so
  * each of these calls is bounded here whether or not it is known to wait:
@@ -747,12 +747,16 @@ unsigned long nn_node_set_security(void *node, void *descriptor,
  * descriptor given, which one read from a node returned and which is length
  * bytes, and keep the DACL protected or not, and its entries inherited or
  * not, as that descriptor says, so that the node has the owner and list it
- * was read with.  A descriptor that is
- * not a whole self-relative one of that length is ERROR_INVALID_SECURITY_DESCR.
+ * was read with.  A descriptor that names no owner leaves the node's owner as
+ * it is.  The handle holds WRITE_DAC, and WRITE_OWNER where an owner is given.
+ * A descriptor that is not a whole self-relative one of that length is
+ * ERROR_INVALID_SECURITY_DESCR.
  * SeRestorePrivilege, which lets a process give a node an owner it could not
- * assign itself, is enabled on the process token for this one call and put
- * back as it was after it; where it cannot be put back, the call says so
- * after the node has its security, naming AdjustTokenPrivileges.  No entry of
+ * assign itself, is enabled on the process token for this one call where the
+ * descriptor names an owner, and put back as it was after it, so a caller
+ * that gives one makes the call on the one thread of its process that opens
+ * nodes.  Where it cannot be put back, the call says so after the node has its
+ * security, naming AdjustTokenPrivileges.  No entry of
  * the list is passed on to the node's children, and the entries they
  * inherited are frozen as nn_node_set_security says. */
 unsigned long nn_node_restore_security(void *node, void *descriptor,

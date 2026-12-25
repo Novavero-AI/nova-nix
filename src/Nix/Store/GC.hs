@@ -588,13 +588,15 @@ isUnderDir dir path = splitDirectories (normalise dir) `isPrefixOf` splitDirecto
 -- link is left alone, since its content is a function of its name.
 addOutLinkRoot :: Store -> FilePath -> StorePath -> IO (Either Text FilePath)
 addOutLinkRoot store =
-  makeOutLinkRoot (stDir store) (LinkRooting (\_ -> pure (Right ())) (\bytes -> Right () <$ publishRecord (stDir store) bytes))
+  makeOutLinkRoot (stDir store) (LinkRooting (\_ -> pure (Right ())) (\_ -> pure ()) (\bytes -> Right () <$ publishRecord (stDir store) bytes))
 
 -- | How a store keeps an out-link's path from collection: while the link
 -- is made, and once it is.
 data LinkRooting = LinkRooting
   { -- | Keep a path from collection until the link exists.
     lrHold :: !(StorePath -> IO (Either Text ())),
+    -- | Ready the link, which exists, for the collections that read it.
+    lrReady :: !(FilePath -> IO ()),
     -- | Record the link as a root, given the bytes of its absolute
     -- spelling.
     lrRecord :: !(ByteString -> IO (Either Text ()))
@@ -615,13 +617,14 @@ data LinkRooting = LinkRooting
 -- The path is held ('lrHold') after those refusals and before the link is
 -- looked at, and the record is made ('lrRecord') once the link exists, so
 -- a failed link (Windows without Developer Mode) leaves no record naming
--- it.  Whichever of the two fails is the answer.  Upstream replaces the
--- link atomically through a temporary name and a rename; a rename cannot
--- replace a directory symlink on Windows, so the old link is unlinked
--- ('unlinkIfExists'), never emptied as a directory should one be put at
--- its name meanwhile, and the new one created, one code path for every
--- platform, and the link is briefly absent rather than briefly two
--- things.
+-- it.  Whichever of the two fails is the answer.  The link is readied
+-- ('lrReady') before it is recorded, so no collection finds the record of a
+-- link it may not read yet.  Upstream replaces the link atomically through a
+-- temporary name and a rename; a rename cannot replace a directory symlink
+-- on Windows, so the old link is unlinked ('unlinkIfExists'), never emptied
+-- as a directory should one be put at its name meanwhile, and the new one
+-- created, one code path for every platform, and the link is briefly absent
+-- rather than briefly two things.
 makeOutLinkRoot :: StoreDir -> LinkRooting -> FilePath -> StorePath -> IO (Either Text FilePath)
 makeOutLinkRoot dir rooting rawLink sp = do
   cwd <- OsDir.getCurrentDirectory
@@ -642,6 +645,7 @@ makeOutLinkRoot dir rooting rawLink sp = do
       createDirectoryIfMissing True (takeDirectory link)
     target <- liftIO (encodeFS (storePathToFilePath dir sp))
     ExceptT (createSymlinkOfKind spelled target)
+    liftIO (lrReady rooting link)
     ExceptT (lrRecord rooting linkBytes)
     pure link
 

@@ -21,6 +21,30 @@ unsigned long nn_test_dacl_read(const wchar_t *path, void **descriptor) {
   return error;
 }
 
+/* nn_test_dacl_read of the link at path itself, and not of what it leads
+ * to. */
+unsigned long nn_test_link_dacl_read(const wchar_t *path, void **descriptor) {
+  HANDLE link;
+  PACL dacl = NULL;
+  PSECURITY_DESCRIPTOR read = NULL;
+  DWORD error;
+
+  *descriptor = NULL;
+  link = CreateFileW(path, READ_CONTROL,
+                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                     NULL, OPEN_EXISTING,
+                     FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                     NULL);
+  if (link == INVALID_HANDLE_VALUE) {
+    return GetLastError();
+  }
+  error = GetSecurityInfo(link, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL,
+                          NULL, &dacl, NULL, &read);
+  CloseHandle(link);
+  *descriptor = read;
+  return error;
+}
+
 /* 1 when the descriptor's DACL is protected, taking no entry from the
  * parent, 0 when it is not, and -1 when its control bits cannot be
  * read. */

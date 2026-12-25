@@ -170,7 +170,7 @@ where
 
 import Control.Concurrent.MVar (MVar, newMVar, putMVar, swapMVar, takeMVar)
 import Control.Exception (Handler (..), IOException, bracket, catches, displayException, finally, mask, onException, toException, try)
-import Control.Monad (unless, when)
+import Control.Monad (unless, when, (>=>))
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.Bifunctor (bimap, first)
@@ -229,10 +229,11 @@ import Nix.Derivation (Derivation, toATerm)
 import Nix.Eval.Policy (hostPathRules)
 import Nix.Fetch.Url (encodeUrlPath, pathToUrlPath)
 import Nix.Http (catchSync, exceptionMessage)
-import Nix.Logger (Logger)
+import Nix.Logger (Logger, logWarning)
 import Nix.Push.Source (PushSource (..), PushedPath (..))
 import Nix.Realise (ClosureOutcome (..), ordinaryFailureStatus)
 import Nix.Store (drvReferences, readRecordedDerivations, sourceTreePath)
+import Nix.Store.Access (letServiceReadLink)
 import Nix.Store.CaseSensitive (CaseSensitivity, pathCaseHack, probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.GC (LinkRooting (..), makeOutLinkRoot)
@@ -726,7 +727,7 @@ daemonOps config session =
       soBuild = buildRequested session,
       soEnsurePath = \path -> first buildStop <$> operate session (ensurePath path),
       soCheck = \drv outputs -> buildThrough session [DerivedBuilt drv (someOutputs (NE.map OutputName outputs))] Proto.BuildCheck,
-      soAddOutLinkRoot = makeOutLinkRoot (dscFileDir config) (outLinkRooting session),
+      soAddOutLinkRoot = makeOutLinkRoot (dscFileDir config) (outLinkRooting config session),
       soEvalWrites = AddedAsMade (MadeOps {moAdd = addEvalWrite session, moHold = holdPath session})
     }
 
@@ -755,12 +756,26 @@ buildStop = \case
 -- | How an out-link is rooted through the daemon: its path rooted for the
 -- connection while the link is made, and the link's absolute spelling
 -- recorded as an indirect root.
-outLinkRooting :: StoreSession -> LinkRooting
-outLinkRooting session =
+--
+-- The daemon's collection reads the link, so on Windows the service is let
+-- read it ('letServiceReadLink').  It is the one daemon that needs to be: any
+-- other that a client trusts ('Nix.Daemon.Auth.trustsPipeOwner') runs as the
+-- client's own account, as SYSTEM or as an administrator, which a user's
+-- folders let in.  A link the service cannot be let read is still a link to
+-- the path, so that is a warning.
+outLinkRooting :: DaemonStoreConfig -> StoreSession -> LinkRooting
+outLinkRooting config session =
   LinkRooting
     { lrHold = holdPath session,
+      lrReady = letServiceReadLink >=> either (logWarning (dscLogger config) . unreadLinkMessage) pure,
       lrRecord = \bytes -> first opFailureText <$> operate session (addIndirectRoot bytes)
     }
+
+-- | The warning for a link the service cannot be let read, given why, which
+-- names the link.  Whether the daemon is the service is not known here.
+unreadLinkMessage :: String -> Text
+unreadLinkMessage reason =
+  "where the daemon is the Windows service, its next collection deletes what the link leads to, since the service cannot be let read the link: " <> T.pack reason <> "; make the link in a folder on a local NTFS drive"
 
 -- | Which of the paths the daemon holds, asking it nothing when there are
 -- none.

@@ -279,6 +279,16 @@
 -- ('removeContainerListing'), so that each has the list it had, and the hand
 -- back of the store takes the capability's entries off what is under the root.
 --
+-- == The links a user's roots are
+--
+-- A link that keeps a path in the service's store is a user's, in a folder
+-- whose list may give the service nothing.  The service passes through
+-- such a folder, as every service does whose token holds the privilege to,
+-- and what it may do with the link is what the list of the link itself
+-- says.  So the client that makes the link gives it one entry, for the
+-- service to read its attributes and where it leads ('letServiceReadLink'),
+-- and changes no list but that one.
+--
 -- == The system configuration
 --
 -- The system @nix.conf@ holds settings the service obeys, @trusted-users@
@@ -550,6 +560,10 @@ module Nix.Store.Access
     containerListingChanges,
     changeContainerListing,
 
+    -- * The service's reading of a link
+    addLinkReading,
+    letServiceReadLink,
+
     -- * The Windows access control list
     Sid,
     sidFromText,
@@ -668,6 +682,7 @@ import Nix.Store.Node
     nodeSecurity,
     nodeVolume,
     setNodeSecurity,
+    tryNodeAtAs,
     withChildNode,
     withChildNodeRead,
     withCreatedDirectory,
@@ -5008,7 +5023,7 @@ createSystemConfigFolder path = do
         | dsOwner (cfSecurity seen) /= Just administratorsSid -> ioError (userError (path <> " is not the folder that was just made, since another account owns it; it is left as it is"))
         | otherwise -> pure ()
 
-foreign import ccall unsafe "nn_winfs.h nn_node_restore_security"
+foreign import ccall safe "nn_winfs.h nn_node_restore_security"
   c_nn_node_restore_security :: HANDLE -> Ptr () -> CULong -> Ptr CString -> IO ErrCode
 
 protectConfigFolder path = withNodeAt path $ \handle -> do
@@ -5031,7 +5046,9 @@ restoreConfigFolder path (SavedSecurity saved)
         else ioError (userError (path <> " no longer has the owner and access list the install gave it, so its old ones are not put back"))
 
 -- | Put the owner and DACL of a descriptor 'nodeSecurity' read back on the
--- node whose handle is given, flags included.
+-- node whose handle is given, flags included, or the DACL alone where the
+-- descriptor names no owner.  The call waits for another process that holds
+-- an oplock on the node as long as 'setNodeSecurity' does.
 putBackSecurity :: FilePath -> HANDLE -> ByteString -> IO ()
 putBackSecurity path raw saved = BSU.unsafeUseAsCStringLen saved $ \(source, size) -> case toIntegralSized size of
   Nothing -> ioError (userError (path <> " has a saved owner and access list too long to put back"))
@@ -5100,18 +5117,38 @@ listingOnDirectory way pass dir = do
     edit = case way of
       GivingListing -> addContainerListing
       TakingListingOff -> removeContainerListing
-    through handle@(Node raw) = do
+    through handle = do
       info <- nodeInfo dir handle
       case nodeKind (niAttributes info) of
         LeafNode -> pure (Left (dir <> " is a link, or not a directory, so the containers of a build cannot be given the right to list it"))
-        DirectoryNode -> do
-          descriptor <- nodeSecurity dir handle
-          case edit descriptor of
-            Left reason -> pure (Left (dir <> " " <> reason))
-            Right ListingKept -> pure (Right False)
-            Right (ListingWritten written) -> do
-              when (pass == ListingApply) (putBackSecurity dir raw written)
-              pure (Right True)
+        DirectoryNode -> editNodeList edit pass dir handle
+
+-- | Change the list of an open node as the function given says and the pass
+-- given allows, and answer whether the list changes, or why it cannot be:
+-- what is read through the handle is what is written, with the flags of the
+-- list and every other entry of it as they were.
+editNodeList :: (ByteString -> Either String ListingEdit) -> ListingPass -> FilePath -> Node -> IO (Either String Bool)
+editNodeList edit pass path handle@(Node raw) = do
+  descriptor <- nodeSecurity path handle
+  case edit descriptor of
+    Left reason -> pure (Left (path <> " " <> reason))
+    Right ListingKept -> pure (Right False)
+    Right (ListingWritten written) -> do
+      when (pass == ListingApply) (putBackSecurity path raw written)
+      pure (Right True)
+
+letServiceReadLink link = either unread void <$> try (tryNodeAtAs (accessReadAttributes .|. accessReadControl .|. writeDac) link through >>= either (failNode link) pure)
+  where
+    unread :: IOException -> Either String ()
+    unread = Left . displayException
+    through handle = do
+      volume <- nodeVolume link handle
+      isLink <- isLinkNode link handle
+      case volume of
+        RemoteVolume -> pure (Left (link <> " is on a share of a file server, which the service opens as the computer and not as you"))
+        _
+          | isLink -> editNodeList addLinkReading ListingApply link handle
+          | otherwise -> pure (Left (link <> " is not a link"))
 
 -- | Run an action on the store's directory, open without following a link,
 -- where it still has the owner and access list 'resetStoreDirectory' gave
@@ -5157,6 +5194,8 @@ containerListingChanges _ _ = pure (Right [])
 
 changeContainerListing _ _ = pure (Right ())
 
+letServiceReadLink _ = pure (Right ())
+
 #endif
 
 -- ---------------------------------------------------------------------------
@@ -5186,14 +5225,13 @@ containerListingEntry = grantEntry containerListingGrant
 containerListingGrant :: Grant
 containerListingGrant = Grant ItselfAlone containerListing storeCapability
 
--- | 'containerListingEntry' as the bytes an ACL holds it as: an
--- @ACCESS_ALLOWED_ACE@ (winnt.h) with no flag set, which is its header, its
--- access mask and the capability's SID.  The capability's SID is a few
--- dozen bytes, so the size fits the entry's 16-bit field.
-containerListingBytes :: ByteString
-containerListingBytes = BS.concat [BS.pack [accessAllowedType, 0], littleEndian16 (fromIntegral size), littleEndian32 containerListing, account]
+-- | A grant as the bytes an ACL holds it as: an @ACCESS_ALLOWED_ACE@
+-- (winnt.h), which is its header, its access mask and the account's SID.  A
+-- SID is a few dozen bytes, so the size fits the entry's 16-bit field.
+grantBytes :: Grant -> ByteString
+grantBytes (Grant inheritance rights sid) = BS.concat [BS.pack [accessAllowedType, inheritanceFlags inheritance], littleEndian16 (fromIntegral size), littleEndian32 rights, account]
   where
-    account = sidBytes storeCapability
+    account = sidBytes sid
     size = aceHeaderSize + accessMaskBytes + BS.length account
 
 -- | The size of the access mask of an entry (winnt.h's @ACCESS_MASK@).
@@ -5212,17 +5250,17 @@ littleEndian32 value = BS.pack [fromIntegral (value `shiftR` shiftBits) | shiftB
 bitsPerByte :: Int
 bitsPerByte = 8
 
--- | Whether an entry lets the containers list the directory it is on: an
--- allow entry for the capability that grants 'containerListing' and applies
--- to the directory itself, which an entry that only what the directory
--- holds inherits does not.
-listsForContainers :: AclEntry -> Bool
-listsForContainers entry = case entry of
-  AllowEntry flags rights sid -> sid == storeCapability && rights .&. containerListing == containerListing && flags .&. inheritOnlyAce == 0
+-- | Whether an entry gives a grant's account the grant's rights on the node
+-- it is on: an allow entry for the account that grants them all and applies
+-- to the node itself, which an entry that only what a directory holds
+-- inherits does not.
+givesOnNode :: Grant -> AclEntry -> Bool
+givesOnNode (Grant _ rights account) entry = case entry of
+  AllowEntry flags given sid -> sid == account && given .&. rights == rights && flags .&. inheritOnlyAce == 0
   _ -> False
 
--- | What the list of a directory is changed to by giving the containers
--- list access ('addContainerListing') or taking it off
+-- | What the list of a node is changed to by adding an entry
+-- ('addContainerListing', 'addLinkReading') or taking one off
 -- ('removeContainerListing').
 data ListingEdit
   = -- | Nothing: the list is as it is asked to be.
@@ -5243,12 +5281,17 @@ data ListingEdit
 -- which a new entry would turn from a list that lets every account in into
 -- one that lets only the accounts it names.
 addContainerListing :: ByteString -> Either String ListingEdit
-addContainerListing = editDacl $ \entries ->
-  if any (maybe False listsForContainers . entryIn) entries
+addContainerListing = addGrant containerListingGrant
+
+-- | Add a grant to the list of a node, given its descriptor, as
+-- 'addContainerListing' says.
+addGrant :: Grant -> ByteString -> Either String ListingEdit
+addGrant grant = editDacl $ \entries ->
+  if any (maybe False (givesOnNode grant) . entryIn) entries
     then Nothing
     else
       let (explicit, inherited) = break (maybe False entryInherited . entryIn) entries
-       in Just (explicit <> [containerListingBytes] <> inherited)
+       in Just (explicit <> [grantBytes grant] <> inherited)
 
 -- | Take the access 'addContainerListing' gives off a directory whose
 -- security descriptor is given: every entry that is exactly
@@ -5257,9 +5300,11 @@ addContainerListing = editDacl $ \entries ->
 -- where they are.  A reason as 'addContainerListing' gives one.
 removeContainerListing :: ByteString -> Either String ListingEdit
 removeContainerListing = editDacl $ \entries ->
-  if containerListingBytes `elem` entries
-    then Just (filter (/= containerListingBytes) entries)
+  if listing `elem` entries
+    then Just (filter (/= listing) entries)
     else Nothing
+  where
+    listing = grantBytes containerListingGrant
 
 -- | Change the entries of the list of a self-relative security descriptor,
 -- which are given as the bytes they are stored in, with the function given,
@@ -5352,6 +5397,38 @@ containerListingChanges :: ListingWay -> [FilePath] -> IO (Either String [FilePa
 -- changing but the one.  It stops at the first it cannot change, naming it,
 -- and the ones before stay changed.  On POSIX it does nothing.
 changeContainerListing :: ListingWay -> [FilePath] -> IO (Either String ())
+
+-- ---------------------------------------------------------------------------
+-- The service's reading of a link
+-- ---------------------------------------------------------------------------
+
+-- | What the service ('novaNixServiceSid') is given on a link that keeps a
+-- path in its store: @FILE_READ_ATTRIBUTES@ and @SYNCHRONIZE@ (winnt.h), with
+-- which a link is opened as itself and where it leads is read, and nothing
+-- else.
+linkReadingGrant :: Grant
+linkReadingGrant = Grant ItselfAlone (0x80 .|. 0x100000) novaNixServiceSid
+
+-- | Give the service the right to read a link whose security descriptor is
+-- given: its attributes and where it leads.  The entry goes where
+-- 'addContainerListing' puts its own, where no entry of the list gives the
+-- service that already, and a reason is as it gives one.  A link with no
+-- DACL, or a null one, is left as it is, since every account may read it.
+addLinkReading :: ByteString -> Either String ListingEdit
+addLinkReading descriptor
+  | openToAll = Right ListingKept
+  | otherwise = addGrant linkReadingGrant descriptor
+  where
+    openToAll = maybe False (isNothing . dsDacl) (parseSecurityDescriptor descriptor)
+
+-- | Let the service read a link ('addLinkReading'), or say why it is not let,
+-- naming the link.  The link is opened once, as itself, and its list read and
+-- written through that handle, so nothing changes of the folder it is in or of
+-- what it leads to.  Anything but a link is refused, and so is a link on a
+-- share of a file server, a mapped drive's among them: the service goes to
+-- the server as the computer, so an entry for its account does nothing there.
+-- On POSIX it does nothing.
+letServiceReadLink :: FilePath -> IO (Either String ())
 
 -- ---------------------------------------------------------------------------
 -- Win32 numbers
@@ -5680,12 +5757,14 @@ grantSddl (Grant inheritance rights sid) = "(A;" <> flags <> ";0x" <> T.pack (sh
 -- @CONTAINER_INHERIT_ACE@), that and applying to what is passed to alone
 -- (@INHERIT_ONLY_ACE@), or to nothing.
 grantEntry :: Grant -> AclEntry
-grantEntry (Grant inheritance rights sid) = AllowEntry flags rights sid
-  where
-    flags = case inheritance of
-      PassedDown -> 0x3
-      PassedToChildren -> 0x3 .|. inheritOnlyAce
-      ItselfAlone -> 0
+grantEntry (Grant inheritance rights sid) = AllowEntry (inheritanceFlags inheritance) rights sid
+
+-- | The flags of an entry that is passed on so.
+inheritanceFlags :: Inheritance -> Word8
+inheritanceFlags inheritance = case inheritance of
+  PassedDown -> 0x3
+  PassedToChildren -> 0x3 .|. inheritOnlyAce
+  ItselfAlone -> 0
 
 -- | SDDL's DACL (@D:@), protected (@P@): it takes no entry from the
 -- parent, as the installer's @SetAccessRuleProtection($true, $false)@

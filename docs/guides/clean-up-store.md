@@ -21,6 +21,17 @@ references. The roots are:
 A path a running program has open is not a root, and a rooted output does not
 keep the `.drv` that built it.
 
+With the [Windows service](../reference/store.md#what-the-install-makes), a link
+in a folder of your own keeps its path when nova-nix made the link through the
+service, on a local drive. A link that another program put in the place of one
+that nova-nix made, or that nova-nix made before the service was installed, does
+not. The collection then says `cannot read potential root` and deletes the path.
+The file it names holds the link's path.
+
+Build again to make such a link anew. Adding or removing a package makes a new
+generation of a profile, which is kept, and leaves the links of the older ones
+as they are.
+
 To see why a path stays, list the roots:
 
 ```sh

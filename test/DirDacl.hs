@@ -11,6 +11,7 @@ module DirDacl
   ( Dacl (..),
     DaclEntry (..),
     entryDacl,
+    linkDacl,
     entryOwner,
     processUserSid,
     withFileHeldOpen,
@@ -59,6 +60,9 @@ data Dacl = Dacl
 -- throws.
 entryDacl :: FilePath -> IO (Maybe Dacl)
 
+-- | 'entryDacl' of the link at the path itself, and not of what it leads to.
+linkDacl :: FilePath -> IO (Maybe Dacl)
+
 -- | The SID of the user this process runs as, as nova-nix reads it for
 -- the grants it writes, or 'Nothing' off Windows.
 processUserSid :: IO (Maybe Text)
@@ -83,6 +87,9 @@ withFileHeldToDelete :: FilePath -> IO a -> IO a
 
 foreign import ccall unsafe "nn_test_dacl_read"
   c_nn_test_dacl_read :: CWString -> Ptr (Ptr ()) -> IO CULong
+
+foreign import ccall unsafe "nn_test_link_dacl_read"
+  c_nn_test_link_dacl_read :: CWString -> Ptr (Ptr ()) -> IO CULong
 
 foreign import ccall unsafe "nn_test_dacl_protected"
   c_nn_test_dacl_protected :: Ptr () -> IO CInt
@@ -111,9 +118,15 @@ foreign import ccall unsafe "nn_test_hold_to_delete"
 foreign import ccall unsafe "nn_test_release_open"
   c_nn_test_release_open :: Ptr () -> IO ()
 
-entryDacl path =
+entryDacl = daclThrough "GetNamedSecurityInfoW" c_nn_test_dacl_read
+
+linkDacl = daclThrough "nn_test_link_dacl_read" c_nn_test_link_dacl_read
+
+-- | The DACL a call, given by its name, reads at the path.
+daclThrough :: String -> (CWString -> Ptr (Ptr ()) -> IO CULong) -> FilePath -> IO (Maybe Dacl)
+daclThrough call reading path =
   withCWString path $ \cPath -> alloca $ \out -> do
-    succeeded "GetNamedSecurityInfoW" =<< c_nn_test_dacl_read cPath out
+    succeeded call =<< reading cPath out
     descriptor <- peek out
     (Just <$> readDacl descriptor) `finally` c_LocalFree descriptor
 
@@ -178,6 +191,8 @@ succeeded call code =
 #else
 
 entryDacl _ = pure Nothing
+
+linkDacl _ = pure Nothing
 
 entryOwner _ = pure Nothing
 
