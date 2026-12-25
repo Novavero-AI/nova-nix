@@ -86,7 +86,7 @@ import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..
 import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), HandoverLayout (..), ListingEdit (..), ListingWay (..), SlotIdentity (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, addContainerListing, appContainerSid, buildersGrantMessage, capabilitySid, changeContainerListing, configFileDistrust, configNodeRefusals, containerListedAbove, containerListedInside, containerListing, containerListingChanges, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, entryInherited, handoverLayout, inspectConfigEntry, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, removeContainerListing, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeCapability, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
 import qualified Nix.Store.Access as Access (sidText)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
-import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
+import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, createStoreDirectories, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
 import Nix.Store.EntryName (NameRules (..), checkEntryName, checkLinkTarget)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Import (addTextToStore, importNar, replacePath)
@@ -119,7 +119,7 @@ import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (deepTreeSpareDescriptors)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertEvalErrorIO, bytesText, cannotCheckMessage, canonicalAs, checkNamed, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, testWithShell, textLogger, walkWatchdogMicros, whileUnreadable, withTempStore, withTestShell)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertEvalErrorIO, bytesText, cannotCheckMessage, canonicalAs, checkNamed, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, runTogether, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, testWithShell, textLogger, walkWatchdogMicros, whileUnreadable, withCapabilities, withTempStore, withTestShell)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 import UserResources (limitOpenDescriptors)
@@ -1011,6 +1011,12 @@ testPathLocks = do
 -- Tests: Store.DB (Phase 2, Batch 1)
 -- ---------------------------------------------------------------------------
 
+-- | How many openings of one new store run at once, and how many new stores
+-- are opened so.
+openers, openingRounds :: Int
+openers = 4
+openingRounds = 12
+
 -- | Helper: run a test with a temporary store DB, cleaning up after.
 withTempStoreDB :: (StoreDir -> IO [Bool]) -> IO [Bool]
 withTempStoreDB action = do
@@ -1489,6 +1495,29 @@ testStoreDB = do
           result <- isValidPath db sp
           closeStoreDB db
           pure (assertEqual "registered after the peer released" True result),
+        -- A new database is not in WAL mode, and the pragma that sets the
+        -- mode reads before it writes, so SQLite does not wait for the lock
+        -- it needs then.
+        runTestM "db opening waits out a peer that writes a database that is not yet in WAL mode" $ do
+          let fresh = StoreDir (unStoreDir storeDir </> "written-by-a-peer")
+              told = fmap (either (\(failure :: SomeException) -> displayException failure) (const "opened"))
+          createStoreDirectories fresh
+          peer <- SQL.open (unStoreDir fresh </> metaDirName </> dbFileName)
+          SQL.execute_ peer "BEGIN IMMEDIATE"
+          opening <- newEmptyMVar
+          _ <- forkIO (try (openStoreDB fresh >>= closeStoreDB) >>= putMVar opening)
+          early <- timeout deleteLockProbeMicros (takeMVar opening)
+          SQL.execute_ peer "COMMIT"
+          SQL.close peer
+          outcome <- maybe (timeout raceWatchdogMicros (takeMVar opening)) (pure . Just) early
+          pure $
+            assertEqual "while the peer writes" Nothing (told early)
+              `andThen` assertEqual "once it has written" (Just "opened") (told outcome),
+        runTestM "db openings of one new store at the same moment all succeed" $ do
+          outcomes <- withCapabilities openers . forM [1 .. openingRounds] $ \n -> do
+            let fresh = StoreDir (unStoreDir storeDir </> "opened-together-" <> show n)
+            runTogether (replicate openers (bracket (openStoreDB fresh) closeStoreDB (`isValidPath` StorePath (T.replicate 32 "a") "unknown")))
+          pure (assertEqual "the answers" (replicate (openers * openingRounds) (Right False)) (concat outcomes)),
         -- register with refs + query
         runTestM "db register with refs + query" $ do
           db <- openStoreDB storeDir
