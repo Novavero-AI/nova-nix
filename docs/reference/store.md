@@ -135,6 +135,17 @@ It also makes these changes:
   service stops rather than read a system `nix.conf` that another account can
   change, or reach through a link ([Configuration](configuration.md)).
 
+Each command that makes a link to keep a path through the service, such as
+`result` or the link of a profile's generation, adds an entry to the access
+list of that link. It grants `NT SERVICE\nova-nix` the right to read the link's
+attributes and where it leads, and nothing on what it leads to or on the folder
+it is in. An uninstall leaves the entry.
+
+The service can read the link only on a local drive. A link on a share, or on a
+drive letter mapped to one, gets no entry, and the command warns. A letter that
+`subst` made exists for the sign-in that made it alone, so the service does not
+have it.
+
 By default each build runs in a container of its own as well, and `sandbox`
 changes that. [The Windows sandbox](../architecture/windows-sandbox.md)
 explains the design, and the [Windows sandbox reference](windows-sandbox.md) has

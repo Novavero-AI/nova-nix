@@ -2552,6 +2552,27 @@ set_information_held(void *node, FILE_INFO_BY_HANDLE_CLASS information_class,
   return error;
 }
 
+/* SetKernelObjectSecurity, bounded: it can wait for the holder of an oplock
+ * on the node, as a deletion can. */
+static unsigned long set_security_held(void *node,
+                                       SECURITY_INFORMATION information,
+                                       void *descriptor, const char **failed) {
+  struct held_wait wait;
+  unsigned long error = held_wait_begin(&wait, failed);
+  BOOL done;
+
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  done = SetKernelObjectSecurity(node, information, descriptor);
+  error = done ? ERROR_SUCCESS : GetLastError();
+  error = held_error(held_wait_end(&wait), error);
+  if (error != ERROR_SUCCESS) {
+    *failed = "SetKernelObjectSecurity";
+  }
+  return error;
+}
+
 /* The flags of a rename that replaces: an entry of the new name is replaced,
  * and one that is read-only is too, which needs the right to write its
  * attributes, and with POSIX semantics, so that the replaced name goes at
@@ -3551,8 +3572,9 @@ static int is_whole_descriptor(void *descriptor, unsigned long length) {
  * privilege was held enabled or is not held.  Returns the token, or NULL
  * where there is none to adjust, in which case the work goes on as the
  * caller's own rights allow.  The token is for restore_privilege.  It is the
- * process token and not a thread's because what calls this runs on one
- * thread, and the privilege is on only for the work it names. */
+ * process token and not a thread's because what needs a privilege is an
+ * install or an uninstall, which does its work on one thread, and the
+ * privilege is on only for the work it names. */
 static HANDLE enable_privilege(const wchar_t *name,
                                TOKEN_PRIVILEGES *previous) {
   TOKEN_PRIVILEGES wanted;
@@ -3658,10 +3680,12 @@ unsigned long nn_node_restore_security(void *node, void *descriptor,
   DWORD revision = 0;
   SECURITY_INFORMATION information;
   TOKEN_PRIVILEGES previous;
-  HANDLE token;
+  HANDLE token = NULL;
   unsigned long error;
+  unsigned long put_back;
 
   *failed = NULL;
+  previous.PrivilegeCount = 0;
   if (!is_whole_descriptor(descriptor, length)) {
     *failed = "the saved security descriptor";
     return ERROR_INVALID_SECURITY_DESCR;
@@ -3688,23 +3712,21 @@ unsigned long nn_node_restore_security(void *node, void *descriptor,
     return GetLastError();
   }
   information = DACL_SECURITY_INFORMATION;
+  /* Only an owner takes the privilege: WRITE_DAC on the handle is all that
+   * the list takes. */
   if (owner != NULL) {
     information |= OWNER_SECURITY_INFORMATION;
+    token = enable_privilege(NN_RESTORE_PRIVILEGE, &previous);
   }
   if ((control & SE_DACL_PROTECTED) != 0) {
     information |= PROTECTED_DACL_SECURITY_INFORMATION;
   } else {
     information |= UNPROTECTED_DACL_SECURITY_INFORMATION;
   }
-  token = enable_privilege(NN_RESTORE_PRIVILEGE, &previous);
-  if (!SetKernelObjectSecurity(node, information, descriptor)) {
-    error = GetLastError();
-    (void)restore_privilege(token, &previous);
-    *failed = "SetKernelObjectSecurity";
-    return error;
-  }
-  error = restore_privilege(token, &previous);
-  if (error != ERROR_SUCCESS) {
+  error = set_security_held(node, information, descriptor, failed);
+  put_back = restore_privilege(token, &previous);
+  if (error == ERROR_SUCCESS && put_back != ERROR_SUCCESS) {
+    error = put_back;
     *failed = NN_PUT_BACK_FAILED;
   }
   return error;
@@ -3737,9 +3759,7 @@ unsigned long nn_node_set_security(void *node, void *descriptor,
   PSID owner = NULL;
   PACL dacl = NULL;
   PACL label = NULL;
-  struct held_wait wait;
   unsigned long error;
-  BOOL done;
 
   *failed = NULL;
   error = descriptor_parts(descriptor, &owner, &dacl, failed);
@@ -3767,24 +3787,13 @@ unsigned long nn_node_set_security(void *node, void *descriptor,
    * call, so there is no moment at which a node has one and not another.  A
    * system access list with no entry, as the label alone, takes the node's
    * mandatory label away and leaves its audit entries, which this call does
-   * not touch, as they were.  The call can wait for the holder of an oplock
-   * on the node, as a deletion can, and is bounded. */
-  error = held_wait_begin(&wait, failed);
-  if (error != ERROR_SUCCESS) {
-    return error;
-  }
-  done = SetKernelObjectSecurity(node,
-                                 (owner ? OWNER_SECURITY_INFORMATION : 0) |
-                                     DACL_SECURITY_INFORMATION |
-                                     PROTECTED_DACL_SECURITY_INFORMATION |
-                                     (label ? LABEL_SECURITY_INFORMATION : 0),
-                                 descriptor);
-  error = done ? ERROR_SUCCESS : GetLastError();
-  error = held_error(held_wait_end(&wait), error);
-  if (error != ERROR_SUCCESS) {
-    *failed = "SetKernelObjectSecurity";
-  }
-  return error;
+   * not touch, as they were. */
+  return set_security_held(node,
+                           (owner ? OWNER_SECURITY_INFORMATION : 0) |
+                               DACL_SECURITY_INFORMATION |
+                               PROTECTED_DACL_SECURITY_INFORMATION |
+                               (label ? LABEL_SECURITY_INFORMATION : 0),
+                           descriptor, failed);
 }
 
 /* The information class that lists a file's streams (FileStreamInformation)

@@ -61,7 +61,7 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import Data.Word (Word16, Word32, Word8)
 import qualified Database.SQLite.Simple as SQL
-import DirDacl (Dacl (..), DaclEntry (..), entryDacl, entryOwner, processUserSid, withFileHeldOpen)
+import DirDacl (Dacl (..), DaclEntry (..), entryDacl, entryOwner, linkDacl, processUserSid, withFileHeldOpen)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
 import HttpFixture (Reply (..), httpResponse, withBinaryCache)
 import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), SubstitutionAccess (..), buildDerivation, buildWithDeps, defaultBuildConfig)
@@ -84,7 +84,7 @@ import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
 import Nix.ReferenceOrder (ReferenceCycle (..))
 import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), LockPlacement (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), UnusedLinks (..), acquirePathLock, addIndirectRoot, addOutLinkRoot, addToStore, argumentRefusal, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockPlacement, lockedPathOf, locksDirName, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, narParseRefusal, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referenceCycleMessage, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, signRegistration, specificStillAliveMessage, stillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unnamedReferrerMessage, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
-import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), HandoverLayout (..), ListingEdit (..), ListingWay (..), SlotIdentity (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, addContainerListing, appContainerSid, buildersGrantMessage, capabilitySid, changeContainerListing, configFileDistrust, configNodeRefusals, containerListedAbove, containerListedInside, containerListing, containerListingChanges, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, entryInherited, handoverLayout, inspectConfigEntry, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, removeContainerListing, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeCapability, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
+import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), HandoverLayout (..), ListingEdit (..), ListingWay (..), SlotIdentity (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, addContainerListing, addLinkReading, appContainerSid, buildersGrantMessage, capabilitySid, changeContainerListing, configFileDistrust, configNodeRefusals, containerListedAbove, containerListedInside, containerListing, containerListingChanges, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, entryInherited, handoverLayout, inspectConfigEntry, letServiceReadLink, novaNixServiceSid, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, removeContainerListing, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeCapability, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
 import qualified Nix.Store.Access as Access (sidText)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, createStoreDirectories, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
@@ -3246,6 +3246,10 @@ testStoreAccessIO = do
       withJunction link target action = do
         Proc.callCommand ("mklink /J \"" <> link <> "\" \"" <> target <> "\"")
         action `finally` Dir.removeDirectoryLink link
+      -- A list with one more entry, where one that is added in place goes.
+      withEntry added list =
+        let (itsOwn, inheritedFromAbove) = break (\entry -> deFlags entry .&. inheritedAceFlag /= 0) (daclEntries list)
+         in list {daclEntries = itsOwn <> [added] <> inheritedFromAbove}
       hardLink link target = Proc.callCommand ("mklink /H \"" <> link <> "\" \"" <> target <> "\"")
       otherUser = "S-1-5-21-1-2-3-1002"
       administrators = "S-1-5-32-544"
@@ -3588,6 +3592,17 @@ testStoreAccessIO = do
               [ QC.property (either (const True) (const True) (addContainerListing bytes)),
                 QC.property (either (const True) (const True) (removeContainerListing bytes))
               ],
+      runTest "the right to read a link is given to the service as one entry, to read its attributes and to wait on it and nothing else, after the entries the list holds of its own and before the ones it inherited, once" $
+        fromMaybe (Fail "not a SID") $ do
+          service <- sidBytes (Access.sidText novaNixServiceSid)
+          other <- sidBytes users
+          let entry flags mask sid = common 0x0 flags mask sid BS.empty
+              written entries = descriptorOf Nothing (Just (Just (aclOf entries)))
+              (itsOwn, reading, inherited) = (entry 0x0 0x1200A9 other, entry 0x0 0x100080 service, entry 0x10 0x1F01FF other)
+          pure $
+            assertEqual "given" (Right (ListingWritten (written [itsOwn, reading, inherited]))) (addLinkReading (written [itsOwn, inherited]))
+              `andThen` assertEqual "given already" (Right ListingKept) (addLinkReading (written [itsOwn, reading, inherited]))
+              `andThen` assertEqual "a null list, which gives it to every account" (Right ListingKept) (addLinkReading (descriptorOf Nothing (Just Nothing))),
       runTest "a registered path is the service's, with a protected DACL for the service, SYSTEM and Administrators, read and execute for Users, the build accounts' group and the capability of the builds' containers, and read-control for its owner, passed down from a directory alone, and an empty system access list that takes any label away" $
         withBuilders $ \accounts ->
           assertEqual
@@ -3717,10 +3732,6 @@ testStoreAccessIO = do
           let inherited = scratch "listing" </> "inherited"
               closed = scratch "listing" </> "closed"
               listing = DaclEntry 0 0 0x100081 (Just (Access.sidText storeCapability))
-              inheritedEntry entry = deFlags entry .&. inheritedAceFlag /= 0
-              withListing reading =
-                let (itsOwn, inheritedFromAbove) = break inheritedEntry (daclEntries reading)
-                 in reading {daclEntries = itsOwn <> [listing] <> inheritedFromAbove}
               through dir = do
                 before <- entryDacl dir
                 found <- containerListingChanges GivingListing [dir]
@@ -3735,7 +3746,7 @@ testStoreAccessIO = do
                 pure $
                   assertEqual (T.pack dir <> ": the directory is found to lack it") (Right [dir]) found
                     `andThen` assertEqual (T.pack dir <> ": giving it") (Right ()) given
-                    `andThen` assertEqual (T.pack dir <> ": the list after, with the entry after the entries it holds itself and before those it inherits") (fmap withListing before) after
+                    `andThen` assertEqual (T.pack dir <> ": the list after, with the entry after the entries it holds itself and before those it inherits") (fmap (withEntry listing) before) after
                     `andThen` assertEqual (T.pack dir <> ": the directory is found to have it") (Right []) foundAgain
                     `andThen` assertEqual (T.pack dir <> ": giving it again") (Right ()) givenAgain
                     `andThen` assertEqual (T.pack dir <> ": giving it again changes nothing") after kept
@@ -3772,6 +3783,43 @@ testStoreAccessIO = do
               `andThen` assertEqual "and where an install made it, its being gone is a failure naming it" True (refusedNaming missing givingMissing)
               `andThen` assertEqual "taking it off a directory that is not there is no change" (Right ()) takingMissing
               `andThen` assertEqual "and none is found to take it off" (Right []) foundTaking,
+      onWindows "the service is let read a link by one entry on the list of the link itself, once, which changes no list of the folder it is in or of what it leads to, and a folder and a file are given none" $ \_ ->
+        fresh "link-reading" $ do
+          let target = scratch "link-reading" </> "target"
+              link = scratch "link-reading" </> "link"
+              file = scratch "link-reading" </> "file"
+              reading = DaclEntry 0 0 0x100080 (Just (Access.sidText novaNixServiceSid))
+              others = mapM entryDacl [scratch "link-reading", target, file]
+          createDirectoryIfMissing True target
+          BS.writeFile file "not a link"
+          othersBefore <- others
+          (before, given, after, givenAgain, kept) <-
+            withJunction link target $
+              (,,,,) <$> linkDacl link <*> letServiceReadLink link <*> linkDacl link <*> letServiceReadLink link <*> linkDacl link
+          refused <- mapM letServiceReadLink [target, file, link]
+          othersAfter <- others
+          pure $
+            assertEqual "given, and again" (Right (), Right ()) (given, givenAgain)
+              `andThen` assertEqual "the link's list" (fmap (withEntry reading) before) after
+              `andThen` assertEqual "which giving it again leaves" after kept
+              `andThen` assertEqual "a folder, a file and a link that is gone" [True, True, True] (map isLeft refused)
+              `andThen` assertEqual "the other lists" othersBefore othersAfter,
+      -- The volume's own administrative share, which an elevated shell
+      -- reaches, so one that is not elevated skips.
+      onWindows "a link on a share of a file server is given no entry, and the answer says where it is" $ \_ ->
+        fresh "link-shared" $ do
+          let target = scratch "link-shared" </> "target"
+              link = scratch "link-shared" </> "link"
+              shared path = "\\\\localhost\\" <> [if c == ':' then '$' else c | c <- path]
+          createDirectoryIfMissing True target
+          reached <- Dir.doesDirectoryExist (shared target)
+          if not reached
+            then Pass <$ putStrLn ("  SKIP  " <> shared target <> " cannot be reached, which takes an elevated shell")
+            else do
+              (before, outcome, after) <- withJunction link target ((,,) <$> linkDacl link <*> letServiceReadLink (shared link) <*> linkDacl link)
+              pure $
+                assertEqual "the answer" (Left True) (either (Left . isInfixOf "is on a share of a file server") Right outcome)
+                  `andThen` assertEqual "the link's list" before after,
       runTest "the directories down to a store are those below its volume root, outermost first, the store's made with StoreAccess and its parents with RootAccess" $
         assertEqual "the default store" [("C:\\nix", RootAccess), ("C:\\nix\\store", StoreAccess)] (storeDirectories "C:\\nix\\store")
           `andThen` assertEqual
@@ -6556,10 +6604,15 @@ testStoreGC = do
                           <> "\") in the Nix store is forbidden (are you running nova-nix build inside the store?)" ->
                         Pass
                   other -> Fail ("wrong outcomes: " <> T.pack (show (other, target))),
-              runTestM "an out-link made over any rooting holds the path after the refusals that need no store and before the link is looked at, records the link once it exists, and answers a hold or a record that fails" $ do
+              runTestM "an out-link made over any rooting holds the path after the refusals that need no store and before the link is looked at, readies and then records the link once it exists, and answers a hold or a record that fails" $ do
                 held <- newIORef []
                 recorded <- newIORef []
-                let rooting = LinkRooting {lrHold = \path -> Right () <$ modifyIORef' held (path :), lrRecord = \bytes -> Right () <$ modifyIORef' recorded (bytes :)}
+                readied <- newIORef []
+                let ready link = do
+                      leads <- Dir.getSymbolicLinkTarget link
+                      before <- readIORef recorded
+                      modifyIORef' readied ((link, leads, before) :)
+                    rooting = LinkRooting {lrHold = \path -> Right () <$ modifyIORef' held (path :), lrReady = ready, lrRecord = \bytes -> Right () <$ modifyIORef' recorded (bytes :)}
                     madeLink = linkDir </> "made"
                     plainFile = linkDir </> "held-then-refused"
                     refusedHold = linkDir </> "hold-refused"
@@ -6567,6 +6620,7 @@ testStoreGC = do
                 inside <- makeOutLinkRoot sd rooting (unStoreDir sd </> "result") top
                 heldAfterInside <- readIORef held
                 made <- makeOutLinkRoot sd rooting madeLink top
+                readiedMade <- readIORef readied
                 target <- Dir.getSymbolicLinkTarget madeLink
                 BS.writeFile plainFile "not a link"
                 clobber <- makeOutLinkRoot sd rooting plainFile top
@@ -6581,6 +6635,7 @@ testStoreGC = do
                   assertEqual "nothing held for a link inside the store" [] heldAfterInside
                     `andThen` assertEqual "made" (Right madeLink) made
                     `andThen` assertEqual "points at the path in the directory given" (storePathToFilePath sd top) target
+                    `andThen` assertEqual "readied once it was there and before it was recorded" [(madeLink, target, [])] readiedMade
                     `andThen` assertEqual "held for the link made and for the one it then refused" [top, top] heldAfterClobber
                     `andThen` assertEqual "the file in the way is refused" True (isLeft clobber)
                     `andThen` assertEqual "the inside refusal is the local one" True (either ("in the Nix store is forbidden" `T.isInfixOf`) (const False) inside)
