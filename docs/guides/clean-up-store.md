@@ -14,6 +14,9 @@ references. The roots are:
   `--out-link` (`-o`) gives. `build --no-out-link` makes none. `instantiate
   --add-root PATH` links a `.drv` the same way.
 - Each generation of a profile, while its `profile-N-link` stays.
+- On Windows, the packages of each generation of
+  [`nova-nix pc`](windows-settings.md), until `pc remove` has given everything
+  back.
 - The links and files in the store's `.nova-nix/gcroots` directory.
 - For a store at `/nix/store`, the roots upstream Nix's clients keep: the links
   in the `gcroots` and `profiles` directories under `/nix/var/nix`.
@@ -38,8 +41,8 @@ To see why a path stays, list the roots:
 nova-nix store gc --print-roots
 ```
 
-Each line is `LINK -> PATH`: the link that names a root, and the store path it
-keeps. Nothing is deleted.
+Each line is `LINK -> PATH`: the link or file that names a root, and the store
+path it keeps. Nothing is deleted.
 
 ## Free space
 
@@ -71,6 +74,15 @@ That keeps the generations made in the last 30 days, the newest one made before
 that, and the current one. Without `--older-than` it keeps the current
 generation alone. Another profile takes `--profile PATH`, as
 [Manage a profile](profiles.md) describes.
+
+On Windows, `nova-nix pc` lets go of the packages of all its generations
+together, once `pc remove` has given your settings back. Switch again before you
+collect to have those of your file kept:
+
+```powershell
+nova-nix pc remove
+nova-nix pc switch
+```
 
 Then collect:
 

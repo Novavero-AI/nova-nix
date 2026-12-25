@@ -118,8 +118,8 @@ take the place of upstream's:
 
 `push` writes the directory layout that `nix copy --to file://` writes, and
 `trust` is described in [Trust and rebuild checks](trust-and-rebuilds.md).
-`init` writes a project's `default.nix`, and `pc` applies a Windows user's own
-settings from one file. Upstream has neither. The
+`init` writes a project's `default.nix`, and `pc` sets up a Windows user's own
+programs and settings from one file. Upstream has neither. The
 [command-line reference](https://novavero.ai/docs/nova-nix/cli) has every
 command and flag.
 
@@ -140,6 +140,11 @@ One process collects a store. Upstream's root can collect directly while its
 daemon runs. `nova-nix daemon` holds the store's `daemon.lock` while it runs,
 and a `store gc` or `store delete` that opens the store directly beside it is
 refused, in words that say to run it with `--store daemon`.
+
+A root outside the store can be a file. A record in `gcroots/auto` that names a
+regular file keeps the store path whose name the file has, where upstream takes
+a link alone. `nova-nix pc` keeps the packages of a PC this way, since Windows
+lets a user make links only in Developer Mode or with an administrator's rights.
 
 `store delete` deletes the paths it names as `nix-store --delete` does, with
 these differences:

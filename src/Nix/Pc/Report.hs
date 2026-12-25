@@ -26,12 +26,13 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Pc.Compare (LeftBecause (..))
 import Nix.Pc.PathList (PathEdit (..), entryText)
-import Nix.Pc.Plan (About (..), Item (..), itemText)
+import Nix.Pc.Plan (About (..), Item (..), entryPackage, itemText)
 import Nix.Pc.ProfilePath (pathText)
 import Nix.Pc.Registry (RegistryPlace, keyText, placeShownName, placeText, shownValue, variableName)
 import Nix.Pc.Run (Ending (..), Undoing (..), leftBehind)
 import Nix.Pc.State (Container (..), FileState (..), GenerationMade (..), KeptName, State (..), Step (..), keptOriginals, stepItems)
 import Nix.Profile.Generation (GenerationNumber (..), generationDate)
+import Nix.Store.Path (StorePath (spName))
 
 -- ---------------------------------------------------------------------------
 -- Changes
@@ -53,9 +54,10 @@ stepRows step = case step of
   FileStep path old new -> [("file", pathText path, fileChange old new)]
   ValueStep place old new about -> [valueRow place about (shownOrNone old <> " -> " <> shownOrNone new)]
   PathStep _ _ (PathEdit added removed) ->
-    [("path", entryText entry, "added at the end") | entry <- added]
-      <> [("path", entryText entry, "taken out") | entry <- removed]
+    [maybe ("path", entryText entry, "added at the end") (packageRow "added") (entryPackage entry) | entry <- added]
+      <> [maybe ("path", entryText entry, "taken out") (packageRow "taken out") (entryPackage entry) | entry <- removed]
   where
+    packageRow change package = ("package", spName package, change)
     shownOrNone = maybe "not there" shownValue
 
 valueRow :: RegistryPlace -> About -> Text -> (Text, Text, Text)

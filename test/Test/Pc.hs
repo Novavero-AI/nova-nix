@@ -1,15 +1,19 @@
 -- | @nova-nix pc@'s plan, as it is read and refused, the places and values of
--- the registry, the text of a @PATH@, the paths of files, and the record that
--- is kept of a PC.
+-- the registry, the text of a @PATH@, the paths of files, the record that is
+-- kept of a PC, and the packages it has from a store.
 module Test.Pc
   ( testPcPlan,
     testPcRecord,
+    testPcPackages,
   )
 where
 
+import Control.Exception (finally)
 import qualified Data.ByteString as BS
 import Data.Containers.ListUtils (nubOrd)
 import Data.Functor.Identity (Identity (..))
+import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.List (sort)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (mapMaybe)
 import qualified Data.Set as Set
@@ -21,14 +25,20 @@ import Nix.Json (parseJsonBytes, renderJson)
 import Nix.Pc (planFromJson)
 import Nix.Pc.AnyCase (AnyCase (..))
 import Nix.Pc.Compare (HandChanges (..))
+import Nix.Pc.Packages (Supply (..), storeSupply)
 import Nix.Pc.PathList (PathEdit (..), PathEntry, Variables, addEntry, applyEdit, entryText, hasEntry, pathEntry, recordedEntry, removeEntry, withVariables)
-import Nix.Pc.Plan (About (..), FileSource (..), Item (..), Plan (..), Setting (..), noAbout, readPlan)
+import Nix.Pc.Plan (About (..), FileSource (..), Item (..), Package (..), Plan (..), Setting (..), entryPackage, noAbout, planPackages, readPlan)
 import Nix.Pc.ProfilePath (ProfilePath, profilePath, recordedPath)
 import Nix.Pc.Record (planJson, readRecordedPlan, readState, stateJson)
 import Nix.Pc.Registry (RegistryPlace, RegistryValue (..), dwordValue, expandingValue, mouseMotion, placeKey, placeName, qwordValue, recordedKey, recordedPlace, registryPlace, shownValue, textValue, textsValue, valueText, variablePlace)
 import Nix.Pc.State (Container (..), ContentHash (..), FileState (..), GenerationMade (..), Held (..), HeldFile (..), HeldPath (..), HeldValue (..), KeptName (..), OriginalEntry (..), OriginalFile (..), Pending (..), State (..), Step (..), emptyState, itemContainers)
 import Nix.Profile.Generation (EpochSeconds (..), GenerationNumber (..))
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertRight, runTest, runTestM)
+import Nix.Store.Ops (BuildStop (..), StoreOps (..), StoreQueries (..))
+import Nix.Store.Path (StoreDir (..), storePathBasename, storePathToFilePath, windowsStoreDir)
+import Nix.Store.Path.Internal (StorePath (..))
+import qualified System.Directory as Dir
+import System.FilePath ((</>))
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertRight, forceRemoveIfExists, runTest, runTestM, unexpectedOps)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -40,7 +50,7 @@ planOf :: [Text] -> Either Text (Plan FileSource)
 planOf changes = readText ("{\"form\":\"pc-1\",\"changes\":[" <> T.intercalate "," changes <> "]}")
 
 readText :: Text -> Either Text (Plan FileSource)
-readText text = either (const (Left "not JSON")) readPlan (parseJsonBytes (TE.encodeUtf8 text))
+readText text = either (const (Left "not JSON")) (readPlan windowsStoreDir) (parseJsonBytes (TE.encodeUtf8 text))
 
 -- | A change that is refused in words that hold each of these.
 refusedFor :: [Text] -> [Text] -> TestResult
@@ -59,6 +69,10 @@ registryChange kind value = "{\"kind\":\"registry\",\"key\":\"HKCU\\\\Software\\
 
 registryAt :: Text -> Text
 registryAt key = "{\"kind\":\"registry\",\"key\":\"" <> T.replace "\\" "\\\\" key <> "\",\"name\":\"Setting\",\"type\":\"dword\",\"value\":1}"
+
+-- | A package of a folder of the store, with these fields beside its path.
+packageChange :: Text -> Text -> Text
+packageChange path rest = "{\"kind\":\"package\",\"path\":\"" <> path <> "\"" <> rest <> "}"
 
 fileChange :: Text -> Text
 fileChange path = "{\"kind\":\"file\",\"path\":\"" <> T.replace "\\" "\\\\" path <> "\",\"text\":\"\"}"
@@ -88,8 +102,8 @@ testPcPlan = do
           ],
       runTestM "a plan comes with its files' contents, or names the one that cannot be read" $ do
         let fileFrom source = "{\"form\":\"pc-1\",\"changes\":[{\"kind\":\"file\",\"path\":\"a\"," <> source <> "}]}"
-        written <- planFromJson (fileFrom "\"text\":\"\195\188\"")
-        absent <- planFromJson (fileFrom "\"source\":\"no-such-folder/a\"")
+        written <- planFromJson windowsStoreDir (fileFrom "\"text\":\"\195\188\"")
+        absent <- planFromJson windowsStoreDir (fileFrom "\"source\":\"no-such-folder/a\"")
         pure $
           assertEqual "written" (Right (Plan [FileSetting (recordedPath "a") "\195\188"])) written
             `andThen` refusal absent ["no-such-folder/a", "cannot be read"],
@@ -131,10 +145,29 @@ testPcPlan = do
           `andThen` refusedFor ["{\"kind\":\"pathEntry\",\"entry\":\"C:\\\\bin\",\"first\":true}"] ["C:\\bin", "'first'"]
           `andThen` refusedFor [registryChange "link" "\"x\""] ["'link'", "HKCU\\Software\\Example"],
       runTest "an item set twice is refused, whatever its case" $
-        refusedFor [fileChange ".gitconfig", fileChange ".GITCONFIG"] ["the file .GITCONFIG twice"]
+        refusedFor [fileChange ".gitconfig", fileChange ".GITCONFIG"] ["the file .GITCONFIG twice, to a text and to a text"]
+          `andThen` refusedFor [fileChange ".config/a", "{\"kind\":\"file\",\"path\":\".config/A\",\"source\":\"C:/app/A\"}"] ["the file .config\\A twice, to a text and to what is in C:/app/A"]
           `andThen` refusedFor ["{\"kind\":\"variable\",\"name\":\"A\",\"value\":\"\"}", "{\"kind\":\"variable\",\"name\":\"a\",\"value\":\"\"}"] ["the variable a twice"],
       runTest "a PATH entry that two files of a plan ask for is no such conflict" $
         assertRight "a plan" (planOf ["{\"kind\":\"pathEntry\",\"entry\":\"C:\\\\bin\"}", "{\"kind\":\"pathEntry\",\"entry\":\"c:\\\\BIN\\\\\"}"]) (const Pass),
+      runTest "a package is read from either spelling of its store, and puts the folder of its programs on the PATH" $
+        allFailures
+          [ assertEqual
+              spelled
+              (Right (Plan [PackageSetting (Package (StorePath hash "cmake.drv") "bin" (StorePath hash "cmake") (recordedEntry ("C:\\nix\\store\\" <> hash <> "-cmake\\bin")))]))
+              (planOf [packageChange (spelled <> hash <> "-cmake") (",\"output\":\"bin\",\"drvPath\":\"" <> spelled <> hash <> "-cmake.drv\"")])
+          | spelled <- ["/nix/store/", "C:\\\\nix\\\\store\\\\"]
+          ],
+      runTest "a package that is no path of the store, or lacks a field, is refused by name" $
+        refusedFor [packageChange "C:/cmake" ""] ["C:/cmake", "no path of the store"]
+          `andThen` refusedFor [packageChange ("/nix/store/" <> hash <> "-cmake") ",\"output\":\"out\""] ["the package cmake", "drvPath"]
+          `andThen` refusedFor [packageChange ("/nix/store/" <> hash <> "-cmake") ",\"first\":true"] ["the package cmake", "'first'"],
+      runTest "a package that two files of a plan ask for is one" $
+        let twice = Plan [PackageSetting (packageOf name) | name <- ["cmake", "ninja", "cmake"]] :: Plan ContentHash
+         in assertEqual "packages" (map packageOf ["cmake", "ninja"]) (planPackages twice),
+      runTest "an entry of a PATH is a package's where it names the folder of programs of a store path" $
+        assertEqual "a package" (Just (StorePath hash "cmake")) (entryPackage (packageEntry (packageOf "cmake")))
+          `andThen` assertEqual "none" [Nothing, Nothing, Nothing] (map (entryPackage . recordedEntry) ["C:\\tools\\bin", "C:\\nix\\store\\" <> hash <> "-cmake", "bin"]),
       runTest "a file inside another file is refused" $
         refusedFor [fileChange "a/b", fileChange "A"] ["a\\b inside it"],
       runTest "a file has a source or a text" $
@@ -267,11 +300,16 @@ testPcRecord = do
       runTestM "a generation's plan is read back as it was written" . holdsFor $
         QC.forAll genPlan $ \plan ->
           let written = renderJson (planJson plan)
-              found = either (const Nothing) readRecordedPlan (parseJsonBytes written)
+              found = either (const Nothing) (readRecordedPlan windowsStoreDir) (parseJsonBytes written)
            in QC.conjoin [found QC.=== Just plan, (renderJson . planJson <$> found) QC.=== Just written],
       runTest "a record of another form is none" $
         assertEqual "a plan" Nothing (readState (planJson (Plan [])))
-          `andThen` assertEqual "a record" Nothing (readRecordedPlan (stateJson emptyState)),
+          `andThen` assertEqual "a record" Nothing (readRecordedPlan windowsStoreDir (stateJson emptyState)),
+      runTest "a package of a generation is where the store that is asked has it" $
+        assertEqual
+          "entry"
+          (Just ["D:\\store\\" <> hash <> "-cmake\\bin"])
+          (map (entryText . packageEntry) . planPackages <$> readRecordedPlan (StoreDir "D:\\store") (planJson (Plan [PackageSetting (packageOf "cmake")]))),
       runTest "an item is in each of the keys and folders above it, the outermost first" $
         assertEqual
           "file"
@@ -283,6 +321,103 @@ testPcRecord = do
             (map KeyContainer <$> traverse recordedKey ["HKCU\\A", "HKCU\\A\\B"])
             (itemContainers . ValueItem <$> recordedPlace "HKCU\\A\\B" "x")
     ]
+
+-- ---------------------------------------------------------------------------
+-- Packages
+-- ---------------------------------------------------------------------------
+
+-- | What a command has done with a store, by operations that only note what
+-- was asked of them, over folders of the test's own.
+testPcPackages :: IO [Bool]
+testPcPackages = do
+  putStrLn "pc packages:"
+  folder <- (</> "nova-nix-test-pc-packages") <$> Dir.getTemporaryDirectory
+  let storeDir = StoreDir (folder </> "store")
+      programsOf package = storePathToFilePath storeDir (packagePath package) </> "bin"
+      lay package names = do
+        Dir.createDirectoryIfMissing True (programsOf package)
+        mapM_ (\name -> BS.writeFile (programsOf package </> name) "") names
+      fakeRoot keeping path = do
+        Dir.createDirectoryIfMissing True keeping
+        Right () <$ BS.writeFile (keeping </> T.unpack (storePathBasename path)) ""
+      queriesOver valid = (soQueries unexpectedOps) {sqValidPaths = pure . Set.intersection valid}
+  forceRemoveIfExists folder
+  sequence
+    [ runTestM "a package is built where the store has its derivation, and else asked for by its path" $ do
+        asked <- newIORef ([] :: [Text])
+        let note line = Right () <$ modifyIORef' asked (<> [line])
+            held = packageOf "held"
+            made = packageOf "made"
+            gone = packageOf "gone"
+            docs = made {packageOutput = "doc", packagePath = StorePath hash "made-doc"}
+            queries = queriesOver (Set.fromList [packagePath held, packageDerivation held, packageDerivation made])
+            supply = storeSupply storeDir queries unexpectedOps {soBuild = \wanted -> note ("build " <> T.pack (show wanted)), soEnsurePath = \path -> note ("ensure " <> spName path)}
+        parted <- supplyHas supply [held, made, gone]
+        ended <- supplyObtain supply [held, made, docs, gone]
+        said <- readIORef asked
+        pure $
+          assertEqual "had and lacked" ([held], [made, gone]) parted
+            `andThen` assertEqual "ended" (Right ()) ended
+            `andThen` assertEqual "asked" ["build " <> T.pack (show [(packageDerivation made, Set.fromList ["doc", "out" :: Text])]), "ensure held", "ensure gone"] said,
+      runTestM "a package that does not build is refused in the build's words" $ do
+        let made = packageOf "made"
+            supply = storeSupply storeDir (queriesOver (Set.singleton (packageDerivation made))) unexpectedOps {soBuild = \_ -> pure (Left (BuildStop "Cannot build 'made'." 100))}
+        ended <- supplyObtain supply [made]
+        pure (assertEqual "ended" (Left "Cannot build 'made'.") ended),
+      runTestM "a package that no cache has and whose derivation is gone is refused with what has it again" $ do
+        let absent = unexpectedOps {soEnsurePath = \_ -> pure (Left (BuildStop "no such path" 1))}
+            refused valid = supplyObtain (storeSupply storeDir (queriesOver (Set.fromList valid)) absent) [packageOf "made"]
+        gone <- refused []
+        held <- refused [packagePath (packageOf "made")]
+        pure $
+          refusal gone ["no such path\n", "the derivation that builds made", "nova-nix pc switch with the file as it was then"]
+            `andThen` assertEqual "one that the store has" (Left "no such path") held,
+      runTestM "the programs of a package are the files that Windows runs by their name" $ do
+        let supply = storeSupply storeDir (soQueries unexpectedOps) unexpectedOps
+        lay (packageOf "cmake") ["cmake.exe", "ctest.EXE", "a.cmd", "b.bat", "readme.txt", "zlib1.dll"]
+        found <- supplyPrograms supply (packageOf "cmake")
+        none <- supplyPrograms supply (packageOf "library")
+        pure $
+          assertEqual "found" (Right ["a.cmd", "b.bat", "cmake.exe", "ctest.EXE"]) found
+            `andThen` assertEqual "none" (Right []) none,
+      runTestM "a folder keeps the paths it was last given, and is not made for none" $ do
+        let supply = storeSupply storeDir (soQueries unexpectedOps) unexpectedOps {soAddFileRoot = fakeRoot}
+            keeping = folder </> "keeping"
+            names = map (T.unpack . storePathBasename . packagePath . packageOf)
+        none <- supplyKeep supply keeping []
+        madeForNone <- Dir.doesDirectoryExist keeping
+        first <- supplyKeep supply keeping (map (packagePath . packageOf) ["cmake", "ninja"])
+        both <- sort <$> Dir.listDirectory keeping
+        second <- supplyKeep supply keeping [packagePath (packageOf "ninja")]
+        one <- Dir.listDirectory keeping
+        pure $
+          assertEqual "ended" [Right (), Right (), Right ()] [none, first, second]
+            `andThen` assertEqual "made for none" False madeForNone
+            `andThen` assertEqual "both" (names ["cmake", "ninja"]) both
+            `andThen` assertEqual "one" (names ["ninja"]) one,
+      runTestM "a folder lets go of a path only once it keeps all it is given" $ do
+        let failing into path
+              | spName path == "ninja" = pure (Left "it fails")
+              | otherwise = fakeRoot into path
+            supply = storeSupply storeDir (soQueries unexpectedOps) unexpectedOps {soAddFileRoot = failing}
+            keeping = folder </> "letting-go"
+            paths = map (packagePath . packageOf)
+        first <- supplyKeep supply keeping (paths ["cmake"])
+        second <- supplyKeep supply keeping (paths ["hello", "ninja"])
+        kept <- sort <$> Dir.listDirectory keeping
+        pure $
+          assertEqual "ended" [Right (), Left "it fails"] [first, second]
+            `andThen` assertEqual "kept" (map (T.unpack . storePathBasename) (paths ["cmake", "hello"])) kept
+    ]
+    `finally` forceRemoveIfExists folder
+
+-- | A package of a store on Windows.
+packageOf :: Text -> Package
+packageOf name = Package (StorePath hash (name <> ".drv")) "out" (StorePath hash name) (recordedEntry (T.intercalate "\\" ["C:\\nix\\store", hash <> "-" <> name, "bin"]))
+
+-- | The hash of every store path of these tests.
+hash :: Text
+hash = T.replicate 32 "a"
 
 genState :: QC.Gen State
 genState =
@@ -316,7 +451,9 @@ genStep =
     genFileState = QC.oneof [pure NoFile, OurFile <$> genContents, TheirFile <$> genKept <*> genContents]
 
 genPlan :: QC.Gen (Plan ContentHash)
-genPlan = Plan <$> few (QC.oneof [FileSetting <$> genFile <*> genContents, ValueSetting <$> genPlace <*> genValue <*> genAbout, EntrySetting <$> genEntry])
+genPlan = Plan <$> few (QC.oneof [FileSetting <$> genFile <*> genContents, ValueSetting <$> genPlace <*> genValue <*> genAbout, EntrySetting <$> genEntry, PackageSetting <$> genPackage])
+  where
+    genPackage = (\name output -> (packageOf name) {packageOutput = output}) <$> QC.elements ["cmake", "ninja"] <*> QC.elements ["out", "bin"]
 
 genContainer :: QC.Gen Container
 genContainer = QC.oneof [KeyContainer . placeKey <$> genPlace, FolderContainer <$> genFile]

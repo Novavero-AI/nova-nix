@@ -9,6 +9,7 @@ module Nix.Pc.Record
   )
 where
 
+import Control.Monad ((>=>))
 import Data.Bits (Bits, toIntegralSized)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -18,11 +19,12 @@ import Nix.Hash (bytesToHexText, hexToBytes)
 import Nix.Json (Json (..))
 import Nix.Pc.AnyCase (AnyCase (..))
 import Nix.Pc.PathList (PathEdit (..), entryText, recordedEntry)
-import Nix.Pc.Plan (About (..), Plan (..), Setting (..))
+import Nix.Pc.Plan (About (..), Package (..), Plan (..), Setting (..), programsEntry)
 import Nix.Pc.ProfilePath (pathText, recordedPath)
 import Nix.Pc.Registry (RegistryPlace, RegistryValue (..), keyText, placeKey, placeName, recordedKey, recordedPlace)
 import Nix.Pc.State (Container (..), ContentHash (..), FileState (..), GenerationMade (..), Held (..), HeldFile (..), HeldPath (..), HeldValue (..), KeptName (..), OriginalEntry (..), OriginalFile (..), Pending (..), State (..), Step (..))
 import Nix.Profile.Generation (EpochSeconds (..), GenerationNumber (..))
+import Nix.Store.Path (StoreDir, parseStorePathBaseName, storePathBasename)
 
 -- ---------------------------------------------------------------------------
 -- The record
@@ -196,8 +198,9 @@ readContainer container = do
 -- A generation's plan
 -- ---------------------------------------------------------------------------
 
--- | A plan as a generation keeps it: each file by its contents, and each
--- value as the registry holds it.
+-- | A plan as a generation keeps it: each file by its contents, each value as
+-- the registry holds it, and each package by its name in a store, wherever the
+-- store is.
 planJson :: Plan ContentHash -> Json
 planJson (Plan settings) = object [("form", JsonString recordedPlanForm), ("changes", listJson settingJson settings)]
   where
@@ -205,10 +208,19 @@ planJson (Plan settings) = object [("form", JsonString recordedPlanForm), ("chan
       FileSetting path (ContentHash contents) -> object [("kind", JsonString "file"), ("path", JsonString (pathText path)), ("sha256", JsonString contents)]
       ValueSetting place value about -> object (placeFields place <> [("kind", JsonString "value"), ("value", registryJson value), ("about", aboutJson about)])
       EntrySetting entry -> object [("kind", JsonString "pathEntry"), ("entry", JsonString (entryText entry))]
+      PackageSetting (Package derivation output path _) ->
+        object
+          [ ("kind", JsonString "package"),
+            ("derivation", storePathJson derivation),
+            ("output", JsonString output),
+            ("path", storePathJson path)
+          ]
+    storePathJson = JsonString . storePathBasename
 
--- | The plan that 'planJson' wrote, or nothing where the JSON is not one.
-readRecordedPlan :: Json -> Maybe (Plan ContentHash)
-readRecordedPlan value = formed recordedPlanForm value >>= fmap Plan . at "changes" (readEach readSetting)
+-- | The plan that 'planJson' wrote, for packages in a store directory, or
+-- nothing where the JSON is not one.
+readRecordedPlan :: StoreDir -> Json -> Maybe (Plan ContentHash)
+readRecordedPlan storeDir value = formed recordedPlanForm value >>= fmap Plan . at "changes" (readEach readSetting)
   where
     readSetting setting = do
       fields <- readObject setting
@@ -217,7 +229,14 @@ readRecordedPlan value = formed recordedPlanForm value >>= fmap Plan . at "chang
         "file" -> FileSetting . recordedPath <$> at "path" readText fields <*> (ContentHash <$> at "sha256" readText fields)
         "value" -> ValueSetting <$> readPlace fields <*> at "value" readRegistry fields <*> at "about" readAbout fields
         "pathEntry" -> EntrySetting . recordedEntry <$> at "entry" readText fields
+        "package" -> do
+          path <- at "path" readStorePath fields
+          entry <- either (const Nothing) Just (programsEntry storeDir path)
+          derivation <- at "derivation" readStorePath fields
+          output <- at "output" readText fields
+          pure (PackageSetting (Package derivation output path entry))
         _ -> Nothing
+    readStorePath = readText >=> parseStorePathBaseName
 
 -- ---------------------------------------------------------------------------
 -- The parts of both

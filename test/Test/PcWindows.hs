@@ -24,8 +24,9 @@ import Nix.Pc.Registry (RegistryValue (..), dwordValue, expandingValue, recorded
 import Nix.Pc.Run (Machine (..), Next (..), Outcome (..), Purpose (..), Undoing (..), applyChange, compareNow, undoChange)
 import Nix.Pc.State (ContentHash (..), State (..), emptyState)
 import Nix.Pc.Win32 (keyThere, makeKey, readValue, writeValue)
-import Nix.Pc.Windows (Pc, PcPlaces (..), pcMachine, readRecord, readSavedPlan, saveContents, savePlan, withPc)
+import Nix.Pc.Windows (Pc, PcPlaces (..), freePackages, keepsPackages, packagesAt, pcMachine, readRecord, readSavedPlan, saveContents, savePlan, withPc)
 import Nix.Profile.Generation (GenerationNumber (..))
+import Nix.Store.Path (windowsStoreDir)
 import qualified System.Directory as Dir
 import System.Environment (getEnv)
 import System.FilePath ((</>))
@@ -49,6 +50,33 @@ testPcWindowsIO = do
             `andThen` isMade removed
             `andThen` assertEqual "given back" before after
             `andThen` assertEqual "still kept" [] kept,
+      runTestM "the files that keep packages go together, and there may be none" . onPc $ \places -> onRecord places $ \pc _ -> do
+        let kept = packagesAt pc (GenerationNumber 2)
+        none <- freePackages pc
+        before <- keepsPackages pc
+        Dir.createDirectoryIfMissing True kept
+        BS.writeFile (kept </> "a") ""
+        with <- keepsPackages pc
+        freed <- freePackages pc
+        after <- keepsPackages pc
+        there <- Dir.doesPathExist kept
+        pure $
+          assertEqual "ended" [Right (), Right ()] [none, freed]
+            `andThen` assertEqual "kept before, with one and after" [False, True, False] [before, with, after]
+            `andThen` assertEqual "there" False there,
+      runTestM "contents that are kept already are not written again, and damaged ones are" . onPc $ \places -> onRecord places $ \pc _ -> do
+        ContentHash hash <- saveContents pc "ours"
+        let kept = recordFolder places </> "contents" </> T.unpack hash
+        BS.writeFile (kept <> ":mark") "the same file"
+        again <- saveContents pc "ours"
+        mark <- attempt (BS.readFile (kept <> ":mark"))
+        BS.writeFile kept "damaged"
+        mended <- saveContents pc "ours"
+        bytes <- BS.readFile kept
+        pure $
+          assertEqual "hashes" [ContentHash hash, ContentHash hash] [again, mended]
+            `andThen` assertEqual "the file" (Just "the same file") (either (const Nothing) Just mark)
+            `andThen` assertEqual "mended" "ours" bytes,
       runTestM "a run that was stopped is taken back by the next one" . onPc $ \places -> do
         before <- look places
         stopped <- attempt (switchWith (\machine -> machine {flushRegistry = lift (ioError (userError "stopped"))}) settings places)
@@ -100,7 +128,7 @@ testPcWindowsIO = do
       runTestM "a run that only looks makes nothing" . onPc $ \places -> do
         found <- withPc ToLook places $ \pc -> do
           comparison <- compareNow (pcMachine pc) LeaveHandChanges emptyState (Plan [FileSetting (recordedPath "new\\a") (ContentHash "0")])
-          (,,) (length (comparedSteps comparison)) <$> readRecord pc <*> readSavedPlan pc (GenerationNumber 1)
+          (,,) (length (comparedSteps comparison)) <$> readRecord pc <*> readSavedPlan pc windowsStoreDir (GenerationNumber 1)
         there <- Dir.doesPathExist (recordFolder places)
         pure (assertEqual "found" (Just (1, Right emptyState, Right Nothing)) found `andThen` assertEqual "a folder" False there),
       runTestM "a run that goes back makes nothing where nothing is recorded, and elsewhere is told of another run and of a lost record" . onPc $ \places -> do
@@ -151,7 +179,7 @@ testPcWindowsIO = do
     ]
   where
     isLost record = case record of
-      Just (Left why) | all (`T.isInfixOf` why) ["\\record\\state.json", "rename the folder", "originals"] -> Pass
+      Just (Left why) | all (`T.isInfixOf` why) ["\\record\\state.json", "rename the folder", "originals", "nova-nix store gc"] -> Pass
       _ -> Fail ("read as " <> T.pack (show record))
 
 -- ---------------------------------------------------------------------------

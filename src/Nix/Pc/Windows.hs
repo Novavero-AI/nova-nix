@@ -43,6 +43,11 @@ module Nix.Pc.Windows
     saveContents,
     savePlan,
     readSavedPlan,
+
+    -- * What keeps the packages of its generations
+    packagesAt,
+    freePackages,
+    keepsPackages,
   )
 where
 
@@ -52,6 +57,7 @@ import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError)
 import Data.Bifunctor (bimap, first)
 import Data.Bits ((.|.))
 import Data.ByteString (ByteString)
+import Data.Either (isLeft)
 import Data.Foldable (traverse_)
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
@@ -73,8 +79,9 @@ import Nix.Pc.Win32 (flushUserRegistry, keyThere, makeKey, readValue, removeEmpt
 import Nix.Profile.Generation (GenerationNumber (..))
 import Nix.Store.Access (errorFileNotFound, errorPathNotFound)
 import Nix.Store.Node (Node (..), NodeFailure, NodeInfo (..), accessDelete, accessListDirectory, accessReadAttributes, accessReadData, accessSynchronize, accessWriteAttributes, accessWriteData, deleteNode, failNode, linkNode, nodeBytes, nodeChildren, nodeIdentity, nodeInfo, tryReplaceNode, withCreatedDirectory, withDurableEntry, withNewDurableFile, withNodeAtAs, writeNodeBytes)
+import Nix.Store.Path (StoreDir)
 import Nix.Store.TreeWalk (TreeKind (..), kindOfAttributes)
-import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, removeFile)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, removeDirectoryRecursive, removeFile)
 import System.Environment (getEnvironment, lookupEnv)
 import System.FileLock (SharedExclusive (..), withTryFileLock)
 import System.FilePath (equalFilePath, (</>))
@@ -155,12 +162,14 @@ keptAt :: Pc -> KeptName -> FilePath
 keptAt pc (KeptName name) = ownFolder pc originalsName </> T.unpack name
 
 -- | The names in nova-nix's folder: the files that are kept, the contents of
--- those a plan sets, the plans of the generations, the record, the lock, and a
--- new file until it is renamed.
-originalsName, contentsName, plansName, recordName, lockName, stagedName :: FilePath
+-- those a plan sets, the plans of the generations, the files that keep the
+-- generations' packages, the record, the lock, and a new file until it is
+-- renamed.
+originalsName, contentsName, plansName, packagesName, recordName, lockName, stagedName :: FilePath
 originalsName = "originals"
 contentsName = "contents"
 plansName = "generations"
+packagesName = "packages"
 recordName = "state.json"
 lockName = "lock"
 stagedName = "new"
@@ -256,14 +265,18 @@ readRecord pc
         <> T.pack folder
         <> ": nova-nix then starts anew and takes what is set now for your own, and the files of yours that it replaced are in "
         <> T.pack originalsName
-        <> " in the renamed folder"
+        <> " in the renamed folder. Then switch before the next nova-nix store gc, which deletes the packages that the renamed folder kept, and take the entries below the store that you no longer need out of your Path by hand"
 
 writeRecord :: Pc -> State -> IO ()
 writeRecord pc = replaceOwn pc (recordFolder (pcPlaces pc)) recordName . renderJson . stateJson
 
--- | Keep the contents of a file that a plan sets, by their hash.
+-- | Keep the contents of a file that a plan sets, by their hash.  Those that
+-- are kept already are not written again.
 saveContents :: Pc -> ByteString -> IO ContentHash
-saveContents pc bytes = ContentHash hash <$ replaceOwn pc (ownFolder pc contentsName) (T.unpack hash) bytes
+saveContents pc bytes = do
+  kept <- runExceptT (keptContents pc (ContentHash hash))
+  when (isLeft kept) (replaceOwn pc (ownFolder pc contentsName) (T.unpack hash) bytes)
+  pure (ContentHash hash)
   where
     hash = sha256Hex bytes
 
@@ -283,12 +296,30 @@ savePlan pc number plan = do
   unless recorded (writeRecord pc emptyState)
   replaceOwn pc (ownFolder pc plansName) (planName number) (renderJson (planJson plan))
 
--- | The plan that 'savePlan' kept, if there is one, or why it cannot be read.
-readSavedPlan :: Pc -> GenerationNumber -> IO (Either Text (Maybe (Plan ContentHash)))
-readSavedPlan pc number = runExceptT (readJson (ownFolder pc plansName) (planName number) readRecordedPlan "")
+-- | The plan that 'savePlan' kept, if there is one, for packages in a store
+-- directory, or why it cannot be read.
+readSavedPlan :: Pc -> StoreDir -> GenerationNumber -> IO (Either Text (Maybe (Plan ContentHash)))
+readSavedPlan pc storeDir number = runExceptT (readJson (ownFolder pc plansName) (planName number) (readRecordedPlan storeDir) "")
 
 planName :: GenerationNumber -> FilePath
 planName (GenerationNumber number) = show number <> ".json"
+
+-- | The folder of the files that keep a generation's packages from collection.
+packagesAt :: Pc -> GenerationNumber -> FilePath
+packagesAt pc (GenerationNumber number) = ownFolder pc packagesName </> show number
+
+-- | Remove the files that keep the packages of all generations.
+freePackages :: Pc -> IO (Either Text ())
+freePackages pc = runExceptT . effect $ do
+  there <- doesDirectoryExist folder
+  when there (removeDirectoryRecursive folder)
+  where
+    folder = ownFolder pc packagesName
+
+-- | Whether files keep the packages of a generation: the first one makes the
+-- folder, and 'freePackages' removes it with them all.
+keepsPackages :: Pc -> IO Bool
+keepsPackages pc = doesDirectoryExist (ownFolder pc packagesName)
 
 -- | Read a file of nova-nix's own, if it is there, with what to do about one
 -- that holds something else.

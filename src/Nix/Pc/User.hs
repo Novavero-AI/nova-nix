@@ -17,7 +17,7 @@ import System.FilePath ((</>))
 import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
 import Nix.Pc.Win32 (isElevatedHalf)
-import Nix.Pc.Windows (keptAt, pcMachine, readRecord, readSavedPlan, saveContents, savePlan, userPlaces, withPc)
+import Nix.Pc.Windows (freePackages, keepsPackages, keptAt, packagesAt, pcMachine, readRecord, readSavedPlan, saveContents, savePlan, userPlaces, withPc)
 import Nix.Profile.Generation (currentEpochSeconds)
 import System.Win32.Info (getUserName)
 #endif
@@ -51,6 +51,9 @@ withUserSession purpose tell command = do
           sessionSavePlan = savePlan pc,
           sessionPlanOf = readSavedPlan pc,
           sessionKeptAt = T.pack . keptAt pc,
+          sessionPackagesAt = packagesAt pc,
+          sessionFreePackages = freePackages pc,
+          sessionKeepsPackages = keepsPackages pc,
           sessionTime = currentEpochSeconds,
           sessionSay = tell
         }

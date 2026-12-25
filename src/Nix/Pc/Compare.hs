@@ -34,7 +34,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word64)
 import Nix.Pc.PathList (PathEdit (..), PathEntry, Variables, applyEdit, hasEntry, namesVariable, withVariables)
-import Nix.Pc.Plan (About, Item (..), Plan (..), Setting (..))
+import Nix.Pc.Plan (About, Item (..), Plan (..), Setting (..), settingItem)
 import Nix.Pc.ProfilePath (ProfilePath)
 import Nix.Pc.Registry (RegistryPlace, RegistryValue (..), expandingValue, expandsVariables, valueText, withText)
 import Nix.Pc.State (ContentHash, FileState (..), Held (..), HeldFile (..), HeldPath (..), HeldValue (..), KeptName (..), OriginalEntry (..), OriginalFile (..), State (..), Step (..), fileContents, keptOriginals)
@@ -62,9 +62,10 @@ fileClaims held plan = claims (heldFiles held) (Map.fromList [(path, contents) |
 valueClaims :: Held -> Plan ContentHash -> Map RegistryPlace (Claim HeldValue (RegistryValue, About))
 valueClaims held plan = claims (heldValues held) (Map.fromList [(place, (value, about)) | ValueSetting place value about <- planSettings plan])
 
--- | The @PATH@ entries a plan wants, in its order.
+-- | The @PATH@ entries a plan wants, those of its packages among them, in its
+-- order.
 wantedEntries :: Plan ContentHash -> [PathEntry]
-wantedEntries plan = [entry | EntrySetting entry <- planSettings plan]
+wantedEntries plan = [entry | EntryItem entry <- map settingItem (planSettings plan)]
 
 -- ---------------------------------------------------------------------------
 -- What has to change
