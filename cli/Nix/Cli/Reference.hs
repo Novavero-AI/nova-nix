@@ -267,7 +267,7 @@ command name = case name of
     CommandEntry
       { commandForms = Form "[PATH]" "Write the default.nix that builds the project in a folder" :| [],
         commandDescription =
-          "Works out how to build the project in `PATH`, or in the working directory, and writes its `default.nix`, which pins the package set nova-pkgs at the commit its `nova-pkgs-unstable` branch is at. The network is needed for the pin. A `default.nix` that is there is kept unless `--force` is given. No file is written for a folder of no build tool it knows, or for a project it refuses, and it says why. The package set builds for Windows only, so the file written on another system builds on Windows."
+          "Works out how to build the project in `PATH`, or in the working directory, and writes its `default.nix`, which pins the package set nova-pkgs at the commit its `nova-pkgs-unstable` branch is at, or at the one that `--nova-pkgs` names. The network is needed for the pin. A `default.nix` that is there is kept unless `--force` is given. No file is written for a folder of no build tool it knows, or for a project it refuses, and it says why. The package set builds for Windows only, so the file written on another system builds on Windows."
             :| [ "A folder with a `Cargo.toml` is a Rust project. Its recipe comes from its files, with nothing added to the store, and calls `rustPlatform.buildRustPackage`, which reads `Cargo.lock` at each build. It is refused where the build would fail: with no `Cargo.lock`, a crate from a registry other than crates.io, a crates.io crate with no checksum, a build that makes no program, a crate by a path outside the folder, or in a workspace member's folder, whose workspace is where to run it.",
                  "Any other folder with a `CMakeLists.txt` is a CMake project, and its recipe is written on Windows only. The package set runs the project's own CMake files in a build, to learn from CMake which libraries the project needs and what it builds, which can take a few minutes and adds the project, the tools and the libraries to the store. Notes say what the recipe leaves out. What CMake downloads for the project is fetched by the recipe, each pinned by its commit or its hash, and a note names one that the project itself does not pin. The project is not compiled, so building the recipe can still fail. It is refused where CMake stops with an error, where it builds no program and no DLL and has no install rules, where it is on a network share, or where it needs a library that the set does not have, a download that cannot be pinned or a git submodule that is not checked out."
                ],
@@ -945,6 +945,7 @@ data FlagName
   | AddRecursiveFlag
   | PrintRootsFlag
   | ForceFlag
+  | SetCommitFlag
   | KeyNameFlag
   | ProfileFlag
   | PriorityFlag
@@ -1134,6 +1135,8 @@ flag name = case name of
     long "recursive" Nothing "Hash the NAR of what is at each `PATH`, as a recursive fixed-output derivation's output is hashed, in place of a file's bytes" (CommandFlag (StoreAddFixedCommand :| []))
   ForceFlag ->
     long "force" Nothing "For `init`, replace a `default.nix` that is already there; for the `pc` commands, replace what somebody changed after nova-nix set it, and keep each file that is replaced" (CommandFlag (InitCommand :| [PcSwitchCommand, PcRollbackCommand, PcRemoveCommand]))
+  SetCommitFlag ->
+    long "nova-pkgs" (Just "REV") "Pin nova-pkgs at the commit `REV`, all 40 hexadecimal digits of it, in place of the newest of its `nova-pkgs-unstable` branch" (CommandFlag (InitCommand :| []))
   PrintRootsFlag ->
     long "print-roots" Nothing "List the roots as `LINK -> PATH` and delete nothing" (CommandFlag (StoreGcCommand :| []))
   KeyNameFlag ->

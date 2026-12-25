@@ -31,7 +31,7 @@ import Control.Applicative ((<|>))
 import Control.Monad (foldM)
 import Control.Monad.Except (ExceptT (..))
 import Control.Monad.Trans (lift)
-import Data.Char (isAsciiUpper, isDigit, isHexDigit)
+import Data.Char (isAsciiUpper, isDigit)
 import Data.List.NonEmpty (NonEmpty)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -42,7 +42,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Eval.DirEntry (NodeKind (..))
 import Nix.Expr.Print (printSymbol)
-import Nix.Init.GitRefs (Refs, branchCommit, isDefaultBranch, readRefs, refsUrl, tagCommit)
+import Nix.Init.GitRefs (Refs, branchCommit, isDefaultBranch, isWholeCommit, readRefs, refsUrl, tagCommit)
 import Nix.Init.Recipe (Attribute (..), FileHashes (..), Folder (..), Servers (..), asciiLower, attribute, callLines, fetchedName, fileAlgorithms, hashesOf, nixString, pieces, setLines, shellWord, textLines)
 
 -- ---------------------------------------------------------------------------
@@ -197,7 +197,7 @@ pinContent :: (Monad m) => Sources m -> Text -> [Text] -> ExceptT Text m (Either
 pinContent sources content arguments
   | Map.member "GIT_SUBMODULES" given = refused "GIT_SUBMODULES names some of its submodules, and init takes all or none"
   | unheeded : _ <- optionsRefused options = refused ("it uses " <> unheeded)
-  | isAddress repository && isCommit = pure (Right (commitOf (asciiLower tag) Nothing))
+  | isAddress repository && isWholeCommit tag = pure (Right (commitOf (asciiLower tag) Nothing))
   | isAddress repository = listed . readRefs <$> ExceptT (serversFetch (sourcesServers sources) (refsUrl repository))
   | Map.member url given && isNothing hash = refused "its URL is a list without a hash, of which CMake takes the first that answers"
   | T.null repository && isAddress url = fmap (Content content . Remote) <$> remoteFile sources url hash
@@ -210,9 +210,6 @@ pinContent sources content arguments
     option name = Map.findWithDefault "" name given
     repository = option "GIT_REPOSITORY"
     tag = Map.findWithDefault "master" "GIT_TAG" given
-    isCommit = T.length tag == commitLength && T.all isHexDigit tag
-    -- A SHA-1 in hex.
-    commitLength = 40
     commitOf commit branch = Content content (GitCommit (Commit repository commit tag branch (optionsSubmodules options)))
     listed answer = case answer of
       Nothing -> Left (refsUrl repository <> " answers with something else than git's list of branches and tags")

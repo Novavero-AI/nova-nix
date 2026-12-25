@@ -8,6 +8,7 @@ module Nix.Init.GitRefs
     branchCommit,
     tagCommit,
     isDefaultBranch,
+    isWholeCommit,
   )
 where
 
@@ -19,6 +20,7 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Text (Text)
+import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Numeric (readHex)
 
@@ -92,3 +94,9 @@ tagCommit refs name = listToMaybe (mapMaybe (`Map.lookup` refObjects refs) [tag 
 -- | Whether a clone checks this branch out.
 isDefaultBranch :: Refs -> Text -> Bool
 isDefaultBranch refs name = refHead refs == Just (TE.encodeUtf8 name)
+
+-- | Whether a name is the whole of a commit's: a SHA-1 in hex.
+isWholeCommit :: Text -> Bool
+isWholeCommit name = T.length name == sha1Digits && T.all isHexDigit name
+  where
+    sha1Digits = 40

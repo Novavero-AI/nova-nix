@@ -8,7 +8,10 @@
 module Nix.Init
   ( -- * Writing a project's recipe
     initProject,
+    InitOptions (..),
     Overwrite (..),
+    SetCommit,
+    setCommit,
     Initialised (..),
     novaPkgs,
     initialisedLines,
@@ -49,7 +52,7 @@ import Nix.Host (Host (..))
 import Nix.Http (TransferPolicy)
 import Nix.Init.CMake (cmakeDetector)
 import Nix.Init.Cargo (cargoDetector)
-import Nix.Init.GitRefs (branchCommit, readRefs, refsUrl)
+import Nix.Init.GitRefs (branchCommit, isWholeCommit, readRefs, refsUrl)
 import Nix.Init.Recipe (Above (..), Attribute (..), Detector (..), FileHashes (..), Folder (..), Looks (..), Recipe (..), RecipeSource (..), Servers (..), attribute, callLines, fetchedName, fileAlgorithms, letLines, nixString, setLines)
 import Nix.Json (Json (..), parseJsonBytes, refusalText)
 import Nix.Logger (Logger, logMessage)
@@ -80,8 +83,8 @@ detect present = maybe (Left unknown) Right (find (present . detectorMarker) det
 novaPkgs :: Text
 novaPkgs = "https://github.com/Novavero-AI/nova-pkgs"
 
--- | The branch a recipe pins the head of, whose toolchain the public cache
--- holds.
+-- | The branch a recipe pins the head of where no commit is given, whose
+-- toolchain the public cache holds.
 pinnedBranch :: Text
 pinnedBranch = "nova-pkgs-unstable"
 
@@ -93,16 +96,28 @@ data Pin = Pin
   }
   deriving (Eq, Show)
 
--- | The pin of the commit the repository's 'pinnedBranch' is at, whose hash
--- is that of the tree @builtins.fetchTarball@ unpacks from the archive, by its
--- own code.
-pinPackageSet :: Logger -> TransferPolicy -> Text -> IO (Either Text Pin)
-pinPackageSet logger policy repository = do
-  let listingUrl = refsUrl repository
-  listing <- downloadBytes logger policy listingUrl (RemoteUrl listingUrl)
-  case listing of
-    Left message -> pure (Left (unreachable message))
-    Right bytes -> maybe (pure (Left (unlisted listingUrl))) pinCommit ((`branchCommit` pinnedBranch) =<< readRefs bytes)
+-- | A commit of the package set, in lower case.
+newtype SetCommit = SetCommit Text
+  deriving (Eq, Show)
+
+-- | The commit of a whole name, or that a name is not one.
+setCommit :: Text -> Either Text SetCommit
+setCommit name
+  | isWholeCommit name = Right (SetCommit (T.toLower name))
+  | otherwise = Left ("--nova-pkgs takes a whole commit of nova-pkgs, 40 hexadecimal digits, and not " <> name)
+
+-- | The pin of a commit, or of the one that the repository's 'pinnedBranch' is
+-- at.  Its hash is that of the tree @builtins.fetchTarball@ unpacks from the
+-- archive, by its own code.
+pinPackageSet :: Logger -> TransferPolicy -> Text -> Maybe SetCommit -> IO (Either Text Pin)
+pinPackageSet logger policy repository given = case given of
+  Just (SetCommit commit) -> pinCommit commit
+  Nothing -> do
+    let listingUrl = refsUrl repository
+    listing <- downloadBytes logger policy listingUrl (RemoteUrl listingUrl)
+    case listing of
+      Left message -> pure (Left (unreachable message))
+      Right bytes -> maybe (pure (Left (unlisted listingUrl))) pinCommit ((`branchCommit` pinnedBranch) =<< readRefs bytes)
   where
     unlisted url =
       unpinned (url <> " answered, but the ref listing names no branch " <> pinnedBranch <> "; check that nothing on the network answers in its place, then run nova-nix init again")
@@ -234,6 +249,14 @@ withPackageSet pin others =
 data Overwrite = KeepExisting | ReplaceExisting
   deriving (Eq, Show)
 
+-- | What a person chooses of what 'initProject' does.
+data InitOptions = InitOptions
+  { initOverwrite :: !Overwrite,
+    -- | The commit of the package set to pin, the newest where none is given.
+    initSetCommit :: !(Maybe SetCommit)
+  }
+  deriving (Eq, Show)
+
 -- | What 'initProject' did.
 data Initialised = Initialised
   { -- | What it found, as a message says it.
@@ -277,8 +300,8 @@ recipeFile = "default.nix"
 -- file is written whole or not at all.  The evaluator gives the JSON of what
 -- an expression evaluates to and runs the builds that takes, and the host is
 -- the one nova-nix runs on.
-initProject :: (Text -> IO ByteString) -> Host -> Logger -> TransferPolicy -> Text -> Overwrite -> FilePath -> IO (Either Text Initialised)
-initProject evaluate host logger policy repository overwrite folder = do
+initProject :: (Text -> IO ByteString) -> Host -> Logger -> TransferPolicy -> Text -> InitOptions -> FilePath -> IO (Either Text Initialised)
+initProject evaluate host logger policy repository options folder = do
   isFolder <- Dir.doesDirectoryExist folder
   if not isFolder
     then pure (Left (T.pack folder <> " is not a directory"))
@@ -291,7 +314,7 @@ initProject evaluate host logger policy repository overwrite folder = do
       isDirectory <- Dir.doesDirectoryExist target
       if isDirectory
         then pure (Just (T.pack target <> " is a folder, where nova-nix init writes a file; rename or remove it, then run nova-nix init again"))
-        else case overwrite of
+        else case initOverwrite options of
           ReplaceExisting -> pure Nothing
           KeepExisting -> do
             there <- Dir.doesPathExist target
@@ -319,7 +342,7 @@ initProject evaluate host logger policy repository overwrite folder = do
               ExceptT (recipeOf project (looksWith evaluate host logger policy canonical pin))
           PosixHost ->
             throwError ("this is a " <> detectorProject detector <> " project, and the package set runs " <> detectorProject detector <> " on it to write its recipe, which it does on Windows only; run nova-nix init there, in a copy of this folder")
-      pin <- ExceptT (pinPackageSet logger policy repository)
+      pin <- ExceptT (pinPackageSet logger policy repository (initSetCommit options))
       recipe <- recipeWith pin
       ExceptT (write recipe pin)
     write recipe pin = do

@@ -153,11 +153,17 @@ settle folder looks project = go 0 Map.empty []
 -- | The look at the project as the package set makes it.
 lookExpression :: Project -> Given -> NonEmpty Text
 lookExpression project given =
-  callLines
-    "import (nova-pkgs + \"/init/cmake-look.nix\")"
-    [ attribute "version" (T.pack (show lookVersion)),
-      Attribute [] Nothing "recipe" (derivation project "project" [attribute "name" (nixString "cmake-look")] given [])
-    ]
+  letLines [attribute "look" "nova-pkgs + \"/init/cmake-look.nix\""] $
+    toList
+      ( callLines
+          "if builtins.pathExists look then import look"
+          [ attribute "version" (T.pack (show lookVersion)),
+            Attribute [] Nothing "recipe" (derivation project "project" [attribute "name" (nixString "cmake-look")] given [])
+          ]
+      )
+      <> ["else", "  { refusal = " <> nixString older <> "; }"]
+  where
+    older = "this commit of nova-pkgs is older than nova-nix init needs for a CMake project; name a newer one with --nova-pkgs, or leave the flag out for the newest"
 
 readLook :: Json -> Either Text (LibraryNames, Facts)
 readLook answer = case answer of

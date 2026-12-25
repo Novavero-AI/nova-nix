@@ -556,8 +556,8 @@ testInitCMake = do
           (answer made),
       runTest "a look is the package set's, of a recipe with neither a name nor phases of the project" $
         let expression = either T.lines (const []) (runIdentity (cmakeRecipe (folderOfFiles "folder" Map.empty) (Looks servers (pure . Left . T.unlines))))
-         in assertEqual "start" ["import (nova-pkgs + \"/init/cmake-look.nix\") {", "  version = 1;", "  recipe = pkgs.stdenv.mkDerivation {", "    name = \"cmake-look\";", "    src = builtins.path {", "      name = \"source\";", "      path = project;"] (take 7 expression)
-              `andThen` assertEqual "end" ["    };", "    " <> tools, "  };", "}"] (drop (length expression - 4) expression),
+         in assertEqual "start" ["let", "  look = nova-pkgs + \"/init/cmake-look.nix\";", "in", "if builtins.pathExists look then import look {", "  version = 1;", "  recipe = pkgs.stdenv.mkDerivation {", "    name = \"cmake-look\";", "    src = builtins.path {", "      name = \"source\";", "      path = project;"] (take 10 expression)
+              `andThen` assertEqual "end" ["    };", "    " <> tools, "  };", "}", "else"] (take 5 (drop (length expression - 6) expression)),
       runTest "an answer of the package set that is a refusal or has another form is refused" $
         allFailures
           [ assertEqual (bytesText (renderJson said)) (Left expected) (runIdentity (cmakeRecipe (folderOfFiles "folder" Map.empty) (Looks servers (const (pure (Right said))))))

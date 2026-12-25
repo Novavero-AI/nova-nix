@@ -426,14 +426,20 @@ testInitPure = do
           [ assertEqual text expected (storeName "fallback" text)
           | (text, expected) <- [("..a \"b${c}", "a-b-c"), ("a--b", "a--b"), ("1.2+3?", "1.2+3"), ("?? ", "fallback"), ("..", "fallback")]
           ],
-      runTest "init takes a folder and --force, in either order" $
+      runTest "what is not a whole commit is refused" $
+        allFailures
+          [ assertEqual name (Left ("--nova-pkgs takes a whole commit of nova-pkgs, 40 hexadecimal digits, and not " <> name)) (setCommit name)
+          | name <- ["", "main", T.take 39 (TE.decodeUtf8 commit), TE.decodeUtf8 commit <> "0", T.replicate 40 "g"]
+          ],
+      runTest "init takes a folder and its flags, in either order" $
         allFailures
           [ assertEqual (T.pack (unwords args)) expected (Cli.optCommand <$> Cli.parseArgs args)
           | (args, expected) <-
-              [ (["init"], Right (Cli.CmdInit KeepExisting ".")),
-                (["init", "a b"], Right (Cli.CmdInit KeepExisting "a b")),
-                (["init", "--force"], Right (Cli.CmdInit ReplaceExisting ".")),
-                (["init", "dir", "--force"], Right (Cli.CmdInit ReplaceExisting "dir")),
+              [ (["init"], Right (Cli.CmdInit (Cli.InitArgs KeepExisting Nothing Nothing))),
+                (["init", "a b"], Right (Cli.CmdInit (Cli.InitArgs KeepExisting Nothing (Just "a b")))),
+                (["init", "--force"], Right (Cli.CmdInit (Cli.InitArgs ReplaceExisting Nothing Nothing))),
+                (["init", "dir", "--force"], Right (Cli.CmdInit (Cli.InitArgs ReplaceExisting Nothing (Just "dir")))),
+                (["init", "--nova-pkgs", "0af", "dir"], Right (Cli.CmdInit (Cli.InitArgs KeepExisting (Just "0af") (Just "dir")))),
                 (["init", "a", "b"], Left "init: unexpected argument 'b'"),
                 (["init", "--yes"], Left "unknown init flag: --yes")
               ]
@@ -524,11 +530,13 @@ testInitIO = do
         BS.writeFile (folder </> name) (TE.encodeUtf8 text)
       policy = defaultTransferPolicy {tpAttempts = 1}
       noEvaluation _ = fail "nothing is to be evaluated"
-      run repository overwrite = initProject noEvaluation currentHost testLogger policy repository overwrite folder
+      run repository overwrite = initProject noEvaluation currentHost testLogger policy repository (InitOptions overwrite Nothing) folder
+      -- The options for a commit that no listing has.
+      unlisted = InitOptions ReplaceExisting (either (const Nothing) Just (setCommit (T.toUpper (TE.decodeUtf8 otherCommit))))
       -- A CMake project beside it, whose evaluator is the suite's own.
       cmakeFolder = root </> "a c\233 project"
       cmakeRecipe = cmakeFolder </> "default.nix"
-      runCMake evaluate host repository = initProject evaluate host testLogger policy repository ReplaceExisting cmakeFolder
+      runCMake evaluate host repository = initProject evaluate host testLogger policy repository (InitOptions ReplaceExisting Nothing) cmakeFolder
       asJson source = do
         storeDir <- evalNixIOStoreDir
         value <- evalNixIOStore storeDir cmakeFolder ("builtins.toJSON (" <> source <> ")")
@@ -572,6 +580,7 @@ testInitIO = do
           "/empty/info/refs?service=git-upload-pack" -> httpResponse "200 OK" (listingOf [])
           target
             | target == "/set/archive/" <> commit <> ".tar.gz" -> httpResponse status packageSet
+            | target == "/unlisted/archive/" <> otherCommit <> ".tar.gz" -> httpResponse "200 OK" packageSet
             | target == "/looking/archive/" <> commit <> ".tar.gz" -> httpResponse "200 OK" lookingSet
           _ -> httpResponse "404 Not Found" ""
   results <- withRequestServer answer $ \base -> do
@@ -660,6 +669,9 @@ testInitIO = do
             Right _ ->
               assertEqual "replaced" True ("let" `BS.isPrefixOf` replaced)
                 `andThen` assertEqual "temporary files" [] (filter (".tmp" `T.isInfixOf`) (map T.pack entries)),
+        runTestM "the commit that is given is pinned, and no listing is asked for" $ do
+          outcome <- initProject noEvaluation currentHost testLogger policy (base <> "/unlisted") unlisted folder
+          pure (assertEqual "url" (Right (base <> "/unlisted/archive/" <> TE.decodeUtf8 otherCommit <> ".tar.gz")) (pinUrl . initialisedPin <$> outcome)),
         runTestM "no network is said, and nothing is written" $ do
           Dir.removeFile recipe
           withRefusingPort $ \dead -> do
@@ -675,6 +687,8 @@ testInitIO = do
           pure (result `andThen` assertEqual "requests" before after),
         runTestM "an answer of the package set in another form is refused" $
           runCMake (const (pure "[]")) WindowsHost (base <> "/looking") >>= refusedCMake "another version of nova-nix",
+        runTestM "a commit of the package set without a look at a CMake project is said to be too old" $
+          initProject asJson WindowsHost testLogger policy (base <> "/unlisted") unlisted cmakeFolder >>= refusedCMake "older than nova-nix init needs",
         runTestM "the package set's refusal is given whole" $ do
           BS.writeFile (cmakeFolder </> "refused") ""
           result <- runCMake asJson WindowsHost (base <> "/looking") >>= refusedCMake "first\nsecond"
