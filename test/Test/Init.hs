@@ -317,6 +317,32 @@ testInitPure = do
           Left message -> Fail message
           Right recipe ->
             assertRight "parse" (parseResult (parseNix WindowsHost testBaseDir testOrigin (TE.encodeUtf8 (renderDefaultNix pin recipe)))) (const Pass),
+      runTest "the written recipe is this text, whole" $
+        assertEqual
+          "default.nix"
+          ( Right
+              ( T.unlines
+                  [ "let",
+                    "  nova-pkgs = builtins.fetchTarball {",
+                    "    url = \"" <> pinUrl pin <> "\";",
+                    "    sha256 = \"" <> pinHash pin <> "\";",
+                    "  };",
+                    "  pkgs = import nova-pkgs { };",
+                    "in",
+                    "pkgs.rustPlatform.buildRustPackage {",
+                    "  pname = \"hello\";",
+                    "  version = \"1.2.3\";",
+                    "  src = builtins.path {",
+                    "    name = \"hello-source\";",
+                    "    path = ./.;",
+                    "    filter = path: type: !(baseNameOf path == \".git\" || builtins.elem (baseNameOf path) [ \"target\" \"result\" ] && builtins.pathExists (dirOf path + \"/Cargo.lock\"));",
+                    "  };",
+                    "  cargoLock.lockFile = ./Cargo.lock;",
+                    "}"
+                  ]
+              )
+          )
+          (renderDefaultNix pin <$> cargoRecipe (project ["main.rs"] (Just manifest) (Just lock))),
       runTest "the written recipe calls the builder with the pinned set" $
         case cargoRecipe (project ["main.rs"] (Just manifest) (Just lock)) of
           Left message -> Fail message
