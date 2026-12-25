@@ -143,7 +143,7 @@ import Control.Exception
     toException,
     try,
   )
-import Control.Monad (guard, replicateM, replicateM_, unless, void, when, (>=>))
+import Control.Monad (filterM, guard, replicateM, replicateM_, unless, void, when, (>=>))
 import Control.Monad.Except (runExceptT)
 import Data.Bits (bit, complement, shiftL, shiftR, (.&.), (.|.))
 import qualified Data.ByteString as BS
@@ -337,6 +337,7 @@ import Nix.HostPath
   ( NarTargets (..),
     asciiPath,
     hostNarTargets,
+    hostPathBytes,
     hostPathFromBytes,
     hostPathText,
     narLinkTarget,
@@ -417,6 +418,7 @@ import Nix.Store
     Store (..),
     acquirePathLock,
     addToStore,
+    autoRootsDir,
     canonicalizeMetadata,
     closeStore,
     collectGarbage,
@@ -425,6 +427,7 @@ import Nix.Store
     fingerprintNarInfo,
     freshCopyPath,
     gcRootsDir,
+    indirectRootRecordName,
     isValid,
     openStore,
     pathLockFilePath,
@@ -448,6 +451,7 @@ import Nix.Store.DB
     PathRegistration (..),
     RegistrationTime (..),
     Ultimate (..),
+    dbFileName,
     metaDirName,
     queryDeriver,
     queryPathInfo,
@@ -579,6 +583,7 @@ import Test.Harness
     testDrvPath,
     testLogger,
     textLogger,
+    unexpectedOps,
     withEnvVar,
     withStalledFifo,
     withTempStore,
@@ -9886,6 +9891,53 @@ testProfileUpdateIO = do
         sourceAdds <- replicateM 2 (soAddSourceTree ops Gen.generationStoreName (Set.fromList [hello, world]) sourceNar)
         sourceRefs <- either (pure . Left . srMessage) (sqReferences (soQueries ops)) (fromMaybe (Left (untracedRefusal "no add")) (listToMaybe sourceAdds))
         pure (added, restarted, reused, firstManifest, lastManifest, sourceAdds, sourceRefs)
+      -- A profile of its own with two generations, whose records the store
+      -- loses before each of a rollback, an add that uses the newest
+      -- generation again and a wipe, the first and the last also as a dry
+      -- run.
+      createDirectoryIfMissing True (root </> "rooted")
+      let rootedProfile = rootPath OP.</> asciiPath "rooted" OP.</> asciiPath "profile"
+          firstTwo = map Gen.GenerationNumber [1, 2]
+          recordOf number = autoRootsDir storeDir </> maybe "no-bytes" indirectRootRecordName (hostPathBytes (Gen.absolutePath rootPath (Gen.generationName rootedProfile number)))
+          -- What a change answers once the records are lost, and which of
+          -- the generations have one again.
+          withRecordsLost :: IO a -> IO (a, [Gen.GenerationNumber])
+          withRecordsLost change = do
+            mapM_ (Dir.removePathForcibly . recordOf) firstTwo
+            changed <- change
+            (,) changed <$> filterM (Dir.doesFileExist . recordOf) firstTwo
+      (dryRolled, rolledBack, usedAgain) <- withLocalStore testLogger (defaultBuildConfig storeDir) $ \ops -> do
+        let changing = Gen.updateProfile testLogger ops storeDir rootedProfile
+            rollingBack = withRecordsLost . Gen.switchGeneration testLogger ops rootedProfile Gen.PreviousGeneration
+        mapM_ changing [adding "hello" hello, adding "world" world]
+        (,,) <$> rollingBack Gen.DryRun <*> rollingBack Gen.MakeChanges <*> withRecordsLost (changing (adding "world" world))
+      (dryWiped, wipedOld) <- withLocalStore testLogger (defaultBuildConfig storeDir) $ \ops -> do
+        let wiping = withRecordsLost . Gen.wipeHistory testLogger ops rootedProfile Gen.WipeEveryOld
+        (,) <$> wiping Gen.DryRun <*> wiping Gen.MakeChanges
+      -- Two stores that cannot be opened, the directory of one being in a
+      -- file and the database of the other no database, each asked to root
+      -- the generations of a profile of its own.
+      BS.writeFile (root </> "no-directory") ""
+      createDirectoryIfMissing True (root </> "no-database" </> metaDirName)
+      BS.writeFile (root </> "no-database" </> metaDirName </> dbFileName) "not a database"
+      unrooted <- withLocalStore testLogger (defaultBuildConfig storeDir) $ \ops ->
+        for [("unrooted-directory", "no-directory" </> "store"), ("unrooted-database", "no-database")] $ \(name, unopenable) -> do
+          createDirectoryIfMissing True (root </> name)
+          warned <- newIORef []
+          let unrootedProfile = rootPath OP.</> asciiPath name OP.</> asciiPath "profile"
+              warningLogger = plainLogger (\_ message -> modifyIORef' warned (message :)) (const (pure ()))
+              standing = (,) <$> osLinkIfThere unrootedProfile <*> (generations <$> Gen.listGenerations unrootedProfile)
+          mapM_ (Gen.updateProfile testLogger ops storeDir unrootedProfile) [adding "hello" hello, adding "world" world]
+          withLocalStore testLogger (defaultBuildConfig (StoreDir (root </> unopenable))) $ \unopened -> do
+            let unrooting = ops {soRootLinks = soRootLinks unopened}
+            refusedAdd <- Gen.updateProfile testLogger unrooting storeDir unrootedProfile (adding "again" hello)
+            afterAdd <- standing
+            rolled <- Gen.switchGeneration warningLogger unrooting unrootedProfile Gen.PreviousGeneration Gen.MakeChanges
+            afterRollback <- standing
+            wipedUnrooted <- Gen.wipeHistory warningLogger unrooting unrootedProfile Gen.WipeEveryOld Gen.MakeChanges
+            afterWipe <- standing
+            warnings <- filter ("could not be registered as garbage collector roots" `BS.isInfixOf`) <$> readIORef warned
+            pure (refusedAdd, [rolled, wipedUnrooted], [afterAdd, afterRollback, afterWipe], length warnings)
       createDirectoryIfMissing True (root </> "other")
       refusedOther <- withLocalStore testLogger (defaultBuildConfig (StoreDir (root </> "other-store"))) $ \otherOps -> do
         made <- Gen.updateProfile testLogger otherOps (StoreDir (root </> "other-store")) otherProfile (\_ -> pure (Gen.Changed Manifest.emptyManifest))
@@ -9924,17 +9976,18 @@ testProfileUpdateIO = do
       -- A directory standing at a generation's name, with a file in it, in
       -- a profile whose link names generation 2.
       let wiped = rootPath OP.</> asciiPath "wiped" OP.</> asciiPath "profile"
+          rootingNothing = unexpectedOps {soRootLinks = \_ -> pure (Right ())}
       createDirectoryIfMissing True (root </> "wiped" </> "profile-1-link")
       BS.writeFile (root </> "wiped" </> "profile-1-link" </> "kept") "kept"
       Dir.createDirectoryLink "profile-2-link" (root </> "wiped" </> "profile")
-      wipedDirectory <- Gen.wipeHistory testLogger wiped Gen.WipeEveryOld Gen.MakeChanges
+      wipedDirectory <- Gen.wipeHistory testLogger rootingNothing wiped Gen.WipeEveryOld Gen.MakeChanges
       directoryKept <- Dir.doesFileExist (root </> "wiped" </> "profile-1-link" </> "kept")
       -- An empty directory there, which a removal of a directory, as
       -- against an unlink, would take.
       let wipedEmpty = rootPath OP.</> asciiPath "wiped-empty" OP.</> asciiPath "profile"
       createDirectoryIfMissing True (root </> "wiped-empty" </> "profile-1-link")
       Dir.createDirectoryLink "profile-2-link" (root </> "wiped-empty" </> "profile")
-      wipedEmptyDirectory <- Gen.wipeHistory testLogger wipedEmpty Gen.WipeEveryOld Gen.MakeChanges
+      wipedEmptyDirectory <- Gen.wipeHistory testLogger rootingNothing wipedEmpty Gen.WipeEveryOld Gen.MakeChanges
       emptyDirectoryKept <- Dir.doesDirectoryExist (root </> "wiped-empty" </> "profile-1-link")
       linked <- osLinkIfThere profile
       helloRun <- either (\(_ :: IOException) -> Nothing) Just <$> try (BS.readFile (root </> "home" </> ".nix-profile" </> "bin" </> "hello"))
@@ -9957,6 +10010,24 @@ testProfileUpdateIO = do
             case reused of
               Right (Gen.SwitchedTo (Gen.Generation (Gen.GenerationNumber 3) _)) -> assertEqual "generations" (Right [1, 2, 3]) (generations gens)
               other -> Fail (T.pack (show other)),
+          runTest "a rollback roots every generation again, one whose record the store lost too, and a dry run none" $
+            assertEqual "dry run" (Right (), []) dryRolled
+              `andThen` assertEqual "rolled back" (Right (), firstTwo) rolledBack,
+          runTest "an add that uses the newest generation again roots it and the older ones again" $
+            assertEqual "used again" (Right (Gen.SwitchedTo (Gen.Generation (Gen.GenerationNumber 2) (Gen.generationName rootedProfile (Gen.GenerationNumber 2)))), firstTwo) usedAgain,
+          runTest "wiping the history roots the generations that stay again, and a dry run none" $
+            assertEqual "dry run" (Right (), []) dryWiped
+              `andThen` assertEqual "wiped" (Right (), [Gen.GenerationNumber 2]) wipedOld,
+          runTest "where the store's directory or its database cannot be opened, an add is refused and makes no generation, a rollback warns and switches, and a wipe warns and deletes" $
+            allFailures
+              [ case refusedAdd of
+                  Left (Gen.StoreRefused _) ->
+                    assertEqual "changes" [Right (), Right ()] changes
+                      `andThen` assertEqual "profile" [(Just (asciiPath "profile-2-link"), Right [1, 2]), (Just (asciiPath "profile-1-link"), Right [1, 2]), (Just (asciiPath "profile-1-link"), Right [1])] stood
+                      `andThen` assertEqual "warnings" 2 warnings
+                  other -> Fail (T.pack (show other))
+              | (refusedAdd, changes, stood, warnings) <- unrooted
+              ],
           runTest "a store opened through a linked directory keeps the newest generation for the same manifest" $
             case (viaAdded, viaAgain) of
               (Right (Gen.SwitchedTo first), Right (Gen.SwitchedTo again)) -> assertEqual "generation" first again

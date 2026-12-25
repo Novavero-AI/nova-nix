@@ -28,9 +28,9 @@ that nova-nix made, or that nova-nix made before the service was installed, does
 not. The collection then says `cannot read potential root` and deletes the path.
 The file it names holds the link's path.
 
-Build again to make such a link anew. Adding or removing a package makes a new
-generation of a profile, which is kept, and leaves the links of the older ones
-as they are.
+Build again to make such a link anew. Changing a profile, rolling it back or
+deleting its old generations once makes every generation that stays keep its
+path again. A package that is already deleted has to be added again.
 
 To see why a path stays, list the roots:
 

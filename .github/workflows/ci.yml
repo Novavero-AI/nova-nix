@@ -4686,28 +4686,60 @@ jobs:
             if ($untrustedGreeting -ne 'Hello, world!') { throw "hello.exe, built for a user the service does not trust, printed $untrustedGreeting" }
             "ok    $($untrusted.Printed)\bin\hello.exe, built for a user the service does not trust, prints $untrustedGreeting"
 
-            # The out-link of a build and the generation of a profile, in the
+            # The out-link of a build and the generations of a profile, in the
             # user's own folder, whose list gives nothing to the service or to
             # a group its token holds.  The service's collection has to follow
-            # both, and to drop their records once they are gone.  The user
-            # makes them with Developer Mode, which a symbolic link takes.
+            # each, and to drop its record once it is gone.  The user makes
+            # them with Developer Mode, which a symbolic link takes.
             Set-ItemProperty -LiteralPath $developerModeKey -Name $developerModeName -Value 1 -Type DWord
             $userFolder = (Get-CimInstance -ClassName Win32_UserProfile -Filter "SID = '$userSid'").LocalPath
             $serviceIdentities = @($account, $users, 'Everyone', 'NT AUTHORITY\Authenticated Users', 'NT AUTHORITY\SERVICE', 'NT SERVICE\ALL SERVICES')
             $serviceMayRead = @(Get-Allowed $userFolder | Where-Object { $serviceIdentities -contains $_ })
             if ($serviceMayRead.Count -ne 0) { throw "$userFolder grants $($serviceMayRead -join ', ') a right, which the service then has as well, so the links in it show nothing" }
             $rootsExpr = Join-Path $work 'ci-roots.nix'
-            [IO.File]::WriteAllText($rootsExpr, 'let made = name: derivation { inherit name; system = builtins.currentSystem; builder = "cmd.exe"; args = [ "/c" "mkdir %out% && echo ${name}>%out%\\${name}.txt" ]; }; in { linked = made "ci-linked"; installed = made "ci-installed"; }')
+            [IO.File]::WriteAllText($rootsExpr, 'let made = name: derivation { inherit name; system = builtins.currentSystem; builder = "cmd.exe"; args = [ "/c" "mkdir %out% && echo ${name}>%out%\\${name}.txt" ]; }; in { linked = made "ci-linked"; installed = made "ci-installed"; second = made "ci-second"; }')
             [void](Invoke-Untrusted 'linked' $userFolder "build --store daemon --out-link ci-result $rootsExpr -A linked")
             [void](Invoke-Untrusted 'installed' $userFolder "profile add --store daemon --profile .\ci-profile $rootsExpr -A installed")
-            $userLinks = @(foreach ($name in 'ci-result', 'ci-profile-1-link') {
+            function Invoke-Collection {
+              $collected = Invoke-Native $installed @('store', 'gc', '--store', 'daemon')
+              if ($collected.ExitCode -ne 0) { throw "a collection by the service exited $($collected.ExitCode)" }
+            }
+            # A generation is a root by the service's entry on its link and by
+            # the store's record of the link.
+            $firstGeneration = Join-Path $userFolder 'ci-profile-1-link'
+            function Get-FirstRecord { Get-ChildItem -LiteralPath (Join-Path $platformState 'gcroots\auto') -File | Where-Object { (Get-Content -Raw -LiteralPath $_.FullName) -eq $firstGeneration } }
+            function Assert-FirstRooted([string]$Label, [bool]$Rooted) {
+              $entry = (icacls.exe $firstGeneration /L | Out-String).Contains($account)
+              $record = @(Get-FirstRecord).Count -eq 1
+              if ($entry -ne $Rooted -or $record -ne $Rooted) { throw "${Label}, $firstGeneration has the service's entry: $entry, and a record: $record; both should be $Rooted" }
+            }
+            function Remove-FirstRoot {
+              Assert-FirstRooted 'as the profile made it' $true
+              icacls.exe $firstGeneration /remove "*$serviceSid" /L | Out-Null
+              Get-FirstRecord | Remove-Item
+              Assert-FirstRooted 'once both are removed' $false
+            }
+            # A profile whose only generation lost both and then its path: the
+            # same package is the same generation again, which has to be a root
+            # again, as it has to be by a rollback.
+            Remove-FirstRoot
+            $emptied = "$((Get-Item -LiteralPath $firstGeneration).Target)"
+            Invoke-Collection
+            if (Test-Path -LiteralPath $emptied) { throw "a collection by the service kept $emptied, which has no root, so adding the package again shows nothing" }
+            [void](Invoke-Untrusted 'installed-again' $userFolder "profile add --store daemon --profile .\ci-profile $rootsExpr -A installed")
+            $generations = @(Get-ChildItem -LiteralPath $userFolder -Filter 'ci-profile-*-link')
+            if ($generations.Count -ne 1 -or -not (Test-Path -LiteralPath $emptied)) { throw "adding the package again made the generations $($generations.Name -join ', '), with $emptied there: $(Test-Path -LiteralPath $emptied)" }
+            Assert-FirstRooted 'once the package is added again' $true
+            [void](Invoke-Untrusted 'second' $userFolder "profile add --store daemon --profile .\ci-profile $rootsExpr -A second")
+            Remove-FirstRoot
+            [void](Invoke-Untrusted 'rolled-back' $userFolder 'profile rollback --store daemon --profile .\ci-profile')
+            $userLinks = @(foreach ($name in 'ci-result', 'ci-profile-1-link', 'ci-profile-2-link') {
               $link = Get-Item -LiteralPath (Join-Path $userFolder $name)
               if ($link.LinkType -ne 'SymbolicLink') { throw "$($link.FullName) is not a symbolic link: $($link.LinkType)" }
               [pscustomobject]@{ Link = $link.FullName; Path = "$($link.Target)" }
             })
             function Assert-Collected([string]$Label, [bool]$Kept) {
-              $collected = Invoke-Native $installed @('store', 'gc', '--store', 'daemon')
-              if ($collected.ExitCode -ne 0) { throw "a collection by the service exited $($collected.ExitCode)" }
+              Invoke-Collection
               $records = @(Get-ChildItem -LiteralPath (Join-Path $platformState 'gcroots\auto') -File | ForEach-Object { Get-Content -Raw -LiteralPath $_.FullName })
               foreach ($root in $userLinks) {
                 $path = Test-Path -LiteralPath $root.Path

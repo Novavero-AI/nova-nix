@@ -170,15 +170,17 @@ where
 
 import Control.Concurrent.MVar (MVar, newMVar, putMVar, swapMVar, takeMVar)
 import Control.Exception (Handler (..), IOException, bracket, catches, displayException, finally, mask, onException, toException, try)
-import Control.Monad (unless, when, (>=>))
+import Control.Monad (unless, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.Bifunctor (bimap, first)
 import Data.Bool (bool)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import Data.Either (lefts)
 import Data.Foldable (for_, traverse_)
 import Data.IORef (atomicModifyIORef', newIORef)
+import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -236,7 +238,7 @@ import Nix.Store (drvReferences, readRecordedDerivations, sourceTreePath)
 import Nix.Store.Access (letServiceReadLink)
 import Nix.Store.CaseSensitive (CaseSensitivity, pathCaseHack, probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
-import Nix.Store.GC (LinkRooting (..), makeOutLinkRoot)
+import Nix.Store.GC (LinkRooting (..), makeLinkRoots, makeOutLinkRoot)
 import Nix.Store.Import (SourceAdd, sourceAddInfo, sourceAddPath, withSourceAddNar)
 import Nix.Store.Ops (BuildStop (..), Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), evalWriteContents, madeAnotherPath, nothingToAdd)
 import Nix.Store.Path (StoreDir (..), StorePath (spName), defaultStoreDir, storePathToFilePath, storePathToText, storeTextToFilePath)
@@ -728,6 +730,7 @@ daemonOps config session =
       soEnsurePath = \path -> first buildStop <$> operate session (ensurePath path),
       soCheck = \drv outputs -> buildThrough session [DerivedBuilt drv (someOutputs (NE.map OutputName outputs))] Proto.BuildCheck,
       soAddOutLinkRoot = makeOutLinkRoot (dscFileDir config) (outLinkRooting config session),
+      soRootLinks = makeLinkRoots (outLinkRooting config session),
       soEvalWrites = AddedAsMade (MadeOps {moAdd = addEvalWrite session, moHold = holdPath session})
     }
 
@@ -756,26 +759,33 @@ buildStop = \case
 -- | How an out-link is rooted through the daemon: its path rooted for the
 -- connection while the link is made, and the link's absolute spelling
 -- recorded as an indirect root.
---
--- The daemon's collection reads the link, so on Windows the service is let
--- read it ('letServiceReadLink').  It is the one daemon that needs to be: any
--- other that a client trusts ('Nix.Daemon.Auth.trustsPipeOwner') runs as the
--- client's own account, as SYSTEM or as an administrator, which a user's
--- folders let in.  A link the service cannot be let read is still a link to
--- the path, so that is a warning.
 outLinkRooting :: DaemonStoreConfig -> StoreSession -> LinkRooting
 outLinkRooting config session =
   LinkRooting
     { lrHold = holdPath session,
-      lrReady = letServiceReadLink >=> either (logWarning (dscLogger config) . unreadLinkMessage) pure,
+      lrReady = readyLinks config,
       lrRecord = \bytes -> first opFailureText <$> operate session (addIndirectRoot bytes)
     }
 
--- | The warning for a link the service cannot be let read, given why, which
--- names the link.  Whether the daemon is the service is not known here.
-unreadLinkMessage :: String -> Text
-unreadLinkMessage reason =
-  "where the daemon is the Windows service, its next collection deletes what the link leads to, since the service cannot be let read the link: " <> T.pack reason <> "; make the link in a folder on a local NTFS drive"
+-- | Ready links for the daemon's collections, which read them: on Windows the
+-- service is let read each ('letServiceReadLink').  It is the one daemon that
+-- needs to be: any other that a client trusts
+-- ('Nix.Daemon.Auth.trustsPipeOwner') runs as the client's own account, as
+-- SYSTEM or as an administrator, which a user's folders let in.  A link the
+-- service cannot be let read still leads to its path, so that is a warning,
+-- one for all of them.
+readyLinks :: DaemonStoreConfig -> [FilePath] -> IO ()
+readyLinks config links = traverse letServiceReadLink links >>= traverse_ (logWarning (dscLogger config) . unreadLinksMessage) . NE.nonEmpty . lefts
+
+-- | The warning for links the service cannot be let read, given why for each,
+-- which names the link.  Whether the daemon is the service is not known here.
+unreadLinksMessage :: NonEmpty String -> Text
+unreadLinksMessage (reason :| others) =
+  "where the daemon is the Windows service, its next collection deletes what " <> led <> T.pack reason <> "; keep such links in a folder on a local NTFS drive"
+  where
+    led
+      | null others = "the link leads to, since the service cannot be let read the link: "
+      | otherwise = T.pack (show (1 + length others)) <> " links lead to, since the service cannot be let read them, the first for this reason: "
 
 -- | Which of the paths the daemon holds, asking it nothing when there are
 -- none.

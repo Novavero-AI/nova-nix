@@ -139,7 +139,9 @@ Each command that makes a link to keep a path through the service, such as
 `result` or the link of a profile's generation, adds an entry to the access
 list of that link. It grants `NT SERVICE\nova-nix` the right to read the link's
 attributes and where it leads, and nothing on what it leads to or on the folder
-it is in. An uninstall leaves the entry.
+it is in. A command that changes a profile, rolls it back or deletes its old
+generations adds the entry to the link of each generation that stays and lacks
+it, and records the link as a root again. An uninstall leaves the entry.
 
 The service can read the link only on a local drive. A link on a share, or on a
 drive letter mapped to one, gets no entry, and the command warns. A letter that

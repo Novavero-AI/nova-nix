@@ -731,6 +731,7 @@ eachOpening config =
       soEnsurePath = \path -> withLocalStore testLogger config (`soEnsurePath` path),
       soCheck = \drvPath outputs -> withLocalStore testLogger config (\ops -> soCheck ops drvPath outputs),
       soAddOutLinkRoot = \link path -> withLocalStore testLogger config (\ops -> soAddOutLinkRoot ops link path),
+      soRootLinks = \links -> withLocalStore testLogger config (`soRootLinks` links),
       soEvalWrites = WrittenInDirectory
     }
 
@@ -1538,6 +1539,7 @@ unexpectedOps =
       soEnsurePath = \path -> pure (Left (BuildStop ("an ensure no test asked for: " <> T.pack (show path)) 1)),
       soCheck = \_ _ -> pure (Left (BuildStop "a check no test asked for" 1)),
       soAddOutLinkRoot = \_ _ -> pure (Left "a root no test asked for"),
+      soRootLinks = \_ -> pure (Left "a root no test asked for"),
       soEvalWrites = WrittenInDirectory
     }
 

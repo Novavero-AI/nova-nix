@@ -85,7 +85,7 @@ import Nix.Push (computeClosure)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
 import Nix.ReferenceOrder (ReferenceCycle (..))
-import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), LockPlacement (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), UnusedLinks (..), acquirePathLock, addIndirectRoot, addOutLinkRoot, addToStore, argumentRefusal, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockPlacement, lockedPathOf, locksDirName, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, narParseRefusal, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referenceCycleMessage, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, signRegistration, specificStillAliveMessage, stillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unnamedReferrerMessage, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
+import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), LockPlacement (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), UnusedLinks (..), acquirePathLock, addIndirectRoot, addOutLinkRoot, addToStore, argumentRefusal, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockPlacement, lockedPathOf, locksDirName, makeLinkRoots, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, narParseRefusal, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referenceCycleMessage, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, signRegistration, specificStillAliveMessage, stillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unnamedReferrerMessage, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
 import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), HandoverLayout (..), ListingEdit (..), ListingWay (..), SlotIdentity (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, addContainerListing, addLinkReading, appContainerSid, buildersGrantMessage, capabilitySid, changeContainerListing, configFileDistrust, configNodeRefusals, containerListedAbove, containerListedInside, containerListing, containerListingChanges, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, entryInherited, handoverLayout, inspectConfigEntry, letServiceReadLink, novaNixServiceSid, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, removeContainerListing, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeCapability, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
 import qualified Nix.Store.Access as Access (sidText)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
@@ -6618,10 +6618,10 @@ testStoreGC = do
                 held <- newIORef []
                 recorded <- newIORef []
                 readied <- newIORef []
-                let ready link = do
-                      leads <- Dir.getSymbolicLinkTarget link
+                let ready links = do
+                      leads <- mapM Dir.getSymbolicLinkTarget links
                       before <- readIORef recorded
-                      modifyIORef' readied ((link, leads, before) :)
+                      modifyIORef' readied ((links, leads, before) :)
                     rooting = LinkRooting {lrHold = \path -> Right () <$ modifyIORef' held (path :), lrReady = ready, lrRecord = \bytes -> Right () <$ modifyIORef' recorded (bytes :)}
                     madeLink = linkDir </> "made"
                     plainFile = linkDir </> "held-then-refused"
@@ -6645,13 +6645,34 @@ testStoreGC = do
                   assertEqual "nothing held for a link inside the store" [] heldAfterInside
                     `andThen` assertEqual "made" (Right madeLink) made
                     `andThen` assertEqual "points at the path in the directory given" (storePathToFilePath sd top) target
-                    `andThen` assertEqual "readied once it was there and before it was recorded" [(madeLink, target, [])] readiedMade
+                    `andThen` assertEqual "readied once it was there and before it was recorded" [([madeLink], [target], [])] readiedMade
                     `andThen` assertEqual "held for the link made and for the one it then refused" [top, top] heldAfterClobber
                     `andThen` assertEqual "the file in the way is refused" True (isLeft clobber)
                     `andThen` assertEqual "the inside refusal is the local one" True (either ("in the Nix store is forbidden" `T.isInfixOf`) (const False) inside)
                     `andThen` assertEqual "only the link made is recorded" (either (const []) pure madeBytes) recordedBytes
                     `andThen` assertEqual "a hold that fails is the answer, and no link is made" (Left "hold refused", False) (holdRefused, refusedLinkExists)
-                    `andThen` assertEqual "a record that fails is the answer, the link having been made" (Left "record refused", True) (recordRefused, failedLinkExists)
+                    `andThen` assertEqual "a record that fails is the answer, the link having been made" (Left "record refused", True) (recordRefused, failedLinkExists),
+              runTestM "links that are there are rooted over any rooting without a hold: all are readied, then each is recorded by its absolute spelling, until one that is not" $ do
+                recorded <- newIORef []
+                readied <- newIORef []
+                let links = map (linkDir </>) ["one", "two", "three"]
+                    dotted = map (\name -> linkDir </> "deep" </> ".." </> name) ["one", "two", "three"]
+                    ready given = readIORef recorded >>= \before -> modifyIORef' readied ((given, before) :)
+                    rooting = LinkRooting {lrHold = \_ -> pure (Left "held"), lrReady = ready, lrRecord = \bytes -> Right () <$ modifyIORef' recorded (bytes :)}
+                    refusing = rooting {lrRecord = \bytes -> Left "record refused" <$ modifyIORef' recorded (bytes :)}
+                rooted <- makeLinkRoots rooting dotted
+                recordedBytes <- reverse <$> readIORef recorded
+                readiedLinks <- readIORef readied
+                writeIORef recorded []
+                refused <- makeLinkRoots refusing links
+                recordedUntilRefused <- readIORef recorded
+                spelled <- mapM spellingOf links
+                pure $
+                  assertEqual "rooted" (Right ()) rooted
+                    `andThen` assertEqual "recorded" spelled (map Right recordedBytes)
+                    `andThen` assertEqual "readied before the first record" [(dotted, [])] readiedLinks
+                    `andThen` assertEqual "a record that fails is the answer" (Left "record refused") refused
+                    `andThen` assertEqual "and none is recorded after it" (take 1 spelled) (map Right recordedUntilRefused)
             ]
     Dir.removePathForcibly linkDir
     pure (permanent ++ linked)
@@ -6933,17 +6954,19 @@ testStoreWritesUpstreamManaged = do
                 other -> Fail ("expected the refusal and no database, got: " <> T.pack (show (other, madeDatabase))),
             -- Rooting an out-link opens the store, so it is refused, as an
             -- add is, before the store is opened and anything is linked.
-            runTestM "rooting an out-link refuses a store upstream's database manages before it opens the store" $ do
+            -- A link that is there is upstream's to have rooted, so nothing
+            -- is done for it.
+            runTestM "rooting an out-link refuses a store upstream's database manages before it opens the store, and rooting one that is there leaves it alone" $ do
               let linked = root </> "linked"
                   linkedDir = StoreDir (linked </> "nix" </> "store")
                   link = linked </> "result"
               createDirectoryIfMissing True (linked </> "nix" </> "var" </> "nix" </> "db")
               BS.writeFile (linked </> "nix" </> "var" </> "nix" </> "db" </> "db.sqlite") ""
-              rooted <- withLocalStore testLogger (defaultBuildConfig linkedDir) $ \ops -> soAddOutLinkRoot ops link substPath
+              (rooted, again) <- withLocalStore testLogger (defaultBuildConfig linkedDir) $ \ops -> (,) <$> soAddOutLinkRoot ops link substPath <*> soRootLinks ops [link]
               madeDatabase <- Dir.doesPathExist (unStoreDir linkedDir </> metaDirName)
               madeLink <- elem "result" <$> Dir.listDirectory linked
-              pure $ case rooted of
-                Left reason | all (`T.isInfixOf` reason) ["upstream Nix's database", "so a root nova-nix records would keep none of those paths"], not madeDatabase, not madeLink -> Pass
+              pure $ case (rooted, again) of
+                (Left reason, Right ()) | all (`T.isInfixOf` reason) ["upstream Nix's database", "so a root nova-nix records would keep none of those paths"], not madeDatabase, not madeLink -> Pass
                 other -> Fail ("expected the refusal, no database and no link, got: " <> T.pack (show (other, madeDatabase, madeLink))),
             -- Such a store holds a tree when the tree at its path
             -- serialises to the NAR added, as a path upstream registered

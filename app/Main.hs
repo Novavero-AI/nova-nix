@@ -717,8 +717,8 @@ runCommand = withUtf8Console $ \console -> do
     CmdProfileRemove selection removals -> chosenStore >>= \store -> profileRemoveCommand config opts store selection removals
     CmdProfileList selection format -> chosenStore >>= \store -> profileListCommand config (commandStoreDir store) selection format
     CmdProfileHistory selection -> chosenStore >>= \store -> profileHistoryCommand config (commandStoreDir store) selection
-    CmdProfileRollback selection to changes -> chosenStore >>= \store -> profileRollbackCommand config (commandStoreDir store) selection to changes
-    CmdProfileWipeHistory selection olderThan changes -> chosenStore >>= \store -> profileWipeHistoryCommand config (commandStoreDir store) selection olderThan changes
+    CmdProfileRollback selection to changes -> chosenStore >>= \store -> profileRollbackCommand config opts store selection to changes
+    CmdProfileWipeHistory selection olderThan changes -> chosenStore >>= \store -> profileWipeHistoryCommand config opts store selection olderThan changes
     CmdKeyGenerateSecret keyName -> keyGenerateSecretCommand keyName
     CmdKeyConvertSecretToPublic -> keyConvertSecretToPublicCommand
     CmdDaemon trust socketPath -> daemonCommand config opts trust socketPath
@@ -3637,22 +3637,26 @@ generationText (GenerationNumber n) = T.pack (show n)
 -- @--to@ is read, in order, and the first that does not read is refused, as
 -- upstream reads each as it parses its flags; the default profile is
 -- resolved first, as upstream resolves it before it parses them.
-profileRollbackCommand :: NixConfig -> StoreDir -> ProfileSelection -> [String] -> Changes -> IO ()
-profileRollbackCommand config storeDir selection toArgs changes = do
+profileRollbackCommand :: NixConfig -> CliOpts -> CommandStore -> ProfileSelection -> [String] -> Changes -> IO ()
+profileRollbackCommand config opts store selection toArgs changes = do
   profile <- chosenProfile config selection
   numbers <- either failError pure (traverse readGenerationNumber toArgs)
   let target = maybe PreviousGeneration GenerationAt (listToMaybe (reverse numbers))
   checkProfileStore storeDir profile >>= either (failProfile storeDir) pure
   logger <- cliLogger
-  switchGeneration logger profile target changes >>= either (failProfile storeDir) pure
+  -- A rollback builds nothing, so its configuration names no cache.
+  outcome <- withCommandStore store config opts (pure . defaultBuildConfig) $ \ops -> switchGeneration logger ops profile target changes
+  either (failProfile storeDir) pure outcome
+  where
+    storeDir = commandStoreDir store
 
 -- | Delete a profile's generations but the current one, or with
 -- @--older-than@ those made before its cutoff but the newest of them, as
 -- upstream's @profile wipe-history@ does.  The cutoff is taken from the
 -- clock as the age is read, before the profile's lock is waited for, as
 -- upstream takes it.
-profileWipeHistoryCommand :: NixConfig -> StoreDir -> ProfileSelection -> Maybe String -> Changes -> IO ()
-profileWipeHistoryCommand config storeDir selection olderThan changes = do
+profileWipeHistoryCommand :: NixConfig -> CliOpts -> CommandStore -> ProfileSelection -> Maybe String -> Changes -> IO ()
+profileWipeHistoryCommand config opts store selection olderThan changes = do
   profile <- chosenProfile config selection
   scope <- case olderThan of
     Nothing -> pure WipeEveryOld
@@ -3662,7 +3666,11 @@ profileWipeHistoryCommand config storeDir selection olderThan changes = do
       pure (WipeOlderThan (cutoffBefore now days))
   checkProfileStore storeDir profile >>= either (failProfile storeDir) pure
   logger <- cliLogger
-  wipeHistory logger profile scope changes >>= either (failProfile storeDir) pure
+  -- A wipe builds nothing, so its configuration names no cache.
+  outcome <- withCommandStore store config opts (pure . defaultBuildConfig) $ \ops -> wipeHistory logger ops profile scope changes
+  either (failProfile storeDir) pure outcome
+  where
+    storeDir = commandStoreDir store
 
 -- | Whether a line printed on stdout keeps the escapes that style it.
 data Styling = Styled | Plain
