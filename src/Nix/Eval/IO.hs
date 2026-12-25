@@ -71,7 +71,6 @@ where
 import Control.Exception
   ( Exception,
     ExceptionWithContext (..),
-    Handler (..),
     IOException,
     SomeAsyncException,
     SomeException,
@@ -79,7 +78,6 @@ import Control.Exception
     bracket_,
     catch,
     catchNoPropagate,
-    catches,
     displayException,
     finally,
     fromException,
@@ -353,19 +351,21 @@ import Nix.Realise (ordinaryFailureStatus)
 import Nix.Refusal (refusalText)
 import Nix.Store
   ( ArchiveEnd (..),
+    NarLinks,
     NarStreamFailure (..),
     UpstreamHazard (..),
     abortNarUnpack,
-    canonicalizeMetadata,
-    finishNarUnpack,
+    adoptTree,
+    closeNarUnpack,
     narParseRefusal,
     newNarUnpackSink,
+    placeTree,
     sinkNarStream,
-    unpackNarEntry,
+    unpackNarTree,
     upstreamManagedRefusal,
   )
 import Nix.Store.Access (createStoreDirectory)
-import Nix.Store.CaseSensitive (pathCaseHack, probeCaseSensitivity, volumeCaseHack)
+import Nix.Store.CaseSensitive (CaseSensitivity, pathCaseHack, probeCaseSensitivity)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Ops
   ( EvalObjects (..),
@@ -381,7 +381,7 @@ import Nix.Store.Ops
 import qualified Nix.Store.Path as SP
 import Nix.Store.Refusal (StoreRefusal)
 import Nix.Store.SharedRead (readStoreFile)
-import Nix.Store.Tree (clearTree, ownedTree, placeFile, removeTemporary, removeTree)
+import Nix.Store.Tree (occupied, placeFile, removeTemporary, removeTree)
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
@@ -1567,10 +1567,7 @@ instance MonadEval EvalIO where
             -- the tree, so it is written from the archive, as
             -- copyPathToStore writes one, and never read from the tree
             -- again.
-            writtenFor Computed sp (pure (NarWrite name nar)) $ do
-              destFilePath <- evalFilePath sp
-              logger <- EvalIO (asks esLogger)
-              wrapIO (unpackToStoreVerified logger destFilePath entry narDigest) >>= either throwEvalError pure
+            writtenFor Computed sp (pure (NarWrite name nar)) (placeEntry sp entry)
             recordStoreWrite Computed spText [] SP.WriteRecursive
           else
             -- The copy records the tree it was hashed from, so the build
@@ -2802,20 +2799,20 @@ recordStoreWrite origin storePath refs mode = do
     _ -> pure ()
 
 -- | Take over a store path an earlier evaluation wrote into the store's
--- directory, when it is still there.
+-- directory, when the tree there is the whole of it: a process that was
+-- stopped as it placed the tree may have left it without its links
+-- ('adoptTree').
 adoptFromDirectory :: Text -> EvalIO Bool
 adoptFromDirectory path = do
-  resolved <- evalStoreTextPath path
-  there <- wrapIO (Dir.doesPathExist resolved)
+  seen <- evalStoreTextPath path >>= wrapIO . occupied
+  there <- case SP.parseStorePath SP.defaultStoreDir path of
+    Just sp | seen -> unlessHeld sp True adoptTree
+    _ -> pure False
   -- Same recording the uncached fetch's copyPathToStore would have done.
   -- materializeEvalStoreWrites skips a path that is already valid, so
   -- re-recording one costs nothing and closes the case where the row is
   -- missing.
   when there $ do
-    -- What is on disk may carry other modes and times than a fetch
-    -- writes, so the remembered tree is made canonical as the uncached
-    -- fetch's copyPathToStore makes the tree it writes.
-    wrapIO (canonicalizeMetadata resolved)
     recordStoreWrite Fetched path [] SP.WriteRecursive
     -- A fetch result, whether fetched now or remembered: upstream
     -- allows the store path every fetcher returns.
@@ -2841,18 +2838,6 @@ adoptHeldPath made path = do
         EvalIO (liftIO (modifyIORef' (esAdded st) (Set.insert path)))
         allowPath path
       pure held
-
--- | The NAR serialisation of what is on disk, 'Nothing' when nothing
--- serialisable is there.  Through 'ExecBit.serialiseIfReadable', the
--- same walk every producer and verifier uses, so the comparison sees
--- the executable flags the store's model records, not the platform's
--- permission guesses.
-narBytesIfPresent :: NAR.CaseHack -> FilePath -> IO (Maybe BS.ByteString)
-narBytesIfPresent caseHack path = do
-  onDisk <- Dir.doesPathExist path
-  if not onDisk
-    then pure Nothing
-    else fmap NAR.serialise <$> ExecBit.serialiseIfReadable caseHack path
 
 -- | The case-hack mode a read of path-value text runs under
 -- ('pathCaseHack'), against the volume of the store this evaluation
@@ -3514,8 +3499,9 @@ storeNarEntry origin name refs pin entry = storeNar origin name refs pin entry (
 -- | Add a tree, given as its entry and the NAR of it, to the store under
 -- the name, held to the pin, and allow it.  Content-addressed like
 -- upstream addToStore: recursive NAR sha256 under the caller's name.
--- Same content means same path, so the existence check in
--- 'unpackToStoreVerified' is sound: changed source content can never
+-- Same content means same path, so what is there is this tree where the
+-- path is valid, and is kept only when it is this one where it is not
+-- ('placeTree'): changed source content can never
 -- serve stale bytes from an earlier copy.  A tree with references is
 -- added with them ('addedWithReferences') and then held to the pin by its
 -- path, as upstream's addPath adds such a copy before it compares the
@@ -3543,10 +3529,7 @@ storeNar origin name refs pin entry nar
       -- Restored from the entry just hashed, not copied from the source:
       -- the store's volume may fold a pair the source's keeps apart, and
       -- the tree that lands is exactly the one the address names.
-      writtenFor origin sp (pure (NarWrite name nar)) $ do
-        destFilePath <- evalFilePath sp
-        logger <- EvalIO (asks esLogger)
-        wrapIO (unpackToStoreVerified logger destFilePath entry narDigest) >>= either throwEvalError pure
+      writtenFor origin sp (pure (NarWrite name nar)) (placeEntry sp entry)
       recordStoreWrite origin destPath [] SP.WriteRecursive
       allowPath destPath
       pure destPath
@@ -3787,75 +3770,75 @@ storeArchive scratch name pin tree = do
     _ -> do
       sp <- storePathOrThrow (makeFixedOutputPath name "sha256" NarIngestion digest)
       let destPath = canonicalStorePathText sp
-      writtenFor Fetched sp (NarWrite name <$> wrapIO (treeNarBytes scratch tree)) $ do
-        dest <- evalFilePath sp
-        logger <- EvalIO (asks esLogger)
-        wrapIO (restoreFetchedTree logger scratch dest tree (Hash.NixHash digest)) >>= either throwEvalError pure
+      writtenFor Fetched sp (NarWrite name <$> wrapIO (treeNarBytes scratch tree)) $
+        placeInDirectory sp (unpackFetchedTree scratch tree digest)
       recordStoreWrite Fetched destPath [] SP.WriteRecursive
       pure (Right (destPath, digest))
 
--- | Restore a fetched tree at its content-addressed destination from its
--- NAR, streamed into the store's unpack sink so its names are spelled for
--- the volume, and make its metadata canonical.  A tree already there whose
--- NAR is the one the address names is kept, as 'unpackToStoreVerified'
--- keeps one, where the service can take every node of it as its own
--- ('ownedTree'); anything else there is cleared first, and a restore that
--- fails leaves nothing.  The tree's files are read from the scratch
--- directory the fetch wrote them to.
-restoreFetchedTree :: Logger -> FilePath -> FilePath -> Tree Blob -> Hash.NixHash -> IO (Either Text ())
-restoreFetchedTree logger scratch dest tree digest = do
-  sensitivity <- probeCaseSensitivity (takeDirectory dest)
-  held <- heldTree (volumeCaseHack sensitivity)
-  if held
-    then Right () <$ canonicalizeMetadata dest
-    else do
-      clearTree logger dest
-      outcome <- restore sensitivity `onException` removeTree dest
-      either (\reason -> Left reason <$ removeTree dest) (\() -> Right () <$ canonicalizeMetadata dest) outcome
-  where
-    heldTree caseHack = do
-      ours <- ownedTree dest
-      there <- Dir.doesPathExist dest
-      if not (ours && there)
-        then pure False
-        else
-          ((== digest) <$> ExecBit.narHashOfPath caseHack dest)
-            `catches` [Handler (\(_ :: IOException) -> pure False), Handler (\(_ :: NAR.NarWalkError) -> pure False)]
-    restore sensitivity = do
-      sink <- newNarUnpackSink sensitivity dest
-      streamed <- withTreeNarSource scratch tree (sinkNarStream AtEndOfInput sink)
-      case streamed of
-        Left (NarStreamRefused reason) -> pure (Left reason)
-        Left (NarStreamMalformed err) -> pure (Left (narParseRefusal "the fetched tree's NAR does not parse: " err))
-        Right (written, _)
-          | written /= digest -> do
-              abortNarUnpack sink
-              pure (Left "the fetched tree changed while it was written to the store")
-          | otherwise -> finishNarUnpack sink
+-- | Unpack a fetched tree at the path given from its NAR, whose SHA-256 is
+-- given, streamed into the store's unpack sink so its names are spelled for
+-- the volume, and answer its symlinks, which are not made.  The tree's files
+-- are read from the scratch directory the fetch wrote them to, and a tree
+-- that has come to have another NAR since it was hashed is refused.
+unpackFetchedTree :: FilePath -> Tree Blob -> BS.ByteString -> CaseSensitivity -> FilePath -> IO (Either Text NarLinks)
+unpackFetchedTree scratch tree digest sensitivity path = do
+  sink <- newNarUnpackSink sensitivity path
+  streamed <- withTreeNarSource scratch tree (sinkNarStream AtEndOfInput sink)
+  case streamed of
+    Left (NarStreamRefused reason) -> pure (Left reason)
+    Left (NarStreamMalformed err) -> pure (Left (narParseRefusal "the fetched tree's NAR does not parse: " err))
+    Right (written, _)
+      | written /= Hash.NixHash digest -> do
+          abortNarUnpack sink
+          pure (Left "the fetched tree changed while it was written to the store")
+      | otherwise -> closeNarUnpack sink
 
--- | Unpack a NAR entry at its content-addressed destination and make the
--- tree's metadata canonical ('canonicalizeMetadata'), as upstream's
--- @addToStoreFromDump@ does to what it restores (local-store.cc).  An
--- existing destination is adopted only when its NAR digest is the expected
--- one - same content means same path, so a matching tree is byte-identical
--- by construction; anything else (an interrupted earlier unpack, a
--- squatter, or a tree with a node the service cannot take as its own, as
--- 'ownedTree' says) is cleared and unpacked afresh.  The entry is the one
--- evaluation hashed to name the path, so the tree that lands is the one the
--- address names, with the store volume's own sibling-name handling.
-unpackToStoreVerified :: Logger -> FilePath -> NAR.NarEntry -> BS.ByteString -> IO (Either Text ())
-unpackToStoreVerified logger dest entry expectedDigest = do
-  -- Probed per write rather than carried in 'EvalState': the store
-  -- directory need not exist when evaluation starts, and the probe
-  -- answers for a path on disk.  'evalFilePath' made it before this
-  -- destination was named, and the cost is one pathconf call per tree.
-  sensitivity <- probeCaseSensitivity (takeDirectory dest)
-  ours <- ownedTree dest
-  onDiskNar <- if ours then narBytesIfPresent (volumeCaseHack sensitivity) dest else pure Nothing
-  placed <-
-    if (sha256Digest <$> onDiskNar) == Just expectedDigest
-      then pure (Right ())
+-- | 'placeInDirectory' with the tree given as the entry evaluation hashed to
+-- name the path, so the tree that lands is the one the address names, with
+-- the store volume's own sibling-name handling.
+placeEntry :: SP.StorePath -> NAR.NarEntry -> EvalIO ()
+placeEntry sp entry = placeInDirectory sp (\sensitivity path -> unpackNarTree sensitivity path entry)
+
+-- | Place a tree at the store path the SHA-256 of its NAR makes, in the
+-- directory of the store this evaluation was given, unpacked by the action
+-- given ('placeTree').  A path the store holds is left as it is ('unlessHeld').
+placeInDirectory :: SP.StorePath -> (CaseSensitivity -> FilePath -> IO (Either Text NarLinks)) -> EvalIO ()
+placeInDirectory sp unpackAt = do
+  void (evalFilePath sp)
+  unlessHeld sp (Right ()) place >>= either throwEvalError pure
+  where
+    place logger dir sensitivity path holds = placeTree logger dir sensitivity path holds (unpackAt sensitivity)
+
+-- | Answer the value given where the session's store holds a path, and
+-- otherwise run an action that takes the path's lock, given what it places or
+-- adopts a tree with: the logger, the store's directory, the case sensitivity
+-- of its volume, the path, and the question whether the store holds the path,
+-- to ask again under the lock.  Each tree of a store that upstream's database
+-- manages counts as valid, so no lock file is made there.
+--
+-- The store holds a path that is valid and has something at it, whatever that
+-- is: a valid tree that was changed stays as it is, as in upstream's store.  A
+-- valid path with nothing at it is not held, so that the registration stands
+-- and the tree it names is put back.
+--
+-- The session's store is opened before it is asked: no collection runs while
+-- a process has the store open, so a path that is held stays there for the
+-- evaluation, and neither the lock file ("Nix.Store.Lock") nor the tree that is
+-- being placed is removed.  A read-only session's queries do not open it.
+unlessHeld :: SP.StorePath -> a -> (Logger -> SP.StoreDir -> CaseSensitivity -> SP.StorePath -> IO Bool -> IO a) -> EvalIO a
+unlessHeld sp answer locking = do
+  st <- EvalIO ask
+  let holds = do
+        valid <- Set.member sp <$> sqValidPaths (snd (sessionQueries (esStore st))) (Set.singleton sp)
+        if valid then occupied (storeFilePath (esStoreDir st) sp) else pure False
+  wrapIO $ do
+    soOpen (sessionOps (esStore st))
+    held <- holds
+    if held
+      then pure answer
       else do
-        clearTree logger dest
-        unpackNarEntry sensitivity dest entry
-  traverse (\() -> canonicalizeMetadata dest) placed
+        -- Probed per tree rather than carried in 'EvalState': the store
+        -- directory need not exist when evaluation starts, and the probe
+        -- answers for a path on disk.  It is one pathconf call.
+        sensitivity <- probeCaseSensitivity (SP.unStoreDir (esStoreDir st))
+        locking (esLogger st) (esStoreDir st) sensitivity sp holds

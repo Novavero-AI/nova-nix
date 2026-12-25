@@ -1844,9 +1844,9 @@ class (MonadCData m) => MonadEval m where
   -- caller asks with 'adoptStorePath'.
   lookupFetchCache :: Text -> m (Maybe Text)
 
-  -- | Take over a store path an earlier evaluation wrote: 'True' when it is
-  -- still there, on disk or in a store that takes writes as they are made,
-  -- and recorded as this evaluation's own store write in that case.
+  -- | Take over a store path an earlier evaluation wrote: 'True' when all of
+  -- it is still there, on disk or in a store that takes writes as they are
+  -- made, and recorded as this evaluation's own store write in that case.
   -- Reusing a path instead of rewriting it must still leave the
   -- registration behind, or the build driver never registers it and a
   -- derivation naming it fails with \"path \'...\' is not valid\".

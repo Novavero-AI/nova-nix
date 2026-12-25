@@ -680,6 +680,7 @@ test-suite nova-nix-test
     Test.PcRun
     Test.PcWindows
     Test.PlaceFile
+    Test.PlaceTree
     Test.Process
     Test.Proxy
     Test.Push

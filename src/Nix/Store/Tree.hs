@@ -76,6 +76,7 @@ import Nix.Store.TreeWalk (Facts (..), Order (EntriesFirst), TreeKind (..))
 import qualified Data.ByteString as BS
 import qualified Nix.Store.Metadata as Metadata
 import Nix.Store.PosixTree (removePosixDirectory, removePosixTree)
+import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
 import System.IO (hClose, openBinaryTempFile)
 
 #endif
@@ -205,10 +206,9 @@ emptyLeftover = emptyLeftoverWith removeTree
 -- entry being what it is called with.
 emptyLeftoverWith :: (FilePath -> IO ()) -> Logger -> FilePath -> IO ()
 
--- | Whether anything is at the path.  On Windows a link there counts, as
--- the node it is, whether or not it leads anywhere, and a node the service
--- cannot open is there; elsewhere it is 'Dir.doesPathExist', which reads a
--- link that leads nowhere as nothing.
+-- | Whether anything is at the path.  A link there counts, as the node it
+-- is, whether or not it leads anywhere, and on Windows so does a node the
+-- service cannot open.
 occupied :: FilePath -> IO Bool
 
 -- | Whether the service can take every node of the tree at the path as its
@@ -431,7 +431,7 @@ clearTree _ = removeTree
 
 clearTreeCounting _ = removeTreeCounting
 
-occupied = Dir.doesPathExist
+occupied path = (/= WalkAbsent) <$> classifyWalkNode path
 
 ownedTree _ = pure True
 

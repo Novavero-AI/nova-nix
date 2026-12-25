@@ -101,7 +101,7 @@ import Nix.ExperimentalFeature (gitHashingFeature, noFeatures)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, fixedOutputReferences, hashAlgoRefusal, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, makeFixedOutputPathWithReferences, makeTextPath, sha256Algo, sha256Digest)
 import Nix.Logger (Level (..), Logger, logTextAt)
 import Nix.Refusal (Refusal (..), refusalText)
-import Nix.Store (AddressedPath (..), ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), RegistrationTime (..), SignatureRequirement (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, closeNarUnpack, createStagingDirectory, endNar, feedNar, fingerprintNarInfo, isValid, moveNarUnpack, moveOutput, narParseRefusal, newNarUnpackSink, notContentAddressed, registerPath, registrationFor, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
+import Nix.Store (AddressedPath (..), ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), RegistrationTime (..), SignatureRequirement (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, closeNarUnpack, createStagingDirectory, endNar, feedNar, fingerprintNarInfo, isValid, moveNarUnpack, moveOutput, narParseRefusal, newNarUnpackSink, notContentAddressed, registerPath, registrationFor, stagedIn, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
 import Nix.Store.Exclusive (openNewBinaryFile)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Optimise (notYetValid, optimiseAdded, registerAdded)
@@ -114,7 +114,6 @@ import qualified NovaCache.NAR as NAR
 import qualified NovaCache.NAR.Stream as Stream
 import qualified NovaCache.Signing as Signing
 import qualified System.Directory as Dir
-import System.FilePath ((</>))
 import System.IO (Handle, IOMode (ReadMode), hClose, withBinaryFile)
 import System.IO.Error (ioeGetErrorString, isUserError)
 import qualified System.OsPath as OP
@@ -525,7 +524,7 @@ createStaging dir = Staging <$> createStagingDirectory dir <*> newIORef True
 
 -- | Where in a staging directory the contents are written.
 stagedTree :: Staging -> FilePath
-stagedTree (Staging dir _) = dir </> "x"
+stagedTree (Staging dir _) = stagedIn dir
 
 -- | Remove a staging directory and what is left in it, unless a removal
 -- has taken it already, a failure to remove it reported and ignored

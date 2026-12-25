@@ -436,6 +436,7 @@ import Test.Pc (testPcPlan, testPcRecord)
 import Test.PcRun (testPcCommands, testPcRun)
 import Test.PcWindows (testPcWindowsIO)
 import Test.PlaceFile (testPlaceFileIO)
+import Test.PlaceTree (testPlaceTreeIO)
 import Test.Process (standardInputChild, standardInputChildFlag, testProcessIO)
 import Test.Proxy
   ( idleProgram,
@@ -923,6 +924,7 @@ runSuite = do
           testUnlinkIfExistsIO,
           testTreeRemovalIO,
           testPlaceFileIO,
+          testPlaceTreeIO,
           testLinkOrdering,
           testFromATerm,
           testInputAddressed,
