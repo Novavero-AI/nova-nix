@@ -115,7 +115,7 @@ sha256() {
 # status URL FILE: the file at the URL is FILE, and the HTTP status is
 # printed.
 status() {
-  curl --silent --location --retry 3 --output "$2" --write-out '%{http_code}' "$1"
+  curl --silent --show-error --location --retry 8 --output "$2" --write-out '%{http_code}' "$1"
 }
 
 # unpack NAME VERSION KIND HASH: the package's sources, in
@@ -161,13 +161,21 @@ text() {
 
 # ghc_license NAME FILE: the license of a library GHC ships, which is the
 # library's own file in GHC's source tree or, for the runtime system, which
-# has none of its own, the license of GHC.
+# has none of its own, the license of GHC.  Only an answer that a file is not
+# there leads to the next: taking any failure for that would give a library
+# GHC's license in place of its own.
 ghc_license() {
-  local path
+  local path code
   for path in "libraries/$1/LICENSE" LICENSE; do
-    if [ "$(status "$GHC_SOURCE/ghc-$ghc_version-release/$path" "$2")" = 200 ]; then
-      return 0
-    fi
+    code=$(status "$GHC_SOURCE/ghc-$ghc_version-release/$path" "$2")
+    case $code in
+      200) return 0 ;;
+      404) ;;
+      *)
+        echo "::error::GitHub answered $code for $path of GHC's source tree at ghc-$ghc_version-release" >&2
+        exit 1
+        ;;
+    esac
   done
   echo "::error::GHC's source tree at ghc-$ghc_version-release has no license for $1" >&2
   exit 1
