@@ -1,0 +1,1 @@
+- **Library API:** `Nix.Init.Rust` is `Nix.Init.Cargo`, with `cargoDetector` for `rustDetector`, and `Detector`'s `detectorLanguage` is `detectorProject`: a detector stands for a build tool, and CMake is no language.

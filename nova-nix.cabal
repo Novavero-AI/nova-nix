@@ -229,8 +229,8 @@ library
     Nix.Builtins
     Nix.Hash
     Nix.Init
+    Nix.Init.Cargo
     Nix.Init.Recipe
-    Nix.Init.Rust
     Nix.Pc
     Nix.Pc.AnyCase
     Nix.Pc.Compare

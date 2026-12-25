@@ -1,11 +1,11 @@
 {-# LANGUAGE RankNTypes #-}
 
--- | What @nova-nix init@ knows of a language: which files of a project's
--- folder say that the language is its own, what a recipe for it is made of,
+-- | What @nova-nix init@ knows of a build tool: which file of a project's
+-- folder says that the tool builds it, what a recipe for it is made of,
 -- and the pieces of Nix source a recipe is written with.  Everything here is
 -- pure: "Nix.Init" reads the files and writes the recipe.
 module Nix.Init.Recipe
-  ( -- * Languages
+  ( -- * Build tools
     Detector (..),
     RecipeSource (..),
     Folder (..),
@@ -24,22 +24,22 @@ import qualified Data.Text as T
 import Nix.Store.Path (validStorePathName)
 
 -- ---------------------------------------------------------------------------
--- Languages
+-- Build tools
 -- ---------------------------------------------------------------------------
 
--- | One language: the file that says a project is written in it, and what
+-- | One build tool: the file that says a project is built with it, and what
 -- its recipe is made from.
 data Detector = Detector
-  { -- | The language's name, as a message says it.
-    detectorLanguage :: !Text,
-    -- | The file whose presence in a folder makes it a project of the
-    -- language.
+  { -- | What a person calls its projects, by the language or by the tool:
+    -- a Rust project, a CMake project.
+    detectorProject :: !Text,
+    -- | The file whose presence in a folder makes it a project of the tool.
     detectorMarker :: !FilePath,
     -- | What its projects' recipes are made from.
     detectorRecipe :: !RecipeSource
   }
 
--- | What the recipes of a language are made from.
+-- | What the recipes of a build tool are made from.
 data RecipeSource
   = -- | The project's files, which say all that a recipe needs: the recipe,
     -- or why none that builds can be written, which says what is missing and

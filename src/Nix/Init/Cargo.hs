@@ -1,9 +1,9 @@
--- | Rust: a Cargo project, whose @default.nix@ calls the package set's
+-- | Cargo: a Rust project, whose @default.nix@ calls the package set's
 -- @rustPlatform.buildRustPackage@.  The recipe reads @Cargo.lock@ at each
 -- build and gives the build the project's folder and nothing above it, so
 -- what is refused here is what that build would fail on.
-module Nix.Init.Rust
-  ( rustDetector,
+module Nix.Init.Cargo
+  ( cargoDetector,
   )
 where
 
@@ -24,12 +24,12 @@ import Nix.Init.Recipe (Above (..), Detector (..), Folder (..), Recipe (..), Rec
 import Nix.Toml (TOMLValue (..), parseTOML)
 
 -- | The detector of a Cargo project.
-rustDetector :: Detector
-rustDetector =
+cargoDetector :: Detector
+cargoDetector =
   Detector
-    { detectorLanguage = "Rust",
+    { detectorProject = "Rust",
       detectorMarker = manifestFile,
-      detectorRecipe = FromFiles (runExceptT . rustRecipe)
+      detectorRecipe = FromFiles (runExceptT . cargoRecipe)
     }
 
 manifestFile, lockFile, sourceDirectory, programsDirectory, mainSource, librarySource :: FilePath
@@ -80,8 +80,8 @@ type Reading m = ExceptT Text m
 -- | The workspace a package's folder lies in, above it.
 newtype Enclosing = Enclosing Text
 
-rustRecipe :: (Monad m) => Folder m -> Reading m Recipe
-rustRecipe folder = do
+cargoRecipe :: (Monad m) => Folder m -> Reading m Recipe
+cargoRecipe folder = do
   manifest <- maybe (throwError (T.pack manifestFile <> " is missing")) (ExceptT . pure . tomlFile manifestFile) =<< lift (folderFile folder manifestFile)
   package <- tableAt "package" manifest
   workspace <- tableAt "workspace" manifest

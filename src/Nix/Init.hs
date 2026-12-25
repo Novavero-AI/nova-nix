@@ -2,9 +2,9 @@
 
 -- | @nova-nix init@: work out how to build the project in a folder, from its
 -- files or by the package set, and write its @default.nix@, which pins the
--- set.  A language is one entry of 'detectors'.
+-- set.  A build tool is one entry of 'detectors'.
 --
--- "Nix.Init.Rust" writes a Rust project's recipe.  A CMake project's is
+-- "Nix.Init.Cargo" writes a Rust project's recipe.  A CMake project's is
 -- written by the package set, in @init/cmake.nix@ of nova-pkgs.
 module Nix.Init
   ( -- * Writing a project's recipe
@@ -47,8 +47,8 @@ import Nix.Fetch.Download (DownloadSource (..), downloadBytes, withUrlBody)
 import Nix.Fetch.Tree (treeNarHash)
 import Nix.Host (Host (..))
 import Nix.Http (TransferPolicy)
+import Nix.Init.Cargo (cargoDetector)
 import Nix.Init.Recipe (Above (..), Detector (..), Folder (..), Recipe (..), RecipeSource (..), nixString)
-import Nix.Init.Rust (rustDetector)
 import Nix.Json (Json (..), parseJsonBytes)
 import Nix.Logger (Logger, logMessage)
 import Nix.Store.Tree (removeTemporary)
@@ -58,28 +58,28 @@ import Numeric (readHex)
 import qualified System.Directory as Dir
 import System.FilePath (dropTrailingPathSeparator, takeDirectory, takeFileName, (</>))
 
--- | The languages a recipe can be written for, the first whose file a
+-- | The build tools a recipe can be written for, the first whose file a
 -- folder holds being the folder's.
 detectors :: [Detector]
-detectors = [rustDetector, cmakeDetector]
+detectors = [cargoDetector, cmakeDetector]
 
 -- | A CMake project.  CMake alone knows what its files come to, so the
 -- package set runs it.
 cmakeDetector :: Detector
 cmakeDetector =
   Detector
-    { detectorLanguage = "CMake",
+    { detectorProject = "CMake",
       detectorMarker = "CMakeLists.txt",
       detectorRecipe = FromPackageSet "init/cmake.nix"
     }
 
--- | The language of a folder that holds the files the predicate says it
+-- | The build tool of a folder that holds the files the predicate says it
 -- does.
 detect :: (FilePath -> Bool) -> Either Text Detector
 detect present = maybe (Left unknown) Right (find (present . detectorMarker) detectors)
   where
-    unknown = "no project of a language nova-nix knows; it looks for " <> T.intercalate ", " (map looked detectors)
-    looked detector = T.pack (detectorMarker detector) <> " (" <> detectorLanguage detector <> ")"
+    unknown = "no project of a build tool nova-nix knows; it looks for " <> T.intercalate ", " (map looked detectors)
+    looked detector = T.pack (detectorMarker detector) <> " (" <> detectorProject detector <> ")"
 
 -- ---------------------------------------------------------------------------
 -- The package set
@@ -342,10 +342,10 @@ initProject evaluate host logger policy repository overwrite folder = do
             when (onNetworkShare canonical) $
               throwError (T.pack canonical <> " is on a network share, where the package set cannot read a project; run nova-nix init in a copy of it on a drive of this machine")
             pure $ \pin -> do
-              lift (logMessage logger ("asking " <> detectorLanguage detector <> " what the project needs and builds, which can take a few minutes"))
+              lift (logMessage logger ("asking " <> detectorProject detector <> " what the project needs and builds, which can take a few minutes"))
               ExceptT (askPackageSet evaluate host function canonical pin)
           PosixHost ->
-            throwError ("this is a " <> detectorLanguage detector <> " project, and the package set runs " <> detectorLanguage detector <> " on it to write its recipe, which it does on Windows only; run nova-nix init there, in a copy of this folder")
+            throwError ("this is a " <> detectorProject detector <> " project, and the package set runs " <> detectorProject detector <> " on it to write its recipe, which it does on Windows only; run nova-nix init there, in a copy of this folder")
       pin <- ExceptT (pinPackageSet logger policy repository)
       recipe <- recipeWith pin
       ExceptT (write recipe pin)
