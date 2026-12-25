@@ -62,15 +62,28 @@
 # in util.cc, MiB to two places, which 2.24.9 writes; nova-nix follows the
 # newest release.
 #
-# Upstream's store is rooted in the scratch directory, its files under
-# ROOT/nix/store (StoreReference::parse in store-reference.cc and
-# LocalFSStoreConfig::realStoreDir in local-fs-store.hh), so neither its
+# The last rows, on the look at a root, run for every release.  Each roots one
+# derivation in a second pair of stores by a link that `nix-instantiate
+# --add-root` makes upstream and `instantiate --add-root` here, in one
+# directory, which the row then changes before it collects both.  Upstream
+# takes a link for gone only where the system says that nothing is there or
+# that something on the way is no directory (maybeLstat in file-system.cc):
+# the record of the link goes, and the derivation.  Where the system refuses
+# the look, upstream says that it cannot read the root and keeps the record,
+# and the derivation goes, as only the link names it.  Any other failure ends
+# the collection before it deletes anything (findRoots in gc.cc).  Each row
+# names what both must come to.  Root may look anywhere, so both run as this
+# user, who owns both stores.
+#
+# In the other rows upstream's store is rooted in the scratch directory, its
+# files under ROOT/nix/store (StoreReference::parse in store-reference.cc
+# and LocalFSStoreConfig::realStoreDir in local-fs-store.hh), so neither its
 # daemon nor the runner's store takes part; nova-nix's is a store directory
 # of its own beside it.  Upstream builds in a store whose files are not
 # under its store directory only in a sandbox (makeDerivationBuilder in
 # unix-derivation-builder.cc), whose namespaces the runner lets it make only
-# as root, so upstream runs as root, through passwordless sudo, on that store
-# throughout, and nova-nix as this user.
+# as root, so upstream runs as root, through passwordless sudo, on that
+# store, and nova-nix as this user.
 #
 # NOVA_NIX_BIN names the executable under test; nix-store, nix-build and
 # nix-instantiate come from PATH.  Linux only, where the parity workflow
@@ -119,6 +132,15 @@ fixture=$scratch/fixture
 logs=$scratch/logs
 sudo -n install -d -m 0755 "$upstreamRoot" "$upstreamRoot/nix" "$upstreamRoot/nix/store" || exit 1
 sudo -n install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$novaStore" "$fixture" "$logs" || exit 1
+
+# This user's own pair of stores, and the directory whose links are their
+# roots, for the rows on the look at a root.
+own=$scratch/own
+ownUpstream=$own/upstream
+ownNova=$own/nova
+links=$own/links
+sudo -n install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$own" || exit 1
+mkdir "$ownUpstream" "$ownNova" "$links" || exit 1
 
 # Whether the Nix under comparison is at least the named release, for a
 # behaviour upstream changed and nova-nix follows.
@@ -324,6 +346,58 @@ deleteBoth() {
   fi
 }
 
+# Root the derivation whose builder runs the script given in this user's
+# pair of stores, by a link for each in the directory of links, and keep the
+# derivation's name, which both must make the same.
+rootOwn() {
+  local expr upstreamName novaName
+  expr=$(failingDerivation "$1")
+  NIX_CONFIG=$config "$nixInstantiate" --store "$ownUpstream" --add-root "$links/upstream" -E "$expr" >/dev/null 2>"$logs/add.log" ||
+    fail "upstream rooting a derivation by a link" "$logs/add.log"
+  "$novaBin" instantiate --store "$ownNova" --add-root "$links/nova" --expr "$expr" >/dev/null 2>"$logs/add.log" ||
+    fail "nova-nix rooting a derivation by a link" "$logs/add.log"
+  upstreamName=$(readlink "$links/upstream")
+  novaName=$(readlink "$links/nova")
+  rootedName=${upstreamName##*/}
+  [ "${novaName##*/}" = "$rootedName" ] || fail "nova-nix rooting $rootedName, not ${novaName##*/}" "$logs/add.log"
+}
+
+# What a collection came to, given its exit status, what it said, the
+# directory its store keeps its paths in and the one that holds the records
+# of links: whether it ended well, whether the rooted derivation and the
+# record are there, and whether it said that it cannot read a root or, where
+# it failed, named a link in the directory of links.
+cameTo() {
+  local ended="fails" path="path deleted" record="record removed" said=""
+  [ "$1" -eq 0 ] && ended="succeeds"
+  [ -e "$3/$rootedName" ] && path="path kept"
+  [ -n "$(ls -A "$4")" ] && record="record kept"
+  grep -q "cannot read potential root" "$2" && said=", root not read"
+  [ "$1" -ne 0 ] && grep -qF "$links/" "$2" && said=", link named"
+  printf '%s, %s, %s%s' "$ended" "$path" "$record" "$said"
+}
+
+# Collect this user's pair of stores, for a row with the label given, and
+# hold what each collection came to to the outcome given.
+lookBoth() {
+  checked=$((checked + 1))
+  local label=$1 outcome=$2 upstreamCame novaCame
+  NIX_CONFIG=$config "$nixStore" --store "$ownUpstream" --gc >"$logs/upstream.out" 2>"$logs/upstream.err"
+  upstreamCame=$(cameTo $? "$logs/upstream.err" "$ownUpstream/nix/store" "$ownUpstream/nix/var/nix/gcroots/auto")
+  "$novaBin" store gc --store "$ownNova" >"$logs/nova.out" 2>"$logs/nova.err"
+  novaCame=$(cameTo $? "$logs/nova.err" "$ownNova" "$ownNova/.nova-nix/gcroots/auto")
+  if [ "$upstreamCame" = "$outcome" ] && [ "$novaCame" = "$outcome" ]; then
+    printf '  ok    %s: %s\n' "$label" "$outcome"
+  else
+    failures=$((failures + 1))
+    printf '  DIFF  %s, which must come to: %s\n' "$label" "$outcome"
+    printf '          upstream    (%s)\n' "$upstreamCame"
+    sed 's/^/            /' "$logs/upstream.out" "$logs/upstream.err"
+    printf '          nova-nix    (%s)\n' "$novaCame"
+    sed 's/^/            /' "$logs/nova.out" "$logs/nova.err"
+  fi
+}
+
 echo "upstream: $(nix-store --version 2>&1 | head -n1)"
 echo "nova-nix: $("$novaBin" --version 2>&1 | head -n1)"
 echo
@@ -369,6 +443,18 @@ if upstreamAtLeast 2.33.0; then
   deleteBoth "a path that is not in the store" deleted parity-delete-absent
   echo
 fi
+
+echo "== the look at a root =="
+rootOwn "exit 3"
+chmod 0000 "$links" || exit 1
+lookBoth "a link in a directory that refuses the look" "succeeds, path deleted, record kept, root not read"
+chmod 0755 "$links" || exit 1
+rootOwn "exit 3"
+rm -r "$links" && ln -s links "$links" || exit 1
+lookBoth "a link in a directory that is a link to itself" "fails, path kept, record kept, link named"
+rm "$links" && : >"$links" || exit 1
+lookBoth "a link in a directory that is now a file" "succeeds, path deleted, record removed"
+echo
 
 printf '%d checked, %d differing\n' "$checked" "$failures"
 [ "$failures" -eq 0 ]

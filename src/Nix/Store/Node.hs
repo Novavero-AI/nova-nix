@@ -41,6 +41,7 @@ module Nix.Store.Node
     LastOpen (..),
     withNodeAt,
     withNodeAtAs,
+    tryNodeAtAs,
     withNodeToMove,
     withNodeAtOpening,
     openNodeAs,
@@ -71,6 +72,7 @@ module Nix.Store.Node
     nodeContents,
     isLinkNode,
     nodeLinkTarget,
+    tryNodeLinkTarget,
     nodeHasStream,
     nodeCaseSensitivity,
 
@@ -103,6 +105,7 @@ module Nix.Store.Node
     errorTooManyLinks,
     errorDiskFull,
     errorSharingViolation,
+    errorReparseTagInvalid,
     accessReadControl,
     accessWriteDac,
     accessWriteOwner,
@@ -127,6 +130,7 @@ import qualified Data.ByteString.Internal as BSI
 import qualified Data.ByteString.Unsafe as BSU
 import Data.Either (isLeft)
 import Data.Maybe (fromMaybe)
+import Data.Traversable (for)
 import Data.Word (Word32, Word64)
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, peekCWStringLen, withCWString)
 import Foreign.C.Types (CInt (..), CULLong (..), CULong (..), CWchar (..))
@@ -137,7 +141,7 @@ import Foreign.Ptr (Ptr, castPtr, nullPtr, plusPtr)
 import Foreign.Storable (peek, peekByteOff)
 import Nix.Store.CaseSensitive (CaseSensitivity (..))
 import Nix.Store.TreeWalk (attributeDirectory, heldOpenOfStatus, posixSemanticsUnsupported)
-import Nix.Store.Win32Path (win32FilePath)
+import Nix.Store.Win32Path (win32FilePath, win32LiteralPath)
 import System.IO.Error (ioeSetFileName, modifyIOError)
 import System.Win32.File (closeHandle)
 import System.Win32.Types (ErrCode, HANDLE, failWith, localFree)
@@ -373,6 +377,17 @@ withNodeAt path = bracket open (\(Node handle) -> closeHandle handle)
 -- given (winnt.h's rights, ORed), a link not followed, closed after it.
 withNodeAtAs :: Word32 -> FilePath -> (Node -> IO a) -> IO a
 withNodeAtAs access path = bracket (openNodeAs access path) closeNode
+
+-- | 'withNodeAtAs' for a caller that goes by the system's own error: a node
+-- that cannot be opened gives the failure of the open, which 'failNode'
+-- throws.  Each name of an absolute path is taken as it is written
+-- ('win32LiteralPath').  An 'IOError' tells less, since GHC gives a drive
+-- that cannot be read the error number of a refused access, and a file
+-- server that is down that of an absent file.
+tryNodeAtAs :: Word32 -> FilePath -> (Node -> IO a) -> IO (Either NodeFailure a)
+tryNodeAtAs access path = withOpened $ do
+  target <- win32LiteralPath path
+  withCWString target $ \cTarget -> openedBy "nn_node_open_access" (c_nn_node_open_access cTarget (fromIntegral access))
 
 -- | Run an action on the node at the path, a link not followed, opened to
 -- be renamed ('renameNode') and for nothing else, closed after it.  It is
@@ -733,9 +748,14 @@ isLinkNode path (Node handle) = alloca $ \linkOut -> do
 -- gives an absolute target.  A node that is another kind of reparse point
 -- has no target and fails, naming the node.
 nodeLinkTarget :: FilePath -> Node -> IO FilePath
-nodeLinkTarget path (Node handle) = alloca $ \targetOut -> alloca $ \charsOut -> do
-  nodeCall path "nn_node_reparse_target" (c_nn_node_reparse_target handle targetOut charsOut)
-  bracket (peek targetOut) (void . localFree) $ \target -> do
+nodeLinkTarget path node = tryNodeLinkTarget node >>= either (failNode path) pure
+
+-- | 'nodeLinkTarget' for a caller that goes by the system's own error, which
+-- is 'errorReparseTagInvalid' for a kind of link that has no target here.
+tryNodeLinkTarget :: Node -> IO (Either NodeFailure FilePath)
+tryNodeLinkTarget (Node handle) = alloca $ \targetOut -> alloca $ \charsOut -> do
+  attempted <- nodeAttempt "nn_node_reparse_target" (c_nn_node_reparse_target handle targetOut charsOut)
+  for attempted $ \() -> bracket (peek targetOut) (void . localFree) $ \target -> do
     chars <- peek charsOut
     peekCWStringLen (target, fromIntegral chars)
 
@@ -1019,6 +1039,12 @@ errorDiskFull = 112
 -- open without sharing the access asked for.
 errorSharingViolation :: ErrCode
 errorSharingViolation = 32
+
+-- | @ERROR_REPARSE_TAG_INVALID@ (winerror.h): the node is a link of another
+-- kind than Windows' own, such as one that WSL or Cygwin makes and only they
+-- follow.
+errorReparseTagInvalid :: ErrCode
+errorReparseTagInvalid = 4393
 
 -- | @ERROR_CANT_RESOLVE_FILENAME@ (winerror.h), what an open by a path
 -- answers where it cannot resolve a link on the way, and

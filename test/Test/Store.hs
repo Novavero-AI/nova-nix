@@ -82,7 +82,7 @@ import Nix.Push (computeClosure)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
 import Nix.ReferenceOrder (ReferenceCycle (..))
-import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), LockPlacement (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), UnusedLinks (..), acquirePathLock, addOutLinkRoot, addToStore, argumentRefusal, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockPlacement, lockedPathOf, locksDirName, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, narParseRefusal, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referenceCycleMessage, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, signRegistration, specificStillAliveMessage, stillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unnamedReferrerMessage, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
+import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), LockPlacement (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), UnusedLinks (..), acquirePathLock, addIndirectRoot, addOutLinkRoot, addToStore, argumentRefusal, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockPlacement, lockedPathOf, locksDirName, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, narParseRefusal, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referenceCycleMessage, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, signRegistration, specificStillAliveMessage, stillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unnamedReferrerMessage, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
 import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), HandoverLayout (..), ListingEdit (..), ListingWay (..), SlotIdentity (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, addContainerListing, appContainerSid, buildersGrantMessage, capabilitySid, changeContainerListing, configFileDistrust, configNodeRefusals, containerListedAbove, containerListedInside, containerListing, containerListingChanges, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, entryInherited, handoverLayout, inspectConfigEntry, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, removeContainerListing, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeCapability, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
 import qualified Nix.Store.Access as Access (sidText)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
@@ -119,7 +119,7 @@ import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (deepTreeSpareDescriptors)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertEvalErrorIO, bytesText, cannotCheckMessage, canonicalAs, checkNamed, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, runTogether, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, testWithShell, textLogger, walkWatchdogMicros, whileUnreadable, withCapabilities, withTempStore, withTestShell)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertEvalErrorIO, bytesText, cannotCheckMessage, canonicalAs, checkNamed, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, runTogether, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, testWithShell, textLogger, walkWatchdogMicros, whileUnreadable, whileUnsearchable, withCapabilities, withTempStore, withTestShell)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 import UserResources (limitOpenDescriptors)
@@ -6002,6 +6002,24 @@ testStoreGC = do
                       ([GcRoot rootFile (pathText top)], ["cannot read potential root \"" <> T.pack locked <> "\""])
                       (roots, logged)
                   ),
+          -- On Windows a drive that is not there may be another sign-in's.
+          runTestM "a record goes where nothing is at its link and where a file is in the link's way, and stays where the link's drive is not there" $ do
+            BS.writeFile (linkDir </> "in-the-way") ""
+            drives <- if SI.os == "mingw32" then filterM (fmap not . doesDirectoryExist) [[letter, ':', '\\'] | letter <- ['Z', 'Y' .. 'E']] else pure []
+            let recordOf folder = do
+                  bytes <- fromRight "" <$> spellingOf (folder </> "result")
+                  addIndirectRoot store bytes
+                  pure (autoRootsDir sd </> indirectRootRecordName bytes)
+            stale <- mapM (recordOf . (linkDir </>)) ["absent", "in-the-way"]
+            elsewhere <- mapM recordOf (take 1 drives)
+            made <- filterM Dir.doesFileExist (stale <> elsewhere)
+            (_, logged) <- withLogged store (`collectGarbage` Set.empty)
+            left <- filterM Dir.doesFileExist (stale <> elsewhere)
+            mapM_ Dir.removeFile elsewhere
+            pure $
+              assertEqual "recorded" (stale <> elsewhere) made
+                `andThen` assertEqual "left" elsewhere left
+                `andThen` assertEqual "reported" ["cannot read potential root \"" <> T.pack record <> "\"" | record <- elsewhere] (filter ("cannot read" `T.isPrefixOf`) logged),
           runTestM "removing the root lets the closure go in one sweep" $ do
             Dir.removeFile rootFile
             results <- collect
@@ -6356,6 +6374,64 @@ testStoreGC = do
                               "the lines that name the record"
                               ["removing stale link from \"" <> T.pack record <> "\" to \"" <> T.pack link <> "\""]
                               (filter (T.pack record `T.isInfixOf`) logged),
+              runTestM "a root in a folder the collector may not enter is reported and its record stays, and the path it keeps is collected" $ do
+                registerTrio
+                rooted <- addOutLinkRoot store (linkDir </> "closed" </> "result") top
+                case rooted of
+                  Left err -> pure (Fail err)
+                  Right link -> do
+                    record <- (autoRootsDir sd </>) . indirectRootRecordName . fromRight "" <$> spellingOf link
+                    closed <- whileUnsearchable (takeDirectory link) ((,) <$> withLogged store (`collectGarbage` Set.empty) <*> Dir.doesFileExist record)
+                    Dir.removePathForcibly link
+                    _ <- collect
+                    left <- Dir.doesFileExist record
+                    case closed of
+                      Nothing -> Pass <$ putStrLn "  SKIP  this process passes through a directory its owner may not"
+                      Just ((collected, logged), stayed) ->
+                        pure $
+                          assertEqual "collected" (Right (sort (map pathFile [dep, top, orphan]))) (sort . gcrDeleted <$> collected)
+                            `andThen` assertEqual "the lines that name the record" ["cannot read potential root \"" <> T.pack record <> "\""] (filter (T.pack record `T.isInfixOf`) logged)
+                            `andThen` assertEqual "the record stayed" True stayed
+                            `andThen` assertEqual "once the link is gone the record goes" False left,
+              -- Windows drops such a dot from a path that is not given to
+              -- it as a literal one.
+              runTestM "a link whose folder and own name end in a dot keeps its path" $ do
+                registerTrio
+                rooted <- addOutLinkRoot store (linkDir </> "dotted." </> "result.") top
+                case rooted of
+                  Left err -> pure (Fail err)
+                  Right link -> do
+                    kept <- collect
+                    Dir.removePathForcibly (takeDirectory link)
+                    after <- collect
+                    pure $
+                      assertEqual "deleted beside the link" [pathFile orphan] (gcrDeleted kept)
+                        `andThen` assertEqual "deleted once the link is gone" (sort (map pathFile [dep, top])) (sort (gcrDeleted after)),
+              -- A link that leads to itself is a way the system cannot
+              -- follow, and a share that cannot be reached, which is
+              -- Windows', says nothing about what it holds.
+              runTestM "a look at a root that fails ends the collection before it deletes anything, and names the record, whose removal lets the next go on" $ do
+                let loop = linkDir </> "loop"
+                Dir.createDirectoryLink loop loop
+                outcomes <- forM ((loop </> "result") : ["\\\\localhost\\nova-nix-test-no-share\\result" | SI.os == "mingw32"]) $ \link -> do
+                  registerTrio
+                  bytes <- fromRight "" <$> spellingOf link
+                  addIndirectRoot store bytes
+                  let record = autoRootsDir sd </> indirectRootRecordName bytes
+                  failed <- try (collectGarbage store Set.empty)
+                  validity <- mapM (isValid store) [dep, top, orphan]
+                  Dir.removeFile record
+                  results <- collect
+                  let said = either (T.pack . ioeGetErrorString) (T.pack . show) failed
+                      named =
+                        ("cannot tell whether the garbage collector root \"" <> T.pack link <> "\" is still there: ") `T.isPrefixOf` said
+                          && ("; if it is not needed, remove \"" <> T.pack record <> "\", which names it") `T.isSuffixOf` said
+                  pure $
+                    assertEqual ("named in: " <> said) True named
+                      `andThen` assertEqual ("still valid: " <> T.pack link) [True, True, True] validity
+                      `andThen` assertEqual ("deleted without the record: " <> T.pack link) (sort (map pathFile [dep, top, orphan])) (sort (gcrDeleted results))
+                Dir.removePathForcibly loop
+                pure (foldr andThen Pass outcomes),
               runTestM "a root naming a path the store does not hold is logged in double quotes" $ do
                 let ghost = StorePath (T.replicate 32 "g") "gc-ghost"
                     ghostLink = gcRootsDir sd </> "ghost"

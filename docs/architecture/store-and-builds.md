@@ -483,6 +483,13 @@ path. A regular file can be written on every platform the store runs on, where
 a symbolic link on Windows needs Developer Mode or elevation. A record whose
 link is gone is removed by the next collection.
 
+A link that the collector cannot look at is not gone. Where the system refuses
+the look, as it refuses the Windows service a user's own folder, or the service
+does not have the link's drive, since Windows gives each sign-in its own drive
+letters, the collection reports the record and leaves it. The path is collected
+all the same, since only the link says which path it is. Where the look fails in another way, the
+collection ends before it deletes anything, and names the record and the link.
+
 For a store at `/nix/store`, the roots upstream's clients keep under
 `/nix/var/nix` count too. The collector keeps no roots for files a running
 program has open, and does not keep a live output's `.drv`.
