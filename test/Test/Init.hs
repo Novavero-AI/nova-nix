@@ -138,7 +138,7 @@ folderOf input = (folderOfFiles "my folder.d" (projectFiles input)) {folderAbove
 cargoRecipe :: Project -> Either Text Recipe
 cargoRecipe input =
   detect (== "Cargo.toml") >>= \detector -> case detectorRecipe detector of
-    FromFiles recipeOf -> runIdentity (recipeOf (folderOf input))
+    FromFiles draftOf -> draftRecipe <$> runIdentity (draftOf (folderOf input))
     FromLooks _ -> Left "is not for a Rust project"
 
 -- | The name and version a manifest gives, as the recipe says them.
@@ -486,11 +486,19 @@ packageSet = archiveOf [("default.nix", "{ }: { rustPlatform.buildRustPackage = 
 
 -- | A package set whose look at a CMake project says that it builds a program,
 -- and takes the project's own file for the trace of its calls.  It refuses a
--- project with a file @refused@.
+-- project with a file @refused@.  Its look at a Rust project says that a crate
+-- needs openssl, until it is there.
 lookingSet :: ByteString
 lookingSet =
   archiveOf
-    [ ("default.nix", "{ }: { stdenv.mkDerivation = args: args; fetchurl = args: args; cmake = \"cmake\"; ninja = \"ninja\"; }\n"),
+    [ ("default.nix", "{ }: { stdenv.mkDerivation = args: args; fetchurl = args: args; cmake = \"cmake\"; ninja = \"ninja\"; rustPlatform.buildRustPackage = args: args; pkg-config = \"pkg-config\"; openssl = \"openssl\"; }\n"),
+      ( "init/cargo-look.nix",
+        "{ version, recipe, finders }: {\n\
+        \  names = { cmake = { }; pkg-config = { openssl = \"openssl\"; }; link = { }; };\n\
+        \  asked = if builtins.elem \"pkg-config\" finders && !(recipe ? buildInputs) then \"openssl-sys\\t0.9.1\\tpkg-config\\topenssl\\n\" else \"\";\n\
+        \  stopped = if builtins.readFile recipe.cargoLock.lockFile == builtins.readFile \"${recipe.src}/Cargo.lock\" then \"\" else \"another lock\";\n\
+        \}\n"
+      ),
       ( "init/cmake-look.nix",
         "{ version, recipe }:\n\
         \if builtins.pathExists \"${recipe.src}/refused\" then { refusal = \"first\\nsecond\"; }\n\
@@ -536,6 +544,15 @@ testInitIO = do
       run repository overwrite = initProject noEvaluation currentHost testLogger policy repository (InitOptions overwrite Nothing []) folder
       -- The options for a commit that no listing has.
       unlisted = InitOptions ReplaceExisting (either (const Nothing) Just (setCommit (T.toUpper (TE.decodeUtf8 otherCommit)))) []
+      recipeInputs = filter ("Inputs" `T.isInfixOf`) . map T.strip . T.lines . TE.decodeUtf8 <$> BS.readFile recipe
+      -- A lock whose crate openssl-sys has a build script that asks pkg-config.
+      opensslLock =
+        lockOf
+          [ needing "openssl-sys" (crate "hello" "1.2.3" Nothing Nothing),
+            needing "pkg-config" (crate "openssl-sys" "0.9.1" (Just cratesIo) (Just "abc")),
+            crate "pkg-config" "0.3.1" (Just cratesIo) (Just "abc")
+          ]
+      needing name = T.replace "\"other\"" ("\"" <> name <> "\"")
       -- A CMake project beside it, whose evaluator is the suite's own.
       cmakeFolder = root </> "a c\233 project"
       cmakeRecipe = cmakeFolder </> "default.nix"
@@ -690,6 +707,25 @@ testInitIO = do
             pure $
               assertLeftHas "cannot fetch the package set to pin it" outcome
                 `andThen` assertEqual "written" False written,
+        runTestM "a Rust project's recipe has what the package set's look says that it needs" $ do
+          write "Cargo.toml" (manifest <> "openssl-sys = \"0.9\"\n")
+          write "Cargo.lock" opensslLock
+          outcome <- initProject asJson WindowsHost testLogger policy (base <> "/looking") (InitOptions ReplaceExisting Nothing []) folder
+          inputs <- recipeInputs
+          value <- valueThrough folder
+          pure $
+            assertEqual "notes" (Right []) (initialisedNotes <$> outcome)
+              `andThen` assertEqual "inputs" ["nativeBuildInputs = [ pkgs.pkg-config ];", "buildInputs = [ pkgs.openssl ];"] inputs
+              `andThen` assertEqual "value" (Right (mkStr "hello 1.2.3 000011")) value,
+        runTestM "where the package set takes no look at a Rust project, a note names the crates that may need something" $ do
+          told <- for [(noEvaluation, PosixHost), (asJson, WindowsHost)] $ \(evaluate, host) -> do
+            outcome <- initProject evaluate host testLogger policy (base <> "/unlisted") unlisted folder
+            inputs <- recipeInputs
+            pure (inputs, initialisedNotes <$> outcome)
+          pure . allFailures $
+            [ assertEqual "inputs" [] inputs `andThen` assertRight "init" notes (assertEqual "note" [True] . map (\note -> all (`T.isInfixOf` note) ["openssl-sys 0.9.1; ", why]))
+            | ((inputs, notes), why) <- zip told ["on Windows only", "cannot look at a Rust project"]
+            ],
         runTestM "a CMake project is refused off Windows, before any fetch" $ do
           before <- readIORef requests
           result <- runCMake noEvaluation PosixHost (base <> "/looking") >>= refusedCMake "on Windows only"
@@ -698,7 +734,7 @@ testInitIO = do
         runTestM "an answer of the package set in another form is refused" $
           runCMake (const (pure "[]")) WindowsHost (base <> "/looking") >>= refusedCMake "another version of nova-nix",
         runTestM "a commit of the package set without a look at a CMake project is said to be too old" $
-          initProject asJson WindowsHost testLogger policy (base <> "/unlisted") unlisted cmakeFolder >>= refusedCMake "older than nova-nix init needs",
+          initProject asJson WindowsHost testLogger policy (base <> "/unlisted") unlisted cmakeFolder >>= refusedCMake "cannot look at a CMake project",
         runTestM "the package set's refusal is given whole" $ do
           BS.writeFile (cmakeFolder </> "refused") ""
           result <- runCMake asJson WindowsHost (base <> "/looking") >>= refusedCMake "first\nsecond"

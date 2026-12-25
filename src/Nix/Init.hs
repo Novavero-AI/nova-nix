@@ -53,7 +53,7 @@ import Nix.Http (TransferPolicy)
 import Nix.Init.CMake (cmakeDetector)
 import Nix.Init.Cargo (cargoDetector)
 import Nix.Init.GitRefs (branchCommit, isWholeCommit, readRefs, refsUrl)
-import Nix.Init.Recipe (Above (..), Attribute (..), Definition, Detector (..), FileHashes (..), Folder (..), Looks (..), Recipe (..), RecipeSource (..), Servers (..), attribute, callLines, fetchedName, fileAlgorithms, letLines, nixString, setLines)
+import Nix.Init.Recipe (Above (..), Attribute (..), Definition, Detector (..), Draft (..), FileHashes (..), Folder (..), Looks (..), Recipe (..), RecipeSource (..), Servers (..), attribute, callLines, fetchedName, fileAlgorithms, letLines, nixString, setLines)
 import Nix.Json (Json (..), parseJsonBytes, refusalText)
 import Nix.Logger (Logger, logMessage)
 import Nix.Store.Tree (removeTemporary)
@@ -337,21 +337,26 @@ initProject evaluate host logger policy repository options folder = do
       let project = projectFolder canonical
       -- What can be refused with no package set is, before one is fetched.
       recipeWith <- case detectorRecipe detector of
-        FromFiles recipeOf
-          | null (initDefinitions options) -> const . pure <$> ExceptT (recipeOf project)
+        FromFiles draftOf
+          | null (initDefinitions options) -> do
+              draft <- ExceptT (draftOf project)
+              pure $ case draftLook draft of
+                Just recipeOf | host == WindowsHost, not (onNetworkShare canonical) -> looking canonical recipeOf
+                _ -> const (pure (draftRecipe draft))
           | otherwise -> throwError ("-D sets a variable of CMake, and this is a " <> detectorProject detector <> " project")
         FromLooks recipeOf -> case host of
           WindowsHost -> do
             when (onNetworkShare canonical) $
               throwError (T.pack canonical <> " is on a network share, where the package set cannot read a project; run nova-nix init in a copy of it on a drive of this machine")
-            pure $ \pin -> do
-              lift (logMessage logger ("asking " <> detectorProject detector <> " what the project needs and builds, which can take a few minutes"))
-              ExceptT (recipeOf (initDefinitions options) project (looksWith evaluate host logger policy canonical pin))
+            pure (looking canonical (recipeOf (initDefinitions options) project))
           PosixHost ->
             throwError ("this is a " <> detectorProject detector <> " project, and the package set runs " <> detectorProject detector <> " on it to write its recipe, which it does on Windows only; run nova-nix init there, in a copy of this folder")
       pin <- ExceptT (pinPackageSet logger policy repository (initSetCommit options))
       recipe <- recipeWith pin
       ExceptT (write recipe pin)
+    looking canonical recipeOf pin = do
+      lift (logMessage logger "looking at what the project needs, which can take a few minutes")
+      ExceptT (recipeOf (looksWith evaluate host logger policy canonical pin))
     write recipe pin = do
       -- Looked for again: the fetch takes long enough for a file to appear.
       refused <- existing

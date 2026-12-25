@@ -1,12 +1,15 @@
 -- | Cargo: a Rust project, whose @default.nix@ calls the package set's
 -- @rustPlatform.buildRustPackage@.  The recipe reads @Cargo.lock@ at each
 -- build and gives the build the project's folder and nothing above it, so
--- what is refused here is what that build would fail on.
+-- what is refused here is what that build would fail on.  Its files do not say
+-- which libraries a build script looks for, so where one may, the package set
+-- looks at the project.
 module Nix.Init.Cargo
   ( cargoDetector,
   )
 where
 
+import Control.Applicative ((<|>))
 import Control.Monad (filterM, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.Trans (lift)
@@ -17,12 +20,15 @@ import Data.List (find, isPrefixOf, isSuffixOf, sort)
 import Data.List.NonEmpty (NonEmpty, toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing, maybeToList)
+import Data.Set (Set)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Bundle (defaultFolder)
-import Nix.Init.Recipe (Above (..), Attribute (..), Detector (..), Folder (..), Recipe (..), RecipeSource (..), attribute, callLines, nixString, storeName)
+import Nix.Init.Cargo.Look (Crate (..), Inputs (..), featureLinkers, finders, linkers, neededInputs, noInputs, unasked)
+import Nix.Init.Recipe (Above (..), Attribute (..), Detector (..), Draft (..), Folder (..), Recipe (..), RecipeSource (..), attribute, callLines, nixString, packageList, storeName)
 import Nix.Toml (TOMLValue (..), parseTOML)
 
 -- | The detector of a Cargo project.
@@ -31,7 +37,7 @@ cargoDetector =
   Detector
     { detectorProject = "Rust",
       detectorMarker = manifestFile,
-      detectorRecipe = FromFiles (runExceptT . cargoRecipe)
+      detectorRecipe = FromFiles (runExceptT . cargoDraft)
     }
 
 manifestFile, lockFile, sourceDirectory, programsDirectory, mainSource, librarySource :: FilePath
@@ -66,10 +72,11 @@ fromGit source = case T.breakOn "#" <$> T.stripPrefix "git+" source of
     names kind = maybe False (not . T.null) . T.stripPrefix kind
     isCommitDigit c = isHexDigit c && not (isAsciiUpper c)
 
--- | The tables of a manifest that name the crates it depends on, in the
--- spellings Cargo reads.
-dependencyTables :: [Text]
-dependencyTables = ["dependencies", "dev-dependencies", "build-dependencies", "dev_dependencies", "build_dependencies"]
+-- | The tables of a manifest that name the crates a build of it takes, and
+-- those that name the crates of its tests, in the spellings Cargo reads.
+buildTables, testTables :: [Text]
+buildTables = ["dependencies", "build-dependencies", "build_dependencies"]
+testTables = ["dev-dependencies", "dev_dependencies"]
 
 type Table = Map Text TOMLValue
 
@@ -82,8 +89,8 @@ type Reading m = ExceptT Text m
 -- | The workspace a package's folder lies in, above it.
 newtype Enclosing = Enclosing Text
 
-cargoRecipe :: (Monad m) => Folder m -> Reading m Recipe
-cargoRecipe folder = do
+cargoDraft :: (Monad m) => Folder m -> Reading m (Draft m)
+cargoDraft folder = do
   manifest <- maybe (throwError (T.pack manifestFile <> " is missing")) (ExceptT . pure . tomlFile manifestFile) =<< lift (folderFile folder manifestFile)
   package <- tableAt "package" manifest
   workspace <- tableAt "workspace" manifest
@@ -101,18 +108,26 @@ cargoRecipe folder = do
     (Just declared, _) -> (,) <$> packageName declared <*> packageVersion declared shared
     (Nothing, Just _) -> (,) (folderName folder) <$> maybe (pure absentVersion) (versionOf "[workspace.package]") (shared >>= Map.lookup "version")
     (Nothing, Nothing) -> Left "Cargo.toml has neither a [package] nor a [workspace] table, so it names nothing to build"
-  checkPrograms folder name manifest workspace =<< localPackages folder enclosing manifest workspace
+  packages <- Map.filter (Map.member "package") <$> localPackages folder enclosing manifest workspace
+  built <- lift (builtPackages folder manifest workspace packages)
+  for_ built (checkPrograms folder name manifest workspace packages)
   bytes <- maybe (throwError "Cargo.lock is missing; run cargo generate-lockfile to write it, then run nova-nix init again") pure lockBytes
-  ExceptT (pure (checkLock =<< tomlFile lockFile bytes))
+  locked <- ExceptT (pure (lockedPackages =<< tomlFile lockFile bytes))
+  ExceptT (pure (traverse_ checkCrate locked))
   let pname = storeName "rust-project" name
       storeVersion = storeName absentVersion version
-  pure
-    Recipe
-      { recipeFound = "a Rust project, " <> pname <> " " <> storeVersion,
-        recipeNotes = [],
-        recipeHasProgram = True,
-        recipeExpression = toList (buildRustPackage pname storeVersion)
-      }
+      build = buildRustPackage pname storeVersion
+      recipe inputs notes =
+        Recipe
+          { recipeFound = "a Rust project, " <> pname <> " " <> storeVersion,
+            recipeNotes = notes,
+            recipeHasProgram = True,
+            recipeExpression = toList (build InRecipe inputs)
+          }
+      look crates looks = runExceptT (uncurry recipe <$> neededInputs looks (detectorProject cargoDetector) crates (build InLook))
+  pure $ case lookingCrates manifest workspace packages built locked of
+    [] -> Draft (recipe noInputs []) Nothing
+    crates -> Draft (recipe noInputs (unasked crates "the package set asks them on Windows only, for a project on a drive of the machine")) (Just (look crates))
 
 -- | A file's TOML document.  Cargo reads past a byte order mark, as the
 -- decoder does.
@@ -171,14 +186,22 @@ versionOf table value = case value of
 takesWorkspace :: Table -> Bool
 takesWorkspace table = Map.lookup "workspace" table == Just (TOMLBool True)
 
--- | The crates a manifest names, each with what it says of it.
-dependencies :: Table -> [(Text, Table)]
-dependencies manifest =
-  [ (name, spec)
+-- | The crates a manifest names in these tables, each with what it says of it.
+dependenciesIn :: [Text] -> Table -> [(Text, TOMLValue)]
+dependenciesIn tables manifest =
+  [ named
   | scope <- manifest : [target | TOMLTable target <- Map.elems (subtable "target" manifest)],
-    key <- dependencyTables,
-    (name, TOMLTable spec) <- Map.toList (subtable key scope)
+    key <- tables,
+    named <- Map.toList (subtable key scope)
   ]
+
+-- | Those of all its tables of which it says more than a version.
+dependencies :: Table -> [(Text, Table)]
+dependencies manifest = [(name, spec) | (name, TOMLTable spec) <- dependenciesIn (buildTables <> testTables) manifest]
+
+-- | What a workspace says of the crates that its members take from it.
+sharedDependencies :: Maybe Table -> Table
+sharedDependencies = maybe Map.empty (subtable "dependencies")
 
 -- | Whether a manifest takes anything from its workspace.
 inherits :: Table -> Bool
@@ -274,11 +297,11 @@ matches glob name = case T.uncons glob of
 -- the folder is refused, since the build does not see it.
 localPackages :: (Monad m) => Folder m -> Maybe Enclosing -> Table -> Maybe Table -> Reading m (Map Directory Table)
 localPackages folder enclosing manifest workspace = do
-  members <- traverse member (concat (workspace >>= strings "members"))
+  members <- traverse member (concatMap (\key -> concat (workspace >>= strings key)) ["members", "default-members"])
   overrides <- traverse (dependency [] manifestFile) replacements
   walk Map.empty ([] : concat members <> concat overrides)
   where
-    shared = maybe Map.empty (subtable "dependencies") workspace
+    shared = sharedDependencies workspace
     replacements =
       [(name, spec) | TOMLTable source <- Map.elems (subtable "patch" manifest), (name, TOMLTable spec) <- Map.toList source]
         <> [(name, spec) | (name, TOMLTable spec) <- Map.toList (subtable "replace" manifest)]
@@ -322,27 +345,28 @@ localPackages folder enclosing manifest workspace = do
 -- Programs
 -- ---------------------------------------------------------------------------
 
--- | Refuse a project of which @cargo build@, as the builder runs it, makes
--- no program: it builds a workspace's @default-members@, else the root's
--- package, else every member.
-checkPrograms :: (Monad m) => Folder m -> Text -> Table -> Maybe Table -> Map Directory Table -> Reading m ()
-checkPrograms folder name manifest workspace found = do
-  built <- case workspace >>= strings "default-members" of
-    Just globs -> do
-      expanded <- traverse (maybe (pure Nothing) (lift . expand folder) . resolve []) globs
-      pure (concat <$> sequence expanded)
-    Nothing
-      | Map.member "package" manifest -> pure (Just [[]])
-      | otherwise -> pure (Just (Map.keys packages))
-  -- What a pattern that is not expanded names is not known.
-  for_ built $ \directories -> do
-    programs <- lift (filterM (holdsProgram folder packages) directories)
-    when (null programs) $ do
-      elsewhere <- lift (filterM (holdsProgram folder packages) (Map.keys packages))
-      library <- lift (holdsLibrary folder manifest)
-      throwError (refusal elsewhere library)
+-- | The packages that @cargo build@ builds, as the builder runs it: those of a
+-- workspace's @default-members@, else the root's package, else every member.
+-- They are not known where a pattern is of a kind not expanded here.
+builtPackages :: (Monad m) => Folder m -> Table -> Maybe Table -> Map Directory Table -> m (Maybe [Directory])
+builtPackages folder manifest workspace packages = case workspace >>= strings "default-members" of
+  Just globs -> directoriesOf globs
+  Nothing
+    | Map.member "package" manifest -> pure (Just [[]])
+    | otherwise -> fmap (const (Map.keys packages)) <$> directoriesOf (concat (workspace >>= strings "members"))
   where
-    packages = Map.filter (Map.member "package") found
+    directoriesOf globs = fmap concat . sequence <$> traverse (maybe (pure Nothing) (expand folder) . resolve []) globs
+
+-- | Refuse a project of which @cargo build@ makes no program, by the packages
+-- that it builds.
+checkPrograms :: (Monad m) => Folder m -> Text -> Table -> Maybe Table -> Map Directory Table -> [Directory] -> Reading m ()
+checkPrograms folder name manifest workspace packages built = do
+  programs <- lift (filterM (holdsProgram folder packages) built)
+  when (null programs) $ do
+    elsewhere <- lift (filterM (holdsProgram folder packages) (Map.keys packages))
+    library <- lift (holdsLibrary folder manifest)
+    throwError (refusal elsewhere library)
+  where
     refusal elsewhere library = case elsewhere of
       member : _
         | path <- T.intercalate "/" member,
@@ -386,25 +410,201 @@ holdsLibrary folder manifest
   | otherwise = elem librarySource <$> folderEntries folder sourceDirectory
 
 -- ---------------------------------------------------------------------------
+-- The crates of a build
+-- ---------------------------------------------------------------------------
+
+-- | What a build of a package may take, by its manifest.
+data Manifest = Manifest
+  { manifestFeatures :: !Table,
+    manifestDependencies :: ![Dependency]
+  }
+
+-- | A crate that a package depends on.
+data Dependency = Dependency
+  { -- | What the manifest calls it.
+    dependencyKey :: !Text,
+    dependencyCrate :: !Text,
+    -- | Whether only a feature has the build take it.
+    dependencyOptional :: !Bool,
+    -- | The features that it is taken with.
+    dependencyFeatures :: ![Text],
+    -- | Its directory, where it is a package of the project.
+    dependencyDirectory :: !(Maybe Directory)
+  }
+
+-- | A part of the project that a build may take, by the directory of its package.
+data Part
+  = PackageOf !Directory
+  | FeatureOf !Directory !Text
+  | -- | What the package calls so.
+    DependencyOf !Directory !Text
+  | -- | A feature that is asked of a crate from outside the project.  Which of the
+    -- crates below that one it reaches is not known, so it has its name alone.
+    FeatureOutside !Text
+  deriving (Eq, Ord)
+
+-- | The feature that a package is built with unless its user turns it off.
+defaultFeature :: Text
+defaultFeature = "default"
+
+-- | What a feature has before the name of a dependency that it turns on.
+dependencyPrefix :: Text
+dependencyPrefix = "dep:"
+
+-- | The manifest of the package in a directory, with what its workspace says of
+-- the crates that it takes from it, as far as these of its tables say.
+readManifest :: [Text] -> Table -> Directory -> Table -> Manifest
+readManifest tables shared directory manifest = Manifest (subtable "features" manifest) (map dependency (dependenciesIn tables manifest))
+  where
+    dependency (key, value) =
+      Dependency
+        { dependencyKey = key,
+          dependencyCrate = case Map.lookup "package" said of
+            Just (TOMLStr name) -> name
+            _ -> key,
+          dependencyOptional = Map.lookup "optional" own == Just (TOMLBool True),
+          -- A member can turn the default features on, and not off.
+          dependencyFeatures = [defaultFeature | saysOfDefaults said /= Just (TOMLBool False) || saysOfDefaults own == Just (TOMLBool True)] <> concatMap (concat . strings "features") [own, said],
+          dependencyDirectory = case Map.lookup "path" said of
+            Just (TOMLStr path) -> resolve from path
+            _ -> Nothing
+        }
+      where
+        own = specification value
+        (from, said)
+          | takesWorkspace own = ([], maybe Map.empty specification (Map.lookup key shared))
+          | otherwise = (directory, own)
+    saysOfDefaults = Map.lookup "default-features"
+    specification value = case value of
+      TOMLTable table -> table
+      _ -> Map.empty
+
+-- | The parts that a build takes with a part.
+partsOf :: Map Directory Manifest -> Part -> [Part]
+partsOf manifests part = case part of
+  PackageOf at -> [DependencyOf at (dependencyKey one) | one <- dependenciesOf at, not (dependencyOptional one)]
+  -- An optional dependency is a feature too, of its own name.
+  FeatureOf at name -> concatMap (turnedOn at) (fromMaybe [dependencyPrefix <> name] (strings name . manifestFeatures =<< Map.lookup at manifests))
+  DependencyOf at key -> concat [map PackageOf (maybeToList (dependencyDirectory one)) <> featuresOf one | one <- called at key]
+  FeatureOutside _ -> []
+  where
+    dependenciesOf at = maybe [] manifestDependencies (Map.lookup at manifests)
+    called at key = [one | one <- dependenciesOf at, dependencyKey one == key]
+    turnedOn at value = case T.breakOn "/" value of
+      (name, "") -> [maybe (FeatureOf at name) (DependencyOf at) (T.stripPrefix dependencyPrefix name)]
+      -- With a question mark, only where something else takes the dependency.
+      (name, feature) -> case T.stripSuffix "?" name of
+        Just key -> behind at key feature
+        Nothing -> DependencyOf at name : FeatureOf at name : behind at name feature
+    behind at key feature = [featureOf one (T.drop 1 feature) | one <- called at key]
+
+-- | The features that a crate is taken with.
+featuresOf :: Dependency -> [Part]
+featuresOf one = map (featureOf one) (dependencyFeatures one)
+
+-- | A feature of a crate that a package depends on.
+featureOf :: Dependency -> Text -> Part
+featureOf = maybe FeatureOutside FeatureOf . dependencyDirectory
+
+-- | The tables of a package, besides those of its build, whose features cargo
+-- build turns on too: those of its tests with the first version of cargo's
+-- resolver.  A project has that one where it says so, and where it names no
+-- version and has no package of the 2021 edition or a newer one at its root.
+unitedTables :: Table -> Maybe Table -> [Text]
+unitedTables root workspace
+  | maybe (edition `elem` olderEditions) (== TOMLStr "1") resolver = testTables
+  | otherwise = []
+  where
+    resolver = Map.lookup "resolver" (fromMaybe Map.empty workspace) <|> Map.lookup "resolver" (subtable "package" root)
+    edition = case Map.lookup "edition" (subtable "package" root) of
+      Just (TOMLTable _) -> Map.lookup "edition" (maybe Map.empty (subtable "package") workspace)
+      stated -> stated
+    olderEditions = [Nothing, Just (TOMLStr "2015"), Just (TOMLStr "2018")]
+
+-- | What these lead to, themselves included, by what each leads to.
+reached :: (Ord a) => (a -> [a]) -> [a] -> Set a
+reached next = go Set.empty
+  where
+    go !found queue = case queue of
+      [] -> found
+      one : rest
+        | Set.member one found -> go found rest
+        | otherwise -> go (Set.insert one found) (next one <> rest)
+
+-- | The crates whose build scripts may look for a library or a program, of a
+-- build of the packages in these directories, or of the whole lock where they
+-- are not known.  The lock has each crate that any feature of the project takes,
+-- so what its packages take is by their manifests.  Below them each crate of the
+-- lock counts, as no manifest is there to say less: one too many costs a look,
+-- and changes no recipe.
+lookingCrates :: Table -> Maybe Table -> Map Directory Table -> Maybe [Directory] -> [Table] -> [Crate]
+lookingCrates root workspace packages built locked = filter isLooking (Set.toList (maybe (Set.fromList (map fst crates)) (reached needsOf . rootsOf) built))
+  where
+    shared = sharedDependencies workspace
+    manifests = Map.mapWithKey (readManifest buildTables shared) packages
+    parts = reached (partsOf manifests) (concatMap partsBuilt (concat built))
+    partsBuilt at = [PackageOf at, FeatureOf at defaultFeature] <> concatMap featuresOf (maybe [] (manifestDependencies . readManifest (unitedTables root workspace) shared at) (Map.lookup at packages))
+    -- A package that stands in for a release has the features that are asked of
+    -- the release too, so all that it may take counts.
+    standIns = Set.fromList [name | TOMLTable source <- Map.elems (subtable "patch" root), name <- Map.keys source]
+    namesAt at = [name | Just package <- [Map.lookup at packages], Just (TOMLStr name) <- [Map.lookup "name" (subtable "package" package)]]
+    -- The crates that each package of the project takes, by their names.
+    taken =
+      Map.fromListWith
+        Set.union
+        [ (name, Set.fromList [dependencyCrate one | one <- manifestDependencies manifest, Set.member (DependencyOf at (dependencyKey one)) parts])
+        | (at, manifest) <- Map.toList manifests,
+          Set.member (PackageOf at) parts,
+          name <- namesAt at,
+          Set.notMember name standIns
+        ]
+    crates = [(Crate name version, package) | package <- locked, Just (TOMLStr name) <- [Map.lookup "name" package], Just (TOMLStr version) <- [Map.lookup "version" package]]
+    isOwn = Map.notMember "source"
+    rootsOf directories =
+      let names = Set.fromList (concatMap namesAt directories)
+       in [crate | (crate, package) <- crates, isOwn package, Set.member (crateName crate) names]
+    versions = Map.fromListWith (<>) [(crateName crate, [crate]) | (crate, _) <- crates]
+    needs = Map.fromListWith (<>) [(crate, concatMap (filter (isTaken crate package) . named . T.words) (concat (strings "dependencies" package))) | (crate, package) <- crates]
+    needsOf crate = Map.findWithDefault [] crate needs
+    isTaken crate package needed = case Map.lookup (crateName crate) taken of
+      Just names | isOwn package -> Set.member (crateName needed) names
+      _ -> True
+    -- The version is behind the name where the lock has more than one.
+    named wanted = case wanted of
+      name : version : _ -> [Crate name version]
+      [name] -> Map.findWithDefault [] name versions
+      [] -> []
+    isLooking crate =
+      Set.notMember (crateName crate) finders
+        && (Set.member (crateName crate) linkers || maybe False isAsked (Map.lookup (crateName crate) featureLinkers) || any ((`Set.member` finders) . crateName) (needsOf crate))
+    isAsked feature = isNothing built || Set.member (FeatureOutside feature) parts
+
+-- ---------------------------------------------------------------------------
 -- The lock and the recipe
 -- ---------------------------------------------------------------------------
 
--- | Refuse the crates the build refuses: the package set's importCargoLock
+-- | The packages that a lock has, each as its table.
+lockedPackages :: Table -> Either Text [Table]
+lockedPackages lock = case Map.lookup "package" lock of
+  Nothing -> Right []
+  Just (TOMLArray packages) -> traverse table packages
+  Just _ -> Left malformedLock
+  where
+    table value = case value of
+      TOMLTable package -> Right package
+      _ -> Left malformedLock
+
+malformedLock :: Text
+malformedLock = "Cargo.lock is not one cargo wrote; write it again with cargo generate-lockfile"
+
+-- | Refuse a crate the build refuses: the package set's importCargoLock
 -- takes a package with no source as one of the project's own, and otherwise
 -- takes only one from a git repository, by its commit, or from crates.io, by
 -- its checksum.  The two sets of rules are to stay the same.
-checkLock :: Table -> Either Text ()
-checkLock lock = case Map.lookup "package" lock of
-  Nothing -> Right ()
-  Just (TOMLArray packages) -> traverse_ checkCrate packages
-  Just _ -> malformed
+checkCrate :: Table -> Either Text ()
+checkCrate package = maybe (Right ()) checkSource (Map.lookup "source" package)
   where
-    checkCrate value = case value of
-      TOMLTable package
-        | Just source <- Map.lookup "source" package -> checkSourced package source
-        | otherwise -> Right ()
-      _ -> malformed
-    checkSourced package source = case (Map.lookup "name" package, Map.lookup "version" package, source) of
+    checkSource source = case (Map.lookup "name" package, Map.lookup "version" package, source) of
       (Just (TOMLStr name), Just (TOMLStr version), TOMLStr from)
         | fromGit from -> Right ()
         | from /= cratesIoSource ->
@@ -420,26 +620,33 @@ checkLock lock = case Map.lookup "package" lock of
         | not (Map.member "checksum" package) ->
             Left ("Cargo.lock records no checksum for the crate " <> name <> " " <> version <> "; run cargo update --workspace, which adds it and keeps the locked versions, then run nova-nix init again")
         | otherwise -> Right ()
-      _ -> malformed
-    malformed = Left "Cargo.lock is not one cargo wrote; write it again with cargo generate-lockfile"
+      _ -> Left malformedLock
+
+-- | Where an expression has the project's folder: a recipe lies in it, and a look
+-- has it by the name @project@.
+data Place = InRecipe | InLook
 
 -- | The package set's builder on the project's folder, without what a
 -- build of cargo's own or of nova-nix's leaves at its root, and without the
 -- recipe there, an edit of which is no change of the project.  The root is
 -- known by its Cargo.lock: the filter is given paths with every link
 -- resolved, which a path written in the recipe is not.
-buildRustPackage :: Text -> Text -> NonEmpty Text
-buildRustPackage pname version =
-  callLines
-    "pkgs.rustPlatform.buildRustPackage"
+buildRustPackage :: Text -> Text -> Place -> Inputs -> NonEmpty Text
+buildRustPackage pname version place inputs =
+  callLines "pkgs.rustPlatform.buildRustPackage" $
     [ attribute "pname" (nixString pname),
       attribute "version" (nixString version),
       Attribute [] Nothing "src" $
         callLines
           "builtins.path"
           [ attribute "name" (nixString (pname <> "-source")),
-            attribute "path" "./.",
+            attribute "path" folder,
             attribute "filter" ("path: type: !(baseNameOf path == \".git\" || builtins.elem (baseNameOf path) [ \"target\" \"result\" " <> nixString (T.pack defaultFolder) <> " \"default.nix\" ] && builtins.pathExists (dirOf path + \"/Cargo.lock\"))")
           ],
-      attribute "cargoLock.lockFile" "./Cargo.lock"
+      attribute "cargoLock.lockFile" lock
     ]
+      <> [packageList name (Set.toList packages) | (name, packages) <- [("nativeBuildInputs", inputTools inputs), ("buildInputs", inputLibraries inputs)], not (null packages)]
+  where
+    (folder, lock) = case place of
+      InRecipe -> ("./.", "./Cargo.lock")
+      InLook -> ("project", "project + \"/Cargo.lock\"")

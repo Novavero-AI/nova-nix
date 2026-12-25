@@ -413,6 +413,7 @@ import Test.GetDrvs (testDerivedTargets, testDerivedTargetsIO, testGetDrvs, test
 import Test.Harness (evalChild, evalChildFlag, inTestSession, inTestSessionUnder, purePolicy)
 import Test.Init (testInitIO, testInitPure)
 import Test.InitCMake (testInitCMake)
+import Test.InitCargo (testInitCargo)
 import Test.Key (testKeys)
 import Test.LogonSession (testLogonSession)
 import Test.Optimise (testOptimiseIO, testOptimisePure)
@@ -967,6 +968,7 @@ runSuite = do
           testInitPure,
           testInitIO,
           testInitCMake,
+          testInitCargo,
           testBundleImage,
           testBundlePlan,
           testBundleFolder,

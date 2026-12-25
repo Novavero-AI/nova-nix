@@ -9,6 +9,7 @@ module Nix.Init.Recipe
   ( -- * Build tools
     Detector (..),
     RecipeSource (..),
+    Draft (..),
     Folder (..),
     Above (..),
     Looks (..),
@@ -83,13 +84,22 @@ data Detector = Detector
 
 -- | What the recipes of a build tool are made from.
 data RecipeSource
-  = -- | The project's files, which say all that a recipe needs: the recipe,
-    -- or why none that builds can be written, which says what is missing and
-    -- what to do.
-    FromFiles (forall m. (Monad m) => Folder m -> m (Either Text Recipe))
+  = -- | The project's files, which say what a recipe needs, or that a look has
+    -- to say more: the draft, or why no recipe that builds can be written,
+    -- which says what is missing and what to do.
+    FromFiles (forall m. (Monad m) => Folder m -> m (Either Text (Draft m)))
   | -- | Those files and looks at the project, in which its own build system
     -- says what it needs.
     FromLooks (forall m. (Monad m) => [Definition] -> Folder m -> Looks m -> m (Either Text Recipe))
+
+-- | A recipe as the project's files give it.
+data Draft m = Draft
+  { -- | The recipe where no look is taken, with a note of what is not known then.
+    draftRecipe :: !Recipe,
+    -- | The recipe from looks at the project, where the files do not say all that
+    -- it needs.
+    draftLook :: !(Maybe (Looks m -> m (Either Text Recipe)))
+  }
 
 -- | A variable that a person sets for the build system: @NAME=VALUE@.
 newtype Definition = Definition Text
