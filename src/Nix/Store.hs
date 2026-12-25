@@ -63,6 +63,7 @@ module Nix.Store
     sourceTreePath,
     copyPathInto,
     moveOutput,
+    moveCanonical,
     registrationFor,
     registrationOf,
     materializeEvalSources,
@@ -210,7 +211,7 @@ import qualified Control.Exception as Exception
 import Foreign.C.Error (Errno (..), eXDEV)
 import GHC.IO.Exception (IOException (ioe_errno))
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode, createSymlinkOfKind)
-import System.Posix.Files (FileStatus, deviceID, fileID, fileMode, fileSize, getFdStatus, getSymbolicLinkStatus, groupWriteMode, isDirectory, isRegularFile, otherWriteMode, ownerWriteMode, setFdMode, setFdSize, setFileCreationMask, setFileMode)
+import System.Posix.Files (FileStatus, accessTimeHiRes, deviceID, fileID, fileMode, fileSize, getFdStatus, getSymbolicLinkStatus, groupWriteMode, isDirectory, isRegularFile, modificationTimeHiRes, otherWriteMode, ownerWriteMode, setFdMode, setFdSize, setFileCreationMask, setFileMode, setFileTimesHiRes)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (..), closeFd, defaultFileFlags, openFd)
 import qualified System.Posix.IO.ByteString as PosixBytes
 import System.Posix.Types (Fd)
@@ -357,17 +358,26 @@ fingerprintNarInfo sp narHash narSize refs =
       NarInfo.niCA = Nothing
     }
 
--- | Move a file or directory, by a rename, as upstream's @movePath@
--- does (local-derivation-goal.cc at 2.24.9, unix\/file-system.cc at 2.36.0):
--- a directory its owner may not write, as a canonical one is, is given owner
--- write for the rename, which needs it to change the directory's @..@, and
--- its mode back after.  A rename that fails fails the move, so a tree keeps
--- its inodes and hard links, except across volumes, where the move copies and
--- removes ('copyPathInto', which keeps symlinks as symlinks: a dereferencing
--- copy would make the stored bytes, and the NAR hash a cache signs, depend on
--- where the source was).  On Windows every failure copies.
+-- | Move a file or directory by a rename, as upstream does: a directory its
+-- owner may not write, as a canonical one is, is given owner write for the
+-- rename, which needs it to change the directory's @..@, and its mode back
+-- after.  Its times are put back as well, which upstream does not do, since
+-- some file systems, f2fs among them, set a directory's modification time
+-- when it is renamed into another directory.  A rename that fails fails the
+-- move, so a tree keeps its inodes and hard links, except across volumes,
+-- where the move copies and removes ('copyPathInto', which keeps symlinks as
+-- symlinks: a dereferencing copy would make the stored bytes, and the NAR
+-- hash a cache signs, depend on where the source was).  On Windows every
+-- failure copies.
 moveOutput :: FilePath -> FilePath -> IO ()
 moveOutput = moveClearing removeTree
+
+-- | 'moveOutput' of a tree whose metadata is canonical
+-- ('canonicalizeMetadata'), which it still is where the move leaves it: a
+-- rename keeps each node and its metadata, and a copy, whose nodes are new,
+-- is made canonical.
+moveCanonical :: FilePath -> FilePath -> IO ()
+moveCanonical src dest = moveClearing (\copied -> canonicalizeMetadata dest *> removeTree copied) src dest
 
 -- | 'moveOutput' with what is done about the source where the move had to copy
 -- it: a source in a directory the caller removes anyway is left there, so that
@@ -394,6 +404,7 @@ moveClearing clearSource src dest
           setFileMode src (mode .|. ownerWriteMode)
           rename `onException` setFileMode src mode
           setFileMode dest mode
+          setFileTimesHiRes dest (accessTimeHiRes status) (modificationTimeHiRes status)
         else rename
   where
     rename =

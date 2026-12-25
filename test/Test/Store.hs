@@ -89,7 +89,7 @@ import Nix.Push (computeClosure)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
 import Nix.ReferenceOrder (ReferenceCycle (..))
-import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), LockPlacement (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), UnusedLinks (..), acquirePathLock, addIndirectRoot, addOutLinkRoot, addToStore, argumentRefusal, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockPlacement, lockedPathOf, locksDirName, makeLinkRoots, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, narParseRefusal, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referenceCycleMessage, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, signRegistration, specificStillAliveMessage, stillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unnamedReferrerMessage, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
+import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), LockPlacement (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), UnusedLinks (..), acquirePathLock, addIndirectRoot, addOutLinkRoot, addToStore, argumentRefusal, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockPlacement, lockedPathOf, locksDirName, makeLinkRoots, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, moveCanonical, narParseRefusal, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referenceCycleMessage, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, signRegistration, specificStillAliveMessage, stillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unnamedReferrerMessage, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
 import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), HandoverLayout (..), ListingEdit (..), ListingWay (..), SlotIdentity (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, addContainerListing, addLinkReading, appContainerSid, buildersGrantMessage, capabilitySid, changeContainerListing, configFileDistrust, configNodeRefusals, containerListedAbove, containerListedInside, containerListing, containerListingChanges, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, entryInherited, handoverLayout, inspectConfigEntry, letServiceReadLink, novaNixServiceSid, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, removeContainerListing, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeCapability, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
 import qualified Nix.Store.Access as Access (sidText)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack, volumeCaseHack)
@@ -7128,9 +7128,54 @@ testStoreMetadata = do
               (readOnlyPermissions, tree </> "sub" </> "inner")
             ]
         Dir.removePathForcibly tree
-        pure (foldr andThen Pass results)
+        pure (foldr andThen Pass results),
+      runTestM "a canonical tree moved within its volume is canonical there" $ do
+        tmpBase <- getTemporaryDirectory
+        let parent = tmpBase </> "nova-nix-test-move-parent"
+        createDirectoryIfMissing True parent
+        canonicalAfterMove (parent </> "moved") <* Dir.removePathForcibly parent,
+      -- A rename cannot leave its volume, so this move is a copy.
+      runTestM "a canonical tree moved to another volume is canonical there" $ do
+        crosses <- isOnAnotherVolume sharedMemory
+        if crosses
+          then canonicalAfterMove (sharedMemory </> "nova-nix-test-moved")
+          else Pass <$ putStrLn "  SKIP  this system has no second volume at a known place"
     ]
   where
+    -- A volume of its own on Linux.
+    sharedMemory = "/dev/shm"
+    -- Whether a file cannot be renamed from the temporary directory to the
+    -- directory given, which is there.
+    isOnAnotherVolume directory = do
+      tmpBase <- getTemporaryDirectory
+      there <- doesDirectoryExist directory
+      let probe = "nova-nix-test-volume-probe"
+      BS.writeFile (tmpBase </> probe) ""
+      renamed <- try (Dir.renameFile (tmpBase </> probe) (directory </> probe)) :: IO (Either IOException ())
+      traverse_ (Dir.removePathForcibly . (</> probe)) [tmpBase, directory]
+      pure (there && isLeft renamed)
+    -- A canonical tree made in the temporary directory and moved to the path
+    -- given: whether each node is canonical there, and nothing is left.
+    canonicalAfterMove destination = do
+      tmpBase <- getTemporaryDirectory
+      let tree = tmpBase </> "nova-nix-test-move-canonical"
+      traverse_ Dir.removePathForcibly [tree, destination]
+      createDirectoryIfMissing True tree
+      BS.writeFile (tree </> "data") "data"
+      BS.writeFile (tree </> "run") "#!/bin/sh\n"
+      ExecBit.markExecutable (tree </> "run")
+      canonicalizeMetadata tree
+      moveCanonical tree destination
+      left <- Dir.doesPathExist tree
+      nodes <-
+        traverse
+          (uncurry canonicalAs)
+          [ (executablePermissions, destination),
+            (readOnlyPermissions, destination </> "data"),
+            (executablePermissions, destination </> "run")
+          ]
+      Dir.removePathForcibly destination
+      pure (assertEqual "left where it was" False left `andThen` foldr andThen Pass nodes)
     node kind perms = NodeMetadata kind perms storeModificationTime OwnedByProcess
     genNode =
       NodeMetadata

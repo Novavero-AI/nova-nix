@@ -217,7 +217,7 @@ import Nix.Push (narHashMatches)
 import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome (..), DifferingRebuild (..), EnsureFailure (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), OutputSelection (..), PathEnsured (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted (..), buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noOutputsMessage, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, refusedBuildMessage, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
 import Nix.Realise.Ahead (Attempt (..), fetchAhead, fetchesOf)
 import Nix.ReferenceOrder (ReferenceCycle (..), orderByReferences)
-import Nix.Store (ArchiveEnd (..), AutoOptimise (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), RegistrationTime (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, closeStoreDB, finishNarUnpack, freshCopyPath, isValid, moveOutput, narParseRefusal, newNarUnpackSink, openStoreDB, queryPathInfo, queryReferences, registerPaths, registrationOf, releasePathLock, replaceWithCopy, replaceWithPrivateCopy, rewriteBytes, rewriteStoreHashes, scanReferences, signRegistration, sinkNarStream, tryAcquirePathLock, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
+import Nix.Store (ArchiveEnd (..), AutoOptimise (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), RegistrationTime (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, closeStoreDB, finishNarUnpack, freshCopyPath, isValid, moveCanonical, narParseRefusal, newNarUnpackSink, openStoreDB, queryPathInfo, queryReferences, registerPaths, registrationOf, releasePathLock, replaceWithCopy, replaceWithPrivateCopy, rewriteBytes, rewriteStoreHashes, scanReferences, signRegistration, sinkNarStream, tryAcquirePathLock, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
 import Nix.Store.Access (Sid, checkServiceBinary)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Inputs (newInputClosure)
@@ -1932,7 +1932,7 @@ builderIdsOf identity = case identity of
 -- that path beneath the chroot's root, upstream's @toRealPathChroot@
 -- (@registerOutputs@ in local-derivation-goal.cc at 2.24.9).  The chroot is
 -- in the store's state directory, so the move into the store is a rename
--- ('Nix.Store.moveOutput').  The directory the builder sees is one inside
+-- ('Nix.Store.moveCanonical').  The directory the builder sees is one inside
 -- the build directory, made with it ('sandboxedBuildDir').  An
 -- @--exec-wrapper@ launcher is bound into the chroot as a @sandbox-paths@
 -- entry naming itself.
@@ -3729,7 +3729,7 @@ data ScannedOutput
 -- | An output the builder wrote, after the scan.
 data BuiltOutput = BuiltOutput
   { boOutput :: !DerivationOutput,
-    -- | Where the builder wrote it.
+    -- | Where the builder wrote it, its metadata canonical by now.
     boDir :: !FilePath,
     -- | The hash of its NAR.
     boNarHash :: !Hash.NixHash,
@@ -3849,20 +3849,24 @@ privateCopyRefusal output reason = "cannot replace the output '" <> doName outpu
 -- | Rewrite scratch hashes in an output the builder wrote, then read its NAR
 -- once ('scanReferences'), for the hash and size it is registered or
 -- compared with and its references to the input closure and this
--- derivation's outputs.  The case hack is the store volume's.
+-- derivation's outputs.  The case hack is the store volume's.  The nodes a
+-- rewrite changes have new times, so a rewritten output is made canonical
+-- again, as upstream does.
 --
 -- One scan, not two: the candidates already carry this derivation's own
 -- outputs, and after the rewrite the tree names them by their final
 -- hashes, so a self- or cross-output reference is an ordinary hit.
--- Placing the output ('placeOutput') does not change its NAR, so its hash is
--- the placed tree's: a move and a copy keep every name, target and file's
+-- Placing the output ('moveCanonical') does not change its NAR, so its hash
+-- is the placed tree's: a move and a copy keep every name, target and file's
 -- bytes, and canonical metadata keeps each file's executable mark, the one
 -- thing a NAR holds of a node's metadata.
 scanBuilt :: NAR.CaseHack -> OutputScan -> DerivationOutput -> FilePath -> IO BuiltOutput
 scanBuilt caseHack scan output outDir = do
-  rewriteStoreHashes (osScratchRewrites scan) outDir
+  unless (null rewrites) (rewriteStoreHashes rewrites outDir *> canonicalizeMetadata outDir)
   (narHash, narSize, refs) <- scanReferences caseHack (osCandidates scan) outDir
   pure (BuiltOutput output outDir narHash narSize (dedupStorePaths refs))
+  where
+    rewrites = osScratchRewrites scan
 
 -- | The names of the sibling outputs among an output's references.
 siblingNames :: [DerivationOutput] -> [StorePath] -> Set Text
@@ -3930,7 +3934,7 @@ differingVerdict :: FailedBuilds -> Store -> BuiltOutput -> IO CheckVerdict
 differingVerdict failedBuilds store built =
   OutputDiffers output <$> case failedBuilds of
     RemoveFailed -> pure RebuildDiscarded
-    KeepFailed -> RebuildKept <$ (removeTree kept *> moveOutput (boDir built) kept)
+    KeepFailed -> RebuildKept <$ (removeTree kept *> moveCanonical (boDir built) kept)
   where
     output = doPath (boOutput built)
     kept = checkedOutputPath (stDir store) output
@@ -3969,8 +3973,7 @@ placeOutput store drvPath deriver scanned = case scanned of
     -- store path, so there outDir IS the target and placing it moves
     -- nothing; a Linux sandboxed one's moves out of the chroot here.
     let targetPath = storePathToFilePath (stDir store) (doPath output)
-    moveOutput outDir targetPath
-    canonicalizeMetadata targetPath
+    moveCanonical outDir targetPath
     fixedCheck <- verifyFixedOutput (volumeCaseHack (stCaseSensitivity store)) drvPath output refs targetPath
     case fixedCheck of
       Left err -> do
