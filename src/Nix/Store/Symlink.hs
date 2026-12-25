@@ -40,23 +40,21 @@ import qualified Data.Text as T
 import Nix.Store.Exclusive (symlinkTakenMessage)
 import qualified System.Directory as Dir
 import qualified System.Directory.OsPath as OsDir
-import System.IO.Error (catchIOError, isAlreadyExistsError, isDoesNotExistError)
 import System.OsPath (OsPath, decodeFS, takeDirectory, (</>))
 
 #if defined(mingw32_HOST_OS)
 
-import Control.Exception (bracket)
 import Control.Monad (join)
 import Data.Bits ((.&.), (.|.))
 import Data.Bool (bool)
-import Data.Foldable (traverse_)
 import Data.List (isPrefixOf, isSuffixOf)
 import Data.Word (Word32)
 import GHC.IO.Exception (IOErrorType (InappropriateType), IOException (..))
 import Nix.Store.Access (errorFileNotFound, errorPathNotFound)
-import Nix.Store.Node (Child (..), Node, NodeInfo (..), accessDelete, accessListDirectory, accessReadAttributes, accessReadData, accessSynchronize, closeNode, deleteNode, errorAccessDenied, errorReparseTagInvalid, failNode, isLinkNode, nodeBytes, nodeChildren, nodeInfo, openNodeAs, tryNodeAtAs, tryNodeLinkTarget)
+import Nix.Store.Node (Child (..), Node, NodeInfo (..), accessDelete, accessListDirectory, accessReadAttributes, accessReadData, accessSynchronize, deleteNode, errorAccessDenied, errorReparseTagInvalid, failNode, isLinkNode, nodeBytes, nodeChildren, nodeInfo, tryNodeAtAs, tryNodeLinkTarget)
 import Nix.Store.TreeWalk (attributeDirectory)
 import System.FilePath (splitPath, takeDrive)
+import System.IO.Error (isAlreadyExistsError)
 
 #else
 
@@ -64,6 +62,7 @@ import Control.Monad (unless)
 import qualified Data.ByteString as BS
 import Foreign.C.Error (Errno (..), eACCES, eNOENT, eNOTDIR)
 import GHC.IO.Exception (IOErrorType (InappropriateType), IOException (ioe_errno, ioe_type))
+import System.IO.Error (catchIOError, isAlreadyExistsError, isDoesNotExistError)
 import qualified System.Posix.Files as Posix
 
 #endif
@@ -268,10 +267,11 @@ unlinkIfExists :: OsPath -> IO ()
 #if defined(mingw32_HOST_OS)
 unlinkIfExists path = do
   name <- decodeFS path
-  bracket (openThere name) (traverse_ closeNode) (traverse_ (unlinkNode name))
+  tryNodeAtAs (accessDelete .|. accessReadAttributes) name (unlinkNode name) >>= either (failed name) pure
   where
-    openThere name = (Just <$> openNodeAs (accessDelete .|. accessReadAttributes) name) `catchIOError` \failure ->
-      if isDoesNotExistError failure then pure Nothing else ioError failure
+    failed name failure@(_, code)
+      | code `elem` [errorFileNotFound, errorPathNotFound] = pure ()
+      | otherwise = failNode name failure
 
 -- | Delete a node opened to be deleted and to have its attributes read,
 -- unless it is a directory that is no link: a link to a directory is

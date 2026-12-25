@@ -1,0 +1,1 @@
+- **On Windows a build to a link whose name ends in a dot can run again.** The link was looked for without the dot, so the second `build -o result.` removed a file or a link named `result` beside it, and then failed as `result.` was still there.
