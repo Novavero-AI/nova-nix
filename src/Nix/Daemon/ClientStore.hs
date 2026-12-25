@@ -238,7 +238,7 @@ import Nix.Store (drvReferences, readRecordedDerivations, sourceTreePath)
 import Nix.Store.Access (letServiceReadLink)
 import Nix.Store.CaseSensitive (CaseSensitivity, pathCaseHack, probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
-import Nix.Store.GC (LinkRooting (..), makeLinkRoots, makeOutLinkRoot)
+import Nix.Store.GC (LinkRooting (..), makeFileRoot, makeLinkRoots, makeOutLinkRoot)
 import Nix.Store.Import (SourceAdd, sourceAddInfo, sourceAddPath, withSourceAddNar)
 import Nix.Store.Ops (BuildStop (..), Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), evalWriteContents, madeAnotherPath, nothingToAdd)
 import Nix.Store.Path (StoreDir (..), StorePath (spName), defaultStoreDir, storePathToFilePath, storePathToText, storeTextToFilePath)
@@ -731,6 +731,7 @@ daemonOps config session =
       soCheck = \drv outputs -> buildThrough session [DerivedBuilt drv (someOutputs (NE.map OutputName outputs))] Proto.BuildCheck,
       soAddOutLinkRoot = makeOutLinkRoot (dscFileDir config) (outLinkRooting config session),
       soRootLinks = makeLinkRoots (outLinkRooting config session),
+      soAddFileRoot = makeFileRoot (dscFileDir config) (outLinkRooting config session),
       soEvalWrites = AddedAsMade (MadeOps {moAdd = addEvalWrite session, moHold = holdPath session})
     }
 
@@ -756,9 +757,9 @@ buildStop = \case
   DaemonRefused refusal -> RealisationStopped (errMessage refusal) (fromIntegral (errExitStatus refusal))
   LinkFailed reason -> BuildStop reason ordinaryFailureStatus
 
--- | How an out-link is rooted through the daemon: its path rooted for the
--- connection while the link is made, and the link's absolute spelling
--- recorded as an indirect root.
+-- | How an out-link, or a file, is rooted through the daemon: its path
+-- rooted for the connection while the link is made, and the link's
+-- absolute spelling recorded as an indirect root.
 outLinkRooting :: DaemonStoreConfig -> StoreSession -> LinkRooting
 outLinkRooting config session =
   LinkRooting

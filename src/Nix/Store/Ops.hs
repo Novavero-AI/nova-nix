@@ -71,7 +71,7 @@ import Nix.Builder (BuildConfig (..), BuildStop (..), OutputRefusal (..), Substi
 import Nix.Http (catchSync, exceptionMessage)
 import Nix.Logger (Logger)
 import Nix.Realise (ensureFailureMessage, ordinaryFailureStatus)
-import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addLinkRoots, addOutLinkRoot, addSourceTree, canonicalStoreDir, closeStore, closeStoreDB, dbFileName, isValidPath, materializeEvalSources, metaDirName, openStore, openStoreDBReadOnly, queryReferences, queryValidDerivers, readRecordedDerivations, sourceTreePath, storeTablesExist, upstreamManagedRefusal, writeEvalClosure)
+import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addFileRoot, addLinkRoots, addOutLinkRoot, addSourceTree, canonicalStoreDir, closeStore, closeStoreDB, dbFileName, isValidPath, materializeEvalSources, metaDirName, openStore, openStoreDBReadOnly, queryReferences, queryValidDerivers, readRecordedDerivations, sourceTreePath, storeTablesExist, upstreamManagedRefusal, writeEvalClosure)
 import Nix.Store.Access (checkStateDirectory)
 import Nix.Store.CaseSensitive (probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
@@ -197,6 +197,10 @@ data StoreOps m = StoreOps
     -- store upstream Nix's database also manages nothing is registered and
     -- nothing refused, since its roots are upstream's to keep.
     soRootLinks :: !([FilePath] -> m (Either Text ())),
+    -- | Keep a store path by an empty file in a directory, named after the
+    -- path and registered as a root ('Nix.Store.GC.makeFileRoot'), which
+    -- needs no right to make links on Windows, or say why it was refused.
+    soAddFileRoot :: !(FilePath -> StorePath -> m (Either Text ())),
     -- | How the trees an evaluation writes reach this store.
     soEvalWrites :: !(EvalWrites m)
   }
@@ -341,11 +345,13 @@ withLocalStore logger config action = withOpenedOnFirstUse opening closeStore (a
                   True -> Right ()
                   False -> Left (BuildStop reason ordinaryFailureStatus),
           soCheck = \drvPath outputs -> building (\store -> checkStored config store drvPath outputs),
-          soAddOutLinkRoot = \link path -> upstreamManagedRefusal RootsUpstreamPaths dir >>= maybe (useStore >>= \store -> addOutLinkRoot store link path) (pure . Left),
+          soAddOutLinkRoot = \link path -> rooting (\store -> addOutLinkRoot store link path),
           soRootLinks = rootLinks,
+          soAddFileRoot = \directory path -> rooting (\store -> addFileRoot store directory path),
           soEvalWrites = WrittenInDirectory
         }
       where
+        rooting run = upstreamManagedRefusal RootsUpstreamPaths dir >>= maybe (useStore >>= run) (pure . Left)
         -- Opening the store fails by the disk, by SQLite, or by a row that
         -- does not decode, each with an exception type of its own.
         rootLinks links

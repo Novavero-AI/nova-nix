@@ -1410,7 +1410,19 @@ memoryTests narHash =
               `andThen` assertEqual "rooted" (Right ()) rooted
               `andThen` assertEqual "recorded" (map BS8.pack files) (heldIndirectRoots state)
               `andThen` assertEqual "warned" [True | onWindows] (map ("deletes what 3 links lead to" `BS.isInfixOf`) warnings)
-              `andThen` assertEqual "cannot ask" (Left (refusedAt (dscAddress config))) unasked
+              `andThen` assertEqual "cannot ask" (Left (refusedAt (dscAddress config))) unasked,
+      runTestM "a file that keeps a path is made by the client and recorded by the daemon" $
+        withScratch "nn-store-file-root" $ \root -> do
+          let directory = root </> "kept"
+          daemon <- newFakeDaemon narHash contentPath [(fooPath, Set.empty)]
+          made <- withDaemonStore (storeConfig (StoreDir (root </> "store"))) (fakeConnector daemon) $ \ops -> soAddFileRoot ops directory fooPath
+          files <- Dir.listDirectory directory
+          state <- readIORef (fakeHeld daemon)
+          pure $
+            assertEqual "made" (Right ()) made
+              `andThen` assertEqual "named after the path" [T.unpack (storePathBasename fooPath)] files
+              `andThen` assertEqual "rooted for the connection first" [TempRooted fooPath] (heldCalls state)
+              `andThen` assertEqual "recorded" [BS8.pack (directory </> T.unpack (storePathBasename fooPath))] (heldIndirectRoots state)
     ]
   where
     fst3 (path, _, _) = path

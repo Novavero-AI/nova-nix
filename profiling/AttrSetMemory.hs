@@ -126,6 +126,7 @@ inSession action = withEvalSession settings (const action)
           soCheck = \_ _ -> pure (Left (BuildStop refusal 1)),
           soAddOutLinkRoot = \_ _ -> pure (Left refusal),
           soRootLinks = \_ -> pure (Left refusal),
+          soAddFileRoot = \_ _ -> pure (Left refusal),
           soEvalWrites = WrittenInDirectory
         }
     refusal :: Text

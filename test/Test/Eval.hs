@@ -14476,6 +14476,7 @@ fakeStore writes holds stop = do
             soCheck = \_ _ -> pure (Right ()),
             soAddOutLinkRoot = \link _ -> pure (Right link),
             soRootLinks = \_ -> pure (Right ()),
+            soAddFileRoot = \_ _ -> pure (Right ()),
             soEvalWrites = case writes of
               FakeWrittenInDirectory -> WrittenInDirectory
               FakeAddedAsMade -> AddedAsMade (MadeOps {moAdd = takeWrite, moHold = \path -> Right () <$ record (FakeHeld path)})
