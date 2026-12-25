@@ -1,0 +1,60 @@
+# Upgrade nova-nix
+
+`nova-nix upgrade` puts another release of nova-nix in the place of the one
+you run. It works on what the installer installed for you alone, as the
+[Get started](../get-started/windows.md) pages do. The store, your profiles
+and `nix.conf` stay as they are.
+
+## Go to the newest release
+
+`--dry-run` says what an upgrade would change, and changes nothing:
+
+```sh
+nova-nix upgrade --dry-run
+nova-nix upgrade
+```
+
+A nova-nix that is running does not stop the upgrade. A build that is running
+may fail, since it starts the helpers of the other release. Start it again.
+
+Files of your own in nova-nix's folder, which is
+`%LOCALAPPDATA%\Programs\nova-nix` on Windows and `~/.nova-nix` elsewhere, go
+with the old release, as they do with the installer.
+
+## Go to another release
+
+Name one of the [releases](https://github.com/Novavero-AI/nova-nix/releases).
+It can be an older one:
+
+```sh
+nova-nix upgrade 0.22.0.0
+```
+
+0.22.0.0 and the releases before it have no `upgrade` command. To come back
+from one of them, run the installer again.
+
+## When an upgrade stops
+
+An upgrade that is refused leaves nova-nix as it was. On Windows it is refused
+where a program has one of nova-nix's files open, or a terminal is in one of
+its folders other than `bin`. The message names the file or folder. Close the
+program or the terminal, and run the command again.
+
+If the machine goes off or the terminal is closed during an upgrade, run
+`nova-nix upgrade` again. It puts a whole release in, even one of the version
+that is installed. If `nova-nix` no longer runs, run the installer.
+
+## The old release on Windows
+
+Windows does not delete a program that is running, so the old `nova-nix.exe`
+stays in the folder `previous` of nova-nix's folder after an upgrade. The next
+upgrade removes it. You can delete `previous` yourself before that.
+
+## Other installs
+
+- For every user of a machine: run the installer again with `-Daemon` on
+  Windows or `--daemon` on Linux and macOS, as
+  [its guide](https://github.com/Novavero-AI/install-nova-nix/blob/main/docs/guides/multi-user.md)
+  says.
+- From an archive: unpack the new one, as [Install by hand](install-by-hand.md)
+  says.

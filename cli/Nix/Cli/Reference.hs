@@ -126,6 +126,7 @@ data CommandName
   | PcRollbackCommand
   | PcHistoryCommand
   | PcRemoveCommand
+  | UpgradeCommand
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 -- | What the reference says about a command, or about the global form.
@@ -225,6 +226,7 @@ commandWords name = case name of
   PcRollbackCommand -> ["pc", "rollback"]
   PcHistoryCommand -> ["pc", "history"]
   PcRemoveCommand -> ["pc", "remove"]
+  UpgradeCommand -> ["upgrade"]
 
 -- | A command as it is invoked, @nova-nix store gc@.
 commandInvocation :: CommandName -> Text
@@ -256,7 +258,7 @@ globalForm =
   CommandEntry
     { commandForms = Form "COMMAND [FLAG...]" "Run one command, with the flags it takes" :| [],
       commandDescription =
-        "nova-nix writes the `default.nix` of a project, evaluates Nix expressions, writes the derivations they hold to the store, builds derivations, makes folders of Windows programs that run without a store, starts shells with a derivation's build environment, reports what a derivation's closure relies on, prints derivations as JSON, pushes store paths to a binary cache, keeps profiles of packages, sets up a Windows user's own settings, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's." :| [],
+        "nova-nix writes the `default.nix` of a project, evaluates Nix expressions, writes the derivations they hold to the store, builds derivations, makes folders of Windows programs that run without a store, starts shells with a derivation's build environment, reports what a derivation's closure relies on, prints derivations as JSON, pushes store paths to a binary cache, keeps profiles of packages, sets up a Windows user's own settings, upgrades itself, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's." :| [],
       commandExamples =
         Example "Print the release this binary was built from." ("--version" :| []) []
           :| [Example "Print the commands, flags and settings." ("--help" :| []) []]
@@ -840,6 +842,24 @@ command name = case name of
           Example "Give back everything." ("pc" :| ["remove"]) []
             :| [Example "Give back what was changed by hand since, too." ("pc" :| ["remove", "--force"]) []]
       }
+  UpgradeCommand ->
+    CommandEntry
+      { commandForms =
+          Form "" "Put the newest release of nova-nix in the place of the one that runs"
+            :| [Form "VERSION" "Put another release in its place, an older one too"],
+        commandDescription =
+          "Downloads the release from GitHub, checks it against the hash in the release's `SHA256SUMS`, starts it once, and then puts it in the place of the one that is installed. The store, the profiles and `nix.conf` stay as they are."
+            :| [ "It works on the install that nova-nix runs from, where the installer put that for one user: `%LOCALAPPDATA%\\Programs\\nova-nix` on Windows and `~/.nova-nix` elsewhere. An install for every user of a machine is upgraded by the installer, and any other the way it was installed, so both are refused.",
+                 "The exchange is made whole or not at all: where Windows refuses to move a file or a folder because a program has it open, what was moved goes back. If the machine goes off or the terminal is closed meanwhile, the next upgrade puts a whole release in, the same version too. Files of your own in the install's folder go with the old release, as they do with the installer.",
+                 "A nova-nix that runs meanwhile, or a terminal in the install's `bin`, does not stop the upgrade. A build that is running may fail, since it starts the other release's helpers, and can be started again. A second upgrade at the same time is refused.",
+                 "With `--dry-run` it finds the release, says what it would change, and downloads no archive."
+               ],
+        commandExamples =
+          Example "Upgrade to the newest release." ("upgrade" :| []) []
+            :| [ Example "Say what that would change, without changing anything." ("upgrade" :| ["--dry-run"]) [],
+                 Example "Go to a release by its version." ("upgrade" :| ["0.22.0.0"]) []
+               ]
+      }
 
 -- | Which file of settings a command reads, as their descriptions say.
 pcFileRule :: Text
@@ -1190,7 +1210,7 @@ flag name = case name of
   OlderThanFlag ->
     long "older-than" (Just "AGE") "Delete only the generations older than `AGE`, `N` days written `Nd`, keeping the newest of them" (CommandFlag (ProfileWipeHistoryCommand :| []))
   DryRunFlag ->
-    long "dry-run" Nothing "Say what the command would change, and change nothing: for `store add`, print the store path it would add" (CommandFlag (StoreAddCommand :| [ProfileRollbackCommand, ProfileWipeHistoryCommand, DaemonInstallCommand, DaemonUninstallCommand]))
+    long "dry-run" Nothing "Say what the command would change, and change nothing: for `store add`, print the store path it would add" (CommandFlag (StoreAddCommand :| [ProfileRollbackCommand, ProfileWipeHistoryCommand, DaemonInstallCommand, DaemonUninstallCommand, UpgradeCommand]))
   RecursiveFlag ->
     short 'r' "recursive" Nothing "Print every derivation in the derivation's closure too: through its input derivations and through the references of its input sources" derivationShowOnly
   JsonFlag ->

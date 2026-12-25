@@ -266,6 +266,10 @@ data Command
     CmdInit !InitArgs
   | -- | @pc@: a command on the signed-in user's own settings.
     CmdPc !PcCommand
+  | -- | @upgrade@: exchange the install that nova-nix runs from for another
+    -- release, the one named, as the command line spells it, or the newest.
+    -- With @--dry-run@ it says what it would change.
+    CmdUpgrade !(Maybe String) !Changes
   | -- | No command given.  Usage on stderr, non-zero: a bare invocation
     -- is a usage error, and a caller testing the exit status must see one.
     CmdUsage
@@ -338,6 +342,7 @@ storeFlagOf (CmdDaemonUninstall {}) = ValueFlag
 storeFlagOf CmdDaemonGrantDevices = ValueFlag
 storeFlagOf (CmdInit {}) = ValueFlag
 storeFlagOf (CmdPc {}) = ValueFlag
+storeFlagOf (CmdUpgrade {}) = ValueFlag
 storeFlagOf CmdUsage = ValueFlag
 storeFlagOf CmdHelp = ValueFlag
 storeFlagOf CmdVersion = ValueFlag
@@ -883,7 +888,8 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
         ("key", goKey),
         ("daemon", goDaemonWord),
         ("init", \opts -> goInit opts (InitArgs KeepExisting Nothing [] Nothing)),
-        ("pc", goPc)
+        ("pc", goPc),
+        ("upgrade", \opts -> goUpgrade opts Nothing MakeChanges)
       ]
     -- Sub-parser for eval: handles --strict and --expr interleaved with the file arg.
     goEval opts [] = Right opts {optCommand = CmdEval instantiatedByDefault}
@@ -1123,6 +1129,14 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goInit opts initArgs (arg : rest) = case iaFolder initArgs of
       Nothing -> goInit opts initArgs {iaFolder = Just arg} rest
       Just _ -> Left ("init: unexpected argument '" ++ arg ++ "'")
+    -- The version is not read here, so that a wrong one is refused by the
+    -- command with its own message.
+    goUpgrade opts named changes [] = Right opts {optCommand = CmdUpgrade named changes}
+    goUpgrade opts _ _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goUpgrade opts named _ ("--dry-run" : rest) = goUpgrade opts named DryRun rest
+    goUpgrade _ _ _ (arg@('-' : _) : _) = Left ("unknown upgrade flag: " ++ arg)
+    goUpgrade opts Nothing changes (arg : rest) = goUpgrade opts (Just arg) changes rest
+    goUpgrade _ (Just _) _ (arg : _) = Left ("upgrade: unexpected argument '" ++ arg ++ "'")
     goPc _ [] = Left ("pc: expected a subcommand (" ++ pcVerbs ++ ")")
     goPc opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goPc opts ("plan" : rest) = goPcPlan opts Nothing rest

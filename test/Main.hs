@@ -512,6 +512,7 @@ import Test.Timeout (testTransferTimeouts, testTransferTimeoutsIO)
 import Test.TreeRemoval (testTreeRemovalIO, treeRaceChild, treeRaceChildFlag)
 import Test.TreeWalk (testTreeWalkPure)
 import Test.Trust (testTrust, testTrustFetch, testTrustScanIO)
+import Test.Upgrade (testUpgrade, testUpgradeIO)
 import Test.WindowsSandbox
   ( testWindowsSandboxIO,
     windowsSandboxAccounts,
@@ -982,6 +983,8 @@ runSuite = do
           testPcRun,
           testPcCommands,
           testPcWindowsIO,
+          testUpgrade,
+          testUpgradeIO,
           testEvalOutputCLI,
           testSourceLineEndingsCLI,
           testCliReference,
