@@ -16,7 +16,7 @@
 -- here is the collector's whole work.  A set's bytes in GHC's heap are
 -- the copying collector's live bytes: the non-moving collector reports
 -- for its heap the estimate its previous mark left (genLiveUncopiedWords,
--- rts/sm/Storage.c at GHC 9.14.1), so under it they are not measured.
+-- rts/sm/Storage.c at GHC 9.14.2), so under it they are not measured.
 --
 -- A C set is built through "Nix.Eval.CAttrSet" as the evaluator builds a
 -- set literal's, with room for its entries and no more.  The evaluator's
@@ -188,7 +188,7 @@ measure representation sizes construct count = do
 -- | A major collection, and the statistics after it.  While the
 -- non-moving collector's concurrent mark runs, GHC downgrades a forced
 -- major collection to a minor one (GarbageCollect, rts/sm/GC.c at
--- 9.14.1), and nothing in base waits for that mark, so the collection is
+-- 9.14.2), and nothing in base waits for that mark, so the collection is
 -- repeated until one is major.  It is a non-concurrent one, as every
 -- 'performBlockingMajorGC' is, so no mark runs once it returns and every
 -- later one is major too.

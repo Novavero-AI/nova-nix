@@ -6,7 +6,7 @@
  * -rtsopts=ignore, so +RTS on its command line is an argument like any
  * other, and its runtime reads its options from GHCRTS alone.  A hook the
  * executable defines replaces the runtime's, as GHC's User's Guide says
- * (Hooks to change RTS behaviour, runtime_control.rst at 9.14.1).  This
+ * (Hooks to change RTS behaviour, runtime_control.rst at 9.14.2).  This
  * says what the runtime's hook says (rts/hooks/OutOfHeap.c), with advice
  * nova-nix's runtime takes.
  */

@@ -599,7 +599,7 @@ posixReplace program arguments variables = do
 
 -- | Mark every descriptor from 3 up close-on-exec, so that none the
 -- process holds reaches the shell: base opens a file without the flag
--- (@openFile@ at GHC 9.14.1), and so does unix's @openFd@ unless asked
+-- (@openFile@ at GHC 9.14.2), and so does unix's @openFd@ unless asked
 -- for it.  The descriptors are those the process's descriptor directory
 -- lists, @\/proc\/self\/fd@ on Linux and @\/dev\/fd@ on macOS, or where
 -- neither can be read, every number below the soft limit on open files,
