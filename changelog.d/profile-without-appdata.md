@@ -1,2 +1,0 @@
-- **A command no longer crashes on Windows where the profile folder has no `AppData\Roaming` in it.** Windows does not name the folder of the user's `nix.conf` when it is not there, and every command stopped at that. nova-nix now has Windows name it without a look at whether it is there, and a folder that is not there holds no `nix.conf`, as on Unix.
-- **Library API:** `Nix.Profile.Generation` has `configHomeFolder`.
