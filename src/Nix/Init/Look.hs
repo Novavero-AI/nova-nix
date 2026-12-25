@@ -25,7 +25,7 @@ lookExpression file kind arguments =
     toList (callLines "if builtins.pathExists look then import look" arguments)
       <> ["else", "  { refusal = " <> nixString older <> "; }"]
   where
-    older = "this commit of nova-pkgs is older than nova-nix init needs for a " <> kind <> " project; name a newer one with --nova-pkgs, or leave the flag out for the newest"
+    older = "this commit of nova-pkgs cannot look at a " <> kind <> " project; name a newer one with --nova-pkgs, or leave the flag out for the newest"
 
 -- | What a look answers.
 data Answer a

@@ -238,6 +238,7 @@ library
     Nix.Init.CMake.Facts
     Nix.Init.CMake.Package
     Nix.Init.Cargo
+    Nix.Init.Cargo.Look
     Nix.Init.GitRefs
     Nix.Init.Library
     Nix.Init.Look
@@ -677,6 +678,7 @@ test-suite nova-nix-test
     Test.Harness
     Test.Init
     Test.InitCMake
+    Test.InitCargo
     Test.Key
     Test.LogonSession
     Test.Optimise
