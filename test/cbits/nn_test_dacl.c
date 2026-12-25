@@ -113,15 +113,14 @@ unsigned long nn_test_owner_read(const wchar_t *path, wchar_t **sid) {
   return error;
 }
 
-/* Open the file at path for reading with no sharing, so that another open
- * of it for its data fails with ERROR_SHARING_VIOLATION until the handle is
- * released.  Writes the handle to *handle.  Returns 0 or the Win32 error
- * code. */
-unsigned long nn_test_hold_open(const wchar_t *path, void **handle) {
+/* Open the file at path for the access given, sharing it as given, and write
+ * the handle to *handle.  Returns 0 or the Win32 error code. */
+static unsigned long hold(const wchar_t *path, DWORD access, DWORD share,
+                          void **handle) {
   HANDLE opened;
 
   *handle = NULL;
-  opened = CreateFileW(path, GENERIC_READ, 0, NULL, OPEN_EXISTING,
+  opened = CreateFileW(path, access, share, NULL, OPEN_EXISTING,
                        FILE_ATTRIBUTE_NORMAL, NULL);
   if (opened == INVALID_HANDLE_VALUE) {
     return GetLastError();
@@ -130,7 +129,25 @@ unsigned long nn_test_hold_open(const wchar_t *path, void **handle) {
   return ERROR_SUCCESS;
 }
 
-/* Release a handle nn_test_hold_open opened. */
+/* Open the file at path for reading with no sharing, so that another open
+ * of it for its data fails with ERROR_SHARING_VIOLATION until the handle is
+ * released.  Writes the handle to *handle.  Returns 0 or the Win32 error
+ * code. */
+unsigned long nn_test_hold_open(const wchar_t *path, void **handle) {
+  return hold(path, GENERIC_READ, 0, handle);
+}
+
+/* Open the file at path for the right to delete it, which a rename needs
+ * too, sharing all access, so that another open of it fails with
+ * ERROR_SHARING_VIOLATION until the handle is released only where that open
+ * does not share delete access.  Writes the handle to *handle.  Returns 0 or
+ * the Win32 error code. */
+unsigned long nn_test_hold_to_delete(const wchar_t *path, void **handle) {
+  return hold(path, DELETE,
+              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, handle);
+}
+
+/* Release a handle nn_test_hold_open or nn_test_hold_to_delete opened. */
 void nn_test_release_open(void *handle) {
   CloseHandle(handle);
 }

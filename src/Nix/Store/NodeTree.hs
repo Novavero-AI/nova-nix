@@ -53,15 +53,16 @@ module Nix.Store.NodeTree
     removeNodeTree,
     removeNodeTreeCounting,
     moveNodeTree,
+    moveNodeTreeIf,
     stripNodeExtras,
     writeNodeFile,
-    replaceNodeFile,
+    withStagedNodeFile,
     rewriteNodeTree,
     rewriteNodeFile,
   )
 where
 
-import Control.Exception (IOException, bracket, bracket_, onException, throwIO, try)
+import Control.Exception (IOException, bracket, bracket_, mask, onException, throwIO, try)
 import Control.Monad (join, unless, void, when)
 import Data.Bits ((.&.), (.|.))
 import Data.ByteString (ByteString)
@@ -284,10 +285,10 @@ ownedNodeTree root = do
       | isPermissionError failure -> pure False
       | otherwise -> throwIO failure
 
--- | Whether the path holds a regular file of exactly the bytes given, that
--- the service can take as its own ('foreignToService'), opened as itself,
--- so that a link at the path is no file.  Where the file is another size
--- its bytes are not read.
+-- | Whether the path holds a regular file of exactly the bytes given, not
+-- marked executable ('execStreamName'), that the service can take as its own
+-- ('foreignToService'), opened as itself, so that a link at the path is no
+-- file.  Where the file is another size its bytes are not read.
 keepsNodeFile :: FilePath -> ByteString -> IO Bool
 keepsNodeFile path bytes = do
   judge <- ownedNodeJudge
@@ -298,7 +299,9 @@ keepsNodeFile path bytes = do
             size <- nodeSize heldAt node
             if notOurs || size /= fromIntegral (BS.length bytes)
               then pure (Just False)
-              else Just . (== bytes) <$> nodeBytes heldAt node
+              else do
+                executable <- nodeHasStream heldAt node execStreamName
+                if executable then pure (Just False) else Just . (== bytes) <$> nodeBytes heldAt node
   found <- try (walkNodeTree NodeFirst (ownedAccess .|. accessReadData .|. accessSynchronize) check path)
   case found of
     Right verdict -> pure (verdict == Just True)
@@ -512,10 +515,17 @@ removeNodeTreeCounting root = do
 -- root whose list grants the caller nothing is moved through its
 -- directory's right to delete what it holds ('withNodeToMove').
 moveNodeTree :: FilePath -> FilePath -> FilePath -> IO ()
-moveNodeTree path directory name =
+moveNodeTree = moveNodeTreeIf (pure True)
+
+-- | 'moveNodeTree' where the check given holds, which runs just before the
+-- rename, while the root is held open to be renamed through its handle.
+-- Where it does not hold the tree stays where it is.
+moveNodeTreeIf :: IO Bool -> FilePath -> FilePath -> FilePath -> IO ()
+moveNodeTreeIf check path directory name =
   withNodeToMove path $ \node ->
-    withNodeAtAs accessReadAttributes directory $ \parent ->
-      renameNode path node parent name
+    withNodeAtAs accessReadAttributes directory $ \parent -> do
+      moves <- check
+      when moves (renameNode path node parent name)
 
 -- | Take from an open node what a store node is without: every extended
 -- attribute, and every named stream of data but, on a regular file, the
@@ -550,42 +560,52 @@ writeNodeFile path bytes = withNodeAtAs accessReadAttributes directory $ \node -
   where
     directory = takeDirectory path
 
--- | Make the file at the path hold the bytes given, replacing whatever is
--- at that name: they are written to a file made new, under a name made for
--- it in the same directory, which nothing may be at already, and the file
--- is then renamed to the name, in one operation, over a file there.  A
--- directory at the name is not replaced and fails the rename, so the
--- caller clears it first.  The directory is opened as itself and must be a
--- directory that is no link.  The new file takes the access its directory
--- passes down.  A failure after the file was made removes it.
-replaceNodeFile :: FilePath -> ByteString -> IO ()
-replaceNodeFile path bytes = withNodeAtAs accessReadAttributes directory $ \parent -> do
+-- | Write the bytes given to a file made new for the path, under a private
+-- name in the path's directory, and run an action with the file's path, the
+-- file, which is held open to be renamed ('Nix.Store.Node.renameNewNode',
+-- 'Nix.Store.Node.tryReplaceNode'), and the directory.  Whatever has the
+-- private name once the action has ended, or once the bytes could not be
+-- written, is given to the first argument to remove, so a file the action has
+-- renamed stays.  It is removed by the private name and not through its
+-- handle, which after the rename is a handle of the file at the path.  Only
+-- the action and the writing run with asynchronous exceptions as the caller
+-- has them, as in 'bracket', so one leaves no file behind.
+--
+-- While the file is held open to be renamed, no process can open it without
+-- sharing delete access, so none can refuse the rename that way.  The handle
+-- is closed as soon as the action has ended, since until then a reader that
+-- does not share delete access cannot open the renamed file.  The bytes are
+-- written through a handle of their own, closed before the action, because
+-- the system sets a file's time once more when a handle that wrote to it is
+-- closed.
+--
+-- The directory is opened as itself and must be a directory that is no link.
+-- The file takes the access its directory passes down.  A failure to make or
+-- to write the file names the path it is for.
+withStagedNodeFile :: (FilePath -> IO ()) -> FilePath -> ByteString -> (FilePath -> Node -> Node -> IO ()) -> IO ()
+withStagedNodeFile remove path bytes use = withNodeAtAs accessReadAttributes directory $ \parent -> do
   info <- nodeInfo directory parent
   case kindOfAttributes (niAttributes info) of
     TreeDirectory -> stageIn parent
     _ -> ioError (userError (directory <> " is a link or not a directory, and a file is not written into it"))
   where
     directory = takeDirectory path
-    name = takeFileName path
     stageIn parent = do
       number <- randomIO :: IO Word64
-      let staged = stagedPrefix <> showHex number ""
-          stagedPath = directory </> staged
-          place file =
-            (writeNodeBytes stagedPath file bytes *> renameNode stagedPath file parent name)
-              `onException` discard stagedPath file
-      made <- withCreatedNode parent staged nullPtr (accessWriteData .|. accessSynchronize .|. accessDelete) place
+      let name = stagedPrefix <> showHex number ""
+          staged = directory </> name
+      made <- mask $ \restore -> do
+        ended <- withCreatedNode parent name nullPtr (accessDelete .|. accessSynchronize) (\file -> restore (write file *> use staged file parent)) `onException` remove staged
+        ended <$ for_ ended (\() -> remove staged)
       case made of
         Right () -> pure ()
         Left failure@(_, code)
           | code == errorAlreadyExists -> stageIn parent
-          | otherwise -> failNode stagedPath failure
-    -- The failure that is raised is the write's or the rename's, not the
-    -- removal of what it leaves.
-    discard stagedPath file = void (try (deleteNode stagedPath file) :: IO (Either IOException ()))
+          | otherwise -> failNode path failure
+    write file = withReopenedNode path file (accessWriteData .|. accessSynchronize) (\writer -> writeNodeBytes path writer bytes)
 
--- | The start of the name a file 'replaceNodeFile' writes is given until it
--- is renamed.
+-- | The start of the name a file 'withStagedNodeFile' writes has until it is
+-- renamed.
 stagedPrefix :: FilePath
 stagedPrefix = "tmp-"
 

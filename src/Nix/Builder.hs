@@ -225,6 +225,7 @@ import Nix.Store.Metadata (OutputOwner (..), canonicalizeOutput, isPlainFile, ow
 import Nix.Store.Optimise (notYetValid, optimiseAdded)
 import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spHash, spName), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathPrefix, storePathToFilePath, storePathToText, unStoreDir)
 import Nix.Store.Refusal (StoreRefusal (..))
+import Nix.Store.SharedRead (readStoreFile)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
 import Nix.Store.Tree (clearTree, openKeptTree, removeTree, writeNewFile)
 import Nix.Substituter (CacheConfig (ccUrl), CacheMemo (memoPlanned), OpeningScope (..), PathLocking (..), SubstResult (..), Substitute, fetchSubstituteWith, goneWarning, narStreamFailure, queryMassQueryWith, queryNextOfferWith, queryReferencesWith, runQueries, substituteCache, substitutePath, substituteSizes, withXzAttempt)
@@ -4349,7 +4350,7 @@ realiseSettings config = RealiseSettings {rsFallback = bcFallback config, rsSubs
 readDrvFromStore :: BuildConfig -> StorePath -> IO (Either Text Derivation)
 readDrvFromStore config sp = do
   let drvFilePath = storePathToFilePath (bcStoreDir config) sp
-  content <- try (BS.readFile drvFilePath)
+  content <- try (readStoreFile drvFilePath)
   pure $ case content of
     Left (_ :: IOException) -> Left ("cannot read .drv file: " <> T.pack drvFilePath)
     Right bytes -> readStoredDerivation (bcExperimentalFeatures config) sp bytes

@@ -44,37 +44,39 @@ module Nix.Store.Tree
   )
 where
 
-import Control.Exception (IOException, catch, displayException, throwIO)
+import Control.Exception (IOException, bracket, catch, displayException, throwIO, try)
 import Control.Monad (unless, void)
 import Data.ByteString (ByteString)
+import Data.Either (fromLeft)
+import Data.List.NonEmpty (NonEmpty (..), nonEmpty)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Logger (Level (..), Logger, ansiNormal, ansiRed, logTextAt, logWarning)
+import Nix.Store.Metadata (canonicalizeMetadata)
 import Nix.Store.TreeWalk (isHeldOpenError)
 import qualified System.Directory as Dir
-import System.FilePath (takeFileName, (</>))
-import System.IO.Error (ioeGetErrorString, isUserError)
+import System.FilePath (takeDirectory, takeFileName, (</>))
+import System.IO.Error (ioeGetErrorString, ioeSetFileName, isDoesNotExistError, isUserError, modifyIOError)
 
 #if defined(mingw32_HOST_OS)
 
-import Control.Exception (SomeAsyncException (..), SomeException, fromException, try)
+import Control.Exception (SomeAsyncException (..), SomeException, fromException)
 import Data.Bits ((.|.))
 import Data.Foldable (traverse_)
 import qualified Data.Text.Encoding as TE
 import Nix.Logger (logError)
-import Nix.Store.Access (ValidNode (..), daclProtected, withValidPathDescriptors)
+import Nix.Store.Access (NamePrefix (..), ValidNode (..), createPrivateDirectory, daclProtected, withValidPathDescriptors)
 import Nix.Store.DB (metaDirName)
-import Nix.Store.Node (accessReadAttributes, accessReadControl, accessWriteDac, accessWriteOwner, nodeSecurity, setNodeSecurity)
-import Nix.Store.NodeTree (Held (..), Refused (..), keepsNodeFile, moveNodeTree, nodeThere, ownedNodeTree, removeNodeTree, removeNodeTreeCounting, replaceNodeFile, walkNodeTreeFrom, writeNodeFile)
+import Nix.Store.Node (accessReadAttributes, accessReadControl, accessWriteDac, accessWriteOwner, failNode, nodeSecurity, renameNewNode, setNodeSecurity, tryReplaceNode)
+import Nix.Store.NodeTree (Held (..), Refused (..), keepsNodeFile, moveNodeTree, moveNodeTreeIf, nodeThere, ownedNodeTree, removeNodeTree, removeNodeTreeCounting, walkNodeTreeFrom, withStagedNodeFile, writeNodeFile)
 import Nix.Store.TreeWalk (Facts (..), Order (EntriesFirst), TreeKind (..))
-import System.FilePath (takeDirectory)
-import System.IO.Error (isDoesNotExistError)
 
 #else
 
-import qualified Control.Exception as Exception
 import qualified Data.ByteString as BS
-import Nix.Store.PosixTree (removePosixTree)
+import qualified Nix.Store.Metadata as Metadata
+import Nix.Store.PosixTree (removePosixDirectory, removePosixTree)
+import System.IO (hClose, openBinaryTempFile)
 
 #endif
 
@@ -221,14 +223,81 @@ occupied :: FilePath -> IO Bool
 -- as the store's own, and whether there is one is for 'occupied' to say.
 ownedTree :: FilePath -> IO Bool
 
--- | Make the file at the path hold exactly the bytes given.  A file that
--- holds them already is kept where the service can take it as its own
--- ('ownedTree'), and anything else there, a link or a directory included,
--- is cleared ('clearTree') and replaced.  On Windows the bytes are written
--- to a file made new under a name nothing has, in the directory of the
--- path, and renamed over the path, so nothing is written into a node a
--- build account placed.
+-- | Make the file at the path hold exactly the bytes given, not executable,
+-- with the metadata of a store path ('canonicalizeMetadata'), whatever other
+-- processes place the same file at the same moment.  A file that holds the
+-- bytes already is kept where the service can take it as its own
+-- ('ownedTree'), and anything else there, a link or a directory included, is
+-- replaced.
+--
+-- The bytes are written to a new file under a private name, which is made
+-- canonical there and then moved to the path in one step, so no process finds
+-- a part of the file at the path, or one that is not canonical.  Where the
+-- move is refused the path is looked at again, and the file another process
+-- placed there meanwhile is kept.  A file that is right is never cleared: the
+-- steps that clear the path take only what is wrong there.  A process that is
+-- stopped leaves a node under a private name, which a collection sweeps.
 placeFile :: Logger -> FilePath -> ByteString -> IO ()
+placeFile logger path bytes = do
+  there <- holdsFile path bytes
+  if there
+    then canonicalizeMetadata path
+    else withStagedFile logger path bytes $ \staged moves -> do
+      naming path (canonicalizeMetadata staged)
+      untilPlaced (holdsFile path bytes) moves
+
+-- | Try each way of moving a file to its path in turn, until one succeeds or
+-- the check finds the right file at the path after one has failed.  Where
+-- none is left the last one's failure is thrown.
+untilPlaced :: IO Bool -> NonEmpty (IO ()) -> IO ()
+untilPlaced rightThere (move :| later) = try move >>= either lookAgain pure
+  where
+    lookAgain (failure :: IOException) = do
+      right <- rightThere
+      unless right (maybe (throwIO failure) (untilPlaced rightThere) (nonEmpty later))
+
+-- | Clear the path of a file, then move the file to it.  The move is tried
+-- even where the clearing failed, since another process may have cleared the
+-- path meanwhile.  Where it fails too, the failure is the clearing's, which
+-- names what could not be removed.
+clearingFirst :: IO () -> IO () -> IO ()
+clearingFirst clear move = do
+  cleared <- try clear
+  move `catch` \(failure :: IOException) -> throwIO (fromLeft failure cleared)
+
+-- | Run a step that places the file at the path, its failure naming the path
+-- rather than a private name.
+naming :: FilePath -> IO a -> IO a
+naming path = modifyIOError (`ioeSetFileName` path)
+
+-- | Whether the path holds a file of exactly the bytes given, not executable,
+-- which on Windows the service can take as its own (@keepsNodeFile@).  A link
+-- is no file, and a node that cannot be read is not the right one.
+holdsFile :: FilePath -> ByteString -> IO Bool
+
+-- | Write the bytes to a new file under a private name in the directory of
+-- the path, and run an action with the file's path and the ways of moving it
+-- to the path, for 'untilPlaced'.  What has the private name after the action
+-- is removed ('removeTemporary').
+--
+-- On Windows the first way refuses a name that is taken, so that a file
+-- another process has placed stays the file it is: replacing it with the same
+-- bytes would break the open of a reader that does not share delete access.
+-- The second replaces a file or a link in one step.  The last clears the path
+-- first, for a directory, or a node whose access list refuses the
+-- replacement: what is there is moved to a private directory in one step, so
+-- the path is free at once whatever other processes clear it too, and is
+-- cleared from there ('clearTreeTo').  The move is made through a handle that
+-- holds the node while the path is looked at once more, and only where that
+-- look finds something wrong.  No placement takes a right file from its path,
+-- so where the handle holds one the look finds it, and it stays.
+--
+-- On POSIX a rename replaces a file or a link in one step, with the same
+-- bytes where it finds the right file, which no reader can tell.  Only a
+-- directory refuses it, and only a directory is cleared, in place
+-- (@removePosixDirectory@): macOS does not rename one that its owner may not
+-- write to, as a directory with canonical metadata is.
+withStagedFile :: Logger -> FilePath -> ByteString -> (FilePath -> NonEmpty (IO ()) -> IO ()) -> IO ()
 
 -- | Make the file at the path hold the bytes given.  On Windows the file is
 -- made new, through the handle of its directory, which must be a directory
@@ -307,11 +376,26 @@ ownedTree = ownedNodeTree
 
 moveTree path destination = moveNodeTree path (takeDirectory destination) (takeFileName destination)
 
-placeFile logger path bytes = do
-  kept <- keepsNodeFile path bytes
-  unless kept $ do
-    clearTree logger path
-    replaceNodeFile path bytes
+holdsFile = keepsNodeFile
+
+-- | Run an action with a directory made for it in the directory of the path,
+-- which this process alone may enter, and remove the directory after it
+-- ('removeTemporary').  Its name is no store path's, so a collection sweeps
+-- one that a stopped process left.
+withPrivateDirectory :: Logger -> FilePath -> (FilePath -> IO a) -> IO a
+withPrivateDirectory logger path =
+  bracket (naming path (createPrivateDirectory (takeDirectory path) (NamePrefix "tmp-"))) (removeTemporary logger)
+
+withStagedFile logger path bytes use =
+  withStagedNodeFile (removeTemporary logger) path bytes $ \staged file directory ->
+    let moveNew = renameNewNode path file directory (takeFileName path)
+        replace = tryReplaceNode path file directory (takeFileName path) >>= either (failNode path) pure
+     in use staged (moveNew :| [replace, clearingFirst clearWrong moveNew])
+  where
+    clearWrong = withPrivateDirectory logger path $ \private -> do
+      moveNodeTreeIf wrongThere path private (takeFileName path)
+      clearTreeTo logger (", which was at '" <> T.pack path <> "'") (leftoverDirectory path) (private </> takeFileName path)
+    wrongThere = (&&) <$> occupied path <*> (not <$> holdsFile path bytes)
 
 writeNewFile = writeNodeFile
 
@@ -353,11 +437,21 @@ ownedTree _ = pure True
 
 moveTree = Dir.renamePath
 
-placeFile logger path bytes = do
-  existing <- Exception.try (BS.readFile path)
-  unless (either (\(_ :: IOException) -> False) (== bytes) existing) $ do
-    clearTree logger path
-    BS.writeFile path bytes
+holdsFile path bytes = readsRight `catch` \(_ :: IOException) -> pure False
+  where
+    readsRight = do
+      plain <- Metadata.isPlainFile path
+      if plain then (== bytes) <$> BS.readFile path else pure False
+
+withStagedFile logger path bytes use =
+  bracket (naming path (openBinaryTempFile (takeDirectory path) "tmp-")) discard $ \(staged, file) -> do
+    let move = naming path (Dir.renamePath staged path)
+    naming path (BS.hPut file bytes *> hClose file)
+    use staged (move :| [clearingFirst (removePosixDirectory path) move])
+  where
+    discard (staged, file) = removeStaged staged *> naming path (hClose file)
+    -- A file that was moved has left its private name, which one call finds.
+    removeStaged staged = Dir.removeFile staged `catch` \failure -> unless (isDoesNotExistError failure) (removeTemporary logger staged)
 
 writeNewFile = BS.writeFile
 

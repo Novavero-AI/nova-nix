@@ -140,7 +140,7 @@ module Nix.Store
   )
 where
 
-import Control.Exception (IOException, bracket, catch, onException, throwIO, try, tryJust)
+import Control.Exception (IOException, bracket, catch, evaluate, onException, throwIO, try, tryJust)
 import Control.Monad (foldM, guard, unless, when)
 import Data.Bool (bool)
 import qualified Data.ByteString as BS
@@ -176,6 +176,7 @@ import Nix.Store.Lock
 import Nix.Store.Metadata (canonicalizeMetadata)
 import Nix.Store.Optimise (registerAdded)
 import Nix.Store.Path
+import Nix.Store.SharedRead (readStoreFile)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode, createSymlinkOfKind)
 import Nix.Store.Tree (clearTree, moveTree, occupied, ownedTree, placeFile, removalFailureMessage, removeTree)
 import Nix.Store.Upstream
@@ -319,19 +320,24 @@ registrationFor store sp deriver refs = do
   -- serialization is canonical (entries sorted, 8-byte padding), so this is
   -- exactly the NarHash/NarSize a binary cache reports for the path.
   narEntry <- ExecBit.serialiseFromPath (volumeCaseHack (stCaseSensitivity store)) destPath
-  let narBytes = NAR.serialise narEntry
-  pure
-    PathRegistration
-      { prPath = sp,
-        prNarHash = Hash.formatNixHash (Hash.hashBytes narBytes),
-        prNarSize = BS.length narBytes,
-        prDeriver = deriver,
-        prReferences = refs,
-        prUltimate = NotUltimate,
-        prSignatures = Set.empty,
-        prContentAddress = Nothing,
-        prRegistrationTime = RegisteredNow
-      }
+  pure (narRegistration sp deriver refs narEntry)
+
+-- | 'registrationFor' of a store path whose tree is known.
+narRegistration :: StorePath -> Maybe Text -> [StorePath] -> NAR.NarEntry -> PathRegistration
+narRegistration sp deriver refs narEntry =
+  PathRegistration
+    { prPath = sp,
+      prNarHash = Hash.formatNixHash (Hash.hashBytes narBytes),
+      prNarSize = BS.length narBytes,
+      prDeriver = deriver,
+      prReferences = refs,
+      prUltimate = NotUltimate,
+      prSignatures = Set.empty,
+      prContentAddress = Nothing,
+      prRegistrationTime = RegisteredNow
+    }
+  where
+    narBytes = NAR.serialise narEntry
 
 -- | A registration with a signature by each key given beside those it
 -- carries, each over the path's fingerprint ('fingerprintNarInfo'), as
@@ -715,24 +721,18 @@ scanUnitBytes :: ScanUnit -> IO BS.ByteString
 scanUnitBytes (ScanFile path) = BS.readFile path
 scanUnitBytes (ScanText text) = pure text
 
--- | Write an already-serialized derivation ATerm to its store path and make
--- its metadata canonical ('canonicalizeMetadata'), as upstream Nix adds a
--- @.drv@.  Used to materialize the input @.drv@
--- closure (root plus every transitive input) before a dependency-aware build:
+-- | Write an already-serialized derivation ATerm to its store path, with
+-- canonical metadata, as upstream Nix adds a @.drv@ ('placeFile').  Used to
+-- materialize the input @.drv@ closure (root plus every transitive input)
+-- before a dependency-aware build:
 -- evaluation computes these ATerms and records them without writing them,
 -- so the build driver writes them here.  A file that already holds exactly
--- these bytes is kept as it is, read-only from the write that made it,
--- where the service can take it as its own ('placeFile'); anything else
--- there, which an interrupted write can leave and a build slot can plant,
--- is replaced.
+-- these bytes is kept, where the service can take it as its own; anything
+-- else there, which an interrupted write can leave and a build slot can
+-- plant, is replaced.  No lock is held: evaluations that write the same
+-- derivation at the same moment each end with its one right file there.
 writeDrvAterm :: Store -> StorePath -> BS.ByteString -> IO ()
-writeDrvAterm store sp aterm = do
-  let destPath = storePathToFilePath (stDir store) sp
-  -- Raw bytes, not text-mode IO: the path was computed from exactly these
-  -- bytes, and a locale-dependent or newline-translating write would store
-  -- bytes that no longer match their content address.
-  placeFile (stLogger store) destPath aterm
-  canonicalizeMetadata destPath
+writeDrvAterm store sp = placeFile (stLogger store) (storePathToFilePath (stDir store) sp)
 
 -- | Serialize a derivation to ATerm, write it to the store, and register
 -- it: a @.drv@ is a store object like any other, so it gets a ValidPaths
@@ -744,8 +744,16 @@ writeDrv :: Store -> Derivation -> StorePath -> IO ()
 writeDrv store drv sp = do
   let aterm = toATerm drv
   writeDrvAterm store sp aterm
-  reg <- registrationFor store sp Nothing (drvReferences drv)
-  registerAdded store [reg {prContentAddress = textAddress aterm}]
+  registerAdded store [derivationRegistration sp drv aterm]
+
+-- | The registration of a derivation 'writeDrvAterm' wrote, with the text
+-- address its path is made from.  Its tree is the one file of the ATerm, not
+-- executable, so its NAR hash and size are those of the bytes at hand, and
+-- making them reads no file.  Registering a derivation the store does not
+-- hold yet reads it once, for its outputs ('registerPaths').
+derivationRegistration :: StorePath -> Derivation -> BS.ByteString -> PathRegistration
+derivationRegistration sp drv aterm =
+  (narRegistration sp Nothing (drvReferences drv) (NAR.NarRegular False aterm)) {prContentAddress = textAddress aterm}
 
 -- | The content address of a store object made from a text, as a @.drv@
 -- is: the SHA-256 of its bytes under the text method.
@@ -783,14 +791,12 @@ readRecordedDerivations = traverse readRecorded . Map.toAscList
 writeDrvClosure :: Store -> [(StorePath, Derivation, BS.ByteString)] -> IO ()
 writeDrvClosure store derivations = drvClosureRegistrations store derivations >>= registerAdded store
 
--- | Write each derivation to the store and give its registration, with
--- the text address its path is made from.
+-- | Write each derivation to the store and give its registration
+-- ('derivationRegistration').
 drvClosureRegistrations :: Store -> [(StorePath, Derivation, BS.ByteString)] -> IO [PathRegistration]
 drvClosureRegistrations store = traverse writeOne
   where
-    writeOne (sp, drv, aterm) = do
-      writeDrvAterm store sp aterm
-      (\reg -> reg {prContentAddress = textAddress aterm}) <$> registrationFor store sp Nothing (drvReferences drv)
+    writeOne (sp, drv, aterm) = derivationRegistration sp drv aterm <$ writeDrvAterm store sp aterm
 
 -- | Register the trees evaluation wrote ('materializeEvalStoreWrites') and
 -- write and register the derivations it recorded ('writeDrvClosure') in
@@ -1595,11 +1601,11 @@ materializeEvalSources store sourceCache = do
           let dest = storePathToFilePath (stDir store) sp
           there <- occupied dest
           ours <- ownedTree dest
-          adopted <- if there && ours then adoptedTreeAddress (stCaseSensitivity store) dest sp else pure Nothing
+          adopted <- if there && ours then adoptedTree (stCaseSensitivity store) dest sp else pure Nothing
           reg <- case adopted of
-            Just address -> do
+            Just (address, entry) -> do
               canonicalizeMetadata dest
-              (\reg -> reg {prContentAddress = Just address}) <$> registrationFor store sp Nothing []
+              pure (narRegistration sp Nothing [] entry) {prContentAddress = Just address}
             Nothing -> do
               when there (clearTree (stLogger store) dest)
               restoreSource store srcText sp >>= either (refuse (storePathToText defaultStoreDir sp)) pure
@@ -1726,8 +1732,8 @@ evalStoreWriteRegistrations store storeWrites = catMaybes <$> mapM prepare (Map.
                               <> "delete the path and re-evaluate"
                           )
                       )
-                  address <- writtenAddress (stCaseSensitivity store) dest sp refs mode
-                  case address of
+                  written <- writtenTree (stCaseSensitivity store) dest sp refs mode
+                  case written of
                     Nothing ->
                       throwIO
                         ( userError
@@ -1737,9 +1743,11 @@ evalStoreWriteRegistrations store storeWrites = catMaybes <$> mapM prepare (Map.
                                 <> "delete the path and re-evaluate"
                             )
                         )
-                    Just reproduced -> do
+                    Just (address, entry) -> do
                       canonicalizeMetadata dest
-                      (\reg -> Just reg {prContentAddress = Just reproduced}) <$> registrationFor store sp Nothing refs
+                      -- Made here and not when the batch is registered, so
+                      -- that no tree's contents are held until then.
+                      Just <$> evaluate (narRegistration sp Nothing refs entry) {prContentAddress = Just address}
 
 -- | Add a tree, given as its NAR, as the path the SHA-256 of the NAR, a
 -- name and the store paths it references make ('sourceTreePath'), and
@@ -1788,32 +1796,40 @@ addSourceTree store name refs entry =
 sourceTreePath :: Text -> Set StorePath -> BS.ByteString -> Either Text StorePath
 sourceTreePath name refs nar = makeFixedOutputPathWithReferences name sha256Algo NarIngestion (sha256Digest nar) refs
 
--- | The content address under which on-disk content re-derives exactly
--- the store path it is about to be registered under, by the scheme that
--- named the write, or 'Nothing' when it does not.  An unreadable
--- destination counts as a mismatch.
-writtenAddress :: CaseSensitivity -> FilePath -> StorePath -> [StorePath] -> StoreWriteMode -> IO (Maybe ContentAddress)
-writtenAddress sensitivity dest sp refs mode = case mode of
-  WriteRecursive -> adoptedTreeAddress sensitivity dest sp
-  WriteFlat -> withFileDigest (\digest -> makeFixedOutputPath (spName sp) sha256Algo FlatIngestion digest == Right sp) (FixedMethod FlatIngestion)
-  WriteText -> withFileDigest (\digest -> makeTextPath (spName sp) digest refs == Right sp) TextMethod
+-- | The tree at a store path it is about to be registered under, with the
+-- content address under which it re-derives exactly that path, by the scheme
+-- that named the write, or 'Nothing' when it does not.  An unreadable
+-- destination counts as a mismatch.  It is read once, so the registration is
+-- of what was checked.
+writtenTree :: CaseSensitivity -> FilePath -> StorePath -> [StorePath] -> StoreWriteMode -> IO (Maybe (ContentAddress, NAR.NarEntry))
+writtenTree sensitivity dest sp refs mode = case mode of
+  WriteRecursive -> adoptedTree sensitivity dest sp
+  WriteFlat -> writtenFile (\digest -> makeFixedOutputPath (spName sp) sha256Algo FlatIngestion digest == Right sp) (FixedMethod FlatIngestion)
+  WriteText -> writtenFile (\digest -> makeTextPath (spName sp) digest refs == Right sp) TextMethod
   where
-    withFileDigest derives method = do
-      result <- try (BS.readFile dest) :: IO (Either IOException BS.ByteString)
-      pure $ case sha256Digest <$> result of
-        Right digest | derives digest -> contentAddressFromParts method sha256Algo digest
-        _ -> Nothing
+    writtenFile derives method = do
+      result <- try ((,) <$> ExecBit.isExecutable dest <*> readStoreFile dest) :: IO (Either IOException (Bool, BS.ByteString))
+      pure $ case result of
+        Left _ -> Nothing
+        Right (executable, contents) -> do
+          let digest = sha256Digest contents
+          guard (derives digest)
+          address <- contentAddressFromParts method sha256Algo digest
+          pure (address, NAR.NarRegular executable contents)
 
--- | The content address under which an on-disk tree reproduces the source
--- store path it is about to be registered under ('sourceAddress'), or
+-- | The tree at a store path it is about to be registered under, with the
+-- content address under which it reproduces that path ('sourceAddress'), or
 -- 'Nothing' when its recursive NAR digest and the path's own name do not
 -- derive exactly this path.  An unreadable tree counts as a mismatch.
 -- The sensitivity is the store volume's, which decides the case-hack mode
 -- the tree is read back under.
-adoptedTreeAddress :: CaseSensitivity -> FilePath -> StorePath -> IO (Maybe ContentAddress)
-adoptedTreeAddress sensitivity dest sp =
-  (>>= sourceAddress sp . NAR.narHash)
-    <$> ExecBit.serialiseIfReadable (volumeCaseHack sensitivity) dest
+adoptedTree :: CaseSensitivity -> FilePath -> StorePath -> IO (Maybe (ContentAddress, NAR.NarEntry))
+adoptedTree sensitivity dest sp = do
+  held <- ExecBit.serialiseIfReadable (volumeCaseHack sensitivity) dest
+  pure $ do
+    entry <- held
+    address <- sourceAddress sp (NAR.narHash entry)
+    pure (address, entry)
 
 -- | Recursively copy a file or directory tree to a destination path.
 -- A symlink is replicated as a symlink: the store path's name came from a
