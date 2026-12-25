@@ -126,6 +126,7 @@ import Nix.Builtins
     rootScopeNames,
     searchPathRoots,
   )
+import Nix.CacheDirectory (writeCacheFile)
 import Nix.Concurrent (overlapped)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), readStoredDerivation)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
@@ -1773,13 +1774,12 @@ instance MonadEval EvalIO where
       try
         ( do
             Dir.createDirectoryIfMissing True (takeDirectory file)
-            -- Written beside the entry and renamed onto it, so a reader
-            -- sees either the whole entry or none of it. A plain write can
-            -- be cut short and leave a torn file behind, and an entry is
-            -- trusted for as long as its store path survives.
-            let staging = file ++ ".tmp"
-            BS.writeFile staging (TE.encodeUtf8 value)
-            Dir.renameFile staging file
+            -- Written beside the entry under a name of this process's own
+            -- and renamed onto it, so a reader sees either the whole entry
+            -- or none of it. A plain write can be cut short and leave a torn
+            -- file behind, and an entry is trusted for as long as its store
+            -- path survives.
+            writeCacheFile file (TE.encodeUtf8 value)
         ) ::
         IO (Either IOException ())
     pure ()
