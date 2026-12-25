@@ -277,7 +277,7 @@ fetchTo path = call "file" . (["DOWNLOAD", archive, path] <>)
 -- | The answer to a project in a folder that holds these files, whose look
 -- says this where its recipe has these lines.
 answerIn :: Text -> [(FilePath, ByteString)] -> ([Text] -> Facts) -> Either Text Recipe
-answerIn name files project = runIdentity (cmakeRecipe (folderOfFiles name (Map.fromList files)) (Looks servers (lookAt project)))
+answerIn name files project = runIdentity (cmakeRecipe [] (folderOfFiles name (Map.fromList files)) (Looks servers (lookAt project)))
 
 -- | A look at this project, by the lines of its recipe.
 lookAt :: (Applicative m) => ([Text] -> Facts) -> [Text] -> m (Either Text Json)
@@ -555,12 +555,12 @@ testInitCMake = do
           )
           (answer made),
       runTest "a look is the package set's, of a recipe with neither a name nor phases of the project" $
-        let expression = either T.lines (const []) (runIdentity (cmakeRecipe (folderOfFiles "folder" Map.empty) (Looks servers (pure . Left . T.unlines))))
+        let expression = either T.lines (const []) (runIdentity (cmakeRecipe [] (folderOfFiles "folder" Map.empty) (Looks servers (pure . Left . T.unlines))))
          in assertEqual "start" ["let", "  look = nova-pkgs + \"/init/cmake-look.nix\";", "in", "if builtins.pathExists look then import look {", "  version = 1;", "  recipe = pkgs.stdenv.mkDerivation {", "    name = \"cmake-look\";", "    src = builtins.path {", "      name = \"source\";", "      path = project;"] (take 10 expression)
               `andThen` assertEqual "end" ["    };", "    " <> tools, "  };", "}", "else"] (take 5 (drop (length expression - 6) expression)),
       runTest "an answer of the package set that is a refusal or has another form is refused" $
         allFailures
-          [ assertEqual (bytesText (renderJson said)) (Left expected) (runIdentity (cmakeRecipe (folderOfFiles "folder" Map.empty) (Looks servers (const (pure (Right said))))))
+          [ assertEqual (bytesText (renderJson said)) (Left expected) (runIdentity (cmakeRecipe [] (folderOfFiles "folder" Map.empty) (Looks servers (const (pure (Right said))))))
           | (said, expected) <-
               [ (object [("refusal", JsonString "nova-nix 1.0 is needed")], "nova-nix 1.0 is needed"),
                 (object [("files", object [])], "the package set answers in a form this nova-nix does not read, so it is for another version of nova-nix"),
@@ -588,6 +588,31 @@ testInitCMake = do
         let flag = "cmakeFlags = [ \"-DCMAKE_POLICY_VERSION_MINIMUM=3.5\" ];"
             project recipe = if ("    " <> flag) `elem` recipe then made else stopping "CMake Error\n  Or, add -DCMAKE_POLICY_VERSION_MINIMUM=3.5 to try\n" made
          in assertEqual "attributes" (Right ([tools, flag] <> installPhase ["app.exe"])) (attributesOf <$> answerTo project),
+      runTest "what a person defines is in each look and in the recipe, before the flag that CMake names" $
+        let defined = ["-DWITH_X=OFF", "-DNAME=\"$(id)\""]
+            policy = "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
+            line flags = "cmakeFlags = [ " <> T.unwords (map nixString flags) <> " ];"
+            project recipe
+              | given (defined <> [policy]) = made
+              | given defined = stopping ("add " <> policy <> "\n") made
+              | otherwise = stopping "not defined\n" made
+              where
+                given flags = ("    " <> line flags) `elem` recipe
+            recipeWith definitions = runIdentity (cmakeRecipe definitions (folderOfFiles "folder" Map.empty) (Looks servers (lookAt project)))
+         in assertEqual "flags" (Right (line (defined <> [policy]))) (T.intercalate "\n" . take 1 . drop 1 . attributesOf <$> (recipeWith =<< traverse definition ["WITH_X=OFF", "NAME=\"$(id)\""])),
+      runTest "a variable that init sets itself to look at the project cannot be given" $
+        let recipeWith one = runIdentity (cmakeRecipe [one] (folderOfFiles "folder" Map.empty) (Looks servers (lookAt (const made))))
+         in allFailures
+              [ assertEqual name (Left ("-D" <> name <> " cannot be given: init sets " <> name <> " itself to look at the project")) (void (recipeWith =<< definition (name <> value)))
+              | (name, value) <- [("CMAKE_PROJECT_INCLUDE", "=a.cmake"), ("CMAKE_PROJECT_TOP_LEVEL_INCLUDES", ":FILEPATH=a.cmake"), ("FETCHCONTENT_FULLY_DISCONNECTED", "=OFF")]
+              ],
+      runTest "what is no definition, or is more than a word of the shell, is refused" $
+        allFailures
+          [ assertEqual text (Left refusal) (definition text)
+          | (text, refusal) <-
+              [(text, "-D takes NAME=VALUE, and not " <> text) | text <- ["", "NAME", "=x"]]
+                <> [(text, "-D" <> text <> " has a space, *, ? or [, which cmakeFlags in a recipe cannot hold") | text <- ["A=b c", "A=b\nc", "A=*", "A=b?", "A=[b]"]]
+          ],
       runTest "what the set lacks is named where CMake stops for it, and noted where it goes on" $
         let asked =
               [ call "find_package" ["Doxygen"],
@@ -655,7 +680,7 @@ testInitCMake = do
          in assertEqual
               "asked"
               [repository <> "/info/refs?service=git-upload-pack", archive]
-              (fst (cmakeRecipe (folderOfFiles "folder" Map.empty) (Looks (Servers (asking serversFetch) (asking serversHashes)) (lookAt project)))),
+              (fst (cmakeRecipe [] (folderOfFiles "folder" Map.empty) (Looks (Servers (asking serversFetch) (asking serversHashes)) (lookAt project)))),
       runTest "a content that CMake does not look for in the build folder, or of another name, is refused" $
         assertEqual "elsewhere" (Left (downloading <> "x (the project does not look for it in build/_deps)\n" <> after "no\n")) (answer (stopping "no\n" (calling [declare "x" ["URL", archive]])) {factsFetched = ["x"]})
           `andThen` assertEqual "a name" (Left (downloading <> "$(x) (it has no declaration to read)\n" <> after "no\n")) (answerTo (fetching (const [declare "$(x)" ["URL", archive]]) ["$(x)"])),
@@ -737,7 +762,7 @@ testInitCMake = do
         let files = [("BUILD", held), ("CMakePresets.json", held), ("ext/full/README", held), (".gitmodules", "[submodule \"json\"]\r\n\tpath = ext/json\r\n[submodule \"full\"]\r\n\tpath = ext/full\r\n")]
             answerOf = answerIn "folder" files . const
             emptied = "the folders of these git submodules are empty: ext/json; git submodule update --init --recursive fills them in a clone of the project"
-            presets = "the project has a CMakePresets.json, whose presets the recipe does not use"
+            presets = "the project has a CMakePresets.json, whose presets the recipe does not use; nova-nix init -DNAME=VALUE gives CMake an option of one"
             message = "CMake Error: ext/json is not an existing directory\n"
          in assertEqual "json" (Left (T.intercalate "\n" [emptied, presets, after message])) (answerOf (stopping message made))
               `andThen` assertEqual "another error" (Left (T.intercalate "\n" [presets, after "CMake Error: no compiler\n"])) (answerOf (stopping "CMake Error: no compiler\n" made))

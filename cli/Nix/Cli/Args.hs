@@ -276,6 +276,8 @@ data InitArgs = InitArgs
     iaOverwrite :: !Overwrite,
     -- | The commit of the package set to pin, as it is given.
     iaSetCommit :: !(Maybe String),
+    -- | What each @-D@ gives, as it is given.
+    iaDefinitions :: ![String],
     -- | The project's folder, the working directory given none.
     iaFolder :: !(Maybe FilePath)
   }
@@ -862,7 +864,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
         ("profile", goProfile),
         ("key", goKey),
         ("daemon", goDaemonWord),
-        ("init", \opts -> goInit opts (InitArgs KeepExisting Nothing Nothing)),
+        ("init", \opts -> goInit opts (InitArgs KeepExisting Nothing [] Nothing)),
         ("pc", goPc)
       ]
     -- Sub-parser for eval: handles --strict and --expr interleaved with the file arg.
@@ -1088,11 +1090,14 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goPush _ _ (arg@('-' : _) : _) = Left ("unknown push flag: " ++ arg)
     goPush opts pushArgs (path : rest) =
       goPush opts (pushArgs {paPaths = paPaths pushArgs ++ [path]}) rest
-    goInit opts initArgs [] = Right opts {optCommand = CmdInit initArgs}
+    -- They are gathered with the last first.
+    goInit opts initArgs [] = Right opts {optCommand = CmdInit initArgs {iaDefinitions = reverse (iaDefinitions initArgs)}}
     goInit opts _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goInit opts initArgs ("--force" : rest) = goInit opts initArgs {iaOverwrite = ReplaceExisting} rest
     goInit opts initArgs ("--nova-pkgs" : commit : rest) = goInit opts initArgs {iaSetCommit = Just commit} rest
-    goInit _ _ ["--nova-pkgs"] = Left "--nova-pkgs requires a value"
+    goInit opts initArgs (flag : definition : rest) | flag `elem` defineFlags = goInit opts initArgs {iaDefinitions = definition : iaDefinitions initArgs} rest
+    goInit _ _ [flag] | flag `elem` "--nova-pkgs" : defineFlags = Left (flag ++ " requires a value")
+    goInit opts initArgs (('-' : 'D' : definition) : rest) = goInit opts initArgs ("-D" : definition : rest)
     goInit _ _ (arg@('-' : _) : _) = Left ("unknown init flag: " ++ arg)
     goInit opts initArgs (arg : rest) = case iaFolder initArgs of
       Nothing -> goInit opts initArgs {iaFolder = Just arg} rest
@@ -1414,6 +1419,8 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
         ++ attrFlags
         ++ outLinkFlags
         ++ nameFlags
+    -- CMake's spelling, which it takes with a space after it or without.
+    defineFlags = ["-D", "--define"]
     -- Attribute selection, under both of upstream's spellings.
     attrFlags = ["-A", "--attr"]
     -- The name store add gives a path, under both of upstream's

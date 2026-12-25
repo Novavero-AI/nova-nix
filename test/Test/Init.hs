@@ -21,6 +21,7 @@ import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (toLower)
 import Data.Containers.ListUtils (nubOrd)
+import Data.Either (fromRight)
 import Data.Foldable (toList)
 import Data.Functor.Identity (Identity (..))
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
@@ -435,11 +436,13 @@ testInitPure = do
         allFailures
           [ assertEqual (T.pack (unwords args)) expected (Cli.optCommand <$> Cli.parseArgs args)
           | (args, expected) <-
-              [ (["init"], Right (Cli.CmdInit (Cli.InitArgs KeepExisting Nothing Nothing))),
-                (["init", "a b"], Right (Cli.CmdInit (Cli.InitArgs KeepExisting Nothing (Just "a b")))),
-                (["init", "--force"], Right (Cli.CmdInit (Cli.InitArgs ReplaceExisting Nothing Nothing))),
-                (["init", "dir", "--force"], Right (Cli.CmdInit (Cli.InitArgs ReplaceExisting Nothing (Just "dir")))),
-                (["init", "--nova-pkgs", "0af", "dir"], Right (Cli.CmdInit (Cli.InitArgs KeepExisting (Just "0af") (Just "dir")))),
+              [ (["init"], Right (Cli.CmdInit (Cli.InitArgs KeepExisting Nothing [] Nothing))),
+                (["init", "a b"], Right (Cli.CmdInit (Cli.InitArgs KeepExisting Nothing [] (Just "a b")))),
+                (["init", "--force"], Right (Cli.CmdInit (Cli.InitArgs ReplaceExisting Nothing [] Nothing))),
+                (["init", "dir", "--force"], Right (Cli.CmdInit (Cli.InitArgs ReplaceExisting Nothing [] (Just "dir")))),
+                (["init", "--nova-pkgs", "0af", "dir"], Right (Cli.CmdInit (Cli.InitArgs KeepExisting (Just "0af") [] (Just "dir")))),
+                (["init", "-DA=1", "-D", "B=2", "dir", "--define", "C=3"], Right (Cli.CmdInit (Cli.InitArgs KeepExisting Nothing ["A=1", "B=2", "C=3"] (Just "dir")))),
+                (["init", "-D"], Left "-D requires a value"),
                 (["init", "a", "b"], Left "init: unexpected argument 'b'"),
                 (["init", "--yes"], Left "unknown init flag: --yes")
               ]
@@ -530,13 +533,14 @@ testInitIO = do
         BS.writeFile (folder </> name) (TE.encodeUtf8 text)
       policy = defaultTransferPolicy {tpAttempts = 1}
       noEvaluation _ = fail "nothing is to be evaluated"
-      run repository overwrite = initProject noEvaluation currentHost testLogger policy repository (InitOptions overwrite Nothing) folder
+      run repository overwrite = initProject noEvaluation currentHost testLogger policy repository (InitOptions overwrite Nothing []) folder
       -- The options for a commit that no listing has.
-      unlisted = InitOptions ReplaceExisting (either (const Nothing) Just (setCommit (T.toUpper (TE.decodeUtf8 otherCommit))))
+      unlisted = InitOptions ReplaceExisting (either (const Nothing) Just (setCommit (T.toUpper (TE.decodeUtf8 otherCommit)))) []
       -- A CMake project beside it, whose evaluator is the suite's own.
       cmakeFolder = root </> "a c\233 project"
       cmakeRecipe = cmakeFolder </> "default.nix"
-      runCMake evaluate host repository = initProject evaluate host testLogger policy repository (InitOptions ReplaceExisting Nothing) cmakeFolder
+      runCMake = runCMakeWith []
+      runCMakeWith definitions evaluate host repository = initProject evaluate host testLogger policy repository (InitOptions ReplaceExisting Nothing definitions) cmakeFolder
       asJson source = do
         storeDir <- evalNixIOStoreDir
         value <- evalNixIOStore storeDir cmakeFolder ("builtins.toJSON (" <> source <> ")")
@@ -672,6 +676,11 @@ testInitIO = do
         runTestM "the commit that is given is pinned, and no listing is asked for" $ do
           outcome <- initProject noEvaluation currentHost testLogger policy (base <> "/unlisted") unlisted folder
           pure (assertEqual "url" (Right (base <> "/unlisted/archive/" <> TE.decodeUtf8 otherCommit <> ".tar.gz")) (pinUrl . initialisedPin <$> outcome)),
+        runTestM "a definition is refused for a project that CMake does not build, before a fetch" $ do
+          before <- readIORef requests
+          outcome <- initProject noEvaluation currentHost testLogger policy base unlisted {initDefinitions = either (const []) pure (definition "A=1")} folder
+          after <- readIORef requests
+          pure (assertEqual "refusal" (Just "-D sets a variable of CMake, and this is a Rust project") (either Just (const Nothing) outcome) `andThen` assertEqual "requests" before after),
         runTestM "no network is said, and nothing is written" $ do
           Dir.removeFile recipe
           withRefusingPort $ \dead -> do
@@ -704,6 +713,11 @@ testInitIO = do
             downloading algorithm (base <> "/words")
             fmap (filter ("/words" `T.isInfixOf`) . initialisedNotes) <$> runCMake asJson WindowsHost (base <> "/looking")
           pure (assertEqual "notes" (Right [] <$ fileAlgorithms) told),
+        runTestM "what a person defines is in the recipe of a CMake project" $ do
+          BS.writeFile (cmakeFolder </> "CMakeLists.txt") ""
+          outcome <- runCMakeWith (fromRight [] (traverse definition ["B=1", "A=2"])) asJson WindowsHost (base <> "/looking")
+          written <- TE.decodeUtf8 <$> BS.readFile cmakeRecipe
+          pure (assertRight "init" outcome (const (assertEqual "flags" ["cmakeFlags = [ \"-DB=1\" \"-DA=2\" ];"] (filter ("cmakeFlags" `T.isPrefixOf`) (map T.strip (T.lines written)))))),
         runTestM "a link in a project's folder is one, and not what it leads to" $ do
           canLink <- symlinksAvailable
           if not canLink

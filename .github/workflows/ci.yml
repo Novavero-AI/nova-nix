@@ -6165,7 +6165,9 @@ jobs:
 
       # init has the package set run CMake on a project to read what it needs,
       # so this is the shipped program with the locked set, on a project that
-      # finds a library of the set, in a folder with a space in its name.  The
+      # finds a library of the set and downloads a file from an address that
+      # -D completes, in a folder with a space in its name.  init has the file
+      # in the store once it knows the hash, so no look fetches it again.  The
       # toolchain, CMake and the library come from the public cache, which is
       # the default substituter on Windows, so the step runs where the Hello
       # check found the toolchain there.  The program runs with Windows' own
@@ -6182,8 +6184,12 @@ jobs:
           cat > "$project/CMakeLists.txt" <<'EOF'
           cmake_minimum_required(VERSION 3.20)
           project(packed VERSION 1.2 LANGUAGES C)
+          if(NOT EXISTS "${CMAKE_BINARY_DIR}/license")
+            file(DOWNLOAD "https://raw.githubusercontent.com/Novavero-AI/nova-pkgs/${REVISION}/LICENSE" "${CMAKE_BINARY_DIR}/license")
+          endif()
           find_package(ZLIB REQUIRED)
           add_executable(packed packed.c)
+          target_compile_definitions(packed PRIVATE REVISION="${REVISION}")
           target_link_libraries(packed PRIVATE ZLIB::ZLIB)
           install(TARGETS packed)
           EOF
@@ -6192,18 +6198,19 @@ jobs:
           #include <zlib.h>
 
           int main(void) {
-            printf("zlib %.2s\n", zlibVersion());
+            printf("zlib %.2s, %s\n", zlibVersion(), REVISION);
             return 0;
           }
           EOF
           rev=$("$exe" eval --raw --expr '(builtins.fromJSON (builtins.readFile ./.github/nova-pkgs.json)).rev')
-          "$exe" init --nova-pkgs "$rev" "$project"
+          "$exe" init --nova-pkgs "$rev" -DREVISION="$rev" "$project" 2>&1 | tee "$RUNNER_TEMP/init.log"
+          if grep -F -e '-download.drv' "$RUNNER_TEMP/init.log"; then echo "::error::a look fetches what init has fetched"; exit 1; fi
           cat "$project/default.nix"
           grep -qF "$rev" "$project/default.nix" || { echo "::error::the recipe does not pin $rev"; exit 1; }
           out=$("$exe" build "$project" --no-out-link | tail -n 1 | tr -d '\r')
           program=$(cygpath -u "$out")/bin/packed.exe
           printed=$(PATH=$(cygpath -u "$SYSTEMROOT")/System32 "$program" | tr -d '\r')
-          [ "$printed" = 'zlib 1.' ] || { echo "::error::$program printed $printed"; exit 1; }
+          [ "$printed" = "zlib 1., $rev" ] || { echo "::error::$program printed $printed"; exit 1; }
 
   # ---------------------------------------------------------------------------
   # End-to-end (Linux): the full binary-cache loop against a real
