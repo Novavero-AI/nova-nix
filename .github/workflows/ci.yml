@@ -6163,6 +6163,48 @@ jobs:
           run print-dev-env ./develop.nix -A shell
           check 'print-dev-env' 0 'genericBuild \(\)' "PATH='.*$HELLO_NAME/bin.*'"
 
+      # init has the package set run CMake on a project to read what it needs,
+      # so this is the shipped program with the locked set, on a project that
+      # finds a library of the set, in a folder with a space in its name.  The
+      # toolchain, CMake and the library come from the public cache, which is
+      # the default substituter on Windows, so the step runs where the Hello
+      # check found the toolchain there.  The program runs with Windows' own
+      # directories as its PATH, so the library's DLL is found beside it.
+      - name: init writes a CMake project's recipe, which builds and runs
+        if: steps.hello.outputs.built == 'true'
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe="$RUNNER_TEMP/bin/nova-nix.exe"
+          project="$RUNNER_TEMP/a CMake project"
+          mkdir "$project"
+          cat > "$project/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.20)
+          project(packed VERSION 1.2 LANGUAGES C)
+          find_package(ZLIB REQUIRED)
+          add_executable(packed packed.c)
+          target_link_libraries(packed PRIVATE ZLIB::ZLIB)
+          install(TARGETS packed)
+          EOF
+          cat > "$project/packed.c" <<'EOF'
+          #include <stdio.h>
+          #include <zlib.h>
+
+          int main(void) {
+            printf("zlib %.2s\n", zlibVersion());
+            return 0;
+          }
+          EOF
+          rev=$("$exe" eval --raw --expr '(builtins.fromJSON (builtins.readFile ./.github/nova-pkgs.json)).rev')
+          "$exe" init --nova-pkgs "$rev" "$project"
+          cat "$project/default.nix"
+          grep -qF "$rev" "$project/default.nix" || { echo "::error::the recipe does not pin $rev"; exit 1; }
+          out=$("$exe" build "$project" --no-out-link | tail -n 1 | tr -d '\r')
+          program=$(cygpath -u "$out")/bin/packed.exe
+          printed=$(PATH=$(cygpath -u "$SYSTEMROOT")/System32 "$program" | tr -d '\r')
+          [ "$printed" = 'zlib 1.' ] || { echo "::error::$program printed $printed"; exit 1; }
+
   # ---------------------------------------------------------------------------
   # End-to-end (Linux): the full binary-cache loop against a real
   # nova-cache-server - push --compression zstd from one scratch store,
