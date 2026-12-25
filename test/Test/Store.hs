@@ -19,6 +19,8 @@ module Test.Store
     testStoreImports,
     deepStagingChildFlag,
     deepStagingChild,
+    scanMemoryChildFlag,
+    scanMemoryChild,
     testParseStorePath,
     testStoreAccessIO,
     testStoreOpsIO,
@@ -47,6 +49,7 @@ import Control.Monad (filterM, forM, join, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Bits (complement, popCount, shiftR, xor, (.&.), (.|.))
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BL
 import Data.Char (isDigit, toUpper)
 import Data.Either (fromLeft, fromRight, isLeft, isRight)
 import Data.Foldable (for_, traverse_)
@@ -65,6 +68,7 @@ import Data.Word (Word16, Word32, Word8)
 import qualified Database.SQLite.Simple as SQL
 import DirDacl (Dacl (..), DaclEntry (..), entryDacl, entryOwner, linkDacl, processUserSid, withFileHeldOpen)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
+import GHC.Stats (RTSStats (max_mem_in_use_bytes), getRTSStats)
 import HttpFixture (Reply (..), httpResponse, withBinaryCache)
 import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), SubstitutionAccess (..), buildDerivation, buildWithDeps, defaultBuildConfig)
 import Nix.Builder.BuildDir (createBuildDir)
@@ -88,14 +92,14 @@ import Nix.ReferenceOrder (ReferenceCycle (..))
 import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), LockPlacement (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), UnusedLinks (..), acquirePathLock, addIndirectRoot, addOutLinkRoot, addToStore, argumentRefusal, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockPlacement, lockedPathOf, locksDirName, makeLinkRoots, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, narParseRefusal, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referenceCycleMessage, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, signRegistration, specificStillAliveMessage, stillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unnamedReferrerMessage, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
 import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), HandoverLayout (..), ListingEdit (..), ListingWay (..), SlotIdentity (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, addContainerListing, addLinkReading, appContainerSid, buildersGrantMessage, capabilitySid, changeContainerListing, configFileDistrust, configNodeRefusals, containerListedAbove, containerListedInside, containerListing, containerListingChanges, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, entryInherited, handoverLayout, inspectConfigEntry, letServiceReadLink, novaNixServiceSid, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, removeContainerListing, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeCapability, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
 import qualified Nix.Store.Access as Access (sidText)
-import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
+import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack, volumeCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, createStoreDirectories, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
 import Nix.Store.EntryName (NameRules (..), checkEntryName, checkLinkTarget)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Import (addTextToStore, importNar, replacePath)
 import Nix.Store.Metadata (MetadataChange (..), NodeKind (..), NodeMetadata (..), Ownership (..), canonicalPermissions, executablePermissions, metadataChanges, readOnlyPermissions, storeModificationTime)
 import Nix.Store.Ops (Derivers (..), EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore, withOpenedOnFirstUse)
-import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode (..), badStorePathText, canonicalStoreDirOn, defaultStoreDir, defaultStoreDirText, hashPartsIn, isCanonicalStoreText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, qualifyPathText, storePathBasename, storePathHashLen, storePathToFilePath, storePathToText, storeTextToFilePath, windowsStoreDir)
+import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode (..), badStorePathText, canonicalStoreDirOn, defaultStoreDir, defaultStoreDirText, hashPartsFound, isCanonicalStoreText, newHashPartSearch, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, qualifyPathText, searchHashParts, storePathBasename, storePathHashLen, storePathToFilePath, storePathToText, storeTextToFilePath, windowsStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Refusal (StoreRefusal (..), refusalReport, refusedWhile, untracedRefusal)
 import Nix.Store.Size (renderSize)
@@ -118,6 +122,7 @@ import qualified System.FileLock as FileLock
 import System.FilePath (dropDrive, joinPath, pathSeparator, splitDirectories, takeDirectory, takeDrive, takeFileName, (</>))
 import System.IO.Error (ioeGetErrorString, ioeGetFileName, isAlreadyExistsError, isUserError)
 import qualified System.Info as SI
+import System.Mem (performMajorGC)
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
@@ -636,7 +641,7 @@ testExecBit = do
             forceRemoveIfExists dir
             pure (assertEqual "access refuses, the flag stays" (True, True) (refused, flag)),
       -- copyExecMark out of a sealed store path.  canonicalizeMetadata is
-      -- what placeInStore does, and on Windows copyFile propagates that
+      -- what placing an output does, and on Windows copyFile propagates that
       -- attribute to the copy, where a mark cannot be written until it is
       -- cleared again.  The source must also survive read-only.
       runTestM "exec mark survives a copy out of a read-only source" $ do
@@ -7144,6 +7149,85 @@ testStoreMetadata = do
       result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
       pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
+-- | The hash parts the scan's tests look for: two that share all but one
+-- character, and one whose characters are all the same.
+scannedHashParts :: [BS.ByteString]
+scannedHashParts = ["0123456789abcdfghijklmnpqrsvwxyz", "123456789abcdfghijklmnpqrsvwxyz0", BS.replicate storePathHashLen 97]
+
+-- | Pieces that make hash parts overlap, repeat, follow each other at once
+-- and miss by one character, inside the alphabet and out of it.
+hashPartPieces :: [BS.ByteString]
+hashPartPieces = scannedHashParts <> ["0", "a", "z", "e", "/", "\0", "\xff", BS.replicate (storePathHashLen - 1) 97, "0123456789abcdef", BS.concat (replicate 3 "0123456789abcdfghijklmnpqrsvwxyz")]
+
+-- | What a search finds in the chunks given.
+searchedChunks :: [BS.ByteString] -> Set.Set BS.ByteString
+searchedChunks = hashPartsFound . foldl' (searchHashParts (Map.fromList [(part, part) | part <- scannedHashParts])) newHashPartSearch
+
+-- | The size of the chunks a NAR's files are read in.
+narChunkBytes :: Int
+narChunkBytes = 131072
+
+-- | The flag that makes the test binary a process that searches a file for
+-- references and says whether it held the file.
+scanMemoryChildFlag :: String
+scanMemoryChildFlag = "--scan-memory-child"
+
+-- | The path the file given to 'scanMemoryChild' references.
+scanMemoryDependency :: StorePath
+scanMemoryDependency = StorePath (T.replicate storePathHashLen "a") "dep"
+
+-- | Hash and search a file as a build's output is ('scanReferences'), and
+-- compare the most memory the runtime has held with the file's size: a read
+-- that held the file would have taken as much.  What came of it is a line
+-- each on standard output, for the parent to compare.
+scanMemoryChild :: FilePath -> IO ()
+scanMemoryChild file = do
+  size <- Dir.getFileSize file
+  (_, narSize, refs) <- scanReferences processCaseHack [scanMemoryDependency] file
+  putStrLn ("read to its end: " <> show (toInteger narSize > size))
+  putStrLn ("references found: " <> show (refs == [scanMemoryDependency]))
+  -- The runtime says what its peak is as of its last collection.
+  performMajorGC
+  peak <- max_mem_in_use_bytes <$> getRTSStats
+  putStrLn ("memory held: " <> if toInteger peak < size then "less than the file's size" else show peak <> " bytes")
+
+-- | A tree that holds hash parts, whole and in pieces, in its entries' names,
+-- in its files, over the end of a chunk among them, and in its links, whose
+-- targets end in one of those given; no links where none is given.
+genNamingTree :: [BS.ByteString] -> QC.Gen NAR.NarEntry
+genNamingTree targets = QC.oneof [file, directory (2 :: Int)]
+  where
+    node depth = QC.oneof ([file] <> [link | not (null targets)] <> [directory (depth - 1) | depth > 0])
+    directory depth = do
+      count <- QC.choose (0, 4)
+      NAR.NarDirectory . Map.toAscList . Map.fromList <$> QC.vectorOf count ((,) <$> QC.elements names <*> node depth)
+    -- Two names a volume may fold, and one that a longer run would make a
+    -- hash part.
+    names = namedByHashPart <> ["lib", "Lib", BS.replicate (storePathHashLen - 1) 97]
+    link = NAR.NarSymlink . ("../" <>) <$> QC.elements targets
+    file = NAR.NarRegular <$> QC.arbitrary <*> (BS.append <$> QC.oneof [pure BS.empty, padding] <*> pieces)
+    padding = (`BS.replicate` 0) . (narChunkBytes -) <$> QC.choose (0, storePathHashLen)
+    pieces = do
+      count <- QC.choose (0, 4)
+      BS.concat <$> QC.vectorOf count (QC.elements hashPartPieces)
+
+-- | A name for each hash part the tests look for, and one for two at once.
+namedByHashPart :: [BS.ByteString]
+namedByHashPart = [part <> "-dep" | part <- "0123456789abcdfghijklmnpqrsvwxyz0" : scannedHashParts]
+
+-- | All that can name a store path in a tree, each read by itself: its
+-- entries' names, its links' targets and its files' bytes.
+namingUnits :: FilePath -> IO [BS.ByteString]
+namingUnits path =
+  classifyWalkNode path >>= \case
+    WalkSymlink -> pure . TE.encodeUtf8 . T.pack <$> Dir.getSymbolicLinkTarget path
+    WalkDirectory -> do
+      entries <- Dir.listDirectory path
+      below <- traverse (namingUnits . (path </>)) entries
+      pure (map (TE.encodeUtf8 . T.pack) entries <> concat below)
+    WalkRegular -> pure <$> BS.readFile path
+    WalkAbsent -> pure []
+
 testStoreOps :: IO [Bool]
 testStoreOps = do
   putStrLn "store/ops"
@@ -7310,7 +7394,7 @@ testStoreOps = do
           let candidate = StorePath "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "dep1"
               refString = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-dep1"
           BS.writeFile (scanDir </> "output.txt") (TE.encodeUtf8 (T.pack ("hello " <> refString <> " world")))
-          refs <- scanReferences [candidate] scanDir
+          (_, _, refs) <- scanReferences processCaseHack [candidate] scanDir
           removeIfExists scanDir
           pure $
             if candidate `elem` refs
@@ -7325,7 +7409,7 @@ testStoreOps = do
           let candidate = StorePath "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "dep1"
               refString = "C:\\nix\\store\\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-dep1"
           BS.writeFile (scanDir </> "output.txt") (TE.encodeUtf8 (T.pack ("exec " <> refString)))
-          refs <- scanReferences [candidate] scanDir
+          (_, _, refs) <- scanReferences processCaseHack [candidate] scanDir
           removeIfExists scanDir
           pure $
             if candidate `elem` refs
@@ -7339,7 +7423,7 @@ testStoreOps = do
           createDirectoryIfMissing True scanDir
           let candidate = StorePath "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "dep1"
           BS.writeFile (scanDir </> "output.txt") "no store paths here"
-          refs <- scanReferences [candidate] scanDir
+          (_, _, refs) <- scanReferences processCaseHack [candidate] scanDir
           removeIfExists scanDir
           pure (assertEqual "no refs" [] refs),
         -- scanReferences ignores partial match
@@ -7352,20 +7436,62 @@ testStoreOps = do
               -- Only 20 chars of hash - should not match the 32-char needle
               partialRef = "/nix/store/aaaaaaaaaaaaaaaaaaaa"
           BS.writeFile (scanDir </> "output.txt") (TE.encodeUtf8 (T.pack partialRef))
-          refs <- scanReferences [candidate] scanDir
+          (_, _, refs) <- scanReferences processCaseHack [candidate] scanDir
           removeIfExists scanDir
           pure (assertEqual "no partial refs" [] refs),
-        runTestM "hashPartsIn finds the hash parts a search for each finds" $ do
-          -- Pieces that make hash parts overlap, repeat, follow each other at
-          -- once and miss by one character, inside the alphabet and out of it.
-          let hashParts = ["0123456789abcdfghijklmnpqrsvwxyz", "123456789abcdfghijklmnpqrsvwxyz0", BS.replicate storePathHashLen 97]
-              pieces = hashParts <> ["0", "a", "z", "e", "/", "\0", "\xff", BS.replicate (storePathHashLen - 1) 97, "0123456789abcdef", BS.concat (replicate 3 "0123456789abcdfghijklmnpqrsvwxyz")]
+        runTestM "a search finds the hash parts a search for each finds, however the bytes are cut" $ do
+          let wanted bytes = Set.fromList (filter (`BS.isInfixOf` bytes) scannedHashParts)
+              cutInto sizes bytes = case sizes of
+                size : more | not (BS.null bytes) -> BS.take size bytes : cutInto more (BS.drop size bytes)
+                _ -> [bytes]
           result <-
             QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-              QC.forAll (BS.concat <$> QC.listOf (QC.elements pieces)) $ \bytes ->
-                hashPartsIn (Map.fromList [(part, part) | part <- hashParts]) bytes
-                  QC.=== Set.fromList (filter (`BS.isInfixOf` bytes) hashParts)
+              QC.forAll (BS.concat <$> QC.resize 8 (QC.listOf (QC.elements hashPartPieces))) $ \bytes ->
+                QC.forAll (QC.vectorOf (BS.length bytes) (QC.choose (1, storePathHashLen))) $ \sizes ->
+                  Set.fromList (map searchedChunks (cutInto sizes bytes : [[BS.take cut bytes, BS.drop cut bytes] | cut <- [0 .. BS.length bytes]]))
+                    QC.=== Set.singleton (wanted bytes)
           pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+        -- Every pair of cuts, so each hash part lies in one chunk, two and
+        -- three.  The first two overlap in all but one character.
+        runTest "hash parts at the start, at the end and over one another are found wherever two cuts fall" $
+          let bytes = "0123456789abcdfghijklmnpqrsvwxyz0/" <> BS.replicate storePathHashLen 97
+              chunksAt from to = [BS.take from bytes, BS.take (to - from) (BS.drop from bytes), BS.drop to bytes]
+              missed = [(from, to) | from <- [0 .. BS.length bytes], to <- [from .. BS.length bytes], searchedChunks (chunksAt from to) /= Set.fromList scannedHashParts]
+           in assertEqual "cuts that miss a hash part" [] missed,
+        runTestM "one read of a tree gives its NAR's hash and size, and the references that each name, target and file holds" $ do
+          tmpBase <- getTemporaryDirectory
+          canLink <- symlinksAvailable
+          let base = tmpBase </> "nova-nix-test-one-read"
+              tree = base </> "tree"
+              candidates = [StorePath (TE.decodeUtf8 part) "dep" | part <- scannedHashParts]
+          forceRemoveIfExists base
+          createDirectoryIfMissing True base
+          sensitivity <- probeCaseSensitivity base
+          let caseHack = volumeCaseHack sensitivity
+              readOnce entry = QC.ioProperty $ do
+                Dir.removePathForcibly tree
+                unpacked <- unpackNarEntry sensitivity tree entry
+                (narHash, narSize, refs) <- scanReferences caseHack candidates tree
+                whole <- NAR.serialise <$> ExecBit.serialiseFromPath caseHack tree
+                units <- namingUnits tree
+                pure $
+                  (unpacked, narHash, narSize, refs)
+                    QC.=== (Right (), CHash.hashBytes whole, BS.length whole, [candidate | candidate <- candidates, any (TE.encodeUtf8 (spHash candidate) `BS.isInfixOf`) units])
+          result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False, QC.maxSuccess = 50} (QC.forAll (genNamingTree (if canLink then namedByHashPart else [])) readOnce)
+          forceRemoveIfExists base
+          pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+        -- The runtime keeps one peak for the life of a process, so a child that
+        -- does nothing else reads the file.
+        runTestM "a file is hashed and searched in less memory than it has bytes" $ do
+          tmpBase <- getTemporaryDirectory
+          self <- getExecutablePath
+          let file = tmpBase </> "nova-nix-test-unheld-file"
+              -- 64 MiB, several times what a process that holds none of it takes.
+              zeros = replicate 512 (BS.replicate narChunkBytes 0)
+          Dir.removePathForcibly file
+          BL.writeFile file (BL.fromChunks (zeros <> [TE.encodeUtf8 (spHash scanMemoryDependency)]))
+          (code, out, err) <- Proc.readCreateProcessWithExitCode (Proc.proc self [scanMemoryChildFlag, file]) "" `finally` Dir.removePathForcibly file
+          pure (assertEqual "what the child did" (ExitSuccess, unlines ["read to its end: True", "references found: True", "memory held: less than the file's size"], "") (code, out, err)),
         runTestM "rewriteBytes agrees with a substring replacement model" $ do
           result <-
             QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
@@ -7425,7 +7551,7 @@ testStoreOps = do
           forceRemoveIfExists dir
           createDirectoryIfMissing True (dir </> "share")
           BS.writeFile (dir </> "share" </> "cccccccccccccccccccccccccccccccc-dep") ""
-          refs <- scanReferences [candidate] dir
+          (_, _, refs) <- scanReferences processCaseHack [candidate] dir
           forceRemoveIfExists dir
           pure (assertEqual "entry name" [candidate] refs),
         -- A relative target: Windows normalises the separators of a rooted one.
@@ -7715,11 +7841,11 @@ testSymlinkWalksIO = do
               ("/nix/store/" <> T.unpack inTargetHash <> "-dep1/bin/tool")
               (scanDir </> "dep-link")
             Dir.createDirectoryLink scanDir (scanDir </> "loop")
-            found <- timeout walkWatchdogMicros (scanReferences [inTarget, outsideOnly] scanDir)
+            found <- timeout walkWatchdogMicros (scanReferences processCaseHack [inTarget, outsideOnly] scanDir)
             Dir.removePathForcibly base
             pure $ case found of
               Nothing -> Fail "scan did not terminate on a link cycle"
-              Just refs -> assertEqual "scanned refs" [inTarget] refs,
+              Just (_, _, refs) -> assertEqual "scanned refs" [inTarget] refs,
           -- copyPathInto replicates every link kind, so the NAR bytes -
           -- and the hash a cache signs - are identical whether an output
           -- was renamed or copied across volumes.

@@ -13,7 +13,8 @@
 -- 1. Builder runs in a build directory under the store's state directory
 --    and writes the output at its store path, or for a Linux sandboxed
 --    build at that path beneath its chroot ("Nix.Builder")
--- 2. Output is scanned for references to other store paths
+-- 2. Output's NAR is read once, for its hash and size and the store paths
+--    it references
 -- 3. A Linux sandboxed build's output is moved to
 --    @\/nix\/store\/\<hash\>-\<name\>@; any other build's is there
 --    already
@@ -61,9 +62,9 @@ module Nix.Store
     addSourceTree,
     sourceTreePath,
     copyPathInto,
-    placeInStore,
     moveOutput,
     registrationFor,
+    registrationOf,
     materializeEvalSources,
     materializeEvalStoreWrites,
     replaceWithCopy,
@@ -145,7 +146,7 @@ module Nix.Store
 where
 
 import Control.Exception (Handler (..), IOException, bracket, catch, catches, evaluate, onException, throwIO, try, tryJust)
-import Control.Monad (foldM, guard, unless, when)
+import Control.Monad (guard, unless, when)
 import Data.Bool (bool)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
@@ -181,7 +182,6 @@ import Nix.Store.Metadata (canonicalizeMetadata)
 import Nix.Store.Optimise (registerAdded, registerReleased)
 import Nix.Store.Path
 import Nix.Store.SharedRead (readStoreFile)
-import Nix.Store.Symlink (WalkNode (..), classifyWalkNode, createSymlinkOfKind)
 import Nix.Store.Tree (clearTree, moveTree, occupied, ownedTree, placeFile, removalFailureMessage, removeTemporary, removeTree)
 import Nix.Store.Upstream
 import qualified NovaCache.Base64 as B64
@@ -209,13 +209,14 @@ import Data.Functor (void)
 import qualified Control.Exception as Exception
 import Foreign.C.Error (Errno (..), eXDEV)
 import GHC.IO.Exception (IOException (ioe_errno))
+import Nix.Store.Symlink (WalkNode (..), classifyWalkNode, createSymlinkOfKind)
 import System.Posix.Files (FileStatus, deviceID, fileID, fileMode, fileSize, getFdStatus, getSymbolicLinkStatus, groupWriteMode, isDirectory, isRegularFile, otherWriteMode, ownerWriteMode, setFdMode, setFdSize, setFileCreationMask, setFileMode)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (..), closeFd, defaultFileFlags, openFd)
 import qualified System.Posix.IO.ByteString as PosixBytes
 import System.Posix.Types (Fd)
 #else
 import Nix.Store.NodeTree (CopiedLink (..), copyNodeTree, rewriteNodeFile, rewriteNodeTree)
-import Nix.Store.Symlink (createSymlinkAs)
+import Nix.Store.Symlink (createSymlinkAs, createSymlinkOfKind)
 #endif
 
 -- | Give the process upstream's file-creation mask, 0022, as every
@@ -288,50 +289,35 @@ addToStore ::
   [StorePath] ->
   IO ()
 addToStore store srcPath sp deriver refs = do
-  reg <- placeInStore store srcPath sp deriver refs
-  registerAdded store [reg]
-
--- | Move a build output into the store, make its metadata canonical
--- ('canonicalizeMetadata'), and compute its registration (NAR hash, size,
--- references) WITHOUT writing to the database.
---
--- Splitting placement from registration lets a multi-output build place every
--- output first and then register them together, so intra-derivation
--- cross-output references are preserved (see 'registerPaths').
-placeInStore ::
-  Store ->
-  FilePath ->
-  StorePath ->
-  Maybe Text ->
-  [StorePath] ->
-  IO PathRegistration
-placeInStore store srcPath sp deriver refs = do
   let destPath = storePathToFilePath (stDir store) sp
   moveOutput srcPath destPath
   canonicalizeMetadata destPath
-  registrationFor store sp deriver refs
+  reg <- registrationFor store sp deriver refs
+  registerAdded store [reg]
 
--- | Compute the registration metadata for a store path already present on
--- disk, without moving anything.  Used by 'placeInStore' after its move,
--- and by 'materializeEvalSources' to register a verified adopted tree.
--- The path is not ultimately trusted and has no signatures or content
--- address; a caller that knows better says so in the registration.
+-- | The registration ('registrationOf') of a store path already present on
+-- disk, whose NAR is read for its hash and size.
 registrationFor :: Store -> StorePath -> Maybe Text -> [StorePath] -> IO PathRegistration
-registrationFor store sp deriver refs = do
-  let destPath = storePathToFilePath (stDir store) sp
-  -- Compute the NAR hash and size of the final store contents.  The NAR
-  -- serialization is canonical (entries sorted, 8-byte padding), so this is
-  -- exactly the NarHash/NarSize a binary cache reports for the path.
-  narEntry <- ExecBit.serialiseFromPath (volumeCaseHack (stCaseSensitivity store)) destPath
-  pure (narRegistration sp deriver refs narEntry)
+registrationFor store sp deriver refs =
+  uncurry (registrationOf sp deriver refs) <$> ExecBit.narOfPath (volumeCaseHack (stCaseSensitivity store)) (storePathToFilePath (stDir store) sp)
 
--- | 'registrationFor' of a store path whose tree is known.
+-- | 'registrationOf' of a store path whose tree is known.
 narRegistration :: StorePath -> Maybe Text -> [StorePath] -> NAR.NarEntry -> PathRegistration
-narRegistration sp deriver refs narEntry =
+narRegistration sp deriver refs narEntry = registrationOf sp deriver refs (Hash.hashBytes narBytes) (BS.length narBytes)
+  where
+    narBytes = NAR.serialise narEntry
+
+-- | The registration of a store path, given its deriver, its references and
+-- the hash and size of its NAR, which is canonical (entries sorted, 8-byte
+-- padding), so they are the NarHash and NarSize a binary cache reports for
+-- the path.  The path is not ultimately trusted and has no signatures or
+-- content address; a caller that knows better says so in the registration.
+registrationOf :: StorePath -> Maybe Text -> [StorePath] -> Hash.NixHash -> Int -> PathRegistration
+registrationOf sp deriver refs narHash narSize =
   PathRegistration
     { prPath = sp,
-      prNarHash = Hash.formatNixHash (Hash.hashBytes narBytes),
-      prNarSize = BS.length narBytes,
+      prNarHash = Hash.formatNixHash narHash,
+      prNarSize = narSize,
       prDeriver = deriver,
       prReferences = refs,
       prUltimate = NotUltimate,
@@ -339,8 +325,6 @@ narRegistration sp deriver refs narEntry =
       prContentAddress = Nothing,
       prRegistrationTime = RegisteredNow
     }
-  where
-    narBytes = NAR.serialise narEntry
 
 -- | A registration with a signature by each key given beside those it
 -- carries, each over the path's fingerprint ('fingerprintNarInfo'), as
@@ -419,28 +403,32 @@ moveClearing clearSource src dest
           else throwIO failure
 #endif
 
--- | Byte-scan a tree for store path references.
+-- | Read a tree's NAR once, for its hash, its size and which of the
+-- candidates it references.
 --
--- Searches each scan unit ('collectScanUnits': regular file bytes,
--- symlink target strings and entry names) for the candidates' bare
--- 32-character hashes ('hashPartsIn') - what upstream Nix scans for.  Matching
--- the hash rather than a store-dir-prefixed path keeps the scan
+-- The archive is searched for the candidates' bare 32-character hashes
+-- ('searchHashParts'), as upstream searches it.  It holds the bytes of the
+-- regular files, the targets of the symlinks and the names of the entries,
+-- so a link into a dependency
+-- (@bin\/tool -> \/nix\/store\/\<hash\>-dep\/tool@) references it even
+-- when no file does.  The archive's own bytes before and after each of
+-- these are no nix-base32 characters, so a hash is found where one of them
+-- holds it and never where two meet.
+--
+-- Matching the hash rather than a store-dir-prefixed path keeps the scan
 -- independent of the spelling the builder embedded (canonical
 -- @\/nix\/store\/...@, @C:\\nix\\store\\...@, @C:\/nix\/store\/...@):
 -- a builder is handed its store paths under the store's real directory
 -- (the derivation's canonical spelling is rewritten at the spawn, in
 -- "Nix.Builder"), and what it writes from them may spell that directory
 -- any of these ways.
-scanReferences :: [StorePath] -> FilePath -> IO [StorePath]
-scanReferences candidates dir = do
-  let candidateSet = Set.fromList [(spHash sp, sp) | sp <- candidates]
-      hashParts = Map.fromList [(TE.encodeUtf8 h, h) | (h, _) <- Set.toList candidateSet]
-      -- The accumulator is forced at each step: a lazy union would keep
-      -- every scanned file's bytes alive in its thunks until the end.
-      scanned !acc unit = Set.union acc . hashPartsIn hashParts <$> scanUnitBytes unit
-  units <- collectScanUnits dir
-  foundHashes <- foldM scanned Set.empty units
-  pure [sp | (h, sp) <- Set.toList candidateSet, Set.member h foundHashes]
+scanReferences :: NAR.CaseHack -> [StorePath] -> FilePath -> IO (Hash.NixHash, Int, [StorePath])
+scanReferences caseHack candidates path = do
+  (hashing, narSize, search) <- ExecBit.withNarSource caseHack path (ExecBit.foldNar (searchHashParts hashParts) newHashPartSearch)
+  pure (Hash.hashFinalize hashing, narSize, [sp | (h, sp) <- Set.toList candidateSet, Set.member h (hashPartsFound search)])
+  where
+    candidateSet = Set.fromList [(spHash sp, sp) | sp <- candidates]
+    hashParts = Map.fromList [(TE.encodeUtf8 h, h) | (h, _) <- Set.toList candidateSet]
 
 -- | Replace store path hashes across a tree: file bytes, symlink targets and
 -- entry names, every place a NAR carries one.  Upstream rewrites the serialized
@@ -703,36 +691,6 @@ replaceInName from to name = case name of
   c : rest -> case stripPrefix from name of
     Just after -> to ++ replaceInName from to after
     Nothing -> c : replaceInName from to rest
-
--- | One scannable unit of a walked tree: a regular file's bytes read
--- from disk, a symlink's target string, or an entry's name.  The NAR
--- serialization carries all three and upstream scans that serialization,
--- so reference scanning covers all three - a link into a dependency
--- (@bin\/tool -> \/nix\/store\/\<hash\>-dep\/tool@) references the
--- dependency even when no file byte does.
-data ScanUnit = ScanFile !FilePath | ScanText !BS.ByteString
-
--- | Collect the scannable units under a path: regular files, symlink
--- targets and the names of a directory's entries, links never followed.
--- A path that is itself a regular file or link is its own single unit.
-collectScanUnits :: FilePath -> IO [ScanUnit]
-collectScanUnits path = do
-  node <- classifyWalkNode path
-  case node of
-    WalkSymlink -> do
-      target <- Dir.getSymbolicLinkTarget path
-      pure [ScanText (TE.encodeUtf8 (T.pack target))]
-    WalkDirectory -> do
-      entries <- listDirectory path
-      nested <- concat <$> mapM (collectScanUnits . (path </>)) entries
-      pure (map (ScanText . TE.encodeUtf8 . T.pack) entries ++ nested)
-    WalkRegular -> pure [ScanFile path]
-    WalkAbsent -> pure []
-
--- | The bytes a 'ScanUnit' contributes to the scan.
-scanUnitBytes :: ScanUnit -> IO BS.ByteString
-scanUnitBytes (ScanFile path) = BS.readFile path
-scanUnitBytes (ScanText text) = pure text
 
 -- | Write an already-serialized derivation ATerm to its store path, with
 -- canonical metadata, as upstream Nix adds a @.drv@ ('placeFile').  Used to

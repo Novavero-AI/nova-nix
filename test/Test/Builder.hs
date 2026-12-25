@@ -492,6 +492,7 @@ import NodeStatus (NodeStatus (..), nodeStatus)
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as CHash
 import qualified NovaCache.NAR as NAR
+import NovaCache.NAR.Stream (narMaxDepth)
 import qualified NovaCache.NarInfo as NarInfo
 import qualified NovaCache.Signing as Signing
 import System.Directory
@@ -10627,11 +10628,9 @@ testBuildCheckIO = withTestShell $ \shell -> do
               drv = (mkTestBuildDrv shell (fixture "m" "q" "unused") "exit 0") {drvOutputs = []}
           checked <- buildWithDeps (checking config) store drv drvSP
           pure (assertEqual "check" (failedText "must have at least one output" 1) checked),
-      -- A check hashes the rebuilt tree as a stream, and registration
-      -- hashed the valid one from its whole archive.  The two have to
-      -- agree on everything a NAR holds, or a tree that builds the same
-      -- every time would be found different: here a nested directory, an
-      -- executable and a symlink.
+      -- A build and a check each hash an output's archive as a stream.  The
+      -- hash has to be the whole archive's in everything a NAR holds: here a
+      -- nested directory, an executable and a symlink.
       runTestM "a check hashes a rebuilt tree to what registration recorded for the same tree" $
         inStore "hash" $ \store config -> do
           let outSP = fixture "k" "v" "check-hash"
@@ -10643,11 +10642,11 @@ testBuildCheckIO = withTestShell $ \shell -> do
               drv = mkTestBuildDrv shell outSP script
           built <- buildWithDeps config store drv drvSP
           recorded <- fmap piNarHash <$> queryPathInfo (stDB store) outSP
-          streamed <- CHash.formatNixHash <$> ExecBit.narHashOfPath (volumeCaseHack (stCaseSensitivity store)) (storePathToFilePath (stDir store) outSP)
+          whole <- CHash.formatNixHash . NAR.narHash <$> ExecBit.serialiseFromPath (volumeCaseHack (stCaseSensitivity store)) (storePathToFilePath (stDir store) outSP)
           checked <- buildWithDeps (checking config) store drv drvSP
           pure $
             assertEqual "build" (BuildSuccess outSP) built
-              `andThen` assertEqual "hashes" (Just streamed) recorded
+              `andThen` assertEqual "hashes" (Just whole) recorded
               `andThen` assertEqual "check" (BuildSuccess outSP) checked
     ]
 
@@ -10834,7 +10833,9 @@ testOutputOrderIO = do
 -- self-reference build and are recorded.  A rebuilt output referencing a
 -- sibling registered before the build is no cycle even when the sibling's
 -- discarded copy references it back, since upstream treats a registered
--- output as a leaf.
+-- output as a leaf.  Every output is read before the outputs are ordered,
+-- so one that nests too deeply for a NAR is refused for that whatever it
+-- references.
 testOutputCycleBuildIO :: IO [Bool]
 testOutputCycleBuildIO = withTestShell $ \shell -> do
   putStrLn "builder/output-cycle"
@@ -10863,6 +10864,13 @@ testOutputCycleBuildIO = withTestShell $ \shell -> do
         cycleDrv = StorePath (hashOf "s") "cycle.drv"
         cycleDev = StorePath (hashOf "v") "cycle-dev"
         cycleOut = StorePath (hashOf "w") "cycle"
+        deepDrv = StorePath (hashOf "m") "deep.drv"
+        deepDev = StorePath (hashOf "n") "deep-dev"
+        deepOut = StorePath (hashOf "p") "deep"
+        -- The first node below the output's root that is too deep, and the
+        -- same directories as the script names them.
+        tooDeep = foldl' (</>) (storePathToFilePath sd deepDev) (replicate narMaxDepth "d")
+        nested = BS.concat (replicate narMaxDepth "/d")
         onewayDrv = StorePath (hashOf "x") "oneway.drv"
         onewayDev = StorePath (hashOf "y") "oneway-dev"
         onewayOut = StorePath (hashOf "z") "oneway"
@@ -10873,6 +10881,8 @@ testOutputCycleBuildIO = withTestShell $ \shell -> do
     cycleResult <- buildTwo cycleDrv "cycle" cycleDev cycleOut "mkdir -p \"$out\" \"$dev\" && echo \"$dev\" > \"$out/dev\" && echo \"$out\" > \"$dev/out\""
     cycleValid <- mapM (isValid store) [cycleDev, cycleOut]
     cycleOnDisk <- mapM (Dir.doesPathExist . storePathToFilePath sd) [cycleDev, cycleOut]
+    deepResult <- buildTwo deepDrv "deep" deepDev deepOut ("mkdir -p \"$out\" \"$dev" <> nested <> "\" && echo \"$dev\" > \"$out/dev\" && echo \"$out\" > \"$dev/out\"")
+    deepOnDisk <- mapM (Dir.doesPathExist . storePathToFilePath sd) [deepDev, deepOut]
     onewayResult <- buildTwo onewayDrv "oneway" onewayDev onewayOut "mkdir -p \"$out\" \"$dev\" && echo \"$dev\" > \"$out/dev\" && echo \"$out\" > \"$out/self\" && echo \"$dev\" > \"$dev/self\""
     onewayRefs <- mapM referencesOf [onewayDev, onewayOut]
     leafFirst <- buildTwo leafFirstDrv "leaf" leafDev leafOut "mkdir -p \"$out\" \"$dev\" && echo first > \"$out/v\" && echo first > \"$dev/v\""
@@ -10891,6 +10901,12 @@ testOutputCycleBuildIO = withTestShell $ \shell -> do
             cycleResult,
         runTest "outputs referencing each other leave nothing registered or in the store" $
           assertEqual "valid, on disk" ([False, False], [False, False]) (cycleValid, cycleOnDisk),
+        runTest "outputs referencing each other, one of them nested too deeply for a NAR, are refused for the depth and leave nothing" $
+          assertEqual
+            "result"
+            (failedText ("build exception: path '" <> T.pack tooDeep <> "' exceeds maximum NAR directory depth of " <> T.pack (show narMaxDepth)) 1)
+            deepResult
+            `andThen` assertEqual "on disk" [False, False] deepOnDisk,
         runTest "a one-way reference between outputs and self-references build" $ succeeded onewayResult,
         runTest "a one-way reference between outputs and self-references are recorded" $
           assertEqual
@@ -12992,7 +13008,8 @@ testBuilder = withTestShell $ \shell -> do
           _ -> Fail "partial rebuild test setup did not reach the expected states",
       -- The scratch path is discarded after the build, so an output that
       -- records it would be left naming nothing.  The hash is rewritten to
-      -- the sibling's final one, as upstream rewrites it.
+      -- the sibling's final one, as upstream rewrites it, and what is
+      -- registered is the rewritten output's hash and size.
       runTestM "an output recording a valid sibling's scratch path names the sibling" $ do
         tmpBase <- getTemporaryDirectory
         let tmpStore = tmpBase </> "nova-nix-test-builder-scratch-leak"
@@ -13026,6 +13043,8 @@ testBuilder = withTestShell $ \shell -> do
         devValid <- isValid store devSP
         outValid <- isValid store outSP
         references <- queryReferences (stDB store) outSP
+        registered <- fmap (\info -> (piNarHash info, piNarSize info)) <$> queryPathInfo (stDB store) outSP
+        whole <- NAR.serialise <$> ExecBit.serialiseFromPath (volumeCaseHack (stCaseSensitivity store)) outPath
         closeStore store
         forceRemoveIfExists tmpStore
         let deletedFirst = either (const False) (\outcome -> doRowRemoved outcome && doTreeRemoved outcome) deleted
@@ -13036,6 +13055,7 @@ testBuilder = withTestShell $ \shell -> do
             | devContents /= "first" -> Fail ("valid sibling was overwritten: " <> devContents)
             | recorded /= T.pack devPath -> Fail ("the output did not name the sibling: " <> recorded)
             | map (T.takeEnd (T.length (spName devSP))) references /= [spName devSP] -> Fail ("expected only the sibling as a reference: " <> T.pack (show references))
+            | registered /= Just (CHash.formatNixHash (CHash.hashBytes whole), BS.length whole) -> Fail ("the registered hash and size are not the output's: " <> T.pack (show registered))
             | otherwise -> Pass
           (_, BuildFailure msg _) -> Fail ("the rebuild failed: " <> bytesText msg)
           _ -> Fail "scratch-leak test setup did not reach the expected states",
@@ -13321,6 +13341,27 @@ testBuilder = withTestShell $ \shell -> do
             closeStore store
             forceRemoveIfExists tmpStore
             pure (assertEqual "build" (BuildSuccess outSP) result `andThen` assertEqual "the file's mode" (Just 0o444) mode),
+      -- An output is canonical when it is read, so its owner may read every
+      -- file of it by the mode.  A macOS access list can deny the read all
+      -- the same, and making the file canonical leaves the list.
+      runTestM "a build with an output file that cannot be read fails with the file's path, and leaves nothing" $
+        if SI.os /= "darwin"
+          then pure Pass
+          else do
+            tmpBase <- getTemporaryDirectory
+            let tmpStore = tmpBase </> "nova-nix-test-builder-denied-file"
+            forceRemoveIfExists tmpStore
+            store <- openStore testLogger (StoreDir tmpStore)
+            let outSP = StorePath "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaas" "denied-file"
+                outPath = storePathToFilePath (stDir store) outSP
+            result <- buildDerivation (defaultBuildConfig (stDir store)) store (mkTestBuildDrv shell outSP "mkdir $out && echo hidden > $out/file && /bin/chmod +a 'everyone deny read' $out/file") testDrvPath
+            valid <- isValid store outSP
+            left <- Dir.doesPathExist outPath
+            closeStore store
+            forceRemoveIfExists tmpStore
+            pure $
+              assertEqual "build" (failedText ("build exception: " <> T.pack (outPath </> "file") <> ": reading file: permission denied (Permission denied)") 1) result
+                `andThen` assertEqual "valid, on disk" (False, False) (valid, left),
       -- Upstream changes each node before it reads a directory, so an
       -- output directory its builder left unreadable is read, not refused.
       -- A divergence: upstream would make the directory 0444 and, run as a
