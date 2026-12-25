@@ -83,6 +83,7 @@ module Nix.Store.Node
     writeNodeBytes,
     deleteNode,
     renameNode,
+    renameNewNode,
     tryRenameNode,
     tryReplaceNode,
     linkNode,
@@ -266,6 +267,9 @@ foreign import ccall safe "nn_winfs.h nn_node_rename"
 
 foreign import ccall safe "nn_winfs.h nn_node_rename_plain"
   c_nn_node_rename_plain :: HANDLE -> HANDLE -> CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_winfs.h nn_node_rename_new"
+  c_nn_node_rename_new :: HANDLE -> HANDLE -> CWString -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_winfs.h nn_node_link"
   c_nn_node_link :: HANDLE -> HANDLE -> CWString -> Ptr CString -> IO ErrCode
@@ -856,6 +860,12 @@ plainDeletionAccess = accessDelete .|. accessReadAttributes .|. accessWriteAttri
 -- holder of an oplock on a node below it.
 renameNode :: FilePath -> Node -> Node -> FilePath -> IO ()
 renameNode path node directory name = tryRenameNode node directory name >>= either (failNode path) pure
+
+-- | 'renameNode' to a name that nothing has: an entry of the name, of any
+-- kind, stays as it is, and the rename fails.
+renameNewNode :: FilePath -> Node -> Node -> FilePath -> IO ()
+renameNewNode path (Node handle) (Node directory) name =
+  withCWString name $ \cName -> nodeCall path "nn_node_rename_new" (c_nn_node_rename_new handle directory cName)
 
 -- | 'renameNode', answering how the system refused the rename, if it did,
 -- for the caller to tell one it expects, a file another process holds open

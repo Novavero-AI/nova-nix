@@ -127,6 +127,7 @@ import Nix.ExperimentalFeature (noFeatures)
 import Nix.ReferenceOrder (ReferenceCycle (..), orderByReferences)
 import Nix.Store.Access (checkStateDirectory, createStateDirectory)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, spName, storePathHashLen, storePathToFilePath, storePathToText)
+import Nix.Store.SharedRead (readStoreFile)
 import System.FilePath (isAbsolute, takeDirectory, takeFileName, (</>))
 
 -- ---------------------------------------------------------------------------
@@ -577,10 +578,11 @@ referenceCycleMessage path referrer = "cycle detected in the references of '" <>
 isDerivation :: StorePath -> Bool
 isDerivation sp = drvExtension `T.isSuffixOf` spName sp
 
--- | List a registered derivation's outputs, read from its file.
+-- | List a registered derivation's outputs, read from its file, which another
+-- evaluation may have placed a moment ago ('readStoreFile').
 registerDerivationOutputs :: StoreDB -> StorePath -> IO ()
 registerDerivationOutputs db sp = do
-  contents <- BS.readFile file
+  contents <- readStoreFile file
   case readStoredDerivation noFeatures sp contents of
     Left err -> throwIO (userError (T.unpack err))
     Right drv -> insertDerivationOutputs db (T.pack file) (drvOutputs drv)

@@ -2650,6 +2650,12 @@ unsigned long nn_node_rename_plain(void *node, void *directory,
                    "NtSetInformationFile(FileRenameInformation)", failed);
 }
 
+unsigned long nn_node_rename_new(void *node, void *directory,
+                                 const wchar_t *name, const char **failed) {
+  return name_with(node, directory, name, 0, NN_FILE_RENAME_INFORMATION,
+                   "NtSetInformationFile(FileRenameInformation)", failed);
+}
+
 unsigned long nn_node_link(void *node, void *directory, const wchar_t *name,
                            const char **failed) {
   return name_with(node, directory, name, 0, NN_FILE_LINK_INFORMATION,

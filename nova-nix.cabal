@@ -266,6 +266,7 @@ library
   other-modules:
     Nix.Eval.Arena
     Nix.Store.Exclusive
+    Nix.Store.SharedRead
     Paths_nova_nix
 
   build-depends:
@@ -678,6 +679,7 @@ test-suite nova-nix-test
     Test.Pc
     Test.PcRun
     Test.PcWindows
+    Test.PlaceFile
     Test.Process
     Test.Proxy
     Test.Push

@@ -360,9 +360,9 @@ unsigned long nn_account_is_administrator(const wchar_t *sid, int *member,
  * waiting for the holder to acknowledge it.  That is all it does, and only
  * for the open: a call on the handle that conflicts with the oplock, such
  * as a deletion (nn_node_delete, nn_node_delete_plain), a rename
- * (nn_node_rename, nn_node_rename_plain), a link (nn_node_link), a read
- * (nn_node_read_into), a write (nn_node_write), a copy of a file's data
- * (nn_node_copy_data), the deletion of a stream
+ * (nn_node_rename, nn_node_rename_plain, nn_node_rename_new), a link
+ * (nn_node_link), a read (nn_node_read_into), a write (nn_node_write), a
+ * copy of a file's data (nn_node_copy_data), the deletion of a stream
  * (nn_node_strip) or the setting of a security descriptor
  * (nn_node_set_security), may wait for the holder
  * to acknowledge the break, and the system sets no limit to that wait.
@@ -511,6 +511,12 @@ unsigned long nn_node_rename(void *node, void *directory, const wchar_t *name,
  * refuses it. */
 unsigned long nn_node_rename_plain(void *node, void *directory,
                                    const wchar_t *name, const char **failed);
+
+/* Rename the file whose handle is node, which was opened with DELETE, as
+ * nn_node_rename_plain does, but to a name that nothing has: an entry of the
+ * name, of any kind, is left as it is and answers ERROR_ALREADY_EXISTS. */
+unsigned long nn_node_rename_new(void *node, void *directory,
+                                 const wchar_t *name, const char **failed);
 
 /* Give the file whose handle is node, which was opened with
  * FILE_WRITE_ATTRIBUTES, another name: the entry called name of the

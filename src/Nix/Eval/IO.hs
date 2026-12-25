@@ -380,6 +380,7 @@ import Nix.Store.Ops
   )
 import qualified Nix.Store.Path as SP
 import Nix.Store.Refusal (StoreRefusal)
+import Nix.Store.SharedRead (readStoreFile)
 import Nix.Store.Tree (clearTree, ownedTree, placeFile, removeTemporary, removeTree)
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
@@ -1430,7 +1431,7 @@ instance MonadEval EvalIO where
   readStoreDerivation sp = EvalIO $ do
     filePath <- asks ((`storeFilePath` sp) . esStoreDir)
     features <- asks (epExperimentalFeatures . esPolicy)
-    result <- liftIO (try (BS.readFile filePath) :: IO (Either IOException BS.ByteString))
+    result <- liftIO (try (readStoreFile filePath) :: IO (Either IOException BS.ByteString))
     pure $ case result of
       Left _ -> Nothing
       Right bytes -> Just (readStoredDerivation features sp bytes)
@@ -1601,17 +1602,12 @@ instance MonadEval EvalIO where
     writtenFor Computed sp (pure (TextWrite name (Set.fromList refs) contents)) $ do
       filePath <- evalFilePath sp
       logger <- EvalIO (asks esLogger)
-      wrapIO $ do
-        -- Adopt an existing file only when its bytes are these bytes and
-        -- the service can take it as its own: an interrupted earlier run
-        -- can leave a truncated file here, and skipping on bare existence
-        -- adopted it under this path's hash.  'placeFile' clears a sealed
-        -- or squatting leftover, which a read-only mark does not stop.
-        placeFile logger filePath contents
-        -- Adopted or written, the file takes the metadata upstream's
-        -- LocalStore::addToStoreFromDump gives what it adds (local-store.cc),
-        -- which builtins.toFile calls (prim_toFile in primops.cc).
-        canonicalizeMetadata filePath
+      -- Adopt an existing file only when its bytes are these bytes and the
+      -- service can take it as its own: an interrupted earlier run can
+      -- leave a truncated file here, which its path alone does not tell.
+      -- Adopted or written, the file has the metadata upstream gives what
+      -- builtins.toFile adds.
+      wrapIO (placeFile logger filePath contents)
     recordStoreWrite Computed storePath refs SP.WriteText
     -- Upstream's toFile returns the path through allowAndSetStorePathString.
     allowPath storePath
@@ -1821,14 +1817,10 @@ instance MonadEval EvalIO where
     writtenFor origin sp (pure (FlatWrite name bytes)) $ do
       filePath <- evalFilePath sp
       logger <- EvalIO (asks esLogger)
-      wrapIO $ do
-        -- Same verified adoption as the other writers: an unconditional
-        -- write would crash on a sealed leftover (the write hits
-        -- read-only).
-        placeFile logger filePath bytes
-        -- The metadata upstream gives a downloaded file it adds
-        -- (LocalStore::addToStore in local-store.cc).
-        canonicalizeMetadata filePath
+      -- Same verified adoption as the other writers: an unconditional write
+      -- would crash on a sealed leftover (the write hits read-only).  The
+      -- file has the metadata upstream gives a downloaded file it adds.
+      wrapIO (placeFile logger filePath bytes)
     recordStoreWrite origin storePath [] SP.WriteFlat
     allowPath storePath
     pure storePath

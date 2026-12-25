@@ -5,7 +5,8 @@
 -- GetNamedSecurityInfoW (test/cbits/nn_test_dacl.c), an entry's owner,
 -- and the user the process runs as.  A POSIX entry has no DACL, so each
 -- answers 'Nothing' there.  It also holds a file open with no sharing, as
--- another process that locks a file does.
+-- another process that locks a file does, and for the right to delete it, as
+-- one that renames a file does.
 module DirDacl
   ( Dacl (..),
     DaclEntry (..),
@@ -13,6 +14,7 @@ module DirDacl
     entryOwner,
     processUserSid,
     withFileHeldOpen,
+    withFileHeldToDelete,
   )
 where
 
@@ -71,6 +73,12 @@ entryOwner :: FilePath -> IO (Maybe Text)
 -- open it throws.
 withFileHeldOpen :: FilePath -> IO a -> IO a
 
+-- | Run an action while the file at the path is held open for the right to
+-- delete it, all access shared, so that any open that does not share delete
+-- access is refused, and release it after.  Off Windows the action runs with
+-- the file as it is.  A failure to open it throws.
+withFileHeldToDelete :: FilePath -> IO a -> IO a
+
 #if defined(mingw32_HOST_OS)
 
 foreign import ccall unsafe "nn_test_dacl_read"
@@ -97,6 +105,9 @@ foreign import ccall unsafe "nn_test_owner_read"
 foreign import ccall unsafe "nn_test_hold_open"
   c_nn_test_hold_open :: CWString -> Ptr (Ptr ()) -> IO CULong
 
+foreign import ccall unsafe "nn_test_hold_to_delete"
+  c_nn_test_hold_to_delete :: CWString -> Ptr (Ptr ()) -> IO CULong
+
 foreign import ccall unsafe "nn_test_release_open"
   c_nn_test_release_open :: Ptr () -> IO ()
 
@@ -111,10 +122,16 @@ entryOwner path =
     succeeded "GetNamedSecurityInfoW" =<< c_nn_test_owner_read cPath sidOut
     Just <$> (takeWideString =<< peek sidOut)
 
-withFileHeldOpen path action = bracket open c_nn_test_release_open (const action)
+withFileHeldOpen = heldBy c_nn_test_hold_open
+
+withFileHeldToDelete = heldBy c_nn_test_hold_to_delete
+
+-- | Run an action while the handle a call opens at the path is held.
+heldBy :: (CWString -> Ptr (Ptr ()) -> IO CULong) -> FilePath -> IO a -> IO a
+heldBy hold path action = bracket open c_nn_test_release_open (const action)
   where
     open = withCWString path $ \cPath -> alloca $ \handleOut -> do
-      succeeded "CreateFileW" =<< c_nn_test_hold_open cPath handleOut
+      succeeded "CreateFileW" =<< hold cPath handleOut
       peek handleOut
 
 processUserSid =
@@ -167,5 +184,7 @@ entryOwner _ = pure Nothing
 processUserSid = pure Nothing
 
 withFileHeldOpen _ action = action
+
+withFileHeldToDelete _ action = action
 
 #endif

@@ -111,7 +111,8 @@ import Nix.Store.Access (DirAccess (..), Sid, SlotIdentity (..), appContainerSid
 import Nix.Store.CaseSensitive (processCaseHack, trySetCaseSensitiveDir, volumeCaseHack)
 import Nix.Store.DB (PathInfo (..), metaDirName, queryPathInfo)
 import qualified Nix.Store.ExecBit as ExecBit
-import Nix.Store.Metadata (OutputOwner (..), canonicalizeOutput, ownedByAnother, writableByOthers)
+import Nix.Store.Metadata (OutputOwner (..), canonicalizeOutput, ownedByAnother, readOnlyPermissions, writableByOthers)
+import Nix.Store.Optimise (fileNames)
 import Nix.Store.Path (StoreDir (..), defaultStoreDir, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Tree (clearTree, clearTreeTo, emptyLeftover, emptyLeftoverWith, openKeptTree, placeFile, removeTree, writeNewFile)
@@ -131,7 +132,7 @@ import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (processWaitMicros, sandboxHelperVar, startWaitMicros, waitUntil, waitUntilWithin)
 import Test.Devices (testDevicesElevatedIO, withDeviceAccess)
-import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, giveSlotsBack, mkTestBuildDrv, runTest, runTestM, testDrvPath, testLogger, textLogger)
+import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, canonicalAs, giveSlotsBack, mkTestBuildDrv, runTest, runTestM, testDrvPath, testLogger, textLogger)
 import Text.Read (readMaybe)
 
 -- ---------------------------------------------------------------------------
@@ -3621,22 +3622,21 @@ storeAccountChecks fixture groups one two = do
           steps <- traverse (runBuilder fixture one id) [["create", placedSlot]]
           BS.writeFile placedSlot wanted
           BS.writeFile placedService wanted
-          before <- traverse ownerOf [placedSlot, placedService]
+          madeBySlot <- ownerOf placedSlot
+          before <- traverse fileNames [placedSlot, placedService]
           traverse_ (\path -> placeFile testLogger path wanted) [placedSlot, placedService]
-          after <- traverse ownerOf [placedSlot, placedService]
+          after <- traverse fileNames [placedSlot, placedService]
+          sealed <- traverse (canonicalAs readOnlyPermissions) [placedSlot, placedService]
+          owners <- traverse ownerOf [placedSlot, placedService]
           bytes <- traverse BS.readFile [placedSlot, placedService]
           traverse_ removeTree [placedSlot, placedService]
-          -- A file this process makes is owned by the account its token
-          -- gives new files to, which is the owner of the file of its own
-          -- that is kept as it was.
-          pure $ case (before, after) of
-            ([slotBefore, serviceBefore], [slotAfter, serviceAfter]) ->
-              assertEqual "the build's steps" [Just 0] (map attempt steps)
-                `andThen` assertEqual "the slot owned the file it made" (Right (Just (sidOf one))) slotBefore
-                `andThen` assertEqual "the file this process made is kept as it was" serviceBefore serviceAfter
-                `andThen` assertEqual "the file the slot made is replaced by one this process made" serviceAfter slotAfter
-                `andThen` assertEqual "both hold the bytes" [wanted, wanted] bytes
-            _ -> Fail "an owner was not read for each file",
+          pure $
+            assertEqual "the build's steps" [Just 0] (map attempt steps)
+              `andThen` assertEqual "the slot owned the file it made" (Right (Just (sidOf one))) madeBySlot
+              `andThen` assertEqual "the file the slot made is another file, and the one this process made is the same" [False, True] (zipWith (==) before after)
+              `andThen` foldr andThen Pass sealed
+              `andThen` assertEqual "both are the service's" [Right (Just service), Right (Just service)] owners
+              `andThen` assertEqual "both hold the bytes" [wanted, wanted] bytes,
         runTestM "a tree the service cannot remove is moved aside under its name, and the path is free" $ do
           steps <- traverse (runBuilder fixture one id) [["mkdir", unremovable], ["mkdir", unremovableInner], ["create", unremovableInner </> "file"], ["lock", unremovableInner]]
           cleared <- try (clearTreeTo testLogger "" leftoverDirectory unremovable)

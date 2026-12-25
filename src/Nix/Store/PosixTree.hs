@@ -37,12 +37,13 @@
 -- something is mounted on is entered as any other, as upstream enters it.
 module Nix.Store.PosixTree
   ( removePosixTree,
+    removePosixDirectory,
   )
 where
 
 import Control.Applicative ((<|>))
 import Control.Exception (IOException, bracket, catch, mask, mask_, onException, throwIO, try)
-import Control.Monad (foldM, when)
+import Control.Monad (foldM, void, when)
 import Data.Bits ((.&.), (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -94,7 +95,26 @@ import System.Posix.Types (DeviceID, Fd (..), FileID, FileMode)
 -- anyway ('KeepModes').  On macOS only a directory the process owns is
 -- changed so.
 removePosixTree :: FilePath -> IO Integer
-removePosixTree path
+removePosixTree = removeRoot AnyRoot
+
+-- | 'removePosixTree' of a tree whose root is a directory.  Any other node at
+-- the path stays as it is, one put there while the directory is emptied
+-- included: a directory is removed by a call that removes nothing else, and
+-- the removal then fails.
+removePosixDirectory :: FilePath -> IO ()
+removePosixDirectory = void . removeRoot DirectoryRoot
+
+-- | Which node at its path a removal removes, with what is below it.
+data Root
+  = -- | Any node.
+    AnyRoot
+  | -- | A directory alone.
+    DirectoryRoot
+
+-- | Remove the tree at the path where its root is one the removal is for,
+-- answering the bytes that frees ('removePosixTree').
+removeRoot :: Root -> FilePath -> IO Integer
+removeRoot wanted path
   | '\0' `elem` path = ioError (invalidPath "POSIX filepaths must not contain internal NUL octets.")
   | name `elem` ["", ".", ".."] = ioError (invalidPath "the path does not end in the name of a node")
   | otherwise = do
@@ -106,7 +126,12 @@ removePosixTree path
       bracket (openTop parent parentBytes) (traverse_ (closeCursor . fst)) $ \case
         Nothing -> pure 0
         Just (cursor, top) -> do
-          Removal bytes firstFailure <- removeEntry (Walk encoding modes cursor) top (Place path []) root (Removal 0 Nothing)
+          let walk = Walk encoding modes cursor
+              untouched = Removal 0 Nothing
+          found <- findEntry walk root
+          Removal bytes firstFailure <- case (wanted, found) of
+            (DirectoryRoot, Right (LeafEntry _ _)) -> pure untouched
+            _ -> removeFound walk top (Place path []) root found untouched
           maybe (pure bytes) throwIO firstFailure
   where
     (above, name) = splitFileName (dropTrailingPathSeparator path)
@@ -137,8 +162,17 @@ openTop parent spelling = do
 -- it and back up.
 removeEntry :: Walk -> Identity -> Place -> ByteString -> Removal -> IO Removal
 removeEntry walk here place name removal = do
-  dir <- current walk
-  found <- entryAt dir name
+  found <- findEntry walk name
+  removeFound walk here place name found removal
+
+-- | What the entry of the walk's directory with the name given is
+-- ('entryAt').
+findEntry :: Walk -> ByteString -> IO (Either Errno Entry)
+findEntry walk name = current walk >>= (`entryAt` name)
+
+-- | 'removeEntry' of an entry already read, as what it was read to be.
+removeFound :: Walk -> Identity -> Place -> ByteString -> Either Errno Entry -> Removal -> IO Removal
+removeFound walk here place name found removal =
   case found of
     Left errno
       | errno == eNOENT -> pure removal
