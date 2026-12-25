@@ -4,6 +4,7 @@
 -- written.
 module Test.PlaceFile
   ( testPlaceFileIO,
+    testPlaceFileTogether,
 
     -- * Shared with the tests of trees
     writers,
@@ -36,7 +37,7 @@ import Nix.Store.Tree (placeFile, removeTree)
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
 import System.IO.Error (isDoesNotExistError)
-import Test.Harness (TestResult (..), andThen, assertEqual, canonicalAs, forceRemoveIfExists, runTestM, runTogether, simpleTestDrv, symlinksAvailable, testLogger, withCapabilities)
+import Test.Harness (TestResult (..), andThen, assertEqual, canonicalAs, forceRemoveIfExists, runTestM, runTogether, simpleTestDrv, symlinksAvailable, testLogger)
 import qualified Test.QuickCheck as QC
 
 -- | How many evaluations write at once, each with a store handle and a
@@ -68,22 +69,33 @@ watchedBytes = 8 * 1024 * 1024
 testPlaceFileIO :: IO [Bool]
 testPlaceFileIO = do
   putStrLn "store/place-file"
-  tmpBase <- Dir.getTemporaryDirectory
   canLink <- symlinksAvailable
-  let root = tmpBase </> "nova-nix-test-place-file"
-      inRoot = bracket_ (forceRemoveIfExists root *> Dir.createDirectoryIfMissing True root) (forceRemoveIfExists root)
+  sequence
+    [ runTestM "what an evaluation wrote is registered while another process holds each file for the right to delete it" $
+        inRoot registerWhileHeld,
+      runTestM "a placed file holds its bytes with canonical metadata whatever was at its path, and placing it again keeps that file" $
+        inRoot (`replaceAnything` canLink)
+    ]
+
+-- | Files placed in parallel, on as many capabilities as 'writers'.
+testPlaceFileTogether :: IO [Bool]
+testPlaceFileTogether = do
+  putStrLn "store/place-file-together"
   sequence
     [ runTestM "evaluations that write the same derivation at the same moment all succeed, whatever is at its path, and leave the one right file" $
-        inRoot (withCapabilities writers (writeSameTexts root)),
+        inRoot writeSameTexts,
       runTestM "evaluations that write and register the same closure at the same moment all succeed, and each path is registered with the NAR hash and size of its file" $
-        inRoot (withCapabilities writers (writeSameClosures root)),
-      runTestM "what an evaluation wrote is registered while another process holds each file for the right to delete it" $
-        inRoot (registerWhileHeld root),
+        inRoot writeSameClosures,
       runTestM "a file is at its path only whole and with its final metadata" $
-        inRoot (withCapabilities writers (watchFiles root)),
-      runTestM "a placed file holds its bytes with canonical metadata whatever was at its path, and placing it again keeps that file" $
-        inRoot (replaceAnything root canLink)
+        inRoot watchFiles
     ]
+
+-- | Run an action with an empty directory, which is removed after it.
+inRoot :: (FilePath -> IO a) -> IO a
+inRoot action = do
+  tmpBase <- Dir.getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-place-file"
+  bracket_ (forceRemoveIfExists root *> Dir.createDirectoryIfMissing True root) (forceRemoveIfExists root) (action root)
 
 -- | Write one text through every store at once, over and over, each time at a
 -- path of its own that holds nothing, other bytes or a directory.

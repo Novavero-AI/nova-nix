@@ -8,6 +8,7 @@
 -- unpacking that fails.
 module Test.PlaceTree
   ( testPlaceTreeIO,
+    testPlaceTreeTogether,
   )
 where
 
@@ -55,7 +56,7 @@ import qualified System.Directory as Dir
 import System.FilePath (takeFileName, (</>))
 import System.IO (IOMode (ReadMode), withBinaryFile)
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, canonicalAs, eachOpening, fileUrlOf, forceRemoveIfExists, runTestM, runTogether, simpleTestDrv, symlinksAvailable, tarDir, tarFile, testLogger, testSessionStore, textLogger, urlPathOf, withCapabilities)
+import Test.Harness (TestResult (..), andThen, assertEqual, canonicalAs, eachOpening, fileUrlOf, forceRemoveIfExists, runTestM, runTogether, simpleTestDrv, symlinksAvailable, tarDir, tarFile, testLogger, testSessionStore, textLogger, urlPathOf)
 import Test.PlaceFile (privateNames, writers)
 
 -- | How many times the evaluations place the same two trees together, each
@@ -74,35 +75,24 @@ waitMicros = 60 * 1000 * 1000
 testPlaceTreeIO :: IO [Bool]
 testPlaceTreeIO = do
   putStrLn "store/place-tree"
-  tmpBase <- Dir.getTemporaryDirectory
+  root <- treesRoot
   canLink <- symlinksAvailable
-  let root = tmpBase </> "nova-nix-test-place-tree"
-      withSources folders =
-        bracket_
-          (forceRemoveIfExists root *> Dir.createDirectoryIfMissing True (unStoreDir (storeIn root)) *> for_ folders (`makeSources` canLink))
-          (forceRemoveIfExists root)
-      inRoot = withSources [root]
-      together choice = withSources (ownSources root) (withCapabilities writers (placeSameTrees root choice))
+  let inRoot = withSources root canLink [root]
       copyAgain = const (copyFolder root)
       fetchAgain = const (fetchArchive root)
       missing = ("nothing", nothingThere)
       partial = ("a part of its tree", partThere)
   sequence $
-    [ runTestM "evaluations that copy the same folder and fetch the same archive at the same moment all succeed, and register the trees they name" $
-        together LeavesAdded,
-      runTestM "so do evaluations whose store links the files of each path it adds" $
-        together OptimisesAdded
+    [ runTestM (who <> " that waits for its path's lock with " <> found <> " at the path keeps the tree " <> ended <> " meanwhile") $
+        inRoot (keepsPlaced root make again before end)
+    | (who, make, again, starts) <-
+        [ ("a folder's copy", copyFolder root, copyAgain, [missing, partial]),
+          ("a fetched archive", fetchArchive root, fetchAgain, [missing, partial]),
+          ("a remembered fetch", copyFolder root, adoptRemembered, [partial])
+        ],
+      (found, before) <- starts,
+      (ended, end) <- [("placed and registered", registerTree), ("placed", \_ _ -> pure ())]
     ]
-      <> [ runTestM (who <> " that waits for its path's lock with " <> found <> " at the path keeps the tree " <> ended <> " meanwhile") $
-             inRoot (keepsPlaced root make again before end)
-         | (who, make, again, starts) <-
-             [ ("a folder's copy", copyFolder root, copyAgain, [missing, partial]),
-               ("a fetched archive", fetchArchive root, fetchAgain, [missing, partial]),
-               ("a remembered fetch", copyFolder root, adoptRemembered, [partial])
-             ],
-           (found, before) <- starts,
-           (ended, end) <- [("placed and registered", registerTree), ("placed", \_ _ -> pure ())]
-         ]
       <> [ runTestM "a remembered fetch does not take over a tree that lacks a part, and the fetch places it whole" $
              inRoot (completesPart root),
            runTestM "what is wrong at a tree's path is replaced, and a tree that is right stays the one it is" $
@@ -128,6 +118,32 @@ testPlaceTreeIO = do
            runTestM "a tree is moved to its path where another program holds a file of it open" $
              inRoot (movesHeldOpen root)
          ]
+
+-- | Trees placed in parallel, on as many capabilities as 'writers'.
+testPlaceTreeTogether :: IO [Bool]
+testPlaceTreeTogether = do
+  putStrLn "store/place-tree-together"
+  root <- treesRoot
+  canLink <- symlinksAvailable
+  let together = withSources root canLink (ownSources root) . placeSameTrees root
+  sequence
+    [ runTestM "evaluations that copy the same folder and fetch the same archive at the same moment all succeed, and register the trees they name" $
+        together LeavesAdded,
+      runTestM "so do evaluations whose store links the files of each path it adds" $
+        together OptimisesAdded
+    ]
+
+-- | The directory the tests of trees work in.
+treesRoot :: IO FilePath
+treesRoot = (</> "nova-nix-test-place-tree") <$> Dir.getTemporaryDirectory
+
+-- | Run an action with an empty store in the directory and sources
+-- ('makeSources') in each folder given, and remove the directory after it.
+withSources :: FilePath -> Bool -> [FilePath] -> IO a -> IO a
+withSources root canLink folders =
+  bracket_
+    (forceRemoveIfExists root *> Dir.createDirectoryIfMissing True (unStoreDir (storeIn root)) *> for_ folders (`makeSources` canLink))
+    (forceRemoveIfExists root)
 
 -- | The store the tests place trees in.
 storeIn :: FilePath -> StoreDir
