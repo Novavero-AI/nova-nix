@@ -4,6 +4,10 @@
 -- written.
 module Test.PlaceFile
   ( testPlaceFileIO,
+
+    -- * Shared with the tests of trees
+    writers,
+    privateNames,
   )
 where
 

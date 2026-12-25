@@ -59,6 +59,7 @@ module Test.Harness
     testEvalState,
     testReadOnlyEvalState,
     testSessionStore,
+    eachOpening,
     evalDerivationIO,
     evalDerivationIOStore,
     runTestIO,

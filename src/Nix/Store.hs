@@ -70,11 +70,15 @@ module Nix.Store
     freshCopyPath,
     replaceWithPrivateCopy,
     createStagingDirectory,
+    stagedIn,
     rewriteBytes,
     rewriteStoreHashes,
     scanReferences,
     canonicalizeMetadata,
     unpackNarEntry,
+    unpackNarTree,
+    placeTree,
+    adoptTree,
     writeDrv,
     writeDrvAterm,
     writeDrvClosure,
@@ -140,7 +144,7 @@ module Nix.Store
   )
 where
 
-import Control.Exception (IOException, bracket, catch, evaluate, onException, throwIO, try, tryJust)
+import Control.Exception (Handler (..), IOException, bracket, catch, catches, evaluate, onException, throwIO, try, tryJust)
 import Control.Monad (foldM, guard, unless, when)
 import Data.Bool (bool)
 import qualified Data.ByteString as BS
@@ -151,7 +155,7 @@ import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (inits, stripPrefix)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes)
+import Data.Maybe (catMaybes, isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -178,7 +182,7 @@ import Nix.Store.Optimise (registerAdded)
 import Nix.Store.Path
 import Nix.Store.SharedRead (readStoreFile)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode, createSymlinkOfKind)
-import Nix.Store.Tree (clearTree, moveTree, occupied, ownedTree, placeFile, removalFailureMessage, removeTree)
+import Nix.Store.Tree (clearTree, moveTree, occupied, ownedTree, placeFile, removalFailureMessage, removeTemporary, removeTree)
 import Nix.Store.Upstream
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
@@ -188,7 +192,6 @@ import qualified NovaCache.NarInfo as NarInfo
 import qualified NovaCache.Signing as Signing
 import System.Directory
   ( doesDirectoryExist,
-    doesPathExist,
     listDirectory,
     renamePath,
   )
@@ -233,7 +236,7 @@ isValid = isValidPath . stDB
 
 -- | Check if a store path exists on disk (file or directory, regardless of DB).
 pathExists :: Store -> StorePath -> IO Bool
-pathExists store sp = doesPathExist (storePathToFilePath (stDir store) sp)
+pathExists store sp = occupied (storePathToFilePath (stDir store) sp)
 
 -- ---------------------------------------------------------------------------
 -- Deletion
@@ -380,7 +383,13 @@ fingerprintNarInfo sp narHash narSize refs =
 -- copy would make the stored bytes, and the NAR hash a cache signs, depend on
 -- where the source was).  On Windows every failure copies.
 moveOutput :: FilePath -> FilePath -> IO ()
-moveOutput src dest
+moveOutput = moveClearing removeTree
+
+-- | 'moveOutput' with what is done about the source where the move had to copy
+-- it: a source in a directory the caller removes anyway is left there, so that
+-- a node of it that cannot be removed does not fail a move that is complete.
+moveClearing :: (FilePath -> IO ()) -> FilePath -> FilePath -> IO ()
+moveClearing clearSource src dest
   -- A build writes into its own output path, so the usual case is a move
   -- onto itself.  POSIX rename(a,a) is a benign no-op, but MoveFileEx is
   -- documented as unusable when either name is a directory, and the
@@ -391,7 +400,7 @@ moveOutput src dest
   | otherwise =
       renamePath src dest `catch` \(_ :: IOException) -> do
         copyPathInto src dest
-        removeTree src
+        clearSource src
 #else
   | otherwise = do
       status <- getSymbolicLinkStatus src
@@ -406,7 +415,7 @@ moveOutput src dest
     rename =
       renamePath src dest `catch` \(failure :: IOException) ->
         if ioe_errno failure == Just (case eXDEV of Errno number -> number)
-          then copyPathInto src dest *> removeTree src
+          then copyPathInto src dest *> clearSource src
           else throwIO failure
 #endif
 
@@ -483,7 +492,7 @@ rewriteTree rewriteName rewriteContents = rewriteAt id
       rewriteAt (whileWritable dir) (dir </> entry)
       let renamed = rewriteName entry
       unless (renamed == entry) $ do
-        taken <- doesPathExist (dir </> renamed)
+        taken <- occupied (dir </> renamed)
         when taken (ioError (userError ("rewriting a store hash would overwrite " <> (dir </> renamed))))
         whileWritable dir (renamePath (dir </> entry) (dir </> renamed))
 #endif
@@ -575,6 +584,10 @@ freshCopyPath path = path <> ".tmp"
 -- sweeps one a stopped process left.
 createStagingDirectory :: StoreDir -> IO FilePath
 createStagingDirectory dir = createPrivateDirectory (unStoreDir dir) (NamePrefix "tmp-")
+
+-- | Where in a staging directory a path's contents are written.
+stagedIn :: FilePath -> FilePath
+stagedIn staging = staging </> "x"
 
 -- | Replace the tree at the path with a copy that no process that held a
 -- node of it open can reach, for a build in a Windows slot, since a process
@@ -889,17 +902,23 @@ createTreeDirectory path = do
 -- the target's kind, so the only reliable way to pick the flavor is to look
 -- at the target on disk - which may sort after the link within the tree.
 unpackNarEntry :: CaseSensitivity -> FilePath -> NAR.NarEntry -> IO (Either Text ())
-unpackNarEntry sensitivity path entry = do
-  root <- OP.encodeFS path
-  walked <- unpackTree sensitivity root entry
-  case walked of
+unpackNarEntry sensitivity path entry =
+  unpackNarTree sensitivity path entry >>= \case
     Left err -> pure (Left err)
-    Right links -> createSymlinks links
+    Right links -> OP.encodeFS path >>= (`createLinksUnder` links)
 
--- | First unpack pass: write regular files and directories, recording
--- symlinks as (link path, target) for the second pass.
-unpackTree :: CaseSensitivity -> OsPath -> NAR.NarEntry -> IO (Either Text [(OsPath, OsPath)])
-unpackTree sensitivity path entry = case entry of
+-- | The first pass of 'unpackNarEntry' alone: the symlinks are answered, not
+-- made, for a tree that is moved before they are ('moveNarUnpack').
+unpackNarTree :: CaseSensitivity -> FilePath -> NAR.NarEntry -> IO (Either Text NarLinks)
+unpackNarTree sensitivity path entry = do
+  root <- OP.encodeFS path
+  fmap NarLinks <$> unpackTree sensitivity root UnpackRoot entry
+
+-- | First unpack pass: write the regular files and directories of the node
+-- at a place under the root, recording each symlink by its place, with its
+-- target, for the second pass.
+unpackTree :: CaseSensitivity -> OsPath -> UnpackPlace -> NAR.NarEntry -> IO (Either Text [(UnpackPlace, OsPath)])
+unpackTree sensitivity root place entry = case entry of
   NAR.NarRegular isExec contents -> do
     OsDir.createDirectoryIfMissing True (OP.takeDirectory path)
     written <- withNewTreeFile path (`BS.hPut` contents)
@@ -908,12 +927,14 @@ unpackTree sensitivity path entry = case entry of
       Right () -> do
         when isExec (ExecBit.markExecutableOsPath path)
         pure (Right [])
-  NAR.NarSymlink target -> fmap (\targetPath -> [(path, targetPath)]) <$> linkTargetPath target
+  NAR.NarSymlink target -> fmap (\targetPath -> [(place, targetPath)]) <$> linkTargetPath target
   NAR.NarDirectory entries -> do
     created <- createTreeDirectory path
     case created of
       Left err -> pure (Left err)
-      Right () -> unpackChildren sensitivity path entries
+      Right () -> unpackChildren sensitivity root place entries
+  where
+    path = placedUnder root place
 
 -- | The on-disk identity a NAR entry name occupies on a volume of the
 -- given case sensitivity.  Two sibling entries sharing a key name ONE
@@ -1010,10 +1031,10 @@ caseHackDiskNames sensitivity = reverse . snd . foldl' step (Map.empty, [])
 -- the NAR carries, and every sibling's name is admitted
 -- ('admitEntryName') before the first is written, so a name the host
 -- cannot hold leaves no partial directory behind it.
-unpackChildren :: CaseSensitivity -> OsPath -> [(BS.ByteString, NAR.NarEntry)] -> IO (Either Text [(OsPath, OsPath)])
-unpackChildren sensitivity path entries = case traverse_ (admitEntryName sensitivity . fst) entries of
+unpackChildren :: CaseSensitivity -> OsPath -> UnpackPlace -> [(BS.ByteString, NAR.NarEntry)] -> IO (Either Text [(UnpackPlace, OsPath)])
+unpackChildren sensitivity root place entries = case traverse_ (admitEntryName sensitivity . fst) entries of
   Left err -> pure (Left err)
-  Right () -> unpackNamedChildren sensitivity path entries
+  Right () -> unpackNamedChildren sensitivity root place entries
 
 -- | Unpack admitted directory children.
 --
@@ -1029,8 +1050,8 @@ unpackChildren sensitivity path entries = case traverse_ (admitEntryName sensiti
 -- way a registered path re-serialises to its NAR byte-for-byte - the
 -- substituter's on-disk recheck verifies it.  The name spelled on disk
 -- is the one the host is asked to hold, suffix included.
-unpackNamedChildren :: CaseSensitivity -> OsPath -> [(BS.ByteString, NAR.NarEntry)] -> IO (Either Text [(OsPath, OsPath)])
-unpackNamedChildren sensitivity path entries = do
+unpackNamedChildren :: CaseSensitivity -> OsPath -> UnpackPlace -> [(BS.ByteString, NAR.NarEntry)] -> IO (Either Text [(UnpackPlace, OsPath)])
+unpackNamedChildren sensitivity root place entries = do
   diskNames <- resolveDiskNames
   walkChildren (zip diskNames (map snd entries))
   where
@@ -1038,7 +1059,7 @@ unpackNamedChildren sensitivity path entries = do
     resolveDiskNames = case firstNameCollision sensitivity names of
       Nothing -> pure names
       Just _ -> do
-        trueNames <- trySetCaseSensitiveDir =<< OP.decodeFS path
+        trueNames <- trySetCaseSensitiveDir =<< OP.decodeFS (placedUnder root place)
         pure
           ( if trueNames
               then names
@@ -1050,7 +1071,7 @@ unpackNamedChildren sensitivity path entries = do
       case spelled of
         Left err -> pure (Left err)
         Right component -> do
-          result <- unpackTree sensitivity (path OP.</> component) child
+          result <- unpackTree sensitivity root (entryPlace place component) child
           case result of
             Left err -> pure (Left err)
             Right links -> do
@@ -1314,11 +1335,13 @@ closeNarUnpack (NarUnpackSink ref) = do
 -- there, each where it lies in the tree, in the dependency order and with
 -- the flavour probing of the strict path's second pass
 -- ('createSymlinks').  An archive that is a symlink leaves nothing at its
--- destination to move, and its link is made at the path.
+-- destination to move, and its link is made at the path.  A tree that had to
+-- be copied stays where it was unpacked, in the staging directory its caller
+-- removes ('moveClearing').
 moveNarUnpack :: FilePath -> FilePath -> NarLinks -> IO (Either Text ())
 moveNarUnpack from to links@(NarLinks recorded) = do
   case [target | (UnpackRoot, target) <- recorded] of
-    [] -> moveOutput from to
+    [] -> moveClearing (const (pure ())) from to
     _ : _ -> pure ()
   OP.encodeFS to >>= \root -> createLinksUnder root links
 
@@ -1344,6 +1367,69 @@ abortNarUnpack (NarUnpackSink ref) = do
     Just (fileHandle, _, _) ->
       hClose fileHandle `catch` \(_ :: IOException) -> pure ()
   writeIORef ref narState {nusOpen = Nothing}
+
+-- | Place the tree a path made by the SHA-256 of its NAR names, on a store
+-- volume of the case sensitivity given, with canonical metadata
+-- ('canonicalizeMetadata'), under the path's lock.  Nothing is registered here.
+--
+-- Several processes may place one tree at the same moment, so what the lock
+-- finds is kept where it is right ('adoptTree', which asks the first action
+-- whether the store holds the path).  A caller asks that before it calls this,
+-- which saves the lock, and it is asked again here, as upstream's
+-- @addToStoreFromDump@ asks it on both sides of its lock.  A path the action
+-- does not answer for may be registered, with its tree gone: the registration
+-- then stands for the tree placed here.
+--
+-- The second action unpacks the tree at the path it is given, in a staging
+-- directory, and answers the links to make once the tree is at its store path
+-- ('moveNarUnpack').  What is wrong at the path is cleared only when the tree
+-- is unpacked, so an action that refuses or fails leaves the path as it was.
+-- A process that is stopped as it makes the links leaves a tree without them,
+-- which is not the right one and is replaced by the next placement, unless the
+-- path is registered.
+placeTree :: Logger -> StoreDir -> CaseSensitivity -> StorePath -> IO Bool -> (FilePath -> IO (Either Text NarLinks)) -> IO (Either Text ())
+placeTree logger dir sensitivity sp holds unpackAt = withPathLock logger dir sp $ \_ -> do
+  held <- holdsTree dir sensitivity sp holds
+  if held
+    then pure (Right ())
+    else bracket (createStagingDirectory dir) (removeTemporary logger) $ \staging -> do
+      let staged = stagedIn staging
+      unpackAt staged >>= either (pure . Left) (replaceWith staged)
+  where
+    dest = storePathToFilePath dir sp
+    replaceWith staged links = do
+      clearTree logger dest
+      moved <- moveNarUnpack staged dest links `onException` removeTree dest
+      either (\reason -> Left reason <$ removeTree dest) (\() -> Right () <$ canonicalizeMetadata dest) moved
+
+-- | Whether the store holds the tree a path made by the SHA-256 of its NAR
+-- names, looked at under the path's lock, so that no other process is placing
+-- it meanwhile.  The action answers whether the store holds the path already,
+-- as a valid path with something at it is held, and such a path is not looked
+-- at.  Any other holds a tree that makes the path, whose metadata is made
+-- canonical, or does not hold the tree.
+adoptTree :: Logger -> StoreDir -> CaseSensitivity -> StorePath -> IO Bool -> IO Bool
+adoptTree logger dir sensitivity sp holds = withPathLock logger dir sp (const (holdsTree dir sensitivity sp holds))
+
+-- | 'adoptTree' for a caller that holds the path's lock.  A path the action
+-- answers for is left as it is, down to its metadata: its files may be linked
+-- at the moment ("Nix.Store.Optimise"), and a directory that is made canonical
+-- then refuses the link.  Any other tree must be one the service can take every
+-- node of as its own ('ownedTree'), and one that cannot be read is not the
+-- right one.
+holdsTree :: StoreDir -> CaseSensitivity -> StorePath -> IO Bool -> IO Bool
+holdsTree dir sensitivity sp holds = do
+  held <- holds
+  if held
+    then pure True
+    else do
+      right <- makesPath `catches` [Handler (\(_ :: IOException) -> pure False), Handler (\(_ :: NAR.NarWalkError) -> pure False)]
+      right <$ when right (canonicalizeMetadata dest)
+  where
+    dest = storePathToFilePath dir sp
+    makesPath = do
+      ours <- ownedTree dest
+      if ours then isJust . sourceAddress sp <$> ExecBit.narHashOfPath (volumeCaseHack sensitivity) dest else pure False
 
 -- | Why a streamed archive stopped short of its end.
 data NarStreamFailure
@@ -1712,7 +1798,7 @@ evalStoreWriteRegistrations store storeWrites = catMaybes <$> mapM prepare (Map.
             then pure Nothing
             else do
               let dest = storePathToFilePath (stDir store) sp
-              onDisk <- doesPathExist dest
+              onDisk <- occupied dest
               -- Absent means removed since eval; nothing to register.
               if not onDisk
                 then pure Nothing
