@@ -12119,13 +12119,13 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
             assertEqual "how it ended, whether its tree is there, whether it is valid, and the lock free" (Just (Left UserInterrupt), False, False, True)
               . fst
               <$> substitutedFrom "interrupted-registration" key [const . withDep] (interruptedRegistering dep),
-          runTestM "a closure of four paths requests each narinfo once" $ do
-            ((outcome, paths), seen) <- substitutedFrom "narinfo-once" key [const . links] (substitutedClosure (take 1 chain) chain)
+          runTestM "a closure of four paths requests each narinfo once, one path at a time and side by side" $ do
+            results <- traverse (\(label, together) -> substitutedFrom label key [const . links] (together (substitutedClosure (take 1 chain) chain))) [("narinfo-once", id), ("narinfo-once-side-by-side", sideBySide)]
             pure $
               assertEqual
                 "outcome, validity and narinfo requests"
-                (Realise.ClosureComplete, map (const True) chain, sort (map narInfoRequest chain))
-                (outcome, map fst paths, sort (concatMap (filter (".narinfo" `BS.isSuffixOf`)) seen)),
+                (replicate 2 (Realise.ClosureComplete, map (const True) chain, sort (map narInfoRequest chain)))
+                [(outcome, map fst paths, sort (concatMap (filter (".narinfo" `BS.isSuffixOf`)) seen)) | ((outcome, paths), seen) <- results],
           -- The first cache stops holding the narinfo once it has served
           -- it, and the next cache says the path references another.  The
           -- path comes from the first, as the narinfo its references were
@@ -12291,7 +12291,7 @@ testSubstituteFromCaches = withTestShell $ \shell -> do
                         config = (defaultBuildConfig (StoreDir root)) {bcCaches = [Subst.CacheConfig base [key] [] Subst.RequireSigs], bcTransferPolicy = defaultTransferPolicy {tpDelayMs = 1, tpRateLimitedDelayMs = 1}}
                     bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
                       bracket (openStore testLogger (StoreDir root)) closeStore $ \store ->
-                        substitutablePaths config store [top]
+                        substitutablePaths config store [dep, top]
             unwanted <- massQueried "StoreDir: /nix/store\nPriority: 40\n"
             wanted <- massQueried (cacheInfoStating 40)
             pure (assertEqual "the paths found, of a cache that states no WantMassQuery and of one that states 1" (Right Set.empty, Right (Set.singleton top)) (unwanted, wanted)),

@@ -119,13 +119,14 @@ module Nix.Realise
   )
 where
 
-import Control.Monad (filterM)
+import Control.Monad (filterM, join)
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Control.Monad.State.Strict (State, evalState, gets, modify')
 import Data.Bifunctor (bimap, first)
 import Data.Bool (bool)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as BS8
+import Data.Containers.ListUtils (nubOrd)
 import Data.Functor ((<&>))
 import Data.List (find, sortOn)
 import Data.List.NonEmpty (NonEmpty)
@@ -1721,13 +1722,14 @@ data OutputSelection
   deriving (Eq, Ord, Show)
 
 -- | What working out what realising would take asks: whether a path is
--- valid, the derivation at a path the store holds, the first offer of a
--- path a cache makes ('seReferences'), and how many bytes a substitute
--- downloads and unpacks.
+-- valid, the derivation at a path the store holds, what the caches answer
+-- about each of some paths ('seReferences'), and how many bytes a substitute
+-- downloads and unpacks.  The answers are in the order of the paths, and may
+-- leave out paths after the first failed query.
 data MissingEffects s m = MissingEffects
   { meValid :: !(StorePath -> m Bool),
     meDerivation :: !(StorePath -> m (Either Text Derivation)),
-    meOffer :: !(StorePath -> m (Offer s)),
+    meOffers :: !([StorePath] -> m [(StorePath, Offer s)]),
     meSizes :: !(s -> (Word64, Word64))
   }
 
@@ -1743,6 +1745,18 @@ data MissingPaths = MissingPaths
   }
   deriving (Eq, Show)
 
+-- | What something wanted comes to, once the caches have answered about it.
+data Step s
+  = -- | It is valid already.
+    StepNone
+  | -- | This path is neither valid nor offered, or is a derivation the store
+    -- does not hold.
+    StepUnknown !StorePath
+  | -- | Each of these paths is substituted, and has these references.
+    StepSubstitute ![(StorePath, (s, [StorePath]))]
+  | -- | The derivation at this path is built.
+    StepBuild !StorePath !Derivation
+
 -- | Work out what realising some paths would take, as upstream's
 -- @queryMissing@ does, over the closure of what each needs.  A valid path
 -- needs nothing; another one a cache offers is substituted, and what it
@@ -1756,55 +1770,70 @@ data MissingPaths = MissingPaths
 -- that cannot be read, stops the work with why, and so does a derivation
 -- with a wanted output that is not valid whose options cannot be read,
 -- whatever the settings say ('derivationOptions').
+--
+-- The closure is walked a generation at a time: what is wanted, then
+-- everything that needs, and so on.  The caches are asked about the paths of
+-- a generation in one call ('meOffers'), so that it can ask about many at
+-- once, and about each path once.  A derivation's outputs are asked about
+-- together, as upstream asks, though one that is not offered is enough to
+-- build it.  Where several queries fail, the failure is that of the first in
+-- the order the paths were asked about.
 planMissing :: (Monad m) => SubstitutesSetting -> MissingEffects s m -> [Wanted] -> m (Either Text MissingPaths)
-planMissing setting effects = runExceptT . walk Set.empty (MissingPaths Set.empty Set.empty Set.empty 0 0)
+planMissing setting effects = runExceptT . walk Set.empty Map.empty (MissingPaths Set.empty Set.empty Set.empty 0 0)
   where
-    walk _ plan [] = pure plan
-    walk visited plan (wanted : rest)
-      | wanted `Set.member` visited = walk visited plan rest
-      | otherwise = step plan wanted >>= \(advanced, needed) -> walk (Set.insert wanted visited) advanced (needed ++ rest)
+    walk !visited !answers !plan wanted = case filter (`Set.notMember` visited) (nubOrd wanted) of
+      [] -> pure plan
+      generation -> do
+        looks <- traverse look generation
+        answered <- asked answers (concatMap fst looks)
+        let steps = [decide answered | (_, decide) <- looks]
+        walk (Set.union visited (Set.fromList generation)) answered (foldl' advanced plan steps) (concatMap neededBy steps)
     valid = ExceptT . fmap Right . meValid effects
-    step plan = \case
-      WantedPath path ->
-        valid path >>= \case
-          True -> pure (plan, [])
-          False ->
-            offered path >>= \case
-              Nothing -> pure (plan {mpUnknown = Set.insert path (mpUnknown plan)}, [])
-              Just (substitute, references) ->
-                let (download, unpacked) = meSizes effects substitute
-                 in pure
-                      ( plan
-                          { mpSubstitute = Set.insert path (mpSubstitute plan),
-                            mpDownloadSize = mpDownloadSize plan + download,
-                            mpNarSize = mpNarSize plan + unpacked
-                          },
-                        map WantedPath references
-                      )
+    -- The paths to ask the caches about, and what their answers make of what
+    -- is wanted.
+    look = \case
+      WantedPath path -> bool (asking [path] (StepUnknown path)) (known StepNone) <$> valid path
       WantedOutputs drvPath selection ->
         valid drvPath >>= \case
-          False -> pure (plan {mpUnknown = Set.insert drvPath (mpUnknown plan)}, [])
+          False -> pure (known (StepUnknown drvPath))
           True -> do
             drv <- ExceptT (meDerivation effects drvPath)
             invalid <- filterM (fmap not . valid) [doPath output | output <- drvOutputs drv, selected selection (doName output)]
-            let build = pure (plan {mpBuild = Set.insert drvPath (mpBuild plan)}, [WantedOutputs input (TheseOutputs (Set.fromList outputs)) | (input, outputs) <- Map.toList (drvInputDrvs drv)])
             case invalid of
-              [] -> pure (plan, [])
+              [] -> pure (known StepNone)
               _ ->
-                ExceptT (pure (substitutesAllowed setting <$> readOptions drvPath drv)) >>= \case
-                  MustBuild -> build
-                  MaySubstitute -> allOffered invalid >>= bool build (pure (plan, map WantedPath invalid))
+                ExceptT (pure (substitutesAllowed setting <$> readOptions drvPath drv)) <&> \case
+                  MustBuild -> known (StepBuild drvPath drv)
+                  MaySubstitute -> asking invalid (StepBuild drvPath drv)
+    known step = ([], const step)
+    asking paths unlessOffered = (paths, \answers -> maybe unlessOffered StepSubstitute (traverse (\path -> (path,) <$> join (Map.lookup path answers)) paths))
     selected EveryOutput _ = True
     selected (TheseOutputs names) name = name `Set.member` names
-    offered path =
-      ExceptT
-        ( meOffer effects path <&> \case
-            Offered substitute references -> Right (Just (substitute, references))
-            NotOffered -> Right Nothing
-            QueryFailed why -> Left why
-        )
-    -- Stops at the first output no cache offers, as upstream stops
-    -- asking once one is not substitutable.
-    allOffered = \case
-      [] -> pure True
-      path : rest -> offered path >>= maybe (pure False) (const (allOffered rest))
+    -- The answers had, with those about the paths not asked about before.
+    asked answers paths = case filter (`Map.notMember` answers) (nubOrd paths) of
+      [] -> pure answers
+      unasked -> ExceptT (fmap (Map.union answers . Map.fromList) . traverse answer <$> meOffers effects unasked)
+    answer (path, offer) = case offer of
+      Offered substitute references -> Right (path, Just (substitute, references))
+      NotOffered -> Right (path, Nothing)
+      QueryFailed why -> Left why
+    advanced plan = \case
+      StepNone -> plan
+      StepUnknown path -> plan {mpUnknown = Set.insert path (mpUnknown plan)}
+      StepSubstitute offers -> foldl' substituting plan offers
+      StepBuild drvPath _ -> plan {mpBuild = Set.insert drvPath (mpBuild plan)}
+    -- A path wanted as itself and as an output counts once.
+    substituting plan (path, (substitute, _))
+      | path `Set.member` mpSubstitute plan = plan
+      | otherwise =
+          let (download, unpacked) = meSizes effects substitute
+           in plan
+                { mpSubstitute = Set.insert path (mpSubstitute plan),
+                  mpDownloadSize = mpDownloadSize plan + download,
+                  mpNarSize = mpNarSize plan + unpacked
+                }
+    neededBy = \case
+      StepNone -> []
+      StepUnknown _ -> []
+      StepSubstitute offers -> [WantedPath reference | (_, (_, references)) <- offers, reference <- references]
+      StepBuild _ drv -> [WantedOutputs input (TheseOutputs (Set.fromList outputs)) | (input, outputs) <- Map.toList (drvInputDrvs drv)]

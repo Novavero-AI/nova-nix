@@ -10,11 +10,14 @@ module Test.Substituter
   )
 where
 
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
 import Control.Exception (ErrorCall (..), SomeAsyncException (..), SomeException, asyncExceptionToException, bracket, bracket_, fromException, throwIO, toException, try)
-import Control.Monad (void)
+import Control.Monad (void, when)
+import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as BS
 import Data.Functor ((<&>))
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.List (sort)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, fromMaybe)
 import qualified Data.Set as Set
@@ -35,6 +38,7 @@ import Nix.Environment (argumentBytes)
 import Nix.Hash (FileIngestionMethod (..), makeSourcePath, moduloHashFinalize, moduloHashInit, moduloHashUpdate, rawHashWithAlgo)
 import Nix.Host (Host (..))
 import Nix.Http (AttemptFailure (..), RetryEffects (..), TransferPolicy (..), defaultTransferPolicy, exceptionMessage, ioRetryEffects, maxErrorBody, noRetryHint)
+import Nix.Http.Manager (connectionsPerHost)
 import Nix.Logger (Level (..))
 import qualified Nix.Realise as Realise
 import Nix.Store (ArchiveEnd (..), SignatureRequirement (..), Store (..), caseHackDiskNames, closeStore, isValid, narParseRefusal, newNarUnpackSink, onDiskNameKey, openStore, releasePathLock, sinkNarStream, tryAcquirePathLock, unpackNarEntry, writeDrv)
@@ -56,7 +60,8 @@ import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getPermis
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
 import qualified System.Info as SI
-import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, canonicalAs, chunkReader, failedText, forceRemoveIfExists, narInfoRequest, offeredSubstitute, offeredThenFetched, posixOnlyEntries, quotedAsCxx, runTest, runTestM, sigTestKeyText, sigTestSecretKeyFile, sigTestWrongKeyText, signedTestNarInfo, testLogger, textLogger)
+import System.Timeout (timeout)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, canonicalAs, chunkReader, failedText, forceRemoveIfExists, narInfoRequest, offeredSubstitute, offeredThenFetched, posixOnlyEntries, quotedAsCxx, runTest, runTestM, sigTestKeyText, sigTestSecretKeyFile, sigTestWrongKeyText, signedTestNarInfo, testLogger, textLogger, walkWatchdogMicros)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -1746,6 +1751,12 @@ testSubstituterRetry = do
           -- One run for each path, all in the opening scope given.
           queriedInRuns scope fallback caches paths = recordingQueries $ \recording effects ->
             traverse (Subst.runQueries scope . Subst.queryReferencesWith recording defaultTransferPolicy effects fallback caches) paths
+          -- 'queriedLogging', the queries made side by side.
+          queriedTogether fallback caches paths = recordingQueries $ \recording effects ->
+            Subst.runQueries Subst.OpeningsPerRun (map snd <$> Subst.queryEach (Subst.queryReferencesWith recording defaultTransferPolicy effects fallback caches) paths)
+          -- More paths than are asked about at once, none of them the
+          -- fixture's.
+          manyPaths = [StorePath (T.justifyRight 32 '0' (T.pack (show number))) "absent" | number <- [1 .. 4 * connectionsPerHost]]
           -- 'queriedLogging' as a mass query asks.
           massQueried fallback caches paths = recordingQueries $ \recording effects ->
             Subst.runQueries Subst.OpeningsPerRun (traverse (Subst.queryMassQueryWith recording defaultTransferPolicy effects fallback caches) paths)
@@ -2326,6 +2337,49 @@ testSubstituterRetry = do
                              "offers, warnings and requests"
                              ([Realise.NotOffered, Realise.NotOffered], [], [cacheInfoRequest, narInfoPath, narInfoRequest anotherPath])
                              (offers, warnings, seen)
+                         ),
+                   -- Each query waits until that many have begun, and fails
+                   -- where they never do.
+                   runTestM "as many queries are made at once as connections to a host are kept" $ do
+                     begun <- newIORef 0
+                     enough <- newEmptyMVar
+                     let query _ = liftIO $ do
+                           count <- atomicModifyIORef' begun (\earlier -> (earlier + 1, earlier + 1))
+                           when (count == connectionsPerHost) (putMVar enough ())
+                           maybe (Realise.QueryFailed "too few queries at once") (const Realise.NotOffered) <$> timeout walkWatchdogMicros (readMVar enough)
+                     answers <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryEach query manyPaths)
+                     pure (assertEqual "answers" [(path, Realise.NotOffered :: Realise.Offer Text) | path <- manyPaths] answers),
+                   runTestM "queries made side by side open a cache once, and leave what it said to those after them" $
+                     withHttpServer (\path _ -> if path == cacheInfoRequest then cacheInfoIs (cacheInfoStating 40) else Send (httpResponse "404 Not Found" "")) $ \base requests _ -> do
+                       (offers, warnings, _) <- recordingQueries $ \recording effects -> do
+                         let ask = Subst.queryEach (Subst.queryReferencesWith recording defaultTransferPolicy effects Realise.NoFallback [trustingCache base]) manyPaths
+                         Subst.runQueries Subst.OpeningsPerRun (map snd <$> (ask *> ask))
+                       seen <- requests
+                       pure
+                         ( assertEqual
+                             "offers, warnings and requests"
+                             (map (const Realise.NotOffered) manyPaths, [], sort (cacheInfoRequest : map narInfoRequest manyPaths))
+                             (offers, warnings, sort seen)
+                         ),
+                   runTestM "queries made side by side spend the attempts of a cache that cannot be opened, and warn of it, once" $
+                     withHttpServer (statingCacheInfo unavailable) $ \base requests _ -> do
+                       (offers, warnings, _) <- queriedTogether Realise.NoFallback [trustingCache base] manyPaths
+                       seen <- requests
+                       pure
+                         ( assertEqual
+                             "offers, warnings and requests"
+                             (map (const Realise.NotOffered) manyPaths, [(LevelWarn, "warning: unable to download '" <> base <> "/nix-cache-info': HTTP error 503")], replicate 5 cacheInfoRequest)
+                             (offers, warnings, seen)
+                         ),
+                   runTestM "a cache whose queries fail is asked about no more paths than are asked about at once, and the first path's failure is the first" $
+                     withBinaryCache (\_ _ -> Send (httpResponse "501 Not Implemented" "")) $ \base requests -> do
+                       (offers, _, _) <- queriedTogether Realise.NoFallback [trustingCache base] manyPaths
+                       seen <- requests
+                       pure
+                         ( assertEqual
+                             "the first answer, and whether the cache was asked about too many"
+                             ([Realise.QueryFailed ("unable to download '" <> base <> "/" <> spHash path <> ".narinfo': HTTP error 501") | path <- take 1 manyPaths], False)
+                             (take 1 offers, length seen > connectionsPerHost)
                          ),
                    runTestM "a nix-cache-info that fails once with a 503 is fetched on the retry, and the cache is opened" $
                      withHttpServer (\path earlier -> if path == cacheInfoRequest && earlier == 0 then unavailable else statingCacheInfo (cacheInfoIs (cacheInfoStating 40)) path earlier) $ \base requests _ -> do

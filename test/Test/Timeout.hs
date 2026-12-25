@@ -38,7 +38,7 @@ import Data.Time.Clock (getCurrentTime)
 import Data.Word (Word16)
 import Foreign.C.Types (CInt, CLong, CULong)
 import GHC.Clock (getMonotonicTime)
-import HttpFixture (Clients (..), Reply (..), readHeaders, serveListener, withRequestServer, withSilentServer)
+import HttpFixture (Clients (..), Reply (..), readHeaders, serveListener, withCountedDirectoryServer, withRequestServer, withSilentServer)
 import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Client.Internal as HTTP (Connection (connectionClose, connectionRead, connectionWrite), unHttpExceptionContentWrapper)
 import Network.HTTP.Types.Status (statusCode)
@@ -47,7 +47,7 @@ import qualified Network.Socket.ByteString as SocketBS
 import qualified Network.TLS as TLS
 import Nix.Fetch.Download (DownloadSource (..), withUrlBody)
 import Nix.Http (AttemptFailure (..), RetryEffects (..), TransferPolicy (..), attemptFailureMessage, defaultTransferPolicy, downloadUrlWith, withTransfer)
-import Nix.Http.Manager.Internal (ConnectPlace (..), ServerTrust (..), attemptOrder, connectAddresses, keptManagerCount, managerFor, managersKept, newTransferManagers, plainConnectionOver)
+import Nix.Http.Manager.Internal (ConnectPlace (..), ServerTrust (..), attemptOrder, connectAddresses, connectionsPerHost, keptManagerCount, managerFor, managersKept, newTransferManagers, plainConnectionOver)
 import Nix.Http.Timeout
   ( TransferTimeout (..),
     TransferTimeouts (..),
@@ -398,6 +398,15 @@ testTransferTimeoutsIO = do
             _ <- managerFor managers (TransferTimeouts 40 300)
             again <- keptManagerCount managers
             pure (assertEqual "kept" (managersKept, managersKept) (many, again))
+        ),
+        ( "the connections of as many requests as are made of a host at once are kept for the next requests",
+          withCountedDirectoryServer "." $ \base taken -> do
+            manager <- freshManager (pure (JudgedBy def))
+            request <- HTTP.parseRequest (T.unpack (base <> "/absent"))
+            -- A response holds its connection until its body has been read.
+            let together = replicateM connectionsPerHost (HTTP.responseOpen request manager) >>= traverse_ (HTTP.brConsume . HTTP.responseBody)
+            together *> together
+            assertEqual "connections" connectionsPerHost <$> taken
         )
       ]
     -- The exchange of an HTTP proxy's tunnel, and of a SOCKS proxy, are

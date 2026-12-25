@@ -228,7 +228,7 @@ import Nix.Store.Refusal (StoreRefusal (..))
 import Nix.Store.SharedRead (readStoreFile)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
 import Nix.Store.Tree (clearTree, openKeptTree, removeTree, writeNewFile)
-import Nix.Substituter (CacheConfig (ccUrl), CacheMemo (memoPlanned), OpeningScope (..), PathLocking (..), SubstResult (..), Substitute, fetchSubstituteWith, goneWarning, narStreamFailure, queryMassQueryWith, queryNextOfferWith, queryReferencesWith, runQueries, substituteCache, substitutePath, substituteSizes, withXzAttempt)
+import Nix.Substituter (CacheConfig (ccUrl), CacheMemo (memoPlanned), OpeningScope (..), PathLocking (..), SubstResult (..), Substitute, fetchSubstituteWith, goneWarning, narStreamFailure, queryEach, queryMassQueryWith, queryNextOfferWith, queryReferencesWith, runQueries, substituteCache, substitutePath, substituteSizes, withXzAttempt)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
@@ -4456,7 +4456,7 @@ missingEffects config store =
   MissingEffects
     { meValid = seValid substituting,
       meDerivation = liftIO . readDrvFromStore config,
-      meOffer = seReferences substituting,
+      meOffers = queryEach (seReferences substituting),
       meSizes = substituteSizes
     }
   where
@@ -4467,13 +4467,12 @@ missingEffects config store =
 -- @WantMassQuery: 1@ are asked ('queryMassQueryWith'), as upstream's
 -- @querySubstitutablePaths@ asks.
 substitutablePaths :: BuildConfig -> Store -> [StorePath] -> IO (Either Text (Set StorePath))
-substitutablePaths config store paths = runRealising config (fmap (Set.fromList . catMaybes) . sequence <$> traverse offered paths)
+substitutablePaths config store paths = runRealising config (fmap (Set.fromList . catMaybes) . traverse offered <$> queryEach (queryCaches queryMassQueryWith config store) paths)
   where
-    offered path =
-      queryCaches queryMassQueryWith config store path <&> \case
-        Offered _ _ -> Right (Just path)
-        NotOffered -> Right Nothing
-        QueryFailed why -> Left why
+    offered (path, offer) = case offer of
+      Offered _ _ -> Right (Just path)
+      NotOffered -> Right Nothing
+      QueryFailed why -> Left why
 
 -- | The paths of the outputs a request names of its derivation.
 requestedOutputs :: DepGraph -> (StorePath, Set Text) -> [StorePath]
@@ -4504,10 +4503,10 @@ fetchMissing config store derivationOf wanted = do
     then pure Set.empty
     else do
       let asking = missingEffects config store
-          -- A plan may ask about an output twice.
-          offered path = gets (Map.lookup path . memoPlanned) >>= maybe (asked path) pure
-          asked path = meOffer asking path >>= \offer -> offer <$ modify' (\memo -> memo {memoPlanned = Map.insert path offer (memoPlanned memo)})
-          effects = asking {meDerivation = pure . maybe (Left "not a derivation of this run") Right . derivationOf, meOffer = offered}
+          offered paths = do
+            answers <- meOffers asking paths
+            answers <$ modify' (\memo -> memo {memoPlanned = Map.union (Map.fromList answers) (memoPlanned memo)})
+          effects = asking {meDerivation = pure . maybe (Left "not a derivation of this run") Right . derivationOf, meOffers = offered}
           fetching offers missing = fetchAhead (bcSubstitutionJobs config) (fetchesOf (maybe [] (map doPath . drvOutputs) . derivationOf) offers missing) (fetchUnlocked config store)
       planned <- planMissing (bcSubstitutes config) effects wanted
       offers <- gets memoPlanned

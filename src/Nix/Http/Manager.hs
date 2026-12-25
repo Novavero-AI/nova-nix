@@ -78,9 +78,10 @@
 -- the transfer is not retried.
 module Nix.Http.Manager
   ( transferManager,
+    connectionsPerHost,
     routeRequest,
     UnmarkedSocket (..),
   )
 where
 
-import Nix.Http.Manager.Internal (UnmarkedSocket (..), routeRequest, transferManager)
+import Nix.Http.Manager.Internal (UnmarkedSocket (..), connectionsPerHost, routeRequest, transferManager)
