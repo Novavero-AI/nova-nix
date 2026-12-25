@@ -4,7 +4,9 @@
 -- @nova-nix daemon install@ and @nova-nix daemon uninstall@ do.  The
 -- service runs the daemon ("Nix.Daemon.Service") over one store, as the
 -- virtual account @NT SERVICE\\nova-nix@, and the commands change the
--- machine, so they run elevated and on Windows alone.
+-- machine, so they run elevated and on Windows alone.  @nova-nix upgrade@
+-- stops and starts the service that is there around an install of another
+-- release's.
 --
 -- == Checks and changes
 --
@@ -237,6 +239,14 @@ module Nix.Daemon.ServiceInstall
     carryOutUninstall,
     describeUninstall,
     uninstallService,
+
+    -- * The service that is there
+    actAsAdministrators,
+    registeredCommand,
+    ServiceState (..),
+    serviceState,
+    stopService,
+    startService,
   )
 where
 
@@ -699,6 +709,38 @@ listingLeft = "no store is named, so the right the install gave the containers b
 uninstallService :: Maybe FilePath -> IO (Either Text Removal)
 uninstallService given = planUninstall given >>= either (pure . Left) carryOutUninstall
 
+-- ---------------------------------------------------------------------------
+-- The service that is there
+-- ---------------------------------------------------------------------------
+
+-- | Have this process act for the machine's administrators, or say why it may
+-- not: it runs on a system with no Windows services, or is not elevated.  What
+-- it makes from then on belongs to the group Administrators where it names no
+-- other owner, as the service asks of its program and of each folder on the
+-- way to it (@checkServiceBinary@ of "Nix.Store.Access").  A failure of a call
+-- to Windows is thrown as the error it is.
+actAsAdministrators :: IO (Either Text ())
+
+-- | The command line the service is registered with ('serviceCommandLine'), or
+-- 'Nothing' where there is no service.
+registeredCommand :: IO (Maybe String)
+
+-- | Whether the service is running, which changes nothing: one that is not
+-- registered is not.
+serviceState :: IO ServiceState
+
+-- | Stop the service, which ends the builds it runs, and wait for it as long as
+-- an install does.  The answer is whether it was running.  One that is stopped,
+-- or not registered, is no failure.  A failure of a call to Windows is thrown as
+-- the error it is.
+stopService :: IO (Either Text ServiceState)
+
+-- | Start the service and wait until it says that it runs, which it does once
+-- it listens for clients, or say why it does not.  One that runs is left as it
+-- is, and one that is stopping is started once it has stopped.  A failure of a
+-- call to Windows is thrown as the error it is.
+startService :: IO (Either Text ())
+
 #if defined(mingw32_HOST_OS)
 
 planInstall executable given accounts configPlaces = runExceptT $ do
@@ -751,7 +793,7 @@ setAsideFiles store = GiveBack (userPoolDir (stateDirectory store)) quarantineSu
 carryOutInstall (InstallPlan path store existing _ found listing accountPlan _) = runExceptT $ do
   configMade <- ExceptT (makeSystemConfig accountPlan)
   undoingConfig configMade $ do
-    when (isJust existing) (ExceptT (stopServiceNamed serviceName))
+    when (isJust existing) (void (ExceptT stopService))
     leavingStopped (stopOf existing) $ do
       handed <- handing (handStore found ToService (stateDirectory store))
       keepingHandover store (handedMade handed) $ do
@@ -787,7 +829,7 @@ holdingEntries :: [Either Text (Device, DirSecurity)] -> [Device]
 holdingEntries lists = [device | Right (device, security) <- lists, holdsCapabilityEntry security]
 
 carryOutUninstall (UninstallPlan existing _ target _ previewed listed devices _) = runExceptT $ do
-  when (isJust existing) (ExceptT (stopServiceNamed serviceName))
+  when (isJust existing) (void (ExceptT stopService))
   AccountsRemoval accounts nodes passedOver <- leavingUninstalled (uninstallStoreDirectory previewed) (stopOf existing) (removeBuildAccounts previewed)
   -- The right to list the way to the store comes off while the service is
   -- still registered, since its command line is what names the store: an
@@ -1014,10 +1056,11 @@ millisecondsPerSecond :: Int
 millisecondsPerSecond = 1000
 
 -- | The Win32 errors the calls answer that are no failure of an install
--- or an uninstall, or are one a message is made for: @ERROR_SERVICE_DOES_NOT_EXIST@
--- and @ERROR_TIMEOUT@ (winerror.h).
-errorServiceDoesNotExist, errorTimeout :: ErrCode
+-- or an uninstall, or are one a message is made for: @ERROR_SERVICE_DOES_NOT_EXIST@,
+-- @ERROR_SERVICE_NOT_ACTIVE@ and @ERROR_TIMEOUT@ (winerror.h).
+errorServiceDoesNotExist, errorServiceNotActive, errorTimeout :: ErrCode
 errorServiceDoesNotExist = 1060
+errorServiceNotActive = 1062
 errorTimeout = 1460
 
 -- | Throw the failure of a call that answered the error code, naming the
@@ -1082,16 +1125,17 @@ registerService command =
               created <- peek createdOut
               pure (if created /= 0 then Registered else Updated)
 
--- | Stop the service of the name given, waiting at most 'stopWaitSeconds';
--- it is stopped already, or there is none, when this answers a success.
-stopServiceNamed :: Text -> IO (Either Text ())
+-- | Stop the service of the name given, waiting at most 'stopWaitSeconds', and
+-- answer whether it was running: it is stopped, or there is none, when this
+-- answers a success.
+stopServiceNamed :: Text -> IO (Either Text ServiceState)
 stopServiceNamed serviceNamed =
-  withNamed serviceNamed $ \name -> alloca $ \failedOut -> do
-    code <- c_stop name (fromIntegral (stopWaitSeconds * millisecondsPerSecond)) failedOut
+  withNamed serviceNamed $ \name -> alloca $ \ranOut -> alloca $ \failedOut -> do
+    code <- c_stop name (fromIntegral (stopWaitSeconds * millisecondsPerSecond)) ranOut failedOut
     case code of
-      0 -> pure (Right ())
+      0 -> (\ran -> Right (if ran /= 0 then ServiceRunning else ServiceNotRunning)) <$> peek ranOut
       _
-        | code == errorServiceDoesNotExist -> pure (Right ())
+        | code == errorServiceDoesNotExist -> pure (Right ServiceNotRunning)
         | code == errorTimeout -> pure (Left (stoppingTimedOut serviceNamed stopWaitSeconds))
         | otherwise -> failure failedOut code
 
@@ -1141,9 +1185,29 @@ addEventSource = withServiceName $ \name -> checked (c_source_add name)
 removeEventSource :: IO ()
 removeEventSource = withServiceName $ \name -> checked (c_source_remove name)
 
--- | Whether the service is running, which changes nothing: one that is not
--- registered is not.
-serviceState :: IO ServiceState
+registeredCommand = commandOf serviceName
+
+actAsAdministrators = runExceptT (requireElevated *> liftIO (checked c_own))
+
+stopService = stopServiceNamed serviceName
+
+startService = withServiceName $ \name -> alloca $ \win32Out -> alloca $ \specificOut -> alloca $ \failedOut -> do
+  code <- c_start name (fromIntegral (startWaitSeconds * millisecondsPerSecond)) win32Out specificOut failedOut
+  case code of
+    0 -> pure (Right ())
+    _
+      | code == errorTimeout -> pure (Left ("the service " <> serviceName <> " did not start within " <> T.pack (show startWaitSeconds) <> " seconds" <> inEventLog))
+      | code == errorServiceNotActive -> Left <$> (stoppedText <$> peek win32Out <*> peek specificOut)
+      | otherwise -> failure failedOut code
+  where
+    stoppedText win32 specific = "the service " <> serviceName <> " stopped as it started, with the exit codes " <> T.pack (show win32) <> " and " <> T.pack (show specific) <> inEventLog
+    inEventLog = "; it says why in the Application event log, under the source " <> serviceName
+
+-- | How long, in seconds, a start of the service is waited for: the daemon
+-- opens its store before it listens.
+startWaitSeconds :: Int
+startWaitSeconds = 60
+
 serviceState = withServiceName $ \name -> alloca $ \runningOut -> alloca $ \failedOut -> do
   code <- c_running name runningOut failedOut
   case code of
@@ -1181,7 +1245,13 @@ foreign import ccall safe "nn_service_admin.h nn_service_variable"
   c_variable :: CWString -> CWString -> Ptr CWString -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_service_admin.h nn_service_stop"
-  c_stop :: CWString -> CULong -> Ptr CString -> IO ErrCode
+  c_stop :: CWString -> CULong -> Ptr CInt -> Ptr CString -> IO ErrCode
+
+foreign import ccall unsafe "nn_service_admin.h nn_service_admin_own"
+  c_own :: Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_service_admin.h nn_service_admin_start"
+  c_start :: CWString -> CULong -> Ptr CULong -> Ptr CULong -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_service_admin.h nn_service_admin_running"
   c_running :: CWString -> Ptr CInt -> Ptr CString -> IO ErrCode
@@ -1209,5 +1279,15 @@ carryOutInstall _ = pure (Left notWindows)
 planUninstall _ = pure (Left notWindows)
 
 carryOutUninstall _ = pure (Left notWindows)
+
+actAsAdministrators = pure (Left notWindows)
+
+registeredCommand = pure Nothing
+
+serviceState = pure ServiceNotRunning
+
+stopService = pure (Left notWindows)
+
+startService = pure (Left notWindows)
 
 #endif

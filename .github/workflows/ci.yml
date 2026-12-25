@@ -5527,7 +5527,7 @@ jobs:
             fi
             [[ $said == *"$words"* ]] || { echo "::error::$* does not say '$words': $said"; exit 1; }
           }
-          refused 'is not where the installer puts nova-nix for one user' staged/bin/nova-nix upgrade "$OTHER"
+          refused 'is not where the installer puts nova-nix' staged/bin/nova-nix upgrade "$OTHER"
           refused "belongs to uid $(id -u), not to uid 0" sudo env HOME="$HOME" "$exe" upgrade "$OTHER"
           "$exe" upgrade --dry-run "$OTHER"
           diff -r staged "$install"
@@ -6201,6 +6201,11 @@ jobs:
         timeout-minutes: 10
         shell: pwsh
         run: .github/windows-exe/check-upgrade.ps1 -Release $env:RUNNER_TEMP -Installer install-nova-nix/install.ps1 -To 0.20.0.0
+
+      - name: nova-nix upgrade exchanges an install for every user, and its service, for another release
+        timeout-minutes: 15
+        shell: pwsh
+        run: .github/windows-exe/check-upgrade.ps1 -Release $env:RUNNER_TEMP -Installer install-nova-nix/install.ps1 -To 0.20.0.0 -EveryUser
 
       - name: Fetch the locked package set
         shell: bash

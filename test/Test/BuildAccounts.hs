@@ -94,6 +94,7 @@ import Nix.Daemon.BuildAccounts
     handBackDropped,
     handBackRemoved,
     installPlan,
+    keptPoolSizes,
     makeBuildAccounts,
     maxSlotCount,
     minimumWindowsBuild,
@@ -878,10 +879,16 @@ nameTests =
         `andThen` assertEqual "one missing before the last" (40, 8) (sizes defaultPoolSizes (map ordinarySlot ([1 .. 6] <> [8 .. 40])))
         `andThen` assertEqual "the last there may be, and one above it" (1024, 8) (sizes defaultPoolSizes [ordinarySlot 1024, ordinarySlot 1025])
         `andThen` assertEqual "one above the most there may be" (32, 8) (sizes defaultPoolSizes [ordinarySlot 1025])
-        `andThen` assertEqual "a count for one pool" (Right (3, 10)) ((\count -> sizes defaultPoolSizes {ordinarySlots = Just count} (slotsOf [(OrdinaryPool, 40), (FixedOutputPool, 10)])) <$> parseSlotCount flag "3")
+        `andThen` assertEqual "a count for one pool" (Right (3, 10)) ((\count -> sizes defaultPoolSizes {ordinarySlots = Just count} (slotsOf [(OrdinaryPool, 40), (FixedOutputPool, 10)])) <$> parseSlotCount flag "3"),
+    runTest "the counts that keep the accounts there are name the last of each pool, and none for a pool without one" $
+      assertEqual "no accounts" (Nothing, Nothing) (kept [])
+        `andThen` assertEqual "fewer than the default" (Just 3, Just 2) (kept (slotsOf [(OrdinaryPool, 3), (FixedOutputPool, 2)]))
+        `andThen` assertEqual "one pool" (Just 40, Nothing) (kept (slotsOf [(OrdinaryPool, 40)]))
+        `andThen` assertEqual "one missing before the last" (Just 5, Nothing) (kept (map ordinarySlot [1, 2, 5]))
   ]
   where
     flag = "--build-accounts"
+    kept made = (unSlotCount <$> ordinarySlots (keptPoolSizes made), unSlotCount <$> fixedOutputSlots (keptPoolSizes made))
     sizes asked made = (unSlotCount (poolSize asked made OrdinaryPool), unSlotCount (poolSize asked made FixedOutputPool))
 
 -- ---------------------------------------------------------------------------

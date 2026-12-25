@@ -1,9 +1,9 @@
 # Upgrade nova-nix
 
 `nova-nix upgrade` puts another release of nova-nix in the place of the one
-you run. It works on what the installer installed for you alone, as the
-[Get started](../get-started/windows.md) pages do. The store, your profiles
-and `nix.conf` stay as they are.
+you run. It works on what the installer installed: for you alone, as the
+[Get started](../get-started/windows.md) pages do, or for every user of a
+Windows machine. The store, your profiles and `nix.conf` stay as they are.
 
 ## Go to the newest release
 
@@ -20,6 +20,25 @@ may fail, since it starts the helpers of the other release. Start it again.
 Files of your own in nova-nix's folder, which is
 `%LOCALAPPDATA%\Programs\nova-nix` on Windows and `~/.nova-nix` elsewhere, go
 with the old release, as they do with the installer.
+
+## Upgrade an install for every user on Windows
+
+Run the same commands in a terminal started as an administrator.
+
+The upgrade stops the service `nova-nix`, which ends the builds it is running,
+so choose a time when nobody builds. The new release then sets the service up
+for the same store, with as many build accounts as there are, and starts it.
+If the service does not start, or is not the new release, the upgrade brings
+the old release and its service back and says why.
+
+The upgrade does not start a service that was stopped. To start it with the new
+release:
+
+```powershell
+Start-Service nova-nix
+```
+
+nova-nix's folder is `%ProgramFiles%\nova-nix` for such an install.
 
 ## Go to another release
 
@@ -42,7 +61,9 @@ program or the terminal, and run the command again.
 
 If the machine goes off or the terminal is closed during an upgrade, run
 `nova-nix upgrade` again. It puts a whole release in, even one of the version
-that is installed. If `nova-nix` no longer runs, run the installer.
+that is installed. If `nova-nix` no longer runs, or has no `upgrade` command,
+run the installer, with `-Daemon` for an install for every user. The service of
+such an install may be stopped afterwards: start it as above.
 
 ## The old release on Windows
 
@@ -52,8 +73,8 @@ upgrade removes it. You can delete `previous` yourself before that.
 
 ## Other installs
 
-- For every user of a machine: run the installer again with `-Daemon` on
-  Windows or `--daemon` on Linux and macOS, as
+- For every user of a Linux or macOS machine: run the installer again with
+  `--daemon`, as
   [its guide](https://github.com/Novavero-AI/install-nova-nix/blob/main/docs/guides/multi-user.md)
   says.
 - From an archive: unpack the new one, as [Install by hand](install-by-hand.md)

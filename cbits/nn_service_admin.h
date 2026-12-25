@@ -3,9 +3,9 @@
  * and the Event Log source its messages are written under.  The process
  * that calls these is an administrator's, elevated, but for nn_service_run,
  * which the daemon calls to start the service that gives a build's
- * container its devices.  Each call but that one is a step of an install
- * or an uninstall that the Haskell side orders, so that a step that fails
- * leaves a state the next run of either carries on from.
+ * container its devices.  Each call but that one is a step of an install,
+ * an uninstall or an upgrade that the Haskell side orders, so that a step
+ * that fails leaves a state the next run of it carries on from.
  *
  * The cabal c-sources entry is unconditional and the C99 strict job lints
  * every C file under cbits on Linux, so every other platform compiles a
@@ -31,6 +31,12 @@
 unsigned long nn_service_admin_elevated(int *elevated, const char **failed);
 
 #ifdef _WIN32
+
+/* Have the Administrators group own what this process makes from now on, where
+ * no owner is named: an administrator's token can name the administrator's own
+ * account, whose file the service does not trust as its program.  The process
+ * is elevated, since only then may the group be its token's owner. */
+unsigned long nn_service_admin_own(const char **failed);
 
 /* The privileges the token of a service that starts builds as build
  * accounts (Nix.Builder.BuildUser) keeps, as a multi-string: each name ends
@@ -116,9 +122,24 @@ unsigned long nn_service_command(const wchar_t *name, wchar_t **command,
  * reports that it does, so it is asked once it accepts one, within the
  * same time.  0 for a service that is stopped, as one that was asked to is,
  * and ERROR_TIMEOUT for one that is not within the time: *failed is NULL
- * for it.  ERROR_SERVICE_DOES_NOT_EXIST where there is no such service. */
+ * for it.  ERROR_SERVICE_DOES_NOT_EXIST where there is no such service.
+ * Where this answers 0, *ran is 1 for a service that was not stopped when its
+ * status was first read, and 0 for one that was. */
 unsigned long nn_service_stop(const wchar_t *name, unsigned long timeout_ms,
-                              const char **failed);
+                              int *ran, const char **failed);
+
+/* Start the service NAME and wait, for at most TIMEOUT_MS milliseconds, until
+ * it says that it runs.  0 for one that does, as one that ran already is, and
+ * one that is stopping is started once it has stopped.
+ * ERROR_SERVICE_NOT_ACTIVE for one that stopped as it started, with the exit
+ * code it reported in *WIN32_CODE and its service-specific exit code in
+ * *SPECIFIC_CODE, and ERROR_TIMEOUT for one that does not run within the time:
+ * *failed is NULL for both. */
+unsigned long nn_service_admin_start(const wchar_t *name,
+                                     unsigned long timeout_ms,
+                                     unsigned long *win32_code,
+                                     unsigned long *specific_code,
+                                     const char **failed);
 
 /* Whether the service NAME is not stopped, written to *running as 1 or 0: a
  * service that is starting or stopping is running here, as a stop of it has
