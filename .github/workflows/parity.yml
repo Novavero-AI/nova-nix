@@ -300,7 +300,10 @@ jobs:
       # refuse and the lock file the failed build left among them, which
       # must end with the same line and the same outcome and say the same
       # lines for the paths they delete.  Upstream runs as root, through
-      # sudo, in a store rooted in the scratch directory.  It reads nothing
+      # sudo, in a store rooted in the scratch directory.  Last a derivation
+      # rooted by a link that a collection is refused a look at, that it
+      # fails to look at, and that is gone, which must come to the same in
+      # both, each run as this user in a store of its own.  It reads nothing
       # of the nixpkgs tree, so it runs whatever the evaluator cases found.
       - name: Garbage collection vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

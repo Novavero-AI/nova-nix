@@ -5,16 +5,22 @@
 --
 -- Three things every walk over store content needs and nothing in
 -- @directory@ gives directly: classifying a node WITHOUT following a
--- link, creating a link whose Windows flavour (file or directory) is
--- read off the target, and removing a link as itself whatever its
--- flavour.  They live in a leaf module so the collector's root walk and
--- the out-link creation ("Nix.Store.GC"), the materializers in
--- "Nix.Store" and a profile's links ("Nix.Profile.Generation") share them
--- without importing one another.
+-- link ('classifyWalkNode', and 'lookAtNode' with the reads after it for a
+-- caller to whom a failure is no absence), creating a link whose Windows
+-- flavour (file or directory) is read off the target, and removing a link
+-- as itself whatever its flavour.  They live in a leaf module so the
+-- collector's root walk and the out-link creation ("Nix.Store.GC"), the
+-- materializers in "Nix.Store" and a profile's links
+-- ("Nix.Profile.Generation") share them without importing one another.
 module Nix.Store.Symlink
   ( -- * Classification
     WalkNode (..),
     classifyWalkNode,
+    Look (..),
+    lookAtNode,
+    readNames,
+    readBytes,
+    readTarget,
 
     -- * Creation
     LinkKind (..),
@@ -28,6 +34,7 @@ module Nix.Store.Symlink
 where
 
 import Control.Exception (IOException, catch, try)
+import Data.ByteString (ByteString)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Store.Exclusive (symlinkTakenMessage)
@@ -39,15 +46,25 @@ import System.OsPath (OsPath, decodeFS, takeDirectory, (</>))
 #if defined(mingw32_HOST_OS)
 
 import Control.Exception (bracket)
+import Control.Monad (join)
 import Data.Bits ((.&.), (.|.))
+import Data.Bool (bool)
 import Data.Foldable (traverse_)
+import Data.List (isPrefixOf, isSuffixOf)
+import Data.Word (Word32)
 import GHC.IO.Exception (IOErrorType (InappropriateType), IOException (..))
-import Nix.Store.Node (Node, NodeInfo (..), accessDelete, accessReadAttributes, closeNode, deleteNode, isLinkNode, nodeInfo, openNodeAs)
+import Nix.Store.Access (errorFileNotFound, errorPathNotFound)
+import Nix.Store.Node (Child (..), Node, NodeInfo (..), accessDelete, accessListDirectory, accessReadAttributes, accessReadData, accessSynchronize, closeNode, deleteNode, errorAccessDenied, errorReparseTagInvalid, failNode, isLinkNode, nodeBytes, nodeChildren, nodeInfo, openNodeAs, tryNodeAtAs, tryNodeLinkTarget)
 import Nix.Store.TreeWalk (attributeDirectory)
+import System.FilePath (splitPath, takeDrive)
 
 #else
 
 import Control.Monad (unless)
+import qualified Data.ByteString as BS
+import Foreign.C.Error (Errno (..), eACCES, eNOENT, eNOTDIR)
+import GHC.IO.Exception (IOErrorType (InappropriateType), IOException (ioe_errno, ioe_type))
+import qualified System.Posix.Files as Posix
 
 #endif
 
@@ -75,6 +92,111 @@ classifyWalkNode path = do
         else do
           isFile <- Dir.doesFileExist path
           pure (if isFile then WalkRegular else WalkAbsent)
+
+-- | What a look at a path came to.
+data Look
+  = -- | What is there, 'WalkAbsent' only where the system says that nothing
+    -- is.
+    Looked !WalkNode
+  | -- | The system does not let this account look, so something may be
+    -- there.
+    LookRefused
+  deriving (Eq, Show)
+
+-- | 'classifyWalkNode' for a caller that acts on an absence.  Nothing is
+-- there where the system says so: that nothing has the name of the entry,
+-- or that the way to it ends before it, at a name nothing has or at
+-- something that is no directory.  The look is refused where the system says
+-- that access is denied and, on Windows, where the path's drive is not there
+-- for this account: each sign-in has drive letters of its own, so a service
+-- has none that a user gave a folder or a share.  Any other failure is
+-- raised: a drive that cannot be read, a file server that is down, a link
+-- that leads to itself.
+--
+-- It goes by the system's own error, since GHC's kind of error for an
+-- absent file is also its kind for a file server that is down.
+lookAtNode :: FilePath -> IO Look
+#if defined(mingw32_HOST_OS)
+lookAtNode path = tryNodeAtAs accessReadAttributes path kindOf >>= either failed (pure . Looked)
+  where
+    kindOf node = nodeKind <$> nodeInfo path node <*> isLinkNode path node
+    nodeKind info link
+      | link = WalkSymlink
+      | niAttributes info .&. attributeDirectory /= 0 = WalkDirectory
+      | otherwise = WalkRegular
+    failed failure@(_, code)
+      | code == errorFileNotFound = pure (Looked WalkAbsent)
+      | code == errorPathNotFound = bool LookRefused (Looked WalkAbsent) <$> volumeThere path
+      | code == errorAccessDenied = pure LookRefused
+      | otherwise = failNode path failure
+
+-- | Whether the drive or the share that an absolute path starts with is
+-- there for this account.  One whose top folder may not be opened is.
+volumeThere :: FilePath -> IO Bool
+volumeThere path = either ((== errorAccessDenied) . snd) (const True) <$> tryNodeAtAs accessReadAttributes top (const (pure ()))
+  where
+    top = concat (take names (splitPath path))
+    -- A share is named by its server's name and its own, where a drive, in
+    -- the file namespace too, is one name.
+    names = if "\\\\" `isPrefixOf` path && not (":\\" `isSuffixOf` takeDrive path) then 2 else 1
+#else
+lookAtNode path = (Looked . nodeKind <$> Posix.getSymbolicLinkStatus path) `catchIOError` failed
+  where
+    nodeKind status
+      | Posix.isSymbolicLink status = WalkSymlink
+      | Posix.isDirectory status = WalkDirectory
+      | otherwise = WalkRegular
+    failed failure = case Errno <$> ioe_errno failure of
+      Just errno
+        | errno `elem` [eNOENT, eNOTDIR] -> pure (Looked WalkAbsent)
+        | errno == eACCES -> pure LookRefused
+      _ -> ioError failure
+#endif
+
+-- | The names in a directory that 'lookAtNode' found.  Like 'readBytes' and
+-- 'readTarget' it answers 'Nothing' where the read is refused, or what was
+-- there is gone since the look, and raises any other failure, by the
+-- system's own error too.
+readNames :: FilePath -> IO (Maybe [FilePath])
+
+-- | The bytes of a file that 'lookAtNode' found.
+readBytes :: FilePath -> IO (Maybe ByteString)
+
+-- | The target of a link that 'lookAtNode' found.  On Windows one that WSL
+-- or Cygwin made for themselves has none, which is 'Nothing' too.
+readTarget :: FilePath -> IO (Maybe FilePath)
+#if defined(mingw32_HOST_OS)
+readNames path = readNode accessListDirectory path (fmap (map childName) . nodeChildren path)
+
+readBytes path = readNode accessReadData path (nodeBytes path)
+
+readTarget path = join <$> readNode accessReadAttributes path (\node -> tryNodeLinkTarget node >>= either failed (pure . Just))
+  where
+    failed failure@(_, code)
+      | code == errorReparseTagInvalid = pure Nothing
+      | otherwise = failNode path failure
+
+-- | Read the node at a path, opened for the access given.
+readNode :: Word32 -> FilePath -> (Node -> IO a) -> IO (Maybe a)
+readNode access path reading = tryNodeAtAs (access .|. accessReadAttributes .|. accessSynchronize) path reading >>= either failed (pure . Just)
+  where
+    failed failure@(_, code)
+      | code `elem` [errorFileNotFound, errorPathNotFound, errorAccessDenied] = pure Nothing
+      | otherwise = failNode path failure
+#else
+readNames = readNode . Dir.listDirectory
+
+readBytes = readNode . BS.readFile
+
+readTarget = readNode . Dir.getSymbolicLinkTarget
+
+-- | Make a read of a node.  One of another kind than the look found counts
+-- as gone.
+readNode :: IO a -> IO (Maybe a)
+readNode reading = (Just <$> reading) `catchIOError` \failure -> if leavesUnread failure then pure Nothing else ioError failure
+  where
+    leavesUnread failure = maybe (ioe_type failure == InappropriateType) ((`elem` [eACCES, eNOENT, eNOTDIR]) . Errno) (ioe_errno failure)
+#endif
 
 -- | Create one symlink, choosing the Windows flavour from the target's
 -- kind: the target is resolved relative to the link's directory (an

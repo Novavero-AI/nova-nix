@@ -25,6 +25,10 @@
 --   regular file, which every platform the store runs on can write.  A
 --   record whose out-link is gone is stale and the next walk removes it;
 --   one whose out-link no longer points into the store roots nothing.
+--   Gone is what the system calls absent and nothing else: a record whose
+--   out-link the walk may not look at stays and is reported, and a look
+--   that fails in any other way ends the walk, and with it the collection,
+--   before anything is deleted.
 --
 -- A store in a directory upstream's local store also uses
 -- (@\/nix\/store@, or @\<root\>\/nix\/store@) reads, the same way, the
@@ -237,7 +241,7 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
-import GHC.IO.Exception (IOErrorType (InappropriateType))
+import GHC.IO.Exception (IOException (ioe_description))
 import Nix.Hash (sha256Digest)
 import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes)
 import Nix.Logger (Logger, logMessage, logWarning)
@@ -248,7 +252,7 @@ import Nix.Store.Lock (LockPlacement (..), lockFilePathOf, lockPlacement, locked
 import Nix.Store.Optimise (deleteUnusedLinks)
 import Nix.Store.Path (StoreDir (..), StorePath (spHash), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, storePathHashLen, storePathToFilePath)
 import Nix.Store.Size (renderSize)
-import Nix.Store.Symlink (WalkNode (..), classifyWalkNode, createSymlinkOfKind, unlinkIfExists)
+import Nix.Store.Symlink (Look (..), WalkNode (..), classifyWalkNode, createSymlinkOfKind, lookAtNode, readBytes, readNames, readTarget, unlinkIfExists)
 import Nix.Store.Tree (clearTreeCounting)
 import Nix.Store.TreeWalk (isHeldOpenError)
 import Nix.Store.Upstream (UpstreamHazard (..), upstreamManagedRefusal, upstreamStateDir)
@@ -257,7 +261,7 @@ import System.Directory (createDirectoryIfMissing, doesPathExist, getSymbolicLin
 import qualified System.Directory.OsPath as OsDir
 import System.FilePath (normalise, splitDirectories, takeDirectory, takeFileName, (</>))
 import qualified System.FilePath.Windows as Windows
-import System.IO.Error (ioeGetErrorType, isDoesNotExistError, isPermissionError, tryIOError)
+import System.IO.Error (tryIOError)
 import System.OsPath (decodeFS, encodeFS)
 
 -- ---------------------------------------------------------------------------
@@ -340,6 +344,21 @@ skippingInvalidRootMessage link target =
 -- | Upstream's line for a roots-directory entry it cannot read.
 unreadableRootMessage :: FilePath -> Text
 unreadableRootMessage path = "cannot read potential root " <> quotedPath path
+
+-- | The failure of a walk that cannot tell whether the out-link an entry
+-- of the roots directory names is still there, given the entry, the
+-- out-link and what the look at it failed with.  Upstream's names the
+-- out-link alone, and this one the entry too, which is what a person
+-- removes to go on without the out-link.
+unfollowedRootMessage :: FilePath -> FilePath -> IOException -> Text
+unfollowedRootMessage entry outLink failure =
+  "cannot tell whether the garbage collector root "
+    <> quotedPath outLink
+    <> " is still there: "
+    <> T.pack (ioe_description failure)
+    <> "; if it is not needed, remove "
+    <> quotedPath entry
+    <> ", which names it"
 
 -- | Upstream's sentence refusing a path a delete of named paths leaves
 -- alive, given the path, which it puts in single quotes, since upstream
@@ -481,61 +500,64 @@ upstreamProfilesDirName = "profiles"
 -- store is a permanent root, and any other symlink is followed one hop
 -- as upstream follows it; a regular file is an indirect-root record
 -- under @auto@ and a basename-named permanent root elsewhere.  An entry
--- that cannot be read (permission denied, vanished, not a directory
--- after all) is reported with upstream's line and contributes nothing;
--- any other failure propagates, as upstream's does.  What the walk
--- reports goes to the logger.
+-- that may not be looked at or read, or that is gone once it is read, is
+-- reported with upstream's line, stays and contributes nothing; any other
+-- failure propagates, as upstream's does.  What the walk reports goes to the
+-- logger.
 walkRoots :: Logger -> StoreDir -> FilePath -> IO [RootCandidate]
-walkRoots logger storeDir path = walk `catch` unreadable
+walkRoots logger storeDir path = do
+  look <- lookAtNode path
+  case look of
+    LookRefused -> unread
+    Looked WalkDirectory -> readNames path >>= maybe unread (fmap concat . mapM (walkRoots logger storeDir . (path </>)) . sort)
+    Looked WalkSymlink -> readTarget path >>= maybe unread linked
+    Looked WalkRegular
+      | isUnderDir (autoRootsDir storeDir) path -> readBytes path >>= maybe unread recorded
+      | otherwise -> pure [RootCandidate path sp Nothing | Just sp <- [parseStorePathBaseName (T.pack (takeFileName path))]]
+    Looked WalkAbsent -> pure []
   where
-    walk = do
-      node <- classifyWalkNode path
-      case node of
-        WalkDirectory -> do
-          entries <- listDirectory path
-          concat <$> mapM (walkRoots logger storeDir . (path </>)) (sort entries)
-        WalkSymlink -> do
-          target <- getSymbolicLinkTarget path
-          case parseStoreTarget storeDir target of
-            Just sp -> pure [RootCandidate path sp (Just target)]
-            Nothing -> followIndirect logger storeDir path (takeDirectory path </> target)
-        WalkRegular
-          | isUnderDir (autoRootsDir storeDir) path -> do
-              recorded <- BS.readFile path
-              -- A record holding bytes no host path has, which on Windows
-              -- only a hand edit leaves, names no out-link.
-              outLink <- traverse decodeFS (hostPathFromBytes recorded)
-              maybe (pure []) (followIndirect logger storeDir path) outLink
-          | otherwise ->
-              pure [RootCandidate path sp Nothing | Just sp <- [parseStorePathBaseName (T.pack (takeFileName path))]]
-        WalkAbsent -> pure []
-    unreadable :: IOException -> IO [RootCandidate]
-    unreadable e
-      | isPermissionError e || isDoesNotExistError e || ioeGetErrorType e == InappropriateType = do
-          logMessage logger (unreadableRootMessage path)
-          pure []
-      | otherwise = throwIO e
+    unread = reportUnread logger path
+    linked target = case parseStoreTarget storeDir target of
+      Just sp -> pure [RootCandidate path sp (Just target)]
+      Nothing -> followIndirect logger storeDir path (takeDirectory path </> target)
+    -- A record holding bytes no host path has, which on Windows only a hand
+    -- edit leaves, names no out-link.
+    recorded bytes = traverse decodeFS (hostPathFromBytes bytes) >>= maybe (pure []) (followIndirect logger storeDir path)
+
+-- | Report an entry of the roots directory that cannot be read, which
+-- contributes no root.
+reportUnread :: Logger -> FilePath -> IO [RootCandidate]
+reportUnread logger entry = [] <$ logMessage logger (unreadableRootMessage entry)
 
 -- | The second hop of an indirect root: the out-link the record names.
 -- A symlink into the store is the root (reported under the out-link's
--- own path, which is what the user created); an absent out-link makes
--- a record under @auto@ stale, and it is unlinked ('unlinkIfExists');
--- anything else is not a root.  The removal is reported to the logger,
--- and a record that cannot be unlinked is passed over, as upstream
--- passes it over: it names no root, and the next collection tries again.
+-- own path, which is what the user created); an absent out-link
+-- ('lookAtNode') makes a record under @auto@ stale, and it is unlinked
+-- ('unlinkIfExists'); anything else is not a root.  The removal is reported
+-- to the logger, and a record that cannot be unlinked is passed over, as
+-- upstream passes it over: it names no root, and the next collection tries
+-- again.
+--
+-- A look that is refused is no absence: the record is reported and stays,
+-- though the path it keeps does not, since only the out-link says which
+-- path that is.  A look that fails names the record and the out-link, so
+-- that a person can remove the one or mend the way to the other.
 followIndirect :: Logger -> StoreDir -> FilePath -> FilePath -> IO [RootCandidate]
 followIndirect logger storeDir record outLink = do
-  node <- classifyWalkNode outLink
-  case node of
-    WalkSymlink -> do
-      target <- getSymbolicLinkTarget outLink
-      pure [RootCandidate outLink sp (Just target) | Just sp <- [parseStoreTarget storeDir target]]
-    WalkAbsent
+  look <- lookAtNode outLink `catch` (throwIO . unfollowed)
+  case look of
+    LookRefused -> reportUnread logger record
+    Looked WalkSymlink -> (readTarget outLink `catch` (throwIO . unfollowed)) >>= maybe (reportUnread logger record) (pure . rootOf)
+    Looked WalkAbsent
       | isUnderDir (autoRootsDir storeDir) record -> do
           logMessage logger (removingStaleLinkMessage record outLink)
           void (tryIOError (encodeFS record >>= unlinkIfExists))
           pure []
-    _ -> pure []
+    Looked _ -> pure []
+  where
+    rootOf target = [RootCandidate outLink sp (Just target) | Just sp <- [parseStoreTarget storeDir target]]
+    unfollowed :: IOException -> IOException
+    unfollowed = userError . T.unpack . unfollowedRootMessage record outLink
 
 -- | The store path a link target names: upstream's @toStorePath@ after
 -- its @isInStore@, so a target that is a store path, a trailing-separator

@@ -92,6 +92,7 @@ module Test.Harness
     deleteNamed,
     forceRemoveIfExists,
     whileUnreadable,
+    whileUnsearchable,
     withStalledFifo,
     tarPathOrDie,
     tarDir,
@@ -234,6 +235,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath (splitSearchPath, (</>))
 import qualified System.FilePath.Windows as Win
 import System.IO (IOMode (..), hPutStrLn, hSetEncoding, hSetNewlineMode, noNewlineTranslation, stderr, utf8, withBinaryFile)
+import System.IO.Error (isPermissionError)
 import qualified System.Info as SI
 import qualified System.Process as Proc
 import qualified Test.QuickCheck as QC
@@ -1064,6 +1066,17 @@ whileUnreadable dir action = do
     case listed of
       Right _ -> pure Nothing
       Left (_ :: IOException) -> Just <$> action
+
+-- | Run an action while a directory is one its owner may not pass through,
+-- so that a look at anything in it is refused, or answer 'Nothing' where
+-- this process looks all the same: as root, and on Windows, whose owner has
+-- no search bit to take away.
+whileUnsearchable :: FilePath -> IO a -> IO (Maybe a)
+whileUnsearchable dir action = do
+  permissions <- getPermissions dir
+  bracket_ (Dir.setPermissions dir (Dir.setOwnerSearchable False permissions)) (Dir.setPermissions dir permissions) $ do
+    looked <- try (Dir.pathIsSymbolicLink (dir </> "nothing"))
+    if either isPermissionError (const False) looked then Just <$> action else pure Nothing
 
 -- | A test archive's entry path.  The paths the tests pass are short
 -- literals, so encoding one cannot fail; 'error' marks a setup bug, not a
