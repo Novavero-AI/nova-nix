@@ -33,8 +33,9 @@ import Nix.Init.CMake.Ask (Ask (..), Found (..), asksOf, isFetching, lacking, li
 import Nix.Init.CMake.Download (Checked (..), Commit (..), Download (..), Options (..), Origin (..), Sources (..), contentName, downloadBindings, downloadChecked, downloadCopies, downloadLabel, downloadName, fetchContentFolder, optionsOf, pinContent, pinFile)
 import Nix.Init.CMake.Facts (Build (..), Call (..), Facts (..), Outcome (..), Owner (..), callPlace, callsOf, fetchContentModule, lookVersion, readFacts)
 import Nix.Init.CMake.Package (Contents (..), Installing (..), builtTargets, packageContents)
-import Nix.Init.Library (LibraryNames, Provider (..), readLibraryNames)
-import Nix.Init.Recipe (Attribute (..), Definition, Detector (..), Folder (..), Looks (..), Recipe (..), RecipeSource (..), asciiLower, attribute, callLines, definitionFlag, definitionName, enumerated, headOr, letLines, nixString, pieces, shellWord, storeName, textLines)
+import Nix.Init.Library (LibraryNames, Provider (..))
+import Nix.Init.Look (Answer (..), lookExpression, readAnswer, unmet)
+import Nix.Init.Recipe (Attribute (..), Definition, Detector (..), Folder (..), Looks (..), Recipe (..), RecipeSource (..), asciiLower, attribute, because, callLines, definitionFlag, definitionName, enumerated, headOr, letLines, listAttribute, nixString, packageList, pieces, shellWord, storeName, textLines)
 import Nix.Json (Json (..))
 
 -- | CMake projects.
@@ -150,7 +151,7 @@ settle folder looks project = go 0 Map.empty []
     -- first to have.  With the pins a file is fetched once, and a branch that
     -- moves between two looks does not ask for a third.
     go !gone pins new given = do
-      answer <- ExceptT (looksEvaluate looks (toList (lookExpression project given)))
+      answer <- ExceptT (looksEvaluate looks (lookAt project given))
       (names, facts) <- liftEither (readLook answer)
       (known, look) <- readDownloads folder looks project pins given names facts
       let next = nextGiven look
@@ -163,30 +164,25 @@ settle folder looks project = go 0 Map.empty []
         others -> go counted known others next
 
 -- | The look at the project as the package set makes it.
-lookExpression :: Project -> Given -> NonEmpty Text
-lookExpression project given =
-  letLines [attribute "look" "nova-pkgs + \"/init/cmake-look.nix\""] $
-    toList
-      ( callLines
-          "if builtins.pathExists look then import look"
-          [ attribute "version" (T.pack (show lookVersion)),
-            Attribute [] Nothing "recipe" (derivation project "project" [attribute "name" (nixString "cmake-look")] given [])
-          ]
-      )
-      <> ["else", "  { refusal = " <> nixString older <> "; }"]
-  where
-    older = "this commit of nova-pkgs is older than nova-nix init needs for a CMake project; name a newer one with --nova-pkgs, or leave the flag out for the newest"
+lookAt :: Project -> Given -> [Text]
+lookAt project given =
+  lookExpression
+    "cmake-look.nix"
+    (detectorProject cmakeDetector)
+    [ attribute "version" (T.pack (show lookVersion)),
+      Attribute [] Nothing "recipe" (derivation project "project" [attribute "name" (nixString "cmake-look")] given [])
+    ]
 
 readLook :: Json -> Either Text (LibraryNames, Facts)
-readLook answer = case answer of
-  JsonObject fields
-    | Just (JsonString refusal) <- Map.lookup "refusal" fields -> Left refusal
-    | Just names <- Map.lookup "names" fields,
-      Just (JsonObject files) <- Map.lookup "files" fields,
-      Just texts <- traverse text files ->
-        (,) <$> readLibraryNames names <*> readFacts texts
-  _ -> Left "the package set answers in a form this nova-nix does not read, so it is for another version of nova-nix"
+readLook json = do
+  answer <- readAnswer files json
+  case answer of
+    Refusal refusal -> Left refusal
+    Answer names texts -> (,) names <$> readFacts texts
   where
+    files fields = case Map.lookup "files" fields of
+      Just (JsonObject contents) -> traverse text contents
+      _ -> Nothing
     text (JsonString contents) = Just contents
     text _ = Nothing
 
@@ -369,7 +365,7 @@ settled project look = case factsOutcome (lookFacts look) of
 -- | Why a project has no recipe, besides that CMake stops.
 reasons :: Project -> Look -> [Text]
 reasons project look =
-  enumerated "nova-pkgs does not have what the project needs" missing
+  unmet missing
     <> emptied
     <> outside
     <> enumerated "the project downloads these when it is configured or built, which nova-nix init does not pin" unpinned
@@ -420,9 +416,6 @@ notPinned project look =
     isFetched name = case factsOutcome facts of
       Stopped _ -> True
       Configured build -> any ((== name <> "-download") . T.takeWhileEnd (/= '/')) (buildFiles build)
-
-because :: Text -> Text -> Text
-because what reason = what <> " (" <> reason <> ")"
 
 -- | The files that a call downloads each time, or that the recipe cannot have,
 -- each with why.
@@ -507,15 +500,13 @@ derivation project folder title given after = case downloadBindings downloads of
     call =
       callLines "pkgs.stdenv.mkDerivation" $
         title
-          <> [Attribute [] Nothing "src" source, listed "nativeBuildInputs" (map package (["cmake", "ninja"] <> Set.toList tools))]
-          <> [listed "buildInputs" (map package (Set.toList libraries)) | not (null libraries)]
-          <> [listed "cmakeFlags" (map nixString flags) | not (null flags)]
+          <> [Attribute [] Nothing "src" source, packageList "nativeBuildInputs" (["cmake", "ninja"] <> Set.toList tools)]
+          <> [packageList "buildInputs" (Set.toList libraries) | not (null libraries)]
+          <> [listAttribute "cmakeFlags" (map nixString flags) | not (null flags)]
           <> [attribute "cmakeBuildDir" (nixString buildFolder) | buildFolder /= defaultBuildFolder]
           <> downloadCopies buildFolder downloads
           <> after
     buildFolder = projectBuildFolder project
-    package = ("pkgs." <>)
-    listed name items = attribute name (T.unwords (["["] <> items <> ["]"]))
     source =
       callLines
         "builtins.path"

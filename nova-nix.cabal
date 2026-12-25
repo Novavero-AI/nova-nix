@@ -240,6 +240,7 @@ library
     Nix.Init.Cargo
     Nix.Init.GitRefs
     Nix.Init.Library
+    Nix.Init.Look
     Nix.Init.Recipe
     Nix.Pc
     Nix.Pc.AnyCase

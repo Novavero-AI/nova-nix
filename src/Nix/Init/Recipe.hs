@@ -35,11 +35,14 @@ module Nix.Init.Recipe
 
     -- * Messages
     enumerated,
+    because,
 
     -- * Nix source
     nixString,
     Attribute (..),
     attribute,
+    listAttribute,
+    packageList,
     setLines,
     callLines,
     letLines,
@@ -240,6 +243,10 @@ headOr = foldr const
 enumerated :: Text -> [Text] -> [Text]
 enumerated text items = [text <> ": " <> T.intercalate ", " (nubOrd items) | not (null items)]
 
+-- | An item of a message with the reason for it, or with its place.
+because :: Text -> Text -> Text
+because what reason = what <> " (" <> reason <> ")"
+
 -- ---------------------------------------------------------------------------
 -- Nix source
 -- ---------------------------------------------------------------------------
@@ -269,6 +276,14 @@ data Attribute = Attribute
 -- | An attribute with a value of one line and no comment.
 attribute :: Text -> Text -> Attribute
 attribute name value = Attribute [] Nothing name (value :| [])
+
+-- | An attribute with a list of these, which are Nix source.
+listAttribute :: Text -> [Text] -> Attribute
+listAttribute name items = attribute name (T.unwords (["["] <> items <> ["]"]))
+
+-- | An attribute with a list of packages of the set, by their names in it.
+packageList :: Text -> [Text] -> Attribute
+packageList name = listAttribute name . map ("pkgs." <>)
 
 -- | The lines of a set.
 setLines :: [Attribute] -> NonEmpty Text
