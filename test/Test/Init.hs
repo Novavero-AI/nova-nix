@@ -1,4 +1,4 @@
--- | @nova-nix init@: the language it finds, the Rust recipe it writes or
+-- | @nova-nix init@: the build tool it finds, the Rust recipe it writes or
 -- refuses, what it makes of the package set's answer for a CMake project, the
 -- pin of the set, the Nix source it writes, and the files it leaves, the
 -- package set served by the loopback fixture.
@@ -103,29 +103,29 @@ folderOf input =
       folderAbove = \_ -> pure (projectAbove input)
     }
 
-rustRecipe :: Project -> Either Text Recipe
-rustRecipe input =
+cargoRecipe :: Project -> Either Text Recipe
+cargoRecipe input =
   detect (== "Cargo.toml") >>= \detector -> case detectorRecipe detector of
     FromFiles recipeOf -> runIdentity (recipeOf (folderOf input))
     FromPackageSet function -> Left ("asks " <> function)
 
 -- | The name and version a manifest gives, as the recipe says them.
 found :: Text -> Either Text Text
-found cargoToml = recipeFound <$> rustRecipe (project ["main.rs"] (Just cargoToml) (Just lock))
+found cargoToml = recipeFound <$> cargoRecipe (project ["main.rs"] (Just cargoToml) (Just lock))
 
 assertFound :: Text -> Text -> TestResult
 assertFound expected cargoToml = assertEqual cargoToml (Right ("a Rust project, " <> expected)) (found cargoToml)
 
 -- | A refusal whose message holds each of the words.
 assertRefused :: [Text] -> Project -> TestResult
-assertRefused words' input = case rustRecipe input of
+assertRefused words' input = case cargoRecipe input of
   Left message
     | all (`T.isInfixOf` message) words' -> Pass
     | otherwise -> Fail ("refused as: " <> message)
   Right recipe -> Fail ("not refused: " <> recipeFound recipe)
 
 assertWritten :: Project -> TestResult
-assertWritten input = either (Fail . ("refused: " <>)) (const Pass) (rustRecipe input)
+assertWritten input = either (Fail . ("refused: " <>)) (const Pass) (cargoRecipe input)
 
 -- | A project whose lock has one crate, from the source given.
 dependingOn :: Text -> Project
@@ -166,10 +166,10 @@ testInitPure :: IO [Bool]
 testInitPure = do
   putStrLn "init:"
   sequence
-    [ runTest "a folder of no known language is told which files are looked for" $
-        assertEqual "message" (Left "no project of a language nova-nix knows; it looks for Cargo.toml (Rust), CMakeLists.txt (CMake)") (detectorLanguage <$> detect (const False))
-          `andThen` assertEqual "CMake" (Right "CMake") (detectorLanguage <$> detect (== "CMakeLists.txt"))
-          `andThen` assertEqual "both" (Right "Rust") (detectorLanguage <$> detect (const True)),
+    [ runTest "a folder of no known build tool is told which files are looked for" $
+        assertEqual "message" (Left "no project of a build tool nova-nix knows; it looks for Cargo.toml (Rust), CMakeLists.txt (CMake)") (detectorProject <$> detect (const False))
+          `andThen` assertEqual "CMake" (Right "CMake") (detectorProject <$> detect (== "CMakeLists.txt"))
+          `andThen` assertEqual "both" (Right "Rust") (detectorProject <$> detect (const True)),
       runTest "name and version are the package's" $ assertFound "hello 1.2.3" manifest,
       runTest "a package with no version is 0.0.0" $ assertFound "hello 0.0.0" "[package]\nname = \"hello\"\n",
       runTest "a package takes the workspace's version" $
@@ -178,7 +178,7 @@ testInitPure = do
       runTest "a workspace with no package is named for its folder" $
         let named expected cargoToml =
               assertEqual cargoToml (Right ("a Rust project, " <> expected)) $
-                recipeFound <$> rustRecipe (locked [("Cargo.toml", cargoToml), ("a/Cargo.toml", package "a" ""), ("a/src/main.rs", "")])
+                recipeFound <$> cargoRecipe (locked [("Cargo.toml", cargoToml), ("a/Cargo.toml", package "a" ""), ("a/src/main.rs", "")])
          in named "my-folder.d 0.0.0" "[workspace]\nmembers = [\"a\"]\n"
               `andThen` named "my-folder.d 2.0.0" "[workspace]\nmembers = [\n  \"a\",\n]\n[workspace.package]\nversion = \"2.0.0\"\n",
       runTest "a name no store path holds is made one" $
@@ -313,12 +313,12 @@ testInitPure = do
           `andThen` assertEqual "missing" (Left "the ref listing names no branch nova-pkgs-unstable") (advertisedCommit (listingOf [commit <> " refs/heads/main\n"]))
           `andThen` assertEqual "not a listing" (Left "the ref listing names no branch nova-pkgs-unstable") (advertisedCommit "<!DOCTYPE html>"),
       runTest "the written recipe parses" $
-        case rustRecipe (project ["main.rs"] (Just manifest) (Just lock)) of
+        case cargoRecipe (project ["main.rs"] (Just manifest) (Just lock)) of
           Left message -> Fail message
           Right recipe ->
             assertRight "parse" (parseResult (parseNix WindowsHost testBaseDir testOrigin (TE.encodeUtf8 (renderDefaultNix pin recipe)))) (const Pass),
       runTest "the written recipe calls the builder with the pinned set" $
-        case rustRecipe (project ["main.rs"] (Just manifest) (Just lock)) of
+        case cargoRecipe (project ["main.rs"] (Just manifest) (Just lock)) of
           Left message -> Fail message
           Right recipe ->
             let stubbed =
@@ -470,7 +470,7 @@ testInitIO = do
   results <- withRequestServer answer $ \base -> do
     let repository = base <> "/set"
     sequence
-      [ runTestM "a folder of no known language gets no file and no fetch" $ do
+      [ runTestM "a folder of no known build tool gets no file and no fetch" $ do
           outcome <- run repository KeepExisting
           written <- Dir.doesPathExist recipe
           made <- readIORef requests
