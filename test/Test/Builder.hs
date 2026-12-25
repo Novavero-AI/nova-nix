@@ -4377,7 +4377,9 @@ pastaChecks root configFor =
             pastas = [pid | row@(pid, _, state, _) <- ours, state /= 'Z', runs pastaName row]
         for_ killed $ \pid -> Proc.readProcessWithExitCode "/bin/kill" ["-KILL", show pid] ""
         result <- wait build
-        gone <- waitUntilWithin pastaQuitMicros (null <$> runningPastas)
+        -- A process that is ending shows no arguments a moment before it can
+        -- be reaped, so what is waited for is its state.
+        gone <- waitUntilWithin pastaQuitMicros ((\rows -> null [pid | (pid, _, state, _) <- rows, pid `elem` pastas, state /= 'Z']) <$> descendantsOfThis)
         left <- runningPastas
         after <- descendantsOfThis
         -- pasta is this process's child once its helper has died.
