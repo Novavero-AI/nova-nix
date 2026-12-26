@@ -18255,7 +18255,7 @@ testByteStringSemanticsIO = do
         BS.writeFile (testDir </> "utf16.bin") utf16Bytes
         BS.writeFile (testDir </> "utf16-ascii.bin") utf16AsciiBytes
         BS.writeFile (testDir </> "invalid.bin") invalidBytes
-        BS.writeFile (testDir </> "nul.bin") nulBytes
+        BS.writeFile (testDir </> "zero-byte.bin") nulBytes
         BS.writeFile (testDir </> "umlaut.bin") (TE.encodeUtf8 "\228")
     )
     ( do
@@ -18305,7 +18305,7 @@ testByteStringSemanticsIO = do
         runTestIOFail
           "readFile rejects an embedded NUL"
           testDir
-          "builtins.readFile ./nul.bin"
+          "builtins.readFile ./zero-byte.bin"
       ]
 
 -- ---------------------------------------------------------------------------
