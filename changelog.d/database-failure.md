@@ -1,0 +1,1 @@
+- **A damaged store database is one error line.** A failure of SQLite's that no command handles, such as "file is not a database", ended the program with GHC's report of an uncaught exception.
