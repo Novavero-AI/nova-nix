@@ -315,11 +315,11 @@ library
     , ram                 >= 0.20 && < 1
     , filelock            >= 0.1.1 && < 0.2
     , mtl                 >= 2.2 && < 2.4
-    -- 3.2.12 is the first with connectWith and sendBufWith, the connect
-    -- and send a caller can give up on, which an interrupt ends on Windows
-    -- too, where its socket calls block in foreign calls
-    -- (Nix.Http.Manager.Internal).
-    , network             >= 3.2.12 && < 3.3
+    -- 3.2.18 is the first whose connectWith, sendBufWith and recvBufWith
+    -- an interrupt always ends on Windows too, where the socket calls
+    -- block in foreign calls: before it, one that came as a call began
+    -- left the call going (Nix.Http.Manager.Internal).
+    , network             >= 3.2.18 && < 3.3
     -- 0.15 is the first whose ExecBitResolver is a data type
     -- (ExecBitFromMode or ExecBitFromPath), which Nix.Store.ExecBit
     -- builds its serialise options from, and whose NAR parser refuses
