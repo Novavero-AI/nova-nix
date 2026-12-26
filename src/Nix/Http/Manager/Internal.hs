@@ -37,7 +37,7 @@ import Control.Applicative ((<|>))
 import Control.Concurrent (ThreadId, forkIOWithUnmask, killThread)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Control.Concurrent.STM (STM, TVar, atomically, modifyTVar', newTVarIO, readTVar, retry, writeTVar)
-import Control.Exception (Exception (..), IOException, SomeAsyncException (..), SomeException, bracketOnError, catch, finally, mask, mask_, onException, throwIO, toException, try, tryJust, uninterruptibleMask_)
+import Control.Exception (Exception (..), IOException, SomeAsyncException (..), SomeException, bracketOnError, catch, finally, mask, onException, throwIO, toException, try, tryJust, uninterruptibleMask_)
 import Control.Monad (filterM, unless, void, when)
 import Data.Bits (shiftR, toIntegralSized, (.&.))
 import Data.ByteString (ByteString)
@@ -777,13 +777,9 @@ sendBytes :: Int
 sendBytes = 65536
 
 -- | Make a call of a socket that an exception, and nothing else, ends
--- early, where the call waits.  The call begins masked: on Windows network
--- runs it on a thread of its own and can cancel it only once the caller
--- waits for it.  An exception before that would leave the call going with
--- its caller gone, and the system would write what a receive gets, and how
--- the call ended, into memory the program has put to another use.
+-- early.
 untilInterrupted :: (STM Void -> IO (Either Void a)) -> IO a
-untilInterrupted call = mask_ (either absurd id <$> call retry)
+untilInterrupted call = either absurd id <$> call retry
 
 -- ---------------------------------------------------------------------------
 -- Happy eyeballs
