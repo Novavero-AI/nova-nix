@@ -100,7 +100,7 @@ jobs:
         with:
           ghc-version: "9.14.2"
 
-      - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
+      - uses: haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426 # v2.13.1
         id: setup
         with:
           ghc-version: "9.14.2"
@@ -178,7 +178,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
+      - uses: haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426 # v2.13.1
         id: setup
         with:
           ghc-version: "9.14.2"
@@ -232,7 +232,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
+      - uses: haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426 # v2.13.1
         id: setup
         with:
           ghc-version: "9.14.2"
@@ -308,7 +308,7 @@ jobs:
         with:
           ghc-version: "9.14.2"
 
-      - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
+      - uses: haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426 # v2.13.1
         with:
           ghc-version: "9.14.2"
           cabal-version: "latest"
@@ -341,7 +341,7 @@ jobs:
           key: ormolu-${{ env.ORMOLU_VERSION }}-${{ runner.os }}
           lookup-only: true
 
-      - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
+      - uses: haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426 # v2.13.1
         if: steps.lookup.outputs.cache-hit != 'true'
         with:
           ghc-version: "9.14.2"
