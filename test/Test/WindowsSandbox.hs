@@ -1703,7 +1703,15 @@ timedCall file call = do
   began <- getMonotonicTime
   outcome <- timeout (oplockWaitMicros + oplockMarginMicros) call
   waited <- subtract began <$> getMonotonicTime
-  HeldCall outcome waited <$> Dir.doesPathExist file
+  HeldCall outcome waited <$> entryExists file
+
+-- | Whether the path's directory has an entry of its name.  The directory is
+-- asked, since 'Dir.doesPathExist' opens the path itself and so answers that a
+-- file closed to this process is not there.
+entryExists :: FilePath -> IO Bool
+entryExists path = do
+  directoryThere <- Dir.doesDirectoryExist (takeDirectory path)
+  if directoryThere then elem (takeFileName path) <$> Dir.listDirectory (takeDirectory path) else pure False
 
 -- | What a call that was made on a file while an oplock was held came to,
 -- in words.
