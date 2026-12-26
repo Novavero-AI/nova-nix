@@ -50,9 +50,9 @@ pkgs.pc {
 
 Replace `<commit>` and the hash as
 [Pin a package set in a project](use-in-a-project.md) describes. Here
-`nova-nix pc plan` is the command that stops and prints the hash. Keep the
-settings you want and take out the rest. In a Nix string each backslash is
-written twice.
+`nova-nix pc switch --dry-run` is the command that stops and prints the hash.
+Keep the settings you want and take out the rest. In a Nix string each
+backslash is written twice.
 
 `./gitconfig` is a file beside `pc.nix`, which you make. This copies the
 `.gitconfig` you have:
@@ -102,12 +102,13 @@ A `pc.nix` in the folder you are in is never read by itself.
 
 ## Look, then switch
 
-`pc plan` prints what would change, which packages would first be fetched or
-built, and what would make a switch refuse, but for what only shows once a
-package is built. It changes nothing:
+With `--dry-run`, `pc switch` prints what would change, which packages would
+first be fetched or built, and what would make the switch refuse, but for what
+only shows once a package is fetched or built. It changes none of your settings
+and builds none of the packages:
 
 ```powershell
-nova-nix pc plan
+nova-nix pc switch --dry-run
 ```
 
 `pc switch` fetches or builds the packages, and then makes the changes, all of
@@ -153,6 +154,9 @@ nova-nix pc history
 nova-nix pc rollback
 nova-nix pc rollback --to 2
 ```
+
+`pc rollback --dry-run` and `pc remove --dry-run` say what each would change,
+and change nothing.
 
 `pc remove` gives back everything there was before nova-nix, and removes what
 was not there:

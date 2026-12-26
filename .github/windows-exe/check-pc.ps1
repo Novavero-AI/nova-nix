@@ -10,7 +10,8 @@
   registry value in a key that is not there, and the numbers the mouse moves
   by, which have to be in force at once.  Once they are removed, the account
   has to be as it was: the file with its times and its access list, and the
-  Path with its bytes and its type.
+  Path with its bytes and its type.  A dry run comes before the command it is
+  of, and has to leave the settings and the record as they are.
 
   Packages come next, small ones that are built here: the Path has to find the
   program of the generation that is current, a collection has to leave the
@@ -93,6 +94,24 @@ function Assert-Equal([string]$What, $Expected, $Actual) {
   if ($Expected -cne $Actual) { throw "${What}: expected`n$Expected`nfound`n$Actual" }
 }
 
+# The files that nova-nix keeps for the account, the record among them, as text.
+function Get-Record {
+  if (-not (Test-Path -LiteralPath $record)) { return 'none' }
+  @(Get-ChildItem -LiteralPath $record -Recurse -Force | Sort-Object -Property FullName | ForEach-Object {
+      if ($_.PSIsContainer) { $_.FullName } else { "$($_.FullName): $((Get-FileHash -LiteralPath $_.FullName).Hash), $($_.LastWriteTimeUtc.Ticks)" }
+    }) -join "`n"
+}
+
+# Run a command as a dry run, hold it to texts it has to print, and hold what
+# it could change to what that was.
+function Assert-DryRun([string[]]$Arguments, [string[]]$Says) {
+  $settings = Get-Settings
+  $recorded = Get-Record
+  Assert-Pc 0 ($Arguments + '--dry-run') $Says
+  Assert-Equal "the settings after a dry run of pc $Arguments" $settings (Get-Settings)
+  Assert-Equal "the record after a dry run of pc $Arguments" $recorded (Get-Record)
+}
+
 # Write a file of settings whose packages are this list.  A tool has one
 # program, which says which tool it is of.
 function Set-Packages([string]$Path, [string]$Packages) {
@@ -151,7 +170,7 @@ try {
   form = "pc-1";
   changes = [
     { kind = "file"; path = ".nova-nix-check"; source = toString ./ours.txt; }
-    { kind = "file"; path = "nova-nix-check/new.txt"; text = "new"; }
+    { kind = "file"; path = "nova-nix-check/new.txt"; text = builtins.readFile (builtins.toFile "new.txt" "new"); }
     { kind = "variable"; name = "NOVA_NIX_CHECK"; value = "%USERPROFILE%\\x"; expand = true; }
     { kind = "pathEntry"; entry = "C:\\nova-nix-check"; }
     { kind = "registry"; key = "HKCU\\Software\\nova-nix-check\\Inner"; name = "Setting"; type = "dword"; value = 1; }
@@ -163,7 +182,8 @@ try {
 '@)
   $before = Get-Settings
 
-  Assert-Pc 0 @('plan', $plan) @('8 changes; nothing was changed')
+  # The file reads a path that only its own evaluation makes.
+  Assert-DryRun @('switch', $plan) @('8 changes; nothing was changed')
   Assert-Pc 0 @('history') @('there is no generation yet')
   Assert-Pc 0 @('remove') @('nothing to give back')
   Assert-Pc 1 @('rollback') @('no generation is current')
@@ -173,7 +193,7 @@ try {
   # Windows finds the record by this variable, and the profile folder without.
   $env:USERPROFILE = $work
   try {
-    Assert-Pc 1 @('plan', $plan) @('USERPROFILE does not name your profile folder')
+    Assert-Pc 1 @('switch', '--dry-run', $plan) @('USERPROFILE does not name your profile folder')
     # The folder has no AppData, which stops no other command.
     Assert-Equal 'a command in a profile with no AppData' '2' "$(& $program eval --expr '1 + 1')"
   } finally {
@@ -201,19 +221,22 @@ try {
 
   Set-ItemProperty -LiteralPath "$key\Inner" -Name 'Setting' -Value 5
   Assert-Pc 1 @('switch', $plan) @('nothing was changed', 'nova-nix-check\Inner [Setting]')
+  Assert-DryRun @('switch', $plan) @('a switch is refused because of:', 'nova-nix-check\Inner [Setting]', '0 changes; nothing was changed')
+  Assert-DryRun @('switch', '--force', $plan) @('5 -> 1', '1 change; nothing was changed')
   Assert-Equal 'the value changed by hand' 5 (Get-ItemPropertyValue -LiteralPath "$key\Inner" -Name 'Setting')
   Assert-Pc 0 @('switch', '--force', $plan) @('generation 2 is current')
 
   Assert-Pc 0 @('rollback') @('generation 1 is current')
   Assert-Pc 0 @('history') @('1  ', '2  ', '  current')
 
+  Assert-DryRun @('remove') @('8 changes; nothing was changed')
   Assert-Pc 0 @('remove') @('given back: 8 of 8 settings')
   Assert-Equal 'after the removal' $before (Get-Settings)
 
   $packages = Join-Path $work 'packages.nix'
   Set-Packages $packages '(tool "one")'
-  Assert-Pc 0 @('plan', $packages) @('package  check-one  added', 'the store lacks check-one', '1 change; nothing was changed')
-  Assert-Equal 'a package that a plan built' $false (Test-Path -Path (Join-Path $Store '*-check-one'))
+  Assert-DryRun @('switch', $packages) @('package  check-one  added', 'the store lacks check-one', '1 change; nothing was changed')
+  Assert-Equal 'a package that a dry run built' $false (Test-Path -Path (Join-Path $Store '*-check-one'))
   Assert-Pc 0 @('switch', $packages) @('building what the store lacks: check-one', 'generation 3 is current')
   Assert-Equal 'the first tool' 'tool one' (Get-Tool)
   Assert-Pc 0 @('switch', $packages) @('nothing to change; generation 3 is current')
@@ -222,6 +245,7 @@ try {
   Assert-Pc 0 @('switch', $packages) @('package  check-two  added', 'package  check-one  taken out', 'generation 4 is current')
   Assert-Equal 'the second tool' 'tool two' (Get-Tool)
   Assert-Equal 'what the generations keep' 'check-one check-two' (Get-CollectedStore)
+  Assert-DryRun @('rollback') @('a rollback goes to generation 3', 'package  check-one  added', 'package  check-two  taken out', '2 changes; nothing was changed')
   Assert-Pc 0 @('rollback') @('generation 3 is current')
   Assert-Equal 'the tool after a rollback' 'tool one' (Get-Tool)
 
@@ -236,8 +260,8 @@ try {
     Assert-Equal 'after a switch that is refused' $current (Get-Settings)
     Assert-Equal 'the tool after a switch that is refused' 'tool one' (Get-Tool)
   }
-  # The packages of the last one are both in the store, so the plan knows.
-  Assert-Pc 0 @('plan', $packages) @('a switch is refused because of:', 'both have the program nova-nix-check.cmd')
+  # The packages of the last one are both in the store, so the dry run knows.
+  Assert-DryRun @('switch', $packages) @('a switch is refused because of:', 'both have the program nova-nix-check.cmd')
   Assert-Equal 'what is kept after them' 'check-one check-two' (Get-CollectedStore)
 
   Assert-Pc 0 @('remove') @('package  check-one  taken out', 'given back: 1 of 1 settings')
@@ -248,6 +272,7 @@ try {
   Assert-Equal 'the tool after a rollback after a removal' 'tool one' (Get-Tool)
   Assert-Pc 0 @('remove') @('given back: 1 of 1 settings')
   Assert-Equal 'what is kept in the end' '' (Get-CollectedStore)
+  Assert-DryRun @('rollback', '--to', '3') @('the store lacks check-one; a rollback first fetches or builds what it lacks, and is refused where it cannot')
   Assert-Pc 1 @('rollback', '--to', '3') @('nothing was changed', 'no longer has the derivation that builds check-one')
   Assert-Equal 'after a rollback to a package that is gone' $before (Get-Settings)
 } finally {

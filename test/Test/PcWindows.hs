@@ -131,6 +131,13 @@ testPcWindowsIO = do
           (,,) (length (comparedSteps comparison)) <$> readRecord pc <*> readSavedPlan pc windowsStoreDir (GenerationNumber 1)
         there <- Dir.doesPathExist (recordFolder places)
         pure (assertEqual "found" (Just (1, Right emptyState, Right Nothing)) found `andThen` assertEqual "a folder" False there),
+      runTestM "what a stopped run wrote of a new file stays for a run that only looks, and goes with one that changes" . onPc $ \places -> do
+        made <- switchWith id settings places
+        let part = recordFolder places </> "new"
+        BS.writeFile part "part"
+        looked <- withPc ToLook places (const (Dir.doesFileExist part))
+        changed <- withPc ToChange places (const (Dir.doesFileExist part))
+        pure (isMade made `andThen` assertEqual "there" [Just True, Just False] [looked, changed]),
       runTestM "a run that goes back makes nothing where nothing is recorded, and elsewhere is told of another run and of a lost record" . onPc $ \places -> do
         record <- withPc ToGoBack places readRecord
         there <- Dir.doesPathExist (recordFolder places)

@@ -8,7 +8,7 @@
 -- alone, and the packages of a plan through a t'Supply'.  It first takes back
 -- what a run that was stopped left, then compares the plan with the PC, has the
 -- packages in the store, and changes something only when it can change all of
--- it.
+-- it.  A dry run says what the comparison comes to and changes nothing.
 module Nix.Pc
   ( -- * What a command works on
     Session (..),
@@ -17,7 +17,6 @@ module Nix.Pc
     planFromJson,
 
     -- * The commands
-    showPlan,
     switchTo,
     rollBack,
     showGenerations,
@@ -26,7 +25,7 @@ module Nix.Pc
 where
 
 import Control.Exception (displayException)
-import Control.Monad (unless)
+import Control.Monad (unless, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.Trans (lift)
 import Data.Bifunctor (first)
@@ -42,10 +41,10 @@ import Nix.Json (parseJsonBytes, refusalText)
 import Nix.Pc.Compare (Comparison (..), HandChanges (..), LeftBecause (..))
 import Nix.Pc.Packages (Supply (..), checkTogether, packageNames)
 import Nix.Pc.Plan (FileSource (..), Item, Package (..), Plan (..), planPackages, readPlan)
-import Nix.Pc.Report (counted, generationLines, leftLine, madeLines, numberText, stepLines, undoingLines)
+import Nix.Pc.Report (counted, generationLines, leftLine, madeLines, numberText, stepLines, stoppedLines, undoingLines)
 import Nix.Pc.Run (Machine (..), Next (..), Outcome (..), Undoing (..), applyChange, compareNow, undoChange)
-import Nix.Pc.State (ContentHash (..), GenerationMade (..), KeptName, State (..), heldItems)
-import Nix.Profile.Generation (EpochSeconds, GenerationNumber (..))
+import Nix.Pc.State (ContentHash (..), GenerationMade (..), KeptName, Pending, State (..), heldItems)
+import Nix.Profile.Generation (Changes (..), EpochSeconds, GenerationNumber (..))
 import Nix.Store.Path (StoreDir)
 import System.IO.Error (tryIOError)
 
@@ -111,48 +110,105 @@ planFromJson storeDir json = runExceptT (liftEither (first refusalText (parseJso
 -- Before a change
 -- ---------------------------------------------------------------------------
 
--- | The record, once what a run that was stopped left is taken back.
-recovered :: (Monad m) => Session m -> ExceptT Text m State
-recovered session = do
+-- | Run a command, of this name, on the record once what a run that was stopped
+-- left is taken back.  A dry run takes nothing back and says that the command
+-- would.  It goes no further, since what is changed after that depends on what
+-- can be taken back.
+onRecord :: (Monad m) => Session m -> Text -> Changes -> (State -> ExceptT Text m ()) -> m (Either Text ())
+onRecord session command changes run = runExceptT $ do
   state <- ExceptT (sessionState session)
   case statePending state of
-    Nothing -> pure state
-    Just pending -> do
-      say session ["a run was stopped before it was done, and is taken back first"]
-      undoing <- lift (undoChange (machineOf session) state pending)
-      let after = undoingState undoing
-          told = undoingLines (sessionKeptAt session) undoing
-      if isNothing (statePending after)
-        then after <$ say session told
-        else throwError (T.intercalate "\n" ("not all of it could be taken back, and nothing else was changed" : told))
-
--- | Compare a plan with the PC, and refuse it where an item of it would be
--- left as it is.
-comparedWhole :: (Monad m) => Session m -> HandChanges -> State -> Plan ContentHash -> ExceptT Text m Comparison
-comparedWhole session hand state plan = do
-  comparison <- lift (compareNow (sessionMachine session) hand state plan)
-  let left = comparedLeft comparison
-  unless (null left) $
-    throwError (T.intercalate "\n" ("nothing was changed, because of:" : map leftLine left <> [forceHint | changedByHand left]))
-  pure comparison
+    Nothing -> begin state
+    Just pending -> case changes of
+      DryRun -> say session (stoppedLines command pending)
+      MakeChanges -> takenBack session state pending >>= begin
   where
-    forceHint = "put the change into your file of settings, or give --force, which replaces it and keeps a file that is replaced"
+    begin settled = say session [settingsOf session] *> run settled
 
--- | Compare a plan with the PC, once its packages are in the store.  What is
--- refused is refused before a package is built, and the PC is looked at again
--- afterwards, since a build can take long.
-comparedWithPackages :: (Monad m) => Session m -> Supply m -> HandChanges -> State -> Plan ContentHash -> ExceptT Text m Comparison
-comparedWithPackages session supply hand state plan = do
-  comparison <- comparedWhole session hand state plan
+-- | The record, once the change under way in it is taken back.
+takenBack :: (Monad m) => Session m -> State -> Pending -> ExceptT Text m State
+takenBack session state pending = do
+  say session ["a run was stopped before it was done, and is taken back first"]
+  undoing <- lift (undoChange (machineOf session) state pending)
+  let after = undoingState undoing
+      told = undoingLines (sessionKeptAt session) undoing
+  if isNothing (statePending after)
+    then after <$ say session told
+    else throwError (T.intercalate "\n" ("not all of it could be taken back, and nothing else was changed" : told))
+
+-- | What a change to a plan comes to, as far as that shows before a package is
+-- fetched or built.  A dry run says it, and the command goes by it.
+data Outlook = Outlook
+  { outlookComparison :: !Comparison,
+    -- | The packages of the plan that the store lacks.
+    outlookLacked :: ![Package],
+    -- | Whether those that it has can stand together, or why not.
+    outlookTogether :: !(Either Text ())
+  }
+
+-- | Look at what a change to a plan comes to on the PC as it is.
+outlookOf :: (Monad m) => Session m -> Supply m -> HandChanges -> State -> Plan ContentHash -> m Outlook
+outlookOf session supply hand state plan = do
+  comparison <- compareNow (sessionMachine session) hand state plan
+  (had, lacked) <- if null packages then pure ([], []) else supplyHas supply packages
+  Outlook comparison lacked <$> checkTogether supply had
+  where
+    packages = planPackages plan
+
+-- | What makes the command refuse, a line for each.
+refusals :: Outlook -> [Text]
+refusals outlook = map leftLine (comparedLeft (outlookComparison outlook)) <> ["  " <> why | Left why <- [outlookTogether outlook]]
+
+-- | What a dry run says of a change to a plan, given what a message calls the
+-- command.
+outlookLines :: Text -> Outlook -> [Text]
+outlookLines command outlook =
+  unmadeLines (outlookComparison outlook) $
+    ["the store lacks " <> packageNames lacked <> "; " <> command <> " first fetches or builds what it lacks, and is refused where it cannot" | not (null lacked)]
+      <> [command <> " is refused because of:" | not (null refused)]
+      <> refused
+  where
+    lacked = outlookLacked outlook
+    refused = refusals outlook
+
+-- | The changes that a dry run does not make, with what else there is to say
+-- of them.
+unmadeLines :: Comparison -> [Text] -> [Text]
+unmadeLines comparison notes = stepLines steps <> notes <> [counted steps <> "; nothing was changed"]
+  where
+    steps = comparedSteps comparison
+
+-- | The comparison to make a change by, once the packages of the plan are in
+-- the store.  What is refused is refused before a package is built, and the PC
+-- is looked at again afterwards, since a build can take long.  The store is
+-- looked at again too: a plan can name a path that its derivation does not
+-- make.
+comparedWithPackages :: (Monad m) => Session m -> Supply m -> HandChanges -> State -> Plan ContentHash -> Outlook -> ExceptT Text m Comparison
+comparedWithPackages session supply hand state plan outlook = do
+  comparison <- unlessRefused outlook
   if null packages
     then pure comparison
     else do
-      (_, lacked) <- lift (supplyHas supply packages)
       unless (null lacked) (say session ["fetching or building what the store lacks: " <> packageNames lacked])
-      withExceptT nothingChanged (ExceptT (supplyObtain supply packages) *> ExceptT (checkTogether supply packages))
-      comparedWhole session hand state plan
+      withExceptT nothingChanged (ExceptT (supplyObtain supply packages))
+      afterwards <- lift (outlookOf session supply hand state plan)
+      unless (null (outlookLacked afterwards)) $
+        throwError (nothingChanged ("the store still lacks " <> packageNames (outlookLacked afterwards) <> " after fetching and building"))
+      unlessRefused afterwards
   where
     packages = planPackages plan
+    lacked = outlookLacked outlook
+
+-- | The comparison of an outlook, or the refusal where something of the plan
+-- cannot be had: a change is made whole or not at all.
+unlessRefused :: (Monad m) => Outlook -> ExceptT Text m Comparison
+unlessRefused outlook
+  | null refused = pure comparison
+  | otherwise = throwError (T.intercalate "\n" ("nothing was changed, because of:" : refused <> [forceHint | changedByHand (comparedLeft comparison)]))
+  where
+    comparison = outlookComparison outlook
+    refused = refusals outlook
+    forceHint = "put the change into your file of settings, or give --force, which replaces it and keeps a file that is replaced"
 
 -- | Keep the packages of a plan from collection for a generation, and no
 -- others.
@@ -186,87 +242,73 @@ carryOut session state next = do
 -- The commands
 -- ---------------------------------------------------------------------------
 
--- | Say what a switch to a plan would change, what it would first have to
--- fetch or build, and what would make it refuse, as far as that shows before a
--- package is built.
-showPlan :: (Monad m) => Session m -> Supply m -> Plan ByteString -> m (Either Text ())
-showPlan session supply plan = runExceptT $ do
-  state <- ExceptT (sessionState session)
-  say session =<< case statePending state of
-    Just _ -> pure ["a run was stopped before it was done; the next nova-nix pc switch, rollback or remove first takes back what it changed"]
-    Nothing -> do
-      comparison <- lift (compareNow (sessionMachine session) LeaveHandChanges state (contentHash <$> plan))
-      if null packages then pure (report comparison [] (Right ())) else lift (withPackages comparison)
-  where
-    packages = planPackages plan
-    withPackages comparison = do
-      (had, lacked) <- supplyHas supply packages
-      report comparison lacked <$> checkTogether supply had
-    report comparison lacked together =
-      settingsOf session
-        : stepLines (comparedSteps comparison)
-          <> ["the store lacks " <> packageNames lacked <> "; a switch first fetches or builds what it lacks" | not (null lacked)]
-          <> stopping (map leftLine (comparedLeft comparison) <> ["  " <> why | Left why <- [together]])
-          <> [counted (comparedSteps comparison) <> "; nothing was changed"]
-    stopping refusals = if null refusals then [] else "a switch is refused because of:" : refusals
+-- | Bring the PC to a plan, as a new generation where that changes anything, or
+-- say what that would change.
+switchTo :: (Monad m) => Session m -> Supply m -> HandChanges -> Plan ByteString -> Changes -> m (Either Text ())
+switchTo session supply hand plan changes = onRecord session "switch" changes $ \state -> do
+  let wanted = contentHash <$> plan
+  outlook <- lift (outlookOf session supply hand state wanted)
+  case changes of
+    DryRun -> say session (outlookLines "a switch" outlook)
+    MakeChanges -> do
+      comparison <- comparedWithPackages session supply hand state wanted outlook
+      case stateCurrent state of
+        Just current | changesNothing state comparison -> do
+          keepPackages session supply current plan
+          say session [nothingToChange current]
+        _ -> do
+          let number = nextNumber state
+          keepPackages session supply number plan
+          kept <- lift (traverse (sessionKeep session) plan)
+          now <- lift (sessionTime session)
+          lift (sessionSavePlan session number kept)
+          carryOut session state (Next comparison (Just number) (stateGenerations state <> [GenerationMade number now]))
+          say session [isCurrent number]
 
--- | Bring the PC to a plan, as a new generation where that changes anything.
-switchTo :: (Monad m) => Session m -> Supply m -> HandChanges -> Plan ByteString -> m (Either Text ())
-switchTo session supply hand plan = runExceptT $ do
-  state <- recovered session
-  say session [settingsOf session]
-  comparison <- comparedWithPackages session supply hand state (contentHash <$> plan)
-  case stateCurrent state of
-    Just current | changesNothing state comparison -> do
-      keepPackages session supply current plan
-      say session [nothingToChange current]
-    _ -> do
-      let number = nextNumber state
-      keepPackages session supply number plan
-      kept <- lift (traverse (sessionKeep session) plan)
-      now <- lift (sessionTime session)
-      lift (sessionSavePlan session number kept)
-      carryOut session state (Next comparison (Just number) (stateGenerations state <> [GenerationMade number now]))
-      say session [isCurrent number]
-
--- | Bring the PC to the plan of a generation: the one given, or the one
--- before the current one.
-rollBack :: (Monad m) => Session m -> Supply m -> HandChanges -> Maybe GenerationNumber -> m (Either Text ())
-rollBack session supply hand given = runExceptT $ do
-  state <- recovered session
-  say session [settingsOf session]
+-- | Bring the PC to the plan of a generation, the one given or the one before
+-- the current one, or say what that would change.
+rollBack :: (Monad m) => Session m -> Supply m -> HandChanges -> Maybe GenerationNumber -> Changes -> m (Either Text ())
+rollBack session supply hand given changes = onRecord session "rollback" changes $ \state -> do
   number <- liftEither (generationBack state given)
   plan <- ExceptT (sessionPlanOf session (supplyStoreDir supply) number) >>= maybe (throwError ("the plan of generation " <> numberText number <> " is gone")) pure
-  comparison <- comparedWithPackages session supply hand state plan
-  keepPackages session supply number plan
-  if stateCurrent state == Just number && changesNothing state comparison
-    then say session [nothingToChange number]
-    else do
-      carryOut session state (Next comparison (Just number) (stateGenerations state))
-      say session [isCurrent number]
+  outlook <- lift (outlookOf session supply hand state plan)
+  case changes of
+    DryRun -> say session (("a rollback goes to generation " <> numberText number) : outlookLines "a rollback" outlook)
+    MakeChanges -> do
+      comparison <- comparedWithPackages session supply hand state plan outlook
+      keepPackages session supply number plan
+      if stateCurrent state == Just number && changesNothing state comparison
+        then say session [nothingToChange number]
+        else do
+          carryOut session state (Next comparison (Just number) (stateGenerations state))
+          say session [isCurrent number]
 
 -- | Say which generations there are.
 showGenerations :: (Monad m) => Session m -> m (Either Text ())
 showGenerations session = runExceptT (say session . generationLines =<< ExceptT (sessionState session))
 
 -- | Give back all that nova-nix set, and then let go of the packages of every
--- generation.  What somebody changed since stays, and is named as the failure.
-giveBack :: (Monad m) => Session m -> HandChanges -> m (Either Text ())
-giveBack session hand = runExceptT $ do
-  state <- recovered session
-  say session [settingsOf session]
+-- generation, or say what that would change.  What somebody changed since
+-- stays, and is named as the failure.
+giveBack :: (Monad m) => Session m -> HandChanges -> Changes -> m (Either Text ())
+giveBack session hand changes = onRecord session "remove" changes $ \state -> do
   let held = length (heldItems (stateHeld state))
   if held == 0 && isNothing (stateCurrent state) && null (stateMade state)
-    then say session ["nothing to give back; nova-nix holds no setting of yours"] *> freed
+    then say session ["nothing to give back; nova-nix holds no setting of yours"] *> when (changes == MakeChanges) freed
     else do
       comparison <- lift (compareNow (sessionMachine session) hand state (Plan []))
+      keepsPackages <- lift (sessionKeepsPackages session)
       let left = comparedLeft comparison
-      carryOut session state (Next comparison Nothing (stateGenerations state))
-      say session [if held == 0 then "nova-nix holds no setting of yours" else "given back: " <> T.pack (show (held - length left)) <> " of " <> T.pack (show held) <> " settings"]
-      unless (null left) $ do
-        keepsPackages <- lift (sessionKeepsPackages session)
-        throwError (T.intercalate "\n" ("these stay as they are:" : map leftLine left <> ["nova-nix pc remove --force gives back what was there before nova-nix" | changedByHand left] <> [packagesStay | keepsPackages]))
-      freed
+          staying
+            | null left = []
+            | otherwise = "these stay as they are:" : map leftLine left <> ["nova-nix pc remove --force gives back what was there before nova-nix" | changedByHand left] <> [packagesStay | keepsPackages]
+      case changes of
+        DryRun -> say session (unmadeLines comparison staying)
+        MakeChanges -> do
+          carryOut session state (Next comparison Nothing (stateGenerations state))
+          say session [if held == 0 then "nova-nix holds no setting of yours" else "given back: " <> T.pack (show (held - length left)) <> " of " <> T.pack (show held) <> " settings"]
+          unless (null staying) (throwError (T.intercalate "\n" staying))
+          freed
   where
     freed = withExceptT ("the packages are still kept from collection: " <>) (ExceptT (sessionFreePackages session))
     packagesStay = "the packages of every generation stay kept from collection until a remove leaves nothing"

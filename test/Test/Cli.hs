@@ -5297,7 +5297,6 @@ cliOperands name flagName = case name of
   Ref.DaemonUninstallCommand -> []
   Ref.DaemonGrantDevicesCommand -> []
   Ref.InitCommand -> []
-  Ref.PcPlanCommand -> []
   Ref.PcSwitchCommand -> []
   Ref.PcRollbackCommand -> []
   Ref.PcHistoryCommand -> []
@@ -5336,11 +5335,10 @@ cliSelects name parsed = case (name, parsed) of
   (Ref.DaemonUninstallCommand, Cli.CmdDaemonUninstall {}) -> True
   (Ref.DaemonGrantDevicesCommand, Cli.CmdDaemonGrantDevices) -> True
   (Ref.InitCommand, Cli.CmdInit _) -> True
-  (Ref.PcPlanCommand, Cli.CmdPc (Cli.PcPlan _)) -> True
-  (Ref.PcSwitchCommand, Cli.CmdPc (Cli.PcSwitch _ _)) -> True
-  (Ref.PcRollbackCommand, Cli.CmdPc (Cli.PcRollback _ _)) -> True
+  (Ref.PcSwitchCommand, Cli.CmdPc (Cli.PcSwitch {})) -> True
+  (Ref.PcRollbackCommand, Cli.CmdPc (Cli.PcRollback {})) -> True
   (Ref.PcHistoryCommand, Cli.CmdPc Cli.PcHistory) -> True
-  (Ref.PcRemoveCommand, Cli.CmdPc (Cli.PcRemove _)) -> True
+  (Ref.PcRemoveCommand, Cli.CmdPc (Cli.PcRemove {})) -> True
   (Ref.UpgradeCommand, Cli.CmdUpgrade _ _) -> True
   _ -> False
 

@@ -149,7 +149,7 @@ withPc purpose places action = do
     then withTryFileLock (record </> lockName) Exclusive $ \_ -> do
       -- What a run that was stopped as it wrote a new file left.
       left <- doesFileExist (record </> stagedName)
-      when left (removeFile (record </> stagedName))
+      when (left && purpose /= ToLook) (removeFile (record </> stagedName))
       onPc
     else Just <$> onPc
 

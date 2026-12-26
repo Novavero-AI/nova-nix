@@ -390,7 +390,7 @@ import Nix.Parser
     renderParseWarning,
     renderSourceError,
   )
-import Nix.Pc (giveBack, planFromJson, rollBack, showGenerations, showPlan, switchTo)
+import Nix.Pc (giveBack, planFromJson, rollBack, showGenerations, switchTo)
 import Nix.Pc.Packages (storeSupply)
 import Nix.Pc.Run (Purpose (..))
 import Nix.Pc.User (userPlanFile, withUserSession)
@@ -865,28 +865,35 @@ pcCommand config opts chosenStore openings dataDir asked =
   withUserSession purpose (toStdout . mapM_ TIO.putStrLn) run >>= orStop
   where
     purpose = case asked of
-      PcPlan _ -> ToLook
+      PcSwitch _ _ changes -> purposeOf changes ToChange
+      PcRollback _ _ changes -> purposeOf changes ToGoBack
       PcHistory -> ToLook
-      PcSwitch _ _ -> ToChange
-      PcRollback _ _ -> ToGoBack
-      PcRemove _ -> ToGoBack
+      PcRemove _ changes -> purposeOf changes ToGoBack
+    -- A dry run only looks at the PC.
+    purposeOf changes purposeToChange = case changes of
+      MakeChanges -> purposeToChange
+      DryRun -> ToLook
     orStop :: Either T.Text a -> IO a
     orStop = either (failWith . ("error: " <>)) pure
     run session = case asked of
-      PcPlan file -> onSettings withReadOnlySession file (showPlan session)
-      PcSwitch hand file -> onSettings withReadWriteSession file (\supply -> switchTo session supply hand)
-      PcRollback hand to -> do
+      PcSwitch hand file changes -> onSettings file (\supply plan -> switchTo session supply hand plan changes)
+      PcRollback hand to changes -> do
         number <- orStop (traverse readGenerationNumber to)
         store <- chosenStore
-        withReadWriteSession config opts store openings (\stored -> rollBack session (supplyOf store stored) hand number)
+        let withSession = case changes of
+              MakeChanges -> withReadWriteSession
+              DryRun -> withReadOnlySession
+        withSession config opts store openings (\stored -> rollBack session (supplyOf store stored) hand number changes)
       PcHistory -> showGenerations session
-      PcRemove hand -> giveBack session hand
+      PcRemove hand changes -> giveBack session hand changes
     -- The packages are had in the session that evaluated the file, since a
-    -- build reads the derivations it made.
-    onSettings withSession named use = do
+    -- build reads the derivations it made.  A dry run evaluates the file in the
+    -- same kind of session, since a read-only one refuses to read a path that
+    -- the evaluation makes.
+    onSettings named use = do
       file <- maybe ownFile pure named
       store <- chosenStore
-      withSession config opts store openings $ \stored -> do
+      withReadWriteSession config opts store openings $ \stored -> do
         json <- withTarget config opts (commandStoreDir store) stored dataDir RegionsCollect (TargetFile file) $ \st autoArgs parsed ->
           evalOrExit st (evalParsed (pure (evalBaseEnv st)) parsed >>= autoCallFunction autoArgs >>= resultAsJson ForceValues)
             <* addMade stored st

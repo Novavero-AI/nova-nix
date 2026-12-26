@@ -33,14 +33,14 @@ import Nix.Pc.AnyCase (AnyCase (..))
 import Nix.Pc.Compare (Comparison (..), HandChanges (..), LeftBecause (..), editedPath)
 import Nix.Pc.Packages (Supply (..))
 import Nix.Pc.PathList (PathEdit (..), PathEntry, Variables, addEntry, entryText, hasEntry, recordedEntry, removeEntry, withVariables)
-import Nix.Pc.Plan (About (..), Item (..), Package (..), Plan (..), Setting (..), entryPackage, noAbout)
+import Nix.Pc.Plan (About (..), Item (..), Package (..), Plan (..), Setting (..), entryPackage, itemText, noAbout)
 import Nix.Pc.ProfilePath (ProfilePath, foldersAbove, recordedPath)
 import Nix.Pc.Record (planJson, readRecordedPlan)
 import Nix.Pc.Registry (RegistryKey, RegistryPlace, RegistryValue (..), dwordValue, enclosingKeys, expandingValue, pathPlace, placeKey, recordedPlace, textValue, valueText, withText)
 import Nix.Pc.Run (KeptAs (..), Machine (..), Next (..), Outcome (..), applyChange, compareNow, leftBehind, undoChange)
 import Nix.Pc.State (Container (..), ContentHash (..), GenerationMade (..), Held (..), HeldFile (..), KeptName (..), OriginalFile (..), emptyState, itemContainers, nothingHeld)
 import qualified Nix.Pc.State as Pc
-import Nix.Profile.Generation (EpochSeconds (..), GenerationNumber (..))
+import Nix.Profile.Generation (Changes (..), EpochSeconds (..), GenerationNumber (..))
 import Nix.Store.Path (StoreDir (..), storePathBasename, windowsStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
 import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, runTest, runTestM)
@@ -199,7 +199,8 @@ testPcCommands :: IO [Bool]
 testPcCommands = do
   putStrLn "pc commands:"
   sequence
-    [ runTest "a switch says what it changes and makes a generation, and a second one makes none" $
+    [ runTestM "a dry run changes nothing and says what the command then does" (holds foretold),
+      runTest "a switch says what it changes and makes a generation, and a second one makes none" $
         assertEqual
           "first"
           ( Right (),
@@ -235,18 +236,19 @@ testPcCommands = do
               `andThen` assertEqual "history" (Right (), ["1  1970-01-01", "2  1970-01-01", "3  1970-01-01  current"]) (fst (commanded newest Command.showGenerations)),
       runTest "what was changed by hand stops a switch, and is kept aside when it is replaced" $
         let changed = byHand (after mine (switched (fileOf "2")))
-            forced session = Command.switchTo session worldSupply ReplaceHandChanges (fileOf "3")
+            forced = asks (Switches (fileOf "3")) ReplaceHandChanges
          in assertEqual
               "refused"
               (Left (T.intercalate "\n" ["nothing was changed, because of:", namedByHand, "put the change into your file of settings, or give --force, which replaces it and keeps a file that is replaced"]))
               (fst (fst (commanded changed (switched (fileOf "3")))))
               `andThen` assertEqual "left" (viewOf changed) (viewOf (after changed (switched (fileOf "3"))))
               `andThen` assertEqual "planned" (Right (), ["settings of me", "a switch is refused because of:", namedByHand, "0 changes; nothing was changed"]) (fst (commanded changed (planned (fileOf "3"))))
+              `andThen` assertEqual "planned with force" (Right (), ["settings of me", "file  .gitconfig  new contents, and the present one is kept", "1 change; nothing was changed"]) (fst (commanded changed (forced DryRun)))
               `andThen` assertEqual
                 "forced"
                 (Right (), ["settings of me", "file  .gitconfig  new contents, and the present one is kept", "kept aside: the file .gitconfig as it was, in kept/2-1", "generation 2 is current"])
-                (fst (commanded changed forced))
-              `andThen` assertEqual "aside" [UsersOwn 0, SomebodyElses 2] (Map.elems (worldKept (after changed forced))),
+                (fst (commanded changed (forced MakeChanges)))
+              `andThen` assertEqual "aside" [UsersOwn 0, SomebodyElses 2] (Map.elems (worldKept (after changed (forced MakeChanges)))),
       runTest "a removal gives back what there was, and names what was changed by hand" $
         let partly = after (byHand underSettings) (removed LeaveHandChanges)
             whole = after underSettings (removed LeaveHandChanges)
@@ -280,13 +282,24 @@ testPcCommands = do
               "named"
               (Right (), ["still kept, though nothing gives it back: kept/1-1, which was changed or could not be removed", "given back: 1 of 1 settings"])
               (drop 1 <$> fst (commanded (meddled (ReplacesFile file (contentHash "1")) changed) (removed LeaveHandChanges))),
-      runTest "a run that was stopped is told of by plan, and taken back before anything else" $
+      runTest "a run that was stopped is told of by every dry run, and taken back before anything else" $
         let stopped = lastStop mine (switched settings worldSession)
             ((_, said), done) = commanded stopped (switched settings)
-         in assertEqual
-              "planned"
-              (Right (), ["a run was stopped before it was done; the next nova-nix pc switch, rollback or remove first takes back what it changed"])
-              (fst (commanded stopped (planned settings)))
+            underWay =
+              [ "  the file .gitconfig",
+                "  the variable EDITOR",
+                "  the registry value HKCU\\Software\\X [Setting]",
+                "  the PATH entry C:\\a",
+                "what it changes after that shows only then; nothing was changed"
+              ]
+         in allFailures
+              [ assertEqual
+                  name
+                  (Right (), ("a run was stopped before it was done; nova-nix pc " <> name <> " first takes back what it changed of these:") : underWay)
+                  (fst (commanded stopped (asks asked hand DryRun)))
+              | (name, asked) <- [("switch", Switches settings), ("rollback", RollsBack Nothing), ("remove", Removes)],
+                hand <- [LeaveHandChanges, ReplaceHandChanges]
+              ]
               `andThen` assertEqual
                 "taken back"
                 ["a run was stopped before it was done, and is taken back first", telling, "taken back: 4 changes; everything is as it was before", "settings of me"]
@@ -301,20 +314,50 @@ testPcCommands = do
           | n <- [0 .. mostEffects],
             let (ended, left) = runOn (FailOnceAfter n) mine (switched settings worldSession)
           ],
-      runTest "a plan names the packages that come and those a switch first has to build, and changes nothing" $
+      runTest "a dry run of a rollback names its generation and the packages it first has to fetch" $
+        assertEqual
+          "said"
+          ( Right (),
+            [ "settings of me",
+              "a rollback goes to generation 1",
+              "package  cmake  added",
+              "package  ninja  taken out",
+              "the store lacks cmake; a rollback first fetches or builds what it lacks, and is refused where it cannot",
+              "2 changes; nothing was changed"
+            ]
+          )
+          (fst (commanded underNinja {worldStore = Set.empty} (asks (RollsBack Nothing) LeaveHandChanges DryRun))),
+      runTest "a dry run of a removal names what it gives back and what stays" $
+        assertEqual
+          "said"
+          ( Right (),
+            [ "settings of me",
+              "variable  EDITOR       \"code --wait\" -> not there",
+              "registry  area.option  Setting: 1 -> not there",
+              "path      C:\\a         taken out",
+              "package   cmake        taken out",
+              "these stay as they are:",
+              namedByHand,
+              "nova-nix pc remove --force gives back what was there before nova-nix",
+              "the packages of every generation stay kept from collection until a remove leaves nothing",
+              "4 changes; nothing was changed"
+            ]
+          )
+          (fst (commanded (byHand underBoth) (asks Removes LeaveHandChanges DryRun))),
+      runTest "a dry run names the packages that come and those a switch first has to build, and changes nothing" $
         let ((ended, said), left) = commanded mine (planned (programs [cmake, ninja]))
          in assertEqual
               "said"
               [ "settings of me",
                 "package  cmake  added",
                 "package  ninja  added",
-                "the store lacks cmake; a switch first fetches or builds what it lacks",
+                "the store lacks cmake; a switch first fetches or builds what it lacks, and is refused where it cannot",
                 "2 changes; nothing was changed"
               ]
               said
               `andThen` assertEqual "ended" (Right ()) ended
               `andThen` assertEqual "left" (viewOf mine, worldStore mine, Map.empty) (viewOf left, worldStore left, worldKeeps left),
-      runTest "a plan names what a switch refuses in the packages that the store has" $
+      runTest "a dry run names what a switch refuses in the packages that the store has" $
         let holding packages = mine {worldStore = Set.fromList (map packagePath packages)}
             said world = snd (fst (commanded world (planned (programs [cmake, another]))))
          in assertEqual
@@ -329,7 +372,7 @@ testPcCommands = do
               (said (holding [cmake, another]))
               `andThen` assertEqual
                 "one held"
-                ["the store lacks another; a switch first fetches or builds what it lacks", "2 changes; nothing was changed"]
+                ["the store lacks another; a switch first fetches or builds what it lacks, and is refused where it cannot", "2 changes; nothing was changed"]
                 (drop 3 (said (holding [cmake]))),
       runTest "a switch builds a package, keeps it and has its programs on the PATH, and a second one changes nothing" $
         assertEqual
@@ -390,32 +433,43 @@ testPcCommands = do
           ],
       runTest "what somebody changes while the packages are built is left to them" $
         let meanwhile = worldSupply {supplyObtain = \packages -> supplyObtain worldSupply packages <* modify' byHand}
-            ((ended, _), left) = commanded underSettings (\session -> Command.switchTo session meanwhile LeaveHandChanges both)
+            ((ended, _), left) = commanded underSettings (\session -> Command.switchTo session meanwhile LeaveHandChanges both MakeChanges)
          in assertEqual "refused" ["nothing was changed, because of:", namedByHand] (either (take 2 . T.lines) (const []) ended)
               `andThen` assertEqual "left" (viewOf (byHand underSettings), Map.empty) (viewOf left, worldKeeps left),
       runTest "a rollback under another store has the places of its packages there on the PATH" $
         let elsewhere = worldSupply {supplyStoreDir = StoreDir "D:\\store"}
-            back = after underNinja (\session -> Command.rollBack session elsewhere LeaveHandChanges Nothing)
+            back = after underNinja (\session -> Command.rollBack session elsewhere LeaveHandChanges Nothing MakeChanges)
          in assertEqual "path" ("D:\\store\\" <> storePathBasename (packagePath cmake) <> "\\bin") (pathTextOf back),
       runTest "packages that cannot be had, or cannot stand together, leave the PC as it was and are not kept" $
         allFailures
-          [ assertEqual "refused" (Left ("nothing was changed: " <> why)) ended
+          [ assertEqual "refused" (Left why) ended
               `andThen` assertEqual "left" (viewOf underCmake, worldKeeps underCmake) (viewOf left, worldKeeps left)
           | (packages, why) <-
-              [ ([ninja, broken], "it does not build"),
-                ([ninja, bare], "bare has no program in its folder bin; leave it out of packages, or name the output of it that has one"),
-                ([cmake, ninja, another], bothHaveCMake)
+              [ ([ninja, broken], "nothing was changed: it does not build"),
+                ([ninja, bare], "nothing was changed, because of:\n  bare has no program in its folder bin; leave it out of packages, or name the output of it that has one"),
+                ([cmake, ninja, another], "nothing was changed, because of:\n  " <> bothHaveCMake)
               ],
             let ((ended, _), left) = commanded underCmake (switched (Plan (planSettings settings <> planSettings (programs packages))))
           ],
+      runTest "packages in the store that cannot stand together are refused before another is fetched or built" $
+        let holding = underCmake {worldStore = Set.fromList (map packagePath [cmake, another])}
+            ((ended, _), left) = commanded holding (switched (programs [cmake, another, broken]))
+         in assertEqual "refused" (Left ("nothing was changed, because of:\n  " <> bothHaveCMake)) ended
+              `andThen` assertEqual "left" (worldStore holding) (worldStore left),
+      runTest "a package that the store still lacks after a build is refused, and is not put on the PATH" $
+        let idle = worldSupply {supplyObtain = const (pure (Right ()))}
+            lacking = underCmake {worldStore = Set.singleton (packagePath cmake)}
+            ((ended, _), left) = commanded lacking (\session -> Command.switchTo session idle LeaveHandChanges (programs [ninja]) MakeChanges)
+         in assertEqual "refused" (Left "nothing was changed: the store still lacks ninja after fetching and building") ended
+              `andThen` assertEqual "left" (viewOf lacking, worldKeeps lacking) (viewOf left, worldKeeps left),
       runTest "a command that fails or is stopped anywhere leaves no package on the PATH that is not kept" $
         allFailures
           [ assertEqual (name <> ", not kept") [] (filter (`Set.notMember` Set.unions (Map.elems (worldKeeps left))) (onPath left))
-              `andThen` if fails && command /= Removes then assertEqual (name <> ", as it was") (viewOf world) (viewOf left) else Pass
-          | (name, world, command) <- [("switch", underCmake, Switches), ("rollback", underNinja, RollsBack), ("remove", underNinja, Removes)],
+              `andThen` if fails && asked /= Removes then assertEqual (name <> ", as it was") (viewOf world) (viewOf left) else Pass
+          | (name, world, asked) <- [("switch", underCmake, Switches (programs [ninja])), ("rollback", underNinja, RollsBack Nothing), ("remove", underNinja, Removes)],
             trouble <- [FailOnceAfter, StopAfter],
             n <- [0 .. mostEffects],
-            let (ended, left) = runOn (trouble n) world (runs command worldSession)
+            let (ended, left) = runOn (trouble n) world (asks asked LeaveHandChanges MakeChanges worldSession)
                 fails = maybe False isLeft ended
           ]
     ]
@@ -446,21 +500,27 @@ testPcCommands = do
     underNinja = after underCmake (switched (programs [ninja]))
     onPath world = mapMaybe (entryPackage . recordedEntry) (T.splitOn ";" (pathTextOf world))
     keeps kept = Map.fromList [("packages/" <> show (number :: Int), Set.fromList (map packagePath packages)) | (number, packages) <- kept]
-    runs command = case command of
-      Switches -> switched (programs [ninja])
-      RollsBack -> rolledBack Nothing
-      Removes -> removed LeaveHandChanges
-    planned plan session = Command.showPlan session worldSupply plan
-    switched plan session = Command.switchTo session worldSupply LeaveHandChanges plan
-    rolledBack given session = Command.rollBack session worldSupply LeaveHandChanges (GenerationNumber <$> given)
-    removed hand session = Command.giveBack session hand
+    planned plan = asks (Switches plan) LeaveHandChanges DryRun
+    switched plan = asks (Switches plan) LeaveHandChanges MakeChanges
+    rolledBack given = asks (RollsBack (GenerationNumber <$> given)) LeaveHandChanges MakeChanges
+    removed hand = asks Removes hand MakeChanges
     after world command = snd (commanded world command)
     foundOn world = (viewFiles (viewOf world), viewFolders (viewOf world), viewRegistry (viewOf world))
     closing ((ended, said), _) = (ended, take 1 (reverse said))
 
 -- | The commands that change such a PC.
-data Changes = Switches | RollsBack | Removes
-  deriving (Eq)
+data Asked
+  = Switches !(Plan ByteString)
+  | RollsBack !(Maybe GenerationNumber)
+  | Removes
+  deriving (Eq, Show)
+
+-- | Run a command on such a PC, or make a dry run of it.
+asks :: Asked -> HandChanges -> Changes -> Session OnWorld -> OnWorld (Either Text ())
+asks asked hand changes session = case asked of
+  Switches plan -> Command.switchTo session worldSupply hand plan changes
+  RollsBack given -> Command.rollBack session worldSupply hand given changes
+  Removes -> Command.giveBack session hand changes
 
 -- | What a command answered and said, and the PC after it.
 commanded :: World -> (Session OnWorld -> OnWorld (Either Text ())) -> ((Either Text (), [Text]), World)
@@ -554,7 +614,7 @@ data World = World
     worldSaid :: ![Text],
     worldTrouble :: !Trouble
   }
-  deriving (Show)
+  deriving (Eq, Show)
 
 -- | A file, by who made it and a number.
 data FileId = UsersOwn !Int | NovaNix !Int | SomebodyElses !Int
@@ -575,7 +635,7 @@ data Trouble
     FailOnceAfter !Int
   | -- | After this many effects, every one fails.
     FailAllAfter !Int
-  deriving (Show)
+  deriving (Eq, Show)
 
 data Stopped = Stopped
 
@@ -1011,9 +1071,84 @@ staysChanged meddling (old, new) left now = case meddledItem meddling of
     folder = withVariables worldVariables
     foldersOf = Set.fromList . map (folder . recordedEntry) . filter (not . T.null) . T.splitOn ";" . pathTextOf
 
+-- | A dry run writes nothing, and what it says is what the command then does,
+-- with and without @--force@.
+foretold :: QC.Property
+foretold = QC.forAll genAsked $ \(world, asked) ->
+  QC.conjoin [foretells world asked hand | hand <- [LeaveHandChanges, ReplaceHandChanges]]
+
+foretells :: World -> Asked -> HandChanges -> QC.Property
+foretells world asked hand =
+  QC.counterexample (show (hand, dryRun, command)) . QC.conjoin $
+    QC.counterexample "the dry run changes something" (unsaid looked QC.=== unsaid world)
+      : QC.counterexample "the dry run writes" (isJust (fst (runOn (StopAfter 0) world (asks asked hand DryRun worldSession))))
+      : foreseen
+  where
+    (dryRun@(foretoldEnd, told), looked) = commanded world (asks asked hand DryRun)
+    (command@(ended, said), left) = commanded world (asks asked hand MakeChanges)
+    failure = either T.lines (const []) ended
+    foreseen
+      | isJust (Pc.statePending (worldRecord world)) =
+          [ take 1 said QC.=== ["a run was stopped before it was done, and is taken back first"],
+            map (T.isPrefixOf "a run was stopped before it was done; ") (take 1 told) QC.=== [True],
+            QC.counterexample "taken back and not named" (filter ((`notElem` told) . ("  " <>) . itemText) (changedItems world (afterRun world recover)) QC.=== [])
+          ]
+      -- There is no such generation.
+      | isLeft foretoldEnd = [ended QC.=== foretoldEnd]
+      | Removes <- asked = [reasons told QC.=== reasons failure, isLeft ended QC.=== not (null (reasons told)), made]
+      | not (null (reasons told)) = [reasons told QC.=== reasons failure, QC.counterexample "refused" (unsaid left QC.=== unsaid world)]
+      -- A package that is not there yet can still be refused.
+      | isLeft ended = [QC.counterexample "refused, and not foretold" (not (null (lacked "the store lacks " told))), stepsIn said QC.=== []]
+      | otherwise = [lacked "the store lacks " told QC.=== lacked "fetching or building what the store lacks: " said, made]
+    made =
+      QC.conjoin
+        [ stepsIn told QC.=== stepsIn said,
+          length (ofKinds ["file"] told) QC.=== length [() | FileItem _ <- changedItems world left],
+          length (ofKinds ["variable", "registry"] told) QC.=== length [() | ValueItem _ <- changedItems world left],
+          null (ofKinds ["path", "package"] told) QC.=== (valueIn pathPlace world == valueIn pathPlace left)
+        ]
+    unsaid pc = pc {worldSaid = []}
+    reasons = filter ("  " `T.isPrefixOf`)
+    stepsIn = ofKinds ["file", "variable", "registry", "path", "package"]
+    ofKinds kinds = filter (\line -> any (\kind -> (kind <> " ") `T.isPrefixOf` line) kinds)
+    lacked before = map (T.takeWhile (/= ';')) . mapMaybe (T.stripPrefix before)
+
+-- | The files and the values beside the @PATH@ that differ between two PCs.
+changedItems :: World -> World -> [Item]
+changedItems before after =
+  [FileItem path | path <- Map.keys (worldFiles before <> worldFiles after), contentsAt path before /= contentsAt path after]
+    <> [ValueItem place | place <- Map.keys (valuesOf before <> valuesOf after), place /= pathPlace, valueIn place before /= valueIn place after]
+  where
+    valuesOf = registryValues . worldRegistry
+
 -- ---------------------------------------------------------------------------
 -- PCs, plans and changes
 -- ---------------------------------------------------------------------------
+
+-- | A PC on which up to three switches were made, and a command for it.  At
+-- times somebody else has changed something since, the store has lost its
+-- packages, or the last command was stopped in its change.
+genAsked :: QC.Gen (World, Asked)
+genAsked = do
+  plans <- QC.chooseInt (0, 3) >>= (`QC.vectorOf` genSettings)
+  set <- foldl' (\pc plan -> snd (commanded pc (asks (Switches plan) LeaveHandChanges MakeChanges))) <$> genWorld <*> pure plans
+  meddling <- QC.oneof [pure id, meddled <$> genMeddling]
+  store <- QC.elements [worldStore set, Set.empty]
+  interrupted <- genCommand
+  let whole = meddling set {worldStore = store}
+      stops = filter (isJust . Pc.statePending . worldRecord) (stoppedRuns whole (asks interrupted LeaveHandChanges MakeChanges worldSession))
+  (,) <$> QC.frequency ((3, pure whole) : [(1, QC.elements stops) | not (null stops)]) <*> genCommand
+
+genCommand :: QC.Gen Asked
+genCommand = QC.oneof [Switches <$> genSettings, RollsBack <$> QC.elements (Nothing : map (Just . GenerationNumber) [1 .. 3]), pure Removes]
+
+-- | Settings with packages, at times some that do not build or cannot stand
+-- together.
+genSettings :: QC.Gen (Plan ByteString)
+genSettings = do
+  plan <- genPlanOf genBytes
+  packages <- QC.frequency [(4, QC.sublistOf [package "a" "cmake", package "b" "ninja"]), (1, QC.sublistOf [package "a" "cmake", package "c" "another", package "d" "bare", package "f" "broken"])]
+  pure (Plan (planSettings plan <> map PackageSetting packages))
 
 genWorld :: QC.Gen World
 genWorld = do
@@ -1051,8 +1186,12 @@ worldOf files folders registry =
     numbered = zip (map UsersOwn [0 ..]) files
 
 genPlan :: QC.Gen (Plan ContentHash)
-genPlan = do
-  files <- genPaths >>= traverse (\path -> FileSetting path <$> genContents)
+genPlan = genPlanOf genContents
+
+-- | A plan without packages, given what its files' contents are.
+genPlanOf :: QC.Gen file -> QC.Gen (Plan file)
+genPlanOf genFile = do
+  files <- genPaths >>= traverse (\path -> FileSetting path <$> genFile)
   values <- QC.sublistOf places >>= traverse (\place -> (\value -> ValueSetting place value noAbout) <$> genValue)
   entries <- QC.sublistOf (map recordedEntry ["C:\\a", "%X%\\c", "C:\\x\\c", "E:\\e"]) >>= QC.shuffle
   Plan <$> QC.shuffle (files <> values <> map EntrySetting entries)
@@ -1085,7 +1224,10 @@ places :: [RegistryPlace]
 places = mapMaybe (uncurry recordedPlace) [("HKCU\\Software\\A", "x"), ("HKCU\\Software\\A\\B", ""), ("HKCU\\Environment", "EDITOR")]
 
 genContents :: QC.Gen ContentHash
-genContents = ContentHash <$> QC.elements ["1", "2", "3"]
+genContents = contentHash <$> genBytes
+
+genBytes :: QC.Gen ByteString
+genBytes = QC.elements ["1", "2", "3"]
 
 genValue :: QC.Gen RegistryValue
 genValue = QC.elements [textValue "1", expandingValue "1", dwordValue 1, RegistryValue 1 "odd"]

@@ -32,7 +32,7 @@ import Nix.Pc.ProfilePath (ProfilePath, profilePath, recordedPath)
 import Nix.Pc.Record (planJson, readRecordedPlan, readState, stateJson)
 import Nix.Pc.Registry (RegistryPlace, RegistryValue (..), dwordValue, expandingValue, mouseMotion, placeKey, placeName, qwordValue, recordedKey, recordedPlace, registryPlace, shownValue, textValue, textsValue, valueText, variablePlace)
 import Nix.Pc.State (Container (..), ContentHash (..), FileState (..), GenerationMade (..), Held (..), HeldFile (..), HeldPath (..), HeldValue (..), KeptName (..), OriginalEntry (..), OriginalFile (..), Pending (..), State (..), Step (..), emptyState, itemContainers)
-import Nix.Profile.Generation (EpochSeconds (..), GenerationNumber (..))
+import Nix.Profile.Generation (Changes (..), EpochSeconds (..), GenerationNumber (..))
 import Nix.Store.Ops (BuildStop (..), StoreOps (..), StoreQueries (..))
 import Nix.Store.Path (StoreDir (..), storePathBasename, storePathToFilePath, windowsStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
@@ -81,23 +81,33 @@ testPcPlan :: IO [Bool]
 testPcPlan = do
   putStrLn "pc plan:"
   sequence
-    [ runTest "the pc commands take a file, --force and --to where each reads them" $
+    [ runTest "the pc commands take a file, --force, --to and --dry-run where each reads them, in any order" $
         allFailures
           [ assertEqual (T.pack (unwords args)) expected (Cli.optCommand <$> Cli.parseArgs ("pc" : args))
           | (args, expected) <-
-              [ (["plan"], Right (Cli.CmdPc (Cli.PcPlan Nothing))),
-                (["plan", "a.nix"], Right (Cli.CmdPc (Cli.PcPlan (Just "a.nix")))),
-                (["plan", "--force"], Left "unknown pc plan flag: --force"),
-                (["switch", "a.nix", "--force"], Right (Cli.CmdPc (Cli.PcSwitch ReplaceHandChanges (Just "a.nix")))),
+              [ (["switch"], Right (Cli.CmdPc (Cli.PcSwitch LeaveHandChanges Nothing MakeChanges))),
+                (["switch", "--dry-run"], Right (Cli.CmdPc (Cli.PcSwitch LeaveHandChanges Nothing DryRun))),
+                (["switch", "a.nix", "--force"], Right (Cli.CmdPc (Cli.PcSwitch ReplaceHandChanges (Just "a.nix") MakeChanges))),
+                (["switch", "--dry-run", "a.nix", "--force"], Right (Cli.CmdPc (Cli.PcSwitch ReplaceHandChanges (Just "a.nix") DryRun))),
+                (["switch", "--force", "a.nix", "--dry-run"], Right (Cli.CmdPc (Cli.PcSwitch ReplaceHandChanges (Just "a.nix") DryRun))),
                 (["switch", "a.nix", "b.nix"], Left "pc switch: unexpected argument 'b.nix'"),
-                (["rollback"], Right (Cli.CmdPc (Cli.PcRollback LeaveHandChanges Nothing))),
-                (["rollback", "--force", "--to", "2"], Right (Cli.CmdPc (Cli.PcRollback ReplaceHandChanges (Just "2")))),
+                (["rollback"], Right (Cli.CmdPc (Cli.PcRollback LeaveHandChanges Nothing MakeChanges))),
+                (["rollback", "--dry-run"], Right (Cli.CmdPc (Cli.PcRollback LeaveHandChanges Nothing DryRun))),
+                (["rollback", "--force", "--to", "2"], Right (Cli.CmdPc (Cli.PcRollback ReplaceHandChanges (Just "2") MakeChanges))),
+                (["rollback", "--dry-run", "--to", "2", "--force"], Right (Cli.CmdPc (Cli.PcRollback ReplaceHandChanges (Just "2") DryRun))),
+                (["rollback", "--force", "--to", "2", "--dry-run"], Right (Cli.CmdPc (Cli.PcRollback ReplaceHandChanges (Just "2") DryRun))),
                 (["rollback", "2"], Left "unknown pc rollback argument: 2"),
                 (["rollback", "--to"], Left "--to requires a value"),
                 (["history"], Right (Cli.CmdPc Cli.PcHistory)),
-                (["remove", "--force"], Right (Cli.CmdPc (Cli.PcRemove ReplaceHandChanges))),
+                (["history", "--dry-run"], Left "unknown pc history argument: --dry-run"),
+                (["remove"], Right (Cli.CmdPc (Cli.PcRemove LeaveHandChanges MakeChanges))),
+                (["remove", "--dry-run"], Right (Cli.CmdPc (Cli.PcRemove LeaveHandChanges DryRun))),
+                (["remove", "--force"], Right (Cli.CmdPc (Cli.PcRemove ReplaceHandChanges MakeChanges))),
+                (["remove", "--dry-run", "--force"], Right (Cli.CmdPc (Cli.PcRemove ReplaceHandChanges DryRun))),
+                (["remove", "--force", "--dry-run"], Right (Cli.CmdPc (Cli.PcRemove ReplaceHandChanges DryRun))),
                 (["remove", "a.nix"], Left "unknown pc remove argument: a.nix"),
-                ([], Left "pc: expected a subcommand (plan, switch, rollback, history, remove)")
+                (["plan"], Left "unknown pc subcommand: plan (expected: switch, rollback, history, remove)"),
+                ([], Left "pc: expected a subcommand (switch, rollback, history, remove)")
               ]
           ],
       runTestM "a plan comes with its files' contents, or names the one that cannot be read" $ do
