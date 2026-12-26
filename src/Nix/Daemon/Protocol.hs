@@ -49,6 +49,7 @@ module Nix.Daemon.Protocol
     getTrust,
     putTrust,
     HandshakeInfo (..),
+    novaNixVersionPrefix,
     getHandshakeInfo,
     putHandshakeInfo,
 
@@ -433,6 +434,12 @@ data HandshakeInfo = HandshakeInfo
     hiTrust :: !(Maybe Trust)
   }
   deriving (Eq, Show)
+
+-- | What nova-nix puts before its release's number where it states its
+-- version, as its daemon does to a client: upstream's daemon states a
+-- number alone.
+novaNixVersionPrefix :: Text
+novaNixVersionPrefix = "nova-nix "
 
 -- | Read what a daemon tells its client.
 getHandshakeInfo :: Version -> Decoder HandshakeInfo

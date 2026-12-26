@@ -273,6 +273,7 @@ library
     Nix.Eval.Arena
     Nix.Store.Exclusive
     Nix.Store.SharedRead
+    Nix.Version
     Paths_nova_nix
 
   build-depends:

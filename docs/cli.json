@@ -836,7 +836,7 @@
       ]
     },
     {
-      "description": "Deletes every store path no root keeps, directly or through the paths that reference it, and prints how many it deleted and the space it freed, as `nix-store --gc` does. The roots are the links `build` made to its outputs and each generation of a profile, while they stay, the packages of each generation of `nova-nix pc`, until `pc remove` has given everything back, and the links and files under the store's `.nova-nix/gcroots` directory; a path a running program has open is not a root, and a rooted output does not keep the `.drv` that built it. It then removes each file of the store's `.links` directory that no path uses any more, which `store optimise` links the store's identical files to, and says what the links save, with `deleting unused links...` and `note: hard linking is currently saving SIZE` on stderr, as `nix-store --gc` does; the space it freed counts a file a path shares with that directory alone and not one another path shares too. A collection in a store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, is refused. With `--print-roots` it lists the roots and deletes nothing, in such a store as in any other. Through a daemon (see `--store`) the daemon collects or lists, as it does for upstream's `nix store gc`, keeping the temporary roots of every connection to it, and the command prints how many paths it deleted and the space it freed, or the roots, with the daemon's temporary roots among them. The daemon holds new writes to the store while a collection runs. Where a daemon serves the store, a collection opened directly is refused, and says to collect with `--store daemon`.",
+      "description": "Deletes every store path no root keeps, directly or through the paths that reference it, and prints how many it deleted and the space it freed, as `nix-store --gc` does. The roots are the links `build` made to its outputs and each generation of a profile, while they stay, the packages of each generation of `nova-nix pc`, until `pc remove` has given everything back, and the links and files under the store's `.nova-nix/gcroots` directory; a path a running program has open is not a root, and a rooted output does not keep the `.drv` that built it. It then removes each file of the store's `.links` directory that no path uses any more, which `store optimise` links the store's identical files to, and says what the links save, with `deleting unused links...` and `note: hard linking is currently saving SIZE` on stderr, as `nix-store --gc` does; the space it freed counts a file a path shares with that directory alone and not one another path shares too. A collection in a store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, is refused. With `--print-roots` it lists the roots and deletes nothing, in such a store as in any other. With `--dry-run` it prints each store path a collection would delete on a line of its own, in the form `nix-store --gc --print-dead` prints them, and deletes nothing; it waits and is refused as a collection is. On Windows it lists a path that a program holds open, which a collection skips. It then says on stderr how many paths there are and the total of the NAR sizes the store recorded when it registered them, and how many have no size recorded, such as what an interrupted build left. The space a collection frees differs from that total: it does not count a file another path shares, and it counts what a collection removes that is no store path, such as other files in the store's directory, which the list and the total leave out. `--print-roots` and `--dry-run` cannot be combined. Through a daemon (see `--store`) the daemon collects or lists, as it does for upstream's `nix store gc`, keeping the temporary roots of every connection to it, and the command prints how many paths it deleted and the space it freed, or the paths it would delete, or the roots, with the daemon's temporary roots among them. Asked for the paths it would delete, the daemon of upstream Nix before 2.36.0, or of Lix, deletes files in the store, so `--dry-run` is refused there; a later one deletes only the record of a root whose link is gone. The daemon holds new writes to the store while a collection runs. Where a daemon serves the store, a collection opened directly is refused, and says to collect with `--store daemon`.",
       "examples": [
         {
           "arguments": [
@@ -845,6 +845,16 @@
           ],
           "command": "nova-nix store gc",
           "description": "Delete everything no root keeps.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "store",
+            "gc",
+            "--dry-run"
+          ],
+          "command": "nova-nix store gc --dry-run",
+          "description": "List what that would delete, and delete nothing.",
           "output": []
         },
         {
@@ -2759,13 +2769,14 @@
       "commands": [
         "nova-nix build",
         "nova-nix store add",
+        "nova-nix store gc",
         "nova-nix profile rollback",
         "nova-nix profile wipe-history",
         "nova-nix daemon install",
         "nova-nix daemon uninstall",
         "nova-nix upgrade"
       ],
-      "description": "Say what the command would change, and do not change it: for `build`, list what it would build and download (evaluating the target still writes its `.drv` files and builds what an `import` needs), and for `store add`, print the store path it would add",
+      "description": "Say what the command would change, and do not change it: for `build`, list what it would build and download (evaluating the target still writes its `.drv` files and builds what an `import` needs), for `store add`, print the store path it would add, and for `store gc`, the store paths it would delete",
       "name": "--dry-run",
       "spellings": [
         "--dry-run"

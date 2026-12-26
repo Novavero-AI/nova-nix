@@ -84,6 +84,22 @@ nova-nix pc remove
 nova-nix pc switch
 ```
 
+See what a collection would delete:
+
+```sh
+nova-nix store gc --dry-run
+```
+
+It prints one store path on each line of stdout and deletes nothing. The line
+after them goes to stderr and has the form `N store paths would be deleted, with
+a total NAR size of SIZE`. The NAR size is the size the store recorded for a path
+when it registered it. A path it never registered, such as the tree an
+interrupted build left, has none, and `(no size recorded for N)` says how many
+those are. The space a collection frees is less where another path shares a
+path's files. A collection also removes entries of the store directory that are
+no store paths, which this list leaves out. On Windows it skips a path that a
+program holds open, which this list has.
+
 Then collect:
 
 ```sh
@@ -111,9 +127,10 @@ nodes removed before the held one are not counted. A delete of named
 paths (`store delete`) fails with the held node's error instead, naming the
 node.
 
-A collection waits while another process has the store open. A daemon is the
-exception: where `nova-nix daemon` serves the store, a collection opened
-directly is refused, and the daemon collects, as the last section describes.
+A collection and its dry run wait while another process has the store open. A
+daemon is the exception: where `nova-nix daemon` serves the store, a collection
+opened directly is refused, and the daemon collects, as the last section
+describes.
 
 ## Share identical files
 
@@ -204,19 +221,21 @@ paths they uploaded. It waits for the writes in flight to end and holds new
 writes until it ends. When another process has the store open, the daemon says
 so and asks again every five seconds.
 
-A collection or a delete opened directly, where a daemon serves the store, is
-refused with `a daemon serves the store at DIR; collect through it with --store
-daemon`, or `delete through it` for `store delete`; run it again with `--store
-daemon`.
+A collection, its dry run or a delete opened directly, where a daemon serves the
+store, is refused with `a daemon serves the store at DIR; collect through it with
+--store daemon`, with `list through it` for the dry run, or `delete through it`
+for `store delete`; run it again with `--store daemon`.
 `store gc --print-roots` goes through the daemon too, and lists the temporary
 roots of its connections as `{temp:N}`, or `{censored}` where the daemon does
-not trust the client.
+not trust the client. So does `store gc --dry-run`, which is refused where the
+daemon is upstream Nix's before 2.36.0, or Lix's, since it would delete files to
+answer.
 
 In a store directory that upstream Nix also manages, such as `/nix/store`
-where upstream Nix is installed, collecting and deleting refuse as well, and
-`store gc --print-roots` still lists the roots. `store optimise` refuses there
-too, since it would optimise none of the paths upstream registers; upstream's
-`nix-store --optimise` optimises them.
+where upstream Nix is installed, a collection, its dry run and a delete refuse
+as well, and `store gc --print-roots` still lists the roots. `store optimise`
+refuses there too, since it would optimise none of the paths upstream registers;
+upstream's `nix-store --optimise` optimises them.
 [The store](../reference/store.md) says why, and how to give nova-nix a store
 of its own.
 

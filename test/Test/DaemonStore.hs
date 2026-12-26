@@ -34,7 +34,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
-import Data.Either (isRight)
+import Data.Either (isLeft, isRight)
 import Data.Foldable (traverse_)
 import Data.Functor (($>))
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
@@ -109,7 +109,7 @@ import Nix.Push.Directory (DirectoryPush (..), pushToDirectory)
 import Nix.Push.Source (PushSource (..), PushedPath (..), localPushSource)
 import Nix.Realise (ClosureOutcome (..), MissingPaths (..))
 import Nix.Refusal (Refusal (..))
-import Nix.Store (GcRoot (..), LeaseLost (..), LockPlacement (..), PathRegistration (..), Store (..), UnusedLinks (..), addToStore, canonicalizeMetadata, closeStore, deleteStorePaths, drvReferences, findRoots, gcLockFilePath, gcRootsDir, isValid, lockPlacement, openDaemonStore, openStore, pathLockFilePath, prepareLockDirectory, queryReferences, registerPath, registrationFor, specificStillAliveMessage, storeEntryName)
+import Nix.Store (DeadPath (..), GcRoot (..), LeaseLost (..), LockPlacement (..), PathRegistration (..), Store (..), UnusedLinks (..), addFileRoot, addToStore, autoRootsDir, canonicalizeMetadata, closeStore, deleteStorePaths, drvReferences, findRoots, gcLockFilePath, gcRootsDir, isValid, lockPlacement, openDaemonStore, openStore, pathLockFilePath, prepareLockDirectory, queryReferences, registerPath, registrationFor, specificStillAliveMessage, storeEntryName)
 import Nix.Store.CaseSensitive (processCaseHack)
 import Nix.Store.DB (RegistrationTime (..), Ultimate (..))
 import Nix.Store.Import (SourceMethod (..), SourceRead (..), readSourceAdd, sourceAddPath)
@@ -2351,6 +2351,83 @@ collectionTests =
               `andThen` assertEqual "dead" (Right (Proto.GCResult (Set.singleton (wireName dead)) 0)) reportedDead
               `andThen` assertEqual "no byte to free" (Right (Proto.GCResult Set.empty 0)) nothing
               `andThen` assertEqual "valid" [True, True, True] valid,
+      runTestM "a listing of the live paths or the dead ones leaves the record of a root that is gone, whose path is dead, and a collection removes it" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              dead = lettered 'a' "unrooted-dead"
+              rootsFolder = servedRoot served </> "kept"
+              records = Dir.listDirectory (autoRootsDir (stDir store))
+              wholeStore (action, limit) = requesting served (Ops.GCRequest action Proto.WholeStore limit)
+          plantPath store dead []
+          rooted <- addFileRoot store rootsFolder dead
+          Dir.removeDirectoryRecursive rootsFolder
+          planted <- records
+          listed <- traverse wholeStore [(Proto.ReturnLive, maxBound), (Proto.ReturnDead, maxBound), (Proto.ReturnLive, 0), (Proto.ReturnDead, 0)]
+          kept <- records
+          collected <- wholeStore (Proto.DeleteDead, maxBound)
+          left <- records
+          let naming paths = Right (Proto.GCResult (Set.fromList (map wireName paths)) 0)
+          pure $
+            assertEqual "rooted" (Right ()) rooted
+              `andThen` assertEqual "records" 1 (length planted)
+              `andThen` assertEqual "listed" [naming [], naming [dead], naming [], naming []] listed
+              `andThen` assertEqual "records after the listings" planted kept
+              `andThen` assertEqual "collected" (Right (Set.singleton (wireName dead))) (Proto.gcResultPaths <$> collected)
+              `andThen` assertEqual "records after the collection" [] left,
+      -- Upstream's daemon before 2.36.0 and Lix's delete files to answer.
+      -- Lix's versions order after 2.36.0 and its protocol is older, and a
+      -- daemon states no version before protocol 1.33.
+      runTestM "a client that looks for the dead paths asks no daemon that may delete to answer, and says why" $ do
+        let latest = Proto.vnMinor Proto.latestVersionNumber
+            refused =
+              [ (latest, "2.34.9"),
+                (latest, "2.35.2"),
+                (latest, "2.36.0pre20260401_0123abc"),
+                (latest, "2.36pre20260401_0123abc"),
+                (latest, ""),
+                (latest, "unknown"),
+                (latest, "~2.36.0"),
+                (32, "2.36.0"),
+                (35, "2.93.3"),
+                (35, "2.96.0 ssh-ng-extended-options")
+              ]
+            answering = "to answer, the daemon of a Nix older than 2.36.0, or of Lix, deletes the files in the store directory that are no store paths. To list the dead paths, upgrade the daemon to Nix 2.36.0 or later."
+        outcomes <- traverse (uncurry (findingDead [])) refused
+        older <- findingDead [] latest "2.34.9"
+        unstated <- findingDead [] 32 "2.36.0"
+        pure $
+          assertEqual "asked, or not refused" [] [version | (version, (asked, found)) <- zip refused outcomes, not (null asked) || not (isLeft found)]
+            `andThen` assertEqual "an older one's refusal" ([], Left ("the daemon states its version as '2.34.9', so it is not asked for the dead paths: " <> answering)) older
+            `andThen` assertEqual "the refusal of one that states none" ([], Left ("the daemon states no version, so it is not asked for the dead paths: " <> answering)) unstated,
+      runTestM "a client asks nova-nix's daemon and upstream's from 2.36.0 on for the dead paths, and passes over a name in the answer that is no store path" $ do
+        let latest = Proto.vnMinor Proto.latestVersionNumber
+            stated = ["2.36.0", "2.36.0+1", "2.36.1", "2.37.0pre20260601_0123abc", "3.0.0", "nova-nix 0.18.0.0"]
+            answer = [wireName fooPath, "/nix/store/debris", "/nix/store/\xff", wireName barPath]
+        outcomes <- traverse (findingDead answer latest) stated
+        pure (assertEqual "asked and found" (map (const ([Ops.GCRequest Proto.ReturnDead Proto.WholeStore maxBound], Right [DeadPath fooPath Nothing, DeadPath barPath Nothing])) stated) outcomes),
+      -- The answer that names the dead paths has no sizes, so each path's is
+      -- the one its row records, which a tree with no row has none of.
+      runTestM "a client finds through the daemon the dead paths, each with its recorded size, and a collection then deletes those" $
+        withServedDaemon $ \served -> do
+          let store = servedStore served
+              kept = lettered 'a' "found-kept"
+              dead = lettered 'b' "found-dead"
+              bare = lettered 'c' "found-bare"
+          forM_ [kept, dead, bare] $ \path -> do
+            let tree = storePathToFilePath (stDir store) path
+            Dir.createDirectoryIfMissing True tree
+            BS.writeFile (tree </> "data") "data"
+          rows <- traverse (\path -> registrationFor store path Nothing []) [kept, dead]
+          traverse_ (registerPath (stDB store)) rows
+          rootPath store kept
+          found <- collecting served colFindDead
+          valid <- traverse (isValid store) [kept, dead]
+          collected <- collecting served colCollectDead
+          let deadSize = toInteger . prNarSize <$> find ((== dead) . prPath) rows
+          pure $
+            assertEqual "found" (Right [DeadPath dead deadSize, DeadPath bare Nothing]) found
+              `andThen` assertEqual "valid after it" [True, True] valid
+              `andThen` assertEqual "collected" (Right (Set.fromList (map wireName [dead, bare]))) (Proto.gcResultPaths <$> collected),
       -- Each planted tree holds as many bytes as its name has characters.
       runTestM "a collection through the daemon stops after the path that takes the bytes freed above the client's limit, leaving the paths past it valid and on disk, and the next collection deletes the rest" $
         withServedDaemon $ \served -> do
@@ -2574,6 +2651,21 @@ collectionTests =
           let info = Proto.ValidPathInfo path ((sampleInfo narHash Set.empty) {Proto.upiNarSize = fromIntegral (BS.length nar)})
            in first opFailureText <$> daemonOperation session (pure ()) (Client.addToStoreNar info Ops.NoRepair Ops.NoCheckSigs source)
     collecting served = withDaemonCollector (servedConfig served) (servedConnector served)
+    -- What a client that looks for the dead paths finds through a daemon in
+    -- memory that answers with the names given and holds no path, speaks
+    -- the protocol of the minor number given and states a version, with the
+    -- collections the daemon was asked for.
+    findingDead answer minor stated = do
+      asked <- newIORef []
+      dials <- newDials
+      let store =
+            unavailableStore
+              { Ops.dsCollectGarbage = \_ request -> Right (Proto.GCResult (Set.fromList answer) 0) <$ modifyIORef' asked (request :),
+                Ops.dsQueryPathInfo = \_ _ -> pure (Right Nothing)
+              }
+          server = (serverConfigAt daemonVersion {Proto.versionNumber = Proto.VersionNumber 1 minor}) {Conn.scNixVersion = stated}
+      found <- withDaemonCollector (storeConfig defaultStoreDir) (memoryConnector dials (Conn.serveConnection server Proto.Trusted store)) colFindDead
+      (,) <$> readIORef asked <*> pure found
     -- What a collection that deletes said before the two lines its cleanup
     -- of the store's links ends it with, which say what the links save in
     -- the blocks of a directory, which the volume decides.

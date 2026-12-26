@@ -23,8 +23,9 @@
 --   @PATH -> \<store path\>@, and a record @gcroots\/auto\/\<sha256 of PATH\>@
 --   holding the bytes of PATH's absolute spelling.  The record is a
 --   regular file, which every platform the store runs on can write.  A
---   record whose out-link is gone is stale and the next walk removes it;
---   one whose out-link no longer points into the store roots nothing.
+--   record whose out-link is gone is stale and the next walk removes it,
+--   but for a survey's, which changes nothing; one whose out-link no longer
+--   points into the store roots nothing.
 --   Gone is what the system calls absent and nothing else: a record whose
 --   out-link the walk may not look at stays and is reported, and a look
 --   that fails in any other way ends the walk, and with it the collection,
@@ -105,7 +106,8 @@
 -- the cycle past the limit are no longer valid, and their trees stay for
 -- the next collection to delete as trees with no row.  'surveyGarbage'
 -- makes the same plan and reports it, live paths and dead, and deletes
--- nothing.
+-- nothing, and 'findGarbage' is that report as a command asks for it, the
+-- dead paths each with the size the database records.
 --
 -- == Spellings of the store directory
 --
@@ -206,10 +208,13 @@ module Nix.Store.GC
     UnusedLinks (..),
     Survey (..),
     surveyGarbage,
+    DeadPath (..),
+    findGarbage,
     SweepPlan (..),
     sweepPlan,
     gcSummaryLine,
     freedSummaryLine,
+    wouldDeleteLine,
 
     -- * Deleting named paths
     StoreEntryName,
@@ -254,7 +259,7 @@ import Nix.Hash (sha256Digest)
 import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes)
 import Nix.Logger (Logger, logMessage, logWarning)
 import Nix.ReferenceOrder (ReferenceCycle (..), orderByReferences)
-import Nix.Store.DB (UnregisterResult (..), isValidPath, linksDirName, metaDirName, queryAllReferences, queryAllValidPaths, referenceCycleMessage, unregisterPathRow, unregisterPathRows)
+import Nix.Store.DB (PathInfo (piNarSize), UnregisterResult (..), isValidPath, linksDirName, metaDirName, queryAllReferences, queryAllValidPaths, queryPathInfo, referenceCycleMessage, unregisterPathRow, unregisterPathRows)
 import Nix.Store.Handle (CollectorLock, Store (..), heldStore, withCollectionDomain, withCollectorLock)
 import Nix.Store.Lock (LockPlacement (..), lockFilePathOf, lockPlacement, lockedPathOf, prepareLockDirectory, removeLockFileOf, removeUnguardedLocks, withLockFile)
 import Nix.Store.Optimise (deleteUnusedLinks)
@@ -476,11 +481,24 @@ data RootCandidate = RootCandidate
 -- cannot be read is reported and skipped.  The handle's shared lease is
 -- enough: a listing changes nothing another handle reads, and a record
 -- is published by rename, so a concurrent 'addOutLinkRoot' is seen
--- whole or not at all.  The collector runs this under the exclusive
--- lock as the first step of a collection.
+-- whole or not at all.  The collector finds the roots the same way under
+-- the exclusive lock, as the first step of a collection.
 findRoots :: Store -> IO [GcRoot]
-findRoots store = do
-  candidates <- concat <$> mapM (walkRoots (stLogger store) (stDir store)) (rootDirectories (stDir store))
+findRoots = findRootsWith RemovesStaleRecords
+
+-- | What finding the roots does with a stale indirect-root record, one
+-- whose out-link is gone.
+data StaleRecords
+  = -- | It removes the record and says so, as upstream does whatever it finds
+    -- the roots for.
+    RemovesStaleRecords
+  | -- | It leaves the record and says nothing of it, as a survey does.
+    KeepsStaleRecords
+
+-- | 'findRoots', given what is done with stale records.
+findRootsWith :: StaleRecords -> Store -> IO [GcRoot]
+findRootsWith stale store = do
+  candidates <- concat <$> mapM (walkRoots stale (stLogger store) (stDir store)) (rootDirectories (stDir store))
   Set.toAscList . Set.fromList . catMaybes <$> mapM validOnly candidates
   where
     validOnly candidate = do
@@ -514,12 +532,12 @@ upstreamProfilesDirName = "profiles"
 -- the name it is under, which is what a write cut short leaves, names no
 -- out-link to follow, so it is one that cannot be read, and the path it kept
 -- is collected.  What the walk reports goes to the logger.
-walkRoots :: Logger -> StoreDir -> FilePath -> IO [RootCandidate]
-walkRoots logger storeDir path = do
+walkRoots :: StaleRecords -> Logger -> StoreDir -> FilePath -> IO [RootCandidate]
+walkRoots stale logger storeDir path = do
   look <- lookAtNode path
   case look of
     LookRefused -> unread
-    Looked WalkDirectory -> readNames path >>= maybe unread (fmap concat . mapM (walkRoots logger storeDir . (path </>)) . sort)
+    Looked WalkDirectory -> readNames path >>= maybe unread (fmap concat . mapM (walkRoots stale logger storeDir . (path </>)) . sort)
     Looked WalkSymlink -> readTarget path >>= maybe unread linked
     Looked WalkRegular
       | isUnderDir (autoRootsDir storeDir) path -> readBytes path >>= maybe unread recorded
@@ -529,12 +547,12 @@ walkRoots logger storeDir path = do
     unread = reportUnread logger path
     linked target = case parseStoreTarget storeDir target of
       Just sp -> pure [RootCandidate path sp (Just target)]
-      Nothing -> followIndirect logger storeDir path (takeDirectory path </> target)
+      Nothing -> followIndirect stale logger storeDir path (takeDirectory path </> target)
     recorded bytes
       | indirectRootRecordName bytes /= takeFileName path = unread
       -- A record holding bytes no host path has, which on Windows only a
       -- hand edit leaves, names no out-link.
-      | otherwise = traverse decodeFS (hostPathFromBytes bytes) >>= maybe (pure []) (followIndirect logger storeDir path)
+      | otherwise = traverse decodeFS (hostPathFromBytes bytes) >>= maybe (pure []) (followIndirect stale logger storeDir path)
 
 -- | Report an entry of the roots directory that cannot be read, which
 -- contributes no root.
@@ -546,10 +564,11 @@ reportUnread logger entry = [] <$ logMessage logger (unreadableRootMessage entry
 -- (reported under the out-link's own path, which is what the user
 -- created), and a regular file that a record under @auto@ names roots the
 -- store path it is named after; an absent out-link ('lookAtNode') makes
--- such a record stale, and it is unlinked ('unlinkIfExists'); anything else
--- is not a root.  The removal is reported to the logger, and a record that
--- cannot be unlinked is passed over, as upstream passes it over: it names no
--- root, and the next collection tries again.
+-- such a record stale, and it is unlinked ('unlinkIfExists') or left, as
+-- the 'StaleRecords' given says; anything else is not a root.  The removal
+-- is reported to the logger, and a record that cannot be unlinked is passed
+-- over, as upstream passes it over: it names no root, and the next
+-- collection tries again.
 --
 -- A look that is refused is no absence.  A record that names a file by the
 -- name of a store path keeps that path without one, and any other is
@@ -557,8 +576,8 @@ reportUnread logger entry = [] <$ logMessage logger (unreadableRootMessage entry
 -- out-link says which path that is.  A look that fails names the record and
 -- the out-link, so that a person can remove the one or mend the way to the
 -- other.
-followIndirect :: Logger -> StoreDir -> FilePath -> FilePath -> IO [RootCandidate]
-followIndirect logger storeDir record outLink = do
+followIndirect :: StaleRecords -> Logger -> StoreDir -> FilePath -> FilePath -> IO [RootCandidate]
+followIndirect stale logger storeDir record outLink = do
   look <- lookAtNode outLink `catch` (throwIO . unfollowed)
   case look of
     LookRefused
@@ -567,7 +586,8 @@ followIndirect logger storeDir record outLink = do
     Looked WalkSymlink -> (readTarget outLink `catch` (throwIO . unfollowed)) >>= maybe (reportUnread logger record) (pure . rootOf)
     Looked WalkRegular -> pure named
     Looked WalkAbsent
-      | recorded -> do
+      | recorded,
+        RemovesStaleRecords <- stale -> do
           logMessage logger (removingStaleLinkMessage record outLink)
           void (tryIOError (encodeFS record >>= unlinkIfExists))
           pure []
@@ -789,29 +809,30 @@ newtype LiveSet = LiveSet (Set Text)
 isLive :: LiveSet -> Text -> Bool
 isLive (LiveSet live) path = Set.member path live
 
--- | What a collection or a checked delete is for, which words the refusal
--- when a daemon serves the store.
-data Chore = Collecting | Deleting
+-- | What the collector lock is taken for, which words the refusal when a
+-- daemon serves the store.
+data Chore = Collecting | Listing | Deleting
 
--- | The refusal of a collection or a delete by a command while a daemon
--- serves the store: the daemon does it.
+-- | The refusal of a collection, a listing of what one would delete, or a
+-- delete by a command while a daemon serves the store: the daemon does it.
 daemonServesMessage :: Chore -> Store -> Text
 daemonServesMessage chore store =
   "a daemon serves the store at " <> T.pack (unStoreDir (stDir store)) <> "; " <> verb <> " through it with --store daemon"
   where
     verb = case chore of
       Collecting -> "collect"
+      Listing -> "list"
       Deleting -> "delete"
 
 -- | The paths that reference each path, by the path, spelled as the
 -- database spells them.
 type Referrers = Map Text [Text]
 
--- | Run a collection or a checked delete as a command does, holding the
--- collector lock, waiting for every other process to close the store.
--- Refused, with the action not run, for a store upstream Nix's database
--- may also manage, before any lock is taken, and for a command while a
--- daemon serves the store.
+-- | Run a collection, a listing of what one would delete, or a checked delete
+-- as a command does, holding the collector lock, waiting for every other
+-- process to close the store. Refused, with the action not run, for a store
+-- upstream Nix's database may also manage, before any lock is taken, and for
+-- a command while a daemon serves the store.
 underLock :: Chore -> Store -> (forall s. CollectorLock s -> IO (Either Text a)) -> IO (Either Text a)
 underLock chore store = underLockWithin chore store id
 
@@ -829,14 +850,14 @@ underLockWithin chore store within use =
 -- Otherwise the action runs given the valid paths, the live set as it
 -- stands with the extra roots the action given among its roots, and who
 -- references each path, after upstream's roots line.
-inspecting :: CollectorLock s -> IO (Set StorePath) -> (Set Text -> LiveSet -> Referrers -> IO a) -> IO (Either Text a)
-inspecting held extraRoots act = do
+inspecting :: StaleRecords -> CollectorLock s -> IO (Set StorePath) -> (Set Text -> LiveSet -> Referrers -> IO a) -> IO (Either Text a)
+inspecting stale held extraRoots act = do
   checked <- validPathsUnder store
   case checked of
     Left err -> pure (Left err)
     Right valid -> do
       logMessage (stLogger store) findingRootsMessage
-      (live, referrers) <- liveSetOf store extraRoots
+      (live, referrers) <- liveSetOf stale store extraRoots
       Right <$> act valid live referrers
   where
     store = heldStore held
@@ -855,7 +876,7 @@ withLiveSet store extraRoots ending refusedFirst act =
   underLockWithin Deleting store (endingDelete ending) $ \held ->
     refusedFirst >>= \case
       Just refusal -> pure (Left refusal)
-      Nothing -> inspecting held extraRoots (\_ live referrers -> logMessage (stLogger store) deletingSpecifiedMessage *> act live referrers)
+      Nothing -> inspecting RemovesStaleRecords held extraRoots (\_ live referrers -> logMessage (stLogger store) deletingSpecifiedMessage *> act live referrers)
 
 -- | Run a delete of named paths and then the action given as it ends,
 -- however it ends, an exception or an interrupt included, if it has
@@ -881,9 +902,9 @@ endingDelete ending run = mask $ \restore -> do
 -- action gives, which a caller keeps alive for the paths it is working
 -- with, as upstream's temporary roots are, and who references each path;
 -- the caller holds the collector lock, and the action runs under it.
-liveSetOf :: Store -> IO (Set StorePath) -> IO (LiveSet, Referrers)
-liveSetOf store extraRoots = do
-  roots <- findRoots store
+liveSetOf :: StaleRecords -> Store -> IO (Set StorePath) -> IO (LiveSet, Referrers)
+liveSetOf stale store extraRoots = do
+  roots <- findRootsWith stale store
   extraPaths <- extraRoots
   edges <- queryAllReferences (stDB store)
   let extra = [T.pack (storePathToFilePath (stDir store) sp) | sp <- Set.toList extraPaths]
@@ -1027,7 +1048,7 @@ collectGarbage store extraRoots = underLock Collecting store (\held -> collectGa
 -- links no path uses are removed ('deleteUnusedLinks'), as upstream's
 -- collection ends.
 collectGarbageUpTo :: CollectorLock s -> IO (Set StorePath) -> Maybe Integer -> IO (Either Text GcResults)
-collectGarbageUpTo held extraRoots limit = planned held extraRoots $ \_ holds plan referrers -> do
+collectGarbageUpTo held extraRoots limit = planned RemovesStaleRecords held extraRoots $ \_ holds plan referrers -> do
   logMessage (stLogger store) deletingGarbageMessage
   let dead = Set.fromList (spDeadRows plan)
       trees = Set.fromList (spTrees plan)
@@ -1045,11 +1066,13 @@ collectGarbageUpTo held extraRoots limit = planned held extraRoots $ \_ holds pl
 -- takes the lock, says it finds the roots, finds them, and, naming no
 -- sweep, removes the links no path uses where the collection is one that
 -- deletes ('deleteUnusedLinks'), and returns with nothing, as upstream's
--- does.
+-- does.  One that only lists paths changes nothing, as 'surveyGarbage' does.
 rootsOnly :: CollectorLock s -> UnusedLinks -> IO (Either Text ())
-rootsOnly held links = inspecting held (pure Set.empty) $ \_ _ _ -> case links of
-  DeletesUnusedLinks -> deleteUnusedLinks (heldStore held)
-  KeepsUnusedLinks -> pure ()
+rootsOnly held = \case
+  DeletesUnusedLinks -> finding RemovesStaleRecords (deleteUnusedLinks (heldStore held))
+  KeepsUnusedLinks -> finding KeepsStaleRecords (pure ())
+  where
+    finding stale act = inspecting stale held (pure Set.empty) (\_ _ _ -> act)
 
 -- | Whether a collection ends by removing the links no path uses.
 data UnusedLinks
@@ -1152,14 +1175,39 @@ data Survey = Survey
 
 -- | The plan of a collection, reported and not carried out: the live
 -- and the dead paths, under the collector lock the caller holds, with
--- upstream's progress lines for a report.
+-- upstream's progress lines for a report.  It changes nothing: a stale
+-- indirect-root record stays, and what its link kept is dead, as it is to a
+-- collection.
 surveyGarbage :: CollectorLock s -> IO (Set StorePath) -> IO (Either Text Survey)
-surveyGarbage held extraRoots = planned held extraRoots $ \kept _ plan _ -> do
+surveyGarbage held extraRoots = planned KeepsStaleRecords held extraRoots $ \kept _ plan _ -> do
   logMessage (stLogger store) determiningMessage
   let storePath = isJust . parseStorePath (stDir store)
   pure Survey {surveyLive = filter storePath (Set.toAscList kept), surveyDead = filter (storePath . T.pack) (spTrees plan)}
   where
     store = heldStore held
+
+-- | A store path a collection would delete.
+data DeadPath = DeadPath
+  { deadPath :: !StorePath,
+    -- | The size of its NAR as the database records it, or 'Nothing' for a
+    -- path no row bears, such as the tree an interrupted build left.
+    deadNarSize :: !(Maybe Integer)
+  }
+  deriving (Eq, Show)
+
+-- | The store paths 'collectGarbage' would delete, given the same extra
+-- roots, sorted, with nothing changed: refused where a collection is, and
+-- waiting as one does for every other process to close the store, since a
+-- path a running build has made is dead until the build roots it.  A path
+-- with a node another process holds open is among them, though on Windows a
+-- collection skips it.  The collector lock is held for the survey alone
+-- ('surveyGarbage'), and the sizes are read after it.
+findGarbage :: Store -> Set StorePath -> IO (Either Text [DeadPath])
+findGarbage store extraRoots =
+  underLock Listing store (\held -> surveyGarbage held (pure extraRoots)) >>= traverse (traverse sized . deadPaths)
+  where
+    deadPaths = mapMaybe (parseStorePath (stDir store) . T.pack) . surveyDead
+    sized path = DeadPath path . fmap (toInteger . piNarSize) <$> queryPathInfo (stDB store) path
 
 -- | Plan a collection of the whole store under the collector lock the
 -- caller holds ('inspecting') and give the action what is alive in the
@@ -1172,11 +1220,11 @@ surveyGarbage held extraRoots = planned held extraRoots $ \kept _ plan _ -> do
 -- which upstream's store does not have ('registeredPathLock').  The lock
 -- file of a path is kept, wherever lock files are kept, when the path is
 -- live or has the hash part of an extra root.
-planned :: CollectorLock s -> IO (Set StorePath) -> (Set Text -> (FilePath -> Bool) -> SweepPlan -> Referrers -> IO a) -> IO (Either Text a)
-planned held extraRoots act = do
+planned :: StaleRecords -> CollectorLock s -> IO (Set StorePath) -> (Set Text -> (FilePath -> Bool) -> SweepPlan -> Referrers -> IO a) -> IO (Either Text a)
+planned stale held extraRoots act = do
   temporary <- extraRoots
   let temporaryHashes = Set.map spHash temporary
-  inspecting held (pure temporary) $ \valid (LiveSet live) referrers -> do
+  inspecting stale held (pure temporary) $ \valid (LiveSet live) referrers -> do
     entries <- listDirectory (unStoreDir (stDir store))
     let spelled entry = T.pack (unStoreDir (stDir store) </> entry)
         registered name = Set.member (spelled (T.unpack name)) valid
@@ -1283,6 +1331,24 @@ freedSummaryLine count bytes =
     <> " store paths deleted, "
     <> renderSize bytes
     <> " freed"
+
+-- | The line that sums up the paths a collection would delete: upstream's
+-- words for their number, plural whatever the count, and the total of the
+-- NAR sizes the database records, with how many paths it leaves out for
+-- having none.  It is no promise of the space a collection frees, which
+-- depends on the files hard links share and is known only once they are
+-- deleted.
+wouldDeleteLine :: [DeadPath] -> Text
+wouldDeleteLine dead =
+  T.pack (show (length dead))
+    <> " store paths would be deleted, with a total NAR size of "
+    <> renderSize (sum recorded)
+    <> leftOut
+  where
+    recorded = mapMaybe deadNarSize dead
+    leftOut = case length dead - length recorded of
+      0 -> ""
+      unrecorded -> " (no size recorded for " <> T.pack (show unrecorded) <> ")"
 
 -- ---------------------------------------------------------------------------
 -- Deleting named paths
@@ -1566,7 +1632,7 @@ deleteNamedClosures store refusal live referrers named remove = go Set.empty (Ma
 -- A delete that is not refused, whether or not it stopped at the limit,
 -- ends by removing the links no path uses ('afterDeleting').
 deleteSpecificPaths :: CollectorLock s -> IO (Set StorePath) -> Set StorePath -> Maybe Integer -> IO (Either Text GcResults)
-deleteSpecificPaths held extraRoots targets limit = join <$> inspecting held extraRoots deleteNamed
+deleteSpecificPaths held extraRoots targets limit = join <$> inspecting RemovesStaleRecords held extraRoots deleteNamed
   where
     store = heldStore held
     deleteNamed valid live referrers = do

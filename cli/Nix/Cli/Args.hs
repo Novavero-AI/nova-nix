@@ -30,6 +30,7 @@ module Nix.Cli.Args
     InitArgs (..),
     PushArgs (..),
     StoreAddArgs (..),
+    StoreGcMode (..),
     ProfileSelection (..),
     RemoveSelection (..),
     RemoveMatcher (..),
@@ -213,8 +214,8 @@ data Command
     -- or under @--recursive@ of its NAR.
     CmdStoreAddFixed !FileIngestionMethod !String ![String]
   | CmdStoreDelete ![String]
-  | -- | @store gc@: collect, or with the flag only list the roots.
-    CmdStoreGc !Bool
+  | -- | @store gc@: collect, or with a flag only list.
+    CmdStoreGc !StoreGcMode
   | -- | @store optimise@: hard-link the identical files of the store.
     CmdStoreOptimise
   | -- | @profile add@: add the target's derivation, built, or a store
@@ -801,6 +802,16 @@ data AddFlags = AddFlags
 noAddFlags :: AddFlags
 noAddFlags = AddFlags Nothing Nothing (AddressedBy (FixedMethod NarIngestion)) sha256Algo MakeChanges
 
+-- | What @store gc@ does.
+data StoreGcMode
+  = -- | Delete every path no root keeps.
+    GcDelete
+  | -- | @--print-roots@: list the roots.
+    GcPrintRoots
+  | -- | @--dry-run@: list the paths a collection would delete.
+    GcDryRun
+  deriving (Eq, Show)
+
 -- | Parse the command line.  A malformed invocation is an error, never a
 -- silent drop: an unknown or misspelled flag fails the parse, so nothing
 -- after it (a requested @--substituter@, say) is quietly discarded.  The
@@ -1182,7 +1193,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goStore opts ("add" : rest) = goStoreAdd opts noAddFlags rest
     goStore opts ("add-fixed" : rest) = goStoreAddFixed opts FlatIngestion [] rest
     goStore opts ("delete" : rest) = goStoreDelete opts [] rest
-    goStore opts ("gc" : rest) = goStoreGc opts False rest
+    goStore opts ("gc" : rest) = goStoreGc opts GcDelete rest
     -- Upstream's command takes the American spelling as well.
     goStore opts (word : rest)
       | word `elem` ["optimise", "optimize"] = goStoreOptimise opts rest
@@ -1238,14 +1249,21 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     goStoreDelete _ _ (arg@('-' : _) : _) = Left ("unknown store delete flag: " ++ arg)
     goStoreDelete opts paths (path : rest) =
       goStoreDelete opts (paths ++ [path]) rest
-    goStoreGc opts printRoots [] = Right opts {optCommand = CmdStoreGc printRoots}
+    -- Each of store gc's flags asks for a listing of its own in place of the
+    -- collection, so the two together are refused, in the words upstream
+    -- refuses a pair of its command's flags in.
+    goStoreGc opts mode [] = Right opts {optCommand = CmdStoreGc mode}
     goStoreGc opts _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
-    goStoreGc opts printRoots ("--store" : dir : rest) =
-      goStoreGc (opts {optStore = Just dir}) printRoots rest
-    goStoreGc opts _ ("--print-roots" : rest) = goStoreGc opts True rest
+    goStoreGc opts mode ("--store" : dir : rest) =
+      goStoreGc (opts {optStore = Just dir}) mode rest
+    goStoreGc _ GcDryRun ("--print-roots" : _) = Left twoGcListings
+    goStoreGc _ GcPrintRoots ("--dry-run" : _) = Left twoGcListings
+    goStoreGc opts _ ("--print-roots" : rest) = goStoreGc opts GcPrintRoots rest
+    goStoreGc opts _ ("--dry-run" : rest) = goStoreGc opts GcDryRun rest
     goStoreGc _ _ [flag]
       | flag `elem` valueFlags = Left (flag ++ " requires a value")
     goStoreGc _ _ (arg : _) = Left ("unknown store gc argument: " ++ arg)
+    twoGcListings = "store gc: options --print-roots and --dry-run cannot be combined"
     goStoreOptimise opts [] = Right opts {optCommand = CmdStoreOptimise}
     goStoreOptimise opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goStoreOptimise opts ("--store" : dir : rest) =

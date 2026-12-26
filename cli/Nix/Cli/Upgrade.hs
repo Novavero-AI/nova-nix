@@ -121,7 +121,7 @@ import Nix.Daemon.BuildAccounts (PoolSizes (..), madePoolSizes, unSlotCount)
 import Nix.Daemon.Client (ClientFailure (..), daemonInfo, offeredVersion, runClient)
 import Nix.Daemon.Dial (closeDaemonConnection, connectDaemon, connectionTransport)
 import Nix.Daemon.Pipe (defaultPipePath)
-import Nix.Daemon.Protocol (DaemonError (errMessage), HandshakeInfo (hiDaemonVersion))
+import Nix.Daemon.Protocol (DaemonError (errMessage), HandshakeInfo (hiDaemonVersion), novaNixVersionPrefix)
 import Nix.Daemon.Service (serviceName)
 import Nix.Daemon.ServiceInstall (ServiceState (..), disableService, installedStore, quoteArgument, registeredCommand, serviceEnvironmentVariable, serviceState, splitCommandLine, startService, stopService)
 import Nix.Fetch.Archive (FetchFailure (..), unpackArchiveFile)
@@ -161,7 +161,7 @@ import System.Posix.User (getEffectiveUserID)
 
 -- | A release as @nova-nix --version@ prints it.
 releaseName :: Version -> Text
-releaseName version = "nova-nix " <> T.pack (showVersion version)
+releaseName version = novaNixVersionPrefix <> T.pack (showVersion version)
 
 -- | The version a person names: numbers between dots, with or without the
 -- @v@ that a release's tag starts with.

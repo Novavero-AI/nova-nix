@@ -147,6 +147,19 @@ regular file keeps the store path whose name the file has, where upstream takes
 a link alone. `nova-nix pc` keeps the packages of a PC this way, since Windows
 lets a user make links only in Developer Mode or with an administrator's rights.
 
+`store gc --dry-run` prints the paths that `nix-store --gc --print-dead` prints,
+and with them the `.drv` files that upstream's `keep-derivations` keeps and the
+paths whose files a running program has open ([What nova-nix does not
+implement](#what-nova-nix-does-not-implement)). Then, on stderr, it says how many
+they are and their total NAR size, which upstream does not say. It leaves the
+record of a root whose link is gone, which upstream removes, as its daemon does
+when `store gc --dry-run` goes through it. Upstream's `nix store gc --dry-run`
+prints how many they are and does not list them.
+
+`store gc --dry-run` is refused through the daemon of upstream Nix before 2.36.0,
+or of Lix. Asked for the dead paths, such a daemon deletes every entry of the
+store directory whose name is no store path's.
+
 `store delete` deletes the paths it names as `nix-store --delete` does, with
 these differences:
 

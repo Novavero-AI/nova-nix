@@ -89,7 +89,7 @@ import Nix.Push (computeClosure)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
 import Nix.ReferenceOrder (ReferenceCycle (..))
-import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), LockPlacement (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), UnusedLinks (..), acquirePathLock, addFileRoot, addIndirectRoot, addOutLinkRoot, addToStore, argumentRefusal, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockPlacement, lockedPathOf, locksDirName, makeLinkRoots, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, moveCanonical, narParseRefusal, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referenceCycleMessage, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, signRegistration, specificStillAliveMessage, stillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unnamedReferrerMessage, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, writeDrv)
+import Nix.Store (DeadPath (..), DeleteOutcome (..), GcResults (..), GcRoot (..), LeaseLost (..), LinkRooting (..), LockPlacement (..), SignatureRequirement (..), Store (..), Survey (..), SweepPlan (..), UnusedLinks (..), acquirePathLock, addFileRoot, addIndirectRoot, addOutLinkRoot, addToStore, argumentRefusal, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, collectGarbageUpTo, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, deletionOrder, findGarbage, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, lockPlacement, lockedPathOf, locksDirName, makeLinkRoots, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, moveCanonical, narParseRefusal, openDaemonStore, openStore, orderLinks, pathExists, pathLockFilePath, prepareLockDirectory, reachableFrom, referenceCycleMessage, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, rootsOnly, scanReferences, signRegistration, specificStillAliveMessage, stillAliveMessage, storeEntryName, storeEntryNameText, surveyGarbage, sweepPlan, tryAcquirePathLock, tryCollectorLock, unnamedReferrerMessage, unpackNarEntry, upstreamDatabasePath, withCollectionDomain, withCollectorLock, wouldDeleteLine, writeDrv)
 import Nix.Store.Access (AclEntry (..), CheckedFor (..), ConfigEntry (..), ConfigFileRead (..), ConfigFound (..), ConfigNode (..), ConfigPlace (..), DirAccess (..), DirSecurity (..), Distrust (..), HandoverLayout (..), ListingEdit (..), ListingWay (..), SlotIdentity (..), Standing (..), StoreAccounts (..), StoreLacks (..), TrustedAccounts (..), ValidNode (..), accessSddl, addContainerListing, addLinkReading, appContainerSid, buildersGrantMessage, capabilitySid, changeContainerListing, configFileDistrust, configNodeRefusals, containerListedAbove, containerListedInside, containerListing, containerListingChanges, createDirectoryWith, createSystemConfigFolder, descriptorDistrust, distrustMessage, entryInherited, handoverLayout, inspectConfigEntry, letServiceReadLink, novaNixServiceSid, ownerDistrust, parseSecurityDescriptor, protectConfigFolder, readConfigFileChecked, removeContainerListing, restoreConfigFolder, securityDistrust, serviceSid, sidFromText, slotDirSddl, stateDirectories, storeAccountsFor, storeCapability, storeDirectories, storeLacks, storeSlotsMessage, systemConfigFolderSddl, systemConfigFolderSecurity, trustedFileEntries, trustedFileSddl, validPathSddl)
 import qualified Nix.Store.Access as Access (sidText)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack, volumeCaseHack)
@@ -2534,6 +2534,53 @@ testStoreImports = withTestShell $ \shell -> do
           Dir.removePathForcibly (pathFile hollow)
           surveyed <- surveying store (pure (Set.fromList [bare, ghost, hollow]))
           pure (assertEqual "survey" (Right (Survey [pathText bare, pathText bare <> ".lock"] [])) surveyed),
+      runTestM "a dry run finds the store paths the collection after it deletes, each with the size its row records, and leaves the store and its roots as they were, a record whose link is gone among them" $ do
+        let pathAt :: Int -> StorePath
+            pathAt index = at (T.pack (show index)) "generated"
+            -- The rows of a generated store, each with a size of its own.
+            rowsOf entries =
+              let numbered = zip [0 ..] entries
+                  bearing = [index | (index, (planted, _, _)) <- numbered, planted `elem` [PlantedPath, PlantedRow]]
+               in [ (registration (pathAt index) [pathAt earlier | earlier <- references, earlier `elem` bearing]) {prNarSize = 1000 + index}
+                  | (index, (_, references, _)) <- numbered,
+                    index `elem` bearing
+                  ]
+            plantEntry (index, (planted, _, rooted)) = do
+              let path = pathAt index
+                  plantTree = createDirectoryIfMissing True (pathFile path) >> BS.writeFile (pathFile path </> "data") "data"
+              case planted of
+                PlantedPath -> plantTree
+                PlantedRow -> pure ()
+                PlantedTree -> plantTree
+                PlantedLock -> BS.writeFile (pathFile path <> ".lock") ""
+                PlantedDebris -> BS.writeFile (unStoreDir dir </> ("debris-" <> show index)) "debris"
+              when rooted (BS.writeFile (gcRootsDir dir </> T.unpack (storePathBasename path)) "")
+            listings = traverse (fmap sort . Dir.listDirectory)
+            standing store = (,) <$> listings [unStoreDir dir, gcRootsDir dir, autoRootsDir dir] <*> queryAllValidPaths (stDB store)
+            agrees entries = QC.ioProperty $ do
+              outcome <- inStore $ \store -> do
+                createDirectoryIfMissing True (gcRootsDir dir)
+                spellingOf (root </> "no-link") >>= traverse_ (addIndirectRoot store)
+                traverse_ plantEntry (zip [0 ..] entries)
+                registerPaths (stDB store) (rowsOf entries)
+                before <- standing store
+                found <- findGarbage store Set.empty
+                after <- standing store
+                collected <- collectGarbage store Set.empty
+                records <- Dir.listDirectory (autoRootsDir dir)
+                let deleted = sort . mapMaybe (parseStorePath (stDir store) . T.pack) . gcrDeleted <$> collected
+                    sizes = Map.fromList [(prPath row, toInteger (prNarSize row)) | row <- rowsOf entries]
+                pure $
+                  assertEqual "the dry run is not refused" True (isRight found)
+                    `andThen` assertEqual "the paths deleted, and those found" deleted (map deadPath <$> found)
+                    `andThen` assertEqual "their sizes" (map (`Map.lookup` sizes) <$> deleted) (map deadNarSize <$> found)
+                    `andThen` assertEqual "the entries of the store and its roots, and the rows, after the dry run" before after
+                    `andThen` assertEqual "the records after the collection" [] records
+              pure $ case outcome of
+                Pass -> QC.property True
+                Fail reason -> QC.counterexample (T.unpack reason) False
+        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False, QC.maxSuccess = 50} (QC.forAll genPlantedStore agrees)
+        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       -- Each planted tree holds as many bytes as its name has characters.
       runTestM "a collection stops after the path that takes the bytes freed above its limit, leaving the paths past it valid and on disk" $
         inStore $ \store -> do
@@ -2708,9 +2755,10 @@ testStoreImports = withTestShell $ \shell -> do
               second <- openDaemonStore testLogger dir
               traverse_ closeStore second
               collected <- collectGarbage direct Set.empty
+              listed <- findGarbage direct Set.empty
               deleted <- deleteStorePaths direct [besideEntry] (\_ _ -> pure ()) (const (pure ()))
               standing <- (,) <$> isValid daemon beside <*> onDisk beside
-              pure (fromLeft "a second daemon opened" second, collected, deleted, standing)
+              pure (fromLeft "a second daemon opened" second, collected, listed, deleted, standing)
         outcome <-
           bracket (openDaemonStore testLogger dir) (either (const (pure ())) closeStore) $ \case
             Left reason -> pure (Left reason)
@@ -2725,9 +2773,10 @@ testStoreImports = withTestShell $ \shell -> do
         let served = "a daemon serves the store at " <> T.pack (unStoreDir dir)
         pure $ case outcome of
           Left reason -> Fail reason
-          Right (second, collected, deleted, standing) ->
+          Right (second, collected, listed, deleted, standing) ->
             assertEqual "a second daemon" ("another daemon serves the store at " <> T.pack (unStoreDir dir) <> ", or a collection of it is running") second
               `andThen` assertEqual "a collection beside it" (Left (served <> "; collect through it with --store daemon")) (gcrDeleted <$> collected)
+              `andThen` assertEqual "a listing beside it" (Left (served <> "; list through it with --store daemon")) listed
               `andThen` assertEqual "a delete beside it" (Left (served <> "; delete through it with --store daemon")) deleted
               `andThen` assertEqual "the path it was told to leave: valid, on disk" (True, True) standing
               `andThen` assertEqual "a collection once the daemon has closed" (Right [pathFile beside, pathFile after]) (gcrDeleted <$> afterwards)
@@ -2840,6 +2889,34 @@ surveying store extraRoots = withCollectorLock store (`surveyGarbage` extraRoots
 
 -- | Whether a write a test throws out of registers its path first.
 data Registering = Registers | ThrowsFirst
+
+-- | What a generated store holds of one of its paths.
+data Planted
+  = -- | Its row and its tree.
+    PlantedPath
+  | -- | Its row alone.
+    PlantedRow
+  | -- | Its tree alone.
+    PlantedTree
+  | -- | The lock file an operation that failed left beside it.
+    PlantedLock
+  | -- | An entry that is no store path in its place.
+    PlantedDebris
+  deriving (Bounded, Enum, Eq, Show)
+
+-- | A store to collect: for each path what the store holds of it, which of
+-- the paths before it its row references, by number, and whether a root
+-- names it.  Few are rooted and few reference one another, so that the
+-- roots do not keep them all, and the numbers have one digit.
+genPlantedStore :: QC.Gen [(Planted, [Int], Bool)]
+genPlantedStore = QC.chooseInt (0, 9) >>= \count -> traverse entry [0 .. count - 1]
+  where
+    entry index =
+      (,,)
+        <$> QC.frequency [(4, pure PlantedPath), (1, QC.elements [minBound .. maxBound])]
+        <*> (concat <$> traverse (\earlier -> oneInFour [] [earlier]) [0 .. index - 1])
+        <*> oneInFour False True
+    oneInFour usual rare = QC.frequency [(3, pure usual), (1, pure rare)]
 
 -- | The schema an earlier nova-nix made a store's database with, before it
 -- held the trust columns and DerivationOutputs.
@@ -5821,6 +5898,11 @@ testGcPure = do
       runTest "gcSummaryLine is upstream's summary line, with the bytes freed in its units" $
         assertEqual "summary" "2 store paths deleted, 1024.0 KiB freed" (gcSummaryLine (GcResults [atFile "a", atFile "b"] 1048576))
           `andThen` assertEqual "nothing freed" "0 store paths deleted, 0.0 KiB freed" (gcSummaryLine (GcResults [] 0)),
+      runTest "wouldDeleteLine is upstream's number of paths with the total of the sizes recorded, and says how many have none" $
+        let dead = DeadPath (StorePath (T.replicate 32 "a") "gc-dead")
+         in assertEqual "all recorded" "2 store paths would be deleted, with a total NAR size of 1.5 KiB" (wouldDeleteLine [dead (Just 1024), dead (Just 512)])
+              `andThen` assertEqual "one not recorded" "2 store paths would be deleted, with a total NAR size of 1.0 KiB (no size recorded for 1)" (wouldDeleteLine [dead (Just 1024), dead Nothing])
+              `andThen` assertEqual "nothing dead" "0 store paths would be deleted, with a total NAR size of 0.0 KiB" (wouldDeleteLine []),
       runTest "indirectRootRecordName is a nix-base32 digest keyed by the link path" $
         let name = indirectRootRecordName "/home/u/result"
          in if length name == 52 && all (`elem` nix32Alphabet) name && name /= indirectRootRecordName "/home/u/result-2"
@@ -6482,6 +6564,30 @@ testStoreGC = do
                           if isRight collected && all (`elem` logged) expected
                             then Pass
                             else Fail ("wrong lines: " <> T.pack (show (collected, logged))),
+              -- What only the record's link kept is dead to both.
+              runTestM "a dry run leaves a stale record and does not name it, and the collection after it removes the record" $ do
+                registerTrio
+                rooted <- addOutLinkRoot store outLink top
+                case rooted of
+                  Left err -> pure (Fail err)
+                  Right link ->
+                    spellingOf link >>= \case
+                      Left err -> pure (Fail err)
+                      Right spelled -> do
+                        let record = autoRootsDir sd </> indirectRootRecordName spelled
+                            naming = filter (T.pack record `T.isInfixOf`)
+                        Dir.removePathForcibly link
+                        (found, said) <- withLogged store (`findGarbage` Set.empty)
+                        stayed <- Dir.doesFileExist record
+                        (collected, logged) <- withLogged store (`collectGarbage` Set.empty)
+                        left <- Dir.doesFileExist record
+                        pure $
+                          assertEqual "found" (Right [dep, top, orphan]) (map deadPath <$> found)
+                            `andThen` assertEqual "the dry run's lines that name the record" [] (naming said)
+                            `andThen` assertEqual "the record after the dry run" True stayed
+                            `andThen` assertEqual "collected" (Right (map pathFile [dep, top, orphan])) (sort . gcrDeleted <$> collected)
+                            `andThen` assertEqual "the collection's lines that name the record" ["removing stale link from \"" <> T.pack record <> "\" to \"" <> T.pack link <> "\""] (naming logged)
+                            `andThen` assertEqual "the record after the collection" False left,
               -- Upstream unlinks a stale record and passes over a failure
               -- to: the record names no root, and the next collection
               -- tries again.  Root may remove an entry of a directory its
@@ -6766,8 +6872,9 @@ testStoreGCUpstreamManaged = do
   let opened = stDir store
   results <-
     sequence
-      [ runTestM "a collection and a checked delete refuse a store upstream's database manages" $ do
+      [ runTestM "a collection, its dry run and a checked delete refuse a store upstream's database manages" $ do
           collected <- collectGarbage store Set.empty
+          found <- findGarbage store Set.empty
           deleted <- deleteNamed store (spHash upstreamPath <> "-" <> spName upstreamPath)
           treeKept <- Dir.doesPathExist (tree </> "data")
           let names err =
@@ -6780,7 +6887,7 @@ testStoreGCUpstreamManaged = do
                     "have no row in this store's database, so no root keeps one and nova-nix would delete those paths as unregistered"
                   ]
           pure $ case (collected, deleted) of
-            (Left gcErr, Left delErr) | names gcErr, names delErr, treeKept -> Pass
+            (Left gcErr, Left delErr) | names gcErr, names delErr, treeKept -> assertEqual "the dry run, refused as the collection is" (Left gcErr) found
             other -> Fail ("expected both refusals, got: " <> T.pack (show (other, treeKept))),
         -- Upstream keeps a store only in a directory named nix/store, so
         -- a store beside it is nova-nix's alone.
