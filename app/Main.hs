@@ -50,6 +50,7 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import Data.Void (Void, absurd)
 import Data.Word (Word64)
+import Database.SQLite.Simple (SQLError)
 import Foreign.C.Error (Errno (..), ePIPE)
 import GHC.IO.Exception (IOException (..))
 import GHC.Profiling (requestHeapCensus)
@@ -716,12 +717,12 @@ runCommand = withUtf8Console $ \console -> do
   -- SIGINT reaches the main thread as UserInterrupt, as SIGTERM and SIGHUP
   -- do on POSIX ('interruptOnTermination'), which uncaught ends
   -- the process by the signal with nothing said, and an I/O failure no
-  -- command handles, or a walk of a tree on disk that failed to read an
-  -- entry, reaches GHC's default handler, which prints an "Uncaught
-  -- exception" report with a backtrace.  Upstream's handleExceptions logs
-  -- each as one error line and exits 1 (libmain/shared.cc at 2.24.9):
-  -- checkInterrupt throws Interrupted, a BaseError like any other failure.
-  handleJust userInterrupt (const reportInterrupt) . handle reportIOFailure . handle reportWalkFailure $ case optCommand opts of
+  -- command handles, a walk of a tree on disk that failed to read an
+  -- entry, or a failure of the store's database, reaches GHC's default
+  -- handler, which prints an "Uncaught exception" report with a backtrace.
+  -- Upstream logs each as one error line and exits 1, an interrupt like any
+  -- other failure.
+  handleJust userInterrupt (const reportInterrupt) . handle reportIOFailure . handle reportWalkFailure . handle reportDatabaseFailure $ case optCommand opts of
     CmdEval target -> case optOutput opts of
       OutputAterm -> chosenStore >>= \store -> evalAterm config opts store openings dataDir target
       OutputValue valueOutput -> chosenStore >>= \store -> evalCommand config opts valueOutput store openings dataDir target
@@ -782,6 +783,14 @@ reportIOFailure failure = do
 reportWalkFailure :: NAR.NarWalkError -> IO a
 reportWalkFailure failure = do
   hPutStrLn stderr ("error: " <> displayException failure)
+  exitWith (ExitFailure 1)
+
+-- | A failure of the store's database that no command handled, such as that
+-- of a file that is damaged, reported as 'reportIOFailure' reports an I/O
+-- failure: SQLite's result code, the statement and its message.
+reportDatabaseFailure :: SQLError -> IO a
+reportDatabaseFailure failure = do
+  hPutStrLn stderr ("error: the store's database: " <> displayException failure)
   exitWith (ExitFailure 1)
 
 -- | Run a write to stdout, dropping what is left of it once stdout's

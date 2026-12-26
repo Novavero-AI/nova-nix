@@ -602,6 +602,8 @@ executable nova-nix
     , nova-cache          >= 0.15 && < 0.16
     , nova-nix
     , nova-nix:cli
+    -- SQLError, which the library's store raises.
+    , sqlite-simple       >= 0.4.19 && < 0.4.20
     , text                >= 2.0 && < 2.2
 
 -- ---------------------------------------------------------------------------

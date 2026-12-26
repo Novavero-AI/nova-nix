@@ -5383,6 +5383,24 @@ jobs:
           [ "$status" -eq 1 ] || { echo "expected exit 1 after SIGINT, got $status" >&2; exit 1; }
           grep -qx 'error: interrupted by the user' interrupt.txt
 
+      # A store database that SQLite refuses ends a command with one error
+      # line, exit 1, and not with GHC's report of an uncaught exception.
+      - name: A damaged store database is reported
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe=$(cabal list-bin exe:nova-nix)
+          store=$(mktemp -d)
+          mkdir "$store/.nova-nix"
+          head -c 4096 /dev/zero | tr '\0' x > "$store/.nova-nix/db.sqlite"
+          status=0
+          "$exe" --store "$store" build --no-out-link --expr 'derivation { name = "damaged"; system = builtins.currentSystem; builder = "/bin/sh"; }' 2>damaged.txt || status=$?
+          cat damaged.txt
+          [ "$status" -eq 1 ] || { echo "expected exit 1 over a damaged database, got $status" >&2; exit 1; }
+          [ "$(wc -l < damaged.txt)" -eq 1 ] || { echo "expected one line" >&2; exit 1; }
+          grep -q "^error: the store's database: .*file is not a database$" damaged.txt
+
       # The README links to what owns each detail rather than copying it
       # (CONTRIBUTING.md).  What can drift mechanically is checked here: a
       # relative link, which Hackage renders as /package/<target> and 404s,
