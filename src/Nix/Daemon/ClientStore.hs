@@ -102,8 +102,12 @@
 -- A command collects garbage ('withDaemonCollector') by asking the daemon
 -- to delete every path no root keeps, or the paths it names, as upstream's
 -- client asks, and is answered the paths the daemon deleted and the bytes
--- it freed.  It optimises the store by asking the daemon to, as upstream's
--- client asks.  The daemon's progress lines reach the command's logger.
+-- it freed.  A dry run asks for the paths no root keeps, and then for what
+-- the daemon records of each, since the answer to the first has no sizes.
+-- A daemon that would delete files to answer, as Lix's and an older one of
+-- upstream's do, is not asked.  A command optimises the store by asking the
+-- daemon to, as upstream's client asks.  The daemon's progress lines reach
+-- the command's logger.
 --
 -- == Out-links
 --
@@ -180,6 +184,8 @@ import Data.Bifunctor (bimap, first)
 import Data.Bool (bool)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BC
+import Data.Char (isDigit)
 import Data.Either (lefts)
 import Data.Foldable (for_, traverse_)
 import Data.IORef (atomicModifyIORef', newIORef)
@@ -187,7 +193,7 @@ import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -209,6 +215,7 @@ import Nix.Daemon.Client
     buildPathsWithResults,
     collectGarbage,
     continueSession,
+    daemonInfo,
     ensurePath,
     findRoots,
     isValidPath,
@@ -228,7 +235,7 @@ import Nix.Daemon.Client
 import Nix.Daemon.Connection (Transport)
 import qualified Nix.Daemon.Dial as Dial
 import Nix.Daemon.Ops (AddToStoreRequest (..), CheckSigs (..), ClientSettings (..), GCRequest (..), Repair (..), Substitute (..), unsetCores)
-import Nix.Daemon.Protocol (BuildOutcome (..), BuildResult (..), DaemonError (..), DerivedPath (..), Failure (..), FailureStatus (DependencyFailed, NoSubstituters), GCAction (..), GCPaths (..), GCResult, KeyedBuildResult (..), OutputName (..), OutputsSpec (..), StderrMessage, UnkeyedValidPathInfo (..), ValidPathInfo (..), Verbosity (..), Version (..), featureDisableSetOptions, namedOutputs, narHashDigest, someOutputs)
+import Nix.Daemon.Protocol (BuildOutcome (..), BuildResult (..), DaemonError (..), DerivedPath (..), Failure (..), FailureStatus (DependencyFailed, NoSubstituters), GCAction (..), GCPaths (..), GCResult (gcResultPaths), HandshakeInfo (hiDaemonVersion), KeyedBuildResult (..), OutputName (..), OutputsSpec (..), StderrMessage, UnkeyedValidPathInfo (..), ValidPathInfo (..), Verbosity (..), Version (..), VersionNumber (..), featureDisableSetOptions, namedOutputs, narHashDigest, novaNixVersionPrefix, someOutputs)
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.DependencyGraph (DepNode (..))
 import Nix.Derivation (Derivation, toATerm)
@@ -242,13 +249,14 @@ import Nix.Store (drvReferences, readRecordedDerivations, sourceTreePath)
 import Nix.Store.Access (letServiceReadLink)
 import Nix.Store.CaseSensitive (CaseSensitivity, pathCaseHack, probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
-import Nix.Store.GC (LinkRooting (..), makeFileRoot, makeLinkRoots, makeOutLinkRoot)
+import Nix.Store.GC (DeadPath (..), LinkRooting (..), makeFileRoot, makeLinkRoots, makeOutLinkRoot)
 import Nix.Store.Import (SourceAdd, sourceAddInfo, sourceAddPath, withSourceAddNar)
 import Nix.Store.Ops (BuildStop (..), Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), evalWriteContents, madeAnotherPath, nothingToAdd)
-import Nix.Store.Path (StoreDir (..), StorePath (spName), defaultStoreDir, storePathToFilePath, storePathToText, storeTextToFilePath)
+import Nix.Store.Path (StoreDir (..), StorePath (spName), defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText, storeTextToFilePath)
 import Nix.Store.Refusal (StoreRefusal (..), untracedRefusal)
 import Nix.Trust.Fetch (FixedOutputStore (..))
 import Nix.Trust.Scan (scanFetched)
+import Nix.Version (compareVersions)
 import NovaCache.Hash (NixHash (..), formatNixHash)
 import qualified NovaCache.NAR as NAR
 import System.IO.Error (illegalOperationErrorType, ioeSetErrorString, mkIOError)
@@ -578,6 +586,9 @@ data Collector = Collector
     -- | Delete the paths given: each must be dead, and so must every path
     -- that references it, which must be among those given.
     colDeleteNamed :: !(Set StorePath -> IO (Either Text GCResult)),
+    -- | Every path no root keeps, sorted, with nothing deleted.  It fails
+    -- for a daemon that would delete to answer, which is not asked.
+    colFindDead :: !(IO (Either Text [DeadPath])),
     -- | Every path a root keeps, with what roots it.
     colFindRoots :: !(IO (Either Text (Map StorePath (Set ByteString)))),
     -- | Hard-link the identical files of the store, which the daemon says
@@ -596,11 +607,62 @@ withDaemonCollector config connector action = withStoreSession config connector 
     Collector
       { colCollectDead = collected session (GCRequest DeleteDead WholeStore maxBound),
         colDeleteNamed = \paths -> collected session (GCRequest DeleteSpecific (SpecificPaths paths False) maxBound),
+        colFindDead = findDead session,
         colFindRoots = first opFailureText <$> operate session findRoots,
         colOptimise = first opFailureText <$> operate session optimiseStore
       }
   where
     collected session request = first opFailureText <$> operate session (collectGarbage request)
+    findDead session = fmap (first opFailureText) . operate session $ do
+      refuseDeletingDaemon
+      listed <- collectGarbage (GCRequest ReturnDead WholeStore maxBound)
+      traverse sized (mapMaybe (parseStorePath defaultStoreDir . shown) (Set.toAscList (gcResultPaths listed)))
+    sized path = DeadPath path . fmap (toInteger . upiNarSize) <$> queryPathInfo path
+
+-- | Fail, with nothing sent, unless the daemon deletes nothing when it is
+-- asked which paths are dead ('listsDeadPathsAlone').
+refuseDeletingDaemon :: (Monad m) => ClientT m ()
+refuseDeletingDaemon = do
+  protocol <- versionNumber <$> agreedVersion
+  stated <- (>>= hiDaemonVersion) <$> daemonInfo
+  unless (maybe False (listsDeadPathsAlone protocol) stated) (throwError (NotSent (deletingDaemonText stated)))
+
+-- | Whether a daemon that agreed a protocol and states a version only lists
+-- the dead paths when it is asked for them.  Upstream's daemon does from
+-- 'deadPathsListedSince' on.  An older one, and Lix's, delete every entry of
+-- the store directory whose name is no store path's as they look for them.
+-- Lix numbers its releases past upstream's, and is told from it by the
+-- protocol, which it keeps below 'deadPathsListedOver'.  A version that does
+-- not begin with a number says nothing of what the daemon does.
+listsDeadPathsAlone :: VersionNumber -> ByteString -> Bool
+listsDeadPathsAlone protocol stated
+  | novaNixVersionPrefix `T.isPrefixOf` shown stated = True
+  | Just (digit, _) <- BC.uncons stated, isDigit digit = protocol >= deadPathsListedOver && compareVersions stated deadPathsListedSince /= LT
+  | otherwise = False
+
+-- | The upstream release whose daemon is the first to delete nothing when it
+-- is asked for the dead paths.  A pre-release of it orders before it.
+deadPathsListedSince :: ByteString
+deadPathsListedSince = "2.36.0"
+
+-- | The protocol the daemon of 'deadPathsListedSince' speaks, which each
+-- later upstream release speaks or passes.
+deadPathsListedOver :: VersionNumber
+deadPathsListedOver = VersionNumber 1 38
+
+-- | Why a daemon is not asked for the dead paths, given the version it
+-- states, and what the user can do.
+deletingDaemonText :: Maybe ByteString -> Text
+deletingDaemonText stated =
+  "the daemon "
+    <> maybe "states no version" (\version -> "states its version as '" <> shown version <> "'") stated
+    <> ", so it is not asked for the dead paths: to answer, the daemon of a Nix older than "
+    <> since
+    <> ", or of Lix, deletes the files in the store directory that are no store paths. To list the dead paths, upgrade the daemon to Nix "
+    <> since
+    <> " or later."
+  where
+    since = shown deadPathsListedSince
 
 -- | A path rooted for the connection, then its record: 'Nothing' for a
 -- path the daemon does not hold.

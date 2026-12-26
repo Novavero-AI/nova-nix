@@ -1245,6 +1245,19 @@ testStoreAddCLI = withTestShell $ \shell -> do
              in assertEqual "before the path" (adding Gen.DryRun) (parsed ["store", "add", "--dry-run", "dir"])
                   `andThen` assertEqual "after the path" (adding Gen.DryRun) (parsed ["store", "add", "dir", "--dry-run"])
                   `andThen` assertEqual "without it" (adding Gen.MakeChanges) (parsed ["store", "add", "dir"]),
+          runTest "store gc collects, or with --print-roots or --dry-run lists, wherever the flag stands, and the two together are refused" $
+            let parsed = fmap (\opts -> (Cli.optCommand opts, Cli.optStore opts)) . Cli.parseArgs . (["store", "gc"] ++)
+                bothRefused = Left "store gc: options --print-roots and --dry-run cannot be combined"
+             in allFailures
+                  [ assertEqual "no flag" (Right (Cli.CmdStoreGc Cli.GcDelete, Nothing)) (parsed []),
+                    assertEqual "--print-roots" (Right (Cli.CmdStoreGc Cli.GcPrintRoots, Nothing)) (parsed ["--print-roots"]),
+                    assertEqual "--dry-run" (Right (Cli.CmdStoreGc Cli.GcDryRun, Nothing)) (parsed ["--dry-run"]),
+                    assertEqual "--dry-run twice" (Right (Cli.CmdStoreGc Cli.GcDryRun, Nothing)) (parsed ["--dry-run", "--dry-run"]),
+                    assertEqual "before the store" (Right (Cli.CmdStoreGc Cli.GcDryRun, Just "S")) (parsed ["--dry-run", "--store", "S"]),
+                    assertEqual "after the store" (Right (Cli.CmdStoreGc Cli.GcDryRun, Just "S")) (parsed ["--store", "S", "--dry-run"]),
+                    assertEqual "both" bothRefused (parsed ["--print-roots", "--dry-run"]),
+                    assertEqual "both, the other way round" bothRefused (parsed ["--dry-run", "--print-roots"])
+                  ],
           runTestM "store add-fixed adds a file's bytes, or with --recursive its NAR, under each algorithm, at the path a fixed output with that hash has, and prints it under the store's directory" $ do
             results <- for forms $ \(label, flags, source, expected, mode, algo, digest) -> do
               added <- run (["store", "add-fixed", "--store", store] ++ flags ++ [T.unpack algo, source])
@@ -7723,6 +7736,43 @@ testStoreChoiceCLI = withTestShell $ \shell -> do
                          assertEqual "a dead path named" (ExitSuccess, "1 store paths deleted, 0.0 KiB freed\n") (namedCode, namedOut),
                          assertEqual "the dead paths left" (ExitSuccess, "1 store paths deleted, 0.0 KiB freed\n") (collectedCode, collectedOut),
                          assertEqual "valid and on disk afterwards" [(False, False), (False, False), (True, True)] afterwards
+                       ],
+               -- The NAR of a file that holds one byte is 120 bytes.  The tree
+               -- no row bears has no size recorded.
+               runTestM "store gc --dry-run prints the store paths a collection then deletes, alone on stdout, and their number and recorded size on stderr, through a running daemon as from a store opened directly, and deletes nothing" $ do
+                 let dir = root </> "y"
+                     dryStore = StoreDir (dir </> "store")
+                     garbage = StorePath (T.replicate 32 "a") "dry-garbage"
+                     unregistered = StorePath (T.replicate 32 "b") "dry-unregistered"
+                     kept = StorePath (T.replicate 32 "c") "dry-kept"
+                     staged = dir </> "staged"
+                     inDryStore = storePathToFilePath dryStore
+                     expected =
+                       ( ExitSuccess,
+                         unlines ["/nix/store/" <> T.unpack (storePathBasename path) | path <- [garbage, unregistered]],
+                         unlines ["finding garbage collector roots...", "determining live/dead paths...", "2 store paths would be deleted, with a total NAR size of 0.1 KiB (no size recorded for 1)"]
+                       )
+                 bracket (openStore testLogger dryStore) closeStore $ \store -> do
+                   for_ [garbage, kept] $ \path -> BS.writeFile staged "x" >> addToStore store staged path Nothing []
+                   BS.writeFile (inDryStore unregistered) "left"
+                   rootPath store kept
+                 directly <- run "" [] ["store", "gc", "--dry-run", "--store", dir </> "store"]
+                 outcome <- withDaemonProcess exe (environment quiet []) dir "--force-untrusted" $ \address -> do
+                   let store = ["--store", "unix://" <> address]
+                   listed <- run "" [] (["store", "gc", "--dry-run"] ++ store)
+                   standing <- traverse (Dir.doesPathExist . inDryStore) [garbage, unregistered, kept]
+                   collected <- run quiet [] (["store", "gc"] ++ store)
+                   remaining <- traverse (Dir.doesPathExist . inDryStore) [garbage, unregistered, kept]
+                   pure (listed, standing, collected, remaining)
+                 pure $ case outcome of
+                   Left problem -> Fail problem
+                   Right (listed, standing, (collectedCode, collectedOut, _), remaining) ->
+                     allFailures
+                       [ assertEqual "opened directly" expected directly,
+                         assertEqual "through the daemon" expected listed,
+                         assertEqual "on disk after both" [True, True, True] standing,
+                         assertEqual "the collection" (ExitSuccess, "2 store paths deleted, 0.0 KiB freed\n") (collectedCode, collectedOut),
+                         assertEqual "on disk after it" [False, False, True] remaining
                        ],
                -- Upstream prints its summary from a guard around its
                -- collector's call, so a delete a refusal stops ends with it

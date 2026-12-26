@@ -30,6 +30,13 @@
 # the derivation it registered, so its collection must count both, as
 # upstream's does.
 #
+# Two rows list what a collection would delete, with nova-nix's `store gc
+# --dry-run` and upstream's `nix-store --gc --print-dead`: before that last
+# collection, which then deletes and counts what both listed, and once the
+# deletes have left paths that roots keep beside paths nothing keeps.  Both
+# must print the same store paths on stdout and nothing else there; the
+# total nova-nix says on stderr is its own.
+#
 # A delete names the same paths to both, in the order the row gives them:
 # upstream's in full and nova-nix's by base name.  Upstream deletes the
 # paths it is named as a set: in the order of their names, a path named
@@ -263,6 +270,28 @@ collectBoth() {
   fi
 }
 
+# List what a collection of each store would delete, for a row with the
+# label given: both must succeed and print the same paths, one or more.
+listDeadBoth() {
+  checked=$((checked + 1))
+  local label=$1
+  upstream "$nixStore" --gc --print-dead >"$logs/upstream.out" 2>"$logs/upstream.err"
+  local upstreamStatus=$?
+  "$novaBin" store gc --dry-run --store "$novaStore" >"$logs/nova.out" 2>"$logs/nova.err"
+  local novaStatus=$?
+  if [ "$upstreamStatus" -eq 0 ] && [ "$novaStatus" -eq 0 ] && [ -s "$logs/upstream.out" ] &&
+    cmp -s "$logs/upstream.out" "$logs/nova.out"; then
+    printf '  ok    %s\n' "$label"
+  else
+    failures=$((failures + 1))
+    printf '  DIFF  %s\n' "$label"
+    printf '          upstream    (exit %s)\n' "$upstreamStatus"
+    sed 's/^/            /' "$logs/upstream.out" "$logs/upstream.err"
+    printf '          nova-nix    (exit %s)\n' "$novaStatus"
+    sed 's/^/            /' "$logs/nova.out" "$logs/nova.err"
+  fi
+}
+
 # The one line of a command's stdout, or nothing where it printed anything
 # else.
 onlyLine() {
@@ -414,6 +443,7 @@ if upstreamAtLeast 2.33.0; then
   collectBoth "a path that holds 1024 KiB"
   collectBoth "nothing to delete"
   failBoth "exit 1"
+  listDeadBoth "what a collection would delete after a failed build"
   collectBoth "a derivation whose build failed, and the lock file of its output"
   echo
   echo "== the line a delete of named paths ends with =="
@@ -441,6 +471,7 @@ if upstreamAtLeast 2.33.0; then
   deleteBoth "a path that a path not named references" refused parity-delete-held
   keepOutputOf parity-delete-absent "exit 2" ""
   deleteBoth "a path that is not in the store" deleted parity-delete-absent
+  listDeadBoth "what a collection would delete beside paths roots keep"
   echo
 fi
 

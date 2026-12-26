@@ -105,6 +105,7 @@ import Nix.Cli.Args
     RemoveSelection (..),
     ShownDerivations (..),
     StoreAddArgs (..),
+    StoreGcMode (..),
     Target (..),
     TrustFormat (..),
     ValueOutput (..),
@@ -466,7 +467,8 @@ import Nix.SearchPath
   )
 import Nix.Signals (interruptOnTermination)
 import Nix.Store
-  ( GcRoot (..),
+  ( DeadPath (deadPath),
+    GcRoot (..),
     LeaseLost,
     Store (..),
     UpstreamHazard (..),
@@ -475,6 +477,7 @@ import Nix.Store
     closeStore,
     collectGarbage,
     deleteStorePaths,
+    findGarbage,
     findRoots,
     freedSummaryLine,
     gcSummaryLine,
@@ -485,6 +488,7 @@ import Nix.Store
     storeEntryNameText,
     upstreamManagedRefusal,
     useStoreFileMask,
+    wouldDeleteLine,
   )
 import Nix.Store.Access (CheckedFor (..), ConfigFileRead (..), ConfigPlace (..), checkServiceBinary, configFileName, probeStoreWriting, readConfigFileChecked, rootListingGap, sameDirectory, sidText, storeRootListing)
 import Nix.Store.CaseSensitive (processCaseHack)
@@ -739,7 +743,7 @@ runCommand = withUtf8Console $ \console -> do
     CmdStoreAdd (Right addArgs) -> chosenStore >>= \store -> storeAddCommand config opts store addArgs
     CmdStoreAddFixed ingestion algo paths -> chosenStore >>= \store -> storeAddFixedCommand config opts store ingestion algo paths
     CmdStoreDelete paths -> chosenStore >>= \store -> storeDeleteCommand config opts store paths
-    CmdStoreGc printRoots -> chosenStore >>= \store -> storeGcCommand config opts store printRoots
+    CmdStoreGc mode -> chosenStore >>= \store -> storeGcCommand config opts store mode
     CmdStoreOptimise -> chosenStore >>= storeOptimiseCommand config opts
     CmdProfileAdd target attrPath selection priority -> attributePath attrPath >>= \path -> chosenStore >>= \store -> profileAddCommand config opts store openings dataDir target path selection priority
     CmdProfileRemove selection removals -> chosenStore >>= \store -> profileRemoveCommand config opts store selection removals
@@ -2799,29 +2803,42 @@ storeDeleteCommand config opts store rawPaths = do
     noneDeleted = freedSummaryLine 0 0
     daemonPath name = maybe (Left (storeEntryNameText name <> ": not a store path name, and the daemon deletes store paths only")) Right (parseStorePathBaseName (storeEntryNameText name))
 
--- | Collect garbage, or list the roots.  The summary line is upstream's
--- ('gcSummaryLine'), on stdout; the progress lines come from the library on
--- stderr.  Through a daemon the daemon collects and says how many paths it
--- deleted and how many bytes it freed, which the summary line states.
+-- | Collect garbage, or list the roots or what a collection would delete.
+-- The summary line of a collection is upstream's ('gcSummaryLine'), on
+-- stdout; the progress lines come from the library on stderr.  Through a
+-- daemon the daemon collects and says how many paths it deleted and how
+-- many bytes it freed, which the summary line states.
 -- @--print-roots@ lists @LINK -> PATH@ sorted, each once, as
 -- @nix-store --gc --print-roots@ does, and deletes nothing; it runs
 -- under the handle's own lease, as upstream's listing takes no
 -- collector lock, so it does not wait behind a running build.  Through a
 -- daemon the daemon lists them, with a connection that holds a temporary
 -- root in a link's place.
-storeGcCommand :: NixConfig -> CliOpts -> CommandStore -> Bool -> IO ()
-storeGcCommand config opts store printRoots = case store of
-  LocalCommandStore dir
-    | printRoots -> printRootsOf dir
-    | otherwise -> collectIn dir
+-- @--dry-run@ prints each store path a collection would delete, sorted, as
+-- @nix-store --gc --print-dead@ does, under the directory the @deleting@
+-- lines of a collection name it under, and deletes nothing.  Upstream
+-- prints no total, so the line that has it ('wouldDeleteLine') goes to
+-- stderr and stdout holds the paths alone.
+storeGcCommand :: NixConfig -> CliOpts -> CommandStore -> StoreGcMode -> IO ()
+storeGcCommand config opts store mode = case store of
+  LocalCommandStore dir -> case mode of
+    GcPrintRoots -> printRootsOf dir
+    GcDelete -> collectIn dir
+    GcDryRun -> do
+      logger <- cliLogger
+      bracket (openStore logger dir) closeStore (`findGarbage` Set.empty) >>= either failed (printDead logger)
   DaemonCommandStore address dir assigned storeSetting -> do
     logger <- cliLogger
     withDaemonCollector (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) $ \collector ->
-      if printRoots
-        then colFindRoots collector >>= either failed (toStdout . traverse_ BC.putStrLn . daemonRootLines)
-        else colCollectDead collector >>= either failed (toStdout . TIO.putStrLn . daemonFreedLine)
+      case mode of
+        GcPrintRoots -> colFindRoots collector >>= either failed (toStdout . traverse_ BC.putStrLn . daemonRootLines)
+        GcDelete -> colCollectDead collector >>= either failed (toStdout . TIO.putStrLn . daemonFreedLine)
+        GcDryRun -> colFindDead collector >>= either failed (printDead logger)
   where
     failed = failWith . ("store gc: " <>)
+    printDead logger dead = do
+      toStdout (traverse_ (TIO.putStrLn . storePathToText defaultStoreDir . deadPath) dead)
+      logMessage logger (wouldDeleteLine dead)
     printRootsOf storeDir = do
       logger <- cliLogger
       opened <- openStore logger storeDir
