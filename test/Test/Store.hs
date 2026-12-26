@@ -4821,7 +4821,7 @@ testStoreOpsIO = withTestShell $ \shell -> do
         -- An ensure there takes a path whose tree is there as valid, as
         -- the store's queries take it, and would have to register any
         -- other.
-        runTestM "an add, a build, a check or an ensure of a path the tree lacks in a store upstream's database manages is refused before the store is opened" $ do
+        runTestM "an add, a build, a plan of one, a check or an ensure of a path the tree lacks in a store upstream's database manages is refused before the store is opened" $ do
           fresh
           let planted = StoreDir (root </> "nix" </> "store")
               upstreamDb = root </> "nix" </> "var" </> "nix" </> "db" </> "db.sqlite"
@@ -4832,13 +4832,14 @@ testStoreOpsIO = withTestShell $ \shell -> do
           plantedDir <- canonicalStoreDir planted
           BS.writeFile (storePathToFilePath plantedDir held) "held\n"
           refusal <- upstreamManagedRefusal ReplacesUpstreamPaths plantedDir
-          ((nothingAdded, added, built, checked), (heldEnsured, missingEnsured)) <-
+          ((nothingAdded, added, built, planned, checked), (heldEnsured, missingEnsured)) <-
             withLocalStore testLogger (defaultBuildConfig plantedDir) $ \ops ->
               (,)
-                <$> ( (,,,)
+                <$> ( (,,,,)
                         <$> soAddEvalObjects ops noObjects
                         <*> soAddEvalObjects ops (EvalObjects Map.empty (Map.singleton (storePathToText defaultStoreDir (StorePath (T.replicate 32 "t") "tree")) ([], WriteRecursive)) Map.empty)
                         <*> soBuild ops []
+                        <*> soPlanMissing ops []
                         <*> soCheck ops (StorePath (T.replicate 32 "c") "checked.drv") ("out" :| [])
                     )
                 <*> ((,) <$> soEnsurePath ops held <*> soEnsurePath ops (StorePath (T.replicate 32 "m") "missing"))
@@ -4848,6 +4849,7 @@ testStoreOpsIO = withTestShell $ \shell -> do
               assertEqual "nothing to add" (Right ()) nothingAdded
                 `andThen` assertEqual "add" (Left (untracedRefusal reason)) added
                 `andThen` assertEqual "build" (Left (BuildStop reason 1)) built
+                `andThen` assertEqual "plan" (Left (BuildStop reason 1)) planned
                 `andThen` assertEqual "check" (Left (BuildStop reason 1)) checked
                 `andThen` assertEqual "ensure of a path whose tree is there" (Right ()) heldEnsured
                 `andThen` assertEqual "ensure of a path the tree lacks" (Left (BuildStop reason 1)) missingEnsured

@@ -533,6 +533,7 @@ library cli
   exposed-modules:
     Nix.Cli.Args
     Nix.Cli.Console
+    Nix.Cli.Missing
     Nix.Cli.Reference
     Nix.Cli.Upgrade
   hs-source-dirs:   cli

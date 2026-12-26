@@ -174,8 +174,9 @@ data Command
     CmdEval !Target
   | -- | @build@: build the target's derivation, at the attribute path
     -- when one is given, as the command line spells it, and link its
-    -- output as the link says.
-    CmdBuild !Target !(Maybe String) !OutLink
+    -- output as the link says.  With @--dry-run@ it says what it would
+    -- build and download, and does neither.
+    CmdBuild !Target !(Maybe String) !OutLink !Changes
   | -- | @bundle@: build the target's derivation, at the attribute path when
     -- one is given, as the command line spells it, and make a folder of its
     -- output that runs without a store, at the path when one is given.
@@ -708,6 +709,9 @@ data BuildArgs = BuildArgs
     -- | Where @build@ links its output.  Only @build@ takes a flag that
     -- sets it.
     baOutLink :: !OutLink,
+    -- | Whether @build@ builds, or only says what it would.  Only @build@
+    -- takes a flag that sets it.
+    baChanges :: !Changes,
     -- | Where @bundle@ makes its folder.  Only @bundle@ takes a flag that
     -- sets it.
     baBundleFolder :: !(Maybe FilePath),
@@ -738,7 +742,7 @@ data BuildArgs = BuildArgs
 
 -- | Target command arguments before any flag is parsed.
 emptyBuildArgs :: BuildArgs
-emptyBuildArgs = BuildArgs Nothing Nothing defaultOutLink Nothing Nothing DefaultProfile Nothing emptyDevelopArgs DevEnvScript TrustLines TargetDerivation IndentedOnTerminal
+emptyBuildArgs = BuildArgs Nothing Nothing defaultOutLink MakeChanges Nothing Nothing DefaultProfile Nothing emptyDevelopArgs DevEnvScript TrustLines TargetDerivation IndentedOnTerminal
 
 -- | Arguments to the push command.
 data PushArgs = PushArgs
@@ -991,6 +995,8 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
           seconds opts >>= \given -> goTarget kind given targetArgs rest
     goTarget BuildsTarget opts targetArgs ("--check" : rest) =
       goTarget BuildsTarget (opts {optCheck = True}) targetArgs rest
+    goTarget BuildsTarget opts targetArgs ("--dry-run" : rest) =
+      goTarget BuildsTarget opts (targetArgs {baChanges = DryRun}) rest
     goTarget kind opts targetArgs (flag : rest)
       | Just mode <- sandboxFlag flag = goTarget kind (opts {optSandbox = Just mode}) targetArgs rest
     goTarget kind opts targetArgs (flag : rest)
@@ -1084,7 +1090,7 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       Nothing -> goTarget kind opts (targetArgs {baTarget = Just target}) rest
     finishTarget kind opts targetArgs = case (baTarget targetArgs <|> defaultTarget kind, kind) of
       (Nothing, _) -> Left (targetWord kind ++ " requires a PATH, <NAME>, - or --expr EXPR")
-      (Just target, BuildsTarget) -> Right opts {optCommand = CmdBuild target (baAttrPath targetArgs) (baOutLink targetArgs)}
+      (Just target, BuildsTarget) -> Right opts {optCommand = CmdBuild target (baAttrPath targetArgs) (baOutLink targetArgs) (baChanges targetArgs)}
       (Just target, BundlesTarget) -> Right opts {optCommand = CmdBundle target (baAttrPath targetArgs) (baBundleFolder targetArgs)}
       (Just target, InstantiatesTarget) -> Right opts {optCommand = CmdInstantiate target (baAttrPath targetArgs) (baAddRoot targetArgs)}
       (Just target, DevelopsTarget) -> Right opts {optCommand = CmdDevelop target (baAttrPath targetArgs) (baDevelop targetArgs)}

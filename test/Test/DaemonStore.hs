@@ -51,13 +51,13 @@ import Foreign.C.Error (Errno (..), eAGAIN, eNOENT, eSRCH)
 import Foreign.C.Types (CLong (..))
 import GHC.Conc (BlockReason (..), ThreadStatus (..), threadStatus)
 import GHC.IO.Exception (ioe_errno)
-import HttpFixture (Reply (..), httpResponse, withHttpServer)
+import HttpFixture (Reply (..), httpResponse, withBinaryCache, withHttpServer)
 import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), SocketType (Stream), accept, bind, close, connect, defaultProtocol, listen, socket)
 import Network.Socket.ByteString (recv, sendAll)
 import Nix.Builder (BuildStop (..), defaultBuildConfig)
 import Nix.Builder.BuildUser (ProcessPrivilege (..))
 import Nix.Builder.Sandbox (SandboxMode (..))
-import Nix.Builder.Settings (MachineDefaults (..), UserPool (..))
+import Nix.Builder.Settings (MachineDefaults (..), UserPool (..), settingsBuildConfig)
 import Nix.CacheDirectory (cacheInfoFileName, cacheInfoText, directoryUrl)
 import Nix.Config (AssignedSettings (..), DefaultUse (..), NixConfig (..), StringSetValue (..), defaultNixConfig)
 import qualified Nix.Daemon.Client as Client
@@ -106,7 +106,7 @@ import qualified Nix.Profile.Manifest as Manifest
 import Nix.Push (PushCompression (..), PushSummary (..))
 import Nix.Push.Directory (DirectoryPush (..), pushToDirectory)
 import Nix.Push.Source (PushSource (..), PushedPath (..), localPushSource)
-import Nix.Realise (ClosureOutcome (..))
+import Nix.Realise (ClosureOutcome (..), MissingPaths (..))
 import Nix.Refusal (Refusal (..))
 import Nix.Store (GcRoot (..), LeaseLost (..), LockPlacement (..), PathRegistration (..), Store (..), UnusedLinks (..), addToStore, canonicalizeMetadata, closeStore, deleteStorePaths, drvReferences, findRoots, gcLockFilePath, gcRootsDir, isValid, lockPlacement, openDaemonStore, openStore, pathLockFilePath, prepareLockDirectory, queryReferences, registerPath, registrationFor, specificStillAliveMessage, storeEntryName)
 import Nix.Store.CaseSensitive (processCaseHack)
@@ -117,6 +117,7 @@ import Nix.Store.Optimise (fileNames)
 import Nix.Store.Path (StoreDir (..), StoreWriteMode (..), badStorePathText, defaultStoreDir, parseStorePath, storePathBasename, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Refusal (StoreRefusal (..), untracedRefusal)
+import Nix.Substituter (OpeningScope (..))
 import Nix.Trust.Fetch (FixedOutputStore (..), fetchAndScan)
 import Nix.Trust.Scan (scanFetched)
 import qualified NovaCache.Hash as CHash
@@ -131,7 +132,7 @@ import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Daemon (holdValid, refusedBuildReport, socketTestMicros, withSocketDaemon)
 import Test.DaemonClient (Logged (..), Standing (..), barPath, channelTransport, eventLogger, fooPath, missingPath, sampleInfo, serverConfigAt, standing, withNarHash)
-import Test.Harness (TestResult (..), andThen, assertEqual, cannotCheckMessage, evalNixIOIn, forceRemoveIfExists, mkTestBuildDrv, runTest, runTestM, symlinksAvailable, testWithShell, throwawaySecretKey)
+import Test.Harness (TestResult (..), andThen, assertEqual, cannotCheckMessage, evalNixIOIn, forceRemoveIfExists, mkTestBuildDrv, narRequest, runTest, runTestM, servedNar, servedPaths, symlinksAvailable, testWithShell, throwawaySecretKey)
 import Test.Push (cacheListing)
 import qualified Test.QuickCheck as QC
 
@@ -1904,6 +1905,36 @@ servedTests =
                   `andThen` assertEqual "contents" (Right "built\n") (first (\(err :: IOException) -> displayException err) contents)
                   `andThen` assertEqual "the build an activity of the logger, its builder's line the activity's" [LoggedStart building, LoggedActivityLine building "hi", LoggedStop building] activity
                   `andThen` rooted,
+      runTestM "what a build would take is the same asked through the daemon and of the store opened directly, and asking builds and downloads nothing" $
+        case (,) <$> builtRecipe "/bin/sh" <*> pairRecipe "/bin/sh" of
+          Left failure -> pure (Fail failure)
+          Right ((built@(builtDrv, _, _), builtOutput), (pair@(pairDrv, _, _), pairDev)) -> case servedPaths [(builtOutput, [])] of
+            Left failure -> pure (Fail (T.pack failure))
+            Right (publicKey, answer) -> withBinaryCache (\target _ -> answer target) $ \base requests -> do
+              let cached = unsandboxed {ncSubstituters = [base], ncTrustedPublicKeys = [publicKey]}
+                  planned ops =
+                    soAddEvalObjects ops noObjects {eoDerivations = derivationMap [built, pair]}
+                      *> soPlanMissing ops [(builtDrv, Set.singleton "out"), (pairDrv, Set.singleton "dev")]
+                  expected =
+                    MissingPaths
+                      { mpBuild = Set.singleton pairDrv,
+                        mpSubstitute = Set.singleton builtOutput,
+                        mpUnknown = Set.empty,
+                        mpDownloadSize = 0,
+                        mpNarSize = fromIntegral (BS.length (servedNar builtOutput))
+                      }
+              withServedDaemonConfigured cached $ \served -> withScratch "nn-daemon-store-plan" $ \root -> do
+                let direct = StoreDir (root </> "store")
+                Dir.createDirectoryIfMissing True (unStoreDir direct)
+                throughDaemon <- withDaemonStore (servedConfig served) (servedConnector served) planned
+                openedDirectly <- withLocalStore quietLogger (settingsBuildConfig servedDefaults OpeningsPerRun cached direct) planned
+                made <- traverse Dir.doesPathExist [storePathToFilePath dir path | dir <- [servedFileDir served, direct], path <- [builtOutput, pairDev]]
+                asked <- requests
+                pure $
+                  assertEqual "through the daemon" (Right expected) throughDaemon
+                    `andThen` assertEqual "opened directly" (Right expected) openedDirectly
+                    `andThen` assertEqual "an output made" False (or made)
+                    `andThen` assertEqual "requests for a NAR" [] (filter (== narRequest builtOutput) asked),
       -- Where the daemon lets only a client it trusts have its builders run,
       -- a client it does not trust is refused where a build would run one,
       -- and not where the output is already valid.

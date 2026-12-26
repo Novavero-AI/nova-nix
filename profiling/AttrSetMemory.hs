@@ -122,6 +122,7 @@ inSession action = withEvalSession settings (const action)
           soAddSourceTree = \_ _ _ -> pure (Left (untracedRefusal refusal)),
           soAddSource = const (pure (Left (untracedRefusal refusal))),
           soBuild = const (pure (Left (BuildStop refusal 1))),
+          soPlanMissing = const (pure (Left (BuildStop refusal 1))),
           soEnsurePath = const (pure (Left (BuildStop refusal 1))),
           soCheck = \_ _ -> pure (Left (BuildStop refusal 1)),
           soAddOutLinkRoot = \_ _ -> pure (Left refusal),

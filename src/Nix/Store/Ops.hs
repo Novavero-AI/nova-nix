@@ -4,13 +4,13 @@
 -- | The store a command works against, as a record of its operations:
 -- opening it, what it holds, adding what an evaluation wrote, adding a
 -- tree by its content, adding a file system object read for its content
--- address, building, making a path valid, checking, and rooting an
--- out-link, and whether evaluation writes its trees in the store's
--- directory or hands each to the store ('EvalWrites').  A command runs
--- over the record rather than an open t'Nix.Store.Handle.Store', so it
--- runs as well over a store reached some other way
--- ("Nix.Daemon.ClientStore" reaches one through a daemon), and over a
--- fake one in tests, in the pattern of "Nix.Realise"'s
+-- address, building, working out what a build would take, making a path
+-- valid, checking, and rooting an out-link, and whether evaluation writes
+-- its trees in the store's directory or hands each to the store
+-- ('EvalWrites').  A command runs over the record rather than an open
+-- t'Nix.Store.Handle.Store', so it runs as well over a store reached some
+-- other way ("Nix.Daemon.ClientStore" reaches one through a daemon), and
+-- over a fake one in tests, in the pattern of "Nix.Realise"'s
 -- 'Nix.Realise.RealiseEffects'.
 --
 -- 'withLocalStore' gives the operations of the store in a directory,
@@ -67,10 +67,10 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Traversable (for)
-import Nix.Builder (BuildConfig (..), BuildStop (..), OutputRefusal (..), SubstitutionAccess (..), buildRequests, checkStored, ensurePath, realiseWithoutWriting, stopReported)
+import Nix.Builder (BuildConfig (..), BuildStop (..), OutputRefusal (..), SubstitutionAccess (..), buildRequests, checkStored, ensurePath, planMissingPaths, realiseWithoutWriting, stopReported)
 import Nix.Http (catchSync, exceptionMessage)
 import Nix.Logger (Logger)
-import Nix.Realise (ensureFailureMessage, ordinaryFailureStatus)
+import Nix.Realise (MissingPaths, OutputSelection (..), Wanted (..), ensureFailureMessage, ordinaryFailureStatus)
 import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addFileRoot, addLinkRoots, addOutLinkRoot, addSourceTree, canonicalStoreDir, closeStore, closeStoreDB, dbFileName, isValidPath, materializeEvalSources, metaDirName, openStore, openStoreDBReadOnly, queryReferences, queryValidDerivers, readRecordedDerivations, sourceTreePath, storeTablesExist, upstreamManagedRefusal, writeEvalClosure)
 import Nix.Store.Access (checkStateDirectory)
 import Nix.Store.CaseSensitive (probeCaseSensitivity, volumeCaseHack)
@@ -175,6 +175,13 @@ data StoreOps m = StoreOps
     -- | Realise each derivation for the outputs a request names, with the
     -- message and status of a build that stops.
     soBuild :: !([(StorePath, Set Text)] -> m (Either BuildStop ())),
+    -- | What 'soBuild' would build and substitute for these requests, each
+    -- worked out on its own, with nothing built and nothing substituted,
+    -- or the stop of a plan that cannot be made, such as one a cache
+    -- cannot be asked for.  The local store asks the configuration's
+    -- caches ('Nix.Builder.planMissingPaths'), and a store reached through
+    -- a daemon asks the daemon, which asks its own.
+    soPlanMissing :: !([(StorePath, Set Text)] -> m (Either BuildStop MissingPaths)),
     -- | Make a path valid, as upstream's @ensurePath@ does: one the store
     -- holds is, and another is substituted with what it references, or
     -- the stop says why it cannot be, in upstream's words.  The local
@@ -288,9 +295,9 @@ madeAnotherPath made computed = "the store added '" <> storePathToText defaultSt
 -- The store optimises each path it adds as the configuration says
 -- ('bcAutoOptimise').
 --
--- An add, a build, a check or the rooting of an out-link in a store
--- upstream Nix's database may also manage is refused before the store is
--- opened, since opening it would make this store's database there
+-- An add, a build, a plan of one, a check or the rooting of an out-link in
+-- a store upstream Nix's database may also manage is refused before the
+-- store is opened, since opening it would make this store's database there
 -- ("Nix.Store.Upstream"); an add of a file system object there is refused
 -- whatever the store holds, and opening the store first opens nothing
 -- there.  Under 'RefuseSubstitution' a build there opens nothing and
@@ -337,6 +344,8 @@ withLocalStore logger config action = withOpenedOnFirstUse opening closeStore (a
               Just reason -> case bcSubstitution config of
                 SubstituteFromCaches -> pure (Left (BuildStop reason ordinaryFailureStatus))
                 RefuseSubstitution -> realiseWithoutWriting logger config (heldIn (localQueries dir)) reason requests,
+          soPlanMissing = \requests ->
+            building (\store -> first (`BuildStop` ordinaryFailureStatus) <$> planMissingPaths config store [WantedOutputs drvPath (TheseOutputs names) | (drvPath, names) <- requests]),
           soEnsurePath = \path ->
             refusing >>= \case
               Nothing -> useStore >>= \store -> bimap ensureStop (const ()) <$> ensurePath config store path

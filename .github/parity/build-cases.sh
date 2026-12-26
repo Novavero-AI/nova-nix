@@ -15,6 +15,10 @@
 # must take from it, and one whose input the cache lacks, which both must
 # build rather than take the one pushed.
 #
+# The rows of a dry run compare what both say with --dry-run of one
+# derivation to build, of several, and, from 2.33.0, of each output the cache
+# holds: the same lines on stderr, and nothing built, downloaded or linked.
+#
 # nova-nix gets a store of its own, as in drvpath-cases.sh, and upstream
 # builds through its daemon, which takes extra-platforms, substituters and
 # trusted-public-keys from a trusted user alone.  Only the cache's rows name
@@ -95,6 +99,31 @@ builds() {
   fi
 }
 
+# A label, a setting, a name and an expression whose derivations' names
+# start with it, none of whose outputs either has: both must say the same,
+# and all of it on stderr, of what building it would take, and neither may
+# link anything.  nova-nix's store may gain the derivations and the lock
+# files it keeps beside its paths, and nothing else.
+plans() {
+  label=$1
+  local config=$2 name=$3 expr=$4
+  local link=$scratch/dry-result
+  local made
+  checked=$((checked + 1))
+  upstreamPath=$(NIX_CONFIG=$config nix-build --dry-run -o "$link" -E "$expr" 2>"$scratch/upstream.log")
+  upstreamStatus=$?
+  novaPath=$(NIX_CONFIG=$config "$novaBin" build --dry-run -o "$link" --store "$scratch/store" --expr "$expr" 2>"$scratch/nova.log")
+  novaStatus=$?
+  made=$(find "$scratch/store" -maxdepth 1 -name "*-$name*" ! -name '*.drv' ! -name '*.lock')
+  if [ "$upstreamStatus" -eq 0 ] && [ "$novaStatus" -eq 0 ] && [ -z "$upstreamPath$novaPath$made" ] &&
+    [ ! -L "$link" ] && [ -s "$scratch/upstream.log" ] && cmp -s "$scratch/upstream.log" "$scratch/nova.log"; then
+    printf '  ok    %s\n' "$label"
+  else
+    differs
+    rm -f "$link"
+  fi
+}
+
 # A label, a system and a setting under which both must refuse to build,
 # each naming the system and neither saying it builds.
 refuses() {
@@ -152,9 +181,11 @@ heldAsPushed() {
 # their own, so what one row substitutes into upstream's store does not
 # make another row's output valid.  The output's builder writes a UUID the
 # kernel gives it, so an output built again differs from the one pushed.
-# Both must make the output at the path pushed.
+# Both must make the output at the path pushed.  Before they do, and from
+# 2.33.0, which writes sizes as nova-nix does, both must say the same of
+# what it would take.
 fromCache() {
-  label=$1
+  local row=$1
   local closure=$2
   local name="parity-build-$$-$checked"
   # $out, $uuid and ${input} are the builders' and the evaluator's, not the
@@ -163,6 +194,7 @@ fromCache() {
   local expr='let input = derivation { name = "'$name'-input"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo input > $out" ]; }; in derivation { name = "'$name'"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "read -r uuid < /proc/sys/kernel/random/uuid; echo ${input} $uuid > $out" ]; }'
   local pushed=$scratch/pushed-$checked
   local pushedPath input
+  label=$row
   checked=$((checked + 1))
   if ! {
     pushedPath=$(NIX_CONFIG="substituters =" "$novaBin" build --no-out-link --store "$pushed" --expr "$expr" | tail -n1) &&
@@ -175,6 +207,10 @@ fromCache() {
     printf '  DIFF  %s: nova-nix did not push the closure to the cache\n' "$label"
     sed 's/^/            /' "$scratch/setup.log"
     return 1
+  fi
+  if upstreamAtLeast 2.33.0; then
+    plans "$row: a dry run" "$cacheConfig" "$name" "$expr"
+    label=$row
   fi
   upstreamPath=$(NIX_CONFIG=$cacheConfig nix-build --no-out-link -E "$expr" 2>"$scratch/upstream.log")
   upstreamStatus=$?
@@ -207,6 +243,20 @@ builds "the default's, which extra-extra-platforms adds to" i686-linux "extra-ex
 # libcpuid gives every processor a runner has x86-64-v2.
 builds "an x86-64 level libcpuid gives the processor" x86_64-v2-linux ""
 refuses "an x86-64 level, which a value replaces" x86_64-v2-linux "extra-platforms = parity-none"
+echo
+
+echo "== what a dry run says a build would take =="
+dryName=parity-dry-$$
+dryAttrs='system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "exit 1" ];'
+plans "one derivation to build" "substituters =" "$dryName-one" 'derivation { name = "'$dryName'-one"; '"$dryAttrs"' }'
+# ${name} is the evaluator's, not the shell's.
+# shellcheck disable=SC2016
+plans "several to build, each after those it depends on" "substituters =" "$dryName-many" 'let
+  recipe = name: inputs: derivation { name = "'$dryName'-many-${name}"; inherit inputs; '"$dryAttrs"' };
+  low = recipe "low" [ ];
+  middle = recipe "middle" [ low ];
+  other = recipe "other" [ ];
+in recipe "top" [ other middle low ]'
 echo
 
 if upstreamAtLeast 2.30.0; then

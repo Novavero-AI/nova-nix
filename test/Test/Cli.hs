@@ -16,6 +16,7 @@ module Test.Cli
     testImportFromDerivationCLI,
     testEnsurePathCLI,
     testCheckCLI,
+    testBuildDryRunCLI,
     testDevelopTemporaryDirectoryCLI,
     testDevelopCLI,
     testPrintDevEnvCleanupCLI,
@@ -84,6 +85,7 @@ import qualified Nix.Builder.Cores as Cores
 import Nix.CacheDirectory (directoryUrl)
 import qualified Nix.Cli.Args as Cli
 import Nix.Cli.Console (CodePage (..), OutputTarget (..), codePageToRestore, utf8CodePage)
+import Nix.Cli.Missing (missingLines)
 import qualified Nix.Cli.Reference as Ref
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
@@ -105,6 +107,7 @@ import Nix.Json (Json (..), parseJson)
 import Nix.Key (ed25519SeedBytes)
 import Nix.Parser (ParseWarning (..), renderParseWarning)
 import qualified Nix.Profile.Generation as Gen
+import Nix.Realise (MissingPaths (..))
 import Nix.Store (Store (..), addToStore, canonicalStoreDir, canonicalizeMetadata, closeStore, gcRootsDir, isValid, openStore, pathLockFilePath, prepareLockDirectory)
 import Nix.Store.Access (ConfigPlace (..))
 import Nix.Store.DB (queryAllValidPaths)
@@ -114,6 +117,7 @@ import Nix.Store.Metadata (executablePermissions, readOnlyPermissions)
 import Nix.Store.Optimise (fileNames)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePathBaseName, storePathBasename, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
+import Nix.Store.Size (renderSize)
 import qualified NovaCache.NAR as NAR
 import qualified NovaCache.Signing as Signing
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, getTemporaryDirectory)
@@ -129,7 +133,7 @@ import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (startWaitMicros, waitUntil, waitUntilWithin)
 import Test.DaemonStore (plantPath, rootPath, withRefusingDaemon)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, exitedReason, fetchedStorePath, fileUrlAt, fileUrlOf, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe, urlPathOf, whileUnreadable, withDerivationFixtures, withTestShell)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, exitedReason, fetchedStorePath, fileUrlAt, fileUrlOf, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, servedNar, servedPaths, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe, urlPathOf, whileUnreadable, withDerivationFixtures, withTestShell)
 import qualified Test.QuickCheck as QC
 import Test.SearchPath (hostEntries)
 import Text.Read (readMaybe)
@@ -2261,6 +2265,188 @@ testEnsurePathCLI = do
           ]
     )
 
+-- | @build --dry-run@: that the flag is @build@'s alone, the lines a plan
+-- is printed in, and through the real CLI against a cache that holds one
+-- input, that it prints them on stderr alone, writes the derivations to
+-- the store, and makes no output, no link and no download, that it asks
+-- about each output on its own, that it names a path there is no way to
+-- make, and that it says nothing of an output that is valid.
+testBuildDryRunCLI :: IO [Bool]
+testBuildDryRunCLI = do
+  putStrLn "cli/build-dry-run"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-cli-build-dry-run"
+  ambient <- isolatedStoreEnvironment root
+  let isolatedEnv =
+        ("XDG_CONFIG_HOME", root </> "config")
+          : filter (\(key, _) -> key `notElem` ["NIX_CONFIG_HOME", "XDG_CONFIG_HOME"]) ambient
+      runCLI args =
+        Proc.readCreateProcessWithExitCode
+          ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--"] ++ args)) {Proc.env = Just isolatedEnv})
+          ""
+      fetchedBytes = "held by a cache\n" :: BS.ByteString
+      fetchedNar = NAR.serialise (NAR.NarRegular False fetchedBytes)
+      fetchedHash = "outputHashMode = \"flat\"; outputHashAlgo = \"sha256\"; outputHash = \"" <> Hash.bytesToHexText (sha256Digest fetchedBytes) <> "\"; "
+      failing name extra = "derivation { name = \"" <> name <> "\"; system = builtins.currentSystem; builder = \"/bin/sh\"; args = [ \"-c\" \"exit 1\" ]; " <> extra <> "}"
+      expression =
+        T.unpack
+          ( "let fetched = "
+              <> failing "dry-fetched" fetchedHash
+              <> "; input = "
+              <> failing "dry-input" ""
+              <> "; in "
+              <> failing "dry-top" "inherit fetched input; "
+          )
+      storeDir = root </> "store"
+      linkDir = root </> "links"
+      -- What the store holds of these derivations, but for the lock files
+      -- it keeps beside its paths on some systems.
+      heldNames entries = sort [name | name <- map (afterHash . T.pack) entries, "dry-" `T.isPrefixOf` name, not (".lock" `T.isSuffixOf` name)]
+      -- What follows the hash in a store path's name.
+      afterHash = T.drop 1 . T.dropWhile (/= '-')
+      unhashed line = maybe line (("  " <>) . afterHash) (T.stripPrefix "  /nix/store/" line)
+      -- The lines of stderr, each store path in them by its name.
+      reported err = map unhashed (T.lines (T.filter (/= '\r') (T.pack err)))
+      fetchedLine nar = "this path will be fetched (0.0 KiB download, " <> renderSize (toInteger (BS.length nar)) <> " unpacked):"
+      inFreshRoot = bracket_ (forceRemoveIfExists root >> createDirectoryIfMissing True linkDir) (forceRemoveIfExists root)
+      dryRun base key expr flags =
+        runCLI (["build", "--dry-run", "--expr", expr, "--store", storeDir, "--out-link", linkDir </> "result", "--substituter", T.unpack base, "--trusted-key", T.unpack key] ++ flags)
+      -- A check given the address of a cache that holds these paths and the
+      -- key that signs them.
+      againstPaths entries check = case servedPaths entries of
+        Left failure -> pure (Fail (T.pack failure))
+        Right (key, answer) -> withBinaryCache (\target _ -> answer target) (\base _ -> check base key)
+      parsed = fmap Cli.optCommand . Cli.parseArgs
+      buildOf = Cli.CmdBuild (Cli.TargetExpr "1") Nothing (Cli.OutLinkAt "result")
+      nothingMissing = MissingPaths {mpBuild = Set.empty, mpSubstitute = Set.empty, mpUnknown = Set.empty, mpDownloadSize = 0, mpNarSize = 0}
+      early = StorePath (T.replicate 32 "0")
+      late = StorePath (T.replicate 32 "1")
+  fetchedOut <- either (fail . show) pure (makeFixedOutputPath "dry-fetched" "sha256" FlatIngestion (sha256Digest fetchedBytes))
+  (trustedKey, fetchedNarInfo) <- either fail pure (signedTestNarInfo fetchedOut [] "nar/fetched.nar" fetchedNar)
+  let route target _
+        | target == "/" <> TE.encodeUtf8 (spHash fetchedOut) <> ".narinfo" = Send (httpResponse "200 OK" (TE.encodeUtf8 fetchedNarInfo))
+        | target == "/nar/fetched.nar" = Send (httpResponse "200 OK" fetchedNar)
+        | otherwise = Send (httpResponse "404 Not Found" "missing")
+  sequence
+    [ runTest "--dry-run is a flag of build, before its target or after it, and not of bundle" $
+        assertEqual "without it" (Right (buildOf Gen.MakeChanges)) (parsed ["build", "--expr", "1"])
+          `andThen` assertEqual "before the target" (Right (buildOf Gen.DryRun)) (parsed ["build", "--dry-run", "--expr", "1"])
+          `andThen` assertEqual "after the target" (Right (buildOf Gen.DryRun)) (parsed ["build", "--expr", "1", "--dry-run"])
+          `andThen` assertEqual "bundle" (Left "unknown bundle flag: --dry-run") (parsed ["bundle", "--expr", "1", "--dry-run"]),
+      runTest "one derivation to build and one path to download are each said in the singular" $
+        assertEqual
+          "lines"
+          ( Right
+              [ "this derivation will be built:",
+                "  /nix/store/00000000000000000000000000000000-made.drv",
+                "this path will be fetched (1.5 KiB download, 3.0 MiB unpacked):",
+                "  /nix/store/11111111111111111111111111111111-taken"
+              ]
+          )
+          (missingLines Map.empty nothingMissing {mpBuild = Set.singleton (early "made.drv"), mpSubstitute = Set.singleton (late "taken"), mpDownloadSize = 1536, mpNarSize = 3 * 1024 * 1024}),
+      runTest "several are counted, a derivation after the one it references, downloads by name, and paths nothing makes by path" $
+        assertEqual
+          "lines"
+          ( Right
+              [ "these 2 derivations will be built:",
+                "  /nix/store/11111111111111111111111111111111-input.drv",
+                "  /nix/store/00000000000000000000000000000000-top.drv",
+                "these 2 paths will be fetched (0.0 KiB download, 0.0 KiB unpacked):",
+                "  /nix/store/11111111111111111111111111111111-alpha",
+                "  /nix/store/00000000000000000000000000000000-beta",
+                "don't know how to build these paths:",
+                "  /nix/store/00000000000000000000000000000000-unknown-b",
+                "  /nix/store/11111111111111111111111111111111-unknown-a"
+              ]
+          )
+          ( missingLines
+              (Map.singleton (early "top.drv") (Set.singleton (late "input.drv")))
+              nothingMissing
+                { mpBuild = Set.fromList [early "top.drv", late "input.drv"],
+                  mpSubstitute = Set.fromList [early "beta", late "alpha"],
+                  mpUnknown = Set.fromList [late "unknown-a", early "unknown-b"]
+                }
+          ),
+      runTest "a build with nothing to do has no line" $
+        assertEqual "lines" (Right []) (missingLines Map.empty nothingMissing),
+      runTestM "every derivation to build is listed once, after each of the others it references" $ do
+        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll genBuildReferences (listedAfterReferences nothingMissing))
+        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "build --dry-run says what it would build and download on stderr alone, with --check too, writes the derivations, and makes no output, no link and no download" . inFreshRoot $
+        withBinaryCache route $ \base requests -> do
+          planned@(code, out, err) <- dryRun base trustedKey expression []
+          checked <- dryRun base trustedKey expression ["--check"]
+          held <- Dir.listDirectory storeDir
+          links <- Dir.listDirectory linkDir
+          asked <- requests
+          pure $
+            assertEqual "status and stdout" (ExitSuccess, "") (code, out)
+              `andThen` assertEqual
+                "stderr"
+                [ "these 2 derivations will be built:",
+                  "  dry-input.drv",
+                  "  dry-top.drv",
+                  fetchedLine fetchedNar,
+                  "  dry-fetched"
+                ]
+                (reported err)
+              `andThen` assertEqual "with --check" planned checked
+              `andThen` assertEqual "in the store" ["dry-fetched.drv", "dry-input.drv", "dry-top.drv"] (heldNames held)
+              `andThen` assertEqual "links" [] links
+              `andThen` assertEqual "requests for anything but a narinfo" [] (filter (not . (".narinfo" `BS.isSuffixOf`)) asked),
+      runTestM "build --dry-run of two outputs of one derivation, of which a cache holds one, downloads that one and builds the derivation for the other" . inFreshRoot $ do
+        let pair = failing "dry-pair" "outputs = [ \"out\" \"dev\" ]; "
+        (_, printed, evalErr) <- runCLI ["eval", "--store", storeDir, "--raw", "--expr", T.unpack ("(" <> pair <> ").outPath")]
+        case parseStorePathBaseName (T.takeWhileEnd (`notElem` ['/', '\\']) (T.pack printed)) of
+          Nothing -> pure (Fail ("no store path: " <> T.pack (printed <> evalErr)))
+          Just pairOut -> againstPaths [(pairOut, [])] $ \base key -> do
+            (code, out, err) <- dryRun base key (T.unpack ("let pair = " <> pair <> "; in [ pair pair.dev ]")) []
+            pure $
+              assertEqual "status and stdout" (ExitSuccess, "") (code, out)
+                `andThen` assertEqual "stderr" ["this derivation will be built:", "  dry-pair.drv", fetchedLine (servedNar pairOut), "  dry-pair"] (reported err),
+      runTestM "build --dry-run names a path there is no way to make, and exits 0" . inFreshRoot $
+        againstPaths [(fetchedOut, [early "dry-lacking"])] $ \base key -> do
+          (code, out, err) <- dryRun base key (T.unpack (failing "dry-fetched" fetchedHash)) []
+          pure $
+            assertEqual "status and stdout" (ExitSuccess, "") (code, out)
+              `andThen` assertEqual "stderr" [fetchedLine (servedNar fetchedOut), "  dry-fetched", "don't know how to build these paths:", "  dry-lacking"] (reported err),
+      runTestM "build --dry-run of an output that is valid already prints nothing" . inFreshRoot $ do
+        let staged = root </> "staged"
+        BS.writeFile staged fetchedBytes
+        bracket (openStore testLogger (StoreDir storeDir)) closeStore $ \store -> addToStore store staged fetchedOut Nothing []
+        againstPaths [(fetchedOut, [])] $ \base key ->
+          assertEqual "status, stdout and stderr" (ExitSuccess, "", "") <$> dryRun base key (T.unpack (failing "dry-fetched" fetchedHash)) []
+    ]
+
+-- | Derivations to build, each with the references it has: some of those
+-- made before it, whatever the order of their paths, and one that is not
+-- to be built.
+genBuildReferences :: QC.Gen (Map.Map StorePath (Set.Set StorePath))
+genBuildReferences = do
+  shuffled <- QC.shuffle "0123456789"
+  count <- QC.choose (1, length shuffled)
+  let built = [StorePath (T.replicate 32 (T.singleton digit)) "generated.drv" | digit <- take count shuffled]
+      outside = StorePath (T.replicate 32 "z") "outside.drv"
+      referencing (position, path) = (,) path . Set.fromList . (outside :) <$> QC.sublistOf (take position built)
+  Map.fromList <$> traverse referencing (zip [0 ..] built)
+
+-- | Whether the lines for these derivations to build hold each once, after
+-- those it references that are listed too.
+listedAfterReferences :: MissingPaths -> Map.Map StorePath (Set.Set StorePath) -> QC.Property
+listedAfterReferences nothingMissing references = case missingLines references nothingMissing {mpBuild = Map.keysSet references} of
+  Left failure -> QC.counterexample (T.unpack failure) False
+  Right report ->
+    let listed = drop 1 report
+        lineOf path = "  " <> storePathToText defaultStoreDir path
+        position = Map.fromList (zip listed [0 :: Int ..])
+        follows path reference = case (Map.lookup (lineOf reference) position, Map.lookup (lineOf path) position) of
+          (Just earlier, Just later) -> earlier < later
+          _ -> True
+     in QC.conjoin
+          [ QC.counterexample "each once" (sort listed QC.=== sort (map lineOf (Map.keys references))),
+            QC.counterexample "references first" (and [follows path reference | (path, named) <- Map.toList references, reference <- Set.toList named])
+          ]
+
 -- | @build --check@ and @keep-failed@ through the real CLI, which the
 -- tests of the build itself cannot show: that the flags and the setting
 -- reach the build, that a check which passes prints the path a build
@@ -3220,7 +3406,7 @@ testTargetArgsCLI = withTestShell $ \shell -> do
         other -> Fail (T.pack (show other))
       outcome (code, out, err) = "exit " <> T.pack (show code) <> "; stdout=" <> T.pack out <> "; stderr=" <> T.pack err
       prints expected run = if printed run == Just expected then Pass else Fail (outcome run)
-      missingLines name =
+      missingArgumentLines name =
         [ "error: cannot evaluate a function that has an argument without a value ('" <> name <> "')",
           "       Nix attempted to evaluate a function as a top level expression; in",
           "       this case it must have its arguments supplied either by default",
@@ -3398,7 +3584,7 @@ testTargetArgsCLI = withTestShell $ \shell -> do
               runTest "eval calls a function with --argstr's string" $
                 prints "\"hi!\"" stringArg,
               runTest "a function missing an argument fails with upstream's message" $
-                assertEqual "missing" (ExitFailure 1, missingLines "x") (errorLines missing),
+                assertEqual "missing" (ExitFailure 1, missingArgumentLines "x") (errorLines missing),
               runTest "an --arg the function does not take is neither passed nor evaluated" $
                 prints "1" unused,
               runTest "eval reads a directory's default.nix" $
@@ -3693,7 +3879,7 @@ testOutLinkCLI = withTestShell $ \shell -> do
       outcome (code, out, err) = "exit " <> T.pack (show code) <> "; stdout=" <> T.pack out <> "; stderr=" <> T.pack err
       linkTarget path = either (\(_ :: IOException) -> Nothing) Just <$> try (Dir.getSymbolicLinkTarget path)
       parsed = fmap Cli.optCommand . Cli.parseArgs
-      buildOf = Cli.CmdBuild (Cli.TargetExpr "1") Nothing
+      buildOf outLink = Cli.CmdBuild (Cli.TargetExpr "1") Nothing outLink Gen.MakeChanges
   parses <-
     sequence
       [ runTest "build links ./result unless --out-link names another path, or --no-out-link or --no-link none" $
@@ -3879,7 +4065,7 @@ testInstantiateCLI = do
         runTest "eval and instantiate given no target read nix-instantiate's default, build and trust nix-build's, and the rest still ask for one" $
           assertEqual "eval" (Right (Cli.CmdEval (Cli.TargetFile "./default.nix"))) (parsed ["eval"])
             `andThen` assertEqual "eval with a flag" (Right (Cli.CmdEval (Cli.TargetFile "./default.nix"))) (parsed ["eval", "--strict"])
-            `andThen` assertEqual "build" (Right (Cli.CmdBuild (Cli.TargetFile ".") (Just "hello") (Cli.OutLinkAt "result"))) (parsed ["build", "-A", "hello"])
+            `andThen` assertEqual "build" (Right (Cli.CmdBuild (Cli.TargetFile ".") (Just "hello") (Cli.OutLinkAt "result") Gen.MakeChanges)) (parsed ["build", "-A", "hello"])
             `andThen` assertEqual "trust" (Right (Cli.CmdTrust (Cli.TargetFile ".") Nothing Cli.TrustLines Cli.IndentedOnTerminal)) (parsed ["trust"])
             `andThen` assertEqual "no command" (Right Cli.CmdUsage) (parsed [])
             `andThen` assertEqual "develop" (Left "develop requires a PATH, <NAME>, - or --expr EXPR") (parsed ["develop"])
@@ -3891,7 +4077,7 @@ testInstantiateCLI = do
           let targetOf = \case
                 Cli.CmdEval target -> Just target
                 Cli.CmdInstantiate target _ _ -> Just target
-                Cli.CmdBuild target _ _ -> Just target
+                Cli.CmdBuild target _ _ _ -> Just target
                 Cli.CmdBundle target _ _ -> Just target
                 Cli.CmdDevelop target _ _ -> Just target
                 Cli.CmdPrintDevEnv target _ _ _ -> Just target
