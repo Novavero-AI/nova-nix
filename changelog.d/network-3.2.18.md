@@ -1,1 +1,0 @@
-- **nova-nix needs network 3.2.18 or later.** It is the first release in which an interrupt that arrives as a socket call begins ends that call on Windows. Before it nova-nix held the interrupt back until the call could be ended.

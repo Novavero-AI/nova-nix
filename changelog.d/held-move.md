@@ -1,1 +1,0 @@
-- **A file that another process holds open is said to be, where a build also closed it to nova-nix.** On Windows Server 2022, clearing such a file failed with "Access is denied" after the wait for that process, which hid what to do about it. Windows Server 2025 ends that wait itself, and the file is moved aside.
