@@ -152,7 +152,7 @@ pureTests =
     runTestM "an install's dry run says each change in the order the install makes it: the system configuration, the stop of the service, the build accounts, and the registration" $
       withNoHandover $ \none ->
         let stopped = ["stopping the service nova-nix"]
-            registering devicesVerb verb = [devicesVerb <> " the service nova-nix-devices to run \"C:\\Program Files\\nova-nix\\nova-nix.exe\" daemon grant-devices as LocalSystem", verb <> " the service nova-nix to run \"C:\\Program Files\\nova-nix\\nova-nix.exe\" daemon --store C:\\nix\\store as NT SERVICE\\nova-nix", "registering the Event Log source nova-nix"]
+            registering devicesVerb verb = [devicesVerb <> " the service nova-nix-devices to run \"C:\\Program Files\\nova-nix\\nova-nix.exe\" daemon grant-devices as LocalSystem", "registering the Event Log source nova-nix", verb <> " the service nova-nix to run \"C:\\Program Files\\nova-nix\\nova-nix.exe\" daemon --store C:\\nix\\store as NT SERVICE\\nova-nix"]
             accounts = ["making the group nixbld", "granting the service's account the privileges SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege, SeCreateSymbolicLinkPrivilege"]
             installPlanFor registered state steps = InstallPlan "C:\\Program Files\\nova-nix\\nova-nix.exe" "C:\\nix\\store" registered state none [] steps registered
             somePlan = Plan Map.empty [MakeConfigFolder "C:\\ProgramData\\nix"] [MakeGroup OrdinaryPool, GrantServicePrivileges allServicePrivileges]

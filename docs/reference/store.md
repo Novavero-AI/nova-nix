@@ -29,7 +29,8 @@ The files of a store path can name a store directory:
 
 A `nova-nix` command opens the store itself where its process can write it.
 Otherwise it goes through a daemon, nova-nix's or upstream's, when one is
-there. `--store` chooses, and `nova-nix --help` says how.
+there. On Windows it starts nova-nix's service where the service is stopped.
+`--store` chooses, and `nova-nix --help` says how.
 
 `nova-nix daemon` serves the store to other users' clients in upstream Nix's
 protocol, over a Unix socket as `nix daemon` does, or on Windows over the named
@@ -67,10 +68,10 @@ such as one under Program Files:
 nova-nix daemon install
 ```
 
-The service `nova-nix` starts at boot and runs as `NT SERVICE\nova-nix`; start
-it now with `Start-Service nova-nix`. The install gives that account the store,
-so other users read it and add to it through the daemon's pipe and cannot write
-it themselves.
+The service `nova-nix` starts at boot, and when a command needs it, and runs as
+`NT SERVICE\nova-nix`; start it now with `Start-Service nova-nix`. The install
+gives that account the store, so other users read it and add to it through the
+daemon's pipe and cannot write it themselves.
 
 The install hands over the directory that holds the store directory, `C:\nix`
 for the default store, and everything in it. It makes whichever of that

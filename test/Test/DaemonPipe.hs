@@ -108,6 +108,7 @@ testDaemonPipe = do
         let named = either (const Nothing) (Just . Pipe.pipePathText) . Pipe.pipePath
             longest = "\\\\.\\pipe\\" <> BS8.replicate (maxPipePathUnits - BS.length "\\\\.\\pipe\\") 'x'
          in assertEqual "plain" (Just "\\\\.\\pipe\\nova-nix-daemon") (named "\\\\.\\pipe\\nova-nix-daemon")
+              `andThen` assertEqual "the one a daemon listens on" (Just "\\\\.\\pipe\\nova-nix-daemon") (named Pipe.defaultPipePath)
               `andThen` assertEqual "upper case" (Just "\\\\.\\PIPE\\x") (named "\\\\.\\PIPE\\x")
               `andThen` assertEqual "the longest" (Just (TE.decodeUtf8Lenient longest)) (named longest)
               `andThen` assertEqual "one too long" Nothing (named (longest <> "x"))
@@ -291,7 +292,7 @@ pipeTests user name =
             Left reason -> pure (Fail reason)
             Right path ->
               Pipe.connectPipe path >>= \connected -> case connected of
-                Left reason -> pure (assertEqual "refused by CreateFileW" True ("CreateFileW: " `T.isPrefixOf` reason))
+                Left (Pipe.ConnectFailure missing reason) -> pure (assertEqual "refused by CreateFileW" (Pipe.MissingAtOnce, True) (missing, "CreateFileW: " `T.isPrefixOf` reason))
                 Right conn -> Fail "a client connected to a pipe no daemon has" <$ Pipe.closeConnection conn,
       runTestM "a client trusts the pipe of a daemon run by its own account, which the daemon owns as Administrators where its token holds the group enabled and as its account otherwise" $ do
         held <- administratorsEnabled
@@ -312,7 +313,7 @@ pipeTests user name =
             | otherwise -> pure (Fail ("making the pipe failed with Win32 error " <> T.pack (show code)))
           Right pipe ->
             ( Pipe.connectPipe path >>= \connected -> case connected of
-                Left reason -> pure (assertEqual "refusal" (notTrusted path <> "it belongs to " <> otherUser <> ", not to you, SYSTEM, Administrators or the nova-nix service") reason)
+                Left (Pipe.ConnectFailure _ reason) -> pure (assertEqual "refusal" (notTrusted path <> "it belongs to " <> otherUser <> ", not to you, SYSTEM, Administrators or the nova-nix service") reason)
                 Right conn -> Fail "a client connected to a pipe another user owns" <$ Pipe.closeConnection conn
             )
               `finally` closeHandle pipe,
@@ -330,7 +331,7 @@ pipeTests user name =
             Left code -> pure (Fail ("making the pipe failed with Win32 error " <> T.pack (show code)))
             Right pipe ->
               ( Pipe.connectPipe path >>= \connected -> case connected of
-                  Left reason -> pure (assertEqual "refusal" (notTrusted path <> "it was made by a process below Medium integrity (level 0x1000)") reason)
+                  Left (Pipe.ConnectFailure _ reason) -> pure (assertEqual "refusal" (notTrusted path <> "it was made by a process below Medium integrity (level 0x1000)") reason)
                   Right conn -> Fail "a client connected to a pipe a process at Low integrity made" <$ Pipe.closeConnection conn
               )
                 `finally` closeHandle pipe,
@@ -424,7 +425,7 @@ pipeTests user name =
                 Left refusal -> pure (Fail (Listen.listenFailureText refusal))
                 Right listener -> do
                   ( Pipe.connectPipe path >>= \first -> case first of
-                      Left reason -> pure (Fail ("the first client was refused: " <> reason))
+                      Left (Pipe.ConnectFailure _ reason) -> pure (Fail ("the first client was refused: " <> reason))
                       Right taken -> do
                         started <- getMonotonicTime
                         second <- timeout socketTestMicros (Pipe.connectPipe path)
@@ -433,8 +434,8 @@ pipeTests user name =
                         pure $ case second of
                           Nothing -> Fail "the second client waited without end"
                           Just (Right _) -> Fail "a second client connected to a busy pipe"
-                          Just (Left reason) ->
-                            assertEqual "the pipe is busy" True ("CreateFileW: " `T.isPrefixOf` reason)
+                          Just (Left (Pipe.ConnectFailure missing reason)) ->
+                            assertEqual "the pipe is busy" (Pipe.NotMissing, True) (missing, "CreateFileW: " `T.isPrefixOf` reason)
                               `andThen` assertEqual "it waited the pipe's default wait" True (waited >= busyWaitSeconds)
                     )
                     `finally` Listen.closeListener listener,
@@ -581,7 +582,7 @@ withClient address steps = case Pipe.pipePath address of
   Left reason -> pure (Left (Client.ConnectionLost reason))
   Right path ->
     Pipe.connectPipe path >>= \connected -> case connected of
-      Left reason -> pure (Left (Client.ConnectionLost reason))
+      Left (Pipe.ConnectFailure _ reason) -> pure (Left (Client.ConnectionLost reason))
       Right conn -> Client.runClient defaultStoreDir Client.offeredVersion (Pipe.connectionTransport conn) (\_ -> pure ()) steps `finally` Pipe.closeConnection conn
 
 -- ---------------------------------------------------------------------------

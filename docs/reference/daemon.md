@@ -99,12 +99,29 @@ after a collection.
 | Command | `"PATH\nova-nix.exe" daemon --store DIR`. Neither path may hold a percent sign, which Windows would expand there |
 | Account | `NT SERVICE\nova-nix`, a virtual account. It has no password, and no one can log on as it |
 | Privileges | those in [The service's privileges](../architecture/windows.md#the-services-privileges) |
-| Start | automatic, after the other automatic services |
+| Start | automatic, after the other automatic services, and, while it is stopped, when a client opens the pipe `\\.\pipe\nova-nix-daemon` |
 | Restart | 5 seconds after a first failure, 30 after a second and 60 after each later one, whether it crashed or stopped with an error. A day without a failure starts the count again |
 | Event log | the Application log, under the source `nova-nix`, each message as event 1 |
 
 It registers `nova-nix-devices` beside it ([The devices a container
 opens](windows-sandbox.md#the-devices-a-container-opens)).
+
+A command of any user that goes through the service starts it where it is
+stopped. Where the start fails, the command says so after 30 seconds. An
+administrator then starts the service with `Start-Service nova-nix`, once what
+the event log names is put right.
+
+To keep the service stopped, disable it first, as an administrator:
+
+```powershell
+Set-Service nova-nix -StartupType Disabled
+Stop-Service nova-nix
+```
+
+To use it again, run `nova-nix daemon install` with the `--store` it was
+installed with. Setting the start type back is not enough after a restart: Windows
+disables the filters that keep the build accounts off the network where it starts
+with the service disabled.
 
 ### When the service stops or does not start
 

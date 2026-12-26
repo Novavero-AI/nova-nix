@@ -254,10 +254,15 @@ unsigned long nn_pipe_client(void *pipe, unsigned long *process,
 /* Open a client's end of the pipe at name, asking for the access given,
  * and letting the daemon identify the client but not act as it.  While
  * every instance is busy it waits for one, for as long as the daemon's
- * instances say and up to a fixed number of times, and gives
- * ERROR_PIPE_BUSY if none frees. */
+ * instances say, and again where another client took it, going back to wait
+ * for about a minute, and gives ERROR_PIPE_BUSY if none frees.  Windows says busy as well
+ * of a pipe that is not there while it starts the service that makes it, and
+ * a wait for that pipe ends after 30 seconds.  *waited is 1 where it was a
+ * wait that failed, so that ERROR_FILE_NOT_FOUND with 0 says that Windows
+ * starts nothing that makes the pipe, and with 1 that what was to make it has
+ * not. */
 unsigned long nn_pipe_open(const wchar_t *name, unsigned long access,
-                           void **pipe, const char **failed);
+                           void **pipe, int *waited, const char **failed);
 
 /* The SID of the account that owns the pipe the handle is open to, in the
  * string form ConvertSidToStringSidW writes, written to *sid for the

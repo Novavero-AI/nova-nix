@@ -13,7 +13,8 @@
 -- When the service fails, Windows plans to start it again, up to a minute later,
 -- and does so at that time even where the service was started and stopped since.
 -- So the service is disabled before it is stopped ('disableService'), and
--- Windows then refuses it that start and does not try it again.  An install
+-- Windows then refuses it that start and does not try it again.  Nor does it
+-- start a disabled service for a client that opens the pipe.  An install
 -- registers it as one that starts automatically, and a command that fails or is
 -- interrupted gives it back the start type it had.  It stays disabled after an
 -- uninstall that stopped once it may have begun to hand the store back, since
@@ -136,7 +137,8 @@
 -- and @nova-nix daemon uninstall --store@ hands it back.
 --
 -- Last, the service is registered under 'serviceName': a service with a
--- process of its own that starts at boot, runs
+-- process of its own that starts at boot, and when a client opens the daemon's
+-- pipe while the service is stopped, runs
 -- @nova-nix daemon --store DIR@ as the virtual account, has its SID in its
 -- token, and is started again when it fails.  Its token keeps
 -- SeChangeNotifyPrivilege and the three privileges its account was granted,
@@ -147,7 +149,7 @@
 -- hand the whole store back and forth, and it sets the build accounts'
 -- passwords again; it refuses a service installed for another store, which
 -- an uninstall hands back.
--- The Event Log source the service writes under is registered with a
+-- The Event Log source the service writes under is registered before it, with a
 -- message file that gives each message as it is written, so that the
 -- event viewer shows it with no note that the source has no description.
 -- Before the service, the service that gives a build's container its devices
@@ -155,10 +157,11 @@
 -- with a process of its own that starts only when it is asked to, runs
 -- @nova-nix daemon grant-devices@ as SYSTEM, has SeChangeNotifyPrivilege in
 -- its token and no other privilege, and lets the service start it and read its
--- status and no more ('devicesAccessList').  The two registrations and the
--- source are three steps, and a failure of one deletes a service the steps
--- before it made.  A failure after a service was stopped says the service is
--- left stopped.  The services are not started.
+-- status and no more ('devicesAccessList').  The service comes after all of
+-- these, since a client may start it once it is registered.  A failure of a
+-- step deletes a devices service that the install made, and leaves the source,
+-- which an uninstall removes.  A failure after a service was stopped says the
+-- service is left stopped.  The services are not started.
 --
 -- == Uninstall
 --
@@ -257,6 +260,7 @@ module Nix.Daemon.ServiceInstall
     registeredCommand,
     ServiceState (..),
     serviceState,
+    serviceInstalled,
     disableService,
     stopService,
     startService,
@@ -270,6 +274,7 @@ import qualified Data.Text as T
 import Nix.Builder.Devices (deviceNtName, devicesServiceName)
 import Nix.Builder.Settings (helperBeside)
 import Nix.Daemon.BuildAccounts (AccountPool, ConfigPlaces, Described (..), Plan (..), PoolSizes, Uninstall (..), describeEntries, describeRemoval, describeStep, passwordFileName, stateDirectory)
+import Nix.Daemon.Pipe (defaultPipeName)
 import Nix.Daemon.Service (serviceName)
 import Nix.Daemon.ServiceInstall.Internal (EventSource (..), InstallPlan (..), ServiceState (..), UninstallPlan (..))
 import Nix.Host (Host (..))
@@ -315,7 +320,7 @@ serviceDisplayName = "nova-nix daemon"
 
 -- | What the service says it is.
 serviceDescription :: Text
-serviceDescription = "Keeps the nova-nix store and serves it to the users who cannot write it, over the named pipe nova-nix-daemon."
+serviceDescription = "Keeps the nova-nix store and serves it to the users who cannot write it, over the named pipe " <> defaultPipeName <> "."
 
 -- | The command line the service is registered with, given the path of
 -- the nova-nix executable and of the store's directory: the executable,
@@ -578,7 +583,7 @@ describeInstall plan =
     <> [handingLine | nodes > 0]
     <> map listing (ipListing plan)
     <> map describeStep (planSteps accounts)
-    <> [devicesRegistration, registration, "registering the Event Log source " <> serviceName]
+    <> [devicesRegistration, "registering the Event Log source " <> serviceName, registration]
   where
     accounts = ipAccounts plan
     found = ipHandover plan
@@ -741,6 +746,9 @@ registeredCommand :: IO (Maybe String)
 -- | Whether the service is running, which changes nothing: one that is not
 -- registered is not.
 serviceState :: IO ServiceState
+
+-- | Whether the service is installed, which any user's command may ask.
+serviceInstalled :: IO Bool
 
 -- | Disable the service, so that Windows does not start it, whatever it planned
 -- and whoever asks, and answer what gives it back the start type it had.  One
@@ -1027,27 +1035,20 @@ serviceLeftToStart = "; the service " <> serviceName <> " is left stopped, and s
 serviceLeftStopped :: Text
 serviceLeftStopped = "; the service " <> serviceName <> " is left stopped, and may not start until the command is run again: nova-nix daemon install restores it, and nova-nix daemon uninstall removes it"
 
--- | Register the devices service, the service and then the service's Event
--- Log source, as three steps: a failure of one undoes the steps before it
--- and the build accounts made, and says what a registration that changed a
--- service that was there did not put back.
+-- | Register the devices service, the service's Event Log source and then the
+-- service, which a client may start from then on.  A failure undoes the devices
+-- service and the build accounts made, and says what a registration that
+-- changed a service that was there did not put back.
 registerAndSource :: Made -> String -> String -> IO (Either Text (Registration, Registration))
 registerAndSource made devicesCommand command = do
   devices <- tryIO (registerDevices devicesCommand)
   case devices of
     Left problem -> abandon problem []
     Right devicesRegistration -> do
-      registered <- tryIO (registerService command)
+      registered <- tryIO (addEventSource *> registerService command)
       case registered of
         Left problem -> undoRegistration devicesServiceName devicesRegistration >>= abandon problem
-        Right registration -> do
-          sourced <- tryIO addEventSource
-          case sourced of
-            Right () -> pure (Right (registration, devicesRegistration))
-            Left problem -> do
-              undoneService <- undoRegistration serviceName registration
-              undoneDevices <- undoRegistration devicesServiceName devicesRegistration
-              abandon problem (undoneService <> undoneDevices)
+        Right registration -> pure (Right (registration, devicesRegistration))
   where
     abandon :: IOException -> [Text] -> IO (Either Text a)
     abandon problem leftovers = Left <$> undoMade made (failureText problem) leftovers
@@ -1162,10 +1163,11 @@ registerService command =
       withCWString (T.unpack serviceDescription) $ \description ->
         withCWString command $ \cCommand ->
           withCWString (T.unpack serviceAccount) $ \account ->
-            alloca $ \createdOut -> do
-              checked (c_install name display description cCommand account createdOut)
-              created <- peek createdOut
-              pure (if created /= 0 then Registered else Updated)
+            withCWString (T.unpack defaultPipeName) $ \pipe ->
+              alloca $ \createdOut -> do
+                checked (c_install name display description cCommand account pipe createdOut)
+                created <- peek createdOut
+                pure (if created /= 0 then Registered else Updated)
 
 -- | Stop the service of the name given, waiting at most 'stopWaitSeconds', and
 -- answer whether it was running: it is stopped, or there is none, when this
@@ -1271,6 +1273,10 @@ serviceState = withServiceName $ \name -> alloca $ \runningOut -> alloca $ \fail
       | code == errorServiceDoesNotExist -> pure ServiceNotRunning
       | otherwise -> failure failedOut code
 
+serviceInstalled = withServiceName $ \name -> alloca $ \installedOut -> do
+  checked (c_installed name installedOut)
+  (/= 0) <$> peek installedOut
+
 -- | Whether the Event Log source is registered, which changes nothing.
 eventSourceRegistration :: IO EventSource
 eventSourceRegistration = withServiceName $ \name -> alloca $ \presentOut -> do
@@ -1288,7 +1294,7 @@ foreign import ccall unsafe "nn_service_admin.h nn_service_admin_elevated"
   c_elevated :: Ptr CInt -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_service_admin.h nn_service_install"
-  c_install :: CWString -> CWString -> CWString -> CWString -> CWString -> Ptr CInt -> Ptr CString -> IO ErrCode
+  c_install :: CWString -> CWString -> CWString -> CWString -> CWString -> CWString -> Ptr CInt -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_service_admin.h nn_service_install_devices"
   c_install_devices :: CWString -> CWString -> CWString -> CWString -> CWString -> Ptr CInt -> Ptr CString -> IO ErrCode
@@ -1313,6 +1319,9 @@ foreign import ccall safe "nn_service_admin.h nn_service_admin_start"
 
 foreign import ccall safe "nn_service_admin.h nn_service_admin_running"
   c_running :: CWString -> Ptr CInt -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_service_admin.h nn_service_installed"
+  c_installed :: CWString -> Ptr CInt -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_service_admin.h nn_service_delete"
   c_delete :: CWString -> Ptr CString -> IO ErrCode
@@ -1343,6 +1352,8 @@ actAsAdministrators = pure (Left notWindows)
 registeredCommand = pure Nothing
 
 serviceState = pure ServiceNotRunning
+
+serviceInstalled = pure False
 
 disableService = pure (pure ())
 

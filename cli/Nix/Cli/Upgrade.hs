@@ -753,8 +753,8 @@ exchangeServed service before there back finish =
       Left why -> " The service " <> serviceName <> " is not as it was before, and may be disabled (" <> why <> "). To set it up and start it, run: " <> byHand service
 
 -- | What is said of a service that was stopped.  Windows may still start it
--- after the upgrade, one that failed a moment before or that starts late after a
--- boot.
+-- after the upgrade, one that failed a moment before, that starts late after a
+-- boot or that a client asks for.
 wasStopped :: Text
 wasStopped = "The service " <> serviceName <> " was stopped, and the upgrade did not start it."
 
