@@ -20,9 +20,11 @@
 
   An install for every user runs the daemon as a service.  After every upgrade,
   the service has to run the release that is then installed, with the build
-  accounts and the nix.conf there were.  An upgrade whose service cannot listen
-  has to bring the old release and its service back, and one that finds the
-  service stopped has to leave it so.
+  accounts and the nix.conf there were, and start with Windows.  An upgrade
+  whose service cannot listen has to bring the old release and its service back,
+  and Windows, which plans to start the service that failed again, must not do so
+  meanwhile.  One that was cut short leaves the service stopped and disabled, and
+  the next one sets it up and leaves it stopped.
 
 .PARAMETER Release
   The folder with the bin and share of the nova-nix to install.
@@ -116,13 +118,15 @@ function Read-ServiceRelease {
 }
 
 # Fails unless the service of an install for every user is a release, with the
-# build accounts and the settings that the script gave it, and every file of the
-# install is the administrators', as the service asks.
+# build accounts and the settings that the script gave it, and starts with
+# Windows, and every file of the install is the administrators', as the service
+# asks.
 function Assert-Service([string]$Version) {
   if (-not $EveryUser) { return }
   Assert-Equal 'the release that the service says it is' "nova-nix $Version" (Read-ServiceRelease)
   $accounts = Get-LocalUser | Where-Object Name -Match '^nix(bld|fod)\d+$' | ForEach-Object Name | Sort-Object
   Assert-Equal 'the build accounts' 'nixbld1 nixbld2 nixbld3 nixfod1 nixfod2' ($accounts -join ' ')
+  Assert-Equal 'the startup type of the service' 'AutomaticDelayedStart' "$((Get-Service -Name nova-nix).StartupType)"
   Assert-Equal 'the settings' $setting ([IO.File]::ReadAllText((Join-Path $settings 'nix.conf')))
   $others = Get-ChildItem -LiteralPath $root -Recurse -Force | Where-Object { (Get-Acl -LiteralPath $_.FullName).Owner -cne 'BUILTIN\Administrators' } | ForEach-Object FullName
   Assert-Equal 'what does not belong to the administrators' '' ($others -join "`n")
@@ -180,22 +184,48 @@ Assert-Service $version
 if ($EveryUser) {
   # Has the service's pipe from when the service stops until the old program is
   # back in its place, so that the new service cannot listen and the old one can.
-  $holder = Start-ThreadJob -ArgumentList $program -ScriptBlock {
-    param([string]$Program)
+  # A file of the new release that it has open then keeps the upgrade from going
+  # on until the time at which Windows planned to start the service that failed
+  # again has passed, or it has started it.  It answers what the service is then.
+  $holder = Start-ThreadJob -ArgumentList $program, (Join-Path $root 'share\nova-nix\nix\fetchurl.nix'), (Get-Date) -ScriptBlock {
+    param([string]$Program, [string]$File, [datetime]$Begun)
+    $ErrorActionPreference = 'Stop'
     $old = [IO.File]::GetLastWriteTimeUtc($Program)
     $pipe = $null
     while ($null -eq $pipe) {
       try { $pipe = [IO.Pipes.NamedPipeServerStream]::new('nova-nix-daemon', 'InOut', 1) } catch { Start-Sleep -Milliseconds 20 }
     }
+    $open = $null
     try {
       while ([IO.File]::GetLastWriteTimeUtc($Program) -eq $old) { Start-Sleep -Milliseconds 20 }
+      # The program is the last that comes in, so this is the new release's.
+      $open = [IO.File]::Open($File, 'Open', 'Read', 'Read')
       while ([IO.File]::GetLastWriteTimeUtc($Program) -ne $old) { Start-Sleep -Milliseconds 20 }
+      $pipe.Dispose()
+      # The event of a service that failed names it first, and third the
+      # milliseconds after which Windows starts it again.
+      $failures = @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7031; StartTime = $Begun }
+      $deadline = (Get-Date).AddMinutes(1)
+      do {
+        if ((Get-Date) -gt $deadline) { throw 'no event says that the service failed' }
+        Start-Sleep -Milliseconds 20
+        $failed = Get-WinEvent -FilterHashtable $failures -ErrorAction SilentlyContinue | Where-Object { $_.Properties[0].Value -eq 'nova-nix daemon' } | Select-Object -First 1
+      } while ($null -eq $failed)
+      $planned = $failed.TimeCreated.AddMilliseconds([int]$failed.Properties[2].Value)
+      $passed = $planned.AddSeconds(1)
+      do {
+        Start-Sleep -Milliseconds 20
+        $status = "$((Get-Service -Name nova-nix).Status)"
+      } while ($status -eq 'Stopped' -and (Get-Date) -lt $passed)
+      $status
     } finally {
       $pipe.Dispose()
+      if ($null -ne $open) { $open.Dispose() }
     }
   }
   try {
     Assert-Upgrade 1 @($To) @('the service does not work with the new release. The old one is back in its place. The service nova-nix runs again.', 'The new release failed with: ')
+    Assert-Equal 'the service that failed, once Windows had planned to start it again' 'Stopped' (Receive-Job -Job $holder -Wait)
   } finally {
     Remove-Job -Job $holder -Force
   }
@@ -245,8 +275,18 @@ if ($EveryUser) {
   # Over what the upgrade left, which has no upgrade command of its own.
   Install-Release
   Assert-Service $version
-  Stop-Service -Name nova-nix
-  Assert-Upgrade 0 @($To) @("nova-nix $To is installed", 'The service nova-nix was stopped, and the upgrade did not start it.')
+  # An upgrade that waits for a file is ended as a machine that goes off ends it.
+  $held = [IO.File]::Open((Join-Path $root 'share\nova-nix\nix\fetchurl.nix'), 'Open', 'Read', 'Read')
+  $cut = Start-Process -FilePath $program -ArgumentList 'upgrade', $To -NoNewWindow -PassThru
+  try {
+    (Get-Service -Name nova-nix).WaitForStatus('Stopped', [timespan]::FromMinutes(5))
+  } finally {
+    $cut.Kill()
+    $cut.WaitForExit()
+    $held.Dispose()
+  }
+  Assert-Equal 'the service after an upgrade that was cut short' 'Stopped Disabled' (Get-Service -Name nova-nix | ForEach-Object { "$($_.Status) $($_.StartupType)" })
+  Assert-Upgrade 0 @($To) @('an earlier upgrade was cut short', "nova-nix $To is installed", 'The service nova-nix was stopped, and the upgrade did not start it.')
   Assert-Equal 'the service that was stopped' 'Stopped' "$((Get-Service -Name nova-nix).Status)"
   Start-Service -Name nova-nix
   Assert-Service $To

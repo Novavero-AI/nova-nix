@@ -8,6 +8,18 @@
 -- stops and starts the service that is there around an install of another
 -- release's.
 --
+-- == A service that is stopped for a change
+--
+-- When the service fails, Windows plans to start it again, up to a minute later,
+-- and does so at that time even where the service was started and stopped since.
+-- So the service is disabled before it is stopped ('disableService'), and
+-- Windows then refuses it that start and does not try it again.  An install
+-- registers it as one that starts automatically, and a command that fails or is
+-- interrupted gives it back the start type it had.  It stays disabled after an
+-- uninstall that stopped once it may have begun to hand the store back, since
+-- the store may not be the service's to serve, and after a command that ended
+-- with the machine or was killed, until an install is run.
+--
 -- == Checks and changes
 --
 -- Each command is its checks followed by its changes.  'planInstall' makes
@@ -245,6 +257,7 @@ module Nix.Daemon.ServiceInstall
     registeredCommand,
     ServiceState (..),
     serviceState,
+    disableService,
     stopService,
     startService,
   )
@@ -264,7 +277,7 @@ import Nix.Store.Access (Given (..), GivenKind (..), HandoverPlan, Sid, checkSer
 import System.Directory (doesFileExist)
 import System.FilePath (takeDirectory, takeFileName)
 #if defined(mingw32_HOST_OS)
-import Control.Exception (IOException, bracket, try)
+import Control.Exception (IOException, bracket, onException, try)
 import Control.Monad (forM_, unless, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
@@ -729,6 +742,12 @@ registeredCommand :: IO (Maybe String)
 -- registered is not.
 serviceState :: IO ServiceState
 
+-- | Disable the service, so that Windows does not start it, whatever it planned
+-- and whoever asks, and answer what gives it back the start type it had.  One
+-- that is not registered is no failure.  A failure of a call to Windows is
+-- thrown as the error it is, in giving it back too.
+disableService :: IO (IO ())
+
 -- | Stop the service, which ends the builds it runs, and wait for it as long as
 -- an install does.  The answer is whether it was running.  One that is stopped,
 -- or not registered, is no failure.  A failure of a call to Windows is thrown as
@@ -792,7 +811,7 @@ setAsideFiles store = GiveBack (userPoolDir (stateDirectory store)) quarantineSu
 
 carryOutInstall (InstallPlan path store existing _ found listing accountPlan _) = runExceptT $ do
   configMade <- ExceptT (makeSystemConfig accountPlan)
-  undoingConfig configMade $ do
+  undoingConfig configMade $ liftIO disableService >>= \giveBack -> givingBack giveBack $ do
     when (isJust existing) (void (ExceptT stopService))
     leavingStopped (stopOf existing) $ do
       handed <- handing (handStore found ToService (stateDirectory store))
@@ -829,8 +848,9 @@ holdingEntries :: [Either Text (Device, DirSecurity)] -> [Device]
 holdingEntries lists = [device | Right (device, security) <- lists, holdsCapabilityEntry security]
 
 carryOutUninstall (UninstallPlan existing _ target _ previewed listed devices _) = runExceptT $ do
-  when (isJust existing) (void (ExceptT stopService))
-  AccountsRemoval accounts nodes passedOver <- leavingUninstalled (uninstallStoreDirectory previewed) (stopOf existing) (removeBuildAccounts previewed)
+  giveBack <- liftIO disableService
+  when (isJust existing) (void (givingBack giveBack (ExceptT stopService)))
+  AccountsRemoval accounts nodes passedOver <- leavingUninstalled giveBack (uninstallStoreDirectory previewed) (stopOf existing) (removeBuildAccounts previewed)
   -- The right to list the way to the store comes off while the service is
   -- still registered, since its command line is what names the store: an
   -- uninstall that stops after the service is deleted finds no store to take
@@ -923,6 +943,17 @@ stopOf :: Maybe String -> ServiceStop
 stopOf (Just _) = ServiceStopped
 stopOf Nothing = NoServiceToStop
 
+-- | Steps that follow the disabling of the service, given what gives it back
+-- its start type: a failure of them, a refusal, an error thrown or an
+-- interrupt, does so.
+givingBack :: IO () -> ExceptT Text IO a -> ExceptT Text IO a
+givingBack giveBack rest = ExceptT ((settled rest `onException` tryIO giveBack) >>= either (fmap Left . afterGivingBack giveBack) (pure . Right))
+
+-- | Give the service back its start type after this failure, and answer the
+-- failure, which also says so where that fails.
+afterGivingBack :: IO () -> Text -> IO Text
+afterGivingBack giveBack cause = either (\problem -> cause <> "; the service " <> serviceName <> " may be disabled: " <> failureText problem) (const cause) <$> tryIO giveBack
+
 -- | The rest of an install, which follows the stop of the service where it
 -- stopped one: a failure of it, a refusal or an error thrown, says the
 -- service is left stopped.
@@ -942,13 +973,18 @@ leavingStopped NoServiceToStop rest = rest
 -- run went, the store may be the user's by now, in whole or in part, and the
 -- failure says so and to run the uninstall again, and does not say to start
 -- the service, which the store is no longer the service's to serve.
-leavingUninstalled :: Maybe FilePath -> ServiceStop -> IO (Either UninstallStop a) -> ExceptT Text IO a
-leavingUninstalled store stop run = ExceptT (advised <$> tryIO run)
+-- The action gives the service back its start type, which a failure does only
+-- where the hand back had not begun.
+leavingUninstalled :: IO () -> Maybe FilePath -> ServiceStop -> IO (Either UninstallStop a) -> ExceptT Text IO a
+leavingUninstalled giveBack store stop run = ExceptT (tryIO run >>= advised)
   where
     advised outcome = case outcome of
-      Right (Right done) -> Right done
-      Right (Left (UninstallStop stage cause)) -> Left (cause <> uninstallAdvice store stop (Just stage))
-      Left problem -> Left (failureText problem <> uninstallAdvice store stop Nothing)
+      Right (Right done) -> pure (Right done)
+      Right (Left (UninstallStop stage cause)) -> Left <$> settling stage (cause <> uninstallAdvice store stop (Just stage))
+      Left problem -> pure (Left (failureText problem <> uninstallAdvice store stop Nothing))
+    settling stage = case stage of
+      HandBackNotBegun -> afterGivingBack giveBack
+      HandBackBegun -> pure
 
 -- | What a failure of an uninstall adds, given the store it hands back where
 -- it names one, whether it stopped the service, and how far it had gone with
@@ -962,12 +998,13 @@ uninstallAdvice _ NoServiceToStop _ = ""
 
 -- | What a failure of an uninstall after it began to hand back the store at
 -- the path adds: the store may be the user's, which the uninstall run again
--- finishes, and the service is left stopped where the uninstall stopped it.
+-- finishes, and the service is left stopped and disabled where the uninstall
+-- stopped it.
 storeMayBeHandedBack :: FilePath -> ServiceStop -> Text
 storeMayBeHandedBack store stop = "; the store may have been handed back, in whole or in part" <> stopped <> "; run nova-nix daemon uninstall --store \"" <> T.pack store <> "\" again to finish"
   where
     stopped = case stop of
-      ServiceStopped -> ", so the service " <> serviceName <> " is left stopped and is not started again"
+      ServiceStopped -> ", so the service " <> serviceName <> " is left stopped and disabled"
       NoServiceToStop -> ""
 
 -- | An I\/O action, with the I\/O error it throws as a value.
@@ -976,9 +1013,9 @@ tryIO = try
 
 -- | What a failure of an uninstall that stopped the service before it took
 -- anything from the service's account adds: the service is not running, and
--- starts by being started.
+-- starts by being started, unless an earlier run left it disabled.
 serviceLeftToStart :: Text
-serviceLeftToStart = "; the service " <> serviceName <> " is left stopped, and starts with: Start-Service " <> serviceName
+serviceLeftToStart = "; the service " <> serviceName <> " is left stopped, and starts with: Start-Service " <> serviceName <> ", unless it is disabled"
 
 -- | What a failure of an install or an uninstall after it stopped the
 -- service adds: the service is not running, and does not start by being
@@ -1054,6 +1091,11 @@ uninstallElsewhere wanted other =
 -- | Milliseconds in a second, which the wait is given in.
 millisecondsPerSecond :: Int
 millisecondsPerSecond = 1000
+
+-- | The start type of a service that nothing starts, @SERVICE_DISABLED@
+-- (winnt.h).
+startDisabled :: CULong
+startDisabled = 4
 
 -- | The Win32 errors the calls answer that are no failure of an install
 -- or an uninstall, or are one a message is made for: @ERROR_SERVICE_DOES_NOT_EXIST@,
@@ -1189,6 +1231,19 @@ registeredCommand = commandOf serviceName
 
 actAsAdministrators = runExceptT (requireElevated *> liftIO (checked c_own))
 
+disableService = maybe (pure ()) (void . setStartType) <$> setStartType startDisabled
+
+-- | Give the service this start type, and answer the one it had, or 'Nothing'
+-- where there is no service.
+setStartType :: CULong -> IO (Maybe CULong)
+setStartType start = withServiceName $ \name -> alloca $ \beforeOut -> alloca $ \failedOut -> do
+  code <- c_set_start_type name start beforeOut failedOut
+  case code of
+    0 -> Just <$> peek beforeOut
+    _
+      | code == errorServiceDoesNotExist -> pure Nothing
+      | otherwise -> failure failedOut code
+
 stopService = stopServiceNamed serviceName
 
 startService = withServiceName $ \name -> alloca $ \win32Out -> alloca $ \specificOut -> alloca $ \failedOut -> do
@@ -1244,6 +1299,9 @@ foreign import ccall safe "nn_service_admin.h nn_service_command"
 foreign import ccall safe "nn_service_admin.h nn_service_variable"
   c_variable :: CWString -> CWString -> Ptr CWString -> Ptr CString -> IO ErrCode
 
+foreign import ccall safe "nn_service_admin.h nn_service_set_start_type"
+  c_set_start_type :: CWString -> CULong -> Ptr CULong -> Ptr CString -> IO ErrCode
+
 foreign import ccall safe "nn_service_admin.h nn_service_stop"
   c_stop :: CWString -> CULong -> Ptr CInt -> Ptr CString -> IO ErrCode
 
@@ -1285,6 +1343,8 @@ actAsAdministrators = pure (Left notWindows)
 registeredCommand = pure Nothing
 
 serviceState = pure ServiceNotRunning
+
+disableService = pure (pure ())
 
 stopService = pure (Left notWindows)
 

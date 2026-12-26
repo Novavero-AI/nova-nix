@@ -425,6 +425,43 @@ unsigned long nn_service_command(const wchar_t *name, wchar_t **command,
   return error;
 }
 
+unsigned long nn_service_set_start_type(const wchar_t *name,
+                                        unsigned long start,
+                                        unsigned long *before,
+                                        const char **failed) {
+  SC_HANDLE manager = NULL;
+  SC_HANDLE service = NULL;
+  /* The union aligns the buffer for the structure at its start. */
+  union {
+    QUERY_SERVICE_CONFIGW config;
+    BYTE bytes[QUERY_CONFIG_BYTES];
+  } buffer;
+  DWORD needed = 0;
+  unsigned long error;
+
+  *before = start;
+  *failed = NULL;
+  error = open_service(name, SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG,
+                       &manager, &service, failed);
+  if (error == ERROR_SUCCESS &&
+      !QueryServiceConfigW(service, &buffer.config, sizeof buffer, &needed)) {
+    *failed = "QueryServiceConfigW";
+    error = GetLastError();
+  }
+  if (error == ERROR_SUCCESS) {
+    *before = buffer.config.dwStartType;
+    if (!ChangeServiceConfigW(service, SERVICE_NO_CHANGE, start,
+                              SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL,
+                              NULL, NULL) &&
+        GetLastError() != ERROR_SERVICE_MARKED_FOR_DELETE) {
+      *failed = "ChangeServiceConfigW";
+      error = GetLastError();
+    }
+  }
+  close_service(manager, service);
+  return error;
+}
+
 unsigned long nn_service_stop(const wchar_t *name, unsigned long timeout_ms,
                               int *ran, const char **failed) {
   SC_HANDLE manager = NULL;

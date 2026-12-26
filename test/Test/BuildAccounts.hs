@@ -1848,15 +1848,17 @@ installedGenOf pools = do
 
 -- | What the engine may hold of the rule where the ordinary pool's group is
 -- nova-nix's and nothing refuses an install: the provider, the sub-layer and
--- the filters that an install made of it, each there or not, and each
--- allowing the principals of the driver or those of an earlier reading.
+-- the filters that an install made of it, each there or not, the provider
+-- disabled or not, and each filter allowing the principals of the driver or
+-- those of an earlier reading.
 networkGen :: QC.Gen RuleSurvey
 networkGen = do
   provider <- QC.arbitrary
   sublayer <- QC.arbitrary
   filters <- QC.sublistOf allFilters
   stood <- traverse (\filt -> (,) filt <$> QC.elements (standings [groupSid] [driverPrincipals, otherPrincipals])) filters
-  pure (RuleSurvey provider sublayer Set.empty (Map.fromList stood))
+  faults <- QC.sublistOf [(RuleProvider, FaultDisabled) | provider]
+  pure (RuleSurvey provider sublayer (Set.fromList faults) (Map.fromList stood))
 
 -- | The states a filter may stand in for one of these groups and one of
 -- these lists of principals.
@@ -2500,7 +2502,7 @@ networkTests =
             `andThen` assertEqual "before the first account" [MakeAccount (ordinarySlot 1) (newPasswordOf (ordinarySlot 1))] [after | (AddNetworkRule _, after) <- pairs]
             `andThen` assertEqual "none without the ordinary pool" [] [step | step@(AddNetworkRule _) <- fromRight [] (installPlan passwordFile (passwordsForPools [(FixedOutputPool, 1)]) emptySurvey)]
             `andThen` assertEqual "the principals are the plan's" driverPrincipals (planPrincipals (Plan Map.empty [] steps)),
-    runTest "an install adds exactly the parts the engine lacks and replaces the filters whose principals are stale, and none where the rule is whole and current" $
+    runTest "an install adds exactly the parts the engine lacks and replaces the filters whose principals are stale, makes a rule whose provider is disabled anew, and adds none where the rule is whole and current" $
       let whole = completeRule groupSid driverPrincipals
           planned survey = [addition | AddNetworkRule addition <- fromRight [] (installPlan passwordFile (passwordsFor 1) survey)]
           permit = RuleFilter AcceptV6 PermitOthers
@@ -2515,6 +2517,7 @@ networkTests =
             `andThen` assertEqual "a filter that was changed is not added over" [] (planned (installedSurvey [1]) {svNetwork = Right changed})
             `andThen` assertEqual "a filter with other principals is replaced" [RuleAddition noParts (Set.singleton stale) driverPrincipals] (planned (installedSurvey [1]) {svNetwork = Right withStale})
             `andThen` assertEqual "every filter, where the driver allows others now" [RuleAddition noParts (Set.fromList allFilters) otherPrincipals] (planned (installedSurvey [1]) {svPrincipals = Right otherPrincipals})
+            `andThen` assertEqual "every part anew, and none replaced, where the provider is disabled" [RuleAddition allParts Set.empty driverPrincipals] (planned (installedSurvey [1]) {svNetwork = Right withStale {rsFaults = Set.singleton (RuleProvider, FaultDisabled)}})
             `andThen` assertEqual "the order of the principals is no change" [] (planned (installedSurvey [1]) {svPrincipals = Right (reverse driverPrincipals)}),
     runTest "an install is refused where the engine cannot be asked, where the principals cannot be read, and where a part of the rule was changed, names another group or has a fault, naming why, and plans nothing" $
       let reason = "the Windows Filtering Platform cannot be asked about nova-nix's network rule"
@@ -2524,7 +2527,7 @@ networkTests =
           stale = whole {rsFilters = Map.insert (RuleFilter AcceptV4 BlockGroup) (FilterStands groupSid otherPrincipals) (rsFilters whole)}
           refusalsWith rule = refusalsOf (installPlan passwordFile (passwordsFor 1) (installedSurvey [1]) {svNetwork = rule})
           faulty fault = whole {rsFaults = Set.singleton fault}
-          counts = [length (filter (T.isSuffixOf "of nova-nix's network rule; 'nova-nix daemon uninstall' removes it") (refusalsWith (Right (faulty (container, fault))))) | container <- [minBound .. maxBound], fault <- [minBound .. maxBound]]
+          counts = [length (filter (T.isSuffixOf "of nova-nix's network rule; 'nova-nix daemon uninstall' removes it") (refusalsWith (Right (faulty (container, fault))))) | container <- [minBound .. maxBound], fault <- [minBound .. maxBound], (container, fault) /= (RuleProvider, FaultDisabled)]
        in assertEqual "no engine" [reason] (refusalsOf (installPlan passwordFile (passwordsFor 1) emptySurvey {svNetwork = Left reason}))
             `andThen` assertEqual "the fixed-output pool alone needs none" True (isRight (installPlan passwordFile (passwordsForPools [(FixedOutputPool, 1)]) emptySurvey {svNetwork = Left reason, svPrincipals = Left unread}))
             `andThen` assertEqual "no principals, for a rule to add" [unread] (refusalsOf (installPlan passwordFile (passwordsFor 1) emptySurvey {svPrincipals = Left unread}))
@@ -2534,6 +2537,7 @@ networkTests =
             `andThen` assertEqual "the group's own" [] (refusalsWith (Right whole))
             `andThen` assertEqual "other principals in one filter are replaced and not refused" [] (refusalsWith (Right stale))
             `andThen` assertEqual "each fault of a container, once, with what to do" (replicate (length counts) 1) counts
+            `andThen` assertEqual "a disabled provider is replaced and not refused" [] (refusalsWith (Right (faulty (RuleProvider, FaultDisabled))))
             `andThen` assertEqual "the group is not there yet, and filters name a group that is gone" (length allFilters) (length (refusalsOf (installPlan passwordFile (passwordsFor 1) emptySurvey {svNetwork = Right whole})))
             `andThen` assertEqual "nothing is planned" True (isLeft (installPlan passwordFile (passwordsFor 1) emptySurvey {svNetwork = Right changed})),
     runTest "an uninstall removes every part of the rule under its keys, a changed filter too, after the accounts and before the group, and nothing where there is none or the engine cannot be asked" $

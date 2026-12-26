@@ -122,7 +122,8 @@
 --   after the group's entries and before its accounts, in one transaction of
 --   the engine, so that it is whole or not there, and a filter that
 --   allows other principals than the socket driver does now is replaced in
---   the same transaction.  An uninstall removes the rule after the group's
+--   the same transaction.  A rule whose provider is disabled is removed first
+--   and made anew.  An uninstall removes the rule after the group's
 --   accounts and before the group, so that no account of the group is ever
 --   without it.  An install refuses where the engine cannot be opened, so
 --   that no account is made that the rule cannot keep off the network, where
@@ -1178,7 +1179,8 @@ data Step
     -- and replace the filters whose principals are stale, for the group of
     -- the ordinary pool, with the principals the socket driver's access list
     -- allows.  A part that is there is left as it is and is not the
-    -- install's to take away again, and neither is a filter it replaced.
+    -- install's to take away again, and neither is a filter it replaced.  A
+    -- rule whose provider is disabled is removed first and made anew.
     AddNetworkRule !RuleAddition
   | -- | Make this account, with this password.
     MakeAccount !Slot !Password
@@ -2697,7 +2699,9 @@ performStep progress step = case step of
     added <- attempt (editDeny c_deny_add sid target)
     pure (either (const Unchanged) (const Denied) added, void added)
   AddNetworkRule addition -> acting OrdinaryPool $ \sid -> do
-    added <- attempt (addRule sid addition novaNixServiceSid)
+    -- An add leaves a part that is there as it is, and the parts to make are
+    -- there where the provider is disabled.
+    added <- attempt (removeRule (raMissing addition) *> addRule sid addition novaNixServiceSid)
     pure (either (const Unchanged) RuleMade added, void added)
   MakeAccount slot@(Slot pool _) password -> acting pool $ \sid -> do
     made <- attempt (makeAccount slot password)
