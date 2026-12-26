@@ -82,6 +82,7 @@ module Nix.Daemon.Pipe
     PipePath,
     pipePath,
     pipePathText,
+    defaultPipeName,
     defaultPipePath,
     pipePresent,
 
@@ -105,6 +106,8 @@ module Nix.Daemon.Pipe
 
     -- * A client's end
     PipeConnection,
+    ConnectFailure (..),
+    PipeMissing (..),
     connectPipe,
     connectionTransport,
     closeConnection,
@@ -131,6 +134,7 @@ import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
 import Control.Exception (SomeException, bracket, finally, mask, onException, throwIO, try, uninterruptibleMask_)
 import Control.Monad (unless, void)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
+import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Lazy as BL
@@ -143,7 +147,7 @@ import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
 import Nix.Daemon.Auth (AccountKind (..), trustsPipeOwner)
 import Nix.Daemon.Connection (receiveChunkSize)
-import Nix.Store.Access (sidFromText)
+import Nix.Store.Access (errorFileNotFound, sidFromText)
 import System.Win32.Event (setEvent)
 import System.Win32.File (closeHandle)
 import System.Win32.Types (BOOL, ErrCode, HANDLE, failIfFalse_, failIfNull, failWith, getErrorMessage, localFree, peekTString)
@@ -193,9 +197,13 @@ maxPipePathUnits = 256
 pipePathText :: PipePath -> Text
 pipePathText (PipePath path) = path
 
--- | The pipe a daemon listens on unless it is told another.
+-- | The name of the pipe a daemon listens on unless it is told another.
+defaultPipeName :: Text
+defaultPipeName = "nova-nix-daemon"
+
+-- | The path of the pipe a daemon listens on unless it is told another.
 defaultPipePath :: ByteString
-defaultPipePath = "\\\\.\\pipe\\nova-nix-daemon"
+defaultPipePath = TE.encodeUtf8 (pipePrefix <> defaultPipeName)
 
 -- | Whether a pipe exists at the path, as the pipe a daemon listens on
 -- does, read from the listing of the machine's pipes: nothing connects to
@@ -345,6 +353,22 @@ newtype PipeConnection = PipeConnection HANDLE
 newtype PipeConnection = PipeConnection Void
 #endif
 
+-- | Why a client has no connection to a pipe, in words, and what the failure
+-- says of whether the pipe is there.
+data ConnectFailure = ConnectFailure !PipeMissing !Text
+  deriving (Eq, Show)
+
+-- | Whether a connection failed because no pipe is there.
+data PipeMissing
+  = -- | It failed for another reason.
+    NotMissing
+  | -- | No pipe is there, and Windows starts no service that makes it.
+    MissingAtOnce
+  | -- | Windows had the client wait, as it does while it starts the service
+    -- that makes the pipe, and no pipe came.
+    MissingAfterWait
+  deriving (Eq, Show)
+
 -- | Connect to the daemon at a pipe, letting it identify this process's
 -- account but not act as it, or say why not: among the reasons, that no
 -- process has the pipe, as when no daemon runs, that no trusted account
@@ -352,9 +376,10 @@ newtype PipeConnection = PipeConnection Void
 -- Medium integrity did.  The pipe's owner and integrity are read before
 -- anything is sent, and a pipe whose owner is not trusted, or whose owner
 -- or integrity cannot be read, is closed unused.  While every instance is
--- busy it waits a bounded while for one.  POSIX has no such pipe, and
--- says so.
-connectPipe :: PipePath -> IO (Either Text PipeConnection)
+-- busy it waits a bounded while for one, and so it does while Windows starts
+-- the service that makes the pipe, which the first client's open has it do.
+-- POSIX has no such pipe, and says so.
+connectPipe :: PipePath -> IO (Either ConnectFailure PipeConnection)
 
 -- | The connection to the daemon.
 connectionTransport :: PipeConnection -> Transport IO
@@ -462,11 +487,16 @@ pipePresent (PipePath path) =
 
 connectPipe path =
   withCWString (T.unpack (pipePathText path)) $ \cPath ->
-    alloca $ \pipeOut -> alloca $ \failedOut -> do
-      code <- c_nn_pipe_open cPath (fromIntegral clientPipeAccess) pipeOut failedOut
+    alloca $ \pipeOut -> alloca $ \waitedOut -> alloca $ \failedOut -> do
+      code <- c_nn_pipe_open cPath (fromIntegral clientPipeAccess) pipeOut waitedOut failedOut
       if code == 0
-        then peek pipeOut >>= \handle -> vetServer path handle `onException` closeHandle handle
-        else Left <$> failureMessage failedOut "nn_pipe_open" code
+        then peek pipeOut >>= \handle -> first (ConnectFailure NotMissing) <$> vetServer path handle `onException` closeHandle handle
+        else Left <$> (ConnectFailure . missing code <$> peek waitedOut <*> failureMessage failedOut "nn_pipe_open" code)
+  where
+    missing code waited
+      | code /= errorFileNotFound = NotMissing
+      | waited == 0 = MissingAtOnce
+      | otherwise = MissingAfterWait
 
 -- | Keep an opened pipe as the connection if a trusted account owns it
 -- and it is at least Medium integrity, and close it, saying why, if not.
@@ -726,7 +756,7 @@ foreign import ccall unsafe "nn_winfs.h nn_pipe_present"
   c_nn_pipe_present :: CWString -> CWString -> Ptr CInt -> Ptr CString -> IO ErrCode
 
 foreign import ccall safe "nn_winfs.h nn_pipe_open"
-  c_nn_pipe_open :: CWString -> CULong -> Ptr HANDLE -> Ptr CString -> IO ErrCode
+  c_nn_pipe_open :: CWString -> CULong -> Ptr HANDLE -> Ptr CInt -> Ptr CString -> IO ErrCode
 
 foreign import ccall unsafe "nn_winfs.h nn_pipe_owner"
   c_nn_pipe_owner :: HANDLE -> Ptr CWString -> Ptr CString -> IO ErrCode
@@ -775,7 +805,7 @@ instanceTransport (PipeInstance never) = absurd never
 
 closeInstance (PipeInstance never) = absurd never
 
-connectPipe _ = pure (Left notWindows)
+connectPipe _ = pure (Left (ConnectFailure NotMissing notWindows))
 
 connectionTransport (PipeConnection never) = absurd never
 

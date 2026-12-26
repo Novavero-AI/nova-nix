@@ -80,7 +80,7 @@ connectDaemon address = case Pipe.pipePath address of
   Left reason -> ioError (userError (T.unpack reason))
   Right path ->
     Pipe.connectPipe path >>= \connected -> case connected of
-      Left reason -> ioError (userError (T.unpack reason))
+      Left (Pipe.ConnectFailure _ reason) -> ioError (userError (T.unpack reason))
       Right conn -> do
         let transport = Pipe.connectionTransport conn
         held <- newIORef BS.empty

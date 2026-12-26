@@ -371,7 +371,11 @@ and writes what it says to the Application event log under the source
 
 `nova-nix daemon install`, from an elevated session, registers it as the
 service `nova-nix`, which starts at boot and runs as the virtual account
-`NT SERVICE\nova-nix`. `nova-nix daemon uninstall` removes it. [The Windows
+`NT SERVICE\nova-nix`. A start trigger on the daemon's pipe has the Service
+Control Manager start it for a client that finds it stopped, as systemd starts
+upstream's daemon for a client of its socket. A disabled service is not started,
+which is how an install, an upgrade and an uninstall keep it stopped.
+`nova-nix daemon uninstall` removes it. [The Windows
 service](../reference/daemon.md#the-windows-service) lists what it is
 registered with.
 

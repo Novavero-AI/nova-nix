@@ -3165,7 +3165,7 @@ installReport configFolder storeDir installation =
          ]
       <> ["Added the filters that keep the group " <> poolName OrdinaryPool <> " off the network, which match the principals the socket driver allows: " <> T.intercalate ", " (map sidText (insPrincipals installation)) <> "." | not (null (insPrincipals installation))]
       <> ["The system configuration folder " <> T.pack configFolder <> " can be changed by administrators alone; the service reads the system nix.conf from it, or from the folder NIX_CONF_DIR names."]
-      <> ["It starts at boot; start it now with: Start-Service " <> serviceName]
+      <> ["It starts at boot, and when a command needs it; start it now with: Start-Service " <> serviceName]
   where
     registered = \case
       Registered -> "Registered"

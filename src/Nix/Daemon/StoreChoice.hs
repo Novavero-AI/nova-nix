@@ -40,7 +40,9 @@
 -- directory ('Nix.Store.Access.probeStoreWriting'), goes through the
 -- daemon when it cannot and something is at the daemon's address
 -- ('Nix.Daemon.Dial.addressPresence'), and otherwise opens the store
--- directly, where the opening fails as it would have.  It never connects:
+-- directly, where the opening fails as it would have.  On Windows an installed
+-- service counts as something there while it is stopped, since the connection
+-- starts it.  It never connects:
 -- a daemon that is not answering is a failure of the first operation
 -- that needs it, as upstream's connection is made when its store is first
 -- used.  A store that is named asks nothing of the machine.

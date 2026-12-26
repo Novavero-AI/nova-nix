@@ -3,9 +3,10 @@
  * and the Event Log source its messages are written under.  The process
  * that calls these is an administrator's, elevated, but for nn_service_run,
  * which the daemon calls to start the service that gives a build's
- * container its devices.  Each call but that one is a step of an install,
- * an uninstall or an upgrade that the Haskell side orders, so that a step
- * that fails leaves a state the next run of it carries on from.
+ * container its devices, and nn_service_installed, which any user's command
+ * calls.  Each other call is a step of an install, an uninstall or an upgrade
+ * that the Haskell side orders, so that a step that fails leaves a state the
+ * next run of it carries on from.
  *
  * The cabal c-sources entry is unconditional and the C99 strict job lints
  * every C file under cbits on Linux, so every other platform compiles a
@@ -63,24 +64,27 @@ unsigned long nn_service_admin_own(const char **failed);
 
 /* Register the service NAME, or where one of that name exists, change it
  * to what this registers.  It is a service of a process of its own that
- * starts at boot, delayed until the system has settled, runs COMMAND as
- * the account ACCOUNT, which has no password because it is a virtual
- * account, and has the display name DISPLAY_NAME and the description
- * DESCRIPTION.  Its security identifier is in its token whatever the
- * account, its token keeps the privileges NN_SERVICE_PRIVILEGES names
- * and no other, and a service that fails, or stops with an error, is
+ * starts at boot, delayed until the system has settled, and, while it is
+ * stopped, when a client opens the named pipe PIPE, a name without the path
+ * before it.  It runs COMMAND as the account ACCOUNT, which has no password
+ * because it is a virtual account, and has the display name DISPLAY_NAME and
+ * the description DESCRIPTION.  Its security identifier is in its token
+ * whatever the account, its token keeps the privileges NN_SERVICE_PRIVILEGES
+ * names and no other, and a service that fails, or stops with an error, is
  * started again after a delay that grows over its first failures, the last
  * of which the Service Control Manager repeats for each failure after them,
  * counting from none again after a day with none (the delays and the
  * period are the RESTART_*_DELAY_MS and FAILURE_RESET_SECONDS in
  * nn_service_admin.c).  *created is 1 where the service was made and 0
  * where it existed.  The service is not started.  A change to a service
- * that runs takes effect when it next starts. */
+ * that runs takes effect when it next starts.  The service is disabled until
+ * the rest is set, so a failure leaves it disabled. */
 unsigned long nn_service_install(const wchar_t *name,
                                  const wchar_t *display_name,
                                  const wchar_t *description,
                                  const wchar_t *command,
-                                 const wchar_t *account, int *created,
+                                 const wchar_t *account,
+                                 const wchar_t *pipe, int *created,
                                  const char **failed);
 
 /* Register the service NAME that gives a build's container the access to
@@ -157,6 +161,12 @@ unsigned long nn_service_admin_start(const wchar_t *name,
  * where there is no such service. */
 unsigned long nn_service_admin_running(const wchar_t *name, int *running,
                                        const char **failed);
+
+/* Whether the service NAME is installed, written to *installed as 1 or 0,
+ * for any account; 0 for a process that may not ask the Service Control
+ * Manager.  Nothing is changed. */
+unsigned long nn_service_installed(const wchar_t *name, int *installed,
+                                   const char **failed);
 
 /* Delete the service NAME from the Service Control Manager's database,
  * which Windows does once the service has stopped and every handle to it is

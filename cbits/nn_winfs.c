@@ -969,13 +969,13 @@ void nn_process_unwatch(void *watched) { CloseHandle(watched); }
 enum { NN_PIPE_BUFFER_BYTES = 65536 };
 
 /* How long, in milliseconds, a client waits for an instance of the pipe
- * while every one is busy, and how many such waits it makes before it
- * gives up.  The daemon makes its next instance as soon as a client
- * connects to the last, so a client finds none free only in that moment,
- * and a wait runs out only where the daemon has stopped making them.  A
- * client can be sent back to wait by another that takes the instance that
- * freed, so it waits again, but not for ever. */
-enum { NN_PIPE_BUSY_WAIT_MS = 5000, NN_PIPE_OPEN_ATTEMPTS = 4 };
+ * while every one is busy, and how long after its first open it goes on
+ * waiting again.  The daemon makes its next instance as soon as a client
+ * connects to the last, so a wait runs out only where the daemon has stopped
+ * making them.  Clients that wait together, as those do that came while the
+ * daemon started, race for each instance, and one that loses waits again,
+ * but not for ever. */
+enum { NN_PIPE_BUSY_WAIT_MS = 5000, NN_PIPE_OPEN_LIMIT_MS = 60000 };
 
 /* An account's or a domain's name fits in this many characters with its
  * NUL: a user's or a group's name is at most 256 (UNLEN, GNLEN), and a
@@ -1384,14 +1384,15 @@ unsigned long nn_pipe_client(void *pipe, unsigned long *process,
 }
 
 unsigned long nn_pipe_open(const wchar_t *name, unsigned long access,
-                           void **pipe, const char **failed) {
+                           void **pipe, int *waited, const char **failed) {
+  const ULONGLONG deadline = GetTickCount64() + NN_PIPE_OPEN_LIMIT_MS;
   HANDLE opened;
   DWORD error;
-  int attempt;
 
   *pipe = NULL;
+  *waited = 0;
   *failed = NULL;
-  for (attempt = 1;; attempt++) {
+  for (;;) {
     /* SECURITY_IDENTIFICATION lets the daemon read who the client is, and
      * not act as it. */
     opened = CreateFileW(name, access, 0, NULL, OPEN_EXISTING,
@@ -1403,7 +1404,7 @@ unsigned long nn_pipe_open(const wchar_t *name, unsigned long access,
       return ERROR_SUCCESS;
     }
     error = GetLastError();
-    if (error != ERROR_PIPE_BUSY || attempt == NN_PIPE_OPEN_ATTEMPTS) {
+    if (error != ERROR_PIPE_BUSY || GetTickCount64() >= deadline) {
       *failed = "CreateFileW";
       return error;
     }
@@ -1413,6 +1414,7 @@ unsigned long nn_pipe_open(const wchar_t *name, unsigned long access,
      * failure. */
     if (!WaitNamedPipeW(name, NMPWAIT_USE_DEFAULT_WAIT)) {
       error = GetLastError();
+      *waited = 1;
       if (error == ERROR_SEM_TIMEOUT) {
         *failed = "CreateFileW";
         return ERROR_PIPE_BUSY;

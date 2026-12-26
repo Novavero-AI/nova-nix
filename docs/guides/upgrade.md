@@ -32,7 +32,8 @@ If the service does not start, or is not the new release, the upgrade brings
 the old release and its service back and says why.
 
 The upgrade does not start a service that was stopped, and one that Windows was to
-start meanwhile stays stopped too. To start it with the new release:
+start meanwhile stays stopped too. The next command that needs it starts it with
+the new release. To start it now:
 
 ```powershell
 Start-Service nova-nix

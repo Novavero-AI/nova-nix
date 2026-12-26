@@ -1639,11 +1639,22 @@ passingDown = 0x1 .|. 0x2 .|. 0x8
 
 -- | The refusal of a store, given its directory second, for a directory
 -- on the way to it, given first, that cannot be trusted with it, in
--- install-nova-nix's words where it has them.
+-- install-nova-nix's words where it has them.  A directory that the service
+-- ('novaNixServiceSid') owns or may change is the service's store, or on the
+-- way to it, and is never to be moved aside: the message says how to use the
+-- store and how to take it back.
 distrustMessage :: FilePath -> FilePath -> Distrust -> String
-distrustMessage dir store reason =
-  dir <> " " <> distrustWhy "you, SYSTEM or Administrators" reason <> ", so the store in " <> store <> " cannot be trusted; " <> advice
+distrustMessage dir store reason
+  | keptByService reason =
+      dir <> " is kept by the nova-nix service, so the store in " <> store <> " is not opened directly; use it through the service, with --store daemon, or take it back as an administrator with: nova-nix daemon uninstall --store \"" <> store <> "\""
+  | otherwise =
+      dir <> " " <> distrustWhy "you, SYSTEM or Administrators" reason <> ", so the store in " <> store <> " cannot be trusted; " <> advice
   where
+    keptByService distrust = case distrust of
+      OwnedBy owner -> owner == Just novaNixServiceSid
+      WritableBy grantee -> grantee == novaNixServiceSid
+      VolumeDistrust _ root -> keptByService root
+      _ -> False
     -- A volume's root cannot be moved aside.
     advice = case reason of
       VolumeDistrust _ _ -> "let no account but you, SYSTEM and Administrators own or change the volume's root"

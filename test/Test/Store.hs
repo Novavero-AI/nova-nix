@@ -4062,6 +4062,12 @@ testStoreAccessIO = do
               `andThen` assertEqual "an unreadable entry" ("C:\\nix carries an access entry of a kind nova-nix cannot read" <> advice) (refusal UnreadableEntry)
               `andThen` assertEqual "a grant" ("C:\\nix lets S-1-5-11 change it" <> advice) (refusal (WritableBy grantee))
               `andThen` assertEqual "an unreadable descriptor" ("C:\\nix has a security descriptor nova-nix cannot read" <> advice) (refusal UnreadableDescriptor),
+      runTest "a refusal of a store the service keeps says how to use it and how to take it back, and never to move the directory aside" $
+        let refusal = distrustMessage "C:\\nix" "C:\\nix\\store"
+            kept = "C:\\nix is kept by the nova-nix service, so the store in C:\\nix\\store is not opened directly; use it through the service, with --store daemon, or take it back as an administrator with: nova-nix daemon uninstall --store \"C:\\nix\\store\""
+         in assertEqual "a grant" kept (refusal (WritableBy novaNixServiceSid))
+              `andThen` assertEqual "the owner" kept (refusal (OwnedBy (Just novaNixServiceSid)))
+              `andThen` assertEqual "a mounted volume's root" kept (refusal (VolumeDistrust "\\\\?\\Volume{0}\\" (WritableBy novaNixServiceSid))),
       -- A store kept by one user has no build accounts, so the group's
       -- create entry on its directory is one more account that can change
       -- it: the refusal names the entry and the command that removes it,

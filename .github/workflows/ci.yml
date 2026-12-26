@@ -3128,6 +3128,10 @@ jobs:
             if (($kept -join ',') -ne (($servicePrivileges + @('SeChangeNotifyPrivilege') | Sort-Object) -join ',')) { throw "the service keeps $($kept -join ', '), not SeChangeNotifyPrivilege and $($servicePrivileges -join ' and ') alone; sc said: $privileges" }
             "ok    the service keeps SeChangeNotifyPrivilege and $($servicePrivileges -join ' and '), and no other privilege"
             Assert-Match 'the service has a description' ((sc.exe qdescription $serviceName) -join "`n") 'nova-nix'
+            function Assert-PipeTrigger([string]$Label) {
+              Assert-Match "$Label has a client's open of the daemon's pipe start the service" ((sc.exe qtriggerinfo $serviceName) -join "`n") '(?is)START SERVICE.*1f81d131-3fac-4537-9e0c-7e7b0c2f4b55.*:\s*nova-nix-daemon\b'
+            }
+            Assert-PipeTrigger 'the install'
             $translated = ([System.Security.Principal.NTAccount]$account).Translate([System.Security.Principal.SecurityIdentifier]).Value
             if ($translated -ne $serviceSid) { throw "Windows maps $account to $translated, not $serviceSid" }
 
@@ -3252,9 +3256,12 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
             $configBefore = Get-ConfigState
             $fileBefore = Get-Sddls @($configFile)
+            sc.exe triggerinfo $serviceName delete | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc triggerinfo failed with $LASTEXITCODE" }
             $again = Invoke-Native $installed @('daemon', 'install', '--store', $store, '--build-accounts', "$fewerAccounts", '--fixed-output-accounts', "$fewerFixedOutputAccounts")
             if ($again.ExitCode -ne 0) { throw "the second daemon install failed with $($again.ExitCode)" }
             Assert-Match 'a second install updates the service' $again.Output '^Updated the service nova-nix'
+            Assert-PipeTrigger 'a second install, over a service without it,'
             Assert-Match 'a second install has nothing to hand over' $again.Output '(?m)^0 entries of the store'
             Assert-ClosedTree 'the second install' @($unrelated, $storeCapability)
             Assert-Match 'a second install says how many build accounts it set up' $again.Output ('(?m)^' + [regex]::Escape((Get-AccountsText $fewerCounts)))
@@ -4028,6 +4035,7 @@ jobs:
               $refusals = (@(Get-EventLog -LogName Application -Source $serviceName -Newest $eventsShown -ErrorAction SilentlyContinue) | ForEach-Object { $_.Message }) -join "`n"
               Assert-Match 'the event log says the executable cannot be trusted' $refusals 'cannot be trusted as the program the service runs'
               Assert-Match 'the event log names the executable and who may change it' $refusals ([regex]::Escape($installed) + '.*lets S-1-5-32-545 change it')
+              Assert-Refused 'a command whose service cannot start' (Invoke-Native $installed @('store', 'gc', '--store', 'daemon')) 'cannot connect to named pipe(?s:.*) The service nova-nix, which listens there, was asked to start and has not'
             } finally {
               $restored = Get-Acl -LiteralPath $installed
               $restored.SetSecurityDescriptorSddlForm($savedAccess, 'Access')
@@ -4762,6 +4770,47 @@ jobs:
             foreach ($root in $userLinks) { [IO.Directory]::Delete($root.Link) }
             [void](Invoke-Untrusted 'pc-remove' $work 'pc remove')
             Assert-Collected 'once the user has removed them' $false
+
+            # A command that names no store starts the service where it is
+            # stopped, an administrator's, eight of them at once, and a standard
+            # user's.  Where the service is disabled the command says so, a
+            # command that opens the store itself is told whose it is, and once
+            # the service is enabled again a command starts it.
+            $startedExpr = Join-Path $work 'ci-started.nix'
+            [IO.File]::WriteAllText($startedExpr, 'let made = name: derivation { inherit name; system = builtins.currentSystem; builder = "cmd.exe"; args = [ "/c" "echo ${name}>%out%" ]; }; in builtins.listToAttrs (map (name: { inherit name; value = made "ci-started-${name}"; }) [ "client1" "client2" "client3" "client4" "client5" "client6" "client7" "client8" "standard" "enabled" ])')
+            Stop-Service -Name $serviceName
+            Wait-ServiceStatus 'Stopped'
+            $clients = @(foreach ($number in 1..8) {
+              $client = Start-Process -FilePath $installed -ArgumentList @('build', '--no-out-link', $startedExpr, '-A', "client$number") -NoNewWindow -PassThru
+              # PowerShell answers the exit code of a process it does not wait
+              # for only where its handle was read.
+              [void]$client.Handle
+              $client
+            })
+            foreach ($client in $clients) {
+              if (-not $client.WaitForExit([int]$helloTimeout.TotalMilliseconds)) { throw "a build by an administrator while the service was stopped did not end within $($helloTimeout.TotalMinutes) minutes" }
+              if ($client.ExitCode -ne 0) { throw "a build by an administrator while the service was stopped exited $($client.ExitCode)" }
+            }
+            Wait-ServiceStatus 'Running'
+            'ok    eight builds by an administrator at once started the service'
+            Stop-Service -Name $serviceName
+            Wait-ServiceStatus 'Stopped'
+            [void](Invoke-Untrusted 'starting' $work 'build --no-out-link ci-started.nix -A standard')
+            Wait-ServiceStatus 'Running'
+            'ok    a build by a standard user started the service'
+            sc.exe config $serviceName start= disabled | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc config failed with $LASTEXITCODE" }
+            Stop-Service -Name $serviceName
+            Wait-ServiceStatus 'Stopped'
+            Assert-Refused 'a build while the service is disabled' (Invoke-Native $installed @('build', '--no-out-link', $startedExpr, '-A', 'client1')) 'cannot connect to named pipe(?s:.*) The service nova-nix, which listens there, is stopped, and Windows starts it for no command'
+            Assert-Refused 'a build that opens the service''s store itself' (Invoke-Native $installed @('build', '--store', 'local', '--no-out-link', $startedExpr, '-A', 'client1')) 'is kept by the nova-nix service(?s:.*)nova-nix daemon uninstall --store'
+            Wait-ServiceStatus 'Stopped'
+            sc.exe config $serviceName start= delayed-auto | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc config failed with $LASTEXITCODE" }
+            $enabledAgain = Invoke-Native $installed @('build', '--no-out-link', $startedExpr, '-A', 'enabled')
+            if ($enabledAgain.ExitCode -ne 0) { throw "a build after the service was enabled again failed with $($enabledAgain.ExitCode): $($enabledAgain.Error)" }
+            Wait-ServiceStatus 'Running'
+            'ok    a build started the service once it was enabled again'
 
             $platformRemoved = Invoke-Native $installed @('daemon', 'uninstall')
             if ($platformRemoved.ExitCode -ne 0) { throw "daemon uninstall of the platform store failed with $($platformRemoved.ExitCode): $($platformRemoved.Error)" }

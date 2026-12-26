@@ -9,12 +9,18 @@
 -- the pipe client's, which refuses a pipe no trusted account made before
 -- it sends a byte.  'addressPresence' asks whether anything is at an
 -- address without connecting to it.
+--
+-- On Windows the daemon's default pipe is the service's
+-- ("Nix.Daemon.Service"), and a client's open of it starts the service where
+-- the service is stopped, as systemd starts upstream's daemon for the first
+-- client of its socket.
 module Nix.Daemon.Dial
   ( DaemonConnection,
     connectDaemon,
     connectionTransport,
     closeDaemonConnection,
     connectFailureText,
+    unservedText,
     AddressPresence (..),
     addressPresence,
   )
@@ -23,6 +29,8 @@ where
 import Data.ByteString (ByteString)
 import Data.Text (Text)
 import Nix.Daemon.Connection (Transport)
+import Nix.Daemon.Pipe (PipeMissing (..))
+import Nix.Daemon.Service (serviceName)
 #if !defined(mingw32_HOST_OS)
 import Control.Exception (try)
 import qualified Data.Text as T
@@ -34,9 +42,10 @@ import Nix.Daemon.Socket (Addressing (Connect), addressFailureText, connectSocke
 import System.Posix.Files.ByteString (getSymbolicLinkStatus)
 #endif
 #if defined(mingw32_HOST_OS)
-import Data.Bifunctor (first)
+import Control.Exception (IOException, try)
 import qualified Data.Text.Encoding as TE
 import qualified Nix.Daemon.Pipe as Pipe
+import Nix.Daemon.ServiceInstall (serviceInstalled)
 #endif
 
 -- | A connection to a daemon, which 'closeDaemonConnection' closes.
@@ -60,13 +69,30 @@ newtype DaemonConnection = DaemonConnection Socket
 -- Linux and @cannot connect to socket at \"PATH\"@, with no reason,
 -- elsewhere.  On Windows the address is a named pipe's path
 -- (@\\\\.\\pipe\\NAME@) and the reason is the pipe client's
--- ("Nix.Daemon.Pipe"), said as 'connectFailureText' says it.
+-- ("Nix.Daemon.Pipe"), said as 'connectFailureText' says it.  Where the
+-- installed service's pipe is missing, the reason goes on as 'unservedText'
+-- says it.
 connectDaemon :: ByteString -> IO (Either Text DaemonConnection)
 #if defined(mingw32_HOST_OS)
-connectDaemon address =
-  first (connectFailureText (TE.decodeUtf8Lenient address)) <$> case Pipe.pipePath address of
-    Left reason -> pure (Left reason)
-    Right path -> fmap DaemonConnection <$> Pipe.connectPipe path
+connectDaemon address = case Pipe.pipePath address of
+  Left reason -> pure (failed reason)
+  Right path ->
+    Pipe.connectPipe path >>= \case
+      Right connection -> pure (Right (DaemonConnection connection))
+      Left (Pipe.ConnectFailure missing reason) -> do
+        asked <- try (servicePipe path)
+        pure . failed $ case asked :: Either IOException Bool of
+          Right True -> unservedText missing reason
+          _ -> reason
+  where
+    failed = Left . connectFailureText (TE.decodeUtf8Lenient address)
+
+-- | Whether the pipe at the path is that of the installed service, which
+-- listens on the default one.
+servicePipe :: Pipe.PipePath -> IO Bool
+servicePipe path
+  | Right path == Pipe.pipePath Pipe.defaultPipePath = serviceInstalled
+  | otherwise = pure False
 #else
 connectDaemon path = fmap DaemonConnection <$> connectSocket path
 #endif
@@ -92,8 +118,8 @@ closeDaemonConnection (DaemonConnection sock) = close sock
 -- whether to go through a daemon.
 data AddressPresence
   = -- | Something is there: a socket's path names an entry, a pipe's
-    -- name is in the machine's pipes.  Whether a daemon answers is not
-    -- known.
+    -- name is in the machine's pipes, or the service that listens on it is
+    -- installed.  Whether a daemon answers is not known.
     AddressPresent
   | -- | Nothing is.
     AddressAbsent
@@ -103,7 +129,9 @@ data AddressPresence
 -- upstream's @auto@ store looks for the daemon's socket: the address
 -- itself, a link not followed, on a POSIX system, and on Windows the
 -- list of the machine's pipes ("Nix.Daemon.Pipe.pipePresent"), since
--- opening a pipe takes one of its instances.  An address that names a
+-- opening a pipe takes one of its instances.  Where the daemon's default pipe
+-- is not listed, the service is there if it is installed, whether or not it is
+-- disabled, since the store is the service's.  An address that names a
 -- missing entry, or one below something that is not a directory, is
 -- absent; so is a pipe's path that is not one.  Any other failure to
 -- look, such as a directory the process may not search, is thrown as
@@ -113,10 +141,10 @@ addressPresence :: ByteString -> IO AddressPresence
 #if defined(mingw32_HOST_OS)
 addressPresence address = case Pipe.pipePath address of
   Left _ -> pure AddressAbsent
-  Right path ->
-    Pipe.pipePresent path >>= \case
-      True -> pure AddressPresent
-      False -> pure AddressAbsent
+  Right path -> do
+    listed <- Pipe.pipePresent path
+    there <- if listed then pure True else servicePipe path
+    pure (if there then AddressPresent else AddressAbsent)
 #else
 addressPresence path =
   try (getSymbolicLinkStatus path) >>= \case
@@ -137,3 +165,14 @@ connectFailureText shownAddress reason = "cannot connect to named pipe at \"" <>
 #else
 connectFailureText shownAddress = addressFailureText Connect shownAddress . Just
 #endif
+
+-- | The reason a connection to the installed service's pipe failed, given
+-- whether the pipe is missing and Windows' reason: that reason, and for a
+-- missing pipe what it says of the service and what to do about it.
+unservedText :: PipeMissing -> Text -> Text
+unservedText missing reason = case missing of
+  NotMissing -> reason
+  MissingAtOnce -> reason <> theService <> "is stopped, and Windows starts it for no command, as while an install, an upgrade or an uninstall changes it: wait for that command, or run it again if it was cut short; otherwise an administrator sets the service up again with nova-nix daemon install and the --store it was installed with"
+  MissingAfterWait -> reason <> theService <> "was asked to start and has not: it says why in the Application event log, under the source " <> serviceName <> "; try again, and if it stays so, an administrator starts it with: Start-Service " <> serviceName
+  where
+    theService = " The service " <> serviceName <> ", which listens there, "

@@ -44,6 +44,36 @@
 #define DEVICES_ACCOUNT L"LocalSystem"
 #define DEVICES_PRIVILEGES L"SeChangeNotifyPrivilege\0"
 
+/* The start trigger of a service, SERVICE_TRIGGER_INFO of the Windows SDK's
+ * winsvc.h and the two structures it points into: MinGW's winsvc.h has the
+ * level and the kinds of a trigger and none of the structures.  Windows reads
+ * them as they are laid out here, so the names are this file's own. */
+struct nn_trigger_data {
+  DWORD kind;
+  DWORD size;
+  BYTE *bytes;
+};
+
+struct nn_trigger {
+  DWORD kind;
+  DWORD action;
+  GUID *event;
+  DWORD data_count;
+  struct nn_trigger_data *data;
+};
+
+struct nn_trigger_info {
+  DWORD count;
+  struct nn_trigger *triggers;
+  BYTE *reserved;
+};
+
+/* What a trigger does, SERVICE_TRIGGER_ACTION_SERVICE_START, and the network
+ * event that is a client's open of a named pipe, NAMED_PIPE_EVENT_GUID. */
+#define TRIGGER_STARTS_SERVICE 1
+#define NAMED_PIPE_EVENT                                                       \
+  {0x1f81d131, 0x3fac, 0x4537, {0x9e, 0x0c, 0x7e, 0x7b, 0x0c, 0x2f, 0x4b, 0x55}}
+
 /* How often, in milliseconds, a service that was started is asked whether it
  * runs yet, or has stopped: the Service Control Manager has no handle to wait
  * on. */
@@ -215,9 +245,13 @@ struct optional_step {
  * as the client, which needs none of the default privileges.  The list can
  * only take privileges from a token, so the account must hold the two that
  * start a process as another account and the one that creates a symbolic
- * link by the policy as well, which the install grants it. */
+ * link by the policy as well, which the install grants it.
+ *
+ * Once it is enabled a client that opens PIPE starts the service, so it is
+ * disabled when this is called, and enabled as the last step. */
 static unsigned long configure_service(SC_HANDLE service,
                                        const wchar_t *description,
+                                       const wchar_t *pipe,
                                        const char **failed) {
   SC_ACTION restarts[] = {{SC_ACTION_RESTART, RESTART_FIRST_DELAY_MS},
                           {SC_ACTION_RESTART, RESTART_SECOND_DELAY_MS},
@@ -234,6 +268,13 @@ static unsigned long configure_service(SC_HANDLE service,
    * saying it has stopped, and one that stops with an error, as a daemon
    * that cannot start does, is not restarted. */
   SERVICE_FAILURE_ACTIONS_FLAG on_error = {TRUE};
+  GUID opened = NAMED_PIPE_EVENT;
+  struct nn_trigger_data pipe_name = {
+      SERVICE_TRIGGER_DATA_TYPE_STRING,
+      (DWORD)((wcslen(pipe) + 1) * sizeof(WCHAR)), (BYTE *)pipe};
+  struct nn_trigger on_open = {SERVICE_TRIGGER_TYPE_NETWORK_ENDPOINT,
+                               TRIGGER_STARTS_SERVICE, &opened, 1, &pipe_name};
+  struct nn_trigger_info triggers = {1, &on_open, NULL};
   struct optional_step steps[] = {
       {SERVICE_CONFIG_DESCRIPTION, &described,
        "ChangeServiceConfig2W(description)"},
@@ -246,7 +287,9 @@ static unsigned long configure_service(SC_HANDLE service,
       {SERVICE_CONFIG_FAILURE_ACTIONS, &failures,
        "ChangeServiceConfig2W(failure actions)"},
       {SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &on_error,
-       "ChangeServiceConfig2W(failure actions on error)"}};
+       "ChangeServiceConfig2W(failure actions on error)"},
+      {SERVICE_CONFIG_TRIGGER_INFO, &triggers,
+       "ChangeServiceConfig2W(start trigger)"}};
   size_t i;
 
   for (i = 0; i < sizeof steps / sizeof steps[0]; i++) {
@@ -255,6 +298,12 @@ static unsigned long configure_service(SC_HANDLE service,
       return GetLastError();
     }
   }
+  if (!ChangeServiceConfigW(service, SERVICE_NO_CHANGE, SERVICE_AUTO_START,
+                            SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL,
+                            NULL, NULL)) {
+    *failed = "ChangeServiceConfigW(automatic start)";
+    return GetLastError();
+  }
   return ERROR_SUCCESS;
 }
 
@@ -262,7 +311,8 @@ unsigned long nn_service_install(const wchar_t *name,
                                  const wchar_t *display_name,
                                  const wchar_t *description,
                                  const wchar_t *command,
-                                 const wchar_t *account, int *created,
+                                 const wchar_t *account,
+                                 const wchar_t *pipe, int *created,
                                  const char **failed) {
   SC_HANDLE manager = NULL;
   SC_HANDLE service = NULL;
@@ -276,7 +326,7 @@ unsigned long nn_service_install(const wchar_t *name,
     return error;
   }
   service = CreateServiceW(manager, name, display_name, INSTALL_ACCESS,
-                           SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+                           SERVICE_WIN32_OWN_PROCESS, SERVICE_DISABLED,
                            SERVICE_ERROR_NORMAL, command, NULL, NULL, NULL,
                            account, NULL);
   if (service != NULL) {
@@ -287,7 +337,7 @@ unsigned long nn_service_install(const wchar_t *name,
       *failed = "OpenServiceW";
       error = GetLastError();
     } else if (!ChangeServiceConfigW(
-                   service, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+                   service, SERVICE_WIN32_OWN_PROCESS, SERVICE_DISABLED,
                    SERVICE_ERROR_NORMAL, command, NULL, NULL, NULL, account,
                    NULL, display_name)) {
       *failed = "ChangeServiceConfigW";
@@ -298,7 +348,7 @@ unsigned long nn_service_install(const wchar_t *name,
     error = GetLastError();
   }
   if (error == ERROR_SUCCESS) {
-    error = configure_service(service, description, failed);
+    error = configure_service(service, description, pipe, failed);
   }
   close_service(manager, service);
   return error;
@@ -624,6 +674,27 @@ unsigned long nn_service_admin_running(const wchar_t *name, int *running,
     }
   }
   close_service(manager, service);
+  return error;
+}
+
+unsigned long nn_service_installed(const wchar_t *name, int *installed,
+                                   const char **failed) {
+  SC_HANDLE manager = NULL;
+  SC_HANDLE service = NULL;
+  unsigned long error;
+
+  *failed = NULL;
+  error = open_service(name, SERVICE_QUERY_STATUS, &manager, &service, failed);
+  /* Only an account that is signed in at the machine may open the service,
+   * and the refusal of any other says that it is there.  One that the Service
+   * Control Manager itself refuses is a sandboxed process's, which the
+   * service does not serve. */
+  *installed = service != NULL ||
+               (manager != NULL && error == ERROR_ACCESS_DENIED);
+  close_service(manager, service);
+  if (error == ERROR_ACCESS_DENIED || error == ERROR_SERVICE_DOES_NOT_EXIST) {
+    return ERROR_SUCCESS;
+  }
   return error;
 }
 

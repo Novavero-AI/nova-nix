@@ -87,11 +87,12 @@ import Nix.Daemon.ClientStore
     withDaemonStore,
   )
 import qualified Nix.Daemon.Connection as Conn
-import Nix.Daemon.Dial (closeDaemonConnection, connectDaemon, connectFailureText, connectionTransport)
+import Nix.Daemon.Dial (closeDaemonConnection, connectDaemon, connectFailureText, connectionTransport, unservedText)
 import Nix.Daemon.Gate (acquireShared, newGate, withExclusive, withShared)
 import qualified Nix.Daemon.Listen as Listen
 import Nix.Daemon.LocalStore (Collection (..), PollInterval (..), collectionOf, gatedStore, newServedStore, newUploadHold, pollingEvery, serveLocal)
 import qualified Nix.Daemon.Ops as Ops
+import Nix.Daemon.Pipe (PipeMissing (..))
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.DependencyGraph (DepNode (..))
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), currentPlatform, drvFile, drvFileATerm, drvFileDerivation, drvFilePath, inputAddressed, toATerm)
@@ -193,7 +194,12 @@ testDaemonStore = do
               `andThen` assertEqual "link" "gone" (opFailureText (LinkFailed "gone"))
               `andThen` assertEqual "names" ("daemon", "unix:///run/s") (daemonStoreName socketAddress, daemonStoreName named)
               `andThen` assertEqual "encoded names" ("unix:///run/a%20b:c@d/100%25/~s_-.", "unix:///caf%C3%A9/s") (daemonStoreName (NamedSocket "/run/a b:c@d/100%/~s_-."), daemonStoreName (NamedSocket "/caf\xC3\xA9/s"))
-              `andThen` assertEqual "path" "/run/s" (daemonAddressPath named)
+              `andThen` assertEqual "path" "/run/s" (daemonAddressPath named),
+      runTest "where the service's pipe is missing, the reason goes on with what that says of the service" $
+        let because missing = unservedText missing "No pipe."
+         in assertEqual "another failure" "No pipe." (because NotMissing)
+              `andThen` assertEqual "missing at once" "No pipe. The service nova-nix, which listens there, is stopped, and Windows starts it for no command, as while an install, an upgrade or an uninstall changes it: wait for that command, or run it again if it was cut short; otherwise an administrator sets the service up again with nova-nix daemon install and the --store it was installed with" (because MissingAtOnce)
+              `andThen` assertEqual "missing after a wait" "No pipe. The service nova-nix, which listens there, was asked to start and has not: it says why in the Application event log, under the source nova-nix; try again, and if it stays so, an administrator starts it with: Start-Service nova-nix" (because MissingAfterWait)
     ]
 
 -- | What a connection to the daemon is to on this platform, in the
