@@ -121,7 +121,6 @@ data CommandName
   | DaemonInstallCommand
   | DaemonUninstallCommand
   | DaemonGrantDevicesCommand
-  | PcPlanCommand
   | PcSwitchCommand
   | PcRollbackCommand
   | PcHistoryCommand
@@ -221,7 +220,6 @@ commandWords name = case name of
   DaemonInstallCommand -> ["daemon", "install"]
   DaemonUninstallCommand -> ["daemon", "uninstall"]
   DaemonGrantDevicesCommand -> ["daemon", "grant-devices"]
-  PcPlanCommand -> ["pc", "plan"]
   PcSwitchCommand -> ["pc", "switch"]
   PcRollbackCommand -> ["pc", "rollback"]
   PcHistoryCommand -> ["pc", "history"]
@@ -798,25 +796,21 @@ command name = case name of
           Example "Registered by `daemon install`, and run by the Service Control Manager." ("daemon" :| ["grant-devices"]) []
             :| []
       }
-  PcPlanCommand ->
-    CommandEntry
-      { commandForms = Form "[FILE]" "Say what a switch would change on this Windows PC" :| [],
-        commandDescription =
-          "Evaluates a file of settings, compares what it asks for with the PC, and prints a line for each change a `pc switch` would make, which gives the old value and the new one or says what becomes of a file or of an entry of `PATH`, then the packages that the switch would first fetch or build, and then what would make the switch refuse, but for what only shows once a package is built. It changes no setting, builds none of the packages and records nothing."
-            :| [pcFileRule, pcRules],
-        commandExamples =
-          Example "Say what your own file of settings would change." ("pc" :| ["plan"]) []
-            :| [Example "Say what another file would change." ("pc" :| ["plan", "./laptop.nix"]) []]
-      }
   PcSwitchCommand ->
     CommandEntry
       { commandForms = Form "[FILE]" "Bring your settings on this Windows PC to what a file says" :| [],
         commandDescription =
-          "Evaluates a file of settings and makes the changes that `pc plan` prints, all of them or none: where one fails, those before it are taken back, and where the command is stopped, the next `pc switch`, `pc rollback` or `pc remove` first takes back what it changed. The packages of the file are fetched or built before that, and the switch is refused, with nothing changed, where one cannot be had, has no program in its `bin` folder, or has a program that another one also has. What was there before nova-nix first set a thing is kept, a file under a second name and a value in nova-nix's record, until it is given back: a setting that is no longer in the file goes back to it. An entry for a `PATH` of the type `REG_SZ`, in which Windows replaces no variables, is written with them replaced. The switch makes a generation, numbered after the newest, or none where a generation is current and there is nothing to change. A thing that somebody changed after nova-nix set it makes the switch refuse, by name, before anything is changed; with `--force` it is replaced, and the file that was there is kept aside, where the command says."
-            :| [pcFileRule, pcRules],
+          "Evaluates a file of settings and makes the changes that bring the PC to what it asks for, all of them or none: where one fails, those before it are taken back, and where the command is stopped, the next `pc switch`, `pc rollback` or `pc remove` first takes back what it changed. The packages of the file are fetched or built before that, and the switch is refused, with nothing changed, where one cannot be had, has no program in its `bin` folder, or has a program that another one also has. What was there before nova-nix first set a thing is kept, a file under a second name and a value in nova-nix's record, until it is given back: a setting that is no longer in the file goes back to it. An entry for a `PATH` of the type `REG_SZ`, in which Windows replaces no variables, is written with them replaced. The switch makes a generation, numbered after the newest, or none where a generation is current and there is nothing to change. A thing that somebody changed after nova-nix set it makes the switch refuse, by name, before anything is changed; with `--force` it is replaced, and the file that was there is kept aside, where the command says."
+            :| [ pcDryRunRule,
+                 "A dry run evaluates the file all the same: that writes the `.drv` files of the packages to the store, and fetches and builds what the evaluation needs.",
+                 pcFileRule,
+                 pcRules
+               ],
         commandExamples =
           Example "Bring your settings to your own file." ("pc" :| ["switch"]) []
-            :| [Example "Replace what was changed by hand, keeping each file that is replaced." ("pc" :| ["switch", "--force"]) []]
+            :| [ Example "Say what that would change, without changing anything." ("pc" :| ["switch", "--dry-run"]) [],
+                 Example "Replace what was changed by hand, keeping each file that is replaced." ("pc" :| ["switch", "--force"]) []
+               ]
       }
   PcRollbackCommand ->
     CommandEntry
@@ -825,10 +819,12 @@ command name = case name of
             :| [Form "--to N" "Bring your settings to generation N"],
         commandDescription =
           "Makes the changes that lead to the newest generation older than the current one, or with `--to N` to generation `N`, all of them or none, as `pc switch` does. Nothing is evaluated: a generation keeps its settings, the contents of its files and, until a `pc remove`, its packages. A package that a `store gc` has deleted since is fetched again. Where no cache has it the rollback is refused, with nothing changed, and `pc switch` with the file as it was then builds it. A rollback makes no generation, and the next switch that changes something makes one numbered after the newest. With `--force` a thing that somebody changed after nova-nix set it is replaced, as `pc switch --force` replaces it."
-            :| [pcRules],
+            :| [pcDryRunRule, pcRules],
         commandExamples =
           Example "Go back to the generation before the current one." ("pc" :| ["rollback"]) []
-            :| [Example "Go to generation 2." ("pc" :| ["rollback", "--to", "2"]) []]
+            :| [ Example "Say what that would change, without changing anything." ("pc" :| ["rollback", "--dry-run"]) [],
+                 Example "Go to generation 2." ("pc" :| ["rollback", "--to", "2"]) []
+               ]
       }
   PcHistoryCommand ->
     CommandEntry
@@ -843,10 +839,12 @@ command name = case name of
       { commandForms = Form "" "Give back all that nova-nix pc set on this Windows PC" :| [],
         commandDescription =
           "Puts back what was there before nova-nix first set each thing, and removes what was not there, the folders and registry keys nova-nix made among them once they are empty; an empty one that cannot be removed now is named, and a later change tries again. A thing that somebody changed after nova-nix set it stays as it is and is named, and the command then exits with status 1; with `--force` it is given back as well, and a file that was there is kept aside, where the command says. Once everything is given back, and not before, the packages of all generations are no longer kept, and a `store gc` deletes those that nothing else needs. The generations stay, so `pc rollback --to N` brings one back."
-            :| [pcRules],
+            :| [pcDryRunRule, pcRules],
         commandExamples =
           Example "Give back everything." ("pc" :| ["remove"]) []
-            :| [Example "Give back what was changed by hand since, too." ("pc" :| ["remove", "--force"]) []]
+            :| [ Example "Say what that would change, without changing anything." ("pc" :| ["remove", "--dry-run"]) [],
+                 Example "Give back what was changed by hand since, too." ("pc" :| ["remove", "--force"]) []
+               ]
       }
   UpgradeCommand ->
     CommandEntry
@@ -867,6 +865,11 @@ command name = case name of
                  Example "Go to a release by its version." ("upgrade" :| ["0.22.0.0"]) []
                ]
       }
+
+-- | What the commands on a user's own settings do with @--dry-run@, as their
+-- descriptions say.
+pcDryRunRule :: Text
+pcDryRunRule = "With `--dry-run` the command prints a line for each change it would make, which gives the old value and the new one or says what becomes of a file or of an entry of `PATH`, then the packages it would first fetch or build, and then what would make it refuse or what it would leave as it is, but for what only shows once a package is fetched or built. It changes no setting, fetches and builds none of the packages and records nothing. Where an earlier command was stopped before it was done, it names what would first be taken back, and says no more."
 
 -- | Which file of settings a command reads, as their descriptions say.
 pcFileRule :: Text
@@ -1217,7 +1220,7 @@ flag name = case name of
   OlderThanFlag ->
     long "older-than" (Just "AGE") "Delete only the generations older than `AGE`, `N` days written `Nd`, keeping the newest of them" (CommandFlag (ProfileWipeHistoryCommand :| []))
   DryRunFlag ->
-    long "dry-run" Nothing "Say what the command would change, and do not change it: for `build`, list what it would build and download (evaluating the target still writes its `.drv` files and builds what an `import` needs), for `store add`, print the store path it would add, and for `store gc`, the store paths it would delete" (CommandFlag (BuildCommand :| [StoreAddCommand, StoreGcCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, DaemonInstallCommand, DaemonUninstallCommand, UpgradeCommand]))
+    long "dry-run" Nothing "Say what the command would change, and do not change it: for `build`, list what it would build and download (evaluating the target still writes its `.drv` files and builds what an `import` needs), for `store add`, print the store path it would add, and for `store gc`, the store paths it would delete" (CommandFlag (BuildCommand :| [StoreAddCommand, StoreGcCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, DaemonInstallCommand, DaemonUninstallCommand, PcSwitchCommand, PcRollbackCommand, PcRemoveCommand, UpgradeCommand]))
   RecursiveFlag ->
     short 'r' "recursive" Nothing "Print every derivation in the derivation's closure too: through its input derivations and through the references of its input sources" derivationShowOnly
   JsonFlag ->

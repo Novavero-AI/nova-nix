@@ -12,6 +12,7 @@ module Nix.Pc.Report
 
     -- * Once they are taken back
     undoingLines,
+    stoppedLines,
 
     -- * Generations
     generationLines,
@@ -30,7 +31,7 @@ import Nix.Pc.Plan (About (..), Item (..), entryPackage, itemText)
 import Nix.Pc.ProfilePath (pathText)
 import Nix.Pc.Registry (RegistryPlace, keyText, placeShownName, placeText, shownValue, variableName)
 import Nix.Pc.Run (Ending (..), Undoing (..), leftBehind)
-import Nix.Pc.State (Container (..), FileState (..), GenerationMade (..), KeptName, State (..), Step (..), keptOriginals, stepItems)
+import Nix.Pc.State (Container (..), FileState (..), GenerationMade (..), KeptName, Pending (..), State (..), Step (..), keptOriginals, stepItems)
 import Nix.Profile.Generation (GenerationNumber (..), generationDate)
 import Nix.Store.Path (StorePath (spName))
 
@@ -149,6 +150,16 @@ undoingLines keptAt undoing = ("taken back: " <> counted [step | (step, PutBack)
         | isNothing (statePending (undoingState undoing)) -> []
         | otherwise -> [tryAgain]
     tryAgain = "put that right, and the next nova-nix pc switch, rollback or remove takes back the rest first"
+
+-- | What a dry run says of a change that a stopped run left under way, given the
+-- name of the command, which first takes back what was made of it.
+stoppedLines :: Text -> Pending -> [Text]
+stoppedLines command pending =
+  ("a run was stopped before it was done; nova-nix pc " <> command <> " first takes back what it changed" <> (if null items then T.empty else " of these:"))
+    : map (("  " <>) . itemText) items
+      <> ["what it changes after that shows only then; nothing was changed"]
+  where
+    items = concatMap stepItems (pendingSteps pending)
 
 -- ---------------------------------------------------------------------------
 -- Generations

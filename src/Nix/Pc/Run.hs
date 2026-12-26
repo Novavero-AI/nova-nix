@@ -144,7 +144,7 @@ data KeptAs
 
 -- | What a run is for.
 data Purpose
-  = -- | To look at a PC and at its record, and to make nothing.
+  = -- | To look at a PC and at its record, and to change nothing.
     ToLook
   | -- | To change it.
     ToChange
