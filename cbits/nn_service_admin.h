@@ -117,6 +117,16 @@ unsigned long nn_service_run(const wchar_t *name, unsigned long timeout_ms,
 unsigned long nn_service_command(const wchar_t *name, wchar_t **command,
                                  const char **failed);
 
+/* Give the service NAME the start type START, SERVICE_DISABLED or another of
+ * CreateServiceW's, and answer the one it had in *BEFORE.  A service that runs
+ * is left running.  One that is marked for deletion takes no start type and is
+ * not started again, which is no failure.  ERROR_SERVICE_DOES_NOT_EXIST where
+ * there is no such service. */
+unsigned long nn_service_set_start_type(const wchar_t *name,
+                                        unsigned long start,
+                                        unsigned long *before,
+                                        const char **failed);
+
 /* Stop the service NAME and wait, for at most TIMEOUT_MS milliseconds,
  * until it has.  A service that is starting accepts no stop until it
  * reports that it does, so it is asked once it accepts one, within the

@@ -1234,8 +1234,8 @@ and checks show that the block holds for it.
 
 | | |
 | --- | --- |
-| The install | adds what is missing in one transaction, and replaces a filter whose principals are not the ones the driver allows now. An undo removes only what it added |
-| It is refused where | an object under the rule's keys was changed, its access list included, names another group or service, is disabled, or has another weight, provider or persistence |
+| The install | adds what is missing in one transaction, and replaces a filter whose principals are not the ones the driver allows now. It removes a rule whose provider is disabled and adds it anew. An undo removes only what it added |
+| It is refused where | an object under the rule's keys was changed, its access list included, names another group or service, or has another weight, provider or persistence |
 | It is refused too where | the driver's list is absent, allows no one, or has an allow entry that is not a plain one |
 | The uninstall | removes every object under the rule's keys, a changed one too, after the accounts of `nixbld` and before the group, so no account is ever without the rule |
 | The service | only reads them. A check shows a slot's build and the service each refused deleting a filter, replacing its list and adding one to the sub-layer |

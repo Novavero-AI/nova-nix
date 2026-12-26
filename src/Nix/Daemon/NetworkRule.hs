@@ -101,7 +101,9 @@
 --
 -- The install adds the rule and the uninstall removes it, as steps of
 -- "Nix.Daemon.BuildAccounts", each in one transaction of the engine that is
--- all or nothing.  The service only looks ('networkRuleRefusal'): it
+-- all or nothing.  A rule whose provider is disabled keeps nothing off the
+-- network, so the install first removes it, in a transaction of its own.  The
+-- service only looks ('networkRuleRefusal'): it
 -- refuses to run a build that is not fixed-output as a build account unless
 -- the rule is in place for the group of the account and current for what
 -- the socket driver allows, so a rule that was removed, or changed, or that
@@ -263,8 +265,8 @@ data FilterState
     -- or condition, a descriptor that differs in its owner, has a system
     -- access list or differs in its entries, an access list on the object
     -- that differs from the one an install writes, a flag that makes it
-    -- other than what it was made as, or one that is disabled.  Nothing
-    -- takes it for the rule.
+    -- other than what it was made as, or one that is disabled though the
+    -- provider is not.  Nothing takes it for the rule.
     FilterChanged
   deriving (Eq, Show)
 
@@ -369,7 +371,8 @@ allParts = RuleParts True True (Set.fromList allFilters)
 
 -- | What an install adds to the engine.
 data RuleAddition = RuleAddition
-  { -- | The parts the engine has none of, which the install makes.
+  { -- | The parts the install makes: those the engine has none of, or every
+    -- part where the provider is disabled, which it removes first.
     raMissing :: !RuleParts,
     -- | The filters that stand but allow other principals than the socket
     -- driver does now, which the install replaces in the same transaction.
@@ -418,7 +421,15 @@ staleFilters fresh survey = Set.fromList [filt | (filt, state) <- Map.toList (rs
 
 -- | What an install adds, given the principals the socket driver allows.
 ruleAddition :: [Sid] -> RuleSurvey -> RuleAddition
-ruleAddition fresh survey = RuleAddition (missingParts survey) (staleFilters fresh survey) fresh
+ruleAddition fresh survey
+  | renewedFault `Set.member` rsFaults survey = RuleAddition allParts Set.empty fresh
+  | otherwise = RuleAddition (missingParts survey) (staleFilters fresh survey) fresh
+
+-- | The fault that an install makes the rule anew for: the engine disabled the
+-- provider, as it does where it starts while an upgrade, an install or an
+-- uninstall that was cut short has left the service disabled.
+renewedFault :: (RuleContainer, ContainerFault)
+renewedFault = (RuleProvider, FaultDisabled)
 
 -- | Whether an addition adds nothing.
 isNoAddition :: RuleAddition -> Bool
@@ -429,10 +440,10 @@ isNoAddition addition = isNoParts (raMissing addition) && Set.null (raStale addi
 -- key that was changed, one that names another group than the one the
 -- install is for, which an uninstall removes, and a container that has a
 -- fault.  A rule that is whole for the group, one that is only partly there
--- and one whose filters allow principals that are stale, which an install
--- replaces, are not refused.
+-- and one whose filters allow principals that are stale or whose provider is
+-- disabled, which an install replaces, are not refused.
 ruleRefusals :: Maybe Sid -> RuleSurvey -> [Text]
-ruleRefusals group survey = [faultText container fault <> " of nova-nix's network rule; 'nova-nix daemon uninstall' removes it" | (container, fault) <- Set.toAscList (rsFaults survey)] <> mapMaybe refusal allFilters
+ruleRefusals group survey = [faultText container fault <> " of nova-nix's network rule; 'nova-nix daemon uninstall' removes it" | (container, fault) <- Set.toAscList (Set.delete renewedFault (rsFaults survey))] <> mapMaybe refusal allFilters
   where
     refusal filt = case filterOf filt survey of
       FilterChanged -> Just (filterName filt <> " of nova-nix's network rule is not the one an install adds; 'nova-nix daemon uninstall' removes it")

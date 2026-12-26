@@ -828,9 +828,11 @@ static int descriptor_entries(const FWP_BYTE_BLOB *blob, int role,
  * or a block that is persistent, not disabled and not a hard permit, the
  * weight of its role, and the one condition on the account behind the
  * socket, whose descriptor holds what its role's holds.  Where it is, GROUP
- * and LIST are what descriptor_entries gives. */
+ * and LIST are what descriptor_entries gives.  PROVIDER_DISABLED is not 0
+ * where the engine disabled the provider, and every filter with it. */
 static int filter_is_the_rule(const FWPM_FILTER0 *filter, int number,
-                              wchar_t *group, wchar_t *list) {
+                              int provider_disabled, wchar_t *group,
+                              wchar_t *list) {
   const FWPM_FILTER_CONDITION0 *condition;
   int role = role_of(number);
   int permit = role == NN_NET_ROLE_PERMIT;
@@ -845,7 +847,8 @@ static int filter_is_the_rule(const FWPM_FILTER0 *filter, int number,
   }
   if (filter->action.type != (permit ? FWP_ACTION_PERMIT : FWP_ACTION_BLOCK) ||
       (filter->flags & FWPM_FILTER_FLAG_PERSISTENT) == 0 ||
-      (filter->flags & FWPM_FILTER_FLAG_DISABLED) != 0 ||
+      ((filter->flags & FWPM_FILTER_FLAG_DISABLED) != 0 &&
+       !provider_disabled) ||
       (filter->flags & FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT) != 0 ||
       filter->weight.type != FWP_UINT8 ||
       filter->weight.uint8 != (permit ? PERMIT_WEIGHT : BLOCK_WEIGHT) ||
@@ -1023,7 +1026,8 @@ static unsigned long survey_sublayer(HANDLE engine, PSID reader, int *present,
  * the group and principals it names.  Where READER is not NULL, a filter
  * whose access list is not what an install gives it is changed. */
 static unsigned long survey_filter(HANDLE engine, int number, PSID reader,
-                                   int *state, wchar_t *group, wchar_t *list,
+                                   int provider_disabled, int *state,
+                                   wchar_t *group, wchar_t *list,
                                    const char **failed) {
   FWPM_FILTER0 *found = NULL;
   unsigned long error =
@@ -1038,7 +1042,7 @@ static unsigned long survey_filter(HANDLE engine, int number, PSID reader,
     *failed = "FwpmFilterGetByKey0";
     return error;
   }
-  *state = filter_is_the_rule(found, number, group, list)
+  *state = filter_is_the_rule(found, number, provider_disabled, group, list)
                ? NN_NET_FILTER_STANDS
                : NN_NET_FILTER_CHANGED;
   FwpmFreeMemory0((void **)&found);
@@ -1089,7 +1093,10 @@ unsigned long nn_net_survey(const wchar_t *reader, const wchar_t *service,
   }
   for (number = 0; error == ERROR_SUCCESS && number < NN_NET_FILTER_COUNT;
        number++) {
-    error = survey_filter(engine, number, reader_sid, &states[number],
+    error = survey_filter(engine, number, reader_sid,
+                          defects[NN_NET_CONTAINER_PROVIDER] &
+                              NN_NET_DEFECT_DISABLED,
+                          &states[number],
                           groups + (size_t)number * NN_NET_SID_CHARS,
                           lists + (size_t)number * NN_NET_LIST_CHARS, failed);
   }

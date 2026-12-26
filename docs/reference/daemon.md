@@ -116,6 +116,7 @@ itself.
 | service-specific exit code 3 | the executable, or a folder above it, is no longer one the service trusts ([The service's executable](../architecture/windows.md#the-services-executable)) | put nova-nix where only administrators can change it, and run the install from there |
 | service-specific exit code 4 | the service cannot trust the system `nix.conf` | see [Configuration](configuration.md#when-it-is-refused) |
 | service-specific exit code 1 | any other failure, such as a `nix.conf` that does not parse | what the message says |
+| error 1058 | the service is disabled, as it is while an upgrade, an install or an uninstall changes it, and after one that was cut short or left it half changed | run that command again |
 | error 1297 | the service's account lacks a privilege | see [A service that does not start](windows-sandbox.md#a-service-that-does-not-start) |
 
 A service whose command line was edited by hand, and is refused, logs nothing:

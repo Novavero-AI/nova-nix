@@ -43,7 +43,8 @@
  * automatically: a provider whose service does not is disabled, with its
  * filters, when the engine starts.  A survey reports a disabled provider,
  * one that is not persistent or names another service, and a sub-layer of
- * another weight or provider or that is not persistent.
+ * another weight or provider or that is not persistent.  It reports the
+ * filters of a disabled provider as they stand but for being disabled.
  *
  * The objects carry a security descriptor that gives the service's account
  * the right to read them, since the engine's default gives an account that is

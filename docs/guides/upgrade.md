@@ -31,8 +31,8 @@ for the same store, with as many build accounts as there are, and starts it.
 If the service does not start, or is not the new release, the upgrade brings
 the old release and its service back and says why.
 
-The upgrade does not start a service that was stopped. To start it with the new
-release:
+The upgrade does not start a service that was stopped, and one that Windows was to
+start meanwhile stays stopped too. To start it with the new release:
 
 ```powershell
 Start-Service nova-nix
@@ -63,7 +63,8 @@ If the machine goes off or the terminal is closed during an upgrade, run
 `nova-nix upgrade` again. It puts a whole release in, even one of the version
 that is installed. If `nova-nix` no longer runs, or has no `upgrade` command,
 run the installer, with `-Daemon` for an install for every user. The service of
-such an install may be stopped afterwards: start it as above.
+such an install may be disabled until then, and stopped afterwards: start it as
+above.
 
 ## The old release on Windows
 
