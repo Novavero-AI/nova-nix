@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.24.0.0 - 2026-12-26
+
+`--dry-run` says what a command would do in three more places: `nova-nix build`, `nova-nix store gc` and `nova-nix pc`, where it takes the place of `pc plan`.
+
+On Windows a command starts the service it needs, also in the first minutes after a boot. The service stays off while an upgrade, an install or an uninstall changes it. The Library API section lists breaking changes, so this is a major version.
+
+### Library API
+
+Breaking changes and additions for code that uses nova-nix as a library:
+
+- **`Nix.Store.Ops.StoreOps` has a field `soPlanMissing`, which answers what `soBuild` would build and substitute as a `Nix.Realise.MissingPaths`.**
+- **`Nix.Store.GC` exports `findGarbage`, which answers what a collection would delete as a list of `DeadPath`, and `wouldDeleteLine`.** `Nix.Daemon.ClientStore.Collector` has a field `colFindDead`. `Nix.Daemon.Protocol` exports `novaNixVersionPrefix`, which begins the version that nova-nix's daemon states.
+- **`Nix.Pc.switchTo`, `rollBack` and `giveBack` take a `Nix.Profile.Generation.Changes`, and `Nix.Pc.showPlan` is gone.** `Nix.Pc.Report` exports `stoppedLines`.
+- **`connectPipe` of `Nix.Daemon.Pipe` fails with a `ConnectFailure`, which says by a `PipeMissing` whether the pipe is there, and no longer with a `Text`.** The module has `defaultPipeName`, `Nix.Daemon.Dial` has `unservedText`, and `Nix.Daemon.ServiceInstall` has `serviceInstalled`.
+- **`Nix.Daemon.ServiceInstall` has `disableService`, which gives back what undoes it.**
+
+### CLI
+
+- **`nova-nix build --dry-run` says what a build would build and download, and does neither.** Stderr has what `nix-build --dry-run` prints: the derivations to build, the paths to download with the size of the downloads and of what they unpack to, and the paths there is no way to make. A path that no trusted key signed is not listed as a download, since the build would not take it. No path is printed, no link is made, and a cache is asked only what it holds. The target is still evaluated, so its `.drv` files are written, and what an import from a derivation needs is still built. Through a daemon the daemon's store and caches answer, as they would for the build.
+- **`nova-nix store gc --dry-run` lists the store paths a collection would delete, and deletes nothing.** What a collection took could be seen only as it was deleted. The paths go to stdout as `nix-store --gc --print-dead` prints them, one on each line, so a script can read them. A line on stderr says how many they are and the total of their recorded NAR sizes. Through a daemon the answer is the same. The daemon of upstream Nix before 2.36.0, and Lix's, delete files in the store to answer, so they are not asked, and the command fails and says so. A listing of what a collection would delete or keep leaves the record of a root whose link is gone, also where nova-nix's daemon makes it for another client: the link may be on a drive that is away. A collection and `--print-roots` remove the record.
+- **`nova-nix pc switch`, `pc rollback` and `pc remove` take `--dry-run`, and `pc plan` is gone.** Every other command that can say what it would change takes that flag, and nobody could see what a rollback or a removal would change before it ran. Each prints the lines of its changes, what would make it refuse or what it would leave as it is, and the packages it would first fetch or build, and changes no setting. With `--force` it says what the forced command would do. The dry run of a switch evaluates the file as the switch does, where `pc plan` failed on a file that reads a path its own evaluation makes. Where an earlier command was stopped before it was done, it names what the command would first take back. A `pc switch` or `pc rollback` whose packages are in the store and cannot stand together is now refused before the others are fetched or built, as the dry run says.
+
+### Windows
+
+- **On Windows a command starts the service it needs.** The service starts about two minutes after a boot, and in that time, or after it was stopped, a command failed and said to move `C:\nix` aside, which would have taken the service's store away. `daemon install` now has Windows start the service when a client opens its pipe, as systemd starts upstream's daemon, and a command goes through an installed service whether or not it runs. Where Windows may not start the service, or its start fails, the error says so and what to do. Commands that start together wait their turn for about a minute, enough for many at once. A command that opens the service's store itself is told how to use it through the service and how to take it back, and no longer to move it aside.
+- **Windows no longer starts the service in the middle of an upgrade, a `daemon install` or a `daemon uninstall`.** Windows starts a service again up to a minute after it failed, even where it was started and stopped since, so it could start between two releases or while its store was handed over. The service is now disabled while it is changed, and where the machine goes off meanwhile or the change is left half made, it stays disabled until the command or the installer is run again. An install also makes the filters that keep the build accounts off the network anew where Windows disabled them for that, and no longer refuses to run.
+- **A file that another process holds open is said to be, where a build also closed it to nova-nix.** On Windows Server 2022, clearing such a file failed with "Access is denied" after the wait for that process, which hid what to do about it. Windows Server 2025 ends that wait itself, and the file is moved aside.
+
+### Store
+
+- **A damaged store database is one error line.** A failure of SQLite's that no command handles, such as "file is not a database", ended the program with GHC's report of an uncaught exception.
+
+### Dependencies
+
+- **nova-nix needs network 3.2.18 or later.** It is the first release in which an interrupt that arrives as a socket call begins ends that call on Windows. Before it nova-nix held the interrupt back until the call could be ended.
+
 ## 0.23.0.0 - 2026-12-26
 
 `nova-nix pc` sets up the programs of a PC in the same file as its settings. `nova-nix upgrade` puts another release in the place of the one that runs, also where the Windows service is installed. `nova-nix init` finds the C libraries and programs that the crates of a Rust project look for.
